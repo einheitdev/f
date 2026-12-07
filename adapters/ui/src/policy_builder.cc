@@ -108,13 +108,14 @@ auto CliSpec(const BuilderRule& r) -> policy::RuleSpec {
 // True when `set rule` could have been given this rule.
 auto CliCanSay(const BuilderRule& r) -> bool {
   return (r.action == "allow" || r.action == "drop") &&
-         r.src_table.empty() && r.ports.size() <= 1 && r.limit == 0;
+         r.src_table.empty() && r.dst_table.empty() &&
+         r.ports.size() <= 1 && r.limit == 0;
 }
 
 // The condition, in `RuleSpec::Condition`'s order: protocol, source,
 // destination, port.
 auto Condition(const BuilderRule& r) -> std::string {
-  if (r.src_table.empty() && r.ports.size() <= 1) {
+  if (r.src_table.empty() && r.dst_table.empty() && r.ports.size() <= 1) {
     return CliSpec(r).Condition();
   }
   std::vector<std::string> terms;
@@ -126,7 +127,9 @@ auto Condition(const BuilderRule& r) -> std::string {
         "pkt.src_ip {} {}",
         r.src.find('/') == std::string::npos ? "==" : "in", r.src));
   }
-  if (!r.dst.empty()) {
+  if (!r.dst_table.empty()) {
+    terms.push_back("pkt.dst_ip in " + r.dst_table);
+  } else if (!r.dst.empty()) {
     terms.push_back(std::format(
         "pkt.dst_ip {} {}",
         r.dst.find('/') == std::string::npos ? "==" : "in", r.dst));
@@ -180,7 +183,12 @@ auto TakeTerm(std::string_view term, BuilderRule* r) -> bool {
     return false;
   }
   if (field == "pkt.dst_ip") {
-    if (!r->dst.empty() || !IsAddress(value)) return false;
+    if (!r->dst.empty() || !r->dst_table.empty()) return false;
+    if (op == "in" && IsName(value)) {
+      r->dst_table = std::string(value);
+      return true;
+    }
+    if (!IsAddress(value)) return false;
     const bool cidr = value.find('/') != std::string_view::npos;
     if ((op == "==" && cidr) || (op == "in" && !cidr) ||
         (op != "==" && op != "in")) {
@@ -333,8 +341,14 @@ auto RuleRefusal(const BuilderRule& r) -> std::string {
   if (!r.src_table.empty() && !IsName(r.src_table)) {
     return std::format("'{}' is not a table name", r.src_table);
   }
+  if (!r.dst.empty() && !r.dst_table.empty()) {
+    return "the destination is an address or a table, not both";
+  }
   if (!r.dst.empty() && !IsAddress(r.dst)) {
     return std::format("'{}' is not an IPv4 address or prefix", r.dst);
+  }
+  if (!r.dst_table.empty() && !IsName(r.dst_table)) {
+    return std::format("'{}' is not a table name", r.dst_table);
   }
   for (const int p : r.ports) {
     if (p < 1 || p > 65535) {
@@ -444,7 +458,14 @@ auto RuleFromForm(const json& form)
   } else if (kind != "any") {
     r.src = text("src");
   }
-  r.dst = text("dst");
+  // `dst_kind` is the form's; a caller that sends only `dst` means an
+  // address, as before the form could name a table.
+  const auto dst_kind = text("dst_kind");
+  if (dst_kind == "table") {
+    r.dst_table = text("dst");
+  } else if (dst_kind != "any") {
+    r.dst = text("dst");
+  }
   auto ports = text("ports");
   for (auto& c : ports) {
     if (c == ',') c = ' ';
@@ -877,7 +898,9 @@ auto BuilderView(std::string_view document) -> json {
             {"src_kind", !rule->src_table.empty() ? "table"
                          : (rule->src.empty() ? "any" : "address")},
             {"src", rule->src_table.empty() ? rule->src : rule->src_table},
-            {"dst", rule->dst},
+            {"dst_kind", !rule->dst_table.empty() ? "table"
+                         : (rule->dst.empty() ? "any" : "address")},
+            {"dst", rule->dst_table.empty() ? rule->dst : rule->dst_table},
             {"ports", ports},
             {"limit", rule->limit > 0 ? std::to_string(rule->limit)
                                       : std::string()},

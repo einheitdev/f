@@ -201,9 +201,12 @@ auto NavTree() -> const std::vector<NavSection>& {
          NavRole::kViewer},
         {"Counters", "policy.counters", "/counters", "n_counters",
          NavRole::kViewer}}},
-      {"Network", "network", "/zones", "network", "n", NavRole::kViewer,
-       {{"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
-        {"Interfaces", "network.interfaces", "/interfaces", "n_ifaces",
+      {"Network", "network", "/network/interfaces", "network", "n",
+       NavRole::kViewer,
+       {{"Interfaces", "network.interfaces", "/network/interfaces",
+         "n_ifaces", NavRole::kViewer},
+        {"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
+        {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
       {"System", "system", "/system", "system", "s", NavRole::kViewer, {}},
   };
@@ -1846,6 +1849,19 @@ auto Console::RevertInS() const -> int64_t {
   std::lock_guard<std::mutex> lk(mu_);
   if (!Connected() || !Flag(status_, "policy_unconfirmed")) return -1;
   return Num(status_, "policy_revert_in_s");
+}
+
+auto Console::ZoneRates() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  json out = json::object();
+  for (const auto& [zone, zr] : zone_rates_) {
+    out[zone] = {{"dropped", zr.known ? Scaled(zr.dropped_pps)
+                                      : std::string("\u2026")},
+                 {"allowed", zr.known ? Scaled(zr.allowed_pps)
+                                      : std::string("\u2026")},
+                 {"dropping", zr.known && zr.dropped_pps > 0}};
+  }
+  return out;
 }
 
 auto Console::CounterValues() const -> json {

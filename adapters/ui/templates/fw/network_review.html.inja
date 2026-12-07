@@ -1,0 +1,30 @@
+{# Network, Change: the system configuration's candidate against the
+   file that runs, the validator's verdict, and the one button that
+   applies it through f-confd with a window after which it reverts by
+   itself. While a change is live the same page counts it down and
+   offers Confirm and Revert now. #}
+<div class="c-toolbar" data-post-scope>
+  <span class="c-title">Network change</span>
+{% if live %}
+  <span class="c-pill" data-state="warn" id="net-state">unconfirmed</span>
+  <span class="c-note" title="{{ summary }}">{{ summary }}</span>
+{% else %}
+  <span class="c-note">{{ system_file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>
+{% endif %}
+  <span class="c-toolbar-right">
+{% if live and may_change %}
+    <button type="button" class="c-btn" id="net-revert" data-post="/network/revert" data-confirm="Put the previous network configuration back now?" data-confirm-effect="f-confd applies the system configuration that was running before this change, at once, and {{ system_file }} is put back to match. The change is recorded as reverted." data-confirm-ok="Revert now" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>Revert now</button>
+    <button type="button" class="c-btn c-btn-solid c-btn-amber" id="net-confirm" data-post="/network/confirm"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
+{% endif %}
+    <a class="c-btn" href="/network/interfaces">Interfaces</a>
+  </span>
+</div>
+<div class="c-content" data-post-scope>
+  <div class="c-form-error" data-error hidden></div>
+{% if read_only_why != "" %}
+  <div class="c-banner c-banner-box" data-readonly>{{ read_only_why }}</div>
+{% endif %}
+  <div id="net-live" class="c-col c-grow-col" data-live="{{ live }}"{% if live %} data-poll="/network/review?part=live" data-poll-ms="2000"{% endif %}>
+{% include "fw/network_review_live" %}
+  </div>
+</div>

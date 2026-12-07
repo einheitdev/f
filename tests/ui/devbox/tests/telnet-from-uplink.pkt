@@ -1,0 +1,6 @@
+name: "Telnet from the uplink is dropped"
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="192.0.2.10", dst_ip="192.0.2.1", src_port=40001, dst_port=23, syn=true)
+expected:
+  bpf_action: drop

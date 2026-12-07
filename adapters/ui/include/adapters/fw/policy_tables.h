@@ -122,6 +122,63 @@ auto NormaliseEntry(const std::string& kind, std::string_view text)
 auto ParseEntries(const std::string& kind, std::string_view pasted)
     -> nlohmann::json;
 
+/// What one entry of a table of `kind` looks like, for the field a
+/// person types it into: an example, and a sentence.
+struct EntryHint {
+  /// An entry as it would be typed, e.g. `203.0.113.0/24`.
+  std::string example;
+  /// What an entry is, in words.
+  std::string words;
+};
+
+/// The example and the sentence for `kind`.
+auto HintForKind(const std::string& kind) -> EntryHint;
+
+/// What decides whether a table's entries can be changed from the page.
+struct EntryFacts {
+  /// The caller's role may change things.
+  bool may_change = false;
+  /// The caller may edit the candidate (role, and the policy file can
+  /// be written).
+  bool may_declare = false;
+  /// `fd` answered when asked for its tables.
+  bool fd_up = false;
+  /// The table is in the running policy.
+  bool loaded = false;
+  /// The table is declared in the caller's candidate.
+  bool declared = false;
+  /// The form can rewrite the declaration (no alias, nothing it does
+  /// not hold).
+  bool simple = false;
+  /// Rules write it (it has a ttl).
+  bool learned = false;
+  /// The running policy lets `fd` change its entries.
+  bool run_writable = false;
+  /// The candidate declares it `writable = true`.
+  bool cand_writable = false;
+  /// The candidate differs from the policy that is loaded.
+  bool dirty = false;
+  /// The file a fed table is read from.
+  std::string source;
+};
+
+/// What the page offers for a table's entries, and when it offers no
+/// write, exactly why and which step makes it possible.
+struct EntryAccess {
+  bool can_write = false;
+  bool can_forget = false;
+  bool can_reload = false;
+  /// Why entries cannot be written; empty when they can.
+  std::string why;
+  /// The step that makes it writable: `review` (apply the candidate),
+  /// `writable` (declare it writable in the candidate), `new` (declare
+  /// a table kept by hand), or empty when there is none to offer.
+  std::string step;
+};
+
+/// Decide `EntryAccess` from `EntryFacts`.
+auto EntriesAccess(const EntryFacts& facts) -> EntryAccess;
+
 }  // namespace einheit::adapters::fw
 
 #endif  // INCLUDE_ADAPTERS_FW_POLICY_TABLES_H_

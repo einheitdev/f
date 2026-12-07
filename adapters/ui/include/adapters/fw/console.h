@@ -205,6 +205,12 @@ class Console {
   /// packets.
   auto CounterValues() const -> nlohmann::json;
 
+  /// What each zone that counts its verdicts (`stats = on`) dropped
+  /// and allowed in the last sample, as the cells show a rate:
+  /// `{"<zone>": {"dropped": "12", "allowed": "1.4k"}}`. A zone that
+  /// does not count is not in it: not counting is not zero.
+  auto ZoneRates() const -> nlohmann::json;
+
   /// Names of the tables the loaded policy declares.
   auto TableNames() const -> std::vector<std::string>;
 

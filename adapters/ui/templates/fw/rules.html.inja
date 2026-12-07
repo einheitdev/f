@@ -5,11 +5,12 @@
    pipeline's: Review change. #}
 <div class="c-toolbar">
   <span class="c-title">Rules</span>
-  <div class="c-seg" role="group" aria-label="Zone">
-{% for z in zones %}
-    <a href="/policy/rules?zone={{ z.zone }}" data-zone="{{ z.zone }}"{% if z.selected %} aria-current="page"{% endif %}>{{ z.zone }}<span class="c-count">{{ z.count }}</span></a>
-{% endfor %}
+{% if length(zones) > 0 %}
+  <div class="c-picker" id="zone-picker" data-picker data-picker-key="rules-zone" data-label="Zone whose rules to show" data-placeholder="choose a zone" data-search-placeholder="zone, or a port in it" data-go="/policy/rules?zone={value}" data-options="{{ zones_json }}">
+    <input type="hidden" name="zone" value="{{ zone }}">
+    <button type="button" class="c-picker-btn" title="Choose a zone: type its name or one of its ports (z)"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
   </div>
+{% endif %}
 {% set view = "rules" %}
 {% include "fw/policy_bar" %}
 </div>
@@ -21,6 +22,22 @@
 {% for z in zones %}
 {% if z.selected %}
   <div class="c-row c-row-fill">
+    <section class="c-panel c-side" aria-label="Zones">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Zones</span>
+        <span class="c-panel-tools" id="zones-count"></span>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-listbar"><input class="c-input" type="text" id="zones-filter" spellcheck="false" autocomplete="off" aria-label="Filter the zones" placeholder="zone or port"></div>
+        <div class="c-scroll">
+          <ul class="c-sidelist" id="zones-list" data-rows data-rows-filter="#zones-filter" data-rows-count="#zones-count">
+{% for o in zones %}
+            <li data-item data-search="{{ o.ports_all }}"><a href="/policy/rules?zone={{ o.zone }}" data-zone="{{ o.zone }}" title="{{ o.zone }}: {{ o.ports_all }}"{% if o.selected %} aria-current="page"{% endif %}><span class="c-side-name">{{ o.zone }} <span class="c-sub">{{ o.ports }}</span></span>{% if o.counts %}<span class="c-side-n"{% if o.dropping %} data-state="bad"{% endif %} title="Dropped per second, as the zone's own program counts it (stats = on)">&#8722;{{ o.dropped }}/s</span>{% endif %}<span class="c-side-n" title="Statements in the zone's block">{{ o.count }}</span></a></li>
+{% endfor %}
+          </ul>
+        </div>
+      </div>
+    </section>
     <section class="c-panel c-f13" aria-label="Rules of zone {{ z.zone }}">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Zone {{ z.zone }}</span>
@@ -28,9 +45,9 @@
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-scroll" id="rules-table" data-keys data-select="{{ select }}">
-          <table class="c-table" style="min-width: 806px">
-            <colgroup>{% if may_change %}<col style="width: 26px">{% endif %}<col style="width: 34px"><col style="width: 86px"><col style="width: 58px"><col><col style="width: 104px"><col style="width: 116px"><col><col style="width: 70px"><col style="width: 46px"></colgroup>
-            <thead><tr>{% if may_change %}<th><span class="c-visually-hidden">Move</span></th>{% endif %}<th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
+          <table class="c-table" style="min-width: 780px">
+            <colgroup>{% if may_change %}<col style="width: 26px">{% endif %}<col style="width: 34px"><col style="width: 86px"><col style="width: 54px"><col><col><col style="width: 86px"><col style="width: 104px"><col><col style="width: 58px"><col style="width: 44px"></colgroup>
+            <thead><tr>{% if may_change %}<th><span class="c-visually-hidden">Move</span></th>{% endif %}<th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Destination</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
             <tbody>
 {% for r in z.rows %}
               <tr data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
@@ -40,9 +57,9 @@
                 <td class="c-right c-dim">{{ r.index }}</td>
                 <td><span class="c-pill" data-state="{% if r.action == "allow" %}good{% else if r.action == "drop" or r.is_default %}bad{% else %}info{% endif %}">{{ r.action }}</span></td>
 {% if r.editable %}
-                <td>{{ r.c_proto }}</td><td title="{{ r.c_src }}">{{ r.c_src }}</td><td title="{{ r.c_port }}">{{ r.c_port }}</td><td>{{ r.c_limit }}</td>
+                <td>{{ r.c_proto }}</td><td title="{{ r.c_src }}">{{ r.c_src }}</td><td title="{{ r.c_dst }}">{{ r.c_dst }}</td><td title="{{ r.c_port }}">{{ r.c_port }}</td><td>{{ r.c_limit }}</td>
 {% else %}
-                <td colspan="4" title="{{ r.text }}"><code data-fwl>{{ r.text }}</code></td>
+                <td colspan="5" title="{{ r.text }}"><code data-fwl>{{ r.text }}</code></td>
 {% endif %}
                 <td class="c-muted" title="{{ r.comment }}">{% if r.counter != "" %}{{ r.counter }}{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
                 <td class="c-right">{{ r.hits }}</td>
@@ -75,7 +92,7 @@
         </div>
       </div>
     </section>
-    <section class="c-panel c-f9" aria-label="Rule" data-post-scope>
+    <section class="c-panel c-f7" aria-label="Rule" data-post-scope>
 {% if may_change %}
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg><span id="rule-title">Add a rule to {{ z.zone }}</span>
@@ -99,8 +116,12 @@
               <input name="src" spellcheck="false" placeholder="203.0.113.0/24"></label>
             <label class="c-fld" id="f-src-table" hidden><span>Table</span>
               <select name="src_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
-            <label class="c-fld"><span>Destination address</span>
-              <input name="dst" spellcheck="false" placeholder="any"></label>
+            <label class="c-fld"><span>Destination</span>
+              <select name="dst_kind"><option value="any">any</option><option value="address">address or prefix</option><option value="table">in a table</option></select></label>
+            <label class="c-fld" id="f-dst" hidden><span>Destination address</span>
+              <input name="dst" spellcheck="false" placeholder="10.0.0.5, or 10.0.0.0/24"></label>
+            <label class="c-fld" id="f-dst-table" hidden><span>Destination table</span>
+              <select name="dst_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
             <label class="c-fld" id="f-limit"><span>Only above, per source and second</span>
               <input name="limit" spellcheck="false" inputmode="numeric" placeholder="no limit"></label>
             <label class="c-fld" data-when="add"><span>Where</span>

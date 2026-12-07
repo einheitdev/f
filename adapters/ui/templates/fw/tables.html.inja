@@ -3,7 +3,9 @@
    candidate, through review, apply and confirm), its ENTRIES are data
    on the running policy that fd writes at once. tables.js asks in the
    console's own dialog and posts to /policy/tables/declare and
-   /policy/tables/entries. #}
+   /policy/tables/entries. Every row says what can be done with its
+   entries, and a table that cannot be written says why and offers
+   the step that makes it possible. #}
 <div class="c-toolbar">
   <span class="c-title">Tables</span>
 {% set view = "tables" %}
@@ -22,13 +24,14 @@
 {% if length(tables) == 0 %}
           <div class="c-empty"><strong>No table yet</strong><p>A table is a set of addresses, prefixes or ports that rules read with <code>in &lt;table&gt;</code>: a blocklist you paste, a feed from a file, or sources a <code>remember</code> rule bans for a while.</p></div>
 {% else %}
-          <table class="c-table" style="min-width: 640px">
-            <colgroup><col><col style="width: 58px"><col style="width: 76px"><col style="width: 62px"><col style="width: 112px"><col style="width: 150px"></colgroup>
-            <thead><tr><th>Table</th><th>Kind</th><th class="c-right">Entries</th><th class="c-right">Max</th><th title="Rules that read the table, and rules that write it with remember">Read / written</th><th>State</th></tr></thead>
+          <table class="c-table" data-sortable style="min-width: 760px">
+            <colgroup><col><col style="width: 124px"><col style="width: 58px"><col style="width: 76px"><col style="width: 62px"><col style="width: 112px"><col style="width: 150px"></colgroup>
+            <thead><tr><th data-sort="text">Table</th><th><span class="c-visually-hidden">Its entries</span></th><th data-sort="text">Kind</th><th class="c-right" data-sort="num">Entries</th><th class="c-right" data-sort="num">Max</th><th title="Rules that read the table, and rules that write it with remember">Read / written</th><th data-sort="text">State</th></tr></thead>
             <tbody>
 {% for t in tables %}
               <tr data-table="{{ t.name }}"{% if t.selected %} aria-selected="true"{% endif %}>
                 <td><a href="/policy/tables?table={{ t.name }}">{{ t.name }}</a><div class="c-muted" title="{{ t.feed }}">{{ t.feed }}</div></td>
+                <td><a class="c-btn c-btn-sm{% if t.action != "Entries" %} c-btn-solid{% endif %}" data-table-action href="{{ t.action_href }}">{% if t.action == "Add entries" %}<svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>{% endif %}{{ t.action }}</a></td>
                 <td>{{ t.kind }}</td>
                 <td class="c-right">{{ t.entries }}</td>
                 <td class="c-right">{{ t.max }}</td>
@@ -51,7 +54,7 @@
     </section>
 {% if has_selected %}
     <div class="c-col c-f13">
-      <section class="c-panel" aria-label="Table {{ sel.name }}" data-post-scope>
+      <section class="c-panel c-panel-fit" aria-label="Table {{ sel.name }}" data-post-scope>
         <div class="c-panel-head">
           <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>{{ sel.name }}</span>
           <span class="c-panel-tools">{{ sel.kind }} &#183; max {{ sel.max }}{% if sel.learned %} &#183; ttl {{ sel.ttl }}{% endif %} &#183; {{ sel.last }}</span>
@@ -85,31 +88,56 @@
 {% endif %}
         </div>
       </section>
-      <section class="c-panel c-grow-col" aria-label="Entries of {{ sel.name }}" data-post-scope>
+      <section class="c-panel c-grow-col" id="entries" aria-label="Entries of {{ sel.name }}" data-post-scope>
         <div class="c-panel-head">
           <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Entries</span>
           <span class="c-panel-tools">{% if sel.loaded %}{{ sel.matched }}{% if sel.q != "" %} of {{ sel.total }} match{% endif %} in the running policy{% if sel.truncated %} &#183; fd lists only the first of them{% endif %}{% else %}not loaded{% endif %}</span>
         </div>
         <div class="c-panel-body c-stack">
-          <div class="c-panel-foot c-panel-foot-wrap" id="entries-bar" data-table="{{ sel.name }}" data-kind="{{ sel.kind }}">
+{% if sel.can_write %}
+          <form class="c-panel-foot c-panel-foot-wrap c-entry-add" id="entry-add" autocomplete="off" data-focus="{{ sel.focus_add }}">
+            <label class="c-visually-hidden" for="entry-one">One entry to add to {{ sel.name }}</label>
+            <input class="c-input c-input-grow" id="entry-one" name="entry" placeholder="{{ sel.example }}" spellcheck="false" aria-describedby="entry-one-note">
+            <button type="submit" class="c-btn c-btn-sm c-btn-solid" id="entry-one-add"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button>
+            <button type="button" class="c-btn c-btn-sm" data-entries="add">Paste a list</button>
+            <button type="button" class="c-btn c-btn-sm" data-entries="file"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>From a file</button>
+            <input type="file" id="entries-file" class="c-visually-hidden" tabindex="-1" aria-label="A file of entries, one per line">
+            <span class="c-pill" data-state="warn" title="A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+            <span class="c-entry-note" id="entry-one-note" data-words="{{ sel.entry_words }}">Type {{ sel.entry_words }}. Enter adds it at once. The same from the CLI: <span class="c-inline-code">einheit-f table add {{ sel.name }} {{ sel.example }}</span></span>
+          </form>
+{% else %}
+          <div class="c-panel-foot c-panel-foot-wrap c-entry-why" id="entries-why" data-step="{{ sel.step }}">
+            <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>
+            <span id="entries-why-text">{{ sel.why_no_write }}</span>
+{% if sel.step == "review" %}
+            <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review and apply</a>
+{% else if sel.step == "writable" %}
+            <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate">Make it writable</button>
+{% else if sel.step == "new" %}
+            <button type="button" class="c-btn c-btn-sm" id="entries-step" data-new-table>New table</button>
+{% endif %}
+          </div>
+{% endif %}
+          <div class="c-panel-foot c-panel-foot-wrap" id="entries-bar" data-table="{{ sel.name }}" data-kind="{{ sel.kind }}" data-words="{{ sel.entry_words }}" data-example="{{ sel.example }}">
             <form method="get" action="/policy/tables" role="search">
               <input type="hidden" name="table" value="{{ sel.name }}">
               <input class="c-input" name="q" value="{{ sel.q }}" placeholder="search entries" aria-label="Search the entries" spellcheck="false">
             </form>
 {% if sel.can_write %}
-            <button type="button" class="c-btn c-btn-sm" data-entries="add">Add entries</button>
             <button type="button" class="c-btn c-btn-sm" data-entries="replace">Replace all</button>
 {% endif %}
 {% if sel.can_reload %}
             <button type="button" class="c-btn c-btn-sm" data-entries="reload">Reload from source</button>
 {% endif %}
-            <span class="c-pill" data-state="warn" title="A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+{% if sel.can_forget %}
+            <span class="c-pill" data-state="warn" title="Forgetting an entry is a table write on the running policy: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+{% endif %}
           </div>
           <div class="c-panel-foot c-panel-foot-wrap" id="entries-result" hidden></div>
           <div class="c-form-error" data-error hidden></div>
           <div class="c-scroll" id="entries-rows">
 {% if not sel.loaded or length(sel.rows) == 0 %}
-            <div class="c-empty"><strong>{% if not sel.loaded %}Not in the running policy{% else if sel.q != "" %}No entry matches{% else %}No entries{% endif %}</strong><p>{{ sel.why_no_write }}</p></div>
+            <div class="c-empty"><strong>{% if not sel.loaded %}Not in the running policy{% else if sel.q != "" %}No entry matches{% else %}No entries yet{% endif %}</strong>{% if sel.can_write and sel.q == "" %}<p>Type one above and press Enter, paste a list, or pick a file.</p>{% endif %}</div>
 {% else %}
             <table class="c-table">
               <colgroup><col>{% if sel.learned %}<col style="width: 90px"><col style="width: 90px">{% endif %}<col style="width: 96px"></colgroup>
@@ -122,14 +150,13 @@
             </table>
 {% endif %}
           </div>
-          <div class="c-panel-foot c-panel-foot-wrap">
 {% if sel.pages > 1 %}
+          <div class="c-panel-foot c-panel-foot-wrap" id="entries-pages">
             <span>page {{ sel.page }} of {{ sel.pages }}</span>
 {% if sel.prev > 0 %}<a href="/policy/tables?table={{ sel.name }}&amp;q={{ sel.q }}&amp;page={{ sel.prev }}">previous</a>{% endif %}
 {% if sel.next > 0 %}<a href="/policy/tables?table={{ sel.name }}&amp;q={{ sel.q }}&amp;page={{ sel.next }}">next</a>{% endif %}
-{% endif %}
-            <span>{{ sel.why_no_write }}</span>
           </div>
+{% endif %}
         </div>
       </section>
     </div>

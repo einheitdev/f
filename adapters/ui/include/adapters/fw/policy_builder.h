@@ -47,8 +47,10 @@ struct BuilderRule {
   std::string src;
   /// A table the source must be in; empty for none.
   std::string src_table;
-  /// Destination address or CIDR; empty for any.
+  /// Destination address or CIDR; empty for any. Not with `dst_table`.
   std::string dst;
+  /// A table the destination must be in; empty for none.
+  std::string dst_table;
   /// Destination ports; empty for any. Needs tcp or udp.
   std::vector<int> ports;
   /// `limited by rate_limit(<limit>, per=src_ip)`; 0 for none.

@@ -447,6 +447,11 @@ auto PolicyChanges::LiveText() const -> std::string {
   return source_.empty() ? std::string() : ReadFile(source_);
 }
 
+auto PolicyChanges::Live() const -> std::string {
+  std::lock_guard<std::mutex> lk(mu_);
+  return LiveText();
+}
+
 auto PolicyChanges::LiveTests() const
     -> std::vector<std::pair<std::string, std::string>> {
   if (source_.empty()) return {};
@@ -1126,7 +1131,7 @@ auto PolicyChanges::Extend(const Who& who, int minutes)
   return pending;
 }
 
-auto PolicyChanges::Tick(const json& status) -> void {
+auto PolicyChanges::Tick(const json& status, int64_t asked_s) -> void {
   std::lock_guard<std::mutex> lk(mu_);
   if (!TryOwn()) return;
   if (source_.empty() && status.is_object()) {
@@ -1137,10 +1142,12 @@ auto PolicyChanges::Tick(const json& status) -> void {
   if (!status.is_object() || !status.value("connected", false)) return;
   if (status.value("policy_unconfirmed", false)) return;
   // A status read a moment before the apply says "nothing pending"
-  // and is about the box as it was. Only a status from after it
-  // counts.
+  // and is about the box as it was. Only a status asked for after it
+  // counts: by when it was asked, not by when it is looked at, for fd
+  // may have been busy with the apply itself in between.
   const auto now = deps_.now_s ? deps_.now_s() : 0;
-  if (now - pending.value("applied_s", int64_t{0}) < 3) return;
+  const auto asked = asked_s > 0 ? asked_s : now;
+  if (asked - pending.value("applied_s", int64_t{0}) < 3) return;
   // fd is no longer waiting. Which way did it end? What is loaded now
   // says: fd's rule table carries the digest of the text it compiled.
   const auto rules = deps_.fd(kOpRules, "");

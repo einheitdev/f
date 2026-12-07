@@ -341,13 +341,23 @@ class Browser:
     return r["result"].get("value")
 
   def wait(self, expression, what, seconds=10):
-    """Wait until a JavaScript expression is truthy."""
+    """Wait until a JavaScript expression is truthy.
+
+    Between two pages a browser has, for a moment, a document with
+    nothing in it: an expression that cannot be evaluated then is not
+    true yet. If it still cannot be when the time is up, that is said.
+    """
     end = time.time() + seconds
+    last = ""
     while time.time() < end:
-      if self.js(expression):
-        return
+      try:
+        if self.js(expression):
+          return
+        last = ""
+      except RuntimeError as e:
+        last = f" ({bounded.bounded_text(str(e), 300)})"
       self.pump(0.15)
-    raise AssertionError(f"timed out waiting for {what}")
+    raise AssertionError(f"timed out waiting for {what}{last}")
 
   def goto(self, url, ready=True):
     """Navigate, and wait for the console to have wired itself up."""
@@ -385,6 +395,20 @@ class Browser:
                   kind == "move" and not self._held) else 1,
               clickCount=0 if kind == "move" else 1)
     self._held = kind == "down" or (kind == "move" and self._held)
+
+  def click(self, x, y, shift=False):
+    """A real click at a point, with Shift held or not."""
+    for kind in ("mousePressed", "mouseReleased"):
+      self.call("Input.dispatchMouseEvent", type=kind, x=x, y=y,
+                button="left", buttons=1 if kind == "mousePressed" else 0,
+                clickCount=1, modifiers=8 if shift else 0)
+
+  def set_files(self, selector, paths):
+    """Choose files in a file input, as its dialog would."""
+    root = self.call("DOM.getDocument")["root"]["nodeId"]
+    node = self.call("DOM.querySelector", nodeId=root,
+                     selector=selector)["nodeId"]
+    self.call("DOM.setFileInputFiles", files=paths, nodeId=node)
 
   def shot(self, path):
     data = self.call("Page.captureScreenshot", format="png")["data"]
@@ -480,11 +504,17 @@ class Firefox:
 
   def wait(self, expression, what, seconds=15):
     end = time.time() + seconds
+    last = ""
     while time.time() < end:
-      if self.js(expression):
-        return
+      try:
+        if self.js(expression):
+          return
+        last = ""
+      except RuntimeError as e:
+        # A page between two documents: see Browser.wait.
+        last = f" ({bounded.bounded_text(str(e), 300)})"
       time.sleep(0.15)
-    raise AssertionError(f"timed out waiting for {what}")
+    raise AssertionError(f"timed out waiting for {what}{last}")
 
   def goto(self, url, ready=True):
     self.call("browsingContext.navigate", context=self._ctx, url=url,
@@ -565,7 +595,8 @@ PAGES = [
     ("/policy", "Loaded policy", "#policy-rules"),
     ("/counters", "Counters", "#counters-table"),
     ("/zones", "Zones", "#zones-table"),
-    ("/interfaces", "Interfaces", ".c-legacy .data-table"),
+    ("/network/interfaces", "Interfaces", "#if-table tr[data-row]"),
+    ("/network/review", "Network change", ".c-steps"),
     ("/system", "System", ".c-kvs"),
 ]
 
@@ -1076,6 +1107,9 @@ def _add_rule(b, c, url, zone, port, comment):
 def _apply(b, c, url, minutes):
   """Review the candidate and apply it; returns the change's id."""
   b.goto(url + "/policy/review")
+  if not b.js("!!document.querySelector('[data-step=\"Check\"]')"):
+    raise AssertionError("the review page has no steps: " + str(b.js(
+        "document.querySelector('.c-main, body').innerText.slice(0, 400)")))
   c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
               ".dataset.state") == "done", "the review shows the check passed")
   c.that(not b.js("document.querySelector('#apply-button').disabled"),
@@ -1111,8 +1145,10 @@ def policy_checks(b, c, url, shots):
   c.has(b, "#rule-form", "an admin has the builder's form")
   c.has(b, "#rules-table tr[data-editable='false'] code .e-tok-keyword",
         "a rule the form cannot hold is shown as highlighted FWL")
-  c.that(b.js("document.querySelectorAll('.c-seg a[data-zone]').length") >= 2,
-         "each zone has its tab")
+  c.that(b.js("document.querySelectorAll('#zones-list a[data-zone]')"
+              ".length") >= 2 and
+         b.js("!!document.querySelector('#zone-picker[data-picker-ready]')"),
+         "each zone is in the side list, and the picker is wired up")
 
   # ---- 1. add a rule, see the diff, apply, watch the bar, confirm
   want = _add_rule(b, c, url, "lan", kept, "e2e: added and confirmed")
@@ -1363,6 +1399,11 @@ def policy_checks(b, c, url, shots):
   drag_checks(b, c, url, shots)
   drag_keyboard_and_warning(b, c, url, shots)
   tables_checks(b, c, url, shots)
+  print("policy: filling a table")
+  fill_checks(b, c, url, shots)
+  print("network: an interface's address through f-confd, and all the "
+        "ways it ends (about three minutes)")
+  network_checks(b, c, url, shots)
 
 def _type_in_dialog(b, text):
   b.js("(function () { var i = " + OPEN_DIALOG + ".querySelector('input');"
@@ -1698,6 +1739,15 @@ def tables_checks(b, c, url, shots):
          "it is in the candidate, and the list says it is not applied")
   c.that(b.js("!document.querySelector('[data-entries]')"),
          "a table that is not loaded offers no entry writes")
+  c.that(b.js("document.querySelector('#entries-why').dataset.step") ==
+         "review" and "not on the box yet" in b.js(
+             "document.querySelector('#entries-why-text').textContent") and
+         b.js("document.querySelector('#entries-step')"
+              ".getAttribute('href')") == "/policy/review",
+         "it says why, and offers Review and apply right there")
+  c.that(b.js(f"document.querySelector('tr[data-table=\"{name}\"] "
+              "[data-table-action]').textContent.trim()") ==
+         "Review and apply", "and so does its row in the list")
   fwl = b.js("document.querySelector('#table-decl pre').textContent")
   c.that(f"table {name} {{" in fwl and "writable = true" in fwl,
          "the declaration is shown as the FWL it is")
@@ -1844,6 +1894,956 @@ def tables_checks(b, c, url, shots):
   c.that(b.js(f"!document.querySelector('tr[data-table=\"{name}\"]')"),
          "applied, the table is gone from the box")
 
+def _in_view(b, selector):
+  """True if the element is inside the window and inside whatever
+  scrolls it: a person can see it without scrolling."""
+  return b.js(
+      "(function () { var e = document.querySelector(" + repr(selector) +
+      "); if (!e) return false; var r = e.getBoundingClientRect();"
+      " if (r.width === 0 || r.right > innerWidth + 1 || r.left < 0)"
+      " return false;"
+      " for (var p = e.parentElement; p; p = p.parentElement) {"
+      "   var cs = getComputedStyle(p);"
+      "   if (cs.overflowX === 'visible') continue;"
+      "   var q = p.getBoundingClientRect();"
+      "   if (r.right > q.right + 1 || r.left < q.left - 1) return false;"
+      " } return true; })()")
+
+def _type(b, selector, text):
+  """Put text in a field as a person typing would."""
+  b.js("(function () { var i = document.querySelector(" + repr(selector) +
+       f"); i.focus(); i.value = {text!r};"
+       " i.dispatchEvent(new Event('input', {bubbles: true})); })()")
+
+def _result(b):
+  """Wait for what the last table write did, and return its words.
+
+  The page reloads into the result: `_writing` marks the page the
+  write is made from, and this waits for one without the mark.
+  """
+  b.wait("!window.e2eWriting && "
+         "document.documentElement.dataset.consoleReady === 'true' && "
+         "!!document.querySelector('#entries-result-text')",
+         "what the write did", seconds=20)
+  return b.js("document.querySelector('#entries-result').textContent")
+
+def _writing(b):
+  """Mark this page as the one a table write is about to be made from."""
+  b.js("window.e2eWriting = true")
+
+BASE_BLOCKED = ["198.51.100.0/24", "203.0.113.66/32"]
+
+def fill_checks(b, c, url, shots):
+  """Filling a table: one entry, a pasted list, a file, replace all,
+  reload. Every way in is on the page, and none needs to be found."""
+  b.goto(url + "/policy/tables")
+  c.that(b.js("document.querySelector('tr[data-table=\"blocked\"] "
+              "[data-table-action]').textContent.trim()") == "Add entries"
+         and _in_view(b, "tr[data-table=\"blocked\"] [data-table-action]"),
+         "a writable table's row offers Add entries, where it can be seen")
+  c.that(b.js("document.querySelector('tr[data-table=\"banned\"] "
+              "[data-table-action]').textContent.trim()") == "Entries",
+         "a table rules write offers its entries")
+  b.js("document.querySelector('tr[data-table=\"blocked\"] "
+       "[data-table-action]').click()")
+  b.wait("location.search.includes('table=blocked') && "
+         "document.documentElement.dataset.consoleReady === 'true'",
+         "the table's page")
+  b.wait("document.activeElement === document.querySelector('#entry-one')",
+         "the entry field to have the focus")
+  c.that(True, "the row's action lands in the field an entry is typed in")
+  if set(_entries(b)) != set(BASE_BLOCKED):
+    c.that(False, f"blocked holds its base entries at the start "
+                  f"({_entries(b)}): run devbox.py dev")
+
+  # ---- one entry: judged as it is typed, added with Enter
+  _type(b, "#entry-one", "not-an-address")
+  b.wait("document.querySelector('#entry-one-note').dataset.state === 'bad'",
+         "the field to say what is wrong")
+  said = b.js("document.querySelector('#entry-one-note').textContent")
+  c.that("not an IPv4 prefix" in said and "IPv4 prefix like" in said,
+         f"what is not an entry is refused in plain words ({said!r})")
+  b.key("Enter")
+  b.pump(0.6)
+  c.that(set(_entries(b)) == set(BASE_BLOCKED),
+         "and Enter does not add it")
+  _type(b, "#entry-one", "192.0.2.77")
+  b.wait("document.querySelector('#entry-one-note').dataset.state === "
+         "'good'", "the field to say what Enter will add")
+  c.that("192.0.2.77/32" in b.js(
+      "document.querySelector('#entry-one-note').textContent"),
+         "the field says what will be added, as fd will hold it")
+  b.shot(shots / "tables-add-one.png")
+  _writing(b)
+  b.key("Enter")
+  said = _result(b)
+  c.that("1 entry added" in said and "192.0.2.77/32" in _entries(b),
+         f"Enter adds one entry ({said!r})")
+  b.wait("document.activeElement === document.querySelector('#entry-one')",
+         "the field to have the focus again")
+  c.that(True, "and the next one can be typed at once")
+
+  # ---- a pasted list: counted as it is pasted
+  b.js("document.querySelector('[data-entries=\"add\"]').click()")
+  facts = _dialog(b, c, "paste a list")
+  c.that("at once" in facts["effect"], "pasting says it is immediate")
+  _set_field(b, "text", "192.0.2.80\n192.0.2.81/32\nnope\n")
+  b.wait("/2 entries, 1 line/.test(" + OPEN_DIALOG +
+         ".querySelector('.c-dialog-note').textContent)",
+         "the dialog to count the list")
+  c.that("nope" in b.js(OPEN_DIALOG + ".querySelector('.c-dialog-note')"
+                        ".textContent"),
+         "the paste box says which line is not an entry before it is sent")
+  _writing(b)
+  _dialog_press(b)
+  said = _result(b)
+  c.that("2 entries added" in said and "1 line refused" in said,
+         f"the pasted list is added and counted ({said!r})")
+
+  # ---- a file: read in the page, shown before it is sent
+  feed = shots / "entries-feed.txt"
+  feed.write_text("# from a file\n192.0.2.90/31\n192.0.2.92\n")
+  if hasattr(b, "set_files"):
+    b.set_files("#entries-file", [str(feed)])
+    facts = _dialog(b, c, "entries from a file")
+    b.wait(OPEN_DIALOG + ".querySelector('textarea').value.includes("
+           "'192.0.2.90/31')", "the file's text in the dialog")
+    c.that("entries-feed.txt" in b.js(
+        OPEN_DIALOG + ".querySelector('.c-dialog-text').textContent"),
+           "a picked file is shown, by name, before anything is sent")
+    b.wait("/2 entries, every line/.test(" + OPEN_DIALOG +
+           ".querySelector('.c-dialog-note').textContent)",
+           "the file's lines to be counted")
+    _writing(b)
+    _dialog_press(b)
+    said = _result(b)
+    c.that("2 entries added" in said and "192.0.2.90/31" in _entries(b),
+           f"the file's entries are added ({said!r})")
+  c.that(b.js("!!document.querySelector('[data-entries=\"file\"]')"),
+         "the page offers a file beside the paste box")
+
+  # ---- replace all, then reload from the file fd keeps
+  b.js("document.querySelector('[data-entries=\"replace\"]').click()")
+  facts = _dialog(b, c, "replace all")
+  c.that("exactly these" in b.js(
+      OPEN_DIALOG + ".querySelector('.c-dialog-text').textContent"),
+         "replacing says the table will hold exactly the list")
+  _set_field(b, "text", "\n".join(BASE_BLOCKED + ["192.0.2.99"]) + "\n")
+  _writing(b)
+  _dialog_press(b)
+  said = _result(b)
+  c.that("now holds 3 entries" in said and
+         set(_entries(b)) == set(BASE_BLOCKED + ["192.0.2.99/32"]),
+         f"replace all leaves exactly the list ({said!r}, {_entries(b)})")
+  b.js("document.querySelector('[data-entries=\"reload\"]').click()")
+  _dialog(b, c, "reload from source")
+  _writing(b)
+  _dialog_press(b)
+  said = _result(b)
+  c.that("Re-read from its source" in said and
+         set(_entries(b)) == set(BASE_BLOCKED + ["192.0.2.99/32"]),
+         f"reload re-reads the file fd wrote ({said!r})")
+  b.shot(shots / "tables-filled.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"tables, filled: {problem}")
+  # Back to the base list.
+  b.js("document.querySelector('[data-entries=\"replace\"]').click()")
+  _dialog(b, c, "replace all, back to the base")
+  _set_field(b, "text", "\n".join(BASE_BLOCKED) + "\n")
+  b.js(OPEN_DIALOG + ".querySelector('[name=\"force\"]').checked = true")
+  _writing(b)
+  _dialog_press(b)
+  _result(b)
+  c.that(set(_entries(b)) == set(BASE_BLOCKED),
+         "the table is back at its base entries")
+
+  # ---- a table that cannot be filled says why, and what would help
+  b.goto(url + "/policy/tables?table=banned")
+  why = b.js("document.querySelector('#entries-why-text').textContent")
+  c.that("Rules fill this table" in why and b.js(
+      "!!document.querySelector('#entries-step[data-new-table]')") and
+         b.js("!document.querySelector('#entry-one')"),
+         f"a table rules write says why nothing is added by hand, and "
+         f"offers a table that can be ({why!r})")
+
+  # ---- a rule can read a table for its destination too
+  b.goto(url + "/policy/rules?zone=lan")
+  b.js("var f = document.querySelector('#rule-form');"
+       "f.elements.action.value = 'drop'; f.elements.proto.value = 'any';"
+       "f.elements.dst_kind.value = 'table';"
+       "f.elements.dst_table.value = 'blocked';"
+       "f.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.wait("document.querySelector('#rule-preview').textContent.includes("
+         "'drop if pkt.dst_ip in blocked')",
+         "the rule that reads a table for its destination")
+  c.that(not b.js("document.querySelector('#f-dst-table').hidden") and
+         b.js("document.querySelector('#f-dst').hidden"),
+         "the rule form offers a destination in a table")
+
+def _net_pending(b):
+  return b.js("!document.querySelector('.c-pending').hidden && "
+              "/network change/.test(document.querySelector("
+              "'.c-pending-text').textContent)")
+
+def _iface_row(b, name):
+  """One row of the interfaces table, as {column heading: text}."""
+  return b.js(
+      "(function () { var t = document.querySelector('#if-table');"
+      " var heads = Array.from(t.tHead.rows[0].cells).map("
+      "c => c.textContent.trim());"
+      f" var r = t.querySelector('tr[data-row=\"{name}\"]');"
+      " if (!r) return null; var out = {};"
+      " Array.from(r.cells).forEach((c, i) => { out[heads[i]] = "
+      "c.textContent.trim(); }); return out; })()")
+
+def _open_iface(b, url, name):
+  b.goto(url + f"/network/interfaces?iface={name}")
+  b.wait("document.documentElement.dataset.networkReady === 'true'",
+         "network.js")
+  b.wait("!document.querySelector('[data-inspector]').hidden && "
+         "!!document.querySelector('.c-detail[data-iface=\"" + name +
+         "\"]')", f"the dock for {name}")
+
+def _set_address(b, c, url, iface, address):
+  """Put an address for a port into the network candidate."""
+  _open_iface(b, url, iface)
+  b.js("var f = document.querySelector('#detail-address');"
+       "f.elements.mode.value = 'static';"
+       "f.elements.mode.dispatchEvent(new Event('change', {bubbles: true}));"
+       f"f.elements.address.value = {address!r}")
+  b.js("document.querySelector('#detail-address-save').click()")
+
+def _apply_network(b, c, url, minutes=1):
+  b.goto(url + "/network/review")
+  why = b.js("(document.querySelector('#net-why-not') || {}).textContent")
+  c.that(not b.js("document.querySelector('#net-apply').disabled"),
+         f"a network candidate the validator accepts can be applied ({why})")
+  b.js("document.querySelector('#net-apply-form select').value = "
+       f"'{minutes}'")
+  b.js("document.querySelector('#net-apply').click()")
+  b.wait("!!document.querySelector('#net-confirm')",
+         "the apply to come back with the change live", seconds=45)
+
+def network_checks(b, c, url, shots):
+  """An interface's address through the pipeline: candidate, check,
+  a confirmed apply by f-confd, and all three ways it can end."""
+  base, other, third = "10.9.0.1/24", "10.9.0.5/24", "10.9.0.9/24"
+  b.goto(url + "/network/interfaces")
+  b.wait("document.documentElement.dataset.networkReady === 'true'",
+         "network.js")
+  if _net_pending(b) or b.js("!!document.querySelector('#confd-down')"):
+    c.that(False, "the network pipeline can be tested: f-confd answers "
+                  "and no network change is pending (devbox.py dev)")
+    return
+  if b.js("!!document.querySelector('#review-network')"):
+    b.js("window.Console.postJson('/network/discard', {})")
+    b.pump(0.5)
+  for name in ("eth0", "lan0", "g1"):
+    c.that(_iface_row(b, name) is not None, f"{name} is a row")
+  lan = _iface_row(b, "lan0")
+  c.that(lan["Link"] == "up" and base in lan["Addresses"] and
+         lan["Configured"] == base and lan["Filtered in"] == "lan" and
+         lan["Services"] == "lan",
+         f"a row says link, live address, configured address, policy "
+         f"zone and service zone ({lan})")
+  c.that("the host's" in _iface_row(b, "eth0")["Configured"],
+         "a port the host addresses says so")
+  c.has(b, "#session-path", "the page says where the session arrives")
+
+  # ---- the dock: what can be changed, and what cannot
+  _open_iface(b, url, "eth0")
+  c.has(b, "#detail-external",
+        "a port the host addresses has no address form, and says why")
+  _open_iface(b, url, "lan0")
+  c.that(b.js("document.querySelector('#detail-address').elements.address"
+              ".value") == base, "the form holds the configured address")
+  c.that("einheit-f set mtu" in b.js(
+      "document.querySelector('#detail-not-here').textContent"),
+         "what is not offered (MTU, admin state) is named with why")
+  b.shot(shots / "network-interface.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"interfaces, a port open: {problem}")
+
+  # ---- an address that is not one is refused where it is typed
+  b.js("document.querySelector('#detail-address').elements.address.value = "
+       "'10.9.0.5'")
+  b.js("document.querySelector('#detail-address-save').click()")
+  b.wait("!document.querySelector('#detail-address [data-error]').hidden",
+         "the refusal")
+  c.that("needs its prefix length" in b.js(
+      "document.querySelector('#detail-address [data-error]').textContent"),
+         "an address without its prefix length is refused in plain words")
+  b.pump(0.3)
+  b.errors.clear()
+
+  # ---- moving a port to a zone is a policy change
+  _open_iface(b, url, "lan0")
+  b.js("document.querySelector('#detail-zone .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the zone picker")
+  b.js("var s = document.querySelector('.c-picker-search'); s.value = "
+       "'wan'; s.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.key("Enter")
+  b.wait("document.querySelector('#detail-zone input[name=\"zone\"]')"
+         ".value === 'wan'", "the picker's choice")
+  b.js("document.querySelector('#detail-zone-save').click()")
+  b.wait("!document.querySelector('#detail-zone [data-error]').hidden",
+         "the refusal of an empty zone")
+  c.that("leave zone lan with no interface" in b.js(
+      "document.querySelector('#detail-zone [data-error]').textContent"),
+         "a move that would leave a zone empty is refused, with why")
+  b.pump(0.3)
+  b.errors.clear()
+  _open_iface(b, url, "g1")
+  b.js("document.querySelector('#detail-zone .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the zone picker")
+  b.js("var s = document.querySelector('.c-picker-search'); s.value = "
+       "'lan'; s.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.key("Enter")
+  b.js("document.querySelector('#detail-zone-save').click()")
+  b.wait("!!document.querySelector('#review-policy')",
+         "the policy candidate")
+  row = _iface_row(b, "g1")
+  c.that(row["Filtered in"] == "lan" and "candidate" in row["Interface"],
+         f"the move is in the policy candidate, and the row says so ({row})")
+  b.goto(url + "/policy/review")
+  c.that("zone lan = [lan0, g1]" in b.js(
+      "document.querySelector('#review-diff').textContent"),
+         "it goes through the policy's review as the zone line it is")
+  _discard(b, c)
+  b.pump(1.0)
+
+  # ---- a VLAN and a service zone: edits of the same candidate
+  _open_iface(b, url, "lan0")
+  b.js("var f = document.querySelector('#detail-vlan');"
+       "f.elements.name.value = 'lan0v120'; f.elements.id.value = '4095'")
+  b.js("document.querySelector('#detail-vlan-save').click()")
+  b.wait("!document.querySelector('#detail-vlan [data-error]').hidden",
+         "the refusal of a VLAN id")
+  c.that(b.js("document.querySelector('#detail-vlan [data-error]')"
+              ".textContent") != "",
+         "a VLAN id out of range is refused where it is typed")
+  b.pump(0.3)
+  b.errors.clear()
+  b.js("document.querySelector('#detail-vlan').elements.id.value = '120'")
+  b.js("document.querySelector('#detail-vlan-save').click()")
+  b.wait("!!document.querySelector('#review-network') && "
+         "!!document.querySelector('tr[data-row=\"lan0v120\"]')",
+         "the VLAN in the candidate")
+  row = _iface_row(b, "lan0v120")
+  c.that(b.js("document.querySelector('tr[data-row=\"lan0v120\"]')"
+              ".dataset.parent") == "lan0" and row["Link"] == "absent",
+         f"a VLAN declared in the candidate is a row under its port, and "
+         f"says the kernel has no such device yet ({row})")
+  _open_iface(b, url, "lan0")
+  _pick_in(b, "#detail-syszone", "wan")
+  b.js("document.querySelector('#detail-syszone-save').click()")
+  b.wait("location.search.includes('iface=lan0') && "
+         "document.documentElement.dataset.networkReady === 'true' && "
+         "(_r => _r && _r.cells.length > 0)(document.querySelector("
+         "'tr[data-row=\"lan0\"]'))", "the service zone in the candidate")
+  b.pump(0.5)
+  c.that(_iface_row(b, "lan0")["Services"] == "wan" and
+         _iface_row(b, "lan0")["Filtered in"] == "lan",
+         "the zone whose services a port carries is changed apart from "
+         "the zone it is filtered in")
+  b.goto(url + "/network/review")
+  edits = b.js("document.querySelector('#net-edits').textContent")
+  c.that("einheit-f set vlan lan0v120 parent lan0 id 120" in edits and
+         "einheit-f set interface zone lan0 wan" in edits,
+         "both are in the review, each with the CLI verb that does it")
+  b.js("document.querySelector('#net-discard').click()")
+  facts = _dialog(b, c, "discard the network candidate")
+  c.that("not touched" in facts["effect"],
+         "discarding says what it leaves alone")
+  _dialog_press(b)
+  b.wait("location.pathname === '/network/interfaces' && "
+         "document.documentElement.dataset.networkReady === 'true'",
+         "the discard")
+  c.that(_iface_row(b, "lan0v120") is None and
+         _iface_row(b, "lan0")["Services"] == "lan" and
+         b.js("!document.querySelector('#review-network')"),
+         "discarded, the candidate's VLAN and zone are gone")
+
+  # ---- 1. an address, applied, not confirmed: it comes back by itself
+  _set_address(b, c, url, "lan0", other)
+  b.wait("!!document.querySelector('#review-network')",
+         "the network candidate")
+  c.that("candidate" in _iface_row(b, "lan0")["Interface"] and
+         base in _iface_row(b, "lan0")["Addresses"],
+         "the candidate is marked on the row, and the link is untouched")
+  b.goto(url + "/network/review")
+  diff = b.js("document.querySelector('#net-diff').textContent")
+  c.that(f"address: {other}" in diff and f"address: {base}" in diff,
+         "the review shows the diff of system.yaml")
+  c.that(f"einheit-f set address lan0 {other}" in b.js(
+      "document.querySelector('#net-edits').textContent") and
+         "einheit-f apply system confirmed" in b.js(
+             "document.querySelector('#net-apply-form').textContent"),
+         "and the CLI that does the same")
+  b.shot(shots / "network-review.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"network review: {problem}")
+  _apply_network(b, c, url, 1)
+  c.that(_net_pending(b), "the bar says a network change is unconfirmed")
+  left = b.js("document.querySelector('#net-left').textContent")
+  c.that(left in ("1:00", "0:59", "0:58", "0:57", "0:56"),
+         f"the countdown is f-confd's ({left})")
+  c.that(b.js("!document.querySelector('[data-post=\"/network/extend\"]')")
+         and "no verb that lengthens" in b.js(
+             "document.querySelector('#net-live').textContent"),
+         "there is no Extend, and the page says f-confd has none")
+  b.shot(shots / "network-unconfirmed.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"network change, unconfirmed: {problem}")
+  b.goto(url + "/network/interfaces")
+  c.that(other in _iface_row(b, "lan0")["Addresses"],
+         "the address is on the link: f-confd applied it")
+  # A policy change is not applied while the network one waits.
+  r = b.js("window.Console.postJson('/policy/apply', {minutes: 1})")
+  c.that(r.get("ok") is False, "nothing else is applied while it waits")
+  b.errors.clear()
+  b.goto(url + "/network/review")
+  b.wait("!document.querySelector('#net-confirm') && "
+         "!!document.querySelector('#net-last')",
+         "the window to run out", seconds=100)
+  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
+         "expired", "not confirmed, the change is recorded as expired")
+  b.goto(url + "/network/interfaces")
+  row = _iface_row(b, "lan0")
+  c.that(base in row["Addresses"] and row["Configured"] == base,
+         f"and f-confd put the address back on the link ({row})")
+  c.that(not _net_pending(b), "the bar is gone")
+
+  # ---- 2. applied and confirmed: it stays
+  _set_address(b, c, url, "lan0", other)
+  b.wait("!!document.querySelector('#review-network')", "the candidate")
+  _apply_network(b, c, url, 1)
+  b.js("document.querySelector('#net-confirm').click()")
+  b.wait("!document.querySelector('#net-confirm') && "
+         "!!document.querySelector('#net-last')", "the confirm", seconds=30)
+  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
+         "confirmed", "a confirmed change is recorded as confirmed")
+  b.goto(url + "/network/interfaces")
+  c.that(other in _iface_row(b, "lan0")["Addresses"] and
+         not _net_pending(b), "and its address stays on the link")
+
+  # ---- 3. applied and reverted now, from the bar
+  _set_address(b, c, url, "lan0", third)
+  b.wait("!!document.querySelector('#review-network')", "the candidate")
+  _apply_network(b, c, url, 2)
+  b.goto(url + "/network/interfaces")
+  c.that(third in _iface_row(b, "lan0")["Addresses"],
+         "the third address is on the link")
+  b.js("Array.from(document.querySelectorAll('.c-pending-actions button'))"
+       ".find(e => e.textContent === 'Revert now').click()")
+  facts = _dialog(b, c, "revert the network change", shots /
+                  "modal-network-revert")
+  c.that("f-confd applies the system configuration that was running" in
+         facts["effect"], "reverting says what f-confd will do")
+  _dialog_press(b)
+  b.wait("location.pathname === '/network/review' && "
+         "!!document.querySelector('#net-last')", "the revert", seconds=45)
+  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
+         "reverted", "a reverted change is recorded as reverted")
+  b.goto(url + "/network/interfaces")
+  c.that(other in _iface_row(b, "lan0")["Addresses"],
+         "and the address before it is back on the link")
+
+  # ---- back to the base address, confirmed
+  _set_address(b, c, url, "lan0", base)
+  b.wait("!!document.querySelector('#review-network')", "the candidate")
+  _apply_network(b, c, url, 1)
+  b.js("document.querySelector('#net-confirm').click()")
+  b.wait("!document.querySelector('#net-confirm')", "the confirm",
+         seconds=30)
+  b.goto(url + "/network/interfaces")
+  row = _iface_row(b, "lan0")
+  c.that(base in row["Addresses"] and row["Configured"] == base and
+         not b.js("!!document.querySelector('#review-network')"),
+         f"the box is back at its base address, nothing pending ({row})")
+
+  # ---- all of it is on the record
+  b.goto(url + "/policy/changes")
+  log = b.js("document.querySelector('.c-table').textContent")
+  c.that("network applied" in log and "network expired" in log and
+         "network confirmed" in log and "network reverted" in log,
+         "applied, expired, confirmed and reverted are in the change log")
+  _type(b, "#changes-filter", "network reverted")
+  b.wait("/match/.test(document.querySelector('#changes-count')"
+         ".textContent)", "the change log's filter")
+  shown = b.js("Array.from(document.querySelectorAll('#changes-table "
+               "tbody tr')).filter(r => !r.hidden).map(r => "
+               "r.textContent)")
+  total = b.js("document.querySelectorAll('#changes-table tbody tr').length")
+  c.that(1 <= len(shown) < total and all(
+      "network" in r and "reverted" in r for r in shown),
+         f"the change log filters by every word typed ({len(shown)} of "
+         f"{total})")
+
+def _visible_rows(b, table="#if-table"):
+  return b.js("Array.from(document.querySelectorAll('" + table +
+              " tr[data-row]')).filter(r => !r.hidden)"
+              ".map(r => r.dataset.row)")
+
+def _picked(b):
+  return b.js("window.Select.rows(document.querySelector('#if-table'))"
+              ".selected()")
+
+def _pick_in(b, scope, text):
+  """Open the picker in `scope`, type, and take the first match."""
+  b.js(f"document.querySelector('{scope} .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the picker's list")
+  b.js("var s = document.querySelector('.c-picker-search');"
+       f"s.value = {text!r};"
+       "s.dispatchEvent(new Event('input', {bubbles: true}))")
+  shown = b.js("Array.from(document.querySelectorAll('.c-picker-opt'))"
+               ".map(o => o.dataset.value)")
+  b.key("Enter")
+  b.wait("!document.querySelector('.c-picker-pop')", "the picker to close")
+  return shown
+
+def _bulk_move(b, c, url, ports, zone):
+  """Select ports by a range and move them to a zone, through the
+  policy's review, a confirmed apply and a confirm."""
+  b.goto(url + "/network/interfaces")
+  b.wait("document.documentElement.dataset.networkReady === 'true'",
+         "network.js")
+  _type(b, "#if-range", ports)
+  b.key("Enter")
+  b.wait("!document.querySelector('#if-bulk').hidden", "the selection bar")
+  _pick_in(b, "#bulk-zone", zone)
+  b.js("document.querySelector('#bulk-assign').click()")
+  b.wait("!!document.querySelector('#review-policy') || "
+         "!document.querySelector('#if-error').hidden",
+         "the policy candidate, or why there is none", seconds=20)
+  if not b.js("!!document.querySelector('#review-policy')"):
+    raise AssertionError(
+        f"{ports} could not be moved to {zone}: " +
+        b.js("document.querySelector('#if-error').textContent"))
+  _apply(b, c, url, 1)
+  b.js("document.querySelector('#confirm-button').click()")
+  # The next page is asked of an fd that is still loading thirty zones:
+  # between the two pages there is, for a moment, no bar to look at.
+  b.wait("(function () { var bar = document.querySelector('.c-pending');"
+         " return Boolean(bar) && bar.hidden && "
+         "document.documentElement.dataset.consoleReady === 'true'; })()",
+         "the confirm", seconds=60)
+
+def scale_checks(b, c, url, shots, change=False):
+  """A box with 48 ports, 30 zones and 300 VLAN sub-interfaces: every
+  place a zone or a port is chosen still holds."""
+  shots.mkdir(parents=True, exist_ok=True)
+  b.size(*DESKTOP)
+  # A box that has just been started says the policy cannot be changed
+  # until fd has told the dashboard which file it is.
+  deadline = bounded.Deadline(40, "the scale box to be ready")
+  while True:
+    b.goto(url + "/network/interfaces")
+    b.wait("document.documentElement.dataset.networkReady === 'true'",
+           "network.js")
+    if b.js("!!document.querySelector('#if-range')") or deadline.passed():
+      break
+    b.pump(2)
+  if not b.js("!!document.querySelector('#if-range')"):
+    c.that(False, "the policy can be changed on the scale box: " + str(b.js(
+        "(document.querySelector('[data-readonly]') || {}).textContent")))
+    return
+  total = b.js("document.querySelectorAll('#if-table tr[data-row]').length")
+  c.that(total >= 340, f"the box has its few hundred interfaces ({total})")
+
+  # ---- grouped: a VLAN is under its port, and starts folded away
+  rows = _visible_rows(b)
+  c.that(len(rows) == 49 and rows[:3] == ["eth0", "eth1", "eth2"] and
+         rows[-1] == "eth48",
+         f"the ports are listed in the order a person counts, their "
+         f"VLANs folded away ({len(rows)} rows)")
+  b.js("document.querySelector('[data-toggle-children=\"eth1\"]').click()")
+  rows = _visible_rows(b)
+  c.that(len(rows) == 99 and rows[2] == "eth1v100" and rows[51] ==
+         "eth1v149" and rows[52] == "eth2",
+         "unfolding a port shows its VLANs under it")
+  c.that(b.js("document.querySelector('#if-pager').hidden"),
+         "99 rows are one page")
+  b.js("document.querySelector('[data-toggle-children=\"eth2\"]').click()")
+  c.that(len(_visible_rows(b)) == 100 and not b.js(
+      "document.querySelector('#if-pager').hidden") and
+         "1 to 100 of 149" in b.js(
+             "document.querySelector('#if-pager').textContent"),
+         "more than a hundred are paged, and the pager says where it is")
+  b.js("document.querySelector('#if-pager [data-page=\"next\"]').click()")
+  rows = _visible_rows(b)
+  c.that(len(rows) == 49 and "101 to 149 of 149" in b.js(
+      "document.querySelector('#if-pager').textContent"),
+         f"the next page holds the rest ({len(rows)})")
+  b.shot(shots / "scale-interfaces-paged.png")
+
+  # ---- filter: by name, VLAN id, address, zone
+  for text, want, what in (
+      ("vlan 317", ["eth3", "eth3v317"], "a VLAN id"),
+      ("10.20.3.1", ["eth3"], "an address"),
+      ("eth4v42", ["eth4"] + [f"eth4v{n}" for n in range(420, 430)],
+       "part of a name"),
+      ("02:f0:00:00:07:01", ["eth7"], "a MAC")):
+    _type(b, "#if-filter", text)
+    b.wait("/match/.test(document.querySelector('#if-count').textContent)",
+           "the filter")
+    b.pump(0.25)
+    rows = _visible_rows(b)
+    c.that(rows == want, f"the filter finds {what}: {text!r} gives {rows}")
+  _type(b, "#if-filter", "storage")
+  b.pump(0.4)
+  c.that(_visible_rows(b) == ["eth9", "eth10", "eth11", "eth12"],
+         "and a zone, by its ports")
+  _type(b, "#if-filter", "no-such-thing")
+  b.pump(0.4)
+  c.that(not b.js("document.querySelector('#if-none').hidden") and
+         "0 of" in b.js("document.querySelector('#if-count').textContent"),
+         "a filter nothing matches says so")
+  _type(b, "#if-filter", "")
+  b.pump(0.4)
+
+  # ---- sort by a column, and back to the grouped order
+  b.js("document.querySelector('#if-table th[data-sort] button').click()")
+  b.js("document.querySelector('#if-table th[data-sort] button').click()")
+  rows = _visible_rows(b)
+  c.that(b.js("document.querySelector('#if-table th[data-sort]')"
+              ".getAttribute('aria-sort')") == "descending" and
+         rows[0] == "eth48" and len(rows) == 100,
+         f"a column sorts, every interface in it, a page at a time "
+         f"({rows[:2]})")
+  b.js("document.querySelector('#if-table th[data-sort] button').click()")
+  c.that(_visible_rows(b)[:2] == ["eth0", "eth1"],
+         "a third click gives the grouped order back")
+
+  # ---- select: a range typed, shift-click, every row shown
+  b.goto(url + "/network/interfaces")
+  b.wait("document.documentElement.dataset.networkReady === 'true'",
+         "network.js")
+  _type(b, "#if-range", "eth1-eth24")
+  b.key("Enter")
+  b.wait("!document.querySelector('#if-bulk').hidden", "the selection bar")
+  c.that(len(_picked(b)) == 24 and "24 selected" in b.js(
+      "document.querySelector('#if-selected').textContent"),
+         "eth1-eth24 selects twenty-four ports")
+  b.shot(shots / "scale-interfaces-selected.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"interfaces at scale, selected: {problem}")
+  b.js("document.querySelector('#bulk-clear').click()")
+  c.that(_picked(b) == [] and b.js(
+      "document.querySelector('#if-bulk').hidden"),
+         "Clear empties the selection and puts the bar away")
+  _type(b, "#if-range", "eth30, eth99, eth40-eth42")
+  b.key("Enter")
+  b.pump(0.3)
+  c.that(_picked(b) == ["eth30", "eth40", "eth41", "eth42"] and
+         "eth99" in b.js(
+             "document.querySelector('#if-range-note').textContent"),
+         "names and ranges mix, and a name the box does not have is said")
+  b.js("document.querySelector('#bulk-clear').click()")
+  # Shift-click: a real click on one box, a real shift-click on another.
+  for name, shift in (("eth20", False), ("eth26", True)):
+    at = b.js("(function () { var e = document.querySelector("
+              f"'input[data-pick][value=\"{name}\"]');"
+              " e.scrollIntoView({block: 'center'});"
+              " var r = e.getBoundingClientRect();"
+              " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+    b.click(at[0], at[1], shift=shift)
+  c.that(_picked(b) == [f"eth{n}" for n in range(20, 27)],
+         f"shift-click selects the rows between ({_picked(b)})")
+  b.js("document.querySelector('#bulk-clear').click()")
+  _type(b, "#if-filter", "cameras")
+  b.pump(0.4)
+  b.js("document.querySelector('input[data-pick-all]').click()")
+  c.that(_picked(b) == ["eth15", "eth16", "eth17", "eth18"],
+         "the heading's box selects the rows the filter shows, no others")
+  b.js("document.querySelector('#bulk-clear').click()")
+  _type(b, "#if-filter", "")
+  b.pump(0.4)
+  c.that(b.js("!document.querySelector('input[data-pick][value="
+              "\"eth1v100\"]')"),
+         "a VLAN sub-interface cannot be ticked: it is not where the "
+         "firewall filters")
+
+  # ---- the picker: thirty zones, searched and driven from the keys
+  _type(b, "#if-range", "eth10-eth11")
+  b.key("Enter")
+  b.wait("!document.querySelector('#if-bulk').hidden", "the selection bar")
+  b.js("document.querySelector('#bulk-zone .c-picker-btn').focus()")
+  b.key("ArrowDown")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the picker's list")
+  c.that(b.js("document.activeElement === document.querySelector("
+              "'.c-picker-search')") and
+         b.js("document.querySelectorAll('.c-picker-opt').length") >= 30
+         and "30 of 30" in b.js(
+             "document.querySelector('.c-picker-count').textContent"),
+         "the picker opens from the keyboard with all thirty zones")
+  facts = b.js("(function () { var o = document.querySelector("
+               "'.c-picker-opt[data-value=\"core\"]');"
+               " var p = document.querySelector('.c-picker-pop')"
+               ".getBoundingClientRect();"
+               " return {text: o.textContent, inside: p.left >= 0 &&"
+               " p.right <= innerWidth && p.top >= 0 &&"
+               " p.bottom <= innerHeight}; })()")
+  c.that("eth1" in facts["text"] and "4 ports" in facts["text"] and
+         "rule" in facts["text"] and facts["inside"],
+         f"an option says its ports, how many, and its rules, inside the "
+         f"window ({facts})")
+  b.shot(shots / "scale-picker.png")
+  b.js("var s = document.querySelector('.c-picker-search');"
+       "s.value = 'eth13';"
+       "s.dispatchEvent(new Event('input', {bubbles: true}))")
+  c.that(b.js("Array.from(document.querySelectorAll('.c-picker-opt'))"
+              ".map(o => o.dataset.value)") == ["voice"],
+         "typing a port finds the zone that holds it")
+  b.js("var s = document.querySelector('.c-picker-search');"
+       "s.value = 'lab1';"
+       "s.dispatchEvent(new Event('input', {bubbles: true}))")
+  labs = b.js("Array.from(document.querySelectorAll('.c-picker-opt'))"
+              ".map(o => o.dataset.value)")
+  b.key("ArrowDown")
+  b.key("ArrowDown")
+  active = b.js("document.querySelector('.c-picker-opt[aria-selected="
+                "\"true\"]').dataset.value")
+  c.that(len(labs) == 10 and active == labs[2] and b.js(
+      "document.querySelector('.c-picker-search')"
+      ".getAttribute('aria-activedescendant') === document.querySelector("
+      "'.c-picker-opt[aria-selected=\"true\"]').id"),
+         f"the arrows move through what matches ({labs}, at {active})")
+  b.key("Escape")
+  c.that(b.js("!document.querySelector('.c-picker-pop') && "
+              "document.activeElement === document.querySelector("
+              "'#bulk-zone .c-picker-btn')"),
+         "Esc closes it and the focus goes back to its button")
+  _pick_in(b, "#bulk-zone", "dmz")
+  b.js("document.querySelector('#bulk-zone .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the picker again")
+  c.that(b.js("document.querySelector('.c-picker-group').textContent") ==
+         "Recent" and b.js("document.querySelector('.c-picker-opt')"
+                           ".dataset.value") == "dmz",
+         "what was chosen last is listed first")
+  b.key("Escape")
+
+  # ---- the builder: a side list of zones, and the picker in the toolbar
+  b.goto(url + "/policy/rules?zone=lab20")
+  c.that(b.js("document.querySelectorAll('#zones-list [data-item]')"
+              ".length") == 30, "the builder lists all thirty zones")
+  facts = b.js("(function () { var a = document.querySelector("
+               "'#zones-list a[aria-current=\"page\"]');"
+               " var r = a.getBoundingClientRect();"
+               " var s = a.closest('.c-scroll').getBoundingClientRect();"
+               " return {zone: a.dataset.zone, seen: r.top >= s.top - 1 &&"
+               " r.bottom <= s.bottom + 1, text: a.textContent}; })()")
+  c.that(facts["zone"] == "lab20" and facts["seen"],
+         f"the zone that is shown is marked and scrolled into view "
+         f"({facts})")
+  core = b.js("document.querySelector('#zones-list a[data-zone=\"core\"]')"
+              ".textContent")
+  c.that("/s" in core and "eth1" in core,
+         f"a zone that counts says what it drops, and its ports ({core!r})")
+  _type(b, "#zones-filter", "eth13")
+  b.pump(0.4)
+  c.that(b.js("Array.from(document.querySelectorAll('#zones-list "
+              "[data-item]')).filter(e => !e.hidden).map(e => "
+              "e.querySelector('a').dataset.zone)") == ["voice"],
+         "the side list filters by a port as well as by a name")
+  _type(b, "#zones-filter", "")
+  b.shot(shots / "scale-rules.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"rules at scale: {problem}")
+  b.js("document.activeElement.blur()")
+  b.key("z")
+  b.wait("!!document.querySelector('.c-picker-pop')",
+         "the zone picker, opened with z")
+  b.js("var s = document.querySelector('.c-picker-search');"
+       "s.value = 'storage';"
+       "s.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.key("Enter")
+  b.wait("location.search.includes('zone=storage')",
+         "the picker to go to the zone")
+  c.that(True, "z, a few letters and Enter change the zone")
+
+  # ---- the drops of one zone, chosen from the same kind of picker
+  b.goto(url + "/traffic/drops")
+  found = _pick_in(b, "#drops-zone", "eth9")
+  b.wait("location.search.includes('zone=storage') && "
+         "document.documentElement.dataset.consoleReady === 'true'",
+         "the drops of the zone that was picked")
+  c.that(found == ["storage"] and "zone = storage" in b.js(
+      "document.querySelector('[data-chips]').textContent"),
+         "Drops is narrowed to a zone picked by one of its ports, and the "
+         "choice is a chip like any other")
+
+  # ---- a live table keeps its sort across its refreshes
+  b.goto(url + "/")
+  b.wait("!!document.querySelector('#ov-bottom table[data-rows-keep="
+         "\"ports\"][data-rows-ready]')", "the ports table")
+  for _ in range(2):
+    b.js("document.querySelector('#ov-bottom table[data-rows-keep="
+         "\"ports\"] th[data-sort] button').click()")
+  first = ("document.querySelector('#ov-bottom table[data-rows-keep="
+           "\"ports\"] tbody tr').cells[0].textContent")
+  c.that(b.js(first) == "eth48", "the ports table sorts by a column")
+  b.pump(5)
+  c.that(b.js(first) == "eth48" and b.js(
+      "document.querySelector('#ov-bottom table[data-rows-keep=\"ports\"] "
+      "th[data-sort]').getAttribute('aria-sort')") == "descending",
+         "and is still sorted after it was re-fetched")
+
+  # ---- a new zone for a selection, and ports taken out of the policy
+  if change:
+    b.js("window.Console.postJson('/policy/discard', {})")
+    b.pump(0.5)
+    b.goto(url + "/network/interfaces")
+    b.wait("document.documentElement.dataset.networkReady === 'true'",
+           "network.js")
+    _type(b, "#if-range", "eth16-eth17")
+    b.key("Enter")
+    b.wait("!document.querySelector('#if-bulk').hidden",
+           "the selection bar")
+    b.js("document.querySelector('#bulk-new').click()")
+    facts = _dialog(b, c, "new zone for the selection",
+                    shots / "modal-new-zone")
+    c.that("drops everything" in facts["effect"] and
+           "policy candidate" in facts["effect"],
+           "a new zone says it drops everything until it has rules, and "
+           "that it is a policy change")
+    _set_field(b, "zone", "core")
+    b.key("Enter")
+    c.that("already declares a zone core" in b.js(
+        OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent"),
+           "a zone name that exists is refused in the dialog")
+    _set_field(b, "zone", "e2ezone")
+    _dialog_press(b)
+    b.wait("!!document.querySelector('#review-policy')",
+           "the new zone in the candidate", seconds=20)
+    c.that(_iface_row(b, "eth16")["Filtered in"] == "e2ezone",
+           "the selected ports are in the new zone, in the candidate")
+    _type(b, "#if-range", "eth16")
+    b.key("Enter")
+    b.wait("!document.querySelector('#if-bulk').hidden",
+           "the selection bar")
+    b.js("document.querySelector('#bulk-unassign').click()")
+    facts = _dialog(b, c, "take ports out of the policy")
+    c.that("filters nothing" in facts["effect"],
+           "taking a port out says the firewall then filters nothing on it")
+    _dialog_press(b)
+    b.wait("(function () { var r = document.querySelector("
+           "'tr[data-row=\"eth16\"]'); return r && "
+           "/not filtered/.test(r.textContent) && "
+           "document.documentElement.dataset.networkReady === 'true'; })()",
+           "the port out of every zone", seconds=20)
+    b.goto(url + "/policy/review")
+    diff = b.js("document.querySelector('#review-diff').textContent")
+    c.that("zone e2ezone = [eth17]" in diff and "@xdp(e2ezone)" in diff
+           and "default drop" in diff and
+           "zone cameras = [eth15, eth18]" in diff,
+           "the review shows the zone lines and the new block as FWL")
+    c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
+                ".dataset.state") == "done",
+           "and the compiler accepts the policy with the new zone")
+    _discard(b, c)
+    b.pump(1.0)
+
+  # ---- many ports to a zone at once, through the policy pipeline
+  if change:
+    if not b.js("document.querySelector('.c-pending').hidden"):
+      c.that(False, "nothing is pending on the scale box (devbox.py scale)")
+      return
+    # A candidate an earlier run left is not this run's change.
+    b.js("window.Console.postJson('/policy/discard', {})")
+    b.pump(0.5)
+    b.goto(url + "/network/interfaces")
+    if _iface_row(b, "eth10")["Filtered in"] != "storage":
+      c.that(False, "eth10 is in zone storage, as the scale box has it at "
+                    "its base (devbox.py scale)")
+      return
+    _bulk_move(b, c, url, "eth10-eth11", "dmz")
+    b.goto(url + "/network/interfaces")
+    c.that(_iface_row(b, "eth10")["Filtered in"] == "dmz" and
+           _iface_row(b, "eth11")["Filtered in"] == "dmz" and
+           _iface_row(b, "eth9")["Filtered in"] == "storage",
+           "two ports selected by a range are filtered in another zone, "
+           "applied and confirmed")
+    _open_iface(b, url, "eth10")
+    c.that("native" in b.js("document.querySelector('.c-detail')"
+                            ".textContent"),
+           "and fd has its program on them")
+    _bulk_move(b, c, url, "eth10-eth11", "storage")
+    b.goto(url + "/network/interfaces")
+    c.that(_iface_row(b, "eth10")["Filtered in"] == "storage",
+           "and they are back in the zone they came from")
+
+SCALE_PAGES = [
+    ("/network/interfaces", "interfaces"),
+    ("/network/interfaces?iface=eth3", "interface"),
+    ("/policy/rules?zone=cameras", "rules"),
+    ("/", "overview"),
+    ("/zones", "zones"),
+]
+
+SCALE_LAYOUTS = [(n, w, h, s) for n, w, h, s in LAYOUTS
+                 if n in ("1920x1080", "1280x800", "1024x768", "390x844")]
+
+def scale_layout(b, c, url, shots, tag=""):
+  """The pages that list ports and zones, at the scale box's size, in
+  large and small windows: measured, then photographed."""
+  for name, w, h, scale in SCALE_LAYOUTS:
+    b.size(w, h, scale)
+    for path, slug in SCALE_PAGES:
+      b.goto(url + path)
+      if "iface=" in path:
+        b.wait("!document.querySelector('[data-inspector]').hidden",
+               "the dock")
+      b.pump(1.5)
+      b.shot(shots / f"scale-{slug}-{name}{tag}.png")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"scale box, {slug} at {name}{tag}: {problem}")
+      c.passed += 1
+      if slug == "rules":
+        # In a window too narrow for the side list the picker is the
+        # way to a zone; one of the two is always there.
+        c.that(b.js("(function () { var s = document.querySelector("
+                    "'.c-side'), p = document.querySelector("
+                    "'#zone-picker .c-picker-btn');"
+                    " return (s && s.getBoundingClientRect().width > 0) ||"
+                    " (p && p.getBoundingClientRect().width > 0); })()"),
+               f"a zone can be chosen at {name}{tag}")
+      b.errors.clear()
+  b.size(*DESKTOP)
+
+def run_scale(c, args, password):
+  """The scale box, in Chromium and then in Firefox."""
+  url = args.scale_url.rstrip("/")
+  user, secret = _policy_account(args, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, user, secret)
+    if not b.js("!!document.querySelector('.c-app')"):
+      c.that(False, f"{user} can log in to the scale box at {url}")
+      return
+    print(f"scale box, as {user}: grouping, paging, filter, sort, "
+          "selection, the picker, the builder's zones")
+    try:
+      scale_checks(b, c, url, args.shots, change=args.policy)
+    except Interfered as e:
+      c.that(False, f"STOPPED, not a fault of the dashboard: {e}")
+    c.no_errors(b, "scale box")
+    print("scale box: layout in large and small windows")
+    scale_layout(b, c, url, args.shots)
+  finally:
+    b.close()
+  if not args.firefox:
+    return
+  f = Firefox(args.firefox)
+  try:
+    f.size(*DESKTOP)
+    _login_as(f, url, user, secret)
+    print("scale box: layout in Firefox")
+    scale_layout(f, c, url, args.shots, "-firefox")
+  finally:
+    f.close()
+
 def viewer_checks(c, args, url, password):
   """A viewer sees the policy and can change nothing, page or no page."""
   v = Browser(args.chromium)
@@ -1869,7 +2869,14 @@ def viewer_checks(c, args, url, password):
                          "max": "4", "ttl": "9"}),
                        ("/policy/tables/entries",
                         {"op": "forget", "table": "banned",
-                         "text": "192.0.2.1"})):
+                         "text": "192.0.2.1"}),
+                       ("/network/zone",
+                        {"op": "assign", "zone": "wan", "ifaces": ["g1"]}),
+                       ("/network/edit",
+                        {"op": "address", "iface": "lan0", "mode": "dhcp"}),
+                       ("/network/apply", {"minutes": 1}),
+                       ("/network/confirm", {}), ("/network/revert", {}),
+                       ("/network/discard", {})):
       r = v.js(f"window.Console.postJson({path!r}, {json.dumps(body)})")
       c.that(r.get("ok") is False and "may" in r.get("error", ""),
              f"the server refuses a viewer's POST to {path}")
@@ -1884,6 +2891,15 @@ def viewer_checks(c, args, url, password):
     c.that(v.js("window.fwlEditor.view.state.readOnly"),
            "a viewer's editor is read-only")
     v.shot(args.shots / "phase2-viewer-rules.png")
+    v.goto(url + "/network/interfaces?iface=lan0")
+    v.wait("!document.querySelector('[data-inspector]').hidden",
+           "the dock, for a viewer")
+    c.that(v.js("!document.querySelector('[data-pick]') && "
+                "!document.querySelector('.c-detail [data-post]') && "
+                "!!document.querySelector('#if-table tr[data-row]')"),
+           "a viewer sees the interfaces and is offered no change to them")
+    c.has(v, "[data-readonly]", "and is told why")
+    v.shot(args.shots / "phase3-viewer-interfaces.png")
   finally:
     v.close()
 
@@ -1959,6 +2975,15 @@ def main():
                        "the run does not discard the work of whoever is "
                        "logged in as --user")
   ap.add_argument("--policy-password-file", default="")
+  ap.add_argument("--scale-url", default="",
+                  help="a second dashboard on a box with dozens of ports "
+                       "and zones and hundreds of VLAN sub-interfaces "
+                       "(devbox.py scale): selection, filter, sort and "
+                       "paging are checked there, with --policy also a "
+                       "bulk move of ports through the pipeline")
+  ap.add_argument("--only", default="",
+                  help="run only these, comma separated, as the policy "
+                       "account: fill, network, scale")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -1973,6 +2998,29 @@ def main():
   url = args.url.rstrip("/")
 
   c = Check()
+  if args.only:
+    only = set(args.only.split(","))
+    args.shots.mkdir(parents=True, exist_ok=True)
+    if only & {"fill", "network"}:
+      user, secret = _policy_account(args, password)
+      b = Browser(args.chromium)
+      try:
+        b.size(*DESKTOP)
+        _login_as(b, url, user, secret)
+        if "fill" in only:
+          fill_checks(b, c, url, args.shots)
+        if "network" in only:
+          network_checks(b, c, url, args.shots)
+        c.no_errors(b, "fill and network")
+      finally:
+        b.close()
+    if "scale" in only:
+      run_scale(c, args, password)
+    c.that(not NATIVE_DIALOGS,
+           f"no native browser dialog opened: {NATIVE_DIALOGS}")
+    print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "
+          f"in {args.shots}")
+    return 1 if c.failed else 0
   if args.only_policy:
     run_policy(c, args, url, password)
     if args.viewer_user:
@@ -2028,6 +3076,8 @@ def main():
   if args.firefox:
     print("layout at every window size, in Firefox")
     firefox_layout(c, args, url, password)
+  if args.scale_url:
+    run_scale(c, args, password)
   c.that(not NATIVE_DIALOGS,
          f"no native browser dialog opened: {NATIVE_DIALOGS}")
   print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots in "

@@ -606,5 +606,65 @@ TEST(ObserveZone, TakesTheRateTheBoxAlreadyNamesAndRefusesWhatItCannotRead) {
   EXPECT_NE(refused.error().find("editor"), std::string::npos);
 }
 
+TEST(Rule, TheDestinationCanBeATableAsTheSourceCan) {
+  BuilderRule r;
+  r.action = "drop";
+  r.proto = "tcp";
+  r.dst_table = "servers";
+  r.ports = {443};
+  const auto text = RenderRule(r);
+  ASSERT_TRUE(text.has_value()) << text.error();
+  EXPECT_EQ(*text,
+            "drop if pkt.proto == tcp and pkt.dst_ip in servers and "
+            "pkt.dst_port == 443");
+  // And back: the row the builder shows is the rule that was written.
+  const auto back = ParseRule(*text);
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(*back, r);
+
+  // Source and destination tables together.
+  r.src_table = "blocked";
+  const auto both = RenderRule(r);
+  ASSERT_TRUE(both.has_value());
+  EXPECT_EQ(*both,
+            "drop if pkt.proto == tcp and pkt.src_ip in blocked and "
+            "pkt.dst_ip in servers and pkt.dst_port == 443");
+  EXPECT_EQ(*ParseRule(*both), r);
+
+  // An address and a table for the same end is not a rule.
+  r.dst = "192.0.2.1";
+  EXPECT_NE(RuleRefusal(r).find("an address or a table, not both"),
+            std::string::npos);
+}
+
+TEST(Rule, TheFormSaysWhichKindOfDestinationItMeans) {
+  const auto table = RuleFromForm({{"action", "allow"}, {"proto", "any"},
+                                   {"src_kind", "any"},
+                                   {"dst_kind", "table"},
+                                   {"dst", "servers"}});
+  ASSERT_TRUE(table.has_value()) << table.error();
+  EXPECT_EQ(table->dst_table, "servers");
+  EXPECT_TRUE(table->dst.empty());
+  // A caller from before the form could name a table sends only `dst`.
+  const auto old = RuleFromForm({{"action", "allow"}, {"proto", "any"},
+                                 {"src_kind", "any"},
+                                 {"dst", "192.0.2.0/24"}});
+  ASSERT_TRUE(old.has_value()) << old.error();
+  EXPECT_EQ(old->dst, "192.0.2.0/24");
+  // `any` wins over a field left filled in.
+  const auto any = RuleFromForm({{"action", "allow"}, {"proto", "tcp"},
+                                 {"src_kind", "any"}, {"dst_kind", "any"},
+                                 {"dst", "192.0.2.1"}, {"ports", "22"}});
+  ASSERT_TRUE(any.has_value()) << any.error();
+  EXPECT_TRUE(any->dst.empty());
+  // The view gives the form back what it needs to show the row.
+  const auto view = BuilderView(
+      "zone wan = [eth0]\n@xdp(wan)\n"
+      "drop if pkt.dst_ip in servers\ndefault drop\n");
+  const auto& rule = view["zones"][0]["rows"][0]["rule"];
+  EXPECT_EQ(rule["dst_kind"], "table");
+  EXPECT_EQ(rule["dst"], "servers");
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw

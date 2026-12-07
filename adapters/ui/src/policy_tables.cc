@@ -587,4 +587,76 @@ auto ParseEntries(const std::string& kind, std::string_view pasted) -> json {
   return {{"accepted", std::move(accepted)}, {"refused", std::move(refused)}};
 }
 
+auto HintForKind(const std::string& kind) -> EntryHint {
+  if (kind == "ipv4") {
+    return {"203.0.113.7", "one IPv4 address, like 203.0.113.7"};
+  }
+  if (kind == "ipv6") {
+    return {"2001:db8::7", "one IPv6 address, like 2001:db8::7"};
+  }
+  if (kind == "cidr4") {
+    return {"203.0.113.0/24",
+            "an IPv4 prefix like 203.0.113.0/24, or a single address"};
+  }
+  if (kind == "cidr6") {
+    return {"2001:db8::/32",
+            "an IPv6 prefix like 2001:db8::/32, or a single address"};
+  }
+  if (kind == "port") return {"8443", "a port number from 1 to 65535"};
+  if (kind == "ident") return {"7", "an identity number"};
+  return {"", std::format("an entry of kind {}, as fd reads it", kind)};
+}
+
+auto EntriesAccess(const EntryFacts& f) -> EntryAccess {
+  EntryAccess out;
+  const bool on_box = f.fd_up && f.loaded;
+  out.can_write = f.may_change && on_box && !f.learned && f.run_writable;
+  out.can_forget = f.may_change && on_box && f.learned;
+  out.can_reload = f.may_change && on_box && !f.learned;
+  if (out.can_write) return out;
+  if (!f.fd_up) {
+    out.why = "fd is not answering, so the entries can neither be listed "
+              "nor changed. Nothing is wrong with the table.";
+    return out;
+  }
+  if (!f.loaded) {
+    out.why = f.dirty
+                  ? "This table is in your candidate and not on the box "
+                    "yet, so there is nothing to put entries into. Apply "
+                    "the candidate and it can be filled here."
+                  : "The policy file declares this table and fd has not "
+                    "loaded it. Applying the policy loads it.";
+    if (f.may_declare && f.dirty) out.step = "review";
+    return out;
+  }
+  if (!f.may_change) {
+    out.why = "Your role may look at the entries and may not change them.";
+    return out;
+  }
+  if (f.learned) {
+    out.why = "Rules fill this table (remember), and each entry leaves by "
+              "itself when its ttl is over. An entry can be forgotten "
+              "early; none can be added by hand. For a list you keep by "
+              "hand, declare a table of its own.";
+    if (f.may_declare) out.step = "new";
+    return out;
+  }
+  if (f.declared && f.cand_writable) {
+    out.why = std::format(
+        "Your candidate makes this table writable. The running policy "
+        "still fills it from {} and nothing else. Apply the candidate and "
+        "entries can be changed here.",
+        f.source);
+    if (f.may_declare) out.step = "review";
+    return out;
+  }
+  out.why = std::format(
+      "fd fills this table from {} and nothing else, so its entries "
+      "cannot be changed from here or with einheit-f table add. Declared "
+      "writable = true they can; the file is then fd's to rewrite.",
+      f.source);
+  if (f.may_declare && f.declared && f.simple) out.step = "writable";
+  return out;
+}
+
 }  // namespace einheit::adapters::fw

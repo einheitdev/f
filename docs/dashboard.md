@@ -24,7 +24,9 @@ How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](ins
 | **Policy › Changes** | Who changed what, from where, and how it ended. One page per change: its diff, its tests, and what the box has measured since. |
 | **Policy › Loaded** | What `fd` has in the packet path: zones, their rules in order, the policy-wide settings. Not the file on disk. |
 | **Policy › Counters** | The policy's own `count` statements, by name. |
-| **Network › Zones, Interfaces** | Which ports are in which zone and how the program is attached; the box's interfaces and addresses. |
+| **Network › Interfaces** | Every port: its link and speed, the addresses on it, what the system configuration gives it, the zone its packets are filtered in, the zone whose services it carries, and whether your session arrives on it. A port's zone, address, service zone and VLANs are changed from here (below). |
+| **Network › Zones** | Which ports are in which zone and how the program is attached. |
+| **Network › Change** | The network candidate against the system configuration that runs, the validator's verdict, the confirmed apply, and the change that is waiting for its confirmation. |
 | **System** | `fd`'s version, process and bundle state; the dashboard's sampling and history; who you are logged in as. |
 
 ## What is measured, and what is not
@@ -58,7 +60,7 @@ Every change, from one rule in the builder to a rewrite in the editor, takes the
 
 ### The builder
 
-Each `@xdp` zone is a tab; its statements are rows in policy order, and the first rule that decides a packet decides it. Selecting a row puts it in the form. The form holds an action (`allow`, `drop`, `count`), a protocol, a source (any, an address or prefix, or a table), a destination address, one or several destination ports, a rate limit per source and a comment; under it is the FWL the rule writes, as you type.
+The zones are a list beside the rules: each with its ports, how many statements its block has and, where it counts its verdicts, what it drops per second now. The list filters by a zone's name or by a port in it, and scrolls by itself, so thirty zones are as easy to reach as two. The toolbar has the same choice as a picker (press `z`, type a few letters, Enter), which is what a narrow window keeps. A zone's statements are rows in policy order, and the first rule that decides a packet decides it. Selecting a row puts it in the form. The form holds an action (`allow`, `drop`, `count`), a protocol, a source and a destination (each any, an address or prefix, or a table), one or several destination ports, a rate limit per source and a comment; under it is the FWL the rule writes, as you type.
 
 - What `einheit-f set rule` can say, the builder writes with the same code, in the same words and at the same place: after the last rule that carries an `if`.
 - A statement the form cannot hold (a conntrack match, `remember`, a redirect, anything with `or`) is shown as highlighted FWL, read-only. It can be moved or removed whole, and opened in the editor; the builder never rewrites what it cannot read back exactly.
@@ -75,7 +77,11 @@ Policy › Tables lists every table the loaded policy and your candidate declare
 Two different things can be changed here, and the page says which is which every time:
 
 - **A table's declaration is a policy change.** *New table*, *Change* and *Delete table* edit your candidate, and nothing happens on the box until it is reviewed, applied and confirmed. A new declaration is written after the last table, before the first block, where the compiler wants it. Deleting is refused while a rule still names the table, and the refusal lists the rules. A table "by hand" is declared `writable = true` with a file under `/etc/f/tables/`, which `fd` then keeps.
-- **A table's entries are immediate.** *Add entries* (one per line, pasted or filled from a file), *Remove*, *Replace all*, *Reload from source* and *Forget* are table writes `fd` does at once on the running policy, as `einheit-f table add` and its siblings do. Nothing is recompiled, there is no confirm window and nothing to revert. Each dialog says so, and each write is in the change log with who did it. A pasted list is read by the table's kind: what is not an entry is left out and listed with its line and the reason (*Replace all* refuses the whole list instead, because replacing with part of a list deletes what the rest was meant to keep).
+- **A table's entries are immediate.** One entry typed into the field above the list and Enter, *Paste a list*, *From a file*, *Remove*, *Replace all*, *Reload from source* and *Forget* are table writes `fd` does at once on the running policy, as `einheit-f table add` and its siblings do. Nothing is recompiled, there is no confirm window and nothing to revert. Each dialog says so, and each write is in the change log with who did it. A pasted list is read by the table's kind: what is not an entry is left out and listed with its line and the reason (*Replace all* refuses the whole list instead, because replacing with part of a list deletes what the rest was meant to keep).
+
+**Filling a table.** Every row of the list says what can be done with the table's entries: *Add entries* for one you can fill, which lands in the field an entry is typed into; *Entries* for one you can only read; *Review and apply* for one that is only in your candidate. The field says what an entry of the table's kind looks like, judges what is typed as it is typed in the words the write itself would use ("203.0.113.0/33: the prefix length is at most 32"), and Enter adds it; the focus stays in the field for the next one. The paste box counts its lines the same way before anything is sent, and a file is read in the page and shown in the paste box first.
+
+**A table that cannot be filled says exactly why, and offers the step that changes it.** One that is only in your candidate: apply the candidate (*Review and apply*). One that `fd` fills from a file and nothing else: *Make it writable* puts `writable = true` into its declaration in your candidate, and after that is applied it can be filled here and with `einheit-f table add`. One that rules write (`remember`): entries can be forgotten, none can be added, and *New table* declares one that is kept by hand.
 
 A learned table (written by `remember`) shows each entry's age and the time it has left; an entry can be forgotten before its time, and the rule writes it again if the same thing happens again. A table fed from a file that is not `writable` can be reloaded and nothing else. Entries are those of the running policy: a table that exists only in your candidate has none yet.
 
@@ -91,6 +97,37 @@ The candidate's source in CodeMirror 6 (MIT; the bundle is built by einheit-ui's
 - **Tests**: each `.pkt` file is a tab. *Run tests* saves and runs them against the candidate and lists each case with the failing oracle's message. *New test* starts one from a template.
 - **Outline**: tables, zones and blocks; click to go there.
 - Ctrl+S saves into the candidate. *Review change* is the way on.
+
+## Interfaces
+
+Network › Interfaces has one row per port, and a VLAN sub-interface under the port it rides on. Three sources answer three different questions and the columns keep them apart: the **kernel** says what exists, whether its link is up and which addresses are on it; the **system configuration** (`/etc/f/system.yaml`) says what address f gives it and which zone's DHCP, DNS and NTP it carries; the **policy** says in which zone its packets are filtered. Where they disagree the row says so: an address that is configured and not on the link, a port that is declared and that the kernel does not have.
+
+A row opens the port beside the list. What can be changed there is exactly what `einheit-f` and `f-confd` can do, each through a candidate and a confirmed apply, each with the command that does the same:
+
+| Change | Document | Applied by |
+|---|---|---|
+| The zone a port is **filtered in** | the policy (`zone lan = [...]`) | the policy pipeline: candidate, `fwl check`, tests, `reload firewall confirmed`, confirm or revert |
+| Its **address**: static (IPv4 or IPv6, with its prefix length), DHCP client, or none | `system.yaml` | `f-confd`: `apply system confirmed`, confirm or revert |
+| The zone whose **services** it carries | `system.yaml` | the same |
+| A new **VLAN sub-interface** on it | `system.yaml` | the same |
+
+Moving a port between policy zones changes which rules its packets meet, so it is a policy change and goes the way a rule does. A move that would leave a zone with no port is refused (FWL has no empty zone), with what to do instead. A VLAN sub-interface cannot be put in a policy zone: the firewall filters on the port, before the kernel strips the tag, so its parent goes in the zone and the rules match `pkt.vlan_id`.
+
+**The network pipeline.** An address, a service zone or a VLAN goes into your candidate of `system.yaml`, written by the same functions `einheit-f set address`, `set interface zone` and `set vlan` use, so it is the line the CLI would have written. *Review network change* shows the diff and the validator's verdict (`einheit-f check system`, with its SC codes). *Apply* writes the file and has `f-confd` apply it with a confirm window: the countdown runs in `f-confd`, which survives your session, and if nobody confirms it puts the previous configuration back by itself. While the change is live the bar on every page counts down and offers *Confirm* and *Revert now*; the three ways it can end (confirmed, reverted, expired) are in the change log, as is a confirm made with `einheit-f confirm system`. One change waits at a time: a policy change is not applied while a network change is unconfirmed, and the other way round.
+
+**Where your session arrives.** The page says on which port the browser's session arrives (the port whose network holds the browser's address), marks that row, and warns in the port's panel and on the review when a change is about it. When the dashboard is reached through something on the box itself (an SSH tunnel, a reverse proxy: the browser's address is then `127.0.0.1`), it cannot tell, says so, and treats every network change as one that could cut you off.
+
+**What is not offered, and why.** The system configuration has no MTU, no administrative state and no description for an interface. `einheit-f set mtu` and `einheit-f set link` change the live link at once, outside `f-confd`, with no confirm window and nothing that survives a reboot; a port switched off from a browser with nothing to switch it on again is not something this page does. A port whose addresses are the host's (`addressing: external`) has no address form. A VLAN sub-interface can be declared and not deleted: no verb does that. `f-confd` has no verb that lengthens a confirm window, so there is no *Extend* for a network change, and it cannot revert the first revision it ever recorded before that revision's window ends (the page says when it will revert by itself). The dashboard has to be able to write `system.yaml` itself, because `f-confd` applies the file a client has written and takes no text; where it may not, the page shows the ports and changes nothing.
+
+## Long lists
+
+A box with dozens of ports, tens of zones and hundreds of VLAN sub-interfaces is the case these are built for.
+
+- **Choosing a zone** is a picker wherever one is chosen: type any part of its name or of a port in it, move with the arrows, Enter. Each option says its ports, how many, and its rules; what you chose last is listed first. Traffic › Drops has one in its toolbar: the zone it picks is the page's zone filter, a chip like the others.
+- **The interfaces** filter as you type (a name, an address, a MAC, a zone, `vlan 120`), sort by any column (a third click gives the grouped order back), fold a port's VLANs under it, and page by a hundred.
+- **Selecting many ports**: tick rows, shift-click to tick the rows between, tick the heading's box for every row the filter shows, or type names and ranges into the select field (`eth1-eth24, eth30, wan*`). The bar that appears moves all of them to one zone as one edit of the policy candidate, declares a new zone for them (with a block that drops everything until it has rules), or takes them out of the policy.
+- **The change log** filters by who, what or any word of the change, sorts by column and pages by a hundred.
+- **Live tables** (connections, NAT, the Overview's ports) sort by a column and stay sorted while they refresh; drops, connections and NAT are filtered on the box and show at most 200 rows of what matches, with the count of the rest.
 
 ## Keyboard
 
@@ -137,6 +174,8 @@ Logging in and out, and everything under *Changing the policy*. All carry a CSRF
 
 ## Known limits
 
+- `fd` answers one request at a time. While it compiles and loads a large policy (a few seconds at thirty zones) a page may say that `fd` is not answering; a Confirm, Revert or Apply pressed then is still sent and waits for it.
+
 - One policy file. `fd` compiles the file it watches; a policy split over several files is edited with `einheit-f`.
 - A window is at least a minute: that is `fd`'s minimum.
 - `fd` has no "revert now" of its own. The dashboard disarms `fd`'s timer, loads the bundle the timer would have gone back to and restores the file, in that order; if the dashboard died between the first and the second step, the change would stay.
@@ -148,5 +187,9 @@ Logging in and out, and everything under *Changing the policy*. All carry a CSRF
 **Run it when nobody else is changing the box, and give it an account of its own.** A pending change belongs to the box, not to a session: every operator's page shows its bar and can confirm or revert it, and a candidate belongs to an account. `--policy-user` and `--policy-password-file` run the steps that change the policy as a separate operator, so the run does not discard the candidate of whoever is logged in as `--user`. If somebody confirms or reverts the change the test is waiting on, the run stops and says who did it; that is not a fault of the dashboard.
 
 **The browser test runs under a memory cap and a timeout that are part of the test.** `console_e2e.py` re-executes itself in a systemd scope with `MemoryMax` (6 GiB unless `--memory-mb` says otherwise, no swap) that holds the script and the browsers it starts, and ends after `--timeout-s` (50 minutes). Every read from a browser has a deadline and a size limit (`tests/ui/bounded.py`, tested by `tests/ui/test_bounded.py`, ctest `UiE2eBounds`). This is not caution for its own sake: an earlier version with an endless recursion in a helper grew to 46 GB three times and took the machine down. A run that dies with status 137 hit the cap; find out why before running it again.
+
+**A box to test on.** `tests/ui/devbox.py dev` brings up a container with this build's `fd`, `f-confd` and dashboard on `http://127.0.0.1:8444`, a policy with a writable table, traffic, and a port whose address `f-confd` really changes; `devbox.py scale` brings up a second one on `http://127.0.0.1:8446` with 48 ports, 30 zones and 300 VLAN sub-interfaces. Both run `fd` only inside the container's own network namespace, with `/proc/sys` read-only and a private bpffs, and load no kernel module: the ports are veth pairs and the scale box's VLAN sub-interfaces are declared and stood in for by veth devices. The file's first page says what it does and what it may never do. Its browser reaches the dashboard through a listener on the box's own loopback, so the page can only say that it cannot tell where the session arrives; `devbox.py session --user <account> --password-file <file>` logs in from the host on the dev box's LAN instead and prints what the page says then: that the session arrives on `lan0`, with that row marked and its panel warning.
+
+With `--policy` the run also fills a table (one entry, a pasted list, a file, replace all, reload) and takes an interface's address through `f-confd` three times: left to expire, confirmed, and reverted from the bar, each checked against the address that is on the link. With `--scale-url` it checks grouping, paging, the filter, sorting, range and shift-click selection, the picker and the builder's zone list on the scale box, moves ports between zones through the pipeline, and measures and photographs those pages in large and small windows in both browsers.
 
 `tests/ui/console_e2e.py` drives a headless Chromium against a running dashboard: it logs in, loads every page in both themes, measures the layout at seven window sizes (and again in Firefox), fails on any JavaScript error or failed request, and exercises the keyboard, the filter and the inspector. With `--policy` it also changes the policy of the box it is pointed at: it adds a rule in the builder, applies it with a one minute window and confirms it, applies a second and lets it expire, and checks that an error typed into the editor is diagnosed and cannot be applied. It needs Python's `websockets`, a Chromium and, for the second browser, a Firefox.
