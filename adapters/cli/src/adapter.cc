@@ -3311,22 +3311,39 @@ auto RenderShowInstall(const Response& resp, Renderer& renderer)
         state != "unusable") {
       continue;
     }
-    out << "\n" << item.value("id", "") << ": "
-        << item.value("why", "") << "\n";
+    // Wrapped to the width that was asked for, like the table above
+    // it: `--width 40` used to narrow the table and leave these
+    // sentences at whatever length the manifest wrote them.
+    const auto width = renderer.Caps().width;
+    auto say = [&](const std::string& indent, const std::string& text) {
+      const auto room =
+          width > indent.size() + 20 ? width - indent.size() : width;
+      for (const auto& l : Wrap(text, room)) out << indent << l << "\n";
+    };
+    out << "\n";
+    say("", item.value("id", "") + ": " + item.value("why", ""));
     auto detail = item.value("detail", "");
-    if (!detail.empty()) out << "  " << detail << "\n";
+    if (!detail.empty()) say("  ", detail);
     auto provided = item.value("provided_by", "");
-    if (!provided.empty()) out << "  install: " << provided << "\n";
+    if (!provided.empty()) say("  ", "install: " + provided);
     auto when = item.value("required_when", "");
-    if (!when.empty()) out << "  required when: " << when << "\n";
+    if (!when.empty()) say("  ", "required when: " + when);
   }
 
+  const auto width = renderer.Caps().width;
   if (listed == 0) {
-    out << "every item in the deployable set is present.\n";
+    for (const auto& l :
+         Wrap("every item in the deployable set is present.", width)) {
+      out << l << "\n";
+    }
   }
-  out << "\nverdict: " << verdict << " (checked "
-      << j.value("root", "/") << ", scope "
-      << j.value("scope", "") << ")\n";
+  out << "\n";
+  for (const auto& l :
+       Wrap(std::format("verdict: {} (checked {}, scope {})", verdict,
+                        j.value("root", "/"), j.value("scope", "")),
+            width)) {
+    out << l << "\n";
+  }
 }
 
 auto RenderCheckSystem(const Response& resp, Renderer& renderer)
@@ -3902,6 +3919,18 @@ auto RenderPolicyCheck(const json& j, Renderer& renderer) -> void {
         "{} compiles, and this box has no tests ({} holds no .pkt "
         "file), so nothing was run.\n",
         subject, j.value("tests_dir", std::string("tests/")));
+    return;
+  }
+  if (state == "error" && j.value("total", 0) == 0) {
+    // Not a failing test: a test run that did not happen. The
+    // compiler's own words are the whole answer.
+    out << std::format(
+        "the tests could not be run against {} (`fwl test` failed "
+        "before it reported a case). A commit is refused until they "
+        "run; `commit confirmed {}` applies regardless. What it "
+        "said:\n",
+        subject, kIgnoreTestsFlag);
+    out << j.value("raw", std::string()) << "\n";
     return;
   }
   Table t;
@@ -5883,7 +5912,10 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set mtu";
     c.wire_command = "iface_set_mtu";
-    c.help = "Set an interface MTU";
+    c.help = "Set an interface's MTU on the live link, now. Immediate "
+             "and NOT persisted: the system configuration has no MTU "
+             "setting, so there is no confirm window, no revision, and "
+             "the value is gone at the next reboot or networkd reload.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "interface", .help = "Interface name",
@@ -5898,7 +5930,11 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set link";
     c.wire_command = "iface_set_state";
-    c.help = "Set an interface admin state up or down";
+    c.help = "Bring an interface administratively up or down on the "
+             "live link, now. Immediate and NOT persisted: no confirm "
+             "window, no revision, and a reboot forgets it. Taking down "
+             "the port you are connected through is not undone for "
+             "you.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "interface", .help = "Interface name",

@@ -6,7 +6,32 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Added
+
+- **`einheit-f` changes the box the way the console does** ([docs/howto/change-something-safely.md](docs/howto/change-something-safely.md)): a candidate, `check`, `test`, an apply with a confirm window, and `confirm`, `rollback now` or `extend [minutes]`. Inside `configure`, policy edits and system `set` verbs collect (`show diff`, `show diff system`, `discard system`) and `commit confirmed [minutes]` applies them with one window (5 minutes when none is named). `commit` and `commit confirmed` run the box's tests and refuse a candidate that fails one unless the word `ignore-failing-tests` is given; nothing overrides the compiler.
+- One pending change per box, whichever client made it. `show status` names it, its author and the time left; a change applied in the console is confirmed, reverted or extended from the CLI and the reverse; while one waits, every other change is refused and told what is waiting.
+- `fd`: the confirm window names its author and puts the policy source back. Opcode 17 also takes a JSON object (who, from, summary, and the source text for `fd` to write or what the files held before); new opcodes 32 (`kRevertProg`: the previous bundle and the previous text, now) and 33 (`kExtendConfirm`: a new deadline, no compile); `GetStatus` gains `policy_pending_by`, `policy_pending_from`, `policy_pending_summary`, `policy_window_s`, `policy_last_change` and `control_protocol` (2). Opcode numbers do not move and a bare number of minutes on opcode 17 means what it meant, so a 0.16 client works against this `fd`.
+- `docs/reference/cli.md` is generated from the commands `einheit-f` registers (name, arguments, role, how it relates to the pipeline, the first sentence of its help), with the hand-written notes kept in `docs/reference/cli-notes.md` and included. A test fails while the checked-in page differs; `F_UPDATE_CLI_REFERENCE=1 build/tests/test_fw_cli_reference` rewrites it. The notes that had gone stale (NTP and `address6` "have no verb", "every page is read-only") are gone. `docs/reference/fctl.md` is new.
+- `tests/cli/clibox.py`: `fd`, `f-confd` and the CLI in a container of their own, the pipeline walked on it end to end, and the PTY suites run in it as root.
+
 ### Changed
+
+- **A `set` verb no longer goes live without a window.** Outside a session, `set rule`, `no rule`, `set forward` and `no forward` are a one-edit change that is checked, tested, written by `fd` and applied with a 5 minute confirm window, and the system `set` verbs (`set address`, `set zone`, `set vlan`, `set dhcp`, ...) are applied through `f-confd`'s confirmed commit instead of its plain one. Each reply ends with the command that confirms. **A script that makes a change must run `einheit-f confirm` after it**, or the change reverts; a script that makes several does them inside `configure` and commits once.
+- With `fd` not running, a policy verb outside a session writes nothing (it used to save a file a cold start would not load, and report "saved, but UNCHANGED").
+- `apply system confirmed` takes its minutes as optional (5 when left out), and inside `configure` applies the session's staged system edits.
+- Roles: an operator may do from the CLI what the console lets an operator do (`configure`, `commit`, `set rule`, `set forward`, `edit`, `apply system`, `confirm`, `rollback system`). These wanted an admin in the CLI while the console let an operator apply the same change. Accounts (`set ui user`), taking another session's lock (`configure force`, `clear configure lock`) and the daemon's own settings stay an admin's.
+- The console's change pipeline tells `fd` whose change it applies, reverts with `fd`'s own revert and extends with its extend, and takes up a window opened with `einheit-f` as the pending change. The rule builder, the table and zone declarations and the check and test runners moved to a library both clients link (`adapters/common`).
+- The PTY suites say why they cannot run as an ordinary user (the framework takes the role from the OS, and `EINHEIT_ROLE` can only lower it) and are reported as skipped, instead of failing case by case.
+
+### Fixed
+
+- `no address <interface> <address>` ignored the address and always deleted the IPv4 one; nothing could remove an `address6`. It removes exactly the address named, of either family, refuses one the interface does not carry, and without an address refuses an interface that has both families, naming the two commands.
+- `set address` with an IPv6 address on an interface the file did not declare yet wrote it under `address:`.
+- A user outside group `f-control` was told "no answer in 3s ... this may be a reload still running" by `fd` and "f-confd is not running" by `f-confd`. `einheit-f` and `fctl` now say which socket refused which user, which group is let in, and the command that fixes it.
+- `reload firewall confirmed` was given three seconds for a compile, so a policy of any size timed out with the change going live behind the message.
+- After a confirm window ran out, the policy file still held the text the box had just reverted from (unless the console happened to be running to put it back).
+- `show install` did not wrap its sentences to `--width`.
+
 
 - A house style for plots, `docs/img/plot_style.py`, described in `docs/img/README.md`, and the benchmark charts redrawn in it: a fixed palette of sixteen colours with f in the brand red, competitors that each keep their colour from chart to chart (Cilium teal, Calico and kube-proxy steel blue, Netgate amber), a second run of a series hatched in the series' own colour, flat bars without outlines, and the einheit f lockup bottom right in a footer the layout keeps free.
 
