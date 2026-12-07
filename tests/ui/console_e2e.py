@@ -2406,8 +2406,12 @@ def _bulk_move(b, c, url, ports, zone):
         b.js("document.querySelector('#if-error').textContent"))
   _apply(b, c, url, 1)
   b.js("document.querySelector('#confirm-button').click()")
-  b.wait("document.querySelector('.c-pending').hidden", "the confirm",
-         seconds=40)
+  # The next page is asked of an fd that is still loading thirty zones:
+  # between the two pages there is, for a moment, no bar to look at.
+  b.wait("(function () { var bar = document.querySelector('.c-pending');"
+         " return Boolean(bar) && bar.hidden && "
+         "document.documentElement.dataset.consoleReady === 'true'; })()",
+         "the confirm", seconds=60)
 
 def scale_checks(b, c, url, shots, change=False):
   """A box with 48 ports, 30 zones and 300 VLAN sub-interfaces: every
