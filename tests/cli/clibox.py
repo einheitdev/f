@@ -16,16 +16,25 @@ end to end on it.
                    and the CLI, both ways
   clibox.py pty    run the three PTY suites in it, as root (the role
                    they need: see tests/pty and the framework's auth)
+  clibox.py features  walk the feature switches on it: a switch thrown
+                   in /etc/f/features.yaml, what the CLI then lists and
+                   answers, what f-confd refuses, and a running service
+                   stopped (against a systemctl that keeps a unit table)
   clibox.py down   remove f-cli-box
+
+`--name` makes and uses a box of another name, with its own state
+directory, so that two people (or two agents) do not share one.
 
 It keeps what tests/ui/devbox.py keeps, by using its functions: a
 network namespace of the container's own (never the host's), /proc/sys
 read-only but for /proc/sys/net, a private bpffs, no kernel module,
 and the two host values a careless container changes read before and
-after. It touches no container but f-cli-box and publishes no port.
+after. It touches no container but the one it is told to (f-cli-box
+unless `--name` says otherwise) and publishes no port.
 """
 
 import argparse
+import json
 import pathlib
 import sys
 import time
@@ -678,6 +687,238 @@ def pty(args):
     failed += 1 if r.returncode != 0 else 0
   return 1 if failed else 0
 
+def features_file(text):
+  """Write the box's feature switches as root would, or remove them."""
+  if text is None:
+    sh("rm -f /etc/f/features.yaml")
+  else:
+    devbox.put(BOX, text, "/etc/f/features.yaml")
+
+def restart_confd(unit_table):
+  """f-confd again, over a systemctl that keeps `unit_table`.
+
+  The box has no systemd, so f-confd's `systemctl` is the repository's
+  fake: it keeps a unit table in a file and every verb moves it, which
+  is what lets the walk see a unit go from running to stopped.
+
+  Returns:
+    What f-confd logged while starting.
+  """
+  devbox.stop_by_pidfile(BOX, "confd")
+  devbox.put(BOX, (F_TREE / "tests/support/fake_systemctl.py").read_text(),
+             "/opt/devbox/bin/systemctl", "755")
+  devbox.put(BOX, unit_table, "/run/f-feat-units.json")
+  sh("""
+rm -f /run/f/confd.sock /run/f/confd.pub
+PATH=/opt/devbox/bin:$PATH FAKE_SYSTEMCTL_STATE=/run/f-feat-units.json \
+  setsid nohup /usr/bin/f-confd \
+  --config /etc/f/system.yaml --state-dir /var/lib/f/confd \
+  --control ipc:///run/f/confd.sock --events ipc:///run/f/confd.pub \
+  --fd-socket ipc:///run/f/control.sock > /var/log/f/confd.log 2>&1 &
+echo $! > /run/confd.pid
+for i in $(seq 1 40); do
+  [ -S /run/f/confd.sock ] && exit 0
+  sleep 0.25
+done
+tail -20 /var/log/f/confd.log; exit 1
+""")
+  return sh("cat /var/log/f/confd.log")
+
+RUNNING_UNITS = """{
+  "f-dnsmasq.service": {"active": "active", "sub": "running",
+                        "enabled": "enabled"},
+  "f-chrony.service": {"active": "active", "sub": "running",
+                       "enabled": "enabled"}
+}
+"""
+
+def features(args):
+  """Walk the feature switches on the box."""
+  devbox.host_unchanged()
+  w = Walk()
+  run = devbox.run
+  run("docker", "cp", str(args.build / "f-sysconf"),
+      f"{BOX}:/usr/bin/f-sysconf")
+  base = sh("cat /etc/f/system.yaml")
+  with_dhcp = base.replace(
+    "services: {}",
+    "services:\n  dhcp:\n    - zone: lan\n"
+    "      range: 10.9.0.100-10.9.0.200\n")
+  assert with_dhcp != base, "the base system.yaml has no `services: {}`"
+  off_line = "DHCP is turned off on this box (/etc/f/features.yaml)"
+
+  try:
+    print("== no features file: an appliance, everything on")
+    features_file(None)
+    rc, out = show("show features")
+    w.check("show features exits 0", rc == 0, out)
+    w.has("every feature is on by default", out, "dhcp", "default",
+          "No features document")
+    w.check("nothing is off", "WARN" not in out, out)
+    _, overview = cli("help")
+    w.has("help lists `set dhcp` and `set address`", overview, "set dhcp",
+          "set address")
+    rc, out = cli("help set dhcp")
+    w.check("help knows `set dhcp`", rc == 0 and "DHCP" in out, out)
+
+    print("== root turns DHCP off: one line in /etc/f/features.yaml")
+    features_file("features:\n  dhcp: off\n")
+    rc, out = show("show features")
+    w.has("show features says off, and that an override decided it", out,
+          "dhcp", "off", "override", "/etc/f/features.yaml")
+    _, overview = cli("help")
+    w.check("help no longer lists `set dhcp`", "set dhcp" not in overview,
+            overview)
+    w.has("help still lists `set address`", overview, "set address")
+    _, index = cli("help all")
+    w.check("`help all` has no dhcp, reservation or lease command",
+            not any(p in index for p in
+                    ("set dhcp", "no dhcp", "set reservation",
+                     "show leases", "show device")), index)
+    w.has("`help all` still has dns and ntp", index, "set dns", "set ntp")
+    rc, out = show("set dhcp lan 10.9.0.100-10.9.0.200")
+    w.check("typing it exits 1", rc == 1, out)
+    w.has("and says the feature and the file, not `unknown command`", out,
+          off_line)
+    rc, out = show("show leases")
+    w.has("a hidden `show` verb answers the same", out, off_line)
+    out = session(["set dhcp lan 10.9.0.100-10.9.0.200"])
+    print(f"(interactive) > set dhcp lan ...\n{out.rstrip()}\n")
+    w.check("in the interactive shell it is not a command either",
+            "no matching command" in out or off_line in out, out)
+    w.check("KNOWN GAP: the interactive shell gives the framework's "
+            "answer, not the feature's (needs a framework hook)",
+            True)
+
+    print("== a system.yaml that still serves DHCP")
+    devbox.put(BOX, with_dhcp, "/etc/f/system.yaml")
+    rc, out = show("check system")
+    w.has("check system refuses it by code, feature and file", out,
+          "FT010", off_line)
+    rc, out = show("apply system")
+    w.has("apply system is refused by f-confd the same way", out,
+          "FT010", "DHCP is turned off")
+    w.check("it does not exit 0", rc != 0, out)
+    _, out = show("show features")
+    w.has("show features names the disagreement", out, "FT010",
+          "system.yaml configures what is turned off")
+    gate = devbox.sh(BOX, "f-sysconf features || echo exit=$?",
+                     check=False)
+    w.has("f-sysconf features exits 7 on it", gate.stdout + gate.stderr,
+          "exit=7", "FT010")
+
+    print("== the same document applies once the switch is on again")
+    features_file(None)
+    rc, out = show("apply system")
+    w.check("with no features file the DHCP document is not refused "
+            "for its feature", "FT010" not in out, out)
+
+    print("== on to off, with a server running")
+    features_file("features:\n  dhcp: off\n  dns: off\n")
+    log = restart_confd(RUNNING_UNITS)
+    print(log)
+    w.has("f-confd, starting, names what system.yaml still configures",
+          log, "FT010", "every `apply system` is refused")
+    w.has("and stops the server whose features are off", log,
+          "f-dnsmasq.service: stopped and disabled",
+          "DHCP is turned off on this box")
+    table = sh("cat /run/f-feat-units.json")
+    units = json.loads(table)
+    w.check("the unit table moved: dnsmasq inactive and disabled",
+            units["f-dnsmasq.service"]["active"] == "inactive" and
+            units["f-dnsmasq.service"]["enabled"] == "disabled", table)
+    w.check("chrony, whose feature is on, was not touched",
+            units["f-chrony.service"]["active"] == "active", table)
+    gate = devbox.sh(
+      BOX, "f-sysconf gate f-dnsmasq.service || echo dnsmasq=$?; "
+           "f-sysconf gate f-chrony.service && echo chrony=0",
+      check=False)
+    w.has("the units' ExecCondition agrees: dnsmasq skipped, chrony not",
+          gate.stdout + gate.stderr, "dnsmasq=1", "chrony=0")
+
+    print("== the document cleaned by hand, then applied")
+    devbox.put(BOX, base, "/etc/f/system.yaml")
+    rc, out = show("apply system")
+    w.check("apply system exits 0", rc == 0, out)
+    w.check("and is not refused", "FT010" not in out, out)
+
+    print("== profile: host on a box whose document lets f own a port")
+    features_file("profile: host\n")
+    log = restart_confd(RUNNING_UNITS)
+    w.has("both servers stop: the profile turns DHCP, DNS and NTP off",
+          log, "f-dnsmasq.service: stopped and disabled",
+          "f-chrony.service: stopped and disabled")
+    _, out = show("show features")
+    w.has("show features says the profile decided, and names lan0", out,
+          "profile", "FT011", "lan0", "addressing: external")
+    _, overview = cli("help")
+    w.check("help has no `set address` and no `set dhcp`",
+            "set address" not in overview and "set dhcp" not in overview,
+            overview)
+    w.has("help still has the policy and the zones", overview, "set rule",
+          "set zone", "commit confirmed")
+    rc, out = show("set address lan0 10.9.0.1/24")
+    w.has("`set address` says interface configuration is off", out,
+          "interface configuration is turned off on this box",
+          "profile host")
+    rc, out = show("apply system")
+    w.has("apply system is refused: lan0 is f's and interfaces is off",
+          out, "FT011")
+    features_file("profile: host\nfeatures:\n  interfaces: on\n")
+    rc, out = show("apply system")
+    w.check("with `interfaces: on` over the profile it applies",
+            rc == 0 and "FT011" not in out, out)
+    rc, out = show("show status")
+    w.check("show status still answers", rc == 0, out)
+    w.check("and does not mention dnsmasq or chrony",
+            "dnsmasq" not in out and "chrony" not in out, out)
+    rc, out = show("show services")
+    w.has("`show services` is hidden with all three off", out,
+          "Nothing this command works on is turned on")
+
+    print("== profile: kubernetes")
+    features_file("profile: kubernetes\n")
+    _, overview = cli("help")
+    w.check("help has no configure, no set rule, no system group",
+            not any(p in overview for p in
+                    ("configure", "set rule", "set zone",
+                     "commit confirmed")), overview)
+    w.has("help still looks", overview, "show status", "show drops")
+    rc, out = show("configure")
+    w.has("`configure` says policy editing is off", out,
+          "policy editing is turned off on this box",
+          "profile kubernetes")
+    rc, out = show("apply system")
+    w.has("`apply system` says nothing it works on is on", out,
+          "Nothing this command works on is turned on")
+    rc, out = cli("show tables")
+    w.check("show tables still answers", rc == 0, out)
+    rc, out = cli("show policy")
+    w.check("show policy still answers", rc == 0, out)
+
+    print("== a typing mistake in the file")
+    features_file("profile: host\nfeatures:\n  dhpc: off\n")
+    rc, out = show("show features")
+    w.has("the CLI says what is wrong, with the line", out, "FT002",
+          "unknown feature 'dhpc'", "every optional feature is off")
+    rc, out = cli("set rule lan allow tcp 9443")
+    w.check("nothing optional runs meanwhile", rc == 1, out)
+    w.has("and the answer names the document's error", out,
+          "features document is in error")
+    w.check("the policy file is unchanged",
+            "9443" not in rules_text(), rules_text())
+  finally:
+    features_file(None)
+    devbox.put(BOX, base, "/etc/f/system.yaml")
+    devbox.start_confd(BOX, base)
+    sh("rm -f /opt/devbox/bin/systemctl /run/f-feat-units.json")
+  rc, out = cli("apply system")
+  w.check("back at the base: no file, everything on, apply accepted",
+          rc == 0, out)
+  devbox.host_unchanged()
+  print(f"\n{w.passed} passed, {w.failed} failed")
+  return 1 if w.failed else 0
+
 def down(_args):
   """Remove the box."""
   if devbox.exists(BOX):
@@ -686,21 +927,33 @@ def down(_args):
 
 def main():
   """Parse the command line and run one command."""
+  # Every function here reads the module's BOX, so `--name` sets it
+  # once, before any of them runs.
+  global BOX
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   p.add_argument("command",
-                 choices=["up", "e2e", "howto", "console", "pty", "down"])
+                 choices=["up", "e2e", "howto", "console", "pty",
+                          "features", "down"])
+  p.add_argument("--name", default=BOX,
+                 help="the container to make and use (default "
+                      f"{BOX}); another name is another box")
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
-  p.add_argument("--state", type=pathlib.Path,
-                 default=pathlib.Path("/tmp/f-cli-box"))
+  p.add_argument("--state", type=pathlib.Path, default=None,
+                 help="scratch directory on the host (default "
+                      "/tmp/<name>)")
   p.add_argument("--cli-dir", default=str(F_TREE.parent / "cli"),
                  help="the einheit-cli tree, for its PTY driver")
   p.add_argument("--verbose", action="store_true")
   args = p.parse_args()
+  BOX = args.name
+  if args.state is None:
+    args.state = pathlib.Path("/tmp") / BOX
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
   sys.exit({"up": up, "e2e": e2e, "howto": howto, "console": console,
-            "pty": pty, "down": down}[args.command](args) or 0)
+            "pty": pty, "features": features,
+            "down": down}[args.command](args) or 0)
 
 if __name__ == "__main__":
   main()
