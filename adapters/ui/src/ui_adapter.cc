@@ -1490,11 +1490,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return d;
   }
 
+  /// Notice a network change whose window ended with nobody pressing
+  /// anything (it ran out, or einheit-f confirmed it), and put how it
+  /// ended on the record. True if one had.
+  auto SettleSystem() -> bool {
+    const auto ended = system_.Tick();
+    if (!ended.is_object()) return false;
+    changes_.Record(Who{.user = ended.value("who", "f-confd"),
+                        .role = "",
+                        .from = "the box"},
+                    ended.value("action", "network change ended"),
+                    ended.value("summary", ""));
+    return true;
+  }
+
   /// The system change that is live and unconfirmed, or null.
+  ///
+  /// Settled first: a page that finds the window closed is served in
+  /// the same breath as the record of how it closed, not a sampler
+  /// tick before it.
   auto SystemPending() -> json {
     std::lock_guard<std::mutex> lk(system_mu_);
     const auto now = std::chrono::steady_clock::now();
     if (now - system_pending_at_ > std::chrono::milliseconds(900)) {
+      SettleSystem();
       system_pending_ = system_.Pending();
       system_pending_at_ = now;
     }
@@ -2901,14 +2920,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     }
     changes_.Tick(in.status, in.now_s);
     // A network change whose window ended with nobody at the page.
-    if (const auto ended = system_.Tick(); ended.is_object()) {
-      ForgetSystemPending();
-      changes_.Record(Who{.user = ended.value("who", "f-confd"),
-                          .role = "",
-                          .from = "the box"},
-                      ended.value("action", "network change ended"),
-                      ended.value("summary", ""));
-    }
+    if (SettleSystem()) ForgetSystemPending();
     console_.Ingest(std::move(in));
     if (!watched) return;
 

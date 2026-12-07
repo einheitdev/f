@@ -2196,6 +2196,58 @@ def network_checks(b, c, url, shots):
   _discard(b, c)
   b.pump(1.0)
 
+  # ---- a VLAN and a service zone: edits of the same candidate
+  _open_iface(b, url, "lan0")
+  b.js("var f = document.querySelector('#detail-vlan');"
+       "f.elements.name.value = 'lan0v120'; f.elements.id.value = '4095'")
+  b.js("document.querySelector('#detail-vlan-save').click()")
+  b.wait("!document.querySelector('#detail-vlan [data-error]').hidden",
+         "the refusal of a VLAN id")
+  c.that(b.js("document.querySelector('#detail-vlan [data-error]')"
+              ".textContent") != "",
+         "a VLAN id out of range is refused where it is typed")
+  b.pump(0.3)
+  b.errors.clear()
+  b.js("document.querySelector('#detail-vlan').elements.id.value = '120'")
+  b.js("document.querySelector('#detail-vlan-save').click()")
+  b.wait("!!document.querySelector('#review-network') && "
+         "!!document.querySelector('tr[data-row=\"lan0v120\"]')",
+         "the VLAN in the candidate")
+  row = _iface_row(b, "lan0v120")
+  c.that(b.js("document.querySelector('tr[data-row=\"lan0v120\"]')"
+              ".dataset.parent") == "lan0" and row["Link"] == "absent",
+         f"a VLAN declared in the candidate is a row under its port, and "
+         f"says the kernel has no such device yet ({row})")
+  _open_iface(b, url, "lan0")
+  _pick_in(b, "#detail-syszone", "wan")
+  b.js("document.querySelector('#detail-syszone-save').click()")
+  b.wait("location.search.includes('iface=lan0') && "
+         "document.documentElement.dataset.networkReady === 'true' && "
+         "(_r => _r && _r.cells.length > 0)(document.querySelector("
+         "'tr[data-row=\"lan0\"]'))", "the service zone in the candidate")
+  b.pump(0.5)
+  c.that(_iface_row(b, "lan0")["Services"] == "wan" and
+         _iface_row(b, "lan0")["Filtered in"] == "lan",
+         "the zone whose services a port carries is changed apart from "
+         "the zone it is filtered in")
+  b.goto(url + "/network/review")
+  edits = b.js("document.querySelector('#net-edits').textContent")
+  c.that("einheit-f set vlan lan0v120 parent lan0 id 120" in edits and
+         "einheit-f set interface zone lan0 wan" in edits,
+         "both are in the review, each with the CLI verb that does it")
+  b.js("document.querySelector('#net-discard').click()")
+  facts = _dialog(b, c, "discard the network candidate")
+  c.that("not touched" in facts["effect"],
+         "discarding says what it leaves alone")
+  _dialog_press(b)
+  b.wait("location.pathname === '/network/interfaces' && "
+         "document.documentElement.dataset.networkReady === 'true'",
+         "the discard")
+  c.that(_iface_row(b, "lan0v120") is None and
+         _iface_row(b, "lan0")["Services"] == "lan" and
+         b.js("!document.querySelector('#review-network')"),
+         "discarded, the candidate's VLAN and zone are gone")
+
   # ---- 1. an address, applied, not confirmed: it comes back by itself
   _set_address(b, c, url, "lan0", other)
   b.wait("!!document.querySelector('#review-network')",
@@ -2305,9 +2357,12 @@ def network_checks(b, c, url, shots):
          ".textContent)", "the change log's filter")
   shown = b.js("Array.from(document.querySelectorAll('#changes-table "
                "tbody tr')).filter(r => !r.hidden).map(r => "
-               "r.cells[3].textContent)")
-  c.that(len(shown) >= 1 and set(shown) == {"network reverted"},
-         f"the change log filters by what was done ({shown[:3]})")
+               "r.textContent)")
+  total = b.js("document.querySelectorAll('#changes-table tbody tr').length")
+  c.that(1 <= len(shown) < total and all(
+      "network" in r and "reverted" in r for r in shown),
+         f"the change log filters by every word typed ({len(shown)} of "
+         f"{total})")
 
 def _visible_rows(b, table="#if-table"):
   return b.js("Array.from(document.querySelectorAll('" + table +
@@ -2613,6 +2668,61 @@ def scale_checks(b, c, url, shots, change=False):
       "document.querySelector('#ov-bottom table[data-rows-keep=\"ports\"] "
       "th[data-sort]').getAttribute('aria-sort')") == "descending",
          "and is still sorted after it was re-fetched")
+
+  # ---- a new zone for a selection, and ports taken out of the policy
+  if change:
+    b.js("window.Console.postJson('/policy/discard', {})")
+    b.pump(0.5)
+    b.goto(url + "/network/interfaces")
+    b.wait("document.documentElement.dataset.networkReady === 'true'",
+           "network.js")
+    _type(b, "#if-range", "eth16-eth17")
+    b.key("Enter")
+    b.wait("!document.querySelector('#if-bulk').hidden",
+           "the selection bar")
+    b.js("document.querySelector('#bulk-new').click()")
+    facts = _dialog(b, c, "new zone for the selection",
+                    shots / "modal-new-zone")
+    c.that("drops everything" in facts["effect"] and
+           "policy candidate" in facts["effect"],
+           "a new zone says it drops everything until it has rules, and "
+           "that it is a policy change")
+    _set_field(b, "zone", "core")
+    b.key("Enter")
+    c.that("already declares a zone core" in b.js(
+        OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent"),
+           "a zone name that exists is refused in the dialog")
+    _set_field(b, "zone", "e2ezone")
+    _dialog_press(b)
+    b.wait("!!document.querySelector('#review-policy')",
+           "the new zone in the candidate", seconds=20)
+    c.that(_iface_row(b, "eth16")["Filtered in"] == "e2ezone",
+           "the selected ports are in the new zone, in the candidate")
+    _type(b, "#if-range", "eth16")
+    b.key("Enter")
+    b.wait("!document.querySelector('#if-bulk').hidden",
+           "the selection bar")
+    b.js("document.querySelector('#bulk-unassign').click()")
+    facts = _dialog(b, c, "take ports out of the policy")
+    c.that("filters nothing" in facts["effect"],
+           "taking a port out says the firewall then filters nothing on it")
+    _dialog_press(b)
+    b.wait("(function () { var r = document.querySelector("
+           "'tr[data-row=\"eth16\"]'); return r && "
+           "/not filtered/.test(r.textContent) && "
+           "document.documentElement.dataset.networkReady === 'true'; })()",
+           "the port out of every zone", seconds=20)
+    b.goto(url + "/policy/review")
+    diff = b.js("document.querySelector('#review-diff').textContent")
+    c.that("zone e2ezone = [eth17]" in diff and "@xdp(e2ezone)" in diff
+           and "default drop" in diff and
+           "zone cameras = [eth15, eth18]" in diff,
+           "the review shows the zone lines and the new block as FWL")
+    c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
+                ".dataset.state") == "done",
+           "and the compiler accepts the policy with the new zone")
+    _discard(b, c)
+    b.pump(1.0)
 
   # ---- many ports to a zone at once, through the policy pipeline
   if change:
