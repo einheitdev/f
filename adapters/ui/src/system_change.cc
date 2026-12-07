@@ -1,0 +1,793 @@
+/// @file system_change.cc
+/// @brief `system.yaml` through the change pipeline. See
+/// system_change.h.
+
+#include "adapters/fw/system_change.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <utility>
+
+#include "f/sysconfig/artifact.h"
+#include "f/sysconfig/edit.h"
+#include "f/sysconfig/net.h"
+#include "f/sysconfig/parse.h"
+#include "f/sysconfig/validate.h"
+
+namespace einheit::adapters::fw {
+namespace {
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+namespace sc = ::f::sysconfig;
+
+// The candidate keys f-confd's backend reads (f/confd/system_backend.h:
+// kConfigKey, kForceKey). Spelt here so this file needs no daemon
+// header; test_ui_system_change holds the two together.
+constexpr const char* kConfigKey = "system.config";
+constexpr const char* kForceKey = "system.force";
+
+auto ReadFile(const fs::path& p) -> std::string {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return {};
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+// Written beside the file and renamed over it: a reader never sees
+// half of one.
+auto WriteFile(const fs::path& p, const std::string& text) -> bool {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  const auto tmp = p.string() + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out << text;
+    if (!out) return false;
+  }
+  fs::rename(tmp, p, ec);
+  return !ec;
+}
+
+auto SafeName(const std::string& s) -> std::string {
+  std::string out;
+  for (const unsigned char c : s) {
+    out.push_back(std::isalnum(c) != 0 || c == '-' || c == '_' ? c : '_');
+  }
+  return out.empty() ? std::string("_") : out;
+}
+
+auto Str(const json& j, const char* key) -> std::string {
+  const auto it = j.find(key);
+  if (it == j.end()) return {};
+  if (it->is_string()) return it->get<std::string>();
+  if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+  return {};
+}
+
+auto Names(const json& op) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  std::set<std::string> seen;
+  const auto it = op.find("ifaces");
+  if (it != op.end() && it->is_array()) {
+    for (const auto& n : *it) {
+      if (n.is_string() && seen.insert(n.get<std::string>()).second) {
+        out.push_back(n.get<std::string>());
+      }
+    }
+  }
+  if (const auto one = Str(op, "iface"); !one.empty() &&
+                                         seen.insert(one).second) {
+    out.push_back(one);
+  }
+  return out;
+}
+
+auto Listed(const std::vector<std::string>& names) -> std::string {
+  std::string out;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i == 6) {
+      out += std::format(" and {} more", names.size() - i);
+      break;
+    }
+    out += (out.empty() ? "" : ", ") + names[i];
+  }
+  return out;
+}
+
+// Why `address` is not something an interface can be given, or empty.
+auto AddressRefusal(const std::string& address) -> std::string {
+  if (address == "dhcp" || address == "none") return {};
+  if (address.empty()) {
+    return "an address with its prefix length (10.0.0.1/24), dhcp, or "
+           "none";
+  }
+  if (address.find('/') == std::string::npos) {
+    return std::format(
+        "'{}' needs its prefix length, like {}/24: the box has to know "
+        "which network the address is on",
+        address, address);
+  }
+  if (!sc::ParseCidr4(address) && !sc::ParseCidr6(address)) {
+    return std::format("'{}' is not an IPv4 or IPv6 address with a prefix "
+                       "length",
+                       address);
+  }
+  return {};
+}
+
+}  // namespace
+
+auto ParseConfdReply(std::string_view body) -> json {
+  json out = json::object();
+  std::istringstream lines{std::string(body)};
+  for (std::string line; std::getline(lines, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+      line.pop_back();
+    }
+    if (line.find('=') == std::string::npos) continue;
+    // Several `key=value` on one line when every word is one; a value
+    // that is a phrase otherwise.
+    std::vector<std::string> words;
+    std::istringstream ws(line);
+    bool all = true;
+    for (std::string w; ws >> w;) {
+      all = all && w.find('=') != std::string::npos && w.front() != '=';
+      words.push_back(std::move(w));
+    }
+    if (all) {
+      for (const auto& w : words) {
+        const auto eq = w.find('=');
+        out[w.substr(0, eq)] = w.substr(eq + 1);
+      }
+    } else {
+      const auto eq = line.find('=');
+      out[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+  }
+  return out;
+}
+
+auto EditSystem(std::string_view document, const json& op,
+                const std::function<std::string(const std::string&)>& mac_of)
+    -> std::expected<SystemEdit, std::string> {
+  const auto what = Str(op, "op");
+  SystemEdit out;
+  out.document = std::string(document);
+  auto seed_of = [&mac_of](const std::string& iface) {
+    sc::InterfaceSeed seed;
+    if (mac_of) seed.mac = mac_of(iface);
+    return seed;
+  };
+  if (what == "address") {
+    const auto ifaces = Names(op);
+    // A form says how the port gets its address (`mode`) and, for
+    // static, which; a caller may also say `dhcp` or `none` outright.
+    const auto mode = Str(op, "mode");
+    const auto address = mode == "dhcp" || mode == "none"
+                             ? mode : Str(op, "address");
+    if (ifaces.empty()) return std::unexpected(std::string("which port?"));
+    if (const auto why = AddressRefusal(address); !why.empty()) {
+      return std::unexpected(why);
+    }
+    if (ifaces.size() > 1 && address != "dhcp" && address != "none") {
+      return std::unexpected(std::string(
+          "one address goes on one port: several ports can be set to "
+          "dhcp or to none together, not to the same address"));
+    }
+    for (const auto& iface : ifaces) {
+      auto edited = address == "none"
+                        ? sc::ClearInterfaceAddress(out.document, iface)
+                        : sc::SetInterfaceAddress(out.document, iface,
+                                                  address, seed_of(iface));
+      if (!edited) return std::unexpected(edited.error());
+      out.document = std::move(*edited);
+      out.cli.push_back(address == "none"
+                            ? "einheit-f no address " + iface
+                            : std::format("einheit-f set address {} {}",
+                                          iface, address));
+    }
+    out.ifaces = ifaces;
+    out.summary = address == "none"
+                      ? std::format("{}: no address", Listed(ifaces))
+                      : std::format("{}: address {}", Listed(ifaces),
+                                    address);
+    return out;
+  }
+  if (what == "zone") {
+    const auto ifaces = Names(op);
+    const auto zone = Str(op, "zone");
+    if (ifaces.empty()) return std::unexpected(std::string("which port?"));
+    for (const auto& iface : ifaces) {
+      auto edited = zone.empty()
+                        ? sc::ClearInterfaceZone(out.document, iface)
+                        : sc::SetInterfaceZone(out.document, iface, zone,
+                                               seed_of(iface));
+      if (!edited) return std::unexpected(edited.error());
+      out.document = std::move(*edited);
+      out.cli.push_back(
+          zone.empty() ? "einheit-f no interface zone " + iface
+                       : std::format("einheit-f set interface zone {} {}",
+                                     iface, zone));
+    }
+    out.ifaces = ifaces;
+    out.summary = zone.empty()
+                      ? std::format("{}: in no service zone", Listed(ifaces))
+                      : std::format("{}: service zone {}", Listed(ifaces),
+                                    zone);
+    return out;
+  }
+  if (what == "vlan") {
+    const auto name = Str(op, "name");
+    const auto parent = Str(op, "parent");
+    const auto id = Str(op, "id");
+    if (name.empty() || parent.empty()) {
+      return std::unexpected(std::string(
+          "a VLAN sub-interface needs a name and the port it rides on"));
+    }
+    if (id.empty() || id.size() > 4 ||
+        id.find_first_not_of("0123456789") != std::string::npos) {
+      return std::unexpected(std::string(
+          "a VLAN id is a number from 1 to 4094"));
+    }
+    auto edited = sc::SetVlan(out.document, name, parent, std::stoi(id));
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(*edited);
+    out.cli.push_back(std::format("einheit-f set vlan {} parent {} id {}",
+                                  name, parent, id));
+    out.ifaces = {name, parent};
+    out.summary = std::format("new VLAN sub-interface {}: vlan {} on {}",
+                              name, id, parent);
+    return out;
+  }
+  if (what == "new_zone") {
+    const auto name = Str(op, "name");
+    if (name.empty()) {
+      return std::unexpected(std::string("the zone needs a name"));
+    }
+    auto edited = sc::SetZone(out.document, name);
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(*edited);
+    out.cli.push_back("einheit-f set zone " + name);
+    out.summary = "new service zone " + name;
+    return out;
+  }
+  return std::unexpected(
+      std::string("what should be changed: an address, a zone or a VLAN?"));
+}
+
+auto CheckSystem(std::string_view document) -> json {
+  json diags = json::array();
+  int errors = 0, warnings = 0;
+  auto add = [&](const sc::Diagnostic& d) {
+    const bool error = d.severity == sc::Severity::kError;
+    (error ? errors : warnings)++;
+    diags.push_back({{"code", d.code},
+                     {"severity", error ? "error" : "warning"},
+                     {"message", d.message},
+                     {"hint", d.hint},
+                     {"line", d.span.line}});
+  };
+  const auto parsed = sc::ParseSystemConfigString(document);
+  if (!parsed) {
+    for (const auto& d : parsed.error().diagnostics) add(d);
+    if (errors == 0) {
+      ++errors;
+      diags.push_back({{"code", ""},
+                       {"severity", "error"},
+                       {"message", "the configuration does not parse"},
+                       {"hint", ""},
+                       {"line", 0}});
+    }
+    return {{"ok", false}, {"parses", false}, {"diagnostics", diags},
+            {"errors", errors}, {"warnings", warnings}};
+  }
+  for (const auto& d : sc::Validate(*parsed).diagnostics) add(d);
+  return {{"ok", errors == 0}, {"parses", true}, {"diagnostics", diags},
+          {"errors", errors}, {"warnings", warnings}};
+}
+
+SystemChanges::SystemChanges(SystemFiles files, SystemDeps deps)
+    : files_(std::move(files)), deps_(std::move(deps)) {}
+
+auto SystemChanges::UserDir(const std::string& user) const -> std::string {
+  return (fs::path(files_.state_dir) / "system" / SafeName(user)).string();
+}
+
+auto SystemChanges::HasCandidate(const std::string& user) const -> bool {
+  std::error_code ec;
+  return fs::exists(fs::path(UserDir(user)) / "system.yaml", ec);
+}
+
+auto SystemChanges::LiveText() const -> std::string {
+  return ReadFile(files_.config_path);
+}
+
+auto SystemChanges::Unwritable() const -> std::string {
+  std::error_code ec;
+  if (!fs::exists(files_.config_path, ec)) {
+    return std::format(
+        "This box has no system configuration at {}, so there is nothing "
+        "to change here. `f-sysconf` or the installer writes the first "
+        "one.",
+        files_.config_path);
+  }
+  const auto dir = fs::path(files_.config_path).parent_path();
+  if (::access(files_.config_path.c_str(), W_OK) != 0 ||
+      ::access(dir.c_str(), W_OK) != 0) {
+    return std::format(
+        "The dashboard may not write {}: f-confd applies the file a "
+        "client has written and has no verb that takes the text, and "
+        "this service does not run as a user that may write it. The "
+        "interfaces are shown as they are; change them with einheit-f.",
+        files_.config_path);
+  }
+  return {};
+}
+
+auto SystemChanges::Text(const std::string& user) const -> std::string {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (HasCandidate(user)) {
+    return ReadFile(fs::path(UserDir(user)) / "system.yaml");
+  }
+  return LiveText();
+}
+
+auto SystemChanges::Candidate(const std::string& user) const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  json out = {{"exists", false}, {"dirty", false}, {"stale", false},
+              {"edits", json::array()}, {"edit_count", 0}};
+  if (!HasCandidate(user)) return out;
+  const auto dir = fs::path(UserDir(user));
+  const auto live = LiveText();
+  const auto text = ReadFile(dir / "system.yaml");
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+  out["exists"] = true;
+  out["dirty"] = text != live;
+  out["stale"] = ReadFile(dir / "base.sha") != Sha256Hex(live);
+  out["edit_count"] = edits.size();
+  out["edits"] = std::move(edits);
+  return out;
+}
+
+auto SystemChanges::Edit(const Who& who, const json& op)
+    -> std::expected<SystemEdit, std::string> {
+  if (!MayChange(who.role)) {
+    return std::unexpected(
+        std::string("your role may look and may not change anything"));
+  }
+  if (const auto why = Unwritable(); !why.empty()) {
+    return std::unexpected(why);
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto dir = fs::path(UserDir(who.user));
+  const auto live = LiveText();
+  const bool had = HasCandidate(who.user);
+  const auto text = had ? ReadFile(dir / "system.yaml") : live;
+  auto edit = EditSystem(text, op, deps_.mac_of);
+  if (!edit) return std::unexpected(edit.error());
+  if (edit->document == text) {
+    return std::unexpected(std::string(
+        "the configuration already says that: nothing to change"));
+  }
+  auto edits = had ? json::parse(ReadFile(dir / "edits.json"), nullptr, false)
+                   : json::array();
+  if (!edits.is_array()) edits = json::array();
+  edits.push_back({{"what", edit->summary},
+                   {"cli", edit->cli},
+                   {"ifaces", edit->ifaces}});
+  if (!WriteFile(dir / "system.yaml", edit->document) ||
+      !WriteFile(dir / "edits.json", edits.dump()) ||
+      (!had && !WriteFile(dir / "base.sha", Sha256Hex(live)))) {
+    return std::unexpected(std::format(
+        "the candidate could not be saved under {}", files_.state_dir));
+  }
+  return edit;
+}
+
+auto SystemChanges::Discard(const Who& who)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) {
+    return std::unexpected(
+        std::string("your role may look and may not change anything"));
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  std::error_code ec;
+  fs::remove_all(UserDir(who.user), ec);
+  return {};
+}
+
+auto SystemChanges::Review(const Who& who) const -> json {
+  const auto cand = Candidate(who.user);
+  const auto text = Text(who.user);
+  const auto live = LiveText();
+  json rows = json::array();
+  int added = 0, removed = 0;
+  for (const auto& r : DiffLines(live, text)) {
+    if (r.kind == "add") ++added;
+    if (r.kind == "del") ++removed;
+    rows.push_back(
+        {{"kind", r.kind}, {"a", r.a}, {"b", r.b}, {"text", r.text}});
+  }
+  MarkMoves(&rows);
+  const auto check = CheckSystem(text);
+  std::set<std::string> ifaces;
+  for (const auto& e : cand["edits"]) {
+    for (const auto& i : e.value("ifaces", json::array())) {
+      if (i.is_string()) ifaces.insert(i.get<std::string>());
+    }
+  }
+  std::string why;
+  const auto unwritable = Unwritable();
+  if (!MayChange(who.role)) {
+    why = "your role may look and may not change anything";
+  } else if (!unwritable.empty()) {
+    why = unwritable;
+  } else if (!cand.value("dirty", false)) {
+    why = "your candidate is the configuration as it runs: there is "
+          "nothing to apply";
+  } else if (cand.value("stale", false)) {
+    why = "the configuration on the box changed after you started (the "
+          "CLI, or somebody else's apply). Discard the candidate and make "
+          "the change again on what runs now";
+  } else if (!check.value("ok", false)) {
+    why = std::format("the validator refuses it ({} problem(s))",
+                      check.value("errors", 0));
+  }
+  return {{"candidate", cand},
+          {"diff",
+           {{"rows", std::move(rows)},
+            {"added", added},
+            {"removed", removed},
+            {"same", added == 0 && removed == 0}}},
+          {"check", check},
+          {"can_apply", why.empty()},
+          {"why_not", why},
+          {"ifaces", ifaces}};
+}
+
+auto SystemChanges::StatusLocked() const -> json {
+  json out = {{"up", false}, {"error", ""}, {"pending", false},
+              {"seconds_remaining", 0}, {"commit", ""},
+              {"rollback_to", ""}, {"commits", 0}};
+  if (!deps_.confd) {
+    out["error"] = "f-confd is not configured";
+    return out;
+  }
+  const auto got = deps_.confd(Who{}, "show_status", {}, "");
+  if (!got.reached || !got.ok) {
+    out["error"] = got.error.empty() ? "f-confd is not answering"
+                                     : got.error;
+    return out;
+  }
+  const auto kv = ParseConfdReply(got.data);
+  auto number = [&kv](const char* key) -> int64_t {
+    const auto s = kv.value(key, std::string());
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos ||
+        s.size() > 12) {
+      return 0;
+    }
+    return std::stoll(s);
+  };
+  out["up"] = true;
+  out["pending"] = kv.value("confirm_pending", std::string()) == "yes";
+  out["seconds_remaining"] = number("confirm_seconds_remaining");
+  out["commit"] = kv.value("confirm_commit", std::string());
+  out["rollback_to"] = kv.value("confirm_rollback_to", std::string());
+  out["commits"] = number("commits");
+  out["lock_holder"] = kv.value("lock_holder", std::string());
+  return out;
+}
+
+auto SystemChanges::Status() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  return StatusLocked();
+}
+
+auto SystemChanges::LoadPending() const -> json {
+  auto j = json::parse(
+      ReadFile(fs::path(files_.state_dir) / "system" / "pending.json"),
+      nullptr, false);
+  return j.is_object() ? j : json(nullptr);
+}
+
+auto SystemChanges::Pending() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto record = LoadPending();
+  const auto status = StatusLocked();
+  const auto now = deps_.now_s ? deps_.now_s() : 0;
+  if (status.value("up", false)) {
+    if (!status.value("pending", false)) return nullptr;
+    if (!record.is_object()) {
+      // Armed elsewhere: `einheit-f apply system confirmed`.
+      record = {{"foreign", true},
+                {"user", "somebody (with einheit-f)"},
+                {"summary",
+                 "a system configuration applied with einheit-f apply "
+                 "system confirmed"},
+                {"commit", status.value("commit", "")}};
+    }
+    record["left_s"] = status.value("seconds_remaining", int64_t{0});
+    record["confd_up"] = true;
+    return record;
+  }
+  // The daemon is not answering: what was recorded still stands, and
+  // the page says the countdown is the record's, not the daemon's.
+  if (!record.is_object()) return nullptr;
+  record["left_s"] =
+      std::max<int64_t>(0, record.value("deadline_s", int64_t{0}) - now);
+  record["confd_up"] = false;
+  return record;
+}
+
+auto SystemChanges::End(const json& pending, const std::string& state,
+                        const std::string& by, const std::string& note)
+    -> void {
+  std::error_code ec;
+  const auto dir = fs::path(files_.state_dir) / "system";
+  fs::remove(dir / "pending.json", ec);
+  json last = pending.is_object() ? pending : json::object();
+  last.erase("diff");
+  last["state"] = state;
+  last["ended_by"] = by;
+  last["ended_s"] = deps_.now_s ? deps_.now_s() : 0;
+  last["note"] = note;
+  WriteFile(dir / "last.json", last.dump());
+}
+
+auto SystemChanges::Last() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto j = json::parse(
+      ReadFile(fs::path(files_.state_dir) / "system" / "last.json"), nullptr,
+      false);
+  return j.is_object() ? j : json(nullptr);
+}
+
+auto SystemChanges::Apply(const Who& who, int minutes,
+                          const std::string& busy)
+    -> std::expected<json, std::string> {
+  if (!MayChange(who.role)) {
+    return std::unexpected(
+        std::string("your role may look and may not change anything"));
+  }
+  if (minutes < 1 || minutes > 1440) {
+    return std::unexpected(
+        std::string("the confirm window is 1 to 1440 minutes"));
+  }
+  if (const auto why = Unwritable(); !why.empty()) {
+    return std::unexpected(why);
+  }
+  if (!busy.empty()) return std::unexpected(busy);
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto status = StatusLocked();
+  if (!status.value("up", false)) {
+    return std::unexpected(std::format(
+        "f-confd is not answering ({}). The countdown and the revert are "
+        "its: without it a change that cuts you off would stay, so "
+        "nothing is applied. Start it (systemctl start f-confd).",
+        status.value("error", "")));
+  }
+  if (status.value("pending", false)) {
+    return std::unexpected(std::string(
+        "a system change is live and unconfirmed. Confirm it or revert "
+        "it first"));
+  }
+  if (!HasCandidate(who.user)) {
+    return std::unexpected(std::string("you have no candidate to apply"));
+  }
+  const auto dir = fs::path(UserDir(who.user));
+  const auto live = LiveText();
+  const auto text = ReadFile(dir / "system.yaml");
+  if (text == live) {
+    return std::unexpected(std::string(
+        "your candidate is the configuration as it runs: nothing to "
+        "apply"));
+  }
+  if (ReadFile(dir / "base.sha") != Sha256Hex(live)) {
+    return std::unexpected(std::string(
+        "the configuration on the box changed after you started. Discard "
+        "the candidate and make the change again on what runs now"));
+  }
+  const auto check = CheckSystem(text);
+  if (!check.value("ok", false)) {
+    std::string first;
+    for (const auto& d : check["diagnostics"]) {
+      if (d.value("severity", "") == "error") {
+        first = d.value("message", "");
+        break;
+      }
+    }
+    return std::unexpected("the validator refuses it: " + first);
+  }
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+
+  // f-confd applies the file it finds: the candidate becomes the file,
+  // and is taken back if the daemon refuses it.
+  const auto installed = sc::InstallArtifact(files_.config_path, text);
+  if (!installed) {
+    return std::unexpected(std::format("{} could not be written: {}",
+                                       files_.config_path,
+                                       installed.error()));
+  }
+  std::string session;
+  auto undo = [&](const std::string& why) {
+    (void)sc::InstallArtifact(files_.config_path, live);
+    if (!session.empty()) {
+      (void)deps_.confd(who, "rollback", {"candidate"}, session);
+    }
+    return std::unexpected(why);
+  };
+  const auto opened = deps_.confd(who, "configure", {}, "");
+  if (!opened.reached || !opened.ok) {
+    return undo("f-confd did not open a candidate: " + opened.error +
+                ". Nothing was applied");
+  }
+  session = opened.data;
+  for (const auto& [key, value] :
+       {std::pair<std::string, std::string>{kConfigKey,
+                                            sc::BodyDigest(text)},
+        std::pair<std::string, std::string>{kForceKey,
+                                            "false"}}) {
+    const auto set = deps_.confd(who, "set", {key, value}, session);
+    if (!set.reached || !set.ok) {
+      return undo("f-confd refused the candidate: " + set.error +
+                  ". Nothing was applied");
+    }
+  }
+  const auto committed = deps_.confd(
+      who, "commit_confirmed", {std::to_string(minutes)}, session);
+  if (!committed.reached || !committed.ok) {
+    return undo("f-confd refused the apply: " + committed.error +
+                ". The configuration that was running is back in place");
+  }
+  session.clear();
+  const auto reply = ParseConfdReply(committed.data);
+  const auto now = deps_.now_s ? deps_.now_s() : 0;
+  std::string summary;
+  json ifaces = json::array();
+  std::set<std::string> seen;
+  for (const auto& e : edits) {
+    summary += (summary.empty() ? "" : "; ") + e.value("what", "");
+    for (const auto& i : e.value("ifaces", json::array())) {
+      if (i.is_string() && seen.insert(i.get<std::string>()).second) {
+        ifaces.push_back(i);
+      }
+    }
+  }
+  json rows = json::array();
+  int added = 0, removed = 0;
+  for (const auto& r : DiffLines(live, text)) {
+    if (r.kind == "add") ++added;
+    if (r.kind == "del") ++removed;
+    rows.push_back(
+        {{"kind", r.kind}, {"a", r.a}, {"b", r.b}, {"text", r.text}});
+  }
+  MarkMoves(&rows);
+  json pending = {
+      {"id", std::format("s{}", now)},
+      {"user", who.user},
+      {"role", who.role},
+      {"from", who.from},
+      {"summary", summary},
+      {"edits", edits},
+      {"ifaces", ifaces},
+      {"diff",
+       {{"rows", std::move(rows)}, {"added", added}, {"removed", removed},
+        {"same", false}}},
+      {"applied_s", now},
+      {"window_s", minutes * 60},
+      {"deadline_s", now + minutes * 60},
+      {"commit", reply.value("commit_id", std::string())},
+      {"before_sha", Sha256Hex(live)},
+      {"after_sha", Sha256Hex(text)},
+  };
+  WriteFile(fs::path(files_.state_dir) / "system" / "pending.json",
+            pending.dump());
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  if (deps_.log) {
+    deps_.log(std::format(
+        "ui system change: applied by '{}' from {}, reverts in {} min "
+        "unless confirmed: {}",
+        who.user, who.from.empty() ? "?" : who.from, minutes, summary));
+  }
+  return pending;
+}
+
+auto SystemChanges::Confirm(const Who& who)
+    -> std::expected<json, std::string> {
+  if (!MayChange(who.role)) {
+    return std::unexpected(
+        std::string("your role may look and may not change anything"));
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto got = deps_.confd(who, "confirm", {}, "");
+  if (!got.reached) {
+    return std::unexpected("f-confd is not answering: " + got.error +
+                           ". The change is not confirmed");
+  }
+  if (!got.ok) {
+    return std::unexpected("f-confd did not confirm: " + got.error);
+  }
+  auto pending = LoadPending();
+  if (!pending.is_object()) pending = json::object();
+  End(pending, "confirmed", who.user, "");
+  pending["state"] = "confirmed";
+  return pending;
+}
+
+auto SystemChanges::Revert(const Who& who)
+    -> std::expected<json, std::string> {
+  if (!MayChange(who.role)) {
+    return std::unexpected(
+        std::string("your role may look and may not change anything"));
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto status = StatusLocked();
+  if (!status.value("up", false)) {
+    return std::unexpected(std::format(
+        "f-confd is not answering ({}), so nothing was reverted from "
+        "here. Its own timer still reverts the change when the window "
+        "ends.",
+        status.value("error", "")));
+  }
+  if (!status.value("pending", false)) {
+    return std::unexpected(
+        std::string("no system change is waiting to be confirmed"));
+  }
+  const auto got = deps_.confd(who, "rollback_previous", {}, "");
+  if (!got.reached || !got.ok) {
+    // The first revision f-confd ever recorded has nothing before it
+    // in its history; only its own timer can take that one back.
+    const auto left = status.value("seconds_remaining", int64_t{0});
+    return std::unexpected(std::format(
+        "f-confd could not revert now: {}. The window still runs: it "
+        "puts the previous configuration back by itself in {}:{:02} "
+        "unless the change is confirmed.",
+        got.error, left / 60, left % 60));
+  }
+  auto pending = LoadPending();
+  if (!pending.is_object()) pending = json::object();
+  End(pending, "reverted", who.user, "");
+  pending["state"] = "reverted";
+  return pending;
+}
+
+auto SystemChanges::Tick() -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto pending = LoadPending();
+  if (!pending.is_object()) return nullptr;
+  const auto status = StatusLocked();
+  if (!status.value("up", false) || status.value("pending", false)) {
+    return nullptr;
+  }
+  // The window is closed and nobody here closed it.
+  const bool kept =
+      Sha256Hex(LiveText()) == pending.value("after_sha", std::string());
+  const auto summary = pending.value("summary", std::string());
+  if (kept) {
+    End(pending, "confirmed", "einheit-f",
+        "confirmed outside the dashboard");
+    return {{"action", "network confirmed"},
+            {"summary", summary + " (confirmed with einheit-f)"},
+            {"who", "einheit-f"}};
+  }
+  End(pending, "expired", "f-confd",
+      "not confirmed in time: f-confd put the previous configuration "
+      "back");
+  return {{"action", "network expired"},
+          {"summary", summary + " (not confirmed: reverted by f-confd)"},
+          {"who", "f-confd"}};
+}
+
+}  // namespace einheit::adapters::fw

@@ -94,6 +94,13 @@ if(Python3_FOUND)
             ${F_UI_SOURCE_DIR}/templates)
 endif()
 
+# The system pipeline spells f-confd's two candidate keys itself, so
+# that the views need no daemon header; its test holds them against
+# the daemon's own.
+if(TARGET test_ui_system_change)
+  target_link_libraries(test_ui_system_change PRIVATE libf-confd)
+endif()
+
 # The page test renders the real .inja files, so it needs the template
 # engine and the directory the adapter ships. A view model that keeps
 # the four kinds of empty apart and a template that draws all four as
