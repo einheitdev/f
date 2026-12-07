@@ -153,6 +153,14 @@
         });
       });
     }
+    // "New table" where a learned table says it cannot be filled by hand.
+    $$('[data-new-table]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        declare(null, kinds, names).then(function (done) {
+          if (done) location.href = done.next;
+        });
+      });
+    });
     if ($('#table-edit')) {
       $('#table-edit').addEventListener('click', function () {
         declare(parse(box.dataset.decl, {}), kinds, []).then(function (done) {
@@ -186,6 +194,98 @@
   // ---- entries ------------------------------------------------------------
 
   var RESULT = 'einheit:tables:result';
+  var AGAIN = 'einheit:tables:again';
+
+  // One line of the page's own verdict on what is typed: the server's
+  // words (ParseEntries), so the field and the write never disagree.
+  function check(table, text) {
+    return window.Console.postJson('/policy/tables/check', {
+      table: table, text: text,
+    });
+  }
+
+  // The single-entry field: type, Enter. It says what it will add, or
+  // why what is typed is not an entry, as it is typed.
+  function initAddOne(table) {
+    var form = $('#entry-add');
+    if (!form) return;
+    var input = $('#entry-one'), note = $('#entry-one-note');
+    var words = note.dataset.words;
+    var rest = note.innerHTML;
+    var timer = null, seq = 0;
+    function say(text, state) {
+      note.textContent = text;
+      note.dataset.state = state || '';
+      if (state === 'bad') {
+        input.setAttribute('aria-invalid', 'true');
+      } else {
+        input.removeAttribute('aria-invalid');
+      }
+    }
+    function judge() {
+      var text = input.value.trim();
+      var mine = ++seq;
+      if (!text) {
+        note.innerHTML = rest;
+        note.dataset.state = '';
+        input.removeAttribute('aria-invalid');
+        return Promise.resolve(null);
+      }
+      return check(table, text).then(function (j) {
+        if (mine !== seq) return null;
+        if (!j.ok) { say(j.error || 'It could not be checked.', 'bad'); return null; }
+        if (j.refused.length) {
+          say('"' + j.refused[0].text + '" is ' + j.refused[0].why +
+              '. This table holds ' + words + '.', 'bad');
+          return null;
+        }
+        if (!j.accepted.length) return null;
+        say('Enter adds ' + j.accepted.join(', ') + ' to ' + table +
+            ' at once.', 'good');
+        return j.accepted;
+      });
+    }
+    input.addEventListener('input', function () {
+      clearTimeout(timer);
+      timer = setTimeout(judge, 180);
+    });
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      clearTimeout(timer);
+      if (!input.value.trim()) {
+        say('Type ' + words + ' first.', 'bad');
+        input.focus();
+        return;
+      }
+      judge().then(function (accepted) {
+        if (!accepted) { input.focus(); return; }
+        write('add', table, accepted.join('\n'), false, true);
+      });
+    });
+    var again = null;
+    try {
+      again = sessionStorage.getItem(AGAIN);
+      sessionStorage.removeItem(AGAIN);
+    } catch (e) { again = null; }
+    if (again === table || form.dataset.focus === 'true') input.focus();
+  }
+
+  // A file of entries is read here, in the page, and shown in the
+  // paste dialog before anything is sent.
+  function initFile(openDialog) {
+    var pick = $('#entries-file');
+    if (!pick) return;
+    pick.addEventListener('change', function () {
+      var file = pick.files && pick.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        pick.value = '';
+        openDialog('add', String(reader.result), file.name);
+      };
+      reader.readAsText(file);
+    });
+  }
 
   // What the last write did, said on the page it reloads into.
   function showResult() {
@@ -232,12 +332,18 @@
     return text;
   }
 
-  function write(op, table, text, force) {
+  function write(op, table, text, force, again) {
     var err = $('#entries-bar').parentNode.querySelector('[data-error]');
     if (err) err.hidden = true;
     return window.Console.postJson('/policy/tables/entries', {
       op: op, table: table, text: text || '', force: force ? 'true' : '',
     }).then(function (j) {
+      if (j.ok && again) {
+        // The next entry is typed where the last one was.
+        try { sessionStorage.setItem(AGAIN, table); } catch (e) {
+          /* the field is one click away */
+        }
+      }
       if (!j.ok) {
         var why = j.error || 'It did not work.';
         (j.refused || []).slice(0, 8).forEach(function (r) {
@@ -262,43 +368,85 @@
     var bar = $('#entries-bar');
     if (!bar) return;
     var table = bar.dataset.table, kind = bar.dataset.kind;
+    var words = bar.dataset.words || ('an entry of kind ' + kind);
+
+    // The paste box, for adding a list or replacing the table with
+    // one. `text` is what it starts with (a file's content), `from`
+    // the file's name.
+    function paste(op, text, from) {
+      var timer = null, seq = 0;
+      var asked = window.Console.ask({
+        title: (op === 'add' ? 'Add entries to ' : 'Replace all of ') +
+               table,
+        text: (from ? 'From ' + from + '. ' : '') + (op === 'add'
+            ? 'One entry per line: ' + words + '. Lines that are not ' +
+              'entries are left out and listed afterwards.'
+            : 'The table will hold exactly these entries and no ' +
+              'others, one per line: ' + words + '. If one line is ' +
+              'not an entry, nothing is replaced.'),
+        effect: IMMEDIATE,
+        kind: 'immediate',
+        wide: true,
+        ok: op === 'add' ? 'Add now' : 'Replace now',
+        fields: [{
+          name: 'text', label: 'Entries', type: 'textarea', file: true,
+          value: text || '',
+          placeholder: bar.dataset.example
+              ? bar.dataset.example + '\n# a comment' : '',
+          hint: 'Paste a list, or fill it from a file. # starts a ' +
+                'comment.',
+          validate: function (v) {
+            return op === 'add' && !v.trim() ? 'Nothing to add.' : '';
+          },
+        }].concat(op === 'replace' ? [{
+          name: 'force', type: 'checkbox',
+          label: 'Replace even if that removes most of the table',
+          hint: 'fd refuses a replacement that looks like a mistake ' +
+                '(far fewer entries than before) unless told so.',
+        }] : []),
+        // Counted as it is pasted, in the write's own words.
+        onInput: function (values, dlg) {
+          clearTimeout(timer);
+          timer = setTimeout(function () {
+            var mine = ++seq;
+            var note = dlg.querySelector('.c-dialog-note');
+            if (!values.text.trim() || !note) return;
+            check(table, values.text).then(function (j) {
+              if (mine !== seq || !j.ok || !doc.contains(note)) return;
+              var n = j.accepted.length, r = j.refused.length;
+              note.textContent = n + ' entr' + (n === 1 ? 'y' : 'ies') +
+                  (r ? ', ' + r + ' line' + (r === 1 ? '' : 's') +
+                       ' that ' + (r === 1 ? 'is' : 'are') +
+                       ' not: line ' + j.refused[0].line + ' "' +
+                       j.refused[0].text + '" is ' + j.refused[0].why
+                     : ', every line is one');
+              note.dataset.state = r ? 'bad' : '';
+            });
+          }, 200);
+        },
+      });
+      // A file's lines are counted as soon as they are shown.
+      var area = doc.querySelector('dialog[open] textarea');
+      if (text && area) {
+        area.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      asked.then(function (got) {
+        if (got) write(op, table, got.text, got.force === 'true');
+      });
+    }
+    initAddOne(table);
+    initFile(paste);
     showResult();
     doc.addEventListener('click', function (e) {
       var b = e.target.closest('[data-entries]');
       if (!b) return;
       var op = b.dataset.entries;
+      if (op === 'file') {
+        $('#entries-file').click();
+        return;
+      }
       if (op === 'add' || op === 'replace') {
-        window.Console.ask({
-          title: (op === 'add' ? 'Add entries to ' : 'Replace all of ') +
-                 table,
-          text: op === 'add'
-              ? 'One ' + kind + ' entry per line. Lines that are not ' +
-                'entries are left out and listed afterwards.'
-              : 'The table will hold exactly these ' + kind + ' entries ' +
-                'and no others. If one line is not an entry, nothing is ' +
-                'replaced.',
-          effect: IMMEDIATE,
-          kind: 'immediate',
-          wide: true,
-          ok: op === 'add' ? 'Add now' : 'Replace now',
-          fields: [{
-            name: 'text', label: 'Entries', type: 'textarea', file: true,
-            placeholder: kind.indexOf('cidr') === 0
-                ? '203.0.113.0/24\n198.51.100.7' : '',
-            hint: 'Paste a list, or fill it from a file. # starts a ' +
-                  'comment.',
-            validate: function (v) {
-              return op === 'add' && !v.trim() ? 'Nothing to add.' : '';
-            },
-          }].concat(op === 'replace' ? [{
-            name: 'force', type: 'checkbox',
-            label: 'Replace even if that removes most of the table',
-            hint: 'fd refuses a replacement that looks like a mistake ' +
-                  '(far fewer entries than before) unless told so.',
-          }] : []),
-        }).then(function (got) {
-          if (got) write(op, table, got.text, got.force === 'true');
-        });
+        paste(op, '', '');
         return;
       }
       if (op === 'reload') {

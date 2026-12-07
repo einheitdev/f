@@ -37,6 +37,11 @@ struct FwUiConfig {
   std::string policy_state_dir = "/var/lib/f/policy";
   /// The compiler, for `fwl check` and `fwl test` on a candidate.
   std::string fwl_path = "/usr/bin/fwl";
+  /// f-confd's control socket: the system configuration is applied,
+  /// counted down and reverted there.
+  std::string confd_socket = "ipc:///run/f/confd.sock";
+  /// The system configuration Network, Interfaces reads and edits.
+  std::string system_config = "/etc/f/system.yaml";
 };
 
 /// Create the f firewall UI adapter.

@@ -17,7 +17,9 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/console.h"
+#include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
+#include "adapters/fw/policy_zones.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
@@ -676,12 +678,18 @@ auto RulesPage(bool may_change, bool dirty) -> json {
     z["observable"] = obs.editable;
     z["drop_events"] = obs.drop_events;
     z["stats"] = obs.stats;
+    z["ports"] = "eth0";
+    z["ports_all"] = "eth0";
+    z["counts"] = true;
+    z["dropped"] = "12";
+    z["dropping"] = true;
     for (auto& row : z["rows"]) {
       const auto& r = row["rule"];
       const bool editable = row.value("editable", false);
       row["hits"] = row.value("counter", "").empty() ? "" : "62,630";
       row["c_proto"] = editable ? r.value("proto", "any") : "";
       row["c_src"] = editable ? r.value("src", "any") : "";
+      row["c_dst"] = editable ? r.value("dst", "any") : "";
       row["c_port"] = editable ? ":" + r.value("ports", "") : "";
       row["c_limit"] = "";
       row["rule_json"] = r.dump();
@@ -691,6 +699,9 @@ auto RulesPage(bool may_change, bool dirty) -> json {
   data["other_blocks"] =
       json::array({{{"line", 44}, {"header", "@tc_ingress(guests)"}}});
   data["zone"] = "wan";
+  data["zones_json"] =
+      R"([{"value":"wan","label":"wan","sub":"eth0","count":"6 rules"}])";
+  data["zone_count"] = 1;
   data["tables"] = json::array({"banned"});
   data["kinds_json"] = "[]";
   data["select"] = "";
@@ -705,7 +716,12 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   for (const char* want :
        {"id=\"rules-table\" data-keys", "id=\"rule-form\"",
         "data-zone=\"wan\"", "name=\"action\"", "name=\"ports\"",
-        "name=\"src_kind\"", "<option value=\"banned\">banned</option>",
+        "name=\"src_kind\"", "name=\"dst_kind\"", "name=\"dst_table\"",
+        // The zone is chosen from a picker and a side list that says
+        // what each zone holds and drops, not from a row of tabs.
+        "id=\"zone-picker\" data-picker", "id=\"zones-filter\"",
+        "data-go=\"/policy/rules?zone={value}\"", ">&#8722;12/s<",
+        "<th>Destination</th>",
         "id=\"rule-preview\"", "candidate: 2 edits, not applied",
         "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
         // A row the form holds carries its values; one it does not is
@@ -776,6 +792,11 @@ auto TablesPage(bool may_change, bool learned) -> json {
                 {"entries", "2"}, {"reads", 1}, {"writes", is_learned ? 1 : 0},
                 {"state", "loaded"}, {"state_text", "loaded"},
                 {"loaded", true}, {"last", "loaded at 19:20"},
+                {"source", "/etc/f/t.txt"},
+                {"action", is_learned ? "Entries" : "Add entries"},
+                {"action_href",
+                 std::string("/policy/tables?table=") + name +
+                     (is_learned ? "#entries" : "&do=add")},
                 {"selected", selected}};
   };
   data["tables"] = json::array({row("banned", true, learned),
@@ -805,7 +826,15 @@ auto TablesPage(bool may_change, bool learned) -> json {
   sel["can_forget"] = may_change && learned;
   sel["can_reload"] = may_change && !learned;
   sel["can_declare"] = may_change;
-  sel["why_no_write"] = "";
+  sel["why_no_write"] =
+      may_change ? (learned ? "Rules fill this table (remember)." : "")
+                 : "Your role may look at the entries and may not change "
+                   "them.";
+  sel["step"] = may_change && learned ? "new" : "";
+  sel["writable_body"] = "{}";
+  sel["example"] = "203.0.113.7";
+  sel["entry_words"] = "one IPv4 address, like 203.0.113.7";
+  sel["focus_add"] = false;
   data["sel"] = sel;
   return data;
 }
@@ -819,6 +848,15 @@ TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
         "Policy change: candidate, review, apply, confirm.",
         "data-entries=\"add\"", "data-entries=\"replace\"",
         "data-entries=\"reload\"", "data-entries=\"remove\"",
+        // One entry is typed and added; a list is pasted or picked.
+        "id=\"entry-one\"", "placeholder=\"203.0.113.7\"",
+        "id=\"entry-one-add\"", "data-entries=\"file\"",
+        "id=\"entries-file\"",
+        "einheit-f table add blocked 203.0.113.7",
+        // Every row says what can be done with its entries.
+        "data-table-action href=\"/policy/tables?table=blocked&amp;do=add\"",
+        "data-table-action href=\"/policy/tables?table=banned#entries\"",
+        ">Add entries</a>", ">Entries</a>",
         ">immediate<", "href=\"/policy/rules?zone=wan&amp;select=3\"",
         "wan rule 3", "name=\"q\""}) {
     EXPECT_TRUE(Has(fed, want)) << want;
@@ -835,6 +873,46 @@ TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
   EXPECT_TRUE(Has(learned, "<th class=\"c-right\">Time left</th>"));
   EXPECT_TRUE(Has(learned, ">8m<"));
   EXPECT_FALSE(Has(learned, "data-entries=\"add\""));
+  EXPECT_FALSE(Has(learned, "id=\"entry-one\""));
+  // It says why nothing can be added, and offers the step there is.
+  EXPECT_TRUE(Has(learned, "id=\"entries-why\" data-step=\"new\""));
+  EXPECT_TRUE(Has(learned, "Rules fill this table (remember)."));
+  EXPECT_TRUE(Has(learned, "data-new-table>New table</button>"));
+}
+
+TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
+  const auto eng = ConsoleEngine();
+  // Only in the candidate: review and apply, on the row and in the
+  // panel.
+  auto data = TablesPage(true, false);
+  data["tables"][1]["action"] = "Review and apply";
+  data["tables"][1]["action_href"] = "/policy/review";
+  data["sel"]["can_write"] = false;
+  data["sel"]["can_reload"] = false;
+  data["sel"]["loaded"] = false;
+  data["sel"]["step"] = "review";
+  data["sel"]["why_no_write"] = "This table is in your candidate and not "
+                                "on the box yet.";
+  const auto fresh = RenderWith(eng, "fw/tables", data);
+  EXPECT_TRUE(Has(fresh, "data-table-action href=\"/policy/review\""));
+  EXPECT_TRUE(Has(fresh, "id=\"entries-step\" href=\"/policy/review\""));
+  EXPECT_TRUE(Has(fresh, "Review and apply</a>"));
+  EXPECT_TRUE(Has(fresh, "not on the box yet"));
+  EXPECT_FALSE(Has(fresh, "id=\"entry-one\""));
+
+  // Fed from a file: one button declares it writable, in the candidate.
+  data = TablesPage(true, false);
+  data["sel"]["can_write"] = false;
+  data["sel"]["step"] = "writable";
+  data["sel"]["why_no_write"] = "fd fills this table from /etc/f/t.txt.";
+  data["sel"]["writable_body"] = R"({"op":"replace","writable":"true"})";
+  const auto fed = RenderWith(eng, "fw/tables", data);
+  EXPECT_TRUE(Has(fed, "data-post=\"/policy/tables/declare\""));
+  EXPECT_TRUE(Has(fed, "Make it writable</button>"));
+  EXPECT_TRUE(Has(fed, "&quot;writable&quot;:&quot;true&quot;"));
+  EXPECT_TRUE(Has(fed, "data-confirm=\"Make blocked writable?\""));
+  // It can still be re-read from its file.
+  EXPECT_TRUE(Has(fed, "data-entries=\"reload\""));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
@@ -844,9 +922,10 @@ TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
   EXPECT_TRUE(Has(html, "10.9.0.66"));
   for (const char* gone :
        {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
-        "data-entries="}) {
+        "data-entries=", "id=\"entry-one\"", "id=\"entries-step\""}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
+  EXPECT_TRUE(Has(html, "Your role may look at the entries"));
 }
 
 // A review as the route assembles it from PolicyChanges::Review.
@@ -1131,6 +1210,245 @@ TEST(AuthPages, TheSetupPageSaysHowToMakeTheFirstAccount) {
            {"command", "sudo einheit-f set ui user <name> role admin"}});
   EXPECT_TRUE(Has(broken, "The account file cannot be read"));
   EXPECT_TRUE(Has(broken, "line 3: not name:role:hash"));
+}
+
+// Network, Interfaces as the route assembles it (InterfacesData).
+auto InterfacesPage(bool may_change, const std::string& selected) -> json {
+  InterfacesInput in;
+  KernelIface wan{.name = "eth0", .mac = "02:00:00:00:00:10",
+                  .operstate = "up", .speed_mbps = 10000, .mtu = 1500,
+                  .admin_up = true, .kind = "port", .parent = "",
+                  .vlan = 0, .addresses = {"203.0.113.2/24"}};
+  KernelIface lan{.name = "eth1", .mac = "02:00:00:00:00:11",
+                  .operstate = "up", .speed_mbps = 1000, .mtu = 1500,
+                  .admin_up = true, .kind = "port", .parent = "",
+                  .vlan = 0, .addresses = {"10.0.0.1/24"}};
+  KernelIface vlan{.name = "eth1.120", .mac = "02:00:00:00:00:11",
+                   .operstate = "up", .speed_mbps = 1000, .mtu = 1500,
+                   .admin_up = true, .kind = "vlan", .parent = "eth1",
+                   .vlan = 120, .addresses = {}};
+  in.kernel = {wan, lan, vlan};
+  in.system_text =
+      "addressing: f\nzones:\n  wan:\n    ipv6: off\n  office:\n"
+      "    ipv6: off\ninterfaces:\n"
+      "  eth0:\n    mac: \"02:00:00:00:00:10\"\n    addressing: external\n"
+      "    zone: wan\n"
+      "  eth1:\n    mac: \"02:00:00:00:00:11\"\n    address: 10.0.0.1/24\n"
+      "    zone: office\n"
+      "  eth1.120:\n    vlan: 120\n    parent: eth1\n";
+  in.system_live = in.system_text;
+  in.policy_zones =
+      ReadPolicyZones("zone wan = [eth0]\nzone lan = [eth1]\n");
+  in.policy_live = in.policy_zones;
+  in.session = SessionInterface("10.0.0.77", in.kernel);
+  const auto view = InterfacesView(in);
+  auto data = PolicyCommon(may_change, false);
+  data["rows"] = view["rows"];
+  data["counts"] = view["counts"];
+  data["system"] = view["system"];
+  data["zones_json"] = view["zones"].dump();
+  data["sys_zones_json"] = view["sys_zones"].dump();
+  data["has_zones"] = true;
+  data["has_sys_zones"] = true;
+  data["may_policy"] = may_change;
+  data["may_system"] = may_change;
+  data["system_why"] = may_change ? "" : "Your role (viewer) may look and "
+                                         "may not change anything.";
+  data["sys_candidate"] = {{"exists", may_change}, {"dirty", may_change}};
+  data["session"] = {{"known", true}, {"iface", "eth1"},
+                     {"words", in.session.words}};
+  data["net_pending"] = false;
+  data["confd_up"] = true;
+  data["confd_error"] = "";
+  data["system_file"] = "system.yaml";
+  data["iface"] = selected;
+  data["has_sel"] = false;
+  for (const auto& r : view["rows"]) {
+    if (r.value("name", "") != selected) continue;
+    data["sel"] = r;
+    data["has_sel"] = true;
+  }
+  return data;
+}
+
+TEST(InterfacesPage, EveryPortIsARowThatFiltersSortsGroupsAndSelects) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/interfaces", InterfacesPage(true, ""));
+  for (const char* want :
+       {"id=\"if-table\" data-rows data-rows-filter=\"#if-filter\"",
+        "data-page-size=\"100\"", "id=\"if-range\" data-rows-range",
+        "data-pick-all", "data-pick value=\"eth0\"",
+        // A VLAN is under its port, found by its id, and not ticked:
+        // the firewall does not filter on it.
+        "data-row=\"eth1.120\" data-name=\"eth1.120\" data-parent=\"eth1\"",
+        "data-toggle-children=\"eth1\"", "vlan 120",
+        // The port the session arrives on says so, in the row and on
+        // top of the page.
+        "data-session=\"true\"", ">your session<", "arrives on eth1",
+        "data-inspect-url=\"/network/interfaces/detail\"",
+        "id=\"bulk-zone\" data-picker", "id=\"bulk-assign\"",
+        "id=\"review-network\" href=\"/network/review\"",
+        "<th data-sort=\"text\">Interface</th>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "data-pick value=\"eth1.120\""));
+  EXPECT_FALSE(Has(html, "data-readonly"));
+}
+
+TEST(InterfacesPage, AViewerSeesThePortsAndNoWayToChangeThem) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/interfaces", InterfacesPage(false, ""));
+  EXPECT_TRUE(Has(html, "data-row=\"eth0\""));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  for (const char* gone : {"data-pick", "id=\"if-bulk\"", "id=\"if-range\"",
+                           "href=\"/network/review\""}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+  const auto detail = RenderWith(eng, "fw/interface_detail",
+                                 InterfacesPage(false, "eth1"));
+  EXPECT_TRUE(Has(detail, "data-iface=\"eth1\""));
+  EXPECT_FALSE(Has(detail, "data-post="));
+}
+
+TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
+  const auto eng = ConsoleEngine();
+  const auto lan = RenderWith(eng, "fw/interface_detail",
+                              InterfacesPage(true, "eth1"));
+  for (const char* want :
+       {// It is the session's port, and says what that means.
+        "id=\"detail-session\"", "arrives on eth1",
+        // The zone is policy, through the policy candidate.
+        "data-post=\"/network/zone\"", "&quot;op&quot;: &quot;assign&quot;",
+        "einheit-f reload firewall confirmed 5",
+        // The address and the service zone are the system
+        // configuration, through f-confd.
+        "data-post=\"/network/edit\"", "&quot;op&quot;: &quot;address&quot;",
+        "name=\"mode\" data-address-mode", "value=\"10.0.0.1/24\"",
+        "einheit-f set address eth1", "einheit-f set interface zone eth1",
+        "&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: "
+        "&quot;eth1&quot;",
+        // And what is not offered is named, with why.
+        "id=\"detail-not-here\"", "einheit-f set mtu"}) {
+    EXPECT_TRUE(Has(lan, want)) << want;
+  }
+  // A port the host addresses has no address form, and says why.
+  const auto wan = RenderWith(eng, "fw/interface_detail",
+                              InterfacesPage(true, "eth0"));
+  EXPECT_TRUE(Has(wan, "id=\"detail-external\""));
+  EXPECT_FALSE(Has(wan, "id=\"detail-address\""));
+  // A VLAN is not put in a policy zone, and is told where its rules go.
+  const auto vlan = RenderWith(eng, "fw/interface_detail",
+                               InterfacesPage(true, "eth1.120"));
+  EXPECT_TRUE(Has(vlan, "id=\"detail-policy-why\""));
+  EXPECT_TRUE(Has(vlan, "pkt.vlan_id == 120"));
+  EXPECT_FALSE(Has(vlan, "data-post=\"/network/zone\""));
+  EXPECT_FALSE(Has(vlan, "id=\"detail-vlan\""));
+  const auto none = RenderWith(eng, "fw/interface_detail",
+                               InterfacesPage(true, "eth77"));
+  EXPECT_TRUE(Has(none, "No such interface"));
+}
+
+// Network, Change as the route assembles it (NetworkReviewData).
+auto NetworkReview(bool live, bool can_apply) -> json {
+  auto data = PolicyCommon(true, false);
+  data["live"] = live;
+  data["steps"] = json::array(
+      {{{"n", 1}, {"title", "Candidate"}, {"note", "1 edit"},
+        {"state", "done"}},
+       {{"n", 4}, {"title", "Confirm"},
+        {"note", live ? "reverts by itself in 4:12" : "not yet"},
+        {"state", live ? "wait" : "todo"}}});
+  data["diff"] = {
+      {"same", false}, {"added", 1}, {"removed", 1},
+      {"rows",
+       json::array({{{"kind", "del"}, {"a", 9}, {"b", 0},
+                     {"text", "    address: 10.9.0.1/24"}},
+                    {{"kind", "add"}, {"a", 0}, {"b", 9},
+                     {"text", "    address: 10.9.0.5/24"}}})}};
+  data["has_diff"] = true;
+  data["check"] = {
+      {"ok", can_apply}, {"errors", can_apply ? 0 : 1}, {"warnings", 0},
+      {"diagnostics",
+       can_apply ? json::array()
+                 : json::array({{{"code", "SC081"}, {"severity", "error"},
+                                 {"message", "an address on a port the "
+                                             "host owns"},
+                                 {"hint", "addressing: f"}, {"line", 9}}})}};
+  data["can_apply"] = can_apply && !live;
+  data["why_not"] = can_apply ? "" : "the validator refuses it (1 "
+                                     "problem(s))";
+  data["candidate"] = {{"exists", !live}, {"dirty", !live}};
+  data["edits"] = json::array(
+      {{{"what", "lan0: address 10.9.0.5/24"},
+        {"cli", {"einheit-f set address lan0 10.9.0.5/24"}}}});
+  data["confd_up"] = true;
+  data["confd_error"] = "";
+  data["commits"] = 3;
+  data["system_file"] = "/etc/f/system.yaml";
+  data["session"] = {{"known", true}, {"iface", "lan0"},
+                     {"words", "Your session (10.9.0.2) arrives on lan0."},
+                     {"touched", true}, {"warn", true}};
+  data["pending"] = json::object();
+  data["left"] = live ? "4:12" : "";
+  data["foreign"] = false;
+  data["summary"] = live ? "lan0: address 10.9.0.5/24" : "";
+  data["by"] = live ? "ada, from 10.9.0.2" : "";
+  data["alive"] = "this page was just served to 10.9.0.2";
+  data["has_last"] = !live;
+  data["last"] = {{"state", "expired"}, {"good", false},
+                  {"summary", "lan0: address 10.9.0.9/24"},
+                  {"when", "12:03:11"}, {"by", "f-confd"},
+                  {"note", "not confirmed in time"}};
+  return data;
+}
+
+TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/network_review", NetworkReview(false, true));
+  for (const char* want :
+       {"id=\"net-apply\" data-post=\"/network/apply\"",
+        "name=\"minutes\"", "address: 10.9.0.5/24",
+        // The change is about the port the session arrives on.
+        "id=\"net-session\"", "arrives on lan0",
+        "einheit-f apply system confirmed 5",
+        "einheit-f set address lan0 10.9.0.5/24",
+        "data-post=\"/network/discard\"",
+        // And how the last one ended.
+        "id=\"net-last\" data-state=\"expired\"", "not confirmed in time"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "id=\"net-confirm\""));
+  EXPECT_FALSE(Has(html, "data-poll="));
+
+  const auto refused =
+      RenderWith(eng, "fw/network_review", NetworkReview(false, false));
+  EXPECT_TRUE(Has(refused, "id=\"net-why-not\""));
+  EXPECT_TRUE(Has(refused, "SC081: an address on a port the host owns"));
+  EXPECT_TRUE(Has(refused, "id=\"net-apply\" data-post=\"/network/apply\""
+                           " disabled"));
+}
+
+TEST(NetworkChangePage, ALiveChangeCountsDownAndOffersConfirmAndRevert) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/network_review", NetworkReview(true, true));
+  for (const char* want :
+       {"id=\"net-confirm\" data-post=\"/network/confirm\"",
+        "id=\"net-revert\" data-post=\"/network/revert\"",
+        "data-poll=\"/network/review?part=live\"",
+        "id=\"net-left\">4:12<", "ada, from 10.9.0.2",
+        "einheit-f confirm system", "einheit-f rollback system",
+        "no verb that lengthens a window"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "id=\"net-apply\""));
+  // The part that is re-fetched renders by itself.
+  EXPECT_TRUE(Has(RenderWith(eng, "fw/network_review_live",
+                             NetworkReview(true, true)),
+                  "id=\"net-left\""));
 }
 
 }  // namespace

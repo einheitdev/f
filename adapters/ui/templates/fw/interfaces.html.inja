@@ -1,33 +1,97 @@
-<section class="card">
-  <h2 class="card-title">network interfaces</h2>
-  <div class="card-body">
-{% if length(interfaces) > 0 %}
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>name</th>
-          <th>state</th>
-          <th>mac</th>
-          <th>mtu</th>
-          <th>speed</th>
-          <th>addresses</th>
-        </tr>
-      </thead>
-      <tbody>
-{% for iface in interfaces %}
-        <tr>
-          <td><strong>{{ iface.name }}</strong></td>
-          <td><span class="badge badge-{{ iface.state_semantic }}">{{ iface.state }}</span></td>
-          <td class="mono">{{ iface.mac }}</td>
-          <td>{{ iface.mtu }}</td>
-          <td>{{ iface.speed }}</td>
-          <td>{{ iface.addr_str }}</td>
-        </tr>
-{% endfor %}
-      </tbody>
-    </table>
-{% else %}
-    <div class="empty">no interfaces found</div>
+{# Network, Interfaces: every port the kernel has or system.yaml
+   declares, one row each, a VLAN under the port it rides on. Three
+   sources, kept apart in the columns: the kernel (link, speed, the
+   addresses that are on it), the system configuration (the address f
+   gives it, the zone whose services it carries) and the policy (the
+   zone its packets are filtered in). The list holds a few hundred
+   rows: it filters, sorts, pages and selects by range (select.js). A
+   row opens fw/interface_detail in the dock; network.js sends the
+   bulk edits. Nothing here writes to the box: a zone is an edit of
+   the policy candidate, an address of the system candidate. #}
+<div class="c-toolbar">
+  <span class="c-title">Interfaces</span>
+  <span class="c-note" id="if-counts">{{ counts.total }} interface{% if counts.total != 1 %}s{% endif %} &#183; {{ counts.up }} up{% if counts.vlans > 0 %} &#183; {{ counts.vlans }} VLAN{% if counts.vlans != 1 %}s{% endif %}{% endif %}{% if counts.unfiltered > 0 %} &#183; {{ counts.unfiltered }} not filtered{% endif %}</span>
+  <span class="c-toolbar-right">
+{% if candidate.dirty %}
+    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy change</a>
 {% endif %}
+{% if sys_candidate.dirty %}
+    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network change</a>
+{% endif %}
+  </span>
+</div>
+<div class="c-content" id="interfaces-page" data-iface="{{ iface }}" data-zones="{{ zones_json }}">
+  <div class="c-banner c-banner-box" id="session-path"{% if session.known %} data-state="warn"{% endif %} data-session-iface="{{ session.iface }}">{{ session.words }}</div>
+{% if system_why != "" %}
+  <div class="c-banner c-banner-box" data-readonly>{{ system_why }}</div>
+{% endif %}
+{% if not confd_up %}
+  <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Addresses, service zones and VLANs can be prepared here and not applied: the countdown and the revert are f-confd's.</div>
+{% endif %}
+{% if net_pending %}
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed. <a href="/network/review">Confirm it or revert it</a> before applying another.</div>
+{% endif %}
+  <div class="c-row c-row-fill">
+    <section class="c-panel c-f13" aria-label="Interfaces">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Interfaces</span>
+        <span class="c-panel-tools">a row opens the port &#183; a VLAN is under the port it rides on</span>
+      </div>
+      <div class="c-panel-body c-stack" data-post-scope>
+        <div class="c-listbar">
+          <input class="c-input" type="text" id="if-filter" spellcheck="false" autocomplete="off" aria-label="Filter the interfaces" placeholder="filter: name, address, zone, vlan 120">
+          <span id="if-count"></span>
+{% if may_policy %}
+          <input class="c-input" type="text" id="if-range" data-rows-range="#if-table" data-note="#if-range-note" data-button="#if-range-go" spellcheck="false" autocomplete="off" aria-label="Select interfaces by name or range" placeholder="select: eth1-eth24, eth30" title="Names, ranges and * select rows: eth1-eth24, eth30, wan*. Or tick rows; shift-click ticks the rows between.">
+          <button type="button" class="c-btn c-btn-sm" id="if-range-go">Select</button>
+          <span id="if-range-note"></span>
+{% endif %}
+        </div>
+{% if may_policy %}
+        <div class="c-listbar" id="if-bulk" hidden>
+          <span id="if-selected">0 selected</span>
+          <div class="c-picker" id="bulk-zone" data-picker data-picker-key="policy-zone" data-label="Zone to filter the selected ports in" data-placeholder="choose a zone" data-options="{{ zones_json }}">
+            <input type="hidden" name="zone" value="">
+            <button type="button" class="c-picker-btn"><span class="c-picker-label">filter in</span><span class="c-picker-value"></span></button>
+          </div>
+          <button type="button" class="c-btn c-btn-sm c-btn-solid" id="bulk-assign">Add to candidate</button>
+          <button type="button" class="c-btn c-btn-sm" id="bulk-new">New zone&#8230;</button>
+          <button type="button" class="c-btn c-btn-sm" id="bulk-unassign">Take out of the policy</button>
+          <button type="button" class="c-btn c-btn-sm" id="bulk-clear">Clear</button>
+          <span class="c-pill" data-state="info" title="Which zone filters a port is the policy's: the change goes into your policy candidate and through review, apply and confirm">policy change</span>
+        </div>
+        <div class="c-form-error" id="if-error" data-error hidden></div>
+{% endif %}
+        <div class="c-scroll" id="if-scroll" data-keys data-inspect-url="/network/interfaces/detail">
+          <table class="c-table" id="if-table" data-rows data-rows-filter="#if-filter" data-rows-count="#if-count" data-rows-pager="#if-pager" data-rows-selected="#if-selected" data-rows-none="#if-none" data-page-size="100" style="min-width: 940px">
+            <colgroup>{% if may_policy %}<col style="width: 30px">{% endif %}<col style="width: 210px"><col style="width: 56px"><col style="width: 62px"><col><col><col style="width: 112px"><col style="width: 104px"><col style="width: 130px"></colgroup>
+            <thead><tr>{% if may_policy %}<th class="c-check"><input type="checkbox" data-pick-all aria-label="Select every interface shown"></th>{% endif %}<th data-sort="text">Interface</th><th data-sort="text">Link</th><th class="c-right" data-sort="num">Speed</th><th data-sort="text" title="The addresses that are on the link now">Addresses</th><th data-sort="text" title="What the system configuration gives the port">Configured</th><th data-sort="text" title="The policy zone whose rules the port's packets meet">Filtered in</th><th data-sort="text" title="The zone whose DHCP, DNS and NTP the port carries (system configuration)">Services</th><th data-sort="text">Role</th></tr></thead>
+            <tbody>
+{% for r in rows %}
+              <tr data-row="{{ r.name }}" data-name="{{ r.name }}"{% if r.parent != "" %} data-parent="{{ r.parent }}"{% endif %} data-search="{{ r.keys }}" data-title="{{ r.name }}"{% if r.session %} data-session="true"{% endif %}>
+{% if may_policy %}
+                <td class="c-check">{% if r.can_policy %}<input type="checkbox" data-pick value="{{ r.name }}" aria-label="Select {{ r.name }}">{% endif %}</td>
+{% endif %}
+                <td class="c-indent" title="{{ r.name }}, {{ r.kind }}">{% if r.children > 0 %}<button type="button" class="c-twisty" data-toggle-children="{{ r.name }}" aria-expanded="false" aria-label="The {{ r.children }} VLANs on {{ r.name }}"></button>{% else %}<span class="c-twisty-none"></span>{% endif %}{{ r.name }}{% if r.children > 0 %} <span class="c-sub">+{{ r.children }}</span>{% endif %}{% if r.session %} <span class="c-pill" data-state="warn" title="Your browser's session arrives on this port">your session</span>{% endif %}{% if r.changed %} <span class="c-pill" data-state="info" title="Your candidate changes this port">candidate</span>{% endif %}</td>
+                <td{% if r.link_state == "bad" %} class="c-bad"{% else if r.link_state == "warn" %} class="c-warn"{% endif %}>{{ r.link }}</td>
+                <td class="c-right" data-sort-value="{{ r.speed }}">{{ r.speed }}</td>
+                <td title="{{ r.addrs_all }}">{{ r.addrs }}</td>
+                <td title="{% if r.drift != "" %}{{ r.drift }}{% else %}{{ r.cfg_text }}{% endif %}"{% if r.drift != "" %} class="c-warn"{% endif %}>{{ r.cfg_text }}</td>
+                <td>{% if r.policy_zone != "" %}{{ r.policy_zone }}{% else if r.can_policy %}<span class="c-sub">not filtered</span>{% else %}<span class="c-sub" title="{{ r.policy_why }}">its port</span>{% endif %}</td>
+                <td>{{ r.sys_zone }}</td>
+                <td title="{{ r.role }}">{{ r.role }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+          <div class="c-empty" id="if-none" hidden><strong>No interface matches</strong><p>The filter looks at names, addresses, MACs, zones and VLAN ids.</p></div>
+        </div>
+        <div class="c-panel-foot c-panel-foot-wrap">
+          <span>Link and addresses: the kernel. Configured and Services: {{ system_file }}. Filtered in: the policy.</span>
+          <span class="c-pager" id="if-pager" hidden><button type="button" class="c-btn c-btn-sm" data-page="prev">Previous</button><span data-page-label></span><button type="button" class="c-btn c-btn-sm" data-page="next">Next</button></span>
+        </div>
+      </div>
+    </section>
+{% include "fw/inspector" %}
   </div>
-</section>
+</div>

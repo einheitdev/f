@@ -66,15 +66,19 @@
 #include <zmq.hpp>
 
 #include "einheit/cli/confd/edit_lock.h"
+#include "einheit/cli/transport/zmq_local.h"
 #include "einheit/ui/auth/gate.h"
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
 
 #include "adapters/fw/console.h"
+#include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
 #include "adapters/fw/policy_tables.h"
+#include "adapters/fw/policy_zones.h"
+#include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
 #include "f/control_socket.h"
 #include "f/protocol.h"
@@ -84,6 +88,11 @@ namespace einheit::adapters::fw {
 namespace {
 
 // What "Revert now" does, as its dialog says it.
+constexpr const char* kSystemRevertEffect =
+    "f-confd applies the system configuration that was running before "
+    "this change, at once, and /etc/f/system.yaml is put back to match. "
+    "The change is recorded as reverted.";
+
 constexpr const char* kRevertEffect =
     "fd loads the policy that was running before this change, at once, "
     "and the policy file is put back to match. The change is recorded "
@@ -233,15 +242,28 @@ auto Reached(const std::string& fd_socket) -> void {
   }
 }
 
+/// What kind of request it is: a question a page or the sampler asks,
+/// or something a person told the box to do.
+enum class Ask {
+  /// Not asked again for a few seconds after fd was silent: every
+  /// page asks, and none should wait out a timeout each.
+  kQuestion,
+  /// Always sent. fd answers one request at a time, and a reload of a
+  /// large policy keeps it busy for longer than a question waits: a
+  /// Confirm pressed just then must reach fd, not be refused because
+  /// the sampler's question a second earlier went unanswered.
+  kCommand,
+};
+
 auto AskDaemon(const std::string& fd_socket, f::Cmd cmd,
-               std::string_view payload = {}, int timeout_ms = 1000)
-    -> DaemonReply {
+               std::string_view payload = {}, int timeout_ms = 1000,
+               Ask kind = Ask::kQuestion) -> DaemonReply {
   DaemonReply out;
   if (auto why = f::CheckSocketFile(fd_socket);
       why != f::Reach::kReachable) {
     return Unreachable(fd_socket, why, std::move(out));
   }
-  {
+  if (kind == Ask::kQuestion) {
     std::unique_lock<std::mutex> lk(Fd().mu);
     const auto since = Fd().silent_since;
     if (since != std::chrono::steady_clock::time_point() &&
@@ -541,6 +563,102 @@ auto TimeOfDay(int64_t s) -> std::string {
   return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
+/// The dashboard's one connection to f-confd's control socket.
+///
+/// A ZMQ connect to a dead `ipc://` path succeeds and the first
+/// request then waits out its timeout, so the socket file is asked
+/// first, and a daemon that did not answer is not asked again for a
+/// few seconds: every page reads its status.
+class ConfdClient {
+ public:
+  explicit ConfdClient(std::string endpoint)
+      : endpoint_(std::move(endpoint)) {}
+
+  /// One request in `who`'s name. See `SystemDeps::confd`.
+  auto Ask(const Who& who, const std::string& command,
+           const std::vector<std::string>& args, const std::string& session)
+      -> ConfdAnswer {
+    namespace cli = einheit::cli;
+    std::lock_guard<std::mutex> lk(mu_);
+    ConfdAnswer out;
+    constexpr std::string_view kIpc = "ipc://";
+    if (endpoint_.starts_with(kIpc)) {
+      std::error_code ec;
+      const auto path = endpoint_.substr(kIpc.size());
+      if (!std::filesystem::exists(path, ec)) {
+        tx_.reset();
+        out.error = std::format("f-confd is not running (no socket at {})",
+                                path);
+        return out;
+      }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < down_until_) {
+      out.error = down_why_;
+      return out;
+    }
+    if (!tx_) {
+      cli::transport::ZmqLocalConfig cfg;
+      cfg.control_endpoint = endpoint_;
+      auto tx = cli::transport::NewZmqLocalTransport(cfg);
+      if (!tx || !(*tx)->Connect()) {
+        out.error = "f-confd's socket could not be opened";
+        return out;
+      }
+      tx_ = std::move(*tx);
+    }
+    cli::protocol::Request req;
+    req.id = std::format("ui-{}", ++seq_);
+    req.user = who.user.empty() ? std::string("dashboard") : who.user;
+    req.role = who.role.empty() ? std::string("viewer") : who.role;
+    req.command = command;
+    req.args = args;
+    if (!session.empty()) req.session_id = session;
+    // An apply writes units and reloads services before it answers.
+    const bool slow = command.starts_with("commit") ||
+                      command.starts_with("rollback");
+    auto resp = tx_->SendRequest(
+        req, std::chrono::milliseconds(slow ? 30000 : 1500));
+    if (!resp) {
+      tx_->Disconnect();
+      tx_.reset();
+      down_why_ = "f-confd is not answering: " + resp.error().message;
+      down_until_ = now + std::chrono::seconds(3);
+      out.error = down_why_;
+      return out;
+    }
+    out.reached = true;
+    out.ok = resp->status == cli::protocol::ResponseStatus::Ok;
+    out.data.assign(resp->data.begin(), resp->data.end());
+    if (!out.ok) {
+      out.error = resp->error ? resp->error->message
+                              : std::string("refused, with no reason");
+    }
+    return out;
+  }
+
+ private:
+  std::string endpoint_;
+  std::mutex mu_;
+  std::unique_ptr<einheit::cli::transport::Transport> tx_;
+  std::chrono::steady_clock::time_point down_until_{};
+  std::string down_why_;
+  uint64_t seq_ = 0;
+};
+
+auto ReadWhole(const std::string& path) -> std::string {
+  std::ifstream f(path, std::ios::binary);
+  std::ostringstream ss;
+  if (f) ss << f.rdbuf();
+  return ss.str();
+}
+
+/// `m:ss`.
+auto Clock(int64_t seconds) -> std::string {
+  if (seconds < 0) seconds = 0;
+  return std::format("{}:{:02}", seconds / 60, seconds % 60);
+}
+
 class FwUiAdapter final : public ui::ProductUiAdapter {
  public:
   explicit FwUiAdapter(FwUiConfig cfg)
@@ -551,7 +669,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
                               .fwl = cfg_.fwl_path},
-                 MakeChangeDeps()) {}
+                 MakeChangeDeps()),
+        confd_(cfg_.confd_socket),
+        system_(SystemFiles{.config_path = cfg_.system_config,
+                            .state_dir = cfg_.state_dir},
+                MakeSystemDeps()) {}
 
   ~FwUiAdapter() override {
     sampler_stop_.store(true);
@@ -583,8 +705,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/policy/changes", "Changes", "policy.changes", "shield"},
         {"/policy", "Loaded policy", "policy.loaded", "shield"},
         {"/counters", "Counters", "policy.counters", "list"},
+        {"/network/interfaces", "Interfaces", "network.interfaces",
+         "network"},
         {"/zones", "Zones", "network.zones", "layers"},
-        {"/interfaces", "Interfaces", "network.interfaces", "network"},
+        {"/network/review", "Network change", "network.review", "network"},
         {"/system", "System", "system", "monitor"},
     };
   }
@@ -689,9 +813,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // -- Traffic: drops --
     CROW_ROUTE(app, "/traffic/drops")
     ([eng, this](const crow::request& req) {
-      return Page(*eng, req, "fw/drops", console_.Drops(DropFilterOf(req)),
-                  "Drops", "traffic.drops", "traffic",
-                  {"box", "traffic", "drops"});
+      auto data = console_.Drops(DropFilterOf(req));
+      data["zones_json"] = ZoneOptions().dump();
+      return Page(*eng, req, "fw/drops", std::move(data), "Drops",
+                  "traffic.drops", "traffic", {"box", "traffic", "drops"},
+                  {"/brand/traffic.js"});
     });
     CROW_ROUTE(app, "/traffic/drops/rows")
     ([eng, this](const crow::request& req) {
@@ -782,6 +908,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/tables/declare")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) { return DeclareTable(req); });
+    // What a typed or pasted list would be, line by line, in the words
+    // the write itself would use. It changes nothing.
+    CROW_ROUTE(app, "/policy/tables/check")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto body = BodyJson(req);
+              const auto table = Field(body, "table");
+              const auto row = LoadedTable(table, false);
+              auto kind = row.is_object() ? row.value("kind", "")
+                                          : std::string();
+              if (kind.empty()) {
+                for (const auto& d :
+                     ReadTables(changes_.Text(WhoOf(req).user))) {
+                  if (d.name == table) kind = d.kind;
+                }
+              }
+              if (kind.empty()) {
+                return Failed(std::format("there is no table {}", table));
+              }
+              auto parsed = ParseEntries(kind, Field(body, "text"));
+              parsed["ok"] = true;
+              parsed["kind"] = kind;
+              return JsonReply(parsed);
+            });
     // Entries are data on the running policy: fd writes them at once.
     CROW_ROUTE(app, "/policy/tables/entries")
         .methods(crow::HTTPMethod::Post)(
@@ -860,6 +1010,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               const auto who = WhoOf(req);
               int minutes = IntField(BodyJson(req), "minutes");
               if (minutes == 0) minutes = 5;
+              // One change waits for its confirmation at a time: two
+              // windows could not say which of them cut the session.
+              if (SystemPending().is_object()) {
+                return Failed("a network change is live and unconfirmed. "
+                              "Confirm it or revert it first (Network, "
+                              "Change)");
+              }
               const auto applied =
                   changes_.Apply(who, minutes, console_.Baseline());
               if (!applied) return Failed(applied.error());
@@ -951,7 +1108,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               }
               const auto reply = AskDaemon(
                   cfg_.fd_socket, f::Cmd::kTableForget,
-                  json{{"table", table}, {"entries", {addr}}}.dump(), 5000);
+                  json{{"table", table}, {"entries", {addr}}}.dump(), 5000,
+                  Ask::kCommand);
               if (!reply.ok) return Failed(reply.error);
               changes_.Record(who, "table forget",
                               std::format("{} {}", table, addr));
@@ -970,28 +1128,101 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "System", "system", "system", {"box", "system"});
     });
 
-    // -- Interfaces --
-    CROW_ROUTE(app, "/interfaces")
+    // -- Network: interfaces --
+    //
+    // What the kernel has, what system.yaml says of it, and where the
+    // policy filters it. Two documents are edited from here, each
+    // through its own candidate and its own confirmed apply: the zone
+    // a port is filtered in is policy (changes_), its address, its
+    // service zone and its VLANs are the system configuration
+    // (system_, applied by f-confd).
+    CROW_ROUTE(app, "/network/interfaces")
     ([eng, this](const crow::request& req) {
-      auto ifaces = GatherInterfaces();
-      for (auto& iface : ifaces) {
-        iface["state_semantic"] =
-            StateSemantic(iface.value("state", ""));
-        auto addrs =
-            iface.value("addresses", json::array());
-        std::string addr_str;
-        for (const auto& a : addrs) {
-          if (!addr_str.empty()) addr_str += ", ";
-          addr_str += a.get<std::string>();
-        }
-        iface["addr_str"] =
-            addr_str.empty() ? "-" : addr_str;
-      }
-      return Classic(*eng, req, "fw/interfaces",
-                     {{"interfaces", ifaces}}, "Interfaces",
-                     "network.interfaces", "network",
-                     {"box", "network", "interfaces"});
+      return Page(*eng, req, "fw/interfaces", InterfacesData(req, ""),
+                  "Interfaces", "network.interfaces", "network",
+                  {"box", "network", "interfaces"}, {"/brand/network.js"});
     });
+    CROW_ROUTE(app, "/network/interfaces/detail")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/interface_detail",
+                      InterfacesData(req, Param(req, "id")));
+    });
+    CROW_ROUTE(app, "/interfaces")
+    ([] { return Moved("/network/interfaces"); });
+    CROW_ROUTE(app, "/network/zone")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) { return EditZones(req); });
+    CROW_ROUTE(app, "/network/edit")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              const auto edit = system_.Edit(who, body);
+              if (!edit) return Failed(edit.error());
+              return Done(edit->ifaces.empty()
+                              ? std::string("/network/interfaces")
+                              : "/network/interfaces?iface=" +
+                                    edit->ifaces.front());
+            });
+    CROW_ROUTE(app, "/network/review")
+    ([eng, this](const crow::request& req) {
+      auto data = NetworkReviewData(req);
+      if (Param(req, "part") == "live") {
+        return Fragment(*eng, req, "fw/network_review_live", data);
+      }
+      return Page(*eng, req, "fw/network_review", std::move(data),
+                  "Network change", "network.review", "network",
+                  {"box", "network", "change"}, {"/brand/network.js"});
+    });
+    CROW_ROUTE(app, "/network/apply")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              int minutes = IntField(BodyJson(req), "minutes");
+              if (minutes == 0) minutes = 5;
+              const auto applied = system_.Apply(
+                  who, minutes,
+                  changes_.Pending().is_object()
+                      ? std::string(
+                            "a policy change is live and unconfirmed. "
+                            "Confirm it or revert it first (Policy, "
+                            "Changes)")
+                      : std::string());
+              ForgetSystemPending();
+              if (!applied) return Failed(applied.error());
+              changes_.Record(who, "network applied",
+                              applied->value("summary", std::string()));
+              return Done("/network/review");
+            });
+    CROW_ROUTE(app, "/network/confirm")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto r = system_.Confirm(who);
+              ForgetSystemPending();
+              if (!r) return Failed(r.error());
+              changes_.Record(who, "network confirmed",
+                              r->value("summary", std::string()));
+              return Done("/network/review");
+            });
+    CROW_ROUTE(app, "/network/revert")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto r = system_.Revert(who);
+              ForgetSystemPending();
+              if (!r) return Failed(r.error());
+              changes_.Record(who, "network reverted",
+                              r->value("summary", std::string()));
+              return Done("/network/review");
+            });
+    CROW_ROUTE(app, "/network/discard")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto r = system_.Discard(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/network/interfaces");
+            });
 
     // -- Policy: what fd has loaded, per zone --
     //
@@ -1048,6 +1279,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   FwUiConfig cfg_;
   Console console_;
   PolicyChanges changes_;
+  ConfdClient confd_;
+  SystemChanges system_;
+  // What f-confd last said is waiting, kept for a second: the shell of
+  // every open page asks.
+  std::mutex system_mu_;
+  json system_pending_;
+  std::chrono::steady_clock::time_point system_pending_at_{};
   std::mutex sample_mu_;
   ui::EventStream* events_ = nullptr;
   std::atomic<bool> sampler_stop_{false};
@@ -1170,7 +1408,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     d.fd = [this](uint8_t op, const std::string& payload) -> FdAnswer {
       // A reload compiles and loads before it answers.
       return AskDaemon(cfg_.fd_socket, static_cast<f::Cmd>(op), payload,
-                       30000);
+                       30000, Ask::kCommand);
     };
     d.now_s = [] {
       return static_cast<int64_t>(
@@ -1232,6 +1470,52 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return d;
   }
 
+  auto MakeSystemDeps() -> SystemDeps {
+    SystemDeps d;
+    d.confd = [this](const Who& who, const std::string& command,
+                     const std::vector<std::string>& args,
+                     const std::string& session) {
+      return confd_.Ask(who, command, args, session);
+    };
+    d.now_s = [] {
+      return static_cast<int64_t>(
+          std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+    };
+    d.mac_of = [](const std::string& iface) {
+      return ReadSysfs(iface, "address");
+    };
+    d.log = [](const std::string& line) { spdlog::info("{}", line); };
+    return d;
+  }
+
+  /// The system change that is live and unconfirmed, or null.
+  auto SystemPending() -> json {
+    std::lock_guard<std::mutex> lk(system_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - system_pending_at_ > std::chrono::milliseconds(900)) {
+      system_pending_ = system_.Pending();
+      system_pending_at_ = now;
+    }
+    return system_pending_;
+  }
+
+  /// After anything that changes it.
+  auto ForgetSystemPending() -> void {
+    std::lock_guard<std::mutex> lk(system_mu_);
+    system_pending_at_ = {};
+  }
+
+  static auto SystemPendingLine(const json& pending) -> std::string {
+    return std::format(
+        "{}'s network change is live and reverts in {} unless confirmed: "
+        "{}",
+        pending.value("user", "somebody"),
+        Clock(pending.value("left_s", int64_t{0})),
+        pending.value("summary", ""));
+  }
+
   // ---- what the shell says about a pending change ------------------------
 
   /// One line for the bar: what is live, whose it is, and how long.
@@ -1284,11 +1568,34 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"confirm", ""}}});
       }
     }
-    // The rail's own words for the policy section.
+    const auto net = pending.is_object() ? json(nullptr) : SystemPending();
+    if (net.is_object()) {
+      auto& p = shell["pending"];
+      p["on"] = true;
+      p["text"] = SystemPendingLine(net);
+      p["href"] = "/network/review";
+      p["actions"] = json::array();
+      if (MayChange(role)) {
+        p["actions"] = json::array(
+            {{{"label", "Confirm"}, {"post", "/network/confirm"},
+              {"body", "{}"}, {"solid", true}, {"confirm", ""}},
+             {{"label", "Revert now"}, {"post", "/network/revert"},
+              {"body", "{}"}, {"solid", false},
+              {"confirm", "Put the previous network configuration back "
+                          "now?"},
+              {"confirm_effect", kSystemRevertEffect},
+              {"confirm_ok", "Revert now"},
+              {"confirm_kind", "immediate"}}});
+      }
+    }
+    // The rail's own words for the policy and network sections.
     for (auto& section : shell["sections"]) {
       for (auto& item : section["items"]) {
         if (item.value("live", "") == "n_changes") {
           item["count"] = pending.is_object() ? "1 pending" : "";
+        }
+        if (item.value("live", "") == "n_netchange") {
+          item["count"] = net.is_object() ? "1 pending" : "";
         }
       }
     }
@@ -1301,6 +1608,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
     if (pending.is_object()) {
       live["text"]["pending"] = PendingLine(pending, PendingLeft(pending));
+      live["show"]["pending"] = true;
+      live["text"]["n_netchange"] = "";
+      return live;
+    }
+    const auto net = SystemPending();
+    live["text"]["n_netchange"] = net.is_object() ? "1 pending" : "";
+    if (net.is_object()) {
+      live["text"]["pending"] = SystemPendingLine(net);
       live["show"]["pending"] = true;
     }
     return live;
@@ -1389,6 +1704,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto view = BuilderView(text);
     const auto counters = console_.CounterValues();
     const auto want_zone = Param(req, "zone");
+    const auto policy_zones = ReadPolicyZones(text);
+    const auto zone_rates = console_.ZoneRates();
+    json zone_options = json::array();
     std::string selected;
     for (auto& z : view["zones"]) {
       const auto zone = z.value("zone", "");
@@ -1414,6 +1732,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   ? "any"
                   : (r.value("src_kind", "") == "table" ? "table " : "") +
                         r.value("src", "");
+        row["c_dst"] =
+            !editable ? ""
+            : r.value("dst_kind", "any") == "any"
+                  ? "any"
+                  : (r.value("dst_kind", "") == "table" ? "table " : "") +
+                        r.value("dst", "");
         row["c_port"] = !editable ? ""
                         : r.value("ports", "").empty()
                               ? "any"
@@ -1424,6 +1748,39 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         row["rule_json"] = r.dump();
       }
       z["count"] = z["rows"].size();
+      // The zone's ports, and what it drops now if it counts.
+      std::vector<std::string> ports;
+      for (const auto& pz : policy_zones) {
+        if (pz.name == zone) ports = pz.interfaces;
+      }
+      std::string ports_text, ports_all;
+      for (size_t i = 0; i < ports.size(); ++i) {
+        ports_all += (i > 0 ? " " : "") + ports[i];
+        if (i < 2) ports_text += (i > 0 ? ", " : "") + ports[i];
+      }
+      if (ports.size() > 2) {
+        ports_text += std::format(" +{}", ports.size() - 2);
+      }
+      z["ports"] = ports_text;
+      z["ports_all"] = ports_all;
+      const auto rate = zone_rates.find(zone);
+      z["counts"] = rate != zone_rates.end();
+      z["dropped"] = rate != zone_rates.end()
+                         ? rate->value("dropped", std::string())
+                         : std::string();
+      z["dropping"] = rate != zone_rates.end() &&
+                      rate->value("dropping", false);
+      zone_options.push_back(
+          {{"value", zone},
+           {"label", zone},
+           {"sub", ports_text},
+           {"keys", ports_all},
+           {"count", std::format("{} rule{}", z["rows"].size(),
+                                 z["rows"].size() == 1 ? "" : "s")},
+           {"state", rate != zone_rates.end() &&
+                             rate->value("dropping", false)
+                         ? "bad" : ""},
+           {"state_title", "dropping now"}});
       z["moved"] = 0;
       z["move_note"] = "";
       z["move_state"] = "";
@@ -1484,6 +1841,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       }
     }
     data["zones"] = view["zones"];
+    data["zones_json"] = zone_options.dump();
+    data["zone_count"] = view["zones"].size();
     data["other_blocks"] = view["other_blocks"];
     data["zone"] = selected;
     data["tables"] = DeclaredNames(text)["tables"];
@@ -1492,13 +1851,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["select"] = Param(req, "select");
     data["prefill"] = json{{"action", Param(req, "action")},
                            {"src_table", Param(req, "src_table")},
+                           {"dst_table", Param(req, "dst_table")},
                            {"proto", Param(req, "proto")},
                            {"src", Param(req, "src")},
                            {"ports", Param(req, "ports")},
                            {"comment", Param(req, "comment")}}
                           .dump();
     data["has_prefill"] = !Param(req, "action").empty() ||
-                          !Param(req, "src_table").empty();
+                          !Param(req, "src_table").empty() ||
+                          !Param(req, "dst_table").empty();
     return data;
   }
 
@@ -1647,7 +2008,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                  d->max != std::to_string(l.value("max", uint64_t{0})) ||
                  (learned &&
                   d->ttl != std::to_string(l.value("ttl_s", uint64_t{0}))) ||
-                 (!learned && d->source != l.value("source", ""))) {
+                 (!learned && (d->source != l.value("source", "") ||
+                               d->writable !=
+                                   l.value("writable", false)))) {
         state = "changed";
         state_text = "changed in your candidate";
       }
@@ -1674,6 +2037,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
            {"feed", feed},
            {"learned", learned},
            {"writable", writable},
+           {"source", source},
+           {"run_writable", is_loaded && l.value("writable", false)},
            {"entries", is_loaded && l.contains("count")
                            ? FormatCount(l.value("count", uint64_t{0}))
                            : std::string("\u2013")},
@@ -1699,7 +2064,26 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
           [&](const auto& d) { return d.name == name; });
       if (!still) add_row(name, nullptr, l);
     }
-    for (auto& r : rows) r["selected"] = r["name"] == selected;
+    const bool role_may = MayChange(who.role);
+    for (auto& r : rows) {
+      r["selected"] = r["name"] == selected;
+      // What the row offers, in words: the way into its entries.
+      const bool on_box = r.value("loaded", false);
+      const bool fill = role_may && on_box && !r.value("learned", false) &&
+                        r.value("run_writable", false);
+      r["action"] = !on_box && r.value("state", "") == "new" && dirty &&
+                            data.value("may_change", false)
+                        ? "Review and apply"
+                        : fill ? "Add entries" : "Entries";
+      r["action_href"] =
+          r["action"] == "Review and apply"
+              ? std::string("/policy/review")
+              // No fragment where the entry field takes the focus: a
+              // browser that scrolls to one takes the focus away again.
+              : std::format("/policy/tables?table={}{}",
+                            r.value("name", ""),
+                            fill ? "&do=add" : "#entries");
+    }
     data["tables"] = rows;
     data["fd_up"] = fd_up;
     data["fd_error"] = fd_up ? std::string() : listed.error;
@@ -1782,29 +2166,40 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     sel["pages"] = pages;
     sel["prev"] = page > 1 ? page - 1 : 0;
     sel["next"] = static_cast<size_t>(page) < pages ? page + 1 : 0;
-    const bool may = data.value("may_change", false);
-    const bool entries_role = MayChange(who.role);
-    const bool is_loaded = sel.value("loaded", false);
-    sel["can_write"] = entries_role && is_loaded &&
-                       !sel.value("learned", false) &&
-                       sel.value("writable", false);
-    sel["can_forget"] =
-        entries_role && is_loaded && sel.value("learned", false);
-    sel["can_reload"] = entries_role && is_loaded &&
-                        !sel.value("learned", false);
-    sel["can_declare"] = may;
-    sel["why_no_write"] =
-        !is_loaded ? "This table is not in the running policy yet: its "
-                     "entries can be changed once the candidate that "
-                     "declares it is applied."
-        : sel.value("learned", false)
-              ? "Rules write this table (remember). An entry can be "
-                "forgotten before its ttl; none can be added by hand."
-              : !sel.value("writable", false)
-                    ? "This table is fed from its source file only. "
-                      "Declare it writable = true to change entries from "
-                      "here or the CLI; the file is then fd's to rewrite."
-                    : "";
+    EntryFacts facts;
+    facts.may_change = MayChange(who.role);
+    facts.may_declare = data.value("may_change", false);
+    facts.fd_up = fd_up;
+    facts.loaded = sel.value("loaded", false);
+    facts.declared = decl != nullptr;
+    facts.simple = decl != nullptr && decl->simple &&
+                   decl->alias_of.empty();
+    facts.learned = sel.value("learned", false);
+    facts.run_writable = sel.value("run_writable", false);
+    facts.cand_writable = decl != nullptr && decl->writable;
+    facts.dirty = dirty;
+    facts.source = sel.value("source", "");
+    const auto access = EntriesAccess(facts);
+    sel["can_write"] = access.can_write;
+    sel["can_forget"] = access.can_forget;
+    sel["can_reload"] = access.can_reload;
+    sel["can_declare"] = facts.may_declare;
+    sel["why_no_write"] = access.why;
+    sel["step"] = access.step;
+    // The declaration as it would be with `writable = true`, for the
+    // step that makes a fed table one a person can fill.
+    sel["writable_body"] =
+        decl != nullptr
+            ? json{{"op", "replace"}, {"name", decl->name},
+                   {"kind", decl->kind}, {"max", decl->max},
+                   {"ttl", ""}, {"source", decl->source},
+                   {"writable", "true"}}
+                  .dump()
+            : std::string("{}");
+    const auto hint = HintForKind(sel.value("kind", ""));
+    sel["example"] = hint.example;
+    sel["entry_words"] = hint.words;
+    sel["focus_add"] = Param(req, "do") == "add" && access.can_write;
     data["sel"] = sel;
     return data;
   }
@@ -1911,7 +2306,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     if (op == "replace" && Field(body, "force") == "true") {
       payload["force"] = true;
     }
-    const auto reply = AskDaemon(cfg_.fd_socket, cmd, payload.dump(), 10000);
+    const auto reply = AskDaemon(cfg_.fd_socket, cmd, payload.dump(), 10000,
+                                 Ask::kCommand);
     if (!reply.ok) return Failed(reply.error);
     if (reply.body.is_object() && reply.body.contains("error")) {
       return JsonReply({{"ok", false},
@@ -1937,6 +2333,276 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       {"accepted", n},
                       {"refused", parsed["refused"]},
                       {"fd", reply.body}});
+  }
+
+  /// The zones of the policy as it is loaded, for a picker: each with
+  /// its ports, or what kind of zone it is.
+  auto ZoneOptions() -> json {
+    json out = json::array();
+    for (const auto& z : ReadPolicyZones(changes_.Live())) {
+      std::string ports, keys;
+      for (size_t i = 0; i < z.interfaces.size(); ++i) {
+        keys += (i > 0 ? " " : "") + z.interfaces[i];
+        if (i < 3) ports += (i > 0 ? ", " : "") + z.interfaces[i];
+      }
+      if (z.interfaces.size() > 3) {
+        ports += std::format(" +{}", z.interfaces.size() - 3);
+      }
+      out.push_back({{"value", z.name},
+                     {"label", z.name},
+                     {"sub", z.endpoints ? std::string("endpoints") : ports},
+                     {"keys", keys}});
+    }
+    return out;
+  }
+
+  // ---- Network: interfaces --------------------------------------------------
+
+  /// The kernel's devices with their addresses.
+  static auto KernelNow() -> std::vector<KernelIface> {
+    auto k = ReadKernelInterfaces();
+    AddAddresses(&k);
+    return k;
+  }
+
+  /// Everything the Interfaces page shows; with `selected`, also what
+  /// the panel for that one interface needs.
+  auto InterfacesData(const crow::request& req, const std::string& selected)
+      -> json {
+    const auto who = WhoOf(req);
+    const auto policy_text = changes_.Text(who.user);
+    InterfacesInput in;
+    in.kernel = KernelNow();
+    in.system_text = system_.Text(who.user);
+    in.system_live = system_.LiveText();
+    in.policy_zones = ReadPolicyZones(policy_text);
+    in.policy_live = ReadPolicyZones(changes_.Live());
+    const auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
+    if (zones.ok) in.fd_zones = zones.body;
+    in.default_route = DefaultRouteInterfaces(ReadWhole("/proc/net/route"));
+    in.session = SessionInterface(req.remote_ip_address, in.kernel);
+    json counts = json::object();
+    for (const auto& z : BuilderView(policy_text)["zones"]) {
+      counts[z.value("zone", "")] = z["rows"].size();
+    }
+    in.rule_counts = counts;
+    auto view = InterfacesView(in);
+
+    auto data = PolicyCommon(req);
+    const auto sys_unwritable = system_.Unwritable();
+    const bool role_may = MayChange(who.role);
+    auto sys_cand = system_.Candidate(who.user);
+    data["rows"] = view["rows"];
+    data["counts"] = view["counts"];
+    data["system"] = view["system"];
+    data["zones_json"] = view["zones"].dump();
+    data["sys_zones_json"] = view["sys_zones"].dump();
+    data["has_zones"] = !view["zones"].empty();
+    data["has_sys_zones"] = !view["sys_zones"].empty();
+    data["may_policy"] = data.value("may_change", false);
+    data["may_system"] = role_may && sys_unwritable.empty();
+    data["system_why"] =
+        !role_may ? data.value("read_only_why", std::string())
+                  : sys_unwritable;
+    data["sys_candidate"] = sys_cand;
+    data["session"] = {{"known", in.session.known},
+                       {"iface", in.session.iface},
+                       {"words", in.session.words}};
+    const auto net_pending = SystemPending();
+    data["net_pending"] = net_pending.is_object();
+    const auto status = system_.Status();
+    data["confd_up"] = status.value("up", false);
+    data["confd_error"] = status.value("error", std::string());
+    data["system_file"] =
+        std::filesystem::path(cfg_.system_config).filename().string();
+    data["iface"] = Param(req, "iface");
+    data["has_sel"] = false;
+    if (selected.empty()) return data;
+    for (const auto& r : view["rows"]) {
+      if (r.value("name", "") != selected) continue;
+      data["sel"] = r;
+      data["has_sel"] = true;
+    }
+    return data;
+  }
+
+  /// Put ports in a policy zone, take them out, or declare a zone for
+  /// them: an edit of the policy candidate, like a rule.
+  auto EditZones(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto zone = Field(body, "zone");
+    std::vector<std::string> ifaces;
+    if (const auto it = body.find("ifaces");
+        it != body.end() && it->is_array()) {
+      for (const auto& i : *it) {
+        if (i.is_string()) ifaces.push_back(i.get<std::string>());
+      }
+    }
+    // The firewall filters on the port, never on a VLAN riding on it.
+    for (const auto& k : ReadKernelInterfaces()) {
+      if (k.vlan == 0 ||
+          std::find(ifaces.begin(), ifaces.end(), k.name) == ifaces.end()) {
+        continue;
+      }
+      return Failed(std::format(
+          "{} is VLAN {} on {}: the firewall filters on the port, before "
+          "the kernel strips the tag, so a zone cannot hold a VLAN "
+          "sub-interface. Put {} in the zone and match pkt.vlan_id == {} "
+          "in its rules",
+          k.name, k.vlan, k.parent, k.parent, k.vlan));
+    }
+    const auto text = changes_.Text(who.user);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the zone?"));
+    if (op == "assign") {
+      if (zone.empty()) return Failed("which zone?");
+      edit = AssignInterfaces(text, zone, ifaces);
+    } else if (op == "unassign") {
+      edit = UnassignInterfaces(text, ifaces);
+    } else if (op == "new") {
+      edit = AddPolicyZone(text, zone, ifaces);
+    }
+    if (!edit) return Failed(edit.error());
+    if (edit->summary.empty()) {
+      return Failed(ifaces.size() == 1
+                        ? std::format("{} is in zone {} already",
+                                      ifaces.front(), zone)
+                        : std::format("they are all in zone {} already",
+                                      zone));
+    }
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    return Done(ifaces.size() == 1
+                    ? "/network/interfaces?iface=" + ifaces.front()
+                    : std::string("/network/interfaces"));
+  }
+
+  /// A network change as far as it has come: four steps, no tests.
+  static auto SystemSteps(const json& candidate, const json& check,
+                          const json& pending, const json& last) -> json {
+    auto step = [](int n, const char* title, std::string note,
+                   const char* state) {
+      return json{{"n", n}, {"title", title}, {"note", std::move(note)},
+                  {"state", state}};
+    };
+    json out = json::array();
+    const bool live = pending.is_object();
+    const auto edits =
+        live ? pending.value("edits", json::array()).size()
+             : candidate.value("edit_count", size_t{0});
+    out.push_back(step(1, "Candidate",
+                       std::format("{} edit{}", edits, edits == 1 ? "" : "s"),
+                       edits > 0 || live ? "done" : "todo"));
+    const bool ok = live || check.value("ok", false);
+    out.push_back(step(
+        2, "Check",
+        ok ? (check.value("warnings", 0) > 0 && !live
+                  ? std::format("valid, {} warning(s)",
+                                check.value("warnings", 0))
+                  : std::string("the validator accepts it"))
+           : std::format("{} problem(s)", check.value("errors", 0)),
+        ok ? "done" : "fail"));
+    out.push_back(step(
+        3, "Apply",
+        live ? "at " + TimeOfDay(pending.value("applied_s", int64_t{0}))
+             : std::string("not yet"),
+        live ? "done" : "todo"));
+    const auto ended = last.is_object() ? last.value("state", "") : "";
+    out.push_back(step(
+        4, "Confirm",
+        live ? "reverts by itself in " +
+                   Clock(pending.value("left_s", int64_t{0}))
+             : std::string("not yet"),
+        live ? "wait" : "todo"));
+    (void)ended;
+    return out;
+  }
+
+  auto NetworkReviewData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = PolicyCommon(req);
+    data.erase("pending");
+    const auto review = system_.Review(who);
+    const auto pending = SystemPending();
+    const auto last = system_.Last();
+    const auto status = system_.Status();
+    const auto kernel = KernelNow();
+    const auto session = SessionInterface(req.remote_ip_address, kernel);
+    const bool live = pending.is_object();
+    data["live"] = live;
+    data["may_change"] = MayChange(who.role);
+    data["steps"] = SystemSteps(review["candidate"], review["check"],
+                                pending, last);
+    data["diff"] = live && pending.contains("diff") ? pending["diff"]
+                                                    : review["diff"];
+    data["has_diff"] = !live || pending.contains("diff");
+    data["check"] = review["check"];
+    data["can_apply"] = review.value("can_apply", false) && !live &&
+                        status.value("up", false) &&
+                        !changes_.Pending().is_object();
+    data["why_not"] =
+        live ? std::string("a network change is live and unconfirmed")
+        : !review.value("why_not", std::string()).empty()
+              ? review.value("why_not", std::string())
+        : !status.value("up", false)
+              ? "f-confd is not answering (" +
+                    status.value("error", std::string()) +
+                    "): the countdown and the revert are its, so "
+                    "nothing is applied without it"
+        : changes_.Pending().is_object()
+              ? std::string("a policy change is live and unconfirmed: "
+                            "confirm or revert it first")
+              : std::string();
+    data["candidate"] = review["candidate"];
+    data["edits"] = live ? pending.value("edits", json::array())
+                         : review["candidate"].value("edits", json::array());
+    data["confd_up"] = status.value("up", false);
+    data["confd_error"] = status.value("error", std::string());
+    data["commits"] = status.value("commits", int64_t{0});
+    data["system_file"] = cfg_.system_config;
+    // Whether the change is about the port the session arrives on.
+    bool touches = false;
+    const auto& ifaces = live ? pending.value("ifaces", json::array())
+                              : review.value("ifaces", json::array());
+    for (const auto& i : ifaces) {
+      touches = touches || (session.known && i == session.iface);
+    }
+    data["session"] = {{"known", session.known},
+                       {"iface", session.iface},
+                       {"words", session.words},
+                       {"touched", touches},
+                       {"warn", touches || !session.known}};
+    data["pending"] = live ? pending : json::object();
+    data["left"] = live ? Clock(pending.value("left_s", int64_t{0}))
+                        : std::string();
+    data["foreign"] = live && pending.value("foreign", false);
+    data["summary"] = live ? pending.value("summary", std::string())
+                           : std::string();
+    data["by"] = live ? std::format("{}{}", pending.value("user", ""),
+                                    pending.value("from", "").empty()
+                                        ? ""
+                                        : ", from " +
+                                              pending.value("from", ""))
+                      : std::string();
+    data["alive"] = std::format("this page was just served to {}",
+                                req.remote_ip_address);
+    data["has_last"] = last.is_object();
+    if (last.is_object()) {
+      const auto state = last.value("state", std::string());
+      data["last"] = {
+          {"state", state},
+          {"good", state == "confirmed"},
+          {"summary", last.value("summary", std::string())},
+          {"when", TimeOfDay(last.value("ended_s", int64_t{0}))},
+          {"by", last.value("ended_by", std::string())},
+          {"note", last.value("note", std::string())}};
+    }
+    return data;
   }
 
   auto EditorData(const crow::request& req) -> json {
@@ -2233,7 +2899,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     if (in.status.value("connected", false)) {
       changes_.SetSource(in.status.value("autoreload_source", std::string()));
     }
-    changes_.Tick(in.status);
+    changes_.Tick(in.status, in.now_s);
+    // A network change whose window ended with nobody at the page.
+    if (const auto ended = system_.Tick(); ended.is_object()) {
+      ForgetSystemPending();
+      changes_.Record(Who{.user = ended.value("who", "f-confd"),
+                          .role = "",
+                          .from = "the box"},
+                      ended.value("action", "network change ended"),
+                      ended.value("summary", ""));
+    }
     console_.Ingest(std::move(in));
     if (!watched) return;
 

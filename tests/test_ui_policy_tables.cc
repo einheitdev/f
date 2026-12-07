@@ -319,6 +319,108 @@ TEST(Entries, APastedListIsCountedLineByLine) {
   EXPECT_TRUE(ParseEntries("ipv4", "")["accepted"].empty());
 }
 
+TEST(Entries, EveryKindSaysWhatAnEntryOfItLooksLike) {
+  EXPECT_EQ(HintForKind("cidr4").example, "203.0.113.0/24");
+  EXPECT_NE(HintForKind("cidr4").words.find("or a single address"),
+            std::string::npos);
+  EXPECT_EQ(HintForKind("port").example, "8443");
+  EXPECT_NE(HintForKind("ipv6").words.find("IPv6"), std::string::npos);
+  // A kind with a shape of its own gets words, and no invented example.
+  EXPECT_TRUE(HintForKind("service").example.empty());
+  EXPECT_NE(HintForKind("service").words.find("service"),
+            std::string::npos);
+  // What it calls an example is one.
+  for (const char* kind : {"ipv4", "ipv6", "cidr4", "cidr6", "port",
+                           "ident"}) {
+    EXPECT_TRUE(NormaliseEntry(kind, HintForKind(kind).example).has_value())
+        << kind;
+  }
+}
+
+TEST(EntriesAccess, AWritableLoadedTableIsWrittenAndSaysNothingMore) {
+  EntryFacts f{.may_change = true, .may_declare = true, .fd_up = true,
+               .loaded = true, .declared = true, .simple = true,
+               .learned = false, .run_writable = true,
+               .cand_writable = true, .dirty = false,
+               .source = "/etc/f/tables/b.txt"};
+  const auto a = EntriesAccess(f);
+  EXPECT_TRUE(a.can_write);
+  EXPECT_TRUE(a.can_reload);
+  EXPECT_FALSE(a.can_forget);
+  EXPECT_TRUE(a.why.empty());
+  EXPECT_TRUE(a.step.empty());
+}
+
+TEST(EntriesAccess, ATableThatCannotBeWrittenSaysWhyAndOffersTheStep) {
+  const EntryFacts writable{
+      .may_change = true, .may_declare = true, .fd_up = true,
+      .loaded = true, .declared = true, .simple = true, .learned = false,
+      .run_writable = true, .cand_writable = true, .dirty = false,
+      .source = "/etc/f/tables/b.txt"};
+
+  // Only in the candidate: apply it.
+  auto f = writable;
+  f.loaded = false;
+  f.run_writable = false;
+  f.dirty = true;
+  auto a = EntriesAccess(f);
+  EXPECT_FALSE(a.can_write);
+  EXPECT_EQ(a.step, "review");
+  EXPECT_NE(a.why.find("not on the box yet"), std::string::npos);
+
+  // Fed from a file and not writable: declare it writable.
+  f = writable;
+  f.run_writable = false;
+  f.cand_writable = false;
+  a = EntriesAccess(f);
+  EXPECT_FALSE(a.can_write);
+  EXPECT_TRUE(a.can_reload);
+  EXPECT_EQ(a.step, "writable");
+  EXPECT_NE(a.why.find("/etc/f/tables/b.txt"), std::string::npos);
+  EXPECT_NE(a.why.find("writable = true"), std::string::npos);
+  // A declaration the form does not hold whole is the editor's.
+  f.simple = false;
+  EXPECT_TRUE(EntriesAccess(f).step.empty());
+
+  // Made writable in the candidate, not applied yet: apply it.
+  f = writable;
+  f.run_writable = false;
+  f.dirty = true;
+  a = EntriesAccess(f);
+  EXPECT_EQ(a.step, "review");
+  EXPECT_NE(a.why.find("Your candidate makes this table writable"),
+            std::string::npos);
+
+  // Written by rules: entries are forgotten, and a list kept by hand
+  // is a table of its own.
+  f = writable;
+  f.learned = true;
+  f.run_writable = false;
+  a = EntriesAccess(f);
+  EXPECT_FALSE(a.can_write);
+  EXPECT_TRUE(a.can_forget);
+  EXPECT_FALSE(a.can_reload);
+  EXPECT_EQ(a.step, "new");
+  EXPECT_NE(a.why.find("remember"), std::string::npos);
+
+  // A viewer is told it is the role, and offered nothing.
+  f = writable;
+  f.may_change = false;
+  f.may_declare = false;
+  a = EntriesAccess(f);
+  EXPECT_FALSE(a.can_write);
+  EXPECT_TRUE(a.step.empty());
+  EXPECT_NE(a.why.find("Your role"), std::string::npos);
+
+  // fd gone is not a fault of the table.
+  f = writable;
+  f.fd_up = false;
+  a = EntriesAccess(f);
+  EXPECT_FALSE(a.can_write);
+  EXPECT_FALSE(a.can_reload);
+  EXPECT_NE(a.why.find("fd is not answering"), std::string::npos);
+}
+
 TEST(TableFromForm, TakesTheFormsFieldsAndNothingElse) {
   const auto d = TableFromForm({{"name", " blocked "},
                                 {"kind", "cidr4"},

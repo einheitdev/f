@@ -82,6 +82,8 @@ auto main(int argc, char** argv) -> int {
   std::string state_dir = "/var/lib/f/ui";
   std::string policy_state_dir = "/var/lib/f/policy";
   std::string fwl_path = "/usr/bin/fwl";
+  std::string confd_socket = "ipc:///run/f/confd.sock";
+  std::string system_config = "/etc/f/system.yaml";
   std::string theme_name = "psychotropic";
 
   app.add_option("--bind", bind, "Bind address");
@@ -114,6 +116,11 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--policy-state-dir", policy_state_dir,
                  "Where einheit-f keeps its configure lock");
   app.add_option("--fwl", fwl_path, "The FWL compiler");
+  app.add_option("--confd-socket", confd_socket,
+                 "f-confd's control socket: a system configuration "
+                 "change is applied, counted down and reverted there");
+  app.add_option("--system-config", system_config,
+                 "The system configuration Network, Interfaces edits");
   app.add_option("--theme", theme_name,
                  "Color theme name");
 
@@ -130,6 +137,8 @@ auto main(int argc, char** argv) -> int {
   ucfg.state_dir = state_dir;
   ucfg.policy_state_dir = policy_state_dir;
   ucfg.fwl_path = fwl_path;
+  ucfg.confd_socket = confd_socket;
+  ucfg.system_config = system_config;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));

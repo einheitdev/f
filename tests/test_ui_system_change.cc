@@ -117,6 +117,18 @@ TEST(EditSystem, DhcpAndNoAddressAreModesNotAddresses) {
   EXPECT_EQ(none->cli[0], "einheit-f no address eth0");
 }
 
+TEST(EditSystem, AnIpv6AddressIsAKeyOfItsOwnBesideTheIpv4One) {
+  const auto edit = EditSystem(
+      kLive, {{"op", "address"}, {"iface", "lan0"}, {"mode", "static"},
+              {"address", "2001:db8:9::1/64"}},
+      NoMac);
+  ASSERT_TRUE(edit.has_value()) << edit.error();
+  EXPECT_TRUE(Has(edit->document, "address6: 2001:db8:9::1/64"));
+  // The IPv4 address the port already had stays.
+  EXPECT_TRUE(Has(edit->document, "    address: 10.9.0.1/24\n"));
+  EXPECT_EQ(edit->cli[0], "einheit-f set address lan0 2001:db8:9::1/64");
+}
+
 TEST(EditSystem, AnAddressThatIsNotOneIsRefusedInPlainWords) {
   auto refusal = [](const json& op) {
     const auto e = EditSystem(kLive, op, NoMac);

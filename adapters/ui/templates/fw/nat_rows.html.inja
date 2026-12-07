@@ -1,9 +1,9 @@
 {% if length(rows) == 0 %}
 {% include "fw/rows_empty" %}
 {% else %}
-<table class="c-table">
+<table class="c-table" data-rows data-rows-keep="nat">
   <colgroup><col style="width: 62px"><col style="width: 62px"><col><col><col><col style="width: 60px"></colgroup>
-  <thead><tr><th>Type</th><th>Proto</th><th>Source</th><th>Destination</th><th>Translated to</th><th class="c-right">Idle</th></tr></thead>
+  <thead><tr><th data-sort="text">Type</th><th data-sort="text">Proto</th><th data-sort="text">Source</th><th data-sort="text">Destination</th><th data-sort="text">Translated to</th><th class="c-right">Idle</th></tr></thead>
   <tbody>
 {% for r in rows %}
     <tr data-row="{{ r.id }}" data-title="{{ r.title }}" data-raw="{{ r.raw }}"><td><span class="c-pill" data-state="info">{{ r.type }}</span></td><td>{{ r.proto }}</td><td>{{ r.src }}</td><td>{{ r.dst }}</td><td>{{ r.to }}</td><td class="c-right">{{ r.idle }}</td></tr>

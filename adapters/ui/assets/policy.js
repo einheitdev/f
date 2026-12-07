@@ -77,26 +77,33 @@
     try {
       var p = JSON.parse(form.dataset.prefill);
       // A table just made for this rule: a drop of whatever is in it.
-      if (p.src_table && !p.action) p.action = 'drop';
+      if ((p.src_table || p.dst_table) && !p.action) p.action = 'drop';
       if (!p.action) return null;
       if (!p.proto) p.proto = 'any';
       p.src_kind = p.src ? 'address' : 'any';
       if (p.src_table) { p.src_kind = 'table'; p.src = p.src_table; }
+      p.dst_kind = 'any';
+      if (p.dst_table) { p.dst_kind = 'table'; p.dst = p.dst_table; }
       return p;
     } catch (e) { return null; }
   }
 
   function fill(rule, comment) {
-    ['action', 'counter', 'proto', 'src_kind', 'dst', 'ports', 'limit']
+    ['action', 'counter', 'proto', 'src_kind', 'dst_kind', 'ports', 'limit']
       .forEach(function (k) {
         if (field(k)) field(k).value = rule[k] || (k === 'proto' ? 'any' : '');
       });
-    if (!field('src_kind').value) field('src_kind').value = 'any';
-    var kind = field('src_kind').value;
-    field('src').value = kind === 'address' ? (rule.src || '') : '';
-    if (field('src_table')) {
-      field('src_table').value = kind === 'table' ? (rule.src || '') : '';
-    }
+    ['src', 'dst'].forEach(function (side) {
+      var which = field(side + '_kind');
+      // A row from before the form could name a table says only `dst`.
+      if (!which.value) which.value = rule[side] ? 'address' : 'any';
+      var kind = which.value;
+      field(side).value = kind === 'address' ? (rule[side] || '') : '';
+      if (field(side + '_table')) {
+        field(side + '_table').value =
+            kind === 'table' ? (rule[side] || '') : '';
+      }
+    });
     field('comment').value = comment || '';
   }
 
@@ -104,12 +111,15 @@
   function values() {
     var v = {};
     ['op', 'zone', 'index', 'position', 'action', 'counter', 'proto',
-     'src_kind', 'dst', 'ports', 'limit', 'comment'].forEach(function (k) {
-      if (field(k)) v[k] = field(k).value;
+     'src_kind', 'dst_kind', 'ports', 'limit', 'comment']
+      .forEach(function (k) {
+        if (field(k)) v[k] = field(k).value;
+      });
+    ['src', 'dst'].forEach(function (side) {
+      v[side] = v[side + '_kind'] === 'table'
+          ? (field(side + '_table') ? field(side + '_table').value : '')
+          : field(side).value;
     });
-    v.src = v.src_kind === 'table'
-        ? (field('src_table') ? field('src_table').value : '')
-        : field('src').value;
     return v;
   }
 
@@ -122,6 +132,9 @@
     $('#f-src').hidden = v.src_kind !== 'address';
     var st = $('#f-src-table');
     if (st) st.hidden = v.src_kind !== 'table';
+    $('#f-dst').hidden = v.dst_kind !== 'address';
+    var dt = $('#f-dst-table');
+    if (dt) dt.hidden = v.dst_kind !== 'table';
     $('#f-ports').hidden = v.proto !== 'tcp' && v.proto !== 'udp';
     if (v.proto !== 'tcp' && v.proto !== 'udp') field('ports').value = '';
   }
@@ -167,40 +180,43 @@
   // "new table..." in the rule's table list: declare one in the same
   // candidate, and come back to the rule with it chosen.
   function initNewTable() {
-    var select = field('src_table');
-    if (!select || !window.Tables) return;
-    // With no table declared the only choice is to make one.
-    var offer = function () {
-      if (select.value !== '__new__' ||
-          field('src_kind').value !== 'table') {
-        return;
-      }
-      var names = $$('option', select).map(function (o) { return o.value; });
-      var kinds = [];
-      try { kinds = JSON.parse(select.dataset.kinds); } catch (e) {
-        kinds = [];
-      }
-      kinds = kinds.filter(function (k) { return k.by_rules; });
-      window.Tables.create(kinds, names).then(function (done) {
-        if (!done) {
-          select.value = select.options[0].value;
-          if (select.value === '__new__') field('src_kind').value = 'any';
-          sync();
-          preview();
-          return;
+    if (!window.Tables) return;
+    ['src', 'dst'].forEach(function (side) {
+      var select = field(side + '_table');
+      var which = field(side + '_kind');
+      if (!select || !which) return;
+      // With no table declared the only choice is to make one.
+      var offer = function () {
+        if (select.value !== '__new__' || which.value !== 'table') return;
+        var names = $$('option', select).map(function (o) {
+          return o.value;
+        });
+        var kinds = [];
+        try { kinds = JSON.parse(select.dataset.kinds); } catch (e) {
+          kinds = [];
         }
-        var v = values();
-        location.href = '/policy/rules?zone=' +
-            encodeURIComponent(form.dataset.zone) +
-            '&src_table=' + encodeURIComponent(done.name) +
-            '&action=' + encodeURIComponent(v.action || 'drop') +
-            '&proto=' + encodeURIComponent(v.proto || 'any') +
-            '&ports=' + encodeURIComponent(v.ports || '') +
-            '&comment=' + encodeURIComponent(v.comment || '');
-      });
-    };
-    select.addEventListener('change', offer);
-    field('src_kind').addEventListener('change', offer);
+        kinds = kinds.filter(function (k) { return k.by_rules; });
+        window.Tables.create(kinds, names).then(function (done) {
+          if (!done) {
+            select.value = select.options[0].value;
+            if (select.value === '__new__') which.value = 'any';
+            sync();
+            preview();
+            return;
+          }
+          var v = values();
+          location.href = '/policy/rules?zone=' +
+              encodeURIComponent(form.dataset.zone) +
+              '&' + side + '_table=' + encodeURIComponent(done.name) +
+              '&action=' + encodeURIComponent(v.action || 'drop') +
+              '&proto=' + encodeURIComponent(v.proto || 'any') +
+              '&ports=' + encodeURIComponent(v.ports || '') +
+              '&comment=' + encodeURIComponent(v.comment || '');
+        });
+      };
+      select.addEventListener('change', offer);
+      which.addEventListener('change', offer);
+    });
   }
 
   function initBuilder() {
@@ -489,6 +505,21 @@
                      parseInt(table.dataset.select, 10) + '"]', table);
       if (wanted) wanted.click();
     }
+    // The zone that is shown is in view in the side list, and `z`
+    // opens the zone picker.
+    var current = $('#zones-list [aria-current="page"]');
+    if (current) current.scrollIntoView({ block: 'nearest' });
+    doc.addEventListener('keydown', function (e) {
+      var t = e.target;
+      if (e.key !== 'z' || e.ctrlKey || e.metaKey || e.altKey ||
+          doc.querySelector('dialog[open]') ||
+          (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' ||
+                 t.tagName === 'SELECT' || t.isContentEditable))) {
+        return;
+      }
+      var open = $('#zone-picker .c-picker-btn');
+      if (open) { e.preventDefault(); open.click(); }
+    });
     initCountdown();
     setInterval(repaint, 1000);
   }
