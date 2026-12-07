@@ -1,0 +1,61 @@
+# Dev box for the console UI: a routed gateway with an uplink, a LAN
+# and a guest port whose drops are recorded.
+
+table banned {
+  kind = ipv4
+  max = 65536
+  ttl = 600
+}
+
+# A list kept by hand: paste addresses into it on Policy, Tables, or
+# with `einheit-f table add blocked 203.0.113.0/24`. fd keeps the file.
+table blocked {
+  kind = cidr4
+  max = 4096
+  source = "/etc/f/tables/blocked.txt"
+  writable = true
+}
+
+zone wan = [eth0] { drop_events = on  stats = on }
+zone lan = [lan0] { drop_events = on }
+endpoints guests { drop_events = on source_check = off }
+
+@xdp(wan)
+count wan_total
+drop if pkt.src_ip6 in ::/0
+drop if pkt.src_ip in banned
+drop if pkt.src_ip in blocked
+# Touch telnet or SMB once and the source is banned for ten minutes.
+remember pkt.src_ip in banned if pkt.proto == tcp and pkt.dst_port in [23, 445]
+allow if conntrack(pkt).state in [established, related]
+count wan_new
+allow if pkt.proto == udp and pkt.src_port == 67 and pkt.dst_port == 68
+# Reaching the box to configure it.
+allow if pkt.proto == tcp and pkt.dst_port == 22
+allow if pkt.proto == tcp and pkt.dst_port == 443
+allow if pkt.proto == tcp and pkt.dst_port == 8080
+allow if pkt.proto == icmp
+count wan_dropped
+default drop
+
+@xdp(lan)
+count lan_total
+drop if pkt.src_ip6 in ::/0
+drop if pkt.src_ip in banned
+remember pkt.src_ip in banned if pkt.proto == tcp and pkt.dst_port in [23, 445]
+allow if conntrack(pkt).state in [established, related]
+allow if pkt.proto == udp and pkt.dst_port in [53, 67, 123]
+allow if pkt.proto == tcp and pkt.dst_port in [22, 80, 443, 8080]
+allow if pkt.proto == icmp
+count lan_dropped
+default drop
+
+# What a guest sends.
+@tc_ingress(guests)
+allow if pkt.proto == icmp
+allow if pkt.proto == udp and pkt.dst_port == 53
+allow if pkt.proto == tcp and pkt.dst_port in [80, 443]
+# Guests do not reach the box's SSH or the LAN.
+drop if pkt.proto == tcp and pkt.dst_port == 22
+drop if pkt.dst_ip in 10.9.0.0/24
+default drop

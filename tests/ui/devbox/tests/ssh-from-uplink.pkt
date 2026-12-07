@@ -1,0 +1,6 @@
+name: "SSH from the uplink reaches the box"
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="192.0.2.10", dst_ip="192.0.2.1", src_port=40000, dst_port=22, syn=true)
+expected:
+  bpf_action: allow

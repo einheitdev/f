@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""A stand-in for `networkctl reload` inside the dev container.
+
+The dev container has no systemd, so nothing reads the networkd units
+f-confd writes. This reads them and makes the container's own network
+namespace match: the addresses of every port f owns, and the VLAN
+sub-interfaces it declares. It is what lets a confirmed apply, and its
+revert, be seen on a real link in the dev box.
+
+It touches only devices that have a `10-f-<name>.network` unit, in the
+namespace it runs in. It never loads a kernel module: a VLAN device is
+created only where the kernel already has 802.1Q (`/proc/net/vlan`),
+and is otherwise reported and left out.
+
+Not part of f, and not installed by its package: tests/ui/devbox.py
+puts it on f-confd's PATH in the dev container and nowhere else.
+"""
+
+import pathlib
+import subprocess
+import sys
+
+UNITS = pathlib.Path("/etc/systemd/network")
+# VLAN devices this made, so that a revert can take them away again.
+MADE = pathlib.Path("/run/f-devbox-vlans")
+
+
+def ip(*argv, check=False):
+  """Run `ip` and return (exit code, output)."""
+  r = subprocess.run(("ip",) + argv, capture_output=True, text=True,
+                     check=False)
+  if check and r.returncode != 0:
+    sys.exit(f"ip {' '.join(argv)}: {r.stderr.strip()}")
+  return r.returncode, r.stdout
+
+
+def read_unit(path):
+  """A unit file as {section: [(key, value), ...]}."""
+  out, section = {}, ""
+  for raw in path.read_text().splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+      continue
+    if line.startswith("[") and line.endswith("]"):
+      section = line[1:-1]
+      continue
+    key, sep, value = line.partition("=")
+    if sep:
+      out.setdefault(section, []).append((key.strip(), value.strip()))
+  return out
+
+
+def values(unit, section, key):
+  """Every value of `key` in `section`."""
+  return [v for k, v in unit.get(section, []) if k == key]
+
+
+def exists(name):
+  """True if the namespace has a device of that name."""
+  return ip("link", "show", "dev", name)[0] == 0
+
+
+def global_addresses(name):
+  """The global-scope addresses on a device, as `10.0.0.1/24`."""
+  out = []
+  for line in ip("-o", "addr", "show", "dev", name, "scope", "global")[1] \
+      .splitlines():
+    words = line.split()
+    for i, w in enumerate(words):
+      if w in ("inet", "inet6") and i + 1 < len(words):
+        out.append(words[i + 1])
+  return out
+
+
+def reload():
+  """Make the namespace match the units f wrote."""
+  networks = {}
+  for path in sorted(UNITS.glob("10-f-*.network")):
+    unit = read_unit(path)
+    for name in values(unit, "Match", "Name"):
+      networks[name] = unit
+  vlans = {}
+  for path in sorted(UNITS.glob("10-f-*.netdev")):
+    unit = read_unit(path)
+    if values(unit, "NetDev", "Kind") != ["vlan"]:
+      continue
+    for name in values(unit, "NetDev", "Name"):
+      vlans[name] = (values(unit, "VLAN", "Id") or ["0"])[0]
+  parents = {}
+  for name, unit in networks.items():
+    for child in values(unit, "Network", "VLAN"):
+      parents[child] = name
+
+  made = set(MADE.read_text().split()) if MADE.exists() else set()
+  # A VLAN that is no longer declared goes, if this made it.
+  for name in sorted(made - set(vlans)):
+    ip("link", "del", "dev", name)
+    made.discard(name)
+  have_8021q = pathlib.Path("/proc/net/vlan").exists()
+  for name, vid in vlans.items():
+    if exists(name):
+      continue
+    parent = parents.get(name)
+    if not parent or not exists(parent):
+      print(f"{name}: no port carries it, not created")
+      continue
+    if not have_8021q:
+      print(f"{name}: vlan {vid} on {parent} is declared; the kernel has "
+            "no 802.1Q loaded and the dev box loads no module, so the "
+            "device is not created")
+      continue
+    if ip("link", "add", "link", parent, "name", name, "type", "vlan",
+          "id", vid)[0] == 0:
+      made.add(name)
+  MADE.write_text("\n".join(sorted(made)) + "\n")
+
+  for name, unit in networks.items():
+    if not exists(name):
+      continue
+    want = values(unit, "Network", "Address")
+    have = global_addresses(name)
+    for addr in have:
+      if addr not in want:
+        ip("addr", "del", addr, "dev", name)
+    for addr in want:
+      if addr not in have:
+        ip("addr", "add", addr, "dev", name)
+    ip("link", "set", "dev", name, "up")
+  print(f"dev box: {len(networks)} port(s), {len(vlans)} VLAN(s) reconciled")
+
+
+def main():
+  """`networkctl reload`; anything else is accepted and does nothing."""
+  if sys.argv[1:2] == ["reload"]:
+    reload()
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())
