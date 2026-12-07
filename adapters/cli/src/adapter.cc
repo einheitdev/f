@@ -4150,7 +4150,12 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowFiles(),
         MakeShowPolicy(),
         MakeSetRule(),
+        MakeMoveRule(),
         MakeNoRule(),
+        MakeSetTable(),
+        MakeNoTable(),
+        MakeBan(false),
+        MakeBan(true),
         MakeSetForward(),
         MakeNoForward(),
         MakeEdit(),
@@ -4301,6 +4306,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
+               wc == "move_rule" || wc == "set_table" ||
+               wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
       RenderPolicyEdit(response, renderer);
     } else if (wc == "edit" || wc == "new_file" ||
@@ -4336,6 +4343,17 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowVersion(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
+    } else if (wc == "ban" || wc == "unban") {
+      const auto b = ParseData(response);
+      RenderTableWrite(response, renderer);
+      Prose(renderer) << std::format(
+          "{} {} table {}, from the next packet. Not a policy change: "
+          "no window, nothing to confirm. `show table {}` lists what "
+          "it holds\n",
+          b.value("address", std::string()),
+          b.value("ban", std::string()) == "ban" ? "is in" : "is out of",
+          b.value("table", std::string()),
+          b.value("table", std::string()));
     } else if (wc == "table_add" || wc == "table_del" ||
                wc == "table_replace" || wc == "table_reload" ||
                wc == "table_forget") {
@@ -5092,25 +5110,124 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set rule";
     c.wire_command = "set_rule";
-    c.help = "Add an allow or drop rule to a zone's block. Placed at "
-             "the end of the guarded rules, never after an "
-             "unconditional statement where it could not match. The "
-             "policy is compiled before it is written.";
+    c.help = "Add a rule to a zone's block, or replace one. What the "
+             "console's rule form can say, this can: `allow`, `drop` "
+             "or `count <name>`; a protocol; one port or several "
+             "(`80 443` or `80,443`); a source and a destination, each "
+             "an address, a CIDR or `table <name>`; `limit <n>` "
+             "(packets a second for each source address).\n\n"
+             "Placed at the end of the guarded rules, never after an "
+             "unconditional statement where it could not match, unless "
+             "`at <position>` says where; `replace <position>` rewrites "
+             "the statement at that position. Positions are the "
+             "numbers `show policy <zone>` gives. `move rule` reorders, "
+             "`no rule` deletes.\n\n"
+             "The policy is compiled and tested before it is written. "
+             "What this cannot say (a port range, `log`, an `or`, a "
+             "helper) is written in the editor: `configure`, `edit`.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
-        {.name = "action", .help = "allow or drop",
+        {.name = "action", .help = "allow, drop, or count <name>",
          .required = true},
         {.name = "match",
-         .help = "tcp|udp|icmp, a port number, `from <cidr>`, "
-                 "`to <cidr>` — a port needs a protocol with it",
+         .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "
+                 "<cidr>|table <t>`, `limit <n>`, `at <position>` or "
+                 "`replace <position>`; a port needs a protocol",
          .required = false},
     };
     // Match terms are variadic; the framework refuses surplus tokens
     // for a wire command that declares its arity, and this one does
     // not have a fixed one.
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeMoveRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "move rule";
+    c.wire_command = "move_rule";
+    c.help = "Move a statement of a zone's block to another position, "
+             "with the comment above it. Order is the policy: the "
+             "first statement that matches decides. The block's "
+             "`default` stays last.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose block to edit",
+         .required = true},
+        {.name = "from", .help = "Position from `show policy <zone>`",
+         .required = true},
+        {.name = "to", .help = "The position it should have afterwards",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeSetTable() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set table";
+    c.wire_command = "set_table";
+    c.help = "Declare a table in the policy, or change the one that is "
+             "declared: `kind` (cidr4, ipv4, ...), `max` entries, and "
+             "either `ttl <seconds>` (rules write it with `remember`) "
+             "or `source <path>` (it is read from a file; `writable "
+             "on` lets `table add`, `ban` and the console change it). "
+             "What is not named stays as it was; `ttl none` and "
+             "`source none` take one away.\n\n"
+             "A policy change: it joins the candidate in `configure`, "
+             "and outside it is applied with a confirm window. A table "
+             "nothing reads does nothing: give it a rule, `set rule "
+             "<zone> drop from table <name>`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name", .help = "Table name", .required = true},
+        {.name = "attributes",
+         .help = "kind <k>, max <n>, ttl <seconds>, source <path>, "
+                 "writable on|off",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoTable() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no table";
+    c.wire_command = "no_table";
+    c.help = "Delete a table's declaration from the policy. Refused "
+             "while a rule still names the table, with the rules that "
+             "do. A policy change, through the candidate.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name", .help = "Table name", .required = true}};
+    return c;
+  }
+
+  static auto MakeBan(bool unban) -> CommandSpec {
+    CommandSpec c;
+    c.path = unban ? "unban" : "ban";
+    c.wire_command = unban ? "unban" : "ban";
+    c.help = unban
+                 ? "Take an address out of a table of the running "
+                   "policy, now: a ban made with `ban`, or one a rule "
+                   "made (`remember ... in <table>`), before its time "
+                   "is up. Name the table when more than one could "
+                   "hold it."
+                 : "Put an address or a prefix into a writable table "
+                   "of the running policy, now, with no reload: the "
+                   "rule that reads the table drops it from the next "
+                   "packet. Name the table when the policy has more "
+                   "than one. On a box whose policy has no such table "
+                   "the refusal is the commands that declare one and "
+                   "the rule that reads it.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "address", .help = "Address or prefix",
+         .required = true},
+        {.name = "table",
+         .help = "The table, when the policy has several",
+         .required = false},
+    };
     return c;
   }
 

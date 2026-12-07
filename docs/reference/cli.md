@@ -6,7 +6,7 @@
 
 The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
 
-101 commands, and 26 of the shell's own.
+106 commands, and 26 of the shell's own.
 
 ## Commands
 
@@ -17,6 +17,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `apply system [force]` | operator | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
 | `apply system confirmed [<minutes>] [force]` | operator | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+
+### ban
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `ban <address> [<table>]` | operator | immediate, not through the pipeline | Put an address or a prefix into a writable table of the running policy, now, with no reload: the rule that reads the table drops it from the next packet. |
 
 ### check
 
@@ -90,6 +96,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 |---|---|---|---|
 | `load config <file> [force]` | admin | applies with NO window | Restore a configuration saved with `save config`. |
 
+### move
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `move rule <zone> <from> <to>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Move a statement of a zone's block to another position, with the comment above it. |
+
 ### new
 
 | Command | Role | Goes through | What it does |
@@ -112,6 +124,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `no reservation <mac>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
 | `no route <prefix>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
 | `no rule <zone> <position>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no table <name>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
 | `no zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
@@ -163,7 +176,8 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `set ntp <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
 | `set reservation <mac> <address> [<hostname>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
 | `set route <prefix> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
-| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add an allow or drop rule to a zone's block. |
+| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
+| `set table <name> [<attributes>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui user <name> <role>...` | admin | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
 | `set vlan <name> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
@@ -220,6 +234,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | Command | Role | Goes through | What it does |
 |---|---|---|---|
 | `test` | any | works on the candidate | Run the box's tests (`tests/*.pkt` beside the policy) against the policy files as they are on disk: inside `configure`, the candidate. |
+
+### unban
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `unban <address> [<table>]` | operator | immediate, not through the pipeline | Take an address out of a table of the running policy, now: a ban made with `ban`, or one a rule made (`remember ... |
 
 ## The shell's own commands
 

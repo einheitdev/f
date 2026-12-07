@@ -293,6 +293,46 @@ def e2e(_args):
   rc, out = cli("confirm")
   w.has("confirm keeps them", out, "confirmed", "system change")
 
+  print("== zones, tables and the wider rule, with the real compiler")
+  rc, out = cli("ban 203.0.113.7 nosuch")
+  w.has("a ban into a table the policy lacks is refused", out,
+        "no table nosuch")
+  out = session([
+      "configure",
+      "set table denied kind cidr4 max 512 source "
+      "/etc/f/tables/denied.txt writable on",
+      "set rule lan drop from table denied at 1",
+      "set rule lan allow tcp 8443,9443 limit 50",
+      "set rule lan count lan_probe udp 9999",
+      "move rule lan 1 2",
+      "set zone lan stats on",
+      "set zone dmz interfaces dmz1-dmz2",
+      "no zone dmz policy",
+      "check", "test", "commit confirmed 2"])
+  w.has("the real compiler accepts what the verbs wrote", out,
+        "the candidate compiles", "applied, not confirmed")
+  w.check("and nothing was refused on the way",
+          "error  " not in out, out)
+  text = rules_text()
+  w.has("the file holds the table, the rules and the zone attribute", text,
+        "table denied {", "drop if pkt.src_ip in denied",
+        "pkt.dst_port in [8443, 9443]", "rate_limit(50", "count lan_probe",
+        "stats = on")
+  w.check("the zone that was made and deleted left nothing",
+          "dmz" not in text, text)
+  rc, out = cli("ban 203.0.113.7 denied")
+  w.has("a ban goes into the table now", out, "203.0.113.7",
+        "table denied", "Not a policy change")
+  w.check("and exits 0", rc == 0, out)
+  _, table = cli("show table denied")
+  w.check("fd holds the entry", "203.0.113.7" in table, table)
+  rc, out = cli("unban 203.0.113.7 denied")
+  w.has("and comes out again", out, "is out of table denied")
+  rc, out = cli("rollback now")
+  w.check("the whole change reverts, table and all",
+          rules_text() == sh("cat /etc/f/rules.fw") and
+          "denied" not in rules_text(), rules_text())
+
   print("== no address removes the address it is given")
   rc, out = cli("no address lan0 10.9.0.99/24")
   w.has("an address that is not there is refused, with what is", out,

@@ -152,6 +152,16 @@ class FakeFd {
     now_ += seconds;
     f::ConfirmTick(&state_, &last_, Deps());
   }
+  /// The tables fd says the running policy has, and what was asked
+  /// of them.
+  auto SetTables(json tables) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    tables_ = std::move(tables);
+  }
+  auto TableWrites() -> std::vector<std::pair<uint8_t, json>> {
+    std::lock_guard<std::mutex> lk(mu_);
+    return table_writes_;
+  }
   /// An fd from before the window named its author.
   auto MakeOld() -> void { old_.store(true); }
   /// Every compile from now on fails, as for a policy the kernel's
@@ -217,6 +227,11 @@ class FakeFd {
       if (!old_.load()) j["control_protocol"] = f::kControlProtocol;
       return j.dump();
     }
+    if (op == 22) return tables_.dump();
+    if (op == 19 || op == 20 || op == 31) {
+      table_writes_.emplace_back(op, json::parse(payload));
+      return R"({"ok":true,"changed":1})";
+    }
     if (op == 4) {
       auto r = Deps().reload();
       if (!r) return r.error();
@@ -281,6 +296,8 @@ class FakeFd {
   std::vector<uint8_t> seen_;
   std::atomic<bool> old_{false};
   std::atomic<bool> refuse_{false};
+  json tables_ = {{"tables", json::array()}};
+  std::vector<std::pair<uint8_t, json>> table_writes_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> bound_{false};
@@ -1061,6 +1078,151 @@ TEST_F(Pipeline, APolicyZoneIsDeletedWithItsBlock) {
   // The plain form is still the system configuration's.
   const auto sys = Ask(tx, "ada", "zone_delete", {"dmz"});
   ASSERT_FALSE(Ok(sys));
+}
+
+// -- tables, the wider rule, ban ---------------------------------------
+
+TEST_F(Pipeline, ATableAndTheRuleThatReadsItAreOneChange) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto table = Ask(
+      tx, "ada", "set_table",
+      {"blocked", "kind", "cidr4", "max", "4096", "source",
+       "/etc/f/tables/blocked.txt", "writable", "on"});
+  ASSERT_TRUE(Ok(table)) << Why(table);
+  const auto rule = Ask(tx, "ada", "set_rule",
+                        {"lan", "drop", "from", "table", "blocked", "at",
+                         "1"});
+  ASSERT_TRUE(Ok(rule)) << Why(rule);
+  const auto doc = ReadText(Source());
+  // Declared before the first zone, as the compiler wants it.
+  EXPECT_LT(doc.find("table blocked {"), doc.find("zone lan"));
+  EXPECT_NE(doc.find("  writable = true"), std::string::npos) << doc;
+  // The rule is first in the block: above the allow it has to beat.
+  EXPECT_LT(doc.find("drop if pkt.src_ip in blocked"),
+            doc.find("allow if pkt.proto == icmp"))
+      << doc;
+  EXPECT_EQ(fd_->Saw(17), 0);
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(fd_->Compiles(), 1);
+}
+
+TEST_F(Pipeline, TheBuildersVocabularyIsWrittenAndReordered) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto ports = Ask(tx, "ada", "set_rule",
+                         {"lan", "allow", "tcp", "80,443", "limit", "50"});
+  ASSERT_TRUE(Ok(ports)) << Why(ports);
+  EXPECT_NE(ReadText(Source()).find("pkt.dst_port in [80, 443]"),
+            std::string::npos)
+      << ReadText(Source());
+  EXPECT_NE(ReadText(Source()).find("rate_limit(50"), std::string::npos);
+  const auto count =
+      Ask(tx, "ada", "set_rule", {"lan", "count", "lan_seen", "at", "1"});
+  ASSERT_TRUE(Ok(count)) << Why(count);
+  auto doc = ReadText(Source());
+  EXPECT_LT(doc.find("count lan_seen"), doc.find("allow if pkt.proto == "
+                                                 "icmp"));
+  // Position 1 goes to position 2: icmp is first again.
+  const auto moved = Ask(tx, "ada", "move_rule", {"lan", "1", "2"});
+  ASSERT_TRUE(Ok(moved)) << Why(moved);
+  doc = ReadText(Source());
+  EXPECT_LT(doc.find("allow if pkt.proto == icmp"),
+            doc.find("count lan_seen"));
+  // Replace the counter by a drop, in its place.
+  const auto replaced = Ask(tx, "ada", "set_rule",
+                            {"lan", "drop", "udp", "53", "111", "replace",
+                             "2"});
+  ASSERT_TRUE(Ok(replaced)) << Why(replaced);
+  doc = ReadText(Source());
+  EXPECT_EQ(doc.find("lan_seen"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("drop if pkt.proto == udp and pkt.dst_port in [53, "
+                     "111]"),
+            std::string::npos)
+      << doc;
+  // The default stays last whatever was asked.
+  EXPECT_GT(doc.find("default drop"), doc.find("dst_port in [53, 111]"));
+  const auto same = Ask(tx, "ada", "move_rule", {"lan", "2", "2"});
+  ASSERT_FALSE(Ok(same));
+  EXPECT_EQ(same.error->code, "no_change");
+  const auto bad = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp",
+                                               "80-90"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_NE(bad.error->message.find("port range"), std::string::npos);
+  EXPECT_NE(bad.error->hint.find("from table <t>"), std::string::npos);
+}
+
+TEST_F(Pipeline, ATableARuleStillReadsIsNotDeleted) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_table",
+                     {"banned", "kind", "ipv4", "max", "1024", "ttl",
+                      "600"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule",
+                     {"lan", "drop", "from", "table", "banned", "at",
+                      "1"})));
+  const auto refused = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_FALSE(Ok(refused));
+  EXPECT_NE(refused.error->message.find("banned"), std::string::npos);
+  EXPECT_NE(refused.error->hint.find("no rule"), std::string::npos);
+  // A change keeps what it does not name.
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_table", {"banned", "ttl", "60"})));
+  auto doc = ReadText(Source());
+  EXPECT_NE(doc.find("ttl = 60"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("kind = ipv4"), std::string::npos) << doc;
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "no_rule", {"lan", "1"})));
+  const auto gone = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_TRUE(Ok(gone)) << Why(gone);
+  EXPECT_EQ(ReadText(Source()).find("banned"), std::string::npos);
+  const auto none = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_EQ(none.error->code, "no_such_table");
+}
+
+TEST_F(Pipeline, ABanOnAFreshBoxSaysHowToMakeATable) {
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "ban", {"203.0.113.7"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "no_table");
+  EXPECT_NE(r.error->message.find("Nothing was banned"),
+            std::string::npos);
+  EXPECT_NE(r.error->hint.find("set table blocked kind cidr4"),
+            std::string::npos);
+  EXPECT_TRUE(fd_->TableWrites().empty());
+}
+
+TEST_F(Pipeline, ABanIsAnEntryNowAndNoPolicyChange) {
+  fd_->SetTables(
+      {{"tables",
+        {{{"name", "blocked"}, {"kind", "cidr4"}, {"writable", true},
+          {"lifetime", "fed"}},
+         {{"name", "banned"}, {"kind", "ipv4"}, {"writable", false},
+          {"lifetime", "learned"}}}}});
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "ban", {"203.0.113.0/24"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["table"], "blocked");
+  auto writes = fd_->TableWrites();
+  ASSERT_EQ(writes.size(), 1u);
+  EXPECT_EQ(writes[0].first, 19);
+  EXPECT_EQ(writes[0].second["table"], "blocked");
+  EXPECT_EQ(writes[0].second["entries"][0], "203.0.113.0/24");
+  // No window was opened and none is needed.
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_FALSE(Body(r).contains("confirm_required"));
+  // What a rule banned is forgotten; what a person banned is deleted.
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "unban", {"198.51.100.9", "banned"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "unban", {"203.0.113.0/24", "blocked"})));
+  writes = fd_->TableWrites();
+  ASSERT_EQ(writes.size(), 3u);
+  EXPECT_EQ(writes[1].first, 31);
+  EXPECT_EQ(writes[2].first, 20);
+  // With two tables it could be in, an unban has to say which.
+  const auto which = Ask(tx, "ada", "unban", {"203.0.113.0/24"});
+  ASSERT_FALSE(Ok(which));
+  EXPECT_NE(which.error->message.find("blocked, banned"),
+            std::string::npos);
 }
 
 }  // namespace

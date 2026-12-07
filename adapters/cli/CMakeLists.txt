@@ -3,6 +3,7 @@ add_library(einheit_adapter_fw STATIC
   src/password_prompt.cc
   src/pipeline.cc
   src/reference.cc
+  src/verbs.cc
   src/transport.cc
 )
 

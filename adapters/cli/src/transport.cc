@@ -2,6 +2,7 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_check.h"
@@ -916,6 +917,21 @@ class FLocalTransport final
     }
     if (req.command == "show_policy") {
       return HandleShowPolicy(req);
+    }
+    if (req.command == "move_rule") {
+      return HandleMoveRule(req);
+    }
+    if (req.command == "set_table") {
+      return HandleSetTable(req);
+    }
+    if (req.command == "no_table") {
+      return HandleNoTable(req);
+    }
+    if (req.command == "ban") {
+      return HandleBan(req, false);
+    }
+    if (req.command == "unban") {
+      return HandleBan(req, true);
     }
     if (req.command == "set_rule") {
       return HandleSetRule(req);
@@ -4410,53 +4426,225 @@ class FLocalTransport final
 
   auto HandleSetRule(const proto::Request& req) -> proto::Response {
     if (req.args.size() < 2) {
-      return MakeErr(req.id, "missing_args",
-          "Usage: set rule <zone> allow|drop [tcp|udp|icmp] "
-          "[<port>] [from <cidr>] [to <cidr>]");
+      return MakeErr(req.id, "missing_args", "Usage: " + RuleUsage());
     }
     const auto& zone = req.args[0];
-    const auto& action = req.args[1];
-    policy::RuleSpec spec;
-    for (std::size_t i = 2; i < req.args.size(); ++i) {
-      const auto& a = req.args[i];
-      if (a == "tcp" || a == "udp" || a == "icmp") {
-        spec.proto = a;
-      } else if (a == "from" && i + 1 < req.args.size()) {
-        spec.from = req.args[++i];
-      } else if (a == "to" && i + 1 < req.args.size()) {
-        spec.to = req.args[++i];
-      } else if (a == "port" && i + 1 < req.args.size()) {
-        spec.port = std::atoi(req.args[++i].c_str());
-      } else if (!a.empty() &&
-                 a.find_first_not_of("0123456789") ==
-                     std::string::npos) {
-        spec.port = std::atoi(a.c_str());
-      } else {
-        return MakeErr(req.id, "bad_argument",
-            std::format("'{}' is not part of a rule this verb "
-                        "knows", a),
-            "the vocabulary is: tcp|udp|icmp, a port number, "
-            "`from <cidr>`, `to <cidr>`");
-      }
+    auto words = ParseRuleWords(
+        std::vector<std::string>(req.args.begin() + 1, req.args.end()));
+    if (!words) {
+      return MakeErr(req.id, "bad_argument", words.error(), RuleUsage());
     }
     auto file = FileForZone(zone);
     if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    const auto doc = ReadFile(*file);
 
-    auto edited =
-        policy::AddRule(ReadFile(*file), zone, action, spec);
+    if (!words->plain) {
+      // What the first `set rule` could not say: a table, several
+      // ports, a rate limit, a counter, a chosen place. Written by the
+      // console's builder, so it is the statement its form writes.
+      std::expected<BuilderEdit, std::string> edit =
+          std::unexpected(std::string());
+      std::string action = "add rule";
+      if (words->replace > 0) {
+        // The comment above the statement stays with its place.
+        std::string comment;
+        for (const auto& z : BuilderView(doc).value("zones",
+                                                    json::array())) {
+          if (z.value("zone", std::string()) != zone) continue;
+          for (const auto& row : z.value("rows", json::array())) {
+            if (row.value("index", 0) == words->replace) {
+              comment = row.value("comment", std::string());
+            }
+          }
+        }
+        edit = ReplaceRule(doc, zone, words->replace, words->rule,
+                           comment);
+        action = std::format("replace rule {}", words->replace);
+      } else {
+        edit = fw::AddRule(doc, zone, words->rule, words->at, "");
+        if (words->at > 0) {
+          action = std::format("insert rule at {}", words->at);
+        }
+      }
+      if (!edit) {
+        return MakeErr(req.id, "invalid_edit", edit.error(),
+            std::format("`show policy {}` numbers the statements",
+                        zone));
+      }
+      json j = {{"zone", zone}, {"action", action}};
+      j["statement"] = RenderRule(words->rule).value_or(edit->summary);
+      if (auto fail =
+              InstallPolicyDocument(req, *file, edit->document, &j)) {
+        return *fail;
+      }
+      return MakeOk(req.id, j);
+    }
+
+    policy::RuleSpec spec;
+    spec.proto = words->rule.proto;
+    spec.from = words->rule.src;
+    spec.to = words->rule.dst;
+    if (!words->rule.ports.empty()) spec.port = words->rule.ports.front();
+    auto edited = policy::AddRule(doc, zone, words->rule.action, spec);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
     json j = PlacementJson(*edited);
     j["zone"] = zone;
     j["action"] = "add rule";
-    j["statement"] = std::format("{} if {}", action,
+    j["statement"] = std::format("{} if {}", words->rule.action,
                                  spec.Condition());
     if (auto fail =
             InstallPolicyDocument(req, *file, edited->document, &j)) {
       return *fail;
     }
     return MakeOk(req.id, j);
+  }
+
+  /// `move rule <zone> <from> <to>`: a statement to another place in
+  /// its block, with the comment above it.
+  auto HandleMoveRule(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 3) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: move rule <zone> <from> <to>",
+          "the positions are the numbers `show policy <zone>` gives");
+    }
+    const auto& zone = req.args[0];
+    const int from = std::atoi(req.args[1].c_str());
+    const int to = std::atoi(req.args[2].c_str());
+    if (from < 1 || to < 1) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' to '{}' is not a move: both are positions, "
+                      "from 1",
+                      req.args[1], req.args[2]),
+          std::format("`show policy {}` numbers the statements", zone));
+    }
+    auto file = FileForZone(zone);
+    if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    auto edit = MoveRuleTo(ReadFile(*file), zone, from, to);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          std::format("`show policy {}` numbers the statements", zone));
+    }
+    if (edit->summary.empty()) {
+      return MakeErr(req.id, "no_change",
+          std::format("statement {} is at position {} already. Nothing "
+                      "was changed",
+                      from, to));
+    }
+    return ApplyBuilderEdit(req, *file, *edit, zone,
+                            std::format("move rule {} to {}", from, to));
+  }
+
+  /// `set table <name> ...`: declare a table, or change the one that
+  /// is declared.
+  auto HandleSetTable(const proto::Request& req) -> proto::Response {
+    const std::string usage =
+        "set table <name> kind <kind> max <entries> (ttl <seconds> | "
+        "source <path> [writable on|off])";
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args", "Usage: " + usage);
+    }
+    const auto& name = req.args[0];
+    const std::vector<std::string> words(req.args.begin() + 1,
+                                         req.args.end());
+    const auto declared = FileDeclaringTable(name);
+    std::optional<TableDecl> existing;
+    std::string file;
+    if (declared) {
+      file = *declared;
+      for (const auto& t : ReadTables(ReadFile(file))) {
+        if (t.name == name) existing = t;
+      }
+      if (existing && !existing->simple) {
+        return MakeErr(req.id, "invalid_edit",
+            std::format("table {} says more than this verb holds (an "
+                        "alias, or attributes other than kind, max, "
+                        "ttl, source and writable). Nothing was changed",
+                        name),
+            "`configure`, then `edit`: the declaration is at line " +
+                std::to_string(existing->line));
+      }
+    } else {
+      auto f = DeclFile();
+      if (!f) return MakeErr(req.id, "invalid_edit", f.error());
+      file = *f;
+    }
+    auto decl = ParseTableWords(name, words, existing);
+    if (!decl) return MakeErr(req.id, "bad_argument", decl.error(), usage);
+    const auto doc = ReadFile(file);
+    auto edit = existing ? ReplaceTable(doc, name, *decl, {})
+                         : AddTable(doc, *decl, {});
+    if (!edit) return MakeErr(req.id, "invalid_edit", edit.error(), usage);
+    if (edit->document == doc) {
+      return MakeErr(req.id, "no_change",
+          std::format("table {} already says that. Nothing was changed",
+                      name));
+    }
+    return ApplyBuilderEdit(req, file, *edit, "",
+                            existing ? "change table" : "declare table");
+  }
+
+  /// `no table <name>`: delete a table's declaration.
+  auto HandleNoTable(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no table <name>");
+    }
+    const auto& name = req.args[0];
+    const auto file = FileDeclaringTable(name);
+    if (!file) {
+      return MakeErr(req.id, "no_such_table",
+          std::format("the policy declares no table {}", name),
+          "`show tables` lists the tables the running policy has");
+    }
+    auto edit = RemoveTable(ReadFile(*file), name);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          "remove or change the rules that name it first (`show "
+          "policy`, `no rule <zone> <position>`)");
+    }
+    return ApplyBuilderEdit(req, *file, *edit, "", "delete table");
+  }
+
+  /// `ban <address> [<table>]` and `unban <address> [<table>]`: an
+  /// entry into, or out of, a table of the running policy, now. Not a
+  /// policy change: the policy that reads the table is what it was.
+  auto HandleBan(const proto::Request& req, bool unban)
+      -> proto::Response {
+    const char* verb = unban ? "unban" : "ban";
+    if (req.args.empty() || req.args.size() > 2) {
+      return MakeErr(req.id, "missing_args",
+          std::format("Usage: {} <address> [<table>]", verb));
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto list = AskFd(fd_cmd::kTableList, "");
+    if (!list.ok) return MakeErr(req.id, "fd_error", list.error);
+    auto target = PickBanTable(
+        list.body, req.args.size() > 1 ? req.args[1] : std::string(),
+        unban);
+    if (!target) {
+      return MakeErr(req.id, "no_table", target.error().message,
+                     target.error().hint);
+    }
+    const uint8_t op = !unban            ? fd_cmd::kTableAdd
+                       : target->learned ? fd_cmd::kTableForget
+                                         : fd_cmd::kTableDel;
+    auto reply = AskFd(
+        op, json{{"table", target->table},
+                 {"entries", json::array({req.args[0]})}}
+                .dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "refused",
+          std::format("{} {} in table {}: {}", verb, req.args[0],
+                      target->table, reply.error),
+          std::format("`show table {}` lists what it holds",
+                      target->table));
+    }
+    json body = reply.body;
+    body["ban"] = verb;
+    body["address"] = req.args[0];
+    body["table"] = target->table;
+    return MakeOk(req.id, body);
   }
 
   auto HandleNoRule(const proto::Request& req) -> proto::Response {

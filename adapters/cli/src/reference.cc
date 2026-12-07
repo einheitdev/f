@@ -74,7 +74,8 @@ auto Verb(const std::string& path) -> std::string {
 auto PipelineOf(const CommandSpec& spec) -> std::string {
   const auto& w = spec.wire_command;
   static const std::set<std::string> kPolicyEdit = {
-      "set_rule", "no_rule", "set_forward", "no_forward"};
+      "set_rule", "no_rule", "move_rule", "set_forward", "no_forward",
+      "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
       "iface_set_address", "iface_del_address", "zone_set",
       "zone_delete", "iface_set_zone", "iface_del_zone", "dhcp_set",
@@ -96,7 +97,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "rename_file", "delete_file"};
   static const std::set<std::string> kImmediate = {
       "table_add", "table_del", "table_forget", "table_replace",
-      "table_reload", "table_list", "endpoint_attach", "endpoint_detach",
+      "table_reload", "table_list", "ban", "unban", "endpoint_attach",
+      "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
       "conntrack_set", "iface_set_mtu", "iface_set_state",
       "ui_user_set", "ui_user_delete", "set_editor", "save_config",
