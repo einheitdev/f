@@ -529,4 +529,60 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
   return rows;
 }
 
+auto RuleCells(const json& row) -> json {
+  json out = {{"c_proto", ""}, {"c_src", ""},   {"c_dst", ""},
+              {"c_port", ""},  {"c_limit", ""}, {"summary", ""}};
+  if (!row.value("editable", false) || !row.contains("rule")) return out;
+  const auto& r = row["rule"];
+  const auto side = [&r](const char* kind, const char* key) {
+    const auto k = r.value(kind, std::string("any"));
+    if (k == "any" || k.empty()) return std::string("any");
+    return (k == "table" ? std::string("table ") : std::string()) +
+           r.value(key, std::string());
+  };
+  const auto ports = r.value("ports", std::string());
+  const auto limit = r.value("limit", std::string());
+  out["c_proto"] = r.value("proto", std::string("any"));
+  out["c_src"] = side("src_kind", "src");
+  out["c_dst"] = side("dst_kind", "dst");
+  out["c_port"] = ports.empty() ? std::string("any") : ":" + ports;
+  out["c_limit"] = limit.empty() ? std::string()
+                                 : limit + "/s per source";
+  out["summary"] = std::format(
+      "{}  {} \u2192 {}{}{}", out["c_proto"].get<std::string>(),
+      out["c_src"].get<std::string>(), out["c_dst"].get<std::string>(),
+      ports.empty() ? std::string() : " :" + ports,
+      limit.empty() ? std::string()
+                    : ", above " + limit + "/s per source");
+  return out;
+}
+
+auto ZoneOption(const std::string& zone,
+                const std::vector<std::string>& ports, size_t rules,
+                const json& rate) -> json {
+  std::string shown, all;
+  for (size_t i = 0; i < ports.size(); ++i) {
+    all += (i > 0 ? " " : "") + ports[i];
+    if (i < 2) shown += (i > 0 ? ", " : "") + ports[i];
+  }
+  if (ports.size() > 2) shown += std::format(" +{}", ports.size() - 2);
+  const bool counts = rate.is_object();
+  const bool dropping = counts && rate.value("dropping", false);
+  json out = {{"value", zone},
+              {"label", zone},
+              {"sub", shown},
+              {"keys", all},
+              {"count", std::format("{} rule{}", rules,
+                                    rules == 1 ? "" : "s")},
+              {"state", dropping ? "bad" : ""},
+              {"state_title", "dropping now"}};
+  if (counts) {
+    out["note"] = "\u2212" + rate.value("dropped", std::string()) + "/s";
+    out["note_state"] = dropping ? "bad" : "";
+    out["note_title"] = "Dropped per second, as the zone's own program "
+                        "counts it (stats = on)";
+  }
+  return out;
+}
+
 }  // namespace einheit::adapters::fw

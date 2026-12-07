@@ -1742,29 +1742,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                                   it->get<int64_t>()))
                             : std::string("new");
         }
-        const auto& r = row["rule"];
-        const bool editable = row.value("editable", false);
-        row["c_proto"] = editable ? r.value("proto", "any") : "";
-        row["c_src"] =
-            !editable ? ""
-            : r.value("src_kind", "any") == "any"
-                  ? "any"
-                  : (r.value("src_kind", "") == "table" ? "table " : "") +
-                        r.value("src", "");
-        row["c_dst"] =
-            !editable ? ""
-            : r.value("dst_kind", "any") == "any"
-                  ? "any"
-                  : (r.value("dst_kind", "") == "table" ? "table " : "") +
-                        r.value("dst", "");
-        row["c_port"] = !editable ? ""
-                        : r.value("ports", "").empty()
-                              ? "any"
-                              : ":" + r.value("ports", "");
-        row["c_limit"] = !editable || r.value("limit", "").empty()
-                             ? ""
-                             : r.value("limit", "") + "/s per source";
-        row["rule_json"] = r.dump();
+        row.update(RuleCells(row));
+        row["rule_json"] = row["rule"].dump();
       }
       z["count"] = z["rows"].size();
       // The zone's ports, and what it drops now if it counts.
@@ -1772,34 +1751,17 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       for (const auto& pz : policy_zones) {
         if (pz.name == zone) ports = pz.interfaces;
       }
-      std::string ports_text, ports_all;
-      for (size_t i = 0; i < ports.size(); ++i) {
-        ports_all += (i > 0 ? " " : "") + ports[i];
-        if (i < 2) ports_text += (i > 0 ? ", " : "") + ports[i];
-      }
-      if (ports.size() > 2) {
-        ports_text += std::format(" +{}", ports.size() - 2);
-      }
-      z["ports"] = ports_text;
-      z["ports_all"] = ports_all;
       const auto rate = zone_rates.find(zone);
-      z["counts"] = rate != zone_rates.end();
-      z["dropped"] = rate != zone_rates.end()
-                         ? rate->value("dropped", std::string())
-                         : std::string();
-      z["dropping"] = rate != zone_rates.end() &&
-                      rate->value("dropping", false);
-      zone_options.push_back(
-          {{"value", zone},
-           {"label", zone},
-           {"sub", ports_text},
-           {"keys", ports_all},
-           {"count", std::format("{} rule{}", z["rows"].size(),
-                                 z["rows"].size() == 1 ? "" : "s")},
-           {"state", rate != zone_rates.end() &&
-                             rate->value("dropping", false)
-                         ? "bad" : ""},
-           {"state_title", "dropping now"}});
+      auto option = ZoneOption(
+          zone, ports, z["rows"].size(),
+          rate != zone_rates.end() ? *rate : json(nullptr));
+      // What the page says of the zone it shows, beside the picker.
+      z["ports"] = option["sub"];
+      z["ports_all"] = option["keys"];
+      z["counts"] = option.contains("note");
+      z["dropped"] = option.value("note", std::string());
+      z["dropping"] = option.value("note_state", std::string()) == "bad";
+      zone_options.push_back(std::move(option));
       z["moved"] = 0;
       z["move_note"] = "";
       z["move_state"] = "";

@@ -685,4 +685,75 @@ TEST(DecorateZones, AZoneThatDoesNotCountSaysSoAndNeverZero) {
   EXPECT_EQ(zones[2]["events_str"], "off");
 }
 
+TEST(RuleCells, ARuleTheFormHoldsIsItsPartsAndOneLine) {
+  const auto cells = RuleCells(json::parse(R"({
+    "editable": true,
+    "rule": {"action": "allow", "proto": "tcp", "src_kind": "any",
+             "src": "", "dst_kind": "any", "dst": "", "ports": "443",
+             "limit": ""}})"));
+  EXPECT_EQ(cells["c_proto"], "tcp");
+  EXPECT_EQ(cells["c_src"], "any");
+  EXPECT_EQ(cells["c_dst"], "any");
+  EXPECT_EQ(cells["c_port"], ":443");
+  EXPECT_EQ(cells["c_limit"], "");
+  EXPECT_EQ(cells["summary"], "tcp  any \u2192 any :443");
+}
+
+TEST(RuleCells, ATableALimitAndALongNameAreSaidInFull) {
+  const std::string name = "banned_for_touching_the_telemetry_ports_twice";
+  const auto cells = RuleCells(
+      {{"editable", true},
+       {"rule",
+        {{"proto", "any"}, {"src_kind", "table"}, {"src", name},
+         {"dst_kind", "address"}, {"dst", "2001:db8:aaaa:bbbb::/64"},
+         {"ports", ""}, {"limit", "200"}}}});
+  EXPECT_EQ(cells["c_src"], "table " + name);
+  EXPECT_EQ(cells["c_dst"], "2001:db8:aaaa:bbbb::/64");
+  EXPECT_EQ(cells["c_port"], "any");
+  EXPECT_EQ(cells["c_limit"], "200/s per source");
+  // Nothing is cut and no port is invented.
+  EXPECT_EQ(cells["summary"],
+            "any  table " + name +
+                " \u2192 2001:db8:aaaa:bbbb::/64, above 200/s per source");
+}
+
+TEST(RuleCells, AStatementTheFormDoesNotHoldHasNoParts) {
+  const auto cells = RuleCells(
+      {{"editable", false}, {"text", "remember pkt.src_ip in banned"},
+       {"rule", json::object()}});
+  for (const auto* k : {"c_proto", "c_src", "c_dst", "c_port", "c_limit",
+                        "summary"}) {
+    EXPECT_EQ(cells[k], "") << k;
+  }
+  // A row with no rule at all does not throw.
+  EXPECT_EQ(RuleCells(json::object())["summary"], "");
+}
+
+TEST(ZoneOption, SaysPortsRulesAndWhatTheZoneDropsNow) {
+  const auto o = ZoneOption(
+      "wan", {"eth0", "eth1", "eth2", "eth3"}, 7,
+      {{"dropped", "12"}, {"allowed", "340"}, {"dropping", true}});
+  EXPECT_EQ(o["value"], "wan");
+  EXPECT_EQ(o["sub"], "eth0, eth1 +2");
+  // Every port finds its zone, not only the two that are shown.
+  EXPECT_EQ(o["keys"], "eth0 eth1 eth2 eth3");
+  EXPECT_EQ(o["count"], "7 rules");
+  EXPECT_EQ(o["state"], "bad");
+  EXPECT_EQ(o["note"], "\u221212/s");
+  EXPECT_EQ(o["note_state"], "bad");
+}
+
+TEST(ZoneOption, AZoneThatDoesNotCountHasNoRateAndNeverAZero) {
+  const auto o = ZoneOption("lan", {"lan0"}, 1, nullptr);
+  EXPECT_EQ(o["count"], "1 rule");
+  EXPECT_EQ(o["state"], "");
+  EXPECT_FALSE(o.contains("note"));
+  // Counting and dropping nothing is a zero that was measured.
+  const auto quiet = ZoneOption(
+      "dmz", {}, 0, {{"dropped", "0"}, {"dropping", false}});
+  EXPECT_EQ(quiet["note"], "\u22120/s");
+  EXPECT_EQ(quiet["note_state"], "");
+  EXPECT_EQ(quiet["sub"], "");
+}
+
 }  // namespace einheit::adapters::fw

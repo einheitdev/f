@@ -27,6 +27,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -123,6 +124,30 @@ auto PolicyRulesView(const FdAnswer& answer) -> nlohmann::json;
 /// because it was removed behind the daemon's back are different
 /// boxes, and this returns different rows for them.
 auto PolicyFeatures(const FdAnswer& status) -> nlohmann::json;
+
+/// What one row of the rule builder shows of its rule.
+///
+/// `row` is a row of `BuilderView`. For a rule the form holds
+/// (`editable`) the result carries its parts as the columns print them
+/// (`c_proto`, `c_src`, `c_dst`, `c_port`, `c_limit`) and `summary`,
+/// the whole rule on one line for a card on a phone:
+/// `tcp  any -> any :443`, with the limit after it when there is one.
+/// A statement the form does not hold has none of them (all empty):
+/// the page prints its FWL instead, in full. Nothing is shortened
+/// here; a long table name or prefix is the page's to wrap.
+auto RuleCells(const nlohmann::json& row) -> nlohmann::json;
+
+/// One zone as the zone picker offers it (select.js): its name, the
+/// ports it filters (the first two and how many more as `sub`, all of
+/// them as `keys` so that a port's name finds its zone), how many
+/// statements it has, and what it drops per second now.
+///
+/// `rate` is the zone's entry of `Console::ZoneRates()`, or null for a
+/// zone that does not count: such a zone gets no rate at all, never a
+/// zero nobody measured.
+auto ZoneOption(const std::string& zone,
+                const std::vector<std::string>& ports, size_t rules,
+                const nlohmann::json& rate) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 
