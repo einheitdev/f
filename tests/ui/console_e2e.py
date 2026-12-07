@@ -3236,6 +3236,113 @@ def logout(b, c, url):
          "after logging out the pages are gone")
   b.errors.clear()
 
+# What a box's feature switches leave of the console: the navigation
+# entries that are there and those that are not, pages that do not
+# exist, POSTs that are refused, and ids no page may contain.
+FEATURE_BOXES = {
+    "host": {
+        # A host firewall keeps the policy, the tables and its zones,
+        # and with the zones a system document to review: what goes is
+        # addressing a port, VLANs, and the hints for both.
+        "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
+                "Interfaces", "Zones", "Change"],
+        "no_nav": [],
+        "gone": [],
+        "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
+                   "/network/review"],
+        "refused": [("/network/edit", {"op": "address", "iface": "lan0",
+                                       "address": "10.9.0.1/24"}),
+                    ("/network/edit", {"op": "vlan", "parent": "lan0",
+                                       "id": "7"})],
+        "detail_gone": ["#detail-address", "#detail-vlan",
+                        "#detail-not-here"],
+        "profile": "host",
+    },
+    "policy-edit-off": {
+        "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
+        "no_nav": ["Rules", "Editor", "Changes"],
+        "gone": ["/policy/rules", "/policy/editor", "/policy/review",
+                 "/policy/changes", "/policy/vocab.json"],
+        "served": ["/policy", "/counters", "/policy/tables"],
+        "refused": [("/policy/rules/edit", {"op": "add", "zone": "wan",
+                                            "action": "allow"}),
+                    ("/policy/apply", {"minutes": "1"}),
+                    ("/policy/editor/save", {"text": "x"}),
+                    ("/network/edit", {"op": "vlan", "parent": "lan0",
+                                       "id": "7"})],
+        "detail_gone": ["#detail-zone", "#detail-vlan"],
+        "profile": "appliance",
+    },
+}
+
+def features_checks(b, c, url, box, shots):
+  """A box with features turned off: nothing of them is in the console,
+  and the server refuses them whatever the page shows."""
+  want = FEATURE_BOXES[box]
+  b.size(*DESKTOP)
+  b.goto(url + "/")
+  nav = b.js("Array.from(document.querySelectorAll('.c-rail-sub'))"
+             ".map(a => a.firstElementChild.textContent.trim())")
+  for label in want["nav"]:
+    c.that(label in nav, f"{box}: {label} is in the navigation ({nav})")
+  for label in want["no_nav"]:
+    c.that(label not in nav,
+           f"{box}: {label} is not in the navigation ({nav})")
+  # "Go to a page" offers what the navigation has, and nothing else.
+  for label in want["no_nav"]:
+    b.js("var i = document.querySelector('[data-cmd]'); i.focus();"
+         f"i.value = {label!r};"
+         "i.dispatchEvent(new Event('input', {bubbles: true}))")
+    b.pump(0.3)
+    offered = b.js("Array.from(document.querySelectorAll('#c-cmd-menu "
+                   ".c-menu-item')).map(e => e.textContent.trim())")
+    c.that(not any(o.endswith(label) for o in offered),
+           f"{box}: Go to a page does not offer {label} ({offered})")
+  b.key("Escape")
+  b.shot(shots / f"nav-{box}-1440.png")
+  for path in want["gone"]:
+    b.goto(url + path, ready=False)
+    facts = b.js("fetch(location.href, {credentials: 'same-origin'})"
+                 ".then(r => r.status)")
+    shell = b.js("!!document.querySelector('.c-app .c-rail')")
+    c.that(facts == 404 and shell,
+           f"{box}: {path} is a 404 inside the console ({facts}, "
+           f"shell {shell})")
+  b.errors.clear()
+  for path in want["served"]:
+    b.goto(url + path)
+    c.that(b.js("fetch(location.href, {credentials: 'same-origin'})"
+                ".then(r => r.status)") == 200,
+           f"{box}: {path} is served")
+  for path, body in want["refused"]:
+    got = b.js(
+        "fetch(" + json.dumps(path) + ", {method: 'POST', credentials: "
+        "'same-origin', headers: {'Content-Type': 'application/json', "
+        "'X-CSRF-Token': document.querySelector('meta[name=csrf-token]')"
+        ".content}, body: " + json.dumps(json.dumps(body)) + "})"
+        ".then(r => r.text().then(t => [r.status, t]))")
+    c.that(got[0] == 403 and "features.yaml" in got[1],
+           f"{box}: POST {path} {body.get('op', '')} is refused by the "
+           f"server ({got[0]}, {got[1][:90]!r})")
+  b.errors.clear()
+  b.goto(url + "/network/interfaces?iface=lan0")
+  b.wait("!document.querySelector('[data-inspector]').hidden", "the dock")
+  for sel in want["detail_gone"]:
+    c.that(not b.js(f"!!document.querySelector({sel!r})"),
+           f"{box}: the interface's detail has no {sel}")
+  cli = b.js("document.querySelector('[data-inspector]').textContent")
+  if "#detail-address" in want["detail_gone"]:
+    c.that("einheit-f set address" not in cli and
+           "einheit-f set mtu" not in cli,
+           f"{box}: and no CLI line for what is off")
+  b.goto(url + "/system")
+  c.that(want["profile"] in b.js(
+      "document.querySelector('#features-profile').textContent"),
+         f"{box}: System says the profile")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"{box}, System: {problem}")
+  c.no_errors(b, f"features: {box}")
+
 def _policy_account(args, password):
   """The account the policy steps run as, and its password."""
   if args.policy_user:
@@ -3307,7 +3414,11 @@ def main():
                        "bulk move of ports through the pipeline")
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
-                       "account: fill, network, scale")
+                       "account: fill, network, scale, features")
+  ap.add_argument("--features-box", default="",
+                  choices=[""] + sorted(FEATURE_BOXES),
+                  help="for --only features: which features.yaml the box "
+                       "was brought up with (devbox.py --features)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -3336,6 +3447,14 @@ def main():
         if "network" in only:
           network_checks(b, c, url, args.shots)
         c.no_errors(b, "fill and network")
+      finally:
+        b.close()
+    if "features" in only:
+      user, secret = _policy_account(args, password)
+      b = Browser(args.chromium)
+      try:
+        _login_as(b, url, user, secret)
+        features_checks(b, c, url, args.features_box, args.shots)
       finally:
         b.close()
     if "scale" in only:

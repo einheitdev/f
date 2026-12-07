@@ -51,6 +51,11 @@ containers NAME-dev, NAME-scale and NAME-gen, with `--dev-port` and
 a dev box is created here, from the image f-ui-scale is made from
 (f-ui-devbox:snapshot, which is only read), with the same caps; its
 own snapshot is NAME-devbox:snapshot.
+
+`--features FILE` puts FILE in the box as /etc/f/features.yaml before
+the console is (re)started, and `--features none` takes it away again:
+the box's feature switches (docs/reference/features.md), for looking at
+the console of a host firewall or of a box with a feature turned off.
 """
 
 import argparse
@@ -72,6 +77,9 @@ SNAPSHOT = "f-ui-devbox:snapshot"
 # such a run.
 BASE_SNAPSHOT = SNAPSHOT
 DEFAULT_PREFIX = "f-ui"
+# The features file to put in a box before its console starts: None
+# leaves the box as it is, "none" removes the file.
+FEATURES = None
 DEV_PORT = 8444
 SCALE_PORT = 8446
 # The dev box's address on its LAN, and the port the LAN's policy lets
@@ -486,6 +494,13 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   run("cp", build / "fwl-vocab.json", stage / "brand")
   run("cp", build / "einheit-f-ui", stage / "einheit-f-ui")
   stop_by_pidfile(container, "console-ui")
+  if FEATURES == "none":
+    sh(container, "rm -f /etc/f/features.yaml")
+    print(f"{container}: no features.yaml: an appliance, every feature on")
+  elif FEATURES is not None:
+    put(container, pathlib.Path(FEATURES).read_text(),
+        "/etc/f/features.yaml")
+    print(f"{container}: /etc/f/features.yaml is {FEATURES}")
   stop_by_pidfile(container, "console-setup")
   stop_by_pidfile(container, "console-lan")
   sh(container, "rm -rf /opt/console")
@@ -932,7 +947,12 @@ def main():
   ap.add_argument("--scale-port", type=int, default=0,
                   help="host port of the scale box's console; required "
                        "with --prefix")
+  ap.add_argument("--features", default=None,
+                  help="a features.yaml to put in the box before its "
+                       "console starts, or `none` to remove the box's")
   args = ap.parse_args()
+  global FEATURES  # pylint: disable=global-statement
+  FEATURES = args.features
   name_boxes(args.prefix, args.dev_port, args.scale_port)
   if args.prefix != DEFAULT_PREFIX and \
       args.state.name == f"{DEFAULT_PREFIX}-devbox":

@@ -73,6 +73,7 @@
 #include "einheit/ui/stream.h"
 
 #include "adapters/fw/console.h"
+#include "adapters/fw/feature_gate.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
@@ -533,6 +534,39 @@ auto Done(const std::string& next = "") -> crow::response {
   return r;
 }
 
+// This box's feature switches. One file, read again when it changes:
+// f-confd reads it on every apply, and a console that kept an old
+// answer would offer what the box then refuses.
+struct FeatureCache {
+  std::mutex mu;
+  ::f::sysconfig::FeaturePaths paths;
+  std::filesystem::file_time_type etc_mtime, packaged_mtime;
+  bool read = false;
+  ::f::sysconfig::FeatureSet set;
+};
+
+auto Features() -> FeatureCache& {
+  static FeatureCache cache;
+  return cache;
+}
+
+auto CurrentFeatures() -> ::f::sysconfig::FeatureSet {
+  auto& c = Features();
+  std::lock_guard<std::mutex> lk(c.mu);
+  std::error_code ec;
+  const auto etc = std::filesystem::last_write_time(c.paths.etc, ec);
+  const auto etc_m = ec ? std::filesystem::file_time_type{} : etc;
+  const auto pk = std::filesystem::last_write_time(c.paths.packaged, ec);
+  const auto pk_m = ec ? std::filesystem::file_time_type{} : pk;
+  if (!c.read || etc_m != c.etc_mtime || pk_m != c.packaged_mtime) {
+    c.set = ::f::sysconfig::LoadFeatures(c.paths);
+    c.etc_mtime = etc_m;
+    c.packaged_mtime = pk_m;
+    c.read = true;
+  }
+  return c.set;
+}
+
 auto Failed(const std::string& why, int code = 400) -> crow::response {
   crow::response r{code, json{{"ok", false}, {"error", why}}.dump()};
   r.set_header("Content-Type", "application/json; charset=utf-8");
@@ -673,7 +707,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         confd_(cfg_.confd_socket),
         system_(SystemFiles{.config_path = cfg_.system_config,
                             .state_dir = cfg_.state_dir},
-                MakeSystemDeps()) {}
+                MakeSystemDeps()) {
+    auto& features = Features();
+    std::lock_guard<std::mutex> lk(features.mu);
+    features.paths.etc = cfg_.features_path;
+    features.paths.packaged = cfg_.features_packaged;
+    features.read = false;
+  }
 
   ~FwUiAdapter() override {
     sampler_stop_.store(true);
@@ -782,6 +822,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     });
 
     // -- The shell's live values: rail counts, status bar --
+    eng_ = eng;
     CROW_ROUTE(app, "/shell/live")
     ([this](const crow::request&) {
       return JsonReply(LiveJson());
@@ -878,13 +919,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // the candidate and nothing else; applying is the pipeline's.
     CROW_ROUTE(app, "/policy/rules")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/rules", RulesData(req), "Rules",
                   "policy.rules", "policy", {"box", "policy", "rules"},
                   {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
     });
     CROW_ROUTE(app, "/policy/rules/preview")
         .methods(crow::HTTPMethod::Post)(
-            [](const crow::request& req) {
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto rule = RuleFromForm(BodyJson(req));
               if (!rule) return Failed(rule.error());
               const auto fwl = RenderRule(*rule);
@@ -894,12 +937,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/rules/edit")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               return EditRules(req);
             });
 
     // -- Policy: tables --
     CROW_ROUTE(app, "/policy/tables")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/tables", TablesData(req), "Tables",
                   "policy.tables", "policy", {"box", "policy", "tables"},
                   {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
@@ -907,12 +952,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // A declaration is policy: an edit of the candidate.
     CROW_ROUTE(app, "/policy/tables/declare")
         .methods(crow::HTTPMethod::Post)(
-            [this](const crow::request& req) { return DeclareTable(req); });
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              return DeclareTable(req);
+            });
     // What a typed or pasted list would be, line by line, in the words
     // the write itself would use. It changes nothing.
     CROW_ROUTE(app, "/policy/tables/check")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto body = BodyJson(req);
               const auto table = Field(body, "table");
               const auto row = LoadedTable(table, false);
@@ -935,11 +984,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // Entries are data on the running policy: fd writes them at once.
     CROW_ROUTE(app, "/policy/tables/entries")
         .methods(crow::HTTPMethod::Post)(
-            [this](const crow::request& req) { return WriteEntries(req); });
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              return WriteEntries(req);
+            });
 
     // -- Policy: the editor --
     CROW_ROUTE(app, "/policy/editor")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/editor", EditorData(req), "Editor",
                   "policy.editor", "policy", {"box", "policy", "editor"},
                   {"/assets/cm6/codemirror.js", "/brand/fwl.js",
@@ -947,6 +1000,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     });
     CROW_ROUTE(app, "/policy/vocab.json")
     ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return JsonReply(Vocabulary(changes_.Text(WhoOf(req).user)));
     });
     // The compiler's verdict on what is in the editor now. It changes
@@ -955,6 +1009,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/editor/check")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               auto r = changes_.CheckText(Field(BodyJson(req), "text"));
               r["ok"] = true;
               r["compiles"] = r.value("ran", false) &&
@@ -964,6 +1019,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/editor/save")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               const auto body = BodyJson(req);
               if (body.contains("test_name")) {
@@ -991,6 +1047,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/editor/test")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               json out = {{"ok", true}};
               out["test"] = changes_.Test(WhoOf(req).user);
               return JsonReply(out);
@@ -999,6 +1056,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // -- Policy: review, apply, confirm --
     CROW_ROUTE(app, "/policy/review")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/review", ReviewData(req), "Review change",
                   "policy.changes", "policy",
                   {"box", "policy", "changes", "review"},
@@ -1007,6 +1065,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/apply")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               int minutes = IntField(BodyJson(req), "minutes");
               if (minutes == 0) minutes = kDefaultConfirmMinutes;
@@ -1027,6 +1086,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/confirm")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto r = changes_.Confirm(WhoOf(req));
               if (!r) return Failed(r.error());
               // The next page is about the box as it is now.
@@ -1036,6 +1096,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/revert")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto r = changes_.Revert(WhoOf(req));
               if (!r) return Failed(r.error());
               // The next page is about the box as it is now.
@@ -1045,6 +1106,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/extend")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               int minutes = IntField(BodyJson(req), "minutes");
               if (minutes == 0) minutes = kDefaultConfirmMinutes;
               const auto r = changes_.Extend(WhoOf(req), minutes);
@@ -1054,6 +1116,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/discard")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto r = changes_.Discard(WhoOf(req));
               if (!r) return Failed(r.error());
               return Done("/policy/rules");
@@ -1061,18 +1124,21 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/rebase")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto r = changes_.Rebase(WhoOf(req));
               if (!r) return Failed(r.error());
               return Done();
             });
     CROW_ROUTE(app, "/policy/changes")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/changes", ChangesData(req), "Changes",
                   "policy.changes", "policy",
                   {"box", "policy", "changes"});
     });
     CROW_ROUTE(app, "/policy/changes/<string>")
     ([eng, this](const crow::request& req, const std::string& id) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       auto data = ChangeData(req, id);
       if (data.is_null()) {
         return ui::RenderError(*eng, req, 404, "not_found",
@@ -1094,6 +1160,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/traffic/forget")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               if (!MayChange(who.role)) {
                 return Failed("your role may look and may not change "
@@ -1120,12 +1187,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/system")
     ([eng, this](const crow::request& req) {
       const auto who = ui::auth::CurrentPrincipal();
-      return Page(*eng, req, "fw/system",
-                  console_.System(
-                      who ? who->user : std::string(),
-                      who ? std::string(ui::auth::RoleName(who->role))
-                          : std::string()),
-                  "System", "system", "system", {"box", "system"});
+      auto data = console_.System(
+          who ? who->user : std::string(),
+          who ? std::string(ui::auth::RoleName(who->role))
+              : std::string());
+      data["features"] = FeaturesJson(CurrentFeatures());
+      return Page(*eng, req, "fw/system", std::move(data), "System",
+                  "system", "system", {"box", "system"});
     });
 
     // -- Network: interfaces --
@@ -1151,10 +1219,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([] { return Moved("/network/interfaces"); });
     CROW_ROUTE(app, "/network/zone")
         .methods(crow::HTTPMethod::Post)(
-            [this](const crow::request& req) { return EditZones(req); });
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              return EditZones(req);
+            });
     CROW_ROUTE(app, "/network/edit")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               const auto body = BodyJson(req);
               const auto edit = system_.Edit(who, body);
@@ -1166,6 +1238,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             });
     CROW_ROUTE(app, "/network/review")
     ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
       auto data = NetworkReviewData(req);
       if (Param(req, "part") == "live") {
         return Fragment(*eng, req, "fw/network_review_live", data);
@@ -1177,6 +1250,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/network/apply")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               int minutes = IntField(BodyJson(req), "minutes");
               if (minutes == 0) minutes = kDefaultConfirmMinutes;
@@ -1197,6 +1271,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/network/confirm")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               const auto r = system_.Confirm(who);
               ForgetSystemPending();
@@ -1208,6 +1283,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/network/revert")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               const auto r = system_.Revert(who);
               ForgetSystemPending();
@@ -1219,6 +1295,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/network/discard")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto r = system_.Discard(WhoOf(req));
               if (!r) return Failed(r.error());
               return Done("/network/interfaces");
@@ -1277,6 +1354,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 
  private:
   FwUiConfig cfg_;
+  // The templates, for a handler that answers with a page of its own.
+  const ui::render::TemplateEngine* eng_ = nullptr;
   Console console_;
   PolicyChanges changes_;
   ConfdClient confd_;
@@ -1293,6 +1372,25 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   // When the policy source was last read, and which file that was.
   std::string source_path_;
   std::filesystem::file_time_type source_mtime_{};
+
+  /// The answer to a request for something a feature switch turned
+  /// off, or nullopt when it is served: the console's own not-found
+  /// page for a GET, a refusal for a POST. Decided here, on the
+  /// server, before the handler does anything.
+  static auto Refused(const ui::render::TemplateEngine& eng,
+                      const crow::request& req)
+      -> std::optional<crow::response> {
+    const bool get = req.method == crow::HTTPMethod::Get;
+    std::string op;
+    if (!get && req.url == "/network/edit") op = Field(BodyJson(req), "op");
+    const auto no = GateRoute(req.url, get, op, CurrentFeatures());
+    if (!no) return std::nullopt;
+    if (no->page) {
+      return ui::RenderError(eng, req, no->status, "not_found",
+                             "There is no such page on this box.");
+    }
+    return Failed(no->why, no->status);
+  }
 
   static auto Moved(const char* to) -> crow::response {
     crow::response r(302);
@@ -1323,6 +1421,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     args.fragment = fragment;
     args.layout = "console";
     args.data = std::move(data);
+    args.data["allow"] = ConsoleAllowJson(CurrentFeatures());
     args.meta = {{"title", title},
                  {"active", active},
                  {"section", section},
@@ -1343,6 +1442,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     args.fragment = fragment;
     args.layout = "console";
     args.data = std::move(data);
+    args.data["allow"] = ConsoleAllowJson(CurrentFeatures());
     args.meta = {{"title", title},
                  {"active", active},
                  {"section", section},
@@ -1360,6 +1460,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ui::RenderArgs args;
     args.fragment = fragment;
     args.data = std::move(data);
+    if (args.data.is_object()) {
+      args.data["allow"] = ConsoleAllowJson(CurrentFeatures());
+    }
     const auto fmt = ui::DetectFormat(req) == ui::ResponseFormat::Json
                          ? ui::ResponseFormat::Json
                          : ui::ResponseFormat::Fragment;
@@ -1483,6 +1586,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               std::chrono::system_clock::now().time_since_epoch())
               .count());
     };
+    d.features = [] { return CurrentFeatures(); };
     d.mac_of = [](const std::string& iface) {
       return ReadSysfs(iface, "address");
     };
@@ -1563,7 +1667,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   }
 
   auto ShellMeta(const std::string& user, const std::string& role) -> json {
-    auto shell = console_.Shell(user, ParseNavRole(role));
+    const auto features = CurrentFeatures();
+    auto shell = console_.Shell(
+        user, ParseNavRole(role), [&features](std::string_view slug) {
+          return ConsoleAllows(slug, features);
+        });
     const auto pending = changes_.Pending();
     if (pending.is_object()) {
       const auto left = PendingLeft(pending);
@@ -1656,7 +1764,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto who = WhoOf(req);
     const auto unwritable = changes_.Unwritable();
     const auto source = changes_.Source();
-    return {{"may_change", MayChange(who.role) && unwritable.empty()},
+    // With policy-edit off the policy is read here and changed
+    // nowhere in the console: no form, and no banner about it either.
+    const bool edits =
+        ConsoleAllows("/policy/rules/edit", CurrentFeatures());
+    return {{"may_change",
+             edits && MayChange(who.role) && unwritable.empty()},
             {"role", who.role},
             {"unwritable", unwritable},
             {"read_only_why",
@@ -2387,7 +2500,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["has_zones"] = !view["zones"].empty();
     data["has_sys_zones"] = !view["sys_zones"].empty();
     data["may_policy"] = data.value("may_change", false);
-    data["may_system"] = role_may && sys_unwritable.empty();
+    data["may_system"] = role_may && sys_unwritable.empty() &&
+                         ConsoleAllows("/network/review", CurrentFeatures());
     data["system_why"] =
         !role_may ? data.value("read_only_why", std::string())
                   : sys_unwritable;
@@ -2779,7 +2893,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     if (!d.value("found", false)) return;
     const auto who = WhoOf(req);
     if (!MayChange(who.role) || !changes_.Unwritable().empty()) return;
+    const auto features = CurrentFeatures();
+    const bool edits = ConsoleAllows("/policy/rules/edit", features);
+    const bool forgets = ConsoleAllows("/traffic/forget", features);
+    if (!edits && !forgets) return;
     d["can_act"] = true;
+    d["can_forget"] = forgets && !d.value("forget_table", "").empty();
+    if (!edits) return;
     const auto zone = d.value("zone", "");
     const auto proto = d.value("proto", "");
     bool in_builder = false;
@@ -2801,7 +2921,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       d["allow_editor_href"] =
           std::format("/policy/editor?line={}", d.value("line", 0));
     }
-    d["can_forget"] = !d.value("forget_table", "").empty();
   }
 
   auto OverviewData(const crow::request& req) -> json {

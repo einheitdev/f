@@ -329,7 +329,12 @@ auto ConsoleEngine() -> ui::render::TemplateEngine {
 }
 
 auto RenderWith(const ui::render::TemplateEngine& eng,
-                const std::string& name, const json& ctx) -> std::string {
+                const std::string& name, json ctx) -> std::string {
+  // What the adapter adds to every render: a box with every feature
+  // on, unless the test says otherwise.
+  if (ctx.is_object() && !ctx.contains("allow")) {
+    ctx["allow"] = ConsoleAllowJson(::f::sysconfig::FeatureSet());
+  }
   auto r = eng.Render(name, ctx);
   EXPECT_TRUE(r.has_value())
       << name << ": "
@@ -1327,6 +1332,40 @@ TEST(InterfacesPage, AViewerSeesThePortsAndNoWayToChangeThem) {
                                  InterfacesPage(false, "eth1"));
   EXPECT_TRUE(Has(detail, "data-iface=\"eth1\""));
   EXPECT_FALSE(Has(detail, "data-post="));
+}
+
+TEST(InterfacesPage, AFeatureThatIsOffHasNoFormNoHintAndNoCliLine) {
+  const auto eng = ConsoleEngine();
+  auto data = InterfacesPage(true, "eth1");
+  const auto all = RenderWith(eng, "fw/interface_detail", data);
+  for (const char* there :
+       {"id=\"detail-address\"", "id=\"detail-syszone\"",
+        "id=\"detail-not-here\"", "einheit-f set address"}) {
+    EXPECT_TRUE(Has(all, there)) << there;
+  }
+  // A host firewall: f addresses no port and has no VLANs.
+  data["allow"] = ConsoleAllowJson(
+      ::f::sysconfig::ParseFeatures("profile: host\n", "test"));
+  const auto host = RenderWith(eng, "fw/interface_detail", data);
+  for (const char* gone :
+       {"id=\"detail-address\"", "id=\"detail-vlan\"",
+        "id=\"detail-not-here\"", "einheit-f set address",
+        "einheit-f set mtu", "einheit-f set vlan"}) {
+    EXPECT_FALSE(Has(host, gone)) << gone;
+  }
+  // The port itself is still shown.
+  EXPECT_TRUE(Has(host, "data-iface=\"eth1\""));
+  // policy-edit off: Tables has no way to the builder or the editor.
+  auto tables = TablesPage(true, false);
+  tables["allow"] = ConsoleAllowJson(::f::sysconfig::ParseFeatures(
+      "features:\n  policy-edit: off\n", "test"));
+  const auto ro = RenderWith(eng, "fw/tables", tables);
+  for (const char* gone :
+       {"href=\"/policy/rules", "href=\"/policy/editor\"",
+        "href=\"/policy/review\""}) {
+    EXPECT_FALSE(Has(ro, gone)) << gone;
+  }
+  EXPECT_TRUE(Has(ro, ">rule 3<"));
 }
 
 TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {

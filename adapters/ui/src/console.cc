@@ -808,7 +808,9 @@ auto Console::LoginInfo() const -> json {
           {"password_rule", "10 characters or more"}};
 }
 
-auto Console::Shell(std::string_view user, NavRole role) const -> json {
+auto Console::Shell(std::string_view user, NavRole role,
+                    const std::function<bool(std::string_view)>& allows)
+    const -> json {
   const auto live = Live();
   const auto& text = live["text"];
   const auto& state = live["state"];
@@ -818,15 +820,24 @@ auto Console::Shell(std::string_view user, NavRole role) const -> json {
     json items = json::array();
     for (const auto& i : s.items) {
       if (role < i.min_role) continue;
+      if (allows && !allows(i.slug)) continue;
       items.push_back({{"label", i.label},
                        {"slug", i.slug},
                        {"href", i.href},
                        {"live", i.live},
                        {"count", text.value(i.live, "")}});
     }
+    // A section leads to its first entry that is there.
+    std::string href = s.href;
+    if (!s.items.empty()) {
+      if (items.empty()) continue;
+      bool there = false;
+      for (const auto& i : items) there = there || i["href"] == href;
+      if (!there) href = items.front()["href"].get<std::string>();
+    }
     sections.push_back({{"label", s.label},
                         {"slug", s.slug},
-                        {"href", s.href},
+                        {"href", href},
                         {"icon", s.icon},
                         {"key", s.key},
                         {"items", std::move(items)}});

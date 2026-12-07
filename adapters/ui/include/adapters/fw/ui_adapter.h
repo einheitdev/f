@@ -22,6 +22,12 @@ namespace einheit::adapters::fw {
 struct FwUiConfig {
   /// Raw ZMQ IPC endpoint for fd's control socket.
   std::string fd_socket = "ipc:///run/f/control.sock";
+  /// This box's feature switches (docs/reference/features.md): what
+  /// is off has no navigation entry, no page, no form and no route.
+  /// Read again whenever the file changes.
+  std::string features_path = "/etc/f/features.yaml";
+  /// The shape the image ships, read when `features_path` is absent.
+  std::string features_packaged = "/usr/share/f/features.yaml";
   /// Sampling interval in milliseconds: how often fd is asked and the
   /// history gains a point.
   int sample_interval_ms = 1000;

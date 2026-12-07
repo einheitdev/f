@@ -247,6 +247,49 @@ TEST(Shell, TheLoginPageIsToldStateAndNothingElse) {
   }
 }
 
+TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  const auto slugs = [](const json& shell) {
+    std::vector<std::string> out;
+    for (const auto& s : shell["sections"]) {
+      out.push_back(s["slug"].get<std::string>());
+      for (const auto& i : s["items"]) {
+        out.push_back(i["slug"].get<std::string>());
+      }
+    }
+    return out;
+  };
+  const auto has = [](const std::vector<std::string>& v, const char* s) {
+    return std::find(v.begin(), v.end(), s) != v.end();
+  };
+  // policy-edit off: Rules, Editor and Changes are gone, what is read
+  // stays, and the section leads to the first entry that is there.
+  const auto shell = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return slug != "policy.rules" && slug != "policy.editor" &&
+           slug != "policy.changes";
+  });
+  const auto nav = slugs(shell);
+  EXPECT_FALSE(has(nav, "policy.rules"));
+  EXPECT_FALSE(has(nav, "policy.editor"));
+  EXPECT_FALSE(has(nav, "policy.changes"));
+  EXPECT_TRUE(has(nav, "policy.loaded"));
+  EXPECT_TRUE(has(nav, "policy.counters"));
+  for (const auto& s : shell["sections"]) {
+    if (s["slug"] == "policy") EXPECT_EQ(s["href"], "/policy/tables");
+  }
+  // A section with nothing left in it is gone; one that is a page of
+  // its own (System, Overview) never is.
+  const auto none = slugs(c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return !std::string_view(slug).starts_with("network.");
+  }));
+  EXPECT_FALSE(has(none, "network"));
+  EXPECT_TRUE(has(none, "system"));
+  EXPECT_TRUE(has(none, "overview"));
+  // With no predicate nothing is filtered.
+  EXPECT_TRUE(has(slugs(c.Shell("karl", NavRole::kAdmin)), "policy.rules"));
+}
+
 TEST(Sampler, RulesAreAskedAtStartAndAfterEveryReload) {
   auto c = Healthy();
   EXPECT_TRUE(c.WantsRules(fixture::Status()));

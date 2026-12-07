@@ -23,6 +23,9 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/system_change.h"
+#include "f/sysconfig/features.h"
+#include "f/sysconfig/parse.h"
+#include "f/sysconfig/validate.h"
 #include "f/sysconfig/edit.h"
 #include "f/confd/system_backend.h"
 #include "f/sysconfig/artifact.h"
@@ -230,6 +233,26 @@ TEST(EditSystem, AVlanAndAZoneAreDeclaredAsTheCliDeclaresThem) {
   ASSERT_TRUE(zone.has_value()) << zone.error();
   EXPECT_TRUE(Has(zone->document, "  dmz:"));
   EXPECT_EQ(zone->cli[0], "einheit-f set zone dmz");
+}
+
+TEST(CheckSystem, OnABoxItIsWhatConfdWillSay) {
+  // The document alone is fine; on a box whose features file turns
+  // the interfaces off, f-confd refuses what it configures of them
+  // (FT010), and the console's review must say so before the apply.
+  const auto host = ::f::sysconfig::ParseFeatures("profile: host\n", "t");
+  const auto here = CheckSystem(kLive, &host);
+  const auto want = ::f::sysconfig::ValidateOnBox(
+      *::f::sysconfig::ParseSystemConfigString(std::string(kLive)), host);
+  size_t errors = 0;
+  for (const auto& d : want.diagnostics) {
+    errors += d.severity == ::f::sysconfig::Severity::kError ? 1 : 0;
+  }
+  EXPECT_EQ(here["errors"].get<size_t>(), errors);
+  EXPECT_GT(errors, 0U);
+  EXPECT_FALSE(here["ok"].get<bool>());
+  // With every feature on it is the document's own check.
+  const ::f::sysconfig::FeatureSet all;
+  EXPECT_EQ(CheckSystem(kLive, &all), CheckSystem(kLive));
 }
 
 TEST(CheckSystem, GivesTheValidatorsVerdictWithItsCodes) {

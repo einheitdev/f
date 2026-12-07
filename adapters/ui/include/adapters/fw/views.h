@@ -25,11 +25,14 @@
 #ifndef INCLUDE_ADAPTERS_FW_VIEWS_H_
 #define INCLUDE_ADAPTERS_FW_VIEWS_H_
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
 
@@ -148,6 +151,34 @@ auto RuleCells(const nlohmann::json& row) -> nlohmann::json;
 auto ZoneOption(const std::string& zone,
                 const std::vector<std::string>& ports, size_t rules,
                 const nlohmann::json& rate) -> nlohmann::json;
+
+/// What the console answers a request for something a feature
+/// switch has turned off.
+struct RouteRefusal {
+  /// 404 for a page (it does not exist on this box), 403 for a POST.
+  int status = 404;
+  /// True for a GET: the answer is the console's own not-found page.
+  bool page = true;
+  /// Why, in the words of `ConsoleRefusal`.
+  std::string why;
+};
+
+/// Whether a request is for a surface that is off on this box
+/// (`ConsoleSurfaces()` in feature_gate.h), decided on the server and
+/// before the handler runs. `path` is the request's path, `get` whether
+/// it is a GET, `op` the `op` of a POST body where the route carries
+/// one (`/network/edit`). A path with an id in it (`/policy/changes/7`)
+/// is the route it belongs to. nullopt when the request is served.
+auto GateRoute(std::string_view path, bool get, std::string_view op,
+               const ::f::sysconfig::FeatureSet& features)
+    -> std::optional<RouteRefusal>;
+
+/// What a template may show, by feature: `policy_edit`, `tables`,
+/// `declare` (both), `sysdoc` (the system candidate and its review),
+/// `address`, `syszone`, `vlan`, `mtu_hint`. A thing that is off is not
+/// rendered at all: its form, its panel, its link and its CLI line.
+auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features)
+    -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 

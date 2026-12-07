@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "adapters/fw/feature_gate.h"
 #include "f/counters.h"
 #include "f/rules.h"
 
@@ -527,6 +528,35 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
         kGood);
   }
   return rows;
+}
+
+auto GateRoute(std::string_view path, bool get, std::string_view op,
+               const ::f::sysconfig::FeatureSet& features)
+    -> std::optional<RouteRefusal> {
+  std::string id(path);
+  while (id.size() > 1 && id.back() == '/') id.pop_back();
+  constexpr std::string_view kChange = "/policy/changes/";
+  if (id.starts_with(kChange)) id = "/policy/changes/<id>";
+  auto why = ConsoleRefusal(id, features);
+  if (!why && !op.empty()) {
+    why = ConsoleRefusal(id + "#" + std::string(op), features);
+  }
+  if (!why) return std::nullopt;
+  return RouteRefusal{get ? 404 : 403, get, *why};
+}
+
+auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features) -> json {
+  const auto on = [&features](std::string_view id) {
+    return ConsoleAllows(id, features);
+  };
+  return {{"policy_edit", on("/policy/rules")},
+          {"tables", on("/policy/tables")},
+          {"declare", on("/policy/tables/declare")},
+          {"sysdoc", on("/network/review")},
+          {"address", on("detail-address")},
+          {"syszone", on("detail-syszone")},
+          {"vlan", on("detail-vlan")},
+          {"mtu_hint", on("cli:set-mtu-link")}};
 }
 
 auto RuleCells(const json& row) -> json {

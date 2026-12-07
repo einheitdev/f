@@ -19,6 +19,7 @@ target_include_directories(einheit_ui_adapter_fw_views PUBLIC
 
 target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   einheit_adapter_fw_policy
+  einheit_adapter_fw_features
   libf-counters
   libf-rules
   libf-policy

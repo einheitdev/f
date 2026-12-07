@@ -14,7 +14,9 @@
 <div class="c-toolbar">
   <span class="c-title">Tables</span>
 {% set view = "tables" %}
+{% if allow.policy_edit %}
 {% include "fw/policy_bar" %}
+{% endif %}
 </div>
 <div class="c-content" id="tables-page" data-kinds="{{ kinds_json }}" data-names="{{ names_json }}" data-may-change="{{ may_change }}">
 {% include "fw/policy_readonly" %}
@@ -88,7 +90,7 @@
           <thead><tr><th>Zone</th><th>Rule</th><th>Access</th><th>Statement</th></tr></thead>
           <tbody>
 {% for r in sel.refs %}
-            <tr><td class="c-nowrap">{{ r.zone }}</td><td class="c-nowrap"><a href="{{ r.href }}" title="{{ r.where }}">{{ r.rule }}</a></td><td class="c-nowrap"><span class="c-word" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span></td><td><code data-fwl>{{ r.text }}</code></td></tr>
+            <tr><td class="c-nowrap">{{ r.zone }}</td><td class="c-nowrap">{% if allow.policy_edit %}<a href="{{ r.href }}" title="{{ r.where }}">{{ r.rule }}</a>{% else %}{{ r.rule }}{% endif %}</td><td class="c-nowrap"><span class="c-word" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span></td><td><code data-fwl>{{ r.text }}</code></td></tr>
 {% endfor %}
           </tbody>
         </table>
@@ -118,7 +120,8 @@
           <div class="c-panel-foot c-panel-foot-wrap c-entry-why" id="entries-why" data-step="{{ sel.step }}">
             <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>
             <span id="entries-why-text">{{ sel.why_no_write }}</span>
-{% if sel.step == "review" %}
+{% if not allow.declare %}
+{% else if sel.step == "review" %}
             <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review and apply</a>
 {% else if sel.step == "writable" %}
             <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Make it writable</button>

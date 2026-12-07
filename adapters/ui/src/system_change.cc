@@ -277,7 +277,8 @@ auto EditSystem(std::string_view document, const json& op,
       std::string("what should be changed: an address, a zone or a VLAN?"));
 }
 
-auto CheckSystem(std::string_view document) -> json {
+auto CheckSystem(std::string_view document,
+                 const ::f::sysconfig::FeatureSet* features) -> json {
   json diags = json::array();
   int errors = 0, warnings = 0;
   auto add = [&](const sc::Diagnostic& d) {
@@ -303,7 +304,10 @@ auto CheckSystem(std::string_view document) -> json {
     return {{"ok", false}, {"parses", false}, {"diagnostics", diags},
             {"errors", errors}, {"warnings", warnings}};
   }
-  for (const auto& d : sc::Validate(*parsed).diagnostics) add(d);
+  const auto result = features != nullptr
+                          ? sc::ValidateOnBox(*parsed, *features)
+                          : sc::Validate(*parsed);
+  for (const auto& d : result.diagnostics) add(d);
   return {{"ok", errors == 0}, {"parses", true}, {"diagnostics", diags},
           {"errors", errors}, {"warnings", warnings}};
 }
@@ -432,7 +436,11 @@ auto SystemChanges::Review(const Who& who) const -> json {
         {{"kind", r.kind}, {"a", r.a}, {"b", r.b}, {"text", r.text}});
   }
   MarkMoves(&rows);
-  const auto check = CheckSystem(text);
+  // As f-confd will judge it on this box, features and all.
+  const auto here = deps_.features
+                        ? std::optional(deps_.features())
+                        : std::nullopt;
+  const auto check = CheckSystem(text, here ? &*here : nullptr);
   std::set<std::string> ifaces;
   for (const auto& e : cand["edits"]) {
     for (const auto& i : e.value("ifaces", json::array())) {
@@ -610,7 +618,11 @@ auto SystemChanges::Apply(const Who& who, int minutes,
         "the configuration on the box changed after you started. Discard "
         "the candidate and make the change again on what runs now"));
   }
-  const auto check = CheckSystem(text);
+  // As f-confd will judge it on this box, features and all.
+  const auto here = deps_.features
+                        ? std::optional(deps_.features())
+                        : std::nullopt;
+  const auto check = CheckSystem(text, here ? &*here : nullptr);
   if (!check.value("ok", false)) {
     std::string first;
     for (const auto& d : check["diagnostics"]) {

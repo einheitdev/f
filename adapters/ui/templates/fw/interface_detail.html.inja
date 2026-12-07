@@ -32,6 +32,7 @@
   </dl>
 
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Filtered in zone <span class="c-word" data-state="info">policy</span></div>
+{% if allow.policy_edit %}
 {% if not sel.can_policy %}
   <p class="c-hint" id="detail-policy-why">{{ sel.policy_why }}</p>
 {% else %}
@@ -57,6 +58,8 @@
   </form>
 {% endif %}
 
+{% endif %}
+{% if allow.address %}
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Address <span class="c-word">{{ system_file }}</span></div>
 {% if sel.external %}
   <p class="c-hint" id="detail-external">This port's addresses are the host's, not f's. <button type="button" class="c-info c-info-more" popovertarget="d-external-about" aria-expanded="false">more</button><span class="c-pop" id="d-external-about" popover>This port's addresses are the host's, not f's (<span class="c-inline-code">addressing: external</span>): whatever configured the host's network (netplan, cloud-init, NetworkManager) still does, and f writes no address, MTU or route for it. An address set here would be refused (SC081). To hand the port to f, give it <span class="c-inline-code">addressing: f</span> in {{ system_file }}; neither the CLI nor this page has a verb for that.</span></p>
@@ -79,6 +82,8 @@
   </form>
 {% endif %}
 
+{% endif %}
+{% if allow.syszone %}
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Services zone <span class="c-word">{{ system_file }}</span></div>
 {% if not may_system %}
   <p class="c-hint">{% if sel.sys_zone != "" %}{{ sel.sys_zone }}{% else %}none{% endif %}</p>
@@ -107,7 +112,8 @@
   </form>
 {% endif %}
 
-{% if sel.vlan == 0 and may_system %}
+{% endif %}
+{% if sel.vlan == 0 and may_system and allow.vlan %}
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN sub-interface on {{ sel.name }} <span class="c-word">{{ system_file }}</span></div>
   <form class="c-fields" id="detail-vlan" data-post-scope autocomplete="off">
     <label class="c-fld"><span>Name</span>
@@ -122,7 +128,9 @@
   </form>
 {% endif %}
 
+{% if allow.mtu_hint %}
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>Not changed from here</div>
   <p class="c-hint" id="detail-not-here">MTU and link state are not set here. <button type="button" class="c-info c-info-more" popovertarget="d-nothere-about" aria-expanded="false">more</button><span class="c-pop" id="d-nothere-about" popover>MTU and the administrative state are not in the system configuration, so f-confd can neither apply them with a confirm window nor put them back: <span class="c-inline-code">einheit-f set mtu</span> and <span class="c-inline-code">einheit-f set link</span> change the live link at once and are gone after a reboot. A port switched off from a browser with nothing to switch it on again is not offered. The configuration has no description for an interface either.</span></p>
+{% endif %}
 </div>
 {% endif %}
