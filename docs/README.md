@@ -36,7 +36,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | wondering *why* it is shaped like this | [concepts.md](concepts.md): ports, interfaces, zones, services, and what the datapath does |
 | trying to do one specific thing | [howto/](howto/): recipes, in the words you would use to ask for them |
 | holding an error code | [reference/error-codes.md](reference/error-codes.md) |
-| looking for a command | [reference/cli.md](reference/cli.md), and [reference/fctl.md](reference/fctl.md) for the control-socket tool |
+| looking for a command | [reference/cli.md](reference/cli.md), and [reference/fctl.md](reference/fctl.md) for the control-socket tool, [reference/kubectl-f.md](reference/kubectl-f.md) for the kubectl plugin |
 | looking for a config key | [reference/system-yaml.md](reference/system-yaml.md) |
 | in trouble | [recovery.md](recovery.md): the ways this has actually gone wrong, and what to do |
 | running it in a container | [container.md](container.md) |
