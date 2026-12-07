@@ -3089,9 +3089,11 @@ def scale_checks(b, c, url, shots, change=False):
            "two ports selected by a range are filtered in another zone, "
            "applied and confirmed")
     _open_iface(b, url, "eth10")
-    c.that("native" in b.js("document.querySelector('.c-detail')"
-                            ".textContent"),
-           "and fd has its program on them")
+    said = b.js("Array.from(document.querySelectorAll('.c-detail .c-kv'))"
+                ".map(e => e.textContent.trim()).filter(t => "
+                "t.startsWith('firewall')).join(' | ')")
+    c.that("native" in said,
+           f"and fd has its program on them ({said!r})")
     _bulk_move(b, c, url, "eth10-eth11", "storage")
     b.goto(url + "/network/interfaces")
     c.that(_iface_row(b, "eth10")["Filtered in"] == "storage",
