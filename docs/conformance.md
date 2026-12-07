@@ -14,7 +14,7 @@ python3 tests/e2e/kind_conformance.py \
 ```
 
 - It creates a two-node kind cluster (`disableDefaultCNI: true`, `kubeProxyMode: none`), deploys `deploy/k8s/f-cni.yaml` with `api-host`, `nodeports: "1"` and `routing: native` (or `--routing tunnel`), and removes the control-plane taint so both nodes take workloads. `--reuse` runs against a cluster that already has f deployed.
-- `--image` and `--compiler-image` default to the released `ghcr.io/einheitdev/f:0.15.1` and `f-compiler:0.15.1`, which the nodes pull. A local build (`docker.io/library/<name>:<tag>`) is loaded with `kind load docker-image` instead.
+- `--image` and `--compiler-image` default to the released `ghcr.io/einheitdev/f:0.16.0` and `f-compiler:0.16.0`, which the nodes pull. A local build (`docker.io/library/<name>:<tag>`) is loaded with `kind load docker-image` instead.
 - It downloads `kubernetes-test-linux-amd64.tar.gz` for the API server's own version from dl.k8s.io and caches `e2e.test` and `ginkgo` in `--cache` (default `<work>/cache`; `--work` defaults to `/tmp/f-conformance`).
 - It runs ginkgo with `--procs` parallel processes (default 6), passing `--kubectl-path` (the specs exec into pods with kubectl) and `--num-nodes` (specs that need two nodes read it, not the API).
 - It prints, per suite, how many specs passed, failed, were skipped by the list and skipped themselves at run time, and names every failure. `results.json` in `--work` holds the same with each failure's message; `e2e.log` holds ginkgo's transcript.

@@ -15,21 +15,21 @@ If you want a box with two ports that routes and hands out addresses, that is [f
 ## 1. Download the package and check it
 
 ```sh
-curl -LO https://github.com/einheitdev/f/releases/download/v0.15.1/f-firewall_0.15.1-1_amd64.deb
-curl -LO https://github.com/einheitdev/f/releases/download/v0.15.1/SHA256SUMS
+curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/f-firewall_0.16.0-1_amd64.deb
+curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ```text
-f-firewall_0.15.1-1_amd64.deb: OK
+f-firewall_0.16.0-1_amd64.deb: OK
 ```
 
-`gh release download v0.15.1 --repo einheitdev/f` fetches every asset at once instead. [install.md](install.md#what-the-release-publishes) says what each one is.
+`gh release download v0.16.0 --repo einheitdev/f` fetches every asset at once instead. [install.md](install.md#what-the-release-publishes) says what each one is.
 
 ## 2. Install it
 
 ```sh
-sudo apt install ./f-firewall_0.15.1-1_amd64.deb
+sudo apt install ./f-firewall_0.16.0-1_amd64.deb
 ```
 
 apt brings in what f needs (clang, libbpf-dev and the compiler's Python packages among them). The package starts nothing: `fd` will not run until the box has a policy, and firstboot writes that.

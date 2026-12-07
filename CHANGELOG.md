@@ -6,6 +6,8 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-07
+
 ### Added
 
 - The dashboard is a new application ([docs/dashboard.md](docs/dashboard.md)): a console with a top bar, a rail of five sections with live counts, a status bar that says whether `fd` answers (and why not), how many ports are filtered and whether the policy file is still what is loaded; dark and light; keyboard navigation. Read-only, as before.
@@ -62,6 +64,8 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - The dashboard says why it cannot reach `fd`, once per change in its journal and in the status its pages are given (`daemon.reason`: `socket_missing`, `permission_denied`, `not_listening`, `no_answer`; `daemon.error` is the sentence). It used to say "fd is not answering" for all of them and log nothing.
 - `control_group:` with no value in `fd.yaml` was read as a group named `null`.
 - Docs that still said the dashboard has no login or cannot serve TLS (`docs/container.md`, `deploy/k8s/f.yaml`, `deploy/README.md`), and "HTTPS (443)" for a dashboard that speaks plain HTTP on loopback until it is given a certificate.
+
+Full notes: [docs/RELEASE_v0.16.0.md](docs/RELEASE_v0.16.0.md)
 
 ## [0.15.1] - 2026-12-06
 
@@ -431,7 +435,8 @@ A release of the FWL language, before f carried a version number; it was never t
 
 Full notes: [docs/RELEASE_v0.2.md](docs/RELEASE_v0.2.md)
 
-[unreleased]: https://github.com/einheitdev/f/compare/v0.15.1...HEAD
+[unreleased]: https://github.com/einheitdev/f/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/einheitdev/f/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/einheitdev/f/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/einheitdev/f/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/einheitdev/f/compare/v0.13.0...v0.14.0
