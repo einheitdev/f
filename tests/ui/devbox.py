@@ -43,6 +43,14 @@ snapshot of it.
 The console is reached through a socat listener on the host's loopback
 that pipes into the container, so the console itself only ever binds
 the container's loopback. Listener pids and logs are under --state.
+
+A second set of boxes beside the first, for work that must leave
+f-ui-dev and f-ui-scale as they are: `--prefix NAME` names the
+containers NAME-dev, NAME-scale and NAME-gen, with `--dev-port` and
+`--scale-port` for their listeners and a `--state` of their own. Such
+a dev box is created here, from the image f-ui-scale is made from
+(f-ui-devbox:snapshot, which is only read), with the same caps; its
+own snapshot is NAME-devbox:snapshot.
 """
 
 import argparse
@@ -60,6 +68,10 @@ DEV = "f-ui-dev"
 SCALE = "f-ui-scale"
 GEN = "f-ui-gen"
 SNAPSHOT = "f-ui-devbox:snapshot"
+# The image a box with another prefix is made from: never written by
+# such a run.
+BASE_SNAPSHOT = SNAPSHOT
+DEFAULT_PREFIX = "f-ui"
 DEV_PORT = 8444
 SCALE_PORT = 8446
 # The dev box's address on its LAN, and the port the LAN's policy lets
@@ -553,8 +565,10 @@ def forwarder(container, host_port, inner_port, state):
 def dev(args):
   """f-ui-dev at its base state."""
   if not exists(DEV):
-    sys.exit(f"there is no container {DEV}: see the top of this file for "
-             "what it is")
+    if DEV == f"{DEFAULT_PREFIX}-dev":
+      sys.exit(f"there is no container {DEV}: see the top of this file "
+               "for what it is")
+    dev_create()
   host_unchanged()
   safety(DEV)
   dev_network()
@@ -716,20 +730,37 @@ done
 """
 
 
+def box_from(image, container, keep_compiled=False):
+  """A box made from a snapshot image: the same package, the same
+  accounts, a network namespace of its own, capped memory."""
+  run("docker", "run", "-d", "--name", container, "--init", "--privileged",
+      "--security-opt", "label=disable", "--memory", "4g",
+      "--memory-swap", "4g", "--pids-limit", "4096", image,
+      "sleep", "infinity")
+  # What the snapshot carried of the run it was taken from.
+  sh(container,
+     "rm -f /run/*.pid /run/f/* /run/netns/* /opt/f-build; "
+     "rm -rf /var/lib/f/ui /var/lib/f/ui-setup /var/lib/f/ui-lan "
+     "/var/lib/f/confd /etc/f/tests" +
+     ("" if keep_compiled else " /var/lib/f/compiled/*"), check=False)
+
+
+def dev_create():
+  """Make a dev box with a prefix of its own from the base snapshot."""
+  if run("docker", "image", "inspect", BASE_SNAPSHOT,
+         check=False).returncode != 0:
+    sys.exit(f"{DEV} is made from the image {BASE_SNAPSHOT}, which does "
+             "not exist: `devbox.py scale` without --prefix makes it")
+  box_from(BASE_SNAPSHOT, DEV, keep_compiled=True)
+  print(f"{DEV}: created from {BASE_SNAPSHOT}")
+
+
 def scale_create():
-  """Make f-ui-scale from a snapshot of f-ui-dev: the same package,
-  the same accounts, a network namespace of its own, capped memory."""
+  """Make the scale box from a snapshot of the dev box."""
   if not exists(DEV):
     sys.exit(f"{SCALE} is made from {DEV}, which does not exist")
   run("docker", "commit", DEV, SNAPSHOT)
-  run("docker", "run", "-d", "--name", SCALE, "--init", "--privileged",
-      "--security-opt", "label=disable", "--memory", "4g",
-      "--memory-swap", "4g", "--pids-limit", "4096", SNAPSHOT,
-      "sleep", "infinity")
-  # What the snapshot carried of the dev box's run.
-  sh(SCALE, "rm -f /run/*.pid /run/f/* /run/netns/* /opt/f-build; "
-            "rm -rf /var/lib/f/ui /var/lib/f/ui-setup /var/lib/f/confd "
-            "/var/lib/f/compiled/* /etc/f/tests", check=False)
+  box_from(SNAPSHOT, SCALE)
   print(f"{SCALE}: created from a snapshot of {DEV}")
 
 
@@ -848,6 +879,31 @@ def session(args):
   print("a session from the LAN is said to arrive on lan0")
 
 
+def name_boxes(prefix, dev_port, scale_port):
+  """Name the containers, the snapshot and the ports of this run.
+
+  With the default prefix they are what they always were. Any other
+  prefix is a set of boxes of its own, and may not take the ports of
+  the first set.
+  """
+  # pylint: disable-next=global-statement
+  global DEV, SCALE, GEN, SNAPSHOT, DEV_PORT, SCALE_PORT
+  taken = {8443, 8444, 8445, 8446}
+  if prefix != DEFAULT_PREFIX:
+    if not dev_port or not scale_port:
+      sys.exit("--prefix needs --dev-port and --scale-port: the ports of "
+               f"{DEFAULT_PREFIX}-dev and {DEFAULT_PREFIX}-scale are theirs")
+    # The setup console listens on the dev port + 1.
+    if {dev_port, dev_port + 1, scale_port} & taken or \
+        scale_port in (dev_port, dev_port + 1):
+      sys.exit(f"ports {sorted(taken)} belong to the {DEFAULT_PREFIX} "
+               "boxes, and the three ports of a set must differ")
+    SNAPSHOT = f"{prefix}-devbox:snapshot"
+  DEV, SCALE, GEN = f"{prefix}-dev", f"{prefix}-scale", f"{prefix}-gen"
+  DEV_PORT = dev_port or DEV_PORT
+  SCALE_PORT = scale_port or SCALE_PORT
+
+
 def main():
   """Parse the command line and do what it names."""
   ap = argparse.ArgumentParser(
@@ -867,7 +923,20 @@ def main():
           "XDG_STATE_HOME", pathlib.Path.home() / ".local" / "state")) /
       "f-ui-devbox",
       help="where the staged files and the listeners' pids and logs go")
+  ap.add_argument("--prefix", default=DEFAULT_PREFIX,
+                  help="name the containers <prefix>-dev, -scale and -gen: "
+                       "a set of boxes beside the first")
+  ap.add_argument("--dev-port", type=int, default=0,
+                  help="host port of the dev box's console (and + 1 for "
+                       "its setup console); required with --prefix")
+  ap.add_argument("--scale-port", type=int, default=0,
+                  help="host port of the scale box's console; required "
+                       "with --prefix")
   args = ap.parse_args()
+  name_boxes(args.prefix, args.dev_port, args.scale_port)
+  if args.prefix != DEFAULT_PREFIX and \
+      args.state.name == f"{DEFAULT_PREFIX}-devbox":
+    args.state = args.state.with_name(f"{args.prefix}-devbox")
   args.state.mkdir(parents=True, exist_ok=True)
   if args.what == "dev":
     dev(args)
