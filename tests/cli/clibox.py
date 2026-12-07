@@ -11,6 +11,9 @@ end to end on it.
                    and what a user outside f-control is told
   clibox.py howto  run the command sequences the howtos quote, from a
                    box with nothing configured, and print what it said
+  clibox.py console  start this tree's web console in the box (on the
+                   box's loopback only) and walk a change between it
+                   and the CLI, both ways
   clibox.py pty    run the three PTY suites in it, as root (the role
                    they need: see tests/pty and the framework's auth)
   clibox.py down   remove f-cli-box
@@ -350,6 +353,10 @@ def e2e(_args):
   rc, out = cli("show verdict wan tcp from 203.0.113.7 to 192.0.2.1:22")
   w.has("and out of it when it is out of the table", out,
         "allow (XDP_PASS)")
+  # The port may have another address by now; the frames only have to
+  # arrive on it for the policy to judge them.
+  sh(f"ip -n lanhost neigh replace 10.9.0.1 lladdr "
+     f"{devbox.mac_of(BOX, 'lan0')} dev eth0")
   sh("ip netns exec lanhost sh -c 'for p in 81 82; do timeout 1 bash -c "
      "\"echo > /dev/tcp/10.9.0.1/$p\" 2>/dev/null; done; true'")
   rc, out = cli("show drops zone lan since 1m")
@@ -365,6 +372,30 @@ def e2e(_args):
         "is not configured on interface 'lan0'", "10.9.0.7/24",
         "no address lan0 10.9.0.7/24")
   w.check("and exits non-zero", rc != 0, out)
+
+  # An IPv6 address somebody wrote into the file by hand. (It cannot
+  # be set through the pipeline in a container: a zone that advertises
+  # needs a DHCP service, and there is no systemd here to start one.)
+  sh("sed -i 's|^\\(    address: 10.9.0.7/24\\)$|\\1\\n"
+     "    address6: fd00:9::1/64|' /etc/f/system.yaml")
+  yaml = sh("cat /etc/f/system.yaml")
+  w.check("the box's file has an address of each family",
+          "address6: fd00:9::1/64" in yaml and "10.9.0.7/24" in yaml, yaml)
+  rc, out = cli("no address lan0")
+  w.has("without an address, a dual-stack port is refused and both "
+        "commands named", out, "has two addresses",
+        "10.9.0.7/24` or `no address lan0 fd00:9::1/64`")
+  rc, out = cli("no address lan0 fd00:9::1/64")
+  w.has("the IPv6 address is removed, with a window", out,
+        "fd00:9::1/64", "NOT CONFIRMED")
+  yaml = sh("cat /etc/f/system.yaml")
+  w.check("and only it: the IPv4 address stays",
+          "address6" not in yaml and "address: 10.9.0.7/24" in yaml, yaml)
+  rc, out = cli("confirm")
+  w.check("and it is confirmed", rc == 0, out)
+  link = sh("ip -4 -o addr show dev lan0")
+  w.check("the link still carries the IPv4 address", "10.9.0.7/24" in link,
+          link)
 
   print("== a user outside f-control is told so")
   sh("id clitest >/dev/null 2>&1 || useradd -M -s /bin/sh clitest")
@@ -463,6 +494,153 @@ ip addr flush dev lan0 scope global
   show("confirm")
   devbox.host_unchanged()
 
+CONSOLE_PORT = 8480
+CONSOLE_USER = "walker"
+
+def console_up(args):
+  """This tree's console in the box, on the box's own loopback only
+  (no listener on the host), with one operator account."""
+  ui = devbox.ui_tree(args.build)
+  stage = args.state / "stage-console"
+  devbox.run("rm", "-rf", stage)
+  (stage / "templates").mkdir(parents=True)
+  devbox.run("cp", "-r", f"{ui}/templates/.", stage / "templates")
+  devbox.run("cp", "-r", f"{F_TREE}/adapters/ui/templates/.",
+             stage / "templates")
+  devbox.run("cp", "-r", ui / "assets", stage / "assets")
+  devbox.run("cp", "-r", F_TREE / "adapters" / "ui" / "assets",
+             stage / "brand")
+  devbox.run("cp", args.build / "fwl-vocab.json", stage / "brand")
+  devbox.run("cp", args.build / "einheit-f-ui", stage / "einheit-f-ui")
+  devbox.run("cp", HERE / "console_walk.py", stage / "console_walk.py")
+  devbox.stop_by_pidfile(BOX, "console-cli")
+  sh("rm -rf /opt/console /var/lib/f/ui-cli /etc/f/ui-users-cli")
+  devbox.run("docker", "cp", stage, f"{BOX}:/opt/console")
+  # The account's password is made here, kept in the box, and never
+  # printed.
+  sh("head -c 18 /dev/urandom | base64 > /run/console-cli.pw; "
+     "chmod 600 /run/console-cli.pw; "
+     f"einheit-f --ui-users /etc/f/ui-users-cli set ui user "
+     f"{CONSOLE_USER} role operator < /run/console-cli.pw >/dev/null")
+  sh(f"""
+setsid nohup /opt/console/einheit-f-ui --bind 127.0.0.1 \
+  --port {CONSOLE_PORT} --users-file /etc/f/ui-users-cli \
+  --state-dir /var/lib/f/ui-cli --socket ipc:///run/f/control.sock \
+  --confd-socket ipc:///run/f/confd.sock \
+  --system-config /etc/f/system.yaml \
+  --templates /opt/console/templates --assets /opt/console/assets \
+  --brand-assets /opt/console/brand > /var/log/f/console-cli.log 2>&1 &
+echo $! > /run/console-cli.pid
+for i in $(seq 1 40); do
+  curl -s -o /dev/null http://127.0.0.1:{CONSOLE_PORT}/login && exit 0
+  sleep 0.3
+done
+tail -20 /var/log/f/console-cli.log; exit 1
+""")
+
+def at_console(*step):
+  """One step at the console; (exit status, its JSON answer)."""
+  r = devbox.run(
+      "docker", "exec", BOX, "sh", "-c",
+      f"python3 /opt/console/console_walk.py "
+      f"http://127.0.0.1:{CONSOLE_PORT} {CONSOLE_USER} "
+      f"{' '.join(step)} < /run/console-cli.pw 2>&1", check=False)
+  return r.returncode, r.stdout + r.stderr
+
+def console(args):
+  """A change walked between the console and the CLI, both ways, on
+  one box: applied in one, named and ended in the other."""
+  devbox.host_unchanged()
+  console_up(args)
+  w = Walk()
+  base = rules_text()
+  r9601 = "allow if pkt.proto == tcp and pkt.dst_port == 9601"
+
+  print("== applied in the console, named and confirmed in the CLI")
+  devbox.put(BOX, base.replace("count lan_dropped",
+                               r9601 + "\ncount lan_dropped"),
+             "/run/console-candidate.fw")
+  rc, out = at_console("apply", "/run/console-candidate.fw", "3")
+  w.check("the console applied its candidate", rc == 0, out)
+  w.check("the rule is in the policy file", r9601 in rules_text())
+  _, status = cli("show status")
+  w.has("the CLI names it, with the console's account", status,
+        "NOT CONFIRMED", f"a policy change by {CONSOLE_USER} (console")
+  rc, out = cli("set rule lan allow tcp 9602")
+  w.has("the CLI refuses a change of its own behind it", out,
+        f"a policy change by {CONSOLE_USER}", "change_pending",
+        "`configure`")
+  rc, out = cli("extend 4")
+  w.has("the CLI extends the console's window", out, "extended", "4 min")
+  rc, out = cli("confirm")
+  w.has("the CLI confirms the console's change", out, "confirmed",
+        f"policy change by {CONSOLE_USER}")
+  time.sleep(8)
+  log = sh("tail -1 /var/lib/f/ui-cli/changes.jsonl")
+  w.has("the console records that it was confirmed, and by whom", log,
+        '"action":"confirmed"', '"who":"root"')
+  w.check("the rule stays", r9601 in rules_text())
+
+  print("== applied in the console, reverted in the CLI")
+  second = rules_text().replace(r9601, r9601.replace("9601", "9603"))
+  devbox.put(BOX, second, "/run/console-candidate.fw")
+  rc, out = at_console("apply", "/run/console-candidate.fw", "3")
+  w.check("the console applied a second candidate", rc == 0, out)
+  kept = "9603" in rules_text()
+  rc, out = cli("rollback now")
+  w.has("the CLI reverts it", out, "reverted",
+        f"policy change by {CONSOLE_USER}", "file put back")
+  w.check("the file is what it was before that apply",
+          kept and "9603" not in rules_text() and r9601 in rules_text(),
+          rules_text())
+  time.sleep(8)
+  log = sh("tail -1 /var/lib/f/ui-cli/changes.jsonl")
+  w.has("the console records the revert, and by whom", log,
+        '"action":"reverted"', '"who":"root"')
+
+  print("== applied in the CLI, taken up and confirmed in the console")
+  rc, out = cli("set rule lan allow tcp 9604")
+  w.has("the CLI applied a rule with a window", out, "NOT CONFIRMED")
+  time.sleep(8)
+  pending = sh("cat /var/lib/f/ui-cli/pending.json 2>/dev/null || true")
+  w.has("the console took it up as the pending change", pending,
+        '"foreign":true', '"user":"root"', "9604")
+  devbox.put(BOX, rules_text() + "# another\n",
+             "/run/console-candidate.fw")
+  rc, out = at_console("apply", "/run/console-candidate.fw")
+  w.has("the console applies nothing of its own over it", out,
+        "another change is live")
+  rc, out = at_console("extend", "6")
+  w.check("the console extends the CLI's window", rc == 0, out)
+  left = sh("fctl status | tr ',' '\n' | grep policy_revert_in_s")
+  w.check("fd's deadline moved", 300 < int(left.strip().split(":")[1])
+          <= 360, left)
+  rc, out = at_console("confirm")
+  w.check("the console confirms the CLI's change", rc == 0, out)
+  _, status = cli("show status")
+  w.check("nothing is pending in the CLI", "NOT CONFIRMED" not in status,
+          status)
+  w.check("the rule stays", "9604" in rules_text())
+  fd_status = sh("fctl status")
+  w.has("fd says who ended it", fd_status,
+        f'"ended_by":"{CONSOLE_USER}"', '"state":"confirmed"')
+
+  print("== applied in the CLI, reverted in the console")
+  before = rules_text()
+  rc, out = cli("set rule lan allow tcp 9605")
+  time.sleep(8)
+  rc, out = at_console("revert")
+  w.check("the console reverts the CLI's change", rc == 0, out)
+  w.check("the file is what it was, put back by fd", rules_text() == before,
+          rules_text())
+  _, status = cli("show status")
+  w.check("and nothing is pending", "NOT CONFIRMED" not in status, status)
+
+  devbox.stop_by_pidfile(BOX, "console-cli")
+  print(f"\nconsole: passed {w.passed}, failed {w.failed}")
+  devbox.host_unchanged()
+  return 1 if w.failed else 0
+
 def pty(args):
   """The three PTY suites, as root in the box."""
   stage = args.state / "pty"
@@ -510,7 +688,7 @@ def main():
   """Parse the command line and run one command."""
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
   p.add_argument("command",
-                 choices=["up", "e2e", "howto", "pty", "down"])
+                 choices=["up", "e2e", "howto", "console", "pty", "down"])
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
   p.add_argument("--state", type=pathlib.Path,
                  default=pathlib.Path("/tmp/f-cli-box"))
@@ -521,8 +699,8 @@ def main():
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
-  sys.exit({"up": up, "e2e": e2e, "howto": howto, "pty": pty,
-            "down": down}[args.command](args) or 0)
+  sys.exit({"up": up, "e2e": e2e, "howto": howto, "console": console,
+            "pty": pty, "down": down}[args.command](args) or 0)
 
 if __name__ == "__main__":
   main()
