@@ -14,102 +14,50 @@ f alone, docs/perf-data/cni-gke-f-<version>-<date>.json, beside it
 docs/perf-data/cni-gke-cilium-<date>.json, gets a chart of its own:
 cni-vs-cilium.png for f 0.9.0's, cni-vs-cilium-<f version>.png after.
 
-The text is IBM Plex Sans and the numbers Plex Mono, einheit.dev's
-faces, read from the copies beside this file (fonts/, WOFF2, with their
-licence, unpacked with fontTools and brotli). Without them it falls
-back to DejaVu and says so on stderr.
+How they look (the colours, the faces, the footer with the einheit f
+lockup) is the house style, plot_style.py beside this file; README.md
+there describes it.
 """
 
-import dataclasses
 import json
 import pathlib
 import statistics
 import sys
 import tempfile
 
-import matplotlib
-
-matplotlib.use("Agg")
+OUT = pathlib.Path(__file__).resolve().parent
+# plot_style.py is beside this file, wherever it is run or loaded from.
+sys.path.insert(0, str(OUT))
 # pylint: disable=wrong-import-position
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib import font_manager  # noqa: E402
+import plot_style as ps  # noqa: E402
+from plot_style import plt  # noqa: E402
 from matplotlib import ticker  # noqa: E402
 
-OUT = pathlib.Path(__file__).resolve().parent
-FONTS = OUT / "fonts"
-# The faces the charts use, of the files in FONTS.
-FONT_FILES = ("IBMPlexSans-400-normal", "IBMPlexSans-600-normal",
-              "IBMPlexMono-400-normal", "IBMPlexMono-600-normal")
-SANS, MONO = "IBM Plex Sans", "IBM Plex Mono"
-FALLBACK = ("DejaVu Sans", "DejaVu Sans Mono")
-
-# Series slots. f is always the identity's red; the others are quiet
-# inks that sit beside it on paper.
+# Series slots: {slot: (its name in the house style, whether it is the
+# second run of it)}. A second run is the first's colour's companion.
 F = "f"
 # f again: an earlier release, or f's second pair of clusters.
 F_2 = "f_2"
-# What f is measured against: Dataplane V2, or Cilium's first pair.
-PEER = "peer"
-# The second one: Calico, or Cilium's second pair.
-PEER_2 = "peer_2"
-
-@dataclasses.dataclass(frozen=True)
-class Theme:
-  """One drawing of the charts: its file suffix, colours and faces.
-
-  Attributes:
-    suffix: Added to each chart's file name ("" for the default).
-    surface: The chart's background, the site's paper.
-    text: Ink: titles, values, the legend.
-    text_2: Secondary ink: axis labels, ticks, notes.
-    grid: Hairlines.
-    neutral: The bars beside the one highlighted; not a series.
-    series: {slot: colour}.
-    sans: The family of the words.
-    mono: The family of the numbers.
-  """
-  suffix: str
-  surface: str
-  text: str
-  text_2: str
-  grid: str
-  neutral: str
-  series: dict
-  sans: str = SANS
-  mono: str = MONO
-
-# Paper and ink, einheit.dev's (einheitdev/site's
-# site/src/css/custom.css). The four series colours are checked with
-# the dataviz skill's validator against each theme's own surface, every
-# pair (--pairs all), so any two may sit side by side:
-#   validate_palette.js "#e0312b,#2a5397,#7c3253,#008666"
-#     --mode light --surface "#f6f6f3" --pairs all
-#   worst CVD pair dE 11.2 (protan), worst normal-vision pair dE 17.1
-#   validate_palette.js "#ff5a4e,#6182d4,#a74a72,#3da887"
-#     --mode dark --surface "#111111" --pairs all
-#   worst CVD pair dE 10.6 (deutan), worst normal-vision pair dE 18.5
-# Every series is at least 3:1 on its surface. Text is the site's ink
-# steps: #5a5a57 is 6.4:1 on the paper, #b5b4ae 9.1:1 on the dark. The
-# neutral is 3.0:1 and 3.5:1.
-LIGHT = Theme(
-    suffix="", surface="#f6f6f3", text="#111111", text_2="#5a5a57",
-    grid="#d4d4cf", neutral="#8f8e88",
-    series={F: "#e0312b", PEER: "#2a5397", F_2: "#7c3253",
-            PEER_2: "#008666"})
-DARK = Theme(
-    suffix="-dark", surface="#111111", text="#f2f1ec", text_2="#b5b4ae",
-    grid="#2c2c2a", neutral="#6a6a66",
-    series={F: "#ff5a4e", PEER: "#6182d4", F_2: "#a74a72",
-            PEER_2: "#3da887"})
-THEMES = (LIGHT, DARK)
+# Cilium: upstream's first pair of clusters, or GKE's Dataplane V2.
+CILIUM = "cilium"
+# Cilium again: its second pair.
+CILIUM_2 = "cilium_2"
+CALICO = "calico"
+NETGATE = "netgate"
+# Not a competitor: the same blocklist, written the slow way.
+REFERENCE = "reference"
+SERIES = {F: ("f", False), F_2: ("f", True),
+          CILIUM: ("cilium", False), CILIUM_2: ("cilium", True),
+          CALICO: ("calico", False), NETGATE: ("netgate", False),
+          REFERENCE: ("reference", False)}
 
 # The CNI comparison on GKE (docs/performance.md § Kubernetes CNI): the
 # raw results of tests/perf/cni_bench.py, one file per day measured.
 CNI_DATA = OUT.parent / "perf-data"
 # (cni as detected, label, slot): f, then the eBPF peer, then iptables.
 CNI_ORDER = [("f", "f", F),
-             ("dataplane-v2", "Dataplane V2 (Cilium)", PEER),
-             ("calico", "Calico + kube-proxy", PEER_2)]
+             ("dataplane-v2", "Dataplane V2 (Cilium)", CILIUM),
+             ("calico", "Calico + kube-proxy", CALICO)]
 
 # Bidirectional L3 forwarding at IMIX, Gb/s: (label, price, no ACLs,
 # 10,000 ACLs or prefixes). None where no figure is published.
@@ -128,78 +76,17 @@ TABLE = [(1000, 3225815), (10000, 3244596), (50000, 3241561)]
 # 3,226,454 pps is 98.6% of it.
 LINE_RATE = 3226454 / 0.986
 
-def register_fonts(fonts, workdir):
-  """Registers IBM Plex with matplotlib from WOFF2 files (fonts/).
-
-  matplotlib's FreeType does not read WOFF2, so each file is unpacked
-  to TrueType in `workdir` first; it must outlive the drawing.
-
-  Args:
-    fonts: The directory holding FONT_FILES, as .woff2.
-    workdir: A directory for the unpacked .ttf files.
-
-  Returns:
-    (sans, mono) family names: Plex's, or FALLBACK's when the files,
-    fontTools or brotli are missing.
-  """
-  paths = [pathlib.Path(fonts) / f"{n}.woff2" for n in FONT_FILES]
-  missing = [p.name for p in paths if not p.is_file()]
-  if missing:
-    return fallback(f"no {', '.join(missing)} in {fonts}")
-  try:
-    # pylint: disable=import-outside-toplevel
-    from fontTools.ttLib import TTFont
-    ttfs = []
-    for path in paths:
-      font = TTFont(path)
-      font.flavor = None
-      ttf = pathlib.Path(workdir) / f"{path.stem}.ttf"
-      font.save(ttf)
-      ttfs.append(ttf)
-  except Exception as e:  # pylint: disable=broad-except
-    # fontTools or brotli not installed, or a file it cannot read.
-    return fallback(f"cannot unpack the WOFF2 fonts: {e}")
-  for ttf in ttfs:
-    font_manager.fontManager.addfont(str(ttf))
-  return SANS, MONO
-
-def fallback(why):
-  """FALLBACK's families, after saying why on stderr."""
-  print(f"make_charts: {why}; drawing in {FALLBACK[0]}", file=sys.stderr)
-  return FALLBACK
-
-def chart_file(name, theme):
-  """The file `name` (light's, e.g. cni-latency.png) is in `theme`."""
-  stem, dot, ext = name.rpartition(".")
-  return f"{stem}{theme.suffix}{dot}{ext}"
+def series_colour(slot, theme):
+  """The colour of the series in `slot` in `theme`: its name's in the
+  house style, or that colour's companion if it is a second run."""
+  name, again = SERIES[slot]
+  colour = ps.color_for(name, theme)
+  return ps.companion(colour, theme) if again else colour
 
 def save(fig, name, theme):
   """Writes `fig` as chart `name` in `theme`, and closes it."""
-  fig.savefig(OUT / chart_file(name, theme))
+  fig.savefig(OUT / ps.chart_file(name, theme))
   plt.close(fig)
-
-def style(theme):
-  """Sets the shared style for `theme`."""
-  plt.rcParams.update({
-      "figure.facecolor": theme.surface,
-      "axes.facecolor": theme.surface,
-      "savefig.facecolor": theme.surface,
-      "text.color": theme.text,
-      "axes.titlecolor": theme.text,
-      "axes.labelcolor": theme.text_2,
-      "axes.edgecolor": theme.grid,
-      "xtick.color": theme.text_2,
-      "ytick.color": theme.text_2,
-      "legend.labelcolor": theme.text,
-      "font.family": theme.sans,
-      "font.size": 11,
-      "axes.titlesize": 12.5,
-      "axes.titleweight": 600,
-      "axes.titlelocation": "left",
-      "axes.spines.top": False,
-      "axes.spines.right": False,
-      "axes.spines.left": False,
-  })
 
 def bar_panel(ax, title, rows, theme):
   """Draws one horizontal bar panel.
@@ -212,14 +99,13 @@ def bar_panel(ax, title, rows, theme):
   """
   names = [f"{n}\n{p}" for n, p, _ in rows]
   values = [v for _, _, v in rows]
-  colors = [theme.series[F] if n == "f" else theme.neutral
-            for n, _, _ in rows]
   ys = list(range(len(rows)))[::-1]
   # The same thickness in either panel, whatever its row count: thin
   # bars, not blocks.
   height = 0.4 * len(rows) / len(APPLIANCES)
-  ax.barh(ys, values, height=height, color=colors,
-          edgecolor=theme.surface, linewidth=2)
+  for y, v, (n, _, _) in zip(ys, values, rows):
+    ps.bars(ax, [y], [v], height,
+            series_colour(F if n == "f" else NETGATE, theme), theme)
   for y, v, (n, _, _) in zip(ys, values, rows):
     ax.text(v + 0.25, y, f"{v:.2f} Gb/s", va="center", color=theme.text,
             fontfamily=theme.mono, fontsize=10,
@@ -233,41 +119,39 @@ def bar_panel(ax, title, rows, theme):
       label.set_fontweight(600)
   ax.set_xlim(0, 15)
   ax.xaxis.set_major_locator(ticker.MultipleLocator(5))
-  ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+  ax.grid(axis="x", color=ps.grid_colour(theme), linewidth=0.8)
   ax.set_axisbelow(True)
   ax.set_xlabel("Gb/s, both directions")
   ax.set_title(title, pad=12)
 
 def appliances(theme):
   """f against pfSense appliances, with and without a big blocklist."""
-  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.2), dpi=160)
+  fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4.6), dpi=160)
   bar_panel(left, "L3 forwarding, IMIX",
             [(n, p, a) for n, p, a, _ in APPLIANCES], theme)
   bar_panel(right, "Through a 10,000-entry blocklist, IMIX",
             [(n, p, b) for n, p, _, b in APPLIANCES if b is not None],
             theme)
-  fig.text(0.01, 0.01,
-           "f: Orange Pi 5 Plus + ConnectX 10 GbE, RFC 2544 at 0.01% loss. "
-           "Netgate: published pfSense Plus figures.",
-           color=theme.text_2, fontsize=9)
-  fig.tight_layout(rect=(0, 0.04, 1, 1), w_pad=3)
+  ps.sign(fig, theme,
+          "f: Orange Pi 5 Plus + ConnectX 10 GbE, RFC 2544 at 0.01% loss. "
+          "Netgate: published pfSense Plus figures.")
+  fig.tight_layout(rect=(0, ps.footer(fig.get_figheight()), 1, 1), w_pad=3)
   save(fig, "throughput-vs-appliances.png", theme)
 
 def rules_vs_table(theme):
   """The same blocklist written as rules and as one table lookup."""
-  fig, ax = plt.subplots(figsize=(11, 4.6), dpi=160)
+  fig, ax = plt.subplots(figsize=(11, 5.1), dpi=160)
   ax.axhline(LINE_RATE / 1e6, color=theme.text_2, linewidth=1,
              linestyle=(0, (4, 4)))
   ax.text(60000, LINE_RATE / 1e6 + 0.08, "10 GbE line rate",
           color=theme.text_2, ha="right", fontsize=10)
   rx, ry = zip(*RULES)
   tx, ty = zip(*TABLE)
-  ax.plot(rx, [v / 1e6 for v in ry], color=theme.series[PEER],
-          linewidth=2, marker="o", markersize=7,
-          markeredgecolor=theme.surface, markeredgewidth=2)
-  ax.plot(tx, [v / 1e6 for v in ty], color=theme.series[F], linewidth=2,
-          marker="o", markersize=7, markeredgecolor=theme.surface,
-          markeredgewidth=2)
+  for xs, ys, slot in ((rx, ry, REFERENCE), (tx, ty, F)):
+    ax.plot(xs, [v / 1e6 for v in ys], color=series_colour(slot, theme),
+            linewidth=2,
+            marker="o", markersize=7, markeredgecolor=theme.surface,
+            markeredgewidth=2)
   ax.text(2300, ry[-1] / 1e6, "written as rules:\nevery packet walks "
           "all of them", color=theme.text, va="center", fontsize=10)
   ax.text(1000, ty[0] / 1e6 - 0.32, "written as one table: 227 "
@@ -280,13 +164,14 @@ def rules_vs_table(theme):
   ax.set_xticks([250, 500, 1000, 2000, 10000, 50000])
   ax.minorticks_off()
   ax.tick_params(labelfontfamily=theme.mono, labelsize=10)
-  ax.grid(axis="y", color=theme.grid, linewidth=0.8)
+  ax.grid(axis="y", color=ps.grid_colour(theme), linewidth=0.8)
   ax.set_axisbelow(True)
   ax.set_xlabel("blocklist entries")
   ax.set_ylabel("million packets/s, IMIX")
   ax.set_title("A 50,000-entry blocklist costs nothing, if it is a table",
                pad=12)
-  fig.tight_layout()
+  ps.sign(fig, theme)
+  fig.tight_layout(rect=(0, ps.footer(fig.get_figheight()), 1, 1))
   save(fig, "rules-vs-table.png", theme)
 
 def cni_data():
@@ -370,8 +255,8 @@ def grouped_bars(ax, groups, series, fmt, xlabel, title, theme):
     ys = [len(groups) - 1 - g + (n - 1 - i - (n - 1) / 2) * height
           for g in range(len(groups))]
     vs = [v if isinstance(v, (int, float)) else 0 for v in values]
-    ax.barh(ys, vs, height=height, color=theme.series[slot],
-            edgecolor=theme.surface, linewidth=2, label=label)
+    ps.bars(ax, ys, vs, height, series_colour(slot, theme), theme,
+            label=label)
     weight = 600 if label.startswith("f") and i == 0 else "normal"
     for y, v in zip(ys, values):
       if isinstance(v, str):
@@ -388,7 +273,7 @@ def grouped_bars(ax, groups, series, fmt, xlabel, title, theme):
   ax.xaxis.set_major_locator(ticker.MaxNLocator(nbins=6))
   ax.xaxis.set_major_formatter(ticker.FuncFormatter(
       lambda v, _: f"{v:,.0f}" if v >= 10 else f"{v:g}"))
-  ax.grid(axis="x", color=theme.grid, linewidth=0.8)
+  ax.grid(axis="x", color=ps.grid_colour(theme), linewidth=0.8)
   ax.set_axisbelow(True)
   ax.set_xlabel(xlabel)
   ax.set_title(title, pad=12)
@@ -430,13 +315,13 @@ def cni_latency(data, theme):
     note += (f"\n{data[0][0]} on a cluster of its own, made the same way: "
              f"across nodes, {data[1][0]} on that cluster's VMs ran at "
              f"{rr:.0f} µs and {crr:,.0f} connections/s.")
-  fig.text(0.01, 0.01, note, color=theme.text_2, fontsize=9)
-  fig.tight_layout(rect=(0, 0.06, 1, 0.94), w_pad=2)
+  ps.sign(fig, theme, note)
+  fig.tight_layout(rect=(0, ps.footer(fig.get_figheight()), 1, 0.94), w_pad=2)
   save(fig, "cni-latency.png", theme)
 
 def cni_services(data, theme):
   """A new Service's creation to its first connection, by Service count."""
-  fig, ax = plt.subplots(figsize=(11, 4.4), dpi=160)
+  fig, ax = plt.subplots(figsize=(11, 4.9), dpi=160)
   totals = sorted({s["total"] for _, _, r in data
                    for s in r.get("scale", {}).get("steps", [])})
   series = []
@@ -463,7 +348,8 @@ def cni_services(data, theme):
                "A new Service: created to first connection through it",
                theme)
   legend_on_top(fig, ax)
-  fig.tight_layout(rect=(0, 0, 1, 0.93))
+  ps.sign(fig, theme)
+  fig.tight_layout(rect=(0, ps.footer(fig.get_figheight()), 1, 0.93))
   save(fig, "cni-services.png", theme)
 
 # f against upstream Cilium (docs/performance.md § f 0.9.0 and § f 0.15.0
@@ -481,10 +367,10 @@ CILIUM_PATHS = [("same_node", "same node", ""),
 # and {cilium} are the versions the file's images say.
 CILIUM_SERIES = [
     ("f {f}, pair 1", F, {"": "f", "wireguard": "f-wireguard"}),
-    ("Cilium {cilium}, pair 1: Hubble on (its default)", PEER,
+    ("Cilium {cilium}, pair 1: Hubble on (its default)", CILIUM,
      {"": "cilium", "wireguard": "cilium-wireguard"}),
     ("f {f}, pair 2", F_2, {"": "f-round2"}),
-    ("Cilium {cilium}, pair 2: Hubble off", PEER_2,
+    ("Cilium {cilium}, pair 2: Hubble off", CILIUM_2,
      {"": "cilium-hubble-off"}),
 ]
 # The first comparison's chart, which docs/performance.md links by name.
@@ -550,19 +436,18 @@ def cni_vs_cilium(by_label, theme):
                "TCP connect/request/close rate", theme)
   right.set_yticklabels([])
   legend_on_top(fig, left, ncol=2)
-  fig.text(0.01, 0.01,
-           "GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. Each pair "
-           "of clusters measured at the same time, the pairs one after the "
-           "other.\nnetperf, 1-byte messages, one flow. Cilium: its Helm "
-           "chart per its GKE guide, native routing, kube-proxy "
-           "replacement.",
-           color=theme.text_2, fontsize=9)
-  fig.tight_layout(rect=(0, 0.05, 1, 0.93), w_pad=2)
+  ps.sign(fig, theme,
+          "GKE 1.36, 3 x n2-standard-8 (gVNIC), europe-west1-b. Each pair "
+          "of clusters measured at the same time, the pairs one after the "
+          "other.\nnetperf, 1-byte messages, one flow. Cilium: its Helm "
+          "chart per its GKE guide, native routing, kube-proxy "
+          "replacement.")
+  fig.tight_layout(rect=(0, ps.footer(fig.get_figheight()), 1, 0.93), w_pad=2)
   save(fig, cilium_chart_name(f_version), theme)
 
 def draw(theme):
   """Draws every chart in `theme`."""
-  style(theme)
+  ps.apply(theme)
   appliances(theme)
   rules_vs_table(theme)
   data = cni_data()
@@ -571,13 +456,11 @@ def draw(theme):
     cni_services(data, theme)
   for by_label in cilium_data():
     cni_vs_cilium(by_label, theme)
-
 def main():
   """Draws every chart, light and dark."""
   with tempfile.TemporaryDirectory(prefix="make_charts-") as work:
-    sans, mono = register_fonts(FONTS, work)
-    for theme in THEMES:
-      draw(dataclasses.replace(theme, sans=sans, mono=mono))
+    for theme in ps.themes(work):
+      draw(theme)
 
 if __name__ == "__main__":
   main()
