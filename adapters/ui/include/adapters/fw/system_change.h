@@ -14,8 +14,9 @@
 ///
 /// What is here is what `f-confd` and the CLI can really do, and no
 /// more. The system configuration has no MTU, no admin state and no
-/// description for an interface, and no verb that deletes a VLAN
-/// sub-interface, so this file edits none of them; `f-confd` has no
+/// description for an interface, so this file edits none of them (a
+/// VLAN sub-interface is deleted with `einheit-f no vlan`, which the
+/// console's form does not offer yet); `f-confd` has no
 /// verb that lengthens a confirm window, so there is no Extend.
 ///
 /// Everything that touches the outside (the daemon, the clock, a
