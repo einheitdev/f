@@ -600,6 +600,14 @@ auto RenderShowStatus(const Response& resp,
           Semantic::Bad);
     }
   }
+  // Only on a box that has a features document: an appliance with
+  // none has nothing to say here, and a row on every box would be
+  // read past on the one where it matters.
+  if (const auto features = j.value("features", std::string());
+      !features.empty()) {
+    row("features", features + " (`show features`)",
+        j.value("features_ok", true) ? Semantic::Info : Semantic::Bad);
+  }
   RenderFormatted(t, renderer);
 }
 
@@ -2837,6 +2845,11 @@ auto RenderAddressing(const json& j, Renderer& renderer) -> void {
   auto host = a.value("host_owns", "");
   if (!host.empty()) out << "  " << host << ".\n";
   out << "  " << a.value("f_owns", "") << ".\n";
+  // The gate above addressing, when this box has one.
+  if (const auto features = j.value("features", std::string());
+      !features.empty()) {
+    out << "features: " << features << " (`show features`)\n";
+  }
 }
 
 auto RenderShowSystem(const Response& resp, Renderer& renderer)
@@ -4227,9 +4240,8 @@ auto RenderShowFeatures(const Response& response, Renderer& renderer)
   say("These are not settings of this shell. They are written by "
       "whoever builds or installs the box, as root, in " +
       j.value("etc", std::string()) +
-      "; a feature that is off has no commands here and no pages in "
-      "the console, and f-confd refuses a system.yaml that configures "
-      "it.");
+      "; a feature that is off has no commands here, and f-confd "
+      "refuses a system.yaml that configures it.");
   const auto addressing = j.value("addressing", std::string());
   if (!addressing.empty()) say(addressing);
   for (const auto& c : j.value("conflicts", json::array())) {

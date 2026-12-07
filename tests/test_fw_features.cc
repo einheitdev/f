@@ -13,11 +13,14 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -288,6 +291,74 @@ TEST(HiddenCommand, AWholeDocumentCommandNamesWhatItWouldNeed) {
   EXPECT_NE(why->find("zones"), std::string::npos);
 }
 
+// -- the console's accessor --------------------------------------------
+
+TEST(ConsoleSurfaces, EveryIdIsListedOnceAndNeedsSomething) {
+  std::set<std::string> ids;
+  for (const auto& s : fw::ConsoleSurfaces()) {
+    EXPECT_TRUE(ids.insert(s.id).second) << s.id << " is listed twice";
+    EXPECT_FALSE(s.need.Always()) << s.id << " gates nothing";
+    EXPECT_FALSE(s.what.empty()) << s.id;
+  }
+}
+
+TEST(ConsoleSurfaces, AnApplianceShowsEverything) {
+  for (const auto& s : fw::ConsoleSurfaces()) {
+    EXPECT_TRUE(fw::ConsoleAllows(s.id, sc::FeatureSet{})) << s.id;
+  }
+}
+
+TEST(ConsoleSurfaces, AHostKeepsThePolicyAndLosesTheAddressForms) {
+  const auto host = Set("profile: host\n");
+  for (const char* id : {"policy.rules", "policy.editor",
+                         "policy.tables", "/policy/apply",
+                         "network.review", "/network/edit#zone",
+                         "detail-syszone"}) {
+    EXPECT_TRUE(fw::ConsoleAllows(id, host)) << id;
+  }
+  for (const char* id : {"/network/edit#address", "detail-address",
+                         "/network/edit#vlan", "detail-vlan"}) {
+    EXPECT_FALSE(fw::ConsoleAllows(id, host)) << id;
+  }
+  EXPECT_EQ(fw::ConsoleRefusal("detail-vlan", host),
+            "VLAN configuration is turned off on this box "
+            "(/etc/f/features.yaml, profile host)");
+}
+
+TEST(ConsoleSurfaces, AKubernetesNodeHasNoEditorAndNoSystemCandidate) {
+  const auto k8s = Set("profile: kubernetes\n");
+  for (const char* id :
+       {"policy.rules", "policy.editor", "policy.changes",
+        "/policy/editor/save", "/policy/apply", "/network/zone",
+        "network.review", "/network/apply", "/policy/tables/declare"}) {
+    EXPECT_FALSE(fw::ConsoleAllows(id, k8s)) << id;
+  }
+  // Tables stay: entries are not a policy edit.
+  EXPECT_TRUE(fw::ConsoleAllows("policy.tables", k8s));
+  EXPECT_TRUE(fw::ConsoleAllows("/policy/tables/entries", k8s));
+}
+
+TEST(ConsoleSurfaces, WhatIsNotListedIsAlwaysThere) {
+  const auto k8s = Set("profile: kubernetes\n");
+  EXPECT_TRUE(fw::ConsoleAllows("traffic.drops", k8s));
+  EXPECT_TRUE(fw::ConsoleAllows("/system", k8s));
+  EXPECT_FALSE(fw::ConsoleRefusal("/counters", k8s).has_value());
+}
+
+TEST(FeaturesJson, IsWhatATemplateCanBranchOn) {
+  const auto body = fw::FeaturesJson(Set("profile: host\n"));
+  EXPECT_TRUE(body.value("ok", false));
+  EXPECT_EQ(body.value("profile", ""), "host");
+  EXPECT_FALSE(body["on"].value("dhcp", true));
+  EXPECT_TRUE(body["on"].value("policy-edit", false));
+  EXPECT_EQ(body["features"].size(), sc::kFeatureCount);
+  const auto broken = fw::FeaturesJson(Set("profile: nope\n"));
+  EXPECT_FALSE(broken.value("ok", true));
+  ASSERT_EQ(broken["errors"].size(), 1u);
+  EXPECT_NE(broken["errors"][0].get<std::string>().find("FT003"),
+            std::string::npos);
+}
+
 // -- the transport -----------------------------------------------------
 
 class Box {
@@ -404,6 +475,26 @@ TEST(FeatureTransport, WithNoFileEveryOriginIsDefault) {
   }
   EXPECT_EQ(body.value("source", "x"), "");
   EXPECT_TRUE(body["conflicts"].empty());
+}
+
+TEST(FeatureTransport, StatusAndSystemSayItOnlyWhenThereIsAFile) {
+  Box box;
+  auto tx = box.Transport();
+  for (const char* command : {"show_status", "show_system"}) {
+    auto none = tx->SendRequest(Req(command), 10s);
+    ASSERT_TRUE(none.has_value()) << command;
+    EXPECT_FALSE(Body(*none).contains("features")) << command;
+  }
+  box.Write("features.yaml", "features:\n  ntp: off\n");
+  for (const char* command : {"show_status", "show_system"}) {
+    auto with = tx->SendRequest(Req(command), 10s);
+    ASSERT_TRUE(with.has_value()) << command;
+    const auto body = Body(*with);
+    EXPECT_NE(body.value("features", "").find("off: ntp"),
+              std::string::npos)
+        << command << ": " << body.dump(2);
+    EXPECT_TRUE(body.value("features_ok", false));
+  }
 }
 
 TEST(FeatureTransport, ACommandOfADisabledFeatureIsRefusedByName) {

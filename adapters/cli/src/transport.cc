@@ -2141,6 +2141,15 @@ class FLocalTransport final
     return sc::ValidateOnBox(cfg, Features());
   }
 
+  /// The switches in one line, for `show status` and `show system`.
+  /// Nothing on a box with no features document.
+  auto AddFeaturesNote(json* body) const -> void {
+    const auto features = Features();
+    if (features.source.empty()) return;
+    (*body)["features"] = features.Summary();
+    (*body)["features_ok"] = features.Ok();
+  }
+
   auto HandleShowFeatures(const proto::Request& req)
       -> proto::Response {
     const auto features = Features();
@@ -2196,6 +2205,7 @@ class FLocalTransport final
       pending.push_back(std::move(p));
     }
     body["pending_changes"] = pending;
+    AddFeaturesNote(&body);
     if (candidate_.active) {
       body["session"] = {
           {"policy_dirty", PolicyDirty()},
@@ -6541,7 +6551,7 @@ class FLocalTransport final
           {"detail", p.detail},
       });
     }
-    return MakeOk(req.id, {
+    json system_body = {
         {"config", SystemConfigPath()},
         {"ok", !result.HasErrors()},
         {"addressing", AddressingJson(cfg)},
@@ -6558,7 +6568,9 @@ class FLocalTransport final
         // told the clock is running without having to know to ask.
         {"confirm", ConfirmState()},
         {"diagnostics", DiagsToJson(result.diagnostics)},
-    });
+    };
+    AddFeaturesNote(&system_body);
+    return MakeOk(req.id, system_body);
   }
 
   /// The v6 stance, as it stands on this box right now.
