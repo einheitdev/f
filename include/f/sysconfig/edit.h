@@ -209,6 +209,18 @@ auto SetVlan(std::string_view document, const std::string& iface,
              const std::string& parent, int vid)
     -> std::expected<std::string, std::string>;
 
+/// Remove the 802.1Q subinterface `iface`: its whole entry, with the
+/// comment directly above it.
+///
+/// Refused for a name that is not declared and for one that is a port
+/// and not a VLAN (a physical port is not deleted by this verb: it is
+/// hardware, and taking its entry out would only make the box forget
+/// its name). What still depends on the subinterface (a service bound
+/// to a zone it was the only member of) is the validator's to say,
+/// when the edited document is applied.
+auto ClearVlan(std::string_view document, const std::string& iface)
+    -> std::expected<std::string, std::string>;
+
 /// Add or replace the static route to `dest`.
 ///
 /// Idempotent on the destination: an existing entry for the same

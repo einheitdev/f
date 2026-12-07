@@ -184,6 +184,19 @@ auto EditSystem(std::string_view document, const json& op,
           "dhcp or to none together, not to the same address"));
     }
     for (const auto& iface : ifaces) {
+      // What the CLI takes for the same edit. On a port with an
+      // address of each family `no address <iface>` is refused until
+      // it names one, and what this form removes is the IPv4 one.
+      std::string clear = "einheit-f no address " + iface;
+      if (address == "none") {
+        if (auto was = sc::ParseSystemConfigString(out.document)) {
+          const auto* i = was->FindInterface(iface);
+          if (i != nullptr && !i->address.empty() &&
+              !i->address6.empty()) {
+            clear += " " + i->address;
+          }
+        }
+      }
       auto edited = address == "none"
                         ? sc::ClearInterfaceAddress(out.document, iface)
                         : sc::SetInterfaceAddress(out.document, iface,
@@ -191,7 +204,7 @@ auto EditSystem(std::string_view document, const json& op,
       if (!edited) return std::unexpected(edited.error());
       out.document = std::move(*edited);
       out.cli.push_back(address == "none"
-                            ? "einheit-f no address " + iface
+                            ? clear
                             : std::format("einheit-f set address {} {}",
                                           iface, address));
     }

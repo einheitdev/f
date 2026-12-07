@@ -353,4 +353,138 @@ auto AddPolicyZone(std::string_view document, const std::string& zone,
                   zone, List(*names))};
 }
 
+auto RemovePolicyZone(std::string_view document, const std::string& zone)
+    -> std::expected<BuilderEdit, std::string> {
+  auto lines = Lines(document);
+  const auto decls = ReadDecls(lines);
+  const Decl* decl = nullptr;
+  for (const auto& d : decls) {
+    if (d.zone.name == zone) decl = &d;
+  }
+  if (decl == nullptr) {
+    std::string have;
+    for (const auto& d : decls) {
+      have += (have.empty() ? "" : ", ") + d.zone.name;
+    }
+    return std::unexpected(std::format(
+        "the policy declares no zone {}{}", zone,
+        have.empty() ? std::string() : " (it declares " + have + ")"));
+  }
+  if (decl->zone.endpoints) {
+    return std::unexpected(std::format(
+        "{} is an endpoints zone: its blocks are edited in the editor",
+        zone));
+  }
+  if (!decl->zone.editable) {
+    return std::unexpected(std::format(
+        "zone {} is declared over several lines: change it in the editor",
+        zone));
+  }
+  // The zone's own blocks: from `@<hook>(zone)` to the line before the
+  // next block header, with the comment directly above the header.
+  static const std::regex kHeader(
+      R"(^\s*@[A-Za-z_]+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))");
+  std::vector<bool> gone(lines.size(), false);
+  gone[static_cast<size_t>(decl->zone.line) - 1] = true;
+  std::string current;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    std::smatch m;
+    if (std::regex_search(lines[i], m, kHeader)) {
+      current = m[1];
+      if (current == zone) {
+        for (size_t up = i; up-- > 0;) {
+          const auto first = lines[up].find_first_not_of(" \t");
+          if (first == std::string::npos || lines[up][first] != '#') break;
+          gone[up] = true;
+        }
+      }
+    }
+    if (current == zone) gone[i] = true;
+  }
+  // Whatever is left and still says the zone's name as a word.
+  const std::regex word("\\b" + zone + "\\b");
+  std::string users;
+  int count = 0;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (gone[i]) continue;
+    const auto code = lines[i].substr(0, lines[i].find('#'));
+    if (!std::regex_search(code, word)) continue;
+    if (++count <= 3) {
+      const auto first = code.find_first_not_of(" \t");
+      users += std::format("{}line {}: {}", users.empty() ? "" : "; ",
+                           i + 1, code.substr(first));
+    }
+  }
+  if (count > 0) {
+    return std::unexpected(std::format(
+        "zone {} is still named by {} other line(s) ({}{}). Remove or "
+        "change them first: without the zone they would not compile",
+        zone, count, users, count > 3 ? "; ..." : ""));
+  }
+  std::vector<std::string> kept;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (gone[i]) continue;
+    // No run of blank lines where the block was.
+    if (lines[i].empty() && !kept.empty() && kept.back().empty()) continue;
+    kept.push_back(lines[i]);
+  }
+  while (kept.size() > 1 && kept.back().empty() &&
+         kept[kept.size() - 2].empty()) {
+    kept.pop_back();
+  }
+  return BuilderEdit{
+      Joined(kept),
+      std::format("delete zone {} = [{}] and its rules", zone,
+                  List(decl->zone.interfaces))};
+}
+
+auto ExpandInterfaces(const std::vector<std::string>& words)
+    -> std::expected<std::vector<std::string>, std::string> {
+  static const std::regex kRange(
+      R"(^([A-Za-z_][A-Za-z0-9_]*?)(\d+)-([A-Za-z_][A-Za-z0-9_]*?)(\d+)$)");
+  std::vector<std::string> out;
+  std::set<std::string> seen;
+  auto add = [&](const std::string& name) {
+    if (seen.insert(name).second) out.push_back(name);
+  };
+  for (const auto& raw : words) {
+    // A list may be typed with commas.
+    std::string word = raw;
+    while (!word.empty() && word.back() == ',') word.pop_back();
+    if (word.empty()) continue;
+    std::smatch m;
+    if (!std::regex_match(word, m, kRange)) {
+      add(word);
+      continue;
+    }
+    if (m[1] != m[3]) {
+      return std::unexpected(std::format(
+          "'{}' is not a range: both ends have to be the same name with "
+          "a number, as in eth1-eth24",
+          word));
+    }
+    const std::string lo_text = m[2];
+    const std::string hi_text = m[4];
+    if (lo_text.size() > 6 || hi_text.size() > 6) {
+      return std::unexpected(
+          std::format("'{}' is not a range of ports", word));
+    }
+    const int lo = std::stoi(lo_text);
+    const int hi = std::stoi(hi_text);
+    if (lo > hi) {
+      return std::unexpected(std::format(
+          "'{}' runs backwards: write the lower port first, {}{}-{}{}",
+          word, m[1].str(), hi, m[1].str(), lo));
+    }
+    if (hi - lo >= 256) {
+      return std::unexpected(std::format(
+          "'{}' is {} ports, and a range is at most 256", word,
+          hi - lo + 1));
+    }
+    for (int n = lo; n <= hi; ++n) add(m[1].str() + std::to_string(n));
+  }
+  if (out.empty()) return std::unexpected(std::string("which interfaces?"));
+  return out;
+}
+
 }  // namespace einheit::adapters::fw

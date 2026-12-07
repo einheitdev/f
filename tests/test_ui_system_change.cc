@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/system_change.h"
+#include "f/sysconfig/edit.h"
 #include "f/confd/system_backend.h"
 #include "f/sysconfig/artifact.h"
 
@@ -115,6 +116,35 @@ TEST(EditSystem, DhcpAndNoAddressAreModesNotAddresses) {
   EXPECT_FALSE(Has(none->document, "address:"));
   EXPECT_EQ(none->cli.size(), 2u);
   EXPECT_EQ(none->cli[0], "einheit-f no address eth0");
+}
+
+// The CLI refuses `no address <iface>` on a port with an address of
+// each family until it is told which. The command the console shows
+// for its own edit has to be one the CLI would take.
+TEST(EditSystem, NoAddressOnADualStackPortNamesTheAddressItRemoves) {
+  const auto dual = EditSystem(
+      kLive, {{"op", "address"}, {"iface", "lan0"}, {"mode", "static"},
+              {"address", "fd00:9::1/64"}},
+      NoMac);
+  ASSERT_TRUE(dual.has_value()) << dual.error();
+  ASSERT_TRUE(Has(dual->document, "address6: fd00:9::1/64"));
+  const auto none = EditSystem(
+      dual->document,
+      {{"op", "address"}, {"iface", "lan0"}, {"mode", "none"}}, NoMac);
+  ASSERT_TRUE(none.has_value()) << none.error();
+  ASSERT_EQ(none->cli.size(), 1u);
+  EXPECT_EQ(none->cli[0], "einheit-f no address lan0 10.9.0.1/24");
+  // And that is the edit that was made: the IPv6 address stays.
+  EXPECT_TRUE(Has(none->document, "address6: fd00:9::1/64"));
+  EXPECT_FALSE(Has(none->document, "10.9.0.1/24"));
+  // The command is one the CLI's own edit accepts, with this result.
+  const auto by_cli = f::sysconfig::RemoveInterfaceAddress(
+      dual->document, "lan0", "10.9.0.1/24");
+  ASSERT_TRUE(by_cli.has_value()) << by_cli.error();
+  EXPECT_EQ(*by_cli, none->document);
+  EXPECT_FALSE(f::sysconfig::RemoveInterfaceAddress(dual->document,
+                                                    "lan0", "")
+                   .has_value());
 }
 
 TEST(EditSystem, AnIpv6AddressIsAKeyOfItsOwnBesideTheIpv4One) {

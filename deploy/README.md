@@ -128,7 +128,7 @@ With it running:
 
 ```
 f# apply system confirmed 5          # applied, 5 minutes to confirm
-f# confirm system                    # keep it
+f# confirm                           # keep it
 ```
 
 If nobody confirms, the previous configuration (the exact document, not a re-derivation) is put back and the derived networkd/dnsmasq artifacts are regenerated from it.

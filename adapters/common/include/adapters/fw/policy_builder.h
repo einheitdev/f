@@ -146,6 +146,13 @@ auto ObserveZone(std::string_view document, const std::string& zone,
                  const std::string& what)
     -> std::expected<BuilderEdit, std::string>;
 
+/// Turn `what` off again in `zone`'s declaration: the attribute is
+/// taken out, and the braces with it when nothing is left in them.
+/// Refused when the zone does not say it, so a typo is not a success.
+auto UnobserveZone(std::string_view document, const std::string& zone,
+                   const std::string& what)
+    -> std::expected<BuilderEdit, std::string>;
+
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.

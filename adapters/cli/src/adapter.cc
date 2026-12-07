@@ -667,6 +667,8 @@ auto VerdictCell(const json& stats, const char* name) -> std::string {
   return std::format("{} ({}B)", packets, FormatBytes(bytes));
 }
 
+auto Prose(Renderer& renderer) -> std::ostream&;
+
 auto RenderShowZones(const Response& resp,
                      Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -696,9 +698,23 @@ auto RenderShowZones(const Response& resp,
   AddColumn(t, "MODE", Align::Left, Priority::Medium);
   AddColumn(t, "REDIRECTS TO", Align::Left, Priority::Medium);
   AddColumn(t, "MASQ", Align::Left, Priority::Medium);
+  // `show zones rate`: what the counters did between two readings.
+  bool rated = false;
+  double over = 0;
+  for (const auto& z : j) {
+    if (z.is_object() && z.contains("stats") && z["stats"].is_object() &&
+        z["stats"].contains("rate")) {
+      rated = true;
+      over = z["stats"]["rate"].value("seconds", 0.0);
+    }
+  }
   if (counted) {
     AddColumn(t, "ALLOWED", Align::Right, Priority::High);
     AddColumn(t, "DROPPED", Align::Right, Priority::High);
+  }
+  if (rated) {
+    AddColumn(t, "ALLOWED/S", Align::Right, Priority::High);
+    AddColumn(t, "DROPPED/S", Align::Right, Priority::High);
   }
   for (const auto& z : j) {
     auto ifaces = JoinStrings(z.value("interfaces",
@@ -734,9 +750,31 @@ auto RenderShowZones(const Response& resp,
       row.push_back(on ? Cell{VerdictCell(stats, "dropped")}
                        : Cell{"-", Semantic::Dim});
     }
+    if (rated) {
+      const json stats = z.value("stats", json::object());
+      const bool has = stats.is_object() && stats.contains("rate");
+      auto cell = [&](const char* what) {
+        if (!has) return Cell{"-", Semantic::Dim};
+        const auto& r = stats["rate"];
+        return Cell{std::format(
+            "{:.0f} pkt/s ({}bit/s)",
+            r.value(std::string(what) + "_pps", 0.0),
+            FormatBytes(static_cast<std::uint64_t>(
+                r.value(std::string(what) + "_bps", 0.0))))};
+      };
+      row.push_back(cell("allowed"));
+      row.push_back(cell("dropped"));
+    }
     AddRow(t, row);
   }
   RenderFormatted(t, renderer);
+  if (rated) {
+    Prose(renderer) << std::format(
+        "rates are the difference between two readings {:.1f} s apart; "
+        "`-` is a zone that does not count (`set zone <z> stats on`) "
+        "or whose counters restarted in between\n",
+        over);
+  }
 }
 
 /// Where prose goes; defined below, beside the rule it follows.
@@ -765,8 +803,15 @@ auto DropAddress(const json& ev, const char* addr, const char* port)
                                     : std::format("{}:{}", a, p);
 }
 
+auto RenderDropsBody(const json& j, Renderer& renderer) -> void;
+
 auto RenderShowDrops(const Response& resp, Renderer& renderer) -> void {
-  auto j = ParseData(resp);
+  RenderDropsBody(ParseData(resp), renderer);
+}
+
+/// The drops table and the tally under it: for `show drops`, and for
+/// each batch `watch show drops` is sent.
+auto RenderDropsBody(const json& j, Renderer& renderer) -> void {
   auto& out = Prose(renderer);
   if (!j.is_object()) {
     out << "fd answered with something that is not a drops report\n";
@@ -786,10 +831,20 @@ auto RenderShowDrops(const Response& resp, Renderer& renderer) -> void {
            "drop:\n  zone wan = [wan0] { drop_events = on }\n";
     return;
   }
+  // What was asked for, before what was found: an empty table under
+  // a filter is not an empty box.
+  if (j.contains("filter") && j["filter"].is_object()) {
+    const auto& f = j["filter"];
+    out << std::format("{} of the {} drops fd holds match {}\n",
+                       f.value("matched", 0), f.value("held", 0),
+                       f.value("text", std::string()));
+  }
   if (events.empty()) {
     Table t;
     AddColumn(t, "DROPS");
-    AddRow(t, {Cell{"no drops recorded", Semantic::Dim}});
+    AddRow(t, {Cell{j.contains("filter") ? "no drop matches"
+                                         : "no drops recorded",
+                    Semantic::Dim}});
     RenderFormatted(t, renderer);
   } else {
     Table t;
@@ -4053,6 +4108,76 @@ auto RenderPipeline(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// `show verdict`: the verdict, the statement that decided, and what
+/// the answer does and does not cover.
+auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto action = j.value("action", std::string("?"));
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  auto row = [&](const std::string& f, const std::string& v,
+                 Semantic sem = Semantic::Default) {
+    AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+  };
+  row("packet", std::format("{}, arriving in zone {}",
+                            j.value("packet", std::string()),
+                            j.value("zone", std::string())));
+  row("verdict",
+      std::format("{} ({})", action, j.value("datapath", action)),
+      action == "allow"  ? Semantic::Good
+      : action == "drop" ? Semantic::Bad
+                         : Semantic::Info);
+  const auto by = j.value("decided_by", std::string());
+  const int line = j.value("line", 0);
+  if (by == "rule" || by == "default") {
+    row("decided by",
+        std::format("{} (line {} of {})",
+                    j.value("statement", std::string()), line,
+                    j.value("file", std::string())),
+        Semantic::Emphasis);
+  } else if (by == "fallthrough") {
+    row("decided by",
+        "no rule matched and the block has no `default`: it falls "
+        "through",
+        Semantic::Warn);
+  } else {
+    row("decided by", j.value("why", std::string()));
+  }
+  RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
+  };
+  // What the answer is an answer about, said every time: an
+  // explanation trusted further than it reaches is worse than none.
+  say("This is the first packet of a new connection. A packet of an "
+      "established one is decided by the policy's `conntrack` rule, "
+      "which this does not model.");
+  if (j.value("tables", std::string()) == "live") {
+    const auto missed = j.value("tables_missed", json::array());
+    say(missed.empty()
+            ? std::string("Tables were read from fd as they are now.")
+            : std::format("Tables were read from fd as they are now, "
+                          "except {} which fd would not list: a rule "
+                          "that reads one of those was judged as if it "
+                          "were empty.",
+                          JoinStrings(missed)));
+  } else {
+    say("fd did not answer, so every table was taken as empty and the "
+        "policy is the file, not what is loaded.");
+  }
+  if (j.value("candidate", false)) {
+    say("A configure session is open: this is the candidate on disk, "
+        "which is not running until it is committed.");
+  } else if (!j.value("drift", std::string()).empty() &&
+             j.value("drift", std::string()) != "match") {
+    say("The policy file is not what is loaded: " +
+        j.value("drift_text", std::string()));
+  }
+}
+
 // -- Adapter class ---------------------------------------------------
 
 class FwAdapter final : public cli::ProductAdapter {
@@ -4089,12 +4214,9 @@ class FwAdapter final : public cli::ProductAdapter {
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
              "Network interfaces, addresses, counters"),
-        Show("zones", "show_zones",
-             "Zones, interfaces, redirect topology, and what each "
-             "zone allowed and dropped"),
-        Show("drops", "show_drops",
-             "Packets the policy dropped, and the rule that dropped "
-             "each"),
+        MakeShowZones(),
+        MakeShowDrops(),
+        MakeShowVerdict(),
         Show("nat", "show_nat",
              "Active NAT translations and masquerade source"),
         Show("conntrack", "show_conntrack",
@@ -4150,7 +4272,12 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowFiles(),
         MakeShowPolicy(),
         MakeSetRule(),
+        MakeMoveRule(),
         MakeNoRule(),
+        MakeSetTable(),
+        MakeNoTable(),
+        MakeBan(false),
+        MakeBan(true),
         MakeSetForward(),
         MakeNoForward(),
         MakeEdit(),
@@ -4190,6 +4317,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetNtp(),
         MakeSetRoute(),
         MakeSetVlan(),
+        MakeNoVlan(),
         MakeSetLogRemote(),
         MakeNoLogRemote(),
         MakeNoRoute(),
@@ -4258,6 +4386,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowZones(response, renderer);
     } else if (wc == "show_drops") {
       RenderShowDrops(response, renderer);
+    } else if (wc == "show_verdict") {
+      RenderShowVerdict(response, renderer);
     } else if (wc == "show_nat") {
       RenderShowNat(response, renderer);
     } else if (wc == "show_conntrack") {
@@ -4301,6 +4431,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
+               wc == "move_rule" || wc == "set_table" ||
+               wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
       RenderPolicyEdit(response, renderer);
     } else if (wc == "edit" || wc == "new_file" ||
@@ -4308,6 +4440,10 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderEdit(response, renderer);
     } else if (wc == "set_editor") {
       RenderSetEditor(response, renderer);
+    } else if ((wc == "zone_set" || wc == "zone_delete") &&
+               ParseData(response).contains("statement")) {
+      // The policy's side of a zone is a policy edit.
+      RenderPolicyEdit(response, renderer);
     } else if (wc == "iface_set_address" ||
                wc == "iface_set_mtu" ||
                wc == "iface_set_state" ||
@@ -4332,6 +4468,17 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowVersion(response, renderer);
     } else if (wc == "show_routes") {
       RenderShowRoutes(response, renderer);
+    } else if (wc == "ban" || wc == "unban") {
+      const auto b = ParseData(response);
+      RenderTableWrite(response, renderer);
+      Prose(renderer) << std::format(
+          "{} {} table {}, from the next packet. Not a policy change: "
+          "no window, nothing to confirm. `show table {}` lists what "
+          "it holds\n",
+          b.value("address", std::string()),
+          b.value("ban", std::string()) == "ban" ? "is in" : "is out of",
+          b.value("table", std::string()),
+          b.value("table", std::string()));
     } else if (wc == "table_add" || wc == "table_del" ||
                wc == "table_replace" || wc == "table_reload" ||
                wc == "table_forget") {
@@ -4348,7 +4495,7 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "log_remote_set" ||
                wc == "log_remote_delete") {
       RenderLogRemote(response, renderer);
-    } else if (wc == "vlan_set") {
+    } else if (wc == "vlan_set" || wc == "vlan_delete") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
       RenderRouteEdit(response, renderer);
@@ -4462,16 +4609,35 @@ class FwAdapter final : public cli::ProductAdapter {
   auto EventTopicsFor(const CommandSpec& cmd) const
       -> std::vector<std::string> override {
     if (cmd.wire_command == "show_leases") return {"leases"};
+    if (cmd.wire_command == "show_drops") return {"drops"};
     return {};
   }
 
   auto RenderEvent(const std::string& topic, const Event& event,
                    Renderer& renderer) const -> void override {
-    if (topic != "leases") return;
+    if (topic != "leases" && topic != "drops") return;
     json j;
     try {
       j = json::parse(event.data.begin(), event.data.end());
     } catch (...) {
+      return;
+    }
+    if (topic == "drops") {
+      if (j.contains("error")) {
+        Prose(renderer) << std::format(
+            "fd did not answer ({}), so there is nothing to follow "
+            "yet; this keeps asking once a second\n",
+            j.value("error", std::string("?")));
+        return;
+      }
+      if (j.value("first", false) &&
+          j.value("events", json::array()).empty() &&
+          j.value("enabled", false)) {
+        Prose(renderer) << "no drops recorded yet; new ones appear "
+                           "here as they happen (Ctrl-C ends)\n";
+        return;
+      }
+      RenderDropsBody(j, renderer);
       return;
     }
     auto& out = renderer.Out();
@@ -4967,6 +5133,72 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeShowZones() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show zones";
+    c.wire_command = "show_zones";
+    c.help = "Zones, interfaces, redirect topology, and what each "
+             "zone allowed and dropped. `show zones rate [seconds]` "
+             "reads the counters twice, that many seconds apart (2 "
+             "when left out), and adds what each zone allowed and "
+             "dropped per second; a zone counts when its declaration "
+             "says `stats = on` (`set zone <z> stats on`).";
+    c.args = {
+        {.name = "rate",
+         .help = "The word rate, to measure per-second rates",
+         .required = false},
+        {.name = "seconds",
+         .help = "How long to measure, 1 to 60; 2 when left out",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeShowDrops() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show drops";
+    c.wire_command = "show_drops";
+    c.help = "Packets the policy dropped, and the rule that dropped "
+             "each, for zones that record them (`set zone <z> "
+             "drop-events on`). Filters: `zone <name>`, `source "
+             "<address or prefix>`, `since <n>s|m|h`, in any "
+             "combination, over the 2048 events fd holds. `watch show "
+             "drops` follows new drops as they happen.";
+    c.args = {{.name = "filter",
+               .help = "zone <name>, source <address|prefix>, since "
+                       "<n>s|m|h",
+               .required = false}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeShowVerdict() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show verdict";
+    c.wire_command = "show_verdict";
+    c.help = "What the policy does to a packet, and which statement "
+             "decides: `show verdict wan tcp from 203.0.113.7 to "
+             "10.0.0.1:22`. The policy's own interpreter is run on the "
+             "policy file, with the tables as fd holds them now, so a "
+             "ban that is in a table at this moment is in the "
+             "answer.\n\n"
+             "The packet is the first of a new connection; an "
+             "established one is not modelled. Inside `configure` the "
+             "answer is about the candidate. (The shell's own `explain "
+             "<command>` is a different thing: it explains a command.)";
+    c.args = {
+        {.name = "zone", .help = "The zone the packet arrives in",
+         .required = true},
+        {.name = "protocol", .help = "tcp, udp or icmp", .required = true},
+        {.name = "ends",
+         .help = "from <address>[:<port>] to <address>[:<port>]; an "
+                 "IPv6 address with a port is [2001:db8::1]:443",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
   static auto MakeConfirm() -> CommandSpec {
     CommandSpec c;
     c.path = "confirm";
@@ -5088,25 +5320,124 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set rule";
     c.wire_command = "set_rule";
-    c.help = "Add an allow or drop rule to a zone's block. Placed at "
-             "the end of the guarded rules, never after an "
-             "unconditional statement where it could not match. The "
-             "policy is compiled before it is written.";
+    c.help = "Add a rule to a zone's block, or replace one. What the "
+             "console's rule form can say, this can: `allow`, `drop` "
+             "or `count <name>`; a protocol; one port or several "
+             "(`80 443` or `80,443`); a source and a destination, each "
+             "an address, a CIDR or `table <name>`; `limit <n>` "
+             "(packets a second for each source address).\n\n"
+             "Placed at the end of the guarded rules, never after an "
+             "unconditional statement where it could not match, unless "
+             "`at <position>` says where; `replace <position>` rewrites "
+             "the statement at that position. Positions are the "
+             "numbers `show policy <zone>` gives. `move rule` reorders, "
+             "`no rule` deletes.\n\n"
+             "The policy is compiled and tested before it is written. "
+             "What this cannot say (a port range, `log`, an `or`, a "
+             "helper) is written in the editor: `configure`, `edit`.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
-        {.name = "action", .help = "allow or drop",
+        {.name = "action", .help = "allow, drop, or count <name>",
          .required = true},
         {.name = "match",
-         .help = "tcp|udp|icmp, a port number, `from <cidr>`, "
-                 "`to <cidr>` — a port needs a protocol with it",
+         .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "
+                 "<cidr>|table <t>`, `limit <n>`, `at <position>` or "
+                 "`replace <position>`; a port needs a protocol",
          .required = false},
     };
     // Match terms are variadic; the framework refuses surplus tokens
     // for a wire command that declares its arity, and this one does
     // not have a fixed one.
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeMoveRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "move rule";
+    c.wire_command = "move_rule";
+    c.help = "Move a statement of a zone's block to another position, "
+             "with the comment above it. Order is the policy: the "
+             "first statement that matches decides. The block's "
+             "`default` stays last.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose block to edit",
+         .required = true},
+        {.name = "from", .help = "Position from `show policy <zone>`",
+         .required = true},
+        {.name = "to", .help = "The position it should have afterwards",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeSetTable() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set table";
+    c.wire_command = "set_table";
+    c.help = "Declare a table in the policy, or change the one that is "
+             "declared: `kind` (cidr4, ipv4, ...), `max` entries, and "
+             "either `ttl <seconds>` (rules write it with `remember`) "
+             "or `source <path>` (it is read from a file; `writable "
+             "on` lets `table add`, `ban` and the console change it). "
+             "What is not named stays as it was; `ttl none` and "
+             "`source none` take one away.\n\n"
+             "A policy change: it joins the candidate in `configure`, "
+             "and outside it is applied with a confirm window. A table "
+             "nothing reads does nothing: give it a rule, `set rule "
+             "<zone> drop from table <name>`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name", .help = "Table name", .required = true},
+        {.name = "attributes",
+         .help = "kind <k>, max <n>, ttl <seconds>, source <path>, "
+                 "writable on|off",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoTable() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no table";
+    c.wire_command = "no_table";
+    c.help = "Delete a table's declaration from the policy. Refused "
+             "while a rule still names the table, with the rules that "
+             "do. A policy change, through the candidate.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name", .help = "Table name", .required = true}};
+    return c;
+  }
+
+  static auto MakeBan(bool unban) -> CommandSpec {
+    CommandSpec c;
+    c.path = unban ? "unban" : "ban";
+    c.wire_command = unban ? "unban" : "ban";
+    c.help = unban
+                 ? "Take an address out of a table of the running "
+                   "policy, now: a ban made with `ban`, or one a rule "
+                   "made (`remember ... in <table>`), before its time "
+                   "is up. Name the table when more than one could "
+                   "hold it."
+                 : "Put an address or a prefix into a writable table "
+                   "of the running policy, now, with no reload: the "
+                   "rule that reads the table drops it from the next "
+                   "packet. Name the table when the policy has more "
+                   "than one. On a box whose policy has no such table "
+                   "the refusal is the commands that declare one and "
+                   "the rule that reads it.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "address", .help = "Address or prefix",
+         .required = true},
+        {.name = "table",
+         .help = "The table, when the policy has several",
+         .required = false},
+    };
     return c;
   }
 
@@ -5269,37 +5600,55 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set zone";
     c.wire_command = "zone_set";
-    c.help = "Declare a zone in the system configuration, or change "
-             "its IPv6 stance. A zone is a name that interfaces join "
-             "and services bind to; it may start out empty.";
+    c.help = "Declare a zone, or change one. A zone is in two "
+             "documents, and the second word says which.\n\n"
+             "`set zone <name>` and `set zone <name> off|ra` are the "
+             "system configuration: the name services bind to, and its "
+             "IPv6 stance.\n\n"
+             "`set zone <name> interfaces <port>...` is the policy: "
+             "the ports the zone filters, each taken out of the zone "
+             "that lists it now. A range is `eth1-eth24`. A zone the "
+             "policy does not declare yet is declared, with a block "
+             "that drops everything until it has rules.\n\n"
+             "`set zone <name> drop-events on|off` and `set zone "
+             "<name> stats on|off` are the policy too: whether the "
+             "zone records what it dropped (`show drops`) and counts "
+             "what it allowed and dropped (`show zones`).";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "name",
          .help = "Zone name (e.g. dmz)",
          .required = true},
-        {.name = "ipv6",
-         .help = "IPv6 stance: off or ra. Omit to leave it alone "
-                 "(a new zone with no stance is off)",
+        {.name = "what",
+         .help = "off or ra (the IPv6 stance), or interfaces "
+                 "<port>..., drop-events on|off, stats on|off",
          .required = false},
     };
+    c.variadic = true;
     return c;
   }
-
   static auto MakeNoZone() -> CommandSpec {
     CommandSpec c;
     c.path = "no zone";
     c.wire_command = "zone_delete";
-    c.help = "Remove a zone. Refused while an interface is still in "
-             "it or a service is still bound to it.";
+    c.help = "Remove a zone from the system configuration. Refused "
+             "while an interface is still in it or a service is still "
+             "bound to it.\n\n"
+             "`no zone <name> interfaces <port>...` takes ports out of "
+             "the policy's zone instead (the policy then filters "
+             "nothing on them), and `no zone <name> policy` deletes "
+             "the policy's zone with its block of rules; both are "
+             "policy changes and go through the candidate.";
     c.role = RoleGate::OperatorOrAdmin;
-    c.args = {{
-        .name = "name",
-        .help = "Zone name",
-        .required = true,
-    }};
+    c.args = {
+        {.name = "name", .help = "Zone name", .required = true},
+        {.name = "what",
+         .help = "interfaces <port>..., or the word policy",
+         .required = false},
+    };
+    c.variadic = true;
     return c;
   }
-
   static auto MakeSetInterfaceZone() -> CommandSpec {
     CommandSpec c;
     c.path = "set interface zone";
@@ -5465,6 +5814,23 @@ class FwAdapter final : public cli::ProductAdapter {
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {{.name = "host",
                .help = "the collector to stop sending to",
+               .required = true}};
+    return c;
+  }
+
+  static auto MakeNoVlan() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no vlan";
+    c.wire_command = "vlan_delete";
+    c.help = "Remove an 802.1Q subinterface from the system "
+             "configuration: its entry, its address and its place in a "
+             "zone. Refused for a port that is not a VLAN. A service "
+             "bound to a zone the VLAN was the only member of is named "
+             "by the validator, and nothing is applied until it is "
+             "dealt with.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name",
+               .help = "The subinterface, e.g. lan0.30",
                .required = true}};
     return c;
   }
@@ -5875,13 +6241,18 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Where this box learns the time. With no upstream named "
              "it learns it from nowhere, which `show time` reports as "
              "untrusted rather than showing a clock that merely looks "
-             "plausible.";
+             "plausible.\n\n"
+             "The word `serve` makes the box answer NTP for the zone "
+             "as well: `set ntp lan serve 0.pool.ntp.org`. It has to "
+             "be typed, and a `set ntp` without it says the box does "
+             "not serve.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the service belongs to",
          .required = true},
         {.name = "upstream",
-         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org",
+         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org, "
+                 "and the word serve to answer NTP for the zone",
          .required = false},
     };
     c.variadic = true;

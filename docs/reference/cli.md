@@ -6,7 +6,7 @@
 
 The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
 
-101 commands, and 26 of the shell's own.
+108 commands, and 26 of the shell's own.
 
 ## Commands
 
@@ -17,6 +17,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `apply system [force]` | operator | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
 | `apply system confirmed [<minutes>] [force]` | operator | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+
+### ban
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `ban <address> [<table>]` | operator | immediate, not through the pipeline | Put an address or a prefix into a writable table of the running policy, now, with no reload: the rule that reads the table drops it from the next packet. |
 
 ### check
 
@@ -90,6 +96,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 |---|---|---|---|
 | `load config <file> [force]` | admin | applies with NO window | Restore a configuration saved with `save config`. |
 
+### move
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `move rule <zone> <from> <to>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Move a statement of a zone's block to another position, with the comment above it. |
+
 ### new
 
 | Command | Role | Goes through | What it does |
@@ -112,9 +124,11 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `no reservation <mac>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
 | `no route <prefix>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
 | `no rule <zone> <position>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no table <name>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
-| `no zone <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a zone. |
+| `no vlan <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
+| `no zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
 
 ### reload
 
@@ -163,11 +177,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `set ntp <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
 | `set reservation <mac> <address> [<hostname>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
 | `set route <prefix> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
-| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add an allow or drop rule to a zone's block. |
+| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
+| `set table <name> [<attributes>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui user <name> <role>...` | admin | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
 | `set vlan <name> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
-| `set zone <name> [<ipv6>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare a zone in the system configuration, or change its IPv6 stance. |
+| `set zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
 
 ### show
 
@@ -182,7 +197,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `show device <device>` | any | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
 | `show diff` | any | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
 | `show diff system` | any | reads | The system edits this session has staged, against the system configuration on the box |
-| `show drops` | any | reads | Packets the policy dropped, and the rule that dropped each |
+| `show drops [<filter>...]` | any | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
 | `show endpoints` | any | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show files` | any | reads | List firewall rule files |
 | `show install` | any | reads | What this box has of the deployable set, and what it is missing |
@@ -201,8 +216,9 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | `show tables` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
 | `show time` | any | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
 | `show ui users` | admin | reads | The web UI's accounts and their roles |
+| `show verdict <zone> <protocol> <ends>...` | any | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
 | `show version` | any | reads | What software this box is running, both this CLI and the daemon it is talking to. |
-| `show zones` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped |
+| `show zones [<rate>] [<seconds>]` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
 
 ### table
 
@@ -220,6 +236,12 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 | Command | Role | Goes through | What it does |
 |---|---|---|---|
 | `test` | any | works on the candidate | Run the box's tests (`tests/*.pkt` beside the policy) against the policy files as they are on disk: inside `configure`, the candidate. |
+
+### unban
+
+| Command | Role | Goes through | What it does |
+|---|---|---|---|
+| `unban <address> [<table>]` | operator | immediate, not through the pipeline | Take an address out of a table of the running policy, now: a ban made with `ban`, or one a rule made (`remember ... |
 
 ## The shell's own commands
 
@@ -352,7 +374,7 @@ Three things about these are decisions rather than details.
 
 The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the compiler folds some of them away and the default action is not among them at all), so a position taken from a loaded row would delete a statement nobody was looking at.
 
-For anything these verbs cannot express (a helper, a rate limit, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
+For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
 ### The policy candidate
 
@@ -387,7 +409,7 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
 - **`gateway:` has no verb.** A default route on a static interface is editor-only (`set route` adds a route by destination).
-- **`set rule` covers a conjunction and nothing else.** Every term it takes is `and`-ed together. An `or`, a rate limit, a helper, a chain, a `log`, a `count`, a conntrack state or a rule at a chosen position all need the language and the file. This is a deliberate boundary, not a stub: `set rule` is for the changes that happen weekly.
+- **`set rule` says what the console's rule form says, and no more.** Every term is `and`-ed together: an action or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
 - **The UI has no view for `show leases`, `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.

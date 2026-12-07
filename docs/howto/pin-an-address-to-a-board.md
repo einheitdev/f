@@ -12,6 +12,22 @@ $ einheit-f set reservation 52:54:00:f1:00:aa 10.10.0.55 bench-3
  written to │ /etc/f/system.yaml
  state      │ written and live (f-confd)
 the client keeps its current address until its lease is renewed
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it, `rollback now` puts the previous system configuration back
+at once
+
+$ einheit-f confirm
+```
+
+The reservation is a change to the system configuration, so it has a confirm window like any other: `confirm` keeps it, and without one it is taken back out after five minutes. Pinning several boards is one session rather than a confirm per board:
+
+```
+$ einheit-f
+f> configure
+f# set reservation 52:54:00:f1:00:aa 10.10.0.55 bench-3
+f# set reservation 52:54:00:f1:00:ab 10.10.0.56 bench-4
+f# commit confirmed
+f> confirm
 ```
 
 The hostname is optional.
@@ -34,12 +50,13 @@ $ einheit-f show device 52:54:00:f1:00:aa
 
 ## If f-confd is not running
 
-The state line reads `written, not yet live` and tells you to run `apply system`. Writing the model and regenerating dnsmasq's config are two different events, and only the first one happened.
+There is no confirm window, because `f-confd` is what holds one. The state line reads `written, not yet live` and tells you to run `apply system`. Writing the model and regenerating dnsmasq's config are two different events, and only the first one happened.
 
 ## Removing it
 
 ```
 $ einheit-f no reservation 52:54:00:f1:00:aa
+$ einheit-f confirm
 ```
 
 Removing one that is not there is an **error**, not a no-op. A MAC typed by hand that matches nothing is something you want to be told about rather than to have quietly succeed.

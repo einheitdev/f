@@ -6,7 +6,33 @@ Something on the office side needs to reach a service on a bench machine: a web 
 
 ```
 $ einheit-f set forward wan tcp 80 10.10.0.20:8080
+ zone      │ wan
+ action    │ add forward
+ statement │ tcp/80 -> 10.10.0.20:8080 in lan
+ position  │ 1 in the block, line 14
+ before    │ allow if conntrack(pkt).state in [established, related]
+ saved to  │ /etc/f/rules.fw
+ running   │ yes — fd reloaded
+ bundle    │ 20261207T170326Z
+ warning   │ this is a hole through the stateful rules below it: anything on tcp/80 reaches 10.10.0.20 whether or not the inside asked for it
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it, `rollback now` puts the previous policy back at once,
+`extend [minutes]` starts the window again
+if you have just cut your own access, do nothing and wait: it reverts by itself
+the next change is refused while this one waits; several share one window when
+made inside `configure`
 ```
+
+The forward is live, and it has five minutes. Try it from the office side, then keep it:
+
+```
+$ einheit-f confirm
+ status    │ confirmed
+ confirmed │ policy change by root: add forward in wan: tcp/80 -> 10.10.0.20:8080 in lan
+kept: the revert timer is disarmed
+```
+
+If it is not what you wanted, `einheit-f rollback now` takes it back out of the packet path and out of `/etc/f/rules.fw`; so does doing nothing for five minutes.
 
 You did not name the inside zone. `10.10.0.20` is in a subnet the system configuration already describes, so the model answers that question and a `redirect` pointing at the wrong zone is not a mistake this command can make. If the address is in no zone, or in two, it refuses and says which.
 
@@ -14,13 +40,25 @@ To restrict who may use it, add a source:
 
 ```
 $ einheit-f set forward wan tcp 80 10.10.0.20:8080 from 10.1.0.0/16
+$ einheit-f confirm
 ```
 
 To take it away (both halves, together):
 
 ```
 $ einheit-f no forward wan tcp 80
+ zone      │ wan
+ action    │ remove forward
+ statement │ tcp/80
+ removed   │ dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_port == 80
+ removed   │ redirect to lan if pkt.proto == tcp and pkt.dst_port == 80
+ ...
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+
+$ einheit-f confirm
 ```
+
+Taking a forward away is a change like adding one: it has a window too, and an unconfirmed removal puts the forward back.
 
 ## What it writes, and why it is two rules
 

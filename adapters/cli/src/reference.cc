@@ -74,14 +74,15 @@ auto Verb(const std::string& path) -> std::string {
 auto PipelineOf(const CommandSpec& spec) -> std::string {
   const auto& w = spec.wire_command;
   static const std::set<std::string> kPolicyEdit = {
-      "set_rule", "no_rule", "set_forward", "no_forward"};
+      "set_rule", "no_rule", "move_rule", "set_forward", "no_forward",
+      "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
       "iface_set_address", "iface_del_address", "zone_set",
       "zone_delete", "iface_set_zone", "iface_del_zone", "dhcp_set",
       "dhcp_delete", "dns_set", "dns_delete", "dhcp_dns_set",
       "hostname_set", "hostname_clear", "timezone_set",
       "timezone_clear", "ntp_set", "ntp_delete", "route_set",
-      "route_delete", "vlan_set", "log_remote_set",
+      "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
       "log_remote_delete", "set_reservation", "no_reservation"};
   static const std::set<std::string> kOpens = {
       "commit_confirmed", "apply_system_confirmed", "apply_system_auto"};
@@ -96,11 +97,17 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "rename_file", "delete_file"};
   static const std::set<std::string> kImmediate = {
       "table_add", "table_del", "table_forget", "table_replace",
-      "table_reload", "table_list", "endpoint_attach", "endpoint_detach",
+      "table_reload", "table_list", "ban", "unban", "endpoint_attach",
+      "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
       "conntrack_set", "iface_set_mtu", "iface_set_state",
       "ui_user_set", "ui_user_delete", "set_editor", "save_config",
       "clear_configure_lock"};
+  if (w == "zone_set" || w == "zone_delete") {
+    return "system (the zone, its stance) or policy (`interfaces`, "
+           "`drop-events`, `stats`, `policy`): each its own candidate "
+           "and window";
+  }
   if (kPolicyEdit.contains(w)) {
     return "policy: joins the candidate in `configure`; outside it, "
            "applied with a confirm window";

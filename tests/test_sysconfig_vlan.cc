@@ -241,5 +241,55 @@ TEST(VlanRenderTest, APortWithNoChildrenClaimsNone) {
   EXPECT_EQ(parent.find("VLAN="), std::string::npos) << parent;
 }
 
+// -- no vlan -----------------------------------------------------------
+
+/// kTrunk with one VLAN on its first declared port, commented.
+auto WithVlan(const std::string& parent) -> std::string {
+  auto doc = SetVlan(kTrunk, "v30", parent, 30);
+  EXPECT_TRUE(doc.has_value()) << doc.error();
+  auto text = doc.value_or(std::string());
+  const auto at = text.find("  v30:");
+  EXPECT_NE(at, std::string::npos);
+  text.insert(at, "  # the lab's vlan\n");
+  return text;
+}
+
+TEST(VlanEditTest, RemovingAVlanTakesItsEntryAndItsComment) {
+  auto parsed = ParseSystemConfigString(kTrunk);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_FALSE(parsed->interfaces.empty());
+  const auto parent = parsed->interfaces.front().name;
+  const auto doc = WithVlan(parent);
+  const auto out = ClearVlan(doc, "v30");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(out->find("v30"), std::string::npos) << *out;
+  EXPECT_EQ(out->find("the lab's vlan"), std::string::npos) << *out;
+  // Everything else is the document it was before the VLAN.
+  EXPECT_EQ(*out, std::string(kTrunk));
+}
+
+TEST(VlanEditTest, APortIsNotAVlanAndIsNotRemoved) {
+  auto parsed = ParseSystemConfigString(kTrunk);
+  ASSERT_TRUE(parsed.has_value());
+  const auto port = parsed->interfaces.front().name;
+  const auto out = ClearVlan(WithVlan(port), port);
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("is a port, not a VLAN"), std::string::npos)
+      << out.error();
+  EXPECT_NE(out.error().find("no interface zone " + port),
+            std::string::npos);
+}
+
+TEST(VlanEditTest, AVlanThatIsNotThereNamesTheOnesThatAre) {
+  auto parsed = ParseSystemConfigString(kTrunk);
+  ASSERT_TRUE(parsed.has_value());
+  const auto doc = WithVlan(parsed->interfaces.front().name);
+  const auto out = ClearVlan(doc, "v31");
+  ASSERT_FALSE(out.has_value());
+  EXPECT_NE(out.error().find("its VLANs are"), std::string::npos)
+      << out.error();
+  EXPECT_NE(out.error().find("v30"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace f::sysconfig

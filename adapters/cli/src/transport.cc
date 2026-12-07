@@ -2,8 +2,13 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
+#include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_check.h"
+#include "adapters/fw/policy_tables.h"
+#include "adapters/fw/policy_verdict.h"
+#include "adapters/fw/policy_zones.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
 #include "f/sysconfig/backup.h"
@@ -810,13 +815,13 @@ class FLocalTransport final
       return HandleNoReservation(req);
     }
     if (req.command == "show_zones") {
-      return FdQuery(req.id, fd_cmd::kGetZones);
+      return HandleShowZones(req);
     }
     if (req.command == "show_drops") {
-      // The most recent drop events fd holds, and the tally beside
-      // them. fd keeps 2048; a screen wants the last few dozen.
-      return FdQuery(req.id, fd_cmd::kGetDropEvents,
-                     R"({"since": 0, "max": 2048})");
+      return HandleShowDrops(req);
+    }
+    if (req.command == "show_verdict") {
+      return HandleShowVerdict(req);
     }
     if (req.command == "show_nat") {
       return FdQuery(req.id, fd_cmd::kGetNat);
@@ -914,6 +919,21 @@ class FLocalTransport final
     if (req.command == "show_policy") {
       return HandleShowPolicy(req);
     }
+    if (req.command == "move_rule") {
+      return HandleMoveRule(req);
+    }
+    if (req.command == "set_table") {
+      return HandleSetTable(req);
+    }
+    if (req.command == "no_table") {
+      return HandleNoTable(req);
+    }
+    if (req.command == "ban") {
+      return HandleBan(req, false);
+    }
+    if (req.command == "unban") {
+      return HandleBan(req, true);
+    }
     if (req.command == "set_rule") {
       return HandleSetRule(req);
     }
@@ -993,6 +1013,9 @@ class FLocalTransport final
     }
     if (req.command == "route_set") {
       return HandleRouteSet(req);
+    }
+    if (req.command == "vlan_delete") {
+      return HandleVlanDelete(req);
     }
     if (req.command == "vlan_set") {
       return HandleVlanSet(req);
@@ -1088,6 +1111,175 @@ class FLocalTransport final
                    "Unknown command: " + req.command);
   }
 
+  /// `show zones [rate [seconds]]`. With `rate`, two readings of the
+  /// verdict counters that many seconds apart (2 unless said, at most
+  /// 60), and the difference as packets and bits a second.
+  auto HandleShowZones(const proto::Request& req) -> proto::Response {
+    if (req.args.empty()) return FdQuery(req.id, fd_cmd::kGetZones);
+    int seconds = 2;
+    if (req.args[0] != "rate" || req.args.size() > 2 ||
+        (req.args.size() == 2 &&
+         ((seconds = std::atoi(req.args[1].c_str())) < 1 ||
+          seconds > 60))) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", req.args.back()),
+          "show zones, or show zones rate [seconds] (1 to 60; 2 when "
+          "left out)");
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto first = AskFd(fd_cmd::kGetZones);
+    if (!first.ok) return MakeErr(req.id, "fd_error", first.error);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::seconds(seconds));
+    auto second = AskFd(fd_cmd::kGetZones);
+    if (!second.ok) return MakeErr(req.id, "fd_error", second.error);
+    const double took = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    auto rated = ZoneRates(first.body, second.body, took);
+    bool any = false;
+    if (rated.is_array()) {
+      for (const auto& z : rated) {
+        any = any || (z.is_object() && z.contains("stats") &&
+                      z["stats"].is_object() &&
+                      z["stats"].contains("rate"));
+      }
+    }
+    if (!any) {
+      return MakeErr(req.id, "no_stats",
+          "no zone of the running policy counts what it allows and "
+          "drops (or the policy was reloaded while this measured), so "
+          "there is no rate to show",
+          "`set zone <zone> stats on` makes a zone count; `show "
+          "interfaces` has the kernel's own per-port counters");
+    }
+    return MakeOk(req.id, rated);
+  }
+
+  /// The entries fd holds for every table of the running policy:
+  /// `{<name>: [<entry>, ...]}`. A table fd would not list is left
+  /// out and named in `missed`.
+  auto LiveTables(std::vector<std::string>* missed) -> json {
+    json out = json::object();
+    auto list = AskFd(fd_cmd::kTableList, "");
+    if (!list.ok) return out;
+    for (const auto& row : list.body.value("tables", json::array())) {
+      const auto name = row.value("name", std::string());
+      if (name.empty() || !row.value("loaded", true)) continue;
+      auto one = AskFd(fd_cmd::kTableList, json{{"table", name}}.dump());
+      const json* table = nullptr;
+      if (one.ok && one.body.contains("entries")) {
+        table = &one.body;
+      } else if (one.ok && one.body.contains("tables") &&
+                 one.body["tables"].is_array() &&
+                 !one.body["tables"].empty()) {
+        table = &one.body["tables"][0];
+      }
+      if (table == nullptr || !table->contains("entries")) {
+        missed->push_back(name);
+        continue;
+      }
+      json entries = json::array();
+      for (const auto& e : (*table)["entries"]) {
+        if (!e.is_string()) continue;
+        // `<prefix> <identity>` for a table with a value: the key.
+        const auto text = e.get<std::string>();
+        entries.push_back(text.substr(0, text.find(' ')));
+      }
+      out[name] = std::move(entries);
+    }
+    return out;
+  }
+
+  /// `show verdict <zone> <proto> from <a> to <b>`: what the policy
+  /// does to that packet and which statement decides, by the policy's
+  /// own interpreter on the policy file, with the tables as fd holds
+  /// them now.
+  auto HandleShowVerdict(const proto::Request& req) -> proto::Response {
+    namespace fs = std::filesystem;
+    auto query = ParseVerdictWords(req.args);
+    if (!query) {
+      return MakeErr(req.id, "bad_argument", query.error(),
+                     VerdictUsage());
+    }
+    auto file = FileForZone(query->zone);
+    if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    const auto source = ReadFile(*file);
+    std::vector<std::string> missed;
+    json tables = json::object();
+    json loaded;
+    const bool fd_up = FdSocketPresent() && FdStatus().has_value();
+    if (fd_up) {
+      tables = LiveTables(&missed);
+      loaded = LoadedPolicy(ListFwFiles(cfg_.fw_source));
+    }
+    std::error_code ec;
+    const auto dir = fs::temp_directory_path(ec) /
+                     std::format("f-verdict-{}", ::getpid());
+    fs::create_directories(dir, ec);
+    const auto pkt = (dir / "packet.pkt").string();
+    if (!WriteFile(pkt, VerdictCase(*query, tables))) {
+      return MakeErr(req.id, "write_failed",
+          std::format("could not write the packet under {}",
+                      dir.string()));
+    }
+    auto [rc, out] =
+        RunSubprocess({cfg_.fwl_path, "interpret", *file, pkt});
+    fs::remove_all(dir, ec);
+    auto verdict = ParseVerdict(out, source);
+    if (rc != 0 || !verdict.value("ok", false)) {
+      return MakeErr(req.id, "interpret_failed",
+          std::format("`{} interpret` did not give a verdict: {}",
+                      cfg_.fwl_path, out.empty() ? "(no output)" : out),
+          "`check` says whether the policy compiles; " + VerdictUsage());
+    }
+    verdict["zone"] = query->zone;
+    verdict["file"] = *file;
+    verdict["packet"] = std::format(
+        "{} {}{} -> {}{}", query->proto, query->src,
+        query->src_port ? ":" + std::to_string(query->src_port) : "",
+        query->dst,
+        query->dst_port ? ":" + std::to_string(query->dst_port) : "");
+    verdict["tables"] = fd_up ? "live" : "empty";
+    verdict["tables_missed"] = missed;
+    verdict["candidate"] = candidate_.active;
+    if (loaded.is_object()) {
+      verdict["drift"] = loaded.value("drift", std::string());
+      verdict["drift_text"] = loaded.value("drift_text", std::string());
+    }
+    return MakeOk(req.id, verdict);
+  }
+
+  /// `show drops [zone <z>] [source <address|cidr>] [since <n>s|m|h]`:
+  /// the drop events fd holds (it keeps 2048), filtered here.
+  auto HandleShowDrops(const proto::Request& req) -> proto::Response {
+    auto filter = ParseDropFilter(req.args);
+    if (!filter) {
+      return MakeErr(req.id, "bad_argument", filter.error(),
+          "show drops [zone <name>] [source <address|prefix>] [since "
+          "<n>s|m|h]");
+    }
+    if (filter->follow) {
+      // One request gets one answer; following is the shell's `watch`.
+      return MakeErr(req.id, "use_watch",
+          "`show drops` prints what fd holds and returns; it does not "
+          "stay open",
+          "to follow drops as they happen: `watch show drops` (Ctrl-C "
+          "ends it). Filters apply to `show drops` only");
+    }
+    auto resp = FdQuery(req.id, fd_cmd::kGetDropEvents,
+                        R"({"since": 0, "max": 2048})");
+    if (resp.status != proto::ResponseStatus::Ok || filter->Empty()) {
+      return resp;
+    }
+    auto body = json::parse(std::string(resp.data.begin(), resp.data.end()),
+                            nullptr, false);
+    if (!body.is_object()) return resp;
+    return MakeOk(req.id,
+                  FilterDrops(std::move(body), *filter,
+                              NowSeconds() * 1'000'000'000));
+  }
+
   /// Subscribe to an event topic.
   ///
   /// This used to return success for anything and then deliver
@@ -1096,32 +1288,38 @@ class FLocalTransport final
   auto Subscribe(const std::string& topic_prefix,
                  cli::transport::EventCallback cb)
       -> std::expected<void, Error_t> override {
-    if (topic_prefix != kLeaseTopic) {
+    if (topic_prefix != kLeaseTopic && topic_prefix != kDropTopic) {
       return std::unexpected(Error_t{
           cli::transport::TransportError::InvalidState,
           std::format(
-              "nothing on this box publishes '{}'; the only live "
-              "topic is '{}'",
-              topic_prefix, kLeaseTopic)});
+              "nothing on this box publishes '{}'; the live topics "
+              "are '{}' and '{}'",
+              topic_prefix, kLeaseTopic, kDropTopic)});
     }
     {
       std::lock_guard<std::mutex> lk(watch_mu_);
       if (watch_thread_.joinable()) {
         return std::unexpected(Error_t{
             cli::transport::TransportError::InvalidState,
-            "already watching leases"});
+            std::format("already watching {}", watch_topic_)});
       }
       watch_stop_ = false;
+      watch_topic_ = topic_prefix;
     }
-    watch_thread_ = std::thread([this, cb = std::move(cb)] {
-      PollLeases(cb);
+    const bool drops = topic_prefix == kDropTopic;
+    watch_thread_ = std::thread([this, drops, cb = std::move(cb)] {
+      if (drops) {
+        PollDrops(cb);
+      } else {
+        PollLeases(cb);
+      }
     });
     return {};
   }
 
   auto Unsubscribe(const std::string& topic_prefix)
       -> std::expected<void, Error_t> override {
-    if (topic_prefix != kLeaseTopic) {
+    if (topic_prefix != kLeaseTopic && topic_prefix != kDropTopic) {
       return std::unexpected(Error_t{
           cli::transport::TransportError::InvalidState,
           std::format("not subscribed to '{}'", topic_prefix)});
@@ -1134,6 +1332,9 @@ class FLocalTransport final
   /// The one topic this transport can actually publish. Named here so
   /// the adapter and the transport agree on the spelling.
   static constexpr const char* kLeaseTopic = "leases";
+  /// The policy's drop events as they happen: `watch show drops`.
+  static constexpr const char* kDropTopic = "drops";
+  std::string watch_topic_;
 
   FLocalConfig cfg_;
   std::unique_ptr<zmq::context_t> zmq_ctx_;
@@ -1208,6 +1409,71 @@ class FLocalTransport final
       first = false;
       if (WaitOrStop()) return;
     }
+  }
+
+  /// Ask fd for the drop events after the last one seen, once a
+  /// second, and publish the new ones. On its own socket: a REQ socket
+  /// belongs to one thread, and the shell's is the main thread's.
+  ///
+  /// The first event carries the last few fd already holds, so a watch
+  /// that starts on a quiet box still shows that it works; after that
+  /// only what is new, and a second with nothing new prints nothing.
+  auto PollDrops(const cli::transport::EventCallback& cb) -> void {
+    std::uint64_t since = 0;
+    bool first = true;
+    for (;;) {
+      json body;
+      try {
+        zmq::context_t ctx(1);
+        zmq::socket_t sock(ctx, zmq::socket_type::req);
+        sock.set(zmq::sockopt::linger, 0);
+        sock.set(zmq::sockopt::sndtimeo, 1000);
+        sock.connect(cfg_.fd_socket);
+        auto reply = SendRawToFd(
+            sock, fd_cmd::kGetDropEvents,
+            json{{"since", since}, {"max", first ? 2048 : 512}}.dump(),
+            1500);
+        body = reply ? json::parse(*reply, nullptr, false)
+                     : json{{"error", reply.error()}};
+      } catch (const zmq::error_t& e) {
+        body = json{{"error", e.what()}};
+      }
+      if (body.is_object() && !body.contains("error")) {
+        auto events = body.value("events", json::array());
+        since = body.value("next", since);
+        if (first && events.size() > 20) {
+          events.erase(events.begin(), events.end() - 20);
+        }
+        if (first || !events.empty()) {
+          body["events"] = std::move(events);
+          body["first"] = first;
+          Publish(cb, kDropTopic, body);
+        }
+        first = false;
+      } else if (first) {
+        // Said once: a watch that shows nothing when fd is down looks
+        // like a quiet network.
+        Publish(cb, kDropTopic,
+                {{"error", body.is_object()
+                               ? body.value("error", std::string("?"))
+                               : std::string("fd sent no JSON")}});
+        first = false;
+      }
+      std::unique_lock<std::mutex> lk(watch_mu_);
+      watch_cv_.wait_for(lk, std::chrono::seconds(1),
+                         [this] { return watch_stop_; });
+      if (watch_stop_) return;
+    }
+  }
+
+  auto Publish(const cli::transport::EventCallback& cb, const char* topic,
+               const json& body) -> void {
+    proto::Event ev;
+    ev.topic = topic;
+    ev.timestamp = Rfc3339(NowSeconds());
+    auto text = body.dump();
+    ev.data.assign(text.begin(), text.end());
+    cb(ev);
   }
 
   /// Sleep for the poll interval. Returns true when asked to stop, so
@@ -2370,8 +2636,7 @@ class FLocalTransport final
     auto pending = PendingChange(req);
     if (!pending.is_object()) return std::nullopt;
     return MakeErr(req.id, "change_pending", BusyText(pending),
-                   "`show status` names what is waiting and how long "
-                   "it has");
+                   BusyHint());
   }
 
   /// `fwl check` on every policy source on disk: `{ok, files: [{file,
@@ -3586,6 +3851,10 @@ class FLocalTransport final
       left = v.is_string() ? std::atoll(v.get<std::string>().c_str())
                            : v.get<std::int64_t>();
     }
+    // f-confd answers a moment after it armed the timer, so a five
+    // minute window comes back as 299 seconds. What was opened is
+    // what is said.
+    if (left % 60 == 59) ++left;
     json pending = {{"kind", "system"},
                     {"by", req.user},
                     {"from", "cli"},
@@ -3594,6 +3863,7 @@ class FLocalTransport final
                                                 std::string())},
                     {"left_s", left}};
     (*out)["confirm_required"] = true;
+    (*out)["status"] = "applied, not confirmed";
     (*out)["window_s"] = left;
     (*out)["pending"] = pending;
     (*out)["headline"] = std::format(
@@ -3746,12 +4016,20 @@ class FLocalTransport final
       staged["headline"] = std::format(
           "staged, not applied: {} system edit(s) in this session",
           candidate_.system_edits.size());
-      staged["next"] = json::array(
-          {"`show diff system` shows them against the box",
-           "`commit confirmed [minutes]` applies them with one confirm "
-           "window (`apply system confirmed` does the same and keeps "
-           "the session open)",
-           "`discard system` drops them"});
+      // Said in full once. From the second edit on it is one line:
+      // eight edits should not be forty lines of the same advice.
+      if (candidate_.system_edits.size() == 1) {
+        staged["next"] = json::array(
+            {"`show diff system` shows them against the box",
+             "`commit confirmed [minutes]` applies them with one "
+             "confirm window (`apply system confirmed` does the same "
+             "and keeps the session open)",
+             "`discard system` drops them"});
+      } else {
+        staged["next"] = json::array(
+            {"`show diff system` shows them, `commit confirmed` "
+             "applies them"});
+      }
       return MakeOk(req.id, staged);
     }
     // Before the file is written: a caller f-confd does not admit
@@ -3789,10 +4067,12 @@ class FLocalTransport final
           {std::to_string(kDefaultConfirmMinutes)}, *sid,
           std::chrono::seconds(30));
       if (!committed) {
+        DropConfdSession(req, *sid);
         put_back();
         return MakeErr(req.id, "confd_error", committed.error());
       }
       if (committed->status != proto::ResponseStatus::Ok) {
+        DropConfdSession(req, *sid);
         put_back();
         return MakeErr(req.id, "apply_failed",
             committed->error ? committed->error->message
@@ -3806,6 +4086,7 @@ class FLocalTransport final
       (*out)["live"] = true;
       (*out)["activated"] = true;
       AddSystemWindow(req, body, out);
+      (*out)["next"].push_back(SessionTip());
       // f-confd applied and reconciled the units; this asks systemd
       // what came of it. A commit that returned Ok while the service
       // it bound is not running is the case this exists to catch, and
@@ -4209,6 +4490,7 @@ class FLocalTransport final
         "live but NOT CONFIRMED: reverts in {} unless confirmed",
         FormatLeft(pending.value("left_s", 0)));
     (*out)["next"] = NextSteps(pending, false);
+    (*out)["next"].push_back(SessionTip());
     return std::nullopt;
   }
 
@@ -4391,53 +4673,225 @@ class FLocalTransport final
 
   auto HandleSetRule(const proto::Request& req) -> proto::Response {
     if (req.args.size() < 2) {
-      return MakeErr(req.id, "missing_args",
-          "Usage: set rule <zone> allow|drop [tcp|udp|icmp] "
-          "[<port>] [from <cidr>] [to <cidr>]");
+      return MakeErr(req.id, "missing_args", "Usage: " + RuleUsage());
     }
     const auto& zone = req.args[0];
-    const auto& action = req.args[1];
-    policy::RuleSpec spec;
-    for (std::size_t i = 2; i < req.args.size(); ++i) {
-      const auto& a = req.args[i];
-      if (a == "tcp" || a == "udp" || a == "icmp") {
-        spec.proto = a;
-      } else if (a == "from" && i + 1 < req.args.size()) {
-        spec.from = req.args[++i];
-      } else if (a == "to" && i + 1 < req.args.size()) {
-        spec.to = req.args[++i];
-      } else if (a == "port" && i + 1 < req.args.size()) {
-        spec.port = std::atoi(req.args[++i].c_str());
-      } else if (!a.empty() &&
-                 a.find_first_not_of("0123456789") ==
-                     std::string::npos) {
-        spec.port = std::atoi(a.c_str());
-      } else {
-        return MakeErr(req.id, "bad_argument",
-            std::format("'{}' is not part of a rule this verb "
-                        "knows", a),
-            "the vocabulary is: tcp|udp|icmp, a port number, "
-            "`from <cidr>`, `to <cidr>`");
-      }
+    auto words = ParseRuleWords(
+        std::vector<std::string>(req.args.begin() + 1, req.args.end()));
+    if (!words) {
+      return MakeErr(req.id, "bad_argument", words.error(), RuleUsage());
     }
     auto file = FileForZone(zone);
     if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    const auto doc = ReadFile(*file);
 
-    auto edited =
-        policy::AddRule(ReadFile(*file), zone, action, spec);
+    if (!words->plain) {
+      // What the first `set rule` could not say: a table, several
+      // ports, a rate limit, a counter, a chosen place. Written by the
+      // console's builder, so it is the statement its form writes.
+      std::expected<BuilderEdit, std::string> edit =
+          std::unexpected(std::string());
+      std::string action = "add rule";
+      if (words->replace > 0) {
+        // The comment above the statement stays with its place.
+        std::string comment;
+        for (const auto& z : BuilderView(doc).value("zones",
+                                                    json::array())) {
+          if (z.value("zone", std::string()) != zone) continue;
+          for (const auto& row : z.value("rows", json::array())) {
+            if (row.value("index", 0) == words->replace) {
+              comment = row.value("comment", std::string());
+            }
+          }
+        }
+        edit = ReplaceRule(doc, zone, words->replace, words->rule,
+                           comment);
+        action = std::format("replace rule {}", words->replace);
+      } else {
+        edit = fw::AddRule(doc, zone, words->rule, words->at, "");
+        if (words->at > 0) {
+          action = std::format("insert rule at {}", words->at);
+        }
+      }
+      if (!edit) {
+        return MakeErr(req.id, "invalid_edit", edit.error(),
+            std::format("`show policy {}` numbers the statements",
+                        zone));
+      }
+      json j = {{"zone", zone}, {"action", action}};
+      j["statement"] = RenderRule(words->rule).value_or(edit->summary);
+      if (auto fail =
+              InstallPolicyDocument(req, *file, edit->document, &j)) {
+        return *fail;
+      }
+      return MakeOk(req.id, j);
+    }
+
+    policy::RuleSpec spec;
+    spec.proto = words->rule.proto;
+    spec.from = words->rule.src;
+    spec.to = words->rule.dst;
+    if (!words->rule.ports.empty()) spec.port = words->rule.ports.front();
+    auto edited = policy::AddRule(doc, zone, words->rule.action, spec);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
     json j = PlacementJson(*edited);
     j["zone"] = zone;
     j["action"] = "add rule";
-    j["statement"] = std::format("{} if {}", action,
+    j["statement"] = std::format("{} if {}", words->rule.action,
                                  spec.Condition());
     if (auto fail =
             InstallPolicyDocument(req, *file, edited->document, &j)) {
       return *fail;
     }
     return MakeOk(req.id, j);
+  }
+
+  /// `move rule <zone> <from> <to>`: a statement to another place in
+  /// its block, with the comment above it.
+  auto HandleMoveRule(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 3) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: move rule <zone> <from> <to>",
+          "the positions are the numbers `show policy <zone>` gives");
+    }
+    const auto& zone = req.args[0];
+    const int from = std::atoi(req.args[1].c_str());
+    const int to = std::atoi(req.args[2].c_str());
+    if (from < 1 || to < 1) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' to '{}' is not a move: both are positions, "
+                      "from 1",
+                      req.args[1], req.args[2]),
+          std::format("`show policy {}` numbers the statements", zone));
+    }
+    auto file = FileForZone(zone);
+    if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    auto edit = MoveRuleTo(ReadFile(*file), zone, from, to);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          std::format("`show policy {}` numbers the statements", zone));
+    }
+    if (edit->summary.empty()) {
+      return MakeErr(req.id, "no_change",
+          std::format("statement {} is at position {} already. Nothing "
+                      "was changed",
+                      from, to));
+    }
+    return ApplyBuilderEdit(req, *file, *edit, zone,
+                            std::format("move rule {} to {}", from, to));
+  }
+
+  /// `set table <name> ...`: declare a table, or change the one that
+  /// is declared.
+  auto HandleSetTable(const proto::Request& req) -> proto::Response {
+    const std::string usage =
+        "set table <name> kind <kind> max <entries> (ttl <seconds> | "
+        "source <path> [writable on|off])";
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args", "Usage: " + usage);
+    }
+    const auto& name = req.args[0];
+    const std::vector<std::string> words(req.args.begin() + 1,
+                                         req.args.end());
+    const auto declared = FileDeclaringTable(name);
+    std::optional<TableDecl> existing;
+    std::string file;
+    if (declared) {
+      file = *declared;
+      for (const auto& t : ReadTables(ReadFile(file))) {
+        if (t.name == name) existing = t;
+      }
+      if (existing && !existing->simple) {
+        return MakeErr(req.id, "invalid_edit",
+            std::format("table {} says more than this verb holds (an "
+                        "alias, or attributes other than kind, max, "
+                        "ttl, source and writable). Nothing was changed",
+                        name),
+            "`configure`, then `edit`: the declaration is at line " +
+                std::to_string(existing->line));
+      }
+    } else {
+      auto f = DeclFile();
+      if (!f) return MakeErr(req.id, "invalid_edit", f.error());
+      file = *f;
+    }
+    auto decl = ParseTableWords(name, words, existing);
+    if (!decl) return MakeErr(req.id, "bad_argument", decl.error(), usage);
+    const auto doc = ReadFile(file);
+    auto edit = existing ? ReplaceTable(doc, name, *decl, {})
+                         : AddTable(doc, *decl, {});
+    if (!edit) return MakeErr(req.id, "invalid_edit", edit.error(), usage);
+    if (edit->document == doc) {
+      return MakeErr(req.id, "no_change",
+          std::format("table {} already says that. Nothing was changed",
+                      name));
+    }
+    return ApplyBuilderEdit(req, file, *edit, "",
+                            existing ? "change table" : "declare table");
+  }
+
+  /// `no table <name>`: delete a table's declaration.
+  auto HandleNoTable(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no table <name>");
+    }
+    const auto& name = req.args[0];
+    const auto file = FileDeclaringTable(name);
+    if (!file) {
+      return MakeErr(req.id, "no_such_table",
+          std::format("the policy declares no table {}", name),
+          "`show tables` lists the tables the running policy has");
+    }
+    auto edit = RemoveTable(ReadFile(*file), name);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          "remove or change the rules that name it first (`show "
+          "policy`, `no rule <zone> <position>`)");
+    }
+    return ApplyBuilderEdit(req, *file, *edit, "", "delete table");
+  }
+
+  /// `ban <address> [<table>]` and `unban <address> [<table>]`: an
+  /// entry into, or out of, a table of the running policy, now. Not a
+  /// policy change: the policy that reads the table is what it was.
+  auto HandleBan(const proto::Request& req, bool unban)
+      -> proto::Response {
+    const char* verb = unban ? "unban" : "ban";
+    if (req.args.empty() || req.args.size() > 2) {
+      return MakeErr(req.id, "missing_args",
+          std::format("Usage: {} <address> [<table>]", verb));
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto list = AskFd(fd_cmd::kTableList, "");
+    if (!list.ok) return MakeErr(req.id, "fd_error", list.error);
+    auto target = PickBanTable(
+        list.body, req.args.size() > 1 ? req.args[1] : std::string(),
+        unban);
+    if (!target) {
+      return MakeErr(req.id, "no_table", target.error().message,
+                     target.error().hint);
+    }
+    const uint8_t op = !unban            ? fd_cmd::kTableAdd
+                       : target->learned ? fd_cmd::kTableForget
+                                         : fd_cmd::kTableDel;
+    auto reply = AskFd(
+        op, json{{"table", target->table},
+                 {"entries", json::array({req.args[0]})}}
+                .dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "refused",
+          std::format("{} {} in table {}: {}", verb, req.args[0],
+                      target->table, reply.error),
+          std::format("`show table {}` lists what it holds",
+                      target->table));
+    }
+    json body = reply.body;
+    body["ban"] = verb;
+    body["address"] = req.args[0];
+    body["table"] = target->table;
+    return MakeOk(req.id, body);
   }
 
   auto HandleNoRule(const proto::Request& req) -> proto::Response {
@@ -4598,10 +5052,194 @@ class FLocalTransport final
   // revision. Until they existed, firstboot was the only thing on a
   // box that ever wrote a zone.
 
+  // -- the policy's side of a zone ---------------------------------
+  //
+  // A zone is in two documents: the system configuration says which
+  // services it carries, the policy says which ports it filters and
+  // what it records. `set zone <z>` and `set zone <z> off|ra` are the
+  // first; `interfaces`, `drop-events` and `stats` are the second, and
+  // go into the policy candidate like a rule does, by the functions
+  // the console's Zones page uses (adapters/fw/policy_zones.h).
+
+  /// The one policy file a new declaration goes into.
+  auto DeclFile() -> std::expected<std::string, std::string> {
+    const auto sources = ListFwFiles(cfg_.fw_source);
+    if (sources.empty()) {
+      return std::unexpected(
+          std::format("no .fw source found at {}", cfg_.fw_source));
+    }
+    if (sources.size() == 1) return sources.front();
+    std::string list;
+    for (const auto& p : sources) list += (list.empty() ? "" : ", ") + p;
+    return std::unexpected(std::format(
+        "the policy is several files ({}), and which of them a new "
+        "declaration belongs in is not a decision this verb may make "
+        "for you. `configure`, then `edit <file>`",
+        list));
+  }
+
+  /// The policy file that declares `zone`, or nothing.
+  auto FileDeclaringZone(const std::string& zone)
+      -> std::optional<std::string> {
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      for (const auto& z : ReadPolicyZones(ReadFile(path))) {
+        if (z.name == zone) return path;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// The policy file that declares table `name`, or nothing.
+  auto FileDeclaringTable(const std::string& name)
+      -> std::optional<std::string> {
+    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      for (const auto& t : ReadTables(ReadFile(path))) {
+        if (t.name == name) return path;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// Put an edit the shared builder made through the pipeline.
+  auto ApplyBuilderEdit(const proto::Request& req, const std::string& file,
+                        const BuilderEdit& edit, const std::string& zone,
+                        const std::string& action) -> proto::Response {
+    json j = {{"action", action}, {"statement", edit.summary}};
+    if (!zone.empty()) j["zone"] = zone;
+    if (auto fail = InstallPolicyDocument(req, file, edit.document, &j)) {
+      return *fail;
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// `set zone <z> interfaces|drop-events|stats ...` and `no zone <z>
+  /// interfaces ...|policy`.
+  auto HandlePolicyZone(const proto::Request& req, bool set)
+      -> proto::Response {
+    const auto& zone = req.args[0];
+    const auto& what = req.args[1];
+    const std::vector<std::string> rest(req.args.begin() + 2,
+                                        req.args.end());
+    const auto declared = FileDeclaringZone(zone);
+    if (what == "interfaces") {
+      auto ifaces = ExpandInterfaces(rest);
+      if (!ifaces) {
+        return MakeErr(req.id, "bad_argument",
+            ifaces.error() == "which interfaces?"
+                ? std::string("no interface was named")
+                : ifaces.error(),
+            std::format("{} zone {} interfaces eth1 eth2, or a range: "
+                        "eth1-eth24",
+                        set ? "set" : "no", zone));
+      }
+      if (!set) {
+        if (!declared) {
+          return MakeErr(req.id, "no_such_zone",
+              std::format("the policy declares no zone {}", zone),
+              "`show policy` lists the zones it has");
+        }
+        // Only ports that are in THIS zone: naming a zone and taking
+        // a port out of another one would be a surprise.
+        const auto doc = ReadFile(*declared);
+        for (const auto& i : *ifaces) {
+          const auto in = PolicyZoneOf(doc, i);
+          if (in != zone) {
+            return MakeErr(req.id, "invalid_edit",
+                std::format("{} is not in zone {}{}. Nothing was "
+                            "changed",
+                            i, zone,
+                            in.empty() ? std::string(": the policy "
+                                                     "filters it nowhere")
+                                       : ": it is in " + in),
+                in.empty() ? std::string("`show policy` lists each "
+                                         "zone's ports")
+                           : std::format("no zone {} interfaces {}", in,
+                                         i));
+          }
+        }
+        auto edit = UnassignInterfaces(doc, *ifaces);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        return ApplyBuilderEdit(req, *declared, *edit, zone,
+                                "take out of zone");
+      }
+      if (declared) {
+        auto edit = AssignInterfaces(ReadFile(*declared), zone, *ifaces);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        if (edit->summary.empty() ||
+            edit->document == ReadFile(*declared)) {
+          return MakeErr(req.id, "no_change",
+              std::format("zone {} already holds every port named. "
+                          "Nothing was changed",
+                          zone),
+              "`show policy` lists each zone's ports");
+        }
+        return ApplyBuilderEdit(req, *declared, *edit, zone,
+                                "put in zone");
+      }
+      auto file = DeclFile();
+      if (!file) return MakeErr(req.id, "invalid_edit", file.error());
+      auto edit = AddPolicyZone(ReadFile(*file), zone, *ifaces);
+      if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+      return ApplyBuilderEdit(req, *file, *edit, zone, "new policy zone");
+    }
+    if (what == "policy" && !set) {
+      if (!rest.empty()) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", rest[0]),
+            std::format("no zone {} policy", zone));
+      }
+      if (!declared) {
+        return MakeErr(req.id, "no_such_zone",
+            std::format("the policy declares no zone {}", zone),
+            "`show policy` lists the zones it has");
+      }
+      auto edit = RemovePolicyZone(ReadFile(*declared), zone);
+      if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+      return ApplyBuilderEdit(req, *declared, *edit, zone,
+                              "delete policy zone");
+    }
+    // drop-events and stats.
+    const std::string attr = what == "drop-events" ? "drop_events" : "stats";
+    if (!set || rest.size() != 1 || (rest[0] != "on" && rest[0] != "off")) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("`{}` is turned on or off", what),
+          std::format("set zone {} {} on|off", zone, what));
+    }
+    if (!declared) {
+      return MakeErr(req.id, "no_such_zone",
+          std::format("the policy declares no zone {}", zone),
+          std::format("`show policy` lists the zones it has; `set zone "
+                      "{} interfaces <port>...` declares one",
+                      zone));
+    }
+    const auto doc = ReadFile(*declared);
+    auto edit = rest[0] == "on" ? ObserveZone(doc, zone, attr)
+                                : UnobserveZone(doc, zone, attr);
+    if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+    return ApplyBuilderEdit(req, *declared, *edit, zone,
+                            std::format("{} {}", what, rest[0]));
+  }
+
+  /// Whether the second word of a zone verb names the policy's side.
+  static auto IsPolicyZoneWord(const std::string& word) -> bool {
+    return word == "interfaces" || word == "drop-events" ||
+           word == "stats" || word == "policy";
+  }
+
   auto HandleZoneSet(const proto::Request& req) -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set zone <name> [off|ra]");
+          "Usage: set zone <name> [off|ra], or set zone <name> "
+          "interfaces <port>... | drop-events on|off | stats on|off");
+    }
+    if (req.args.size() > 1 && IsPolicyZoneWord(req.args[1])) {
+      return HandlePolicyZone(req, true);
+    }
+    if (req.args.size() > 2) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("unexpected '{}'", req.args[2]),
+          "set zone <name> [off|ra], or set zone <name> interfaces "
+          "<port>... | drop-events on|off | stats on|off");
     }
     const auto& zone = req.args[0];
     const std::string stance =
@@ -4640,7 +5278,22 @@ class FLocalTransport final
       -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-                     "Usage: no zone <name>");
+                     "Usage: no zone <name>, or no zone <name> "
+                     "interfaces <port>... | policy");
+    }
+    if (req.args.size() > 1) {
+      if (!IsPolicyZoneWord(req.args[1]) || req.args[1] == "drop-events" ||
+          req.args[1] == "stats") {
+        return MakeErr(req.id, "bad_argument",
+            std::format("unexpected '{}'", req.args[1]),
+            std::format("no zone {0} removes it from the system "
+                        "configuration; no zone {0} interfaces <port>... "
+                        "takes ports out of the policy's zone; no zone "
+                        "{0} policy deletes the policy's zone and its "
+                        "rules; set zone {0} drop-events off",
+                        req.args[0]));
+      }
+      return HandlePolicyZone(req, false);
     }
     const auto& zone = req.args[0];
     auto edited = sc::ClearZone(SystemDocument(), zone);
@@ -5250,6 +5903,31 @@ class FLocalTransport final
     return MakeOk(req.id, j);
   }
 
+  /// `no vlan <name>`: remove an 802.1Q subinterface.
+  auto HandleVlanDelete(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no vlan <name>",
+                     "`show system` lists the interfaces and which are "
+                     "VLANs");
+    }
+    const auto& name = req.args[0];
+    auto edited = sc::ClearVlan(SystemDocument(), name);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error(),
+                     "`show system` lists the interfaces and which are "
+                     "VLANs");
+    }
+    json j = {
+        {"interface", name},
+        {"action", "remove vlan"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
   auto HandleRouteSet(const proto::Request& req) -> proto::Response {
     // `set route <dest> via <gw> [interface <if>] [metric <n>]`.
     // The keywords are consumed here rather than declared as
@@ -5389,16 +6067,23 @@ class FLocalTransport final
   auto HandleNtpSet(const proto::Request& req) -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set ntp <zone> [<upstream> ...]");
+          "Usage: set ntp <zone> [serve] [<upstream> ...]");
     }
     const auto& zone = req.args[0];
-    std::vector<std::string> upstreams(req.args.begin() + 1,
-                                       req.args.end());
     // Serving is opt-in, the same way DHCP is: a time server that
     // appeared because someone named an upstream would be answering
-    // a zone nobody pointed it at. `set ntp <zone> serve ...` is not
-    // a shape this takes -- turn it on deliberately or not at all.
-    const bool serve = false;
+    // a zone nobody pointed it at. So it is a word that has to be
+    // typed, `set ntp <zone> serve [<upstream> ...]`, and a `set ntp`
+    // without it says the box does not serve.
+    bool serve = false;
+    std::vector<std::string> upstreams;
+    for (std::size_t i = 1; i < req.args.size(); ++i) {
+      if (req.args[i] == "serve") {
+        serve = true;
+      } else {
+        upstreams.push_back(req.args[i]);
+      }
+    }
     auto edited = sc::SetNtp(SystemDocument(), zone,
                              upstreams, serve);
     if (!edited) {
@@ -5411,8 +6096,10 @@ class FLocalTransport final
     }
     json j = {
         {"zone", zone},
-        {"action", "learn the time"},
+        {"action", serve ? "learn the time, and serve it to the zone"
+                         : "learn the time"},
         {"value", list.empty() ? "nowhere" : list},
+        {"serve", serve},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
@@ -6472,6 +7159,20 @@ class FLocalTransport final
     return out;
   }
 
+  /// Close a candidate f-confd did not apply.
+  ///
+  /// f-confd keeps a refused candidate open "so the operator can fix
+  /// and retry", which is right for its own shell and wrong here: this
+  /// client opens one candidate per apply and never comes back to it,
+  /// and f-confd does not exit, so the candidate held f-confd's edit
+  /// lock for good. One `set dhcp` that systemd would not start left
+  /// every later system change refused with "configure mode is held
+  /// by root (session confd-..., alive)".
+  auto DropConfdSession(const proto::Request& req, const std::string& sid)
+      -> void {
+    (void)ConfdRequest(req, "rollback", {}, sid);
+  }
+
   /// Open a candidate on f-confd holding the system configuration
   /// currently on disk. Returns the session id.
   auto StageSystemConfig(const proto::Request& req, bool force)
@@ -6499,6 +7200,7 @@ class FLocalTransport final
     auto set = ConfdRequest(req, "set",
         {::f::confd::kConfigKey, sc::BodyDigest(text)}, sid);
     if (!set || set->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, sid);
       return std::unexpected(MakeErr(req.id, "confd_error",
           set ? (set->error ? set->error->message : "set refused")
               : set.error()));
@@ -6506,6 +7208,7 @@ class FLocalTransport final
     auto forced = ConfdRequest(req, "set",
         {::f::confd::kForceKey, force ? "true" : "false"}, sid);
     if (!forced || forced->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, sid);
       return std::unexpected(MakeErr(req.id, "confd_error",
           forced ? "set force refused" : forced.error()));
     }
@@ -6586,9 +7289,11 @@ class FLocalTransport final
                                   {req.args[0]}, *sid,
                                   std::chrono::seconds(30));
     if (!committed) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "confd_error", committed.error());
     }
     if (committed->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "apply_failed",
           committed->error ? committed->error->message
                            : "f-confd refused the apply",
@@ -6665,9 +7370,11 @@ class FLocalTransport final
     auto committed = ConfdRequest(req, "commit_auto", req.args, *sid,
                                   std::chrono::seconds(30));
     if (!committed) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "confd_error", committed.error());
     }
     if (committed->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, *sid);
       // A check f-confd does not recognise is refused BEFORE the
       // apply, so this really does mean the box is unchanged.
       return MakeErr(req.id,
@@ -6980,9 +7687,11 @@ class FLocalTransport final
       auto committed = ConfdRequest(req, "commit", {}, *sid,
                                     std::chrono::seconds(30));
       if (!committed) {
+        DropConfdSession(req, *sid);
         return MakeErr(req.id, "confd_error", committed.error());
       }
       if (committed->status != proto::ResponseStatus::Ok) {
+        DropConfdSession(req, *sid);
         return MakeErr(req.id, "apply_failed",
             committed->error ? committed->error->message
                              : "f-confd refused the apply",

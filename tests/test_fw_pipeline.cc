@@ -152,6 +152,23 @@ class FakeFd {
     now_ += seconds;
     f::ConfirmTick(&state_, &last_, Deps());
   }
+  /// The tables fd says the running policy has, and what was asked
+  /// of them.
+  auto SetTables(json tables) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    tables_ = std::move(tables);
+  }
+  /// One more packet the policy dropped.
+  auto Drop(const std::string& zone, const std::string& src) -> void {
+    std::lock_guard<std::mutex> lk(mu_);
+    drops_.push_back({{"zone", zone}, {"src", src}, {"proto", "tcp"},
+                      {"dst", "10.0.0.1"}, {"rule_index", -1},
+                      {"time_ns", std::int64_t{0}}});
+  }
+  auto TableWrites() -> std::vector<std::pair<uint8_t, json>> {
+    std::lock_guard<std::mutex> lk(mu_);
+    return table_writes_;
+  }
   /// An fd from before the window named its author.
   auto MakeOld() -> void { old_.store(true); }
   /// Every compile from now on fails, as for a policy the kernel's
@@ -217,6 +234,24 @@ class FakeFd {
       if (!old_.load()) j["control_protocol"] = f::kControlProtocol;
       return j.dump();
     }
+    if (op == 22) return tables_.dump();
+    if (op == 29) {
+      // The events after `since`, as fd numbers them.
+      const auto ask = json::parse(payload, nullptr, false);
+      const auto since =
+          ask.is_object() ? ask.value("since", std::uint64_t{0}) : 0;
+      json out = {{"enabled", true}, {"events", json::array()},
+                  {"next", drops_.size()},
+                  {"stats", {{"recorded", drops_.size()}}}};
+      for (std::size_t i = since; i < drops_.size(); ++i) {
+        out["events"].push_back(drops_[i]);
+      }
+      return out.dump();
+    }
+    if (op == 19 || op == 20 || op == 31) {
+      table_writes_.emplace_back(op, json::parse(payload));
+      return R"({"ok":true,"changed":1})";
+    }
     if (op == 4) {
       auto r = Deps().reload();
       if (!r) return r.error();
@@ -281,6 +316,9 @@ class FakeFd {
   std::vector<uint8_t> seen_;
   std::atomic<bool> old_{false};
   std::atomic<bool> refuse_{false};
+  json tables_ = {{"tables", json::array()}};
+  std::vector<json> drops_;
+  std::vector<std::pair<uint8_t, json>> table_writes_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> bound_{false};
@@ -480,6 +518,8 @@ TEST_F(Pipeline, OneChangeWaitsAtATimeAndTheRefusalNamesIt) {
         << r.error->message;
     EXPECT_NE(r.error->message.find("`confirm`"), std::string::npos);
     EXPECT_NE(r.error->message.find("`rollback now`"), std::string::npos);
+    EXPECT_NE(r.error->hint.find("`configure`"), std::string::npos)
+        << r.error->hint;
     EXPECT_EQ(ReadText(Source()), before) << verb;
   }
   EXPECT_EQ(fd_->Compiles(), 1);
@@ -821,6 +861,37 @@ TEST_F(Pipeline, TheFirstRevisionOfABoxCannotBeRevertedByHand) {
   ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
 }
 
+// f-confd keeps a candidate it refused to apply, and it does not exit:
+// the one this client opened for a refused `set` held f-confd's edit
+// lock from then on, and every later system change was told "configure
+// mode is held by root (session confd-..., alive)".
+TEST_F(Pipeline, ARefusedApplyDoesNotWedgeTheNextOne) {
+  StartConfd();
+  auto& tx = Login();
+  // A generated unit somebody edited by hand: f-confd refuses to
+  // overwrite it.
+  fs::path unit;
+  for (const auto& e : fs::directory_iterator(root_ / "network")) {
+    unit = e.path();
+  }
+  ASSERT_FALSE(unit.empty()) << "the first apply wrote no unit";
+  const auto generated = ReadText(unit);
+  WriteText(unit, generated + "# edited by hand\n");
+  const auto before = ReadText(System());
+  const auto refused =
+      Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_FALSE(Ok(refused)) << Why(refused);
+  // Nothing applied, the file as it was, and no window.
+  EXPECT_EQ(ReadText(System()), before);
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
+  // The cause is fixed, and the same command now works.
+  WriteText(unit, generated);
+  const auto again =
+      Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_TRUE(Ok(again)) << Why(again);
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
+}
+
 TEST_F(Pipeline, SystemEditsInASessionAreStagedAndGetOneWindow) {
   StartConfd();
   auto& tx = Login();
@@ -921,6 +992,367 @@ TEST_F(Pipeline, AStagedEditIsNotAppliedOverSomebodyElsesChange) {
   const auto doc = ReadText(System());
   EXPECT_NE(doc.find("10.99.0.1/24"), std::string::npos);
   EXPECT_EQ(doc.find("box7"), std::string::npos);
+}
+
+// -- the policy's side of a zone ---------------------------------------
+
+TEST_F(Pipeline, ANewPolicyZoneFromARangeGoesLiveWithAWindow) {
+  auto& tx = Login();
+  const auto r =
+      Ask(tx, "ada", "zone_set", {"dmz", "interfaces", "eth1-eth3"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_TRUE(Body(r).value("confirm_required", false));
+  const auto doc = ReadText(Source());
+  EXPECT_NE(doc.find("zone dmz = [eth1, eth2, eth3]"), std::string::npos)
+      << doc;
+  // It filters from its first packet.
+  EXPECT_NE(doc.find("@xdp(dmz)\ndefault drop"), std::string::npos) << doc;
+  const auto state = fd_->State();
+  EXPECT_TRUE(state.armed);
+  EXPECT_NE(state.summary.find("new zone dmz"), std::string::npos)
+      << state.summary;
+  // The system configuration was not touched: that is `set zone dmz`.
+  EXPECT_EQ(ReadText(System()), kSystem);
+}
+
+TEST_F(Pipeline, ZoneEditsInASessionJoinTheCandidate) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"lan", "interfaces", "lan1", "lan2"},
+           {"lan", "drop-events", "on"},
+           {"lan", "stats", "on"}}) {
+    const auto r = Ask(tx, "ada", "zone_set", args);
+    ASSERT_TRUE(Ok(r)) << args[1] << ": " << Why(r);
+    EXPECT_FALSE(Body(r).value("activated", true));
+  }
+  EXPECT_NE(ReadText(Source()).find(
+                "zone lan = [lan0, lan1, lan2] { drop_events = on  "
+                "stats = on }"),
+            std::string::npos)
+      << ReadText(Source());
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "zone_set", {"lan", "stats", "off"})));
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "lan2"})));
+  EXPECT_NE(ReadText(Source()).find(
+                "zone lan = [lan0, lan1] { drop_events = on }"),
+            std::string::npos)
+      << ReadText(Source());
+  EXPECT_EQ(fd_->Saw(17) + fd_->Saw(4), 0);
+  // One window for all of it.
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(fd_->Compiles(), 1);
+  EXPECT_NE(Body(r)["summary"].get<std::string>().find("+4 more"),
+            std::string::npos)
+      << Body(r)["summary"];
+}
+
+TEST_F(Pipeline, ZoneEditsThatCannotBeAreRefusedInWords) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto before = ReadText(Source());
+  // FWL has no empty zone.
+  const auto empty =
+      Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "lan0"});
+  ASSERT_FALSE(Ok(empty));
+  EXPECT_NE(empty.error->message.find("no interface"), std::string::npos)
+      << empty.error->message;
+  // A port named under the wrong zone is not quietly taken out of
+  // another.
+  const auto wrong =
+      Ask(tx, "ada", "zone_delete", {"lan", "interfaces", "eth9"});
+  ASSERT_FALSE(Ok(wrong));
+  EXPECT_NE(wrong.error->message.find("eth9 is not in zone lan"),
+            std::string::npos);
+  const auto range =
+      Ask(tx, "ada", "zone_set", {"lan", "interfaces", "eth9-eth2"});
+  ASSERT_FALSE(Ok(range));
+  EXPECT_NE(range.error->message.find("eth2-eth9"), std::string::npos);
+  const auto twice = Ask(tx, "ada", "zone_set", {"lan", "stats", "off"});
+  ASSERT_FALSE(Ok(twice));
+  EXPECT_NE(twice.error->message.find("off already"), std::string::npos);
+  const auto same =
+      Ask(tx, "ada", "zone_set", {"lan", "interfaces", "lan0"});
+  ASSERT_FALSE(Ok(same));
+  EXPECT_EQ(same.error->code, "no_change");
+  const auto word = Ask(tx, "ada", "zone_set", {"lan", "stats", "maybe"});
+  ASSERT_FALSE(Ok(word));
+  EXPECT_NE(word.error->hint.find("set zone lan stats on|off"),
+            std::string::npos);
+  const auto none = Ask(tx, "ada", "zone_set", {"nope", "stats", "on"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_EQ(none.error->code, "no_such_zone");
+  EXPECT_EQ(ReadText(Source()), before);
+}
+
+TEST_F(Pipeline, APolicyZoneIsDeletedWithItsBlock) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "zone_set", {"dmz", "interfaces", "eth1"})));
+  ASSERT_NE(ReadText(Source()).find("@xdp(dmz)"), std::string::npos);
+  const auto r = Ask(tx, "ada", "zone_delete", {"dmz", "policy"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(ReadText(Source()).find("dmz"), std::string::npos)
+      << ReadText(Source());
+  // The plain form is still the system configuration's.
+  const auto sys = Ask(tx, "ada", "zone_delete", {"dmz"});
+  ASSERT_FALSE(Ok(sys));
+}
+
+// -- tables, the wider rule, ban ---------------------------------------
+
+TEST_F(Pipeline, ATableAndTheRuleThatReadsItAreOneChange) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto table = Ask(
+      tx, "ada", "set_table",
+      {"blocked", "kind", "cidr4", "max", "4096", "source",
+       "/etc/f/tables/blocked.txt", "writable", "on"});
+  ASSERT_TRUE(Ok(table)) << Why(table);
+  const auto rule = Ask(tx, "ada", "set_rule",
+                        {"lan", "drop", "from", "table", "blocked", "at",
+                         "1"});
+  ASSERT_TRUE(Ok(rule)) << Why(rule);
+  const auto doc = ReadText(Source());
+  // Declared before the first zone, as the compiler wants it.
+  EXPECT_LT(doc.find("table blocked {"), doc.find("zone lan"));
+  EXPECT_NE(doc.find("  writable = true"), std::string::npos) << doc;
+  // The rule is first in the block: above the allow it has to beat.
+  EXPECT_LT(doc.find("drop if pkt.src_ip in blocked"),
+            doc.find("allow if pkt.proto == icmp"))
+      << doc;
+  EXPECT_EQ(fd_->Saw(17), 0);
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(fd_->Compiles(), 1);
+}
+
+TEST_F(Pipeline, TheBuildersVocabularyIsWrittenAndReordered) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto ports = Ask(tx, "ada", "set_rule",
+                         {"lan", "allow", "tcp", "80,443", "limit", "50"});
+  ASSERT_TRUE(Ok(ports)) << Why(ports);
+  EXPECT_NE(ReadText(Source()).find("pkt.dst_port in [80, 443]"),
+            std::string::npos)
+      << ReadText(Source());
+  EXPECT_NE(ReadText(Source()).find("rate_limit(50"), std::string::npos);
+  const auto count =
+      Ask(tx, "ada", "set_rule", {"lan", "count", "lan_seen", "at", "1"});
+  ASSERT_TRUE(Ok(count)) << Why(count);
+  auto doc = ReadText(Source());
+  EXPECT_LT(doc.find("count lan_seen"), doc.find("allow if pkt.proto == "
+                                                 "icmp"));
+  // Position 1 goes to position 2: icmp is first again.
+  const auto moved = Ask(tx, "ada", "move_rule", {"lan", "1", "2"});
+  ASSERT_TRUE(Ok(moved)) << Why(moved);
+  doc = ReadText(Source());
+  EXPECT_LT(doc.find("allow if pkt.proto == icmp"),
+            doc.find("count lan_seen"));
+  // Replace the counter by a drop, in its place.
+  const auto replaced = Ask(tx, "ada", "set_rule",
+                            {"lan", "drop", "udp", "53", "111", "replace",
+                             "2"});
+  ASSERT_TRUE(Ok(replaced)) << Why(replaced);
+  doc = ReadText(Source());
+  EXPECT_EQ(doc.find("lan_seen"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("drop if pkt.proto == udp and pkt.dst_port in [53, "
+                     "111]"),
+            std::string::npos)
+      << doc;
+  // The default stays last whatever was asked.
+  EXPECT_GT(doc.find("default drop"), doc.find("dst_port in [53, 111]"));
+  const auto same = Ask(tx, "ada", "move_rule", {"lan", "2", "2"});
+  ASSERT_FALSE(Ok(same));
+  EXPECT_EQ(same.error->code, "no_change");
+  const auto bad = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp",
+                                               "80-90"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_NE(bad.error->message.find("port range"), std::string::npos);
+  EXPECT_NE(bad.error->hint.find("from table <t>"), std::string::npos);
+}
+
+TEST_F(Pipeline, ATableARuleStillReadsIsNotDeleted) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_table",
+                     {"banned", "kind", "ipv4", "max", "1024", "ttl",
+                      "600"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule",
+                     {"lan", "drop", "from", "table", "banned", "at",
+                      "1"})));
+  const auto refused = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_FALSE(Ok(refused));
+  EXPECT_NE(refused.error->message.find("banned"), std::string::npos);
+  EXPECT_NE(refused.error->hint.find("no rule"), std::string::npos);
+  // A change keeps what it does not name.
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_table", {"banned", "ttl", "60"})));
+  auto doc = ReadText(Source());
+  EXPECT_NE(doc.find("ttl = 60"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("kind = ipv4"), std::string::npos) << doc;
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "no_rule", {"lan", "1"})));
+  const auto gone = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_TRUE(Ok(gone)) << Why(gone);
+  EXPECT_EQ(ReadText(Source()).find("banned"), std::string::npos);
+  const auto none = Ask(tx, "ada", "no_table", {"banned"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_EQ(none.error->code, "no_such_table");
+}
+
+TEST_F(Pipeline, ABanOnAFreshBoxSaysHowToMakeATable) {
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "ban", {"203.0.113.7"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "no_table");
+  EXPECT_NE(r.error->message.find("Nothing was banned"),
+            std::string::npos);
+  EXPECT_NE(r.error->hint.find("set table blocked kind cidr4"),
+            std::string::npos);
+  EXPECT_TRUE(fd_->TableWrites().empty());
+}
+
+TEST_F(Pipeline, ABanIsAnEntryNowAndNoPolicyChange) {
+  fd_->SetTables(
+      {{"tables",
+        {{{"name", "blocked"}, {"kind", "cidr4"}, {"writable", true},
+          {"lifetime", "fed"}},
+         {{"name", "banned"}, {"kind", "ipv4"}, {"writable", false},
+          {"lifetime", "learned"}}}}});
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "ban", {"203.0.113.0/24"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["table"], "blocked");
+  auto writes = fd_->TableWrites();
+  ASSERT_EQ(writes.size(), 1u);
+  EXPECT_EQ(writes[0].first, 19);
+  EXPECT_EQ(writes[0].second["table"], "blocked");
+  EXPECT_EQ(writes[0].second["entries"][0], "203.0.113.0/24");
+  // No window was opened and none is needed.
+  EXPECT_FALSE(fd_->Armed());
+  EXPECT_FALSE(Body(r).contains("confirm_required"));
+  // What a rule banned is forgotten; what a person banned is deleted.
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "unban", {"198.51.100.9", "banned"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "unban", {"203.0.113.0/24", "blocked"})));
+  writes = fd_->TableWrites();
+  ASSERT_EQ(writes.size(), 3u);
+  EXPECT_EQ(writes[1].first, 31);
+  EXPECT_EQ(writes[2].first, 20);
+  // With two tables it could be in, an unban has to say which.
+  const auto which = Ask(tx, "ada", "unban", {"203.0.113.0/24"});
+  ASSERT_FALSE(Ok(which));
+  EXPECT_NE(which.error->message.find("blocked, banned"),
+            std::string::npos);
+}
+
+TEST_F(Pipeline, AVlanIsRemovedThroughTheSystemCandidate) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto made =
+      Ask(tx, "ada", "vlan_set", {"v30", "parent", "lo", "id", "30"});
+  ASSERT_TRUE(Ok(made)) << Why(made);
+  EXPECT_NE(Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+                .get<std::string>()
+                .find("v30"),
+            std::string::npos);
+  const auto port = Ask(tx, "ada", "vlan_delete", {"lo"});
+  ASSERT_FALSE(Ok(port));
+  EXPECT_NE(port.error->message.find("is a port, not a VLAN"),
+            std::string::npos);
+  const auto gone = Ask(tx, "ada", "vlan_delete", {"v30"});
+  ASSERT_TRUE(Ok(gone)) << Why(gone);
+  EXPECT_TRUE(Body(gone).value("staged", false));
+  // Made and removed: the candidate is the box again.
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_diff_system"))["diff"], "no changes");
+  EXPECT_EQ(ReadText(System()), kSystem);
+}
+
+// -- looking: drops filtered and followed ------------------------------
+
+TEST_F(Pipeline, ShowDropsKeepsWhatTheFilterAsksFor) {
+  fd_->Drop("wan", "203.0.113.7");
+  fd_->Drop("lan", "10.9.0.2");
+  fd_->Drop("wan", "198.51.100.4");
+  auto& tx = Login();
+  EXPECT_EQ(Body(Ask(tx, "ada", "show_drops"))["events"].size(), 3u);
+  const auto wan = Body(Ask(tx, "ada", "show_drops", {"zone", "wan"}));
+  EXPECT_EQ(wan["events"].size(), 2u);
+  EXPECT_EQ(wan["filter"]["held"], 3);
+  const auto one = Body(Ask(tx, "ada", "show_drops",
+                            {"zone", "wan", "source", "203.0.113.0/24"}));
+  ASSERT_EQ(one["events"].size(), 1u);
+  EXPECT_EQ(one["events"][0]["src"], "203.0.113.7");
+  const auto bad = Ask(tx, "ada", "show_drops", {"port", "22"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_NE(bad.error->hint.find("since <n>s|m|h"), std::string::npos);
+  // Following is the shell's watch, and the refusal says so.
+  const auto follow = Ask(tx, "ada", "show_drops", {"--follow"});
+  ASSERT_FALSE(Ok(follow));
+  EXPECT_NE(follow.error->hint.find("watch show drops"), std::string::npos);
+}
+
+TEST_F(Pipeline, WatchingDropsDeliversWhatIsHeldThenOnlyWhatIsNew) {
+  fd_->Drop("wan", "203.0.113.7");
+  auto& tx = Login();
+  std::mutex mu;
+  std::vector<json> seen;
+  auto sub = tx.Subscribe("drops", [&](const proto::Event& ev) {
+    std::lock_guard<std::mutex> lk(mu);
+    seen.push_back(json::parse(ev.data.begin(), ev.data.end()));
+  });
+  ASSERT_TRUE(sub.has_value()) << sub.error().message;
+  auto wait_for = [&](std::size_t n) {
+    for (int i = 0; i < 80; ++i) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seen.size() >= n) return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+  };
+  ASSERT_TRUE(wait_for(1));
+  fd_->Drop("lan", "10.9.0.2");
+  ASSERT_TRUE(wait_for(2));
+  (void)tx.Unsubscribe("drops");
+  std::lock_guard<std::mutex> lk(mu);
+  EXPECT_TRUE(seen[0].value("first", false));
+  ASSERT_EQ(seen[0]["events"].size(), 1u);
+  EXPECT_EQ(seen[0]["events"][0]["src"], "203.0.113.7");
+  // The second batch is the new drop and not the old one again.
+  ASSERT_EQ(seen[1]["events"].size(), 1u);
+  EXPECT_EQ(seen[1]["events"][0]["src"], "10.9.0.2");
+  // A quiet second published nothing.
+  EXPECT_EQ(seen.size(), 2u);
+}
+
+TEST_F(Pipeline, ServingTimeIsAWordThatHasToBeTyped) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto plain = Ask(tx, "ada", "ntp_set", {"bench", "0.pool.ntp.org"});
+  ASSERT_TRUE(Ok(plain)) << Why(plain);
+  EXPECT_FALSE(Body(plain).value("serve", true));
+  auto diff = Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+                  .get<std::string>();
+  EXPECT_NE(diff.find("0.pool.ntp.org"), std::string::npos) << diff;
+  EXPECT_EQ(diff.find("serve: true"), std::string::npos) << diff;
+  // A server needs an address to answer from (SC043), so the port
+  // gets one in the same candidate.
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"})));
+  const auto serve =
+      Ask(tx, "ada", "ntp_set", {"bench", "serve", "0.pool.ntp.org"});
+  ASSERT_TRUE(Ok(serve)) << Why(serve);
+  ASSERT_TRUE(Body(serve).value("staged", false)) << Body(serve).dump();
+  EXPECT_TRUE(Body(serve).value("serve", false));
+  diff = Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+             .get<std::string>();
+  EXPECT_NE(diff.find("serve: true"), std::string::npos) << diff;
+  // The word is not taken for an upstream.
+  EXPECT_EQ(diff.find("- serve"), std::string::npos) << diff;
 }
 
 }  // namespace

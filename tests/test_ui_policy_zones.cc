@@ -143,5 +143,101 @@ TEST(PolicyZones, AZoneWrittenOverSeveralLinesIsTheEditors) {
   EXPECT_TRUE(Has(edit.error(), "several lines"));
 }
 
+// -- what the CLI added: ranges, deleting a zone, observing off --------
+
+TEST(Interfaces, ARangeIsItsPortsInOrder) {
+  const auto r = ExpandInterfaces({"eth1-eth4", "wan0", "eth3,"});
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(*r, (std::vector<std::string>{"eth1", "eth2", "eth3", "eth4",
+                                          "wan0"}));
+  const auto wide = ExpandInterfaces({"eth1-eth24"});
+  ASSERT_TRUE(wide.has_value());
+  EXPECT_EQ(wide->size(), 24u);
+  EXPECT_EQ(wide->back(), "eth24");
+  // A name with a number in the middle keeps it.
+  const auto mid = ExpandInterfaces({"enp1s0f0-enp1s0f3"});
+  ASSERT_TRUE(mid.has_value()) << mid.error();
+  EXPECT_EQ(mid->front(), "enp1s0f0");
+  EXPECT_EQ(mid->size(), 4u);
+}
+
+TEST(Interfaces, ARangeThatIsNotOneSaysWhatOneIs) {
+  const auto mixed = ExpandInterfaces({"eth1-lan4"});
+  ASSERT_FALSE(mixed.has_value());
+  EXPECT_TRUE(Has(mixed.error(), "eth1-eth24"));
+  const auto back = ExpandInterfaces({"eth9-eth2"});
+  ASSERT_FALSE(back.has_value());
+  EXPECT_TRUE(Has(back.error(), "eth2-eth9"));
+  const auto huge = ExpandInterfaces({"eth0-eth999"});
+  ASSERT_FALSE(huge.has_value());
+  EXPECT_TRUE(Has(huge.error(), "at most 256"));
+  EXPECT_FALSE(ExpandInterfaces({}).has_value());
+}
+
+TEST(PolicyZones, DeletingAZoneTakesItsBlockAndNothingElse) {
+  const auto edit = RemovePolicyZone(kPolicy, "dmz");
+  ASSERT_TRUE(edit.has_value()) << edit.error();
+  EXPECT_FALSE(Has(edit->document, "dmz"));
+  EXPECT_TRUE(Has(edit->document, "zone lan = [eth1, eth2, eth3]  # the "
+                                  "office\n"));
+  EXPECT_TRUE(Has(edit->document, "@xdp(lan)\ndefault drop\n"));
+  EXPECT_TRUE(Has(edit->summary, "delete zone dmz = [eth4]"));
+  // What is left reads as zones again.
+  EXPECT_EQ(ReadPolicyZones(edit->document).size(), 3u);
+}
+
+TEST(PolicyZones, AZoneInTheMiddleGoesWithTheCommentAboveItsBlock) {
+  const std::string doc =
+      "zone wan = [eth0]\nzone lan = [eth1]\n\n@xdp(wan)\ndefault drop\n"
+      "\n# the office\n@xdp(lan)\nallow if pkt.proto == icmp\n"
+      "default drop\n\n@tc_egress(wan)\nallow\n";
+  const auto edit = RemovePolicyZone(doc, "lan");
+  ASSERT_TRUE(edit.has_value()) << edit.error();
+  EXPECT_EQ(edit->document,
+            "zone wan = [eth0]\n\n@xdp(wan)\ndefault drop\n\n"
+            "@tc_egress(wan)\nallow\n");
+}
+
+TEST(PolicyZones, AZoneAnotherBlockStillNamesIsNotDeleted) {
+  const std::string doc =
+      "zone wan = [eth0]\nzone lan = [eth1]\n\n@xdp(lan)\nmasquerade\n"
+      "redirect to wan\n\n@xdp(wan)\ndefault drop\n";
+  const auto edit = RemovePolicyZone(doc, "wan");
+  ASSERT_FALSE(edit.has_value());
+  EXPECT_TRUE(Has(edit.error(), "still named by 1 other line"));
+  EXPECT_TRUE(Has(edit.error(), "line 6: redirect to wan"));
+}
+
+TEST(PolicyZones, WhatIsNotAPlainZoneIsNotDeletedHere) {
+  EXPECT_TRUE(Has(RemovePolicyZone(kPolicy, "guests").error(),
+                  "endpoints zone"));
+  const auto none = RemovePolicyZone(kPolicy, "nope");
+  ASSERT_FALSE(none.has_value());
+  EXPECT_TRUE(Has(none.error(), "declares no zone nope"));
+  EXPECT_TRUE(Has(none.error(), "wan, lan, dmz"));
+}
+
+TEST(Observe, OffTakesTheAttributeOutAndTheBracesWithTheLast) {
+  const auto stats = UnobserveZone(kPolicy, "wan", "stats");
+  ASSERT_TRUE(stats.has_value()) << stats.error();
+  EXPECT_TRUE(Has(stats->document, "zone wan = [eth0] { drop_events = on }"
+                                   "\n"));
+  const auto both = UnobserveZone(stats->document, "wan", "drop_events");
+  ASSERT_TRUE(both.has_value()) << both.error();
+  EXPECT_TRUE(Has(both->document, "zone wan = [eth0]\n"));
+  // And on again is what the console writes.
+  const auto on = ObserveZone(both->document, "wan", "stats");
+  ASSERT_TRUE(on.has_value()) << on.error();
+  EXPECT_TRUE(Has(on->document, "zone wan = [eth0] { stats = on }"));
+}
+
+TEST(Observe, OffWhereItIsOffIsRefused) {
+  const auto r = UnobserveZone(kPolicy, "dmz", "stats");
+  ASSERT_FALSE(r.has_value());
+  EXPECT_TRUE(Has(r.error(), "off already"));
+  EXPECT_FALSE(UnobserveZone(kPolicy, "nope", "stats").has_value());
+  EXPECT_FALSE(UnobserveZone(kPolicy, "wan", "speed").has_value());
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw
