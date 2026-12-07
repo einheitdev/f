@@ -34,7 +34,9 @@
 
 #include "einheit/cli/confd/config_backend.h"
 #include "einheit/cli/schema.h"
+#include "f/sysconfig/features.h"
 #include "f/sysconfig/model.h"
+#include "f/sysconfig/service_units.h"
 
 namespace f::confd {
 
@@ -139,6 +141,26 @@ struct SystemBackendOptions {
   /// How the written artifacts are made live. Defaults to
   /// DefaultActivator(systemctl_path).
   Activator activate;
+  /// Where the feature switches are read from, on every apply: a
+  /// switch thrown by root is in force at the next apply without a
+  /// restart.
+  sysconfig::FeaturePaths features;
+  /// How a unit whose feature is off is stopped. Empty by default, so
+  /// that a backend built in a test or with `--no-activate` asks
+  /// systemd nothing; f-confd sets `RealSystemdOps`.
+  sysconfig::SystemdOps unit_ops;
+};
+
+/// What the feature switches mean for the box as it is now.
+struct FeatureReport {
+  /// The switches, resolved.
+  sysconfig::FeatureSet features;
+  /// What the running system.yaml configures that is off. While this
+  /// is not empty every apply of that document is refused.
+  std::vector<sysconfig::Diagnostic> conflicts;
+  /// One line per service unit that was stopped because it may not
+  /// run, or that should have been and could not be.
+  std::vector<std::string> units;
 };
 
 /// confd's product seam for the appliance system configuration.
@@ -166,6 +188,19 @@ class SystemBackend final
 
   auto Schema() const
       -> const einheit::cli::schema::Schema& override;
+
+  /// Hold the running box to the feature switches: read them, name
+  /// what the running system.yaml configures that is off, and stop
+  /// the service units that may not run. f-confd calls this when it
+  /// starts, which is what makes a switch thrown while the box was
+  /// down, or between applies, take effect without one.
+  ///
+  /// Only services fail closed. Addresses, VLANs, zones and the
+  /// hostname stay as they were last applied: taking an address away
+  /// from a running box because a file changed is how a box is lost,
+  /// and the refusal of every further apply is what makes somebody
+  /// clean the document.
+  auto EnforceFeatures() -> FeatureReport;
 
   /// What the last successful Apply actually did, in the words the
   /// operator should see (which units were written, what was

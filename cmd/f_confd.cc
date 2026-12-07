@@ -88,6 +88,11 @@ auto main(int argc, char** argv) -> int {
                  "Where generated networkd units are installed");
   app.add_option("--sysctl-dir", opts.sysctl_dir,
                  "Where the generated sysctl drop-in is installed");
+  app.add_option("--features", opts.features.etc,
+                 "This box's feature switches");
+  app.add_option("--packaged-features", opts.features.packaged,
+                 "The feature switches the image or package ships, "
+                 "read when --features does not exist");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -120,7 +125,13 @@ auto main(int argc, char** argv) -> int {
   if (snapshot_opt->count() == 0) {
     opts.snapshot_dir = state_dir + "/snapshots";
   }
-  if (no_activate) opts.activate = f::confd::NullActivator();
+  if (no_activate) {
+    opts.activate = f::confd::NullActivator();
+  } else {
+    // What stops a unit whose feature is off. Not with --no-activate:
+    // that flag's promise is that no service is touched.
+    opts.unit_ops = f::sysconfig::RealSystemdOps(opts.systemctl_path);
+  }
 
   std::error_code ec;
   std::filesystem::create_directories(state_dir, ec);
@@ -135,6 +146,31 @@ auto main(int argc, char** argv) -> int {
       std::move(handlers));
 
   f::confd::SystemBackend backend(opts);
+
+  // The feature switches, held against the box as it is now. This is
+  // where a switch thrown while f-confd was down takes effect: a unit
+  // that may no longer run is stopped here, not at some later apply.
+  // Nothing in it can stop f-confd from starting; this process holds
+  // the revert timer.
+  {
+    const auto report = backend.EnforceFeatures();
+    if (report.features.Ok()) {
+      spdlog::info("f-confd features: {}", report.features.Summary());
+    }
+    for (const auto& d : report.conflicts) {
+      spdlog::error("f-confd features: {}", d.Format());
+    }
+    if (!report.conflicts.empty()) {
+      spdlog::error(
+          "f-confd features: every `apply system` is refused until "
+          "{} and the features document agree; the box keeps the "
+          "network configuration it has",
+          opts.config_path);
+    }
+    for (const auto& line : report.units) {
+      spdlog::warn("f-confd features: {}", line);
+    }
+  }
 
   einheit::cli::confd::RuntimeOptions rt_opts;
   rt_opts.state_dir = state_dir;

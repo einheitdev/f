@@ -175,6 +175,11 @@ class FeatureSet {
   /// names the error instead.
   auto WhyOff(Feature f) const -> std::string;
 
+  /// One line for a log or a report: the profile, the file, and what
+  /// is off. "every feature is on (no features.yaml)" on an appliance
+  /// that has no file.
+  auto Summary() const -> std::string;
+
   /// The profile in force.
   Profile profile = Profile::kAppliance;
 
@@ -202,6 +207,13 @@ auto LoadFeatures(const FeaturePaths& paths = {}) -> FeatureSet;
 /// apply.
 auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
     -> std::vector<Diagnostic>;
+
+/// `Validate(cfg)` with `CheckFeatures(cfg, features)` appended: the
+/// one judgement of a system.yaml on this box. Every path that
+/// checks, shows or applies the document goes through this, so that
+/// `check system` cannot pass a document f-confd will refuse.
+auto ValidateOnBox(const SystemConfig& cfg, const FeatureSet& features)
+    -> ValidationResult;
 
 /// The features a service unit serves, e.g. `f-dnsmasq.service` is
 /// DHCP and DNS. Empty for a unit no feature owns.

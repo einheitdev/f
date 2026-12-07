@@ -3,6 +3,8 @@
 
 #include "f/sysconfig/features.h"
 
+#include "f/sysconfig/validate.h"
+
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -201,6 +203,27 @@ auto FeatureSet::WhyOff(Feature f) const -> std::string {
   }
   return std::format("{} is turned off on this box ({})", info.title,
                      where);
+}
+
+auto FeatureSet::Summary() const -> std::string {
+  if (!Ok()) {
+    return std::format("every optional feature is off: {}",
+                       errors.front().message);
+  }
+  std::string off;
+  for (const auto& row : kTable) {
+    if (Enabled(row.id)) continue;
+    if (!off.empty()) off += ", ";
+    off += row.key;
+  }
+  const std::string where =
+      source.empty() ? std::string("no features.yaml") : source;
+  if (off.empty()) {
+    return std::format("every feature is on (profile {}, {})",
+                       ProfileName(profile), where);
+  }
+  return std::format("profile {} ({}); off: {}", ProfileName(profile),
+                     where, off);
 }
 
 auto ParseFeatures(const std::string& text, const std::string& source)
@@ -416,6 +439,15 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
     }
   }
   return out;
+}
+
+auto ValidateOnBox(const SystemConfig& cfg, const FeatureSet& features)
+    -> ValidationResult {
+  auto result = Validate(cfg);
+  for (auto& d : CheckFeatures(cfg, features)) {
+    result.diagnostics.push_back(std::move(d));
+  }
+  return result;
 }
 
 auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
