@@ -75,20 +75,53 @@ def test_slots_name_the_series_in_order():
       assert ps.color_for(name, theme)
 
 def test_a_slot_wears_the_colour_of_its_name():
-  """f is the red and nobody else is; a second run is the first's
-  colour's companion; the competitors each have their own."""
+  """f is the red and nobody else is; a second run has the first's
+  colour, and is the one the job's repeat is for; the competitors each
+  have their own."""
   for theme in ps.THEMES:
     red = theme.hues[ps.RED]
     assert mc.series_colour(mc.F, theme) == red
-    assert mc.series_colour(mc.F_2, theme) == theme.hues["coral"]
-    cilium = mc.series_colour(mc.CILIUM, theme)
-    assert cilium == theme.hues["teal"]
-    assert mc.series_colour(mc.CILIUM_2, theme) == theme.hues["deep teal"]
-    colours = [mc.series_colour(slot, theme) for slot in mc.SERIES]
-    assert len(set(colours)) == len(colours)
-    assert colours.count(red) == 1
+    assert mc.series_colour(mc.F_2, theme) == red
+    assert mc.series_colour(mc.CILIUM, theme) == theme.hues["teal"]
+    assert mc.series_colour(mc.CILIUM_2, theme) == theme.hues["teal"]
+    firsts = [mc.series_colour(slot, theme)
+              for slot, (_, again) in mc.SERIES.items() if not again]
+    assert len(set(firsts)) == len(firsts)
+    assert firsts.count(red) == 1
     assert (mc.series_colour(mc.REFERENCE, theme)
             == theme.hues["charcoal"])
+  assert [slot for slot in mc.SERIES if mc.series_repeat(slot)] == [
+      mc.F_2, mc.CILIUM_2]
+  assert mc.series_repeat(mc.F_2) == mc.JOB.repeat == ps.REPEAT
+
+def test_the_command_line_names_a_repeat_and_charts(tmp_path):
+  """--repeat is one of the style's, --out a directory, the rest chart
+  names; none of them means companions, here, everything."""
+  args = mc.parse_args([])
+  assert (args.repeat, args.out, args.charts) == ("hatch", mc.OUT, [])
+  args = mc.parse_args(["--repeat", "hatch", "--out", str(tmp_path),
+                        "cni-latency.png"])
+  assert (args.repeat, args.out, args.charts) == (
+      "hatch", tmp_path, ["cni-latency.png"])
+  with pytest.raises(SystemExit):
+    mc.parse_args(["--repeat", "stripes"])
+
+def test_a_job_draws_only_what_it_names_its_way(tmp_path, monkeypatch):
+  """main() writes to --out, light and dark, nothing but the charts
+  named, and the second runs are drawn as --repeat says."""
+  seen = []
+  bars = ps.bars
+
+  def spy(*args, repeat=None, **kwargs):
+    seen.append(repeat)
+    return bars(*args, repeat=repeat, **kwargs)
+  monkeypatch.setattr(ps, "bars", spy)
+  monkeypatch.setattr(mc, "JOB", mc.JOB)
+  mc.main(["--repeat", "hatch", "--out", str(tmp_path / "v"),
+           "cni-latency.png"])
+  assert sorted(f.name for f in (tmp_path / "v").iterdir()) == [
+      "cni-latency-dark.png", "cni-latency.png"]
+  assert set(seen) == {None, "hatch"}
 
 def test_a_chart_reserves_its_footer(monkeypatch):
   """Drawn for real: no panel reaches into the footer band, the lockup

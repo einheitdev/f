@@ -9,7 +9,8 @@ The charts in this directory are drawn by [make_charts.py](make_charts.py) in ei
 - **A named series takes the next colour and keeps it** wherever it appears: Cilium (and GKE's Dataplane V2, which is Cilium) is 2, the teal; Calico and kube-proxy 3, the steel blue; Netgate and pfSense 4, the amber. Add a name to `NAMED` in `plot_style.py` when a new one will come back.
 - **Series without a name continue with 5, 6 and 7**: purple, sage, sand, in that order.
 - **A reference or a baseline is a neutral**: 8, the charcoal, or 15, the taupe. It is a line to read the others against, not a competitor.
-- **A second run of the same series is its colour's deeper companion**: 9 to 16 are the companions of 1 to 8, in order, so f's second run is 9, the coral, Cilium's 10, Calico's 11, Netgate's 12. The coral is used for nothing but f's second run, since it sits next to the brand red. Only past the sixteen (a third run, a colour from elsewhere) is a second run a computed tint.
+- **A second run of the same series is hatched**: it is drawn in the series' own colour at full strength under a fine diagonal hatch in the background's colour, so that a chart has no two tones of one colour. This is the default (`repeat="hatch"`).
+- **Two other ways exist and are not the default**: `repeat="tint"` (`python3 docs/img/make_charts.py --repeat tint`) pales the colour towards the background; `repeat="companion"` uses the colour's deeper companion (9 to 16 are the companions of 1 to 8, in order), which puts two tones of one colour side by side and was dropped for that reason.
 - **Flat fills.** No outline around a bar, no hollow bars, no hatching (but see failures). Neighbouring bars are parted by a gap in the background's colour.
 - **A failure or a drop is never red**, because red is f. It is drawn in the ink, hatched: `failure_style()`.
 - **Quiet grid, labels in ink.** Every mark has its value beside it in the text colour, and a chart of several series has a legend in the order the series are drawn. Text is never in a series colour.
@@ -74,6 +75,7 @@ with tempfile.TemporaryDirectory() as work:
 
 - `themes(workdir)` gives the light and the dark `Theme` with the fonts registered; `apply(theme)` sets matplotlib's defaults.
 - `color_for(name, theme)` is the colour of a named series (f, a competitor, a reference). `colors_for(names, theme)` colours a whole chart: named series get theirs, the others 5, 6 and 7 in order, and a fourth is refused. `cycle(theme)` is the bare list.
+- `bars(..., repeat=how)` draws a second run in one of `REPEATS` (`repeat_style()` gives the fill).
 - `companion(colour, theme)` is the colour of a second run: the deeper companion, or `tint(colour, theme)` where the palette has none. `failure_style(theme)` is how a failure is drawn. `grid_colour(theme)` is the hairline.
 - `bars()` draws flat bars. `sign()` fills the footer, and `footer()` is the share of the figure the layout has to leave for it.
 

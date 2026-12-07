@@ -19,6 +19,8 @@ lockup) is the house style, plot_style.py beside this file; README.md
 there describes it.
 """
 
+import argparse
+import dataclasses
 import json
 import pathlib
 import statistics
@@ -76,16 +78,37 @@ TABLE = [(1000, 3225815), (10000, 3244596), (50000, 3241561)]
 # 3,226,454 pps is 98.6% of it.
 LINE_RATE = 3226454 / 0.986
 
+@dataclasses.dataclass(frozen=True)
+class Job:
+  """One run of this script.
+
+  Attributes:
+    out: The directory the charts are written to.
+    only: The charts to write, by their light file names; None for all.
+    repeat: How a second run is drawn, one of ps.REPEATS.
+  """
+  out: pathlib.Path = OUT
+  only: frozenset | None = None
+  repeat: str = ps.REPEAT
+
+# The run under way; main() sets it from the command line.
+JOB = Job()
+
 def series_colour(slot, theme):
   """The colour of the series in `slot` in `theme`: its name's in the
-  house style, or that colour's companion if it is a second run."""
-  name, again = SERIES[slot]
-  colour = ps.color_for(name, theme)
-  return ps.companion(colour, theme) if again else colour
+  house style, whichever run of it the slot is."""
+  return ps.color_for(SERIES[slot][0], theme)
+
+def series_repeat(slot):
+  """How the series in `slot` is filled if it is a second run (the
+  job's way, for ps.bars()), or None for a first."""
+  return JOB.repeat if SERIES[slot][1] else None
 
 def save(fig, name, theme):
-  """Writes `fig` as chart `name` in `theme`, and closes it."""
-  fig.savefig(OUT / ps.chart_file(name, theme))
+  """Writes `fig` as chart `name` in `theme`, if the job asks for it,
+  and closes it."""
+  if JOB.only is None or name in JOB.only:
+    fig.savefig(JOB.out / ps.chart_file(name, theme))
   plt.close(fig)
 
 def bar_panel(ax, title, rows, theme):
@@ -256,7 +279,7 @@ def grouped_bars(ax, groups, series, fmt, xlabel, title, theme):
           for g in range(len(groups))]
     vs = [v if isinstance(v, (int, float)) else 0 for v in values]
     ps.bars(ax, ys, vs, height, series_colour(slot, theme), theme,
-            label=label)
+            repeat=series_repeat(slot), label=label)
     weight = 600 if label.startswith("f") and i == 0 else "normal"
     for y, v in zip(ys, values):
       if isinstance(v, str):
@@ -456,8 +479,25 @@ def draw(theme):
     cni_services(data, theme)
   for by_label in cilium_data():
     cni_vs_cilium(by_label, theme)
-def main():
-  """Draws every chart, light and dark."""
+def parse_args(argv):
+  """The command line: --repeat, --out and the charts to draw."""
+  parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+  parser.add_argument("--repeat", default=ps.REPEAT, choices=ps.REPEATS,
+                      help="how a second run of a series is drawn "
+                      "(default: %(default)s)")
+  parser.add_argument("--out", type=pathlib.Path, default=OUT,
+                      help="where to write (default: beside this file)")
+  parser.add_argument("charts", nargs="*", metavar="NAME.png",
+                      help="draw only these (their light names)")
+  return parser.parse_args(argv)
+
+def main(argv=None):
+  """Draws the charts asked for, light and dark."""
+  global JOB  # pylint: disable=global-statement
+  args = parse_args(argv)
+  args.out.mkdir(parents=True, exist_ok=True)
+  JOB = Job(out=args.out, only=frozenset(args.charts) or None,
+            repeat=args.repeat)
   with tempfile.TemporaryDirectory(prefix="make_charts-") as work:
     for theme in ps.themes(work):
       draw(theme)

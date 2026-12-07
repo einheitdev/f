@@ -168,6 +168,63 @@ def test_oklab_goes_there_and_back():
   assert ps.from_oklab((0.9, 0.3, 0.0)) is None
   assert ps.contrast("#000000", "#ffffff") == pytest.approx(21)
 
+def test_a_repeat_is_a_companion_a_hatch_or_a_tint():
+  """The three ways to draw a second run: the deeper companion, the
+  colour itself under a hatch in the surface's colour (the default),
+  or its tint; anything else is refused."""
+  assert ps.REPEATS == ("companion", "hatch", "tint")
+  assert ps.REPEAT == "hatch"
+  for theme in ps.THEMES:
+    red = theme.hues[ps.RED]
+    assert ps.repeat_style(red, theme) == ps.repeat_style(
+        red, theme, "hatch")
+    assert ps.repeat_style(red, theme, "companion") == {
+        "color": theme.hues["coral"]}
+    assert ps.repeat_style(red, theme, "tint") == {
+        "color": ps.tint(red, theme)}
+    assert ps.repeat_style(red, theme, "hatch") == {
+        "color": red, "hatch": ps.HATCH, "edgecolor": theme.surface}
+    with pytest.raises(ValueError, match="companion, hatch, tint"):
+      ps.repeat_style(red, theme, "stripes")
+
+def test_the_hatch_is_fine_diagonal_and_no_second_tone():
+  """Forward diagonals only (45 degrees), dense, drawn thin; a hatched
+  bar keeps the series' own colour and is hatched in the surface's,
+  and its legend swatch is hatched the same."""
+  assert set(ps.HATCH) == {"/"} and len(ps.HATCH) >= 5
+  assert 0 < ps.HATCH_WIDTH < 1
+  for theme in ps.THEMES:
+    ps.apply(theme)
+    assert ps.plt.rcParams["hatch.linewidth"] == ps.HATCH_WIDTH
+    fig, ax = ps.plt.subplots()
+    teal = theme.hues["teal"]
+    (first,) = ps.bars(ax, [1], [5], 0.4, teal, theme, label="first")
+    (again,) = ps.bars(ax, [0], [4], 0.4, teal, theme, repeat="hatch",
+                       label="again")
+    to_hex = ps.matplotlib.colors.to_hex
+    assert to_hex(again.get_facecolor()) == to_hex(first.get_facecolor())
+    assert to_hex(again.get_edgecolor()) == theme.surface
+    assert again.get_hatch() == ps.HATCH and not first.get_hatch()
+    swatches = ax.legend().get_patches()
+    assert [s.get_hatch() for s in swatches] == [None, ps.HATCH]
+    assert to_hex(swatches[1].get_facecolor()) == teal
+    ps.plt.close(fig)
+
+def test_bars_draw_a_repeat_as_asked():
+  """repeat="companion" and "tint" change the fill and stay flat; no
+  repeat is the colour as it is."""
+  fig, ax = ps.plt.subplots()
+  to_hex = ps.matplotlib.colors.to_hex
+  for theme in ps.THEMES:
+    red = theme.hues[ps.RED]
+    for how, fill in ((None, red), ("companion", theme.hues["coral"]),
+                      ("tint", ps.tint(red, theme))):
+      (bar,) = ps.bars(ax, [0], [5], 0.4, red, theme, repeat=how)
+      assert to_hex(bar.get_facecolor()) == fill
+      assert to_hex(bar.get_edgecolor()) == theme.surface
+      assert not bar.get_hatch()
+  ps.plt.close(fig)
+
 def test_blend_mixes_towards_the_surface():
   """All of the colour, none of it, and half way."""
   assert ps.blend("#855100", "#f6f6f3", 1) == "#855100"
