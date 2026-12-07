@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""A box to run `einheit-f` against for real: fd, f-confd and this
+tree's CLI in a container of their own, and the change pipeline walked
+end to end on it.
+
+  clibox.py up     make f-cli-box (from the dev box's snapshot image)
+                   and bring it to its base state with this build
+  clibox.py e2e    walk the pipeline on it: a rule applied confirmed,
+                   named, refused a second time, reverted, extended,
+                   confirmed, left to run out; the same for an address;
+                   and what a user outside f-control is told
+  clibox.py pty    run the three PTY suites in it, as root (the role
+                   they need: see tests/pty and the framework's auth)
+  clibox.py down   remove f-cli-box
+
+It keeps what tests/ui/devbox.py keeps, by using its functions: a
+network namespace of the container's own (never the host's), /proc/sys
+read-only but for /proc/sys/net, a private bpffs, no kernel module,
+and the two host values a careless container changes read before and
+after. It touches no container but f-cli-box and publishes no port.
+"""
+
+import argparse
+import pathlib
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "ui"))
+import devbox  # noqa: E402
+
+BOX = "f-cli-box"
+F_TREE = HERE.parents[1]
+
+def sh(script, check=True):
+  """Run a shell script in the box; its output."""
+  r = devbox.sh(BOX, script, check=check)
+  return r.stdout + r.stderr
+
+def cli(command, user=None):
+  """One `einheit-f` command in the box: (exit status, output)."""
+  line = f"einheit-f --color never {command}"
+  if user:
+    line = f"su {user} -s /bin/sh -c '{line}'"
+  r = devbox.run("docker", "exec", BOX, "sh", "-c", line + " 2>&1",
+                 check=False)
+  return r.returncode, r.stdout + r.stderr
+
+def session(lines):
+  """A configure session: commands on the shell's stdin."""
+  script = "\\n".join(lines) + "\\nexit\\n"
+  r = devbox.run("docker", "exec", BOX, "sh", "-c",
+                 f"printf '{script}' | einheit-f --color never 2>&1",
+                 check=False)
+  return r.stdout + r.stderr
+
+def network():
+  """lan0 and a host behind it, in the box's own namespace."""
+  sh("""
+ip link show lan0 >/dev/null 2>&1 || {
+  ip netns del lanhost 2>/dev/null || true
+  rm -f /run/netns/lanhost
+  ip netns add lanhost
+  ip link add lan0 type veth peer name eth0 netns lanhost
+  ip link set lan0 up
+  ip -n lanhost addr add 10.9.0.2/24 dev eth0
+  ip -n lanhost link set eth0 up; ip -n lanhost link set lo up
+}
+ip addr flush dev lan0 scope global
+ip addr add 10.9.0.1/24 dev lan0
+""")
+
+def system_yaml():
+  """The box's system configuration at its base."""
+  return f"""# f-cli-box: written by tests/cli/clibox.py at every `up`.
+addressing: external
+
+zones:
+  wan:
+    ipv6: off
+  lan:
+    ipv6: off
+
+interfaces:
+  eth0:
+    mac: "{devbox.mac_of(BOX, 'eth0')}"
+    zone: wan
+  lan0:
+    mac: "{devbox.mac_of(BOX, 'lan0')}"
+    addressing: f
+    address: 10.9.0.1/24
+    zone: lan
+
+services: {{}}
+"""
+
+def up(args):
+  """f-cli-box at its base state, with this build."""
+  devbox.host_unchanged()
+  if not devbox.exists(BOX):
+    devbox.run("docker", "run", "-d", "--name", BOX, "--init",
+               "--privileged", "--security-opt", "label=disable",
+               "--memory", "4g", "--memory-swap", "4g", "--pids-limit",
+               "4096", devbox.SNAPSHOT, "sleep", "infinity")
+    # What the snapshot carried of the dev box's run.
+    devbox.sh(BOX, "rm -f /run/*.pid /run/f/* /run/netns/* /opt/f-build; "
+                   "rm -rf /var/lib/f/ui /var/lib/f/ui-setup "
+                   "/var/lib/f/confd /var/lib/f/compiled/* /etc/f/tests "
+                   "/var/lib/f/policy", check=False)
+    print(f"{BOX}: created from {devbox.SNAPSHOT}")
+  devbox.safety(BOX)
+  network()
+  # Always this build: the marker devbox keeps is the commit, and a
+  # working tree changes without one.
+  sh("rm -f /opt/f-build")
+  devbox.deploy_f(BOX, args.build, args.state)
+  rules = (devbox.FILES / "rules.fw").read_text()
+  sh("pid=$(pgrep -x fd || true); [ -n \"$pid\" ] && kill $pid; sleep 1; "
+     "rm -rf /var/lib/f/policy /etc/f/tests; true", check=False)
+  devbox.first_bundle(BOX, rules)
+  devbox.start_fd(BOX)
+  devbox.load_policy(BOX, rules, devbox.FILES / "tests")
+  devbox.start_confd(BOX, system_yaml())
+  # A box that has been configured has a first revision to go back to.
+  print(cli("apply system")[1].strip().splitlines()[-1])
+  devbox.host_unchanged()
+
+class Walk:
+  """A scenario: steps that are checked, and a tally."""
+
+  def __init__(self):
+    self.failed = 0
+    self.passed = 0
+
+  def check(self, what, ok, shown=""):
+    """Record one expectation."""
+    if ok:
+      self.passed += 1
+      print(f"  PASS  {what}")
+    else:
+      self.failed += 1
+      print(f"  FAIL  {what}\n        {shown.strip()[:900]}")
+
+  def has(self, what, text, *needles):
+    """`text` holds every needle."""
+    missing = [n for n in needles if n not in text]
+    self.check(what, not missing, f"missing {missing} in:\n{text}")
+
+def rules_text():
+  """The policy file on the box."""
+  return sh("cat /etc/f/rules.fw")
+
+def e2e(_args):
+  """Walk the pipeline on the box."""
+  devbox.host_unchanged()
+  w = Walk()
+  base = rules_text()
+  r9443 = "allow if pkt.proto == tcp and pkt.dst_port == 9443"
+
+  print("== a rule outside a session is applied with a window")
+  rc, out = cli("set rule lan allow tcp 9443")
+  w.has("it says it is live and not confirmed, and how to confirm", out,
+        "NOT CONFIRMED", "`confirm` keeps it", "`rollback now`")
+  w.check("it exits 0", rc == 0, out)
+  w.check("fd wrote the rule into the policy file", r9443 in rules_text())
+  _, status = cli("show status")
+  w.has("show status names the change, its author and the time left",
+        status, "NOT CONFIRMED", "a policy change by root (cli)", "9443",
+        "left")
+  fd_status = sh("fctl status")
+  w.has("fd itself says whose it is", fd_status, '"policy_pending_by":"root"',
+        '"control_protocol":2')
+
+  print("== one change waits at a time")
+  rc, out = cli("set rule lan allow udp 5353")
+  w.has("a second change is refused, naming the first and both ways out",
+        out, "a policy change by root (cli)", "nothing was changed",
+        "`confirm`", "`rollback now`")
+  w.check("and exits non-zero", rc != 0, out)
+  w.check("and wrote nothing", "5353" not in rules_text())
+  rc, out = cli("set address lan0 10.9.0.9/24")
+  w.has("a system change is refused behind it too", out,
+        "a policy change by root")
+
+  print("== rollback now")
+  rc, out = cli("rollback now")
+  w.has("it says what went back", out, "reverted", "policy change by root",
+        "the previous configuration is back")
+  w.check("the policy file is what it was", rules_text() == base,
+          rules_text())
+  _, status = cli("show status")
+  w.check("nothing is pending", "NOT CONFIRMED" not in status, status)
+  _, policy = cli("show policy lan")
+  w.check("the loaded policy has no such rule", "9443" not in policy,
+          policy)
+
+  print("== extend, then confirm")
+  cli("set rule lan allow tcp 9443")
+  rc, out = cli("extend 20")
+  w.has("extend says the new window", out, "extended", "20 min")
+  left = sh("fctl status | tr ',' '\\n' | grep policy_revert_in_s")
+  secs = int(left.strip().split(":")[1])
+  w.check("fd's deadline moved to about 20 minutes", 1100 < secs <= 1200,
+          left)
+  rc, out = cli("confirm")
+  w.has("confirm says whose change it kept", out, "confirmed",
+        "policy change by root", "revert timer is disarmed")
+  w.check("the rule stays in the file", r9443 in rules_text())
+  rc, out = cli("confirm")
+  w.has("a second confirm says nothing is waiting", out,
+        "no change is waiting")
+  w.check("and exits non-zero", rc != 0, out)
+
+  print("== a session: two edits, one window, left to run out")
+  kept = rules_text()
+  out = session(["configure", "set rule lan allow tcp 9444",
+                 "set rule lan allow udp 9445", "show diff", "check",
+                 "test", "commit confirmed 1"])
+  w.has("the edits are in the candidate, not running", out,
+        "this is in the candidate, not running")
+  w.has("check and test look at the candidate", out,
+        "the candidate compiles", "pass against the candidate")
+  w.has("commit confirmed opens one window for both", out,
+        "applied, not confirmed", "1 min", "`confirm` keeps it")
+  text = rules_text()
+  w.check("both rules are in the file", "9444" in text and "9445" in text,
+          text)
+  _, status = cli("show status")
+  w.has("the window is named with both edits", status, "+1 more",
+        "by root (cli)")
+  print("   (waiting 70 s for fd's deadline)")
+  time.sleep(70)
+  w.check("fd put the file back by itself", rules_text() == kept,
+          rules_text())
+  _, status = cli("show status")
+  w.check("and nothing is pending", "NOT CONFIRMED" not in status, status)
+  fd_log = sh("tail -30 /var/log/f/fd.log")
+  w.has("fd logged the revert and the file", fd_log, "never confirmed",
+        "source file(s) put back")
+
+  print("== a test that fails refuses the commit")
+  # The box's own test with its expectation turned round.
+  sh("sed -e 's/bpf_action: allow/bpf_action: drop/' "
+     "-e 's/^name: .*/name: \"a test that is wrong\"/' "
+     "/etc/f/tests/ssh-from-uplink.pkt > /etc/f/tests/zz-wrong.pkt")
+  rc, out = cli("test")
+  failing = "FAIL" in out
+  w.check("`test` shows the failing case", failing, out)
+  if failing:
+    rc, out = cli("set rule lan allow tcp 9446")
+    w.has("a one-edit change is refused, with the way round it", out,
+          "fails its tests", "unchanged", "ignore-failing-tests")
+    w.check("and nothing was written", "9446" not in rules_text())
+    out = session(["configure", "set rule lan allow tcp 9446",
+                   "commit confirmed", "commit confirmed 2 "
+                   "ignore-failing-tests"])
+    w.has("the commit is refused, then applied with the word", out,
+          "Nothing was applied", "FAILING tests")
+    rc, out = cli("rollback now")
+    w.check("and reverted", "9446" not in rules_text(), out)
+  sh("rm -f /etc/f/tests/zz-wrong.pkt")
+
+  print("== the system configuration goes the same way")
+  rc, out = cli("set address lan0 10.9.0.9/24")
+  w.has("a set is applied with a window", out, "NOT CONFIRMED",
+        "`confirm` keeps it")
+  _, status = cli("show status")
+  w.has("show status names it, with the revision's author", status,
+        "a system change (revision", "by root")
+  rc, out = cli("set zone dmz")
+  w.has("a second set is refused behind it", out, "a system change",
+        "nothing was changed")
+  rc, out = cli("extend")
+  w.has("extend says a system window cannot be, and what can", out,
+        "cannot be extended", "`rollback now`")
+  rc, out = cli("rollback now")
+  w.has("rollback now reverts it", out, "reverted", "system change")
+  yaml = sh("cat /etc/f/system.yaml")
+  w.check("system.yaml has the old address", "10.9.0.1/24" in yaml and
+          "10.9.0.9" not in yaml, yaml)
+  out = session(["configure", "set address lan0 10.9.0.7/24",
+                 "set zone dmz", "show diff system",
+                 "commit confirmed 3"])
+  w.has("in a session they are staged", out, "staged, not applied",
+        "2 system edit(s)")
+  w.has("show diff system shows both", out, "10.9.0.7/24", "dmz:")
+  w.has("and applied with one window", out, "NOT CONFIRMED")
+  yaml = sh("cat /etc/f/system.yaml")
+  w.check("both are on the box", "10.9.0.7/24" in yaml and "dmz:" in yaml,
+          yaml)
+  rc, out = cli("confirm")
+  w.has("confirm keeps them", out, "confirmed", "system change")
+
+  print("== no address removes the address it is given")
+  rc, out = cli("no address lan0 10.9.0.99/24")
+  w.has("an address that is not there is refused, with what is", out,
+        "is not configured on interface 'lan0'", "10.9.0.7/24",
+        "no address lan0 10.9.0.7/24")
+  w.check("and exits non-zero", rc != 0, out)
+
+  print("== a user outside f-control is told so")
+  sh("id clitest >/dev/null 2>&1 || useradd -M -s /bin/sh clitest")
+  mode = sh("stat -c '%U:%G %a' /run/f/control.sock").strip()
+  rc, out = cli("show status", user="clitest")
+  if mode.endswith("666") or mode.endswith("777"):
+    print(f"   (the box's socket is {mode}: nobody is refused here)")
+  else:
+    w.has(f"einheit-f names the socket, the user and the group ({mode})",
+          out, "permission denied on /run/f/control.sock", "clitest",
+          "f-control", "usermod -aG f-control")
+    w.check("and does not say fd is busy or down",
+            "reload still running" not in out and
+            "not running" not in out, out)
+    r = devbox.run("docker", "exec", BOX, "su", "clitest", "-s", "/bin/sh",
+                   "-c", "fctl status 2>&1", check=False)
+    w.has("fctl says the same", r.stdout + r.stderr, "permission denied on",
+          "f-control")
+    rc, out = cli("show commits", user="clitest")
+    w.check("f-confd is not called 'not running'",
+            "f-confd is not running" not in out, out)
+
+  print(f"\ne2e: passed {w.passed}, failed {w.failed}")
+  devbox.host_unchanged()
+  return 1 if w.failed else 0
+
+def pty(args):
+  """The three PTY suites, as root in the box."""
+  stage = args.state / "pty"
+  devbox.run("rm", "-rf", stage)
+  (stage / "f" / "tests").mkdir(parents=True)
+  devbox.run("cp", "-r", F_TREE / "tests" / "pty", stage / "f" / "tests")
+  devbox.run("cp", "-r", pathlib.Path(args.cli_dir) / "tests" / "pty",
+             stage / "cli-pty")
+  (stage / "f" / "build").mkdir()
+  for name in ("einheit-f", "f-confd"):
+    devbox.run("cp", args.build / name, stage / "f" / "build" / name)
+  sh("rm -rf /opt/pty")
+  devbox.run("docker", "cp", stage, f"{BOX}:/opt/pty")
+  sh("mkdir -p /opt/pty/cli/tests && "
+     "mv /opt/pty/cli-pty /opt/pty/cli/tests/pty")
+  failed = 0
+  for suite, extra in (("suite_shell.py", "build/einheit-f build/f-confd"),
+                       ("suite_editor.py", "build/einheit-f"),
+                       ("suite_commit_auto.py",
+                        "build/einheit-f build/f-confd")):
+    # USER is what the suites read history by, and `docker exec` sets
+    # none.
+    r = devbox.run(
+        "docker", "exec", "-e", "USER=root", "-e",
+        "F_CLI_DIR=/opt/pty/cli", "-w",
+        "/opt/pty/f", BOX, "sh", "-c",
+        f"timeout 600 python3 tests/pty/{suite} {extra} 2>&1", check=False)
+    lines = (r.stdout + r.stderr).splitlines()
+    fails = [ln for ln in lines if ln.startswith("  FAIL")]
+    print(f"{suite}: exit {r.returncode}; {lines[-1] if lines else ''}")
+    for ln in fails[:40]:
+      print(ln)
+    if args.verbose:
+      print("\n".join(lines))
+    failed += 1 if r.returncode != 0 else 0
+  return 1 if failed else 0
+
+def down(_args):
+  """Remove the box."""
+  if devbox.exists(BOX):
+    devbox.run("docker", "rm", "-f", BOX)
+    print(f"{BOX}: removed")
+
+def main():
+  """Parse the command line and run one command."""
+  p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+  p.add_argument("command", choices=["up", "e2e", "pty", "down"])
+  p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
+  p.add_argument("--state", type=pathlib.Path,
+                 default=pathlib.Path("/tmp/f-cli-box"))
+  p.add_argument("--cli-dir", default=str(F_TREE.parent / "cli"),
+                 help="the einheit-cli tree, for its PTY driver")
+  p.add_argument("--verbose", action="store_true")
+  args = p.parse_args()
+  args.state.mkdir(parents=True, exist_ok=True)
+  if devbox.exists(BOX):
+    devbox.never_host_network(BOX)
+  sys.exit({"up": up, "e2e": e2e, "pty": pty,
+            "down": down}[args.command](args) or 0)
+
+if __name__ == "__main__":
+  main()

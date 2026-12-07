@@ -158,6 +158,10 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
   # people learn to ignore.
   set_tests_properties(PtyShell PtyEditor PtyCommitAuto
                        PROPERTIES RUN_SERIAL TRUE)
+  # Run as a user who is not an admin they have nothing to drive, and
+  # say so (tests/pty/role.py) instead of failing case by case.
+  set_tests_properties(PtyShell PtyEditor PtyCommitAuto
+                       PROPERTIES SKIP_RETURN_CODE 77)
   # The driver lives in the framework's tree, which may be the pinned
   # fetch rather than a sibling checkout.
   set_tests_properties(PtyShell PtyEditor PtyCommitAuto
