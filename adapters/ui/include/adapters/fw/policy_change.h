@@ -156,6 +156,10 @@ class PolicyChanges {
   /// empty.
   auto Unwritable() const -> std::string;
 
+  /// The policy file as it is on disk: what is loaded, unless somebody
+  /// edited the file and has not reloaded.
+  auto Live() const -> std::string;
+
   /// The policy text `user` is looking at: their candidate, or the
   /// live file when they have none.
   auto Text(const std::string& user) const -> std::string;
@@ -221,7 +225,13 @@ class PolicyChanges {
   /// Called with every status the sampler reads: notices a window
   /// that ran out (and puts the file back), and a confirm done on the
   /// CLI.
-  auto Tick(const nlohmann::json& status) -> void;
+  ///
+  /// `asked_s` is when fd was asked for `status` (0: just now). fd
+  /// answers one request at a time, and a reload of a large policy
+  /// takes seconds: a status asked for before an apply and looked at
+  /// after it says "nothing is waiting" about the box as it was. Only
+  /// a status asked for after the apply ends a change.
+  auto Tick(const nlohmann::json& status, int64_t asked_s = 0) -> void;
 
   /// Note an action that is not a policy change but belongs in the
   /// record (a ban lifted).

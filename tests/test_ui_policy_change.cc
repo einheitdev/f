@@ -626,6 +626,26 @@ TEST_F(Box, AWindowThatRunsOutPutsTheFileBackToo) {
   EXPECT_EQ(p.Log(10).size(), 2U);
 }
 
+TEST_F(Box, AStatusAskedBeforeTheApplyEndsNothingHoweverLateItIsRead) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto asked = now_ - 1;
+  ASSERT_TRUE(p.Apply(kAda, 5, {}).has_value());
+  // fd was busy loading a large policy: the sampler's status, asked
+  // before the apply, is only looked at seconds after it.
+  now_ += 6;
+  p.Tick(json{{"connected", true}, {"policy_unconfirmed", false}}, asked);
+  ASSERT_TRUE(p.Pending().is_object());
+  EXPECT_EQ(p.Log(1)[0]["action"], "applied");
+  EXPECT_EQ(Read(Source()), kEdited);
+  // One asked after it does.
+  armed_ = false;
+  p.Tick(Status(), now_);
+  EXPECT_TRUE(p.Pending().is_null());
+  EXPECT_EQ(p.Log(1)[0]["action"], "confirmed");
+}
+
 TEST_F(Box, AConfirmOnTheCliIsSeenAndRecordedAsOne) {
   auto owned = Make();
   auto& p = *owned;
