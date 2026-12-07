@@ -178,7 +178,7 @@ LAYOUT_AUDIT = r"""
     }
   }
   // 5d. A button's words can be read: not the colour of the button.
-  for (const el of document.querySelectorAll('.c-btn, .c-pill, .c-tab')) {
+  for (const el of document.querySelectorAll('.c-btn, .c-word, .c-tab')) {
     if (!shown(el) || !el.textContent.trim()) continue;
     const cs = getComputedStyle(el);
     if (cs.color === cs.backgroundColor) {
@@ -221,6 +221,105 @@ LAYOUT_AUDIT = r"""
                  '" paints outside ' + name(host));
       }
     }
+  }
+  // 7. A state is a word, never a pill, and every button says what it
+  // is: by its words or by a name.
+  if (document.querySelector('.c-pill, .c-pill-solid')) {
+    bad.push('an element still has the pill class');
+  }
+  for (const el of document.querySelectorAll(
+           '.c-app button, .c-app a[role="button"], .c-app a.c-btn, ' +
+           '.c-app a.c-ibtn')) {
+    if (!shown(el)) continue;
+    const said = el.textContent.trim() || el.getAttribute('aria-label') ||
+                 el.getAttribute('aria-labelledby');
+    if (!said) {
+      bad.push(name(el) + ' is a button with no words and no aria-label');
+    }
+  }
+  return bad;
+})()
+"""
+
+# The rule list may never cut a rule: no cell narrower than its text,
+# no ellipsis in effect, nothing outside its panel, and the document
+# does not scroll sideways. Returns sentences, empty when it holds.
+RULES_AUDIT = r"""
+(() => {
+  const bad = [];
+  const list = document.querySelector('#rules-table');
+  if (!list) return ['there is no rule list'];
+  const rows = list.querySelectorAll('tr[data-row]');
+  if (!rows.length) bad.push('the rule list has no rows');
+  if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+    bad.push('the document scrolls sideways');
+  }
+  if (list.scrollWidth > list.clientWidth + 1) {
+    bad.push('the rule list scrolls sideways: ' + list.scrollWidth +
+             ' in ' + list.clientWidth);
+  }
+  const box = list.getBoundingClientRect();
+  for (const row of rows) {
+    const n = row.dataset.row;
+    for (const el of [row, ...row.querySelectorAll('*')]) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none') continue;
+      if (cs.textOverflow === 'ellipsis') {
+        bad.push('rule ' + n + ': ' + el.className + ' ends in an ellipsis');
+      }
+      if (el.tagName === 'TD' && el.scrollWidth > el.clientWidth + 1) {
+        bad.push('rule ' + n + ': the cell ' + el.className + ' is ' +
+                 el.clientWidth + 'px for ' + el.scrollWidth + 'px of text');
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width && (r.left < box.left - 1 || r.right > box.right + 1)) {
+        bad.push('rule ' + n + ': ' + el.className + ' is outside the list');
+      }
+    }
+    // Its text is all there: a statement is not cut by the page.
+    const raw = row.querySelector('.c-rule-raw code');
+    if (raw && raw.textContent !== row.dataset.text) {
+      bad.push('rule ' + n + ' does not show its whole statement');
+    }
+  }
+  return bad;
+})()
+"""
+
+# On Policy, Tables: a row's button never lies over the row's text, and
+# no cell of the list or of "Used by" is narrower than what it says.
+TABLES_AUDIT = r"""
+(() => {
+  const bad = [];
+  const hit = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 &&
+                        a.top < b.bottom - 1 && b.top < a.bottom - 1;
+  for (const row of document.querySelectorAll('#tables-list tr[data-table]')) {
+    const texts = [];
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (!n.textContent.trim() || n.parentElement.closest('.c-btn')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      texts.push(range.getBoundingClientRect());
+    }
+    for (const btn of row.querySelectorAll('.c-btn, .c-ibtn')) {
+      const r = btn.getBoundingClientRect();
+      if (texts.some((t) => t.width && hit(r, t))) {
+        bad.push('the button "' + btn.textContent.trim() + '" of table ' +
+                 row.dataset.table + ' lies over text of its row');
+      }
+    }
+  }
+  for (const td of document.querySelectorAll(
+           '#tables-list td, #tables-list th, #table-refs td, ' +
+           '#table-refs th')) {
+    if (td.scrollWidth > td.clientWidth + 1) {
+      bad.push('a cell "' + td.textContent.trim().slice(0, 24) +
+               '" is cut: ' + td.clientWidth + 'px for ' + td.scrollWidth);
+    }
+  }
+  if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+    bad.push('the document scrolls sideways');
   }
   return bad;
 })()
@@ -379,7 +478,7 @@ class Browser:
       text = "\r"
     base = {"key": key, "code": code or key,
             "modifiers": 2 if ctrl else 0}
-    vk = {"Enter": 13, "Escape": 27}.get(key)
+    vk = {"Enter": 13, "Escape": 27, "Tab": 9}.get(key)
     if vk:
       base["windowsVirtualKeyCode"] = vk
     self.call("Input.dispatchKeyEvent", type="keyDown", text=text, **base)
@@ -1145,10 +1244,14 @@ def policy_checks(b, c, url, shots):
   c.has(b, "#rule-form", "an admin has the builder's form")
   c.has(b, "#rules-table tr[data-editable='false'] code .e-tok-keyword",
         "a rule the form cannot hold is shown as highlighted FWL")
-  c.that(b.js("document.querySelectorAll('#zones-list a[data-zone]')"
-              ".length") >= 2 and
+  c.that(len(json.loads(b.js(
+      "document.querySelector('#zone-picker').dataset.options"))) >= 2 and
          b.js("!!document.querySelector('#zone-picker[data-picker-ready]')"),
-         "each zone is in the side list, and the picker is wired up")
+         "each zone is in the picker, and the picker is wired up")
+  c.that(not b.js("!!document.querySelector('.c-side, #zones-list')"),
+         "the builder is one column: no list of zones beside the rules")
+  c.that(not b.js("document.querySelector('#rule-sheet').open"),
+         "the rule form is a sheet, and it is closed until it is asked for")
 
   # ---- 1. add a rule, see the diff, apply, watch the bar, confirm
   want = _add_rule(b, c, url, "lan", kept, "e2e: added and confirmed")
@@ -1156,17 +1259,20 @@ def policy_checks(b, c, url, shots):
                           ".textContent"), "the toolbar counts the edit")
   c.that(_status(b, "policy") == in_sync,
          "editing the candidate does not touch the policy on the box")
-  # Selecting the new row fills the form with it.
-  b.js("Array.from(document.querySelectorAll('#rules-table tr[data-row]'))"
-       f".find(r => r.dataset.text.includes('{kept}')).click()")
-  c.that(b.js("document.querySelector('#rule-form').elements.ports.value")
-         == str(kept), "selecting a row puts it in the form")
-  c.that(b.js("document.querySelector('#rule-title').textContent")
-         .startswith("Rule "), "the form says which rule it is editing")
-  b.pump(0.5)
-  b.shot(shots / "phase2-builder.png")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"builder: {problem}")
+  # A click on the new row opens it in the sheet.
+  b.js("Array.from(document.querySelectorAll('#rules-table tr[data-row]'))"
+       f".find(r => r.dataset.text.includes('{kept}')).click()")
+  c.that(b.js("document.querySelector('#rule-sheet').open") and
+         b.js("document.querySelector('#rule-form').elements.ports.value")
+         == str(kept), "a click on a row opens it in the sheet's form")
+  c.that(b.js("document.querySelector('#rule-title').textContent")
+         .startswith("Rule "), "the sheet says which rule it is editing")
+  b.pump(0.5)
+  b.shot(shots / "phase2-builder.png")
+  b.key("Escape")
+  b.wait("!document.querySelector('#rule-sheet').open", "Esc to close it")
 
   b.goto(url + "/policy/review")
   c.that(b.js("Array.from(document.querySelectorAll('#review-diff "
@@ -1334,9 +1440,41 @@ def policy_checks(b, c, url, shots):
   b.shot(shots / "phase2-editor-error.png")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"editor: {problem}")
-  b.js("window.fwlEditor.save()")
+  # The bar over the text: Save says the text is modified, and saves.
+  c.that(b.js("document.querySelector('#ed-save').dataset.dirty") == "true"
+         and b.js("document.querySelector('#editor-state').textContent")
+         == "modified" and
+         not b.js("document.querySelector('#ed-revert').disabled"),
+         "typed text shows as modified: on Save, in the foot, on Revert")
+  c.that("1 problem" in b.js("document.querySelector('#editor-problems')"
+                             ".textContent") and
+         b.js("document.querySelector('#editor-cursor').textContent")
+         .startswith("Ln "),
+         "the editor's foot says where the cursor is and counts problems")
+  # Leaving with unsaved text asks, in the console's own dialog.
+  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+       ".click()")
+  facts = _dialog(b, c, "leave with unsaved text")
+  c.that("Leave" in facts["title"], "leaving with unsaved text asks first")
+  _dialog_press(b, "cancel")
+  c.that(b.js("location.pathname") == "/policy/editor",
+         "and staying stays")
+  b.js("document.querySelector('#ed-undo').click()")
+  b.wait("document.querySelector('#ed-save').dataset.dirty === 'false'",
+         "Undo to take the typed text back")
+  b.js("document.querySelector('#ed-redo').click()")
+  b.wait("document.querySelector('#ed-save').dataset.dirty === 'true'",
+         "Redo to bring it back")
+  b.js("document.querySelector('#ed-find').click()")
+  b.wait("!!document.querySelector('#fwl-editor .cm-search')",
+         "the search panel")
+  b.key("Escape")
+  b.js("document.querySelector('#ed-save').click()")
   b.wait("document.querySelector('#editor-state').textContent === 'saved'",
          "the save")
+  c.that(b.js("document.querySelector('#ed-save').dataset.dirty") == "false"
+         and b.js("document.querySelector('#ed-revert').disabled"),
+         "saved, the Save button is quiet again")
   b.goto(url + "/policy/review")
   c.that(b.js("document.querySelector('#apply-button').disabled"),
          "a candidate that does not compile has no Apply")
@@ -1398,6 +1536,7 @@ def policy_checks(b, c, url, shots):
   modal_checks(b, c, url, shots)
   drag_checks(b, c, url, shots)
   drag_keyboard_and_warning(b, c, url, shots)
+  sheet_and_card_checks(b, c, url, shots)
   tables_checks(b, c, url, shots)
   print("policy: filling a table")
   fill_checks(b, c, url, shots)
@@ -1538,8 +1677,15 @@ def _grip(b, index):
 
 def _carry(b, index, above):
   """Pick rule `index` up by its grip and carry it over rule `above`."""
+  # Rows are as high as what they say, so the list may have to scroll
+  # to show either: bring the target in, then the rule, and read where
+  # the target is only once nothing scrolls any more.
+  _grip(b, above)
   x, y, _, _ = _grip(b, index)
-  _, _, top, bottom = _grip(b, above)
+  top, bottom = b.js(
+      "(function () { var q = document.querySelector('#rules-table "
+      f"tr[data-row=\"{above}\"]').getBoundingClientRect();"
+      " return [q.top, q.bottom]; })()")
   b.mouse("move", x, y)
   b.mouse("down", x, y)
   target = top + (bottom - top) * 0.25
@@ -1698,6 +1844,169 @@ def _entries(b):
   return b.js("Array.from(document.querySelectorAll('#entries-rows "
               "tr[data-entry]')).map(r => r.dataset.entry)")
 
+RULE_WIDTHS = ((1440, 900), (1100, 800), (390, 844))
+
+def sheet_and_card_checks(b, c, url, shots):
+  """The one-column builder: no rule is cut at any width, the form is
+  a sheet that gives the focus back, and on a phone a rule is a card
+  that moves by its own buttons."""
+  sheet = "document.querySelector('#rule-sheet')"
+  for w, h in RULE_WIDTHS:
+    b.size(w, h)
+    b.goto(url + "/policy/rules?zone=wan")
+    b.pump(0.5)
+    for problem in b.js(RULES_AUDIT):
+      c.that(False, f"rules at {w}px: {problem}")
+    for problem in b.js(LAYOUT_AUDIT):
+      c.that(False, f"rules page at {w}px: {problem}")
+    c.passed += 1
+    facts = b.js(
+        "(function () { var r = document.querySelector('#rules-table "
+        "tr[data-editable=\"false\"]:not([data-default=\"true\"])');"
+        " var code = r.querySelector('code');"
+        " var a = r.querySelector('.c-act');"
+        " return {wraps: getComputedStyle(code).whiteSpace,"
+        " bar: getComputedStyle(r).boxShadow, word: a.textContent,"
+        " ground: getComputedStyle(a).backgroundColor,"
+        " border: getComputedStyle(a).borderTopWidth,"
+        " display: getComputedStyle(r).display}; })()")
+    c.that(facts["wraps"] == "pre-wrap",
+           f"a raw statement wraps at {w}px ({facts['wraps']})")
+    c.that(facts["word"] != "" and facts["border"] == "0px" and
+           facts["ground"] in ("rgba(0, 0, 0, 0)", "transparent") and
+           "inset" in facts["bar"],
+           f"an action is its word and an edge on the row, no pill, at "
+           f"{w}px ({facts})")
+    b.shot(shots / f"roomy-rules-{w}.png")
+
+    # The sheet: opened by its button, focus inside, closed by Esc and
+    # by its button, focus back where it was.
+    b.js("document.querySelector('#rule-add').focus();"
+         "document.querySelector('#rule-add').click()")
+    b.wait(f"{sheet}.open", f"the sheet at {w}px")
+    b.pump(0.3)
+    facts = b.js(
+        "(function () { var d = " + sheet + ";"
+        " var r = d.getBoundingClientRect();"
+        " var p = document.querySelector('#rules-table')"
+        ".getBoundingClientRect();"
+        " return {modal: d.matches(':modal'),"
+        " focus: d.contains(document.activeElement),"
+        " left: r.left, right: r.right, width: r.width, height: r.height,"
+        " vw: innerWidth, vh: innerHeight, list: p.width,"
+        " title: document.querySelector('#rule-title').textContent}; })()")
+    c.that(facts["modal"] and facts["focus"] and
+           facts["title"].startswith("Add a rule"),
+           f"Add rule opens a modal sheet with the focus in it ({facts})")
+    c.that(facts["right"] <= facts["vw"] + 1 and facts["left"] >= -1 and
+           facts["height"] >= facts["vh"] - 1,
+           f"the sheet is inside the window and as high as it ({facts})")
+    if w < 640:
+      c.that(facts["width"] >= facts["vw"] - 1,
+             f"on a phone the sheet is the screen ({facts})")
+    else:
+      c.that(facts["width"] < facts["vw"] * 0.6,
+             f"on a desktop the sheet lies over the list's side ({facts})")
+    listed = b.js("document.querySelector('#rules-table')"
+                  ".getBoundingClientRect().width")
+    c.that(abs(listed - facts["list"]) < 1,
+           "and the list under it keeps its width: it is not squeezed")
+    b.shot(shots / f"roomy-sheet-{w}.png")
+    # Tab stays inside it: the focus is in the sheet or, between its
+    # last control and its first, with the browser itself; never on
+    # anything of the page under the sheet.
+    inside, moved = True, set()
+    for _ in range(30):
+      b.key("Tab")
+      at = b.js("(function () { var a = document.activeElement;"
+                f" return [{sheet}.contains(a) || a === document.body,"
+                " a.name || a.id || a.className]; })()")
+      inside = inside and at[0]
+      moved.add(at[1])
+    c.that(inside and len(moved) > 3,
+           f"Tab moves through the open sheet and never leaves it at "
+           f"{w}px ({len(moved)} stops)")
+    b.key("Escape")
+    b.wait(f"!{sheet}.open", "Esc to close the sheet")
+    c.that(b.js("document.activeElement.id") == "rule-add",
+           "closing the sheet gives the focus back to Add rule")
+    b.js("document.querySelector('#rules-table tr[data-row=\"9\"] "
+         "[data-edit]').focus();"
+         "document.querySelector('#rules-table tr[data-row=\"9\"] "
+         "[data-edit]').click()")
+    b.wait(f"{sheet}.open", "the sheet on rule 9")
+    c.that(b.js("document.querySelector('#rule-title').textContent")
+           .startswith("Rule 9") and
+           b.js("document.querySelector('#rule-form').elements.ports"
+                ".value") == "22",
+           "a rule's edit button opens that rule in the sheet")
+    b.js(f"{sheet}.querySelector('.c-sheet-close').click()")
+    b.wait(f"!{sheet}.open", "the close button to close the sheet")
+    c.that(b.js("!!document.activeElement.closest('tr[data-row=\"9\"]')"),
+           "and the focus is back on the rule")
+
+  # On a phone: a card per rule, readable, and movable without a drag.
+  b.size(390, 844)
+  b.goto(url + "/policy/rules?zone=wan")
+  before = b.js(RULE_TEXTS)
+  card = b.js(
+      "(function () { var r = document.querySelector('#rules-table "
+      "tr[data-row=\"10\"]'); var q = r.getBoundingClientRect();"
+      " var up = r.querySelector('[data-move=\"up\"]')"
+      ".getBoundingClientRect();"
+      " var ed = r.querySelector('[data-edit]').getBoundingClientRect();"
+      " var sum = r.querySelector('.c-rule-sum');"
+      " return {width: q.width, vw: innerWidth, up: [up.width, up.height],"
+      " edit: [ed.width, ed.height], sum: sum.textContent,"
+      " sumShown: sum.getBoundingClientRect().width > 0,"
+      " grip: r.querySelector('.c-rule-grip').getBoundingClientRect().width,"
+      " head: document.querySelector('#rules-table thead')"
+      ".getBoundingClientRect().height}; })()")
+  c.that(card["sumShown"] and "tcp" in card["sum"] and
+         ":443" in card["sum"] and "\u2192" in card["sum"],
+         f"on a phone a rule is a card with its one line ({card})")
+  c.that(min(card["up"]) >= 40 and min(card["edit"]) >= 40,
+         f"its buttons are at least 40 px ({card})")
+  c.that(card["grip"] == 0 and card["head"] == 0,
+         "the card has no grip and the list no column headings")
+  b.js("document.querySelector('#rules-table tr[data-row=\"10\"] "
+       "[data-move=\"up\"]').click()")
+  b.wait("location.search.includes('moved=')", "the move by button")
+  after = b.js(RULE_TEXTS)
+  c.that(after[8] == before[9] and after[9] == before[8],
+         "a rule moves up on a phone by its button, with no drag")
+  c.that(b.js("(function () { var r = document.querySelector("
+              "'#rules-table tr[data-moved]').getBoundingClientRect();"
+              " var s = document.querySelector('#rules-table')"
+              ".getBoundingClientRect();"
+              " return r.top >= s.top - 1 && r.bottom <= s.bottom + 1; })()"),
+         "and the moved rule is in view, to be moved again")
+  b.shot(shots / "roomy-card-moved-390.png")
+  b.js("document.querySelector('#rules-table tr[data-moved] "
+       "[data-move=\"down\"]').click()")
+  b.wait("location.search.includes('moved=10')", "the move back")
+  c.that(b.js(RULE_TEXTS) == before, "and moves down again the same way")
+  _discard(b, c)
+  b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the candidate to be discarded")
+  b.size(*DESKTOP)
+  # Policy, Tables at every width: nothing over anything, nothing cut.
+  for w, h in RULE_WIDTHS:
+    b.size(w, h)
+    for path in ("/policy/tables", "/policy/tables?table=banned"):
+      b.goto(url + path)
+      b.pump(0.5)
+      for problem in b.js(TABLES_AUDIT):
+        c.that(False, f"tables at {w}px: {problem}")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"tables page at {w}px: {problem}")
+      c.passed += 1
+    refs = b.js("Array.from(document.querySelectorAll('#table-refs thead "
+                "th')).map(t => t.textContent)")
+    c.that(refs == ["Zone", "Rule", "Access", "Statement"],
+           f"Used by is a table with its columns at {w}px ({refs})")
+  b.size(*DESKTOP)
+
 def tables_checks(b, c, url, shots):
   """A table from nothing to dropping packets, and back to nothing."""
   name = "e2e_blocked"
@@ -1776,10 +2085,18 @@ def tables_checks(b, c, url, shots):
   # ---- entries: immediate, by paste, counted
   b.goto(url + f"/policy/tables?table={name}")
   c.that("loaded" == b.js(
-      f"document.querySelector('tr[data-table=\"{name}\"] .c-pill')"
+      f"document.querySelector('tr[data-table=\"{name}\"] .c-word')"
       ".textContent"), "applied, the table is loaded")
-  c.that(b.js("document.querySelector('#table-refs').textContent")
-         .count("wan rule 2") == 1, "and says which rule reads it")
+  c.that(b.js("Array.from(document.querySelectorAll('#table-refs tbody "
+              "tr')).map(r => [r.cells[0].textContent, r.cells[1]"
+              ".textContent, r.cells[2].textContent])") ==
+         [["wan", "rule 2", "reads"]],
+         "and says in columns which rule of which zone reads it")
+  c.that("select=2" in b.js("document.querySelector('#table-refs tbody a')"
+                            ".getAttribute('href')"),
+         "the rule links to itself on the Rules page")
+  for problem in b.js(TABLES_AUDIT):
+    c.that(False, f"tables: {problem}")
   b.js("document.querySelector('[data-entries=\"add\"]').click()")
   facts = _dialog(b, c, "add entries", shots / "modal-add-entries")
   c.that(b.js(OPEN_DIALOG + ".dataset.kind") == "immediate" and
@@ -2623,31 +2940,38 @@ def scale_checks(b, c, url, shots, change=False):
          "what was chosen last is listed first")
   b.key("Escape")
 
-  # ---- the builder: a side list of zones, and the picker in the toolbar
+  # ---- the builder: one column, and the zone picker says what the
+  # side list of zones said
   b.goto(url + "/policy/rules?zone=lab20")
-  c.that(b.js("document.querySelectorAll('#zones-list [data-item]')"
-              ".length") == 30, "the builder lists all thirty zones")
-  facts = b.js("(function () { var a = document.querySelector("
-               "'#zones-list a[aria-current=\"page\"]');"
-               " var r = a.getBoundingClientRect();"
-               " var s = a.closest('.c-scroll').getBoundingClientRect();"
-               " return {zone: a.dataset.zone, seen: r.top >= s.top - 1 &&"
-               " r.bottom <= s.bottom + 1, text: a.textContent}; })()")
-  c.that(facts["zone"] == "lab20" and facts["seen"],
-         f"the zone that is shown is marked and scrolled into view "
-         f"({facts})")
-  core = b.js("document.querySelector('#zones-list a[data-zone=\"core\"]')"
-              ".textContent")
-  c.that("/s" in core and "eth1" in core,
-         f"a zone that counts says what it drops, and its ports ({core!r})")
-  _type(b, "#zones-filter", "eth13")
+  c.that(not b.js("!!document.querySelector('.c-side, #zones-list')"),
+         "the builder has no column of zones")
+  c.that("lab20" in b.js("document.querySelector('#zone-picker "
+                         ".c-picker-value').textContent"),
+         "the picker says which zone is shown")
+  b.js("document.querySelector('#zone-picker .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop')", "the zone picker")
+  c.that("30" in b.js("document.querySelector('.c-picker-count')"
+                      ".textContent"), "the picker offers all thirty zones")
+  core = b.js("(function () { var o = document.querySelector("
+              "'.c-picker-opt[data-value=\"core\"]');"
+              " return o ? {text: o.textContent, note: !!o.querySelector("
+              "'.c-picker-note'), n: o.querySelector('.c-picker-n')"
+              ".textContent, cut: o.scrollWidth > o.clientWidth + 1}"
+              " : null; })()")
+  c.that(core and core["note"] and "/s" in core["text"] and
+         "eth1" in core["text"] and "rule" in core["n"] and not core["cut"],
+         f"a zone in the picker says its ports, its rules and what it "
+         f"drops now ({core})")
+  b.shot(shots / "scale-zone-picker.png")
+  _type(b, ".c-picker-search", "eth13")
   b.pump(0.4)
-  c.that(b.js("Array.from(document.querySelectorAll('#zones-list "
-              "[data-item]')).filter(e => !e.hidden).map(e => "
-              "e.querySelector('a').dataset.zone)") == ["voice"],
-         "the side list filters by a port as well as by a name")
-  _type(b, "#zones-filter", "")
+  c.that(b.js("Array.from(document.querySelectorAll('.c-picker-opt'))"
+              ".map(e => e.dataset.value)") == ["voice"],
+         "the picker finds a zone by one of its ports")
+  b.key("Escape")
   b.shot(shots / "scale-rules.png")
+  for problem in b.js(RULES_AUDIT):
+    c.that(False, f"rules at scale: {problem}")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"rules at scale: {problem}")
   b.js("document.activeElement.blur()")
@@ -2800,14 +3124,14 @@ def scale_layout(b, c, url, shots, tag=""):
         c.that(False, f"scale box, {slug} at {name}{tag}: {problem}")
       c.passed += 1
       if slug == "rules":
-        # In a window too narrow for the side list the picker is the
-        # way to a zone; one of the two is always there.
-        c.that(b.js("(function () { var s = document.querySelector("
-                    "'.c-side'), p = document.querySelector("
+        # The picker is the way to a zone, at every size.
+        c.that(b.js("(function () { var p = document.querySelector("
                     "'#zone-picker .c-picker-btn');"
-                    " return (s && s.getBoundingClientRect().width > 0) ||"
-                    " (p && p.getBoundingClientRect().width > 0); })()"),
+                    " return !!p && p.getBoundingClientRect().width > 0 &&"
+                    " p.getBoundingClientRect().right <= innerWidth; })()"),
                f"a zone can be chosen at {name}{tag}")
+        for problem in b.js(RULES_AUDIT):
+          c.that(False, f"scale box, rules at {name}{tag}: {problem}")
       b.errors.clear()
   b.size(*DESKTOP)
 
