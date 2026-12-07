@@ -86,6 +86,9 @@ class State(enum.Enum):
   UNREADABLE = "unreadable"
   CONFLICT = "conflict"
   NOT_CHECKED = "not-checked"
+  # Every feature the item serves is off on this box (features.yaml),
+  # so its absence is the box's shape and not something to install.
+  SWITCHED_OFF = "switched-off"
 class Scope(enum.Enum):
   """Where a verification ran, which bounds what it can conclude.
 
@@ -128,6 +131,9 @@ class Item:
   # `dest`, installed from `launcher` (the compiler's by default).
   lib_dest: str = ""
   launcher: str = ""
+  # The features this item serves (keys of /etc/f/features.yaml). When
+  # every one of them is off on the box, the item is not looked for.
+  features: list = dataclasses.field(default_factory=list)
 
   @property
   def required(self):
@@ -143,7 +149,8 @@ class Finding:
   @property
   def ok(self):
     """True when this finding needs no action."""
-    return self.state in (State.PRESENT, State.NOT_CHECKED)
+    return self.state in (State.PRESENT, State.NOT_CHECKED,
+                          State.SWITCHED_OFF)
 @dataclasses.dataclass
 class Report:
   """Every finding, plus the verdict they add up to."""
@@ -333,20 +340,57 @@ def unresolved_libraries(path, run=subprocess.run):
       continue
     missing.append(line.strip().split()[0])
   return missing, True
-def verify(manifest, root="/", run=subprocess.run):
+def features_off(manifest, run=subprocess.run):
+  """The features that are turned off on this box.
+
+  Asked of `f-sysconf features --porcelain`, which is the one resolver
+  of /etc/f/features.yaml: a second copy of the profiles here would be
+  two tables that can disagree.
+
+  Returns:
+    A set of feature keys. Empty when f-sysconf cannot be asked or
+    says nothing recognisable, which reads every feature as on: a
+    missing dnsmasq is then reported as it always was.
+  """
+  tool = f"{manifest.prefix}/bin/f-sysconf"
+  if not Path(tool).exists():
+    return set()
+  try:
+    proc = run([tool, "features", "--porcelain"], capture_output=True,
+               text=True)
+  except OSError:
+    return set()
+  off = set()
+  for line in (getattr(proc, "stdout", "") or "").splitlines():
+    words = line.split()
+    if len(words) == 3 and words[1] == "off":
+      off.add(words[0])
+  return off
+def verify(manifest, root="/", run=subprocess.run, off=None):
   """Check a root against the manifest.
 
   Args:
     manifest: A Manifest.
     root: "/" for a live box, or a staged directory.
     run: subprocess.run, injectable for tests.
+    off: The feature keys that are turned off on the box. None asks
+      the box (`features_off`) when root is "/", and is nothing for a
+      staged root: a staged root is a set of files, checked whole.
 
   Returns:
     A Report.
   """
   scope = Scope.TARGET if str(root) == "/" else Scope.STAGED
   findings = []
+  if off is None:
+    off = features_off(manifest) if scope is Scope.TARGET else set()
   for item in manifest.components:
+    if item.features and all(f in off for f in item.features):
+      findings.append(Finding(
+        item, State.SWITCHED_OFF,
+        f"{', '.join(item.features)} turned off on this box "
+        f"(features.yaml); not needed"))
+      continue
     if scope is Scope.STAGED and _host_provided(item):
       findings.append(Finding(
         item, State.NOT_CHECKED,
@@ -636,6 +680,7 @@ _STATE_LABEL = {
   State.UNREADABLE: "UNREADABLE",
   State.CONFLICT: "MUST NOT BE HERE",
   State.NOT_CHECKED: "not checked",
+  State.SWITCHED_OFF: "switched off",
 }
 def _wrapped(text, indent, out):
   """Print prose under a fixed indent, wrapped to a terminal width."""
@@ -659,7 +704,8 @@ def render_report(report, out=None, verbose=False):
     groups.setdefault(finding.item.group or "other", []).append(finding)
   for group, findings in groups.items():
     interesting = [f for f in findings
-                   if verbose or f.state is not State.PRESENT]
+                   if verbose or f.state not in (
+                     State.PRESENT, State.SWITCHED_OFF)]
     if not interesting:
       continue
     print(f"{group.upper()}", file=out)
@@ -668,6 +714,9 @@ def render_report(report, out=None, verbose=False):
       print(f"  {_STATE_LABEL[finding.state]:<18} {item.id:<22} "
             f"{item.dest}", file=out)
       if finding.state is State.PRESENT:
+        continue
+      if finding.state is State.SWITCHED_OFF:
+        _wrapped(finding.detail, 21, out)
         continue
       if finding.detail:
         _wrapped(finding.detail, 21, out)
@@ -683,8 +732,16 @@ def render_report(report, out=None, verbose=False):
   # Never a bare verdict over an empty screen. "Everything is here"
   # and "I printed nothing" look identical otherwise, and only one of
   # them is reassuring.
-  if all(f.state is State.PRESENT for f in report.findings):
-    print(f"all {len(report.findings)} items present.", file=out)
+  switched_off = [f for f in report.findings
+                  if f.state is State.SWITCHED_OFF]
+  wanted = len(report.findings) - len(switched_off)
+  if all(f.state in (State.PRESENT, State.SWITCHED_OFF)
+         for f in report.findings):
+    print(f"all {wanted} items present.", file=out)
+  if switched_off:
+    print(f"{len(switched_off)} item(s) not looked for, their feature "
+          f"is turned off on this box: "
+          f"{', '.join(f.item.id for f in switched_off)}", file=out)
   missing = report.missing_required
   if missing:
     print(f"{len(missing)} required item(s) missing: "

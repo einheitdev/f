@@ -644,3 +644,67 @@ def test_a_group_that_cannot_be_created_is_reported(manifest):
     lookup=_no_such_group)
   assert not action.done
   assert "Permission denied" in action.detail
+def test_an_item_whose_features_are_off_is_not_a_finding(manifest):
+  """dnsmasq missing on a box with DHCP and DNS off is the box's shape.
+
+  Verified against "/" because only a live box has feature switches;
+  what this host happens to have installed does not matter, since the
+  assertion is on which rows the switch takes out of the check. The
+  same call with the features on, and with only half of what dnsmasq
+  serves off, still looks for it.
+  """
+  def nothing_runs(argv, **kwargs):
+    return subprocess.CompletedProcess(argv, 1, "", "")
+
+  def state(item_id, off):
+    report = f_install.verify(manifest, root="/", run=nothing_runs,
+                              off=off)
+    return _finding(report, item_id).state
+
+  assert _item(manifest, "ext-dnsmasq").features == ["dhcp", "dns"]
+  assert _item(manifest, "ext-chronyd").features == ["ntp"]
+  assert state("ext-dnsmasq", set()) is not State.SWITCHED_OFF
+  assert state("ext-dnsmasq", {"dhcp"}) is not State.SWITCHED_OFF
+  assert state("ext-dnsmasq", {"dhcp", "dns"}) is State.SWITCHED_OFF
+  assert state("ext-chronyd", {"dhcp", "dns"}) is not State.SWITCHED_OFF
+  assert state("ext-chronyd", {"ntp"}) is State.SWITCHED_OFF
+  # An item no feature owns is never taken out, whatever is off.
+  everything = {"dhcp", "dns", "ntp", "interfaces", "policy-edit"}
+  assert state("fd", everything) is not State.SWITCHED_OFF
+def test_a_staged_root_ignores_the_feature_switches(tmp_path, manifest):
+  """A staged root is a set of files; no box's switches apply to it."""
+  root = tmp_path / "root"
+  root.mkdir()
+  report = f_install.verify(manifest, root=root)
+  assert all(f.state is not State.SWITCHED_OFF
+             for f in report.findings)
+def test_features_off_reads_the_porcelain_and_nothing_else(manifest,
+                                                           tmp_path,
+                                                           monkeypatch):
+  """Only `<feature> off <origin>` lines count; noise reads as all on."""
+  monkeypatch.setattr(f_install.Path, "exists", lambda self: True)
+
+  def answers(text):
+    def run(argv, **kwargs):
+      assert argv[1:] == ["features", "--porcelain"]
+      return subprocess.CompletedProcess(argv, 0, text, "")
+    return run
+
+  assert f_install.features_off(manifest, answers(
+    "dhcp off profile\ndns on profile\nntp off override\n")) == {
+      "dhcp", "ntp"}
+  assert f_install.features_off(manifest, answers(
+    "usage: f-sysconf [OPTIONS]\n")) == set()
+
+  def broken(argv, **kwargs):
+    raise OSError("no such file")
+  assert f_install.features_off(manifest, broken) == set()
+def test_switched_off_does_not_degrade_the_verdict(manifest):
+  """A report whose only non-present rows are switched off is complete."""
+  item = _item(manifest, "ext-dnsmasq")
+  report = f_install.Report(scope=Scope.TARGET, root="/", findings=[
+    f_install.Finding(item, State.SWITCHED_OFF, "dhcp, dns off")])
+  assert report.verdict is Verdict.COMPLETE
+  missing = f_install.Report(scope=Scope.TARGET, root="/", findings=[
+    f_install.Finding(item, State.MISSING, "")])
+  assert missing.verdict is Verdict.DEGRADED
