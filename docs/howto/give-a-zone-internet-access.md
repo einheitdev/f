@@ -7,16 +7,75 @@ You have a bench segment with private addresses and an office uplink, and you wa
 Both ports in zones, addressed, applied, and `show system` reporting `PRESENT: yes` for both. From nothing, that is:
 
 ```
-$ einheit-f set zone wan
-$ einheit-f set zone lan
-$ einheit-f set interface zone wan0 wan
-$ einheit-f set interface zone lan0 lan
-$ einheit-f set address wan0 dhcp
-$ einheit-f set address lan0 10.10.0.1/24
-$ einheit-f show system
+$ einheit-f
+f> configure
+f# set zone wan
+f# set zone lan
+f# set interface zone wan0 wan
+f# set interface zone lan0 lan
+f# set address wan0 dhcp
+f# set address lan0 10.10.0.1/24
 ```
 
-Each of those edits `/etc/f/system.yaml` and applies it. `set interface zone` on a port that is not declared yet declares it and pins it to the MAC the kernel reports, so the name survives a reboot that renumbers the bus.
+That is six edits and nothing has been applied yet. Each one answers that it is staged:
+
+```
+ action    │ set address
+ interface │ lan0
+ value     │ 10.10.0.1/24
+ applied   │ no, staged in this session
+staged, not applied: 6 system edit(s) in this session
+`show diff system` shows them, `commit confirmed` applies them
+```
+
+Look at what they add up to, and apply them together:
+
+```
+f# show diff system
+     1  # nothing configured yet
++    2
++    3  zones:
++    4    wan:
++    5    lan:
++    6
++    7  interfaces:
++    8    wan0:
++    9      mac: "c6:a3:59:3e:a5:70"
++   10      zone: wan
++   11      address: dhcp
++   12    lan0:
++   13      mac: "9a:60:c2:5e:bc:f3"
++   14      zone: lan
++   15      address: 10.10.0.1/24
+
+f# commit confirmed
+ status   │ applied, not confirmed
+ revision │ 1
+ window   │ 5 min
+ edit     │ declare zone wan (no ipv6 stance — off)
+ edit     │ declare zone lan (no ipv6 stance — off)
+ edit     │ set zone wan0 wan wan
+ edit     │ set zone lan0 lan lan
+ edit     │ set address wan0 dhcp
+ edit     │ set address lan0 10.10.0.1/24
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it, `rollback now` puts the previous system configuration back
+at once
+if you have just cut your own access, do nothing and wait: it reverts by itself
+```
+
+The six edits are one revision with one window. Check that you still have the box (`show system` should report `PRESENT: yes` for both ports), then keep it:
+
+```
+f> confirm
+ status    │ confirmed
+ confirmed │ system change by root
+kept: the revert timer is disarmed
+```
+
+`set interface zone` on a port that is not declared yet declares it and pins it to the MAC the kernel reports, so the name survives a reboot that renumbers the bus.
+
+**Why a session and not six commands from the shell.** Outside `configure` each `set` is a whole change: applied at once, with its own five-minute window, and the next one is refused until that one is confirmed. Six of those is six confirms, and five moments at which the box is half configured. [change-something-safely.md](change-something-safely.md) has the rest.
 
 ## The policy
 
@@ -58,18 +117,30 @@ $ einheit-f reload firewall
 
 `fd` compiles and attaches on the thread that answers this command, so on a slow box or with a large policy it will not reply until it has finished. If you get `no answer in 180s`, that is not "fd is broken" and it is not "nothing happened": run `show policy`, which reports what fd has in the packet path beside the file on disk, before you do anything else, and in particular before `rollback`.
 
-After that, the everyday changes have verbs: `einheit-f show policy lan` numbers the statements, `set rule` adds one where it can still match, `no rule` takes one out. See [reference/cli.md](../reference/cli.md#the-policy). The whole-file version above is what you write once, because the *ordering* below is the part that has to be deliberate.
+After that, the everyday changes have verbs: `einheit-f show policy lan` numbers the statements, `set rule` adds one where it can still match, `no rule` takes one out. Each is applied with a confirm window and says so; `einheit-f confirm` keeps it. See [reference/cli.md](../reference/cli.md#the-policy). The whole-file version above is what you write once, because the *ordering* below is the part that has to be deliberate.
 
 ## The services are already on
 
 `set dhcp` and `set dns` enable and start the unit that serves them, as part of the same apply that writes the model, and the line they print afterwards is what `systemctl show` said, not what `systemctl enable --now` returned:
 
 ```
-$ einheit-f set dhcp lan 10.10.1.100-10.10.1.150 12h
+$ einheit-f set dhcp lan 10.10.0.100-10.10.0.150 12h
  zone     │ lan
  applied  │ yes
  service  │ f-dnsmasq.service: STARTED — it was not running, and systemd now reports it active
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it, `rollback now` puts the previous system configuration back
+at once
+if you have just cut your own access, do nothing and wait: it reverts by itself
+the next change is refused while this one waits; several share one window when
+made inside `configure`
+
+$ einheit-f confirm
 ```
+
+Like every change, it has a window: check that a bench machine gets a lease, then `confirm`. Without the confirm the binding is taken back out after five minutes and the unit stopped again.
+
+(The range above was `10.10.1.100-10.10.1.150` in earlier versions of this page, which is outside the `10.10.0.1/24` the port was given and is refused as `SC026`.)
 
 If the unit will not start, that is an **error**, not a footnote on a success: the configuration is on disk and nothing is serving it, and the command says so with systemd's own reason. `journalctl -u f-dnsmasq` is the next step, and re-running the verb is not: the edit already took.
 

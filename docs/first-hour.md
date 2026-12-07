@@ -227,8 +227,8 @@ The reply goes on to say that the rule is live and not confirmed, and how to kee
 
 ```
 live but NOT CONFIRMED: reverts in 5 min unless confirmed
-`confirm` keeps it
-`rollback now` puts the previous policy back at once
+`confirm` keeps it, `rollback now` puts the previous policy back at once,
+`extend [minutes]` starts the window again
 
 $ einheit-f confirm
 ```

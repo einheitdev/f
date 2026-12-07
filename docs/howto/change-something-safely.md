@@ -20,10 +20,11 @@ $ einheit-f set rule lan allow tcp 9443
  ...
  running   │ yes — fd reloaded
 live but NOT CONFIRMED: reverts in 5 min unless confirmed
-`confirm` keeps it
-`rollback now` puts the previous policy back at once
+`confirm` keeps it, `rollback now` puts the previous policy back at once,
 `extend [minutes]` starts the window again
 if you have just cut your own access, do nothing and wait: it reverts by itself
+the next change is refused while this one waits; several share one window when
+made inside `configure`
 
 $ einheit-f confirm
 ```
@@ -42,6 +43,32 @@ f# check
 f# test
 f# commit confirmed 10
 f> confirm
+```
+
+**Several commands in a row from the shell is the one pattern that changed.** The second is refused while the first waits, and the refusal says what to do instead:
+
+```
+$ einheit-f set zone dmz
+ ...
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+
+$ einheit-f set zone guest
+error  change_pending
+a system change (revision 2) by root, 4 min 59 s left is live and not
+confirmed. One change waits at a time, so nothing was changed. `confirm` keeps
+it, `rollback now` puts the previous configuration back; then run this again
+
+hint: several changes to make? Make them in one session and they share one
+      window: run `einheit-f`, then `configure`, the changes, `commit
+      confirmed`, `confirm`. `show status` names what is waiting now and how
+      long it has
+```
+
+A script that used to run six `set` verbs either confirms after each, or pipes the six into one session:
+
+```
+$ printf 'configure\nset zone dmz\nset zone guest\ncommit confirmed\n' | einheit-f
+$ einheit-f confirm
 ```
 
 System edits in a session are staged the same way. `show diff system` shows them, and `commit confirmed` (or `apply system confirmed`, which keeps the session open) applies them with one window. A session that changed both documents is told to apply them one after the other: they are two windows, and one change waits at a time.

@@ -124,7 +124,21 @@ The policy's name is the bundle it was compiled into, which is when; yours will 
 
 The reload compiles the file, loads the new programs and swaps them in without dropping a packet or a connection. A policy that does not compile is never loaded: the old one keeps running and the compiler's error, with its line, is what `reload firewall` prints. `fd` also notices an edit to `/etc/f/rules.fw` by itself within five seconds; `reload firewall` does it now and tells you the result.
 
-For a one-line change like this one there is also `einheit-f set rule mgmt allow tcp 8080`, which writes the rule above `default drop` and reloads in one step.
+For a one-line change like this one there is also `einheit-f set rule mgmt allow tcp 8080`, which compiles and tests the policy with the rule above `default drop`, loads it, and gives it a confirm window:
+
+```
+$ sudo einheit-f set rule mgmt allow tcp 8080
+ ...
+ running   │ yes — fd reloaded
+live but NOT CONFIRMED: reverts in 5 min unless confirmed
+`confirm` keeps it, `rollback now` puts the previous policy back at once,
+`extend [minutes]` starts the window again
+if you have just cut your own access, do nothing and wait: it reverts by itself
+
+$ sudo einheit-f confirm
+```
+
+On a machine you reach over the network that window is the point: a rule that cut your SSH session is gone again five minutes later, from the packet path and from the file. `reload firewall` has no window unless you ask for one (`reload firewall confirmed 5`).
 
 ## 6. Check it from the other machine
 

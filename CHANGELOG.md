@@ -16,6 +16,7 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Changed
 
+- A change refused because another is waiting says how to make several: one `configure` session and one `commit confirmed`. The lines under an applied change are three instead of six, and in a session the advice under a staged edit is given in full once.
 - **A `set` verb no longer goes live without a window.** Outside a session, `set rule`, `no rule`, `set forward` and `no forward` are a one-edit change that is checked, tested, written by `fd` and applied with a 5 minute confirm window, and the system `set` verbs (`set address`, `set zone`, `set vlan`, `set dhcp`, ...) are applied through `f-confd`'s confirmed commit instead of its plain one. Each reply ends with the command that confirms. **A script that makes a change must run `einheit-f confirm` after it**, or the change reverts; a script that makes several does them inside `configure` and commits once.
 - With `fd` not running, a policy verb outside a session writes nothing (it used to save a file a cold start would not load, and report "saved, but UNCHANGED").
 - `apply system confirmed` takes its minutes as optional (5 when left out), and inside `configure` applies the session's staged system edits.
@@ -25,6 +26,8 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ### Fixed
 
+- A system change `f-confd` refused to apply (a service that would not start, a hand-edited generated file) left its candidate open in `f-confd`, which then refused every later system change with "configure mode is held by root (session confd-..., alive)" until the lock was cleared by hand. The CLI closes a candidate that was not applied.
+- The console's "from the CLI" line for removing an address named a command the CLI refuses on a port with an address of each family; it names the address.
 - `no address <interface> <address>` ignored the address and always deleted the IPv4 one; nothing could remove an `address6`. It removes exactly the address named, of either family, refuses one the interface does not carry, and without an address refuses an interface that has both families, naming the two commands.
 - `set address` with an IPv6 address on an interface the file did not declare yet wrote it under `address:`.
 - A user outside group `f-control` was told "no answer in 3s ... this may be a reload still running" by `fd` and "f-confd is not running" by `f-confd`. `einheit-f` and `fctl` now say which socket refused which user, which group is let in, and the command that fixes it.
