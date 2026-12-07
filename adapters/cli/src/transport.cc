@@ -2370,8 +2370,7 @@ class FLocalTransport final
     auto pending = PendingChange(req);
     if (!pending.is_object()) return std::nullopt;
     return MakeErr(req.id, "change_pending", BusyText(pending),
-                   "`show status` names what is waiting and how long "
-                   "it has");
+                   BusyHint());
   }
 
   /// `fwl check` on every policy source on disk: `{ok, files: [{file,
@@ -3586,6 +3585,10 @@ class FLocalTransport final
       left = v.is_string() ? std::atoll(v.get<std::string>().c_str())
                            : v.get<std::int64_t>();
     }
+    // f-confd answers a moment after it armed the timer, so a five
+    // minute window comes back as 299 seconds. What was opened is
+    // what is said.
+    if (left % 60 == 59) ++left;
     json pending = {{"kind", "system"},
                     {"by", req.user},
                     {"from", "cli"},
@@ -3594,6 +3597,7 @@ class FLocalTransport final
                                                 std::string())},
                     {"left_s", left}};
     (*out)["confirm_required"] = true;
+    (*out)["status"] = "applied, not confirmed";
     (*out)["window_s"] = left;
     (*out)["pending"] = pending;
     (*out)["headline"] = std::format(
@@ -3746,12 +3750,20 @@ class FLocalTransport final
       staged["headline"] = std::format(
           "staged, not applied: {} system edit(s) in this session",
           candidate_.system_edits.size());
-      staged["next"] = json::array(
-          {"`show diff system` shows them against the box",
-           "`commit confirmed [minutes]` applies them with one confirm "
-           "window (`apply system confirmed` does the same and keeps "
-           "the session open)",
-           "`discard system` drops them"});
+      // Said in full once. From the second edit on it is one line:
+      // eight edits should not be forty lines of the same advice.
+      if (candidate_.system_edits.size() == 1) {
+        staged["next"] = json::array(
+            {"`show diff system` shows them against the box",
+             "`commit confirmed [minutes]` applies them with one "
+             "confirm window (`apply system confirmed` does the same "
+             "and keeps the session open)",
+             "`discard system` drops them"});
+      } else {
+        staged["next"] = json::array(
+            {"`show diff system` shows them, `commit confirmed` "
+             "applies them"});
+      }
       return MakeOk(req.id, staged);
     }
     // Before the file is written: a caller f-confd does not admit
@@ -3789,10 +3801,12 @@ class FLocalTransport final
           {std::to_string(kDefaultConfirmMinutes)}, *sid,
           std::chrono::seconds(30));
       if (!committed) {
+        DropConfdSession(req, *sid);
         put_back();
         return MakeErr(req.id, "confd_error", committed.error());
       }
       if (committed->status != proto::ResponseStatus::Ok) {
+        DropConfdSession(req, *sid);
         put_back();
         return MakeErr(req.id, "apply_failed",
             committed->error ? committed->error->message
@@ -3806,6 +3820,7 @@ class FLocalTransport final
       (*out)["live"] = true;
       (*out)["activated"] = true;
       AddSystemWindow(req, body, out);
+      (*out)["next"].push_back(SessionTip());
       // f-confd applied and reconciled the units; this asks systemd
       // what came of it. A commit that returned Ok while the service
       // it bound is not running is the case this exists to catch, and
@@ -4209,6 +4224,7 @@ class FLocalTransport final
         "live but NOT CONFIRMED: reverts in {} unless confirmed",
         FormatLeft(pending.value("left_s", 0)));
     (*out)["next"] = NextSteps(pending, false);
+    (*out)["next"].push_back(SessionTip());
     return std::nullopt;
   }
 
@@ -6472,6 +6488,20 @@ class FLocalTransport final
     return out;
   }
 
+  /// Close a candidate f-confd did not apply.
+  ///
+  /// f-confd keeps a refused candidate open "so the operator can fix
+  /// and retry", which is right for its own shell and wrong here: this
+  /// client opens one candidate per apply and never comes back to it,
+  /// and f-confd does not exit, so the candidate held f-confd's edit
+  /// lock for good. One `set dhcp` that systemd would not start left
+  /// every later system change refused with "configure mode is held
+  /// by root (session confd-..., alive)".
+  auto DropConfdSession(const proto::Request& req, const std::string& sid)
+      -> void {
+    (void)ConfdRequest(req, "rollback", {}, sid);
+  }
+
   /// Open a candidate on f-confd holding the system configuration
   /// currently on disk. Returns the session id.
   auto StageSystemConfig(const proto::Request& req, bool force)
@@ -6499,6 +6529,7 @@ class FLocalTransport final
     auto set = ConfdRequest(req, "set",
         {::f::confd::kConfigKey, sc::BodyDigest(text)}, sid);
     if (!set || set->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, sid);
       return std::unexpected(MakeErr(req.id, "confd_error",
           set ? (set->error ? set->error->message : "set refused")
               : set.error()));
@@ -6506,6 +6537,7 @@ class FLocalTransport final
     auto forced = ConfdRequest(req, "set",
         {::f::confd::kForceKey, force ? "true" : "false"}, sid);
     if (!forced || forced->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, sid);
       return std::unexpected(MakeErr(req.id, "confd_error",
           forced ? "set force refused" : forced.error()));
     }
@@ -6586,9 +6618,11 @@ class FLocalTransport final
                                   {req.args[0]}, *sid,
                                   std::chrono::seconds(30));
     if (!committed) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "confd_error", committed.error());
     }
     if (committed->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "apply_failed",
           committed->error ? committed->error->message
                            : "f-confd refused the apply",
@@ -6665,9 +6699,11 @@ class FLocalTransport final
     auto committed = ConfdRequest(req, "commit_auto", req.args, *sid,
                                   std::chrono::seconds(30));
     if (!committed) {
+      DropConfdSession(req, *sid);
       return MakeErr(req.id, "confd_error", committed.error());
     }
     if (committed->status != proto::ResponseStatus::Ok) {
+      DropConfdSession(req, *sid);
       // A check f-confd does not recognise is refused BEFORE the
       // apply, so this really does mean the box is unchanged.
       return MakeErr(req.id,
@@ -6980,9 +7016,11 @@ class FLocalTransport final
       auto committed = ConfdRequest(req, "commit", {}, *sid,
                                     std::chrono::seconds(30));
       if (!committed) {
+        DropConfdSession(req, *sid);
         return MakeErr(req.id, "confd_error", committed.error());
       }
       if (committed->status != proto::ResponseStatus::Ok) {
+        DropConfdSession(req, *sid);
         return MakeErr(req.id, "apply_failed",
             committed->error ? committed->error->message
                              : "f-confd refused the apply",

@@ -480,6 +480,8 @@ TEST_F(Pipeline, OneChangeWaitsAtATimeAndTheRefusalNamesIt) {
         << r.error->message;
     EXPECT_NE(r.error->message.find("`confirm`"), std::string::npos);
     EXPECT_NE(r.error->message.find("`rollback now`"), std::string::npos);
+    EXPECT_NE(r.error->hint.find("`configure`"), std::string::npos)
+        << r.error->hint;
     EXPECT_EQ(ReadText(Source()), before) << verb;
   }
   EXPECT_EQ(fd_->Compiles(), 1);
@@ -819,6 +821,37 @@ TEST_F(Pipeline, TheFirstRevisionOfABoxCannotBeRevertedByHand) {
   // Nothing was pretended: the window is still open.
   EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
   ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+}
+
+// f-confd keeps a candidate it refused to apply, and it does not exit:
+// the one this client opened for a refused `set` held f-confd's edit
+// lock from then on, and every later system change was told "configure
+// mode is held by root (session confd-..., alive)".
+TEST_F(Pipeline, ARefusedApplyDoesNotWedgeTheNextOne) {
+  StartConfd();
+  auto& tx = Login();
+  // A generated unit somebody edited by hand: f-confd refuses to
+  // overwrite it.
+  fs::path unit;
+  for (const auto& e : fs::directory_iterator(root_ / "network")) {
+    unit = e.path();
+  }
+  ASSERT_FALSE(unit.empty()) << "the first apply wrote no unit";
+  const auto generated = ReadText(unit);
+  WriteText(unit, generated + "# edited by hand\n");
+  const auto before = ReadText(System());
+  const auto refused =
+      Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_FALSE(Ok(refused)) << Why(refused);
+  // Nothing applied, the file as it was, and no window.
+  EXPECT_EQ(ReadText(System()), before);
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
+  // The cause is fixed, and the same command now works.
+  WriteText(unit, generated);
+  const auto again =
+      Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"});
+  ASSERT_TRUE(Ok(again)) << Why(again);
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
 }
 
 TEST_F(Pipeline, SystemEditsInASessionAreStagedAndGetOneWindow) {

@@ -142,11 +142,26 @@ TEST(Busy, TheRefusalSaysWhatWaitsAndBothWaysOut) {
   EXPECT_NE(text.find("`rollback now`"), std::string::npos);
 }
 
+TEST(Busy, TheHintIsHowToMakeSeveralChanges) {
+  // The person refused is usually making several changes in a row
+  // from a shell. The way to do that is one session.
+  const auto hint = fw::BusyHint();
+  for (const char* word : {"`configure`", "`commit confirmed`",
+                           "`confirm`", "one window", "`show status`"}) {
+    EXPECT_NE(hint.find(word), std::string::npos) << word;
+  }
+  const auto tip = fw::SessionTip();
+  EXPECT_NE(tip.find("refused while this one waits"), std::string::npos);
+  EXPECT_NE(tip.find("`configure`"), std::string::npos);
+}
+
 TEST(Next, EveryApplyEndsWithTheCommandsThatEndIt) {
   const auto policy = fw::NextSteps({{"kind", "policy"}}, false);
   std::string all;
   for (const auto& l : policy) all += l + "\n";
   EXPECT_NE(all.find("`confirm` keeps it"), std::string::npos);
+  // Short enough to be read under every change.
+  EXPECT_LE(policy.size(), 2u);
   EXPECT_NE(all.find("`rollback now`"), std::string::npos);
   EXPECT_NE(all.find("`extend [minutes]`"), std::string::npos);
   EXPECT_NE(all.find("do nothing and wait"), std::string::npos);

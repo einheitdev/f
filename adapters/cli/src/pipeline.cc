@@ -167,22 +167,34 @@ auto BusyText(const json& pending) -> std::string {
       DescribePending(pending));
 }
 
+auto BusyHint() -> std::string {
+  return "several changes to make? Make them in one session and they "
+         "share one window: run `einheit-f`, then `configure`, the "
+         "changes, `commit confirmed`, `confirm`. `show status` names "
+         "what is waiting now and how long it has";
+}
+
+auto SessionTip() -> std::string {
+  return "the next change is refused while this one waits; several "
+         "share one window when made inside `configure`";
+}
+
 auto NextSteps(const json& pending, bool one_shot)
     -> std::vector<std::string> {
   const std::string p = one_shot ? "einheit-f " : "";
   const bool policy = pending.value("kind", "") == "policy";
-  std::vector<std::string> out = {
-      std::format("`{}confirm` keeps it", p),
-      std::format("`{}rollback now` puts the previous {} back at once", p,
-                  policy ? "policy" : "system configuration"),
-  };
+  // Three lines, not six: this is printed under every change, and
+  // what is printed under everything is read by nobody.
+  std::string ends = std::format(
+      "`{}confirm` keeps it, `{}rollback now` puts the previous {} back "
+      "at once",
+      p, p, policy ? "policy" : "system configuration");
   if (policy) {
-    out.push_back(
-        std::format("`{}extend [minutes]` starts the window again", p));
+    ends += std::format(", `{}extend [minutes]` starts the window again",
+                        p);
   }
-  out.push_back("if you have just cut your own access, do nothing and "
-                "wait: it reverts by itself");
-  return out;
+  return {ends, "if you have just cut your own access, do nothing and "
+                "wait: it reverts by itself"};
 }
 
 auto ApplyRequest(

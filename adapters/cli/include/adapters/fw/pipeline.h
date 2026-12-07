@@ -72,6 +72,16 @@ auto DescribePending(const nlohmann::json& pending) -> std::string;
 /// waiting, and the two commands that end it.
 auto BusyText(const nlohmann::json& pending) -> std::string;
 
+/// The hint under that refusal. Somebody refused a second change is
+/// most often somebody making several in a row from a shell, the way
+/// the howtos used to show it, so the hint is the way to make several:
+/// one session, one window.
+auto BusyHint() -> std::string;
+
+/// The last line under a single edit applied outside a session: that
+/// the next one waits for this one, and how several share a window.
+auto SessionTip() -> std::string;
+
 /// What follows a confirmed apply: the window, and the commands that
 /// keep it, undo it and lengthen it. `one_shot` words them for a shell
 /// prompt (`einheit-f confirm`).

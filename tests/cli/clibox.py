@@ -9,6 +9,8 @@ end to end on it.
                    named, refused a second time, reverted, extended,
                    confirmed, left to run out; the same for an address;
                    and what a user outside f-control is told
+  clibox.py howto  run the command sequences the howtos quote, from a
+                   box with nothing configured, and print what it said
   clibox.py pty    run the three PTY suites in it, as root (the role
                    they need: see tests/pty and the framework's auth)
   clibox.py down   remove f-cli-box
@@ -323,6 +325,78 @@ def e2e(_args):
   devbox.host_unchanged()
   return 1 if w.failed else 0
 
+HOWTO_POLICY = """zone wan = [wan0]
+zone lan = [lan0]
+
+@xdp(lan)
+allow if pkt.proto == udp and pkt.dst_port == 67
+allow if pkt.dst_ip == 10.10.0.1
+drop if pkt.dst_ip in 224.0.0.0/4
+drop if pkt.dst_ip == 255.255.255.255
+drop if pkt.dst_ip == 10.10.0.255
+masquerade
+redirect to wan
+
+@xdp(wan)
+allow if conntrack(pkt).state in [established, related]
+default drop
+"""
+
+def show(command):
+  """Run one command and print it as a document would show it."""
+  rc, out = cli(command)
+  print(f"$ einheit-f {command}\n{out.rstrip()}\n[exit {rc}]\n")
+  return rc, out
+
+def howto(_args):
+  """The command sequences the howtos show, run on a box that starts
+  with nothing configured, and printed: what a document quotes is
+  what the box said."""
+  devbox.host_unchanged()
+  sh("""
+ip link show wan0 >/dev/null 2>&1 || {
+  ip netns del uplink 2>/dev/null || true
+  rm -f /run/netns/uplink
+  ip netns add uplink
+  ip link add wan0 type veth peer name eth0 netns uplink
+  ip link set wan0 up
+  ip -n uplink addr add 192.0.2.1/24 dev eth0
+  ip -n uplink link set eth0 up
+}
+ip addr flush dev lan0 scope global
+""")
+  devbox.start_confd(BOX, "# nothing configured yet\n")
+  print("==== give-a-zone-internet-access: one session, one window")
+  print(session(["configure", "set zone wan", "set zone lan",
+                 "set interface zone wan0 wan",
+                 "set interface zone lan0 lan", "set address wan0 dhcp",
+                 "set address lan0 10.10.0.1/24", "show diff system",
+                 "commit confirmed"]))
+  show("show status")
+  show("confirm")
+  show("show system")
+  devbox.put(BOX, HOWTO_POLICY, "/etc/f/rules.fw")
+  sh("rm -rf /etc/f/tests")
+  show("reload firewall")
+  print("==== several one-shot verbs in a row")
+  # Zones, not services: a container has no systemd to start dnsmasq.
+  show("set zone dmz")
+  show("set zone guest")
+  show("confirm")
+  show("set zone guest")
+  show("confirm")
+  print("==== forward-a-port")
+  show("set forward wan tcp 80 10.10.0.20:8080")
+  show("confirm")
+  show("no forward wan tcp 80")
+  show("confirm")
+  show("set forward wan tcp 80 10.10.0.20:8080 from 10.1.0.0/16")
+  show("rollback now")
+  print("==== host-firewall: a one-line change")
+  show("set rule lan allow tcp 8080")
+  show("confirm")
+  devbox.host_unchanged()
+
 def pty(args):
   """The three PTY suites, as root in the box."""
   stage = args.state / "pty"
@@ -369,7 +443,8 @@ def down(_args):
 def main():
   """Parse the command line and run one command."""
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["up", "e2e", "pty", "down"])
+  p.add_argument("command",
+                 choices=["up", "e2e", "howto", "pty", "down"])
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
   p.add_argument("--state", type=pathlib.Path,
                  default=pathlib.Path("/tmp/f-cli-box"))
@@ -380,7 +455,7 @@ def main():
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
-  sys.exit({"up": up, "e2e": e2e, "pty": pty,
+  sys.exit({"up": up, "e2e": e2e, "howto": howto, "pty": pty,
             "down": down}[args.command](args) or 0)
 
 if __name__ == "__main__":
