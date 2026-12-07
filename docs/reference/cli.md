@@ -6,7 +6,9 @@
 
 The **role** is the least one that may run the command: `any` caller, an `operator`, or an `admin` (root, or the `f-operator` / `f-admin` groups). **Goes through** says how the command relates to the change pipeline (candidate, check, test, apply with a confirm window, confirm or revert), which the notes below describe.
 
-108 commands, and 26 of the shell's own.
+**Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
+
+109 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -42,236 +44,237 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 ### apply
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `apply system [force]` | operator | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
-| `apply system auto <minutes> <check>...` | operator | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
-| `apply system confirmed [<minutes>] [force]` | operator | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `apply system [force]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
+| `apply system auto <minutes> <check>...` | operator | any system | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
+| `apply system confirmed [<minutes>] [force]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
 
 ### ban
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `ban <address> [<table>]` | operator | immediate, not through the pipeline | Put an address or a prefix into a writable table of the running policy, now, with no reload: the rule that reads the table drops it from the next packet. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `ban <address> [<table>]` | operator | tables | immediate, not through the pipeline | Put an address or a prefix into a writable table of the running policy, now, with no reload: the rule that reads the table drops it from the next packet. |
 
 ### check
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `check` | any | works on the candidate | Compile-check the policy files as they are on disk: inside `configure`, the candidate. |
-| `check system` | any | works on the candidate | Validate the system configuration without applying it |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `check` | any | policy-edit | works on the candidate | Compile-check the policy files as they are on disk: inside `configure`, the candidate. |
+| `check system` | any | any system | works on the candidate | Validate the system configuration without applying it |
 
 ### clear
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `clear configure lock [force]` | admin | immediate, not through the pipeline | Free configure mode without taking it, the verb for a session whose SSH connection dropped. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `clear configure lock [force]` | admin | policy-edit | immediate, not through the pipeline | Free configure mode without taking it, the verb for a session whose SSH connection dropped. |
 
 ### commit
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `commit [ignore-failing-tests]` | operator | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
-| `commit confirmed [<minutes>] [ignore-failing-tests]` | operator | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `commit [ignore-failing-tests]` | operator | policy-edit | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
+| `commit confirmed [<minutes>] [ignore-failing-tests]` | operator | policy-edit | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
 
 ### configure
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `configure` | operator | works on the candidate | Open a policy candidate: snapshot the .fw files so `rollback` can put them back, and hold the edits until `commit`. |
-| `configure force` | admin | works on the candidate | Take configure mode from whoever holds it. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `configure` | operator | policy-edit | works on the candidate | Open a policy candidate: snapshot the .fw files so `rollback` can put them back, and hold the edits until `commit`. |
+| `configure force` | admin | policy-edit | works on the candidate | Take configure mode from whoever holds it. |
 
 ### confirm
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `confirm` | operator | ends or extends a window | Keep the change that is waiting to be confirmed, policy or system, whoever applied it and whether it was applied here or in the web console. |
-| `confirm firewall` | operator | ends or extends a window | Keep the policy from the last `reload firewall confirmed` and disarm its revert timer. |
-| `confirm system` | operator | ends or extends a window | Keep the configuration applied by `apply system confirmed`, cancels the automatic rollback |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `confirm` | operator | policy-edit | ends or extends a window | Keep the change that is waiting to be confirmed, policy or system, whoever applied it and whether it was applied here or in the web console. |
+| `confirm firewall` | operator | - | ends or extends a window | Keep the policy from the last `reload firewall confirmed` and disarm its revert timer. |
+| `confirm system` | operator | any system | ends or extends a window | Keep the configuration applied by `apply system confirmed`, cancels the automatic rollback |
 
 ### delete
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `delete file <name>` | operator | works on the candidate | Delete a .fw rules file |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `delete file <name>` | operator | policy-edit | works on the candidate | Delete a .fw rules file |
 
 ### discard
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `discard system` | operator | works on the candidate | Drop the system edits this session has staged, leaving the policy candidate as it is |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `discard system` | operator | any system | works on the candidate | Drop the system edits this session has staged, leaving the policy candidate as it is |
 
 ### edit
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `edit [<file>]` | operator | works on the candidate | Open a firewall rules file in the editor (default: main source file) |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file) |
 
 ### endpoint
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `endpoint attach <ifname> <identity> [<zone>...]` | operator | immediate, not through the pipeline | Put the running policy's tc programs on a pod's host-side interface, now, with no compile and no reload: one shared program per hook, the same for every endpoint. |
-| `endpoint detach <ifname>` | operator | immediate, not through the pipeline | Take the tc programs off an endpoint, then delete its identity. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `endpoint attach <ifname> <identity> [<zone>...]` | operator | endpoints | immediate, not through the pipeline | Put the running policy's tc programs on a pod's host-side interface, now, with no compile and no reload: one shared program per hook, the same for every endpoint. |
+| `endpoint detach <ifname>` | operator | endpoints | immediate, not through the pipeline | Take the tc programs off an endpoint, then delete its identity. |
 
 ### extend
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `extend [<minutes>]` | operator | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `extend [<minutes>]` | operator | policy-edit | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
 
 ### load
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `load config <file> [force]` | admin | applies with NO window | Restore a configuration saved with `save config`. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `load config <file> [force]` | admin | - | applies with NO window | Restore a configuration saved with `save config`. |
 
 ### move
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `move rule <zone> <from> <to>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Move a statement of a zone's block to another position, with the comment above it. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `move rule <zone> <from> <to>` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Move a statement of a zone's block to another position, with the comment above it. |
 
 ### new
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `new file <name>` | operator | works on the candidate | Create a new .fw rules file |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `new file <name>` | operator | policy-edit | works on the candidate | Create a new .fw rules file |
 
 ### no
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `no address <interface> [<address>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
-| `no autoreload` | admin | immediate, not through the pipeline | Turn off source-file autoreload. |
-| `no dhcp <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
-| `no dns <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
-| `no forward <zone> <proto> <port>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
-| `no hostname` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
-| `no interface zone <interface>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
-| `no log remote <host>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
-| `no ntp <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Stop learning and serving time on a zone |
-| `no reservation <mac>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
-| `no route <prefix>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
-| `no rule <zone> <position>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
-| `no table <name>` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
-| `no timezone` | admin | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
-| `no ui user <name>` | admin | immediate, not through the pipeline | Remove a web UI account. |
-| `no vlan <name>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
-| `no zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `no address <interface> [<address>]` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
+| `no autoreload` | admin | - | immediate, not through the pipeline | Turn off source-file autoreload. |
+| `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
+| `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
+| `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
+| `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
+| `no interface zone <interface>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
+| `no log remote <host>` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
+| `no ntp <zone>` | operator | ntp | system: staged in `configure`; outside it, applied with a confirm window | Stop learning and serving time on a zone |
+| `no reservation <mac>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
+| `no route <prefix>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
+| `no rule <zone> <position>` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no table <name>` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
+| `no timezone` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
+| `no ui user <name>` | admin | console-users | immediate, not through the pipeline | Remove a web UI account. |
+| `no vlan <name>` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
+| `no zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
 
 ### reload
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `reload firewall [<confirmed>] [<minutes>]` | operator | applies the file; `confirmed <minutes>` opens a window | Recompile the policy source and hot-swap it. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `reload firewall [<confirmed>] [<minutes>]` | operator | - | applies the file; `confirmed <minutes>` opens a window | Recompile the policy source and hot-swap it. |
 
 ### rename
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `rename file <from> <to>` | operator | works on the candidate | Rename a .fw rules file |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file |
 
 ### rollback
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `rollback candidate` | operator | works on the candidate | Restore the .fw files to what they were when `configure` opened, and discard the session |
-| `rollback now` | operator | ends or extends a window | Put the previous configuration back at once, for the change that is waiting to be confirmed: what its window would do when it ran out, without the wait. |
-| `rollback system [<revision>]` | operator | applies with NO window | Restore a system-configuration revision f-confd recorded, the previous one, or the id from `show commits`. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `rollback candidate` | operator | policy-edit | works on the candidate | Restore the .fw files to what they were when `configure` opened, and discard the session |
+| `rollback now` | operator | policy-edit | ends or extends a window | Put the previous configuration back at once, for the change that is waiting to be confirmed: what its window would do when it ran out, without the wait. |
+| `rollback system [<revision>]` | operator | any system | applies with NO window | Restore a system-configuration revision f-confd recorded, the previous one, or the id from `show commits`. |
 
 ### save
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `save config` | operator | immediate, not through the pipeline | Write this box's whole configuration, system, policy and daemon settings, as one document on stdout. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `save config` | operator | - | immediate, not through the pipeline | Write this box's whole configuration, system, policy and daemon settings, as one document on stdout. |
 
 ### set
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `set address <interface> <address>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
-| `set autoreload <state> [<seconds>]` | admin | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
-| `set conntrack <field> <seconds>` | admin | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
-| `set dhcp <zone> <range> [<lease>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
-| `set dhcp dns <zone> [<server>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
-| `set dns <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
-| `set editor [<name>]` | any | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
-| `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
-| `set hostname <name>` | admin | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
-| `set interface zone <interface> <zone>` | operator | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
-| `set link <interface> <state>` | operator | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
-| `set log level <level>` | admin | immediate, not through the pipeline | How much the daemon logs. |
-| `set log remote <host> [<spec>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Copy this box's log to a collector. |
-| `set mtu <interface> <mtu>` | operator | immediate, not through the pipeline | Set an interface's MTU on the live link, now. |
-| `set ntp <zone> [<upstream>...]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
-| `set reservation <mac> <address> [<hostname>]` | operator | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
-| `set route <prefix> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
-| `set rule <zone> <action> [<match>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
-| `set table <name> [<attributes>...]` | operator | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
-| `set timezone <zone>` | admin | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
-| `set ui user <name> <role>...` | admin | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
-| `set vlan <name> <spec>...` | operator | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
-| `set zone <name> [<what>...]` | operator | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
+| `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
+| `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
+| `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
+| `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
+| `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
+| `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
+| `set hostname <name>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
+| `set interface zone <interface> <zone>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
+| `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
+| `set log level <level>` | admin | - | immediate, not through the pipeline | How much the daemon logs. |
+| `set log remote <host> [<spec>...]` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Copy this box's log to a collector. |
+| `set mtu <interface> <mtu>` | operator | interfaces | immediate, not through the pipeline | Set an interface's MTU on the live link, now. |
+| `set ntp <zone> [<upstream>...]` | operator | ntp | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
+| `set reservation <mac> <address> [<hostname>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
+| `set route <prefix> <spec>...` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
+| `set rule <zone> <action> [<match>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
+| `set table <name> [<attributes>...]` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
+| `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
+| `set ui user <name> <role>...` | admin | console-users | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
+| `set vlan <name> <spec>...` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
+| `set zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
 
 ### show
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `show boot` | any | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
-| `show commits` | any | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
-| `show config` | any | reads | The policy files as text. |
-| `show configure lock` | any | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
-| `show conntrack` | any | reads | Connection-tracking table entries |
-| `show counters [<counter>]` | any | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
-| `show device <device>` | any | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
-| `show diff` | any | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
-| `show diff system` | any | reads | The system edits this session has staged, against the system configuration on the box |
-| `show drops [<filter>...]` | any | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
-| `show endpoints` | any | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
-| `show files` | any | reads | List firewall rule files |
-| `show install` | any | reads | What this box has of the deployable set, and what it is missing |
-| `show interfaces` | any | reads | Network interfaces, addresses, counters |
-| `show ipv6` | any | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |
-| `show leases [<filter>]` | any | reads | Devices that have taken a DHCP address: what they are, when they appeared, when they were last seen. |
-| `show log [<lines>]` | any | reads | Recent daemon log entries |
-| `show nat` | any | reads | Active NAT translations and masquerade source |
-| `show policy [<zone>]` | any | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
-| `show routes` | any | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
-| `show services` | any | reads | DHCP/DNS health, and what they are bound to |
-| `show status` | any | reads | Daemon status, uptime, attach state |
-| `show storage` | any | reads | Disk, compiled bundles, and whether log events are being dropped |
-| `show system` | any | reads | Interfaces, zones and where services will answer |
-| `show table <table>` | any | reads | One table's entries, as the kernel holds them. |
-| `show tables` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
-| `show time` | any | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
-| `show ui users` | admin | reads | The web UI's accounts and their roles |
-| `show verdict <zone> <protocol> <ends>...` | any | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
-| `show version` | any | reads | What software this box is running, both this CLI and the daemon it is talking to. |
-| `show zones [<rate>] [<seconds>]` | any | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `show boot` | any | - | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
+| `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
+| `show config` | any | - | reads | The policy files as text. |
+| `show configure lock` | any | policy-edit | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
+| `show conntrack` | any | - | reads | Connection-tracking table entries |
+| `show counters [<counter>]` | any | - | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
+| `show device <device>` | any | dhcp | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
+| `show diff` | any | policy-edit | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
+| `show diff system` | any | any system | reads | The system edits this session has staged, against the system configuration on the box |
+| `show drops [<filter>...]` | any | - | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
+| `show endpoints` | any | endpoints | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
+| `show features` | any | - | reads | What this box does at all: each feature, on or off, and where that was decided. |
+| `show files` | any | - | reads | List firewall rule files |
+| `show install` | any | - | reads | What this box has of the deployable set, and what it is missing |
+| `show interfaces` | any | - | reads | Network interfaces, addresses, counters |
+| `show ipv6` | any | zones / interfaces | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |
+| `show leases [<filter>]` | any | dhcp | reads | Devices that have taken a DHCP address: what they are, when they appeared, when they were last seen. |
+| `show log [<lines>]` | any | - | reads | Recent daemon log entries |
+| `show nat` | any | - | reads | Active NAT translations and masquerade source |
+| `show policy [<zone>]` | any | - | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
+| `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
+| `show services` | any | dhcp / dns / ntp | reads | DHCP/DNS health, and what they are bound to |
+| `show status` | any | - | reads | Daemon status, uptime, attach state |
+| `show storage` | any | - | reads | Disk, compiled bundles, and whether log events are being dropped |
+| `show system` | any | any system | reads | Interfaces, zones and where services will answer |
+| `show table <table>` | any | tables | reads | One table's entries, as the kernel holds them. |
+| `show tables` | any | tables | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
+| `show time` | any | ntp | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
+| `show ui users` | admin | console-users | reads | The web UI's accounts and their roles |
+| `show verdict <zone> <protocol> <ends>...` | any | - | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
+| `show version` | any | - | reads | What software this box is running, both this CLI and the daemon it is talking to. |
+| `show zones [<rate>] [<seconds>]` | any | - | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
 
 ### table
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `table add <table> <entry>...` | operator | immediate, not through the pipeline | Add entries to a writable table, now, without a recompile or a reload: the next packet sees them. |
-| `table del <table> <entry>...` | operator | immediate, not through the pipeline | Remove entries from a writable table, now, named by key (no identity). |
-| `table forget <table> <entry>...` | operator | immediate, not through the pipeline | Delete addresses a table's own rules remembered (`remember ... |
-| `table list [<table>]` | any | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
-| `table reload <table>...` | operator | immediate, not through the pipeline | Re-read a table's source file now and bring the kernel to match it, without reloading the policy. |
-| `table replace <table> [<entry>...]` | operator | immediate, not through the pipeline | Make a writable table hold exactly these entries -- the bulk refresh a feeder does. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `table add <table> <entry>...` | operator | tables | immediate, not through the pipeline | Add entries to a writable table, now, without a recompile or a reload: the next packet sees them. |
+| `table del <table> <entry>...` | operator | tables | immediate, not through the pipeline | Remove entries from a writable table, now, named by key (no identity). |
+| `table forget <table> <entry>...` | operator | tables | immediate, not through the pipeline | Delete addresses a table's own rules remembered (`remember ... |
+| `table list [<table>]` | any | tables | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
+| `table reload <table>...` | operator | tables | immediate, not through the pipeline | Re-read a table's source file now and bring the kernel to match it, without reloading the policy. |
+| `table replace <table> [<entry>...]` | operator | tables | immediate, not through the pipeline | Make a writable table hold exactly these entries -- the bulk refresh a feeder does. |
 
 ### test
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `test` | any | works on the candidate | Run the box's tests (`tests/*.pkt` beside the policy) against the policy files as they are on disk: inside `configure`, the candidate. |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `test` | any | policy-edit | works on the candidate | Run the box's tests (`tests/*.pkt` beside the policy) against the policy files as they are on disk: inside `configure`, the candidate. |
 
 ### unban
 
-| Command | Role | Goes through | What it does |
-|---|---|---|---|
-| `unban <address> [<table>]` | operator | immediate, not through the pipeline | Take an address out of a table of the running policy, now: a ban made with `ban`, or one a rule made (`remember ... |
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `unban <address> [<table>]` | operator | tables | immediate, not through the pipeline | Take an address out of a table of the running policy, now: a ban made with `ban`, or one a rule made (`remember ... |
 
 ## The shell's own commands
 
@@ -341,6 +344,21 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--lease-file <path>` | dnsmasq's lease database. |
 | `--device-journal <path>` | Where device arrival history is recorded. |
 | `--pin-path <path>` | BPF map pin directory. |
+
+### Feature switches
+
+Not every box has every command. `/etc/f/features.yaml` ([features.md](features.md)) says which features a box has, and `einheit-f` registers only the commands of the ones that are on: the others are not in `help`, the overview or completion. The **Feature** column above names what each command hangs on. `show features` lists every feature with its state and whether the profile, an override or the default decided it; nothing in the shell changes one.
+
+Typed as `einheit-f <command>`, a command of a feature that is off answers with the feature and the file, and exits 1:
+
+```
+$ einheit-f set dhcp lan 10.9.0.100-10.9.0.200
+error: DHCP is turned off on this box (/etc/f/features.yaml, profile host)
+```
+
+Inside the interactive shell the answer is the shell's own `no matching command`, with the commands the verb does take on this box. A shell that was open when a switch was thrown still lists the command, and running it is refused with the same sentence (`feature_off`).
+
+`check system` and `apply system` hold `system.yaml` to the switches as `f-confd` does (`FT010`, `FT011`), and `show status` and `show system` carry one line when a features file is in force.
 
 ### The system configuration
 

@@ -1,6 +1,7 @@
 /// @file adapter.cc
 /// @brief f firewall CLI adapter — commands and rendering.
 
+#include "adapters/fw/feature_gate.h"
 #include "adapters/fw/help_topics.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/adapter.h"
@@ -14,6 +15,7 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -597,6 +599,14 @@ auto RenderShowStatus(const Response& resp,
           "no — this bundle declares a tracker and none is attached",
           Semantic::Bad);
     }
+  }
+  // Only on a box that has a features document: an appliance with
+  // none has nothing to say here, and a row on every box would be
+  // read past on the one where it matters.
+  if (const auto features = j.value("features", std::string());
+      !features.empty()) {
+    row("features", features + " (`show features`)",
+        j.value("features_ok", true) ? Semantic::Info : Semantic::Bad);
   }
   RenderFormatted(t, renderer);
 }
@@ -2835,6 +2845,11 @@ auto RenderAddressing(const json& j, Renderer& renderer) -> void {
   auto host = a.value("host_owns", "");
   if (!host.empty()) out << "  " << host << ".\n";
   out << "  " << a.value("f_owns", "") << ".\n";
+  // The gate above addressing, when this box has one.
+  if (const auto features = j.value("features", std::string());
+      !features.empty()) {
+    out << "features: " << features << " (`show features`)\n";
+  }
 }
 
 auto RenderShowSystem(const Response& resp, Renderer& renderer)
@@ -3337,7 +3352,9 @@ auto RenderShowInstall(const Response& resp, Renderer& renderer)
   int listed = 0;
   for (const auto& item : items) {
     auto state = item.value("state", "");
-    if (state == "present") continue;
+    // "switched-off": its feature is off on this box
+    // (`show features`), so its absence is not a finding.
+    if (state == "present" || state == "switched-off") continue;
     ++listed;
     Semantic sem = Semantic::Warn;
     if (state == "missing" || state == "wrong-kind" ||
@@ -4181,9 +4198,68 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
 
 // -- Adapter class ---------------------------------------------------
 
+/// The switches as a table, then what to do about them.
+auto RenderShowFeatures(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "FEATURE", Align::Left, Priority::High);
+  AddColumn(t, "STATE", Align::Left, Priority::High);
+  AddColumn(t, "FROM", Align::Left, Priority::High);
+  AddColumn(t, "GATES", Align::Left, Priority::Low);
+  for (const auto& row : j.value("features", json::array())) {
+    const auto state = row.value("state", "");
+    AddRow(t, {Cell{row.value("feature", "")},
+               state == "on" ? Cell{state, Semantic::Good}
+                             : Cell{state, Semantic::Warn},
+               Cell{row.value("origin", "")},
+               Cell{row.value("gates", "")}});
+  }
+  RenderFormatted(t, renderer);
+
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, 78)) out << l << "\n";
+  };
+  for (const auto& e : j.value("errors", json::array())) {
+    say(e.get<std::string>());
+  }
+  if (!j.value("ok", true)) {
+    say("The features document is in error, so every feature is off "
+        "until it is fixed: a switch that exists to keep something "
+        "off does not turn it on because of a typing mistake.");
+  }
+  const auto source = j.value("source", std::string());
+  say(source.empty()
+          ? "No features document: this box is an appliance and "
+            "every feature is on. " + j.value("etc", std::string()) +
+                " would change that."
+          : "Read from " + source + " (profile " +
+                j.value("profile", std::string()) + ").");
+  say("These are not settings of this shell. They are written by "
+      "whoever builds or installs the box, as root, in " +
+      j.value("etc", std::string()) +
+      "; a feature that is off has no commands here, and f-confd "
+      "refuses a system.yaml that configures it.");
+  const auto addressing = j.value("addressing", std::string());
+  if (!addressing.empty()) say(addressing);
+  for (const auto& c : j.value("conflicts", json::array())) {
+    say(c.get<std::string>());
+  }
+  if (!j.value("conflicts", json::array()).empty()) {
+    say("system.yaml configures what is turned off. `apply system` "
+        "is refused until the two agree, and a service among them "
+        "has been stopped.");
+  }
+}
+
 class FwAdapter final : public cli::ProductAdapter {
  public:
   FwAdapter() : schema_(LoadBakedSchema()) {}
+
+  explicit FwAdapter(const ::f::sysconfig::FeatureSet& features)
+      : schema_(LoadBakedSchema()), features_(features) {}
 
   auto Metadata() const -> ProductMetadata override {
     return {
@@ -4213,11 +4289,27 @@ class FwAdapter final : public cli::ProductAdapter {
     return FwHelpGroups();
   }
 
+  /// The commands this box has: every command whose features are on.
+  /// Not registering a command is what hides it everywhere at once.
   auto Commands() const
       -> std::vector<CommandSpec> override {
+    auto all = AllCommands();
+    std::erase_if(all, [this](const CommandSpec& c) {
+      return !Met(NeedOfWire(c.wire_command), features_);
+    });
+    return all;
+  }
+
+  /// Every command f has, whatever this box has turned off.
+  static auto AllCommands() -> std::vector<CommandSpec> {
     // Each command's place in `help` is said in one table
     // (help_topics.cc), not in a hundred Make functions.
     return AnnotateHelp({
+        Show("features", "show_features",
+             "What this box does at all: each feature, on or off, "
+             "and where that was decided. Features are turned off "
+             "in /etc/f/features.yaml by whoever builds or installs "
+             "the box; nothing in this shell changes them."),
         Show("status", "show_status",
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
@@ -4388,6 +4480,8 @@ class FwAdapter final : public cli::ProductAdapter {
     auto& wc = cmd.wire_command;
     if (wc == "show_status") {
       RenderShowStatus(response, renderer);
+    } else if (wc == "show_features") {
+      RenderShowFeatures(response, renderer);
     } else if (wc == "show_interfaces") {
       RenderShowInterfaces(response, renderer);
     } else if (wc == "show_zones") {
@@ -4696,6 +4790,8 @@ class FwAdapter final : public cli::ProductAdapter {
 
  private:
   std::shared_ptr<Schema> schema_;
+  /// What this box does. Default: the appliance, everything on.
+  ::f::sysconfig::FeatureSet features_;
   /// Active-device count, one sample per watch event.
   mutable std::vector<double> active_series_;
 
@@ -6386,6 +6482,37 @@ class FwAdapter final : public cli::ProductAdapter {
 auto NewFwAdapter()
     -> std::unique_ptr<cli::ProductAdapter> {
   return std::make_unique<FwAdapter>();
+}
+
+auto NewFwAdapter(const ::f::sysconfig::FeatureSet& features)
+    -> std::unique_ptr<cli::ProductAdapter> {
+  return std::make_unique<FwAdapter>(features);
+}
+
+auto HiddenCommandAnswer(const ::f::sysconfig::FeatureSet& features,
+                         const std::vector<std::string>& tokens)
+    -> std::optional<std::string> {
+  std::optional<std::string> answer;
+  std::size_t best = 0;
+  for (const auto& spec : FwAdapter::AllCommands()) {
+    const auto why = RefusalFor(spec.wire_command, features);
+    if (!why) continue;
+    std::vector<std::string> words;
+    std::istringstream path(spec.path);
+    for (std::string w; path >> w;) words.push_back(w);
+    if (words.size() > tokens.size() || words.size() <= best) continue;
+    if (!std::equal(words.begin(), words.end(), tokens.begin())) {
+      continue;
+    }
+    // What follows the path has to be something the command would
+    // have taken. `confirm sytem` is a typing mistake for a command
+    // this box has, not the hidden `confirm` with an argument.
+    const auto extra = tokens.size() - words.size();
+    if (extra > spec.args.size() && !spec.variadic) continue;
+    best = words.size();
+    answer = *why;
+  }
+  return answer;
 }
 
 }  // namespace einheit::adapters::fw

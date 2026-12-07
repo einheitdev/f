@@ -36,6 +36,9 @@
 #   requirement  required | optional
 #   required_when  what makes an optional item required
 #   needed_by    the unit or command that stops working without it
+#   features     the feature switches (/etc/f/features.yaml) the item
+#                serves; `verify` does not look for it on a box where
+#                every one of them is off
 #   why          one sentence an operator can act on
 
 version: 1
@@ -586,6 +589,7 @@ components:
     dest: /usr/sbin/dnsmasq
     requirement: optional
     required_when: a dhcp or dns service is bound to a zone
+    features: [dhcp, dns]
     needed_by: f-dnsmasq.service
     provided_by: dnsmasq
     why: >-
@@ -598,6 +602,7 @@ components:
     dest: /usr/sbin/chronyd
     requirement: optional
     required_when: an ntp service is bound to a zone
+    features: [ntp]
     needed_by: f-chrony.service
     provided_by: chrony
     why: >-

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -322,6 +323,25 @@ auto SystemBackend::BaselineDigest() const -> std::string {
   return baseline_digest_;
 }
 
+auto SystemBackend::EnforceFeatures() -> FeatureReport {
+  FeatureReport report;
+  report.features = sc::LoadFeatures(opts_.features);
+  std::optional<sc::SystemConfig> running;
+  if (auto text = ReadWholeFile(opts_.config_path); text) {
+    if (auto parsed = sc::ParseSystemConfigString(*text); parsed) {
+      running = std::move(*parsed);
+    }
+  }
+  if (running) {
+    report.conflicts = sc::CheckFeatures(*running, report.features);
+  } else if (!report.features.Ok()) {
+    report.conflicts = report.features.errors;
+  }
+  report.units = sc::EnforceUnitGates(running ? &*running : nullptr,
+                                      report.features, opts_.unit_ops);
+  return report;
+}
+
 auto SystemBackend::Apply(const cc::Candidate& candidate)
     -> std::expected<cc::CommitId, ApplyFailure> {
   // An empty candidate is the runtime's way of saying "revert to
@@ -374,6 +394,24 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     return std::unexpected(
         Fail(cc::ApplyError::ValidationFailed,
              FormatDiagnostics(validation.diagnostics)));
+  }
+
+  // The feature switches are the gate above the document. A candidate
+  // that configures something this box has turned off is refused
+  // whole, by name, before anything is written: half a document is
+  // not a configuration anybody asked for. The units that may not run
+  // are stopped all the same, judged against the document that IS
+  // running, so that a refusal never leaves a switched-off service
+  // answering while somebody works out what to remove.
+  const auto features = sc::LoadFeatures(opts_.features);
+  if (auto conflicts = sc::CheckFeatures(*parsed, features);
+      !conflicts.empty()) {
+    std::string message = FormatDiagnostics(conflicts);
+    for (const auto& line : EnforceFeatures().units) {
+      message += "; " + line;
+    }
+    return std::unexpected(
+        Fail(cc::ApplyError::ValidationFailed, std::move(message)));
   }
 
   // Derived artifacts first: if one of them refuses, the running
@@ -513,6 +551,13 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
                          opts_.config_path, installed.error())));
   }
 
+  // On to off. The document agrees with the switches, so what is left
+  // to stop is a unit every one of whose features is off. Stopped
+  // here, before the reconcile, so that the line says why: "the model
+  // no longer binds it" would be true and would not be the reason.
+  const auto gated =
+      sc::EnforceUnitGates(&*parsed, features, opts_.unit_ops);
+
   auto activated = opts_.activate(activation);
   if (!activated) {
     // Written but not live. That is a real, distinct state and the
@@ -527,6 +572,10 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   std::string report = std::format(
       "revision {}: {} networkd unit(s) written, {}; {}", digest,
       net->changed.size(), dnsmasq_note, *activated);
+  for (const auto& line : gated) report += "; " + line;
+  if (!features.source.empty()) {
+    report += "; features: " + features.Summary();
+  }
   const auto ownership = sc::DescribeAddressing(*parsed);
   if (!ownership.host_owns.empty()) {
     report += "; " + ownership.host_owns;

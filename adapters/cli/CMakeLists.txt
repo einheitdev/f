@@ -20,6 +20,8 @@ target_link_libraries(einheit_adapter_fw PUBLIC
   # The rule builder, table and zone declarations, and the diff, check
   # and tests of a change: shared with the console.
   einheit_adapter_fw_policy
+  # Which commands exist on this box (the feature switches).
+  einheit_adapter_fw_features
   libf-counters
   libf-rules
   libf-sysconfig

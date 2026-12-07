@@ -213,6 +213,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
+  src/sysconfig/features.cc
   src/sysconfig/ipv6.cc
   src/sysconfig/model.cc
   src/sysconfig/net.cc

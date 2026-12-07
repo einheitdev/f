@@ -44,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include "f/sysconfig/features.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/service_status.h"
 
@@ -255,6 +256,25 @@ auto ObserveServiceStates(const SystemConfig& cfg,
 auto ReconcileServices(const SystemConfig& cfg,
                        const ReconcileOptions& opts)
     -> ReconcileReport;
+
+/// Stop and disable every service unit that may not run on this box
+/// (`GateUnit`), and say so.
+///
+/// This is the on-to-off half of a feature switch. A unit that was
+/// serving when its feature was turned off is not left serving until
+/// somebody cleans system.yaml: f-confd runs this when it starts and
+/// on every apply, including one it refuses. It never starts
+/// anything, and it never touches a unit that may run.
+///
+/// @param cfg The running system.yaml, or null when it cannot be read.
+/// @param features The resolved feature set.
+/// @param ops How to ask and tell systemd. With no `observe` nothing
+///     is done and nothing is reported.
+/// @returns One line per unit that was stopped, or that should have
+///     been and could not be.
+auto EnforceUnitGates(const SystemConfig* cfg,
+                      const FeatureSet& features, const SystemdOps& ops)
+    -> std::vector<std::string>;
 
 }  // namespace f::sysconfig
 

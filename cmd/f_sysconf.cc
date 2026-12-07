@@ -13,10 +13,15 @@
 ///                                   implies, `wanted`/`unwanted`
 ///   f-sysconf status                artifacts vs the model (drift)
 ///   f-sysconf apply                 generate -> validate -> install
+///   f-sysconf features              the feature switches, and what
+///                                   system.yaml configures that is off
+///   f-sysconf gate <unit>           exit 0 when the unit may run on
+///                                   this box (a unit's ExecCondition)
 
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +29,7 @@
 
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
+#include "f/sysconfig/features.h"
 #include "f/sysconfig/service_units.h"
 #include "f/sysconfig/ipv6.h"
 #include "f/sysconfig/model.h"
@@ -90,7 +96,6 @@ using f::sysconfig::ServiceStateName;
 using f::sysconfig::Severity;
 using f::sysconfig::SysctlOptions;
 using f::sysconfig::SystemConfig;
-using f::sysconfig::Validate;
 
 auto PrintDiagnostics(const std::vector<Diagnostic>& diags) -> void {
   for (const auto& d : diags) {
@@ -98,7 +103,12 @@ auto PrintDiagnostics(const std::vector<Diagnostic>& diags) -> void {
   }
 }
 
-/// Load and validate. Returns nullopt after printing why not.
+/// Where the feature switches are read from. Set once from argv,
+/// before anything loads a document.
+f::sysconfig::FeaturePaths g_feature_paths;
+
+/// Load and validate, against the model's rules and the feature
+/// switches both. Returns nullopt after printing why not.
 auto Load(const std::string& path, bool require_valid)
     -> std::optional<SystemConfig> {
   auto parsed = ParseSystemConfigFile(path);
@@ -106,7 +116,8 @@ auto Load(const std::string& path, bool require_valid)
     PrintDiagnostics(parsed.error().diagnostics);
     return std::nullopt;
   }
-  auto result = Validate(*parsed);
+  auto result = f::sysconfig::ValidateOnBox(
+      *parsed, f::sysconfig::LoadFeatures(g_feature_paths));
   PrintDiagnostics(result.diagnostics);
   if (require_valid && result.HasErrors()) {
     std::cerr << std::format("refused: {} error(s) in {}\n",
@@ -296,6 +307,11 @@ auto main(int argc, char** argv) -> int {
   std::string config_path = "/etc/f/system.yaml";
   app.add_option("-c,--config", config_path,
                  "System configuration file");
+  app.add_option("--features", g_feature_paths.etc,
+                 "This box's feature switches");
+  app.add_option("--packaged-features", g_feature_paths.packaged,
+                 "The feature switches the image or package ships, "
+                 "read when --features does not exist");
 
   DnsmasqOptions dnsmasq_opts;
   NetworkdOptions networkd_opts;
@@ -365,7 +381,71 @@ auto main(int argc, char** argv) -> int {
   apply->add_flag("--force", force,
                   "Overwrite artifacts that were edited by hand");
 
+  auto* features_cmd = app.add_subcommand(
+      "features", "The feature switches, and what system.yaml "
+                  "configures that is off");
+  bool porcelain = false;
+  features_cmd->add_flag("--porcelain", porcelain,
+                         "One `<feature> <on|off> <origin>` line per "
+                         "feature and nothing else, for scripts");
+  auto* gate = app.add_subcommand(
+      "gate", "Exit 0 when a service unit may run on this box");
+  std::string gate_unit;
+  gate->add_option("unit", gate_unit, "e.g. f-dnsmasq.service")
+      ->required();
+
   CLI11_PARSE(app, argc, argv);
+
+  if (*features_cmd) {
+    const auto set = f::sysconfig::LoadFeatures(g_feature_paths);
+    for (const auto& row : f::sysconfig::FeatureTable()) {
+      const auto state = set.State(row.id);
+      if (porcelain) {
+        std::cout << std::format(
+            "{} {} {}\n", row.key, state.on ? "on" : "off",
+            f::sysconfig::FeatureOriginName(state.origin));
+      } else {
+        std::cout << std::format(
+            "  {:<15} {:<4} {:<9} {}\n", row.key,
+            state.on ? "on" : "off",
+            f::sysconfig::FeatureOriginName(state.origin), row.gates);
+      }
+    }
+    if (!porcelain) std::cout << set.Summary() << "\n";
+    PrintDiagnostics(set.errors);
+    if (!set.Ok()) return 1;
+    // A system.yaml that is not there or does not parse is not this
+    // command's finding; `check` says that.
+    auto parsed = ParseSystemConfigFile(config_path);
+    if (!parsed) return 0;
+    const auto conflicts = f::sysconfig::CheckFeatures(*parsed, set);
+    PrintDiagnostics(conflicts);
+    if (!conflicts.empty()) {
+      std::cerr << std::format(
+          "{} configures what is turned off: every apply is refused "
+          "until the two agree\n",
+          config_path);
+      return 7;
+    }
+    return 0;
+  }
+
+  if (*gate) {
+    // A unit's ExecCondition. 0 lets it start; 1 makes systemd skip
+    // it without calling that a failure. The answer has to be right
+    // with no system.yaml at all, so that is not an error here.
+    const auto set = f::sysconfig::LoadFeatures(g_feature_paths);
+    std::optional<SystemConfig> cfg;
+    if (auto parsed = ParseSystemConfigFile(config_path); parsed) {
+      cfg = std::move(*parsed);
+    }
+    const auto verdict =
+        f::sysconfig::GateUnit(gate_unit, cfg ? &*cfg : nullptr, set);
+    if (verdict.allowed) return 0;
+    std::cerr << std::format("{} does not start: {}\n", gate_unit,
+                             verdict.reason);
+    return 1;
+  }
 
   if (*check) {
     auto cfg = Load(config_path, true);
@@ -484,7 +564,16 @@ auto main(int argc, char** argv) -> int {
     // a blank row.
     std::cout << "services:\n";
     bool service_fault = false;
+    const auto feature_set =
+        f::sysconfig::LoadFeatures(g_feature_paths);
     for (const auto& s : QueryServices(*cfg)) {
+      // Not a service of this box when every feature it serves is
+      // off: no row, and no fault for its not being installed.
+      if (!f::sysconfig::UnitFeatures(s.unit).empty() &&
+          !f::sysconfig::GateUnit(s.unit, nullptr, feature_set)
+               .allowed) {
+        continue;
+      }
       std::string ifaces;
       for (const auto& n : s.interfaces) {
         if (!ifaces.empty()) ifaces += ",";

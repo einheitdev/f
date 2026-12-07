@@ -3,6 +3,7 @@
 
 #include "adapters/fw/reference.h"
 
+#include "adapters/fw/feature_gate.h"
 #include "adapters/fw/help_topics.h"
 #include "einheit/cli/help.h"
 
@@ -183,6 +184,16 @@ auto RenderCliReference(std::vector<CommandSpec> product,
          "the command relates to the change pipeline (candidate, "
          "check, test, apply with a confirm window, confirm or "
          "revert), which the notes below describe.\n\n";
+  out += "**Feature** is the feature switch a command hangs on "
+         "([features.md](features.md)). This page lists every "
+         "command f has; a box registers only those whose features "
+         "are on, so on a host firewall or a Kubernetes node `help`, "
+         "completion and the overview show fewer, and typing one of "
+         "the others answers with the feature that is off. `a + b` "
+         "needs both, `a / b` needs either, `any system` is any "
+         "feature that lives in `system.yaml`, and `-` is always "
+         "there. `einheit-f show features` says what this box "
+         "has.\n\n";
   out += std::format("{} commands, and {} of the shell's own.\n\n",
                      product.size(), framework.size());
 
@@ -208,12 +219,15 @@ auto RenderCliReference(std::vector<CommandSpec> product,
     if (Verb(c.path) != verb) {
       verb = Verb(c.path);
       out += std::format("\n### {}\n\n", verb);
-      out += "| Command | Role | Goes through | What it does |\n";
-      out += "|---|---|---|---|\n";
+      out += "| Command | Role | Feature | Goes through | What it "
+             "does |\n";
+      out += "|---|---|---|---|---|\n";
     }
-    out += std::format("| `{}` | {} | {} | {} |\n", Cell(Usage(c)),
-                       RoleWord(c.role), Cell(PipelineOf(c)),
-                       FirstSentence(c.help));
+    const auto feature = FeatureLabel(c.wire_command);
+    out += std::format("| `{}` | {} | {} | {} | {} |\n",
+                       Cell(Usage(c)), RoleWord(c.role),
+                       feature.empty() ? "-" : feature,
+                       Cell(PipelineOf(c)), FirstSentence(c.help));
   }
 
   out += "\n## The shell's own commands\n\n";

@@ -20,6 +20,23 @@ target_include_directories(einheit_adapter_fw_policy PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# What the feature switches (`f/sysconfig/features.h`) mean for the two
+# clients: which CLI commands and which console surfaces exist on this
+# box. Its own library because it needs nothing of the policy and the
+# console's views link it without the CLI.
+add_library(einheit_adapter_fw_features STATIC
+  src/feature_gate.cc
+)
+
+target_include_directories(einheit_adapter_fw_features PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(einheit_adapter_fw_features PUBLIC
+  libf-sysconfig
+  nlohmann_json::nlohmann_json
+)
+
 target_link_libraries(einheit_adapter_fw_policy PUBLIC
   libf-policy
   libf-sha256

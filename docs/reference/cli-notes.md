@@ -36,6 +36,21 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--device-journal <path>` | Where device arrival history is recorded. |
 | `--pin-path <path>` | BPF map pin directory. |
 
+### Feature switches
+
+Not every box has every command. `/etc/f/features.yaml` ([features.md](features.md)) says which features a box has, and `einheit-f` registers only the commands of the ones that are on: the others are not in `help`, the overview or completion. The **Feature** column above names what each command hangs on. `show features` lists every feature with its state and whether the profile, an override or the default decided it; nothing in the shell changes one.
+
+Typed as `einheit-f <command>`, a command of a feature that is off answers with the feature and the file, and exits 1:
+
+```
+$ einheit-f set dhcp lan 10.9.0.100-10.9.0.200
+error: DHCP is turned off on this box (/etc/f/features.yaml, profile host)
+```
+
+Inside the interactive shell the answer is the shell's own `no matching command`, with the commands the verb does take on this box. A shell that was open when a switch was thrown still lists the command, and running it is refused with the same sentence (`feature_off`).
+
+`check system` and `apply system` hold `system.yaml` to the switches as `f-confd` does (`FT010`, `FT011`), and `show status` and `show system` carry one line when a features file is in force.
+
 ### The system configuration
 
 `/etc/f/system.yaml`. Every `set` and `no` verb for it edits that file in place (comments, ordering and formatting preserved). Outside `configure` the edit is applied at once through `f-confd` with a confirm window; inside, it is staged with the session's other edits. Without `f-confd` there is no window and no revision, and the reply says so.
