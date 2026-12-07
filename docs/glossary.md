@@ -58,7 +58,7 @@ The words f's documentation uses, in plain terms. Each entry says where to read 
 
 <a id="firewallpolicy"></a>**FirewallPolicy.** f's resource whose body is an FWL program with its own `.pkt` tests: bans, rate limits, blocklists. A version that fails its tests is never enforced. See [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl).
 
-<a id="loadbalancerpool"></a>**LoadBalancerPool.** f's resource that holds the addresses f gives to Services of type LoadBalancer and announces from one node by ARP and neighbour discovery, in place of MetalLB (on master, not released). See [loadbalancer.md](loadbalancer.md#fs-own-addresses-loadbalancerpool).
+<a id="loadbalancerpool"></a>**LoadBalancerPool.** f's resource that holds the addresses f gives to Services of type LoadBalancer and announces from one node by ARP and neighbour discovery, in place of MetalLB (*since 0.16*). See [loadbalancer.md](loadbalancer.md#fs-own-addresses-loadbalancerpool).
 
 <a id="f-cni-config"></a>**f-cni-config.** The ConfigMap in `kube-system` that holds f's settings. Every key is in [kubernetes.md](kubernetes.md#settings-f-cni-config).
 

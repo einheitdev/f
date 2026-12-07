@@ -1,6 +1,6 @@
 # Ingress controllers and Gateways on f
 
-f is not an HTTP proxy and does not become one. It reads no Host header, terminates no TLS and has no Ingress controller or Gateway API implementation of its own. HTTP routing is the work of a proxy that runs in pods; f is the network under it and the firewall in front of it. This page is how that fits together with the two proxies it was verified with: **ingress-nginx** (the `Ingress` API) and **Envoy Gateway** (the Gateway API). On master, not released; [Verified](#verified) has the versions, the date and what was checked.
+f is not an HTTP proxy and does not become one. It reads no Host header, terminates no TLS and has no Ingress controller or Gateway API implementation of its own. HTTP routing is the work of a proxy that runs in pods; f is the network under it and the firewall in front of it. This page is how that fits together with the two proxies it was verified with: **ingress-nginx** (the `Ingress` API) and **Envoy Gateway** (the Gateway API). *Since 0.16*; [Verified](#verified) has the versions, the date and what was checked.
 
 | | who does it |
 |---|---|
