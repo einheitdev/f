@@ -3417,8 +3417,9 @@ class FLocalTransport final
                             "has {}",
                             EditorList(choice.installed)),
           choice.installed.empty()
-              ? "`set rule` and `set forward` compose a policy without "
-                "an editor; otherwise install one"
+              ? "install one, for example `apt install nano`, then run "
+                "`edit` again; `set rule` and `set forward` change the "
+                "policy without an editor"
               : std::format("`set editor {}` picks one",
                             choice.installed.front())});
     }
