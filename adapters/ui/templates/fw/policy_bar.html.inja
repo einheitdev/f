@@ -5,8 +5,11 @@
   </div>
   <span class="c-note" id="candidate-note">{% if candidate.dirty %}candidate: {{ candidate.edit_count }} edit{% if candidate.edit_count != 1 %}s{% endif %}, not applied{% else %}{{ file }} as it is loaded{% endif %}{% if candidate.stale %} &#183; the policy changed underneath{% endif %}</span>
   <span class="c-toolbar-right">
+{% if view == "rules" %}{% if may_change %}{% if length(zones) > 0 %}
+    <button type="button" class="c-btn" id="rule-add" data-rule-add title="Add a rule to this zone (n)"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button>
+{% endif %}{% endif %}{% endif %}
 {% if may_change and candidate.exists %}
-    <button type="button" class="c-btn" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger">Discard</button>
+    <button type="button" class="c-btn" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard</button>
 {% endif %}
 {% if candidate.dirty %}
     <a class="c-btn c-btn-solid" id="review-link" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review change</a>
