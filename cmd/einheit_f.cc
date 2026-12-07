@@ -16,6 +16,7 @@
 #include "einheit/cli/auth.h"
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/globals.h"
+#include "einheit/cli/help.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/terminal_caps.h"
 #include "einheit/cli/render/theme.h"
@@ -68,13 +69,22 @@ auto main(int argc, char** argv) -> int {
   auto adapter = einheit::adapters::fw::NewFwAdapter();
   einheit::cli::CommandTree tree;
   BuildTree(tree, *adapter);
+  //
+  // It is the screen `help` prints, not the index of all of them:
+  // the index is a hundred and forty lines, and it buried the options
+  // this is asked for as often as it is asked for the commands.
+  // As it is laid out: CLI11 would reflow the columns into a
+  // paragraph, which it did to the index before this.
+  app.get_formatter()->enable_footer_formatting(false);
   app.footer(
-      "Commands:\n" + einheit::cli::FormatHelpIndex(tree) +
+      "Commands:\n\n" +
+      einheit::cli::help::PlainText(einheit::cli::help::Overview(
+          tree, adapter->HelpGroups(), einheit::cli::help::Layout{})) +
       "\n"
       "Run `einheit-f <command>` for one answer, or `einheit-f` with "
-      "no command\nfor a shell with completion and history. In the "
-      "shell, `help <command>`\nand `explain <command>` say what a "
-      "command takes and what it needs.\n");
+      "no command\nfor a shell with completion and history. "
+      "`einheit-f help <word>` and\n`einheit-f help all` work from "
+      "here too.\n");
 
   std::string color = "auto";
   std::string format = "table";
