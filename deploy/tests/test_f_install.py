@@ -309,7 +309,7 @@ def test_staged_trees_are_not_empty(tmp_path, manifest):
   root = tmp_path / "root"
   f_install.stage(manifest, build, REPO, root, with_fwl=False)
   assert (root / "usr/share/einheit-ui/templates/fw"
-          "/dashboard.html.inja").exists()
+          "/overview.html.inja").exists()
   for entry in (root / "usr/share/einheit-ui/assets").iterdir():
     del entry
     break
