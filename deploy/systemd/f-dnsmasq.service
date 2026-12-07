@@ -24,6 +24,14 @@ StartLimitBurst=5
 [Service]
 Type=simple
 
+# The feature switches (/etc/f/features.yaml, `einheit-f show
+# features`). When this unit's feature is off on this box, or
+# system.yaml still configures a half of it that is off, the condition
+# exits 1 and systemd skips the start without calling it a failure:
+# off means the server is not running, whoever asks for it and
+# whenever. f-confd stops a running one for the same reason.
+ExecCondition=/usr/bin/f-sysconf gate f-dnsmasq.service
+
 # Validate before binding anything. dnsmasq's own check is the
 # authority on its own syntax; a config that does not pass here never
 # gets as far as replacing a working one.
