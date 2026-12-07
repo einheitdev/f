@@ -6241,13 +6241,18 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Where this box learns the time. With no upstream named "
              "it learns it from nowhere, which `show time` reports as "
              "untrusted rather than showing a clock that merely looks "
-             "plausible.";
+             "plausible.\n\n"
+             "The word `serve` makes the box answer NTP for the zone "
+             "as well: `set ntp lan serve 0.pool.ntp.org`. It has to "
+             "be typed, and a `set ntp` without it says the box does "
+             "not serve.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone the service belongs to",
          .required = true},
         {.name = "upstream",
-         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org",
+         .help = "Time sources, e.g. 0.pool.ntp.org 1.pool.ntp.org, "
+                 "and the word serve to answer NTP for the zone",
          .required = false},
     };
     c.variadic = true;

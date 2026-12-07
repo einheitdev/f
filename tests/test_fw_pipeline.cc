@@ -1328,4 +1328,31 @@ TEST_F(Pipeline, WatchingDropsDeliversWhatIsHeldThenOnlyWhatIsNew) {
   EXPECT_EQ(seen.size(), 2u);
 }
 
+TEST_F(Pipeline, ServingTimeIsAWordThatHasToBeTyped) {
+  StartConfd();
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto plain = Ask(tx, "ada", "ntp_set", {"bench", "0.pool.ntp.org"});
+  ASSERT_TRUE(Ok(plain)) << Why(plain);
+  EXPECT_FALSE(Body(plain).value("serve", true));
+  auto diff = Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+                  .get<std::string>();
+  EXPECT_NE(diff.find("0.pool.ntp.org"), std::string::npos) << diff;
+  EXPECT_EQ(diff.find("serve: true"), std::string::npos) << diff;
+  // A server needs an address to answer from (SC043), so the port
+  // gets one in the same candidate.
+  ASSERT_TRUE(
+      Ok(Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"})));
+  const auto serve =
+      Ask(tx, "ada", "ntp_set", {"bench", "serve", "0.pool.ntp.org"});
+  ASSERT_TRUE(Ok(serve)) << Why(serve);
+  ASSERT_TRUE(Body(serve).value("staged", false)) << Body(serve).dump();
+  EXPECT_TRUE(Body(serve).value("serve", false));
+  diff = Body(Ask(tx, "ada", "show_diff_system"))["diff"]
+             .get<std::string>();
+  EXPECT_NE(diff.find("serve: true"), std::string::npos) << diff;
+  // The word is not taken for an upstream.
+  EXPECT_EQ(diff.find("- serve"), std::string::npos) << diff;
+}
+
 }  // namespace

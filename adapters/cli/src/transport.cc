@@ -6067,16 +6067,23 @@ class FLocalTransport final
   auto HandleNtpSet(const proto::Request& req) -> proto::Response {
     if (req.args.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set ntp <zone> [<upstream> ...]");
+          "Usage: set ntp <zone> [serve] [<upstream> ...]");
     }
     const auto& zone = req.args[0];
-    std::vector<std::string> upstreams(req.args.begin() + 1,
-                                       req.args.end());
     // Serving is opt-in, the same way DHCP is: a time server that
     // appeared because someone named an upstream would be answering
-    // a zone nobody pointed it at. `set ntp <zone> serve ...` is not
-    // a shape this takes -- turn it on deliberately or not at all.
-    const bool serve = false;
+    // a zone nobody pointed it at. So it is a word that has to be
+    // typed, `set ntp <zone> serve [<upstream> ...]`, and a `set ntp`
+    // without it says the box does not serve.
+    bool serve = false;
+    std::vector<std::string> upstreams;
+    for (std::size_t i = 1; i < req.args.size(); ++i) {
+      if (req.args[i] == "serve") {
+        serve = true;
+      } else {
+        upstreams.push_back(req.args[i]);
+      }
+    }
     auto edited = sc::SetNtp(SystemDocument(), zone,
                              upstreams, serve);
     if (!edited) {
@@ -6089,8 +6096,10 @@ class FLocalTransport final
     }
     json j = {
         {"zone", zone},
-        {"action", "learn the time"},
+        {"action", serve ? "learn the time, and serve it to the zone"
+                         : "learn the time"},
         {"value", list.empty() ? "nowhere" : list},
+        {"serve", serve},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
