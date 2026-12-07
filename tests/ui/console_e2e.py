@@ -341,13 +341,23 @@ class Browser:
     return r["result"].get("value")
 
   def wait(self, expression, what, seconds=10):
-    """Wait until a JavaScript expression is truthy."""
+    """Wait until a JavaScript expression is truthy.
+
+    Between two pages a browser has, for a moment, a document with
+    nothing in it: an expression that cannot be evaluated then is not
+    true yet. If it still cannot be when the time is up, that is said.
+    """
     end = time.time() + seconds
+    last = ""
     while time.time() < end:
-      if self.js(expression):
-        return
+      try:
+        if self.js(expression):
+          return
+        last = ""
+      except RuntimeError as e:
+        last = f" ({bounded.bounded_text(str(e), 300)})"
       self.pump(0.15)
-    raise AssertionError(f"timed out waiting for {what}")
+    raise AssertionError(f"timed out waiting for {what}{last}")
 
   def goto(self, url, ready=True):
     """Navigate, and wait for the console to have wired itself up."""
@@ -494,11 +504,17 @@ class Firefox:
 
   def wait(self, expression, what, seconds=15):
     end = time.time() + seconds
+    last = ""
     while time.time() < end:
-      if self.js(expression):
-        return
+      try:
+        if self.js(expression):
+          return
+        last = ""
+      except RuntimeError as e:
+        # A page between two documents: see Browser.wait.
+        last = f" ({bounded.bounded_text(str(e), 300)})"
       time.sleep(0.15)
-    raise AssertionError(f"timed out waiting for {what}")
+    raise AssertionError(f"timed out waiting for {what}{last}")
 
   def goto(self, url, ready=True):
     self.call("browsingContext.navigate", context=self._ctx, url=url,
