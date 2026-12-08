@@ -407,6 +407,22 @@ TEST(GateUnit, HalfAUnitOffStopsItOnlyWhileTheDocumentStillAsks) {
   EXPECT_TRUE(sc::GateUnit("f-dnsmasq.service", &clean, set).allowed);
 }
 
+TEST(GateUnit, UpdatesAreTheAppliancesAlone) {
+  // The appliance updates itself; a host or a Kubernetes node is
+  // updated by its own apt, and f-update.service skips its start.
+  const auto appliance = sc::ParseFeatures("profile: appliance\n", kSource);
+  EXPECT_TRUE(sc::GateUnit("f-update.service", nullptr, appliance).allowed);
+  for (const char* profile : {"host", "kubernetes"}) {
+    const auto set = sc::ParseFeatures(
+        std::string("profile: ") + profile + "\n", kSource);
+    const auto gate = sc::GateUnit("f-update.service", nullptr, set);
+    EXPECT_FALSE(gate.allowed) << profile;
+    EXPECT_NE(gate.reason.find("updates"), std::string::npos) << profile;
+  }
+  const auto none = sc::LoadFeatures({"/nonexistent/a", "/nonexistent/b"});
+  EXPECT_TRUE(none.Enabled(sc::Feature::kUpdates));
+}
+
 TEST(GateUnit, ADocumentInErrorAllowsNoFeatureUnit) {
   const auto set = sc::ParseFeatures("dhcp: off\n", kSource);
   EXPECT_FALSE(sc::GateUnit("f-chrony.service", nullptr, set).allowed);

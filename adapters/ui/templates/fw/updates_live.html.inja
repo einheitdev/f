@@ -1,0 +1,124 @@
+{# What moves on Settings, Updates. The first element says whether to
+   go on asking (updates.js). #}
+<span id="upd-state" data-phase="{{ phase }}" data-live="{% if live %}true{% else %}false{% endif %}" hidden></span>
+{% if not feature %}
+<div class="c-banner c-banner-box" id="upd-off" data-readonly>{{ feature_off }}</div>
+{% endif %}
+{% if confd_error != "" %}
+<div class="c-banner c-banner-box" id="upd-confd" data-state="warn">f-confd is not answering ({{ confd_error }}). What is shown is f-update's own record; nothing can be asked until f-confd is back.</div>
+{% endif %}
+{% if config_error != "" %}
+<div class="c-banner c-banner-box" data-state="bad">{{ config_error }}</div>
+{% endif %}
+{% if has_pending %}
+<div class="c-banner c-banner-box" id="upd-confirm" data-state="warn"><span class="c-banner-text"><span class="c-mono" id="upd-left" data-countdown="{{ pending.deadline_s }}">{{ pending.left }}</span> left to confirm {{ pending.to }}. Without it, {{ pending.from }} comes back.</span></div>
+{% endif %}
+{% if has_last and not busy and not has_pending %}
+<div class="c-banner c-banner-box" id="upd-last" data-state="{{ last.state }}" data-outcome="{{ last.outcome }}"><span class="c-word" data-state="{{ last.state }}">{{ last.outcome }}</span> {{ last.verb }}{% if last.by != "" %} by {{ last.by }}{% endif %}, <time data-ts="{{ last.at_s }}">{{ last.at_s }}</time>: {{ last.message }}</div>
+{% endif %}
+{% if busy or has_pending %}
+<div class="c-row">
+  <section class="c-panel" aria-label="Progress" id="upd-progress">
+    <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>{% if rolling_back %}Rolling back{% else if has_pending %}Waiting for you{% else if applying %}Update{% else %}{{ phase }}{% endif %}</span><span class="c-panel-tools" id="upd-step">{{ step }}</span></div>
+    <div class="c-panel-body c-pad">
+{% if applying %}
+{% include "fw/steps" %}
+{% if has_pending %}
+      <p class="c-hint" id="upd-pending-words">{{ pending.to }} is installed and the box passed its check. Confirm keeps it; Roll back, or no confirm in time, puts {{ pending.from }} and /etc/f back.</p>
+{% if may_change %}
+      <div class="c-form-actions" data-post-scope>
+        <button type="button" class="c-btn c-btn-solid c-btn-amber" id="upd-confirm-btn" data-post="/settings/updates/confirm" data-stay><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
+        <button type="button" class="c-btn" id="upd-rollback-btn" data-post="/settings/updates/rollback" data-stay data-confirm="Go back to {{ pending.from }} now?" data-confirm-effect="The old version is installed again and /etc/f is put back as it was before the update. The firewall is off the ports for a few seconds while fd restarts." data-confirm-ok="Roll back" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Roll back</button>
+        <div class="c-form-error" data-error hidden></div>
+      </div>
+{% endif %}
+{% endif %}
+{% else %}
+      <p class="c-hint" id="upd-busy">{{ phase }}{% if step != "" %}: {{ step }}{% endif %}</p>
+{% endif %}
+{% if not has_pending %}
+      <p class="c-hint">The console restarts during the install and this page waits for it. fd restarts too: for a few seconds the firewall is off the ports and the box does not forward.</p>
+{% endif %}
+    </div>
+  </section>
+</div>
+{% endif %}
+<div class="c-row">
+  <section class="c-panel c-f5" aria-label="This box" id="upd-box">
+    <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#system"/></svg><span>This box</span><button type="button" class="c-info" popovertarget="about-upd" aria-label="About updates" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-upd" popover><p>f updates from its own APT repository, signed with one key that the source is pinned to. Debian's own packages are not touched here.</p><p>An install backs up /etc/f, installs, restarts what runs the old version and checks the box. If the check fails, or nobody confirms within the window, the old version and /etc/f come back by themselves. The same from the CLI: <code>einheit-f update check</code>, <code>update apply</code>, <code>update confirm</code>.</p></span></div>
+    <div class="c-panel-body c-pad">
+      <dl class="c-kvs c-kvs-wide">
+        <div class="c-kv"><dt>Installed</dt><dd class="c-mono" id="upd-version">{% if installed != "" %}{{ installed }}{% else %}not installed as a package{% endif %}</dd></div>
+        <div class="c-kv"><dt>Channel</dt><dd>{% if may_change and not busy and not has_pending %}<span class="c-seg" data-choice="channel" id="upd-channel" data-chosen="{{ channel }}" role="group" aria-label="Channel" style="white-space: nowrap">{% for c in channels %}<button type="button" data-value="{{ c.value }}" aria-pressed="{% if c.on %}true{% else %}false{% endif %}">{{ c.label }}</button>{% endfor %}</span>{% else %}<span id="upd-channel-word">{{ channel }}</span>{% endif %}</dd></div>
+        <div class="c-kv"><dt>Last check</dt><dd id="upd-checked">{% if checked %}{% if check_ok %}<span class="c-word" data-state="good">ok</span>{% else %}<span class="c-word" data-state="bad">failed</span>{% endif %} <time data-ts="{{ check_s }}">{{ check_s }}</time>{% if not check_ok %}: {{ check_error }}{% endif %}{% else %}never{% endif %}</dd></div>
+        <div class="c-kv"><dt>Source</dt><dd class="c-mono c-wrap">{{ repository }}</dd></div>
+        <div class="c-kv"><dt>Key</dt><dd>{% if key_present %}<span class="c-word" data-state="good">pinned</span> <span class="c-mono" title="{{ key }}">{{ key_name }}</span>{% else %}<span class="c-word" data-state="bad">missing</span> this build carries no repository key{% endif %}</dd></div>
+      </dl>
+{% if may_change %}
+      <div class="c-form-actions">
+        <button type="button" class="c-btn" id="upd-check" data-post="/settings/updates/check" data-stay{% if busy or has_pending or not key_present %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg>Check</button>
+        <div class="c-form-error" data-error hidden></div>
+      </div>
+{% endif %}
+    </div>
+  </section>
+  <section class="c-panel c-f7" aria-label="Available" id="upd-available" data-post-scope>
+    <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg><span>Available</span>{% if has_available %}<span class="c-panel-tools c-mono" id="upd-new">{{ available.version }}{% if available.size != "" %} &#183; {{ available.size }}{% endif %}</span>{% endif %}</div>
+    <div class="c-panel-body c-pad">
+{% if has_available %}
+{% if available.changes != "" %}
+      <pre class="c-pre c-wrap" id="upd-changes">{{ available.changes }}</pre>
+{% else %}
+      <p class="c-hint" id="upd-changes-none">The repository says nothing about what {{ available.version }} changes. Download it to read its changelog.</p>
+{% endif %}
+{% if may_change and not has_pending %}
+      <form class="c-form" id="upd-apply-form" autocomplete="off" onsubmit="return false">
+        <input type="hidden" name="version" value="{{ available.version }}">
+        <div class="c-fields">
+          <label class="c-fld" for="upd-window" style="flex: 0 1 14rem"><span>Confirm within<small class="c-fld-q">minutes, 2 to 60</small></span>
+            <input id="upd-window" name="window" data-w="int" data-w-min="2" data-w-max="60" value="{{ window_min }}" required></label>
+        </div>
+        <div class="c-form-actions">
+          <button type="button" class="c-btn" id="upd-download" data-post="/settings/updates/download" data-stay{% if busy or available.downloaded %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg>{% if available.downloaded %}Downloaded{% else %}Download{% endif %}</button>
+          <button type="button" class="c-btn c-btn-solid" id="upd-install" data-post="/settings/updates/apply" data-stay{% if busy %} disabled{% endif %} data-confirm="Install {{ available.version }}?" data-confirm-effect="/etc/f is backed up, the new version is installed and what runs the old one restarts: the console, f-confd and fd. For a few seconds the firewall is off the ports and the box does not forward. Then the box is checked, and it goes back by itself unless you confirm in time." data-confirm-ok="Install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Install</button>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </form>
+{% endif %}
+{% else %}
+      <p class="c-hint" id="upd-none">{% if checked and check_ok %}Nothing newer than {{ installed }} in {{ channel }}.{% else if checked %}The last check failed.{% else %}Not checked yet.{% endif %}</p>
+{% endif %}
+    </div>
+  </section>
+</div>
+<div class="c-row">
+  <section class="c-panel c-f7" aria-label="History" id="upd-history">
+    <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>History</span></div>
+    <div class="c-panel-body">
+{% if length(history) == 0 %}
+      <div class="c-empty"><p>Nothing yet.</p></div>
+{% else %}
+      <ul class="c-list c-list-bleed">
+{% for h in history %}
+        <li data-outcome="{{ h.outcome }}"><span><span class="c-word" data-state="{{ h.state }}">{{ h.outcome }}</span> {{ h.verb }}: {{ h.message }}</span><span class="c-sub">{% if h.by != "" %}{{ h.by }} &#183; {% endif %}<time data-ts="{{ h.at_s }}">{{ h.at_s }}</time></span></li>
+{% endfor %}
+      </ul>
+{% endif %}
+    </div>
+  </section>
+  <section class="c-panel c-f5" aria-label="Debian security updates" id="upd-security">
+    <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><span>Debian security</span><button type="button" class="c-info" popovertarget="about-sec" aria-label="About Debian's security updates" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-sec" popover><p>Debian's own packages (the kernel, OpenSSL, systemd) are updated by Debian's tools, not here. This says whether unattended-upgrades installs Debian's security updates on this box, and how many were waiting at the last check.</p><p>f's own packages are held and kept out of unattended-upgrades: f changes only when an admin installs it here.</p></span></div>
+    <div class="c-panel-body c-pad">
+{% if security.shown %}
+      <dl class="c-kvs c-kvs-wide">
+        <div class="c-kv"><dt>Automatic</dt><dd id="upd-sec-auto"><span class="c-word" data-state="{{ security.state }}">{% if security.automatic %}on{% else %}off{% endif %}</span> {{ security.words }}</dd></div>
+        <div class="c-kv"><dt>Waiting</dt><dd id="upd-sec-pending">{{ security.pending }}</dd></div>
+        <div class="c-kv"><dt>Last run</dt><dd>{% if security.last_run != "" %}{{ security.last_run }}{% else %}never{% endif %}</dd></div>
+        <div class="c-kv"><dt>f excluded</dt><dd>{% if security.f_excluded %}yes, held{% else %}no{% endif %}</dd></div>
+      </dl>
+{% else %}
+      <p class="c-hint">Known after the first check.</p>
+{% endif %}
+    </div>
+  </section>
+</div>

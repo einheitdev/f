@@ -66,6 +66,12 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "whose policy admits its port and that no zone leaves through); "
      "off, it is on loopback only",
      true, false, false},
+    {Feature::kUpdates, "updates", "updates",
+     "f updating itself from its APT repository when an admin asks "
+     "(`update check`, `update apply`, Settings, Updates), with a "
+     "confirm window and the way back; f-update.service. Off, the "
+     "system's own apt updates f",
+     true, false, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -469,6 +475,7 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
     return {Feature::kDhcp, Feature::kDns};
   }
   if (unit == "f-chrony.service") return {Feature::kNtp};
+  if (unit == "f-update.service") return {Feature::kUpdates};
   return {};
 }
 

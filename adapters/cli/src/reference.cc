@@ -94,12 +94,13 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
       "log_remote_delete", "set_reservation", "no_reservation"};
   static const std::set<std::string> kOpens = {
-      "commit_confirmed", "apply_system_confirmed", "apply_system_auto"};
+      "commit_confirmed", "apply_system_confirmed", "apply_system_auto",
+      "update_apply"};
   static const std::set<std::string> kNoWindow = {
       "commit", "apply_system", "rollback_system", "load_config"};
   static const std::set<std::string> kEnds = {
       "confirm", "rollback_now", "extend_confirm", "confirm_system",
-      "confirm_firewall"};
+      "confirm_firewall", "update_confirm", "update_rollback"};
   static const std::set<std::string> kCandidate = {
       "configure", "configure_force", "rollback", "discard_system",
       "check_policy", "test_policy", "check_system", "edit", "new_file",
@@ -114,7 +115,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "iface_set_state",
       "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
       "save_config",
-      "clear_configure_lock"};
+      "clear_configure_lock", "update_check", "update_download",
+      "update_channel"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
            "`drop-events`, `stats`, `policy`): each its own candidate "

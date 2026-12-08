@@ -119,6 +119,15 @@ if(TARGET test_ui_pages)
   )
 endif()
 
+# Settings, Updates: its view and its two templates, rendered.
+if(TARGET test_ui_updates)
+  target_link_libraries(test_ui_updates PRIVATE ui_render)
+  target_compile_definitions(test_ui_updates PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 # PTY suite. Drives `einheit-f` on a pseudo-terminal — the only way to
 # reach `?`, TAB, Ctrl-R, the arrow keys and the full-screen history
 # explorer. The office-deployment rehearsal found three defects in

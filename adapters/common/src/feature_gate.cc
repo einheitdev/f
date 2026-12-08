@@ -149,6 +149,14 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"ui_user_delete", All({Feature::kConsoleUsers})},
       {"show_ui_users", All({Feature::kConsoleUsers})},
       {"show_setup_code", All({Feature::kConsoleUsers})},
+      // The box's own update (f-update).
+      {"show_update", All({Feature::kUpdates})},
+      {"update_check", All({Feature::kUpdates})},
+      {"update_download", All({Feature::kUpdates})},
+      {"update_apply", All({Feature::kUpdates})},
+      {"update_confirm", All({Feature::kUpdates})},
+      {"update_rollback", All({Feature::kUpdates})},
+      {"update_channel", All({Feature::kUpdates})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -384,6 +392,14 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kVlans})},
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
+      // -- updates ---------------------------------------------------
+      {"nav", "system.updates", "Updates: the box's own update",
+       All({Feature::kUpdates})},
+      {"route", "/settings/updates", "Updates page",
+       All({Feature::kUpdates})},
+      {"route", "/settings/updates/<verb>",
+       "check, download, apply, confirm, rollback, channel (POST)",
+       All({Feature::kUpdates})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},

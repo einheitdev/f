@@ -74,10 +74,14 @@ enum class Feature {
   /// The web console listens on a management zone's address. Off, it
   /// is on loopback only and reached through an SSH tunnel.
   kConsoleLan,
+  /// f updates itself from its APT repository when an admin asks
+  /// (`update check|apply`, Settings, Updates), with a confirm window.
+  /// Off, the system's own apt updates f.
+  kUpdates,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 14;
+inline constexpr std::size_t kFeatureCount = 15;
 
 /// A preset: one answer for every feature.
 enum class Profile {

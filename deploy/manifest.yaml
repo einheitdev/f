@@ -268,6 +268,20 @@ components:
     needed_by: f-confd.service
     why: Starts the configuration daemon that owns the revert timer.
 
+  - id: unit-f-update
+    group: units
+    kind: file
+    source: deploy/systemd/f-update.service
+    dest: /usr/lib/systemd/system/f-update.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f update, the console's Settings, Updates
+    features: [updates]
+    why: >-
+      Runs an update f-confd was asked for: apt, the restarts, the
+      health check and the confirm window. Without it `update check`
+      and `update apply` are accepted and nothing ever runs them.
+
   - id: unit-einheit-f-ui
     group: units
     kind: file
@@ -400,6 +414,21 @@ components:
       Reads the manifest and answers `verify`. firstboot runs it before
       it provisions anything, and `einheit-f show install` runs it for
       the operator.
+
+  - id: f-update
+    group: data
+    kind: file
+    source: deploy/f_update.py
+    dest: "{prefix}/bin/f-update"
+    mode: "0755"
+    requirement: required
+    needed_by: f-update.service, f-confd's update verbs
+    features: [updates]
+    why: >-
+      The update's state machine: check, download, apply with a backup
+      of /etc/f, a health check and a confirm window, and the way back
+      to the version the box had. f-confd runs it for the CLI and the
+      console.
 
   - id: f-datapath-tune
     group: data

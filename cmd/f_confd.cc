@@ -41,6 +41,7 @@
 #include "f/confd/console_setup.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
+#include "f/confd/update_verb.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
@@ -75,6 +76,7 @@ auto main(int argc, char** argv) -> int {
   std::string console_group = "www-data";
   bool no_console = false;
   bool no_activate = false;
+  std::string update_tool = "/usr/bin/f-update";
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
 
@@ -122,6 +124,9 @@ auto main(int argc, char** argv) -> int {
   app.add_flag("--no-console-setup", no_console,
                "Make no certificate and no setup code for the web "
                "console, and offer neither verb");
+  app.add_option("--update-tool", update_tool,
+                 "The updater f-confd runs for `update ...` (the box's "
+                 "own update; f/confd/update_verb.h)");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -268,6 +273,13 @@ auto main(int argc, char** argv) -> int {
     rt_opts.verbs[f::confd::kUiConsoleStatusVerb] =
         console_setup.StatusVerb();
   }
+
+  // The box's own update. f-confd only runs `f-update`, which writes
+  // the request down and starts f-update.service: apt never runs in
+  // this process, which has no network and is restarted by the
+  // package it would be installing.
+  rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
+      update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
 
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 

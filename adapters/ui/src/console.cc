@@ -226,6 +226,8 @@ auto NavTree() -> const std::vector<NavSection>& {
       // Settings is a page of its own, with one more under it.
       {"Settings", "system", "/settings", "system", "s", NavRole::kViewer,
        {{"Backup", "system.backup", "/settings/backup", "n_backup",
+         NavRole::kViewer},
+        {"Updates", "system.updates", "/settings/updates", "n_updates",
          NavRole::kViewer}}},
   };
   return kTree;

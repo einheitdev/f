@@ -297,7 +297,7 @@ interfaces:
 
 ### 3. From cloud-init
 
-There are two shapes. Both need f installed in the image first: f has no apt repository yet, so the `.deb` has to be baked into the image.
+There are two shapes. Both need f installed in the image first: the `.deb` has to be baked into the image, as the APT repository ([Updating](#updating)) is not published yet.
 
 **A `#cloud-config` that writes the document and runs firstboot.** `cloud-init schema` accepts this, but it has **not** been run at an instance's boot:
 
@@ -512,6 +512,59 @@ If you can reach the box another way (a second port, a serial console, a hypervi
 The refusal is made only in interactive mode, and only when the run would change a port's address. With `addressing: external` no address changes, so there is nothing to refuse. With `--non-interactive` there is no operator whose session is at risk: whatever ran firstboot (cloud-init, a configuration-management run, an image pipeline) owns that decision.
 
 From here it is the same as [step 2 of the short path](#2-turn-it-on-with-a-console-attached).
+
+---
+
+## Updating
+
+### An appliance updates itself
+
+On the appliance (the `appliance` profile, and any box with no `/etc/f/features.yaml`) f is updated from the box, by an admin, like a change: it is installed, checked, and then it waits to be confirmed. If nobody confirms within the window, or the check after the install fails, the box puts back the version it had and `/etc/f` as it was, by itself.
+
+From the console: Settings › Updates. From the CLI:
+
+```
+$ sudo einheit-f update check
+$ sudo einheit-f show update
+$ sudo einheit-f update apply                 # the newest; or name a version
+$ sudo einheit-f update apply 0.17.1-1 window 15
+$ sudo einheit-f update confirm               # keep it
+$ sudo einheit-f update rollback              # or go back now
+```
+
+`update check` writes f's APT source if the box has none (`/etc/apt/sources.list.d/einheit-f.sources`, from `/etc/f/update.yaml`), updates the index of that source alone, and shows the newest version in the channel with what it changes. `update download` fetches a version into apt's cache and holds it to the SHA-256 of the signed index. `update apply` does, in this order:
+
+1. **Refuses while a change waits to be confirmed**, a policy change in `fd` or a network change in `f-confd`: a policy window lives in `fd`'s memory, and the update restarts `fd`. Confirm or roll that change back first; the refusal names it and the command.
+2. **Keeps the way back**: the installed version's package is copied to `/var/lib/f/update/keep` (from apt's cache, or downloaded from the repository), because apt's cache can be cleaned. Without it the update is refused. The updater itself is copied there too.
+3. **Backs up** `/etc/f`, the console's state (`/var/lib/f/ui`) and `f-confd`'s (`/var/lib/f/confd`) to `/var/lib/f/update/backups`, and notes which bundle `fd` runs.
+4. **Arms the deadline**: a timer in `/etc/systemd/system` (`f-update-deadline.timer`) that runs the kept copy of the updater, so a new version that is broken cannot keep itself. It also runs two minutes after every boot while it exists.
+5. **Installs** the version with apt, non-interactively, keeping the box's configuration files. The package restarts `f-confd` and the console; the updater restarts `fd`, because `fd` still runs the old program. With `on_stop: detach` (the default) the policy is off the ports for a few seconds and the box does not forward meanwhile: it fails closed. Measured on a KVM guest: about two seconds.
+6. **Checks the box**: every unit that ran before runs, `fd` is filtering with the same bundle on as many ports, `/etc/f/rules.fw` is the same, `f-confd` answers, and the console answers HTTPS on its address. It waits up to two minutes for that.
+7. **Waits to be confirmed**: 10 minutes, or `window <minutes>` (2 to 60, or `window:` in `/etc/f/update.yaml`). The bar of every console page says so with a countdown, with Confirm and Roll back.
+
+A failed check rolls back at once; an expired window rolls back at the deadline. A rollback installs the kept package, puts `/etc/f` and the two state directories back exactly (a file the new version added is removed), points `current` back at the bundle that ran, restarts what runs the wrong program, and checks the box against how it was before. One update at a time; the state is on disk (`/var/lib/f/update/state.json`, every step in `history.jsonl` and in `journalctl -t f-update`), so the console, which the update restarts, shows where it is when it comes back. Its sessions are held in memory, so you sign in again.
+
+f's packages are **held** (`apt-mark showhold`) and kept out of unattended-upgrades (`/etc/apt/apt.conf.d/51einheit-f`), so `apt upgrade` and Debian's automatic updates leave f alone: f changes only through `update apply`. Do not install f with apt on an appliance; the window and the way back are the updater's.
+
+**Channels.** `stable` follows the releases, `testing` the releases and their candidates: `einheit-f update channel testing`, or the choice on Settings › Updates.
+
+**Debian's own updates** (the kernel, OpenSSL, systemd) are not f's to install. Settings › Updates and `show update` say whether `unattended-upgrades` installs Debian's security updates on this box, when it last ran and how many were waiting at the last check. On the official Debian 13 cloud image this was walked on, `unattended-upgrades` is installed and on, and installs Debian's security updates by itself (9 were waiting on the day of the walk). The image `deploy/image/build_image.py` builds has no `unattended-upgrades`: there, Debian's security updates are installed by nobody until an admin installs it (`apt install unattended-upgrades`), and the page says so.
+
+**The image.** `deploy/image/build_image.py` stages f from the build tree, not as a package, so apt does not know f is installed and the box cannot update itself: install the `.deb` into the image instead before relying on this.
+
+### A host or a Kubernetes node
+
+With the `host` or `kubernetes` profile the `updates` feature is off: there is no `update` command and no Settings › Updates, and `f-update.service` does not start. The system's own apt updates f, from the same repository:
+
+```
+$ sudo curl -fsSLo /usr/share/keyrings/einheit-archive-keyring.asc https://einheit.dev/repo/key.gpg
+$ printf 'Types: deb\nURIs: https://einheit.dev/repo\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/einheit-archive-keyring.asc\n' | sudo tee /etc/apt/sources.list.d/einheit-f.sources
+$ sudo apt update && sudo apt install f-firewall
+```
+
+An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must ([the package's postinst](../deploy/debian/postinst) says when); there is no window.
+
+**The repository is not published yet.** Until its key exists and the site serves it, `https://einheit.dev/repo` answers 404, and a package built without the key (`deploy/apt/einheit-archive-keyring.asc`) says so on `update check` instead of trusting anything.
 
 ---
 

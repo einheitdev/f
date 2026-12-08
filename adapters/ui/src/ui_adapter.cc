@@ -55,6 +55,7 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <set>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -92,6 +93,7 @@
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
+#include "adapters/fw/updates_page.h"
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
@@ -678,8 +680,10 @@ class ConfdClient {
     for (const auto& [name, value] : flags) req.flags[name] = value;
     if (!session.empty()) req.session_id = session;
     // An apply writes units and reloads services before it answers.
+    // An apply writes units and reloads services before it answers;
+    // f-confd runs f-update for `update`, which asks fd and systemd.
     const bool slow = command.starts_with("commit") ||
-                      command.starts_with("rollback");
+                      command.starts_with("rollback") || command == "update";
     auto resp = tx_->SendRequest(
         req, std::chrono::milliseconds(slow ? 30000 : 1500));
     if (!resp) {
@@ -791,6 +795,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/network/review", "Network change", "network.review", "network"},
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
+        {"/settings/updates", "Updates", "system.updates", "monitor"},
     };
   }
 
@@ -1764,6 +1769,64 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               return JsonReply({{"ok", true}});
             });
 
+    // -- Settings: Updates --
+    //
+    // The box's own update (deploy/f_update.py) through f-confd's
+    // `update` verb. Everybody reads it; an admin asks for anything.
+    // The page's moving part is asked for again by updates.js while an
+    // update is in hand, through the restart it makes of this process.
+    CROW_ROUTE(app, "/settings/updates")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      auto data = UpdatesData(req);
+      if (Param(req, "part") == "live") {
+        return Fragment(*eng, req, "fw/updates_live", data);
+      }
+      return Page(*eng, req, "fw/updates", data, "Updates",
+                  "system.updates", "system", {"box", "settings", "updates"},
+                  {"/brand/updates.js"});
+    });
+    CROW_ROUTE(app, "/settings/updates/<string>")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req, const std::string& verb) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("an update is an admin's to ask for", 403);
+              }
+              static const std::set<std::string> kVerbs = {
+                  "check", "download", "apply", "confirm", "rollback",
+                  "channel"};
+              if (!kVerbs.contains(verb)) {
+                return Failed("there is no such update verb", 404);
+              }
+              const auto body = BodyJson(req);
+              std::vector<std::string> args{verb};
+              std::map<std::string, std::string> flags;
+              if (verb == "channel") {
+                args.push_back(Field(body, "channel"));
+              } else if (verb == "download" || verb == "apply") {
+                if (const auto v = Field(body, "version"); !v.empty()) {
+                  args.push_back(v);
+                }
+              }
+              if (verb == "apply") {
+                if (const auto w = Field(body, "window"); !w.empty()) {
+                  flags["window"] = w;
+                }
+              }
+              const auto got = confd_.Ask(who, "update", args, "", flags);
+              if (!got.reached) {
+                return Failed("f-confd, which runs the update, is not "
+                              "answering; nothing was asked for",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "update " + verb,
+                              args.size() > 1 ? args[1] : std::string());
+              return JsonReply({{"ok", true}});
+            });
+
     // -- Settings: Backup --
     //
     // The box's configuration as the one document `einheit-f save
@@ -2115,6 +2178,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   std::mutex system_mu_;
   json system_pending_;
   std::chrono::steady_clock::time_point system_pending_at_{};
+  // f-update's state file, read for the bar at most once a second.
+  std::mutex update_mu_;
+  json update_state_;
+  std::chrono::steady_clock::time_point update_at_{};
   std::mutex sample_mu_;
   ui::EventStream* events_ = nullptr;
   std::atomic<bool> sampler_stop_{false};
@@ -2604,6 +2671,32 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"confirm_kind", "immediate"}}});
       }
     }
+    // An update waiting to be confirmed, when nothing else is: the same
+    // bar, with the update's own Confirm and Roll back.
+    const auto upd = pending.is_object() || net.is_object()
+                         ? json(nullptr)
+                         : UpdatePending();
+    if (upd.is_object()) {
+      auto& p = shell["pending"];
+      p["on"] = true;
+      p["text"] = UpdatePendingLine(upd, NowS());
+      p["href"] = "/settings/updates";
+      p["actions"] = json::array();
+      if (role == "admin") {
+        p["actions"] = json::array(
+            {{{"label", "Confirm"}, {"post", "/settings/updates/confirm"},
+              {"body", "{}"}, {"solid", true}, {"confirm", ""}},
+             {{"label", "Roll back"}, {"post", "/settings/updates/rollback"},
+              {"body", "{}"}, {"solid", false},
+              {"confirm", "Go back to the version before the update now?"},
+              {"confirm_effect",
+               "The old version is installed again and /etc/f is put "
+               "back as it was. The firewall is off the ports for a few "
+               "seconds while fd restarts."},
+              {"confirm_ok", "Roll back"},
+              {"confirm_kind", "immediate"}}});
+      }
+    }
     // The rail's own words for the policy and network sections.
     for (auto& section : shell["sections"]) {
       for (auto& item : section["items"]) {
@@ -2647,6 +2740,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     live["text"]["n_netchange"] = net.is_object() ? "1 pending" : "";
     if (net.is_object()) {
       live["text"]["pending"] = SystemPendingLine(net);
+      live["show"]["pending"] = true;
+      return live;
+    }
+    if (const auto upd = UpdatePending(); upd.is_object()) {
+      live["text"]["pending"] = UpdatePendingLine(upd, NowS());
       live["show"]["pending"] = true;
     }
     return live;
@@ -3722,6 +3820,62 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["probe_count"] = kDiagCount;
     data["most_wait"] = kDiagMostWaitS;
     data["probe_wait"] = kDiagWaitS;
+    return data;
+  }
+
+  /// f-update's status through f-confd, or its state file while
+  /// f-confd does not answer (an update restarts it): `{status,
+  /// confd_error}`.
+  auto UpdateStatus(const Who& who) -> std::pair<json, std::string> {
+    const auto got = confd_.Ask(who, "update", {"status"}, "");
+    if (got.reached && got.ok) {
+      auto j = json::parse(got.data, nullptr, false);
+      if (j.is_object()) return {j, ""};
+    }
+    json st = ReadUpdateState();
+    const std::string why =
+        got.reached ? got.error
+                    : (got.error.empty() ? std::string("no answer")
+                                         : got.error);
+    return {st, why};
+  }
+
+  /// f-update's state file, as it is now; null when there is none.
+  static auto ReadUpdateState() -> json {
+    std::ifstream in(kUpdateStateFile);
+    if (!in) return json(nullptr);
+    std::ostringstream all;
+    all << in.rdbuf();
+    auto j = json::parse(all.str(), nullptr, false);
+    return j.is_object() ? j : json(nullptr);
+  }
+
+  /// An update waiting to be confirmed, from the state file, asked at
+  /// most once a second for the bar of every page.
+  auto UpdatePending() -> json {
+    std::lock_guard<std::mutex> lk(update_mu_);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - update_at_ > std::chrono::seconds(1)) {
+      update_state_ = ReadUpdateState();
+      update_at_ = now;
+    }
+    if (!update_state_.is_object() ||
+        update_state_.value("phase", std::string()) != "confirming" ||
+        !update_state_.contains("pending") ||
+        !update_state_["pending"].is_object()) {
+      return json(nullptr);
+    }
+    return update_state_;
+  }
+
+  /// Settings, Updates.
+  auto UpdatesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto [status, confd_error] = UpdateStatus(who);
+    auto data = UpdatesView(status, who.role, NowS());
+    data["confd_error"] = confd_error;
+    data["features"] = FeaturesJson(CurrentFeatures());
+    data["role"] = who.role;
     return data;
   }
 

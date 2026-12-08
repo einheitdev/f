@@ -132,7 +132,7 @@ The candidate's source in CodeMirror 6 (MIT; the bundle is built by einheit-ui's
 
 ## Settings
 
-*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has three parts.
+*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has three parts, and two pages under it: [Backup](#backup) and [Updates](#updates).
 
 Every control saves when it is changed; there is no Save button. The word "saved", or why not, appears beside it. What a setting does is behind the *i* next to its name.
 
@@ -280,6 +280,20 @@ Settings › Backup does what `einheit-f save config` and `load config` do, with
 **Restore** never writes onto the box. *Choose file* (or a file dropped on it) is read in the page and sent to the box, which refuses it before parsing when it is larger than 1 MiB or is not text, and after parsing when it is not a backup, was written in a format this build cannot read, or its digest does not match (a file that was edited or cut off). A backup that passes is joined to this box: the page says which box and version it came from and when, what it carries, each port it names with whether that port's hardware is here, and what the validator makes of its system configuration.
 
 A backup that fits is then put into **your candidates** when you press *Stage*: its system configuration becomes your network candidate and its policy your policy candidate, replacing what they held, and the dialog says that first. Each candidate goes on through its own review, its own diff against what runs and its own confirm window, like any change; the page links both reviews. Nothing is applied from this page, by anybody. A backup whose ports are pinned to hardware that is not on this box, or whose system configuration has errors here, is not staged and the page says which; there is no "force" in the console (`einheit-f load config <file> force` exists for that). The daemon's settings in a backup are shown and not restored, as with `load config`. Restoring a backup is an admin's; the server refuses everybody else.
+
+## Updates
+
+Settings › Updates is the console's face of `einheit-f show update` and the `update` verbs ([install.md § Updating](install.md#updating)). Everybody reads it; only an admin changes anything, and the server refuses everybody else.
+
+**This box** says the version installed, the channel (a choice of *Stable* or *Testing* for an admin), when the box last looked and whether that worked, the source, and whether the repository's key is there. *Check* looks again. **Available** is the newest version in the channel with its size and what it changes, from the repository's signed index. *Download* fetches it; *Install* asks first, says what it costs (the console, `f-confd` and `fd` restart, and for a few seconds the firewall is off the ports and the box does not forward) and takes *Confirm within* in minutes, a typed field, 2 to 60.
+
+While an update is in hand the page shows its steps (Download, Backup, Install, Restart, Check, Confirm) and asks for them again every two seconds. The update restarts the console itself: the page says so while it does not answer, and once the console answers again it offers to sign in again, because sessions are held in memory. f-update's state is on disk, so what the page shows afterwards is where the update is.
+
+When the update is installed and checked, the page and the bar of every page say it waits to be confirmed, with a countdown and *Confirm* and *Roll back*, as for a policy or network change. Afterwards the outcome stays on the page (confirmed, rolled back and why, or a rollback that did not end healthy), with the **History** of every check, download, install, confirm and rollback.
+
+**Debian security** says whether `unattended-upgrades` installs Debian's security updates on this box, how many were waiting at the last check, when it last ran, and that f's own packages are held and excluded from it.
+
+The page and its routes go with the `updates` feature: a host or a Kubernetes node has neither.
 
 ## Diagnostics
 

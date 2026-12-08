@@ -148,6 +148,18 @@ No Secrets, no writes to any workload or policy, and of a Service only its statu
 
 f opens nothing else. NodePorts and LoadBalancer addresses are the Services you create.
 
+## Updates on an appliance
+
+An appliance updates f when an admin asks ([install.md § Updating](install.md#updating)). What that path trusts:
+
+- **One key.** The package carries the public key of f's APT repository (`/usr/share/keyrings/einheit-archive-keyring.asc`), and the source `f-update` writes names it with `Signed-By:`. apt then accepts this source's `Release` file only with a valid signature by that key, and no other key on the box (Debian's included) can sign for it. A package built without the key carries none, and `update check` refuses rather than trusting anything. The repository's secret key is kept as the site repository's `APT_GPG_KEY` secret and signs nothing else.
+- **A signed `Release`, and hashes from it down.** `InRelease` (or `Release` with `Release.gpg`) carries the SHA-256 of each `Packages` index, and each index the SHA-256 of each package. apt checks both; `update download` checks the package in apt's cache against the index once more before anything is installed. A version's `Changes` field, shown before anything is downloaded, comes from the same signed index.
+- **TLS**, to `einheit.dev`, with the system's CA store. It keeps the transfer private and the host honest; it is not what makes a package trusted, the signature is. A source written by hand with `http://` works and is no weaker against a substituted package, only against being seen.
+- **Who may ask.** `f-confd`'s socket (the group `f-control`, as for every other change) runs `f-update status` and `f-update request <verb>`: the verb is one of seven, a version and a channel are held to strict alphabets, and nothing a client sends is a path or reaches a shell. The console and the CLI allow it to an admin only. The work is done by `f-update.service` as root, unsandboxed, because a package manager writes everywhere; `f-confd` itself has no network.
+- **Which file decides.** `/etc/f/update.yaml` names the repository, the channel, the key and the window, and is root's. Whoever can write it can point the box at another repository and key, as whoever can write `/etc/apt` always could.
+- **Held, not automatic.** f's packages are held and blacklisted for unattended-upgrades, so nothing installs f behind the admin's back, and an update cannot start while a policy or network change waits to be confirmed.
+- **Not yet:** the repository's metadata has no `Valid-Until`, so a stale but correctly signed index (a mirror replaying an old one) is accepted and reads as "nothing newer". Debian's own packages come from Debian's archive and its keys, and the console only reports whether they are installed automatically.
+
 ## Supply chain
 
 What is there, and what is not yet:

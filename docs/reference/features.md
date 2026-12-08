@@ -65,6 +65,7 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `endpoints` | Attaching and listing endpoints (containers, pods). | on | on | on |
 | `console-users` | The web console's own accounts. | on | on | off |
 | `console-lan` | The web console listens on a management zone's address, over HTTPS. Off, it is on loopback only. | on | off | off |
+| `updates` | f updating itself from its APT repository when an admin asks: `update check`, `update apply`, `update confirm`, `show update`, the console's Settings › Updates, and `f-update.service`. Off, the system's own apt updates f ([install.md § Updating](../install.md#updating)). | on | off | off |
 
 `host` gives up the network and keeps the firewall: zones, the policy, port forwards and tables stay. `kubernetes` is a node where `f-agent` delivers the policy and the endpoints: what is left is reading the datapath, the tables (`kubectl f unban` and `einheit-f table forget` write them) and the endpoints.
 
@@ -78,6 +79,7 @@ mDNS and ARP handling are not in this table because f has nothing of either to t
 |---|---|
 | `f-dnsmasq.service` | `dhcp` or `dns` is on, and `system.yaml` configures nothing of the two that is off |
 | `f-chrony.service` | `ntp` is on |
+| `f-update.service` | `updates` is on |
 
 A unit that may not run is held off in three places. The unit itself asks before it starts (`ExecCondition=/usr/bin/f-sysconf gate <unit>`), so systemd skips it at boot and when started by hand. `f-confd` stops and disables one that is running, when it starts and on every apply. And `f-install verify` and `show install` do not report a missing `dnsmasq` or `chrony` on a box where its features are off.
 
