@@ -486,11 +486,17 @@ def uplink(_args):
   w.check("networkd took a lease from the provider", took >= 0,
           sh("tail -5 /var/log/f/networkd.log"))
   print(sh("ip -4 -br addr show wan0; ip route show default dev wan0"))
+  # Either fd read the address again by itself, or the apply had it
+  # load the policy once more after the lease was there: both end
+  # with the leased address as the source, and the log says which.
+  since = ("tail -n +$(($(cat /run/dhcpbox/fd.lines) + 1)) "
+           "/var/log/f/fd.log | grep 'masquerade address'")
   took = wait_for("fd follows",
-                  "grep -q 'masquerade address none -> 192.0.2.110' "
-                  "/var/log/f/fd.log", 10)
+                  since + " | grep -q -e 'none -> 192.0.2.110' "
+                          "-e 'address 192.0.2.110 (zone'", 10)
   w.check("fd takes the leased address as the masquerade source",
-          took >= 0, sh("grep -i masquerade /var/log/f/fd.log | tail -3"))
+          took >= 0, sh(since + " || true"))
+  print(sh(since + " || true"))
   rc, out = show("show nat")
   w.has("show nat names it", out, "masquerade source: 192.0.2.110")
   source = fetch()
@@ -499,6 +505,9 @@ def uplink(_args):
           source)
 
   print("==== the lease comes back with another address")
+  # Only what fd logs from here on counts: an earlier run's line says
+  # nothing about this one.
+  sh("wc -l < /var/log/f/fd.log > /run/dhcpbox/fd.lines")
   upstream("192.0.2.120")
   # No shortcut: the client finds out when its lease runs out, as it
   # would behind a provider (two minutes is dnsmasq's shortest lease).
@@ -507,11 +516,9 @@ def uplink(_args):
   w.check("networkd took the new address", took >= 0,
           sh("tail -5 /var/log/f/networkd.log"))
   took = wait_for("fd follows",
-                  "grep -q 'masquerade address 192.0.2.110 -> 192.0.2.120' "
-                  "/var/log/f/fd.log", 10)
-  w.check("fd follows the lease", took >= 0,
-          sh("grep -i masquerade /var/log/f/fd.log | tail -3"))
-  print(sh("grep -i 'masquerade address' /var/log/f/fd.log | tail -2"))
+                  since + " | grep -q '192.0.2.110 -> 192.0.2.120'", 10)
+  w.check("fd follows the lease", took >= 0, sh(since + " || true"))
+  print(sh(since + " || true"))
   source = fetch()
   print(f"the provider's web server saw the LAN host as: {source}\n")
   w.check("the LAN leaves as the new address", source == "192.0.2.120",
