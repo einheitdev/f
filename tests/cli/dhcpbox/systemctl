@@ -141,6 +141,13 @@ def start(name, tab):
                          stdin=subprocess.DEVNULL, start_new_session=True)
   STATE.mkdir(parents=True, exist_ok=True)
   (STATE / f"{name}.pid").write_text(str(p.pid))
+  # The unit's place in the OOM order, as systemd would set it: what
+  # tests/cli/chaosbox.py's memory step relies on.
+  for value in unit.get("OOMScoreAdjust", []):
+    try:
+      pathlib.Path(f"/proc/{p.pid}/oom_score_adj").write_text(value)
+    except OSError:
+      pass
   # Type=simple is "started" at once; a config it cannot bind shows
   # in the next moment, and `show` reads that.
   time.sleep(0.4)
@@ -248,6 +255,9 @@ def main():
       if verb == "restart" or running:
         stop(name, tab)
         status, said = start(name, tab)
+    elif verb == "reset-failed":
+      if not pid_of(name):
+        rec["result"] = "success"
     elif verb == "reload":
       pid = pid_of(name)
       if pid:

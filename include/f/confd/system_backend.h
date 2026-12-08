@@ -245,6 +245,11 @@ class SystemBackend final
   auto LoadSnapshot(const std::string& digest) const
       -> std::expected<std::string, std::string>;
 
+  /// Where the digest of the document this daemon last made live is
+  /// kept, and that document. A change is measured against it.
+  auto AppliedMarker() const -> std::string;
+  auto AppliedText() const -> std::expected<std::string, std::string>;
+
   /// Why `Install` stopped, and whether it had written anything yet.
   struct InstallFailure {
     einheit::cli::confd::ApplyError code;

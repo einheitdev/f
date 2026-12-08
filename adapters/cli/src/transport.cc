@@ -4283,6 +4283,26 @@ class FLocalTransport final
     if (dnsmasq_changed) {
       ropts.config_changed.push_back("f-dnsmasq.service");
     }
+    if (!act) {
+      // f-confd applied this change and judged the services it touched
+      // (docs/architecture.md, "A change is judged by what it
+      // touches"): it answered Ok, so every one of them runs. A unit
+      // that is in the same bad state it was in before is one the
+      // change was not about. It is reported, and it does not turn a
+      // change that is live into an error: that was the pfSense
+      // failure, made here a second time after f-confd stopped making
+      // it.
+      const auto now = ServiceStatesNow(cfg);
+      std::set<std::string> touched;
+      for (const auto& [unit, state] : now) {
+        const auto was = before.find(unit);
+        if (state == sc::ServiceState::kRunning || was == before.end() ||
+            was->second != state) {
+          touched.insert(unit);
+        }
+      }
+      ropts.touched = std::move(touched);
+    }
     auto report = sc::ReconcileServices(cfg, ropts);
     json rows = json::array();
     for (const auto& u : report.units) {

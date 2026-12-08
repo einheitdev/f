@@ -278,4 +278,21 @@ TEST_F(Box, ARefusedServiceConfigWritesNothing) {
   EXPECT_EQ(ReadFile(dmz_unit), dmz_before);
 }
 
+// The CLI writes system.yaml before it hands the change to f-confd. A
+// change measured against that file would touch nothing; it is measured
+// against what f-confd last made live.
+TEST_F(Box, AChangeIsMeasuredAgainstWhatWasAppliedNotTheFile) {
+  Units(kDnsmasqUp);
+  f::confd::SystemBackend backend(Options());
+  Running(backend, Doc("10.20.0.1/24", "10.10.0.100-10.10.0.200"));
+  const auto next = Doc("10.20.0.1/24", "10.10.0.50-10.10.0.60");
+  WriteFile(root_ / "system.yaml", next);
+
+  auto r = ApplyText(backend, next);
+  ASSERT_TRUE(r.has_value()) << r.error().message;
+  EXPECT_NE(ReadFile(root_ / "dnsmasq.conf").find("10.10.0.50"),
+            std::string::npos);
+  EXPECT_NE(UnitsText().find("restart"), std::string::npos) << UnitsText();
+}
+
 }  // namespace

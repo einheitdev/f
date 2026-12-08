@@ -442,12 +442,15 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   }
 
   // The document running now: what this change is measured against,
-  // and where the box goes back to if the change fails part-way.
+  // and where the box goes back to if the change fails part-way. That
+  // is the one this daemon last made live, not the file: the CLI
+  // writes system.yaml before it hands the change over, and measured
+  // against the file every change would touch nothing.
   std::optional<sc::SystemConfig> prior;
   std::string prior_text;
-  if (auto live = ReadWholeFile(opts_.config_path); live) {
-    prior_text = *live;
-    if (auto p = sc::ParseSystemConfigString(*live); p) {
+  if (auto applied = AppliedText(); applied) {
+    prior_text = *applied;
+    if (auto p = sc::ParseSystemConfigString(*applied); p) {
       prior = std::move(*p);
     }
   }
@@ -685,11 +688,34 @@ auto SystemBackend::Install(const sc::SystemConfig& next,
           net->removed.size());
     }
   }
+  // What is live now, for the next change to be measured against.
+  (void)sc::InstallArtifact(AppliedMarker(), digest);
   if (!revert) {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;
   }
   return report;
+}
+
+auto SystemBackend::AppliedMarker() const -> std::string {
+  return (std::filesystem::path(opts_.snapshot_dir) / "applied").string();
+}
+
+auto SystemBackend::AppliedText() const
+    -> std::expected<std::string, std::string> {
+  if (auto digest = ReadWholeFile(AppliedMarker()); digest) {
+    std::string d = *digest;
+    while (!d.empty() && (d.back() == '\n' || d.back() == '\r')) {
+      d.pop_back();
+    }
+    if (auto text = LoadSnapshot(d); text) return text;
+  }
+  // Never applied by this daemon: the configuration it found on the
+  // box (the baseline), and failing that the file.
+  if (!baseline_digest_.empty()) {
+    if (auto text = LoadSnapshot(baseline_digest_); text) return text;
+  }
+  return ReadWholeFile(opts_.config_path);
 }
 
 }  // namespace f::confd
