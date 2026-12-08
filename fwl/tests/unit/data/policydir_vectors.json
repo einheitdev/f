@@ -1,0 +1,185 @@
+{
+ "_about": "How a policy directory is put together, held by both implementations: fwl/fwl/policydir.py (fwl/tests/unit/test_policydir.py) and f::policy files (tests/test_policy_files.cc). `assemble` cases give files and the text, order and segments they assemble to; `refuse` cases give files assembly refuses and a word of the reason; `split` cases give a one-file text and the files it splits into.",
+ "assemble": [
+  {
+   "name": "zones in the order main declares them, not by name",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nzone lan = [eth1]\n",
+    "zones/lan.fw": "@xdp(lan)\ndefault drop\n",
+    "zones/wan.fw": "# the uplink\n@xdp(wan)\ndefault drop\n"
+   },
+   "order": [
+    "main.fw",
+    "zones/wan.fw",
+    "zones/lan.fw"
+   ],
+   "text": "zone wan = [eth0]\nzone lan = [eth1]\n# the uplink\n@xdp(wan)\ndefault drop\n@xdp(lan)\ndefault drop\n",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     2
+    ],
+    [
+     "zones/wan.fw",
+     3,
+     3
+    ],
+    [
+     "zones/lan.fw",
+     6,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "a file without its last new line is given one, but the last",
+   "files": {
+    "main.fw": "endpoints pods",
+    "zones/pods.fw": "@tc_ingress(pods)\nallow\n@tc_egress(pods)\nallow"
+   },
+   "order": [
+    "main.fw",
+    "zones/pods.fw"
+   ],
+   "text": "endpoints pods\n@tc_ingress(pods)\nallow\n@tc_egress(pods)\nallow",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     1
+    ],
+    [
+     "zones/pods.fw",
+     2,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "no declaration: the one block of an interface",
+   "files": {
+    "main.fw": "# a host\n\n",
+    "zones/eth0.fw": "@xdp(eth0)\ndefault allow\n"
+   },
+   "order": [
+    "main.fw",
+    "zones/eth0.fw"
+   ],
+   "text": "# a host\n\n@xdp(eth0)\ndefault allow\n",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     2
+    ],
+    [
+     "zones/eth0.fw",
+     3,
+     2
+    ]
+   ]
+  },
+  {
+   "name": "a declared zone may have no file; endpoints count as zones",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nzone dmz = [eth2]\nendpoints guests\n",
+    "zones/guests.fw": "@tc_ingress(guests)\ndefault drop\n",
+    "zones/wan.fw": "@xdp(wan)\ndefault drop\n"
+   },
+   "order": [
+    "main.fw",
+    "zones/wan.fw",
+    "zones/guests.fw"
+   ],
+   "text": "zone wan = [eth0]\nzone dmz = [eth2]\nendpoints guests\n@xdp(wan)\ndefault drop\n@tc_ingress(guests)\ndefault drop\n",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     3
+    ],
+    [
+     "zones/wan.fw",
+     4,
+     2
+    ],
+    [
+     "zones/guests.fw",
+     6,
+     2
+    ]
+   ]
+  }
+ ],
+ "refuse": [
+  {
+   "name": "no main.fw",
+   "files": {
+    "zones/wan.fw": "@xdp(wan)\n"
+   },
+   "word": "main.fw"
+  },
+  {
+   "name": "a name that is not a policy file's",
+   "files": {
+    "main.fw": "zone wan = [eth0]\n",
+    "wan.fw": "@xdp(wan)\n"
+   },
+   "word": "wan.fw"
+  },
+  {
+   "name": "a path out of the directory",
+   "files": {
+    "main.fw": "zone wan = [eth0]\n",
+    "zones/../../etc/passwd.fw": "x\n"
+   },
+   "word": "passwd"
+  },
+  {
+   "name": "a zone name the grammar does not have",
+   "files": {
+    "main.fw": "zone wan = [eth0]\n",
+    "zones/Wan.fw": "x\n"
+   },
+   "word": "Wan"
+  },
+  {
+   "name": "a zone main.fw does not declare",
+   "files": {
+    "main.fw": "zone wan = [eth0]\n",
+    "zones/wan.fw": "@xdp(wan)\n",
+    "zones/lan.fw": "@xdp(lan)\n"
+   },
+   "word": "lan"
+  },
+  {
+   "name": "two blocks and no declaration",
+   "files": {
+    "main.fw": "",
+    "zones/a.fw": "@xdp(a)\n",
+    "zones/b.fw": "@xdp(b)\n"
+   },
+   "word": "declare"
+  }
+ ],
+ "split": [
+  {
+   "name": "comments directly above a block go with it, the rest stays",
+   "text": "# the box\ntable t {\n  kind = ipv4\n  max = 8\n  ttl = 60\n}\nzone wan = [eth0]\nzone lan = [eth1]\n\n# --- uplink ---\n@xdp(wan)\ndrop if pkt.src_ip in t\ndefault drop\n\n# LAN\n# trusted\n@xdp(lan)\nallow\n# trailing\n",
+   "files": {
+    "main.fw": "# the box\ntable t {\n  kind = ipv4\n  max = 8\n  ttl = 60\n}\nzone wan = [eth0]\nzone lan = [eth1]\n\n",
+    "zones/wan.fw": "# --- uplink ---\n@xdp(wan)\ndrop if pkt.src_ip in t\ndefault drop\n\n",
+    "zones/lan.fw": "# LAN\n# trusted\n@xdp(lan)\nallow\n# trailing\n"
+   }
+  },
+  {
+   "name": "both hooks of an endpoints zone are one file",
+   "text": "endpoints pods\n\n@tc_ingress(pods)\nallow\n\n@tc_egress(pods)\nallow\n",
+   "files": {
+    "main.fw": "endpoints pods\n\n",
+    "zones/pods.fw": "@tc_ingress(pods)\nallow\n\n@tc_egress(pods)\nallow\n"
+   }
+  }
+ ]
+}

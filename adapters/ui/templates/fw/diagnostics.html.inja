@@ -1,49 +1,140 @@
-{# Network, Diagnostics: a ping, a traceroute or a DNS lookup run from
-   the box, with what it printed arriving as it runs, and the box's
-   neighbour table. The form names a target and two numbers; what is
-   run is decided on the server (diagnostics.h): an argument vector,
-   no shell. diagnostics.js posts the form and polls the run. #}
+{# Network, Diagnostics: ping, trace, DNS, a port scan and an HTTP check,
+   run from the box, each with a live view of what it means beside the
+   lines it printed, the caller's own runs, and the neighbour table.
+   What is run is decided on the server (tool_plans.h): an argument
+   vector, no shell. diagnostics.js starts a run over the page's
+   stream (toolstream.js) and draws each tool's view from its events. #}
 <div class="c-toolbar">
   <span class="c-title">Diagnostics</span>
+  <span hidden data-terminal-hint="show routes"></span>
   <span class="c-note">from this box</span>
 </div>
-<div class="c-content" id="diagnostics-page" data-may-run="{{ may_run }}">
+<div class="c-content" id="diagnostics-page" data-may-run="{{ may_run }}" data-may-scan="{{ may_scan }}" data-tool="{{ tool }}">
+{% if may_run %}
   <div class="c-row">
-    <section class="c-panel" aria-label="Run a diagnostic" data-post-scope>
+    <section class="c-panel" aria-label="Run a diagnostic">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Run</span>
         <button type="button" class="c-info" popovertarget="diag-about" aria-label="About these diagnostics" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. Count is the number of probes a ping sends, at most {{ most_count }}; Timeout is how long each may wait for its answer, at most {{ most_wait }} seconds; a traceroute follows at most 20 hops, and a run that has not ended by then is ended. One run at a time for the box. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
+        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through its own routes and resolver, not what your browser reaches.</p><p>What you fill in is checked on the box and turned into the program's arguments; nothing is a command line. Two runs at a time on the box, one of them yours, three seconds apart. Every run is on the change log with your name.</p><p>A scan is an admin's. It connects to TCP ports (no raw packets, no OS detection, no scripts) and covers the box's own networks; anything else is asked about first and logged as outside.</p></div>
+        <div class="c-seg t-tools" role="group" aria-label="Tool" id="diag-tools">
+{% for t in tools %}
+          <button type="button" data-tool-tab="{{ t.name }}" aria-pressed="{% if t.name == tool %}true{% else %}false{% endif %}"{% if not t.allowed %} hidden{% endif %} title="{{ t.title }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ t.icon }}"/></svg>{{ t.label }}</button>
+{% endfor %}
+        </div>
       </div>
       <div class="c-panel-body c-pad">
-{% if may_run %}
-        <form class="c-fields" id="diag-form" autocomplete="off">
-          <label class="c-fld"><span>Tool</span>
-            <select name="tool"><option value="ping"{% if not has_ping %} disabled{% endif %}>ping</option><option value="traceroute"{% if not has_trace %} disabled{% endif %}>traceroute</option><option value="lookup"{% if not has_lookup %} disabled{% endif %}>DNS lookup</option></select></label>
+{% for t in tools %}
+{% if t.allowed %}
+        <form class="c-fields t-form" data-tool-form="{{ t.name }}" autocomplete="off"{% if t.name != tool %} hidden{% endif %}>
+          <input type="hidden" name="tool" value="{{ t.name }}">
+{% if not t.installed %}
+          <p class="c-hint c-fld-wide t-missing" data-missing="{{ t.name }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg>{{ t.program }} is not installed on this box: the package {{ t.package }} holds it.</p>
+{% endif %}
+{% if t.name == "ping" %}
           <label class="c-fld"><span>Target</span>
-            <input name="target" data-w="host" data-w-msg="'{}' is not a target: an IPv4 or IPv6 address, or a host name of letters, digits, hyphens and dots" placeholder="192.0.2.1, or example.net" maxlength="253"{% if exists("target") %} value="{{ target }}"{% endif %}></label>
-          <label class="c-fld" data-diag-numbers><span>Count<small class="c-fld-q">1 to {{ most_count }}</small></span>
-            <input name="count" data-w="int" data-w-min="1" data-w-max="{{ most_count }}" data-w-msg="count: {} is not from 1 to {{ most_count }}" value="{{ probe_count }}"></label>
-          <label class="c-fld" data-diag-numbers><span>Timeout<small class="c-fld-q">1 to {{ most_wait }} s</small></span>
-            <input name="wait" data-w="int" data-w-min="1" data-w-max="{{ most_wait }}" data-w-msg="wait: {} is not from 1 to {{ most_wait }}" value="{{ probe_wait }}"></label>
+            <input name="target" data-w="host" placeholder="10.0.0.1, or example.net" maxlength="253" value="{{ target }}" required></label>
+          <label class="c-fld"><span>Count<small class="c-fld-q">1 to 100</small></span>
+            <input name="count" data-w="int" data-w-min="1" data-w-max="100" value="5"></label>
+          <label class="c-fld"><span>Every<small class="c-fld-q">0.2 to 5 s</small></span>
+            <select name="interval"><option>0.2</option><option>0.5</option><option selected>1</option><option>2</option><option>5</option></select></label>
+          <label class="c-fld"><span>Size<small class="c-fld-q">bytes, 0 to 9000</small></span>
+            <input name="size" data-w="int" data-w-min="0" data-w-max="9000" value="56"></label>
+          <label class="c-fld"><span>Family</span>
+            <select name="family"><option value="auto">auto</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+          <label class="c-fld"><span>From</span>
+            <select name="from"><option value="">the route's</option>{% for z in zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
+          <label class="c-tick" title="Sets DF, so a probe larger than the path's MTU is refused on the way: raise Size to find it"><input type="checkbox" name="df" value="on"><span>Don't fragment</span></label>
+{% else if t.name == "trace" %}
+          <label class="c-fld"><span>Target</span>
+            <input name="target" data-w="host" placeholder="10.0.0.1, or example.net" maxlength="253" value="{{ target }}" required></label>
+          <label class="c-fld"><span>Rounds<small class="c-fld-q">1 to 30</small></span>
+            <input name="cycles" data-w="int" data-w-min="1" data-w-max="30" value="10"></label>
+          <label class="c-fld"><span>Hops<small class="c-fld-q">1 to 30</small></span>
+            <input name="hops" data-w="int" data-w-min="1" data-w-max="30" value="30"></label>
+          <label class="c-fld"><span>Family</span>
+            <select name="family"><option value="auto">auto</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+          <label class="c-fld"><span>From</span>
+            <select name="from"><option value="">the route's</option>{% for z in zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
+          <label class="c-fld"><span>Names</span>
+            <select name="names"><option value="on">look up</option><option value="off">addresses only</option></select></label>
+{% else if t.name == "dns" %}
+          <label class="c-fld"><span>Name<small class="c-fld-q">or an address</small></span>
+            <input name="name" placeholder="example.net, or 192.0.2.1" maxlength="253" value="{{ target }}" spellcheck="false" autocapitalize="off" required></label>
+          <label class="c-fld"><span>Type</span>
+            <select name="type">{% for ty in dns_types %}<option>{{ ty }}</option>{% endfor %}</select></label>
+          <label class="c-fld"><span>Server</span>
+            <select name="server"><option value="system">the box's resolver</option>{% if forwarder != "" %}<option value="forwarder">the box's forwarder ({{ forwarder }})</option>{% endif %}{% for u in upstreams %}<option value="{{ u }}">upstream {{ u }}</option>{% endfor %}<option value="other">another address</option></select></label>
+          <label class="c-fld" data-dns-other hidden><span>Address</span>
+            <input name="at" data-w="ip" placeholder="192.0.2.53" maxlength="45"></label>
+          <label class="c-tick" title="The same query at the box's forwarder and at each of its upstreams, side by side"><input type="checkbox" name="compare" value="on"{% if length(upstreams) == 0 %} disabled{% endif %}><span>Compare resolvers</span></label>
+          <label class="c-tick" title="Asks for signatures (the DO bit); a resolver that validated the answer says so with the ad flag"><input type="checkbox" name="dnssec" value="on"><span>DNSSEC</span></label>
+{% else if t.name == "scan" %}
+          <label class="c-fld"><span>Target<small class="c-fld-q">address, /24 at most, or name</small></span>
+            <input name="target" placeholder="10.0.0.0/24" maxlength="253" value="{{ target }}" spellcheck="false" autocapitalize="off" required></label>
+          <label class="c-fld"><span>Profile</span>
+            <select name="profile"><option value="quick">top 100 TCP ports</option><option value="ports">these ports</option><option value="service">services and versions</option></select></label>
+          <label class="c-fld" data-scan-ports><span>Ports<small class="c-fld-q">like 22,80,8000-8100</small></span>
+            <input name="ports" data-w="port-range" data-w-list="comma" data-w-optional placeholder="22,80,443" maxlength="200"></label>
+          <input type="hidden" name="outside" value="">
+{% else if t.name == "http" %}
+          <label class="c-fld c-fld-wide"><span>URL</span>
+            <input name="url" placeholder="https://example.net/" maxlength="2000" value="{{ url }}" spellcheck="false" autocapitalize="off" inputmode="url" required></label>
+{% endif %}
           <div class="c-form-actions c-fld-wide">
-            <button type="submit" class="c-btn c-btn-solid" id="diag-run"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run</button>
-            <button type="button" class="c-btn" id="diag-stop" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Stop</button>
-            <span class="c-note" id="diag-state" role="status"></span>
+            <button type="submit" class="c-btn c-btn-solid" data-tool-run{% if not t.installed %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run</button>
           </div>
-          <div class="c-form-error c-fld-wide" id="diag-error" data-error hidden></div>
+          <div class="c-form-error c-fld-wide" data-error hidden></div>
         </form>
-{% if not has_trace %}
-        <p class="c-hint" id="diag-no-trace">This box has neither traceroute nor tracepath installed, so there is no traceroute to run.</p>
 {% endif %}
-        <div class="c-cli-label" id="diag-words" hidden></div>
-        <pre class="c-pre" id="diag-output" tabindex="0" aria-label="What the run printed" aria-live="polite" hidden></pre>
-{% else %}
-        <p class="c-hint" id="diag-not-yours">Running a program on the box is an operator's or an admin's. You are signed in as {{ role }}: the neighbour table below is yours to read.</p>
-{% endif %}
+{% endfor %}
+        <div class="c-form-actions t-runbar">
+          <button type="button" class="c-btn" id="diag-stop" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Stop</button>
+          <span class="c-note" id="diag-state" role="status"></span>
+        </div>
+        <div class="c-form-error" id="diag-error" data-error hidden></div>
       </div>
     </section>
   </div>
+  <div class="c-row">
+    <section class="c-panel" aria-label="Result" id="diag-result" hidden>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span id="diag-title">Result</span>
+        <span class="c-note t-summary" id="diag-summary"></span>
+        <div class="c-panel-tools">
+          <div class="c-seg" role="group" aria-label="View">
+            <button type="button" data-view="view" aria-pressed="true" title="What it means">View</button>
+            <button type="button" data-view="raw" aria-pressed="false" title="What the program printed">Raw</button>
+          </div>
+          <button type="button" class="c-btn c-btn-icon" id="diag-copy" title="Copy what it printed" aria-label="Copy what it printed"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#copy"/></svg></button>
+        </div>
+      </div>
+      <div class="c-panel-body c-pad">
+        <div class="c-cli-label t-words" id="diag-words"></div>
+        <div class="t-view" id="diag-view" aria-live="polite"></div>
+        <pre class="c-pre t-raw" id="diag-output" tabindex="0" aria-label="What the run printed" hidden></pre>
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Your runs">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Your runs</span>
+        <button type="button" class="c-info" popovertarget="runs-about" aria-label="About the history" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="runs-about" popover>Your last 40 runs for 30 days, kept on the box with what they printed. Open one to see it again; run it again with the same fields. Nobody else sees yours.</div>
+      </div>
+      <div class="c-panel-body" id="diag-history"><p class="c-empty">No runs yet.</p></div>
+    </section>
+  </div>
+{% else %}
+  <div class="c-row">
+    <section class="c-panel" aria-label="Run a diagnostic">
+      <div class="c-panel-body c-pad">
+        <p class="c-hint" id="diag-not-yours">Running a program on the box is an operator's or an admin's. You are signed in as {{ role }}: the neighbour table below is yours to read.</p>
+      </div>
+    </section>
+  </div>
+{% endif %}
   <div class="c-row">
     <section class="c-panel c-panel-cap" aria-label="Neighbours">
       <div class="c-panel-head">
@@ -51,7 +142,7 @@
         <button type="button" class="c-info" popovertarget="neigh-about" aria-label="About the neighbour table" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
         <div class="c-pop" id="neigh-about" popover>The kernel's ARP and IPv6 neighbour table: every address this box has talked to directly, with the MAC that answered, the port and its zone. Read every few seconds, never written. An entry with no MAC was asked for and did not answer. The same on the box: <span class="c-inline-code">ip neigh show</span></div>
       </div>
-      <div class="c-panel-body" id="diag-neighbours" data-poll="/network/diagnostics/neighbours" data-poll-ms="5000">
+      <div class="c-panel-body" id="diag-neighbours" data-poll="/network/diagnostics/neighbours" data-poll-ms="3000">
 {% include "fw/diagnostics_neighbours" %}
       </div>
     </section>

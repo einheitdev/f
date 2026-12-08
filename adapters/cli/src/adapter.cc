@@ -1983,6 +1983,12 @@ auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
     AddRow(t, {Cell{"SHA-256"},
                Cell{fingerprint.empty() ? std::string("-") : fingerprint}});
   }
+  // The box's SSH host keys, for whoever's first `ssh` asks whether
+  // the fingerprint is right: SHA256:... fits the 80 columns.
+  for (const auto& h : j.value("ssh_host_keys", json::array())) {
+    AddRow(t, {Cell{"SSH " + h.value("family", std::string())},
+               Cell{h.value("fingerprint", std::string())}});
+  }
   RenderFormatted(t, renderer);
   if (const auto clash = j.value("lan_clash", std::string());
       !clash.empty()) {
@@ -2106,6 +2112,312 @@ auto RenderUpdate(const Response& resp, Renderer& renderer) -> void {
       }
     }
   }
+}
+
+/// `show backups` and what the `backup` verbs answer: the backups the
+/// box keeps by itself (deploy/f_backup.py), as f-confd reports them.
+auto RenderBackups(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto str = [](const json& o, const char* k) {
+    return o.contains(k) && o[k].is_string() ? o[k].get<std::string>()
+                                             : std::string();
+  };
+  if (!j.contains("backups")) {
+    // A verb's answer: what was done.
+    std::string words = str(j, "message");
+    if (words.empty() && !str(j, "id").empty()) {
+      words = str(j, "skipped").empty()
+                  ? "backup " + str(j, "id") + " taken"
+                  : str(j, "skipped");
+    }
+    // A warning is said by the shell itself, under the note.
+    RenderNote("BACKUP", words.empty() ? std::string("done") : words,
+               str(j, "warning").empty() ? "`show backups` lists them" : "",
+               str(j, "warning").empty() ? Semantic::Good : Semantic::Warn,
+               renderer);
+    return;
+  }
+  const auto& cfg = j.contains("config") ? j["config"] : json::object();
+  const auto mode = str(cfg, "schedule");
+  std::string when = "off";
+  if (mode == "daily") when = "daily at " + str(cfg, "at");
+  if (mode == "weekly") {
+    when = "weekly on " + str(cfg, "day") + " at " + str(cfg, "at");
+  }
+  if (mode == "change") when = "after every applied change";
+  const auto keep_last = cfg.value("keep_last", 0);
+  const auto keep_days = cfg.value("keep_days", 0);
+  std::string keep;
+  if (keep_last > 0) keep = std::format("the last {}", keep_last);
+  if (keep_days > 0) {
+    keep += std::format("{}{} days", keep.empty() ? "" : ", and ",
+                        keep_days);
+  }
+  Table head;
+  AddColumn(head, "BACKUPS");
+  AddColumn(head, "");
+  AddRow(head, {Cell{"schedule"}, Cell{when}});
+  if (j.value("next_s", std::int64_t{0}) > 0) {
+    AddRow(head, {Cell{"next"},
+                  Cell{UtcMinute(j.value("next_s", std::int64_t{0}))}});
+  }
+  AddRow(head, {Cell{"keep"}, Cell{keep.empty() ? "-" : keep}});
+  AddRow(head, {Cell{"stored in"}, Cell{str(j, "store")}});
+  if (!str(j, "feature_off").empty()) {
+    AddRow(head, {Cell{"off"}, Cell{str(j, "feature_off"), Semantic::Dim}});
+  }
+  if (!str(j, "config_error").empty()) {
+    AddRow(head, {Cell{"error"}, Cell{str(j, "config_error"), Semantic::Bad}});
+  }
+  RenderFormatted(head, renderer);
+  if (j["backups"].empty()) {
+    Prose(renderer) << "\nNo backup on this box yet: `backup now`.\n";
+    return;
+  }
+  Prose(renderer) << "\n";
+  Table t;
+  AddColumn(t, "ID");
+  AddColumn(t, "WHEN");
+  AddColumn(t, "TRIGGER");
+  AddColumn(t, "SIZE");
+  AddColumn(t, "VERSION");
+  AddColumn(t, "DIGEST");
+  for (const auto& b : j["backups"]) {
+    auto trigger = str(b, "trigger");
+    if (trigger == "manual" && !str(b, "by").empty()) {
+      trigger += " (" + str(b, "by") + ")";
+    }
+    AddRow(t, {Cell{str(b, "id")},
+               Cell{UtcMinute(b.value("at_s", std::int64_t{0}))},
+               Cell{trigger},
+               Cell{std::format("{} B", b.value("size", std::int64_t{0}))},
+               Cell{str(b, "version")},
+               Cell{str(b, "digest").substr(0, 12)}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// `show history` and what the `history` verbs answer.
+auto RenderHistory(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto str = [](const json& o, const char* k) {
+    return o.is_object() && o.contains(k) && o[k].is_string()
+               ? o[k].get<std::string>()
+               : std::string();
+  };
+  if (j.contains("diff")) {
+    // One commit.
+    Table t;
+    AddColumn(t, "COMMIT");
+    AddColumn(t, "");
+    AddRow(t, {Cell{"commit"}, Cell{str(j, "sha")}});
+    AddRow(t, {Cell{"author"},
+               Cell{str(j, "author") + " <" + str(j, "email") + ">"}});
+    AddRow(t, {Cell{"when"},
+               Cell{UtcMinute(j.value("at_s", std::int64_t{0}))}});
+    RenderFormatted(t, renderer);
+    Prose(renderer) << "\n" << str(j, "body") << "\n" << str(j, "diff");
+    return;
+  }
+  if (!j.contains("commits")) {
+    std::string words = str(j, "message");
+    RenderNote("HISTORY", words.empty() ? std::string("done") : words,
+               str(j, "public_key").empty()
+                   ? std::string("`show history` says how the push went")
+                   : "Add this deploy key to the remote, with write "
+                     "access:\n" + str(j, "public_key"),
+               Semantic::Good, renderer);
+    return;
+  }
+  const auto& st = j.contains("status") ? j["status"] : json::object();
+  if (st.is_object() && !st.empty()) {
+    Table head;
+    AddColumn(head, "HISTORY");
+    AddColumn(head, "");
+    AddRow(head, {Cell{"repository"}, Cell{str(st, "repository")}});
+    AddRow(head, {Cell{"commits"},
+                  Cell{std::to_string(st.value("commits", 0))}});
+    if (str(st, "remote").empty()) {
+      AddRow(head, {Cell{"remote"}, Cell{"none: `set history remote`"}});
+    } else {
+      AddRow(head, {Cell{"remote"}, Cell{str(st, "remote")}});
+      AddRow(head, {Cell{"branch"}, Cell{str(st, "branch")}});
+      const auto& push = st.contains("push") ? st["push"] : json::object();
+      const auto err = str(push, "error");
+      AddRow(head, {Cell{"push"},
+                    !err.empty()
+                        ? Cell{"FAILED: " + err, Semantic::Bad}
+                    : st.value("behind", false)
+                        ? Cell{"behind", Semantic::Warn}
+                        : Cell{"up to date, " +
+                                   UtcMinute(push.value(
+                                       "pushed_s", std::int64_t{0})),
+                               Semantic::Good}});
+      for (const auto& k : st.value("host_keys", json::array())) {
+        AddRow(head, {Cell{"host key"}, Cell{k.get<std::string>()}});
+      }
+      AddRow(head, {Cell{"deploy key"}, Cell{str(st, "public_key")}});
+    }
+    RenderFormatted(head, renderer);
+    Prose(renderer) << "\n";
+  }
+  Table t;
+  AddColumn(t, "COMMIT");
+  AddColumn(t, "WHEN");
+  AddColumn(t, "WHO");
+  AddColumn(t, "CHANGE");
+  for (const auto& c : j["commits"]) {
+    AddRow(t, {Cell{str(c, "short")},
+               Cell{UtcMinute(c.value("at_s", std::int64_t{0}))},
+               Cell{str(c, "author")}, Cell{str(c, "subject")}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// One key as `show ssh keys` lists it.
+auto SshKeyRow(const json& k) -> std::vector<Cell> {
+  const auto added = k.value("added", std::string());
+  return {Cell{k.value("fingerprint", std::string())},
+          Cell{std::format("{} {}", k.value("bits", 0),
+                           k.value("type", std::string()))},
+          Cell{k.value("comment", std::string())},
+          Cell{added.substr(0, 10) + " " +
+               k.value("added_by", std::string())}};
+}
+
+/// `show ssh`: f's sshd settings, where the policy admits them, the
+/// box's host keys and who has SSH.
+auto RenderSsh(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "SSH");
+  AddColumn(t, "");
+  const bool managed = j.value("managed", false);
+  AddRow(t, {Cell{"managed by"},
+             managed ? Cell{"f (system.yaml, ssh:)"}
+                     : Cell{"the system: f writes nothing for sshd "
+                            "(`set ssh enabled on` hands it to f)",
+                            Semantic::Warn}});
+  AddRow(t, {Cell{"sshd"},
+             Cell{j.value("service", std::string("-")),
+                  j.value("service", std::string()) == "active"
+                      ? Semantic::Good
+                      : Semantic::Warn}});
+  if (managed) {
+    AddRow(t, {Cell{"enabled"},
+               Cell{j.value("enabled", true) ? "on" : "off"}});
+    AddRow(t, {Cell{"port"}, Cell{std::to_string(j.value("port", 22))}});
+    AddRow(t, {Cell{"passwords"}, Cell{j.value("password", std::string())}});
+    AddRow(t, {Cell{"root login"},
+               Cell{j.value("root_login", std::string())}});
+  }
+  for (const auto& z : j.value("zones", json::array())) {
+    const bool admits = z.value("admits", false);
+    const bool uplink = z.value("uplink", false);
+    AddRow(t, {Cell{"zone " + z.value("zone", std::string())},
+               Cell{!admits  ? std::string("not admitted by the policy")
+                    : uplink ? std::string("ADMITTED from the uplink")
+                             : std::string("admitted by the policy"),
+                    !admits  ? Semantic::Dim
+                    : uplink ? Semantic::Bad
+                             : Semantic::Good}});
+  }
+  for (const auto& h : j.value("host_keys", json::array())) {
+    AddRow(t, {Cell{"host key " + h.value("family", std::string())},
+               Cell{h.value("fingerprint", std::string())}});
+  }
+  for (const auto& a : j.value("accounts", json::array())) {
+    const auto state = a.value("state", std::string());
+    AddRow(t, {Cell{"account " + a.value("name", std::string())},
+               Cell{std::format("{}, {} key{}: {}",
+                                a.value("role", std::string()),
+                                a.value("keys", 0),
+                                a.value("keys", 0) == 1 ? "" : "s",
+                                state == "active"
+                                    ? std::string("signs in with a key")
+                                    : a.value("detail", state)),
+                    state == "active"  ? Semantic::Default
+                    : state == "error" ? Semantic::Bad
+                                       : Semantic::Dim}});
+  }
+  if (j.contains("root_keys")) {
+    AddRow(t, {Cell{"root (break-glass)"},
+               Cell{std::format("{} key{} on f's list, {} in {}",
+                                j.value("root_keys", 0),
+                                j.value("root_keys", 0) == 1 ? "" : "s",
+                                j.value("root_file_keys", 0),
+                                j.value("root_file", std::string()))}});
+  }
+  RenderFormatted(t, renderer);
+  if (const auto n = j.value("note", std::string()); !n.empty()) {
+    RenderNote("SSH", n, "", Semantic::Dim, renderer);
+  }
+}
+
+/// `show ssh keys`, and what adding or removing one answers.
+auto RenderSshKeys(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  if (j.contains("added")) {
+    const auto n = j["added"].size();
+    std::string said = std::format("{} key{} added to {}", n,
+                                   n == 1 ? "" : "s",
+                                   j.value("who", std::string()));
+    for (const auto& fp : j.value("already", json::array())) {
+      said += "; already there: " + fp.get<std::string>();
+    }
+    RenderNote("SSH KEY", said,
+               j.value("sync_error", std::string()).empty()
+                   ? std::string("the account is up to date")
+                   : "the account sync failed: " +
+                         j.value("sync_error", std::string()),
+               j.value("sync_error", std::string()).empty() ? Semantic::Good
+                                                            : Semantic::Bad,
+               renderer);
+    return;
+  }
+  if (j.contains("removed")) {
+    RenderNote("SSH KEY",
+               std::format("{} removed from {}",
+                           j["removed"].value("fingerprint", std::string()),
+                           j.value("who", std::string())),
+               j.value("sync_error", std::string()), Semantic::Good,
+               renderer);
+    return;
+  }
+  Table t;
+  AddColumn(t, "WHO");
+  AddColumn(t, "FINGERPRINT");
+  AddColumn(t, "KEY");
+  AddColumn(t, "COMMENT");
+  AddColumn(t, "ADDED");
+  std::size_t rows = 0;
+  for (const auto& [name, u] : j.value("users", json::object()).items()) {
+    for (const auto& k : u.value("keys", json::array())) {
+      auto row = SshKeyRow(k);
+      row.insert(row.begin(),
+                 Cell{name + " (" + u.value("role", std::string()) + ")"});
+      AddRow(t, row);
+      ++rows;
+    }
+  }
+  for (const auto& k : j.value("root", json::array())) {
+    auto row = SshKeyRow(k);
+    row.insert(row.begin(), Cell{"root (break-glass)", Semantic::Warn});
+    AddRow(t, row);
+    ++rows;
+  }
+  if (rows == 0) {
+    RenderNote("SSH KEYS", "none",
+               "`add ssh key <user> <key>` adds one: the line of a .pub "
+               "file",
+               Semantic::Dim, renderer);
+    return;
+  }
+  RenderFormatted(t, renderer);
 }
 
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
@@ -3279,6 +3591,25 @@ auto RenderLoadConfig(const Response& response, Renderer& renderer)
 
   RenderDiagnostics(j, renderer);
 
+  if (j.contains("staged")) {
+    // `restore backup`: into the candidate, never onto the box.
+    if (j.value("staged", false)) {
+      out << "\nstaged in this session's candidate"
+          << (j.value("forced", false) ? " (forced: fix the interface pins "
+                                         "before `apply system`)"
+                                       : "")
+          << ". Nothing is applied:\n  `show diff` and `show diff "
+             "system`, then `commit` and `apply system`, each with its "
+             "window\n";
+    } else {
+      out << "\nnothing was staged. Re-pin the interfaces to this box's "
+             "hardware, or `restore backup <id> force`\n";
+    }
+    for (const auto& n : j.value("notes", json::array())) {
+      out << "  note: " << n.get<std::string>() << "\n";
+    }
+    return;
+  }
   if (j.value("written", false)) {
     if (j.value("forced", false)) {
       out << "\nwritten anyway (forced). Fix the interface pins "
@@ -4936,6 +5267,12 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetUiUser(),
         MakeNoUiUser(),
         MakeShowUiUsers(),
+        MakeShowSsh(),
+        MakeShowSshKeys(),
+        MakeSetSsh(),
+        MakeNoSsh(),
+        MakeAddSshKey(),
+        MakeNoSshKey(),
         MakeShowSetupCode(),
         MakeSetUiCertificate(),
         MakeShowUpdate(),
@@ -4958,6 +5295,17 @@ class FwAdapter final : public cli::ProductAdapter {
                    "that is waiting to be confirmed, and /etc/f as it "
                    "was, now."),
         MakeUpdateChannel(),
+        MakeShowBackups(),
+        MakeBackupNow(),
+        MakeSetBackupSchedule(),
+        MakeSetBackupKeep(),
+        MakeRestoreBackup(),
+        MakeNoBackup(),
+        MakeShowHistory(),
+        MakeSetHistoryRemote(),
+        MakeNoHistoryRemote(),
+        MakeHistoryPush(),
+        MakeRestoreHistory(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -5005,6 +5353,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowFiles(),
         MakeShowPolicy(),
         MakeSetRule(),
+        MakeInsertRule(),
+        MakePolicyForm(true),
+        MakePolicyForm(false),
         MakeMoveRule(),
         MakeNoRule(),
         MakeSetTable(),
@@ -5188,8 +5539,22 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
                wc == "show_ui_users") {
       RenderUiUsers(response, renderer);
+    } else if (wc == "show_ssh" || wc == "ssh_set" || wc == "ssh_delete") {
+      RenderSsh(response, renderer);
+    } else if (wc == "show_ssh_keys" || wc == "ssh_key_add" ||
+               wc == "ssh_key_delete") {
+      RenderSshKeys(response, renderer);
     } else if (wc == "show_update" || wc.starts_with("update_")) {
       RenderUpdate(response, renderer);
+    } else if (wc == "show_backups" || wc == "backup_now" ||
+               wc == "backup_schedule_set" || wc == "backup_keep_set" ||
+               wc == "backup_delete") {
+      RenderBackups(response, renderer);
+    } else if (wc == "backup_restore" || wc == "history_restore") {
+      RenderLoadConfig(response, renderer);
+    } else if (wc == "show_history" || wc == "history_remote_set" ||
+               wc == "history_remote_delete" || wc == "history_push") {
+      RenderHistory(response, renderer);
     } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
       RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
@@ -5221,6 +5586,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
+               wc == "insert_rule" || wc == "policy_split" ||
+               wc == "policy_join" ||
                wc == "move_rule" || wc == "set_table" ||
                wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
@@ -5687,6 +6054,261 @@ class FwAdapter final : public cli::ProductAdapter {
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "channel", .help = "stable or testing",
                .required = true}};
+    return c;
+  }
+
+  // SSH (f/sysconfig/ssh.h, f/confd/ssh_verbs.h). sshd's settings are
+  // an admin's, like the accounts; a key is its owner's, and an
+  // admin's for anybody.
+  static auto MakeShowSsh() -> CommandSpec {
+    return Show("ssh", "show_ssh",
+                "SSH on this box: whether f runs sshd, its port, "
+                "passwords and root's login, which zones the policy "
+                "admits it on, the host keys' fingerprints to compare "
+                "on a first connection, and who has SSH.");
+  }
+
+  static auto MakeShowSshKeys() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show ssh keys";
+    c.wire_command = "show_ssh_keys";
+    c.help = "The SSH keys this box admits: yours, or (an admin) "
+             "everybody's and root's break-glass list, each with its "
+             "fingerprint, comment, and when and by whom it was added.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "One console account's keys",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeSetSsh() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ssh";
+    c.wire_command = "ssh_set";
+    c.help = "One of sshd's settings, applied with a confirm window: "
+             "`enabled on|off`, `port <n>` (the policy must admit it), "
+             "`password on|off`, `root-login keys|off`. The first one "
+             "hands sshd to f.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "enabled, port, password or root-login",
+               .required = true},
+              {.name = "value", .help = "Its value", .required = true}};
+    return c;
+  }
+
+  static auto MakeNoSsh() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ssh";
+    c.wire_command = "ssh_delete";
+    c.help = "`no ssh password` puts passwords back to their default "
+             "(off once anybody has a key); `no ssh` alone gives sshd "
+             "back to the system: f's drop-in and accounts go.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "password, or nothing",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeAddSshKey() -> CommandSpec {
+    CommandSpec c;
+    c.path = "add ssh key";
+    c.wire_command = "ssh_key_add";
+    c.help = "Let a console account in over SSH with a public key: the "
+             "line of its .pub file, or `-` to read lines from stdin. "
+             "`root` is the break-glass list. Yours as an operator, "
+             "anybody's as an admin.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "A console account, or root",
+               .required = true},
+              {.name = "key",
+               .help = "ssh-ed25519 AAAA... comment, or -",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoSshKey() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ssh key";
+    c.wire_command = "ssh_key_delete";
+    c.help = "Take a key away, by its fingerprint (`show ssh keys`).";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "A console account, or root",
+               .required = true},
+              {.name = "fingerprint",
+               .help = "SHA256:...",
+               .required = true}};
+    return c;
+  }
+
+  // The backups the box keeps by itself (f/confd/backup_verb.h,
+  // deploy/f_backup.py). Reading the list is everybody's; taking one is
+  // an operator's, like `save config`; the schedule, a restore and a
+  // delete are an admin's, like `load config`.
+  static auto MakeShowBackups() -> CommandSpec {
+    return Show("backups", "show_backups",
+                "The backups this box keeps in /var/lib/f/backups: the "
+                "schedule, how many are kept, and each with when it was "
+                "taken, what took it, its size, the version that took "
+                "it and its digest.");
+  }
+
+  static auto MakeBackupNow() -> CommandSpec {
+    CommandSpec c;
+    c.path = "backup now";
+    c.wire_command = "backup_now";
+    c.help = "Take a backup now and keep it on this box: the document "
+             "`save config` writes (system, policy, daemon settings; no "
+             "accounts, no keys), root's alone. The retention applies.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeSetBackupSchedule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup schedule";
+    c.wire_command = "backup_schedule_set";
+    c.help = "When the box backs itself up: `off`, `daily at 03:00`, "
+             "`weekly on sun at 03:00`, or `change` (after every applied "
+             "change, once its confirm window is closed, when the "
+             "configuration differs from the newest backup). The time is "
+             "the box's.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "mode", .help = "off, daily, weekly or change",
+         .required = true},
+        {.name = "at <HH:MM>", .help = "at <HH:MM>: the time of day",
+         .required = false},
+        {.name = "on <day>", .help = "on <day>: mon to sun, for weekly",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetBackupKeep() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup keep";
+    c.wire_command = "backup_keep_set";
+    c.help = "How many backups the box keeps: `last <n>` backups, "
+             "`days <n>` days, or both (a backup goes when either says "
+             "so; the newest stays). 0 is no limit; never both 0.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "last <n>", .help = "last <n>: the newest n, 0 to 1000",
+         .required = false},
+        {.name = "days <n>", .help = "days <n>: n days, 0 to 3650",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeRestoreBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restore backup";
+    c.wire_command = "backup_restore";
+    c.help = "Stage a backup this box keeps into the candidate, in "
+             "`configure`: its system configuration as the staged "
+             "system edit, its policy as the candidate policy. It is "
+             "checked against this box's ports first, as `load config` "
+             "does. Nothing is applied: `show diff`, then `commit` and "
+             "`apply system`, each with its window.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "id", .help = "a backup's id, from `show backups`",
+         .required = true},
+        {.name = "force",
+         .help = "stage it even though the hardware does not match",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeNoBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no backup";
+    c.wire_command = "backup_delete";
+    c.help = "Remove a backup this box keeps.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "id", .help = "a backup's id, from `show backups`",
+               .required = true}};
+    return c;
+  }
+
+  // The configuration's history in git (f/confd/history_verb.h,
+  // deploy/f_history.py). Reading it is everybody's; the remote, a push
+  // and a restore are an admin's.
+  static auto MakeShowHistory() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show history";
+    c.wire_command = "show_history";
+    c.help = "The configuration's history: one commit for every change "
+             "that was applied and confirmed, with who made it, and where "
+             "it is pushed. With a commit, that commit and its diff.";
+    c.role = RoleGate::AnyAuthenticated;
+    c.args = {{.name = "commit", .help = "a commit, from `show history`",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeSetHistoryRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set history remote";
+    c.wire_command = "history_remote_set";
+    c.help = "Push the history to a git server over SSH after every "
+             "commit: git@host:path.git or ssh://git@host:port/path.git, "
+             "to the branch named after the box unless `branch <name>`. "
+             "Prints the box's deploy key to add with write access; the "
+             "server's host key is pinned on the first push.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "url", .help = "an SSH git address",
+               .required = true},
+              {.name = "branch <name>", .help = "branch <name>: the branch",
+               .required = false}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoHistoryRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no history remote";
+    c.wire_command = "history_remote_delete";
+    c.help = "Stop pushing the history, and forget the remote's pinned "
+             "host key. The history on the box stays.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeHistoryPush() -> CommandSpec {
+    CommandSpec c;
+    c.path = "history push";
+    c.wire_command = "history_push";
+    c.help = "Push the history to its remote now, without waiting for "
+             "the next try. `show history` says how it went.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeRestoreHistory() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restore history";
+    c.wire_command = "history_restore";
+    c.help = "Stage a version of the configuration from the history into "
+             "the candidate, in `configure`: its system configuration and "
+             "its policy, checked against this box's ports first. Nothing "
+             "is applied: `show diff`, then `commit` and `apply system`.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "commit", .help = "a commit, from `show history`",
+               .required = true},
+              {.name = "force",
+               .help = "stage it even though the hardware does not match",
+               .required = false}};
     return c;
   }
 
@@ -6313,6 +6935,60 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeInsertRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "insert rule";
+    c.wire_command = "insert_rule";
+    c.help = "Put FWL as it is written into a zone's block: one or more "
+             "statements, whatever FWL takes there (a conntrack match, "
+             "`remember`, `redirect`, `or`, `log`, a port range), "
+             "comments and continuation lines included. Where `set "
+             "rule` would put a rule, or `at <position>` above that "
+             "statement; `replace <position>` puts it in place of that "
+             "statement and the comment above it.\n\n"
+             "The words after the place are the FWL. With none, or "
+             "`-`, it is read from stdin, so a statement over several "
+             "lines is piped in: `einheit-f insert rule wan at 3 < "
+             "ssh.fw`. The policy is compiled with it first, and a "
+             "problem is said on the line and column of the FWL given; "
+             "then it is tested and applied as `set rule` is.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose block to edit",
+         .required = true},
+        {.name = "fwl",
+         .help = "`at <position>` or `replace <position>`, then the "
+                 "FWL; none or `-` reads it from stdin",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakePolicyForm(bool split) -> CommandSpec {
+    CommandSpec c;
+    c.path = split ? "policy split" : "policy join";
+    c.wire_command = split ? "policy_split" : "policy_join";
+    c.help = split
+                 ? "Write the policy as a policy directory beside it: "
+                   "main.fw with the zone declarations, the tables and "
+                   "the helpers, and zones/<zone>.fw with each zone's "
+                   "blocks. The text, its comments and its order stay "
+                   "exactly as they are (`fwl split`), so the policy "
+                   "compiles to the same program. Applied as one change "
+                   "with a confirm window: fd writes the files, takes "
+                   "the one file away and makes the directory its "
+                   "policy source; a revert or the deadline puts all of "
+                   "it back. Then `edit <zone>` opens a zone's file."
+                 : "Write a policy directory as one file beside it, "
+                   "rules.fw: main.fw and the zone files one after the "
+                   "other, the same text. Applied as one change with a "
+                   "confirm window, which switches fd's policy source "
+                   "back to the file.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
   static auto MakeMoveRule() -> CommandSpec {
     CommandSpec c;
     c.path = "move rule";
@@ -6511,13 +7187,17 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "edit";
     c.wire_command = "edit";
     c.help = "Open a firewall rules file in the "
-             "editor (default: main source file)";
+             "editor (default: main source file). A policy in several "
+             "files (`policy split`): `edit` or `edit main` opens "
+             "main.fw, `edit <zone>` that zone's file, made with its "
+             "block when it is new; a save is checked with the other "
+             "files, as fd compiles them";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "file",
-        .help = "Filename to edit (relative to "
-                "/etc/f/ or absolute path)",
+        .help = "Filename to edit (relative to /etc/f/ or absolute "
+                "path); in a policy directory `main` or a zone's name",
         .required = false,
     }};
     return c;

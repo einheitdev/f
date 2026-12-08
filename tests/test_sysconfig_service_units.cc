@@ -236,12 +236,12 @@ TEST(PlanServiceUnits, ShowServicesAgreesAboutWhatIsExpected) {
     // A probe that answers nothing: only the `expected` flag is under
     // test here, and it comes from the model, not from systemd.
     sc::ServiceProbe probe;
-    probe.is_active_cmd = "true";
-    probe.restarts_cmd = "true";
-    probe.result_cmd = "true";
-    probe.load_state_cmd = "true";
-    probe.log_cmd = "true";
-    probe.main_pid_cmd = "true";
+    probe.is_active_cmd = {"true"};
+    probe.restarts_cmd = {"true"};
+    probe.result_cmd = {"true"};
+    probe.load_state_cmd = {"true"};
+    probe.log_cmd = {"true"};
+    probe.main_pid_cmd = {"true"};
     const auto shown = sc::QueryServices(cfg, probe);
     ASSERT_EQ(shown.size(), plan.size());
     for (std::size_t i = 0; i < plan.size(); ++i) {

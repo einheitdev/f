@@ -164,6 +164,30 @@ class ConfigVerbs : public ::testing::Test {
     return *resp;
   }
 
+  /// Several commands in one `configure` session, in order.
+  auto SendAllInSession(
+      const std::vector<std::pair<std::string, std::vector<std::string>>>&
+          commands) -> std::vector<proto::Response> {
+    auto tx = fw::NewFLocalTransport(cfg_);
+    EXPECT_TRUE(tx.has_value());
+    proto::Request open;
+    open.id = "c";
+    open.command = "configure";
+    auto opened = (*tx)->SendRequest(open, std::chrono::seconds(5));
+    EXPECT_TRUE(opened.has_value());
+    std::vector<proto::Response> out;
+    for (const auto& [command, args] : commands) {
+      proto::Request req;
+      req.id = "t";
+      req.command = command;
+      req.args = args;
+      auto resp = (*tx)->SendRequest(req, std::chrono::seconds(5));
+      EXPECT_TRUE(resp.has_value());
+      out.push_back(*resp);
+    }
+    return out;
+  }
+
   /// The same, inside a `configure` session: the verb edits the
   /// candidate, which for this product is the file, and nothing is
   /// loaded. Outside a session a policy verb applies through fd with a
@@ -885,6 +909,64 @@ TEST_F(ConfigVerbs, NoRuleRemovesTheStatementItWasGiven) {
   for (const auto* s : view.InZone("testnet")) {
     EXPECT_EQ(s->text.find("dst_port == 22"), std::string::npos);
   }
+}
+
+// `insert rule`: FWL as written, at the place asked, with what the
+// form cannot hold (a conntrack match, a port range) and a comment.
+TEST_F(ConfigVerbs, InsertRulePutsTheFwlGivenWhereItIsAsked) {
+  const auto both = SendAllInSession(
+      {{"insert_rule",
+        {"testnet", "at", "2", "drop", "if", "pkt.proto", "==", "tcp",
+         "and", "pkt.dst_port", "in", "6000..6010"}},
+       {"insert_rule",
+        {"testnet", "replace", "4", "allow", "if", "pkt.proto", "==",
+         "tcp", "and", "pkt.dst_port", "==", "2222"}}});
+  ASSERT_EQ(both.size(), 2u);
+  const auto& r = both[0];
+  ASSERT_EQ(r.status, proto::ResponseStatus::Ok)
+      << (r.error ? r.error->message : "");
+  const auto body = Body(r);
+  EXPECT_EQ(body.value("action", ""), "insert rule at 2");
+  EXPECT_EQ(body.value("line", 0), 7);
+  const auto view = f::policy::ReadPolicy(ReadText(PolicyPath()));
+  const auto stmts = view.InZone("testnet");
+  ASSERT_EQ(stmts.size(), 5u);
+  EXPECT_EQ(stmts[1]->text,
+            "drop if pkt.proto == tcp and pkt.dst_port in 6000..6010");
+  EXPECT_EQ(stmts[2]->text,
+            "allow if conntrack(pkt).state in [established, related]");
+  // `replace` puts it in place of a statement.
+  const auto& again = both[1];
+  ASSERT_EQ(again.status, proto::ResponseStatus::Ok)
+      << (again.error ? again.error->message : "");
+  EXPECT_NE(ReadText(PolicyPath()).find("pkt.dst_port == 2222\n"),
+            std::string::npos);
+  EXPECT_EQ(ReadText(PolicyPath()).find("pkt.dst_port == 22\n"),
+            std::string::npos);
+}
+
+// The compiler's line and column are said on the FWL that was given,
+// and nothing is written.
+TEST_F(ConfigVerbs, InsertRuleSaysTheProblemOnTheTextGiven) {
+  WriteFakeFwl(dir_ / "fwl-paste", 1,
+               "error: 7:10: unknown field pkt.prot");
+  cfg_.fwl_path = (dir_ / "fwl-paste").string();
+  const auto before = ReadText(PolicyPath());
+  auto r = SendInSession("insert_rule",
+                         {"testnet", "at", "2", "drop", "if", "pkt.prot",
+                          "==", "tcp"});
+  ASSERT_EQ(r.status, proto::ResponseStatus::Error);
+  ASSERT_TRUE(r.error.has_value());
+  EXPECT_NE(r.error->message.find(
+                "line 1:10 of the FWL given: unknown field pkt.prot"),
+            std::string::npos)
+      << r.error->message;
+  EXPECT_EQ(ReadText(PolicyPath()), before);
+  // A block header is not a statement of the block.
+  cfg_.fwl_path = (dir_ / "fwl-ok").string();
+  auto header = Send("insert_rule", {"testnet", "@xdp(lan)"});
+  ASSERT_EQ(header.status, proto::ResponseStatus::Error);
+  EXPECT_NE(header.error->message.find("opens a block"), std::string::npos);
 }
 
 TEST_F(ConfigVerbs, SetRuleRefusesAZoneThePolicyDoesNotHave) {

@@ -85,6 +85,37 @@ components:
       layer, which is what you have left when einheit-f is the thing
       that is broken. docs/recovery.md is written around it.
 
+  - id: f-terminal
+    group: binaries
+    kind: binary
+    source: f-terminal
+    dest: "{prefix}/bin/f-terminal"
+    mode: "0755"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: f-terminal.socket, the console's terminal
+    why: >-
+      Runs einheit-f on a terminal for a user of the web console, as
+      that user with that user's role, and hands the terminal to the
+      console. Without it the console has no terminal and says so.
+
+  - id: f-probe
+    group: binaries
+    kind: binary
+    source: f-probe
+    dest: "{prefix}/bin/f-probe"
+    mode: "0755"
+    requirement: optional
+    required_when: the console traces a path with its loss and jitter
+    needed_by: the console's Diagnostics, trace
+    why: >-
+      The path probe the console's Diagnostics runs for a trace: mtr's
+      question asked over unprivileged ICMP sockets, because mtr's own
+      prober carries a file capability the console's unit may not
+      execute. Without it the trace falls back to tracepath, one
+      answer per hop and no loss or jitter.
+
   - id: f-sysconf
     group: binaries
     kind: binary
@@ -110,6 +141,20 @@ components:
       Owns the commit-confirmed revert timer, which is the only thing
       standing between a wrong address and a box you cannot reach.
       Without it `apply system confirmed` is refused outright.
+
+  - id: f-ssh-sync
+    group: binaries
+    kind: binary
+    source: f-ssh-sync
+    dest: "{prefix}/bin/f-ssh-sync"
+    mode: "0755"
+    requirement: required
+    needed_by: f-ssh-sync.service, f-confd's SSH key verbs
+    features: [ssh]
+    why: >-
+      Makes the OS account and the key file of each console admin or
+      operator with an SSH key, and takes them away again. Without it a
+      key added in the console is kept and lets nobody in.
 
   - id: einheit-f
     group: binaries
@@ -347,6 +392,157 @@ components:
       the lease changes as rate-limited syslog lines. Without it a
       collector asked for those streams receives nothing of them.
 
+  - id: unit-f-backup
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup@.service
+    dest: /usr/lib/systemd/system/f-backup@.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Takes one backup when the timer or the change path starts it: `f-backup run schedule|change`. Without it a schedule is accepted and no backup is ever taken.
+
+  - id: unit-f-backup-timer
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup.timer
+    dest: /usr/lib/systemd/system/f-backup.timer
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Starts f-backup@schedule.service at the time /etc/f/backup.yaml names (its drop-in is written by f-backup-schedule.service). Without it `daily` and `weekly` take nothing.
+
+  - id: unit-f-backup-change-path
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup-change.path
+    dest: /usr/lib/systemd/system/f-backup-change.path
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Starts f-backup@change.service when the live configuration or f-confd's confirm state changes. Without it `after every applied change` takes nothing.
+
+  - id: unit-f-backup-schedule
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup-schedule.service
+    dest: /usr/lib/systemd/system/f-backup-schedule.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Writes the timer's drop-in and enables the timer or the path as root, which f-confd may not. Without it a changed schedule is written down and never takes effect.
+
+  - id: unit-f-history
+    group: units
+    kind: file
+    source: deploy/systemd/f-history.service
+    dest: /usr/lib/systemd/system/f-history.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Commits the configuration when a change is confirmed, and pushes it. Without it the history stays as it was.
+
+  - id: unit-f-history-path
+    group: units
+    kind: file
+    source: deploy/systemd/f-history.path
+    dest: /usr/lib/systemd/system/f-history.path
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Starts f-history.service when the configuration or f-confd's confirm state changes. Without it a change is committed only at f-confd's next start.
+
+  - id: unit-f-history-push
+    group: units
+    kind: file
+    source: deploy/systemd/f-history-push.service
+    dest: /usr/lib/systemd/system/f-history-push.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Pushes the history when it is due; f-confd, which has no network, starts it for `history push`.
+
+  - id: unit-f-history-push-timer
+    group: units
+    kind: file
+    source: deploy/systemd/f-history-push.timer
+    dest: /usr/lib/systemd/system/f-history-push.timer
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Tries a failed push again. Without it a push that failed waits for the next change.
+  - id: unit-f-terminal-socket
+    group: units
+    kind: file
+    source: deploy/systemd/f-terminal.socket
+    dest: /usr/lib/systemd/system/f-terminal.socket
+    mode: "0644"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: the console's terminal
+    why: >-
+      Where the console asks for a terminal: 0660 root:f-control, one
+      f-terminal per connection, eight at most.
+
+  - id: unit-f-terminal-service
+    group: units
+    kind: file
+    source: deploy/systemd/f-terminal@.service
+    dest: /usr/lib/systemd/system/f-terminal@.service
+    mode: "0644"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: f-terminal.socket
+    why: >-
+      One terminal session: f-terminal as root under the unit's
+      restrictions, running einheit-f --locked for the console's user.
+
+  - id: unit-f-ssh-sync
+    group: units
+    kind: file
+    source: deploy/systemd/f-ssh-sync.service
+    dest: /usr/lib/systemd/system/f-ssh-sync.service
+    mode: "0644"
+    requirement: required
+    needed_by: f-confd's SSH key verbs, `apply system` with `ssh:`
+    features: [ssh]
+    why: >-
+      Runs f-ssh-sync as root with the account database writable, which
+      f-confd's own sandbox does not allow. Without it adding a key
+      fails with the unit not found.
+
+  - id: unit-f-ssh-sync-path
+    group: units
+    kind: file
+    source: deploy/systemd/f-ssh-sync.path
+    dest: /usr/lib/systemd/system/f-ssh-sync.path
+    mode: "0644"
+    requirement: required
+    needed_by: f-confd.service (Wants=)
+    features: [ssh]
+    why: >-
+      Starts the account sync when `set ui user` or `no ui user` changes
+      the console's users. Without it a console user who was removed or
+      demoted keeps their SSH account until the next key change.
+
   - id: unit-einheit-f-ui
     group: units
     kind: file
@@ -401,7 +597,8 @@ components:
     needed_by: einheit-f-ui.service
     why: >-
       Creates the f-control group at boot on a box that was built from
-      an image and never ran the package's postinst.
+      an image and never ran the package's postinst, and the f-admin and
+      f-operator groups SSH accounts are kept in.
 
   - id: unit-f-firstboot
     group: units
@@ -494,6 +691,34 @@ components:
       of /etc/f, a health check and a confirm window, and the way back
       to the version the box had. f-confd runs it for the CLI and the
       console.
+
+  - id: f-backup
+    group: data
+    kind: file
+    source: deploy/f_backup.py
+    dest: "{prefix}/bin/f-backup"
+    mode: "0755"
+    requirement: required
+    needed_by: f-backup@.service, f-confd's backup verbs
+    features: [backups]
+    why: >-
+      The box's own backups: takes the `save config` document into
+      /var/lib/f/backups (root only), applies the retention, and writes
+      the schedule. f-confd runs it for the CLI and the console.
+
+  - id: f-history
+    group: data
+    kind: file
+    source: deploy/f_history.py
+    dest: "{prefix}/bin/f-history"
+    mode: "0755"
+    requirement: required
+    needed_by: f-history.service, f-confd's history verbs
+    features: [history]
+    why: >-
+      The configuration's history in git: a commit per confirmed change
+      with its author, the log and the diffs, and the push to a remote
+      over SSH with the box's deploy key.
 
   - id: f-datapath-tune
     group: data

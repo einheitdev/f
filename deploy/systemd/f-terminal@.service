@@ -1,0 +1,36 @@
+[Unit]
+Description=f web console terminal session
+Documentation=https://github.com/einheitdev/f/blob/master/docs/dashboard.md#terminal
+After=fd.service f-confd.service
+
+[Service]
+Type=simple
+# The connection is standard input (Accept=yes in f-terminal.socket).
+ExecStart=/usr/bin/f-terminal serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-terminal
+
+# Root, because einheit-f is root's: it writes /etc/f and
+# /var/lib/f/policy itself, and takes its role from the OS. It runs
+# --locked (no shell, no editor, no pager, no file named on its command
+# line: adapters/fw/locked.h and the CLI framework's locked_policy.h),
+# with EINHEIT_ROLE lowering root's admin to the console user's role.
+# What is below takes from root what einheit-f never needs: a way to
+# gain more, the home directories, /usr, the kernel's modules, logs,
+# clock and control groups.
+User=root
+NoNewPrivileges=yes
+ProtectSystem=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# The session's processes go with it.
+KillMode=control-group

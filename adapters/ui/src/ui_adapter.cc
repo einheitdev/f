@@ -40,6 +40,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -47,6 +48,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -55,11 +58,13 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -91,6 +96,10 @@
 #include "adapters/fw/metrics_view.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
+#include "adapters/fw/terminal_sessions.h"
+#include "adapters/fw/tool_parsers.h"
+#include "adapters/fw/tool_plans.h"
+#include "adapters/fw/tool_runs.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
@@ -99,13 +108,20 @@
 #include "adapters/fw/services_page.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
+#include "adapters/fw/ssh_page.h"
 #include "adapters/fw/system_change.h"
+#include "adapters/fw/backup_page.h"
+#include "adapters/fw/config_history_page.h"
 #include "adapters/fw/updates_page.h"
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
+#include "f/terminal.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
+#include "f/ssh/pubkey.h"
+#include "f/sysconfig/service_units.h"
+#include "f/sysconfig/ssh.h"
 #include "f/sysconfig/backup.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/model.h"
@@ -425,11 +441,23 @@ auto PortNames(const FdAnswer& zones, const FdAnswer& endpoints)
 // inspector quotes when the two agree.
 auto ReadPolicySource(const std::string& path) -> PolicySource {
   PolicySource out;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return out;
-  std::ostringstream buf;
-  buf << f.rdbuf();
-  const auto text = buf.str();
+  std::string text;
+  if (::f::policy::IsPolicyDir(path)) {
+    // A policy directory: its files as the compiler reads them, and
+    // where each is, so a rule's file and line can be quoted.
+    const auto files = ::f::policy::ReadPolicyDir(path);
+    if (!files) return out;
+    const auto assembled = ::f::policy::Assemble(*files);
+    if (!assembled) return out;
+    text = assembled->text;
+    out.segments = assembled->segments;
+  } else {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return out;
+    std::ostringstream buf;
+    buf << f.rdbuf();
+    text = buf.str();
+  }
   unsigned char digest[crypto_hash_sha256_BYTES];
   crypto_hash_sha256(digest,
                      reinterpret_cast<const unsigned char*>(text.data()),
@@ -690,7 +718,8 @@ class ConfdClient {
     // An apply writes units and reloads services before it answers;
     // f-confd runs f-update for `update`, which asks fd and systemd.
     const bool slow = command.starts_with("commit") ||
-                      command.starts_with("rollback") || command == "update";
+                      command.starts_with("rollback") || command == "update" ||
+                      command == "backup" || command == "history";
     auto resp = tx_->SendRequest(
         req, std::chrono::milliseconds(slow ? 30000 : 1500));
     if (!resp) {
@@ -854,6 +883,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
+        {"/settings/history", "History", "system.history", "monitor"},
         {"/settings/monitoring", "Monitoring", "system.monitoring",
          "monitor"},
         {"/settings/logs", "Logs", "system.logs", "monitor"},
@@ -926,6 +956,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     StartSampler(events);
     StartLeases(*eng, app);
     StartLogs(*eng, app);
+    StartTools(app);
+    StartTerminal(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -1017,6 +1049,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       auto data = console_.DropInspect(
           std::strtoull(id.c_str(), nullptr, 10));
       DropActions(req, &data);
+      // Diagnostics about the source, for whoever may run them.
+      data["may_run"] = MayChange(WhoOf(req).role);
       // The highlighted rule is HTML this process built from escaped
       // text; it goes in after the template has escaped the rest.
       const auto code = data.value("code_html", "");
@@ -1145,7 +1179,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/rules", RulesData(req), "Rules",
                   "policy.rules", "policy", {"box", "policy", "rules"},
-                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
+                  {"/assets/cm6/codemirror.js", "/brand/fwl.js",
+                   "/brand/fwl-code.js", "/brand/policy.js",
+                   "/brand/tables.js"});
     });
     CROW_ROUTE(app, "/policy/rules/preview")
         .methods(crow::HTTPMethod::Post)(
@@ -1240,7 +1276,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return Page(*eng, req, "fw/editor", EditorData(req), "Editor",
                   "policy.editor", "policy", {"box", "policy", "editor"},
                   {"/assets/cm6/codemirror.js", "/brand/fwl.js",
-                   "/brand/fwl-editor.js"});
+                   "/brand/fwl-code.js", "/brand/fwl-editor.js"});
     });
     CROW_ROUTE(app, "/policy/vocab.json")
     ([this](const crow::request& req) {
@@ -1254,7 +1290,28 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
-              auto r = changes_.CheckText(Field(BodyJson(req), "text"));
+              const auto body = BodyJson(req);
+              // A policy directory's files, as the editor has them.
+              if (const auto it = body.find("files");
+                  it != body.end() && it->is_object()) {
+                ::f::policy::PolicyFiles files;
+                for (const auto& [name, text] : it->items()) {
+                  if (text.is_string()) {
+                    files.push_back({name, text.get<std::string>()});
+                  }
+                }
+                auto r = changes_.CheckFiles(files);
+                r["ok"] = true;
+                r["compiles"] = r.value("ran", false) &&
+                                std::none_of(r["diagnostics"].begin(),
+                                             r["diagnostics"].end(),
+                                             [](const json& d) {
+                                               return d.value("severity",
+                                                              "") == "error";
+                                             });
+                return JsonReply(r);
+              }
+              auto r = changes_.CheckText(Field(body, "text"));
               r["ok"] = true;
               r["compiles"] = r.value("ran", false) &&
                               r["diagnostics"].empty();
@@ -1269,6 +1326,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (body.contains("test_name")) {
                 auto saved = changes_.SaveTest(
                     who, Field(body, "test_name"), Field(body, "text"));
+                if (!saved) return Failed(saved.error());
+              } else if (body.contains("file")) {
+                // One file of a policy directory.
+                const auto name = Field(body, "file");
+                auto text = Field(body, "text");
+                if (!text.empty() && text.back() != '\n') text.push_back('\n');
+                auto saved = changes_.SaveFile(
+                    who, name, text,
+                    text.empty() ? "removed " + name : "edited " + name);
                 if (!saved) return Failed(saved.error());
               } else {
                 auto text = Field(body, "text");
@@ -1360,6 +1426,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!r) return Failed(r.error());
               return Done();
             });
+    // The policy as one file or as a directory: a change of the
+    // candidate, applied and confirmed like any other.
+    CROW_ROUTE(app, "/policy/split")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+                return Failed("the policy is not changed from this box", 403);
+              }
+              const auto r = changes_.Split(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/policy/editor");
+            });
+    CROW_ROUTE(app, "/policy/join")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+                return Failed("the policy is not changed from this box", 403);
+              }
+              const auto r = changes_.Join(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/policy/editor");
+            });
     CROW_ROUTE(app, "/policy/discard")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
@@ -1437,7 +1527,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/settings", SettingsData(req), "Settings",
                   "system", "system", {"box", "settings"},
-                  {"/brand/settings.js"});
+                  {"/brand/settings.js", "/brand/ssh.js"});
     });
     // The console's own certificate, replaced by an admin's: the PEM
     // texts go to f-confd, which checks that they belong together and
@@ -1491,6 +1581,105 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   {{"ok", true},
                    {"fingerprint", kv.value("fingerprint", std::string())},
                    {"restarting", static_cast<bool>(cfg_.restart)}});
+            });
+    // sshd's settings, an admin's: an edit of the system candidate,
+    // applied from Network, Change with the confirm window like any
+    // other (adapters/fw/ssh_page.h). The port must be one the policy
+    // admits somewhere; this page never opens one.
+    CROW_ROUTE(app, "/settings/ssh")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("SSH's settings are an admin's to change",
+                              403);
+              }
+              const auto op = SshEditOf(BodyJson(req),
+                                        system_.Text(who.user),
+                                        changes_.Live());
+              if (!op) return Failed(op.error());
+              const auto edit = system_.Edit(who, *op);
+              if (!edit) return Failed(edit.error());
+              return Done("/network/review");
+            });
+    // One SSH key added or taken away: `{op: add|delete, who, keys |
+    // fingerprint}`. f-confd keeps them and says what it did in its
+    // log; an operator's are their own, an admin's anybody's.
+    CROW_ROUTE(app, "/settings/ssh/keys")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin" && who.role != "operator") {
+                return Failed("a viewer has no SSH access", 403);
+              }
+              // Twenty keys of 16 KiB and the JSON around them.
+              if (req.body.size() > 400 * 1024) {
+                return Failed("that is more than twenty keys", 413);
+              }
+              const auto body = BodyJson(req);
+              const auto op = Field(body, "op");
+              auto target = Field(body, "who");
+              if (target.empty()) target = who.user;
+              if (who.role != "admin" && target != who.user) {
+                return Failed("an operator changes their own SSH keys", 403);
+              }
+              ConfdAnswer got;
+              std::string said;
+              if (op == "add") {
+                const auto text = Field(body, "keys");
+                if (::f::ssh::LooksPrivate(text)) {
+                  return Failed(
+                      "This is a private key: paste the public key "
+                      "instead, the line in the .pub file. A private key "
+                      "is never kept");
+                }
+                got = confd_.Ask(who, "ssh_key_add", {target, text}, "");
+              } else if (op == "delete") {
+                got = confd_.Ask(who, "ssh_key_delete",
+                                 {target, Field(body, "fingerprint")}, "");
+              } else {
+                return Failed("add a key, or remove one?");
+              }
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the SSH keys, is not "
+                              "answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              const auto j = json::parse(got.data, nullptr, false);
+              if (j.is_object() && op == "add") {
+                for (const auto& k : j.value("added", json::array())) {
+                  said += (said.empty() ? "" : ", ") +
+                          k.value("fingerprint", std::string());
+                }
+                changes_.Record(who, "ssh key",
+                                std::format("{} added for {}",
+                                            said.empty() ? "nothing" : said,
+                                            target));
+              } else if (j.is_object()) {
+                changes_.Record(
+                    who, "ssh key",
+                    std::format("{} removed from {}",
+                                j.value("removed", json::object())
+                                    .value("fingerprint", std::string()),
+                                target));
+              }
+              // A query that changes, so that the page is read again
+              // and not only scrolled to the anchor it is already at.
+              const auto again = std::to_string(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
+              json reply = {
+                  {"ok", true},
+                  {"next", "/settings?ssh=" + again +
+                               (target == who.user ? "#ssh-keys" : "#ssh")}};
+              if (j.is_object() && j.contains("sync_error")) {
+                reply["warning"] = j["sync_error"];
+              }
+              return JsonReply(reply);
             });
     // One preference of whoever is signed in: `{key: value}`. Every
     // role may; it is their own.
@@ -1803,60 +1992,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return Page(*eng, req, "fw/diagnostics", DiagnosticsData(req),
                   "Diagnostics", "network.diagnostics", "network",
                   {"box", "network", "diagnostics"},
-                  {"/brand/diagnostics.js"});
+                  {"/brand/toolstream.js", "/brand/diagnostics.js"});
     });
     CROW_ROUTE(app, "/network/diagnostics/neighbours")
     ([eng, this](const crow::request& req) {
       return Fragment(*eng, req, "fw/diagnostics_neighbours",
                       DiagnosticsData(req));
     });
+    // A run is started over the page's socket or with a POST, and
+    // what it prints reaches the page over the socket as it comes
+    // (StartTools). Both are an operator's or an admin's, and both
+    // carry the session's CSRF token.
     CROW_ROUTE(app, "/network/diagnostics/run")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
-              const auto who = WhoOf(req);
-              if (!MayChange(who.role)) {
-                return Failed("running a program on the box is an "
-                              "operator's or an admin's; your role may "
-                              "look",
-                              403);
+              const auto got = StartTool(WhoOf(req), BodyJson(req));
+              if (!got.value("ok", false)) {
+                return Failed(got.value("error", std::string()),
+                              got.value("status", 400));
               }
-              const auto plan = PlanDiagnostic(
-                  BodyJson(req), [](const std::string& name) {
-                    return !FindDiagProgram(name).empty();
-                  });
-              if (!plan) return Failed(plan.error());
-              if (diag_.Busy()) {
-                return Failed("another diagnostic is still running on "
-                              "this box: one at a time. It ends by "
-                              "itself within a minute",
-                              429);
-              }
-              if (const auto wait = diag_limit_.Admit(
-                      who.user, std::chrono::steady_clock::now());
-                  !wait.empty()) {
-                return Failed(wait, 429);
-              }
-              const auto id = diag_.Start(
-                  *plan, FindDiagProgram(plan->argv.front()), who.user);
-              if (!id) return Failed(id.error());
-              changes_.Record(who, "diagnostic", plan->words);
-              return JsonReply(
-                  {{"ok", true}, {"id", *id}, {"words", plan->words}});
+              return JsonReply(got);
             });
-    CROW_ROUTE(app, "/network/diagnostics/job")
-    ([this](const crow::request& req) {
-      const auto who = WhoOf(req);
-      if (!MayChange(who.role)) {
-        return Failed("your role may look and may not run anything", 403);
-      }
-      const auto from = Param(req, "from");
-      const std::size_t at =
-          from.empty() || from.size() > 7 ||
-                  from.find_first_not_of("0123456789") != std::string::npos
-              ? 0
-              : static_cast<std::size_t>(std::stoul(from));
-      return JsonReply(diag_.Read(Param(req, "id"), who.user, at));
-    });
     CROW_ROUTE(app, "/network/diagnostics/stop")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
@@ -1866,9 +2022,31 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                               "anything",
                               403);
               }
-              diag_.Stop(Field(BodyJson(req), "id"), who.user);
-              return JsonReply({{"ok", true}});
+              const auto id = Field(BodyJson(req), "id");
+              const bool stopped = tools_->Stop(id, who.user);
+              if (stopped) changes_.Record(who, "diagnostic stopped", id);
+              return JsonReply({{"ok", true}, {"stopped", stopped}});
             });
+    // A run as one document, for a page without its socket, and the
+    // caller's own runs, going and kept.
+    CROW_ROUTE(app, "/network/diagnostics/runs")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("your role may look and may not run anything", 403);
+      }
+      const auto id = Param(req, "id");
+      if (id.empty()) {
+        return JsonReply({{"ok", true}, {"runs", tools_->History(who.user)}});
+      }
+      const auto from = Param(req, "from");
+      const std::uint64_t at =
+          from.empty() || from.size() > 9 ||
+                  from.find_first_not_of("0123456789") != std::string::npos
+              ? 1
+              : std::stoull(from);
+      return JsonReply(tools_->Snapshot(id, who.user, at));
+    });
 
     // -- Settings: Updates --
     //
@@ -2046,6 +2224,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       500);
       }
       b.rules_fw = changes_.Live();
+      // A policy directory comes back as its files.
+      if (::f::policy::IsPolicyDir(changes_.Source())) {
+        for (const auto& f : changes_.LiveFiles()) {
+          b.policy_files.emplace_back(f.name, f.text);
+        }
+      }
       // fd's own configuration, from the path fd says it keeps it at.
       const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
       if (status.ok) {
@@ -2105,68 +2289,206 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               auto plan = UploadedBackup(req);
               if (!plan) return std::move(plan.error());
-              const auto view = RestorePlanView(*plan);
-              if (!plan->Clean()) {
-                return Failed("this backup is not put into your "
-                              "candidates: " +
-                              view.value("why_not", std::string()));
-              }
+              return StageRestore(WhoOf(req), *plan);
+            });
+
+    // -- Settings: History --
+    //
+    // The configuration's history in git (deploy/f_history.py) through
+    // f-confd's `history` verb. Commits are the box's, written when a
+    // change is confirmed; here they are read, a commit is restored into
+    // the caller's candidates, and an admin sets the remote and pushes.
+    CROW_ROUTE(app, "/settings/history")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/config_history", HistoryData(req),
+                  "History", "system.history", "system",
+                  {"box", "settings", "history"});
+    });
+    CROW_ROUTE(app, "/settings/history/<string>")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [eng, this](const crow::request& req, const std::string& what) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              const auto from = std::format(
-                  "of {}, taken {}",
-                  view.value("from", std::string()).empty()
-                      ? std::string("a box with no name")
-                      : view.value("from", std::string()),
-                  plan->backup.taken_at);
-              json staged = {{"system", false}, {"policy", false},
-                             {"notes", json::array()}};
-              // The system configuration, when it is another one.
-              if (plan->backup.system_yaml == system_.Text(who.user)) {
-                staged["notes"].push_back(
-                    "the system configuration is the one your candidate "
-                    "has already");
-              } else if (!ConsoleAllows("/network/review",
-                                        CurrentFeatures())) {
-                staged["notes"].push_back(
-                    "the system configuration is not changed from this "
-                    "box (features.yaml)");
-              } else {
-                const auto edit = system_.Edit(
-                    who, {{"op", "restore"},
-                          {"document", plan->backup.system_yaml},
-                          {"from", from}});
-                if (!edit) return Failed(edit.error());
-                staged["system"] = true;
+              if (req.method == crow::HTTPMethod::Get) {
+                const auto got = confd_.Ask(who, "history", {"show", what},
+                                            "");
+                if (!got.reached) {
+                  return Failed("f-confd is not answering", 503);
+                }
+                if (!got.ok) {
+                  return ui::RenderError(*eng, req, 404, "not_found",
+                                         got.error);
+                }
+                const auto show = json::parse(got.data, nullptr, false);
+                json data = {{"commit", ConfigCommitView(show, who.role)},
+                             {"role", who.role}};
+                return Page(*eng, req, "fw/config_commit", data, "Commit",
+                            "system.history", "system",
+                            {"box", "settings", "history"});
               }
-              // The policy, when the backup carries one.
-              if (plan->backup.rules_fw.empty()) {
-                staged["notes"].push_back("the backup carries no policy");
-              } else if (plan->backup.rules_fw ==
-                         changes_.Text(who.user)) {
-                staged["notes"].push_back(
-                    "the policy is the one your candidate has already");
-              } else if (!ConsoleAllows("/policy/rules/edit",
-                                        CurrentFeatures())) {
-                staged["notes"].push_back(
-                    "the policy is not changed from this box "
-                    "(features.yaml)");
-              } else {
-                const auto saved = changes_.Save(
-                    who, plan->backup.rules_fw,
-                    "the policy of the backup " + from);
-                if (!saved) return Failed(saved.error());
-                staged["policy"] = true;
+              if (who.role != "admin") {
+                return Failed("the history's remote and a push are an "
+                              "admin's",
+                              403);
               }
-              changes_.Record(
-                  who, "backup restored into candidates",
-                  std::format("{}: system {}, policy {}", from,
-                              staged["system"].get<bool>() ? "staged"
-                                                           : "unchanged",
-                              staged["policy"].get<bool>() ? "staged"
-                                                           : "unchanged"));
-              return JsonReply({{"ok", true},
-                                {"next", "/settings/backup"},
-                                {"staged", staged}});
+              std::vector<std::string> args;
+              std::map<std::string, std::string> flags;
+              if (what == "remote") {
+                const auto body = BodyJson(req);
+                args = {"remote", Field(body, "url")};
+                if (const auto b = Field(body, "branch"); !b.empty()) {
+                  flags["branch"] = b;
+                }
+              } else if (what == "remote-clear") {
+                args = {"remote-clear"};
+              } else if (what == "push") {
+                args = {"push"};
+              } else {
+                return Failed("there is no such thing to do with the history",
+                              404);
+              }
+              const auto got = confd_.Ask(who, "history", args, "", flags);
+              if (!got.reached) return Failed("f-confd is not answering", 503);
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "history " + what,
+                              args.size() > 1 ? args[1] : std::string());
+              return JsonReply({{"ok", true}});
+            });
+    CROW_ROUTE(app, "/settings/history/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req,
+                                                const std::string& rev,
+                                                const std::string& what) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (who.role != "admin") {
+            return Failed("restoring a version replaces the whole "
+                          "configuration and is an admin's to do",
+                          403);
+          }
+          if (what != "restore" && what != "check") {
+            return Failed("there is no such thing to do with a commit", 404);
+          }
+          const auto got = confd_.Ask(who, "history", {"get", rev}, "");
+          if (!got.reached) return Failed("f-confd is not answering", 503);
+          if (!got.ok) return Failed(got.error, 404);
+          const auto j = json::parse(got.data, nullptr, false);
+          if (!j.is_object() || j.value("system_yaml", "").empty()) {
+            return Failed("that commit holds no system configuration");
+          }
+          // The version as a backup document, so it is checked against
+          // this box and staged exactly as a backup is.
+          ::f::sysconfig::Backup b;
+          b.format = 1;
+          b.system_yaml = j.value("system_yaml", std::string());
+          b.rules_fw = j.value("rules_fw", std::string());
+          // A policy directory's commit is its files, assembled for the
+          // text, and staged as files where the box has a directory.
+          if (const auto it = j.find("policy_files");
+              it != j.end() && it->is_array() && !it->empty()) {
+            ::f::policy::PolicyFiles files;
+            for (const auto& f : *it) {
+              files.push_back({f.value("name", std::string()),
+                               f.value("text", std::string())});
+              b.policy_files.emplace_back(files.back().name,
+                                          files.back().text);
+            }
+            b.rules_fw = ::f::policy::PolicyText(files);
+          }
+          b.fd_yaml = j.value("fd_yaml", std::string());
+          b.taken_at = std::format(
+              "{:%Y-%m-%dT%H:%M:%SZ}",
+              std::chrono::sys_seconds(std::chrono::seconds(
+                  j.value("at_s", std::int64_t{0}))));
+          b.source_hostname = "commit " + rev.substr(0, 10);
+          auto plan = ReadBackupUpload(::f::sysconfig::RenderBackup(b),
+                                       ::f::sysconfig::ObservePorts());
+          if (!plan) return Failed(plan.error());
+          if (what == "check") {
+            return JsonReply({{"ok", true}, {"plan", RestorePlanView(*plan)}});
+          }
+          changes_.Record(who, "history restored", rev.substr(0, 10));
+          return StageRestore(who, *plan, "");
+        });
+
+    // -- Settings, Backup: the backups the box keeps by itself --
+    //
+    // f-backup (deploy/f_backup.py) through f-confd's `backup` verb:
+    // the files are root's and this process never opens them. Taking
+    // one and downloading one are an operator's or an admin's, like the
+    // download above; the schedule, a restore and a delete an admin's.
+    CROW_ROUTE(app, "/settings/backup/now")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (!MayChange(who.role)) {
+            return Failed("a backup is taken by an operator or an admin",
+                          403);
+          }
+          const auto got = confd_.Ask(who, "backup", {"now"}, "");
+          if (!got.reached) {
+            return Failed("f-confd, which keeps the backups, is not "
+                          "answering",
+                          503);
+          }
+          if (!got.ok) return Failed(got.error);
+          const auto j = json::parse(got.data, nullptr, false);
+          const auto id =
+              j.is_object() ? j.value("id", std::string()) : std::string();
+          changes_.Record(who, "backup stored", id);
+          return JsonReply({{"ok", true}, {"id", id}});
+        });
+    CROW_ROUTE(app, "/settings/backup/schedule")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (who.role != "admin") {
+            return Failed("the backup schedule is an admin's to set", 403);
+          }
+          const auto body = BodyJson(req);
+          const auto mode = Field(body, "mode");
+          std::map<std::string, std::string> when;
+          if (const auto at = Field(body, "at"); !at.empty()) when["at"] = at;
+          if (const auto day = Field(body, "day"); !day.empty()) {
+            when["day"] = day;
+          }
+          std::map<std::string, std::string> keep;
+          for (const auto* k : {"last", "days"}) {
+            const auto v = Field(body, (std::string("keep_") + k).c_str());
+            if (!v.empty()) keep[k] = v;
+          }
+          // The retention first: a schedule is in force once it is
+          // written, and its first backup is pruned by these numbers.
+          if (!keep.empty()) {
+            const auto got = confd_.Ask(who, "backup", {"keep"}, "", keep);
+            if (!got.reached) {
+              return Failed("f-confd is not answering; nothing was changed",
+                            503);
+            }
+            if (!got.ok) return Failed(got.error);
+          }
+          const auto got =
+              confd_.Ask(who, "backup", {"schedule", mode}, "", when);
+          if (!got.reached) {
+            return Failed("f-confd is not answering; the schedule was not "
+                          "changed",
+                          503);
+          }
+          if (!got.ok) return Failed(got.error);
+          const auto j = json::parse(got.data, nullptr, false);
+          changes_.Record(
+              who, "backup schedule",
+              j.is_object() ? j.value("message", mode) : mode);
+          return JsonReply(
+              {{"ok", true},
+               {"warning", j.is_object() ? j.value("warning", std::string())
+                                         : std::string()}});
+        });
+    CROW_ROUTE(app, "/settings/backup/stored/<string>/<string>")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [this](const crow::request& req, const std::string& id,
+                   const std::string& what) {
+              return StoredBackup(req, id, what);
             });
 
     CROW_ROUTE(app, "/network/review")
@@ -2336,10 +2658,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   ::f::sysconfig::TimeStatus clock_;
   std::chrono::steady_clock::time_point clock_at_{};
   bool clock_read_ = false;
-  // The diagnostics page: the one run at a time, how often a user may
-  // start one, and the neighbour table as last read.
-  DiagRunner diag_;
-  DiagLimiter diag_limit_{std::chrono::milliseconds(3000)};
+  // Network, Diagnostics: the runs of a tool and their history.
+  std::unique_ptr<ToolRuns> tools_;
+  // The terminal's sessions, kept while their pages come and go.
+  std::unique_ptr<TerminalSessions> terminals_;
   std::mutex neigh_mu_;
   json neigh_rows_;
   bool neigh_ok_ = false;
@@ -2504,6 +2826,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // The timeouts are set and flows forgotten by an admin, as at the
     // CLI; everybody else reads them.
     data["may_admin"] = WhoOf(req).role == "admin";
+    // Each end of a flow has Diagnostics' ping and trace.
+    data["may_run"] = MayChange(WhoOf(req).role);
     return data;
   }
 
@@ -2774,6 +3098,23 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     out["origin"] = origin;
     out["self_signed"] = origin != "installed";
     out["fingerprint"] = kv.value("tls_fingerprint", std::string());
+    // Four bytes to a group, so a narrow window breaks the fingerprint
+    // between groups and never inside a byte.
+    out["fingerprint_groups"] = json::array();
+    {
+      const auto fp = out["fingerprint"].get<std::string>();
+      for (std::size_t at = 0; at < fp.size(); at += 12) {
+        auto g = fp.substr(at, 12);
+        if (!g.empty() && g.back() == ':') g.pop_back();
+        out["fingerprint_groups"].push_back(g);
+      }
+      // The first and the last three bytes in the row, what fits a
+      // phone's: all of it is one click away, and in the title.
+      out["fingerprint_short"] =
+          fp.size() > 24 ? fp.substr(0, 8) + " \u2026 " +
+                               fp.substr(fp.size() - 8)
+                         : fp;
+    }
     const auto until = kv.value("tls_not_after", std::string());
     if (!until.empty() &&
         until.find_first_not_of("0123456789") == std::string::npos &&
@@ -2785,6 +3126,41 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       out["until"] = "";
     }
     return out;
+  }
+
+  /// Settings: My account, SSH keys and Settings, SSH
+  /// (adapters/fw/ssh_page.h). The keys are f-confd's to hand out.
+  auto SshData(const Who& who) -> json {
+    SshViewInput in;
+    in.user = who.user;
+    in.role = who.role;
+    in.feature = CurrentFeatures().Enabled(::f::sysconfig::Feature::kSsh);
+    if (!in.feature || (who.role != "admin" && who.role != "operator")) {
+      return SshView(in);
+    }
+    in.running = system_.LiveText();
+    in.candidate = system_.Text(who.user);
+    in.policy = changes_.Live();
+    const auto got = confd_.Ask(who, "ssh_keys", {}, "");
+    if (got.reached && got.ok) {
+      in.keys = json::parse(got.data, nullptr, false);
+      if (!in.keys.is_object()) in.keys = nullptr;
+    } else {
+      in.keys_error = got.reached ? got.error
+                                  : std::string("f-confd, which keeps the "
+                                                "SSH keys, is not answering");
+    }
+    in.host_keys = json::array();
+    for (const auto& h : ::f::ssh::ReadHostKeys(cfg_.ssh_dir)) {
+      in.host_keys.push_back({{"family", h.family},
+                              {"type", h.type},
+                              {"bits", h.bits},
+                              {"fingerprint", h.fingerprint}});
+    }
+    const auto obs = ::f::sysconfig::ReadOnlySystemdOps(cfg_.systemctl)
+                         .observe(::f::sysconfig::kSshUnit);
+    in.service = obs.unreachable ? std::string("unknown") : obs.active_state;
+    return SshView(in);
   }
 
   auto SettingsData(const crow::request& req) -> json {
@@ -2804,6 +3180,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["user"] = who.user;
     data["role"] = who.role;
     data["cert"] = CertificateData(who);
+    data["ssh"] = SshData(who);
     return data;
   }
 
@@ -2813,6 +3190,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         user, ParseNavRole(role), [&features](std::string_view slug) {
           return ConsoleAllows(slug, features);
         });
+    // The network tools' views (and the terminal's drawer, which is on
+    // every page).
+    shell["styles"] = json::array({"/brand/tools.css"});
+    // The terminal: a button in the top bar on every page, for whoever
+    // may have one, and the drawer behind it.
+    if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
+      shell["tools"] = json::array(
+          {{{"id", "c-term-button"},
+            {"icon", "code"},
+            {"label", "Terminal"},
+            {"key", "Ctrl `"},
+            {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});
+      shell["scripts"] = json::array({"/brand/terminal.js"});
+    }
     const auto pending = changes_.Pending();
     if (pending.is_object()) {
       const auto left = PendingLeft(pending);
@@ -2952,6 +3343,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto c = changes_.Candidate(user);
     c.erase("text");
     c.erase("tests");
+    c.erase("files");
     c["edit_count"] = c["edits"].size();
     return c;
   }
@@ -2977,7 +3369,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         : std::string("Your role (") +
                               (who.role.empty() ? "none" : who.role) +
                               ") may look and may not change anything.")},
-            {"file", std::filesystem::path(source).filename().string()},
+            {"file", std::filesystem::path(source).filename().string() +
+                         (::f::policy::IsPolicyDir(source) ? "/" : "")},
             {"candidate", CandidateBrief(who.user)},
             {"pending", changes_.Pending().is_object()}};
   }
@@ -3032,6 +3425,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto data = PolicyCommon(req);
     auto view = BuilderView(text);
     const auto counters = console_.CounterValues();
+    // A policy directory: each row's line in its zone's file.
+    std::optional<::f::policy::Assembled> assembled;
+    if (changes_.IsDirectory(who.user)) {
+      if (auto a = ::f::policy::Assemble(changes_.Files(who.user))) {
+        assembled = std::move(*a);
+      }
+    }
     const auto want_zone = Param(req, "zone");
     const auto policy_zones = ReadPolicyZones(text);
     const auto zone_rates = console_.ZoneRates();
@@ -3058,6 +3458,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         }
         row.update(RuleCells(row));
         row["rule_json"] = row["rule"].dump();
+        if (assembled) {
+          const auto [file, line] = assembled->Locate(row.value("line", 0));
+          row["file"] = file;
+          row["file_line"] = line;
+        }
       }
       z["count"] = z["rows"].size();
       // The zone's ports, and what it drops now if it counts.
@@ -3140,6 +3545,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["zone_count"] = view["zones"].size();
     data["other_blocks"] = view["other_blocks"];
     data["zone"] = selected;
+    // The Editor opens on the zone's own file.
+    if (assembled && !selected.empty()) {
+      data["editor_href"] = "/policy/editor?file=" +
+                            ::f::policy::ZoneFileName(selected);
+    }
     data["tables"] = DeclaredNames(text)["tables"];
     // "Allow this" from a drop arrives as a filled-in form.
     data["kinds_json"] = TableKinds().dump();
@@ -3167,6 +3577,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto op = Field(body, "op");
     const auto zone = Field(body, "zone");
     const auto text = changes_.Text(who.user);
+    if (op == "paste" || op == "paste_replace") {
+      return PasteRules(who, body, text);
+    }
     std::expected<BuilderEdit, std::string> edit =
         std::unexpected(std::string("what should be done to the rule?"));
     if (op == "add" || op == "replace") {
@@ -3202,6 +3615,67 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto saved = changes_.Save(who, edit->document, edit->summary);
     if (!saved) return Failed(saved.error());
     return Done("/policy/rules?zone=" + zone);
+  }
+
+  /// FWL typed or pasted into a zone's block, or in place of one of
+  /// its statements: put where it was asked, compiled with the rest of
+  /// the candidate, and saved only when the compiler takes it. A
+  /// refusal carries the compiler's diagnostics on the lines and
+  /// columns of the text that was given. With `dry`, only the check.
+  auto PasteRules(const Who& who, const json& body, const std::string& text)
+      -> crow::response {
+    const auto zone = Field(body, "zone");
+    const auto raw = Field(body, "text");
+    if (raw.size() > 64 * 1024) {
+      return Failed("that is more than 64 KiB of FWL: the editor is for "
+                    "that much");
+    }
+    const bool replace = Field(body, "op") == "paste_replace";
+    const auto edit =
+        replace ? ReplaceStatement(text, zone, IntField(body, "index"), raw)
+                : InsertStatements(text, zone, IntField(body, "position"),
+                                   raw);
+    if (!edit) return Failed(edit.error());
+    const auto check = changes_.CheckText(edit->document);
+    const bool compiles =
+        check.value("ran", false) && check.value("ok", false);
+    if (!compiles) {
+      auto diags = MapPasted(*edit, check.value("diagnostics", json::array()));
+      int here = 0;
+      for (const auto& d : diags) {
+        if (d.value("where", "") == "paste") ++here;
+      }
+      return JsonReply(
+          {{"ok", false},
+           {"diagnostics", std::move(diags)},
+           {"error", here > 0 ? "the compiler does not take it: see the "
+                                "marked line"
+                              : "with this text the policy does not "
+                                "compile; the problem is outside what "
+                                "was given"}});
+    }
+    if (body.value("dry", false)) {
+      return JsonReply({{"ok", true},
+                        {"dry", true},
+                        {"diagnostics",
+                         MapPasted(*edit,
+                                   check.value("diagnostics", json::array()))},
+                        {"summary", edit->summary}});
+    }
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    // The page comes back with the first pasted statement selected.
+    const auto view = BuilderView(edit->document);
+    int select = 0;
+    for (const auto& z : view.value("zones", json::array())) {
+      if (z.value("zone", "") != zone) continue;
+      for (const auto& r : z.value("rows", json::array())) {
+        if (r.value("line", 0) >= edit->first_line && select == 0) {
+          select = r.value("index", 0);
+        }
+      }
+    }
+    return Done(std::format("/policy/rules?zone={}&select={}", zone, select));
   }
 
   /// Policy, Forwards: the candidate's forwards against what is
@@ -4050,6 +4524,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/settings/logs")
     ([&eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
       const auto f = LogFilterOf(req);
       const auto [answer, error] =
           AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, ""));
@@ -4060,6 +4540,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/settings/logs/rows")
     ([&eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
       const auto f = LogFilterOf(req);
       const auto after = Param(req, "after");
       const auto [answer, error] =
@@ -4079,6 +4565,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/settings/logs/export")
     ([this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
       {
         std::lock_guard<std::mutex> lk(log_test_mu_);
         const auto now = std::chrono::steady_clock::now();
@@ -4150,6 +4642,483 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         }
       }
     });
+  }
+
+  /// The box as a plan is decided against: its programs, its own
+  /// addresses with their networks and zones (read from the kernel,
+  /// so an address f does not manage counts too), its DNS forwarder
+  /// and the forwarder's upstreams.
+  auto ToolEnvNow() -> ToolEnv {
+    ToolEnv env;
+    env.program = [](const std::string& name) {
+      return FindToolProgram(name);
+    };
+    const auto cfg =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    const auto zone_of = [&cfg](const std::string& iface) -> std::string {
+      if (!cfg) return {};
+      const auto* i = cfg->FindInterface(iface);
+      return i ? i->zone : std::string();
+    };
+    ifaddrs* all = nullptr;
+    if (getifaddrs(&all) == 0) {
+      for (auto* a = all; a != nullptr; a = a->ifa_next) {
+        if (a->ifa_addr == nullptr || a->ifa_netmask == nullptr) continue;
+        const int fam = a->ifa_addr->sa_family;
+        if (fam != AF_INET && fam != AF_INET6) continue;
+        char buf[INET6_ADDRSTRLEN] = {};
+        int prefix = 0;
+        if (fam == AF_INET) {
+          const auto* sa = reinterpret_cast<sockaddr_in*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in*>(a->ifa_netmask);
+          inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf));
+          prefix = __builtin_popcount(nm->sin_addr.s_addr);
+        } else {
+          const auto* sa = reinterpret_cast<sockaddr_in6*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in6*>(a->ifa_netmask);
+          inet_ntop(AF_INET6, &sa->sin6_addr, buf, sizeof(buf));
+          for (const auto byte : nm->sin6_addr.s6_addr) {
+            prefix += __builtin_popcount(byte);
+          }
+        }
+        env.nets.push_back({buf, prefix, a->ifa_name, zone_of(a->ifa_name)});
+      }
+      freeifaddrs(all);
+    }
+    if (cfg && !cfg->dns.empty()) {
+      for (const auto& d : cfg->dns) {
+        for (const auto& u : d.upstreams) {
+          if (std::find(env.upstreams.begin(), env.upstreams.end(), u) ==
+              env.upstreams.end()) {
+            env.upstreams.push_back(u);
+          }
+        }
+        for (const auto& n : env.nets) {
+          if (env.forwarder.empty() && n.zone == d.bind.zone &&
+              n.address.find(':') == std::string::npos) {
+            env.forwarder = n.address;
+          }
+        }
+      }
+    }
+    env.resolve = [](const std::string& name) {
+      std::vector<std::string> out;
+      addrinfo hints{};
+      hints.ai_socktype = SOCK_STREAM;
+      addrinfo* res = nullptr;
+      if (getaddrinfo(name.c_str(), nullptr, &hints, &res) != 0) return out;
+      for (auto* r = res; r != nullptr && out.size() < 4; r = r->ai_next) {
+        char buf[INET6_ADDRSTRLEN] = {};
+        const void* at =
+            r->ai_family == AF_INET
+                ? static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in*>(r->ai_addr)->sin_addr)
+                : static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in6*>(r->ai_addr)
+                           ->sin6_addr);
+        if (inet_ntop(r->ai_family, at, buf, sizeof(buf)) != nullptr) {
+          out.emplace_back(buf);
+        }
+      }
+      freeaddrinfo(res);
+      return out;
+    };
+    return env;
+  }
+
+  /// Start a run of a tool for `who` from what a form said: the run's
+  /// id, or why not with the status to answer.
+  auto StartTool(const Who& who, const json& form) -> json {
+    if (!MayChange(who.role)) {
+      return {{"ok", false},
+              {"status", 403},
+              {"error", "running a program on the box is an operator's "
+                        "or an admin's; your role may look"}};
+    }
+    if (Field(form, "tool") == "scan" && who.role != "admin") {
+      return {{"ok", false},
+              {"status", 403},
+              {"error", "a port scan is an admin's"}};
+    }
+    auto plan = PlanTool(form, ToolEnvNow());
+    if (!plan) {
+      return {{"ok", false}, {"status", 400}, {"error", plan.error()}};
+    }
+    const auto id = tools_->Start(*plan, {who.user, who.role, who.from});
+    if (!id) return {{"ok", false}, {"status", 429}, {"error", id.error()}};
+    // Every run is on the change log and in the journal; a scan of
+    // what is not the box's own says so in both.
+    const auto what = plan->outside
+                          ? "diagnostic, outside my networks"
+                          : "diagnostic";
+    changes_.Record(who, what, plan->words);
+    spdlog::info("tool run {} by {} ({}) from {}{}: {}", *id, who.user,
+                 who.role, who.from,
+                 plan->outside ? ", outside the box's networks" : "",
+                 plan->words);
+    return {{"ok", true}, {"id", *id}, {"words", plan->words},
+            {"tool", plan->tool}, {"params", plan->params}};
+  }
+
+  /// One page's socket to its runs: who opened it, whether it has
+  /// shown its token, and the run it is attached to.
+  struct ToolSocket {
+    ui::auth::UpgradeCaller caller;
+    std::string from;
+    bool shown = false;
+    std::mutex mu;
+    std::uint64_t handle = 0;
+  };
+
+  /// Network, Diagnostics: the runner, its history under the state
+  /// directory, and the socket a page follows a run on.
+  ///
+  /// The socket is opened with the session (same origin, a live
+  /// session, an operator or an admin: `UpgradeCallerOf`), and acts
+  /// for nobody until the page has sent the session's CSRF token over
+  /// it (`hello`). Every message after that asks the session again,
+  /// so a logout or a removed account ends what the socket may do.
+  ///
+  ///   page -> box   {op: hello, csrf}
+  ///                 {op: start, form: {...}}      a run, as /run
+  ///                 {op: attach, id, from}        follow a run
+  ///                 {op: stop, id}
+  ///   box -> page   {type: line|note|event|gap|state, id, seq, ...}
+  ///                 {type: started, id, words} {type: error, error}
+  auto StartTools(ui::App& app) -> void {
+    tools_ = std::make_unique<ToolRuns>(
+        ToolLimits{},
+        (std::filesystem::path(cfg_.state_dir) / "tools").string(),
+        [](const ToolPlan& plan) { return MakeToolParser(plan); });
+    tools_->Load();
+    CROW_WEBSOCKET_ROUTE(app, "/network/diagnostics/stream")
+        .onaccept([&app](const crow::request& req, void** data) {
+          auto caller =
+              ui::auth::UpgradeCallerOf(ui::auth::GateOf(app), req);
+          if (!caller ||
+              !MayChange(
+                  std::string(ui::auth::RoleName(caller->principal.role))) ||
+              !ConsoleAllows("/network/diagnostics/stream",
+                             CurrentFeatures())) {
+            return false;
+          }
+          auto* sock = new ToolSocket;
+          sock->caller = std::move(*caller);
+          sock->from = req.remote_ip_address;
+          *data = sock;
+          return true;
+        })
+        .onopen([](crow::websocket::connection& /*conn*/) {})
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          auto* sock = static_cast<ToolSocket*>(conn.userdata());
+          if (sock == nullptr) return;
+          {
+            std::lock_guard<std::mutex> lk(sock->mu);
+            tools_->Detach(sock->handle);
+            sock->handle = 0;
+          }
+          conn.userdata(nullptr);
+          delete sock;
+        })
+        .onmessage([this, &app](crow::websocket::connection& conn,
+                                const std::string& data, bool binary) {
+          auto* sock = static_cast<ToolSocket*>(conn.userdata());
+          if (sock == nullptr || binary || data.size() > 16 * 1024) return;
+          try {
+            OnToolMessage(app, conn, *sock, data);
+          } catch (...) {
+            conn.send_text(json{{"type", "error"},
+                                {"error", "the box could not read that"}}
+                               .dump());
+          }
+        });
+  }
+
+  auto OnToolMessage(ui::App& app, crow::websocket::connection& conn,
+                     ToolSocket& sock, const std::string& data) -> void {
+    const auto say = [&conn](const json& m) { conn.send_text(m.dump()); };
+    const auto msg = json::parse(data, nullptr, false);
+    if (!msg.is_object()) return;
+    const auto op = msg.value("op", std::string());
+    // The session as it is now: a logout or a changed role ends what
+    // this socket may do.
+    const auto now =
+        ui::auth::SessionPrincipal(ui::auth::GateOf(app), sock.caller.session);
+    if (!now || !MayChange(std::string(ui::auth::RoleName(now->role)))) {
+      say({{"type", "error"}, {"error", "your session ended"}});
+      conn.close("session ended");
+      return;
+    }
+    Who who{now->user, std::string(ui::auth::RoleName(now->role)), sock.from};
+    if (op == "hello") {
+      sock.shown = ui::auth::TokensEqual(msg.value("csrf", std::string()),
+                                         sock.caller.csrf);
+      if (!sock.shown) {
+        say({{"type", "error"}, {"error", "this page's token is not "
+                                          "this session's: reload it"}});
+        conn.close("token");
+      }
+      return;
+    }
+    if (!sock.shown) return;
+    if (op == "start") {
+      const auto got = StartTool(who, msg.value("form", json::object()));
+      if (!got.value("ok", false)) {
+        say({{"type", "error"}, {"error", got.value("error", "")}});
+        return;
+      }
+      say({{"type", "started"},
+           {"id", got["id"]},
+           {"words", got["words"]},
+           {"tool", got["tool"]},
+           {"params", got["params"]}});
+      return;
+    }
+    if (op == "attach") {
+      const auto id = msg.value("id", std::string());
+      std::uint64_t from = 1;
+      if (const auto it = msg.find("from");
+          it != msg.end() && it->is_number_unsigned()) {
+        from = it->get<std::uint64_t>();
+      }
+      std::lock_guard<std::mutex> lk(sock.mu);
+      tools_->Detach(sock.handle);
+      sock.handle = 0;
+      const auto h = tools_->Attach(
+          id, who.user, from,
+          [&conn](const json& m) { conn.send_text(m.dump()); });
+      if (!h) {
+        say({{"type", "error"}, {"id", id}, {"error", h.error()}});
+        return;
+      }
+      sock.handle = *h;
+      return;
+    }
+    if (op == "stop") {
+      const auto id = msg.value("id", std::string());
+      if (tools_->Stop(id, who.user)) {
+        changes_.Record(who, "diagnostic stopped", id);
+      }
+    }
+  }
+
+  /// One page's socket to its terminal.
+  struct TermSocket {
+    ui::auth::UpgradeCaller caller;
+    std::string from;
+    bool shown = false;
+    std::mutex mu;
+    std::string session;
+    std::uint64_t handle = 0;
+  };
+
+  /// The terminal: the page, the caller's sessions, and the socket a
+  /// page (the drawer on every page, or /terminal) types into and
+  /// reads from. The session is f-terminal's (include/f/terminal.h),
+  /// asked for with the caller's name and role as the session cookie
+  /// says them, never as the page does.
+  ///
+  ///   page -> box   {op: hello, csrf}  {op: open, cols, rows}
+  ///                 {op: attach, id, from}  {op: input, d}
+  ///                 {op: resize, cols, rows}  {op: close}
+  ///   box -> page   binary: 8 bytes of offset, then what the terminal
+  ///                 printed; {type: opened|attached|ended|error, ...}
+  auto StartTerminal(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    const auto socket = cfg_.terminal_socket;
+    terminals_ = std::make_unique<TerminalSessions>(
+        TerminalLimits{},
+        [socket](const ::f::terminal::TerminalAsk& ask) {
+          return ::f::terminal::Open(socket, ask);
+        },
+        [this](const json& e) {
+          const Who who{e.value("user", ""), e.value("role", ""),
+                        e.value("from", "")};
+          if (e.value("event", "") == "opened") {
+            changes_.Record(who, "terminal opened",
+                            std::format("session {}, einheit-f pid {}",
+                                        e.value("id", ""),
+                                        e.value("pid", 0LL)));
+            spdlog::info("terminal {} opened by {} ({}) from {}",
+                         e.value("id", ""), who.user, who.role, who.from);
+          } else {
+            changes_.Record(who, "terminal ended",
+                            std::format("session {} after {}s: {}",
+                                        e.value("id", ""),
+                                        e.value("seconds", 0LL),
+                                        e.value("why", "")));
+            spdlog::info("terminal {} of {} ended after {}s: {}",
+                         e.value("id", ""), who.user,
+                         e.value("seconds", 0LL), e.value("why", ""));
+          }
+        });
+    CROW_ROUTE(app, "/terminal")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      json data = {{"may_run", MayChange(who.role)},
+                   {"role", who.role},
+                   {"user", who.user}};
+      return Page(eng, req, "fw/terminal", std::move(data), "Terminal",
+                  "system.terminal", "system", {"box", "terminal"});
+    });
+    CROW_ROUTE(app, "/terminal/sessions")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("the terminal is an operator's or an admin's", 403);
+      }
+      return JsonReply(
+          {{"ok", true}, {"sessions", terminals_->List(who.user)}});
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/terminal/stream")
+        .onaccept([&app](const crow::request& req, void** data) {
+          auto caller =
+              ui::auth::UpgradeCallerOf(ui::auth::GateOf(app), req);
+          if (!caller ||
+              !MayChange(
+                  std::string(ui::auth::RoleName(caller->principal.role))) ||
+              !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+            return false;
+          }
+          auto* sock = new TermSocket;
+          sock->caller = std::move(*caller);
+          sock->from = req.remote_ip_address;
+          *data = sock;
+          return true;
+        })
+        .onopen([](crow::websocket::connection& /*conn*/) {})
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr) return;
+          {
+            std::lock_guard<std::mutex> lk(sock->mu);
+            terminals_->Detach(sock->handle);
+            sock->handle = 0;
+          }
+          conn.userdata(nullptr);
+          delete sock;
+        })
+        .onmessage([this, &app](crow::websocket::connection& conn,
+                                const std::string& data, bool binary) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr || binary || data.size() > 80 * 1024) return;
+          try {
+            OnTermMessage(app, conn, *sock, data);
+          } catch (...) {
+            conn.send_text(json{{"type", "error"},
+                                {"error", "the box could not read that"}}
+                               .dump());
+          }
+        });
+  }
+
+  auto OnTermMessage(ui::App& app, crow::websocket::connection& conn,
+                     TermSocket& sock, const std::string& data) -> void {
+    const auto say = [&conn](const json& m) { conn.send_text(m.dump()); };
+    const auto msg = json::parse(data, nullptr, false);
+    if (!msg.is_object()) return;
+    const auto op = msg.value("op", std::string());
+    // The session as it is now: a logout, a removed account, a lost
+    // role or the feature turned off end what this socket may do.
+    const auto now =
+        ui::auth::SessionPrincipal(ui::auth::GateOf(app), sock.caller.session);
+    const auto role =
+        now ? std::string(ui::auth::RoleName(now->role)) : std::string();
+    if (!now || !MayChange(role) ||
+        !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+      say({{"type", "error"}, {"error", "your session ended"}});
+      conn.close("session ended");
+      return;
+    }
+    const TerminalCaller who{now->user, role, sock.from};
+    if (op == "hello") {
+      sock.shown = ui::auth::TokensEqual(msg.value("csrf", std::string()),
+                                         sock.caller.csrf);
+      if (!sock.shown) {
+        say({{"type", "error"}, {"error", "this page's token is not "
+                                          "this session's: reload it"}});
+        conn.close("token");
+      }
+      return;
+    }
+    if (!sock.shown) return;
+    const auto number = [&msg](const char* key, int fallback) {
+      const auto it = msg.find(key);
+      return it != msg.end() && it->is_number_integer()
+                 ? static_cast<int>(std::clamp<long long>(
+                       it->get<long long>(), 1, 1000))
+                 : fallback;
+    };
+    std::lock_guard<std::mutex> lk(sock.mu);
+    const auto attach = [&](const std::string& id, std::uint64_t from) {
+      terminals_->Detach(sock.handle);
+      sock.handle = 0;
+      const auto h = terminals_->Attach(
+          id, who.user, from, [&conn](const TerminalOut& o) {
+            if (o.ended) {
+              conn.send_text(
+                  json{{"type", "ended"}, {"why", o.why}}.dump());
+              return;
+            }
+            std::string frame(8, '\0');
+            for (int i = 0; i < 8; ++i) {
+              frame[static_cast<std::size_t>(i)] =
+                  static_cast<char>((o.offset >> (56 - 8 * i)) & 0xff);
+            }
+            frame += o.bytes;
+            conn.send_binary(std::move(frame));
+          });
+      if (!h) {
+        say({{"type", "error"}, {"id", id}, {"error", h.error()}});
+        return;
+      }
+      sock.session = id;
+      sock.handle = *h;
+    };
+    if (op == "open") {
+      const auto id =
+          terminals_->Open(who, number("cols", 80), number("rows", 24));
+      if (!id) {
+        say({{"type", "error"}, {"error", id.error()}});
+        return;
+      }
+      say({{"type", "opened"},
+           {"id", *id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(*id, 0);
+      return;
+    }
+    if (op == "attach") {
+      std::uint64_t from = 0;
+      if (const auto it = msg.find("from");
+          it != msg.end() && it->is_number_unsigned()) {
+        from = it->get<std::uint64_t>();
+      }
+      const auto id = msg.value("id", std::string());
+      say({{"type", "attached"},
+           {"id", id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(id, from);
+      return;
+    }
+    if (sock.session.empty()) return;
+    if (op == "input") {
+      const auto it = msg.find("d");
+      if (it != msg.end() && it->is_string()) {
+        terminals_->Input(sock.session, who.user, it->get<std::string>());
+      }
+    } else if (op == "resize") {
+      terminals_->Resize(sock.session, who.user, number("cols", 80),
+                         number("rows", 24));
+    } else if (op == "close") {
+      terminals_->Close(sock.session, who.user);
+    }
   }
 
   /// The neighbour table, read at most every three seconds with
@@ -4229,30 +5198,75 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
-  /// Network, Diagnostics: who may run something, which programs the
-  /// box has, and its neighbour table.
+  /// Network, Diagnostics: who may run what, which programs the box
+  /// has, the zones a probe may be sent from, the DNS forwarder and
+  /// its upstreams, the neighbour table, and what the address bar
+  /// asked to fill in (a row action elsewhere: `?tool=ping&target=`).
   auto DiagnosticsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     json rows;
     std::string source;
     const bool read = Neighbours(&rows, &source);
     auto data = NeighboursView(rows, read, source, system_.LiveText());
-    data["may_run"] = MayChange(who.role);
+    const bool may_run = MayChange(who.role);
+    const bool may_scan = who.role == "admin";
+    data["may_run"] = may_run;
+    data["may_scan"] = may_scan;
     data["role"] = who.role;
-    data["has_ping"] = !FindDiagProgram("ping").empty();
-    data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
-                        !FindDiagProgram("tracepath").empty();
-    data["has_lookup"] = !FindDiagProgram("getent").empty();
-    // ?target= fills the form (a lease's Ping, on Traffic, Leases); it
-    // is only a value in a field, run when somebody presses Run.
-    const char* asked = req.url_params.get("target");
-    data["target"] = asked && std::string_view(asked).size() <= 253
-                         ? std::string(asked)
-                         : std::string();
-    data["most_count"] = kDiagMostCount;
-    data["probe_count"] = kDiagCount;
-    data["most_wait"] = kDiagMostWaitS;
-    data["probe_wait"] = kDiagWaitS;
+    const auto env = ToolEnvNow();
+    const auto programs = ToolPrograms(env);
+    // What the address bar asked for is only a value in a field, run
+    // when somebody presses Run.
+    const auto asked = [&req](const char* key) {
+      const char* v = req.url_params.get(key);
+      return v != nullptr && std::string_view(v).size() <= 253
+                 ? std::string(v)
+                 : std::string();
+    };
+    auto tool = asked("tool");
+    if (tool == "lookup") tool = "dns";
+    if (std::find(ToolNames().begin(), ToolNames().end(), tool) ==
+            ToolNames().end() ||
+        (tool == "scan" && !may_scan)) {
+      tool = "ping";
+    }
+    data["tool"] = tool;
+    data["target"] = asked("target");
+    const char* url = req.url_params.get("url");
+    data["url"] = url != nullptr && std::string_view(url).size() <= 2000
+                      ? std::string(url)
+                      : std::string();
+    static const std::map<std::string, std::array<const char*, 3>> kTabs = {
+        {"ping", {"Ping", "bolt", "Is it there, and how fast"}},
+        {"trace", {"Trace", "network", "Each hop on the way, live"}},
+        {"dns", {"DNS", "search", "Ask a name, at any resolver"}},
+        {"scan", {"Scan", "policy", "Open TCP ports (admin)"}},
+        {"http", {"HTTP", "open", "A URL's answer, timing, certificate"}}};
+    data["tools"] = json::array();
+    for (const auto& name : ToolNames()) {
+      const auto& tab = kTabs.at(name);
+      const auto& pr = programs[name];
+      data["tools"].push_back({{"name", name},
+                               {"label", tab[0]},
+                               {"icon", tab[1]},
+                               {"title", tab[2]},
+                               {"allowed", name != "scan" || may_scan},
+                               {"installed", pr["installed"]},
+                               {"program", pr["program"]},
+                               {"package", pr["package"]}});
+    }
+    std::vector<std::string> zones;
+    for (const auto& n : env.nets) {
+      if (!n.zone.empty() &&
+          std::find(zones.begin(), zones.end(), n.zone) == zones.end()) {
+        zones.push_back(n.zone);
+      }
+    }
+    std::sort(zones.begin(), zones.end());
+    data["zones"] = zones;
+    data["forwarder"] = env.forwarder;
+    data["upstreams"] = env.upstreams;
+    data["dns_types"] = DnsTypes();
     return data;
   }
 
@@ -4312,6 +5326,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
+  /// Settings, History: f-history's status and its log.
+  auto HistoryData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto st = confd_.Ask(who, "history", {"status"}, "");
+    const auto lg = confd_.Ask(who, "history", {"log", "100"}, "");
+    json status = json(nullptr), log = json::object();
+    if (st.reached && st.ok) {
+      status = json::parse(st.data, nullptr, false);
+      if (status.is_discarded()) status = json(nullptr);
+    }
+    if (lg.reached && lg.ok) {
+      log = json::parse(lg.data, nullptr, false);
+      if (log.is_discarded()) log = json::object();
+    }
+    json data = {{"hist", ConfigHistoryView(status, log, who.role, NowS())},
+                 {"hist_repo", "/var/lib/f/config.git"},
+                 {"role", who.role}};
+    data["hist_error"] =
+        st.reached && st.ok ? std::string()
+        : st.error.empty()  ? std::string("f-confd did not answer")
+                            : st.error;
+    return data;
+  }
+
   /// Settings, Backup: who may take one and who may put one back, and
   /// the candidates a restore went into.
   auto BackupData(const crow::request& req) -> json {
@@ -4330,6 +5368,18 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         status.ok ? status.body.value("log_level_persisted_to",
                                       std::string())
                   : std::string();
+    // The backups the box keeps by itself, as f-backup says.
+    const auto got = confd_.Ask(who, "backup", {"status"}, "");
+    json stored = json(nullptr);
+    if (got.reached && got.ok) {
+      stored = json::parse(got.data, nullptr, false);
+      if (stored.is_discarded()) stored = json(nullptr);
+    }
+    data["stored"] = BackupsView(stored, who.role);
+    data["stored"]["error"] =
+        got.reached && got.ok ? std::string()
+        : got.error.empty()   ? std::string("f-confd did not answer")
+                              : got.error;
     return data;
   }
 
@@ -4364,6 +5414,149 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                                  ::f::sysconfig::ObservePorts());
     if (!plan) return std::unexpected(Failed(plan.error()));
     return std::move(*plan);
+  }
+
+  /// A backup put into the caller's candidates: its system
+  /// configuration into the network candidate and its policy into the
+  /// policy candidate, each to be reviewed and applied with its confirm
+  /// window. What an upload and a stored backup both come to.
+  /// `next` is where the page goes afterwards; empty: the review of what
+  /// was staged.
+  auto StageRestore(const Who& who, const ::f::sysconfig::LoadPlan& plan,
+                    const std::string& next = "/settings/backup")
+      -> crow::response {
+    const auto view = RestorePlanView(plan);
+    if (!plan.Clean()) {
+      return Failed("this backup is not put into your candidates: " +
+                    view.value("why_not", std::string()));
+    }
+    const auto from = std::format(
+        "of {}, taken {}",
+        view.value("from", std::string()).empty()
+            ? std::string("a box with no name")
+            : view.value("from", std::string()),
+        plan.backup.taken_at);
+    json staged = {{"system", false}, {"policy", false},
+                   {"notes", json::array()}};
+    // The system configuration, when it is another one.
+    if (plan.backup.system_yaml == system_.Text(who.user)) {
+      staged["notes"].push_back(
+          "the system configuration is the one your candidate has "
+          "already");
+    } else if (!ConsoleAllows("/network/review", CurrentFeatures())) {
+      staged["notes"].push_back(
+          "the system configuration is not changed from this box "
+          "(features.yaml)");
+    } else {
+      const auto edit =
+          system_.Edit(who, {{"op", "restore"},
+                             {"document", plan.backup.system_yaml},
+                             {"from", from}});
+      if (!edit) return Failed(edit.error());
+      staged["system"] = true;
+    }
+    // The policy, when the backup carries one.
+    if (plan.backup.rules_fw.empty()) {
+      staged["notes"].push_back("the backup carries no policy");
+    } else if (plan.backup.rules_fw == changes_.Text(who.user)) {
+      staged["notes"].push_back(
+          "the policy is the one your candidate has already");
+    } else if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+      staged["notes"].push_back(
+          "the policy is not changed from this box (features.yaml)");
+    } else {
+      // A backup's files go into a policy directory's candidate as they
+      // are; its text otherwise.
+      ::f::policy::PolicyFiles files;
+      for (const auto& [name, text] : plan.backup.policy_files) {
+        files.push_back({name, text});
+      }
+      const auto saved =
+          !files.empty() && changes_.IsDirectory(who.user)
+              ? changes_.SaveAll(who, files,
+                                 "the policy of the backup " + from)
+              : changes_.Save(who, plan.backup.rules_fw,
+                              "the policy of the backup " + from);
+      if (!saved) return Failed(saved.error());
+      staged["policy"] = true;
+    }
+    changes_.Record(
+        who, "backup restored into candidates",
+        std::format("{}: system {}, policy {}", from,
+                    staged["system"].get<bool>() ? "staged" : "unchanged",
+                    staged["policy"].get<bool>() ? "staged" : "unchanged"));
+    std::string to = next;
+    if (to.empty()) {
+      to = staged["policy"].get<bool>()   ? "/policy/review"
+           : staged["system"].get<bool>() ? "/network/review"
+                                          : "/settings/history";
+    }
+    return JsonReply({{"ok", true}, {"next", to}, {"staged", staged}});
+  }
+
+  /// One stored backup: `download` (GET, an operator's or an admin's),
+  /// `check`, `restore` and `delete` (POST, an admin's). The document
+  /// is f-confd's answer to `backup get`; this process never opens
+  /// /var/lib/f/backups. A download is on the change record.
+  auto StoredBackup(const crow::request& req, const std::string& id,
+                    const std::string& what) -> crow::response {
+    if (auto no = Refused(*eng_, req)) return std::move(*no);
+    const auto who = WhoOf(req);
+    const bool post = req.method == crow::HTTPMethod::Post;
+    if (what == "download" ? post : !post) {
+      return Failed("not this way", 405);
+    }
+    if (what == "download") {
+      if (!MayChange(who.role)) {
+        return Failed("a backup holds the whole configuration of the box: "
+                      "an operator or an admin downloads one",
+                      403);
+      }
+    } else if (what == "check" || what == "restore" || what == "delete") {
+      if (who.role != "admin") {
+        return Failed(std::format("to {} a stored backup is an admin's; you "
+                                  "are signed in as {}",
+                                  what, who.role.empty()
+                                            ? std::string("nobody")
+                                            : who.role),
+                      403);
+      }
+    } else {
+      return Failed("there is no such thing to do with a backup", 404);
+    }
+    if (what == "delete") {
+      const auto got = confd_.Ask(who, "backup", {"delete", id}, "");
+      if (!got.reached) return Failed("f-confd is not answering", 503);
+      if (!got.ok) return Failed(got.error);
+      changes_.Record(who, "backup deleted", id);
+      return JsonReply({{"ok", true}});
+    }
+    const auto got = confd_.Ask(who, "backup", {"get", id}, "");
+    if (!got.reached) return Failed("f-confd is not answering", 503);
+    if (!got.ok) return Failed(got.error, 404);
+    const auto j = json::parse(got.data, nullptr, false);
+    if (!j.is_object() || !j.contains("document") ||
+        !j["document"].is_string()) {
+      return Failed("f-confd's answer holds no backup", 502);
+    }
+    const auto& text = j["document"].get_ref<const std::string&>();
+    if (what == "download") {
+      const auto name = j.value("name", id + ".f-backup");
+      changes_.Record(who, "backup downloaded", name);
+      crow::response r{200, text};
+      r.set_header("Content-Type", "application/yaml; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   "attachment; filename=\"" + name + "\"");
+      r.set_header("Cache-Control", "no-store");
+      r.set_header("X-Content-Type-Options", "nosniff");
+      return r;
+    }
+    auto plan = ReadBackupUpload(text, ::f::sysconfig::ObservePorts());
+    if (!plan) return Failed(plan.error());
+    if (what == "check") {
+      return JsonReply({{"ok", true}, {"plan", RestorePlanView(*plan)}});
+    }
+    return StageRestore(who, *plan);
   }
 
   auto InterfacesData(const crow::request& req, const std::string& selected)
@@ -4618,7 +5811,31 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["text"] = cand.value("text", "");
     data["tests_json"] = cand.value("tests", json::array()).dump();
     data["test_count"] = cand.value("tests", json::array()).size();
-    data["line"] = Param(req, "line");
+    // A policy directory is a tab per file: main.fw, then the zones'.
+    const bool directory = cand.value("form", "") == "directory";
+    data["directory"] = directory;
+    json files = json::array();
+    if (directory) {
+      for (const auto& f : cand.value("files", json::array())) {
+        files.push_back({{"name", f.value("name", "")},
+                         {"text", f.value("text", "")}});
+      }
+    }
+    data["files_json"] = files.dump();
+    // Where to open: a file and its line, or a line of the whole text
+    // (a builder row, a table, a forward), which is put in its file.
+    auto file = Param(req, "file");
+    int line = std::atoi(Param(req, "line").c_str());
+    if (directory && file.empty() && line > 0) {
+      ::f::policy::PolicyFiles pf;
+      for (const auto& f : files) pf.push_back({f["name"], f["text"]});
+      if (const auto a = ::f::policy::Assemble(pf)) {
+        std::tie(file, line) = a->Locate(line);
+      }
+    }
+    data["open_file"] = file;
+    data["line"] = line > 0 ? std::to_string(line) : std::string();
+    data["switch_to"] = cand.value("switch_to", "");
     return data;
   }
 

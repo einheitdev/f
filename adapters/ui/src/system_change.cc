@@ -952,6 +952,50 @@ auto EditSystem(std::string_view document, const json& op,
                 std::format("the log is copied to {}:{} over {}", host,
                             port, t.protocol));
   }
+  // sshd's settings (f/sysconfig/ssh.h), from Settings, SSH. Each
+  // field that is present is one `set ssh`; `ssh_release` gives sshd
+  // back to the system.
+  if (what == "ssh_release") {
+    return done(sc::ClearSsh(out.document), "einheit-f no ssh",
+                "SSH as the system has it: f no longer runs sshd");
+  }
+  if (what == "ssh") {
+    std::string doc = out.document;
+    std::vector<std::string> said;
+    for (const auto* key : {"enabled", "port", "password", "root_login"}) {
+      if (!op.contains(key)) continue;
+      auto value = Str(op, key);
+      std::string word = key;
+      if (word == "root_login") word = "root-login";
+      if (std::string(key) == "password" && value == "default") {
+        auto edited = sc::SetSshSetting(doc, key, "");
+        if (!edited) return std::unexpected(edited.error());
+        doc = std::move(*edited);
+        out.cli.push_back("einheit-f no ssh password");
+        said.push_back("passwords as the default");
+        continue;
+      }
+      auto edited = sc::SetSshSetting(doc, key, value);
+      if (!edited) return std::unexpected(edited.error());
+      doc = std::move(*edited);
+      out.cli.push_back(std::format("einheit-f set ssh {} {}", word, value));
+      said.push_back(std::format("{} {}", word, value));
+    }
+    if (said.empty()) {
+      return std::unexpected(std::string("which SSH setting?"));
+    }
+    if (doc == out.document) {
+      return std::unexpected(
+          std::string("nothing to change: SSH already says that"));
+    }
+    out.document = std::move(doc);
+    std::string summary = "SSH: ";
+    for (std::size_t i = 0; i < said.size(); ++i) {
+      summary += (i ? ", " : "") + said[i];
+    }
+    out.summary = summary;
+    return out;
+  }
   if (what == "restore") {
     // The system configuration out of a backup, whole: the candidate
     // becomes that document. The caller has read the backup and joined
@@ -1078,6 +1122,13 @@ auto SystemChanges::Edit(const Who& who, const json& op)
   if (const auto why = Unwritable(); !why.empty()) {
     return std::unexpected(why);
   }
+  // sshd's settings are an admin's, as `set ssh` is at the CLI: who may
+  // sign in to the box is not a network change.
+  if (const auto what = op.value("op", std::string());
+      (what == "ssh" || what == "ssh_release") && who.role != "admin") {
+    return std::unexpected(
+        std::string("SSH's settings are an admin's to change"));
+  }
   std::lock_guard<std::mutex> lk(mu_);
   const auto dir = fs::path(UserDir(who.user));
   const auto live = LiveText();
@@ -1199,6 +1250,9 @@ auto SystemChanges::StatusLocked() const -> json {
   out["rollback_to"] = kv.value("confirm_rollback_to", std::string());
   out["commits"] = number("commits");
   out["lock_holder"] = kv.value("lock_holder", std::string());
+  // Whose the pending change is, as f-confd's commit records it (an
+  // f-confd that does not say leaves it empty).
+  out["author"] = kv.value("confirm_author", std::string());
   return out;
 }
 
@@ -1222,9 +1276,14 @@ auto SystemChanges::Pending() const -> json {
   if (status.value("up", false)) {
     if (!status.value("pending", false)) return nullptr;
     if (!record.is_object()) {
-      // Armed elsewhere: `einheit-f apply system confirmed`.
+      // Armed elsewhere: `einheit-f apply system confirmed`, by the
+      // person f-confd's commit names (at the box's prompt, or in the
+      // console's terminal), or by somebody it does not.
+      const auto author = status.value("author", std::string());
       record = {{"foreign", true},
-                {"user", "somebody (with einheit-f)"},
+                {"user", author.empty() ? std::string("somebody")
+                                        : author},
+                {"from", "einheit-f"},
                 {"summary",
                  "a system configuration applied with einheit-f apply "
                  "system confirmed"},

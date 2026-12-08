@@ -25,6 +25,7 @@
 #include "einheit/cli/confd/runtime.h"
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/protocol/envelope.h"
+#include "f/confd/history_verb.h"
 #include "f/confd/system_backend.h"
 
 namespace {
@@ -139,9 +140,9 @@ class Box {
 /// builds, so the CLI is talking to the real thing over a real socket.
 class Confd {
  public:
-  explicit Confd(const Box& box)
+  explicit Confd(const Box& box, cc::RuntimeOptions opts = {})
       : backend_(box.BackendOptions()),
-        runtime_(backend_),
+        runtime_(backend_, std::move(opts)),
         server_(runtime_, MakeCfg(box)) {}
 
   auto endpoint() const -> const std::string& {
@@ -328,6 +329,35 @@ TEST(ApplySystemConfirmed, DirectApplySaysItIsNotActivated) {
   EXPECT_NE(body.value("note", "").find("revert timer"),
             std::string::npos)
       << body.dump();
+}
+
+// The comment given with a system apply reaches f-confd with the
+// commit, and f-confd notes it, with who, for the configuration's
+// history (f-history makes it the commit's message).
+TEST(ApplySystemConfirmed, TheCommentReachesTheHistorysNote) {
+  Box box;
+  const auto notes = box.config().parent_path() / "history" / "notes.jsonl";
+  cc::RuntimeOptions opts;
+  opts.commit_guard = f::confd::HistoryNotingGuard(
+      nullptr, notes.string(), [] { return std::int64_t{1234}; });
+  Confd confd(box, std::move(opts));
+  auto tx = MakeTransport(box);
+  WriteFileText(box.config(), ConfigWithAddress("192.168.7.1/24"));
+  auto resp = tx->SendRequest(
+      Req("apply_system_confirmed", {"0.05", "comment", "renumber the lan"}),
+      10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Ok)
+      << (resp->error ? resp->error->message : "");
+  const auto line = ReadFileText(notes);
+  ASSERT_FALSE(line.empty());
+  const auto note = json::parse(line.substr(0, line.find('\n')));
+  EXPECT_EQ(note["who"], "operator");
+  EXPECT_EQ(note["comment"], "renumber the lan");
+  EXPECT_EQ(note["at_s"], 1234);
+  EXPECT_EQ(note["kind"], "system");
+  // Cancel the window so nothing outlives the test.
+  (void)tx->SendRequest(Req("confirm_system"), 10s);
 }
 
 }  // namespace

@@ -5,7 +5,7 @@
     <section class="c-panel" aria-label="Diff">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Diff &#183; {{ file }}</span><span class="c-panel-tools">+{{ diff.added }} &#8722;{{ diff.removed }}</span></div>
       <div class="c-panel-body">
-{% include "fw/diff" %}
+{% include "fw/diff_files" %}
       </div>
     </section>
     <section class="c-panel" aria-label="Tests">

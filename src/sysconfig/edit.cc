@@ -2794,4 +2794,88 @@ auto ClearInterfaceZone(std::string_view document,
   return VerifyInterfaceZone(Join(lines), iface, "");
 }
 
+auto SetSshSetting(std::string_view document, const std::string& key,
+                   const std::string& value)
+    -> std::expected<std::string, std::string> {
+  if (key != "enabled" && key != "port" && key != "password" &&
+      key != "root_login") {
+    return std::unexpected(std::format(
+        "'{}' is not an SSH setting: enabled, port, password or "
+        "root_login",
+        key));
+  }
+  if (key != "password" && value.empty()) {
+    return std::unexpected(std::format("ssh.{} needs a value", key));
+  }
+  auto lines = SplitLines(document);
+  auto header = FindTopLevelKey(lines, "ssh");
+  if (header == std::string::npos) {
+    // At the end: who may sign in is read after what the box is.
+    while (!lines.empty() && lines.back().empty()) lines.pop_back();
+    if (!lines.empty()) lines.push_back("");
+    lines.push_back("ssh:");
+    header = lines.size() - 1;
+  } else if (lines[header] != "ssh:") {
+    // `ssh: {}` or `ssh: ~`: the empty forms become a block.
+    const auto rest = lines[header].substr(4);
+    const auto first = rest.find_first_not_of(' ');
+    const auto word = first == std::string::npos ? std::string()
+                                                 : rest.substr(first);
+    if (!word.empty() && word != "{}" && word != "~" && word != "null" &&
+        !word.starts_with("#")) {
+      return std::unexpected(
+          "ssh: is written inline; edit it as a block first");
+    }
+    lines[header] = "ssh:";
+  }
+  auto [begin, end] = BlockRange(lines, header);
+  const auto at = FindChildKey(lines, begin, end, key);
+  std::size_t indent = 2;
+  for (std::size_t i = begin; i < end; ++i) {
+    if (!IsBlankOrComment(lines[i])) {
+      indent = Indent(lines[i]);
+      break;
+    }
+  }
+  const auto line = std::string(indent, ' ') + key + ": " + value;
+  if (value.empty()) {
+    if (at != std::string::npos) {
+      lines.erase(lines.begin() + static_cast<long>(at));
+    }
+  } else if (at != std::string::npos) {
+    lines[at] = line;
+  } else {
+    lines.insert(lines.begin() + static_cast<long>(end), line);
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->ssh.stated) {
+    return std::unexpected("the edit did not take: nothing was changed");
+  }
+  return out;
+}
+
+auto ClearSsh(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  const auto header = FindTopLevelKey(lines, "ssh");
+  if (header == std::string::npos) {
+    return std::unexpected(
+        "the system configuration does not manage SSH");
+  }
+  const auto [begin, end] = BlockRange(lines, header);
+  (void)begin;
+  lines.erase(lines.begin() + static_cast<long>(header),
+              lines.begin() + static_cast<long>(end));
+  while (!lines.empty() && lines.back().empty()) lines.pop_back();
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->ssh.stated) {
+    return std::unexpected("the edit did not take: nothing was changed");
+  }
+  return out;
+}
+
 }  // namespace f::sysconfig

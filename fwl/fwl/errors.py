@@ -29,13 +29,20 @@ class FwlError:
   category: str
   message: str
   span: Span | None = None
+  # The file of a policy directory the span is in (`main.fw`,
+  # `zones/wan.fw`); None for a one-file policy, whose span is the
+  # file's own.
+  file: str | None = None
 
   def format(self) -> str:
     """Format as a single-line error message."""
+    where = f"{self.file}:" if self.file else ""
     if self.span is None:
-      return f"error: {self.message}"
+      return f"error: {where} {self.message}" if where else \
+          f"error: {self.message}"
     return (
-      f"error: {self.span.line}:{self.span.column}: {self.message}"
+      f"error: {where}{self.span.line}:{self.span.column}: "
+      f"{self.message}"
     )
 
 
@@ -51,13 +58,18 @@ class FwlWarning:
   """
   message: str
   span: Span | None = None
+  # As FwlError.file.
+  file: str | None = None
 
   def format(self) -> str:
     """Format as a single-line warning message."""
+    where = f"{self.file}:" if self.file else ""
     if self.span is None:
-      return f"warning: {self.message}"
+      return f"warning: {where} {self.message}" if where else \
+          f"warning: {self.message}"
     return (
-      f"warning: {self.span.line}:{self.span.column}: {self.message}"
+      f"warning: {where}{self.span.line}:{self.span.column}: "
+      f"{self.message}"
     )
 
 

@@ -19,6 +19,7 @@ auto RuleFromJson(const json& r) -> LoadedRule {
   if (!r.is_object()) return out;
   out.log_rule_index = r.value("log_rule_index", -1);
   out.line = r.value("line", 0);
+  out.file = r.value("file", std::string{});
   out.action = r.value("action", std::string{});
   out.match = r.value("match", std::string{});
   out.text = r.value("text", std::string{});
@@ -45,6 +46,7 @@ auto RuleToJson(const LoadedRule& r) -> json {
       {"renderable", r.renderable},
   };
   if (!r.omitted.empty()) j["omitted"] = r.omitted;
+  if (!r.file.empty()) j["file"] = r.file;
   return j;
 }
 
@@ -121,6 +123,7 @@ auto ParseRuleTable(const json& program_entry, std::string_view zone)
     out.default_action.known = true;
     out.default_action.action = d.value("action", std::string{});
     out.default_action.line = d.value("line", 0);
+    out.default_action.file = d.value("file", std::string{});
     out.default_action.stated = d.value("explicit", false);
   }
   if (form == "function") {
@@ -155,6 +158,10 @@ auto ParsePolicySource(const json& manifest) -> PolicySource {
   out.name = s.value("name", std::string{});
   out.sha256 = s.value("sha256", std::string{});
   out.bytes = s.value("bytes", uint64_t{0});
+  out.form = s.value("form", std::string{});
+  for (const auto& f : s.value("files", json::array())) {
+    if (f.is_object()) out.files.push_back(f.value("name", std::string{}));
+  }
   // A recorded source with no digest cannot answer the question the
   // record exists for, so it is not "known".
   out.known = !out.sha256.empty();
@@ -223,6 +230,7 @@ auto ZoneRulesToJson(const std::vector<ZoneRules>& zones,
       d = {{"action", z.default_action.action},
            {"line", z.default_action.line},
            {"stated", z.default_action.stated}};
+      if (!z.default_action.file.empty()) d["file"] = z.default_action.file;
     }
     arr.push_back({
         {"zone", z.zone},
@@ -240,6 +248,10 @@ auto ZoneRulesToJson(const std::vector<ZoneRules>& zones,
     src["name"] = source.name;
     src["sha256"] = source.sha256;
     src["bytes"] = source.bytes;
+    if (!source.form.empty()) {
+      src["form"] = source.form;
+      src["files"] = source.files;
+    }
   }
   return json{{"zones", std::move(arr)}, {"source", std::move(src)}};
 }
@@ -268,6 +280,7 @@ auto ZoneRulesFromJson(const json& j) -> std::vector<ZoneRules> {
       zr.default_action.known = true;
       zr.default_action.action = d.value("action", std::string{});
       zr.default_action.line = d.value("line", 0);
+      zr.default_action.file = d.value("file", std::string{});
       zr.default_action.stated = d.value("stated", false);
     }
     for (const auto& b :
@@ -290,6 +303,10 @@ auto PolicySourceFromJson(const json& j) -> PolicySource {
   out.name = s.value("name", std::string{});
   out.sha256 = s.value("sha256", std::string{});
   out.bytes = s.value("bytes", uint64_t{0});
+  out.form = s.value("form", std::string{});
+  for (const auto& f : s.value("files", json::array())) {
+    if (f.is_string()) out.files.push_back(f.get<std::string>());
+  }
   out.known = s.value("known", false) && !out.sha256.empty();
   return out;
 }

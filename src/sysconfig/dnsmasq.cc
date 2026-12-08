@@ -1,6 +1,7 @@
 /// @file dnsmasq.cc
 /// @brief Render, check and install the dnsmasq artifact.
 
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/dnsmasq.h"
 
 #include <sys/wait.h>
@@ -26,20 +27,6 @@
 
 namespace f::sysconfig {
 namespace {
-
-auto RunCapture(const std::string& cmd)
-    -> std::pair<int, std::string> {
-  std::string out;
-  FILE* p = popen((cmd + " 2>&1").c_str(), "r");
-  if (p == nullptr) return {-1, "popen failed"};
-  std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), buf.size(), p) != nullptr) {
-    out += buf.data();
-  }
-  int rc = pclose(p);
-  if (rc == -1) return {-1, out};
-  return {WIFEXITED(rc) ? WEXITSTATUS(rc) : -1, out};
-}
 
 /// The v6 prefix advertised into a zone: the first interface in it
 /// that carries one, in network form.
@@ -375,8 +362,9 @@ auto CheckWithDnsmasq(const std::string& content,
     }
     out << content;
   }
-  auto [rc, output] = RunCapture(std::format(
-      "{} --test --conf-file={}", dnsmasq_path, tmp.string()));
+  auto [rc, output] = RunArgv(
+      {dnsmasq_path, "--test", "--conf-file=" + tmp.string()},
+      Output::kBoth);
   std::filesystem::remove(tmp, ec);
   if (rc != 0) {
     return MakeError(

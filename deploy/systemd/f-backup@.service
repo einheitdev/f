@@ -1,0 +1,43 @@
+[Unit]
+Description=f: a backup of the configuration (%i)
+Documentation=https://github.com/einheitdev/f
+
+# Started by f-backup.timer (%i = schedule) or f-backup-change.path
+# (%i = change), never enabled itself. f-backup reads the configuration
+# with `f-sysconf save-config`, asks fd where its files are, and writes
+# /var/lib/f/backups, root's alone. A change backup waits while a
+# change's confirm window is open, so it keeps what was confirmed.
+After=f-confd.service fd.service
+
+[Service]
+Type=oneshot
+# The `backups` feature (/etc/f/features.yaml): off on a Kubernetes
+# node, whose configuration is the cluster's.
+ExecCondition=/usr/bin/f-sysconf gate f-backup@%i.service
+ExecStart=/usr/bin/f-backup run %i
+# A confirm window is at most a day.
+TimeoutStartSec=25h
+
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/f
+StateDirectory=f/backups
+StateDirectoryMode=0700
+
+StandardOutput=null
+StandardError=journal
+SyslogIdentifier=f-backup

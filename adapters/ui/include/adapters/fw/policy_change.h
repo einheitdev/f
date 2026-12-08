@@ -5,9 +5,9 @@
 /// editor, goes through the same five steps, and this file is their
 /// only implementation:
 ///
-///   1. **Candidate.** A working copy of the policy file (and of its
-///      tests), per user, in the dashboard's state directory. Never
-///      the live file: a half-typed rule is nobody's policy.
+///   1. **Candidate.** A working copy of the policy (and of its tests),
+///      per user, in the dashboard's state directory. Never the live
+///      files: a half-typed rule is nobody's policy.
 ///   2. **Check.** `fwl check` on the candidate. The compiler's own
 ///      message, with its line and column, is what is shown.
 ///   3. **Test.** `fwl test` with the candidate and the policy's
@@ -39,6 +39,16 @@
 /// base is no longer what is on the box (somebody used the CLI) is
 /// not applied until it is rebased.
 ///
+/// **A policy in several files.** The policy may be one file
+/// (`rules.fw`) or a policy directory (`main.fw`, `zones/<zone>.fw`,
+/// f/policy/files.h). A candidate has the files of the policy it was
+/// taken from: an edit of one file (the editor's tabs) changes that
+/// file, and an edit of the whole text (the builder, a table, a zone)
+/// goes back into the files it came from (`f::policy::MapEdit`), so a
+/// zone's rule lands in its zone's file. `Split` and `Join` change the
+/// candidate's form; the apply then switches fd's policy source with
+/// it, as one change, through review and confirm like any other.
+///
 /// **Roles.** Operators and admins change things; a viewer is refused
 /// here, in the one place every write passes, whatever a page showed.
 ///
@@ -67,6 +77,7 @@
 #include "adapters/fw/rotating_log.h"
 #include "adapters/fw/policy_check.h"
 #include "adapters/fw/views.h"
+#include "f/policy/files.h"
 #include "f/sysconfig/change_rules.h"
 
 namespace einheit::adapters::fw {
@@ -138,10 +149,44 @@ class PolicyChanges {
   PolicyChanges(const PolicyChanges&) = delete;
   auto operator=(const PolicyChanges&) -> PolicyChanges& = delete;
 
-  /// Name the live policy file (fd's watch source). Tests live in
-  /// `tests/` beside it.
+  /// Name the live policy (fd's watch source): a file, or a policy
+  /// directory. Tests live in `tests/` beside it.
   auto SetSource(const std::string& path) -> void;
   auto Source() const -> std::string;
+
+  /// The live policy's files: a directory's in their order, or the one
+  /// file as one entry named by its file name.
+  auto LiveFiles() const -> ::f::policy::PolicyFiles;
+
+  /// The policy files `user` is looking at: their candidate's, or the
+  /// live ones.
+  auto Files(const std::string& user) const -> ::f::policy::PolicyFiles;
+
+  /// Whether `user`'s candidate (or the live policy, when they have
+  /// none) is a policy directory.
+  auto IsDirectory(const std::string& user) const -> bool;
+
+  /// Put `text` in file `name` of `who`'s candidate (a policy
+  /// directory's), creating the candidate first. Empty text removes a
+  /// zone's file.
+  auto SaveFile(const Who& who, const std::string& name,
+                const std::string& text, const std::string& what)
+      -> std::expected<void, std::string>;
+
+  /// Put `files`, a policy directory's, in `who`'s candidate in place
+  /// of all it has (a backup put back).
+  auto SaveAll(const Who& who, const ::f::policy::PolicyFiles& files,
+               const std::string& what) -> std::expected<void, std::string>;
+
+  /// Make `who`'s candidate the policy directory of its text (`fwl
+  /// split`), or the one file of its files (`Join`). The policy is the
+  /// same text; applying it switches fd's policy source.
+  auto Split(const Who& who) -> std::expected<void, std::string>;
+  auto Join(const Who& who) -> std::expected<void, std::string>;
+
+  /// `fwl check` on a policy directory's files.
+  auto CheckFiles(const ::f::policy::PolicyFiles& files) const
+      -> nlohmann::json;
 
   /// Why the dashboard cannot change the policy at all on this box
   /// (it may not write the file, or does not know which file), or
@@ -153,11 +198,14 @@ class PolicyChanges {
   auto Live() const -> std::string;
 
   /// The policy text `user` is looking at: their candidate, or the
-  /// live file when they have none.
+  /// live file when they have none. A policy directory's is its files
+  /// assembled, as the compiler reads them.
   auto Text(const std::string& user) const -> std::string;
 
   /// A candidate's state: `{exists, dirty, stale, base_sha, text,
-  /// edits: [...], tests: [{name, text}]}`.
+  /// edits: [...], tests: [{name, text}], form, files: [{name, text,
+  /// base, changed}], switch_to}`. `form` is `file` or `directory`;
+  /// `switch_to` the policy source an apply switches to, or empty.
   auto Candidate(const std::string& user) const -> nlohmann::json;
 
   /// Put `text` in `who`'s candidate, creating it from the live file
@@ -178,7 +226,10 @@ class PolicyChanges {
   /// candidate's text: after somebody changed the policy elsewhere.
   auto Rebase(const Who& who) -> std::expected<void, std::string>;
 
-  /// Diff of the live policy against the candidate.
+  /// Diff of the live policy against the candidate: the whole text's
+  /// rows, and `files`, one diff per file (`{name, state: added |
+  /// removed | changed | same, added, removed, diff}`), and `reshaped`
+  /// when only the form changes.
   auto Diff(const std::string& user) const -> nlohmann::json;
 
   /// `fwl check` on arbitrary text (the editor, as it is typed).
@@ -266,6 +317,18 @@ class PolicyChanges {
   auto Adopt() -> void;
   auto UserDir(const std::string& user) const -> std::string;
   auto LiveText() const -> std::string;
+  auto LiveFilesLocked() const -> ::f::policy::PolicyFiles;
+  auto LiveIsDirectory() const -> bool;
+  auto CandFiles(const std::string& user) const -> ::f::policy::PolicyFiles;
+  auto BaseFiles(const std::string& user) const -> ::f::policy::PolicyFiles;
+  auto CandIsDirectory(const std::string& user) const -> bool;
+  auto WriteFiles(const std::string& user, const std::string& which,
+                  const ::f::policy::PolicyFiles& files, bool directory)
+      -> bool;
+  auto RunCheckFiles(const ::f::policy::PolicyFiles& files) const
+      -> nlohmann::json;
+  /// Where the policy is: the directory holding the source.
+  auto Root() const -> std::string;
   auto LiveTests() const
       -> std::vector<std::pair<std::string, std::string>>;
   auto CandidateTests(const std::string& user) const

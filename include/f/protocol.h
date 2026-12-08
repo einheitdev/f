@@ -240,13 +240,21 @@ enum class Cmd : uint8_t {
 ///    held to the change rules; `kReloadProg` with `{"restore": true}`
 ///    is a client putting back what ran before, and is not.
 ///
+///  - 4 (0.19): the policy source may be a policy directory
+///    (`main.fw` and `zones/<zone>.fw`, f/policy/files.h). The files
+///    `kReloadProgConfirmed` writes may be its files, and nothing else
+///    in it (`IsPolicySourcePath` in f/policy_confirm.h); it and
+///    `kReloadProg` take `source`, the policy source from then on (a
+///    file split into the directory, or joined back), which a revert
+///    and the deadline switch back; `GetStatus` says `policy_form`.
+///
 /// 0.18 also added `kConntrackDelete`, a kind of flow as
 /// `kSetConntrack`'s field, and `kind`, `idle_s` and `timeout_s` in a
 /// conntrack listing's entries, which needed no new number: nothing
 /// has to ask first. An older fd answers the opcode `unknown command`
 /// and the field by naming the two it knows, and a reader of an older
 /// listing finds the fields absent.
-inline constexpr int kControlProtocol = 3;
+inline constexpr int kControlProtocol = 4;
 
 }  // namespace f
 

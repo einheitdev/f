@@ -14,7 +14,7 @@
 <div class="c-banner c-banner-box" id="upd-confirm" data-state="warn"><span class="c-banner-text"><span class="c-mono" id="upd-left" data-countdown="{{ pending.deadline_s }}">{{ pending.left }}</span> left to confirm {{ pending.to }}. Without it, {{ pending.from }} comes back.</span></div>
 {% endif %}
 {% if has_last and not busy and not has_pending %}
-<div class="c-banner c-banner-box" id="upd-last" data-state="{{ last.state }}" data-outcome="{{ last.outcome }}"><span class="c-word" data-state="{{ last.state }}">{{ last.outcome }}</span> {{ last.verb }}{% if last.by != "" %} by {{ last.by }}{% endif %}, <time data-ts="{{ last.at_s }}">{{ last.at_s }}</time>: {{ last.message }}</div>
+<div class="c-banner c-banner-box" id="upd-last" data-state="{{ last.state }}" data-outcome="{{ last.outcome }}"><span class="c-banner-text"><span class="c-word" data-state="{{ last.state }}">{{ last.outcome }}</span> {{ last.label }}{% if last.by != "" %} by {{ last.by }}{% endif %}, <time data-ts="{{ last.at_s }}">{{ last.at_s }}</time>: {% for p in last.parts %}{% if p.kind == "time" %}<time data-ts="{{ p.ts }}">{{ p.t }}</time>{% else if p.kind == "code" %}<span class="c-inline-code">{{ p.t }}</span>{% else %}{{ p.t }}{% endif %}{% endfor %}</span></div>
 {% endif %}
 {% if busy or has_pending %}
 <div class="c-row">
@@ -47,15 +47,18 @@
   <section class="c-panel c-f5" aria-label="This box" id="upd-box">
     <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#system"/></svg><span>This box</span><button type="button" class="c-info" popovertarget="about-upd" aria-label="About updates" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-upd" popover><p>f updates from its own APT repository, signed with one key that the source is pinned to. Debian's own packages are not touched here.</p><p>An install backs up /etc/f, installs, restarts what runs the old version and checks the box. If the check fails, or nobody confirms within the window, the old version and /etc/f come back by themselves. The same from the CLI: <code>einheit-f update check</code>, <code>update apply</code>, <code>update confirm</code>.</p></span></div>
     <div class="c-panel-body c-pad">
-      <dl class="c-kvs c-kvs-wide">
+      <dl class="c-kvs">
         <div class="c-kv"><dt>Installed</dt><dd class="c-mono" id="upd-version">{% if installed != "" %}{{ installed }}{% else %}not installed as a package{% endif %}</dd></div>
-        <div class="c-kv"><dt>Channel</dt><dd>{% if may_change and not busy and not has_pending %}<span class="c-seg" data-choice="channel" id="upd-channel" data-chosen="{{ channel }}" role="group" aria-label="Channel" style="white-space: nowrap">{% for c in channels %}<button type="button" data-value="{{ c.value }}" aria-pressed="{% if c.on %}true{% else %}false{% endif %}">{{ c.label }}</button>{% endfor %}</span>{% else %}<span id="upd-channel-word">{{ channel }}</span>{% endif %}</dd></div>
-        <div class="c-kv"><dt>Last check</dt><dd id="upd-checked">{% if checked %}{% if check_ok %}<span class="c-word" data-state="good">ok</span>{% else %}<span class="c-word" data-state="bad">failed</span>{% endif %} <time data-ts="{{ check_s }}">{{ check_s }}</time>{% if not check_ok %}: {{ check_error }}{% endif %}{% else %}never{% endif %}</dd></div>
-        <div class="c-kv"><dt>Source</dt><dd class="c-mono c-wrap">{{ repository }}</dd></div>
-        <div class="c-kv"><dt>Key</dt><dd>{% if key_present %}<span class="c-word" data-state="good">pinned</span> <span class="c-mono" title="{{ key }}">{{ key_name }}</span>{% else %}<span class="c-word" data-state="bad">missing</span> this build carries no repository key{% endif %}</dd></div>
+        <div class="c-kv"><dt>Channel</dt><dd><span id="upd-channel-word">{{ channel }}</span></dd></div>
+        <div class="c-kv"><dt>Last check</dt><dd id="upd-checked">{% if checked %}{% if check_ok %}<span class="c-word" data-state="good">ok</span>{% else %}<span class="c-word" data-state="bad">failed</span>{% endif %} <time data-ts="{{ check_s }}">{{ check_s }}</time>{% if not check_ok %}<button type="button" class="c-info c-info-more" popovertarget="upd-check-why" aria-expanded="false">more</button><span class="c-pop" id="upd-check-why" popover>{{ check_error }}</span>{% endif %}{% else %}never{% endif %}</dd></div>
+        <div class="c-kv"><dt>Source</dt><dd id="upd-source" title="{{ repository }}">{{ repository_host }}</dd></div>
+        <div class="c-kv"><dt>Key</dt><dd title="{{ key }}">{% if key_present %}<span class="c-word" data-state="good">pinned</span>{% else %}<span class="c-word" data-state="bad">missing</span><button type="button" class="c-info c-info-more" popovertarget="upd-key-why" aria-expanded="false">more</button><span class="c-pop" id="upd-key-why" popover>This build carries no repository key, so the box cannot verify an update.</span>{% endif %}</dd></div>
       </dl>
 {% if may_change %}
       <div class="c-form-actions">
+{% if not busy and not has_pending %}
+        <span class="c-seg" data-choice="channel" id="upd-channel" data-chosen="{{ channel }}" role="group" aria-label="Channel" style="white-space: nowrap">{% for c in channels %}<button type="button" data-value="{{ c.value }}" aria-pressed="{% if c.on %}true{% else %}false{% endif %}">{{ c.label }}</button>{% endfor %}</span>
+{% endif %}
         <button type="button" class="c-btn" id="upd-check" data-post="/settings/updates/check" data-stay{% if busy or has_pending or not key_present %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg>Check</button>
         <div class="c-form-error" data-error hidden></div>
       </div>
@@ -92,29 +95,37 @@
   </section>
 </div>
 <div class="c-row">
-  <section class="c-panel c-f7" aria-label="History" id="upd-history">
+  <section class="c-panel" aria-label="History" id="upd-history">
     <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>History</span></div>
     <div class="c-panel-body">
 {% if length(history) == 0 %}
       <div class="c-empty"><p>Nothing yet.</p></div>
 {% else %}
-      <ul class="c-list c-list-bleed">
+      <div class="c-scroll">
+      <table class="c-table" id="upd-history-table" style="min-width: 940px">
+        <colgroup><col style="width: 196px"><col style="width: 118px"><col style="width: 112px"><col style="width: 184px"><col style="width: 120px"><col></colgroup>
+        <thead><tr><th>When</th><th>What</th><th>Outcome</th><th>Version</th><th>By</th><th>Details</th></tr></thead>
+        <tbody>
 {% for h in history %}
-        <li data-outcome="{{ h.outcome }}"><span><span class="c-word" data-state="{{ h.state }}">{{ h.outcome }}</span> {{ h.verb }}: {{ h.message }}</span><span class="c-sub">{% if h.by != "" %}{{ h.by }} &#183; {% endif %}<time data-ts="{{ h.at_s }}">{{ h.at_s }}</time></span></li>
+          <tr data-outcome="{{ h.outcome }}"><td><time data-ts="{{ h.at_s }}">{{ h.at_s }}</time></td><td><span class="c-word-ic"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ h.icon }}"/></svg>{{ h.label }}</span></td><td><span class="c-word" data-state="{{ h.state }}">{{ h.outcome }}</span></td><td class="c-mono" title="{{ h.version }}">{% if h.version != "" %}{{ h.version }}{% else %}<span class="c-dim">&#8211;</span>{% endif %}</td><td title="{{ h.by }}">{% if h.by != "" %}{{ h.by }}{% else %}<span class="c-dim">the box</span>{% endif %}</td><td><span style="display: flex; align-items: center; gap: 6px; min-width: 0"><span class="c-clamp1" data-detail title="{{ h.message }}">{% for p in h.parts %}{% if p.kind == "time" %}<time data-ts="{{ p.ts }}">{{ p.t }}</time>{% else if p.kind == "code" %}<span class="c-inline-code">{{ p.t }}</span>{% else %}{{ p.t }}{% endif %}{% endfor %}</span>{% if h.long %}<button type="button" class="c-info c-info-more" popovertarget="upd-h-{{ loop.index }}" aria-expanded="false">more</button><span class="c-pop" id="upd-h-{{ loop.index }}" popover>{% for p in h.parts %}{% if p.kind == "time" %}<time data-ts="{{ p.ts }}">{{ p.t }}</time>{% else if p.kind == "code" %}<span class="c-inline-code">{{ p.t }}</span>{% else %}{{ p.t }}{% endif %}{% endfor %}</span>{% endif %}</span></td></tr>
 {% endfor %}
-      </ul>
+        </tbody>
+      </table>
+      </div>
 {% endif %}
     </div>
   </section>
+</div>
+<div class="c-row">
   <section class="c-panel c-f5" aria-label="Debian security updates" id="upd-security">
     <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><span>Debian security</span><button type="button" class="c-info" popovertarget="about-sec" aria-label="About Debian's security updates" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-sec" popover><p>Debian's own packages (the kernel, OpenSSL, systemd) are updated by Debian's tools, not here. This says whether unattended-upgrades installs Debian's security updates on this box, and how many were waiting at the last check.</p><p>f's own packages are held and kept out of unattended-upgrades: f changes only when an admin installs it here.</p></span></div>
     <div class="c-panel-body c-pad">
 {% if security.shown %}
-      <dl class="c-kvs c-kvs-wide">
-        <div class="c-kv"><dt>Automatic</dt><dd id="upd-sec-auto"><span class="c-word" data-state="{{ security.state }}">{% if security.automatic %}on{% else %}off{% endif %}</span> {{ security.words }}</dd></div>
+      <dl class="c-kvs">
+        <div class="c-kv"><dt>Automatic</dt><dd id="upd-sec-auto" title="{{ security.words }}"><span class="c-word" data-state="{{ security.state }}">{% if security.automatic %}on{% else %}off{% endif %}</span><button type="button" class="c-info c-info-more" popovertarget="upd-sec-words" aria-expanded="false">more</button><span class="c-pop" id="upd-sec-words" popover>{{ security.words }}</span></dd></div>
         <div class="c-kv"><dt>Waiting</dt><dd id="upd-sec-pending">{{ security.pending }}</dd></div>
         <div class="c-kv"><dt>Last run</dt><dd>{% if security.last_run != "" %}{{ security.last_run }}{% else %}never{% endif %}</dd></div>
-        <div class="c-kv"><dt>f excluded</dt><dd>{% if security.f_excluded %}yes, held{% else %}no{% endif %}</dd></div>
+        <div class="c-kv"><dt>f held</dt><dd>{% if security.f_excluded %}<span class="c-word" data-state="good">yes</span>{% else %}<span class="c-word" data-state="warn">no</span>{% endif %}</dd></div>
       </dl>
 {% else %}
       <p class="c-hint">Known after the first check.</p>

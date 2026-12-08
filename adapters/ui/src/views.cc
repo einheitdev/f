@@ -423,6 +423,9 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
           {"rate_limit", r.rate_limit},
           {"terminal", r.terminal},
           {"line", r.line},
+          // A policy directory's rule: its file, and `line` in it.
+          {"where", r.file.empty() ? std::to_string(r.line)
+                                   : std::format("{}:{}", r.file, r.line)},
       });
     }
     total += rows.size();
@@ -558,6 +561,10 @@ auto GateRoute(std::string_view path, bool get, std::string_view op,
   if (id.starts_with(kChange)) id = "/policy/changes/<id>";
   constexpr std::string_view kUpdate = "/settings/updates/";
   if (id.starts_with(kUpdate)) id = "/settings/updates/<verb>";
+  constexpr std::string_view kHist = "/settings/history/";
+  if (id.starts_with(kHist)) id = "/settings/history/<what>";
+  constexpr std::string_view kStored = "/settings/backup/stored/";
+  if (id.starts_with(kStored)) id = "/settings/backup/stored/<id>/<what>";
   auto why = ConsoleRefusal(id, features);
   if (!why && !op.empty()) {
     why = ConsoleRefusal(id + "#" + std::string(op), features);
@@ -577,7 +584,8 @@ auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features) -> json {
           {"address", on("detail-address")},
           {"syszone", on("detail-syszone")},
           {"vlan", on("detail-vlan")},
-          {"mtu_hint", on("cli:set-mtu-link")}};
+          {"mtu_hint", on("cli:set-mtu-link")},
+          {"terminal", on("terminal-drawer")}};
 }
 
 auto RuleCells(const json& row) -> json {

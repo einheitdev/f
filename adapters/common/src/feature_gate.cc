@@ -124,6 +124,9 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"delete_file", All({Feature::kPolicyEdit})},
       {"set_editor", All({Feature::kPolicyEdit})},
       {"set_rule", All({Feature::kPolicyEdit})},
+      {"insert_rule", All({Feature::kPolicyEdit})},
+      {"policy_split", All({Feature::kPolicyEdit})},
+      {"policy_join", All({Feature::kPolicyEdit})},
       {"move_rule", All({Feature::kPolicyEdit})},
       {"no_rule", All({Feature::kPolicyEdit})},
       // forwards: a port forward is a policy edit too.
@@ -162,6 +165,26 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"show_metrics", All({Feature::kMetrics})},
       {"metrics_password_set", All({Feature::kMetrics})},
       {"metrics_password_delete", All({Feature::kMetrics})},
+      // The backups the box keeps by itself (f-backup).
+      {"show_backups", All({Feature::kBackups})},
+      {"backup_now", All({Feature::kBackups})},
+      {"backup_schedule_set", All({Feature::kBackups})},
+      {"backup_keep_set", All({Feature::kBackups})},
+      {"backup_restore", All({Feature::kBackups})},
+      {"backup_delete", All({Feature::kBackups})},
+      // The configuration's history (f-history).
+      {"show_history", All({Feature::kHistory})},
+      {"history_remote_set", All({Feature::kHistory})},
+      {"history_remote_delete", All({Feature::kHistory})},
+      {"history_push", All({Feature::kHistory})},
+      {"history_restore", All({Feature::kHistory})},
+      // ssh: f runs sshd and keeps its keys.
+      {"show_ssh", All({Feature::kSsh})},
+      {"ssh_set", All({Feature::kSsh})},
+      {"ssh_delete", All({Feature::kSsh})},
+      {"show_ssh_keys", All({Feature::kSsh})},
+      {"ssh_key_add", All({Feature::kSsh})},
+      {"ssh_key_delete", All({Feature::kSsh})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -397,6 +420,12 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kVlans})},
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
+      // -- ssh -------------------------------------------------------
+      {"route", "/settings/ssh", "Settings, SSH: sshd's settings (POST)",
+       All({Feature::kSsh})},
+      {"route", "/settings/ssh/keys",
+       "My account, SSH keys; everybody's keys (POST)",
+       All({Feature::kSsh})},
       // -- updates ---------------------------------------------------
       {"nav", "system.updates", "Updates: the box's own update",
        All({Feature::kUpdates})},
@@ -416,6 +445,25 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kMetrics})},
       {"route", "/network/edit#metrics", "the metrics settings",
        All({Feature::kMetrics})},
+      // -- backups ---------------------------------------------------
+      {"route", "/settings/backup/now", "take a backup now (POST)",
+       All({Feature::kBackups})},
+      {"route", "/settings/backup/schedule",
+       "the backup schedule and retention (POST)",
+       All({Feature::kBackups})},
+      {"route", "/settings/backup/stored/<id>/<what>",
+       "a stored backup: download, check, restore, delete",
+       All({Feature::kBackups})},
+      {"panel", "backup-stored", "Backup: the backups the box keeps",
+       All({Feature::kBackups})},
+      // -- history ---------------------------------------------------
+      {"nav", "system.history", "History: the configuration in git",
+       All({Feature::kHistory})},
+      {"route", "/settings/history", "History page",
+       All({Feature::kHistory})},
+      {"route", "/settings/history/<what>",
+       "a commit, its restore, the remote, a push",
+       All({Feature::kHistory})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},
@@ -431,6 +479,15 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kDhcp})},
       {"route", "/traffic/leases/events", "the stream that says a lease "
        "changed", All({Feature::kDhcp})},
+      // -- web-terminal ----------------------------------------------
+      {"route", "/terminal", "the terminal, a page of its own",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/stream", "the terminal's socket",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/sessions", "the caller's terminals",
+       All({Feature::kWebTerminal})},
+      {"form", "terminal-drawer", "the terminal button and its drawer",
+       All({Feature::kWebTerminal})},
       {"route", "/network/edit#dhcp", "a zone's DHCP server",
        All({Feature::kDhcp})},
       {"route", "/network/edit#dhcp_off", "remove a DHCP server",

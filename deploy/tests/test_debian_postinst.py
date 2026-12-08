@@ -89,10 +89,23 @@ def _mode(path):
   return stat.S_IMODE(path.stat().st_mode)
 
 def test_a_first_install_creates_the_group(tmp_path):
+  """f-control, and the two roles SSH accounts are kept in."""
   box = Box(tmp_path)
   assert box.run("configure").returncode == 0
-  assert box.called("getent") == [f"getent group {GROUP}"]
-  assert box.called("groupadd") == [f"groupadd --system {GROUP}"]
+  groups = [GROUP, "f-admin", "f-operator"]
+  assert box.called("getent") == [f"getent group {g}" for g in groups]
+  assert box.called("groupadd") == [f"groupadd --system {g}"
+                                    for g in groups]
+
+def test_the_role_groups_are_the_ones_sysusers_and_sshd_name():
+  """postinst, sysusers and the sshd drop-in name the same two groups."""
+  sysusers = (DEPLOY / "sysusers" / "f.conf").read_text()
+  header = (DEPLOY.parent / "include" / "f" / "sysconfig" /
+            "ssh.h").read_text()
+  for group in ("f-admin", "f-operator"):
+    assert f"\ng {group} - -\n" in sysusers
+    assert f'"{group}"' in header
+    assert group in POSTINST.read_text()
 
 def test_a_group_that_exists_is_not_created_again(tmp_path):
   box = Box(tmp_path, has_group=True)
@@ -194,6 +207,8 @@ echo "$(basename "$0") $*" >> "$F_STUB_LOG"
 case "$(basename "$0") $*" in
   "systemctl show -p MainPID --value fd.service") echo 4242;;
   "systemctl is-active --quiet fd.service") exit ${F_FD_ACTIVE:-0};;
+  "systemctl is-enabled --quiet fd.service") exit ${F_FD_ENABLED:-0};;
+  "systemctl is-enabled --quiet f-terminal.socket") exit ${F_TERM_ENABLED:-1};;
   "fctl status") echo "{\\"policy_unconfirmed\\": ${F_WINDOW:-false}}";;
 esac
 exit 0
@@ -233,6 +248,28 @@ def _upgrade(tmp_path, **env):
   ran = [line for line in log.read_text().splitlines()
          if line.startswith("systemctl") and "restart" in line]
   return ran, proc.stderr
+
+
+def _enabled_by_upgrade(tmp_path, **env):
+  """The `systemctl enable` lines an upgrade ran."""
+  _upgrade(tmp_path, F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f",
+           **env)
+  log = (tmp_path / "ran.log").read_text().splitlines()
+  return [line for line in log if line.startswith("systemctl enable")]
+
+
+def test_an_upgrade_enables_the_terminal_socket_a_new_box_would_have(
+    tmp_path):
+  assert _enabled_by_upgrade(tmp_path) == [
+      "systemctl enable --now f-terminal.socket"]
+
+
+def test_an_upgrade_leaves_an_enabled_terminal_socket_alone(tmp_path):
+  assert _enabled_by_upgrade(tmp_path, F_TERM_ENABLED="0") == []
+
+
+def test_an_unprovisioned_box_gets_nothing_enabled(tmp_path):
+  assert _enabled_by_upgrade(tmp_path, F_FD_ENABLED="1") == []
 
 
 def test_an_upgrade_restarts_confd_then_fd_then_the_console(tmp_path):

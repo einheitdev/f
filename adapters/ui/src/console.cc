@@ -231,10 +231,12 @@ auto NavTree() -> const std::vector<NavSection>& {
          NavRole::kViewer},
         {"Updates", "system.updates", "/settings/updates", "n_updates",
          NavRole::kViewer},
+        {"History", "system.history", "/settings/history", "n_history",
+         NavRole::kViewer},
         {"Monitoring", "system.monitoring", "/settings/monitoring",
          "n_monitoring", NavRole::kViewer},
         {"Logs", "system.logs", "/settings/logs", "n_logs",
-         NavRole::kViewer}}},
+         NavRole::kOperator}}},
   };
   return kTree;
 }
@@ -275,6 +277,27 @@ auto FormatBits(double bits_per_s) -> std::string {
   if (!std::isfinite(bits_per_s)) return "–";
   return numbers::Format(numbers::Text(bits_per_s), numbers::Kind::kBits,
                          numbers::Current());
+}
+
+auto StampSeconds(std::string_view stamp) -> int64_t {
+  // 20261207T082737Z: a bundle's name, the UTC second it was made.
+  if (stamp.size() != 16 || stamp[8] != 'T' || stamp[15] != 'Z') return 0;
+  for (std::size_t i = 0; i < 15; ++i) {
+    if (i != 8 && (stamp[i] < '0' || stamp[i] > '9')) return 0;
+  }
+  auto num = [&](std::size_t at, std::size_t n) {
+    int v = 0;
+    for (std::size_t i = at; i < at + n; ++i) v = v * 10 + (stamp[i] - '0');
+    return v;
+  };
+  std::tm tm{};
+  tm.tm_year = num(0, 4) - 1900;
+  tm.tm_mon = num(4, 2) - 1;
+  tm.tm_mday = num(6, 2);
+  tm.tm_hour = num(9, 2);
+  tm.tm_min = num(11, 2);
+  tm.tm_sec = num(13, 2);
+  return static_cast<int64_t>(timegm(&tm));
 }
 
 auto FormatBytes(uint64_t bytes) -> std::string {
@@ -751,7 +774,9 @@ auto Console::PolicySync(std::string* text) const -> std::string {
     *text = "policy source not recorded in the bundle";
     return "";
   }
-  const auto name = Str(src, "name");
+  // A policy directory is named as one: `policy/`.
+  const auto name = Str(src, "name") +
+                    (Str(src, "form") == "directory" ? "/" : "");
   const auto sha = Str(src, "sha256");
   if (!source_.readable) {
     *text = std::format("policy {} {} loaded", name, Short(sha));
@@ -1655,7 +1680,19 @@ auto Console::Drops(const DropFilter& f) const -> json {
           {"tz", ZoneAbbrev(now_s_)}};
 }
 
-auto Console::CodeAround(const std::string& zone, int line) const -> json {
+auto PolicySource::DocLine(const std::string& file, int line) const -> int {
+  if (file.empty()) return line;
+  for (const auto& s : segments) {
+    if (s.name == file && line >= 1 && line <= s.lines) {
+      return s.first_line + line - 1;
+    }
+  }
+  return 0;
+}
+
+auto Console::CodeAround(const std::string& zone, int line,
+                         const std::string& file, int file_line) const
+    -> json {
   json out = {{"lines", json::array()}, {"from", ""}};
   const auto& src = Sub(rules_.body, "source");
   const auto name = Str(src, "name");
@@ -1673,8 +1710,23 @@ auto Console::CodeAround(const std::string& zone, int line) const -> json {
                               {"text", source_.lines[n - 1]},
                               {"mark", n == line}});
     }
-    out["from"] = std::format("{}, as loaded ({})", name,
+    out["from"] = std::format("{}, as loaded ({})",
+                              file.empty() ? name : file,
                               Short(source_.sha256));
+    if (!file.empty()) {
+      // A policy directory's file: its own line numbers, and none of
+      // the file before or after it.
+      json mine = json::array();
+      for (auto& l : out["lines"]) {
+        const auto [in_file, n] =
+            ::f::policy::Assembled{"", source_.segments}.Locate(
+                static_cast<int>(l["no"].get<int>()));
+        if (in_file != file) continue;
+        l["no"] = n;
+        mine.push_back(l);
+      }
+      out["lines"] = std::move(mine);
+    }
     return out;
   }
   if (rules_.ok) {
@@ -1682,11 +1734,17 @@ auto Console::CodeAround(const std::string& zone, int line) const -> json {
       if (Str(z, "zone") != zone) continue;
       const auto& rules = Arr(z, "rules");
       size_t at = rules.size();
+      // A policy directory's rules are where they are by their file.
+      const int want = file.empty() ? line : file_line;
       for (size_t i = 0; i < rules.size(); ++i) {
-        if (Num(rules[i], "line") == line) at = i;
+        if (Num(rules[i], "line") == want &&
+            Str(rules[i], "file") == file) {
+          at = i;
+        }
       }
       const auto& def = Sub(z, "default");
-      const bool is_default = Num(def, "line") == line;
+      const bool is_default =
+          Num(def, "line") == want && Str(def, "file") == file;
       if (at == rules.size() && !is_default) break;
       const size_t first = at == rules.size()
                                ? (rules.size() > 3 ? rules.size() - 3 : 0)
@@ -1743,8 +1801,12 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   const auto src_ep = Endpoint(src, sport);
   const auto dst_ep = Endpoint(dst, dport);
   const auto& source = Sub(rules_.body, "source");
-  const auto file = Str(source, "name").empty() ? std::string("the policy")
-                                                : Str(source, "name");
+  // In a policy directory the rule's own file, and its line in it.
+  const auto in_file = Str(ev, "file");
+  const auto file = !in_file.empty() ? in_file
+                    : Str(source, "name").empty()
+                        ? std::string("the policy")
+                        : Str(source, "name");
 
   // A reject is recorded as the drop it is, and its rule says which
   // of the two the packet met.
@@ -1820,7 +1882,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   }
 
   // The deciding rule in its place, highlighted.
-  const auto code = CodeAround(zone, line);
+  const auto code =
+      in_file.empty()
+          ? CodeAround(zone, line)
+          : CodeAround(zone, source_.DocLine(in_file, line), in_file, line);
   std::string code_html;
   json code_lines = code["lines"];
   if (code_lines.empty() && !rule.empty()) {
@@ -1878,8 +1943,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
                      {"chip", std::format("port={}", dport)}});
   }
   if (!rule.empty()) {
-    chips.push_back({{"label", std::format("rule :{}", line)},
-                     {"chip", std::format("rule={}", line)}});
+    chips.push_back(
+        {{"label", in_file.empty() ? std::format("rule :{}", line)
+                                   : std::format("rule {}:{}", in_file, line)},
+         {"chip", std::format("rule={}", line)}});
   }
 
   return {{"found", true},
@@ -1890,6 +1957,7 @@ auto Console::DropInspect(uint64_t seq) const -> json {
           {"proto", proto},
           {"dport", dport},
           {"line", line},
+          {"file", in_file},
           {"forget_table", forget_table},
           {"act", act},
           {"headline", headline},
@@ -1960,6 +2028,8 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
         {"proto", proto},
         {"src", src_ep},
         {"dst", dst_ep},
+        {"src_addr", src},
+        {"dst_addr", dst},
         {"state", state},
         {"state_class", state == "established" ? "good"
                         : (state == "closed" ? "" : "warn")},
@@ -2201,73 +2271,122 @@ auto Console::Impact(const json& baseline, int64_t since_s) const -> json {
 auto Console::System(std::string_view user, std::string_view role) const
     -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  auto kv = [](const char* k, std::string v) {
-    return json{{"k", k}, {"v", v.empty() ? std::string("–") : v}};
+  // One row of a key/value panel: a short label, a short value, and
+  // what may stand beside it: a state word in front, a time the page
+  // writes in the reader's way, a dim note after, and the long text
+  // behind "more".
+  struct Row {
+    const char* k;
+    std::string v;
+    std::string word = "";
+    std::string state = "";
+    int64_t ts = 0;
+    std::string sub = "";
+    std::string more = "";
+  };
+  auto kv = [](const Row& r) {
+    json j = {{"k", r.k}, {"v", r.v.empty() && r.word.empty() && r.ts == 0
+                                    ? std::string("\u2013")
+                                    : r.v}};
+    if (!r.word.empty()) {
+      j["word"] = r.word;
+      j["state"] = r.state;
+    }
+    if (r.ts > 0) j["ts"] = r.ts;
+    if (!r.sub.empty()) j["sub"] = r.sub;
+    if (!r.more.empty()) j["more"] = r.more;
+    return j;
   };
   const bool up = Connected();
   json fd = json::array();
   if (!up) {
-    fd.push_back(kv("state", "not connected"));
-    fd.push_back(kv("why", FdError()));
+    fd.push_back(kv({.k = "State", .v = "", .word = "down",
+                     .state = "bad", .more = FdError()}));
+    fd.push_back(kv({.k = "Why", .v = FdError()}));
     if (!Str(status_, "reason").empty()) {
-      fd.push_back(kv("reason", Str(status_, "reason")));
+      fd.push_back(kv({.k = "Reason", .v = Str(status_, "reason")}));
     }
   } else {
     const auto& b = Sub(status_, "bundle");
     const auto& p = Sub(status_, "process");
-    fd.push_back(kv("version", std::format("{} ({}, {})",
-                                           Str(status_, "fd_version"),
-                                           Str(status_, "fd_git_sha"),
-                                           Str(status_, "fd_build_type"))));
-    fd.push_back(kv("pid", std::to_string(Num(status_, "pid"))));
-    fd.push_back(kv("uptime", FormatDuration(Num(status_, "uptime_s"))));
-    fd.push_back(kv("memory",
-                    FormatBytes(static_cast<uint64_t>(
-                        std::max<int64_t>(0, Num(p, "resident_bytes")))) +
-                        " resident"));
-    fd.push_back(kv("log level", Str(status_, "log_level")));
-    fd.push_back(kv("autoreload",
-                    Flag(status_, "autoreload")
-                        ? std::format("every {} s, watching {}",
-                                      Num(status_, "autoreload_interval_s"),
-                                      Str(status_, "autoreload_source"))
-                        : "off"));
-    fd.push_back(kv("bundle", Str(b, "running")));
-    fd.push_back(kv("last known good", Str(b, "last_known_good")));
+    const auto& route = Sub(status_, "route");
+    const auto sha = Str(status_, "fd_git_sha");
+    fd.push_back(kv({.k = "Version",
+                     .v = Str(status_, "fd_version"),
+                     .sub = Str(status_, "fd_build_type") == "Release"
+                                ? sha.substr(0, 8)
+                                : std::format("{} \u00b7 {}", sha.substr(0, 8),
+                                              Str(status_, "fd_build_type"))}));
+    fd.push_back(kv({.k = "Process", .v = std::to_string(Num(status_, "pid")),
+                     .sub = "up " + FormatDuration(Num(status_, "uptime_s"))}));
+    fd.push_back(kv({.k = "Memory",
+                     .v = FormatBytes(static_cast<uint64_t>(
+                         std::max<int64_t>(0, Num(p, "resident_bytes")))),
+                     .sub = "resident"}));
+    fd.push_back(kv({.k = "Log level", .v = Str(status_, "log_level")}));
+    const bool autoreload = Flag(status_, "autoreload");
+    fd.push_back(kv(
+        {.k = "Autoreload",
+         .v = autoreload ? std::format("every {} s",
+                                       Num(status_, "autoreload_interval_s"))
+                         : std::string(),
+         .word = autoreload ? "on" : "off",
+         .state = autoreload ? "good" : "info",
+         .more = autoreload ? "watching " + Str(status_, "autoreload_source")
+                            : std::string()}));
+    fd.push_back(kv({.k = "Bundle",
+                     .v = Str(b, "running"),
+                     .ts = StampSeconds(Str(b, "running"))}));
+    fd.push_back(kv({.k = "Last good",
+                     .v = Str(b, "last_known_good"),
+                     .ts = StampSeconds(Str(b, "last_known_good"))}));
     if (Flag(b, "degraded")) {
-      fd.push_back(kv("degraded", Str(b, "reason")));
+      fd.push_back(kv({.k = "Degraded", .v = "", .word = "yes",
+                       .state = "bad", .more = Str(b, "reason")}));
     }
-    fd.push_back(kv("on load failure", Str(b, "failure_policy")));
-    fd.push_back(kv("forwarding",
-                    Str(Sub(status_, "route"), "forwarding_reason")));
+    fd.push_back(kv({.k = "On failure", .v = Str(b, "failure_policy")}));
+    const bool fwd = Flag(route, "ip_forward");
+    fd.push_back(kv({.k = "Forwarding",
+                     .v = "",
+                     .word = fwd ? "on" : "off",
+                     .state = fwd ? "good" : "warn",
+                     .more = Str(route, "forwarding_reason")}));
   }
   const int step = std::max(1, (cfg_.sample_ms + 500) / 1000);
   json ui = json::array();
-  ui.push_back(kv("sampling", std::format("every {} s", step)));
-  ui.push_back(kv("history",
-                  cfg_.history_said
-                      ? std::format("{} s steps for a day, a minute for 30 "
-                                    "days, an hour for a year; {}",
-                                    step, cfg_.history_said())
-                      : std::format("{} s steps for 15 min, 10 s for 6 h, "
-                                    "60 s for 24 h; in memory, lost when "
-                                    "the dashboard restarts",
-                                    step)));
-  ui.push_back(kv("collecting since", When(started_s_, now_s_)));
-  ui.push_back(kv("series", std::to_string(series_.size())));
-  ui.push_back(kv("drop events held",
-                  std::format("{} of at most {}",
-                              FormatCount(drop_events_.size()),
-                              FormatCount(cfg_.max_drop_events))));
+  ui.push_back(kv({.k = "Sampling", .v = std::format("every {} s", step)}));
+  ui.push_back(kv(
+      {.k = "History",
+       .v = cfg_.history_said ? "1 y" : "24 h",
+       .sub = cfg_.history_said ? "on disk" : "in memory",
+       .more = cfg_.history_said
+                   ? std::format("{} s steps for a day, a minute for 30 "
+                                 "days, an hour for a year; {}",
+                                 step, cfg_.history_said())
+                   : std::format("{} s steps for 15 min, 10 s for 6 h, 60 "
+                                 "s for 24 h; in memory, lost when the "
+                                 "dashboard restarts",
+                                 step)}));
+  ui.push_back(kv({.k = "Since", .v = When(started_s_, now_s_),
+                   .ts = started_s_}));
+  ui.push_back(kv({.k = "Series", .v = std::to_string(series_.size())}));
+  ui.push_back(kv({.k = "Drop events",
+                   .v = FormatCount(drop_events_.size()),
+                   .sub = "of " + FormatCount(cfg_.max_drop_events)}));
   json account = json::array();
-  account.push_back(kv("user", std::string(user)));
-  account.push_back(kv("role", std::string(role)));
-  account.push_back(
-      kv("can change",
-         role == "admin" || role == "operator"
-             ? "the policy, through Policy, Rules or Editor: every change "
-               "is checked, tested and applied with a confirm window"
-             : "nothing: a viewer looks; an operator or an admin changes"));
+  account.push_back(kv({.k = "User", .v = std::string(user)}));
+  account.push_back(kv({.k = "Role", .v = "", .word = std::string(role),
+                        .state = "info"}));
+  const bool changes = role == "admin" || role == "operator";
+  account.push_back(kv(
+      {.k = "May change",
+       .v = changes ? "the policy" : "nothing",
+       .more = changes
+                   ? "the policy, through Policy, Rules or Editor: every "
+                     "change is checked, tested and applied with a confirm "
+                     "window"
+                   : "nothing: a viewer looks; an operator or an admin "
+                     "changes"}));
   return {{"fd", std::move(fd)},
           {"ui", std::move(ui)},
           {"account", std::move(account)},

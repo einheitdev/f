@@ -78,7 +78,8 @@ auto Verb(const std::string& path) -> std::string {
 auto PipelineOf(const CommandSpec& spec) -> std::string {
   const auto& w = spec.wire_command;
   static const std::set<std::string> kPolicyEdit = {
-      "set_rule", "no_rule", "move_rule", "set_forward", "no_forward",
+      "set_rule", "no_rule", "insert_rule", "move_rule", "set_forward",
+      "no_forward", "policy_split", "policy_join",
       "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
       "iface_set_address", "iface_del_address", "iface_set_gateway",
@@ -93,7 +94,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "timezone_clear", "ntp_set", "ntp_delete", "route_set",
       "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
       "log_remote_delete", "set_reservation", "no_reservation",
-      "metrics_set", "log_retention_set"};
+      "ssh_set", "ssh_delete", "metrics_set", "log_retention_set"};
   static const std::set<std::string> kOpens = {
       "commit_confirmed", "apply_system_confirmed", "apply_system_auto",
       "update_apply"};
@@ -105,7 +106,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
   static const std::set<std::string> kCandidate = {
       "configure", "configure_force", "rollback", "discard_system",
       "check_policy", "test_policy", "check_system", "edit", "new_file",
-      "rename_file", "delete_file"};
+      "rename_file", "delete_file", "backup_restore", "history_restore"};
   static const std::set<std::string> kImmediate = {
       "table_add", "table_del", "table_forget", "table_replace",
       "table_reload", "table_list", "ban", "unban", "endpoint_attach",
@@ -117,7 +118,10 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
       "save_config",
       "clear_configure_lock", "update_check", "update_download",
-      "update_channel", "metrics_password_set", "metrics_password_delete"};
+      "update_channel", "ssh_key_add", "ssh_key_delete", "backup_now",
+      "backup_schedule_set", "backup_keep_set", "backup_delete",
+      "history_remote_set", "history_remote_delete", "history_push",
+      "metrics_password_set", "metrics_password_delete"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
            "`drop-events`, `stats`, `policy`): each its own candidate "

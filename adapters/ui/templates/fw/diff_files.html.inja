@@ -1,0 +1,33 @@
+{# A change's diff, file by file, when the policy is in several files
+   (a policy directory, or one being split or joined); else the one
+   diff of the one file (fw/diff). A file that did not change is named
+   and not drawn. A split or a join is the same text in another form:
+   it says so, and each file's text is behind its name. #}
+{% if existsIn(diff, "files") and length(diff.files) > 1 %}
+{% if existsIn(diff, "reshaped") and diff.reshaped %}
+<p class="c-hint c-pad" id="diff-reshaped">The same policy{% if diff.same %}, line for line,{% endif %} in another form: {% for f in diff.files %}{% if f.state == "added" %}{{ f.name }} {% endif %}{% endfor %}instead of {% for f in diff.files %}{% if f.state == "removed" %}{{ f.name }} {% endif %}{% endfor %}. Applying it moves fd's policy source with it.</p>
+{% endif %}
+<div class="c-diff-files" id="diff-files">
+{% for f in diff.files %}
+{% if f.state != "same" %}
+  <details class="c-diff-file" data-file="{{ f.name }}" data-state="{{ f.state }}"{% if not existsIn(diff, "reshaped") or not diff.reshaped %} open{% endif %}>
+    <summary class="c-diff-file-head"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><span class="c-diff-file-name">{{ f.name }}</span> <span class="c-word" data-state="{% if f.state == "removed" %}bad{% else if f.state == "added" %}good{% else %}warn{% endif %}">{{ f.state }}</span> <span class="c-sub">+{{ f.added }} &#8722;{{ f.removed }}</span></summary>
+    <div class="c-diff">
+{% for r in f.diff.rows %}
+{% if r.kind == "gap" %}
+      <div class="c-diff-row" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-sign"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+      <div class="c-diff-row" data-kind="{{ r.kind }}"{% if existsIn(r, "moved") %}{% if r.moved %} data-moved="true"{% endif %}{% endif %}><span class="c-diff-no">{% if r.kind == "add" %}{{ r.b }}{% else %}{{ r.a }}{% endif %}</span><span class="c-diff-sign">{% if existsIn(r, "moved") and r.moved %}{% if r.kind == "add" %}&#8627;{% else %}&#8626;{% endif %}{% else if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text" data-fwl>{{ r.text }}</span></div>
+{% endif %}
+{% endfor %}
+    </div>
+  </details>
+{% endif %}
+{% endfor %}
+</div>
+{% if existsIn(diff, "unchanged") and diff.unchanged != "" %}
+<p class="c-hint c-pad" id="diff-unchanged">Unchanged: {{ diff.unchanged }}</p>
+{% endif %}
+{% else %}
+{% include "fw/diff" %}
+{% endif %}

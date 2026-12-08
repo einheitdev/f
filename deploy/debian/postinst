@@ -19,6 +19,13 @@ if [ "$1" = "configure" ]; then
   if ! getent group "$GROUP" >/dev/null 2>&1; then
     groupadd --system "$GROUP"
   fi
+  # The two roles einheit-f gives a caller who is not root; f-ssh-sync
+  # keeps console users' SSH accounts in them (docs/security.md).
+  for role in f-admin f-operator; do
+    if ! getent group "$role" >/dev/null 2>&1; then
+      groupadd --system "$role"
+    fi
+  done
   # The template, once. An operator's fd.yaml is never overwritten.
   if [ ! -e "$root/etc/f/fd.yaml" ]; then
     cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"
@@ -106,6 +113,21 @@ if [ "$1" = "configure" ]; then
       esac
     fi
     "$systemctl" try-restart einheit-f-ui.service || true
+    # Units a newer version brings that f-firstboot enables on a new
+    # box (deploy/firstboot/firstboot.py, `units`). A box provisioned
+    # by an older version never ran that step for them, so after an
+    # upgrade the console showed a terminal button whose socket was
+    # disabled and absent. Only on a provisioned box (fd enabled), and
+    # never fd itself: the rule at the top still holds. A unit gated by
+    # a feature that is off refuses on its own (f-terminal checks
+    # `web-terminal`), so enabling it is harmless there.
+    if "$systemctl" is-enabled --quiet fd.service; then
+      for unit in f-terminal.socket; do
+        if ! "$systemctl" is-enabled --quiet "$unit"; then
+          "$systemctl" enable --now "$unit" || true
+        fi
+      done
+    fi
   fi
 fi
 exit 0

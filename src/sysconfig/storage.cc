@@ -1,6 +1,7 @@
 /// @file storage.cc
 /// @brief Bundle retention, log quota, and what has been lost.
 
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/storage.h"
 
 #include <sys/statvfs.h>
@@ -19,20 +20,6 @@
 
 namespace f::sysconfig {
 namespace {
-
-auto RunCapture(const std::string& cmd)
-    -> std::pair<int, std::string> {
-  std::string out;
-  FILE* p = popen((cmd + " 2>/dev/null").c_str(), "r");
-  if (p == nullptr) return {-1, ""};
-  std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), buf.size(), p) != nullptr) {
-    out += buf.data();
-  }
-  int rc = pclose(p);
-  return {rc == -1 ? -1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1),
-          out};
-}
 
 /// Bytes used by everything under `dir`. Symlinks are not followed:
 /// `current` is one, and counting the bundle it points at twice would
@@ -226,7 +213,7 @@ auto QueryStorage(const StorageSource& src) -> StorageReport {
   // paths could not be read.
 
   if (!src.journal_usage_cmd.empty()) {
-    auto [rc, out] = RunCapture(src.journal_usage_cmd);
+    auto [rc, out] = RunArgv(src.journal_usage_cmd, Output::kStdout);
     if (rc == 0) {
       // "Archived and active journals take up 96.0M in the file
       // system." Parse the number and unit rather than the sentence,
@@ -252,7 +239,7 @@ auto QueryStorage(const StorageSource& src) -> StorageReport {
   }
 
   if (!src.suppressed_cmd.empty()) {
-    auto [rc, out] = RunCapture(src.suppressed_cmd);
+    auto [rc, out] = RunArgv(src.suppressed_cmd, Output::kStdout);
     // grep-style commands exit 1 for "no matches", which is the good
     // outcome and must not read as a failed read.
     if (rc == 0 || rc == 1) {

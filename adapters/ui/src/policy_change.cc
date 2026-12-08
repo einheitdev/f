@@ -16,6 +16,7 @@
 #include <sstream>
 #include <utility>
 
+#include "f/policy/files.h"
 #include "f/sha256.h"
 
 namespace einheit::adapters::fw {
@@ -23,6 +24,47 @@ namespace {
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
+namespace pol = ::f::policy;
+
+// Where a candidate keeps its policy: one file, or a policy directory's
+// files under a directory of their own.
+constexpr const char* kCandFile = "policy.fw";
+constexpr const char* kCandDir = "policy.d";
+constexpr const char* kBaseFile = "base.fw";
+constexpr const char* kBaseDir = "base.d";
+// The one file a policy directory is joined into, and the directory a
+// file is split into, beside the source.
+constexpr const char* kJoinedName = "rules.fw";
+constexpr const char* kSplitName = "policy";
+
+// The files of a candidate's directory.
+auto ReadTree(const fs::path& dir) -> pol::PolicyFiles {
+  auto files = pol::ReadPolicyDir(dir.string());
+  return files ? *files : pol::PolicyFiles{};
+}
+
+auto FilesJson(const pol::PolicyFiles& files) -> json {
+  json out = json::object();
+  for (const auto& f : files) out[f.name] = f.text;
+  return out;
+}
+
+auto SameFiles(const pol::PolicyFiles& a, const pol::PolicyFiles& b)
+    -> bool {
+  return FilesJson(a) == FilesJson(b);
+}
+
+// A record's files, in the order they are compiled when they are a
+// policy directory's.
+auto FilesFromJson(const json& j) -> pol::PolicyFiles {
+  pol::PolicyFiles out;
+  if (!j.is_object()) return out;
+  for (const auto& [name, text] : j.items()) {
+    if (text.is_string()) out.push_back({name, text.get<std::string>()});
+  }
+  auto ordered = pol::OrderFiles(out);
+  return ordered ? *ordered : out;
+}
 
 constexpr uint8_t kOpReload = 4;
 constexpr uint8_t kOpRules = 13;
@@ -218,8 +260,101 @@ auto PolicyChanges::UserDir(const std::string& user) const -> std::string {
   return (fs::path(cfg_.state_dir) / "candidates" / SafeName(user)).string();
 }
 
+auto PolicyChanges::LiveIsDirectory() const -> bool {
+  return pol::IsPolicyDir(source_);
+}
+
+auto PolicyChanges::LiveFilesLocked() const -> pol::PolicyFiles {
+  if (source_.empty()) return {};
+  if (LiveIsDirectory()) {
+    auto files = pol::ReadPolicyDir(source_);
+    return files ? *files : pol::PolicyFiles{};
+  }
+  return {{fs::path(source_).filename().string(), ReadFile(source_)}};
+}
+
 auto PolicyChanges::LiveText() const -> std::string {
-  return source_.empty() ? std::string() : ReadFile(source_);
+  if (source_.empty()) return {};
+  if (!LiveIsDirectory()) return ReadFile(source_);
+  return pol::PolicyText(LiveFilesLocked());
+}
+
+auto PolicyChanges::LiveFiles() const -> pol::PolicyFiles {
+  std::lock_guard<std::mutex> lk(mu_);
+  return LiveFilesLocked();
+}
+
+auto PolicyChanges::Root() const -> std::string {
+  std::string path = source_;
+  while (path.size() > 1 && path.back() == '/') path.pop_back();
+  return fs::path(path).parent_path().string();
+}
+
+auto PolicyChanges::CandIsDirectory(const std::string& user) const -> bool {
+  std::error_code ec;
+  if (fs::is_directory(fs::path(UserDir(user)) / kCandDir, ec)) return true;
+  if (fs::exists(fs::path(UserDir(user)) / kCandFile, ec)) return false;
+  return LiveIsDirectory();
+}
+
+auto PolicyChanges::CandFiles(const std::string& user) const
+    -> pol::PolicyFiles {
+  const fs::path dir = UserDir(user);
+  std::error_code ec;
+  if (fs::is_directory(dir / kCandDir, ec)) return ReadTree(dir / kCandDir);
+  if (fs::exists(dir / kCandFile, ec)) {
+    // A one-file candidate keeps the live file's name, or the name a
+    // join gives it.
+    const auto name = LiveIsDirectory()
+                          ? std::string(kJoinedName)
+                          : fs::path(source_).filename().string();
+    return {{name, ReadFile(dir / kCandFile)}};
+  }
+  return LiveFilesLocked();
+}
+
+auto PolicyChanges::BaseFiles(const std::string& user) const
+    -> pol::PolicyFiles {
+  const fs::path dir = UserDir(user);
+  std::error_code ec;
+  if (fs::is_directory(dir / kBaseDir, ec)) return ReadTree(dir / kBaseDir);
+  if (fs::exists(dir / kBaseFile, ec)) {
+    return {{fs::path(source_).filename().string(),
+             ReadFile(dir / kBaseFile)}};
+  }
+  return LiveFilesLocked();
+}
+
+// `which` is "policy" or "base": the files go into `<which>.d/` when
+// `directory`, else the one file's text into `<which>.fw`, and the
+// other form is taken away.
+auto PolicyChanges::WriteFiles(const std::string& user,
+                               const std::string& which,
+                               const pol::PolicyFiles& files,
+                               bool directory) -> bool {
+  const fs::path dir = UserDir(user);
+  const auto tree = dir / (which + ".d");
+  const auto one = dir / (which + ".fw");
+  std::error_code ec;
+  if (!directory) {
+    fs::remove_all(tree, ec);
+    return WriteFile(one, files.empty() ? std::string()
+                                        : pol::PolicyText(files));
+  }
+  fs::remove(one, ec);
+  // The whole tree again: a zone whose file is gone has none.
+  const auto fresh = dir / (which + ".d.new");
+  fs::remove_all(fresh, ec);
+  bool ok = true;
+  for (const auto& f : files) {
+    if (!pol::IsPolicyFileName(f.name)) return false;
+    ok = ok && WriteFile(fresh / f.name, f.text);
+  }
+  if (!ok) return false;
+  fs::create_directories(fresh, ec);
+  fs::remove_all(tree, ec);
+  fs::rename(fresh, tree, ec);
+  return !ec;
 }
 
 auto PolicyChanges::Live() const -> std::string {
@@ -241,15 +376,17 @@ auto PolicyChanges::CandidateTests(const std::string& user) const
 
 auto PolicyChanges::HasCandidate(const std::string& user) const -> bool {
   std::error_code ec;
-  return fs::exists(fs::path(UserDir(user)) / "policy.fw", ec);
+  return fs::exists(fs::path(UserDir(user)) / kCandFile, ec) ||
+         fs::exists(fs::path(UserDir(user)) / kCandDir, ec);
 }
 
 auto PolicyChanges::EnsureCandidate(const std::string& user) -> bool {
   if (HasCandidate(user)) return true;
   const fs::path dir = UserDir(user);
-  const auto live = LiveText();
-  bool ok = WriteFile(dir / "base.fw", live) &&
-            WriteFile(dir / "policy.fw", live) &&
+  const auto live = LiveFilesLocked();
+  const bool directory = LiveIsDirectory();
+  bool ok = WriteFiles(user, "base", live, directory) &&
+            WriteFiles(user, "policy", live, directory) &&
             WriteFile(dir / "edits.json", "[]");
   for (const auto& [name, text] : LiveTests()) {
     ok = ok && WriteFile(dir / "tests" / name, text) &&
@@ -260,10 +397,19 @@ auto PolicyChanges::EnsureCandidate(const std::string& user) -> bool {
 
 auto PolicyChanges::Text(const std::string& user) const -> std::string {
   std::lock_guard<std::mutex> lk(mu_);
-  if (HasCandidate(user)) {
-    return ReadFile(fs::path(UserDir(user)) / "policy.fw");
-  }
+  if (HasCandidate(user)) return pol::PolicyText(CandFiles(user));
   return LiveText();
+}
+
+auto PolicyChanges::Files(const std::string& user) const
+    -> pol::PolicyFiles {
+  std::lock_guard<std::mutex> lk(mu_);
+  return HasCandidate(user) ? CandFiles(user) : LiveFilesLocked();
+}
+
+auto PolicyChanges::IsDirectory(const std::string& user) const -> bool {
+  std::lock_guard<std::mutex> lk(mu_);
+  return CandIsDirectory(user);
 }
 
 auto PolicyChanges::Candidate(const std::string& user) const -> json {
@@ -273,31 +419,64 @@ auto PolicyChanges::Candidate(const std::string& user) const -> json {
   for (const auto& [name, text] : CandidateTests(user)) {
     tests.push_back({{"name", name}, {"text", text}});
   }
+  const bool live_dir = LiveIsDirectory();
+  const auto live_files = LiveFilesLocked();
+  // Each file as the candidate has it, beside what it was taken from.
+  auto file_list = [](const pol::PolicyFiles& mine,
+                      const pol::PolicyFiles& base) {
+    json out = json::array();
+    for (const auto& f : mine) {
+      const auto* was = pol::FileText(base, f.name);
+      out.push_back({{"name", f.name},
+                     {"text", f.text},
+                     {"base", was == nullptr ? json(nullptr) : json(*was)},
+                     {"changed", was == nullptr || *was != f.text}});
+    }
+    return out;
+  };
   if (!HasCandidate(user)) {
     return {{"exists", false}, {"dirty", false}, {"stale", false},
             {"text", live}, {"base_sha", Sha256Hex(live)},
-            {"edits", json::array()}, {"tests", std::move(tests)}};
+            {"edits", json::array()}, {"tests", std::move(tests)},
+            {"form", live_dir ? "directory" : "file"},
+            {"files", file_list(live_files, live_files)},
+            {"switch_to", ""}};
   }
   const fs::path dir = UserDir(user);
-  const auto text = ReadFile(dir / "policy.fw");
-  const auto base = ReadFile(dir / "base.fw");
+  const auto mine = CandFiles(user);
+  const auto base_files = BaseFiles(user);
+  const bool cand_dir = CandIsDirectory(user);
+  const auto text = pol::PolicyText(mine);
+  const auto base = pol::PolicyText(base_files);
   auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
   if (!edits.is_array()) edits = json::array();
   bool tests_dirty = false;
   {
-    const auto mine = ListPkt(dir / "tests");
-    tests_dirty = mine != ListPkt(dir / "base-tests");
+    const auto mine_tests = ListPkt(dir / "tests");
+    tests_dirty = mine_tests != ListPkt(dir / "base-tests");
+  }
+  // The same text in the other form is a change too: of the files and
+  // of fd's source.
+  const bool reshaped = cand_dir != live_dir;
+  const bool policy_dirty = reshaped || !SameFiles(mine, base_files);
+  std::string switch_to;
+  if (reshaped && !source_.empty()) {
+    switch_to = (fs::path(Root()) / (cand_dir ? kSplitName : kJoinedName))
+                    .string();
   }
   return {{"exists", true},
-          {"dirty", text != base || tests_dirty},
-          {"policy_dirty", text != base},
+          {"dirty", policy_dirty || tests_dirty},
+          {"policy_dirty", policy_dirty},
           // Somebody changed the policy on the box since this copy
           // was taken: applying it would undo their change unseen.
-          {"stale", base != live},
+          {"stale", base != live || !SameFiles(base_files, live_files)},
           {"text", text},
           {"base_sha", Sha256Hex(base)},
           {"edits", std::move(edits)},
-          {"tests", std::move(tests)}};
+          {"tests", std::move(tests)},
+          {"form", cand_dir ? "directory" : "file"},
+          {"files", file_list(mine, base_files)},
+          {"switch_to", switch_to}};
 }
 
 auto PolicyChanges::Save(const Who& who, const std::string& text,
@@ -317,7 +496,18 @@ auto PolicyChanges::Save(const Who& who, const std::string& text,
         "the candidate could not be written under {}", cfg_.state_dir));
   }
   const fs::path dir = UserDir(who.user);
-  if (!WriteFile(dir / "policy.fw", text)) {
+  if (CandIsDirectory(who.user)) {
+    // An edit of the whole text goes back into the files it came from.
+    auto files = pol::MapEdit(CandFiles(who.user), text);
+    if (!files) {
+      return std::unexpected(
+          "this edit cannot be put into the policy's files: " +
+          files.error());
+    }
+    if (!WriteFiles(who.user, "policy", *files, true)) {
+      return std::unexpected("the candidate could not be written");
+    }
+  } else if (!WriteFile(dir / kCandFile, text)) {
     return std::unexpected("the candidate could not be written");
   }
   if (!what.empty()) {
@@ -376,11 +566,187 @@ auto PolicyChanges::Rebase(const Who& who)
   const fs::path dir = UserDir(who.user);
   std::error_code ec;
   fs::remove_all(dir / "base-tests", ec);
-  bool ok = WriteFile(dir / "base.fw", LiveText());
+  bool ok = WriteFiles(who.user, "base", LiveFilesLocked(),
+                       LiveIsDirectory());
   for (const auto& [name, text] : LiveTests()) {
     ok = ok && WriteFile(dir / "base-tests" / name, text);
   }
   if (!ok) return std::unexpected("the candidate could not be written");
+  return {};
+}
+
+auto PolicyChanges::SaveFile(const Who& who, const std::string& name,
+                             const std::string& text,
+                             const std::string& what)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  std::lock_guard<std::mutex> lk(mu_);
+  if (source_.empty()) {
+    return std::unexpected("fd has not said which file the policy is");
+  }
+  if (!pol::IsPolicyFileName(name)) {
+    return std::unexpected(std::format(
+        "{} is not a file of a policy directory: {} or {}/<zone>.fw",
+        name, pol::kMainFile, pol::kZonesDir));
+  }
+  if (text.size() > pol::kMaxFileBytes) {
+    return std::unexpected("a policy file of more than 4 MiB is not one");
+  }
+  if (!EnsureCandidate(who.user)) {
+    return std::unexpected(std::format(
+        "the candidate could not be written under {}", cfg_.state_dir));
+  }
+  if (!CandIsDirectory(who.user)) {
+    return std::unexpected(
+        "the policy is one file: it is edited as one, or split first");
+  }
+  auto files = CandFiles(who.user);
+  const bool gone = text.empty();
+  if (gone && name == pol::kMainFile) {
+    return std::unexpected("main.fw is not removed: it holds the "
+                           "declarations every zone needs");
+  }
+  bool found = false;
+  for (auto it = files.begin(); it != files.end(); ++it) {
+    if (it->name != name) continue;
+    found = true;
+    if (gone) {
+      files.erase(it);
+    } else {
+      it->text = text;
+    }
+    break;
+  }
+  if (!found && !gone) files.push_back({name, text});
+  if (!WriteFiles(who.user, "policy", files, true)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  if (!what.empty()) {
+    const fs::path dir = UserDir(who.user);
+    auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+    if (!edits.is_array()) edits = json::array();
+    edits.push_back(what);
+    while (edits.size() > 200) edits.erase(edits.begin());
+    WriteFile(dir / "edits.json", edits.dump());
+  }
+  return {};
+}
+
+auto PolicyChanges::SaveAll(const Who& who, const pol::PolicyFiles& files,
+                            const std::string& what)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  std::lock_guard<std::mutex> lk(mu_);
+  auto ordered = pol::OrderFiles(files);
+  if (!ordered) return std::unexpected(ordered.error());
+  if (!EnsureCandidate(who.user) ||
+      !WriteFiles(who.user, "policy", *ordered, true)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  const fs::path dir = UserDir(who.user);
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+  edits.push_back(what);
+  WriteFile(dir / "edits.json", edits.dump());
+  return {};
+}
+
+auto PolicyChanges::Split(const Who& who)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  std::lock_guard<std::mutex> lk(mu_);
+  if (source_.empty()) {
+    return std::unexpected("fd has not said which file the policy is");
+  }
+  if (!EnsureCandidate(who.user)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  if (CandIsDirectory(who.user)) {
+    return std::unexpected("the policy is in several files already");
+  }
+  // The compiler splits it, as `fwl split` does on the CLI: where each
+  // zone's file starts is its parser's, and what it cannot keep in
+  // files (blocks out of their declarations' order) it says.
+  const auto text = pol::PolicyText(CandFiles(who.user));
+  const auto scratch = fs::path(cfg_.state_dir) / "scratch" /
+                       std::format("split-{}", ::getpid());
+  std::error_code ec;
+  if (!WriteFile(scratch / kJoinedName, text)) {
+    return std::unexpected("the split copy could not be written");
+  }
+  const auto r = deps_.run
+                     ? deps_.run({cfg_.fwl, "split",
+                                  (scratch / kJoinedName).string(),
+                                  "--json"})
+                     : ToolResult{};
+  fs::remove_all(scratch, ec);
+  if (r.rc != 0) {
+    auto why = std::string(Trim(r.out));
+    if (why.starts_with("error: ")) why = why.substr(7);
+    return std::unexpected("it cannot be split as it is: " +
+                           (why.empty() ? std::string("fwl split failed")
+                                        : why));
+  }
+  // `fwl split --json` prints the files and nothing else on stdout; a
+  // warning of its own comes first, on its own lines.
+  const auto brace = r.out.find('{');
+  const auto got = json::parse(
+      brace == std::string::npos ? std::string() : r.out.substr(brace),
+      nullptr, false);
+  if (!got.is_object()) {
+    return std::unexpected("fwl split answered something else than files");
+  }
+  pol::PolicyFiles files;
+  for (const auto& [name, body] : got.items()) {
+    if (!body.is_string()) continue;
+    files.push_back({name, body.get<std::string>()});
+  }
+  auto ordered = pol::OrderFiles(files);
+  if (!ordered || pol::PolicyText(*ordered) != text) {
+    return std::unexpected(
+        "the files fwl split made are not the policy again; nothing was "
+        "changed");
+  }
+  if (!WriteFiles(who.user, "policy", *ordered, true)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  const fs::path dir = UserDir(who.user);
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+  edits.push_back(std::format("split into {} files: main.fw and one per "
+                              "zone",
+                              ordered->size()));
+  WriteFile(dir / "edits.json", edits.dump());
+  return {};
+}
+
+auto PolicyChanges::Join(const Who& who)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  std::lock_guard<std::mutex> lk(mu_);
+  if (source_.empty()) {
+    return std::unexpected("fd has not said which file the policy is");
+  }
+  if (!EnsureCandidate(who.user)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  if (!CandIsDirectory(who.user)) {
+    return std::unexpected("the policy is one file already");
+  }
+  const auto files = CandFiles(who.user);
+  if (!WriteFiles(who.user, "policy", files, false)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  const fs::path dir = UserDir(who.user);
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+  edits.push_back(std::format("joined {} files into {}", files.size(),
+                              kJoinedName));
+  WriteFile(dir / "edits.json", edits.dump());
   return {};
 }
 
@@ -389,13 +755,59 @@ auto PolicyChanges::DiffJson(const std::string& a, const std::string& b) const
   return DiffSummary(a, b);
 }
 
+namespace {
+
+// The names of the files a diff of files leaves as they were.
+auto Unchanged(const json& files) -> std::string {
+  std::string out;
+  for (const auto& f : files) {
+    if (f.value("state", "") != "same") continue;
+    out += (out.empty() ? "" : ", ") + f.value("name", std::string());
+  }
+  return out;
+}
+
+// One diff per file of two sets: in `after`'s order, then what only
+// `before` had.
+auto FileDiffs(const pol::PolicyFiles& before, const pol::PolicyFiles& after)
+    -> json {
+  json out = json::array();
+  auto one = [&out](const std::string& name, const std::string* a,
+                    const std::string* b) {
+    auto d = DiffSummary(a ? *a : std::string(), b ? *b : std::string());
+    const char* state = a == nullptr   ? "added"
+                        : b == nullptr ? "removed"
+                        : *a == *b     ? "same"
+                                       : "changed";
+    out.push_back({{"name", name},
+                   {"state", state},
+                   {"added", d.value("added", 0)},
+                   {"removed", d.value("removed", 0)},
+                   {"diff", std::move(d)}});
+  };
+  for (const auto& f : after) {
+    one(f.name, pol::FileText(before, f.name), &f.text);
+  }
+  for (const auto& f : before) {
+    if (pol::FileText(after, f.name) == nullptr) {
+      one(f.name, &f.text, nullptr);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 auto PolicyChanges::Diff(const std::string& user) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  const auto live = LiveText();
-  const auto text = HasCandidate(user)
-                        ? ReadFile(fs::path(UserDir(user)) / "policy.fw")
-                        : live;
-  return DiffJson(live, text);
+  const auto live_files = LiveFilesLocked();
+  const auto mine = HasCandidate(user) ? CandFiles(user) : live_files;
+  auto out = DiffJson(pol::PolicyText(live_files), pol::PolicyText(mine));
+  out["files"] = FileDiffs(live_files, mine);
+  out["unchanged"] = Unchanged(out["files"]);
+  out["reshaped"] = HasCandidate(user) &&
+                    CandIsDirectory(user) != LiveIsDirectory();
+  return out;
 }
 
 auto PolicyChanges::Tools() const -> PolicyTools {
@@ -404,13 +816,18 @@ auto PolicyChanges::Tools() const -> PolicyTools {
   return {.run = deps_.run,
           .fwl = cfg_.fwl,
           .scratch_dir = (fs::path(cfg_.state_dir) / "scratch").string(),
-          .file_name = source_.empty()
-                           ? std::string("policy.fw")
+          .file_name = source_.empty() || LiveIsDirectory()
+                           ? std::string(kJoinedName)
                            : fs::path(source_).filename().string()};
 }
 
 auto PolicyChanges::RunCheck(const std::string& text) const -> json {
   return CheckPolicyText(Tools(), text);
+}
+
+auto PolicyChanges::RunCheckFiles(const pol::PolicyFiles& files) const
+    -> json {
+  return CheckPolicyFiles(Tools(), files);
 }
 
 auto PolicyChanges::CheckText(const std::string& text) const -> json {
@@ -426,11 +843,26 @@ auto PolicyChanges::CheckText(const std::string& text) const -> json {
   return RunCheck(text);
 }
 
+auto PolicyChanges::CheckFiles(const pol::PolicyFiles& files) const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (auto a = pol::Assemble(files); !a) {
+    return {{"ok", false}, {"ran", false}, {"raw", ""},
+            {"diagnostics",
+             json::array({{{"line", 0}, {"col", 0}, {"severity", "error"},
+                           {"message", a.error()},
+                           {"suggestions", json::array()}}})}};
+  }
+  return RunCheckFiles(files);
+}
+
 auto PolicyChanges::Check(const std::string& user) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  return RunCheck(HasCandidate(user)
-                      ? ReadFile(fs::path(UserDir(user)) / "policy.fw")
-                      : LiveText());
+  if (CandIsDirectory(user)) {
+    return RunCheckFiles(HasCandidate(user) ? CandFiles(user)
+                                            : LiveFilesLocked());
+  }
+  return RunCheck(HasCandidate(user) ? pol::PolicyText(CandFiles(user))
+                                     : LiveText());
 }
 
 auto PolicyChanges::RunTest(
@@ -442,9 +874,14 @@ auto PolicyChanges::RunTest(
 
 auto PolicyChanges::Test(const std::string& user) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  return RunTest(HasCandidate(user)
-                     ? ReadFile(fs::path(UserDir(user)) / "policy.fw")
-                     : LiveText(),
+  if (CandIsDirectory(user)) {
+    return TestPolicyFiles(Tools(),
+                           HasCandidate(user) ? CandFiles(user)
+                                              : LiveFilesLocked(),
+                           CandidateTests(user));
+  }
+  return RunTest(HasCandidate(user) ? pol::PolicyText(CandFiles(user))
+                                    : LiveText(),
                  CandidateTests(user));
 }
 
@@ -472,6 +909,8 @@ auto PolicyChanges::Pending() const -> json {
     p.erase("before");
     p.erase("after");
     p.erase("before_tests");
+    p.erase("before_files");
+    p.erase("after_files");
   }
   return p;
 }
@@ -587,6 +1026,13 @@ auto PolicyChanges::Change(const std::string& id) const -> json {
                        nullptr, false);
   if (!j.is_object()) return nullptr;
   j["diff"] = DiffJson(j.value("before", ""), j.value("after", ""));
+  if (j.contains("after_files")) {
+    j["diff"]["files"] = FileDiffs(FilesFromJson(j["before_files"]),
+                                   FilesFromJson(j["after_files"]));
+    j["diff"]["unchanged"] = Unchanged(j["diff"]["files"]);
+    j["diff"]["reshaped"] =
+        j.value("before_form", "") != j.value("after_form", "");
+  }
   return j;
 }
 
@@ -617,6 +1063,8 @@ auto PolicyChanges::Finish(json pending, const std::string& state,
   pending.erase("before");
   pending.erase("after");
   pending.erase("before_tests");
+  pending.erase("before_files");
+  pending.erase("after_files");
   return pending;
 }
 
@@ -627,8 +1075,13 @@ auto PolicyChanges::Rules() const -> ::f::sysconfig::ChangeRulesDoc {
 auto PolicyChanges::CandidateDigest(const std::string& user) const
     -> std::string {
   const auto cand = Candidate(user);
+  json files = json::array();
+  for (const auto& f : cand.value("files", json::array())) {
+    files.push_back({f.value("name", ""), f.value("text", "")});
+  }
   return Sha256Hex(cand.value("text", std::string()) + '\0' +
-                   cand.value("tests", json::array()).dump());
+                   cand.value("tests", json::array()).dump() + '\0' +
+                   cand.value("form", std::string()) + files.dump());
 }
 
 auto PolicyChanges::MarkReviewed(const Who& who) -> void {
@@ -696,8 +1149,12 @@ auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
   }
   std::lock_guard<std::mutex> lk(mu_);
   const fs::path dir = UserDir(who.user);
-  const auto before = LiveText();
-  const auto after = ReadFile(dir / "policy.fw");
+  const auto before_files = LiveFilesLocked();
+  const auto after_files = CandFiles(who.user);
+  const bool live_dir = LiveIsDirectory();
+  const bool cand_dir = CandIsDirectory(who.user);
+  const auto before = pol::PolicyText(before_files);
+  const auto after = pol::PolicyText(after_files);
   const auto now = deps_.now_s ? deps_.now_s() : 0;
   const auto id = std::format("{:x}-{}", now,
                               Sha256Hex(after + who.user).substr(0, 6));
@@ -723,11 +1180,41 @@ auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
   // fails, when somebody reverts and when the window runs out
   // (f/policy_confirm.h). This process writes nothing outside its own
   // state directory.
-  const auto tests_dir = fs::path(source_).parent_path() / "tests";
+  const auto tests_dir = fs::path(Root()) / "tests";
   const auto mine = ListPkt(dir / "tests");
   json files = json::object();
   json remove = json::array();
-  files[source_] = after;
+  // The policy's files, where fd writes them. A directory: the files
+  // that changed, and the zone files that are gone; the form switched
+  // (a split or a join): every file of the new form, the old one's
+  // taken away, and fd told the new source.
+  std::string switch_to;
+  if (cand_dir == live_dir) {
+    const auto base = live_dir ? fs::path(source_) : fs::path(Root());
+    for (const auto& name : pol::ChangedFiles(before_files, after_files)) {
+      const auto* text = pol::FileText(after_files, name);
+      const auto path = live_dir ? (base / name).string() : source_;
+      if (text != nullptr) {
+        files[path] = *text;
+      } else {
+        remove.push_back(path);
+      }
+    }
+  } else {
+    switch_to = (fs::path(Root()) / (cand_dir ? kSplitName : kJoinedName))
+                    .string();
+    if (cand_dir) {
+      for (const auto& f : after_files) {
+        files[(fs::path(switch_to) / f.name).string()] = f.text;
+      }
+      remove.push_back(source_);
+    } else {
+      files[switch_to] = after;
+      for (const auto& f : before_files) {
+        remove.push_back((fs::path(source_) / f.name).string());
+      }
+    }
+  }
   for (const auto& [name, text] : mine) {
     if (!before_tests.contains(name) ||
         before_tests[name].get<std::string>() != text) {
@@ -766,6 +1253,7 @@ auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
               {"remove", std::move(remove)},
               {"evidence", sc::FactsJson(facts)}};
   if (!facts.comment.empty()) ask["comment"] = facts.comment;
+  if (!switch_to.empty()) ask["source"] = switch_to;
   const auto reply = deps_.fd(kOpReloadConfirmed, ask.dump());
   if (!reply.ok) {
     return give_up(std::format(
@@ -806,6 +1294,11 @@ auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
       {"edits", edits},
       {"before", before},
       {"after", after},
+      {"before_files", FilesJson(before_files)},
+      {"after_files", FilesJson(after_files)},
+      {"before_form", live_dir ? "directory" : "file"},
+      {"after_form", cand_dir ? "directory" : "file"},
+      {"switch_to", switch_to},
       {"before_tests", before_tests},
       {"before_sha", Sha256Hex(before)},
       {"after_sha", Sha256Hex(after)},
@@ -835,6 +1328,8 @@ auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
   pending.erase("before");
   pending.erase("after");
   pending.erase("before_tests");
+  pending.erase("before_files");
+  pending.erase("after_files");
   return pending;
 }
 
@@ -927,6 +1422,8 @@ auto PolicyChanges::Extend(const Who& who, int minutes)
   pending.erase("before");
   pending.erase("after");
   pending.erase("before_tests");
+  pending.erase("before_files");
+  pending.erase("after_files");
   return pending;
 }
 

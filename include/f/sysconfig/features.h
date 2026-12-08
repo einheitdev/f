@@ -78,13 +78,28 @@ enum class Feature {
   /// (`update check|apply`, Settings, Updates), with a confirm window.
   /// Off, the system's own apt updates f.
   kUpdates,
+  /// The web console's terminal: einheit-f in the browser, for an
+  /// operator or an admin (include/f/terminal.h).
+  kWebTerminal,
+  /// f runs sshd (`ssh:`), keeps the OS accounts of console users who
+  /// have SSH keys, and their keys. Off, sshd and the box's accounts
+  /// are the host's own administrator's.
+  kSsh,
+  /// The box backs its configuration up by itself, on a schedule or
+  /// after every change, into /var/lib/f/backups (`backup now`,
+  /// Settings, Backup). Off, only the download remains.
+  kBackups,
+  /// The configuration's history in git: a commit for every confirmed
+  /// change, optionally pushed to a remote (`show history`, Settings,
+  /// History). Off, nothing is recorded.
+  kHistory,
   /// The box's own Prometheus endpoint (`metrics:`, f-metrics). Off on
   /// a Kubernetes node, where f-agent is the exporter.
   kMetrics,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 16;
+inline constexpr std::size_t kFeatureCount = 20;
 
 /// A preset: one answer for every feature.
 enum class Profile {

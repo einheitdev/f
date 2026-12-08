@@ -66,11 +66,15 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `console-users` | The web console's own accounts. | on | on | off |
 | `console-lan` | The web console listens on a management zone's address, over HTTPS. Off, it is on loopback only. | on | off | off |
 | `updates` | f updating itself from its APT repository when an admin asks: `update check`, `update apply`, `update confirm`, `show update`, the console's Settings › Updates, and `f-update.service`. Off, the system's own apt updates f ([install.md § Updating](../install.md#updating)). | on | off | off |
+| `web-terminal` | The web console's terminal: `einheit-f` in the browser for an operator or an admin, run by `f-terminal` as that person ([dashboard.md](../dashboard.md#terminal)). Off, the console has no terminal button, page or socket, and `f-terminal` refuses. | on | off | off |
+| `ssh` | f running sshd (`ssh:` in `system.yaml`: its port, passwords and root's login), an OS account for each console admin or operator with an SSH key, and the keys: `show ssh`, `set ssh`, `add ssh key`, `no ssh key`, the console's Settings › SSH and My account › SSH keys, and `f-ssh-sync`. Off, sshd and the box's accounts are the host's own administrator's: on a host or a Kubernetes node f must not make OS accounts or rewrite sshd's configuration ([security.md § SSH on an appliance](../security.md#ssh-on-an-appliance)). | on | off | off |
+| `backups` | The box backing its configuration up by itself, on a schedule or after every applied change, into `/var/lib/f/backups`: `backup now`, `show backups`, `set backup schedule`, `set backup keep`, `restore backup`, `no backup`, the stored backups on the console's Settings › Backup, and the `f-backup` units. Off, a backup is a download (`save config`) ([install.md § Backups](../install.md#backups)). | on | on | off |
+| `history` | The configuration's history in git: a commit for every confirmed change with who made it, pushed to a remote over SSH when one is set: `show history`, `set history remote`, `history push`, `restore history`, the console's Settings › History, and the `f-history` units ([howto](../howto/keep-the-configuration-in-git.md)). Off, nothing is recorded. | on | on | off |
 | `metrics` | The box's own Prometheus endpoint (`metrics:` in `system.yaml`, `set metrics`, `show metrics`, the console's Settings › Monitoring, and `f-metrics.service`). Off on a Kubernetes node, where `f-agent` serves the node's metrics ([observability.md § On an appliance](../observability.md#on-an-appliance)). | on | on | off |
 
 `host` gives up the network and keeps the firewall: zones, the policy, port forwards and tables stay. `kubernetes` is a node where `f-agent` delivers the policy and the endpoints: what is left is reading the datapath, the tables (`kubectl f unban` and `einheit-f table forget` write them) and the endpoints.
 
-Reading the datapath is never a feature: `show status`, `show policy`, `show drops`, `show verdict`, `show nat`, `show conntrack`, `show counters`, `show interfaces`, `show zones`, the daemon's own settings (`set log level`, `set conntrack`), `reload firewall` and backups are on every box.
+Reading the datapath is never a feature: `show status`, `show policy`, `show drops`, `show verdict`, `show nat`, `show conntrack`, `show counters`, `show interfaces`, `show zones`, the daemon's own settings (`set log level`, `set conntrack`), `reload firewall`, `save config` and `load config` are on every box.
 
 mDNS and ARP handling are not in this table because f has nothing of either to turn off. It runs no mDNS responder or reflector. It has no ARP proxy and no ARP setting: `fd` asks the kernel to resolve the next hops the datapath forwards to, and an endpoints zone drops forged ARP from a pod, and both are part of forwarding and filtering, not services. When such a service is added it gets a row here, and with it a default in each profile.
 
@@ -81,6 +85,8 @@ mDNS and ARP handling are not in this table because f has nothing of either to t
 | `f-dnsmasq.service` | `dhcp` or `dns` is on, and `system.yaml` configures nothing of the two that is off |
 | `f-chrony.service` | `ntp` is on |
 | `f-update.service` | `updates` is on |
+| `f-backup@.service`, `f-backup.timer`, `f-backup-change.path`, `f-backup-schedule.service` | `backups` is on |
+| `f-history.service`, `f-history-push.service` (`f-history.path` and `f-history-push.timer` start them) | `history` is on |
 | `f-metrics.service` | `metrics` is on, and `system.yaml` says `metrics: enabled: on` |
 
 A unit that may not run is held off in three places. The unit itself asks before it starts (`ExecCondition=/usr/bin/f-sysconf gate <unit>`), so systemd skips it at boot and when started by hand. `f-confd` stops and disables one that is running, when it starts and on every apply. And `f-install verify` and `show install` do not report a missing `dnsmasq` or `chrony` on a box where its features are off.

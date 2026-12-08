@@ -100,6 +100,10 @@ struct PolicyConfirm {
   /// on a revert. Like `revert_to`, an entry is never replaced by a
   /// later apply inside the same window.
   SourceSnapshot restore;
+  /// The policy source (fd.yaml `watch.source`) to go back to when the
+  /// change switched it (one file to a policy directory, or back);
+  /// empty when it did not.
+  std::string restore_source;
 };
 
 /// How the last window ended, for a client that was not the one to
@@ -111,6 +115,9 @@ struct ConfirmOutcome {
   std::string id;
   std::string who;
   std::string summary;
+  /// What whoever applied it said it is for (the configuration's
+  /// history uses it as its commit's message).
+  std::string comment;
   /// Who ended it; `fd` for the deadline.
   std::string ended_by;
   std::int64_t ended_s = 0;
@@ -138,6 +145,10 @@ struct ConfirmRequest {
   /// rules before anything is written. A client that says nothing has
   /// reviewed nothing and tested nothing.
   sysconfig::ChangeFacts facts;
+  /// The policy source from now on, when the change switches it: the
+  /// policy directory `<root>/policy` (a split) or a file
+  /// `<root>/<name>.fw` (a join). Empty: the source stays what it is.
+  std::string source;
 };
 
 /// Read the payload of `Cmd::kReloadProgConfirmed`.
@@ -147,8 +158,8 @@ struct ConfirmRequest {
 /// `{"minutes": N, "who": "", "from": "", "summary": "", "id": "",
 /// "files": {"<path>": "<text>"}, "remove": ["<path>"], "before":
 /// {"<path>": "<text>" | null}, "comment": "", "evidence": {"reviewed":
-/// false, "tests": "pass", "override_tests": false, "reason": ""}}`
-/// with everything but `minutes` optional.
+/// false, "tests": "pass", "override_tests": false, "reason": ""},
+/// "source": "<path>"}` with everything but `minutes` optional.
 auto ParseConfirmRequest(std::string_view payload)
     -> std::expected<ConfirmRequest, std::string>;
 
@@ -174,16 +185,30 @@ auto ParseExtendRequest(std::string_view payload)
 auto ParseWho(std::string_view payload) -> std::string;
 
 /// Whether `path` is a file of the policy rooted at `source_root`
-/// (the directory holding the policy source) that `fd` may write for
-/// a client: an absolute path with no `.` or `..` in it, a `.fw` file
-/// directly in the root or a `.pkt` file in its `tests/`.
+/// (the directory holding the policy source: `/etc/f` for
+/// `/etc/f/rules.fw` and for `/etc/f/policy/`) that `fd` may write for
+/// a client: an absolute path with no `.` or `..` in it, and one of
+///
+///  - a `.fw` file directly in the root (the one-file policy);
+///  - `<root>/<policy_dir>/main.fw` or `<root>/<policy_dir>/zones/
+///    <zone>.fw`, a zone being a name the grammar has (f/policy/files.h):
+///    the files of a policy directory and nothing else in it;
+///  - a `.pkt` file in `<root>/tests/`.
 ///
 /// Whoever reaches the control socket can already load any policy, so
 /// this is not what keeps an attacker out. It is what keeps a client's
 /// bug, or a hand-made request, from turning "apply this policy" into
 /// "write this file anywhere as root".
 auto IsPolicySourcePath(std::string_view source_root,
-                        std::string_view path) -> bool;
+                        std::string_view path,
+                        std::string_view policy_dir = "policy") -> bool;
+
+/// Whether `source` may be the policy source of a box rooted at
+/// `source_root`: a `.fw` file directly in it, or its policy directory
+/// `<root>/<policy_dir>`.
+auto IsPolicySourceRoot(std::string_view source_root,
+                        std::string_view source,
+                        std::string_view policy_dir = "policy") -> bool;
 
 /// What a successful reload reports.
 struct ConfirmReload {
@@ -206,6 +231,13 @@ struct ConfirmDeps {
   /// The directory the policy source is in, or empty when this daemon
   /// has no source configured.
   std::string source_root;
+  /// The name of the policy directory in it (`policy`).
+  std::string policy_dir = "policy";
+  /// The policy source now (fd.yaml `watch.source`).
+  std::string source;
+  /// Make `path` the policy source: the watcher, the reload and
+  /// fd.yaml. Empty on success, or why not.
+  std::function<std::string(const std::string&)> set_source;
   /// A file's text, or nothing when it does not exist.
   std::function<std::optional<std::string>(const std::string&)> read_file;
   /// Write a file whole; empty on success, or why not.

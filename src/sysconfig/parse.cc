@@ -34,7 +34,7 @@ class Parser {
     SystemConfig cfg;
     RequireMapKeys(doc, {"addressing", "hostname", "timezone",
                          "zones", "interfaces", "services", "routes",
-                         "logging", "metrics"},
+                         "logging", "ssh", "metrics"},
                    "top level");
     // First: every interface inherits it unless it says otherwise.
     if (auto a = doc["addressing"]; a) {
@@ -51,6 +51,7 @@ class Parser {
     ParseRoutes(doc["routes"], &cfg);
     ParseLogging(doc["logging"], &cfg);
     ParseMetrics(doc["metrics"], &cfg);
+    ParseSsh(doc["ssh"], &cfg);
     return cfg;
   }
 
@@ -292,6 +293,50 @@ class Parser {
         }
       }
       cfg->routes.push_back(r);
+    }
+  }
+
+  /// `on`/`off` and YAML's other spellings of a switch.
+  auto Switch(const YAML::Node& n, const std::string& what)
+      -> std::optional<bool> {
+    const auto v = n.IsScalar() ? n.as<std::string>("") : std::string();
+    if (v == "on" || v == "true" || v == "yes") return true;
+    if (v == "off" || v == "false" || v == "no") return false;
+    Err("SC130", SpanOf(n),
+        std::format("{} is '{}': it is on or off", what, v));
+    return std::nullopt;
+  }
+
+  auto ParseSsh(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    auto& ssh = cfg->ssh;
+    ssh.stated = true;
+    ssh.span = SpanOf(n);
+    // `ssh:` with nothing under it is YAML's null: f owns sshd with
+    // every setting at its default.
+    if (n.IsNull()) return;
+    if (!n.IsMap()) {
+      Err("SC102", SpanOf(n), "ssh must be a map",
+          "ssh:\n  port: 22");
+      return;
+    }
+    RequireMapKeys(n, {"enabled", "port", "password", "root_login"},
+                   "ssh");
+    if (auto v = n["enabled"]; v) {
+      if (auto on = Switch(v, "ssh.enabled")) ssh.enabled = *on;
+    }
+    if (auto v = n["password"]; v) {
+      if (auto on = Switch(v, "ssh.password")) ssh.password = *on;
+    }
+    if (auto v = n["port"]; v) {
+      try {
+        ssh.port = v.as<int>();
+      } catch (const YAML::Exception&) {
+        Err("SC131", SpanOf(v), "ssh.port must be a number");
+      }
+    }
+    if (auto v = n["root_login"]; v) {
+      ssh.root_login = v.IsScalar() ? v.as<std::string>("") : "";
     }
   }
 

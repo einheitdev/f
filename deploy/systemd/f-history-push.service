@@ -1,0 +1,36 @@
+[Unit]
+Description=f: push the configuration's history to its remote
+Documentation=https://github.com/einheitdev/f
+
+# Started by f-history-push.timer and by `history push` (f-confd has no
+# network). Pushes only when it is due: after a failure it waits a
+# minute, doubling to an hour.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/f-sysconf gate f-history-push.service
+ExecStart=/usr/bin/f-history push --if-due
+TimeoutStartSec=5min
+
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/f
+
+StandardOutput=null
+StandardError=journal
+SyslogIdentifier=f-history

@@ -63,6 +63,8 @@ TEST(Prefs, TheDefaultsAreTheConsoleAsItWas) {
   EXPECT_FALSE(p.editor_wrap);
   EXPECT_EQ(p.editor_font, 14);
   EXPECT_EQ(p.editor_tab, 2);
+  EXPECT_EQ(p.terminal_height, 320);
+  EXPECT_FALSE(p.terminal_open);
 }
 
 TEST(Prefs, EveryPreferenceOfTheTableCanBeSetToEachOfItsOptions) {
@@ -95,7 +97,8 @@ TEST(Prefs, EveryPreferenceOfTheTableCanBeSetToEachOfItsOptions) {
                       "theme", "density", "start", "time_style",
                       "time_zone", "num_style", "num_group", "num_bytes",
                       "editor_theme", "editor_vim", "editor_font",
-                      "editor_wrap", "editor_tab"}));
+                      "editor_wrap", "editor_tab", "terminal_height",
+                      "terminal_open"}));
 }
 
 TEST(Prefs, AWordAPreferenceDoesNotTakeIsRefusedAndSaysWhatItTakes) {
@@ -164,6 +167,40 @@ TEST(Prefs, AStartPageTheUserCanNoLongerOpenIsTheOverview) {
   // The feature was turned off, or the role no longer reaches it.
   EXPECT_EQ(fw::Reachable(p, {{"/", "Overview"}}).start, "/");
   EXPECT_EQ(fw::Reachable(p, {}).start, "/");
+}
+
+TEST(Prefs, TheTerminalDrawerIsKeptForItsUserWithinItsBounds) {
+  fw::UserPrefs p;
+  ASSERT_TRUE(fw::SetPref(&p, "terminal_height", "480", kStarts));
+  ASSERT_TRUE(fw::SetPref(&p, "terminal_open", "on", kStarts));
+  EXPECT_EQ(p.terminal_height, 480);
+  EXPECT_TRUE(p.terminal_open);
+  // Too small to type in, too tall for any screen, or not a number.
+  for (const auto* bad : {"139", "2001", "-5", "tall", "320px", ""}) {
+    EXPECT_FALSE(fw::SetPref(&p, "terminal_height", bad, kStarts))
+        << bad;
+  }
+  EXPECT_FALSE(fw::SetPref(&p, "terminal_open", "yes", kStarts));
+  EXPECT_EQ(p.terminal_height, 480);
+  // The file round-trips, and a bad value in it is the default.
+  EXPECT_EQ(fw::PrefsFromJson(fw::PrefsToJson(p)), p);
+  const auto bad = fw::PrefsFromJson(
+      json{{"terminal_height", 99999}, {"terminal_open", "maybe"}});
+  EXPECT_EQ(bad.terminal_height, 320);
+  EXPECT_FALSE(bad.terminal_open);
+  // The page gets both; the Settings page shows neither.
+  const auto all = json::parse(
+      fw::LayoutPrefs(p, "/settings/prefs")["json"].get<std::string>());
+  EXPECT_EQ(all["terminal"]["height"], 480);
+  EXPECT_TRUE(all["terminal"]["open"].get<bool>());
+  const auto view = fw::SettingsView({.prefs = p, .starts = kStarts,
+                                      .policy_changes = true});
+  for (const auto& g : view["groups"]) {
+    EXPECT_NE(g["key"], "terminal");
+    for (const auto& i : g["items"]) {
+      EXPECT_FALSE(i["key"].get<std::string>().starts_with("terminal"));
+    }
+  }
 }
 
 TEST(Prefs, TheLayoutGetsThemeAndDensityAndTheRestAsText) {

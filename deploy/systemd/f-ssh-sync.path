@@ -1,0 +1,17 @@
+[Unit]
+Description=f — bring SSH accounts up to date when the console's users change
+Documentation=https://github.com/einheitdev/f
+
+# `set ui user` and `no ui user` write /etc/f/ui-users directly; f-confd
+# never hears of it. A user removed or demoted there loses their SSH
+# account here, within a second, whoever made the change. The key store
+# and system.yaml are watched too, for an edit made by hand.
+
+[Path]
+PathChanged=/etc/f/ui-users
+PathChanged=/etc/f/ssh/keys.json
+PathChanged=/etc/f/system.yaml
+Unit=f-ssh-sync.service
+
+[Install]
+WantedBy=paths.target

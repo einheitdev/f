@@ -10,6 +10,7 @@
    the policy candidate, an address of the system candidate. #}
 <div class="c-toolbar">
   <span class="c-title">Interfaces</span>
+  <span hidden data-terminal-hint="show interfaces"></span>
   <span class="c-note" id="if-counts">{{ counts.total }} interface{% if counts.total != 1 %}s{% endif %} &#183; {{ counts.up }} up{% if counts.vlans > 0 %} &#183; {{ counts.vlans }} VLAN{% if counts.vlans != 1 %}s{% endif %}{% endif %}{% if counts.unfiltered > 0 %} &#183; {{ counts.unfiltered }} not filtered{% endif %}</span>
   <span class="c-toolbar-right">
 {% if candidate.dirty and allow.policy_edit %}

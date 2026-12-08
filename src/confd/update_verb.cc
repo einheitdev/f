@@ -27,9 +27,6 @@ constexpr std::array<std::string_view, 7> kActions = {
     "status", "check", "download", "apply", "confirm", "rollback",
     "channel"};
 
-// What the most a reply may be: f-update's status with its history.
-constexpr std::size_t kMostReply = 1024 * 1024;
-
 auto Refusal(std::string code, std::string message, std::string hint = "")
     -> proto::Response {
   proto::Response r;
@@ -154,8 +151,9 @@ auto UpdateVerb(std::string tool, UpdateRunner run)
   };
 }
 
-auto RealUpdateRunner(std::chrono::seconds timeout) -> UpdateRunner {
-  return [timeout](const std::vector<std::string>& argv)
+auto RealUpdateRunner(std::chrono::seconds timeout, std::size_t most)
+    -> UpdateRunner {
+  return [timeout, most](const std::vector<std::string>& argv)
              -> std::pair<int, std::string> {
     int fds[2];
     if (::pipe2(fds, O_CLOEXEC) != 0) return {-1, ""};
@@ -198,7 +196,7 @@ auto RealUpdateRunner(std::chrono::seconds timeout) -> UpdateRunner {
       if (n <= 0) continue;
       const auto got = ::read(fds[0], buf.data(), buf.size());
       if (got <= 0) break;
-      if (out.size() < kMostReply) {
+      if (out.size() < most) {
         out.append(buf.data(), static_cast<std::size_t>(got));
       }
     }

@@ -18,6 +18,7 @@
 #define INCLUDE_F_CONFD_UPDATE_VERB_H_
 
 #include <chrono>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <string>
@@ -56,9 +57,10 @@ auto UpdateArgv(const einheit::cli::protocol::Request& req,
 auto UpdateVerb(std::string tool, UpdateRunner run)
     -> einheit::cli::confd::ProductVerb;
 
-/// Runs a program with no shell, stdout captured, stderr to the
-/// journal, killed after `timeout`.
-auto RealUpdateRunner(std::chrono::seconds timeout) -> UpdateRunner;
+/// Runs a program with no shell, stdout captured (at most `most`
+/// bytes), stderr to the journal, killed after `timeout`.
+auto RealUpdateRunner(std::chrono::seconds timeout,
+                      std::size_t most = 1024 * 1024) -> UpdateRunner;
 
 }  // namespace f::confd
 

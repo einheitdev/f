@@ -76,9 +76,22 @@ class Box : public ::testing::Test {
     ChangeDeps d;
     d.run = [this](const std::vector<std::string>& argv) {
       ran_.push_back(argv);
+      // `fwl split --json`: f::policy's split, which fwl's is held to.
+      if (argv[1] == "split") {
+        auto files = ::f::policy::SplitPolicy(Read(argv[2]));
+        if (!files) return ToolResult{1, "error: " + files.error() + "\n"};
+        json out = json::object();
+        for (const auto& f : *files) out[f.name] = f.text;
+        return ToolResult{0, out.dump()};
+      }
       // The stand-in compiler: text containing BROKEN does not
-      // compile; a test file containing FAIL fails.
-      const auto text = Read(argv[1] == "check" ? argv[2] : argv[3]);
+      // compile; a test file containing FAIL fails. A policy
+      // directory is read as the compiler reads it, assembled.
+      const auto path = argv[1] == "check" ? argv[2] : argv[3];
+      const auto text =
+          fs::is_directory(path)
+              ? ::f::policy::PolicyText(*::f::policy::ReadPolicyDir(path))
+              : Read(path);
       if (argv[1] == "check") {
         checked_.push_back(text);
         if (text.find("BROKEN") != std::string::npos) {
@@ -1263,6 +1276,176 @@ TEST_F(Box, ARulesFileInErrorLetsNothingBeAppliedAndSaysWhy) {
             std::string::npos);
   EXPECT_FALSE(p.Apply(kAda, ApplyAsk{}, {}).has_value());
   EXPECT_TRUE(asked_.empty());
+}
+
+// ---- a policy in several files ---------------------------------------------
+
+constexpr const char* kMain =
+    "zone wan = [eth0]\n"
+    "zone lan = [eth1]\n";
+constexpr const char* kWan =
+    "@xdp(wan)\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n";
+constexpr const char* kLan =
+    "# the inside\n"
+    "@xdp(lan)\n"
+    "allow if pkt.proto == udp and pkt.dst_port == 53\n"
+    "default drop\n";
+
+// A box whose policy is the directory /etc/policy.
+class DirBox : public Box {
+ protected:
+  void SetUp() override {
+    Box::SetUp();
+    fs::remove(Box::Source());
+    Write(Dir() / "main.fw", kMain);
+    Write(Dir() / "zones" / "wan.fw", kWan);
+    Write(Dir() / "zones" / "lan.fw", kLan);
+  }
+  auto Dir() const -> fs::path { return root_ / "etc" / "policy"; }
+  auto MakeDir() -> std::unique_ptr<PolicyChanges> {
+    auto p = Make();
+    p->SetSource(Dir().string());
+    return p;
+  }
+  auto Whole() const -> std::string {
+    return std::string(kMain) + kWan + kLan;
+  }
+};
+
+// A rule the builder adds to lan is an edit of the whole text; it goes
+// into zones/lan.fw, and the apply hands fd that file and no other.
+TEST_F(DirBox, ABuilderEditLandsInItsZonesFileAndOnlyThatIsApplied) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  EXPECT_TRUE(p.IsDirectory("ada"));
+  EXPECT_EQ(p.Text("ada"), Whole());
+  auto text = Whole();
+  const std::string at = "default drop\n";
+  text.insert(text.rfind(at), "allow if pkt.proto == tcp and "
+                              "pkt.dst_port == 22\n");
+  ASSERT_TRUE(p.Save(kAda, text, "add to lan: ssh"));
+  const auto cand = p.Candidate("ada");
+  EXPECT_EQ(cand["form"], "directory");
+  json changed = json::array();
+  for (const auto& f : cand["files"]) {
+    if (f["changed"].get<bool>()) changed.push_back(f["name"]);
+  }
+  EXPECT_EQ(changed, json::array({"zones/lan.fw"}));
+  const auto diff = p.Diff("ada");
+  ASSERT_EQ(diff["files"].size(), 3u);
+  EXPECT_EQ(diff["files"][2]["name"], "zones/lan.fw");
+  EXPECT_EQ(diff["files"][2]["state"], "changed");
+  EXPECT_EQ(diff["files"][2]["added"], 1);
+  EXPECT_EQ(diff["files"][0]["state"], "same");
+  EXPECT_FALSE(diff["reshaped"].get<bool>());
+  // The check is fwl's on a copy of the directory.
+  const auto check = p.Check("ada");
+  EXPECT_TRUE(check["ok"].get<bool>());
+  EXPECT_EQ(fs::path(ran_.back()[2]).filename(), "policy");
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_TRUE(applied) << applied.error();
+  const auto ask = json::parse(asked_.back().second);
+  json want_files = json::object();
+  want_files[(Dir() / "zones" / "lan.fw").string()] =
+      Read(Dir() / "zones" / "lan.fw");
+  EXPECT_EQ(ask["files"], want_files);
+  EXPECT_TRUE(ask["remove"].empty());
+  EXPECT_FALSE(ask.contains("source"));
+  EXPECT_EQ(Read(Dir() / "zones" / "wan.fw"), kWan);
+  EXPECT_NE(Read(Dir() / "zones" / "lan.fw").find("dst_port == 22"),
+            std::string::npos);
+  // The record keeps the files, for a diff per file later.
+  const auto record = p.Change(applied->value("id", ""));
+  EXPECT_EQ(record["diff"]["files"].size(), 3u);
+}
+
+// The editor's tabs: one file at a time, a new zone file, a zone file
+// taken away; main.fw is not.
+TEST_F(DirBox, TheEditorSavesOneFileAndAZonesFileComesAndGoes) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  ASSERT_TRUE(p.SaveFile(kOle, "main.fw",
+                         std::string(kMain) + "zone dmz = [eth2]\n",
+                         "edited main.fw"));
+  ASSERT_TRUE(p.SaveFile(kOle, "zones/dmz.fw", "@xdp(dmz)\ndefault drop\n",
+                         "edited zones/dmz.fw"));
+  auto files = p.Files("ole");
+  ASSERT_EQ(files.size(), 4u);
+  EXPECT_EQ(files[3].name, "zones/dmz.fw");
+  EXPECT_FALSE(p.SaveFile(kOle, "zones/../x.fw", "x", ""));
+  EXPECT_FALSE(p.SaveFile(kOle, "main.fw", "", ""));
+  EXPECT_FALSE(p.SaveFile(kVic, "zones/wan.fw", "x", ""));
+  ASSERT_TRUE(p.SaveFile(kOle, "zones/dmz.fw", "", "removed zones/dmz.fw"));
+  EXPECT_EQ(p.Files("ole").size(), 3u);
+  const auto applied = p.Apply(kOle, 5, {});
+  ASSERT_TRUE(applied) << applied.error();
+  const auto ask = json::parse(asked_.back().second);
+  EXPECT_EQ(ask["files"].size(), 1u);
+  EXPECT_TRUE(ask["files"].contains((Dir() / "main.fw").string()));
+}
+
+// An edit of the whole text that the files cannot hold is refused, and
+// the candidate is what it was.
+TEST_F(DirBox, AnEditTheFilesCannotHoldIsRefused) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  const auto swapped = std::string(kMain) + kLan + kWan;
+  const auto saved = p.Save(kAda, swapped, "swap");
+  ASSERT_FALSE(saved);
+  EXPECT_NE(saved.error().find("order"), std::string::npos) << saved.error();
+  EXPECT_EQ(p.Text("ada"), Whole());
+}
+
+// Split: the same text as main.fw and one file per zone, through review
+// and an apply that hands fd every file, takes the one file away and
+// switches the source; a revert puts the file back.
+TEST_F(Box, ASplitIsAChangeThatSwitchesTheSource) {
+  Write(Source(), std::string(kMain) + kWan + kLan);
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Split(kAda));
+  EXPECT_FALSE(p.Split(kAda));
+  const auto cand = p.Candidate("ada");
+  EXPECT_EQ(cand["form"], "directory");
+  EXPECT_TRUE(cand["dirty"].get<bool>());
+  EXPECT_EQ(cand["switch_to"], (root_ / "etc" / "policy").string());
+  EXPECT_EQ(cand["text"], std::string(kMain) + kWan + kLan);
+  EXPECT_EQ(cand["edits"].back(),
+            "split into 3 files: main.fw and one per zone");
+  const auto diff = p.Diff("ada");
+  EXPECT_TRUE(diff["reshaped"].get<bool>());
+  EXPECT_TRUE(diff["same"].get<bool>());
+  const auto review = p.Review(kAda);
+  EXPECT_TRUE(review["can_apply"].get<bool>()) << review["why_not"];
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_TRUE(applied) << applied.error();
+  const auto ask = json::parse(asked_.back().second);
+  EXPECT_EQ(ask["source"], (root_ / "etc" / "policy").string());
+  EXPECT_EQ(ask["remove"], json::array({Source().string()}));
+  EXPECT_EQ(ask["files"].size(), 3u);
+  EXPECT_EQ(Read(root_ / "etc" / "policy" / "zones" / "lan.fw"), kLan);
+  EXPECT_FALSE(fs::exists(Source()));
+  ASSERT_TRUE(p.Revert(kAda));
+  EXPECT_EQ(Read(Source()), std::string(kMain) + kWan + kLan);
+  EXPECT_FALSE(fs::exists(root_ / "etc" / "policy" / "main.fw"));
+}
+
+// Join: the files as one, and the directory's files taken away.
+TEST_F(DirBox, AJoinIsTheFilesAsOne) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Join(kAda));
+  const auto cand = p.Candidate("ada");
+  EXPECT_EQ(cand["form"], "file");
+  EXPECT_EQ(cand["switch_to"], (root_ / "etc" / "rules.fw").string());
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_TRUE(applied) << applied.error();
+  const auto ask = json::parse(asked_.back().second);
+  EXPECT_EQ(ask["source"], (root_ / "etc" / "rules.fw").string());
+  EXPECT_EQ(ask["files"][(root_ / "etc" / "rules.fw").string()], Whole());
+  EXPECT_EQ(ask["remove"].size(), 3u);
 }
 
 }  // namespace einheit::adapters::fw

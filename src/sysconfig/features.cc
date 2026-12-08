@@ -72,6 +72,28 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "confirm window and the way back; f-update.service. Off, the "
      "system's own apt updates f",
      true, false, false},
+    {Feature::kWebTerminal, "web-terminal", "the console's terminal",
+     "einheit-f in the web console, for an operator or an admin "
+     "(f-terminal.socket); off, the console has no terminal",
+     true, false, false},
+    {Feature::kSsh, "ssh", "SSH",
+     "f running sshd (`ssh:` in system.yaml: its port, passwords, root's "
+     "login), an OS account for each console admin or operator with an "
+     "SSH key, and the keys (`show ssh`, `set ssh`, `add ssh key`; "
+     "Settings, SSH; My account, SSH keys); f-ssh-sync.service. Off, "
+     "sshd and the box's accounts are the host's own administrator's",
+     true, false, false},
+    {Feature::kBackups, "backups", "scheduled backups",
+     "the box backs its configuration up by itself, on a schedule or "
+     "after every applied change, into /var/lib/f/backups (`backup now`, "
+     "Settings, Backup); f-backup.timer. Off, a backup is a download",
+     true, true, false},
+    {Feature::kHistory, "history", "configuration history",
+     "the configuration in a git repository on the box, a commit for "
+     "every confirmed change with who made it, pushed to a remote over "
+     "SSH when one is set (`show history`, Settings, History); "
+     "f-history.path. Off, nothing is recorded",
+     true, true, false},
     {Feature::kMetrics, "metrics", "the metrics endpoint",
      "the box's own Prometheus endpoint (`metrics:`, `set metrics`, "
      "Settings, Monitoring); f-metrics.service. Off on a Kubernetes "
@@ -460,6 +482,10 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
                                 "system.yaml serves metrics "
                                 "(`metrics.enabled`)"));
   }
+  if (off(Feature::kSsh) && cfg.ssh.stated) {
+    out.push_back(Contradiction(features, Feature::kSsh, cfg.ssh.span,
+                                "system.yaml runs sshd (`ssh:`)"));
+  }
   if (off(Feature::kLogForwarding)) {
     for (const auto& t : cfg.log_targets) {
       out.push_back(Contradiction(
@@ -489,6 +515,8 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   if (unit == "f-update.service") return {Feature::kUpdates};
   if (unit == "f-metrics.service") return {Feature::kMetrics};
   if (unit == "f-events.service") return {Feature::kLogForwarding};
+  if (unit.starts_with("f-backup")) return {Feature::kBackups};
+  if (unit.starts_with("f-history")) return {Feature::kHistory};
   return {};
 }
 

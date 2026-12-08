@@ -5,12 +5,12 @@
 {% else if count == 0 %}
 <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No neighbours</strong><p>Nothing on any port has been talked to lately.</p></div>
 {% else %}
-<table class="c-table" data-sortable style="min-width: 720px">
-  <colgroup><col><col style="width: 190px"><col style="width: 130px"><col style="width: 120px"><col style="width: 150px"></colgroup>
-  <thead><tr><th data-sort="text">Address</th><th data-sort="text">MAC</th><th data-sort="text">Port</th><th data-sort="text">Zone</th><th data-sort="text" title="What the kernel last learned: reachable, stale (not confirmed lately), delay or probe (being asked), failed or incomplete (no answer)">State</th></tr></thead>
+<table class="c-table" data-sortable style="min-width: {% if may_run %}840{% else %}720{% endif %}px">
+  <colgroup><col><col style="width: 190px"><col style="width: 130px"><col style="width: 120px"><col style="width: 150px">{% if may_run %}<col style="width: 112px">{% endif %}</colgroup>
+  <thead><tr><th data-sort="text">Address</th><th data-sort="text">MAC</th><th data-sort="text">Port</th><th data-sort="text">Zone</th><th data-sort="text" title="What the kernel last learned: reachable, stale (not confirmed lately), delay or probe (being asked), failed or incomplete (no answer)">State</th>{% if may_run %}<th><span class="c-sr">Actions</span></th>{% endif %}</tr></thead>
   <tbody>
 {% for n in neighbours %}
-    <tr data-neighbour="{{ n.address }}"><td>{{ n.address }}{% if n.router %} <span class="c-word" data-state="info">router</span>{% endif %}</td><td>{% if n.mac != "" %}{{ n.mac }}{% else %}<span class="c-muted">no answer</span>{% endif %}</td><td>{{ n.dev }}</td><td>{% if n.zone != "" %}{{ n.zone }}{% else %}<span class="c-muted">none</span>{% endif %}</td><td><span class="c-word" data-state="{{ n.state_class }}">{{ n.state }}</span></td></tr>
+    <tr data-neighbour="{{ n.address }}"><td>{{ n.address }}{% if n.router %} <span class="c-word" data-state="info">router</span>{% endif %}</td><td>{% if n.mac != "" %}{{ n.mac }}{% else %}<span class="c-muted">no answer</span>{% endif %}</td><td>{{ n.dev }}</td><td>{% if n.zone != "" %}{{ n.zone }}{% else %}<span class="c-muted">none</span>{% endif %}</td><td><span class="c-word" data-state="{{ n.state_class }}">{{ n.state }}</span></td>{% if may_run %}<td class="c-act">{% include "fw/tool_actions" %}</td>{% endif %}</tr>
 {% endfor %}
   </tbody>
 </table>

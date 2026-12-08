@@ -1216,11 +1216,11 @@ TEST(ServiceStatusTest, NoStateRendersAsBlank) {
 /// state. The probe is injected so this needs no init system.
 TEST(ServiceStatusTest, StoppedServiceCarriesAReason) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo inactive #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "echo 'dnsmasq: bad address at line 4' #";
+  probe.is_active_cmd = {"echo", "inactive"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"echo", "dnsmasq: bad address at line 4"};
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(out.size(), 1u);
   EXPECT_TRUE(out[0].expected);
@@ -1233,11 +1233,11 @@ TEST(ServiceStatusTest, StoppedServiceCarriesAReason) {
 /// operator watches "starting" for half a minute before suspecting.
 TEST(ServiceStatusTest, FlappingServiceSaysSo) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo activating #";
-  probe.restarts_cmd = "echo 4 #";
-  probe.result_cmd = "echo exit-code #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "echo 'dnsmasq: bad option at line 31' #";
+  probe.is_active_cmd = {"echo", "activating"};
+  probe.restarts_cmd = {"echo", "4"};
+  probe.result_cmd = {"echo", "exit-code"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"echo", "dnsmasq: bad option at line 31"};
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(out.size(), 1u);
   EXPECT_EQ(out[0].state, ServiceState::kRestarting);
@@ -1248,7 +1248,7 @@ TEST(ServiceStatusTest, FlappingServiceSaysSo) {
 
   // The first failed start: Result is already set, NRestarts is not,
   // and "restarted 0 times" would be a confusing thing to print.
-  probe.restarts_cmd = "echo 0 #";
+  probe.restarts_cmd = {"echo", "0"};
   auto first = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(first.size(), 1u);
   EXPECT_EQ(first[0].state, ServiceState::kRestarting);
@@ -1263,11 +1263,11 @@ TEST(ServiceStatusTest, FlappingServiceSaysSo) {
 /// not read as a crash, and must not read as nothing at all.
 TEST(ServiceStatusTest, MissingUnitIsNamedNotBlamedOnACrash) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo failed #";
-  probe.restarts_cmd = "echo 5 #";
-  probe.result_cmd = "echo exit-code #";
-  probe.load_state_cmd = "echo not-found #";
-  probe.log_cmd = "true #";
+  probe.is_active_cmd = {"echo", "failed"};
+  probe.restarts_cmd = {"echo", "5"};
+  probe.result_cmd = {"echo", "exit-code"};
+  probe.load_state_cmd = {"echo", "not-found"};
+  probe.log_cmd = {"true"};
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(out.size(), 1u);
   EXPECT_EQ(out[0].state, ServiceState::kNotInstalled);
@@ -1279,11 +1279,11 @@ TEST(ServiceStatusTest, MissingUnitIsNamedNotBlamedOnACrash) {
 
 TEST(ServiceStatusTest, SilentSystemdIsNotHealth) {
   ServiceProbe probe;
-  probe.is_active_cmd = "true #";
-  probe.restarts_cmd = "true #";
-  probe.result_cmd = "true #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "true #";
+  probe.is_active_cmd = {"true"};
+  probe.restarts_cmd = {"true"};
+  probe.result_cmd = {"true"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"true"};
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(out.size(), 1u);
   EXPECT_EQ(out[0].state, ServiceState::kUnknown);
@@ -1293,11 +1293,11 @@ TEST(ServiceStatusTest, SilentSystemdIsNotHealth) {
 
 TEST(ServiceStatusTest, NothingBoundMeansNothingExpected) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo inactive #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "true #";
+  probe.is_active_cmd = {"echo", "inactive"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"true"};
   auto out = QueryServices(MustParse(R"YAML(
 zones:
   wan:

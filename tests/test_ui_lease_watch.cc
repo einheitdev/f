@@ -321,7 +321,7 @@ TEST(LeasesPage, EachRowSaysWhereTheDeviceIsAndWhetherItAnswers) {
   EXPECT_EQ(a["port"], "lan0");
   EXPECT_EQ(a["state"], "active");
   EXPECT_EQ(a["expires"], "33m 20s");
-  EXPECT_EQ(a["href_ping"], "/network/diagnostics?target=10.9.0.50");
+  EXPECT_EQ(a["href_ping"], "/network/diagnostics?tool=ping&target=10.9.0.50");
   EXPECT_EQ(a["href_reserve"],
             "/network/dhcp?reserve=52:54:00:00:00:01&address=10.9.0.50"
             "&hostname=alpha");

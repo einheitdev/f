@@ -1,0 +1,90 @@
+{# Settings, History: the configuration in git (deploy/f_history.py),
+   as f-confd's `history` verb reports it. Commits are written by the
+   box when a change is confirmed, never from this page. An admin sets
+   the remote, pushes, and restores a commit into the candidates. #}
+<div class="c-toolbar">
+  <span class="c-title">History</span>
+  <span class="c-note" id="hist-count">{% if hist.answered %}{{ hist.count }} commit{% if hist.count != 1 %}s{% endif %}{% if hist.remote != "" %} &#183; {{ hist.branch }}{% endif %}{% endif %}</span>
+  <span class="c-toolbar-right">
+{% if hist.may_admin and hist.remote != "" %}
+    <button type="button" class="c-btn" id="hist-push" data-post="/settings/history/push" data-w-skip><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg>Push now</button>
+{% endif %}
+  </span>
+</div>
+<div class="c-content" id="history-page">
+{% if hist_error != "" %}
+  <div class="c-banner c-banner-box" id="hist-confd" data-state="warn">The history cannot be read now: {{ hist_error }}</div>
+{% else if not hist.feature %}
+  <div class="c-banner c-banner-box" id="hist-off" data-readonly>{{ hist.feature_off }}</div>
+{% endif %}
+  <div class="c-form-error c-banner-box" data-error hidden></div>
+{% if hist.answered and hist.feature %}
+  <div class="c-row">
+    <section class="c-panel" aria-label="Commits" id="hist-commits">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Commits</span>
+        <button type="button" class="c-info" popovertarget="hist-about" aria-label="About the history" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="hist-about" popover><p>Every change that was applied and confirmed is one commit, by whoever made it, in a git repository on the box ({{ hist_repo }}, root's alone). A change that was rolled back is not in it. It holds the system configuration, the policy with its tests, and fd.yaml, change-rules.yaml and features.yaml; not the console's accounts, their password hashes, the certificate's key, or what runtime tables learn.</p><p>The same from the CLI: <span class="c-inline-code">einheit-f show history</span>, <span class="c-inline-code">show history &lt;commit&gt;</span>, <span class="c-inline-code">restore history &lt;commit&gt;</span>.</p></div>
+        <span class="c-panel-tools">newest first</span>
+      </div>
+      <div class="c-panel-body">
+{% if length(hist.commits) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No commit yet</strong><p>The box imports its configuration when f-confd starts, and commits each change once it is confirmed.</p></div>
+{% else %}
+        <div class="c-scroll">
+        <table class="c-table" id="hist-table" style="min-width: 944px">
+          <colgroup><col style="width: 196px"><col style="width: 140px"><col><col style="width: 104px"><col style="width: 132px"><col style="width: 116px"><col style="width: 128px"></colgroup>
+          <thead><tr><th>When</th><th>Who</th><th>Change</th><th>Kind</th><th>Window</th><th>Commit</th><th><span class="c-visually-hidden">Actions</span></th></tr></thead>
+          <tbody>
+{% for c in hist.commits %}
+            <tr data-commit="{{ c.sha }}"><td><time data-ts="{{ c.at_s }}">{{ c.at_s }}</time></td><td title="{{ c.email }}">{{ c.author }}</td><td title="{{ c.subject }}">{{ c.subject }}</td><td><span class="c-word" data-state="info">{{ c.kind }}</span></td><td>{% if c.window != "" %}<span class="c-word" data-state="{{ c.window_state }}" title="{{ c.window }}">{{ c.window }}</span>{% else %}<span class="c-dim">&#8211;</span>{% endif %}</td><td class="c-mono" title="{{ c.sha }}">{{ c.short }}</td><td><a class="c-ibtn" data-tip href="/settings/history/{{ c.sha }}" aria-label="Open this commit"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a>{% if hist.may_admin and not loop.is_first %}<button type="button" class="c-ibtn" data-tip data-post="/settings/history/{{ c.sha }}/restore" data-confirm="Restore this version?" data-confirm-effect="Its system configuration and its policy go into your candidates, in place of what they hold. Nothing is applied: each is reviewed and applied with a confirm window, like any change." data-confirm-ok="Restore" aria-label="Restore this version into candidates"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg></button>{% endif %}</td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+        </div>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-f7" aria-label="Remote" id="hist-remote" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg><span>Remote</span>
+        <button type="button" class="c-info" popovertarget="remote-about" aria-label="About the remote" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="remote-about" popover><p>Any git server reached over SSH: GitHub, Gitea, GitLab, or a plain one. The box pushes after every commit to its own branch, and tries again after a minute, doubling to an hour, while the remote does not take it.</p><p>The box made a key for it: add the public key below as a deploy key with write access. The remote's host key is pinned the first time the box connects; compare it with the server's own.</p><p>The remote gets the whole configuration: the network's layout, the zones, the rules. Not the accounts or any key.</p></div>
+      </div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>Remote</dt><dd id="hist-remote-url" title="{{ hist.remote }}">{% if hist.remote != "" %}{{ hist.remote }}{% else %}none{% endif %}</dd></div>
+          <div class="c-kv"><dt>Branch</dt><dd id="hist-branch">{{ hist.branch }}</dd></div>
+          <div class="c-kv"><dt>Push</dt><dd id="hist-push-state">{% if hist.push.state != "" %}<span class="c-word" data-state="{{ hist.push.state }}">{{ hist.push.words }}</span>{% if hist.push.pushed_s > 0 %} <time data-ts="{{ hist.push.pushed_s }}">{{ hist.push.pushed_s }}</time>{% endif %}{% if hist.push.error != "" %}<button type="button" class="c-info c-info-more" popovertarget="hist-push-why" aria-expanded="false">more</button><span class="c-pop" id="hist-push-why" popover>{{ hist.push.error }} Tried {{ hist.push.attempts }} time{% if hist.push.attempts != 1 %}s{% endif %}; again in {{ hist.push.retry_in_s }} s.</span>{% endif %}{% else %}{{ hist.push.words }}{% endif %}</dd></div>
+          <div class="c-kv"><dt>Host key</dt><dd id="hist-host-key">{% if length(hist.host_keys) == 0 %}<span class="c-dim">pinned at the first push</span>{% else %}{% for k in hist.host_keys %}<span title="{{ k }}">{{ k }}</span>{% endfor %}{% endif %}</dd></div>
+        </dl>
+{% if hist.public_key != "" %}
+        <label class="c-fld c-fld-wide" for="hist-key"><span>Deploy key<small class="c-fld-q">public; add it to the remote with write access</small></span>
+          <textarea id="hist-key" rows="2" readonly spellcheck="false">{{ hist.public_key }}</textarea></label>
+{% endif %}
+{% if hist.may_admin %}
+        <form class="c-form" id="hist-remote-form" autocomplete="off" onsubmit="return false">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" for="hist-url"><span>Remote<small class="c-fld-q">SSH: git@host:path.git or ssh://git@host:port/path.git</small></span>
+              <input id="hist-url" name="url" maxlength="300" value="{{ hist.remote }}" placeholder="git@git.example.lan:ops/fw-config.git" spellcheck="false" required></label>
+            <label class="c-fld" for="hist-branch-in" style="flex: 0 1 14rem"><span>Branch</span>
+              <input id="hist-branch-in" name="branch" data-w="label" maxlength="100" value="{{ hist.branch }}" spellcheck="false" required></label>
+          </div>
+          <div class="c-form-actions">
+            <button type="button" class="c-btn c-btn-solid" id="hist-remote-save" data-post="/settings/history/remote"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save</button>
+{% if hist.remote != "" %}
+            <button type="button" class="c-btn" id="hist-remote-clear" data-post="/settings/history/remote-clear" data-confirm="Stop pushing?" data-confirm-effect="The box forgets the remote and its pinned host key. The history on the box and the deploy key stay." data-confirm-ok="Stop" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Stop pushing</button>
+{% endif %}
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+        </form>
+{% else %}
+        <p class="c-hint">An admin sets the remote.</p>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% endif %}
+</div>

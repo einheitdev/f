@@ -89,6 +89,8 @@ policy:
 
 It is run through `fwl check` before anything is compiled. A policy that does not compile stops the first boot rather than leaving the box running something else.
 
+On the appliance image the policy firstboot generates is written as a directory, `/etc/f/policy`: `main.fw` with the zone declarations, and `zones/<zone>.fw` with each zone's rules (`fwl split` of the generated text, so the same policy), and `fd.yaml`'s `watch.source` names it. A host the package was installed on, and a policy you supply, stay one file, `/etc/f/rules.fw`. `policy: {form: directory}` or `{form: file}` chooses either way; `einheit-f policy split` and `policy join` convert later, as a change you confirm ([FWL_V04_SPEC.md § Policy directories](FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files)).
+
 > **The v0.1 provisioning format is refused, not ignored.** If your file has `management:`, a top-level `interfaces:`, or `dns:`, firstboot stops and names each key with what replaced it. Those keys described a box that no longer exists; honouring them silently would produce a box that is not the one the file describes.
 
 ### 2. Turn it on, with a console attached
@@ -190,6 +192,16 @@ The web console is on the LAN, over HTTPS, as soon as the box is up. It has no d
 **Where the console listens** is decided by the policy: on the address of the first zone that admits TCP 443 and that no other zone leaves through, which is the LAN of the policy firstboot generated, and never on the uplink. On the factory gateway that is `192.168.0.1`. If the policy names no uplink (a box with one port, a host firewall) or the `console-lan` feature is off, it is on loopback only: `ssh -L 8443:127.0.0.1:443 <box>` and `https://127.0.0.1:8443/`. `journalctl -u einheit-f-ui -g bind` says which address it chose and why. [security.md § The web console](security.md#the-web-console) has the whole of it.
 
 `sudo einheit-f set ui user <name> role admin` still makes an account at the shell, with no code.
+
+### 6. SSH with your own key
+
+Out of the box sshd is the image's: root signs in with the keys the provisioning file named (`ssh_keys:`), and f writes nothing for sshd. To let each person in with their own key and their own console role:
+
+1. **Add your key** in the console under Settings › My account › SSH keys: paste the line of your `.pub` file (`~/.ssh/id_ed25519.pub`), or choose the file. Each admin and operator adds their own; an admin can add one for anybody with `einheit-f add ssh key <user> <key>`.
+2. **Hand sshd to f**: Settings › SSH, *Run SSH with f*, then Network › Change to apply it. It comes with a confirm window: confirm once you have signed in. `einheit-f set ssh enabled on` does the same at the CLI. f refuses it while nobody could sign in (no key on any admin's or operator's list, none on root's).
+3. **Sign in** as `ssh <your console name>@<box>`. The first time, compare the fingerprint ssh shows with the one under Settings › SSH, Host keys, or on the box's local console beside the setup code (`einheit-f show ssh` has them too). You arrive in `einheit-f` with your console role; `ssh <name>@<box> show status` runs one command.
+
+Passwords are off once anybody has a key (`set ssh password on|off` decides it yourself), root signs in only with a key, and a viewer has no SSH. The port is `set ssh port <n>`, which the policy has to admit first (`set rule <zone> allow tcp <n>`): f never opens a port for it. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has who may sign in as what, where the keys live and what f writes.
 
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 
@@ -413,7 +425,7 @@ The package starts nothing. `fd` refuses to start without a compiled bundle, and
 | `/usr/lib/systemd/system` | the units |
 | `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
 | `/usr/share/einheit-ui` | the dashboard's pages and assets |
-| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
+| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, and the policy: `policy/` (`main.fw` and one file per zone) on the appliance image, `rules.fw` elsewhere (`policy.form` chooses) |
 | `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.6.0. 0.6.0 was the last release that still booted from there; from 0.7.0 `fd` only says how to move them. |
 
 A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.
@@ -565,6 +577,39 @@ $ sudo apt update && sudo apt install f-firewall
 An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must ([the package's postinst](../deploy/debian/postinst) says when); there is no window.
 
 **The repository is not published yet.** Until its key exists and the site serves it, `https://einheit.dev/repo` answers 404, and a package built without the key (`deploy/apt/einheit-archive-keyring.asc`) says so on `update check` instead of trusting anything.
+
+## Backups
+
+A backup is one document: the system configuration (`/etc/f/system.yaml`), the policy (the file `fd` runs, `/etc/f/rules.fw`) and the daemon's settings (`/etc/f/fd.yaml`), each verbatim, with a digest over the three, so a backup that was edited or cut off is refused when it is put back. It holds **no** console accounts, no password hashes and no private key: `/etc/f/ui-users` and the console's certificate (`/etc/f/tls`) are not in it, and an account is made again on a new box (`einheit-f set ui user`). It is not encrypted. Where it is kept and who reads it: [security.md § Backups on the box](security.md#backups-on-the-box).
+
+**Off the box, by hand.** `ssh <box> sudo einheit-f save config > box.f-backup`, or *Download* on Settings › Backup. `einheit-f load config box.f-backup` checks it against the ports of the box in front of it and writes the files; the console's *Restore* stages it into your candidates instead.
+
+**On the box, by itself.** The box keeps backups in `/var/lib/f/backups` on a schedule ([dashboard.md § Backup](dashboard.md#backup) for the console):
+
+```
+$ sudo einheit-f set backup schedule daily at 03:00
+$ sudo einheit-f set backup schedule weekly on sun at 03:00
+$ sudo einheit-f set backup schedule change     # after every applied change
+$ sudo einheit-f set backup schedule off
+$ sudo einheit-f set backup keep last 14 days 90
+$ sudo einheit-f backup now
+$ sudo einheit-f show backups
+$ sudo einheit-f configure
+[edit]# restore backup 20261208T030000Z-1a2b    # into the candidate
+[edit]# show diff
+[edit]# commit confirmed 10                     # and apply system
+$ sudo einheit-f no backup 20261208T030000Z-1a2b
+```
+
+The time is the box's clock (its `timezone`). A daily or weekly schedule is a systemd timer, `f-backup.timer`, with `Persistent=true`: a box that was off at the time takes the backup when it starts. `change` takes one when the system configuration, the policy or `fd.yaml` changes, or `f-confd`'s confirm state does, and only once no change waits to be confirmed, so what is kept is what was confirmed; it takes none when the configuration is the one the newest backup holds. The retention keeps the last N backups, those of the last N days, or both (a backup goes when either says so); the newest is never removed, and `0` is no limit. It applies to every backup, the ones taken by hand too. The schedule is kept in `/etc/f/backup.yaml`.
+
+`restore backup` stages: in `configure`, the backup's system configuration becomes the session's staged system edit and its policy the candidate policy, after the same check against this box's ports as `load config` (`force` stages it anyway). `show diff`, then `commit` and `apply system` apply them, each with its window; `rollback candidate` and `discard system` drop them.
+
+What runs: `f-backup` (Python) does the work as root. `f-confd` runs it for the CLI and the console (`backup status|now|get|delete|schedule|keep`). A schedule is written by `f-backup-schedule.service`, because `f-confd` may not write `/etc/systemd`: it writes the timer's drop-in (`/etc/systemd/system/f-backup.timer.d/schedule.conf`) and enables `f-backup.timer` or `f-backup-change.path`, which start `f-backup@schedule.service` and `f-backup@change.service`. `journalctl -t f-backup` has every backup taken, read and deleted. The `backups` feature is on for `appliance` and `host` and off for `kubernetes`, whose configuration is the cluster's.
+
+**Its history, off the box.** The configuration's history in git, pushed to a git server over SSH after every confirmed change, is the copy off the box that is built: [howto/keep-the-configuration-in-git.md](howto/keep-the-configuration-in-git.md). It holds the configuration, not the stored backups.
+
+**Not built:** a copy of the stored backups to another host (SFTP or SCP with a key the box makes) and encryption of the stored backups. A disk that fails takes the stored backups with it; until the box copies them off by itself, download one now and then.
 
 ---
 

@@ -2353,6 +2353,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-row=\"10\"] "
        "[data-move=\"up\"]').click()")
   b.wait("location.search.includes('moved=')", "the move by button")
+  # The new page's rows, not the moment between two documents.
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)}", "the rules after the move")
   after = b.js(RULE_TEXTS)
   c.that(after[8] == before[9] and after[9] == before[8],
          "a rule moves up on a phone by its button, with no drag")
@@ -2366,6 +2369,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-moved] "
        "[data-move=\"down\"]').click()")
   b.wait("location.search.includes('moved=10')", "the move back")
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)} && document.readyState === 'complete'",
+         "the rules after the move back")
   c.that(b.js(RULE_TEXTS) == before, "and moves down again the same way")
   _discard(b, c)
   b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
@@ -4561,7 +4567,7 @@ PREF_DEFAULTS = {
     "time_zone": "browser", "start": "/", "editor_theme": "console",
     "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
     "editor_tab": "2", "num_style": "grouped", "num_group": "browser",
-    "num_bytes": "binary",
+    "num_bytes": "binary", "terminal_height": "320", "terminal_open": "off",
 }
 
 # The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
@@ -4689,7 +4695,7 @@ def settings_page_checks(b, c, url, shots):
     c.has(b, sel, f"Settings has {what}")
   kept = b.js("document.querySelector('#settings').innerText")
   for word in ("Firewall daemon", "This dashboard", "Signed in",
-               "sampling", "autoreload"):
+               "Sampling", "Autoreload"):
     c.that(word in kept, f"Settings still shows {word!r}")
   c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
               ".dataset.nav") == "Settings",
@@ -5526,6 +5532,505 @@ def run_updates(c, args, url, password):
     b.close()
   _update_state(args.box, "idle", now)
 
+# -- Settings: key/value grids and history tables --------------------------
+
+# What a key/value grid and a table of rows may never do, measured on the
+# page: every value of a grid starts on one column; no label wraps; no
+# value runs out of its box; a token (a state word, a moment, a version)
+# is never cut by its cell; and the rows of a history table are one line
+# each, in the columns the header gives. Returns sentences, empty when
+# it holds.
+GRID_AUDIT = r"""
+(() => {
+  const bad = [];
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const name = (el) => (el.closest('[id]') || {}).id || el.className;
+  for (const dl of document.querySelectorAll('dl.c-kvs')) {
+    if (!shown(dl)) continue;
+    const lefts = new Set();
+    for (const kv of dl.querySelectorAll(':scope > .c-kv')) {
+      const dt = kv.querySelector('dt'), dd = kv.querySelector('dd');
+      if (!dt || !dd) continue;
+      // The room a value has: from where it starts to the row's end.
+      const room = kv.getBoundingClientRect().right -
+                   dd.getBoundingClientRect().left;
+      if (shown(dt) && room < 48) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" has no room (' + Math.round(room) + 'px)');
+        continue;
+      }
+      if (!shown(dd)) continue;
+      lefts.add(Math.round(dd.getBoundingClientRect().left));
+      const line = parseFloat(getComputedStyle(dt).lineHeight) || 16;
+      if (dt.getBoundingClientRect().height > line * 1.6) {
+        bad.push(name(dl) + ': the label "' + dt.textContent +
+                 '" wraps');
+      }
+      if (dd.scrollWidth > dd.clientWidth + 1) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" runs out of its box (' + dd.scrollWidth + ' in ' +
+                 dd.clientWidth + ')');
+      }
+      // A value is a value: one or two lines, never a paragraph.
+      const ddLine = parseFloat(getComputedStyle(dd).lineHeight) || 18;
+      if (dd.getBoundingClientRect().height > ddLine * 2.6) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" is ' + Math.round(dd.getBoundingClientRect().height) +
+                 'px tall: a paragraph, not a value');
+      }
+    }
+    if (lefts.size > 1) {
+      bad.push(name(dl) + ': its values start at ' +
+               [...lefts].join(', ') + ', not on one column');
+    }
+  }
+  for (const td of document.querySelectorAll(
+           '.c-table td .c-word, .c-table td time, .c-table td.c-mono, '
+           + '.c-table td .c-ibtn')) {
+    const cell = td.closest('td');
+    // A clamped sentence ends in "more" on purpose; what it cuts is
+    // in the popover.
+    if (!shown(cell) || td.closest('.c-clamp1, .c-pop')) continue;
+    const r = td.getBoundingClientRect(), c = cell.getBoundingClientRect();
+    if (td.tagName === 'TD') {
+      if (td.scrollWidth > td.clientWidth + 1) {
+        bad.push(name(cell) + ': "' + td.textContent + '" is cut by its ' +
+                 'cell');
+      }
+    } else if (r.right > c.right + 1) {
+      bad.push(name(cell) + ': "' + td.textContent + '" runs out of its ' +
+               'cell');
+    }
+  }
+  for (const table of document.querySelectorAll(
+           '#upd-history-table, #backup-table, #hist-table')) {
+    if (!shown(table)) continue;
+    const heads = [...table.querySelectorAll('thead th')].map(
+        (th) => Math.round(th.getBoundingClientRect().left));
+    if (!table.querySelector('colgroup')) {
+      bad.push(table.id + ' has no fixed columns');
+    }
+    for (const tr of table.querySelectorAll('tbody tr')) {
+      const cells = [...tr.children];
+      if (cells.length !== heads.length) {
+        bad.push(table.id + ': a row of ' + cells.length + ' cells under ' +
+                 heads.length + ' headings');
+        continue;
+      }
+      cells.forEach((td, i) => {
+        if (Math.abs(td.getBoundingClientRect().left - heads[i]) > 1) {
+          bad.push(table.id + ': a cell out of its column');
+        }
+      });
+      const h = tr.getBoundingClientRect().height;
+      const want = parseFloat(getComputedStyle(document.documentElement)
+                              .getPropertyValue('--c-row-h')) || 40;
+      // Rows of buttons are as tall as a finger needs; a row of text
+      // is one line.
+      if (!tr.querySelector('.c-ibtn') && h > want + 2) {
+        bad.push(table.id + ': a row ' + Math.round(h) + 'px tall, not ' +
+                 'one line of ' + want);
+      }
+    }
+  }
+  return bad;
+})()
+"""
+
+def _settings_history(box, now):
+  """f-update's history as a box that lived through updates has it:
+  long apt errors, a refusal with code in it, a rollback with a moment
+  in it, and a long user name."""
+  rows = [
+      (now - 86400 * 3, "check", "failed", "admin",
+       "apt-get update of f's source failed: E: Failed to fetch "
+       "https://einheit.dev/repo/dists/stable/InRelease  Could not "
+       "resolve 'einheit.dev'\nE: Some index files failed to download.",
+       ""),
+      (now - 86400 * 2, "apply", "installed", "admin",
+       "0.17.1-1 is installed and the box is healthy; it goes back to "
+       "0.17.0-1 at 2026-12-06T14:15:00Z unless confirmed", "0.17.1-1"),
+      (now - 86400 * 2 + 900, "rollback", "rolled-back", "",
+       "0.17.1-1 was rolled back to 0.17.0-1 (nobody confirmed it within "
+       "10 minutes); 3 file(s) of the configuration put back",
+       "0.17.0~rc1+deb13u1-1"),
+      (now - 86400, "apply", "refused", "administrator-with-a-long-name",
+       "not now: a network change (revision 42) is waiting to be "
+       "confirmed: confirm it or roll it back first (`einheit-f confirm "
+       "system` or `einheit-f rollback system`)", ""),
+      (now - 600, "check", "ok", "admin",
+       "0.18.0~rc1-1 is available (0.17.1-1 is installed)", "0.18.0~rc1-1"),
+  ]
+  text = "".join(json.dumps({"at_s": at, "verb": v, "outcome": o, "by": by,
+                             "message": m, "version": ver}) + "\n"
+                 for at, v, o, by, m, ver in rows)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /var/lib/f/update && cat > "
+                  "/var/lib/f/update/history.jsonl"],
+                 input=text, text=True, check=True, capture_output=True)
+
+def settings_look_checks(b, c, url, box, shots):
+  """Settings, Settings, Updates and Settings, Backup at 1440 and 390,
+  dark and light, both densities: the grids align, no value runs out,
+  the history is a table of one-line rows."""
+  now = int(b.js("Math.floor(Date.now() / 1000)"))
+  _prepare_update_box(box)
+  _update_state(box, "available", now)
+  _settings_history(box, now)
+  for theme in ("dark", "light"):
+    for density in ("comfortable", "compact"):
+      _set_pref(b, url, "theme", theme)
+      _set_pref(b, url, "density", density)
+      for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+        b.size(w, h)
+        for path in ("/settings", "/settings/updates", "/settings/backup"):
+          b.goto(url + path)
+          b.wait("document.readyState === 'complete'", path)
+          time.sleep(0.3)
+          where = f"{path} {size} {theme} {density}"
+          bad = b.js(GRID_AUDIT)
+          c.that(not bad, f"{where}: grids and tables hold ({bad[:3]})")
+          layout = b.js(LAYOUT_AUDIT)
+          c.that(not layout, f"{where}: the layout holds ({layout[:3]})")
+          b.shot(shots / (path.strip("/").replace("/", "-") +
+                          f"-{size}-{theme}-{density}.png"))
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "comfortable")
+  b.goto(url + "/settings/updates")
+  c.that(b.js("document.querySelectorAll('#upd-history-table tbody tr')"
+              ".length") == 5, "the history has its five rows")
+  c.that(b.js("!!document.querySelector('#upd-history-table time[data-ts]"
+              "[data-ts=\"' + Date.parse('2026-12-06T14:15:00Z') / 1000 + "
+              "'\"]')"), "a moment inside a message is written as a time")
+  more = b.js("[...document.querySelectorAll('#upd-history-table "
+              "[popovertarget]')].length")
+  c.that(more >= 3, f"long details are behind more ({more})")
+  b.js("[...document.querySelectorAll('#upd-history-table "
+       "[popovertarget]')].pop().click()")
+  c.that(b.js("!!document.querySelector('#upd-history-table .c-pop"
+              ":popover-open')"), "more opens the whole message")
+  c.that("Could not resolve" in b.js(
+      "document.querySelector('#upd-history-table .c-pop:popover-open')"
+      ".textContent"), "with all of it")
+  c.no_errors(b, "Settings look")
+  _update_state(box, "idle", now)
+
+# -- Settings, Backup: the backups the box keeps -------------------------
+
+BACKUP_SYSTEMCTL = """#!/bin/sh
+# devbox: f-update's and f-backup's units are not started here; anything
+# else goes to the real systemctl.
+for a in "$@"; do
+  case "$a" in f-update.service|f-backup*) exit 0 ;; esac
+done
+exec /usr/bin/systemctl "$@"
+"""
+
+def _prepare_backup_box(box):
+  """This tree's f-backup in the box with an empty store."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_backup.py"),
+                  f"{box}:/usr/bin/f-backup"], check=True,
+                 capture_output=True)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /opt/devbox/bin && cat > /opt/devbox/bin/"
+                  "systemctl && chmod 755 /opt/devbox/bin/systemctl "
+                  "/usr/bin/f-backup && rm -rf /var/lib/f/backups "
+                  "/etc/f/backup.yaml"],
+                 input=BACKUP_SYSTEMCTL, text=True, check=True,
+                 capture_output=True)
+
+def _stored(box):
+  """What the box's store holds: f-backup's status."""
+  r = subprocess.run(["docker", "exec", box, "f-backup", "status"],
+                     capture_output=True, text=True, timeout=60,
+                     check=False)
+  return json.loads(r.stdout) if r.returncode == 0 else {}
+
+def backups_checks(b, c, url, box, shots):
+  """As the admin: back up now, the list, the schedule form and its
+  refusals, a download, a restore into the candidates, a delete."""
+  _prepare_backup_box(box)
+  b.goto(url + "/settings/backup")
+  c.that(b.js("!!document.querySelector('#backup-stored .c-empty')"),
+         "an empty store says so")
+  b.js("document.querySelector('#backup-now').click()")
+  b.wait("document.querySelectorAll('#backup-table tbody tr').length === 1",
+         "the backup to be listed", seconds=20)
+  st = _stored(box)
+  c.that(len(st.get("backups", [])) == 1 and
+         st["backups"][0]["trigger"] == "manual" and
+         st["backups"][0]["by"], f"Back up now took one, in the admin's "
+         f"name ({st.get('backups')})")
+  _, mode = _box(box, "stat", "-c", "%a %U", "/var/lib/f/backups")
+  c.that(mode.strip() == "700 root", f"the store is root's alone ({mode})")
+  ident = st["backups"][0]["id"]
+  got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+             "{credentials: 'same-origin'}).then(r => r.text().then(t => "
+             "[r.status, r.headers.get('Content-Disposition') || '', t]))")
+  c.that(got[0] == 200 and got[1].endswith(f'-{ident}.f-backup"') and
+         got[2].startswith("# f appliance configuration backup."),
+         f"Download gives the document ({got[0]}, {got[1]})")
+  b.goto(url + "/policy/changes")
+  c.that("backup downloaded" in b.js("document.body.textContent"),
+         "the download is on the change record")
+  # The schedule: a refusal where it is typed, then saved.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('#backup-mode [data-value=\"weekly\"]')"
+       ".click()")
+  c.that(not b.js("document.querySelector('[data-when=\"weekly\"]')"
+                  ".hidden"), "weekly asks for a day")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'5000'; k.dispatchEvent(new Event('input', {bubbles: true}));")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  time.sleep(0.5)
+  c.that(b.js("document.querySelector('#backup-keep-last')"
+              ".getAttribute('aria-invalid')") == "true",
+         "5000 backups is refused where it is typed")
+  c.that(_stored(box)["config"]["schedule"] == "off",
+         "and nothing is sent")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'7'; k.dispatchEvent(new Event('input', {bubbles: true}));"
+       "document.querySelector('#backup-at').value = '04:45';"
+       "document.querySelector('#backup-day').value = 'tue';")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  b.wait("document.querySelector('#backup-schedule-words') && "
+         "document.querySelector('#backup-schedule-words').textContent"
+         ".includes('Tuesday')", "the schedule to be saved", seconds=15)
+  cfg = _stored(box)["config"]
+  c.that((cfg["schedule"], cfg["at"], cfg["day"], cfg["keep_last"]) ==
+         ("weekly", "04:45", "tue", 7), f"the schedule is kept ({cfg})")
+  # A restore from the store: checked, staged into the candidates.
+  b.js("document.querySelector('[data-restore=\"" + ident + "\"]').click()")
+  b.wait("!document.querySelector('#restore-plan').hidden",
+         "the stored backup to be checked", seconds=15)
+  c.that(b.js("!document.querySelector('#restore-stage').disabled"),
+         "it fits this box")
+  b.shot(shots / "backup-restore-plan.png")
+  b.js("document.querySelector('#restore-stage').click()")
+  _dialog(b, c, "Stage this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('#restore-staged').hidden",
+         "the stage to be said", seconds=15)
+  said = b.js("document.querySelector('#restore-staged').textContent")
+  c.that("Nothing was applied" in said, f"staged, nothing applied ({said})")
+  # A delete asks first.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('[data-post$=\"" + ident + "/delete\"]')"
+       ".click()")
+  _dialog(b, c, "Delete this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('[data-backup=\"" + ident + "\"]')",
+         "the backup to go", seconds=15)
+  c.that(not _stored(box)["backups"], "the delete removed it")
+  c.no_errors(b, "Settings, Backup")
+
+def backups_role_checks(c, args, url, box):
+  """An operator takes and downloads and nothing more; a viewer only
+  reads the list. The server refuses what the page does not offer."""
+  _box(box, "f-backup", "take")
+  ident = _stored(box)["backups"][0]["id"]
+  for user, pwfile, role in ((args.policy_user, args.policy_password_file,
+                              "operator"),
+                             (args.viewer_user, args.viewer_password_file,
+                              "viewer")):
+    if not user:
+      continue
+    b = Browser(args.chromium)
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, user, pathlib.Path(pwfile).read_text().strip())
+      b.goto(url + "/settings/backup")
+      offered = b.js("[!!document.querySelector('#backup-now'), "
+                     "!!document.querySelector('[data-restore]'), "
+                     "!!document.querySelector('#backup-schedule'), "
+                     "!!document.querySelector('a[href$=\"/download\"]')]")
+      want = [role == "operator", False, False, role == "operator"]
+      c.that(offered == want, f"{role}: offered {offered}, want {want}")
+      for path, body, code in (
+          ("/settings/backup/schedule", {"mode": "off"}, 403),
+          (f"/settings/backup/stored/{ident}/restore", {}, 403),
+          (f"/settings/backup/stored/{ident}/delete", {}, 403),
+          ("/settings/backup/now", {}, 200 if role == "operator" else 403)):
+        got = _post(b, path, body)
+        c.that(got[0] == code, f"{role}: {path} answers {got[0]}, want "
+               f"{code}")
+      got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+                 "{credentials: 'same-origin'}).then(r => r.status)")
+      _forget(b, f"/settings/backup/stored/{ident}/download")
+      c.that(got == (200 if role == "operator" else 403),
+             f"{role}: a download answers {got}")
+      c.no_errors(b, f"Settings, Backup as {role}")
+    finally:
+      b.close()
+
+def run_backups(c, args, url, password):
+  """`--only backups`: the stored backups as the admin, then the roles."""
+  if not args.box:
+    c.that(False, "--only backups needs --box, the dev box's container")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    backups_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  backups_role_checks(c, args, url, args.box)
+
+# -- Settings, History: the configuration in git -----------------------
+
+def _prepare_history_box(box):
+  """git and ssh in the box (the package recommends them), this tree's
+  f-history, and a history of three commits by three authors."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  r = subprocess.run(["docker", "exec", box, "sh", "-c",
+                      "command -v git >/dev/null && command -v ssh-keygen "
+                      ">/dev/null || (apt-get update -q >/dev/null && "
+                      "DEBIAN_FRONTEND=noninteractive apt-get install -y -q "
+                      "git openssh-client >/dev/null)"],
+                     capture_output=True, text=True, timeout=600,
+                     check=False)
+  if r.returncode != 0:
+    raise AssertionError(f"git could not be installed: {r.stderr[-300:]}")
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_history.py"),
+                  f"{box}:/usr/bin/f-history"], check=True,
+                 capture_output=True)
+  script = """
+set -e
+export PATH=/opt/devbox/bin:$PATH
+chmod 755 /usr/bin/f-history
+rm -rf /var/lib/f/config.git /var/lib/f/history /etc/f/history.yaml
+cp /etc/f/rules.fw /tmp/rules.keep
+f-history record >/dev/null
+printf '# for the history check\n' >> /etc/f/rules.fw
+mkdir -p /var/lib/f/history
+f-history record >/dev/null
+cp /tmp/rules.keep /etc/f/rules.fw
+f-history record >/dev/null
+"""
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c", script],
+                 input="", text=True, check=True, capture_output=True,
+                 timeout=120)
+
+def history_checks(b, c, url, box, shots):
+  """As the admin: the log, a commit's diff, the remote with its key,
+  a restore into the candidates; the page measured as Settings is."""
+  _prepare_history_box(box)
+  b.goto(url + "/settings/history")
+  c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
+              "history\"]')"), "History is under Settings")
+  rows = b.js("document.querySelectorAll('#hist-table tbody tr').length")
+  c.that(rows == 3, f"three commits are listed ({rows})")
+  for theme in ("dark", "light"):
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      _set_pref(b, url, "theme", theme)
+      b.size(w, h)
+      b.goto(url + "/settings/history")
+      bad = b.js(GRID_AUDIT) + b.js(LAYOUT_AUDIT)
+      c.that(not bad, f"history {size} {theme}: the page holds ({bad[:3]})")
+      b.shot(shots / f"settings-history-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  b.goto(url + "/settings/history")
+  b.js("document.querySelector('#hist-table a[href^=\"/settings/history/"
+       "\"]').click()")
+  b.wait("!!document.querySelector('#commit-page')", "the commit's page")
+  c.that(b.js("!!document.querySelector('.c-diff-row[data-kind=\"del\"]')"),
+         "the commit shows its diff")
+  b.shot(shots / "settings-history-commit.png")
+  # The remote: refused where it is not SSH, then the key is shown.
+  b.goto(url + "/settings/history")
+  got = _post(b, "/settings/history/remote",
+              {"url": "https://example.com/c.git", "branch": "gw1"})
+  c.that(got[0] != 200 and "HTTPS remote is not supported" in got[1],
+         f"an HTTPS remote is refused, and says why ({got})")
+  got = _post(b, "/settings/history/remote",
+              {"url": "ssh://git@192.0.2.1:2222/srv/git/c.git",
+               "branch": "gw1"})
+  c.that(got[0] == 200, f"an SSH remote is kept ({got})")
+  b.goto(url + "/settings/history")
+  c.that(b.js("document.querySelector('#hist-key').value")
+         .startswith("ssh-ed25519 "), "the deploy key is shown to copy")
+  # A restore of the oldest commit: staged, nothing applied.
+  # The middle commit: the policy with the line the others have not.
+  oldest = b.js("document.querySelectorAll('#hist-table tbody tr')[1]"
+                ".dataset.commit")
+  b.js("document.querySelector('[data-post=\"/settings/history/" + oldest +
+       "/restore\"]').click()")
+  _dialog(b, c, "Restore this version?", shots / "settings-history-restore")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  time.sleep(2)
+  c.that(b.js("location.pathname") == "/policy/review",
+         "the restore leads to the review of what it staged")
+  c.that("for the history check" not in _box(box, "cat",
+                                             "/etc/f/rules.fw")[1],
+         "and nothing is applied")
+  b.goto(url + "/policy/review")
+  c.that("for the history check" in b.js("document.body.textContent"),
+         "the policy review shows the restored version")
+  _post(b, "/settings/history/remote-clear", {})
+  _post(b, "/policy/discard", {})
+  _post(b, "/network/discard", {})
+  c.no_errors(b, "Settings, History")
+
+def history_role_checks(c, args, url):
+  """A viewer reads the history and is refused the rest."""
+  if not args.viewer_user:
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.viewer_user,
+              pathlib.Path(args.viewer_password_file).read_text().strip())
+    b.goto(url + "/settings/history")
+    c.that(b.js("!!document.querySelector('#hist-table')") and
+           not b.js("!!document.querySelector('[data-post]')"),
+           "a viewer reads the history and is offered nothing")
+    commit = b.js("document.querySelector('#hist-table tbody tr')"
+                  ".dataset.commit")
+    for path in ("/settings/history/push", "/settings/history/remote",
+                 f"/settings/history/{commit}/restore"):
+      got = _post(b, path, {"url": "ssh://git@h/x.git"})
+      c.that(got[0] == 403, f"a viewer: {path} answers {got[0]}")
+    c.no_errors(b, "Settings, History as a viewer")
+  finally:
+    b.close()
+
+def run_history(c, args, url, password):
+  """`--only history`."""
+  if not args.box:
+    c.that(False, "--only history needs --box")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    history_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  history_role_checks(c, args, url)
+
+def run_settings_look(c, args, url, password):
+  """`--only settings-look`: the grids and tables of Settings."""
+  if not args.box:
+    c.that(False, "--only settings-look needs --box")
+    return
+  _prepare_backup_box(args.box)
+  _box(args.box, "f-backup", "take")
+  _box(args.box, "f-backup", "take", "--trigger", "schedule")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    settings_look_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+
 def run_settings(c, args, url, password):
   """Settings, as the admin account, in a browser of its own."""
   if not args.box:
@@ -5578,9 +6083,11 @@ FEATURE_BOXES = {
         # addressing a port, VLANs, and the hints for both.
         "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
                 "Interfaces", "Zones", "Change"],
-        # A host serves no DHCP: the page goes with the feature.
+        # A host serves no DHCP: the page goes with the feature, and it
+        # has no terminal (web-terminal is the appliance's).
         "no_nav": ["DHCP"],
-        "gone": ["/network/dhcp"],
+        "gone": ["/network/dhcp", "/terminal", "/terminal/sessions"],
+        "no_stream": ["/terminal/stream"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
                    "/network/review"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
@@ -5900,6 +6407,303 @@ def reject_checks(b, c, url, shots):
     b.size(*DESKTOP)
     _set_pref(b, url, "theme", "dark")
     _post(b, "/policy/discard", {})
+
+# ---- FWL pasted into the Rules builder -----------------------------------
+
+PASTE_VALID = ("# e2e: X11 from the office only\n"
+               "drop if pkt.proto == tcp and pkt.dst_port in 6000..6010\n"
+               "       and not pkt.src_ip in 10.9.0.0/24\n"
+               "log(sample=50) if pkt.proto == udp and pkt.dst_port == 69")
+PASTE_FIRST = ("drop if pkt.proto == tcp and pkt.dst_port in 6000..6010 "
+               "and not pkt.src_ip in 10.9.0.0/24")
+
+def _rows_text(b):
+  return b.js("Array.from(document.querySelectorAll('#rules-table "
+              "tr[data-row]')).map(r => r.dataset.text)")
+
+def _open_raw(b, opener_js):
+  """Open the rule sheet with `opener_js` and wait for its FWL editor."""
+  b.js(opener_js)
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.js("var m = document.querySelector('#rule-mode [data-mode=fwl]');"
+       "if (m.getAttribute('aria-pressed') !== 'true') m.click()")
+  b.wait("!!document.querySelector('#rule-raw .cm-content') && "
+         "!document.querySelector('#rule-raw-pane').hidden",
+         "the FWL editor in the sheet")
+
+def _raw_submit(b):
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+
+def paste_checks(b, c, url, shots):
+  """FWL typed or pasted in the Rules builder: checked by the compiler
+  first, put exactly where asked, read back as a row, edited in place.
+  Leaves no candidate."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    before = _rows_text(b)
+    # ---- a valid statement over several lines, above rule 2
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("document.querySelector('#rule-form').elements.raw_position"
+         ".value = '2'")
+    b.js(f"window.rulesRaw.set({PASTE_VALID!r})")
+    b.pump(0.3)
+    c.that(b.js("!!document.querySelector('#rule-raw .e-tok-drop')"),
+           "the pasted FWL is highlighted as the editor highlights it")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      box = b.js("(function () { var s = document.querySelector("
+                 "'#rule-sheet').getBoundingClientRect(), e = document"
+                 ".querySelector('#rule-raw .cm-editor')"
+                 ".getBoundingClientRect(); return {right: s.right, "
+                 "left: s.left, ed: e.height, edw: e.width, "
+                 "vw: innerWidth}; })()")
+      c.that(box["left"] >= 0 and box["right"] <= box["vw"] + 1 and
+             box["ed"] >= 120 and box["edw"] >= 200,
+             f"at {w}px the FWL sheet is in the window and its editor is "
+             f"a few lines high ({box})")
+      b.shot(shots / f"paste-mode-{w}.png")
+    b.size(*DESKTOP)
+    b.js("document.querySelector('#raw-check').click()")
+    b.wait("document.querySelector('#rule-form').dataset.rawState === 'ok'",
+           "the check of the pasted FWL")
+    c.that(_rows_text(b) == before, "a check alone changes nothing")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 2}", "the two pasted statements as rows")
+    rows = _rows_text(b)
+    c.that(rows[0] == before[0] and rows[1] == PASTE_FIRST and
+           rows[2].startswith("log(sample=50)") and rows[3] == before[1],
+           f"the position was respected: above rule 2 ({rows[:4]})")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.editable") == "false" and
+           b.js("!!document.querySelector('#rules-table tr[data-row=\"2\"] "
+                "code[data-fwl]')"),
+           "a pasted statement the form does not hold is a read-only, "
+           "highlighted row")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.comment") == "e2e: X11 from the office only",
+           "its comment came with it")
+    # ---- an invalid one: the error on the line it is on, nothing saved
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("window.rulesRaw.set('allow if pkt.proto == udp\\n"
+         "allow if pkt.proto == tcp and pkt.dst_prot == 7')")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rule-form').dataset.rawState === "
+           "'bad'", "the compiler's refusal")
+    where = b.js("Array.from(document.querySelectorAll('#rule-raw-diags "
+                 "span')).map(s => [s.dataset.where, s.textContent])")
+    c.that(any(w == "paste" and t.startswith("line 2:") for w, t in where),
+           f"the problem is placed on line 2 of what was pasted ({where})")
+    c.that(b.js("!!document.querySelector('#rule-raw .cm-lintRange-error, "
+                "#rule-raw .cm-lint-marker-error')"),
+           "and marked in the FWL editor")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      b.shot(shots / f"paste-error-{w}.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "a refused paste is not in the candidate")
+    # ---- edit a pasted row in place
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"2\"] "
+                 "[data-edit]').click()")
+    text = b.js("window.rulesRaw.text()")
+    c.that(text.startswith("# e2e: X11 from the office only\ndrop if") and
+           "       and not pkt.src_ip" in text,
+           f"the row opens with its FWL as written ({text!r})")
+    b.js("window.rulesRaw.set(window.rulesRaw.text()"
+         ".replace('6000..6010', '6000..6020'))")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+           ".dataset.text.includes('6000..6020')", "the edited row")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "editing in place changes that statement and adds none")
+    # ---- "insert FWL here" above rule 4
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"4\"] "
+                 "[data-insert]').click()")
+    c.that(b.js("document.querySelector('#rule-form').elements.raw_position"
+                ".value") == "4", "insert here asks for that place")
+    b.js("window.rulesRaw.set('count e2e_here')")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 3}", "the inserted statement")
+    c.that(_rows_text(b)[3] == "count e2e_here",
+           f"it is rule 4 ({_rows_text(b)[2:5]})")
+    # The candidate compiles and the review shows the pasted text.
+    b.goto(url + "/policy/review")
+    c.that(b.js("document.querySelector('#review-diff').textContent"
+                ".includes('6000..6020')"),
+           "the review's diff holds the pasted text")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "and the candidate may be applied")
+    c.no_errors(b, "paste")
+  finally:
+    b.size(*DESKTOP)
+    _post(b, "/policy/discard", {})
+
+def paste_viewer_checks(c, args, url, password):
+  """A viewer has no FWL mode and no "insert here", and the server
+  refuses a paste from one."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, args.viewer_user, password)
+    v.goto(url + "/policy/rules?zone=lan")
+    for sel in ("#rule-mode", "#rule-raw", "[data-insert]"):
+      c.that(not v.js(f"!!document.querySelector({sel!r})"),
+             f"a viewer has no {sel}")
+    got = _post(v, "/policy/rules/edit",
+                {"op": "paste", "zone": "lan", "text": "count v"})
+    c.that(got[0] == 403, f"and a paste of theirs is refused ({got})")
+  finally:
+    v.close()
+
+# ---- a policy in several files ---------------------------------------------
+
+def _tabs(b):
+  return b.js("Array.from(document.querySelectorAll('#file-tabs .c-tab"
+              "[data-kind=policy]')).map(t => t.dataset.file)")
+
+def _confirm_change(b, c, url, what):
+  """Review the candidate, apply it for 5 minutes and confirm it."""
+  change = _apply(b, c, url, 5)
+  got = _post(b, "/policy/confirm", {})
+  c.that(got[0] == 200, f"{what}: confirmed ({got[1][:120]})")
+  return change
+
+def policy_dir_checks(b, c, url, shots, box):
+  """The policy split into main.fw and a file per zone through review
+  and confirm; the Editor's tabs; a builder rule in its zone's file;
+  the review's diff file by file; the drop inspector's file and line;
+  and joined back at the end, so the box is as it was."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    # ---- split, through review and confirm
+    b.goto(url + "/policy/editor")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor")
+    c.that(_tabs(b) == ["rules.fw"], f"one file to start with ({_tabs(b)})")
+    b.js("document.querySelector('#ed-split').click()")
+    _dialog(b, c, "split the policy")
+    _dialog_press(b)
+    b.wait("document.querySelectorAll('#file-tabs .c-tab[data-kind=policy]')"
+           ".length > 1", "the editor with a tab per file", seconds=20)
+    tabs = _tabs(b)
+    c.that(tabs == ["main.fw", "zones/wan.fw", "zones/lan.fw",
+                    "zones/guests.fw"],
+           f"a tab for main.fw and one per zone, in their order ({tabs})")
+    b.goto(url + "/policy/review")
+    c.has(b, "#diff-reshaped", "the review says the form changes and "
+                               "the text does not")
+    c.that(b.js("document.querySelector('#diff-reshaped').textContent")
+           .find("zones/lan.fw") >= 0, "and names the files")
+    _confirm_change(b, c, url, "the split")
+    rc, ls = _box(box, "sh", "-c", "ls /etc/f/policy /etc/f/policy/zones; "
+                  "test -e /etc/f/rules.fw && echo RULES || echo NORULES")
+    c.that(rc == 0 and "main.fw" in ls and "lan.fw" in ls and
+           "NORULES" in ls, f"fd wrote the directory and took the file "
+           f"away ({ls.split()})")
+    rc, st = _box(box, "fctl", "status")
+    c.that('"policy_form":"directory"' in st.replace(" ", ""),
+           "fd's source is the directory")
+    # ---- the editor, file by file
+    b.goto(url + "/policy/editor?file=zones/lan.fw")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor on a zone's file")
+    c.that(b.js("window.fwlEditor.current()") == "zones/lan.fw",
+           "?file= opens that file's tab")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.5)
+      b.shot(shots / f"editor-tabs-{w}.png")
+    b.size(*DESKTOP)
+    # A problem in one file is said in that file.
+    b.js("window.fwlEditor.open('zones/wan.fw')")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('count wan_total', 'count wan_total\\n"
+         "drop if pkt.dst_prot == 9'))")
+    b.js("document.querySelector('#ed-check').click()")
+    b.wait("Array.from(document.querySelectorAll('#diagnostics li'))"
+           ".some(l => l.dataset.file === 'zones/wan.fw')",
+           "the problem, in its file", seconds=20)
+    first = b.js("document.querySelector('#diagnostics li span')"
+                 ".textContent")
+    c.that(first.startswith("zones/wan.fw:3:"),
+           f"named by its file and the line in it ({first!r})")
+    c.has(b, "#fwl-editor .cm-lintRange-error",
+          "and marked on the open file")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('\\ndrop if pkt.dst_prot == 9', ''))")
+    # ---- the builder writes into the zone's file
+    b.goto(url + "/policy/rules?zone=lan")
+    href = b.js("document.querySelector('.c-seg a[href*=\"editor\"]')"
+                ".getAttribute('href')")
+    c.that(href == "/policy/editor?file=zones/lan.fw",
+           f"the Rules page's Editor opens zone lan's file ({href})")
+    rule = _add_rule(b, c, url, "lan", 9481, "e2e: a zone file")
+    b.goto(url + "/policy/review")
+    states = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
+                  "'#diff-files .c-diff-file')).map(d => [d.dataset.file, "
+                  "d.dataset.state]))")
+    c.that(states == {"zones/lan.fw": "changed"},
+           f"the review's diff is one file: zones/lan.fw ({states})")
+    c.that(b.js("document.querySelector('#diff-unchanged').textContent")
+           .find("main.fw") >= 0, "the others are named unchanged")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + "/policy/review")
+      b.pump(0.4)
+      b.shot(shots / f"diff-per-file-{w}.png")
+    b.size(*DESKTOP)
+    rc, wan_before = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    _confirm_change(b, c, url, "the builder's rule")
+    rc, lan = _box(box, "cat", "/etc/f/policy/zones/lan.fw")
+    rc, wan = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    c.that(rule in lan and wan == wan_before,
+           "fd wrote zones/lan.fw, and zones/wan.fw is as it was")
+    # ---- the drop inspector names the file and the line
+    seen = None
+    for _ in range(30):
+      b.goto(url + "/traffic/drops")
+      rows = b.js("Array.from(document.querySelectorAll('[data-row]'))"
+                  ".map(r => r.dataset.row)")
+      for seq in rows[:20]:
+        page = b.js("fetch('/traffic/drops/inspect?id=" + str(seq) + "', "
+                    "{credentials: 'same-origin'}).then(r => r.text())")
+        if "zones/" in page:
+          seen = page
+          break
+      if seen:
+        break
+      b.pump(2)
+    c.that(seen is not None and re.search(r"line \d+ of zones/\w+\.fw",
+                                          seen or "") is not None,
+           "the drop inspector names the deciding rule's file and line")
+    if seen:
+      b.goto(url + "/traffic/drops")
+      b.js("document.querySelector('[data-row]').click()")
+      b.pump(1.0)
+      b.shot(shots / "drop-inspector-file-line-1440.png")
+    c.no_errors(b, "policy directory")
+  finally:
+    b.size(*DESKTOP)
+    # Back to one file, as the box was.
+    _post(b, "/policy/discard", {})
+    rc, st = _box(box, "fctl", "status")
+    if '"policy_form":"directory"' in st.replace(" ", ""):
+      got = _post(b, "/policy/join", {})
+      c.that(got[0] == 200, f"joined into one file again ({got[1][:100]})")
+      _confirm_change(b, c, url, "the join")
+      rc, ls = _box(box, "sh", "-c", "test -e /etc/f/rules.fw && echo "
+                    "RULES; test -e /etc/f/policy/main.fw && echo DIR")
+      c.that("RULES" in ls and "DIR" not in ls,
+             f"fd put rules.fw back and the directory away ({ls})")
 
 def _iface_form(b, url, iface):
   """Open a port's panel on Network, Interfaces."""
@@ -6835,205 +7639,6 @@ def services_lesser_checks(c, args, url, user, password):
 
 # ---- Network: Diagnostics ---------------------------------------------
 
-def _diag_run(b, tool, target, count="", wait=""):
-  """Fill the diagnostics form and press Run; the form's refusal, or ''
-  when a run started."""
-  b.js("var f = document.querySelector('#diag-form');"
-       f"f.elements.tool.value = {tool!r};"
-       "f.elements.tool.dispatchEvent(new Event('change', {bubbles: true}));"
-       f"f.elements.target.value = {target!r};"
-       f"f.elements.count.value = {count!r};"
-       f"f.elements.wait.value = {wait!r};"
-       "document.querySelector('#diag-error').hidden = true;"
-       "document.querySelector('#diag-run').click()")
-  # A refusal is the server's (#diag-error) or, where a typed field
-  # held the run back, the field's.
-  b.wait("!document.querySelector('#diag-error').hidden || "
-         "!!document.querySelector('#diag-form [aria-invalid=true]') || "
-         "!document.querySelector('#diag-stop').hidden || "
-         "document.querySelector('#diag-state').textContent !== ''",
-         f"an answer to {tool} {target}")
-  b.pump(0.2)
-  said = b.js(REFUSAL % "#diag-form")
-  if said:
-    _forget(b, "/network/diagnostics/run")
-  return said
-
-def _diag_done(b, what, seconds=40):
-  """Wait for the run to end; (its state line, what it printed)."""
-  b.wait("document.querySelector('#diag-stop').hidden && "
-         "!document.querySelector('#diag-run').disabled && "
-         "document.querySelector('#diag-state').textContent !== 'running'",
-         f"{what} to end", seconds)
-  return (b.js("document.querySelector('#diag-state').textContent"),
-          b.js("document.querySelector('#diag-output').textContent"))
-
-def diagnostics_checks(b, c, url, shots, box):
-  """Network, Diagnostics: a ping and a lookup run from the box with
-  what they print arriving on the page, everything that is not a target
-  or a number refused, one run at a time, and the neighbour table."""
-  path = "/network/diagnostics"
-  b.goto(url + path)
-  b.wait("document.documentElement.dataset.diagnosticsReady === 'true'",
-         "the Diagnostics page to wire itself up")
-  rows = _rows(b, "neighbour")
-  c.that("10.9.0.2" in rows and "lan0" in rows["10.9.0.2"] and
-         "lan" in rows["10.9.0.2"] and re.search(
-             r"([0-9a-f]{2}:){5}[0-9a-f]{2}", rows["10.9.0.2"]),
-         f"the neighbour table has the LAN's host with its MAC, port and "
-         f"zone ({rows.get('10.9.0.2')!r})")
-  if box:
-    _, cli = _box(box, "ip", "neigh", "show", "dev", "lan0")
-    c.that("10.9.0.2" in cli, "and it is what ip neigh says on the box")
-  c.that(b.js("!document.querySelector('#diag-neighbours [data-post]') && "
-              "!document.querySelector('#diag-neighbours button')"),
-         "the neighbour table is read and has no control")
-
-  # ---- what is not a target or a number is refused, and nothing runs
-  for target, why in (("-c 100000 10.9.0.2", "is not a target"),
-                      ("10.9.0.2; id", "is not a target"),
-                      ("$(reboot)", "is not a target"),
-                      ("10.9.0.2 -f", "is not a target"),
-                      ("--help", "is not a target"),
-                      ("", "which target")):
-    said = _diag_run(b, "ping", target)
-    c.that(why in said,
-           f"the target {target!r} is refused in the form ({said[:70]!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "500", "2")
-  c.that("count: 500 is not from 1 to 10" in said,
-         f"a count past the cap is refused ({said!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "60")
-  c.that("wait: 60 is not from 1 to 5" in said,
-         f"a wait past the cap is refused ({said!r})")
-  b.shot(shots / "diagnostics-refused.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "sh", "target": "10.9.0.2"})
-  c.that(got[0] == 400 and "is not something this page runs" in got[1],
-         f"a tool that is not one of the three is refused by the server "
-         f"({got[1][:80]})")
-  c.that(b.js("document.querySelector('#diag-output').hidden"),
-         "nothing ran for any of them")
-
-  # ---- a ping, run on the box, printed as it arrives
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "1")
-  c.that(said == "", f"a ping of the LAN's host is taken ({said!r})")
-  words = b.js("document.querySelector('#diag-words').textContent")
-  c.that(words == "$ ping -n -c 2 -W 1 -w 3 -- 10.9.0.2",
-         f"the page says what is run, as an argument list ({words!r})")
-  # While it runs: another run is refused, for the box and for the user.
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2"})
-  c.that(got[0] == 429 and '"ok":false' in got[1],
-         f"a second run while one is going is refused ({got[1][:90]})")
-  state, out = _diag_done(b, "the ping")
-  c.that(state == "finished" and "2 packets transmitted, 2 received" in out
-         and "bytes from 10.9.0.2" in out,
-         f"the ping's own output is on the page ({state!r}, "
-         f"{out[-120:]!r})")
-  c.that(b.js("document.querySelector('#diag-output').children.length") ==
-         0, "what it printed is text, with no markup in it")
-  b.shot(shots / "diagnostics-ping-1440.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2", "count": "1"})
-  c.that(got[0] == 429 and "one run every 3 seconds" in got[1],
-         f"and so is one straight after it ({got[1][:90]})")
-  b.pump(3.2)
-  # ---- an address nobody answers: the run ends by itself, and says so
-  said = _diag_run(b, "ping", "10.9.0.199", "1", "1")
-  c.that(said == "", f"a ping of a silent address is taken ({said!r})")
-  state, out = _diag_done(b, "the unanswered ping")
-  c.that(state.startswith("failed") and "0 received" in out,
-         f"a ping nobody answers ends by itself and is a failure, in "
-         f"ping's words ({state!r})")
-  b.pump(3.2)
-  # ---- a lookup, by the box's own resolver
-  said = _diag_run(b, "lookup", "localhost")
-  c.that(said == "", f"a lookup is taken ({said!r})")
-  c.that(b.js("Array.from(document.querySelectorAll('#diag-form "
-              "[data-diag-numbers]')).every(e => e.hidden)"),
-         "a lookup has no probes and no wait to set")
-  state, out = _diag_done(b, "the lookup")
-  c.that(state == "finished" and ("127.0.0.1" in out or "::1" in out),
-         f"the lookup answers with the box's own resolver ({out[:80]!r})")
-  b.pump(3.2)
-  if b.js("document.querySelector('#diag-form [name=tool] "
-          "option[value=traceroute]').disabled"):
-    c.has(b, "#diag-no-trace",
-          "a box with no traceroute says so, and offers none")
-    got = _post(b, "/network/diagnostics/run",
-                {"tool": "traceroute", "target": "10.9.0.2"})
-    c.that(got[0] == 400 and "neither traceroute nor tracepath" in got[1],
-           f"and the server says the same ({got[1][:90]})")
-  else:
-    said = _diag_run(b, "traceroute", "10.9.0.2", "", "1")
-    c.that(said == "", f"a traceroute is taken ({said!r})")
-    state, out = _diag_done(b, "the traceroute", 60)
-    c.that("10.9.0.2" in out, f"it reaches the LAN's host ({state!r})")
-    b.pump(3.2)
-  b.goto(url + "/policy/changes")
-  c.that(b.js("document.body.textContent.includes("
-              "'ping -n -c 2 -W 1 -w 3 -- 10.9.0.2')"),
-         "the change log says who ran what")
-  for theme in ("dark", "light"):
-    _set_pref(b, url, "theme", theme)
-    for w, h in (DESKTOP, PHONE):
-      b.size(w, h)
-      b.goto(url + path)
-      b.wait("document.documentElement.dataset.diagnosticsReady === "
-             "'true'", "the page")
-      said = _diag_run(b, "lookup", "localhost")
-      _diag_done(b, "a lookup")
-      b.pump(0.3)
-      where = f"diagnostics, {theme} at {w}px"
-      c.that(said == "", f"{where}: a run starts ({said!r})")
-      for problem in b.js(LAYOUT_AUDIT):
-        c.that(False, f"{where}: {problem}")
-      c.that(b.js("document.documentElement.scrollWidth <= "
-                  "window.innerWidth + 1"),
-             f"{where}: the page does not scroll sideways")
-      _legible(b, c, where, ".c-toolbar, .c-content", 10)
-      b.shot(shots / f"diagnostics-{theme}-{w}.png")
-      c.no_errors(b, where)
-      b.pump(3.0)
-  b.size(*DESKTOP)
-  _set_pref(b, url, "theme", "dark")
-  _set_pref(b, url, "density", "compact")
-  b.goto(url + path)
-  b.pump(0.4)
-  for problem in b.js(LAYOUT_AUDIT):
-    c.that(False, f"diagnostics, compact: {problem}")
-  b.shot(shots / "diagnostics-dark-compact-1440.png")
-  _set_pref(b, url, "density", "comfortable")
-  c.no_errors(b, "diagnostics")
-
-def diagnostics_viewer_checks(c, args, url, user, password):
-  """A viewer reads the neighbour table and runs nothing."""
-  v = Browser(args.chromium)
-  try:
-    v.size(*DESKTOP)
-    _login_as(v, url, user, password)
-    v.goto(url + "/network/diagnostics")
-    v.wait("!!document.querySelector('#diag-neighbours')", "the page")
-    c.that(v.js("!document.querySelector('#diag-form') && "
-                "!document.querySelector('#diag-run') && "
-                "!!document.querySelector('#diag-not-yours') && "
-                "!!document.querySelector('tr[data-neighbour]')"),
-           "a viewer sees the neighbours, no form, and why")
-    got = _post(v, "/network/diagnostics/run",
-                {"tool": "ping", "target": "10.9.0.2"})
-    c.that(got[0] == 403 and '"ok":false' in got[1],
-           f"the server refuses a viewer's run ({got[1][:80]})")
-    job = v.js("fetch('/network/diagnostics/job?id=x&from=0', "
-               "{credentials: 'same-origin'}).then(r => r.status)")
-    c.that(job == 403, f"and a viewer reads no run ({job})")
-    got = _post(v, "/network/diagnostics/stop", {"id": "x"})
-    c.that(got[0] == 403, "and stops none")
-    v.shot(args.shots / "diagnostics-viewer-1440.png")
-    v.pump(0.3)
-    v.errors.clear()
-  finally:
-    v.close()
-
 def _forward_sheet(b, opener):
   """Open the forward sheet from `opener` (a selector)."""
   b.js(f"document.querySelector({opener!r}).click()")
@@ -7389,16 +7994,8 @@ def run_catchup(c, args, url, password, only):
       logging_checks(b, c, url, args.shots)
       print("routes and backup: applied, backed up, put back")
       routes_and_backup_checks(b, c, url, args.shots, args.box)
-    if "diagnostics" in only:
-      print("diagnostics: ping, lookup, neighbours")
-      diagnostics_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
-  if "diagnostics" in only and args.viewer_user:
-    print("diagnostics: a viewer")
-    diagnostics_viewer_checks(
-        c, args, url, args.viewer_user,
-        pathlib.Path(args.viewer_password_file).read_text().strip())
   if "services" in only:
     for user, secret in ((args.policy_user, args.policy_password_file),
                          (args.viewer_user, args.viewer_password_file)):
@@ -7413,6 +8010,27 @@ def run_catchup(c, args, url, password, only):
         print(f"conntrack and the rest: as {user}")
         catchup_lesser_checks(c, args, url, user, pathlib.Path(
             secret).read_text().strip())
+
+def run_policy_files(c, args, url, password, only):
+  """`--only paste,policydir`: FWL pasted in the builder, and a policy in
+  several files, as the policy account."""
+  user, secret = _policy_account(args, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, user, secret)
+    if "paste" in only:
+      print("paste: FWL typed and pasted into the builder")
+      paste_checks(b, c, url, args.shots)
+    if "policydir" in only:
+      print("policydir: split, file tabs, a zone file, review per file")
+      policy_dir_checks(b, c, url, args.shots, args.box)
+  finally:
+    b.close()
+  if "paste" in only and args.viewer_user:
+    print("paste: a viewer")
+    paste_viewer_checks(c, args, url, pathlib.Path(
+        args.viewer_password_file).read_text().strip())
 
 # What `--only polish` opens on a page before it measures: a path, and
 # the control that opens a sheet or a dialog there ("" for the page as
@@ -8131,6 +8749,238 @@ def run_widgets(c, args, url, password):
     finally:
       b.close()
 
+# ---- SSH: My account, SSH keys and Settings, SSH ---------------------------
+
+SSH_OPERATOR = "ssh-op"
+SSH_VIEWER = "ssh-view"
+
+def _ssh_keys(where):
+  """Public and private test keys, made with ssh-keygen in `where`."""
+  where.mkdir(parents=True, exist_ok=True)
+  out = {}
+  for name, kind in (("ed", ["-t", "ed25519"]),
+                     ("ec", ["-t", "ecdsa", "-b", "256"]),
+                     ("rsa", ["-t", "rsa", "-b", "3072"]),
+                     ("weak", ["-t", "rsa", "-b", "2048"])):
+    path = where / f"e2e_{name}"
+    if not path.exists():
+      subprocess.run(["ssh-keygen", "-q", "-N", "", "-C", f"e2e-{name}@test",
+                      "-f", str(path)] + kind, check=True)
+    out[name] = path.with_suffix(".pub").read_text().strip()
+    out[name + "_path"] = str(path.with_suffix(".pub"))
+    out[name + "_private"] = str(path)
+  return out
+
+def _ssh_store(box):
+  """The box's key store, as f-confd keeps it."""
+  rc, out = _box(box, "cat", "/etc/f/ssh/keys.json")
+  return json.loads(out) if rc == 0 else {"users": {}, "root": []}
+
+def _ssh_fill(b, selector, text):
+  b.js(f"var t = document.querySelector({selector!r}); t.value = "
+       f"{text!r}; t.dispatchEvent(new Event('input', {{bubbles: true}}));"
+       "t.dispatchEvent(new Event('blur'));")
+
+def _ssh_prepare(box, keys, password):
+  """An operator and a viewer beside --user, no key kept, and host keys
+  for the box to show (public halves only)."""
+  for user, role in ((SSH_OPERATOR, "operator"), (SSH_VIEWER, "viewer")):
+    subprocess.run(["docker", "exec", "-i", box, "einheit-f", "set", "ui",
+                    "user", user, "role", role], input=password + "\n",
+                   capture_output=True, text=True, check=True, timeout=120)
+  _box(box, "rm", "-f", "/etc/f/ssh/keys.json")
+  _box(box, "mkdir", "-p", "/etc/ssh")
+  for name, kind in (("ed", "ed25519"), ("ec", "ecdsa")):
+    subprocess.run(["docker", "cp", keys[name + "_path"],
+                    f"{box}:/etc/ssh/ssh_host_{kind}_key.pub"], check=True)
+
+def _ssh_look(b, c, url, shots, who, anchor):
+  """Settings at #anchor, both themes, 1440 and 390 px."""
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      b.wait("document.readyState === 'complete'", "the page")
+      b.js(f"document.getElementById({anchor!r}).scrollIntoView()")
+      b.pump(0.3)
+      problems = b.js(LAYOUT_AUDIT)
+      c.that(not problems, f"ssh {who} {anchor} {size} {theme}: the layout "
+             f"holds ({problems[:3]})")
+      b.shot(shots / f"ssh-{who}-{anchor}-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def run_ssh(c, args, url, password):
+  """`--only ssh`: My account, SSH keys for an admin, an operator and a
+  viewer; Settings, SSH; everybody's keys and root's list; a private
+  key, options and a short RSA key refused where they are pasted and
+  never sent; screenshots in both themes at 1440 and 390 px."""
+  if not args.box:
+    c.that(False, "--only ssh needs --box, the dev box's container")
+    return
+  shots = args.shots
+  keys = _ssh_keys(pathlib.Path(args.ssh_keys or shots / "ssh-keys"))
+  _ssh_prepare(args.box, keys, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    print(f"ssh: {args.user}, an admin")
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh", "#ssh-service",
+                "#ssh-form", "#ssh-zones", "#ssh-host-keys", "#ssh-everyone",
+                "#ssh-root"):
+      c.has(b, sel, f"admin: {sel} is on Settings")
+    c.that("SHA256:" in b.js(
+        "document.querySelector('#ssh-host-key-list').textContent"),
+        "the host keys' fingerprints are shown")
+    c.that(b.js("document.querySelector('#ssh-key-text').dataset.w")
+           == "ssh-pubkey", "the key is a typed field, ssh-pubkey")
+
+    # Refused where it is pasted, and nothing is sent.
+    for what, text, words in (
+        ("a private key",
+         pathlib.Path(keys["ed_private"]).read_text(), "private key"),
+        ("options", 'command="/bin/sh" ' + keys["ed"], "Options before"),
+        ("a 2048-bit RSA key", keys["weak"], "2048 bits")):
+      _ssh_fill(b, "#ssh-key-text", text)
+      b.js("document.querySelector('#ssh-key-add').click()")
+      time.sleep(0.4)
+      c.that(b.js("document.querySelector('#ssh-key-text')"
+                  ".getAttribute('aria-invalid')") == "true",
+             f"{what} is refused where it is pasted")
+      said = b.js("(function () { var t = document.querySelector("
+                  "'#ssh-key-text'); var id = t.getAttribute("
+                  "'aria-describedby'); var e = id && document."
+                  "getElementById(id); return e ? e.textContent : ''; })()")
+      c.that(words in said, f"{what}: it says why ({said!r})")
+      c.that(not _ssh_store(args.box)["users"], f"{what}: nothing was kept")
+    _ssh_fill(b, "#ssh-key-text", "")
+
+    # A private key chosen as a file is never read into the page.
+    b.set_files("#ssh-key-file", [keys["ed_private"]])
+    b.wait("!document.querySelector('#ssh-key-said').hidden",
+           "the page to say what the file was")
+    c.that("private key" in b.js(
+        "document.querySelector('#ssh-key-said').textContent"),
+        "a private key file is named as one")
+    c.that(b.js("document.querySelector('#ssh-key-text').value") == "",
+           "and its text is not in the field")
+
+    # The admin's own key, from its .pub file.
+    b.set_files("#ssh-key-file", [keys["ed_path"]])
+    b.wait("document.querySelector('#ssh-key-text').value !== ''",
+           "the key file to be read into the field")
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("location.hash === '#ssh-keys' && "
+           "location.search.startsWith('?ssh=') && "
+           "document.readyState === 'complete' && "
+           "!!document.querySelector('#ssh-my-keys')", "the key to be listed")
+    store = _ssh_store(args.box)
+    mine = store["users"].get(args.user, [])
+    c.that(len(mine) == 1 and mine[0]["added_by"] == args.user and
+           mine[0]["comment"] == "e2e-ed@test",
+           f"the key is kept, with who added it ({mine})")
+    fp = mine[0]["fingerprint"] if mine else ""
+    c.that(b.js(f"!!document.querySelector('[data-ssh-key=\"{fp}\"]')"),
+           "and listed under My account with its fingerprint")
+
+    # root's break-glass list.
+    _ssh_fill(b, "#ssh-root-text", keys["ec"])
+    b.js("document.querySelector('#ssh-root-add').click()")
+    b.wait("!!document.querySelector('#ssh-root-keys')",
+           "root's key to be listed")
+    c.that(len(_ssh_store(args.box)["root"]) == 1,
+           "root's break-glass key is kept apart")
+    c.no_errors(b, "ssh as an admin")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_OPERATOR}, an operator")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_OPERATOR, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh-service",
+                "#ssh-host-keys"):
+      c.has(b, sel, f"operator: {sel} is on Settings")
+    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"operator: no {sel}")
+    _ssh_fill(b, "#ssh-key-text", keys["rsa"])
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("!!document.querySelector('#ssh-my-keys')", "the key listed")
+    op = _ssh_store(args.box)["users"].get(SSH_OPERATOR, [])
+    c.that(len(op) == 1 and op[0]["bits"] == 3072,
+           f"an operator adds their own key ({op})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "who": args.user, "keys": keys["rsa"]})
+    c.that(got[0] == 403, f"but not an admin's ({got})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "delete", "who": args.user, "fingerprint": fp})
+    c.that(got[0] == 403, f"nor takes an admin's away ({got})")
+    got = _post(b, "/settings/ssh", {"port": "2222"})
+    c.that(got[0] == 403, f"nor changes the server ({got})")
+    _ssh_look(b, c, url, shots, "operator", "my-account")
+    c.no_errors(b, "ssh as an operator")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_VIEWER}, a viewer")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_VIEWER, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh", "#ssh-key-form"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"viewer: no {sel}")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "keys": keys["ec"]})
+    c.that(got[0] == 403, f"a viewer adds no key ({got})")
+    c.no_errors(b, "ssh as a viewer")
+  finally:
+    b.close()
+
+  print("ssh: an admin takes a key away, and stages the server")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    b.goto(url + "/settings")
+    c.has(b, f"#ssh-everyone [data-ssh-user=\"{SSH_OPERATOR}\"]",
+          "the operator's key is under everybody's")
+    b.js(f"document.querySelector('#ssh-everyone [data-ssh-user="
+         f"\"{SSH_OPERATOR}\"] button[data-post]').click()")
+    _dialog(b, c, "take the operator's key away",
+            shots / "ssh-remove-ask")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete'", "the page")
+    b.pump(1.0)
+    c.that(not _ssh_store(args.box)["users"].get(SSH_OPERATOR),
+           "the operator's key is gone")
+    _ssh_look(b, c, url, shots, "admin", "my-account")
+    _ssh_look(b, c, url, shots, "admin", "ssh")
+    # Handing sshd to f is a change of the admin's network candidate,
+    # reviewed and applied from Network, Change: here only staged.
+    b.goto(url + "/settings")
+    b.js("document.querySelector('#ssh-stage').click()")
+    b.wait("location.pathname === '/network/review' && "
+           "document.readyState === 'complete'", "the network review")
+    c.that("ssh:" in b.js("document.body.textContent"),
+           "the review shows the ssh: section")
+    b.shot(shots / "ssh-staged-review.png")
+    got = _post(b, "/network/discard", {})
+    c.that(got[0] == 200, f"the candidate is discarded again ({got})")
+    c.no_errors(b, "ssh as an admin, again")
+  finally:
+    b.close()
+  for user in (SSH_OPERATOR, SSH_VIEWER):
+    _box(args.box, "einheit-f", "no", "ui", "user", user)
+  _box(args.box, "rm", "-f", "/etc/f/ssh/keys.json")
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -8176,8 +9026,9 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, numbers, as --user, who is "
-                       "an admin")
+                       "services, tools (or diagnostics), terminal, numbers, "
+                       "updates, ssh, paste, policydir, backups, history, "
+                       "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -8194,6 +9045,9 @@ def main():
                   help="for --only widgets: einheit-ui's "
                        "tests/widget_vectors.json (default: the tree this "
                        "build used)")
+  ap.add_argument("--ssh-keys", default="",
+                  help="for --only ssh: where the run makes its test keys "
+                       "(default: <shots>/ssh-keys)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -8252,9 +9106,15 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
-    if only & {"reject", "gateway", "conntrack", "forwards", "services",
-               "diagnostics"}:
+    if only & {"reject", "gateway", "conntrack", "forwards", "services"}:
       run_catchup(c, args, url, password, only)
+    if "terminal" in only:
+      import e2e_terminal  # pylint: disable=import-outside-toplevel
+      e2e_terminal.run_all(c, args, url, password, sys.modules[__name__])
+    # Diagnostics' checks are the tools' (tests/ui/e2e_tools.py).
+    if only & {"tools", "diagnostics"}:
+      import e2e_tools  # pylint: disable=import-outside-toplevel
+      e2e_tools.run(c, args, url, password, sys.modules[__name__])
     if "scale" in only:
       run_scale(c, args, password)
     if "polish" in only:
@@ -8263,8 +9123,18 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
+    if "backups" in only:
+      run_backups(c, args, url, password)
+    if "settings-look" in only:
+      run_settings_look(c, args, url, password)
+    if "history" in only:
+      run_history(c, args, url, password)
     if "numbers" in only:
       run_numbers(c, args, url, password)
+    if only & {"paste", "policydir"}:
+      run_policy_files(c, args, url, password, only)
+    if "ssh" in only:
+      run_ssh(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)
