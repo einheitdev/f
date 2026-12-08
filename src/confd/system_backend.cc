@@ -708,12 +708,14 @@ auto SystemBackend::AppliedText() const
     while (!d.empty() && (d.back() == '\n' || d.back() == '\r')) {
       d.pop_back();
     }
-    if (auto text = LoadSnapshot(d); text) return text;
+    auto text = LoadSnapshot(d);
+    if (text) return text;
   }
   // Never applied by this daemon: the configuration it found on the
   // box (the baseline), and failing that the file.
   if (!baseline_digest_.empty()) {
-    if (auto text = LoadSnapshot(baseline_digest_); text) return text;
+    auto text = LoadSnapshot(baseline_digest_);
+    if (text) return text;
   }
   return ReadWholeFile(opts_.config_path);
 }
