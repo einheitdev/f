@@ -3569,8 +3569,9 @@ FEATURE_BOXES = {
         # addressing a port, VLANs, and the hints for both.
         "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
                 "Interfaces", "Zones", "Change"],
-        "no_nav": [],
-        "gone": [],
+        # A host serves no DHCP: the page goes with the feature.
+        "no_nav": ["DHCP"],
+        "gone": ["/network/dhcp"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
                    "/network/review"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
