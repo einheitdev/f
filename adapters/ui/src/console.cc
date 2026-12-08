@@ -703,7 +703,9 @@ auto Console::PolicySync(std::string* text) const -> std::string {
     *text = "policy source not recorded in the bundle";
     return "";
   }
-  const auto name = Str(src, "name");
+  // A policy directory is named as one: `policy/`.
+  const auto name = Str(src, "name") +
+                    (Str(src, "form") == "directory" ? "/" : "");
   const auto sha = Str(src, "sha256");
   if (!source_.readable) {
     *text = std::format("policy {} {} loaded", name, Short(sha));
@@ -1537,13 +1539,18 @@ auto Console::CodeAround(const std::string& zone, int line,
                               file.empty() ? name : file,
                               Short(source_.sha256));
     if (!file.empty()) {
-      // A policy directory's file: its own line numbers.
+      // A policy directory's file: its own line numbers, and none of
+      // the file before or after it.
+      json mine = json::array();
       for (auto& l : out["lines"]) {
         const auto [in_file, n] =
             ::f::policy::Assembled{"", source_.segments}.Locate(
                 static_cast<int>(l["no"].get<int>()));
-        l["no"] = in_file == file ? n : 0;
+        if (in_file != file) continue;
+        l["no"] = n;
+        mine.push_back(l);
       }
+      out["lines"] = std::move(mine);
     }
     return out;
   }

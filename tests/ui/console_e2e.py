@@ -6055,6 +6055,148 @@ def paste_viewer_checks(c, args, url, password):
   finally:
     v.close()
 
+# ---- a policy in several files ---------------------------------------------
+
+def _tabs(b):
+  return b.js("Array.from(document.querySelectorAll('#file-tabs .c-tab"
+              "[data-kind=policy]')).map(t => t.dataset.file)")
+
+def _confirm_change(b, c, url, what):
+  """Review the candidate, apply it for 5 minutes and confirm it."""
+  change = _apply(b, c, url, 5)
+  got = _post(b, "/policy/confirm", {})
+  c.that(got[0] == 200, f"{what}: confirmed ({got[1][:120]})")
+  return change
+
+def policy_dir_checks(b, c, url, shots, box):
+  """The policy split into main.fw and a file per zone through review
+  and confirm; the Editor's tabs; a builder rule in its zone's file;
+  the review's diff file by file; the drop inspector's file and line;
+  and joined back at the end, so the box is as it was."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    # ---- split, through review and confirm
+    b.goto(url + "/policy/editor")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor")
+    c.that(_tabs(b) == ["rules.fw"], f"one file to start with ({_tabs(b)})")
+    b.js("document.querySelector('#ed-split').click()")
+    _dialog(b, c, "split the policy")
+    _dialog_press(b)
+    b.wait("document.querySelectorAll('#file-tabs .c-tab[data-kind=policy]')"
+           ".length > 1", "the editor with a tab per file", seconds=20)
+    tabs = _tabs(b)
+    c.that(tabs == ["main.fw", "zones/wan.fw", "zones/lan.fw",
+                    "zones/guests.fw"],
+           f"a tab for main.fw and one per zone, in their order ({tabs})")
+    b.goto(url + "/policy/review")
+    c.has(b, "#diff-reshaped", "the review says the form changes and "
+                               "the text does not")
+    c.that(b.js("document.querySelector('#diff-reshaped').textContent")
+           .find("zones/lan.fw") >= 0, "and names the files")
+    _confirm_change(b, c, url, "the split")
+    rc, ls = _box(box, "sh", "-c", "ls /etc/f/policy /etc/f/policy/zones; "
+                  "test -e /etc/f/rules.fw && echo RULES || echo NORULES")
+    c.that(rc == 0 and "main.fw" in ls and "lan.fw" in ls and
+           "NORULES" in ls, f"fd wrote the directory and took the file "
+           f"away ({ls.split()})")
+    rc, st = _box(box, "fctl", "status")
+    c.that('"policy_form":"directory"' in st.replace(" ", ""),
+           "fd's source is the directory")
+    # ---- the editor, file by file
+    b.goto(url + "/policy/editor?file=zones/lan.fw")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor on a zone's file")
+    c.that(b.js("window.fwlEditor.current()") == "zones/lan.fw",
+           "?file= opens that file's tab")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.5)
+      b.shot(shots / f"editor-tabs-{w}.png")
+    b.size(*DESKTOP)
+    # A problem in one file is said in that file.
+    b.js("window.fwlEditor.open('zones/wan.fw')")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('count wan_total', 'count wan_total\\n"
+         "drop if pkt.dst_prot == 9'))")
+    b.js("document.querySelector('#ed-check').click()")
+    b.wait("Array.from(document.querySelectorAll('#diagnostics li'))"
+           ".some(l => l.dataset.file === 'zones/wan.fw')",
+           "the problem, in its file", seconds=20)
+    first = b.js("document.querySelector('#diagnostics li span')"
+                 ".textContent")
+    c.that(first.startswith("zones/wan.fw:3:"),
+           f"named by its file and the line in it ({first!r})")
+    c.has(b, "#fwl-editor .cm-lintRange-error",
+          "and marked on the open file")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('\\ndrop if pkt.dst_prot == 9', ''))")
+    # ---- the builder writes into the zone's file
+    b.goto(url + "/policy/rules?zone=lan")
+    href = b.js("document.querySelector('.c-seg a[href*=\"editor\"]')"
+                ".getAttribute('href')")
+    c.that(href == "/policy/editor?file=zones/lan.fw",
+           f"the Rules page's Editor opens zone lan's file ({href})")
+    rule = _add_rule(b, c, url, "lan", 9481, "e2e: a zone file")
+    b.goto(url + "/policy/review")
+    states = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
+                  "'#diff-files .c-diff-file')).map(d => [d.dataset.file, "
+                  "d.dataset.state]))")
+    c.that(states == {"zones/lan.fw": "changed"},
+           f"the review's diff is one file: zones/lan.fw ({states})")
+    c.that(b.js("document.querySelector('#diff-unchanged').textContent")
+           .find("main.fw") >= 0, "the others are named unchanged")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + "/policy/review")
+      b.pump(0.4)
+      b.shot(shots / f"diff-per-file-{w}.png")
+    b.size(*DESKTOP)
+    rc, wan_before = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    _confirm_change(b, c, url, "the builder's rule")
+    rc, lan = _box(box, "cat", "/etc/f/policy/zones/lan.fw")
+    rc, wan = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    c.that(rule in lan and wan == wan_before,
+           "fd wrote zones/lan.fw, and zones/wan.fw is as it was")
+    # ---- the drop inspector names the file and the line
+    seen = None
+    for _ in range(30):
+      b.goto(url + "/traffic/drops")
+      rows = b.js("Array.from(document.querySelectorAll('[data-row]'))"
+                  ".map(r => r.dataset.row)")
+      for seq in rows[:20]:
+        page = b.js("fetch('/traffic/drops/inspect?id=" + str(seq) + "', "
+                    "{credentials: 'same-origin'}).then(r => r.text())")
+        if "zones/" in page:
+          seen = page
+          break
+      if seen:
+        break
+      b.pump(2)
+    c.that(seen is not None and re.search(r"line \d+ of zones/\w+\.fw",
+                                          seen or "") is not None,
+           "the drop inspector names the deciding rule's file and line")
+    if seen:
+      b.goto(url + "/traffic/drops")
+      b.js("document.querySelector('[data-row]').click()")
+      b.pump(1.0)
+      b.shot(shots / "drop-inspector-file-line-1440.png")
+    c.no_errors(b, "policy directory")
+  finally:
+    b.size(*DESKTOP)
+    # Back to one file, as the box was.
+    _post(b, "/policy/discard", {})
+    rc, st = _box(box, "fctl", "status")
+    if '"policy_form":"directory"' in st.replace(" ", ""):
+      got = _post(b, "/policy/join", {})
+      c.that(got[0] == 200, f"joined into one file again ({got[1][:100]})")
+      _confirm_change(b, c, url, "the join")
+      rc, ls = _box(box, "sh", "-c", "test -e /etc/f/rules.fw && echo "
+                    "RULES; test -e /etc/f/policy/main.fw && echo DIR")
+      c.that("RULES" in ls and "DIR" not in ls,
+             f"fd put rules.fw back and the directory away ({ls})")
+
 def _iface_form(b, url, iface):
   """Open a port's panel on Network, Interfaces."""
   b.goto(url + f"/network/interfaces?iface={iface}")
@@ -7569,8 +7711,8 @@ def run_catchup(c, args, url, password, only):
             secret).read_text().strip())
 
 def run_policy_files(c, args, url, password, only):
-  """`--only paste`: FWL pasted in the builder, as the policy
-  account."""
+  """`--only paste,policydir`: FWL pasted in the builder, and a policy in
+  several files, as the policy account."""
   user, secret = _policy_account(args, password)
   b = Browser(args.chromium)
   try:
@@ -7579,6 +7721,9 @@ def run_policy_files(c, args, url, password, only):
     if "paste" in only:
       print("paste: FWL typed and pasted into the builder")
       paste_checks(b, c, url, args.shots)
+    if "policydir" in only:
+      print("policydir: split, file tabs, a zone file, review per file")
+      policy_dir_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
   if "paste" in only and args.viewer_user:
@@ -8015,7 +8160,7 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
-    if only & {"paste"}:
+    if only & {"paste", "policydir"}:
       run_policy_files(c, args, url, password, only)
     if LEASE_DELAY:
       print("leases: the open page was told "
