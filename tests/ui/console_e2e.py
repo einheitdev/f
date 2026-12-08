@@ -698,6 +698,11 @@ PAGES = [
     ("/zones", "Zones", "#zones-table"),
     ("/network/interfaces", "Interfaces", "#if-table tr[data-row]"),
     ("/network/dhcp", "DHCP", "#dhcp-servers"),
+    ("/network/dns", "DNS", "#dns-forwarders"),
+    ("/network/ntp", "NTP", "#ntp-clock-facts"),
+    ("/network/routes", "Routes", "#routes-kernel"),
+    ("/network/logging", "Logging", "#logging-targets"),
+    ("/settings/backup", "Backup", "#backup-page"),
     ("/network/review", "Network change", ".c-steps"),
     ("/settings", "Settings", "#settings .c-set"),
 ]
@@ -4787,6 +4792,38 @@ FEATURE_BOXES = {
         "detail_gone": [],
         "profile": "appliance",
     },
+    "services-off": {
+        # DNS, NTP, log forwarding and port forwards turned off, each a
+        # page: every one of them goes, with its routes and its edits,
+        # and what has no switch of its own (routes, the backup) stays.
+        "nav": ["Rules", "Tables", "Interfaces", "DHCP", "Routes",
+                "Change", "Backup"],
+        "no_nav": ["DNS", "NTP", "Logging", "Forwards"],
+        "gone": ["/network/dns", "/network/ntp", "/network/ntp/clock",
+                 "/network/logging", "/policy/forwards"],
+        "served": ["/network/routes", "/network/dhcp", "/settings/backup",
+                   "/policy/rules"],
+        "refused": [("/network/edit", {"op": "dns", "zone": "lan",
+                                       "upstreams": "9.9.9.9"}),
+                    ("/network/edit", {"op": "dns_off", "zone": "lan"}),
+                    ("/network/edit", {"op": "dns_host", "name": "nas",
+                                       "address": "10.9.0.7"}),
+                    ("/network/edit", {"op": "dns_host_off",
+                                       "name": "nas"}),
+                    ("/network/edit", {"op": "ntp", "zone": "lan",
+                                       "upstreams": "pool.ntp.org"}),
+                    ("/network/edit", {"op": "ntp_off", "zone": "lan"}),
+                    ("/network/edit", {"op": "log_remote",
+                                       "host": "192.0.2.5"}),
+                    ("/network/edit", {"op": "log_remote_off",
+                                       "host": "192.0.2.5"}),
+                    ("/network/logging/test", {}),
+                    ("/policy/forwards/edit",
+                     {"op": "set", "zone": "wan", "proto": "tcp",
+                      "port": "80", "target": "10.9.0.20"})],
+        "detail_gone": [],
+        "profile": "appliance",
+    },
     "policy-edit-off": {
         "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
         "no_nav": ["Rules", "Forwards", "Editor", "Changes"],
@@ -5351,6 +5388,624 @@ def conntrack_checks(b, c, url, shots, box):
          f"({said[:120]!r}, {before} before)")
   c.no_errors(b, "connections")
 
+# ---- Network: DNS, NTP, Routes, Logging; Settings: Backup -------------
+
+def _sheet(b, opener, sheet):
+  """Open a service sheet from `opener` (a selector)."""
+  b.js(f"document.querySelector({opener!r}).click()")
+  b.wait(f"document.querySelector('#{sheet}').open", f"the sheet {sheet}")
+
+def _sheet_save(b, sheet, fields):
+  """Fill a service sheet and press Save; the sheet's refusal, or ''
+  when the page went on."""
+  for name, value in fields.items():
+    if isinstance(value, bool):
+      b.js(f"document.querySelector('#{sheet} [name={name}]').checked = "
+           f"{'true' if value else 'false'}")
+    else:
+      b.js(f"document.querySelector('#{sheet} [name={name}]').value = "
+           f"{value!r}")
+  b.js(f"document.querySelector('#{sheet} [data-save]').click()")
+  b.pump(0.8)
+  if not b.js(f"!!document.querySelector('#{sheet}') && "
+              f"document.querySelector('#{sheet}').open"):
+    return ""
+  said = b.js("(function () { var e = document.querySelector("
+              f"'#{sheet} [data-error]');"
+              " return e && !e.hidden ? e.textContent : ''; })()")
+  if said:
+    _forget(b, "/network/edit")
+  return said
+
+def _rows(b, attr):
+  """Rows that carry data-<attr>, as {its value: the row's text}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      f"'tr[data-{attr}]')).map(r => [r.getAttribute('data-{attr}'), "
+      "r.textContent.replace(/\\s+/g, ' ').trim()]))")
+
+def _service_page(b, url, path):
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.servicesReady === 'true'",
+         f"{path} to wire itself up")
+
+def _service_looks(b, c, url, shots, path, slug, sheet_opener, sheet):
+  """A service page and its sheet in both themes at 1440 and 390 px,
+  and compact: nothing overlaps or is cut, every text can be read."""
+  try:
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        _service_page(b, url, path)
+        b.pump(0.4)
+        where = f"{slug}, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, .c-content", 8)
+        b.shot(shots / f"{slug}-{theme}-{w}.png")
+        if sheet:
+          _sheet(b, sheet_opener, sheet)
+          b.pump(0.3)
+          _legible(b, c, f"{where}, the sheet", f"#{sheet}", 4)
+          lost = b.js(
+              f"Array.from(document.querySelectorAll('#{sheet} input, "
+              f"#{sheet} select, #{sheet} button:not(.c-info)'))"
+              ".filter(e => e.checkVisibility()).filter(e => { const r = "
+              "e.getBoundingClientRect(); return r.left < -1 || "
+              "r.right > innerWidth + 1 || "
+              "(e.type !== 'checkbox' && r.height < 20); })"
+              ".map(e => e.name || e.id || e.textContent.trim())")
+          c.that(not lost, f"{where}: every field and button of the "
+                           f"sheet is inside the window ({lost})")
+          b.shot(shots / f"{slug}-sheet-{theme}-{w}.png")
+          b.js(f"document.querySelector('#{sheet} [data-sheet-close]')"
+               ".click()")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "compact")
+    _service_page(b, url, path)
+    b.pump(0.4)
+    for problem in b.js(LAYOUT_AUDIT):
+      c.that(False, f"{slug}, compact: {problem}")
+    b.shot(shots / f"{slug}-dark-compact-1440.png")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def _review_lists(b, c, url, what, cli):
+  """Network, Change lists the edit with its CLI verb, and the
+  validator takes the candidate."""
+  b.goto(url + "/network/review")
+  edits = b.js("(document.querySelector('#net-edits') || {}).textContent "
+               "|| ''")
+  c.that(what in edits and cli in edits,
+         f"the review lists {what!r} with {cli!r} ({edits[:240]!r})")
+  return edits
+
+def dns_checks(b, c, url, shots):
+  """Network, DNS: a forwarder and a host record, in their sheets, as
+  edits of the system candidate. Nothing is applied; no candidate is
+  left."""
+  path = "/network/dns"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    c.that("No zone is answered" in b.js(
+        "document.querySelector('#dns-forwarders').textContent"),
+           "a box that forwards for no zone says so")
+    # ---- a forwarder: refused where it is wrong, then taken
+    _sheet(b, "#dns-forwarder-new", "dns-forwarder-sheet")
+    said = _sheet_save(b, "dns-forwarder-sheet",
+                       {"zone": "lan", "upstreams": "dns.example"})
+    c.that("is not an address" in said,
+           f"a resolver that is a name is refused in the sheet ({said!r})")
+    b.shot(shots / "dns-forwarder-refused.png")
+    said = _sheet_save(b, "dns-forwarder-sheet",
+                       {"upstreams": "9.9.9.9, 1.1.1.1"})
+    c.that(said == "", f"a forwarder is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-forwarder=lan]')",
+           "the forwarder to be a row")
+    row = _rows(b, "forwarder").get("lan", "")
+    c.that("10.9.0.1" in row and "9.9.9.9, 1.1.1.1" in row and
+           "candidate" in row,
+           f"its row says where it answers, whom it asks and that it is "
+           f"the candidate's ({row!r})")
+    # ---- a host record
+    _sheet(b, "#dns-host-new", "dns-host-sheet")
+    said = _sheet_save(b, "dns-host-sheet",
+                       {"name": "nas lab", "address": "10.9.0.7"})
+    c.that("is not a name" in said,
+           f"a name with a space is refused ({said!r})")
+    said = _sheet_save(b, "dns-host-sheet",
+                       {"name": "nas.lab.example", "address": "the NAS"})
+    c.that("is not an IPv4 or IPv6 address" in said,
+           f"an address that is not one is refused ({said!r})")
+    said = _sheet_save(b, "dns-host-sheet", {"address": "10.9.0.7"})
+    c.that(said == "", f"a host record is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-host]')",
+           "the record to be a row")
+    c.that("nas.lab.example 10.9.0.7" in _rows(b, "host"),
+           "the record is listed with its address")
+    # Changed in the sheet: another name for the same address.
+    _sheet(b, "tr[data-host] [data-sheet-fill]", "dns-host-sheet")
+    c.that(b.js("document.querySelector('#dns-host-sheet [name=name]')"
+                ".value") == "nas.lab.example",
+           "the sheet opens with the record")
+    said = _sheet_save(b, "dns-host-sheet", {"name": "store.lab.example"})
+    c.that(said == "", f"a rename is taken ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('tr[data-host]')", "the page")
+    hosts = _rows(b, "host")
+    c.that(list(hosts) == ["store.lab.example 10.9.0.7"],
+           f"one record, under the new name ({list(hosts)})")
+    edits = _review_lists(b, c, url, "DNS forwarded for lan",
+                          "einheit-f set dns lan 9.9.9.9 1.1.1.1")
+    c.that("einheit-f set dns host store.lab.example 10.9.0.7" in edits,
+           "and the host record with its verb")
+    diff = b.js("document.querySelector('#net-diff').textContent")
+    c.that("dns_hosts:" in diff and "name: store.lab.example" in diff and
+           "upstream: [9.9.9.9, 1.1.1.1]" in diff,
+           "the diff is the lines the verbs write")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes the candidate")
+    _service_looks(b, c, url, shots, path, "dns", "#dns-host-new",
+                   "dns-host-sheet")
+    # ---- removed again, each after being told
+    _service_page(b, url, path)
+    b.js("document.querySelector('tr[data-host] [data-post]').click()")
+    facts = _dialog(b, c, "remove a host record")
+    c.that("candidate" in facts["effect"] and "asked upstream" in
+           facts["effect"], "removing a record says what follows")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-host]')", "the record to go")
+    _sheet(b, "tr[data-forwarder=lan] [data-sheet-fill]",
+           "dns-forwarder-sheet")
+    c.that(b.js("document.querySelector('#dns-forwarder-sheet "
+                "[name=zone]').disabled && document.querySelector("
+                "'#dns-forwarder-sheet [name=upstreams]').value") ==
+           "9.9.9.9 1.1.1.1",
+           "a forwarder's sheet opens with its zone fixed and its "
+           "resolvers")
+    b.js("document.querySelector('#dns-forwarder-sheet [data-if-exists]')"
+         ".click()")
+    _dialog(b, c, "remove a forwarder")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-forwarder]')",
+           "the forwarder to go")
+    c.no_errors(b, "dns")
+  finally:
+    _post(b, "/network/discard", {})
+
+def ntp_checks(b, c, url, shots, box):
+  """Network, NTP: the time service in its sheet, and the clock, which
+  is read. Nothing is applied."""
+  path = "/network/ntp"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    trust = b.js("document.querySelector('#ntp-clock-facts').dataset.trust")
+    words = b.js("document.querySelector('#ntp-clock-facts .c-word')"
+                 ".textContent")
+    c.that(trust in ("synchronised", "not-yet-synchronised",
+                     "no-time-source", "unknown") and words != "",
+           f"the page says what the clock is ({trust}: {words!r})")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "time")
+      flat = " ".join(cli.replace("│", " ").split())
+      c.that(trust.replace("-", " ") in flat.replace("-", " ") or
+             words in flat,
+             f"and it is what einheit-f show time says ({flat[:160]!r})")
+    c.that(b.js("!document.querySelector('#ntp-clock [data-post]') && "
+                "!document.querySelector('#ntp-clock input')"),
+           "the clock is read and has no control")
+    _sheet(b, "#ntp-new", "ntp-sheet")
+    said = _sheet_save(b, "ntp-sheet",
+                       {"zone": "lan", "upstreams": "pool.ntp.org; reboot"})
+    c.that("is not a time server" in said,
+           f"what is not a host name is refused in the sheet ({said!r})")
+    said = _sheet_save(b, "ntp-sheet",
+                       {"upstreams": "pool.ntp.org 192.0.2.123",
+                        "serve": True})
+    c.that(said == "", f"a time service is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-ntp=lan]')", "its row")
+    row = _rows(b, "ntp").get("lan", "")
+    c.that("pool.ntp.org, 192.0.2.123" in row and "yes, on 10.9.0.1" in row
+           and "candidate" in row,
+           f"its row says where the time comes from and that the zone is "
+           f"served ({row!r})")
+    _review_lists(b, c, url, "time on lan",
+                  "einheit-f set ntp lan serve pool.ntp.org 192.0.2.123")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes the candidate")
+    _service_looks(b, c, url, shots, path, "ntp",
+                   "tr[data-ntp=lan] [data-sheet-fill]", "ntp-sheet")
+    _service_page(b, url, path)
+    _sheet(b, "tr[data-ntp=lan] [data-sheet-fill]", "ntp-sheet")
+    c.that(b.js("document.querySelector('#ntp-sheet [name=serve]')"
+                ".checked"), "the sheet opens with Serve ticked")
+    said = _sheet_save(b, "ntp-sheet", {"serve": False})
+    c.that(said == "", f"serving is taken back ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('tr[data-ntp=lan]')", "the page")
+    c.that("yes, on" not in _rows(b, "ntp").get("lan", ""),
+           "the row no longer says the zone is served")
+    c.no_errors(b, "ntp")
+  finally:
+    _post(b, "/network/discard", {})
+
+def logging_checks(b, c, url, shots):
+  """Network, Logging: a collector in its sheet. Nothing is applied, so
+  there is nothing to test a line against, and the page says so."""
+  path = "/network/logging"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    c.that("The log stays on this box" in b.js(
+        "document.querySelector('#logging-targets').textContent"),
+           "a box that copies its log nowhere says what that means")
+    c.that(b.js("!document.querySelector('[data-log-test]')"),
+           "with no collector applied there is no test to send")
+    got = _post(b, "/network/logging/test", {})
+    c.that('"ok":false' in got[1] and "apply a collector first" in got[1],
+           f"and the server says the same ({got[1][:90]})")
+    _sheet(b, "#log-new", "log-sheet")
+    c.that(b.js("[document.querySelector('#log-sheet [name=port]').value, "
+                "document.querySelector('#log-sheet [name=protocol]')"
+                ".value]") == ["514", "udp"],
+           "a new collector starts at 514 over udp")
+    said = _sheet_save(b, "log-sheet", {"host": "log host"})
+    c.that("is not a collector" in said,
+           f"a host with a space is refused ({said!r})")
+    said = _sheet_save(b, "log-sheet", {"host": "192.0.2.5",
+                                        "port": "70000"})
+    c.that("is not from 1 to 65535" in said,
+           f"a port out of range is refused ({said!r})")
+    b.shot(shots / "logging-refused.png")
+    said = _sheet_save(b, "log-sheet", {"port": "6514", "protocol": "tcp"})
+    c.that(said == "", f"a collector is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-log-target]')", "its row")
+    row = _rows(b, "log-target").get("192.0.2.5", "")
+    c.that("6514" in row and "tcp" in row and "once applied" in row and
+           "candidate" in row,
+           f"its row says the port, the transport and that it is not "
+           f"applied yet ({row!r})")
+    _review_lists(b, c, url, "the log is copied to 192.0.2.5:6514 over tcp",
+                  "einheit-f set log remote 192.0.2.5 port 6514 protocol "
+                  "tcp")
+    _service_looks(b, c, url, shots, path, "logging", "#log-new",
+                   "log-sheet")
+    _service_page(b, url, path)
+    b.js("document.querySelector('tr[data-log-target] [data-post]')"
+         ".click()")
+    _dialog(b, c, "remove a collector")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-log-target]')",
+           "the collector to go")
+    c.no_errors(b, "logging")
+  finally:
+    _post(b, "/network/discard", {})
+
+def _apply_and_confirm(b, c, url, what, comment=""):
+  """Apply the network candidate with a one minute window and confirm
+  it, from Network, Change."""
+  b.goto(url + "/network/review")
+  c.that(not b.js("document.querySelector('#net-apply').disabled"),
+         f"{what}: the candidate may be applied")
+  if comment:
+    b.js("document.querySelector('#net-apply-comment input').value = "
+         f"{comment!r}")
+  b.js("document.querySelector('#net-apply-form select').value = '1'")
+  b.js("document.querySelector('#net-apply').click()")
+  b.wait("!!document.querySelector('#net-confirm')",
+         f"{what}: the apply to come back with the change live", 45)
+  b.js("document.querySelector('#net-confirm').click()")
+  b.wait("!document.querySelector('#net-confirm') && "
+         "document.readyState === 'complete'", f"{what}: the confirm", 45)
+
+def _kernel_routes(b, url):
+  """The kernel's table as the Routes page shows it."""
+  _service_page(b, url, "/network/routes")
+  return _rows(b, "kernel-route")
+
+def _fetch_backup(b):
+  """Download the backup as the page's link would; [status, the
+  Content-Disposition, the text]."""
+  return b.js("fetch('/settings/backup/download', {credentials: "
+              "'same-origin'}).then(r => r.text().then(t => [r.status, "
+              "r.headers.get('Content-Disposition') || '', t]))")
+
+def routes_and_backup_checks(b, c, url, shots, box):
+  """Network, Routes and Settings, Backup, together because a backup is
+  only worth restoring when it differs from the box: a static route is
+  added in the sheet, applied by f-confd and seen in the kernel's table;
+  a backup is taken; the route is removed and that applied; and the
+  backup is put back into the candidates, where the route is again, and
+  nowhere else. With a change rule set the apply is refused. Leaves the
+  box as it found it."""
+  to, via = "10.77.0.0/16", "10.9.0.254"
+  _post(b, "/network/discard", {})
+  _post(b, "/policy/discard", {})
+  backup = ""
+  try:
+    before = _kernel_routes(b, url)
+    c.that("10.9.0.0/24" in before and "on the link" in
+           before["10.9.0.0/24"] and "lan0" in before["10.9.0.0/24"],
+           f"the kernel's table has the LAN's own network on lan0 "
+           f"({list(before)})")
+    c.that(to not in before, f"and no route to {to} yet")
+    c.that(b.js("!document.querySelector('#routes-kernel [data-post]') && "
+                "!document.querySelector('#routes-kernel button')"),
+           "the kernel's table is read and has no control")
+    # ---- a route: refused where it is wrong, then taken
+    _sheet(b, "#route-new", "route-sheet")
+    said = _sheet_save(b, "route-sheet", {"to": "10.77.0.0",
+                                          "via": via})
+    c.that("is not a destination" in said,
+           f"a destination without its prefix length is refused "
+           f"({said!r})")
+    said = _sheet_save(b, "route-sheet", {"to": to, "via": "the router"})
+    c.that("is not a next hop" in said,
+           f"a next hop that is not an address is refused ({said!r})")
+    b.shot(shots / "routes-refused.png")
+    said = _sheet_save(b, "route-sheet", {"via": via})
+    c.that(said == "", f"a route is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-route]')", "its row")
+    row = _rows(b, "route").get(to, "")
+    c.that(via in row and "lan0" in row and "worked out" in row and
+           "candidate" in row,
+           f"its row says the next hop and the port that was worked out "
+           f"({row!r})")
+    _review_lists(b, c, url, f"route to {to} via {via}",
+                  f"einheit-f set route {to} via {via}")
+    _service_looks(b, c, url, shots, "/network/routes", "routes",
+                   "#route-new", "route-sheet")
+    # ---- a change rule refuses the apply, beside the button
+    if box:
+      _box(box, "einheit-f", "set", "change-rule", "comment", "on",
+           check=True)
+      try:
+        b.goto(url + "/network/review")
+        said = _net_refusal(b, c, "comment: on")
+        c.that("change rule `comment: on`" in said,
+               f"a route is held by the box's change rules ({said[:80]!r})")
+        b.shot(shots / "routes-refused-by-rule.png")
+      finally:
+        _box(box, "sh", "-c", "rm -f /etc/f/change-rules.yaml")
+        _box(box, "einheit-f", "show", "change-rules")
+    # ---- applied by f-confd: the kernel has it
+    _apply_and_confirm(b, c, url, "the route")
+    after = _kernel_routes(b, url)
+    c.that(to in after and via in after[to] and "lan0" in after[to],
+           f"once applied the kernel's table has the route "
+           f"({after.get(to)!r})")
+    c.that("candidate" not in _rows(b, "route").get(to, ""),
+           "and its row is the configuration's, not a candidate's")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "routes")
+      c.that(to in cli and via in cli,
+             "einheit-f show routes lists it")
+    b.shot(shots / "routes-applied-1440.png")
+
+    # ---- a backup, with the route in it
+    b.goto(url + "/settings/backup")
+    b.wait("document.documentElement.dataset.backupReady === 'true'",
+           "the Backup page to wire itself up")
+    c.has(b, "#backup-download", "an admin is offered the download")
+    status, disposition, backup = _fetch_backup(b)
+    c.that(status == 200 and re.search(
+        r'attachment; filename="[A-Za-z0-9.-]+-\d{8}T\d{6}Z\.f-backup"',
+        disposition) is not None,
+           f"the download is a file named after the box and the time "
+           f"({disposition!r})")
+    c.that(to in backup and "default drop" in backup and
+           "digest" in backup,
+           "it holds the system configuration with the route, the "
+           "policy, and a digest")
+    if box:
+      _, cli = _box(box, "einheit-f", "save", "config")
+      same = [line for line in cli.splitlines() if to in line]
+      c.that(bool(same) and all(line in backup for line in same),
+             "and says of the route what einheit-f save config says")
+
+    # ---- the route removed again, and that applied
+    _service_page(b, url, "/network/routes")
+    b.js("document.querySelector('tr[data-route] [data-post]').click()")
+    facts = _dialog(b, c, "remove a route")
+    c.that("candidate" in facts["effect"], "removing says it is the "
+                                           "candidate that changes")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-route]')", "the route to go")
+    _apply_and_confirm(b, c, url, "the removal")
+    c.that(to not in _kernel_routes(b, url),
+           "once that is applied the kernel no longer has the route")
+
+    # ---- what is not a backup is refused before anything is staged
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="f-backup-"))
+    (tmp / "good.f-backup").write_text(backup)
+    (tmp / "words.f-backup").write_text("these are just words\n")
+    (tmp / "edited.f-backup").write_text(
+        backup.replace(via, "10.9.0.253"))
+    (tmp / "cut.f-backup").write_text(backup[:len(backup) // 2])
+    (tmp / "binary.f-backup").write_bytes(b"\x00\x01\xff" * 100)
+    (tmp / "big.f-backup").write_text("a" * (1024 * 1024 + 10))
+    b.goto(url + "/settings/backup")
+    b.wait("document.documentElement.dataset.backupReady === 'true'",
+           "the page")
+    error = "document.querySelector('#restore-error')"
+    for name, why in (("words", "not a backup"), ("edited", "digest"),
+                      ("cut", ""), ("binary", "not text"),
+                      ("big", "at most")):
+      b.set_files("#restore-file", [str(tmp / f"{name}.f-backup")])
+      b.js("document.querySelector('#restore-file').dispatchEvent("
+           "new Event('change', {bubbles: true}))")
+      b.wait(f"!{error}.hidden", f"{name}: to be refused")
+      said = b.js(f"{error}.textContent")
+      c.that(why.lower() in said.lower() and
+             b.js("document.querySelector('#restore-plan').hidden"),
+             f"a file that is {name} is refused and nothing is offered "
+             f"to stage ({said[:110]!r})")
+      _forget(b, "/settings/backup/check")
+      b.js(f"{error}.hidden = true")
+    b.shot(shots / "backup-refused.png")
+    got = _post(b, "/settings/backup/check",
+                {"document": "a" * (2 * 1024 * 1024 + 8192)})
+    c.that(got[0] == 413,
+           f"an upload past the cap is refused by the server before it "
+           f"is parsed ({got[0]})")
+    got = _post(b, "/settings/backup/restore", {"document": "words"})
+    c.that(got[0] == 400 and '"ok":false' in got[1],
+           "a restore of what is not a backup stages nothing")
+
+    # ---- the backup, read and put into the candidates
+    b.set_files("#restore-file", [str(tmp / "good.f-backup")])
+    b.js("document.querySelector('#restore-file').dispatchEvent("
+         "new Event('change', {bubbles: true}))")
+    b.wait("!document.querySelector('#restore-plan').hidden",
+           "the box to say what the backup would mean here")
+    facts = b.js("document.querySelector('#restore-facts').textContent")
+    verdict = b.js("document.querySelector('#restore-verdict').textContent")
+    c.that("the system configuration, the policy" in facts and
+           "It fits this box" in verdict and
+           not b.js("document.querySelector('#restore-stage').disabled"),
+           f"the page says what it carries and that it fits "
+           f"({verdict[:80]!r})")
+    ports = b.js("document.querySelector('#restore-findings').textContent")
+    c.that("lan0" in ports,
+           f"and names the ports it was checked against ({ports[:120]!r})")
+    b.shot(shots / "backup-plan-1440.png")
+    b.js("document.querySelector('#restore-stage').click()")
+    facts = _dialog(b, c, "put a backup into the candidates",
+                    shots / "backup-stage")
+    c.that("The box itself is not touched" in facts["effect"] and
+           "replaced" in facts["effect"],
+           f"it says what is replaced and that the box is not touched "
+           f"({facts['effect'][:90]!r})")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('#restore-staged') && "
+           "!document.querySelector('#restore-staged').hidden",
+           "the page to say what was staged")
+    said = b.js("document.querySelector('#restore-staged').textContent")
+    c.that("its system configuration is your network candidate" in said
+           and "Nothing was applied" in said and
+           "the policy is the one your candidate has already" in said,
+           f"the system configuration was staged, the policy was the "
+           f"same, and nothing was applied ({said!r})")
+    c.has(b, "#review-network", "the way on is the network review")
+    b.shot(shots / "backup-staged-1440.png")
+    c.that(to not in _kernel_routes(b, url),
+           "the box itself is as it was: the kernel has no such route")
+    if box:
+      _, text = _box(box, "cat", "/etc/f/system.yaml")
+      c.that(to not in text, "and system.yaml on the box is untouched")
+    c.that("candidate" in _rows(b, "route").get(to, ""),
+           "the route is back, in the candidate")
+    b.goto(url + "/network/review")
+    diff = b.js("document.querySelector('#net-diff').textContent")
+    c.that(to in diff and b.js(
+        "(document.querySelector('#net-edits') || {}).textContent || ''")
+           .count("the system configuration of the backup") == 1,
+           "the review shows the backup's route as a diff, and names the "
+           "edit as a restore")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "and it goes on from there like any network change")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + "/settings/backup")
+        b.pump(0.4)
+        where = f"backup, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, .c-content", 6)
+        b.shot(shots / f"backup-{theme}-{w}.png")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    c.no_errors(b, "routes and backup")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/network/discard", {})
+    _post(b, "/policy/discard", {})
+    if box:
+      _, text = _box(box, "cat", "/etc/f/system.yaml")
+      if to in text:
+        _box(box, "einheit-f", "no", "route", to)
+        _box(box, "einheit-f", "confirm", "system")
+
+def services_lesser_checks(c, args, url, user, password):
+  """What an operator and a viewer get of these pages."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, user, password)
+    role = v.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    v.goto(url + "/settings/backup")
+    v.wait("!!document.querySelector('#backup-page')", "the Backup page")
+    c.that(v.js("!document.querySelector('#restore-file') && "
+                "!document.querySelector('#restore-stage')"),
+           f"a {role} is offered no restore")
+    got = _post(v, "/settings/backup/restore", {"document": "x"})
+    c.that(got[0] == 403 and "admin" in got[1],
+           f"and the server refuses a {role}'s restore ({got[1][:80]})")
+    got = _post(v, "/settings/backup/check", {"document": "x"})
+    c.that(got[0] == 403, f"and their check of one ({got[0]})")
+    status, _, text = _fetch_backup(v)
+    if role == "viewer":
+      c.that(v.js("!document.querySelector('#backup-download')") and
+             status == 403 and "system_yaml" not in text,
+             f"a viewer is offered no download and gets none ({status})")
+      for path in ("/network/dns", "/network/ntp", "/network/routes",
+                   "/network/logging"):
+        v.goto(url + path)
+        v.wait("!!document.querySelector('[data-service-page]')", path)
+        c.that(v.js("!document.querySelector('[data-service-page] "
+                    "[data-post]') && !document.querySelector('dialog."
+                    "c-sheet') && !document.querySelector("
+                    "'[data-sheet-fill]') && !document.querySelector("
+                    "'[data-log-test]')"),
+               f"a viewer sees {path} and no control on it")
+        c.has(v, "[data-readonly]", f"{path}: and is told why")
+        v.shot(args.shots / f"{path.strip('/').replace('/', '-')}-viewer"
+               ".png")
+      for body in ({"op": "dns", "zone": "lan", "upstreams": "9.9.9.9"},
+                   {"op": "dns_host", "name": "nas",
+                    "address": "10.9.0.7"},
+                   {"op": "ntp", "zone": "lan", "upstreams": "a.example"},
+                   {"op": "route", "to": "10.77.0.0/16",
+                    "via": "10.9.0.254"},
+                   {"op": "log_remote", "host": "192.0.2.5"},
+                   {"op": "restore", "document": "zones: {}\n"}):
+        got = _post(v, "/network/edit", body)
+        c.that('"ok":false' in got[1],
+               f"the server refuses a viewer's {body['op']}")
+      got = _post(v, "/network/logging/test", {})
+      c.that(got[0] == 403, "and a viewer's log test")
+    else:
+      c.that(v.js("!!document.querySelector('#backup-download')") and
+             status == 200 and "digest" in text,
+             f"an {role} takes a backup ({status})")
+    v.pump(0.3)
+    v.errors.clear()
+  finally:
+    v.close()
+
 def _forward_sheet(b, opener):
   """Open the forward sheet from `opener` (a selector)."""
   b.js(f"document.querySelector({opener!r}).click()")
@@ -5698,8 +6353,24 @@ def run_catchup(c, args, url, password, only):
     if "forwards" in only:
       print("forwards: add, change, remove, apply")
       forwards_checks(b, c, url, args.shots, args.box)
+    if "services" in only:
+      print("dns: a forwarder and a host record")
+      dns_checks(b, c, url, args.shots)
+      print("ntp: the time service and the clock")
+      ntp_checks(b, c, url, args.shots, args.box)
+      print("logging: a collector")
+      logging_checks(b, c, url, args.shots)
+      print("routes and backup: applied, backed up, put back")
+      routes_and_backup_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
+  if "services" in only:
+    for user, secret in ((args.policy_user, args.policy_password_file),
+                         (args.viewer_user, args.viewer_password_file)):
+      if user:
+        print(f"services: as {user}")
+        services_lesser_checks(c, args, url, user, pathlib.Path(
+            secret).read_text().strip())
   if only & {"conntrack", "forwards"}:
     for user, secret in ((args.policy_user, args.policy_password_file),
                          (args.viewer_user, args.viewer_password_file)):
@@ -5752,8 +6423,8 @@ def main():
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
-                       "settings, reject, gateway, conntrack, forwards, as "
-                       "--user, who is an admin")
+                       "settings, reject, gateway, conntrack, forwards, "
+                       "services, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -5824,7 +6495,7 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
-    if only & {"reject", "gateway", "conntrack", "forwards"}:
+    if only & {"reject", "gateway", "conntrack", "forwards", "services"}:
       run_catchup(c, args, url, password, only)
     if "scale" in only:
       run_scale(c, args, password)

@@ -4,6 +4,8 @@
 
 #include "adapters/fw/system_change.h"
 
+#include <arpa/inet.h>
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -122,6 +124,37 @@ auto AddressRefusal(const std::string& address) -> std::string {
                        address);
   }
   return {};
+}
+
+auto IsIpv6(const std::string& s) -> bool {
+  in6_addr a{};
+  return inet_pton(AF_INET6, s.c_str(), &a) == 1;
+}
+
+// A name of letters, digits, `-`, `_` and dots, with no empty part:
+// the shape of a host name and of a port's name.
+auto IsDottedName(std::string_view s) -> bool {
+  if (s.empty() || s.size() > 63 || s.front() == '-' || s.back() == '-') {
+    return false;
+  }
+  for (const char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.';
+    if (!ok) return false;
+  }
+  return s.find("..") == std::string_view::npos && s.front() != '.' &&
+         s.back() != '.';
+}
+
+// A host name (labels joined by dots) or an IPv4 or IPv6 address:
+// what a collector or a time server is named by. Nothing else, so no
+// word of a form reaches a generated file that is not one.
+auto IsHostOrAddress(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 253) return false;
+  if (sc::ParseIpv4(s) || IsIpv6(s)) return true;
+  if (s.find(':') != std::string::npos) return false;
+  return IsDottedName(s) && s.find('_') == std::string::npos;
 }
 
 // The words of a field that holds several values, however they are
@@ -624,9 +657,226 @@ auto EditSystem(std::string_view document, const json& op,
     out.summary = std::format("no reservation for {}", mac);
     return out;
   }
+  // -- the services with a page each: one edit, by the function the
+  //    CLI verb of the same name uses, and refused when it would
+  //    change nothing --
+  const auto done = [&](std::expected<std::string, std::string> edited,
+                        std::string cli, std::string summary)
+      -> std::expected<SystemEdit, std::string> {
+    if (!edited) return std::unexpected(edited.error());
+    if (*edited == out.document) {
+      return std::unexpected(std::format(
+          "nothing to change: the configuration already says {}",
+          summary));
+    }
+    out.document = std::move(*edited);
+    out.cli.push_back(std::move(cli));
+    out.summary = std::move(summary);
+    return out;
+  };
+  if (what == "dns" || what == "dns_off") {
+    const auto zone = Str(op, "zone");
+    if (zone.empty()) return std::unexpected(std::string("which zone?"));
+    if (what == "dns_off") {
+      return done(sc::ClearDnsForwarder(out.document, zone),
+                  "einheit-f no dns " + zone,
+                  std::format("no DNS forwarder on {}", zone));
+    }
+    const auto upstreams = Words(Str(op, "upstreams"));
+    for (const auto& u : upstreams) {
+      if (!sc::ParseIpv4(u) && !IsIpv6(u)) {
+        return std::unexpected(std::format(
+            "'{}' is not an address: an upstream resolver is named by "
+            "its IPv4 or IPv6 address",
+            u));
+      }
+    }
+    // Back to the system resolver: `set dns <zone>` with no upstream
+    // leaves a forwarder that names some as it is, so the forwarder is
+    // taken out and declared again, as it is done at the CLI.
+    if (upstreams.empty()) {
+      const auto was = sc::ParseSystemConfigString(out.document);
+      bool names_some = false;
+      if (was) {
+        for (const auto& d : was->dns) {
+          names_some = names_some ||
+                       (d.bind.zone == zone && !d.upstreams.empty());
+        }
+      }
+      if (names_some) {
+        auto cleared = sc::ClearDnsForwarder(out.document, zone);
+        if (!cleared) return std::unexpected(cleared.error());
+        auto again = sc::SetDnsForwarder(*cleared, zone, {});
+        if (!again) return std::unexpected(again.error());
+        out.cli.push_back("einheit-f no dns " + zone);
+        return done(std::move(again), "einheit-f set dns " + zone,
+                    std::format("DNS forwarded for {}, to the system "
+                                "resolver",
+                                zone));
+      }
+    }
+    return done(
+        sc::SetDnsForwarder(out.document, zone, upstreams),
+        std::format("einheit-f set dns {}{}{}", zone,
+                    upstreams.empty() ? "" : " ", Joined(upstreams, " ")),
+        std::format("DNS forwarded for {}, to {}", zone,
+                    upstreams.empty() ? std::string("the system resolver")
+                                      : Joined(upstreams, ", ")));
+  }
+  if (what == "dns_host" || what == "dns_host_off") {
+    const auto name = Str(op, "name");
+    if (what == "dns_host_off") {
+      return done(sc::ClearDnsHost(out.document, name),
+                  "einheit-f no dns host " + name,
+                  std::format("{} is no longer answered here", name));
+    }
+    const auto address = Str(op, "address");
+    // A sheet that renames a record takes the old name out in the same
+    // edit: one name, where there was one.
+    const auto was = Str(op, "was");
+    if (!was.empty() && was != name) {
+      auto cleared = sc::ClearDnsHost(out.document, was);
+      if (!cleared) return std::unexpected(cleared.error());
+      auto renamed = sc::SetDnsHost(*cleared, name, address);
+      if (!renamed) return std::unexpected(renamed.error());
+      out.cli.push_back("einheit-f no dns host " + was);
+      return done(std::move(renamed),
+                  std::format("einheit-f set dns host {} {}", name,
+                              address),
+                  std::format("{} is answered here with {} (was {})",
+                              name, address, was));
+    }
+    return done(sc::SetDnsHost(out.document, name, address),
+                std::format("einheit-f set dns host {} {}", name, address),
+                std::format("{} is answered here with {}", name, address));
+  }
+  if (what == "ntp" || what == "ntp_off") {
+    const auto zone = Str(op, "zone");
+    if (zone.empty()) return std::unexpected(std::string("which zone?"));
+    if (what == "ntp_off") {
+      return done(sc::ClearNtp(out.document, zone),
+                  "einheit-f no ntp " + zone,
+                  std::format("no time service on {}", zone));
+    }
+    const auto upstreams = Words(Str(op, "upstreams"));
+    for (const auto& u : upstreams) {
+      if (!IsHostOrAddress(u)) {
+        return std::unexpected(std::format(
+            "'{}' is not a time server: a host name or an address", u));
+      }
+    }
+    const auto serve_word = Str(op, "serve");
+    const bool serve = serve_word == "true" || serve_word == "yes" ||
+                       serve_word == "on";
+    return done(
+        sc::SetNtp(out.document, zone, upstreams, serve),
+        std::format("einheit-f set ntp {}{}{}{}", zone,
+                    serve ? " serve" : "", upstreams.empty() ? "" : " ",
+                    Joined(upstreams, " ")),
+        std::format("time on {}: learned from {}, {}", zone,
+                    upstreams.empty() ? std::string("nowhere")
+                                      : Joined(upstreams, ", "),
+                    serve ? "served to the zone" : "not served"));
+  }
+  if (what == "route" || what == "route_off") {
+    const auto to = Str(op, "to");
+    if (!sc::ParseCidr4(to) && !sc::ParseCidr6(to)) {
+      return std::unexpected(std::format(
+          "'{}' is not a destination: a prefix with its length, like "
+          "10.20.0.0/16 (0.0.0.0/0 is the default route)",
+          to));
+    }
+    if (what == "route_off") {
+      return done(sc::ClearRoute(out.document, to),
+                  "einheit-f no route " + to,
+                  std::format("no route to {}", to));
+    }
+    const auto via = Str(op, "via");
+    if (!sc::ParseIpv4(via) && !IsIpv6(via)) {
+      return std::unexpected(std::format(
+          "'{}' is not a next hop: the address of the router that "
+          "reaches {}",
+          via, to));
+    }
+    const auto iface = Str(op, "interface");
+    if (!iface.empty() && !IsDottedName(iface)) {
+      return std::unexpected(
+          std::format("'{}' is not the name of a port", iface));
+    }
+    const auto metric_word = Str(op, "metric");
+    if (!metric_word.empty() &&
+        (metric_word.size() > 6 ||
+         metric_word.find_first_not_of("0123456789") != std::string::npos)) {
+      return std::unexpected(
+          std::format("metric '{}' is not a number", metric_word));
+    }
+    const int metric = metric_word.empty() ? 0 : std::stoi(metric_word);
+    if (!iface.empty()) out.ifaces = {iface};
+    return done(
+        sc::SetRoute(out.document, to, via, iface, metric),
+        std::format("einheit-f set route {} via {}{}{}", to, via,
+                    iface.empty() ? std::string() : " interface " + iface,
+                    metric == 0 ? std::string()
+                                : std::format(" metric {}", metric)),
+        std::format("route to {} via {}{}", to, via,
+                    iface.empty() ? std::string() : " on " + iface));
+  }
+  if (what == "log_remote" || what == "log_remote_off") {
+    const auto host = Str(op, "host");
+    if (!IsHostOrAddress(host)) {
+      return std::unexpected(std::format(
+          "'{}' is not a collector: a host name or an address", host));
+    }
+    if (what == "log_remote_off") {
+      return done(sc::ClearLogRemote(out.document, host),
+                  "einheit-f no log remote " + host,
+                  std::format("the log is no longer copied to {}", host));
+    }
+    const auto port_word = Str(op, "port");
+    if (!port_word.empty() &&
+        (port_word.size() > 5 ||
+         port_word.find_first_not_of("0123456789") != std::string::npos ||
+         std::stoi(port_word) < 1 || std::stoi(port_word) > 65535)) {
+      return std::unexpected(
+          std::format("port '{}' is not from 1 to 65535", port_word));
+    }
+    const int port = port_word.empty() ? 514 : std::stoi(port_word);
+    auto protocol = Str(op, "protocol");
+    if (protocol.empty()) protocol = "udp";
+    if (protocol != "udp" && protocol != "tcp") {
+      return std::unexpected(std::format(
+          "'{}' is not a transport: udp or tcp", protocol));
+    }
+    return done(
+        sc::SetLogRemote(out.document, host, port, protocol),
+        std::format("einheit-f set log remote {} port {} protocol {}",
+                    host, port, protocol),
+        std::format("the log is copied to {}:{} over {}", host, port,
+                    protocol));
+  }
+  if (what == "restore") {
+    // The system configuration out of a backup, whole: the candidate
+    // becomes that document. The caller has read the backup and joined
+    // it to this box's hardware (`f/sysconfig/backup.h`); here it only
+    // has to be a system configuration at all.
+    const auto text = Str(op, "document");
+    const auto parsed = sc::ParseSystemConfigString(text);
+    if (!parsed) {
+      return std::unexpected(std::format(
+          "the backup's system configuration does not parse: {}",
+          parsed.error().diagnostics.empty()
+              ? std::string("no reason given")
+              : parsed.error().diagnostics.front().Format()));
+    }
+    const auto from = Str(op, "from");
+    return done(std::string(text), "einheit-f load config <file>",
+                std::format("the system configuration of the backup{}",
+                            from.empty() ? std::string() : " " + from));
+  }
   return std::unexpected(std::string(
       "what should be changed: an address, a zone, a VLAN, a DHCP "
-      "server or a reservation?"));
+      "server, a reservation, a DNS forwarder, the time service, a "
+      "route or a log collector?"));
 }
 
 auto CheckSystem(std::string_view document,

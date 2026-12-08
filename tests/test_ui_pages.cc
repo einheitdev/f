@@ -23,6 +23,8 @@
 #include "adapters/fw/policy_forwards.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/prefs.h"
+#include "adapters/fw/services_page.h"
+#include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
@@ -1351,6 +1353,284 @@ TEST(ForwardsPage, APolicyWithNoneSaysSoAndOneZoneSaysWhyNoneCanBe) {
   const auto single = RenderWith(eng, "fw/forwards", one);
   EXPECT_TRUE(Has(single, "A forward needs two zones with rules"));
   EXPECT_FALSE(Has(single, "id=\"forward-new\""));
+}
+
+// What the route adds to a page of the system configuration
+// (SystemPageCommon).
+auto SystemPage(json data, bool may_change) -> json {
+  data["may_system"] = may_change;
+  data["system_why"] =
+      may_change ? "" : "Your role (viewer) may look and may not change "
+                        "anything.";
+  data["sys_candidate"] = {{"exists", may_change}, {"dirty", may_change}};
+  data["net_pending"] = false;
+  data["confd_up"] = true;
+  data["confd_error"] = "";
+  data["system_file"] = "system.yaml";
+  return data;
+}
+
+constexpr const char* kServicesLive =
+    "addressing: f\n"
+    "zones:\n  wan:\n    ipv6: off\n  lan:\n    ipv6: off\n"
+    "interfaces:\n"
+    "  wan0:\n    mac: \"02:00:00:00:00:10\"\n    address: 192.0.2.2/24\n"
+    "    gateway: 192.0.2.1\n    zone: wan\n"
+    "  lan0:\n    mac: \"02:00:00:00:00:11\"\n    address: 10.9.0.1/24\n"
+    "    zone: lan\n"
+    "services:\n"
+    "  dns:\n    - zone: lan\n      upstream: [9.9.9.9]\n"
+    "  ntp:\n    - zone: lan\n      upstream: [pool.ntp.org]\n"
+    "      serve: true\n"
+    "routes:\n  - to: 10.20.0.0/16\n    via: 10.9.0.254\n"
+    "logging:\n  remote:\n    - host: 192.0.2.5\n";
+
+// The candidate: one more of each.
+auto ServicesCandidate() -> std::string {
+  std::string doc = kServicesLive;
+  for (const json& op : std::vector<json>{
+           {{"op", "dns_host"}, {"name", "nas.lab.example"},
+            {"address", "10.9.0.7"}},
+           {{"op", "route"}, {"to", "10.30.0.0/16"},
+            {"via", "10.9.0.253"}},
+           {{"op", "log_remote"}, {"host", "logs.example.net"},
+            {"port", "6514"}, {"protocol", "tcp"}}}) {
+    const auto edit = EditSystem(doc, op, {});
+    EXPECT_TRUE(edit.has_value()) << op.dump();
+    if (edit) doc = edit->document;
+  }
+  return doc;
+}
+
+// No control that changes anything: what a viewer's page must lack.
+auto ExpectReadOnly(const std::string& html, const char* page) -> void {
+  for (const char* gone :
+       {"data-post=", "<dialog", "data-sheet-fill", "data-form=",
+        "data-log-test", "<input"}) {
+    EXPECT_FALSE(Has(html, gone)) << page << ": " << gone;
+  }
+  EXPECT_TRUE(Has(html, "data-readonly")) << page;
+}
+
+TEST(DnsPageHtml, ForwardersHostRecordsAndASheetForEach) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(ServicesCandidate(), kServicesLive), true));
+  for (const char* want :
+       {"<span class=\"c-title\">DNS</span>",
+        "1 forwarder &#183; 1 host record",
+        "<tr data-forwarder=\"lan\">", "<td>10.9.0.1</td>", "9.9.9.9",
+        "data-sheet-fill=\"dns-forwarder-sheet\"",
+        "id=\"dns-forwarder-new\"",
+        // The zones still free are the ones a new forwarder is offered.
+        "<select name=\"zone\" data-key-field><option value=\"wan\">wan"
+        "</option></select>",
+        "data-body=\"{&quot;op&quot;: &quot;dns&quot;}\"",
+        "data-body=\"{&quot;op&quot;: &quot;dns_off&quot;}\"",
+        // A host record the candidate adds, changed and removed.
+        "<tr data-host=\"nas.lab.example 10.9.0.7\">",
+        "title=\"Your candidate adds this\">candidate</span>",
+        "&quot;op&quot;: &quot;dns_host_off&quot;, &quot;name&quot;: "
+        "&quot;nas.lab.example&quot;",
+        "data-body=\"{&quot;op&quot;: &quot;dns_host&quot;}\"",
+        "einheit-f set dns host nas.lab.example 10.9.0.7",
+        "href=\"/network/review\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "\u2014"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/dns",
+                 SystemPage(DnsPageView(kServicesLive, kServicesLive),
+                            false)),
+      "dns");
+  // No forwarder, and names kept: both said.
+  const auto idle = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(
+                     "zones:\n  lan:\nservices:\n  dns_hosts:\n"
+                     "    - name: nas\n      address: 10.9.0.7\n",
+                     ""),
+                 true));
+  EXPECT_TRUE(Has(idle, "No zone is answered"));
+  EXPECT_TRUE(Has(idle, "id=\"dns-idle\""));
+}
+
+TEST(NtpPageHtml, TheServiceAndTheClockApart) {
+  const auto eng = ConsoleEngine();
+  f::sysconfig::TimeStatus clock;
+  clock.trust = f::sysconfig::TimeTrust::kSynchronised;
+  clock.max_error_us = 12000;
+  clock.wall_seconds = 1796731391;
+  clock.detail = "the kernel reports the clock is disciplined";
+  const auto data =
+      SystemPage(NtpPageView(kServicesLive, kServicesLive, clock), true);
+  const auto html = RenderWith(eng, "fw/ntp", data);
+  for (const char* want :
+       {"<tr data-ntp=\"lan\">", "pool.ntp.org", "yes, on 10.9.0.1",
+        "data-sheet-fill=\"ntp-sheet\"",
+        "<input type=\"checkbox\" name=\"serve\" value=\"true\">",
+        "data-body=\"{&quot;op&quot;: &quot;ntp&quot;}\"",
+        "data-body=\"{&quot;op&quot;: &quot;ntp_off&quot;}\"",
+        // The clock is read again by itself and is never a form.
+        "id=\"ntp-clock\" data-poll=\"/network/ntp/clock\"",
+        "data-trust=\"synchronised\"",
+        "<span class=\"c-word\" data-state=\"good\">synchronised</span> "
+        "within 12 ms",
+        "<time data-ts=\"1796731391\"", "einheit-f show time"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  f::sysconfig::TimeStatus none;
+  none.trust = f::sysconfig::TimeTrust::kNoTimeSource;
+  const auto bad = RenderWith(
+      eng, "fw/ntp",
+      SystemPage(NtpPageView("zones:\n  lan:\n", "", none), false));
+  EXPECT_TRUE(Has(bad, "data-state=\"bad\">no time source</span>"));
+  EXPECT_TRUE(Has(bad, "No time source is configured"));
+  EXPECT_TRUE(Has(bad, "id=\"ntp-banner\""));
+  ExpectReadOnly(bad, "ntp");
+  // The fragment the page polls is the clock and nothing of the form.
+  const auto part = RenderWith(eng, "fw/ntp_clock", data);
+  EXPECT_TRUE(Has(part, "id=\"ntp-clock-facts\""));
+  EXPECT_FALSE(Has(part, "<dialog"));
+}
+
+TEST(RoutesPageHtml, StaticRoutesGatewaysAndTheKernelsTable) {
+  const auto eng = ConsoleEngine();
+  const json kernel = json::array(
+      {{{"to", "0.0.0.0/0"}, {"via", "192.0.2.1"}, {"dev", "wan0"},
+        {"metric", 0}, {"family", 4}, {"up", true}},
+       {{"to", "10.9.0.0/24"}, {"via", ""}, {"dev", "lan0"},
+        {"metric", 0}, {"family", 4}, {"up", true}}});
+  const auto data = SystemPage(
+      RoutesPageView(ServicesCandidate(), kServicesLive, kernel, true),
+      true);
+  const auto html = RenderWith(eng, "fw/routes", data);
+  for (const char* want :
+       {"2 static &#183; 2 in the kernel",
+        "<tr data-route=\"10.20.0.0/16\">",
+        "<tr data-route=\"10.30.0.0/16\">", ">worked out</span>",
+        "&quot;op&quot;: &quot;route_off&quot;, &quot;to&quot;: "
+        "&quot;10.30.0.0/16&quot;",
+        // A gateway is a route too, and is changed on its port.
+        "<tr data-gateway=\"wan0\">",
+        "href=\"/network/interfaces?iface=wan0\"",
+        "data-body=\"{&quot;op&quot;: &quot;route&quot;}\"",
+        "<option value=\"\">work it out</option><option value=\"wan0\">",
+        // The kernel's table: read again by itself, with no control.
+        "id=\"routes-kernel\" data-poll=\"/network/routes/kernel\"",
+        "<tr data-kernel-route=\"0.0.0.0/0\">",
+        "<span class=\"c-muted\">on the link</span>",
+        "einheit-f set route 10.20.0.0/16 via 10.9.0.254"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  const auto part = RenderWith(eng, "fw/routes_kernel", data);
+  EXPECT_FALSE(Has(part, "data-post"));
+  EXPECT_FALSE(Has(part, "<button"));
+  // A table that could not be read is not an empty table.
+  const auto unread = RenderWith(
+      eng, "fw/routes_kernel",
+      SystemPage(RoutesPageView(kServicesLive, kServicesLive,
+                                json::array(), false),
+                 true));
+  EXPECT_TRUE(Has(unread, "id=\"routes-kernel-unread\""));
+  EXPECT_FALSE(Has(unread, "The kernel has no route"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/routes",
+                 SystemPage(RoutesPageView(kServicesLive, kServicesLive,
+                                           kernel, true),
+                            false)),
+      "routes");
+}
+
+TEST(LoggingPageHtml, CollectorsATestForWhatIsAppliedAndASheet) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView(ServicesCandidate(), kServicesLive),
+                 true));
+  for (const char* want :
+       {"2 collectors", "<tr data-log-target=\"192.0.2.5\">",
+        "data-state=\"good\">copied to</span>",
+        "<tr data-log-target=\"logs.example.net\">",
+        "<span class=\"c-muted\">once applied</span>",
+        "id=\"log-test\" data-log-test", "id=\"log-test-result\"",
+        "data-body=\"{&quot;op&quot;: &quot;log_remote&quot;}\"",
+        "&quot;op&quot;: &quot;log_remote_off&quot;, &quot;host&quot;: "
+        "&quot;192.0.2.5&quot;",
+        "<option value=\"udp\">udp</option><option value=\"tcp\">tcp"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing applied: nothing to test, and the page says what that means.
+  const auto none = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView("zones:\n  lan:\n", ""), true));
+  EXPECT_TRUE(Has(none, "The log stays on this box"));
+  EXPECT_FALSE(Has(none, "data-log-test"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/logging",
+                 SystemPage(LoggingPageView(kServicesLive, kServicesLive),
+                            false)),
+      "logging");
+}
+
+// Settings, Backup as the route assembles it (BackupData).
+auto BackupPage(const std::string& role) -> json {
+  json data = {{"role", role},
+               {"may_download", role != "viewer"},
+               {"may_restore", role == "admin"},
+               {"most_bytes", kBackupMostBytes},
+               {"most_words", "1 MiB"},
+               {"policy_file", "rules.fw"},
+               {"fd_file", "/etc/f/fd.yaml"}};
+  data = SystemPage(std::move(data), role != "viewer");
+  data["candidate"] = {{"exists", false}, {"dirty", false}};
+  data["sys_candidate"] = {{"exists", false}, {"dirty", false}};
+  return data;
+}
+
+TEST(BackupPageHtml, AnAdminTakesOneAndPutsOneBackIntoCandidates) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/backup", BackupPage("admin"));
+  for (const char* want :
+       {"id=\"backup-download\" href=\"/settings/backup/download\" "
+        "download",
+        "id=\"restore-file\"", "id=\"restore-stage\" disabled",
+        "data-most-bytes=\"1048576\"",
+        // It says where a backup goes, and where it does not.
+        "nothing is applied from this page at all",
+        "put into your candidates", "shown to you and not restored",
+        "einheit-f load config box.f-backup",
+        "einheit-f save config &gt; box.f-backup"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing on the page posts by itself: staging is asked for first.
+  EXPECT_FALSE(Has(html, "data-post="));
+  EXPECT_FALSE(Has(html, "id=\"restore-candidates\""));
+  // With candidates that wait, the way on is there.
+  auto waiting = BackupPage("admin");
+  waiting["candidate"]["dirty"] = true;
+  waiting["sys_candidate"]["dirty"] = true;
+  const auto on = RenderWith(eng, "fw/backup", waiting);
+  EXPECT_TRUE(Has(on, "id=\"review-network\" href=\"/network/review\""));
+  EXPECT_TRUE(Has(on, "id=\"review-policy\" href=\"/policy/review\""));
+  EXPECT_TRUE(Has(on, "a network candidate and a policy candidate that "
+                      "are not applied"));
+}
+
+TEST(BackupPageHtml, AnOperatorTakesOneAndAViewerNeither) {
+  const auto eng = ConsoleEngine();
+  const auto op = RenderWith(eng, "fw/backup", BackupPage("operator"));
+  EXPECT_TRUE(Has(op, "id=\"backup-download\""));
+  EXPECT_FALSE(Has(op, "id=\"restore-file\""));
+  EXPECT_TRUE(Has(op, "id=\"restore-not-yours\""));
+  EXPECT_TRUE(Has(op, "you are signed in as operator"));
+  const auto viewer = RenderWith(eng, "fw/backup", BackupPage("viewer"));
+  EXPECT_FALSE(Has(viewer, "id=\"backup-download\""));
+  EXPECT_FALSE(Has(viewer, "/settings/backup/download"));
+  EXPECT_FALSE(Has(viewer, "<input"));
+  EXPECT_FALSE(Has(viewer, "id=\"restore-stage\""));
+  EXPECT_TRUE(Has(viewer, "id=\"backup-no-download\""));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {

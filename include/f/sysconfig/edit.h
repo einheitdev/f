@@ -263,6 +263,23 @@ auto ClearDnsForwarder(std::string_view document,
                        const std::string& zone)
     -> std::expected<std::string, std::string>;
 
+/// Add the host record `name` -> `address` to `services.dns_hosts`, or
+/// replace the address the name has in that family: a name has at
+/// most one IPv4 and one IPv6 record.
+///
+/// Refused, with nothing changed, when `name` is not a domain name or
+/// `address` is not an IPv4 or IPv6 address: both are written into
+/// dnsmasq's configuration as they stand. A record that is already
+/// there exactly is refused too, saying so.
+auto SetDnsHost(std::string_view document, const std::string& name,
+                const std::string& address)
+    -> std::expected<std::string, std::string>;
+
+/// Remove every record of `name` from `services.dns_hosts`. A name
+/// that has none is refused.
+auto ClearDnsHost(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string>;
+
 /// Declare (or re-point) the time service.
 ///
 /// `upstreams` are where this box learns the time. Empty means it

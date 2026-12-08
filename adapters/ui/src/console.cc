@@ -211,10 +211,18 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
         {"DHCP", "network.dhcp", "/network/dhcp", "n_dhcp",
          NavRole::kViewer},
+        {"DNS", "network.dns", "/network/dns", "n_dns", NavRole::kViewer},
+        {"NTP", "network.ntp", "/network/ntp", "n_ntp", NavRole::kViewer},
+        {"Routes", "network.routes", "/network/routes", "n_routes",
+         NavRole::kViewer},
+        {"Logging", "network.logging", "/network/logging", "n_logging",
+         NavRole::kViewer},
         {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
+      // Settings is a page of its own, with one more under it.
       {"Settings", "system", "/settings", "system", "s", NavRole::kViewer,
-       {}},
+       {{"Backup", "system.backup", "/settings/backup", "n_backup",
+         NavRole::kViewer}}},
   };
   return kTree;
 }
@@ -833,9 +841,13 @@ auto Console::Shell(std::string_view user, NavRole role,
                        {"live", i.live},
                        {"count", text.value(i.live, "")}});
     }
-    // A section leads to its first entry that is there.
+    // A section leads to its first entry that is there. One that is
+    // a page of its own (its address is none of its entries') keeps
+    // its address, and stays when none of its entries does.
     std::string href = s.href;
-    if (!s.items.empty()) {
+    bool own_page = true;
+    for (const auto& i : s.items) own_page = own_page && s.href != i.href;
+    if (!s.items.empty() && !own_page) {
       if (items.empty()) continue;
       bool there = false;
       for (const auto& i : items) there = there || i["href"] == href;

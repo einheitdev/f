@@ -56,9 +56,9 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `identity` | `hostname` and `timezone`. | on | off | off |
 | `zones` | `zones`, and each interface's `zone`, in `system.yaml`. | on | on | off |
 | `dhcp` | The DHCP server (`services.dhcp`), its reservations, the lease and device views, and the console's Network › DHCP page. | on | off | off |
-| `dns` | The DNS forwarder (`services.dns`). | on | off | off |
-| `ntp` | Time sources and the NTP server (`services.ntp`), and `show time`. | on | off | off |
-| `log-forwarding` | Copying the log to a collector (`logging.remote`). | on | off | off |
+| `dns` | The DNS forwarder (`services.dns`), the host records (`services.dns_hosts`), and the console's Network › DNS page. | on | off | off |
+| `ntp` | Time sources and the NTP server (`services.ntp`), `show time`, and the console's Network › NTP page. | on | off | off |
+| `log-forwarding` | Copying the log to a collector (`logging.remote`), and the console's Network › Logging page. | on | off | off |
 | `policy-edit` | Changing the policy from this box: the candidate, the editor, rules, commit. For a box whose policy is delivered from elsewhere. | on | on | off |
 | `forwards` | Port forwards written from this box: `set forward`, `no forward` and the console's Policy › Forwards page. | on | on | off |
 | `tables` | Bans and table entries written from this box. | on | on | on |

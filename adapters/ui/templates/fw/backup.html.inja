@@ -1,0 +1,72 @@
+{# Settings, Backup: the box's whole configuration as one document
+   (what `einheit-f save config` writes), and a backup put back INTO
+   THE CALLER'S CANDIDATES, never onto the box: each candidate then
+   goes through its own review and its own confirm window. backup.js
+   reads the chosen file in the page and asks the server what it would
+   mean here before anything is staged. #}
+<div class="c-toolbar">
+  <span class="c-title">Backup</span>
+  <span class="c-note">the configuration of this box, as one file</span>
+  <span class="c-toolbar-right">
+{% if sys_candidate.dirty and allow.sysdoc %}
+    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network change</a>
+{% endif %}
+{% if candidate.dirty and allow.policy_edit %}
+    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy change</a>
+{% endif %}
+  </span>
+</div>
+<div class="c-content" id="backup-page" data-most-bytes="{{ most_bytes }}">
+  <div class="c-row">
+    <section class="c-panel" aria-label="Take a backup">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg><span>Take a backup</span>
+        <button type="button" class="c-info" popovertarget="backup-about" aria-label="About a backup" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="backup-about" popover><p>One document with the system configuration ({{ system_file }}), the policy ({{ policy_file }}) and the daemon's own settings{% if fd_file != "" %} ({{ fd_file }}){% endif %}, each as it is on the box now, with a digest over them: an edited or cut-off backup is refused when it is put back. Candidates that are not applied are not in it, and neither are the console's accounts.</p><p>A backup has to leave the box to be worth anything. The same from the CLI: <span class="c-inline-code">ssh &lt;box&gt; einheit-f save config &gt; box.f-backup</span></p></div>
+      </div>
+      <div class="c-panel-body c-pad">
+{% if may_download %}
+        <p class="c-hint">The configuration that is applied now: system, policy and daemon settings, in one file. Keep it somewhere that is not this box.</p>
+        <div class="c-form-actions"><a class="c-btn c-btn-solid" id="backup-download" href="/settings/backup/download" download><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Download the backup</a></div>
+{% else %}
+        <p class="c-hint" id="backup-no-download">A backup holds the whole configuration of the box. An operator or an admin takes one; you are signed in as {{ role }}.</p>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel" aria-label="Put a backup back" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg><span>Put a backup back</span>
+        <button type="button" class="c-info" popovertarget="restore-about" aria-label="About restoring" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="restore-about" popover><p>A backup is not written onto the box from here. It is read, checked against this box (its digest, its format, whether the ports it names by their hardware are on this box), and then put into your candidates: the system configuration into your network candidate and the policy into your policy candidate.</p><p>Each candidate is then reviewed and applied on its own page, with its diff and its confirm window, like any change. The daemon's settings in the backup are shown to you and not restored. At most {{ most_words }}. The same from the CLI, which writes the files and applies nothing: <span class="c-inline-code">einheit-f load config box.f-backup</span></p></div>
+      </div>
+      <div class="c-panel-body c-pad">
+{% if may_restore %}
+        <p class="c-hint">Choose a backup file. It is read here and checked against this box; nothing is changed until you say so, and nothing is applied from this page at all.</p>
+        <div class="c-form-actions">
+          <label class="c-btn" for="restore-file"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg>Choose a backup file</label>
+          <input class="c-visually-hidden" type="file" id="restore-file" accept=".f-backup,.backup,.yaml,.yml,text/plain">
+          <span class="c-note" id="restore-name"></span>
+        </div>
+        <div class="c-form-error" id="restore-error" data-error hidden></div>
+        <div id="restore-plan" hidden>
+          <dl class="c-kvs c-kvs-wide" id="restore-facts"></dl>
+          <ul class="c-list" id="restore-findings"></ul>
+          <p class="c-hint" id="restore-verdict"></p>
+          <div class="c-form-actions">
+            <button type="button" class="c-btn c-btn-solid" id="restore-stage" disabled><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Put it into my candidates</button>
+            <button type="button" class="c-btn" id="restore-forget"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Forget this file</button>
+          </div>
+        </div>
+        <p class="c-hint" id="restore-staged" hidden></p>
+{% else %}
+        <p class="c-hint" id="restore-not-yours">Putting a backup back replaces the whole configuration, and is an admin's to do; you are signed in as {{ role }}.</p>
+{% endif %}
+{% if sys_candidate.dirty or candidate.dirty %}
+        <p class="c-hint" id="restore-candidates">You have {% if sys_candidate.dirty %}a network candidate{% endif %}{% if sys_candidate.dirty and candidate.dirty %} and {% endif %}{% if candidate.dirty %}a policy candidate{% endif %} that {% if sys_candidate.dirty and candidate.dirty %}are{% else %}is{% endif %} not applied. The way on is above: review, then apply with a window.</p>
+{% endif %}
+      </div>
+    </section>
+  </div>
+</div>

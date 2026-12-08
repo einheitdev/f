@@ -1088,7 +1088,54 @@ class Validator {
     }
   }
 
+  // Names the box answers itself. Each is written into dnsmasq's
+  // configuration as it stands, so nothing that is not a name and an
+  // address may get that far.
+  auto CheckDnsHosts() -> void {
+    std::set<std::string> seen;
+    for (const auto& h : cfg_.dns_hosts) {
+      const bool v4 = ParseIpv4(h.address).has_value();
+      const bool v6 = !v4 && ParseCidr6(h.address + "/128").has_value();
+      if (!IsDomainName(h.name)) {
+        Err("SC047", h.span,
+            std::format("dns host '{}' is not a name", h.name),
+            "labels of letters, digits and `-`, joined by dots: "
+            "nas.lab.example");
+        continue;
+      }
+      if (!v4 && !v6) {
+        Err("SC047", h.span,
+            std::format("dns host '{}' has '{}', which is not an IPv4 "
+                        "or IPv6 address",
+                        h.name, h.address));
+        continue;
+      }
+      std::string lower = h.name;
+      for (auto& c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      if (!seen.insert(lower + (v4 ? " 4" : " 6")).second) {
+        Err("SC048", h.span,
+            std::format("dns host '{}' has two {} addresses", h.name,
+                        v4 ? "IPv4" : "IPv6"),
+            "one record of each family for a name: a second one would "
+            "make the answer depend on which the resolver picks");
+      }
+    }
+    if (!cfg_.dns_hosts.empty() && cfg_.dns.empty()) {
+      Warn("SC049", cfg_.dns_hosts.front().span,
+           std::format("{} dns host record{} and no dns forwarder: "
+                       "nothing on this box answers DNS, so nobody is "
+                       "told",
+                       cfg_.dns_hosts.size(),
+                       cfg_.dns_hosts.size() == 1 ? "" : "s"),
+           "`set dns <zone>` forwards DNS for a zone; its clients are "
+           "then answered with these names");
+    }
+  }
+
   auto CheckDns() -> void {
+    CheckDnsHosts();
     std::set<std::string> zones_served;
     for (const auto& d : cfg_.dns) {
       const auto& zone = d.bind.zone;

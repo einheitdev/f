@@ -1,0 +1,88 @@
+{# Network, Routes: the static routes of your candidate of the system
+   configuration (every change goes through review, apply and confirm,
+   by f-confd), the default gateways, which are routes too and are set
+   on their port, and the table the kernel has now, which is only
+   read. #}
+<div class="c-toolbar">
+  <span class="c-title">Routes</span>
+  <span class="c-note" id="routes-counts">{{ counts.routes }} static &#183; {{ counts.kernel }} in the kernel</span>
+{% include "fw/system_review" %}
+</div>
+<div class="c-content" id="routes-page" data-service-page data-may-change="{{ may_system }}">
+{% include "fw/system_head" %}
+{% if length(removed) > 0 %}
+  <div class="c-banner c-banner-box" id="routes-removed" data-state="warn">Your candidate removes the route to{% for r in removed %}{% if not loop.is_first %},{% endif %} {{ r }}{% endfor %}. It is used until the candidate is applied.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Static routes" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><span>Static routes</span>
+        <button type="button" class="c-info" popovertarget="routes-about" aria-label="About static routes" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="routes-about" popover><p>A static route says which router reaches a network that is not on one of this box's own ports. The next hop has to be a neighbour: on the network of a port with a static address, or on a port you name (a DHCP port has no address the configuration knows).</p><p>The default route of a static uplink is its gateway, set on the port in Network, Interfaces. From the CLI: <span class="c-inline-code">einheit-f set route 10.20.0.0/16 via 10.9.0.254</span> and <span class="c-inline-code">einheit-f no route 10.20.0.0/16</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_system %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="route-new" data-sheet-fill="route-sheet" data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add route</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="routes-static">
+{% if length(routes) == 0 and length(gateways) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><strong>No static route</strong><p>The box reaches the networks its ports are on, and whatever a DHCP uplink's lease routes.</p></div>
+{% else %}
+        <table class="c-table" style="min-width: 760px">
+          <colgroup><col><col style="width: 26%"><col style="width: 200px"><col style="width: 90px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
+          <thead><tr><th>Destination</th><th>Next hop</th><th>Port</th><th class="c-right">Metric</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
+          <tbody>
+{% for r in routes %}
+            <tr data-route="{{ r.to }}"><td>{{ r.to }}{% if r.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if r.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td>{{ r.via }}</td><td>{% if r.interface != "" %}{{ r.interface }}{% if r.derived %} <span class="c-muted" title="Not named: it is the port whose network holds the next hop">worked out</span>{% endif %}{% else %}<span class="c-word" data-state="warn" title="No port's network holds the next hop, and none is named">none</span>{% endif %}</td><td class="c-right">{{ r.metric }}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="route-sheet" data-form="{{ r.form }}" aria-label="Change the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;route_off&quot;, &quot;to&quot;: &quot;{{ r.to }}&quot;}" data-confirm="Remove the route to {{ r.to }}?" data-confirm-effect="It leaves your candidate. Once that is applied, what is sent to {{ r.to }} goes wherever the remaining routes send it. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
+{% endfor %}
+{% for g in gateways %}
+            <tr data-gateway="{{ g.interface }}"><td>0.0.0.0/0 <span class="c-muted">the gateway of {{ g.interface }}</span></td><td>{{ g.via }}</td><td>{{ g.interface }}</td><td></td>{% if may_system %}<td class="c-right"><a class="c-ibtn" data-tip href="/network/interfaces?iface={{ g.interface }}" aria-label="Change it on {{ g.interface }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a></td>{% endif %}</tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="The kernel's routes">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><span>In the kernel now</span>
+        <button type="button" class="c-info" popovertarget="routes-kernel-about" aria-label="About the kernel table" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="routes-kernel-about" popover>The routing table the kernel uses, IPv4 and IPv6, read every few seconds and never written from here: the routes of the box's own networks, what a DHCP lease added, and the static routes and gateways once they are applied. A static route that is configured and missing here has not been applied, or its port is down.</div>
+      </div>
+      <div class="c-panel-body" id="routes-kernel" data-poll="/network/routes/kernel" data-poll-ms="5000">
+{% include "fw/routes_kernel" %}
+      </div>
+    </section>
+  </div>
+{% if may_system %}
+  <dialog class="c-sheet" id="route-sheet" aria-labelledby="route-title" data-post-scope data-title-new="New static route" data-title-edit="Route to {to}">
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="route-title" data-title>Static route</h2>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide"><span>Destination, with its prefix length</span>
+              <input name="to" spellcheck="false" placeholder="10.20.0.0/16" data-key-field data-sheet-focus></label>
+            <label class="c-fld c-fld-wide"><span>Next hop</span>
+              <input name="via" spellcheck="false" placeholder="10.9.0.254"></label>
+            <label class="c-fld"><span>Port</span>
+              <select name="interface"><option value="">work it out</option>{% for p in ports %}<option value="{{ p }}">{{ p }}</option>{% endfor %}</select></label>
+            <label class="c-fld"><span>Metric (optional)</span>
+              <input name="metric" spellcheck="false" inputmode="numeric" placeholder="the kernel's"></label>
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" data-save data-post="/network/edit" data-body="{&quot;op&quot;: &quot;route&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+{% endif %}
+</div>

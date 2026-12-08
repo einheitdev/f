@@ -2100,6 +2100,9 @@ auto RenderIfaceConfig(const Response& resp,
     row("interface", j["interface"].get<std::string>(),
         Semantic::Emphasis);
   }
+  if (j.contains("host") && j["host"].is_string()) {
+    row("host", j["host"].get<std::string>(), Semantic::Emphasis);
+  }
   if (j.contains("zone")) {
     row("zone", j["zone"].get<std::string>(), Semantic::Emphasis);
   }
@@ -4713,6 +4716,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetDnsHost(),
+        MakeNoDnsHost(),
         MakeSetDhcpDns(),
         MakeSetDhcpKey("ntp", "dhcp_ntp_set",
             "Time servers the DHCP server advertises to clients "
@@ -4923,6 +4928,7 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "dhcp_static_set" || wc == "dhcp_option_set" ||
                wc == "dhcp_option_delete" ||
                wc == "dns_set" || wc == "dns_delete" ||
+               wc == "dns_host_set" || wc == "dns_host_delete" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
@@ -6244,6 +6250,41 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetDnsHost() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dns host";
+    c.wire_command = "dns_host_set";
+    c.help = "A name this box answers itself, wherever it forwards "
+             "DNS: `set dns host nas.lab.example 10.9.0.7`. The name "
+             "is answered exactly (not its subdomains), never asked "
+             "upstream, and the address resolves back to it.\n\n"
+             "A name has at most one IPv4 and one IPv6 address: "
+             "naming it again with another address of the same family "
+             "replaces that one. Nothing answers until a zone forwards "
+             "DNS (`set dns <zone>`).";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name",
+         .help = "The name: nas.lab.example, or a bare nas",
+         .required = true},
+        {.name = "address",
+         .help = "The IPv4 or IPv6 address it resolves to",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeNoDnsHost() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no dns host";
+    c.wire_command = "dns_host_delete";
+    c.help = "Stop answering a name here: every record of it goes, "
+             "and the name is asked upstream like any other.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name", .help = "The name", .required = true}};
     return c;
   }
 

@@ -422,6 +422,15 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
                       d.bind.zone)));
     }
   }
+  if (off(Feature::kDns)) {
+    for (const auto& h : cfg.dns_hosts) {
+      out.push_back(Contradiction(
+          features, Feature::kDns, h.span,
+          std::format("system.yaml names the host {} "
+                      "(`services.dns_hosts`)",
+                      h.name)));
+    }
+  }
   if (off(Feature::kNtp)) {
     for (const auto& n : cfg.ntp) {
       out.push_back(Contradiction(

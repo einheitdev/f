@@ -14,6 +14,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/prefs.cc
   src/dhcp_page.cc
   src/conntrack_page.cc
+  src/services_page.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC

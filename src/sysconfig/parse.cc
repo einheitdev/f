@@ -342,9 +342,10 @@ class Parser {
           "services must be a map of service kind -> list");
       return;
     }
-    RequireMapKeys(n, {"dhcp", "dns", "ntp"}, "services");
+    RequireMapKeys(n, {"dhcp", "dns", "dns_hosts", "ntp"}, "services");
     ParseDhcp(n["dhcp"], cfg);
     ParseDns(n["dns"], cfg);
+    ParseDnsHosts(n["dns_hosts"], cfg);
     ParseNtp(n["ntp"], cfg);
   }
 
@@ -538,6 +539,28 @@ class Parser {
       }
       if (item["serve"]) s.serve = item["serve"].as<bool>(true);
       cfg->ntp.push_back(s);
+    }
+  }
+
+  auto ParseDnsHosts(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    if (!n.IsSequence()) {
+      Err("SC102", SpanOf(n), "services.dns_hosts must be a list");
+      return;
+    }
+    for (const auto& item : n) {
+      if (!item.IsMap()) {
+        Err("SC102", SpanOf(item),
+            "each services.dns_hosts entry must be a map");
+        continue;
+      }
+      RequireMapKeys(item, {"name", "address"},
+                     "services.dns_hosts entry");
+      DnsHost h;
+      h.span = SpanOf(item);
+      h.name = Str(item, "name");
+      h.address = Str(item, "address");
+      cfg->dns_hosts.push_back(h);
     }
   }
 

@@ -82,6 +82,7 @@
 #include "adapters/fw/policy_change.h"
 #include "adapters/fw/policy_forwards.h"
 #include "adapters/fw/prefs.h"
+#include "adapters/fw/services_page.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
@@ -90,9 +91,13 @@
 #include "f/control_socket.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
+#include "f/sysconfig/backup.h"
+#include "f/sysconfig/chrony.h"
 #include "f/sysconfig/model.h"
+#include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
 #include "f/types.h"
+#include "f/version.h"
 
 namespace einheit::adapters::fw {
 namespace {
@@ -768,8 +773,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
          "network"},
         {"/zones", "Zones", "network.zones", "layers"},
         {"/network/dhcp", "DHCP", "network.dhcp", "network"},
+        {"/network/dns", "DNS", "network.dns", "network"},
+        {"/network/ntp", "NTP", "network.ntp", "network"},
+        {"/network/routes", "Routes", "network.routes", "network"},
+        {"/network/logging", "Logging", "network.logging", "network"},
         {"/network/review", "Network change", "network.review", "network"},
         {"/settings", "Settings", "system", "monitor"},
+        {"/settings/backup", "Backup", "system.backup", "monitor"},
     };
   }
 
@@ -1429,10 +1439,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               const auto body = BodyJson(req);
               const auto edit = system_.Edit(who, body);
               if (!edit) return Failed(edit.error());
-              // An edit made on the DHCP page comes back to it.
+              // An edit made on a service's page comes back to it.
               const auto op = Field(body, "op");
               if (op.starts_with("dhcp") || op.starts_with("reservation")) {
                 return Done("/network/dhcp");
+              }
+              if (op.starts_with("dns")) return Done("/network/dns");
+              if (op.starts_with("ntp")) return Done("/network/ntp");
+              if (op.starts_with("route")) return Done("/network/routes");
+              if (op.starts_with("log_remote")) {
+                return Done("/network/logging");
               }
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
@@ -1458,6 +1474,260 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Fragment(*eng, req, "fw/dhcp_leases", DhcpData(req, false));
     });
+    // -- Network: DNS, NTP, Routes, Logging --
+    //
+    // A page each, modelled on DHCP: what system.yaml says of the
+    // service in the caller's candidate, changed through POST
+    // /network/edit and applied by f-confd from Network, Change. What
+    // the box itself reports beside it (the clock, the kernel's
+    // routes) is read and never written.
+    CROW_ROUTE(app, "/network/dns")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto data = DnsPageView(system_.Text(who.user), system_.LiveText());
+      SystemPageCommon(who, &data);
+      return Page(*eng, req, "fw/dns", std::move(data), "DNS",
+                  "network.dns", "network", {"box", "network", "dns"},
+                  {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/ntp")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/ntp", NtpData(req), "NTP", "network.ntp",
+                  "network", {"box", "network", "ntp"},
+                  {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/ntp/clock")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/ntp_clock", NtpData(req));
+    });
+    CROW_ROUTE(app, "/network/routes")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/routes", RoutesData(req), "Routes",
+                  "network.routes", "network",
+                  {"box", "network", "routes"}, {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/routes/kernel")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/routes_kernel", RoutesData(req));
+    });
+    CROW_ROUTE(app, "/network/logging")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto data =
+          LoggingPageView(system_.Text(who.user), system_.LiveText());
+      SystemPageCommon(who, &data);
+      return Page(*eng, req, "fw/logging", std::move(data), "Logging",
+                  "network.logging", "network",
+                  {"box", "network", "logging"}, {"/brand/services.js"});
+    });
+    // One line into this box's own log, with a token to look for at
+    // the collector. The line takes the path every log line takes
+    // (syslog, and from there whatever the applied configuration
+    // forwards): the test is of that path, and the console opens no
+    // connection to the collector itself. An operator's or an admin's,
+    // and at most one every few seconds for the box.
+    CROW_ROUTE(app, "/network/logging/test")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
+              const auto live = ::f::sysconfig::ParseSystemConfigString(
+                  system_.LiveText());
+              if (!live || live->log_targets.empty()) {
+                return Failed("the configuration that is applied copies "
+                              "the log nowhere, so a test line would go "
+                              "nowhere: apply a collector first");
+              }
+              {
+                std::lock_guard<std::mutex> lk(log_test_mu_);
+                const auto now = std::chrono::steady_clock::now();
+                if (now < log_test_next_) {
+                  return Failed("a test line was written a moment ago: "
+                                "wait a few seconds before the next",
+                                429);
+                }
+                log_test_next_ = now + std::chrono::seconds(5);
+              }
+              const auto token =
+                  std::format("{:08x}", static_cast<uint32_t>(MonoNs()));
+              const auto line = LogTestLine(token, who.user);
+              WriteBoxLog(line);
+              changes_.Record(who, "log test", line);
+              std::string to;
+              for (const auto& t : live->log_targets) {
+                to += std::format("{}{}:{} ({})", to.empty() ? "" : ", ",
+                                  t.host, t.port, t.protocol);
+              }
+              return JsonReply(
+                  {{"ok", true}, {"line", line}, {"token", token},
+                   {"to", to}, {"at", TimeOfDay(NowS())}});
+            });
+
+    // -- Settings: Backup --
+    //
+    // The box's configuration as the one document `einheit-f save
+    // config` writes, and a backup put back: read, joined to this
+    // box's ports, and then put into the caller's candidates of the
+    // system configuration and of the policy. Nothing is applied from
+    // here: each candidate goes through its own review and its own
+    // confirm window.
+    CROW_ROUTE(app, "/settings/backup")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/backup", BackupData(req), "Backup",
+                  "system.backup", "system", {"box", "settings", "backup"},
+                  {"/brand/backup.js"});
+    });
+    CROW_ROUTE(app, "/settings/backup/download")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("a backup holds the whole configuration of the "
+                      "box: an operator or an admin takes one",
+                      403);
+      }
+      ::f::sysconfig::Backup b;
+      b.format = 1;
+      b.system_yaml = system_.LiveText();
+      if (b.system_yaml.empty()) {
+        return Failed("the system configuration is empty or cannot be "
+                      "read: there is nothing to back up",
+                      500);
+      }
+      b.rules_fw = changes_.Live();
+      // fd's own configuration, from the path fd says it keeps it at.
+      const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+      if (status.ok) {
+        const auto path =
+            status.body.value("log_level_persisted_to", std::string());
+        if (!path.empty()) b.fd_yaml = ReadWhole(path);
+      }
+      b.source_version = ::f::kVersion;
+      b.source_git_sha = ::f::kGitSha;
+      const auto now = NowS();
+      {
+        const auto t = static_cast<std::time_t>(now);
+        std::tm tm{};
+        gmtime_r(&t, &tm);
+        char buf[32] = {};
+        std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S.000Z", &tm);
+        b.taken_at = buf;
+      }
+      // The name the box answers to: the one the configuration gives
+      // it, or the one the image did where the model manages none. A
+      // backup that says where it came from is not restored blind.
+      std::string hostname = Hostname();
+      if (const auto parsed =
+              ::f::sysconfig::ParseSystemConfigString(b.system_yaml)) {
+        if (!parsed->hostname.empty()) hostname = parsed->hostname;
+      }
+      b.source_hostname = hostname;
+      changes_.Record(who, "backup taken",
+                      std::format("{}{}{}", BackupFileName(hostname, now),
+                                  b.rules_fw.empty() ? ", no policy" : "",
+                                  b.fd_yaml.empty()
+                                      ? ", no daemon configuration"
+                                      : ""));
+      crow::response r{200, ::f::sysconfig::RenderBackup(b)};
+      r.set_header("Content-Type", "application/yaml; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   "attachment; filename=\"" +
+                       BackupFileName(hostname, now) + "\"");
+      r.set_header("Cache-Control", "no-store");
+      r.set_header("X-Content-Type-Options", "nosniff");
+      return r;
+    });
+    // What a backup would mean on this box: `{"document": "<text>"}`.
+    // Nothing is written.
+    CROW_ROUTE(app, "/settings/backup/check")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              auto plan = UploadedBackup(req);
+              if (!plan) return std::move(plan.error());
+              return JsonReply(
+                  {{"ok", true}, {"plan", RestorePlanView(*plan)}});
+            });
+    // The same backup into the caller's candidates, when it fits this
+    // box. Never further: applying is each candidate's review.
+    CROW_ROUTE(app, "/settings/backup/restore")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              auto plan = UploadedBackup(req);
+              if (!plan) return std::move(plan.error());
+              const auto view = RestorePlanView(*plan);
+              if (!plan->Clean()) {
+                return Failed("this backup is not put into your "
+                              "candidates: " +
+                              view.value("why_not", std::string()));
+              }
+              const auto who = WhoOf(req);
+              const auto from = std::format(
+                  "of {}, taken {}",
+                  view.value("from", std::string()).empty()
+                      ? std::string("a box with no name")
+                      : view.value("from", std::string()),
+                  plan->backup.taken_at);
+              json staged = {{"system", false}, {"policy", false},
+                             {"notes", json::array()}};
+              // The system configuration, when it is another one.
+              if (plan->backup.system_yaml == system_.Text(who.user)) {
+                staged["notes"].push_back(
+                    "the system configuration is the one your candidate "
+                    "has already");
+              } else if (!ConsoleAllows("/network/review",
+                                        CurrentFeatures())) {
+                staged["notes"].push_back(
+                    "the system configuration is not changed from this "
+                    "box (features.yaml)");
+              } else {
+                const auto edit = system_.Edit(
+                    who, {{"op", "restore"},
+                          {"document", plan->backup.system_yaml},
+                          {"from", from}});
+                if (!edit) return Failed(edit.error());
+                staged["system"] = true;
+              }
+              // The policy, when the backup carries one.
+              if (plan->backup.rules_fw.empty()) {
+                staged["notes"].push_back("the backup carries no policy");
+              } else if (plan->backup.rules_fw ==
+                         changes_.Text(who.user)) {
+                staged["notes"].push_back(
+                    "the policy is the one your candidate has already");
+              } else if (!ConsoleAllows("/policy/rules/edit",
+                                        CurrentFeatures())) {
+                staged["notes"].push_back(
+                    "the policy is not changed from this box "
+                    "(features.yaml)");
+              } else {
+                const auto saved = changes_.Save(
+                    who, plan->backup.rules_fw,
+                    "the policy of the backup " + from);
+                if (!saved) return Failed(saved.error());
+                staged["policy"] = true;
+              }
+              changes_.Record(
+                  who, "backup restored into candidates",
+                  std::format("{}: system {}, policy {}", from,
+                              staged["system"].get<bool>() ? "staged"
+                                                           : "unchanged",
+                              staged["policy"].get<bool>() ? "staged"
+                                                           : "unchanged"));
+              return JsonReply({{"ok", true},
+                                {"next", "/settings/backup"},
+                                {"staged", staged}});
+            });
+
     CROW_ROUTE(app, "/network/review")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
@@ -1617,6 +1887,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   std::map<std::string,
            std::pair<std::chrono::steady_clock::time_point, UplinkLease>>
       uplinks_;
+  // What the box last said of its clock, and when.
+  std::mutex clock_mu_;
+  ::f::sysconfig::TimeStatus clock_;
+  std::chrono::steady_clock::time_point clock_at_{};
+  bool clock_read_ = false;
+  // When the next log forwarding test may be written.
+  std::mutex log_test_mu_;
+  std::chrono::steady_clock::time_point log_test_next_{};
   std::mutex system_mu_;
   json system_pending_;
   std::chrono::steady_clock::time_point system_pending_at_{};
@@ -2949,23 +3227,124 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       }
     }
     auto data = DhcpPageView(in);
+    SystemPageCommon(who, &data);
+    return data;
+  }
+
+  /// What every page of the system configuration says about the
+  /// caller's candidate and about f-confd: whether they may change it
+  /// and why not, the candidate, a change that waits, the daemon.
+  auto SystemPageCommon(const Who& who, json* data) -> void {
     const auto unwritable = system_.Unwritable();
     const bool role_may = MayChange(who.role);
-    data["may_system"] = role_may && unwritable.empty() &&
-                         ConsoleAllows("/network/review", CurrentFeatures());
-    data["system_why"] =
+    (*data)["may_system"] =
+        role_may && unwritable.empty() &&
+        ConsoleAllows("/network/review", CurrentFeatures());
+    (*data)["system_why"] =
         !role_may ? std::string("Your role (") +
                         (who.role.empty() ? "none" : who.role) +
                         ") may look and may not change anything."
                   : unwritable;
-    data["sys_candidate"] = system_.Candidate(who.user);
-    data["net_pending"] = SystemPending().is_object();
+    (*data)["sys_candidate"] = system_.Candidate(who.user);
+    (*data)["net_pending"] = SystemPending().is_object();
     const auto status = system_.Status();
-    data["confd_up"] = status.value("up", false);
-    data["confd_error"] = status.value("error", std::string());
-    data["system_file"] =
+    (*data)["confd_up"] = status.value("up", false);
+    (*data)["confd_error"] = status.value("error", std::string());
+    (*data)["system_file"] =
         std::filesystem::path(cfg_.system_config).filename().string();
+  }
+
+  /// Network, NTP. The clock's state is asked of the kernel and of
+  /// chronyd at most every five seconds: every open page asks.
+  auto NtpData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto live_text = system_.LiveText();
+    ::f::sysconfig::TimeStatus clock;
+    {
+      std::lock_guard<std::mutex> lk(clock_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!clock_read_ || now - clock_at_ > std::chrono::seconds(5)) {
+        const auto live =
+            ::f::sysconfig::ParseSystemConfigString(live_text);
+        clock_ = ::f::sysconfig::QueryTime(
+            live ? *live : ::f::sysconfig::SystemConfig{},
+            ::f::sysconfig::TimeSource{});
+        clock_at_ = now;
+        clock_read_ = true;
+      }
+      clock = clock_;
+    }
+    auto data = NtpPageView(system_.Text(who.user), live_text, clock);
+    SystemPageCommon(who, &data);
     return data;
+  }
+
+  /// Network, Routes: with the kernel's own tables, read from /proc.
+  auto RoutesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto v4 = ReadWhole("/proc/net/route");
+    json kernel = ParseKernelRoutes4(v4);
+    for (auto& row : ParseKernelRoutes6(ReadWhole("/proc/net/ipv6_route"))) {
+      kernel.push_back(std::move(row));
+    }
+    auto data = RoutesPageView(system_.Text(who.user), system_.LiveText(),
+                               kernel, !v4.empty());
+    SystemPageCommon(who, &data);
+    return data;
+  }
+
+  /// Settings, Backup: who may take one and who may put one back, and
+  /// the candidates a restore went into.
+  auto BackupData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    json data = {{"role", who.role},
+                 {"may_download", MayChange(who.role)},
+                 {"may_restore", who.role == "admin"},
+                 {"most_bytes", kBackupMostBytes},
+                 {"most_words", "1 MiB"}};
+    SystemPageCommon(who, &data);
+    data["candidate"] = CandidateBrief(who.user);
+    data["policy_file"] =
+        std::filesystem::path(changes_.Source()).filename().string();
+    const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+    data["fd_file"] =
+        status.ok ? status.body.value("log_level_persisted_to",
+                                      std::string())
+                  : std::string();
+    return data;
+  }
+
+  /// The backup a restore request carries, read defensively and joined
+  /// to this box's ports, or the answer that refuses the request: an
+  /// admin's, at most `kBackupMostBytes` of text.
+  auto UploadedBackup(const crow::request& req)
+      -> std::expected<::f::sysconfig::LoadPlan, crow::response> {
+    const auto who = WhoOf(req);
+    if (who.role != "admin") {
+      return std::unexpected(Failed(
+          "putting a backup back replaces the whole configuration and "
+          "is an admin's to do; you are signed in as " +
+              (who.role.empty() ? std::string("nobody") : who.role),
+          403));
+    }
+    // Before anything is parsed: JSON escaping at most doubles a
+    // document, so a body past that is not a backup of any size taken.
+    if (req.body.size() > 2 * kBackupMostBytes + 4096) {
+      return std::unexpected(Failed(
+          std::format("the upload is {} bytes, and a backup is at most "
+                      "{}",
+                      req.body.size(), kBackupMostBytes),
+          413));
+    }
+    const auto body = BodyJson(req);
+    const auto it = body.find("document");
+    if (it == body.end() || !it->is_string()) {
+      return std::unexpected(Failed("which backup? No document was sent"));
+    }
+    auto plan = ReadBackupUpload(it->get_ref<const std::string&>(),
+                                 ::f::sysconfig::ObservePorts());
+    if (!plan) return std::unexpected(Failed(plan.error()));
+    return std::move(*plan);
   }
 
   auto InterfacesData(const crow::request& req, const std::string& selected)

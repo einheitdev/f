@@ -56,6 +56,9 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC028` | More than one DNS forwarder bound to one zone, or a malformed upstream. | |
 | `SC045` | *(warning)* DNS rebind protection is on and exempts no domain. | See below; this one has bitten people. |
 | `SC046` | *(warning)* `rebind_ok` listed while protection is off, so it exempts nothing. | Remove it, or set `stop_dns_rebind: true`. |
+| `SC047` | A DNS host record (`services.dns_hosts`) whose `name` is not a domain name, or whose `address` is not an IPv4 or IPv6 address. | Both are written into dnsmasq's configuration as they stand: `name: nas.lab.example`, `address: 10.9.0.7`. |
+| `SC048` | A DNS host record gives a name a second address of the same family. | One IPv4 and one IPv6 address for a name: remove one, or `set dns host <name> <address>`, which replaces it. |
+| `SC049` | *(warning)* DNS host records are configured and no zone forwards DNS, so nothing answers with them. | `set dns <zone>`. |
 
 ### IPv6
 

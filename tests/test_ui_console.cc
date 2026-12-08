@@ -292,6 +292,31 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
+  // Settings is a page of its own with one more under it: it keeps
+  // its address, and stays when what is under it is filtered out.
+  for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
+    if (sec["slug"] != "system") continue;
+    EXPECT_EQ(sec["href"], "/settings");
+    ASSERT_EQ(sec["items"].size(), 1U);
+    EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
+  }
+  const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return slug != "system.backup";
+  });
+  bool settings = false;
+  for (const auto& sec : bare["sections"]) {
+    if (sec["slug"] != "system") continue;
+    settings = true;
+    EXPECT_EQ(sec["href"], "/settings");
+    EXPECT_TRUE(sec["items"].empty());
+  }
+  EXPECT_TRUE(settings);
+  // The services of the network have an entry each.
+  const auto all = slugs(c.Shell("karl", NavRole::kViewer));
+  for (const char* slug : {"network.dns", "network.ntp", "network.routes",
+                           "network.logging", "system.backup"}) {
+    EXPECT_TRUE(has(all, slug)) << slug;
+  }
   // With no predicate nothing is filtered.
   EXPECT_TRUE(has(slugs(c.Shell("karl", NavRole::kAdmin)), "policy.rules"));
 }

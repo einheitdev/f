@@ -359,6 +359,45 @@ TEST_F(ConfigVerbs, TheWholeDocumentCanBeBuiltFromVerbs) {
 // regenerate it. This path used to stop at networkd and sysctl: the
 // reservation went into the model, the reply said `applied`, and the
 // generated config still held the previous one.
+TEST_F(ConfigVerbs, ADnsHostIsSetReplacedAndRemovedByItsVerbs) {
+  const auto set =
+      Send("dns_host_set", {"nas.lab.example", "10.10.0.7"});
+  ASSERT_EQ(set.status, proto::ResponseStatus::Ok)
+      << (set.error ? set.error->message : "");
+  auto model = Model();
+  ASSERT_EQ(model.dns_hosts.size(), 1u);
+  EXPECT_EQ(model.dns_hosts[0].name, "nas.lab.example");
+  EXPECT_EQ(model.dns_hosts[0].address, "10.10.0.7");
+  // Named again with another address of the family: replaced.
+  ASSERT_EQ(Send("dns_host_set", {"nas.lab.example", "10.10.0.8"}).status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(Send("dns_host_set", {"nas.lab.example", "fd00:10::8"}).status,
+            proto::ResponseStatus::Ok);
+  model = Model();
+  ASSERT_EQ(model.dns_hosts.size(), 2u);
+  EXPECT_EQ(model.dns_hosts[0].address, "10.10.0.8");
+  EXPECT_EQ(model.dns_hosts[1].address, "fd00:10::8");
+  // What is not a record is refused, and nothing is written.
+  for (const auto& args :
+       {std::vector<std::string>{"nas lab", "10.10.0.7"},
+        std::vector<std::string>{"nas", "not-an-address"},
+        std::vector<std::string>{"nas"},
+        std::vector<std::string>{"nas", "10.10.0.7", "extra"}}) {
+    EXPECT_NE(Send("dns_host_set", args).status,
+              proto::ResponseStatus::Ok);
+  }
+  EXPECT_EQ(Model().dns_hosts.size(), 2u);
+  // `no dns host` takes every record of the name.
+  ASSERT_EQ(Send("dns_host_delete", {"nas.lab.example"}).status,
+            proto::ResponseStatus::Ok);
+  EXPECT_TRUE(Model().dns_hosts.empty());
+  const auto none = Send("dns_host_delete", {"nas.lab.example"});
+  ASSERT_NE(none.status, proto::ResponseStatus::Ok);
+  ASSERT_TRUE(none.error.has_value());
+  EXPECT_NE(none.error->message.find("no host record names"),
+            std::string::npos);
+}
+
 TEST_F(ConfigVerbs, AServiceChangeRegeneratesTheDnsmasqConfig) {
   ASSERT_EQ(Send("dhcp_set",
                  {"testnet", "10.10.0.100-10.10.0.200", "12h"})

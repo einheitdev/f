@@ -997,6 +997,12 @@ class FLocalTransport final
     if (req.command == "dns_delete") {
       return HandleDnsDelete(req);
     }
+    if (req.command == "dns_host_set") {
+      return HandleDnsHostSet(req);
+    }
+    if (req.command == "dns_host_delete") {
+      return HandleDnsHostDelete(req);
+    }
     if (req.command == "log_level_set") {
       return HandleSetLogLevel(req);
     }
@@ -6798,6 +6804,57 @@ class FLocalTransport final
     json j = {
         {"zone", req.args[0]},
         {"action", "stop serving and learning time"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `set dns host <name> <address>`: a name the box answers itself.
+  auto HandleDnsHostSet(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set dns host <name> <address>");
+    }
+    const auto before = SystemDocument();
+    auto edited = sc::SetDnsHost(before, req.args[0], req.args[1]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"host", req.args[0]},
+        {"action", "answer the name here"},
+        {"value", req.args[1]},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (const auto cfg = sc::ParseSystemConfigString(*edited);
+        cfg && cfg->dns.empty()) {
+      j["note"] =
+          "no zone forwards DNS yet, so nothing answers with this "
+          "name: `set dns <zone>` does";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// `no dns host <name>`.
+  auto HandleDnsHostDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no dns host <name>");
+    }
+    auto edited = sc::ClearDnsHost(SystemDocument(), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"host", req.args[0]},
+        {"action", "stop answering the name here"},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;

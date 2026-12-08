@@ -1,0 +1,15 @@
+{# What every page of the system configuration says before its lists:
+   why nothing can be changed, a candidate that does not parse, f-confd
+   not answering, a change that waits. #}
+{% if system_why != "" %}
+  <div class="c-banner c-banner-box" data-readonly>{{ system_why }}</div>
+{% endif %}
+{% if not parses %}
+  <div class="c-banner c-banner-box" id="sys-unparsed" data-state="warn">Your candidate of {{ system_file }} does not parse: {{ error }}</div>
+{% endif %}
+{% if not confd_up %}
+  <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Changes can be prepared here and not applied.</div>
+{% endif %}
+{% if net_pending %}
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/network/review">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
+{% endif %}
