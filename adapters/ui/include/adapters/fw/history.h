@@ -1,12 +1,13 @@
 /// @file history.h
-/// @brief The dashboard's short memory: rates over the last day, and
-/// what the recent drops had in common.
+/// @brief The dashboard's memory: rates over the last year, and what
+/// the recent drops had in common.
 ///
 /// `fd` keeps no history. The dashboard's sampler asks it every
 /// `--sample-ms` anyway, so it keeps what it saw: each value at full
-/// resolution for a quarter of an hour, then averaged into coarser
-/// steps out to a day. In memory, gone when the dashboard restarts,
-/// and the status bar says so. Long history is Prometheus's.
+/// resolution for a day, averaged into minutes for thirty days and into
+/// hours for a year. A series can hand what it closes to a sink, which
+/// is how `HistoryStore` (history_store.h) keeps it on disk across a
+/// restart, and be given it back (`Restore`).
 ///
 /// Nothing here knows about `fd`, Crow or the clock: every function
 /// takes its time as an argument, which is what makes the wraparound,
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -66,6 +68,11 @@ struct Window {
   std::vector<double> values;
 };
 
+/// `w` in at most `max_points` values: each the mean of the known
+/// values of `ceil(n / max_points)` neighbours, NaN where none is known.
+/// `start_s` stays; `step_s` grows by the same factor.
+auto Downsample(const Window& w, size_t max_points) -> Window;
+
 /// One value over time, at several resolutions at once.
 ///
 /// Each tier is a ring: a bucket's slot is its number modulo the
@@ -74,9 +81,15 @@ struct Window {
 /// when a sample for a later one arrives, as the mean of what it
 /// received. Buckets nothing arrived in (the dashboard was not
 /// sampling, or `fd` was not answering) read NaN, never zero and never
-/// the last value.
+/// the last value. Values are kept as floats: they are rates, and a
+/// year of three tiers is half a megabyte a series.
 class Series {
  public:
+  /// What a tier wrote: `values` for the buckets from `first`, in
+  /// order. A closed bucket is one value; a silence is a run of NaN.
+  using Sink = std::function<void(size_t tier, int64_t first,
+                                  const std::vector<float>& values)>;
+
   /// @param tiers Finest first.
   explicit Series(std::vector<TierSpec> tiers);
 
@@ -97,10 +110,29 @@ class Series {
   /// How many tiers there are.
   auto Tiers() const -> size_t { return tiers_.size(); }
 
+  /// A tier's resolution; {0, 0} for one that does not exist.
+  auto Spec(size_t tier) const -> TierSpec;
+
+  /// Hand every bucket written from now on to `sink`.
+  auto SetSink(Sink sink) -> void { sink_ = std::move(sink); }
+
+  /// Write each open bucket's mean so far to the sink, so that a
+  /// restart loses at most what came after the last flush.
+  auto Flush() -> void;
+
+  /// Put back what a store kept of a tier: its ring (`capacity` values,
+  /// a bucket's slot its number modulo the capacity), the oldest bucket
+  /// it ever held and the newest one written. The newest is opened
+  /// again with its value, so a sample in the same bucket joins it.
+  /// Refused (nothing changes) when the ring is not the tier's size or
+  /// the tier has seen a sample already.
+  auto Restore(size_t tier, int64_t first, int64_t newest,
+               std::vector<float> ring) -> bool;
+
  private:
   struct Tier {
     TierSpec spec;
-    std::vector<double> ring;
+    std::vector<float> ring;
     // The open bucket and what it has received.
     bool open = false;
     int64_t bucket = 0;
@@ -111,25 +143,38 @@ class Series {
   };
 
   static auto ValueOf(const Tier& t, int64_t bucket) -> double;
+  auto Emit(size_t tier, int64_t first, std::vector<float> values) -> void;
 
   std::vector<Tier> tiers_;
+  Sink sink_;
 };
 
-/// The tiers every dashboard series uses: `sample_s` steps for 15
-/// minutes, 10 s for 6 hours, 60 s for 24 hours.
+/// The tiers a kept dashboard series uses: `sample_s` steps for a day,
+/// a minute for thirty days, an hour for a year.
 auto DefaultTiers(int sample_s) -> std::vector<TierSpec>;
+
+/// The tiers of a series past the history's budget, in memory only:
+/// `sample_s` steps for 15 minutes, 10 s for 6 hours, a minute for a
+/// day.
+auto ShortTiers(int sample_s) -> std::vector<TierSpec>;
 
 /// Which tier and span a time-range word selects.
 struct RangeSpec {
-  /// The word as accepted: 15m, 1h, 6h or 24h.
+  /// The word as accepted: 15m, 1h, 6h, 24h, 7d, 30d or 1y.
   std::string word = "1h";
-  size_t tier = 1;
+  size_t tier = 0;
   int64_t span_s = 3600;
 };
+
+/// The most points a plot is sent; a longer window is averaged down.
+inline constexpr size_t kPlotPoints = 1000;
 
 /// Parse a time-range word. Anything else is `fallback`.
 auto ParseRange(std::string_view word, std::string_view fallback = "1h")
     -> RangeSpec;
+
+/// The finest tier of `tiers` that holds `span_s`, or the last.
+auto TierFor(const std::vector<TierSpec>& tiers, int64_t span_s) -> size_t;
 
 /// One dropped packet, as far as the aggregation cares.
 struct DropFact {

@@ -82,6 +82,7 @@
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/history_store.h"
 #include "adapters/fw/lease_watch.h"
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/metrics_view.h"
@@ -729,13 +730,48 @@ auto Clock(int64_t seconds) -> std::string {
   return std::format("{}:{:02}", seconds / 60, seconds % 60);
 }
 
+// A series kept on disk while the history's budget lasts, in memory
+// past it.
+auto MakeSeriesFactory(std::shared_ptr<HistoryStore> store, int sample_ms)
+    -> std::function<Series(const std::string&)> {
+  const int step = std::max(1, (sample_ms + 500) / 1000);
+  if (!store) {
+    return [step](const std::string&) { return Series(ShortTiers(step)); };
+  }
+  return [store, step](const std::string& name) {
+    const auto tiers = DefaultTiers(step);
+    if (store->Admits(name, tiers)) return store->Open(name, tiers);
+    return Series(ShortTiers(step));
+  };
+}
+
+// "a year on disk, 12.4 MiB of 64.0 MiB", for the status bar.
+auto HistorySaid(std::shared_ptr<HistoryStore> store)
+    -> std::function<std::string()> {
+  if (!store) return {};
+  return [store] {
+    const auto err = store->Error();
+    if (!err.empty()) return "not kept: " + err;
+    return std::format("on disk, {} of {}",
+                       FormatBytes(store->DiskBytes()),
+                       FormatBytes(store->Budget()));
+  };
+}
+
 class FwUiAdapter final : public ui::ProductUiAdapter {
  public:
   explicit FwUiAdapter(FwUiConfig cfg)
       : cfg_(std::move(cfg)),
+        history_(cfg_.history_bytes > 0 && !cfg_.state_dir.empty()
+                     ? std::make_shared<HistoryStore>(
+                           cfg_.state_dir + "/history", cfg_.history_bytes)
+                     : nullptr),
         console_(ConsoleConfig{
             .hostname = Hostname(),
             .sample_ms = cfg_.sample_interval_ms,
+            .make_series = MakeSeriesFactory(history_,
+                                             cfg_.sample_interval_ms),
+            .history_said = HistorySaid(history_),
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
                               .fwl = cfg_.fwl_path,
@@ -920,7 +956,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/overview", OverviewData(req), "Overview",
-                  "overview", "overview", {"box", "overview"});
+                  "overview", "overview", {"box", "overview"},
+                  {"/brand/overview.js"});
     });
     CROW_ROUTE(app, "/overview/part")
     ([eng, this](const crow::request& req) {
@@ -933,7 +970,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/api/plot")
     ([this](const crow::request& req) {
       crow::response r{
-          200, console_.Plot(Param(req, "which"), Param(req, "range"))
+          200, console_.Plot(Param(req, "which"), Param(req, "range"),
+                             Param(req, "of"))
                    .dump()};
       r.set_header("Content-Type", "application/json; charset=utf-8");
       return r;
@@ -2229,6 +2267,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   FwUiConfig cfg_;
   // The templates, for a handler that answers with a page of its own.
   const ui::render::TemplateEngine* eng_ = nullptr;
+  // Before console_, which is made with it.
+  std::shared_ptr<HistoryStore> history_;
   Console console_;
   PolicyChanges changes_;
   /// What each user chose (adapters/fw/prefs.h).
@@ -4571,6 +4611,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 
   auto OverviewData(const crow::request& req) -> json {
     auto data = console_.Overview(Param(req, "range"));
+    // What the plot can be of, and what it is of now.
+    data["subjects"] = console_.PlotSubjects();
+    data["of"] = Param(req, "of");
     json rows = json::array();
     for (const auto& e : changes_.Log(8)) rows.push_back(LogRow(e));
     data["changes"] = std::move(rows);

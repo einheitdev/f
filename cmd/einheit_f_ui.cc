@@ -87,6 +87,7 @@ auto main(int argc, char** argv) -> int {
   int session_idle_min = 15;
   std::string fd_socket = "ipc:///run/f/control.sock";
   int sample_ms = 1000;
+  int history_mb = 64;
   std::string templates_dir;
   std::string assets_dir;
   std::string brand_dir;
@@ -140,6 +141,11 @@ auto main(int argc, char** argv) -> int {
                  "fd control socket endpoint");
   app.add_option("--sample-ms", sample_ms,
                  "Live-view sampling interval (ms)");
+  app.add_option("--history-mb", history_mb,
+                 "The most the history may take on disk, in the state "
+                 "directory (about half a MiB a series for a year); 0 "
+                 "keeps a day of it in memory only")
+      ->check(CLI::Range(0, 4096));
   app.add_option("--templates", templates_dir,
                  "Override templates root");
   app.add_option("--assets", assets_dir,
@@ -266,6 +272,7 @@ auto main(int argc, char** argv) -> int {
   };
   ucfg.fd_socket = fd_socket;
   ucfg.sample_interval_ms = sample_ms;
+  ucfg.history_bytes = static_cast<uint64_t>(history_mb) * 1024 * 1024;
   ucfg.assets_dir = brand_dir;
   ucfg.state_dir = state_dir;
   ucfg.policy_state_dir = policy_state_dir;

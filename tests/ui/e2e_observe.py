@@ -134,7 +134,105 @@ def monitoring(c, args, url, password, viewer_password):
   finally:
     b.close()
 
-CHECKS = {"monitoring": monitoring}
+PLOT_JS = ("fetch('/api/plot?which=throughput&range=' + {range!r} + "
+           "'&of=' + encodeURIComponent({of!r}), {{credentials: "
+           "'same-origin'}}).then(r => r.json())")
+
+def plot(b, rng="1h", of=""):
+  """The Overview plot's data, as the page asks for it."""
+  return b.js(PLOT_JS.format(range=rng, of=of))
+
+def known(p):
+  """{t: value} of the plot's first series where it has one."""
+  s = p["series"][0]["values"]
+  return {t: v for t, v in zip(p["t"], s) if v is not None}
+
+def history(c, args, url, password, _viewer):
+  """The Overview's ranges and subjects, and the history kept across a
+  restart of the console."""
+  b = e2e.Browser(args.chromium)
+  try:
+    b.size(*e2e.DESKTOP)
+    e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
+    b.goto(url + "/?range=1h")
+    words = b.js("[...document.querySelectorAll('[data-seg=\"range\"] "
+                 "button')].map(x => x.dataset.value).join(',')")
+    c.that(words == "1h,24h,7d,30d,1y", f"the ranges are 1h to 1y "
+           f"({words})")
+    before = known(plot(b, "1h"))
+    c.that(len(before) >= 15, f"a minute or more of samples before the "
+           f"restart ({len(before)} points of four seconds)")
+    store = box(args.box, "ls /var/lib/f/ui/history | wc -l; "
+                "du -sk /var/lib/f/ui/history | cut -f1").split()
+    c.that(int(store[0]) >= 8, f"the series are files on disk ({store})")
+  finally:
+    b.close()
+  # The console again, as `systemctl restart einheit-f-ui` would.
+  subprocess.run(args.restart, shell=True, check=True,  # noqa: S602
+                 capture_output=True)
+  b = e2e.Browser(args.chromium)
+  try:
+    b.size(*e2e.DESKTOP)
+    e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
+    time.sleep(3)
+    after = known(plot(b, "1h"))
+    # The last point before the restart was open; the rest are whole.
+    whole = sorted(before)[:-1]
+    kept = [t for t in whole if t in after]
+    c.that(len(kept) >= len(whole) * 9 // 10,
+           f"the samples from before the restart are still there "
+           f"({len(kept)} of {len(whole)})")
+    same = all(abs(after[t] - before[t]) <= max(1.0, abs(before[t]) * 1e-6)
+               for t in kept)
+    c.that(same, "with the values they had")
+    for rng in ("24h", "7d", "30d", "1y"):
+      p = plot(b, rng)
+      c.that(len(p["t"]) <= 1000 and p["range"] == rng,
+             f"{rng}: at most 1000 points ({len(p['t'])})")
+      c.that(len(known(p)) >= 1, f"{rng}: the minutes or hours kept so "
+             f"far are in it")
+    subjects = b.js("[...document.querySelectorAll('#ov-of option')]"
+                    ".map(o => o.value)")
+    port = next((s for s in subjects if s.startswith("port:")), "")
+    zone = next((s for s in subjects if s.startswith("zone:")), "")
+    c.that(port and zone, f"the plot can be of a port and of a zone "
+           f"({subjects})")
+    for theme in ("dark", "light"):
+      e2e._set_pref(b, url, "theme", theme)  # pylint: disable=W0212
+      for rng in ("1h", "7d"):
+        b.goto(url + f"/?range={rng}")
+        b.wait("!!document.querySelector('#ov-plot .u-wrap')", "the plot")
+        time.sleep(1)
+        b.shot(args.shots / f"overview-{rng}-1440-{theme}.png")
+    e2e._set_pref(b, url, "theme", "dark")  # pylint: disable=W0212
+    b.goto(url + "/?range=7d")
+    b.wait("!!document.querySelector('#ov-plot .u-wrap')", "the plot")
+    time.sleep(1)
+    ticks = b.js("[...document.querySelectorAll('#ov-plot .u-axis')]"
+                 ".map(a => a.textContent).join(' ')")
+    c.that(":" not in ticks.split()[0] if ticks.split() else True,
+           f"a week's axis is dates, not times of day ({ticks[:60]!r})")
+    # The plot of one port, chosen from the list.
+    b.goto(url + "/?range=24h")
+    b.js(f"var s = document.querySelector('#ov-of'); s.value = {port!r};"
+         "s.dispatchEvent(new Event('change'))")
+    b.wait("location.search.indexOf('of=') >= 0 && "
+           "document.readyState === 'complete'", "the page of the port")
+    b.wait("!!document.querySelector('#ov-plot .u-wrap')", "the plot")
+    time.sleep(1)
+    legend = b.js("document.querySelector('#ov-plot .c-plot-legend')"
+                  ".textContent")
+    c.that(port[5:] in legend, f"the plot is the port's ({legend[:60]!r})")
+    b.shot(args.shots / "overview-port-24h-1440-dark.png")
+    b.goto(url + f"/?range=24h&of={zone}")
+    b.wait("!!document.querySelector('#ov-plot .u-wrap')", "the plot")
+    time.sleep(1)
+    b.shot(args.shots / "overview-zone-24h-1440-dark.png")
+    c.no_errors(b, "overview ranges")
+  finally:
+    b.close()
+
+CHECKS = {"monitoring": monitoring, "history": history}
 
 def main():
   """Run the named checks."""
@@ -147,6 +245,9 @@ def main():
   ap.add_argument("--viewer-password-file", type=pathlib.Path)
   ap.add_argument("--shots", required=True, type=pathlib.Path)
   ap.add_argument("--only", default=",".join(CHECKS))
+  ap.add_argument("--restart", default="",
+                  help="for history: the command that restarts the console "
+                       "(devbox.py ui ...)")
   ap.add_argument("--chromium", default="chromium")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2)

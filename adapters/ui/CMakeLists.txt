@@ -6,6 +6,7 @@
 add_library(einheit_ui_adapter_fw_views STATIC
   src/views.cc
   src/history.cc
+  src/history_store.cc
   src/fwl_highlight.cc
   src/console.cc
   src/policy_change.cc

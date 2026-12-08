@@ -8,6 +8,7 @@
 /// loaded, a rate invented across a counter that started again.
 
 #include <set>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -588,6 +589,56 @@ TEST(Plot, SeriesShareOneTimeAxisAndGapsAreNull) {
   EXPECT_EQ(c.Plot("throughput", "bogus")["range"], "1h");
   EXPECT_EQ(c.Plot("drops", "")["range"], "15m");
   EXPECT_EQ(c.Plot("drops", "")["series"].size(), 1U);
+}
+
+TEST(Plot, OnePortOverAYearIsAThousandPointsAtMost) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  c.Ingest(Tick(kT0 + 1));
+  c.Ingest(Tick(kT0 + 2));
+  const auto subjects = c.PlotSubjects();
+  ASSERT_FALSE(subjects.empty());
+  EXPECT_EQ(subjects[0]["value"], "");
+  std::string port;
+  for (const auto& s : subjects) {
+    const auto v = s["value"].get<std::string>();
+    if (v.starts_with("port:")) port = v;
+  }
+  ASSERT_FALSE(port.empty());
+  for (const char* range : {"1h", "24h", "7d", "30d", "1y"}) {
+    const auto p = c.Plot("throughput", range, port);
+    EXPECT_EQ(p["range"], range);
+    EXPECT_EQ(p["of"], port);
+    EXPECT_EQ(p["measured"], "port");
+    ASSERT_EQ(p["series"].size(), 2U) << range;
+    EXPECT_LE(p["t"].size(), kPlotPoints) << range;
+    EXPECT_EQ(p["series"][0]["values"].size(), p["t"].size()) << range;
+    // Every range spans what it says, even from a day kept in memory.
+    const auto span = p["t"].back().get<int64_t>() -
+                      p["t"][0].get<int64_t>() +
+                      p["step_s"].get<int64_t>();
+    EXPECT_GE(span, ParseRange(range).span_s * 9 / 10) << range;
+  }
+  // The newest value of the port's series is its own rate.
+  const auto p = c.Plot("throughput", "1h", port);
+  const auto rx = p["series"][0]["values"];
+  bool any = false;
+  for (const auto& v : rx) any = any || !v.is_null();
+  EXPECT_TRUE(any);
+}
+
+TEST(Plot, AConsoleWithAStoreMakesEverySeriesThere) {
+  std::vector<std::string> made;
+  ConsoleConfig cfg;
+  cfg.make_series = [&](const std::string& name) {
+    made.push_back(name);
+    return Series(ShortTiers(1));
+  };
+  cfg.history_said = [] { return std::string("on disk, 1 MiB of 64 MiB"); };
+  Console c(cfg);
+  c.Ingest(FirstTick(kT0));
+  EXPECT_NE(std::find(made.begin(), made.end(), "rx_pps"), made.end());
+  EXPECT_NE(c.Live().dump().find("history on disk"), std::string::npos);
 }
 
 TEST(Plot, ACounterResetIsAGapInTheDropRate) {

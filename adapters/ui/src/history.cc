@@ -44,13 +44,23 @@ Series::Series(std::vector<TierSpec> tiers) {
     if (spec.step_s <= 0 || spec.capacity == 0) continue;
     Tier t;
     t.spec = spec;
-    t.ring.assign(spec.capacity, kNone);
+    t.ring.assign(spec.capacity, std::numeric_limits<float>::quiet_NaN());
     tiers_.push_back(std::move(t));
   }
 }
 
+auto Series::Spec(size_t tier) const -> TierSpec {
+  return tier < tiers_.size() ? tiers_[tier].spec : TierSpec{0, 0};
+}
+
+auto Series::Emit(size_t tier, int64_t first, std::vector<float> values)
+    -> void {
+  if (sink_ && !values.empty()) sink_(tier, first, values);
+}
+
 auto Series::Push(int64_t t_s, double value) -> void {
-  for (auto& t : tiers_) {
+  for (size_t i = 0; i < tiers_.size(); ++i) {
+    auto& t = tiers_[i];
     const int64_t b = BucketOf(t_s, t.spec.step_s);
     if (!t.open) {
       t.open = true;
@@ -61,12 +71,21 @@ auto Series::Push(int64_t t_s, double value) -> void {
     } else if (b > t.bucket) {
       // Close the open bucket, and blank the ones nothing arrived in:
       // their slots still hold what was there a whole ring ago.
-      t.ring[SlotOf(t.bucket, t.spec.capacity)] =
-          t.n > 0 ? t.sum / static_cast<double>(t.n) : kNone;
+      const float closed = t.n > 0 ? static_cast<float>(
+                                         t.sum / static_cast<double>(t.n))
+                                   : std::numeric_limits<float>::quiet_NaN();
+      t.ring[SlotOf(t.bucket, t.spec.capacity)] = closed;
+      Emit(i, t.bucket, {closed});
       const auto cap = static_cast<int64_t>(t.spec.capacity);
       const int64_t from = std::max(t.bucket + 1, b - cap);
       for (int64_t skipped = from; skipped < b; ++skipped) {
-        t.ring[SlotOf(skipped, t.spec.capacity)] = kNone;
+        t.ring[SlotOf(skipped, t.spec.capacity)] =
+            std::numeric_limits<float>::quiet_NaN();
+      }
+      if (from < b) {
+        Emit(i, from,
+             std::vector<float>(static_cast<size_t>(b - from),
+                                std::numeric_limits<float>::quiet_NaN()));
       }
       t.bucket = b;
       t.sum = 0;
@@ -77,6 +96,32 @@ auto Series::Push(int64_t t_s, double value) -> void {
       ++t.n;
     }
   }
+}
+
+auto Series::Flush() -> void {
+  for (size_t i = 0; i < tiers_.size(); ++i) {
+    const auto& t = tiers_[i];
+    if (!t.open || t.n == 0) continue;
+    Emit(i, t.bucket,
+         {static_cast<float>(t.sum / static_cast<double>(t.n))});
+  }
+}
+
+auto Series::Restore(size_t tier, int64_t first, int64_t newest,
+                     std::vector<float> ring) -> bool {
+  if (tier >= tiers_.size()) return false;
+  auto& t = tiers_[tier];
+  if (t.open || ring.size() != t.spec.capacity || newest < first) {
+    return false;
+  }
+  t.ring = std::move(ring);
+  t.open = true;
+  t.first = first;
+  t.bucket = newest;
+  const float v = t.ring[SlotOf(newest, t.spec.capacity)];
+  t.sum = std::isfinite(v) ? v : 0;
+  t.n = std::isfinite(v) ? 1 : 0;
+  return true;
 }
 
 auto Series::ValueOf(const Tier& t, int64_t bucket) -> double {
@@ -107,7 +152,47 @@ auto Series::Read(size_t tier, int64_t now_s, int64_t span_s) const
   return w;
 }
 
+auto Downsample(const Window& w, size_t max_points) -> Window {
+  if (max_points < 2 || w.values.size() <= max_points) return w;
+  // One more group than a plain division may need: the first is
+  // aligned to a multiple of the coarser step, so that a point stands
+  // for the same seconds in every read and does not shift as time goes.
+  const size_t k = (w.values.size() + max_points - 2) / (max_points - 1);
+  const int64_t first = w.start_s / w.step_s;
+  const auto lead = static_cast<size_t>(
+      ((first % static_cast<int64_t>(k)) + static_cast<int64_t>(k)) %
+      static_cast<int64_t>(k));
+  Window out;
+  out.start_s = w.start_s - static_cast<int64_t>(lead) * w.step_s;
+  out.step_s = w.step_s * static_cast<int>(k);
+  const size_t total = w.values.size() + lead;
+  out.values.reserve((total + k - 1) / k);
+  for (size_t i = 0; i < total; i += k) {
+    double sum = 0;
+    size_t n = 0;
+    for (size_t j = i; j < std::min(i + k, total); ++j) {
+      if (j < lead) continue;
+      const double v = w.values[j - lead];
+      if (std::isfinite(v)) {
+        sum += v;
+        ++n;
+      }
+    }
+    out.values.push_back(n > 0 ? sum / static_cast<double>(n) : kNone);
+  }
+  return out;
+}
+
 auto DefaultTiers(int sample_s) -> std::vector<TierSpec> {
+  const int step = std::clamp(sample_s, 1, 10);
+  return {
+      {step, static_cast<size_t>(86400 / step)},
+      {60, 30 * 1440},
+      {3600, 365 * 24},
+  };
+}
+
+auto ShortTiers(int sample_s) -> std::vector<TierSpec> {
   const int step = std::clamp(sample_s, 1, 10);
   return {
       {step, static_cast<size_t>(900 / step)},
@@ -116,13 +201,34 @@ auto DefaultTiers(int sample_s) -> std::vector<TierSpec> {
   };
 }
 
+auto TierFor(const std::vector<TierSpec>& tiers, int64_t span_s)
+    -> size_t {
+  for (size_t i = 0; i < tiers.size(); ++i) {
+    const auto held =
+        static_cast<int64_t>(tiers[i].step_s) *
+        static_cast<int64_t>(tiers[i].capacity);
+    // A day of seconds is too many points for a day's plot: past six
+    // hours a coarser tier that still holds the span is read instead.
+    const bool fine_enough =
+        span_s / tiers[i].step_s <= 6 * 3600 ||
+        i + 1 >= tiers.size();
+    if (held >= span_s && fine_enough) return i;
+  }
+  return tiers.empty() ? 0 : tiers.size() - 1;
+}
+
 auto ParseRange(std::string_view word, std::string_view fallback)
     -> RangeSpec {
-  if (word == "15m") return {"15m", 0, 900};
-  if (word == "1h") return {"1h", 1, 3600};
-  if (word == "6h") return {"6h", 1, 6 * 3600};
-  if (word == "24h") return {"24h", 2, 24 * 3600};
-  if (fallback == word) return {"1h", 1, 3600};
+  static const std::pair<const char*, int64_t> kWords[] = {
+      {"15m", 900},         {"1h", 3600},        {"6h", 6 * 3600},
+      {"24h", 24 * 3600},   {"7d", 7 * 86400},   {"30d", 30 * 86400},
+      {"1y", 365 * 86400}};
+  for (const auto& [w, span] : kWords) {
+    if (word == w) {
+      return {w, TierFor(DefaultTiers(1), span), span};
+    }
+  }
+  if (fallback == word) return ParseRange("1h", "1h");
   return ParseRange(fallback, fallback);
 }
 

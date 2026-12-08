@@ -39,6 +39,9 @@ struct FwUiConfig {
   /// The dashboard's own state: policy candidates, the pending change,
   /// the change log.
   std::string state_dir = "/var/lib/f/ui";
+  /// The most the history may take on disk under `state_dir/history`:
+  /// half a megabyte a series for a year of it. 0 keeps it in memory.
+  uint64_t history_bytes = 64ULL * 1024 * 1024;
   /// Where `einheit-f` keeps its configure lock: the dashboard takes
   /// the same one while a change of its own is unconfirmed.
   std::string policy_state_dir = "/var/lib/f/policy";

@@ -8,7 +8,7 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 
 - **Top bar.** The node (its hostname, with a dot: green when `fd` answers and every port the policy names is filtered, amber when something is unconfirmed or the policy file differs from what is loaded, red when `fd` does not answer or a port is not filtered), where you are, a field that finds pages, and your account: the theme switch (dark and light) and logout.
 - **Rail.** Five sections. The numbers beside the entries are live: the drop rate, tracked connections, active translations, zones with rules, declared counters.
-- **Status bar.** Whether `fd` is connected, and if not, why, in `fd`'s or the kernel's own words; how many of the policy's ports are filtered; which policy file and digest is loaded and whether the file on disk still is that text; `fd`'s version and uptime; how often the dashboard samples and how much history it holds; the time.
+- **Status bar.** Whether `fd` is connected, and if not, why, in `fd`'s or the kernel's own words; how many of the policy's ports are filtered; which policy file and digest is loaded and whether the file on disk still is that text; `fd`'s version and uptime; how often the dashboard samples and how much history it keeps on disk; the time.
 - **A bar under the top bar** while a policy is live but unconfirmed: whose change it is, the time left until it reverts, and Confirm, Revert now and Extend for those who may change things.
 
 ## What each page answers
@@ -358,22 +358,25 @@ A filter is free text (every word must appear in the row), or `key=value` follow
 
 ## History, and its limits
 
-`fd` keeps no history. The dashboard samples it every `--sample-ms` (one second by default) and keeps what it saw **in memory**:
+`fd` keeps no history. The dashboard samples it every `--sample-ms` (one second by default) and keeps what it saw, *since 0.17* **on disk**, in its state directory (`/var/lib/f/ui/history/`), so a restart of the console, an update or a reboot keeps it:
 
-| Range | Resolution |
-|---|---|
-| 15 minutes | every sample |
-| 6 hours | 10 second means |
-| 24 hours | 60 second means |
+| Kept for | Resolution | Ranges read from it |
+|---|---|---|
+| a day | every sample | 1h |
+| 30 days | one-minute means | 24h, 7d |
+| a year | one-hour means | 30d, 1y |
 
-- It starts when the dashboard starts and is **lost when the dashboard restarts**. The status bar says how much there is.
+The Overview's range control chooses 1h, 24h, 7d, 30d or 1y, and beside it what the plot is of: the box, one zone that counts its verdicts (`stats = on`), or one port. A plot is sent at most 1,000 points; a longer range is averaged down to that, and every number on it is written as you chose under [Numbers](#numbers).
+
+- **On disk.** One file per series of a fixed size, about 550 KiB (a day of seconds, thirty days of minutes and a year of hours as 32-bit floats), written in place: a sample is four bytes written where its slot is, so the files never grow and the oldest point is overwritten when a ring goes round. The series of the box come first, then each zone's and each port's (`rx`, `tx`, allowed, dropped) and the policy's counters. Together they may take at most `--history-mb` (64 MiB by default: about 115 series; a box with four ports, four zones and five counters keeps 35 series in about 19 MiB). A series past that is kept for a day in memory only, as all of it was before 0.17, and Settings says how much is on disk and of how much. Files of series that are no longer recorded are removed, the least recently written first, when the files are over the budget as the console starts.
+- **Across a restart.** What the open minute and the open hour held is written once a minute, so a restart loses at most a minute of the coarse tiers; the time the console was not running is a gap.
 - A stretch in which `fd` did not answer is a gap in the plot, not a zero.
 - When a counter starts again (a reload restarts the policy's counters and the drop tally), that sample has no rate: a gap, not a spike.
 - Drop counts by rule and by source are kept per minute for a day. A single minute keeps at most 512 distinct sources; the rest are counted together as `(other)`.
 - The Drops table holds the most recent 4,096 events and shows the newest 200 that match the filter.
 - "Recent reloads" lists what the dashboard itself saw happen, plus `fd`'s start and last reload as `fd` reported them when the dashboard started. `fd` keeps no log of changes and none of who made them.
 
-For anything longer, or across restarts, scrape `fd`'s metrics with Prometheus ([observability.md](observability.md)).
+For more than a year, more series, or the box's history somewhere else, scrape it with Prometheus ([observability.md § On an appliance](observability.md#on-an-appliance)).
 
 ## Labels and alignment
 
