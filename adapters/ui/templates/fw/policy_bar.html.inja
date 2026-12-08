@@ -12,6 +12,6 @@
     <button type="button" class="c-btn" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard</button>
 {% endif %}
 {% if candidate.dirty %}
-    <a class="c-btn c-btn-solid" id="review-link" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review change</a>
+    <a class="c-btn c-btn-solid" id="review-link" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review</a>
 {% endif %}
   </span>

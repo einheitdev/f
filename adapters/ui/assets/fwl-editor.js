@@ -13,7 +13,7 @@
 //   - an outline.
 //
 // Saving writes the caller's candidate and nothing else. Applying is
-// "Review change".
+// "Review".
 //
 // How it looks and behaves is the user's own (Settings, My
 // preferences), read from Console.prefs.editor: `theme` (the console's,
@@ -401,7 +401,7 @@
       link.id = 'review-link';
       link.href = '/policy/review';
       link.innerHTML = '<svg class="c-ic c-ic-13" aria-hidden="true">' +
-          '<use href="/assets/console/icons.svg#check"/></svg>Review change';
+          '<use href="/assets/console/icons.svg#check"/></svg>Review';
       right.appendChild(link);
     }
   }

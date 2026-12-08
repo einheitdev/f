@@ -69,7 +69,7 @@
     </div>
     <div class="c-sheet-foot">
 {% if may_admin %}
-      <button type="button" class="c-btn c-btn-solid" id="ct-settings-save" data-post="/traffic/conntrack/set"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save, at once</button>
+      <button type="button" class="c-btn c-btn-solid" id="ct-settings-save" data-post="/traffic/conntrack/set"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Apply now</button>
 {% endif %}
       <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>{% if may_admin %}Cancel{% else %}Close{% endif %}</button>
     </div>

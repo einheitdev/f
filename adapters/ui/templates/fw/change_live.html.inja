@@ -17,7 +17,7 @@
   </div>
   <div class="c-col c-f5">
     <section class="c-panel" aria-label="Impact">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Since it was applied</span><span class="c-panel-tools">{% if unconfirmed %}live{% endif %}</span></div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Since apply</span><span class="c-panel-tools">{% if unconfirmed %}live{% endif %}</span></div>
       <div class="c-panel-body c-pad">
 {% if length(impact) == 0 %}
         <p class="c-hint">This change is no longer in the packet path.</p>

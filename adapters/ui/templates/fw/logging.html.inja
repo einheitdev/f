@@ -21,19 +21,19 @@
         <div class="c-pop" id="logging-about" popover><p>A copy of this box's log is sent to each collector as syslog, so that what the box said is still there when the box is not. UDP is what every collector takes; TCP does not lose lines silently.</p><p>A test writes one line with a token into the box's own log, which takes the path every line takes: look for the token at the collector. Only a collector that is applied receives it. From the CLI: <span class="c-inline-code">einheit-f set log remote 192.0.2.5 port 514 protocol udp</span> and <span class="c-inline-code">einheit-f no log remote 192.0.2.5</span></p></div>
         <span class="c-form-error c-head-error" data-error hidden></span>
 {% if may_system %}
-        <span class="c-panel-actions">{% if live_count > 0 %}<button type="button" class="c-btn c-btn-sm" id="log-test" data-log-test><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Send a test line</button>{% endif %}<button type="button" class="c-btn c-btn-sm c-btn-solid" id="log-new" data-sheet-fill="log-sheet" data-form="{&quot;exists&quot;: false, &quot;port&quot;: 514, &quot;protocol&quot;: &quot;udp&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add collector</button></span>
+        <span class="c-panel-actions">{% if live_count > 0 %}<button type="button" class="c-btn c-btn-sm" id="log-test" data-log-test><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Send test</button>{% endif %}<button type="button" class="c-btn c-btn-sm c-btn-solid" id="log-new" data-sheet-fill="log-sheet" data-form="{&quot;exists&quot;: false, &quot;port&quot;: 514, &quot;protocol&quot;: &quot;udp&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add collector</button></span>
 {% endif %}
       </div>
       <div class="c-panel-body" id="logging-targets">
 {% if length(targets) == 0 %}
-        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><strong>The log stays on this box</strong><p>Nothing is copied anywhere: if the box is lost, so is what it logged.</p></div>
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><strong>No collector</strong><p>The log stays on this box: if the box is lost, so is what it logged.</p></div>
 {% else %}
         <table class="c-table" style="min-width: 640px">
           <colgroup><col><col style="width: 100px"><col style="width: 120px"><col style="width: 170px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
           <thead><tr><th>Collector</th><th class="c-right">Port</th><th>Transport</th><th>Now</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
           <tbody>
 {% for t in targets %}
-            <tr data-log-target="{{ t.host }}"><td>{{ t.host }}{% if t.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if t.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td class="c-right">{{ t.port }}</td><td>{{ t.protocol }}</td><td>{% if t.live %}<span class="c-word" data-state="good">copied to</span>{% else %}<span class="c-muted">once applied</span>{% endif %}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="log-sheet" data-form="{{ t.form }}" aria-label="Change the collector {{ t.host }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;log_remote_off&quot;, &quot;host&quot;: &quot;{{ t.host }}&quot;}" data-confirm="Stop copying the log to {{ t.host }}?" data-confirm-effect="The collector leaves your candidate. Once that is applied nothing more is sent to it. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the collector {{ t.host }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
+            <tr data-log-target="{{ t.host }}"><td>{{ t.host }}{% if t.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if t.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td class="c-right">{{ t.port }}</td><td>{{ t.protocol }}</td><td>{% if t.live %}<span class="c-word" data-state="good">copied to</span>{% else %}<span class="c-muted">once applied</span>{% endif %}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="log-sheet" data-form="{{ t.form }}" aria-label="Change the collector {{ t.host }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;log_remote_off&quot;, &quot;host&quot;: &quot;{{ t.host }}&quot;}" data-confirm="Stop copying the log to {{ t.host }}?" data-confirm-effect="The collector leaves your candidate. Once that is applied nothing more is sent to it. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove the collector {{ t.host }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
 {% endfor %}
           </tbody>
         </table>
@@ -51,8 +51,8 @@
       <div class="c-sheet-body">
         <div class="c-form">
           <div class="c-fields">
-            <label class="c-fld c-fld-wide"><span>Collector, by address or name</span>
-              <input name="host" spellcheck="false" placeholder="192.0.2.5" data-key-field data-sheet-focus></label>
+            <label class="c-fld c-fld-wide"><span>Host</span>
+              <input name="host" spellcheck="false" placeholder="192.0.2.5, or logs.example.net" data-key-field data-sheet-focus></label>
             <label class="c-fld"><span>Port</span>
               <input name="port" spellcheck="false" inputmode="numeric" placeholder="514" data-default="514"></label>
             <label class="c-fld"><span>Transport</span>

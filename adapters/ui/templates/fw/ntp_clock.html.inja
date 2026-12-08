@@ -1,14 +1,14 @@
 {# The clock as the box reports it now: re-fetched every few seconds. #}
 <dl class="c-kvs c-kvs-wide" id="ntp-clock-facts" data-trust="{{ clock.trust }}">
-  <div class="c-kv"><dt>the clock is</dt><dd><span class="c-word" data-state="{{ clock.state }}">{{ clock.words }}</span>{% if clock.error != "" %} {{ clock.error }}{% endif %}</dd></div>
+  <div class="c-kv"><dt>state</dt><dd><span class="c-word" data-state="{{ clock.state }}">{{ clock.words }}</span>{% if clock.error != "" %} {{ clock.error }}{% endif %}</dd></div>
 {% if clock.detail != "" %}
-  <div class="c-kv"><dt>because</dt><dd>{{ clock.detail }}</dd></div>
+  <div class="c-kv"><dt>reason</dt><dd>{{ clock.detail }}</dd></div>
 {% endif %}
 {% if clock.reference != "" %}
-  <div class="c-kv"><dt>chronyd says</dt><dd>{{ clock.reference }}</dd></div>
+  <div class="c-kv"><dt>chronyd</dt><dd>{{ clock.reference }}</dd></div>
 {% endif %}
-  <div class="c-kv"><dt>the time here</dt><dd><time data-ts="{{ clock.wall_s }}" data-ts-form="datetime">{{ clock.wall_s }}</time></dd></div>
-  <div class="c-kv"><dt>battery clock</dt><dd>{{ clock.rtc }}</dd></div>
+  <div class="c-kv"><dt>time</dt><dd><time data-ts="{{ clock.wall_s }}" data-ts-form="datetime">{{ clock.wall_s }}</time></dd></div>
+  <div class="c-kv"><dt>RTC</dt><dd>{{ clock.rtc }}</dd></div>
 </dl>
 {% if clock.banner != "" %}
 <p class="c-hint c-pad" data-state="warn" id="ntp-banner">{{ clock.banner }}</p>

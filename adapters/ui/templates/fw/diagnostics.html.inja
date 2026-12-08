@@ -11,20 +11,20 @@
   <div class="c-row">
     <section class="c-panel" aria-label="Run a diagnostic" data-post-scope>
       <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Ask the network</span>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Run</span>
         <button type="button" class="c-info" popovertarget="diag-about" aria-label="About these diagnostics" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. A ping sends at most {{ most_count }} probes, each waits at most {{ most_wait }} seconds, a traceroute follows at most 20 hops, and a run that has not ended by then is ended. One run at a time for the box. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
+        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. Count is the number of probes a ping sends, at most {{ most_count }}; Timeout is how long each may wait for its answer, at most {{ most_wait }} seconds; a traceroute follows at most 20 hops, and a run that has not ended by then is ended. One run at a time for the box. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
       </div>
       <div class="c-panel-body c-pad">
 {% if may_run %}
         <form class="c-fields" id="diag-form" autocomplete="off">
-          <label class="c-fld"><span>What</span>
+          <label class="c-fld"><span>Tool</span>
             <select name="tool"><option value="ping"{% if not has_ping %} disabled{% endif %}>ping</option><option value="traceroute"{% if not has_trace %} disabled{% endif %}>traceroute</option><option value="lookup"{% if not has_lookup %} disabled{% endif %}>DNS lookup</option></select></label>
-          <label class="c-fld"><span>Target, an address or a host name</span>
+          <label class="c-fld"><span>Target</span>
             <input name="target" spellcheck="false" placeholder="192.0.2.1, or example.net" maxlength="253"></label>
-          <label class="c-fld" data-diag-numbers><span>Probes (1 to {{ most_count }})</span>
+          <label class="c-fld" data-diag-numbers><span>Count<small class="c-fld-q">1 to {{ most_count }}</small></span>
             <input name="count" spellcheck="false" inputmode="numeric" value="{{ probe_count }}"></label>
-          <label class="c-fld" data-diag-numbers><span>Wait for each, seconds (1 to {{ most_wait }})</span>
+          <label class="c-fld" data-diag-numbers><span>Timeout<small class="c-fld-q">1 to {{ most_wait }} s</small></span>
             <input name="wait" spellcheck="false" inputmode="numeric" value="{{ probe_wait }}"></label>
           <div class="c-form-actions c-fld-wide">
             <button type="submit" class="c-btn c-btn-solid" id="diag-run"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run</button>

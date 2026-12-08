@@ -60,7 +60,7 @@
                 'policy change: nothing changes on the box until the ' +
                 'candidate is reviewed, applied and confirmed.',
         kind: 'danger',
-        ok: 'Take out, in the candidate',
+        ok: 'Take out',
       }).then(function (yes) {
         if (yes) post({ op: 'unassign', ifaces: picked });
       });

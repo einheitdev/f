@@ -34,10 +34,10 @@
     <a class="c-btn c-btn-solid" href="{{ allow_href }}" data-action="allow"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Allow this&#8230;</a>
 {% endif %}
 {% if allow_editor_href != "" %}
-    <a class="c-btn" href="{{ allow_editor_href }}" data-action="open-rule"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open the rule in the editor</a>
+    <a class="c-btn" href="{{ allow_editor_href }}" data-action="open-rule"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a>
 {% endif %}
 {% if can_forget %}
-    <button type="button" class="c-btn" data-action="forget" data-post="/traffic/forget" data-body="{&quot;table&quot;: &quot;{{ forget_table }}&quot;, &quot;addr&quot;: &quot;{{ src }}&quot;}" data-confirm="Lift the ban on {{ src }}?" data-confirm-effect="{{ src }} is taken out of table {{ forget_table }} at once. A table write is not a policy change: there is no confirm window and nothing to revert, and the policy bans the address again if it does again what got it banned." data-confirm-ok="Lift the ban now" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Lift the ban now</button>
+    <button type="button" class="c-btn" data-action="forget" data-post="/traffic/forget" data-body="{&quot;table&quot;: &quot;{{ forget_table }}&quot;, &quot;addr&quot;: &quot;{{ src }}&quot;}" data-confirm="Lift the ban on {{ src }}?" data-confirm-effect="{{ src }} is taken out of table {{ forget_table }} at once. A table write is not a policy change: there is no confirm window and nothing to revert, and the policy bans the address again if it does again what got it banned." data-confirm-ok="Lift ban" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Lift ban</button>
 {% endif %}
     <div class="c-form-error" data-error hidden></div>
   </div>

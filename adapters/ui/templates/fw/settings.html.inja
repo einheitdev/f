@@ -45,7 +45,7 @@
 {% endif %}
   <div class="c-row" data-settings="rules">
     <section class="c-panel" aria-label="Change rules">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Before a change is applied</span>{% if not rules.may_set %}<span class="c-panel-tools">an admin sets these</span>{% endif %}</div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Rules</span>{% if not rules.may_set %}<span class="c-panel-tools">an admin sets these</span>{% endif %}</div>
       <div class="c-panel-body">
         <ul class="c-set" id="rules-list">
 {% for it in rules.items %}
@@ -71,8 +71,8 @@
 {% if exists("cert") %}{% if cert.shown %}
   <h2 class="c-section" id="console-certificate"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Console certificate<span class="c-word" data-state="{% if cert.self_signed %}warn{% else %}good{% endif %}" id="cert-origin">{% if cert.self_signed %}self-signed{% else %}installed{% endif %}</span><button type="button" class="c-info" popovertarget="about-cert" aria-label="About the console's certificate" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-cert" popover><p>What this console proves its identity with. The box made a self-signed certificate at its first start, which a browser cannot check: compare the fingerprint below with the one the browser shows, once, and with <code>einheit-f show setup-code</code> on the box.</p><p>An admin replaces it with a certificate a browser accepts, here or with <code>einheit-f set ui certificate &lt;certificate&gt; &lt;key&gt;</code>. The box checks that the two belong together before it changes anything, and the console starts again with the new one.</p></span></h2>
   <div class="c-row" data-settings="certificate">
-    <section class="c-panel" aria-label="Console certificate">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>What this console serves HTTPS with</span>{% if not cert.may_set %}<span class="c-panel-tools">an admin replaces it</span>{% endif %}</div>
+    <section class="c-panel c-panel-form" aria-label="Console certificate">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Certificate</span>{% if not cert.may_set %}<span class="c-panel-tools">an admin replaces it</span>{% endif %}</div>
       <div class="c-panel-body c-pad">
         <dl class="c-kvs c-kvs-wide">
           <div class="c-kv"><dt>SHA-256 fingerprint</dt><dd class="c-mono c-wrap" id="cert-fingerprint">{{ cert.fingerprint }}</dd></div>
@@ -82,13 +82,13 @@
 {% if cert.may_set %}
         <form id="cert-form" class="c-form" autocomplete="off">
           <div class="c-fields">
-            <label class="c-fld c-fld-wide" for="cert-pem"><span>Certificate, with its chain (PEM)</span>
-              <span class="c-dialog-input"><textarea id="cert-pem" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></span></label>
-            <label class="c-fld c-fld-wide" for="cert-key"><span>Its private key (PEM, without a passphrase)</span>
-              <span class="c-dialog-input"><textarea id="cert-key" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></span></label>
+            <label class="c-fld c-fld-wide" for="cert-pem"><span>Certificate<small class="c-fld-q">PEM, with its chain</small></span>
+              <textarea id="cert-pem" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label>
+            <label class="c-fld c-fld-wide" for="cert-key"><span>Private key<small class="c-fld-q">PEM, no passphrase</small></span>
+              <textarea id="cert-key" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label>
           </div>
           <p class="c-hint">The key is sent to this box over this connection and kept in a file only the box's services read. The console restarts when the pair is accepted, and you sign in again.</p>
-          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="cert-install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Install this certificate</button><span class="c-hint" id="cert-said" role="status"></span></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="cert-install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Install</button><span class="c-hint" id="cert-said" role="status"></span></div>
         </form>
 {% endif %}
       </div>
@@ -98,7 +98,7 @@
   <h2 class="c-section" id="this-box"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#system"/></svg>This box</h2>
   <div class="c-row">
     <section class="c-panel c-f5" aria-label="fd">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>fd, the firewall daemon</span></div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Firewall daemon</span></div>
       <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
 {% for f in fd %}
         <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>

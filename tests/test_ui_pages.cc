@@ -1063,7 +1063,7 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   EXPECT_TRUE(Has(html, "id=\"rules-live\" aria-live=\"assertive\""));
   // What the zone does not observe yet can be turned on, as an edit of
   // the candidate.
-  EXPECT_TRUE(Has(html, "Turn on drop events for this zone"));
+  EXPECT_TRUE(Has(html, "Enable drop events"));
   EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
               Has(html, "\"what\": \"drop_events\""));
   EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
@@ -1085,7 +1085,7 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_FALSE(Has(html, "data-grip"));
   // He is told what the zone observes and offered no way to change it.
   EXPECT_TRUE(Has(html, "data-observing=\"drop_events\">off<"));
-  EXPECT_FALSE(Has(html, "Turn on drop events"));
+  EXPECT_FALSE(Has(html, "Enable drop events"));
 }
 
 // The Tables page as the route assembles it (TablesData).
@@ -1209,7 +1209,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   // Only in the candidate: review and apply, on the row and in the
   // panel.
   auto data = TablesPage(true, false);
-  data["tables"][1]["action"] = "Review and apply";
+  data["tables"][1]["action"] = "Review";
   data["tables"][1]["action_href"] = "/policy/review";
   data["sel"]["can_write"] = false;
   data["sel"]["can_reload"] = false;
@@ -1220,7 +1220,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   const auto fresh = RenderWith(eng, "fw/tables", data);
   EXPECT_TRUE(Has(fresh, "data-table-action href=\"/policy/review\""));
   EXPECT_TRUE(Has(fresh, "id=\"entries-step\" href=\"/policy/review\""));
-  EXPECT_TRUE(Has(fresh, "Review and apply</a>"));
+  EXPECT_TRUE(Has(fresh, "Review</a>"));
   EXPECT_TRUE(Has(fresh, "not on the box yet"));
   EXPECT_FALSE(Has(fresh, "id=\"entry-one\""));
 
@@ -1232,7 +1232,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   data["sel"]["writable_body"] = R"({"op":"replace","writable":"true"})";
   const auto fed = RenderWith(eng, "fw/tables", data);
   EXPECT_TRUE(Has(fed, "data-post=\"/policy/tables/declare\""));
-  EXPECT_TRUE(Has(fed, "Make it writable</button>"));
+  EXPECT_TRUE(Has(fed, "Make writable</button>"));
   EXPECT_TRUE(Has(fed, "&quot;writable&quot;:&quot;true&quot;"));
   EXPECT_TRUE(Has(fed, "data-confirm=\"Make blocked writable?\""));
   // It can still be re-read from its file.
@@ -1294,7 +1294,7 @@ TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
         "data-post=\"/policy/forwards/edit\" data-body=\"{&quot;op&quot;: "
         "&quot;remove&quot;, &quot;zone&quot;: &quot;wan&quot;, "
         "&quot;proto&quot;: &quot;tcp&quot;, &quot;port&quot;: 80}\"",
-        "data-confirm-ok=\"Remove, in the candidate\"",
+        "data-confirm-ok=\"Remove\"",
         "id=\"forward-new\" data-forward data-form=\"{&quot;new&quot;: "
         "true}\"",
         "<dialog class=\"c-sheet\" id=\"forward-sheet\"",
@@ -1453,7 +1453,7 @@ TEST(DnsPageHtml, ForwardersHostRecordsAndASheetForEach) {
                      "    - name: nas\n      address: 10.9.0.7\n",
                      ""),
                  true));
-  EXPECT_TRUE(Has(idle, "No zone is answered"));
+  EXPECT_TRUE(Has(idle, "No forwarder"));
   EXPECT_TRUE(Has(idle, "id=\"dns-idle\""));
 }
 
@@ -1487,7 +1487,7 @@ TEST(NtpPageHtml, TheServiceAndTheClockApart) {
       eng, "fw/ntp",
       SystemPage(NtpPageView("zones:\n  lan:\n", "", none), false));
   EXPECT_TRUE(Has(bad, "data-state=\"bad\">no time source</span>"));
-  EXPECT_TRUE(Has(bad, "No time source is configured"));
+  EXPECT_TRUE(Has(bad, "No time source"));
   EXPECT_TRUE(Has(bad, "id=\"ntp-banner\""));
   ExpectReadOnly(bad, "ntp");
   // The fragment the page polls is the clock and nothing of the form.
@@ -1535,7 +1535,7 @@ TEST(RoutesPageHtml, StaticRoutesGatewaysAndTheKernelsTable) {
                                 json::array(), false),
                  true));
   EXPECT_TRUE(Has(unread, "id=\"routes-kernel-unread\""));
-  EXPECT_FALSE(Has(unread, "The kernel has no route"));
+  EXPECT_FALSE(Has(unread, "No routes"));
   ExpectReadOnly(
       RenderWith(eng, "fw/routes",
                  SystemPage(RoutesPageView(kServicesLive, kServicesLive,
@@ -1566,7 +1566,7 @@ TEST(LoggingPageHtml, CollectorsATestForWhatIsAppliedAndASheet) {
   const auto none = RenderWith(
       eng, "fw/logging",
       SystemPage(LoggingPageView("zones:\n  lan:\n", ""), true));
-  EXPECT_TRUE(Has(none, "The log stays on this box"));
+  EXPECT_TRUE(Has(none, "No collector"));
   EXPECT_FALSE(Has(none, "data-log-test"));
   ExpectReadOnly(
       RenderWith(eng, "fw/logging",
@@ -1597,10 +1597,13 @@ TEST(BackupPageHtml, AnAdminTakesOneAndPutsOneBackIntoCandidates) {
        {"id=\"backup-download\" href=\"/settings/backup/download\" "
         "download",
         "id=\"restore-file\"", "id=\"restore-stage\" disabled",
+        // The file is chosen with the console's own control.
+        "class=\"c-file\" data-file", "data-file-choose",
+        "</svg>Choose file</button>", "<span>Restore</span>",
         "data-most-bytes=\"1048576\"",
         // It says where a backup goes, and where it does not.
-        "nothing is applied from this page at all",
-        "put into your candidates", "shown to you and not restored",
+        "nothing is applied from this page",
+        "your network candidate", "shown to you and not restored",
         "einheit-f load config box.f-backup",
         "einheit-f save config &gt; box.f-backup"}) {
     EXPECT_TRUE(Has(html, want)) << want;
@@ -1711,7 +1714,7 @@ TEST(DiagnosticsPageHtml, AViewerReadsTheNeighboursAndRunsNothing) {
   const auto part =
       RenderWith(eng, "fw/diagnostics_neighbours", unread);
   EXPECT_TRUE(Has(part, "id=\"neigh-unread\""));
-  EXPECT_FALSE(Has(part, "No neighbour is known"));
+  EXPECT_FALSE(Has(part, "No neighbours"));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
@@ -1815,7 +1818,7 @@ TEST(ReviewPage, TheChangeRulesAskForWhatTheyWantSaid) {
   // With no rule set: a window, an optional comment, nothing to tick.
   const auto plain =
       RenderWith(eng, "fw/review", ReviewPage(true, "pass"));
-  EXPECT_TRUE(Has(plain, "What it is for (optional)"));
+  EXPECT_TRUE(Has(plain, "Comment<small class=\"c-fld-q\">optional</small>"));
   EXPECT_FALSE(Has(plain, "id=\"apply-ack\""));
   EXPECT_FALSE(Has(plain, "id=\"apply-override\""));
   EXPECT_FALSE(Has(plain, "aria-required"));
@@ -1837,7 +1840,7 @@ TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
         "id=\"apply-button\" data-post=\"/policy/apply\">",
         "<option value=\"5\" selected>5 minutes</option>",
         "<option value=\"1\">1 minute</option>",
-        "The policy has no tests", "einheit-f reload firewall confirmed 5",
+        "No tests", "einheit-f reload firewall confirmed 5",
         "add to wan: allow if pkt.proto == icmp"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
@@ -2219,7 +2222,11 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         "data-post=\"/network/edit\"", "&quot;op&quot;: &quot;address&quot;",
         "name=\"mode\" data-address-mode", "value=\"10.0.0.1/24\"",
         // A static port's gateway is a field of the same form.
-        "data-address-static><span>Gateway (IPv4, optional)</span>",
+        "data-address-static><span>Gateway<small class=\"c-fld-q\">"
+        "optional</small></span>",
+        // Names are a word or two; the first of the form is the
+        // kind of address, not a sentence about it.
+        "<span>Address type</span>",
         "name=\"gateway\" value=\"\"", "einheit-f set gateway eth1",
         "einheit-f set address eth1", "einheit-f set interface zone eth1",
         "&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: "

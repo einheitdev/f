@@ -33,7 +33,7 @@
           <thead><tr><th>Destination</th><th>Next hop</th><th>Port</th><th class="c-right">Metric</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
           <tbody>
 {% for r in routes %}
-            <tr data-route="{{ r.to }}"><td>{{ r.to }}{% if r.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if r.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td>{{ r.via }}</td><td>{% if r.interface != "" %}{{ r.interface }}{% if r.derived %} <span class="c-muted" title="Not named: it is the port whose network holds the next hop">worked out</span>{% endif %}{% else %}<span class="c-word" data-state="warn" title="No port's network holds the next hop, and none is named">none</span>{% endif %}</td><td class="c-right">{{ r.metric }}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="route-sheet" data-form="{{ r.form }}" aria-label="Change the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;route_off&quot;, &quot;to&quot;: &quot;{{ r.to }}&quot;}" data-confirm="Remove the route to {{ r.to }}?" data-confirm-effect="It leaves your candidate. Once that is applied, what is sent to {{ r.to }} goes wherever the remaining routes send it. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
+            <tr data-route="{{ r.to }}"><td>{{ r.to }}{% if r.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if r.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td>{{ r.via }}</td><td>{% if r.interface != "" %}{{ r.interface }}{% if r.derived %} <span class="c-muted" title="Not named: it is the port whose network holds the next hop">worked out</span>{% endif %}{% else %}<span class="c-word" data-state="warn" title="No port's network holds the next hop, and none is named">none</span>{% endif %}</td><td class="c-right">{{ r.metric }}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="route-sheet" data-form="{{ r.form }}" aria-label="Change the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;route_off&quot;, &quot;to&quot;: &quot;{{ r.to }}&quot;}" data-confirm="Remove the route to {{ r.to }}?" data-confirm-effect="It leaves your candidate. Once that is applied, what is sent to {{ r.to }} goes wherever the remaining routes send it. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove the route to {{ r.to }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
 {% endfor %}
 {% for g in gateways %}
             <tr data-gateway="{{ g.interface }}"><td>0.0.0.0/0 <span class="c-muted">the gateway of {{ g.interface }}</span></td><td>{{ g.via }}</td><td>{{ g.interface }}</td><td></td>{% if may_system %}<td class="c-right"><a class="c-ibtn" data-tip href="/network/interfaces?iface={{ g.interface }}" aria-label="Change it on {{ g.interface }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a></td>{% endif %}</tr>
@@ -47,7 +47,7 @@
   <div class="c-row">
     <section class="c-panel c-panel-cap" aria-label="The kernel's routes">
       <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><span>In the kernel now</span>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><span>Kernel routes</span>
         <button type="button" class="c-info" popovertarget="routes-kernel-about" aria-label="About the kernel table" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
         <div class="c-pop" id="routes-kernel-about" popover>The routing table the kernel uses, IPv4 and IPv6, read every few seconds and never written from here: the routes of the box's own networks, what a DHCP lease added, and the static routes and gateways once they are applied. A static route that is configured and missing here has not been applied, or its port is down.</div>
       </div>
@@ -66,13 +66,13 @@
       <div class="c-sheet-body">
         <div class="c-form">
           <div class="c-fields">
-            <label class="c-fld c-fld-wide"><span>Destination, with its prefix length</span>
+            <label class="c-fld c-fld-wide"><span>Destination<small class="c-fld-q">with prefix</small></span>
               <input name="to" spellcheck="false" placeholder="10.20.0.0/16" data-key-field data-sheet-focus></label>
             <label class="c-fld c-fld-wide"><span>Next hop</span>
               <input name="via" spellcheck="false" placeholder="10.9.0.254"></label>
             <label class="c-fld"><span>Port</span>
               <select name="interface"><option value="">work it out</option>{% for p in ports %}<option value="{{ p }}">{{ p }}</option>{% endfor %}</select></label>
-            <label class="c-fld"><span>Metric (optional)</span>
+            <label class="c-fld"><span>Metric<small class="c-fld-q">optional</small></span>
               <input name="metric" spellcheck="false" inputmode="numeric" placeholder="the kernel's"></label>
           </div>
           <div class="c-form-error" data-error hidden></div>

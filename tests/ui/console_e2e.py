@@ -68,7 +68,7 @@ LAYOUTS = [
 
 # What a layout may never do, found by measuring the page. Returns a
 # list of sentences, empty when the page holds.
-LAYOUT_AUDIT = r"""
+SHELL_AUDIT = r"""
 (() => {
   const bad = [];
   const vw = window.innerWidth, vh = window.innerHeight;
@@ -241,6 +241,262 @@ LAYOUT_AUDIT = r"""
   return bad;
 })()
 """
+
+# How the controls of a page stand, found by measuring them. Returns
+# {bad: sentences, heads: [...], feet: [...]}: `heads` is the size of
+# every button in a panel's title bar and `feet` that of every sheet's
+# footer, for comparing one page with another.
+#
+#  a. A button's content (its icon and its words) is in the middle of
+#     the button: within 1 px vertically, and with the same room on
+#     both sides within 2 px. Its icon is as readable as its words.
+#  b. In a row of a form the names stand on one line and the controls
+#     on one line, with one height.
+#  c. The buttons in a panel's title bar have one size; so have a
+#     sheet's footer and its buttons.
+#  d. An action row keeps the standard inset (--c-pad, --c-pad-y)
+#     between its buttons and the border of what holds it, and the
+#     panel it is in does not scroll it under its own edge.
+POLISH_AUDIT = r"""
+(() => {
+  const bad = [];
+  const heads = [];
+  const feet = [];
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (getComputedStyle(el).visibility === 'hidden') return false;
+    return !el.checkVisibility || el.checkVisibility();
+  };
+  const said = (el) => {
+    const words = (el.getAttribute('aria-label') ||
+                   el.textContent.trim().replace(/\s+/g, ' ') ||
+                   el.id || el.className.toString()).slice(0, 32);
+    return el.tagName.toLowerCase() + ' "' + words + '"';
+  };
+  const px = (v) => Math.round(v * 10) / 10;
+  // What can be seen of an element: what its scrolling ancestors leave.
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    let top = r.top, bottom = r.bottom, left = r.left, right = r.right;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const cs = getComputedStyle(p);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      const q = p.getBoundingClientRect();
+      top = Math.max(top, q.top); bottom = Math.min(bottom, q.bottom);
+      left = Math.max(left, q.left); right = Math.min(right, q.right);
+    }
+    if (bottom <= top || right <= left) return 'none';
+    return (top > r.top + 0.5 || bottom < r.bottom - 0.5 ||
+            left > r.left + 0.5 || right < r.right - 0.5) ? 'part' : 'all';
+  };
+  // The box of what a button holds: its words and its icons.
+  const content = (el) => {
+    let box = null;
+    const add = (r) => {
+      if (!r || r.width <= 0 || r.height <= 0) return;
+      box = box ? {left: Math.min(box.left, r.left),
+                   right: Math.max(box.right, r.right),
+                   top: Math.min(box.top, r.top),
+                   bottom: Math.max(box.bottom, r.bottom)}
+                : {left: r.left, right: r.right, top: r.top,
+                   bottom: r.bottom};
+    };
+    for (const n of el.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        if (!n.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        add(range.getBoundingClientRect());
+      } else if (n.nodeType === Node.ELEMENT_NODE) {
+        const cs = getComputedStyle(n);
+        if (cs.position === 'absolute' || cs.position === 'fixed') continue;
+        if (cs.display === 'none') continue;
+        add(n.getBoundingClientRect());
+      }
+    }
+    return box;
+  };
+  const lum = (c) => {
+    const m = c.match(/[\d.]+/g);
+    if (!m) return null;
+    const f = (v) => { v /= 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    return {l: 0.2126 * f(+m[0]) + 0.7152 * f(+m[1]) + 0.0722 * f(+m[2]),
+            a: m.length > 3 ? +m[3] : 1};
+  };
+  const ground = (el) => {
+    for (let p = el; p; p = p.parentElement) {
+      const g = lum(getComputedStyle(p).backgroundColor);
+      if (g && g.a > 0.5) return g.l;
+    }
+    return null;
+  };
+  // a. Buttons. One that is a field (a picker shows its value at the
+  // start and its mark at the end), a row of a menu or of the rail, a
+  // column heading and a tab are laid out as what they are.
+  const fieldlike = '.c-picker-btn, .c-picker-opt, .c-menu-item, ' +
+      '.c-rail-item, .c-rail-sub, .c-tab, th button, .c-cmd-box, ' +
+      '.c-node, .c-avatar, .c-chip button, .cm-editor button';
+  for (const el of document.querySelectorAll(
+           'button, a.c-btn, a.c-ibtn, label.c-btn')) {
+    if (!shown(el) || el.matches(fieldlike) ||
+        el.closest('.cm-editor, .c-picker-pop')) continue;
+    if (visible(el) !== 'all') continue;
+    const box = content(el);
+    if (!box) continue;
+    const r = el.getBoundingClientRect();
+    const above = box.top - r.top, below = r.bottom - box.bottom;
+    const before = box.left - r.left, after = r.right - box.right;
+    if (Math.abs(above - below) > 2) {
+      bad.push('the content of ' + said(el) + ' is not in the middle of ' +
+               'the button: ' + px(above) + 'px above it, ' + px(below) +
+               'px below');
+    }
+    if (Math.abs(before - after) > 2) {
+      bad.push('the content of ' + said(el) + ' has ' + px(before) +
+               'px before it and ' + px(after) + 'px after it');
+    }
+    if (el.matches('.c-btn')) {
+      const g = ground(el);
+      const words = lum(getComputedStyle(el).color);
+      for (const ic of el.querySelectorAll(':scope > svg.c-ic')) {
+        const i = lum(getComputedStyle(ic).color);
+        if (g === null || !i || !words) continue;
+        const ratio = (a, b) => (Math.max(a, b) + 0.05) /
+                                (Math.min(a, b) + 0.05);
+        if (ratio(i.l, g) < Math.min(3, ratio(words.l, g) - 0.01)) {
+          bad.push('the icon of ' + said(el) + ' is fainter than its ' +
+                   'words: ' + px(ratio(i.l, g)) + ' to 1 on its ground');
+        }
+      }
+    }
+  }
+  // b. Rows of a form.
+  const control = 'input:not([type="hidden"]):not([type="checkbox"])' +
+      ':not([type="radio"]):not([type="file"]), select, textarea, ' +
+      '.c-picker-btn';
+  for (const fields of document.querySelectorAll('.c-fields')) {
+    const rows = new Map();
+    for (const fld of fields.querySelectorAll(':scope > .c-fld')) {
+      if (!shown(fld)) continue;
+      const key = Math.round(fld.getBoundingClientRect().top);
+      let row = null;
+      for (const [k, v] of rows) if (Math.abs(k - key) <= 1) row = v;
+      if (!row) { row = []; rows.set(key, row); }
+      row.push(fld);
+    }
+    for (const row of rows.values()) {
+      if (row.length < 2) continue;
+      const first = (fld, sel) => {
+        for (const el of fld.querySelectorAll(sel)) if (shown(el)) return el;
+        return null;
+      };
+      const names = row.map((f) => first(f, ':scope > span'))
+          .filter(Boolean).map((e) => e.getBoundingClientRect());
+      const ctls = row.map((f) => first(f, control)).filter(Boolean);
+      const boxes = ctls.map((e) => e.getBoundingClientRect());
+      const spread = (list, key) => list.length
+          ? Math.max(...list.map((r) => r[key])) -
+            Math.min(...list.map((r) => r[key])) : 0;
+      const what = '"' + row.map((f) => (f.querySelector(':scope > span') ||
+          f).textContent.trim().slice(0, 18)).join('", "') + '"';
+      if (spread(names, 'top') > 1 || spread(names, 'height') > 1) {
+        bad.push('the names of the row ' + what + ' do not stand on one ' +
+                 'line: tops ' + names.map((r) => px(r.top)).join(', ') +
+                 ', heights ' + names.map((r) => px(r.height)).join(', '));
+      }
+      if (spread(boxes, 'top') > 1) {
+        bad.push('the controls of the row ' + what + ' do not stand on ' +
+                 'one line: tops ' + boxes.map((r) => px(r.top)).join(', '));
+      }
+      const high = boxes.filter((r, i) => ctls[i].tagName !== 'TEXTAREA');
+      if (spread(high, 'height') > 1) {
+        bad.push('the controls of the row ' + what + ' differ in height: ' +
+                 high.map((r) => px(r.height)).join(', '));
+      }
+    }
+  }
+  // c. Title-bar buttons and sheet footers.
+  const face = (el) => {
+    const cs = getComputedStyle(el);
+    return px(el.getBoundingClientRect().height) + 'px high, ' +
+           cs.fontSize + ' ' + cs.fontWeight;
+  };
+  for (const head of document.querySelectorAll('.c-panel-head')) {
+    if (!shown(head)) continue;
+    for (const el of head.querySelectorAll('.c-btn')) {
+      if (shown(el) && !heads.includes(face(el))) heads.push(face(el));
+    }
+  }
+  if (heads.length > 1) {
+    bad.push('the buttons in the title bars of this page differ: ' +
+             heads.join(' / '));
+  }
+  for (const foot of document.querySelectorAll('.c-sheet-foot')) {
+    if (!shown(foot)) continue;
+    const cs = getComputedStyle(foot);
+    const faces = [];
+    for (const el of foot.querySelectorAll('.c-btn')) {
+      if (shown(el) && !faces.includes(face(el))) faces.push(face(el));
+    }
+    if (faces.length > 1) {
+      bad.push('the buttons of a sheet\'s footer differ: ' +
+               faces.join(' / '));
+    }
+    const sig = 'padding ' + cs.padding + ', buttons ' + faces.join(' / ');
+    if (!feet.includes(sig)) feet.push(sig);
+  }
+  // d. Action rows.
+  const root = getComputedStyle(document.documentElement);
+  const padX = parseFloat(root.getPropertyValue('--c-pad')) || 12;
+  const padY = parseFloat(root.getPropertyValue('--c-pad-y')) || 8;
+  const holder = '.c-panel, .c-sheet, .c-dialog, .c-auth-card, ' +
+                 '.c-sheet-foot, .c-banner-box';
+  for (const row of document.querySelectorAll(
+           '.c-form-actions, .c-sheet-foot, .c-dialog-actions')) {
+    if (!shown(row)) continue;
+    // A panel whose body is one form; a dock that lists several
+    // things and their forms scrolls, as any list does.
+    const body = row.closest('.c-panel-body');
+    if (body && body.querySelector(':scope > form') &&
+        body.scrollHeight > body.clientHeight + 1 &&
+        getComputedStyle(body).overflowY !== 'visible') {
+      bad.push('the panel ' + said(body.parentElement).slice(0, 40) +
+               ' scrolls the form its buttons are in (' +
+               body.scrollHeight + 'px in ' + body.clientHeight + 'px)');
+    }
+    for (const el of row.querySelectorAll('.c-btn')) {
+      if (!shown(el) || visible(el) !== 'all') continue;
+      const r = el.getBoundingClientRect();
+      const host = row.matches('.c-sheet-foot') ? row : row.closest(holder);
+      if (!host) continue;
+      const h = host.getBoundingClientRect();
+      const gaps = {left: r.left - h.left, right: h.right - r.right,
+                    top: r.top - h.top, bottom: h.bottom - r.bottom};
+      for (const side of ['left', 'right']) {
+        if (gaps[side] < padX - 1) {
+          bad.push(said(el) + ' is ' + px(gaps[side]) + 'px from the ' +
+                   side + ' border of what holds it: less than ' + padX);
+        }
+      }
+      for (const side of ['top', 'bottom']) {
+        if (gaps[side] < padY - 1) {
+          bad.push(said(el) + ' is ' + px(gaps[side]) + 'px from the ' +
+                   side + ' border of what holds it: less than ' + padY);
+        }
+      }
+    }
+  }
+  return {bad: bad, heads: heads, feet: feet};
+})()
+"""
+
+# Both, as one list of sentences: wherever a page's layout is audited,
+# its controls are measured as well.
+LAYOUT_AUDIT = ("(() => { const shell = " + SHELL_AUDIT.strip() +
+                "; const polish = " + POLISH_AUDIT.strip() +
+                "; return shell.concat(polish.bad); })()")
 
 # The rule list may never cut a rule: no cell narrower than its text,
 # no ellipsis in effect, nothing outside its panel, and the document
@@ -594,8 +850,11 @@ class Firefox:
 
   def js(self, expression):
     """Evaluate JavaScript in the page and return its value."""
+    # A promise is awaited and its value returned, as Browser.js does.
     r = self.call("script.evaluate",
-                  expression=f"JSON.stringify(eval({json.dumps(expression)}))",
+                  expression="Promise.resolve(eval("
+                             f"{json.dumps(expression)}))"
+                             ".then(v => JSON.stringify(v))",
                   target={"context": self._ctx}, awaitPromise=True)
     if r.get("type") != "success":
       raise RuntimeError(f"js failed: {expression}: {r}")
@@ -1170,6 +1429,17 @@ def firefox_layout(c, args, url, password):
     drag_checks(f, c, url, args.shots, "-firefox")
   finally:
     f.close()
+
+# What a form refuses, as text: the refusal of the box (its
+# [data-error]) or, where a typed field held the request back, the
+# fields' own refusals (widgets.js). '' when nothing is refused. Takes
+# the form's selector.
+REFUSAL = ("(function (s) { var f = document.querySelector(s);"
+           " if (!f) return ''; var e = f.querySelector('[data-error]');"
+           " if (e && !e.hidden && e.textContent) return e.textContent;"
+           " return Array.from(f.querySelectorAll('.c-fld-err'))"
+           ".filter(x => !x.hidden).map(x => x.textContent).join(' '); "
+           "})(%r)")
 
 def _login_as(b, url, user, password):
   b.goto(url + "/login", ready=False)
@@ -2147,10 +2417,10 @@ def tables_checks(b, c, url, shots):
              "document.querySelector('#entries-why-text').textContent") and
          b.js("document.querySelector('#entries-step')"
               ".getAttribute('href')") == "/policy/review",
-         "it says why, and offers Review and apply right there")
+         "it says why, and offers Review right there")
   c.that(b.js(f"document.querySelector('tr[data-table=\"{name}\"] "
               "[data-table-action]').textContent.trim()") ==
-         "Review and apply", "and so does its row in the list")
+         "Review", "and so does its row in the list")
   fwl = b.js("document.querySelector('#table-decl pre').textContent")
   c.that(f"table {name} {{" in fwl and "writable = true" in fwl,
          "the declaration is shown as the FWL it is")
@@ -2628,11 +2898,10 @@ def network_checks(b, c, url, shots):
   b.js("var f = document.querySelector('#detail-vlan');"
        "f.elements.name.value = 'lan0v120'; f.elements.id.value = '4095'")
   b.js("document.querySelector('#detail-vlan-save').click()")
-  b.wait("!document.querySelector('#detail-vlan [data-error]').hidden",
-         "the refusal of a VLAN id")
-  c.that(b.js("document.querySelector('#detail-vlan [data-error]')"
-              ".textContent") != "",
-         "a VLAN id out of range is refused where it is typed")
+  b.wait(REFUSAL % "#detail-vlan", "the refusal of a VLAN id")
+  c.that("1 to 4094" in b.js(REFUSAL % "#detail-vlan"),
+         "a VLAN id out of range is refused where it is typed, with "
+         "the range")
   b.pump(0.3)
   b.errors.clear()
   b.js("document.querySelector('#detail-vlan').elements.id.value = '120'")
@@ -2846,7 +3115,7 @@ def dhcp_checks(b, c, url, shots, box):
     b.pump(0.5)
     _dhcp_page(b, url)
   c.that(b.js("!document.querySelector('tr[data-server]')") and
-         "No DHCP server yet" in b.js(
+         "No server" in b.js(
              "document.querySelector('#dhcp-servers').textContent"),
          "a box with no server says so and offers to add one")
   c.that("No DHCP server is live" in b.js(
@@ -4143,7 +4412,7 @@ def settings_page_checks(b, c, url, shots):
       ("#features-profile", "the box's profile")):
     c.has(b, sel, f"Settings has {what}")
   kept = b.js("document.querySelector('#settings').innerText")
-  for word in ("fd, the firewall daemon", "This dashboard", "Signed in",
+  for word in ("Firewall daemon", "This dashboard", "Signed in",
                "sampling", "autoreload"):
     c.that(word in kept, f"Settings still shows {word!r}")
   c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
@@ -5145,9 +5414,7 @@ def _iface_save(b, fields):
   b.pump(0.8)
   if not b.js("!!document.querySelector('#detail-address')"):
     return ""
-  said = b.js("(function () { var e = document.querySelector("
-              "'#detail-address [data-error]');"
-              " return e && !e.hidden ? e.textContent : ''; })()")
+  said = b.js(REFUSAL % "#detail-address")
   if said:
     _forget(b, "/network/edit")
   return said
@@ -5552,7 +5819,7 @@ def dns_checks(b, c, url, shots):
   _post(b, "/network/discard", {})
   try:
     _service_page(b, url, path)
-    c.that("No zone is answered" in b.js(
+    c.that("No forwarder" in b.js(
         "document.querySelector('#dns-forwarders').textContent"),
            "a box that forwards for no zone says so")
     # ---- a forwarder: refused where it is wrong, then taken
@@ -5704,7 +5971,7 @@ def logging_checks(b, c, url, shots):
   _post(b, "/network/discard", {})
   try:
     _service_page(b, url, path)
-    c.that("The log stays on this box" in b.js(
+    c.that("No collector" in b.js(
         "document.querySelector('#logging-targets').textContent"),
            "a box that copies its log nowhere says what that means")
     c.that(b.js("!document.querySelector('[data-log-test]')"),
@@ -6441,7 +6708,7 @@ def forwards_checks(b, c, url, shots, box):
     facts = _dialog(b, c, "remove a forward", shots / "forwards-remove")
     c.that("Both of its rules" in facts["effect"] and
            "candidate" in facts["effect"] and
-           facts["ok"].strip() == "Remove, in the candidate",
+           facts["ok"].strip() == "Remove",
            f"removing says that both rules go, in the candidate "
            f"({facts['effect'][:80]!r})")
     _dialog_press(b)
@@ -6642,6 +6909,91 @@ def run_catchup(c, args, url, password, only):
         catchup_lesser_checks(c, args, url, user, pathlib.Path(
             secret).read_text().strip())
 
+# What `--only polish` opens on a page before it measures: a path, and
+# the control that opens a sheet or a dialog there ("" for the page as
+# it is).
+POLISH_PAGES = [(path, "") for path, _, _ in PAGES] + [
+    ("/network/interfaces?iface=lan0", ""),
+    ("/network/dns", "#dns-forwarder-new"),
+    ("/network/dns", "#dns-host-new"),
+    ("/network/ntp", "#ntp-new"),
+    ("/network/logging", "#log-new"),
+    ("/network/routes", "#route-new"),
+    ("/network/dhcp", "#dhcp-server-new"),
+    ("/policy/forwards", "#forward-new"),
+    ("/policy/rules", "#rule-add"),
+    ("/policy/tables", "#table-new"),
+    ("/traffic/connections", "#ct-settings-open"),
+]
+
+def polish_checks(b, c, url, shots, tag):
+  """Every page, sheet and dialog in both themes and both densities at
+  1440 and 390 px: buttons centred, form rows on one line, title-bar
+  buttons and sheet footers of one size on every page, action rows
+  inset (POLISH_AUDIT)."""
+  try:
+    for theme in ("dark", "light"):
+      for density in ("comfortable", "compact"):
+        _set_pref(b, url, "theme", theme)
+        _set_pref(b, url, "density", density)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          where = f"{tag}, {theme}, {density}, {w}px"
+          heads, feet, problems = {}, {}, []
+          for path, opener in POLISH_PAGES:
+            b.goto(url + path)
+            b.pump(0.5)
+            if opener:
+              if not b.js(f"!!document.querySelector({opener!r})"):
+                c.that(False, f"{where}: {path} has {opener}")
+                continue
+              b.js(f"document.querySelector({opener!r}).click()")
+              b.pump(0.6)
+            got = b.js(POLISH_AUDIT)
+            at = path + (" " + opener if opener else "")
+            problems += [f"{at}: {p}" for p in got["bad"]]
+            for face in got["heads"]:
+              heads.setdefault(face, at)
+            for face in got["feet"]:
+              feet.setdefault(face, at)
+          for problem in problems:
+            c.that(False, f"{where}: {problem}")
+          c.that(not problems,
+                 f"{where}: every button is centred, every form row "
+                 f"stands on one line, every action row is inset")
+          c.that(len(heads) == 1,
+                 f"{where}: the buttons in title bars have one size on "
+                 f"every page ({heads})")
+          c.that(len(feet) == 1,
+                 f"{where}: sheets have one footer on every page ({feet})")
+          if theme == "dark" and density == "comfortable":
+            b.goto(url + "/network/dns")
+            b.pump(0.4)
+            b.shot(shots / f"polish-dns-{w}-{tag}.png")
+          b.errors.clear()
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def run_polish(c, args, url, password):
+  """`--only polish`: the alignment audit in Chromium and in Firefox,
+  as --user, who has to be an admin (the sheets are an admin's)."""
+  for tag, make in (("chromium", lambda: Browser(args.chromium)),
+                    ("firefox", lambda: Firefox(args.firefox))):
+    if tag == "firefox" and not args.firefox:
+      c.that(False, "polish: there is a Firefox to measure in")
+      continue
+    print(f"polish: buttons, form rows and action rows, in {tag}")
+    b = make()
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, args.user, password)
+      _post(b, "/network/discard", {})
+      polish_checks(b, c, url, args.shots, tag)
+    finally:
+      b.close()
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -6763,6 +7115,8 @@ def main():
       run_catchup(c, args, url, password, only)
     if "scale" in only:
       run_scale(c, args, password)
+    if "polish" in only:
+      run_polish(c, args, url, password)
     c.that(not NATIVE_DIALOGS,
            f"no native browser dialog opened: {NATIVE_DIALOGS}")
     print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "

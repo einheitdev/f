@@ -24,7 +24,7 @@
 <div class="c-content">
 {% include "fw/policy_readonly" %}
 {% if length(zones) == 0 %}
-  <div class="c-panel"><div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No zone to build rules in</strong><p>The policy has no <code>@xdp(&lt;zone&gt;)</code> block. Write one in the editor.</p></div></div>
+  <div class="c-panel"><div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No zone</strong><p>The policy has no <code>@xdp(&lt;zone&gt;)</code> block. Write one in the editor.</p></div></div>
 {% endif %}
 {% for z in zones %}
 {% if z.selected %}
@@ -70,11 +70,11 @@
           <div class="c-panel-foot c-panel-foot-wrap" id="zone-observing" data-post-scope>
             <span>Drop events: <b data-observing="drop_events">{% if z.drop_events %}recorded{% else %}off{% endif %}</b></span>
 {% if may_change and z.observable and not z.drop_events %}
-            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "drop_events"}' data-tip="Writes drop_events into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Turn on drop events for this zone</button>
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "drop_events"}' data-tip="Writes drop_events into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Enable drop events</button>
 {% endif %}
             <span>Allowed and dropped: <b data-observing="stats">{% if z.stats %}counted{% else %}not counting{% endif %}</b></span>
 {% if may_change and z.observable and not z.stats %}
-            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "stats"}' data-tip="Writes stats = on into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Count them for this zone</button>
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "stats"}' data-tip="Writes stats = on into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Enable stats</button>
 {% endif %}
 {% if not z.observable %}
             <span class="c-muted">the zone's declaration is the editor's</span>
@@ -103,11 +103,11 @@
           <div class="c-fields" id="rule-fields">
             <label class="c-fld"><span>Action</span>
               <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option></select></label>
-            <label class="c-fld" id="f-counter" hidden><span>Counter name</span>
+            <label class="c-fld" id="f-counter" hidden><span>Counter</span>
               <input name="counter" spellcheck="false" placeholder="wan_ssh"></label>
             <label class="c-fld"><span>Protocol</span>
               <select name="proto"><option value="any">any</option><option value="tcp">tcp</option><option value="udp">udp</option><option value="icmp">icmp</option></select></label>
-            <label class="c-fld" id="f-ports"><span>Destination port(s)</span>
+            <label class="c-fld" id="f-ports"><span>Destination port<small class="c-fld-q">one or several</small></span>
               <input name="ports" spellcheck="false" placeholder="443, or 80, 443"></label>
             <label class="c-fld"><span>Source</span>
               <select name="src_kind"><option value="any">any</option><option value="address">address or prefix</option><option value="table">in a table</option></select></label>
@@ -121,10 +121,10 @@
               <input name="dst" spellcheck="false" placeholder="10.0.0.5, or 10.0.0.0/24"></label>
             <label class="c-fld" id="f-dst-table" hidden><span>Destination table</span>
               <select name="dst_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
-            <label class="c-fld" id="f-limit"><span>Only above, per source and second</span>
+            <label class="c-fld" id="f-limit"><span>Rate limit<small class="c-fld-q">packets/s per source</small></span>
               <input name="limit" spellcheck="false" inputmode="numeric" placeholder="no limit"></label>
-            <label class="c-fld" data-when="add"><span>Where</span>
-              <select name="position"><option value="0">where set rule puts it</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}</select></label>
+            <label class="c-fld" data-when="add"><span>Position</span>
+              <select name="position"><option value="0">default</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Comment</span>
               <input name="comment" placeholder="why this rule exists"></label>
           </div>
@@ -134,7 +134,7 @@
             <p><a class="c-btn" id="rule-foreign-link" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a></p>
           </div>
           <div class="c-col c-col-tight">
-            <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
+            <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>FWL</div>
             <pre class="c-pre" id="rule-preview" aria-live="polite"></pre>
             <p class="c-hint" id="rule-preview-note" data-state="bad" hidden></p>
           </div>

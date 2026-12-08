@@ -1,9 +1,9 @@
 {# The neighbour table: who answers on each port, by address. Read
    again every few seconds and never written. #}
 {% if not read %}
-<div class="c-empty" data-state="warn" id="neigh-unread"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><strong>The neighbour table cannot be read</strong><p>Neither ip nor /proc/net/arp answered. That is not the same as no neighbours.</p></div>
+<div class="c-empty" data-state="warn" id="neigh-unread"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><strong>Neighbours unavailable</strong><p>Neither ip nor /proc/net/arp answered. That is not the same as no neighbours.</p></div>
 {% else if count == 0 %}
-<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No neighbour is known</strong><p>Nothing on any port has been talked to lately.</p></div>
+<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No neighbours</strong><p>Nothing on any port has been talked to lately.</p></div>
 {% else %}
 <table class="c-table" data-sortable style="min-width: 720px">
   <colgroup><col><col style="width: 190px"><col style="width: 130px"><col style="width: 120px"><col style="width: 150px"></colgroup>

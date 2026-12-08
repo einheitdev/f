@@ -62,7 +62,7 @@ Taking a forward away is a change like adding one: it has a window too, and an u
 
 ## From the console
 
-Policy › Forwards in the web console lists the forwards and adds, changes and removes them in a form ([dashboard.md](../dashboard.md#port-forwards)). It writes the same two rules with the same function, as an edit of your policy candidate: *Review change* shows the pair, and applying it has the same confirm window.
+Policy › Forwards in the web console lists the forwards and adds, changes and removes them in a form ([dashboard.md](../dashboard.md#port-forwards)). It writes the same two rules with the same function, as an edit of your policy candidate: *Review* shows the pair, and applying it has the same confirm window.
 
 ## What it writes, and why it is two rules
 

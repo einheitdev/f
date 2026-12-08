@@ -31,10 +31,10 @@
           'nothing to revert. Under a stateful policy every open ' +
           'connection through this box stalls until its ends give up ' +
           'or start again, the one this page is served over included.',
-      ok: 'Forget every flow',
+      ok: 'Forget all',
       fields: [{
         name: 'confirm',
-        label: 'Type "' + word + '" to do it',
+        label: 'Type "' + word + '"',
         placeholder: word,
         validate: function (value) {
           return value.trim() === word ? '' : 'Type the two words: ' + word;

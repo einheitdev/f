@@ -46,8 +46,8 @@
     <p style="margin-top: 12px">Nothing is served until it can. Recreate the account on the box, as root:</p>
     <pre>{{ command }}</pre>
 {% else if exists("form") %}
-    <h1>Set up this box</h1>
-    <p class="c-auth-sub">This console has no default login. The first administrator is made here, by whoever has the box's setup code.</p>
+    <h1>Setup</h1>
+    <p class="c-auth-sub">No default login: the box's setup code creates the first admin.</p>
 {% if error != "" %}
     <div class="c-auth-msg" role="alert" id="setup-error">
       <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg>
@@ -56,7 +56,7 @@
 {% endif %}
     <form method="post" action="/setup" id="setup-form" autocomplete="off">
       <div class="c-field">
-        <label for="setup-code">Setup code <span class="c-field-hint">shown on the box's own screen; works once</span></label>
+        <label for="setup-code">Setup code <span class="c-field-hint">works once</span></label>
         <div class="c-field-box">
           <input id="setup-code" name="code" type="text" required autofocus
                  autocapitalize="characters" autocorrect="off" spellcheck="false"
@@ -64,7 +64,7 @@
         </div>
       </div>
       <div class="c-field">
-        <label for="setup-user">Administrator's name</label>
+        <label for="setup-user">Username</label>
         <div class="c-field-box">
           <input id="setup-user" name="user" type="text" value="{{ user }}"
                  autocomplete="username" autocapitalize="none"
@@ -72,23 +72,27 @@
         </div>
       </div>
       <div class="c-field">
-        <label for="setup-password">Password <span class="c-field-hint">{{ min_password }} characters or more</span></label>
+        <label for="setup-password">Password <span class="c-field-hint">{{ min_password }} or more characters</span></label>
         <div class="c-field-box">
           <input id="setup-password" name="password" type="password"
                  autocomplete="new-password" minlength="{{ min_password }}" required>
         </div>
       </div>
       <div class="c-field">
-        <label for="setup-password2">Password, again</label>
+        <label for="setup-password2">Repeat password</label>
         <div class="c-field-box">
           <input id="setup-password2" name="password2" type="password"
                  autocomplete="new-password" minlength="{{ min_password }}" required>
         </div>
       </div>
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="c-btn c-btn-solid" type="submit" id="setup-submit"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>Create the administrator</button>
+      <button class="c-btn c-btn-solid" type="submit" id="setup-submit"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>Create admin</button>
     </form>
-    <p class="c-auth-sub" id="setup-how" style="margin-top: 16px">The code is on the box's own screen or serial console, and root on the box reads it with <code>{{ command }}</code>. That command also prints the SHA-256 fingerprint of the certificate this page was served with: the box made it for itself, so your browser warned you, and the fingerprint the browser shows should be that one.</p>
+    <details class="c-auth-more" id="setup-how">
+      <summary>Where is the code?</summary>
+      <p>On the box's own screen or serial console. Root on the box reads it with <code>{{ command }}</code>.</p>
+      <p>That command also prints the SHA-256 fingerprint of the certificate this page was served with. The box made it for itself, so your browser warned you: the fingerprint the browser shows should be that one.</p>
+    </details>
 {% else %}
     <h1>Create the first account</h1>
     <p class="c-auth-sub">This dashboard has no default login. It shows nothing until an administrator exists.</p>

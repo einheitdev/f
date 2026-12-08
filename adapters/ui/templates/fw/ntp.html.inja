@@ -19,16 +19,16 @@
         <div class="c-pop" id="ntp-about" popover><p>The upstreams are where this box learns the time: host names or addresses, usually reached through the uplink. With none it learns the time from nowhere and its clock drifts.</p><p>Serving is a choice of its own: the box answers NTP on a zone only where that is ticked, on its own address there, and a DHCP server then hands it out as the zone's time server. From the CLI: <span class="c-inline-code">einheit-f set ntp lan serve pool.ntp.org</span> and <span class="c-inline-code">einheit-f no ntp lan</span></p></div>
         <span class="c-form-error c-head-error" data-error hidden></span>
 {% if may_system and length(free_zones) > 0 %}
-        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="ntp-new" data-sheet-fill="ntp-sheet" data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button></span>
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="ntp-new" data-sheet-fill="ntp-sheet" data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add service</button></span>
 {% endif %}
       </div>
       <div class="c-panel-body" id="ntp-services">
 {% if length(services) == 0 %}
-        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><strong>No time source is configured</strong><p>Nothing sets this box's clock, and it serves the time to nobody.</p></div>
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><strong>No time source</strong><p>Nothing sets this box's clock, and it serves the time to nobody.</p></div>
 {% else %}
         <table class="c-table c-table-wrap" style="min-width: 760px">
           <colgroup><col style="width: 150px"><col><col style="width: 240px">{% if may_system %}<col style="width: 64px">{% endif %}</colgroup>
-          <thead><tr><th>Zone</th><th>Learns the time from</th><th>Serves the zone</th>{% if may_system %}<th><span class="c-visually-hidden">Change</span></th>{% endif %}</tr></thead>
+          <thead><tr><th>Zone</th><th>Upstreams</th><th>Serves</th>{% if may_system %}<th><span class="c-visually-hidden">Change</span></th>{% endif %}</tr></thead>
           <tbody>
 {% for s in services %}
             <tr data-ntp="{{ s.zone }}">
@@ -49,7 +49,7 @@
   <div class="c-row">
     <section class="c-panel c-panel-cap" aria-label="The clock">
       <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>The clock now</span>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Clock</span>
         <button type="button" class="c-info" popovertarget="ntp-clock-about" aria-label="About the clock" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
         <div class="c-pop" id="ntp-clock-about" popover>What the kernel and chronyd say of the clock, asked again every few seconds: whether a time source disciplines it, and within what error. It is about the configuration that is applied, not about your candidate. The same from the CLI: <span class="c-inline-code">einheit-f show time</span></div>
       </div>
@@ -59,9 +59,10 @@
     </section>
   </div>
 {% if may_system %}
-  <dialog class="c-sheet" id="ntp-sheet" aria-labelledby="ntp-title" data-post-scope data-title-new="Time service for a zone" data-title-edit="Time service on {zone}">
+  <dialog class="c-sheet" id="ntp-sheet" aria-labelledby="ntp-title" data-post-scope data-title-new="New time service" data-title-edit="Time service on {zone}">
     <div class="c-sheet-head">
       <h2 class="c-sheet-title" id="ntp-title" data-title>Time service</h2>
+      <button type="button" class="c-info" popovertarget="ntp-form-about" aria-label="About this form" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="ntp-form-about" popover>Upstreams are the time servers this box learns the time from, by host name or address, several separated by spaces. Serve NTP answers NTP for this zone on the box's own address there. Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</span>
       <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
     </div>
     <form class="c-sheet-form" autocomplete="off">
@@ -70,16 +71,16 @@
           <div class="c-fields">
             <label class="c-fld c-fld-wide"><span>Zone</span>
               <select name="zone" data-key-field>{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
-            <label class="c-fld c-fld-wide"><span>Upstream time servers</span>
+            <label class="c-fld c-fld-wide"><span>Upstreams</span>
               <input name="upstreams" spellcheck="false" placeholder="pool.ntp.org" data-sheet-focus></label>
           </div>
-          <label class="c-tick"><input type="checkbox" name="serve" value="true"><span>Answer NTP for this zone</span></label>
+          <label class="c-tick"><input type="checkbox" name="serve" value="true"><span>Serve NTP</span></label>
           <div class="c-form-error" data-error hidden></div>
         </div>
       </div>
       <div class="c-sheet-foot">
         <button type="button" class="c-btn c-btn-solid" data-save data-post="/network/edit" data-body="{&quot;op&quot;: &quot;ntp&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
-        <button type="button" class="c-btn c-btn-danger" data-if-exists hidden data-post="/network/edit" data-body="{&quot;op&quot;: &quot;ntp_off&quot;}" data-confirm="Remove the time service of this zone?" data-confirm-effect="Once your candidate is applied the box no longer learns the time from these servers and no longer answers NTP on the zone. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove</button>
+        <button type="button" class="c-btn c-btn-danger" data-if-exists hidden data-post="/network/edit" data-body="{&quot;op&quot;: &quot;ntp_off&quot;}" data-confirm="Remove the time service of this zone?" data-confirm-effect="Once your candidate is applied the box no longer learns the time from these servers and no longer answers NTP on the zone. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove</button>
         <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
       </div>
     </form>

@@ -40,8 +40,10 @@
 
   function forget() {
     text = '';
-    $('#restore-file').value = '';
-    $('#restore-name').textContent = '';
+    var input = $('#restore-file');
+    input.value = '';
+    // The file control writes the name: tell it the file is gone.
+    input.dispatchEvent(new Event('change', { bubbles: true }));
     $('#restore-plan').hidden = true;
     $('#restore-error').hidden = true;
   }
@@ -50,10 +52,10 @@
   function show(plan) {
     var facts = $('#restore-facts');
     facts.textContent = '';
-    fact(facts, 'taken from', plan.from || 'a box with no name');
-    fact(facts, 'taken at', plan.taken_at || 'not said');
-    fact(facts, 'written by f', plan.version || 'not said');
-    fact(facts, 'it carries',
+    fact(facts, 'from', plan.from || 'a box with no name');
+    fact(facts, 'taken', plan.taken_at || 'not said');
+    fact(facts, 'version', plan.version || 'not said');
+    fact(facts, 'contains',
          'the system configuration' +
          (plan.has_policy ? ', the policy' : ', no policy') +
          (plan.has_daemon_config
@@ -81,13 +83,13 @@
     var stage = $('#restore-stage');
     if (plan.clean) {
       verdict.dataset.state = '';
-      verdict.textContent = 'It fits this box. Putting it into your ' +
-          'candidates replaces what they hold; nothing is applied until ' +
-          'you review and apply each.';
+      verdict.textContent = 'It fits this box. Stage puts it into ' +
+          'your candidates in place of what they hold; nothing is ' +
+          'applied until you review and apply each.';
       stage.disabled = false;
     } else {
       verdict.dataset.state = 'bad';
-      verdict.textContent = 'Not put into your candidates: ' +
+      verdict.textContent = 'Not staged: ' +
           plan.why_not + '.';
       stage.disabled = true;
     }
@@ -107,7 +109,6 @@
   function chosen(input) {
     var file = input.files && input.files[0];
     if (!file) return;
-    $('#restore-name').textContent = file.name;
     $('#restore-staged').hidden = true;
     var most = Number($('#backup-page').dataset.mostBytes) || 0;
     if (most && file.size > most) {
@@ -127,14 +128,14 @@
 
   function stage(button) {
     window.Console.ask({
-      title: 'Put this backup into your candidates?',
+      title: 'Stage this backup?',
       kind: 'danger',
       effect: 'Your network candidate becomes the backup\'s system ' +
           'configuration and your policy candidate its policy; edits ' +
           'you have staged in either are replaced. The box itself is ' +
           'not touched: each candidate is applied from its own review, ' +
           'with a confirm window.',
-      ok: 'Put it into my candidates',
+      ok: 'Stage',
     }).then(function (yes) {
       if (!yes) return;
       button.disabled = true;

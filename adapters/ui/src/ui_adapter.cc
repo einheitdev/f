@@ -3071,10 +3071,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         r.value("run_writable", false);
       r["action"] = !on_box && r.value("state", "") == "new" && dirty &&
                             data.value("may_change", false)
-                        ? "Review and apply"
+                        ? "Review"
                         : fill ? "Add entries" : "Entries";
       r["action_href"] =
-          r["action"] == "Review and apply"
+          r["action"] == "Review"
               ? std::string("/policy/review")
               // No fragment where the entry field takes the focus: a
               // browser that scrolls to one takes the focus away again.

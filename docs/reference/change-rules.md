@@ -56,7 +56,7 @@ A single `set rule` or `set address` outside `configure`, and `reload firewall`,
 
 ### `comment`
 
-`commit confirmed comment <text>` and `apply system confirmed comment <text>` at the CLI, the field *What it is for* on the console's review pages. `comment` takes the rest of the line. A comment is kept whether the rule asks for one or not: `fd` holds it with the confirm window (`fctl status`, `policy_pending_comment`), and the console shows it on the change's page and in its record.
+`commit confirmed comment <text>` and `apply system confirmed comment <text>` at the CLI, the field *Comment* on the console's review pages. `comment` takes the rest of the line. A comment is kept whether the rule asks for one or not: `fd` holds it with the confirm window (`fctl status`, `policy_pending_comment`), and the console shows it on the change's page and in its record.
 
 With `comment: on`, what has nowhere to put a comment is refused: a single `set` outside `configure`, `reload firewall`, `apply system auto`.
 

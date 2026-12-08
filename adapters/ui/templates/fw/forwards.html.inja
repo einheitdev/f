@@ -45,7 +45,7 @@
               <td>{{ f.inside }}</td>
               <td>{% if f.from != "" %}{{ f.from }}{% else %}<span class="c-muted">anyone</span>{% endif %}</td>
 {% if may_change %}
-              <td class="c-right c-nowrap"><button type="button" class="c-ibtn" data-tip data-forward data-form="{{ f.form }}" aria-label="Change the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-forward-remove data-post="/policy/forwards/edit" data-body="{&quot;op&quot;: &quot;remove&quot;, &quot;zone&quot;: &quot;{{ z.zone }}&quot;, &quot;proto&quot;: &quot;{{ f.proto }}&quot;, &quot;port&quot;: {{ f.port }}}" data-confirm="Remove the forward of {{ f.what }} on {{ z.zone }}?" data-confirm-effect="Both of its rules leave your candidate together. Once the candidate is applied, {{ f.what }} arriving on {{ z.zone }} no longer reaches {{ f.target }}. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>
+              <td class="c-right c-nowrap"><button type="button" class="c-ibtn" data-tip data-forward data-form="{{ f.form }}" aria-label="Change the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-forward-remove data-post="/policy/forwards/edit" data-body="{&quot;op&quot;: &quot;remove&quot;, &quot;zone&quot;: &quot;{{ z.zone }}&quot;, &quot;proto&quot;: &quot;{{ f.proto }}&quot;, &quot;port&quot;: {{ f.port }}}" data-confirm="Remove the forward of {{ f.what }} on {{ z.zone }}?" data-confirm-effect="Both of its rules leave your candidate together. Once the candidate is applied, {{ f.what }} arriving on {{ z.zone }} no longer reaches {{ f.target }}. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>
 {% endif %}
             </tr>
 {% else %}
@@ -79,13 +79,13 @@
           <input type="hidden" name="was_proto" value="">
           <input type="hidden" name="was_port" value="">
           <div class="c-fields">
-            <label class="c-fld"><span>Arrives on zone</span>
+            <label class="c-fld"><span>Zone</span>
               <select name="zone">{% for z in zones %}<option value="{{ z.zone }}">{{ z.zone }}</option>{% endfor %}</select></label>
             <label class="c-fld"><span>Protocol</span>
               <select name="proto"><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
             <label class="c-fld"><span>Port</span>
               <input name="port" spellcheck="false" inputmode="numeric" placeholder="443" data-sheet-focus></label>
-            <label class="c-fld"><span>Source (optional)</span>
+            <label class="c-fld"><span>Source<small class="c-fld-q">optional</small></span>
               <input name="from" spellcheck="false" placeholder="anyone"></label>
             <label class="c-fld"><span>Target address</span>
               <input name="target" spellcheck="false" placeholder="10.10.0.20"></label>

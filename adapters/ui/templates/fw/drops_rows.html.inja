@@ -12,7 +12,7 @@
 {% if empty_code != "" %}
   <pre class="c-pre">{{ empty_code }}</pre>
 {% if allow.policy_edit %}
-  <p><a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Turn them on in Policy, Rules</a></p>
+  <p><a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Enable in Rules</a></p>
 {% endif %}
 {% endif %}
 </div>
