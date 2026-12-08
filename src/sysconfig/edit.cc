@@ -14,6 +14,7 @@
 
 #include "f/sysconfig/net.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/validate.h"
 
 namespace f::sysconfig {
 namespace {
@@ -1101,6 +1102,39 @@ auto FindLogItem(const Lines& lines, const std::string& host)
 }
 
 }  // namespace
+
+auto SetMetrics(std::string_view document, const MetricsConfig& m)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  if (auto top = FindTopLevelKey(lines, "metrics");
+      top != std::string::npos) {
+    auto [tb, te] = BlockRange(lines, top);
+    (void)tb;
+    lines.erase(lines.begin() + static_cast<long>(top),
+                lines.begin() + static_cast<long>(te));
+  }
+  if (!lines.empty() && lines.back().empty()) lines.pop_back();
+  lines.push_back("metrics:");
+  lines.push_back(std::format("  enabled: {}", m.enabled ? "on" : "off"));
+  lines.push_back(std::format("  port: {}", m.port));
+  if (!m.bind.empty()) lines.push_back(std::format("  bind: {}", m.bind));
+  lines.push_back(std::format("  tls: {}", m.tls ? "on" : "off"));
+  lines.push_back(std::format("  auth: {}", m.auth ? "on" : "off"));
+  lines.push_back("");
+  auto text = Join(lines);
+  auto parsed = Reparse(text);
+  if (!parsed) return std::unexpected(parsed.error());
+  auto vr = Validate(*parsed);
+  if (vr.HasErrors()) {
+    std::string why;
+    for (const auto& e : vr.Errors()) {
+      if (!why.empty()) why += "; ";
+      why += e.Format();
+    }
+    return std::unexpected(why + " -- nothing was changed");
+  }
+  return text;
+}
 
 auto SetLogRemote(std::string_view document, const std::string& host,
                   int port, const std::string& protocol)

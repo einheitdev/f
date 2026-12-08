@@ -98,6 +98,14 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC084` | A zone asks for `ipv6: ra` in a document that has an externally addressed port. | Being the v6 router turns on IPv6 forwarding for the whole host, and the kernel then ignores the router advertisements the external ports take their addresses from. Use `ipv6: off`, or let f own every port. |
 | `SC085` | An f-addressed VLAN rides on an externally addressed parent. | f attaches a VLAN through its parent's `.network`, which it does not write for an external port. Create the VLAN on the host and mark it external too, or let f own the parent. |
 
+### Metrics
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC090` | `metrics.port` is out of range, or a port the box already serves (22, 53, 67, 80, 123, 443). | 9890, the default, or another free port. |
+| `SC091` | `metrics.bind` is not an IPv4 address. | Leave it out: the policy then decides where it listens, as for the console. |
+| `SC092` | A warning: metrics are served over plain HTTP without a password. | `tls: on` and `auth: on` ([observability.md](../observability.md#on-an-appliance)). |
+
 ### Time
 
 | Code | Meaning | Usual fix |

@@ -399,6 +399,29 @@ struct LogTarget {
   Span span;
 };
 
+/// The box's own Prometheus endpoint (`metrics:`), served by
+/// f-metrics. docs/observability.md § On an appliance.
+struct MetricsConfig {
+  /// True when the document says `metrics:` at all.
+  bool stated = false;
+  bool enabled = false;
+  /// TCP port. 9890, the port f-agent serves on a Kubernetes node.
+  int port = 9890;
+  /// Empty: the address of the first management zone whose policy
+  /// admits `port` (the console's rule, never the uplink), else
+  /// loopback. An address: that one.
+  std::string bind;
+  /// HTTPS with the console's certificate.
+  bool tls = true;
+  /// HTTP basic auth against `/etc/f/metrics-users`
+  /// (`set metrics password`).
+  bool auth = false;
+  Span span;
+};
+
+/// The default metrics port.
+inline constexpr int kMetricsPortDefault = 9890;
+
 /// A static route: a destination prefix and the next hop to reach it.
 ///
 /// The box had exactly one routing construct before this — a
@@ -472,6 +495,8 @@ struct SystemConfig {
   std::vector<Route> routes;
   /// Where the log is copied to, in declaration order.
   std::vector<LogTarget> log_targets;
+  /// The box's Prometheus endpoint.
+  MetricsConfig metrics;
 
   /// Interfaces belonging to `zone`, in declaration order. This is the
   /// single derivation from zone to devices; every backend goes

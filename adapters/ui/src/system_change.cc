@@ -16,6 +16,7 @@
 #include <sstream>
 #include <utility>
 
+#include "adapters/fw/metrics_view.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/edit.h"
 #include "f/sysconfig/net.h"
@@ -823,6 +824,29 @@ auto EditSystem(std::string_view document, const json& op,
                                 : std::format(" metric {}", metric)),
         std::format("route to {} via {}{}", to, via,
                     iface.empty() ? std::string() : " on " + iface));
+  }
+  if (what == "metrics") {
+    // The words `set metrics` takes, from the Monitoring form.
+    std::vector<std::string> words;
+    for (const char* key : {"enabled", "port", "bind", "tls", "auth"}) {
+      const auto v = Str(op, key);
+      if (v.empty()) continue;
+      words.push_back(key);
+      words.push_back(v);
+    }
+    const auto parsed = sc::ParseSystemConfigString(out.document);
+    auto m = parsed ? parsed->metrics : sc::MetricsConfig{};
+    if (auto ok = ApplyMetricsWords(words, &m); !ok) {
+      return std::unexpected(ok.error());
+    }
+    std::string said;
+    for (const auto& w : words) said += " " + w;
+    return done(sc::SetMetrics(out.document, m),
+                "einheit-f set metrics" + said,
+                std::format("metrics {} on port {}{}{}",
+                            m.enabled ? "served" : "off", m.port,
+                            m.tls ? ", https" : ", plain http",
+                            m.auth ? ", with a password" : ""));
   }
   if (what == "log_remote" || what == "log_remote_off") {
     const auto host = Str(op, "host");

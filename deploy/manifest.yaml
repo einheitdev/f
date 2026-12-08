@@ -193,6 +193,25 @@ components:
       Needs fwl beside it, because it compiles. An appliance never
       runs it.
 
+  - id: f-metrics
+    group: compiler
+    kind: python-package
+    source: agent/f_agent
+    dest: "{prefix}/bin/f-metrics"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/f_metrics_launcher.py
+    requirement: optional
+    required_when: metrics are served (`set metrics enabled on`)
+    needed_by: f-metrics.service
+    provided_by: this package; the standard library
+    features: [metrics]
+    verify_command: ["f-metrics", "--help"]
+    why: >-
+      The box's Prometheus endpoint: asks fd, f-confd, the kernel's
+      counters, dnsmasq and chronyd at every scrape and renders them
+      with f-agent's renderer and the names f-agent uses where they mean
+      the same.
+
   - id: kubectl-f
     group: compiler
     kind: python-package
@@ -281,6 +300,20 @@ components:
       Runs an update f-confd was asked for: apt, the restarts, the
       health check and the confirm window. Without it `update check`
       and `update apply` are accepted and nothing ever runs them.
+
+  - id: unit-f-metrics
+    group: units
+    kind: file
+    source: deploy/systemd/f-metrics.service
+    dest: /usr/lib/systemd/system/f-metrics.service
+    mode: "0644"
+    requirement: required
+    needed_by: the metrics endpoint (set metrics, Settings, Monitoring)
+    features: [metrics]
+    why: >-
+      Runs f-metrics as a user of its own with the control group, its
+      certificate and account handed over by systemd. Without it
+      `metrics: enabled: on` is accepted and nothing serves /metrics.
 
   - id: unit-einheit-f-ui
     group: units

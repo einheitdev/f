@@ -16,6 +16,7 @@
 
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
+#include "f/sysconfig/metrics.h"
 #include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
@@ -162,6 +163,9 @@ auto DefaultActivator(std::string systemctl) -> Activator {
       // as not being learned.
       if (act.chrony_changed) {
         ropts.config_changed.push_back("f-chrony.service");
+      }
+      if (act.metrics_changed) {
+        ropts.config_changed.push_back("f-metrics.service");
       }
       auto services = sc::ReconcileServices(*act.model, ropts);
       auto said = services.Format();
@@ -539,6 +543,24 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
                                   rs.error().message));
     }
     activation.rsyslog_changed = rs->changed;
+  }
+
+  // f-metrics' settings: written always, so that turning metrics off
+  // is read by a unit that is still starting, and a port change
+  // restarts it.
+  {
+    const auto path =
+        !opts_.metrics_conf.empty()
+            ? opts_.metrics_conf
+            : (std::filesystem::path(opts_.dnsmasq_conf).parent_path() /
+               "metrics.conf")
+                  .string();
+    auto mc = sc::ApplyMetricsConf(*parsed, path);
+    if (!mc) {
+      return std::unexpected(Fail(cc::ApplyError::HardwareRejected,
+                                  mc.error().message));
+    }
+    activation.metrics_changed = mc->changed;
   }
 
   // The configuration itself becomes the running one only once

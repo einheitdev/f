@@ -210,6 +210,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
+  src/sysconfig/metrics.cc
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
@@ -502,6 +503,7 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  src/confd/observe_verbs.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -687,6 +689,10 @@ install(FILES CHANGELOG.md DESTINATION share/doc/f-firewall
 # it runs, and its own launcher (deploy/f_agent_launcher.py).
 install(PROGRAMS deploy/f_agent_launcher.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-agent COMPONENT f)
+# f-metrics, the appliance's Prometheus endpoint: the same package, its
+# own launcher (deploy/f_metrics_launcher.py).
+install(PROGRAMS deploy/f_metrics_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-metrics COMPONENT f)
 install(DIRECTORY agent/f_agent/
   DESTINATION lib/f/python/f_agent
   COMPONENT f
@@ -746,6 +752,7 @@ install(FILES
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-update.service
+  deploy/systemd/f-metrics.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

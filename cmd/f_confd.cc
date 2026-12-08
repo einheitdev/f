@@ -39,12 +39,15 @@
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
 #include "f/confd/console_setup.h"
+#include "f/confd/observe_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
 #include "f/confd/update_verb.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
+#include "f/sysconfig/metrics.h"
+#include "f/sysconfig/parse.h"
 #include "f/control_socket.h"
 #include "f/health_probes.h"
 
@@ -281,7 +284,110 @@ auto main(int argc, char** argv) -> int {
   rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
       update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
 
+  // What f-metrics exports of the configuration plane, and the metrics
+  // endpoint's account (f/confd/observe_verbs.h). The runtime is made
+  // below, from these options, so the verb reaches it through a
+  // pointer set once it exists.
+  //
+  // The runtime holds its lock while a verb runs, so the verb must not
+  // call back into it: what it says of the history and the window is
+  // a snapshot taken outside any request, every two seconds, by the
+  // thread below.
+  struct PlaneSnapshot {
+    std::mutex mu;
+    std::size_t commits = 0;
+    std::optional<nlohmann::json> confirm;
+  };
+  auto plane = std::make_shared<PlaneSnapshot>();
+  {
+    f::confd::ObserveSources src;
+    src.commits = [plane]() -> std::size_t {
+      std::lock_guard<std::mutex> lk(plane->mu);
+      return plane->commits;
+    };
+    src.confirm = [plane]() -> std::optional<nlohmann::json> {
+      std::lock_guard<std::mutex> lk(plane->mu);
+      return plane->confirm;
+    };
+    src.running = [path = opts.config_path]()
+        -> std::optional<f::sysconfig::SystemConfig> {
+      auto parsed = f::sysconfig::ParseSystemConfigFile(path);
+      if (!parsed) return std::nullopt;
+      return *parsed;
+    };
+    src.update = [update_tool,
+                  run = f::confd::RealUpdateRunner(
+                      std::chrono::seconds(20))]() -> nlohmann::json {
+      const auto [rc, out] = run({update_tool, "--json", "status"});
+      auto j = nlohmann::json::parse(out, nullptr, false);
+      if (rc != 0 || !j.is_object()) return nullptr;
+      // An observer reads the state, not the record of it.
+      j.erase("history");
+      j.erase("versions");
+      return j;
+    };
+    src.now = [] {
+      return static_cast<std::int64_t>(::time(nullptr));
+    };
+    rt_opts.verbs[f::confd::kObserveVerb] =
+        f::confd::ObserveVerb(std::move(src));
+  }
+  {
+    const std::string users = f::sysconfig::kMetricsUsersPath;
+    auto write = [](const std::string& path, const std::string& text) {
+      // Root's alone: f-metrics is given it by systemd
+      // (LoadCredential=), never by its mode.
+      const f::BindUmask narrow;
+      auto put = f::sysconfig::InstallArtifact(path, text);
+      if (!put) return put.error();
+      std::error_code ec;
+      std::filesystem::permissions(path,
+                                   std::filesystem::perms::owner_read |
+                                       std::filesystem::perms::owner_write,
+                                   ec);
+      return ec ? ec.message() : std::string();
+    };
+    // LoadCredential= refuses to start a unit whose file is missing:
+    // the file exists from the first start on, empty until an admin
+    // sets a password.
+    std::error_code ec;
+    if (!no_activate && !std::filesystem::exists(users, ec)) {
+      if (const auto err = write(users, "# no account yet\n");
+          !err.empty()) {
+        spdlog::warn("f-confd: {} could not be made: {}", users, err);
+      }
+    }
+    rt_opts.verbs[f::confd::kMetricsPasswordVerb] =
+        f::confd::MetricsPasswordVerb(
+            users, write, [no_activate] {
+              if (no_activate) return;
+              f::confd::RealUpdateRunner(std::chrono::seconds(20))(
+                  {"/usr/bin/systemctl", "try-restart",
+                   "f-metrics.service"});
+            });
+  }
+
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
+  std::atomic<bool> stop_plane{false};
+  std::thread plane_watch([&runtime, plane, &stop_plane] {
+    for (int tick = 0; !stop_plane.load(); ++tick) {
+      if (tick % 20 == 0) {
+        const auto commits = runtime.HistorySize();
+        const auto p = runtime.PendingConfirmState();
+        std::optional<nlohmann::json> confirm;
+        if (p.armed) {
+          confirm = nlohmann::json{
+              {"pending", p.pending_commit},
+              {"rollback_to", p.rollback_to},
+              {"deadline_s", p.deadline_epoch_ms / 1000}};
+        }
+        std::lock_guard<std::mutex> lk(plane->mu);
+        plane->commits = commits;
+        plane->confirm = std::move(confirm);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  });
 
   einheit::cli::confd::ZmqServerConfig srv_cfg;
   srv_cfg.control_endpoint = control;
@@ -337,6 +443,8 @@ auto main(int argc, char** argv) -> int {
     std::unique_lock<std::mutex> lock(g_mu);
     g_cv.wait(lock, [] { return g_stop.load(); });
   }
+  stop_plane.store(true);
+  if (plane_watch.joinable()) plane_watch.join();
   spdlog::info("f-confd stopping.");
   return 0;
 }

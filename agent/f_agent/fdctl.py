@@ -16,6 +16,7 @@ import struct
 # include/f/protocol.h; tests/test_protocol.cc pins these numbers.
 OPS = {
   "status": 3,
+  "zones": 9,
   "fwl_counters": 12,
   "fwl_rules": 13,
   "table_add": 19,
@@ -137,8 +138,10 @@ class FdClient:
     self.socket_path = socket_path
     self._transport = transport
 
-  def call(self, op, body=None, timeout=15.0):
-    """Send opcode `op` (a name of OPS) with a JSON `body`."""
+  def call(self, op, body=None, timeout=15.0, allow_list=False):
+    """Send opcode `op` (a name of OPS) with a JSON `body`. A reply that
+    is a JSON array is refused unless `allow_list` (opcode 9 answers
+    with one)."""
     payload = b"" if body is None else json.dumps(body).encode()
     raw = self._transport(self.socket_path, bytes([OPS[op]]) + payload,
                           timeout)
@@ -146,6 +149,8 @@ class FdClient:
       reply = json.loads(raw)
     except ValueError as exc:
       raise FdProtocolError(f"fd's reply is not JSON: {raw[:80]!r}") from exc
+    if isinstance(reply, list) and allow_list:
+      return reply
     if not isinstance(reply, dict):
       raise FdProtocolError(f"fd's reply is not an object: {raw[:80]!r}")
     return reply

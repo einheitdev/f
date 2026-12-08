@@ -6,6 +6,7 @@
 
 #include "adapters/fw/dhcp_view.h"
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/metrics_view.h"
 #include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/policy_builder.h"
@@ -1117,6 +1118,12 @@ class FLocalTransport final
     }
     if (req.command == "log_remote_set") {
       return HandleLogRemoteSet(req);
+    }
+    if (req.command == "metrics_set") return HandleMetricsSet(req);
+    if (req.command == "show_metrics") return HandleShowMetrics(req);
+    if (req.command == "metrics_password_set" ||
+        req.command == "metrics_password_delete") {
+      return HandleMetricsPassword(req);
     }
     if (req.command == "log_remote_delete") {
       return HandleLogRemoteDelete(req);
@@ -6691,6 +6698,87 @@ class FLocalTransport final
     j["applied"] = true;
     j["persisted"] = true;
     return MakeOk(req.id, j);
+  }
+
+  /// The `metrics:` of the system configuration as it is on disk.
+  auto LiveMetrics() -> sc::MetricsConfig {
+    auto parsed = sc::ParseSystemConfigString(SystemDocument());
+    return parsed ? parsed->metrics : sc::MetricsConfig{};
+  }
+
+  /// `set metrics enabled on|off | port <n> | bind <a>|management |
+  /// tls on|off | auth on|off`, as many pairs as wanted.
+  auto HandleMetricsSet(const proto::Request& req) -> proto::Response {
+    auto m = LiveMetrics();
+    if (auto ok = fw::ApplyMetricsWords(req.args, &m); !ok) {
+      return MakeErr(req.id, "bad_argument", ok.error(),
+                     "set metrics enabled on port 9890 tls on auth on");
+    }
+    auto edited = sc::SetMetrics(SystemDocument(), m);
+    if (!edited) return MakeErr(req.id, "invalid_edit", edited.error());
+    json j = {{"metrics", MetricsJson(m)}, {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto MetricsJson(const sc::MetricsConfig& m) -> json {
+    const auto listen = fw::ChooseListen(
+        ReadFile(cfg_.fw_source), static_cast<std::uint16_t>(m.port),
+        Features().Enabled(sc::Feature::kMetrics), fw::KernelAddressesOf);
+    return fw::MetricsView(m, Features().Enabled(sc::Feature::kMetrics),
+                           listen.zone.empty() ? std::string()
+                                               : listen.address,
+                           listen.zone, listen.why);
+  }
+
+  /// `show metrics`: the settings, where it listens and why, the URL,
+  /// and the scrape configuration a Prometheus needs.
+  auto HandleShowMetrics(const proto::Request& req) -> proto::Response {
+    json j = MetricsJson(LiveMetrics());
+    return MakeOk(req.id, j);
+  }
+
+  /// `set metrics password <user>` (asked for, never an argument) and
+  /// `no metrics password`. Hashed here; f-confd is given the hash.
+  auto HandleMetricsPassword(const proto::Request& req)
+      -> proto::Response {
+    std::vector<std::string> args;
+    std::string user;
+    if (req.command == "metrics_password_set") {
+      if (req.args.size() != 1) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set metrics password <user>");
+      }
+      user = req.args[0];
+      auto pw = cfg_.read_password ? cfg_.read_password(user)
+                                   : ReadNewPassword(user);
+      if (!pw) {
+        return MakeErr(req.id, "no_password", pw.error(),
+                       "the password is asked for, never given as an "
+                       "argument; pipe it on stdin from a script");
+      }
+      auto hash = fw::HashMetricsPassword(*pw);
+      ui::auth::Wipe(*pw);
+      if (!hash) return MakeErr(req.id, "bad_password", hash.error());
+      args = {user, *hash};
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "metrics_password", args);
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd writes the metrics account; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"));
+    }
+    return MakeOk(req.id, {{"user", user},
+                           {"cleared", user.empty()},
+                           {"auth", LiveMetrics().auth}});
   }
 
   auto HandleLogRemoteDelete(const proto::Request& req)

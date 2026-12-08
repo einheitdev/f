@@ -40,13 +40,18 @@ def wanted_service_units(model):
   # enough.
   if services.get("ntp"):
     units.append("f-chrony.service")
+  # The metrics endpoint runs when the document turns it on.
+  enabled = ((model or {}).get("metrics") or {}).get("enabled")
+  if enabled in (True, "on", "yes", "true"):
+    units.append("f-metrics.service")
   return units
 
 def render_units_stdout(model):
   """The exact bytes `f-sysconf render units` writes for `model`."""
   wanted = wanted_service_units(model)
   lines = []
-  for unit in ("f-dnsmasq.service", "f-chrony.service"):
+  for unit in ("f-dnsmasq.service", "f-chrony.service",
+               "f-metrics.service"):
     state = "wanted" if unit in wanted else "unwanted"
     lines.append(f"{state} {unit}")
   return "\n".join(lines) + "\n"

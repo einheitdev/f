@@ -38,6 +38,7 @@ class Validator {
     CheckDefaultRoutes();
     CheckVlans();
     CheckLogging();
+    CheckMetrics();
     CheckAddressing();
     return {std::move(diags_)};
   }
@@ -272,6 +273,35 @@ class Validator {
             "advertisements those ports take their addresses from. "
             "Use `ipv6: off`, or let f own every port");
       }
+    }
+  }
+
+  auto CheckMetrics() -> void {
+    const auto& m = cfg_.metrics;
+    if (!m.stated) return;
+    if (m.port < 1 || m.port > 65535) {
+      Err("SC090", m.span,
+          std::format("metrics port {} is out of range", m.port));
+    } else if (m.port == 22 || m.port == 80 || m.port == 443 ||
+               m.port == 53 || m.port == 67 || m.port == 123) {
+      // The console, ssh and the box's own services already have
+      // these; two listeners on one port is one that does not start.
+      Err("SC090", m.span,
+          std::format("metrics port {} is one this box already serves",
+                      m.port),
+          "the default is 9890");
+    }
+    if (!m.bind.empty() && !ParseIpv4(m.bind)) {
+      Err("SC091", m.span,
+          std::format("metrics bind '{}' is not an IPv4 address",
+                      m.bind),
+          "leave it out: the policy then decides, as for the console");
+    }
+    if (m.enabled && !m.tls && !m.auth) {
+      Warn("SC092", m.span,
+           "metrics are served over plain HTTP without a password: "
+           "anyone who reaches the port reads them",
+           "`set metrics tls on` and `set metrics auth on`");
     }
   }
 

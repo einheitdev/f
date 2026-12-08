@@ -157,6 +157,11 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"update_confirm", All({Feature::kUpdates})},
       {"update_rollback", All({Feature::kUpdates})},
       {"update_channel", All({Feature::kUpdates})},
+      // The box's Prometheus endpoint (f-metrics).
+      {"metrics_set", All({Feature::kMetrics})},
+      {"show_metrics", All({Feature::kMetrics})},
+      {"metrics_password_set", All({Feature::kMetrics})},
+      {"metrics_password_delete", All({Feature::kMetrics})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -400,6 +405,17 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"route", "/settings/updates/<verb>",
        "check, download, apply, confirm, rollback, channel (POST)",
        All({Feature::kUpdates})},
+      // -- metrics ---------------------------------------------------
+      {"nav", "system.monitoring", "Monitoring: the metrics endpoint",
+       All({Feature::kMetrics})},
+      {"route", "/settings/monitoring", "Monitoring page",
+       All({Feature::kMetrics})},
+      {"route", "/settings/monitoring/password",
+       "the metrics account (POST)", All({Feature::kMetrics})},
+      {"route", "/settings/monitoring/sample", "one scrape, for a look",
+       All({Feature::kMetrics})},
+      {"route", "/network/edit#metrics", "the metrics settings",
+       All({Feature::kMetrics})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},

@@ -78,10 +78,13 @@ enum class Feature {
   /// (`update check|apply`, Settings, Updates), with a confirm window.
   /// Off, the system's own apt updates f.
   kUpdates,
+  /// The box's own Prometheus endpoint (`metrics:`, f-metrics). Off on
+  /// a Kubernetes node, where f-agent is the exporter.
+  kMetrics,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 15;
+inline constexpr std::size_t kFeatureCount = 16;
 
 /// A preset: one answer for every feature.
 enum class Profile {

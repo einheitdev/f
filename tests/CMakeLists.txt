@@ -119,6 +119,16 @@ if(TARGET test_ui_pages)
   )
 endif()
 
+# Settings, Monitoring: its template, rendered.
+if(TARGET test_ui_monitoring)
+  target_link_libraries(test_ui_monitoring PRIVATE ui_render
+    OpenSSL::Crypto)
+  target_compile_definitions(test_ui_monitoring PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 # Settings, Updates: its view and its two templates, rendered.
 if(TARGET test_ui_updates)
   target_link_libraries(test_ui_updates PRIVATE ui_render)

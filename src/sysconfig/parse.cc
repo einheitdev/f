@@ -34,7 +34,7 @@ class Parser {
     SystemConfig cfg;
     RequireMapKeys(doc, {"addressing", "hostname", "timezone",
                          "zones", "interfaces", "services", "routes",
-                         "logging"},
+                         "logging", "metrics"},
                    "top level");
     // First: every interface inherits it unless it says otherwise.
     if (auto a = doc["addressing"]; a) {
@@ -50,6 +50,7 @@ class Parser {
     ParseServices(doc["services"], &cfg);
     ParseRoutes(doc["routes"], &cfg);
     ParseLogging(doc["logging"], &cfg);
+    ParseMetrics(doc["metrics"], &cfg);
     return cfg;
   }
 
@@ -331,6 +332,45 @@ class Parser {
         }
       }
       cfg->log_targets.push_back(t);
+    }
+  }
+
+  /// `on`/`off` and what YAML reads as the same, or nullopt.
+  auto Switch(const YAML::Node& n, const std::string& key,
+              const std::string& what) -> std::optional<bool> {
+    auto v = n[key];
+    if (!v) return std::nullopt;
+    const auto word = v.as<std::string>("");
+    if (word == "on" || word == "true" || word == "yes") return true;
+    if (word == "off" || word == "false" || word == "no") return false;
+    Err("SC102", SpanOf(v),
+        std::format("{}: {} must be on or off, not '{}'", what, key,
+                    word));
+    return std::nullopt;
+  }
+
+  auto ParseMetrics(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    cfg->metrics.stated = true;
+    cfg->metrics.span = SpanOf(n);
+    if (!n.IsMap()) {
+      Err("SC102", SpanOf(n), "metrics must be a map",
+          "metrics:\n  enabled: on\n  port: 9890");
+      return;
+    }
+    RequireMapKeys(n, {"enabled", "port", "bind", "tls", "auth"},
+                   "metrics");
+    auto& m = cfg->metrics;
+    if (auto v = Switch(n, "enabled", "metrics")) m.enabled = *v;
+    if (auto v = Switch(n, "tls", "metrics")) m.tls = *v;
+    if (auto v = Switch(n, "auth", "metrics")) m.auth = *v;
+    m.bind = Str(n, "bind");
+    if (auto pn = n["port"]; pn) {
+      try {
+        m.port = pn.as<int>();
+      } catch (const YAML::Exception&) {
+        Err("SC090", SpanOf(pn), "metrics port must be a number");
+      }
     }
   }
 

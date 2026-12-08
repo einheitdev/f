@@ -245,6 +245,9 @@ def deploy_f(container, build, state):
   for name in ("fd", "einheit-f", "fctl", "f-confd", "f-sysconf"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
+  # f-metrics: f-agent's package with its own launcher.
+  run("cp", "-rL", F_TREE / "agent" / "f_agent", stage / "f_agent")
+  run("cp", F_TREE / "deploy" / "f_metrics_launcher.py", stage / "f-metrics")
   sh(container, "rm -rf /opt/stage-f")
   run("docker", "cp", stage, f"{container}:/opt/stage-f")
   stop_by_pidfile(container, "confd")
@@ -256,13 +259,16 @@ if [ -n "$pid" ]; then
 fi
 install -m 755 /opt/stage-f/fd /opt/stage-f/einheit-f /opt/stage-f/fctl \
   /opt/stage-f/f-confd /opt/stage-f/f-sysconf /usr/bin/
-rm -rf /usr/lib/f/python/fwl
+rm -rf /usr/lib/f/python/fwl /usr/lib/f/python/f_agent
 cp -r /opt/stage-f/fwl /usr/lib/f/python/fwl
+cp -r /opt/stage-f/f_agent /usr/lib/f/python/f_agent
+install -m 755 /opt/stage-f/f-metrics /usr/bin/f-metrics
 find /usr/lib/f/python/fwl -name __pycache__ -prune -exec rm -rf {{}} +
 rm -rf /opt/stage-f
 echo {marker} > /opt/f-build
 """)
-  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf and fwl of "
+  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf, fwl and "
+        "f-metrics of "
         f"{marker[:7]}")
 
 

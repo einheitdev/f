@@ -435,3 +435,155 @@ Pods on the node open more than 1000 new connections a second: a scan, a retry l
 ### FFlowExportFailing
 
 Flow records do not reach the OTLP collector at `flow-otlp-endpoint` (`result`: `failed` the collector refused or did not answer, `dropped` the queue was full). Check the collector is up and reachable from the node's own network (the agent runs on the host network, without cluster DNS).
+
+## On an appliance
+
+*Since 0.17.* On a box f owns (the `appliance` profile) or a host firewall (`host`), `f-metrics` serves the box's numbers to Prometheus. It is a small unit of its own (`f-metrics.service`) built from f-agent's package: the same renderer, and the same metric names where a number means the same thing, so a panel over `f_conntrack_entries` reads a node and a box alike. On a Kubernetes node the `metrics` feature is off and f-agent is the exporter (above).
+
+Every scrape asks afresh: `fd` over its control socket, f-confd's `observe` verb, the kernel's interface counters, dnsmasq's statistics (a DNS CHAOS query to the loopback), chronyd's tracking (its command port on the loopback, which answers monitoring requests and nothing that changes the clock) and `/proc`. A part that cannot be read is absent from that scrape, never zero, and counted in `f_metrics_scrape_errors_total`.
+
+### Turning it on
+
+```
+einheit-f set metrics enabled on
+einheit-f set metrics password prometheus      # asked for, twice
+einheit-f set metrics auth on
+einheit-f show metrics
+```
+
+or Settings › Monitoring in the console. `metrics:` is part of `system.yaml`, so a change goes through the candidate, the review and the confirm window like any other; the account is the exception and counts at once. The settings are `enabled` (off until turned on), `port` (9890, the port f-agent serves on a node; every port from 9100 to 9299 is allocated to some exporter in Prometheus' list, and node_exporter's 9100 among them), `tls` (on: HTTPS with the console's certificate), `auth` (HTTP basic auth against the one account `set metrics password` makes; the client hashes the password with PBKDF2 and f-confd stores only the hash, `0600 root`) and `bind`.
+
+**Where it listens** is decided as the console's address is, by the policy: the address of the first zone whose `@xdp` block admits TCP to the port and that no zone leaves through, never the uplink, and loopback when no zone admits it. Nothing opens the port for you: add it to the management zone's admission (`allow if pkt.proto == tcp and pkt.dst_port in [22, 443, 9890]`), and `show metrics` says where it listens and why. `bind <address>` names one instead, as `--bind` does for the console; `bind management` goes back to the policy's choice. The unit looks again every ten seconds and starts over on the new address when the answer changes.
+
+**Who may scrape.** With `auth on` every request without the account is refused with 401. Without it the endpoint is read-only and says how the box is built: its zones, ports and table names. The process runs as a user of its own with the control group (`DynamicUser=`, `SupplementaryGroups=f-control`); the certificate, its key and the account file are handed over by systemd (`LoadCredential=`), so the user may read none of them itself. No secret is ever a label.
+
+**A scrape configuration** for the box is in `show metrics` and on the Monitoring page, with the box's address filled in:
+
+```yaml
+scrape_configs:
+  - job_name: f
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/f-console.crt
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/f-metrics.password
+    static_configs:
+      - targets: ['192.168.0.1:9890']
+```
+
+`f-console.crt` is the console's certificate (Settings › Console certificate, or `/etc/f/tls/console.crt` on the box). `f-metrics --once` prints one scrape on the box.
+
+### Dashboard and alerts
+
+[`deploy/monitoring/f-appliance-dashboard.json`](../deploy/monitoring/f-appliance-dashboard.json) is a Grafana dashboard (uid `f-appliance`) over one box or several: health at a glance (fd and f-confd answering, ports down, changes waiting to be confirmed, the clock, updates), throughput by port and verdicts by zone, errors and the drop-event tally, conntrack by kind and the tables' use, DHCP, DNS and the clock, changes, memory and CPU. [`deploy/monitoring/f-appliance-rules.yaml`](../deploy/monitoring/f-appliance-rules.yaml) is a Prometheus rule file (`rule_files:`) with the recording rules `instance:f_box_conntrack_use:ratio`, `instance:f_box_nat_use:ratio`, `instance:f_box_table_use:ratio`, `zone:f_dhcp_pool_use:ratio`, `zone:f_zone_dropped:rate5m` and the alerts below. `deploy/tests/test_monitoring_appliance.py` holds both to f-metrics' catalogue and, with `promtool`, checks the rules, parses every query and unit tests three alerts.
+
+### The appliance's metrics
+
+The names it shares with f-agent mean what the tables above say: `f_fd_up`, `f_fd_info`, `f_fd_uptime_seconds`, `f_fd_process_cpu_seconds_total`, `f_fd_process_resident_memory_bytes`, `f_fd_process_virtual_memory_bytes`, `f_fd_process_start_time_seconds`, `f_fd_process_open_fds`, `f_reloads_total`, `f_reload_compiles_total`, `f_reload_last_load_seconds`, `f_reload_last_compile_seconds`, `f_reload_last_success_timestamp_seconds`, `f_conntrack_entries`, `f_conntrack_evicted_total`, `f_nat_entries`, `f_nat_capacity`, `f_nat_events_total`, `f_nat_reclaimed_total`, `f_endpoints`, `f_policy_counter_packets_total`, `f_table_entries`, `f_table_capacity` and `f_drop_events_total` (on a box, the tally of every zone with `drop_events = on`). The standard `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_start_time_seconds`, `process_open_fds` and `process_max_fds` are f-metrics' own. The rest is the appliance's:
+
+| metric | type | labels | meaning |
+|---|---|---|---|
+| `f_build_info` | gauge | `component` (`fd`, `package`, `f-metrics`), `version`, `git_sha` | always 1; which build of each part runs |
+| `f_interface_up` | gauge | `interface`, `zone` | 1 when a port of a zone is operationally up |
+| `f_interface_speed_bytes` | gauge | `interface`, `zone` | link speed, bytes a second; absent where the driver says none |
+| `f_interface_bytes_total` | counter | `interface`, `zone`, `direction` (`rx`, `tx`) | bytes the kernel counted |
+| `f_interface_packets_total` | counter | `interface`, `zone`, `direction` | packets |
+| `f_interface_errors_total` | counter | `interface`, `zone`, `direction` | receive and transmit errors |
+| `f_interface_drops_total` | counter | `interface`, `zone`, `direction` | what the kernel dropped on the port (no buffer, the queue); the policy's drops are `f_zone_packets_total` |
+| `f_zone_counting` | gauge | `zone` | 1 for a zone with `stats = on`, whose verdicts are counted; 0 otherwise, and its `f_zone_*` series are then absent, not zero |
+| `f_zone_packets_total` | counter | `zone`, `verdict` (`allowed`, `dropped`) | what the zone's program decided; a reject is counted as the drop it is (the counters do not tell the two apart) |
+| `f_zone_bytes_total` | counter | `zone`, `verdict` | the bytes of those packets |
+| `f_conntrack_capacity` | gauge | `family` | the table's size |
+| `f_conntrack_pressure_ratio` | gauge | | what fd's sweep scales every idle timeout by: 1 below 60% full, less above |
+| `f_conntrack_kind_entries` | gauge | `kind` | flows at fd's last sweep by kind: `tcp_established`, `tcp_opening`, `tcp_closing`, `tcp_closed`, `udp`, `udp_stream`, `icmp`, `other`; absent before the first sweep |
+| `f_dhcp_pool_addresses` | gauge | `zone` | addresses in the zone's pools |
+| `f_dhcp_leases` | gauge | `zone` | leases held now; `other` for an address in no pool |
+| `f_dhcp_lease_events_total` | counter | `kind` (`new`, `renewed`, `released`, `expired`) | changes seen in the lease file between scrapes, from zero when f-metrics starts |
+| `f_dns_up` | gauge | | 1 when dnsmasq answered its statistics query; absent on a box that forwards no DNS |
+| `f_dns_cache_size` | gauge | | dnsmasq's cache size |
+| `f_dns_cache_insertions_total` | counter | | names put in the cache |
+| `f_dns_cache_evictions_total` | counter | | names evicted from a full cache before they expired |
+| `f_dns_queries_total` | counter | `answered` (`cache`, `forwarded`) | queries answered from the cache or the box's own names, and asked upstream |
+| `f_ntp_synchronized` | gauge | | 1 when the kernel's clock is synchronised |
+| `f_ntp_offset_seconds` | gauge | | the clock's offset from the reference, as chronyd says (positive: fast) |
+| `f_ntp_stratum` | gauge | | chronyd's stratum |
+| `f_ntp_max_error_seconds` | gauge | | the kernel's estimate of the clock's maximum error |
+| `f_confd_up` | gauge | | 1 when f-confd answered; the `f_system_*`, `f_update_*` and `f_dhcp_pool_*` series are absent when it did not |
+| `f_confirm_window_open` | gauge | `plane` (`policy`, `system`) | 1 while a change waits to be confirmed |
+| `f_confirm_window_remaining_seconds` | gauge | `plane` | seconds until it reverts |
+| `f_system_commits` | gauge | | changes of the system configuration in f-confd's history (the policy's are `f_reloads_total`) |
+| `f_update_available` | gauge | | 1 when the channel has a newer release |
+| `f_update_last_check_timestamp_seconds` | gauge | | when the box last asked its channel; 0 for never |
+| `f_update_last_check_ok` | gauge | | 1 when that check reached it |
+| `f_update_phase` | gauge | `phase` | always 1; what f-update is doing |
+| `f_process_cpu_seconds_total` | counter | `process` (`f-confd`, `einheit-f-ui`, `dnsmasq`, `chronyd`, `rsyslogd`) | CPU time of each of the box's other processes |
+| `f_process_resident_memory_bytes` | gauge | `process` | their resident memory |
+| `f_process_start_time_seconds` | gauge | `process` | when each started; a change is a restart |
+| `f_metrics_scrape_errors_total` | counter | `what` (`fd`, `confd`, `interfaces`, `dns`, `ntp`, `leases`) | scrapes that could not read a part |
+
+Backups and their push to a remote have no metrics yet: they are other work, and get them with it.
+
+### Appliance alert runbooks
+
+One per alert of `f-appliance-rules.yaml`. `instance` is the box as Prometheus scrapes it. The first look is almost always `einheit-f show status` on the box, or the console's Overview.
+
+#### FBoxDatapathDown
+
+`fd` has not answered for two minutes. With `on_stop: detach` (the default) a stopped fd has taken the firewall off the ports and forwarding is off: the box fails closed. Look: `systemctl status fd`, `journalctl -u fd -n 50`, the console's Logs page filtered to fd. A refused bundle at start is named there; `einheit-f show status` says which bundle runs.
+
+#### FBoxConfdDown
+
+f-confd has not answered for five minutes: no system change can be applied, and an open confirm window cannot be confirmed (it reverts at its deadline when f-confd is back). Look: `systemctl status f-confd`, `journalctl -u f-confd -n 50`.
+
+#### FBoxPortDown
+
+A port that belongs to a zone has been down for five minutes: a cable, the switch port, or `set link <port> down`. Look: `einheit-f show interfaces`, Network › Interfaces.
+
+#### FBoxPortErrors
+
+A port counts more than one error a second, receiving or sending: a cable, a duplex mismatch, a failing card. Look: `ethtool -S <port>` on the box, the switch's counters for the port.
+
+#### FBoxConntrackPressure
+
+The conntrack table has been over 60% full for ten minutes, so fd's sweep gives idle flows up early (`f_conntrack_pressure_ratio` is the scale). Look: `einheit-f show conntrack` for what holds it (`f_conntrack_kind_entries` by kind); shorter timeouts for the kind that fills it (`set conntrack <kind> <seconds>`), or a scan to block.
+
+#### FBoxConntrackFilling
+
+The table is over 90% full: new flows are about to be refused. As FBoxConntrackPressure, and sooner.
+
+#### FBoxNatFilling
+
+The NAT table is over 90% full for ten minutes: new translated flows will be refused (`f_nat_events_total{event="table_full"}`). Look: `einheit-f show nat`; many short flows from one host are the usual cause.
+
+#### FBoxTableFilling
+
+A runtime table is over 90% full: entries past its size are refused. Look: `einheit-f show tables`; raise its `max` in the policy or remove what is stale.
+
+#### FBoxDhcpPoolFilling
+
+A zone's DHCP pools are over 90% leased for a quarter of an hour: new devices will get no address. Look: Traffic › Leases; a longer pool or shorter leases in Network › DHCP.
+
+#### FBoxDnsDown
+
+dnsmasq does not answer its statistics query on the loopback for five minutes, on a box that forwards DNS: names are not resolved for the zones it serves. Look: `systemctl status f-dnsmasq`, the Logs page filtered to dnsmasq.
+
+#### FBoxClockUnsynchronised
+
+The kernel's clock has not been synchronised for half an hour: timestamps of logs, leases and changes drift, and TLS may refuse certificates. Look: `einheit-f show time`, Network › NTP; whether the upstreams are reachable from the uplink.
+
+#### FBoxChangeRevertsSoon
+
+A change waits to be confirmed and reverts in under two minutes (`plane` says whether a policy or a system change). If it is good, confirm it (`einheit-f confirm`, or the banner in the console); if not, let it revert.
+
+#### FBoxReloadFailed
+
+`fd` refused a policy in the last ten minutes: the box enforces the one it had. Look: Policy › Changes, `journalctl -u fd -n 50` for the compiler's or the verifier's words.
+
+#### FBoxUpdateAvailable
+
+A newer release has been available on the box's channel for a day. Settings › Updates, or `einheit-f show update`.
+
+#### FBoxUpdateCheckFailing
+
+The box has not reached its update channel for a day: no update or security fix is offered. Look: `einheit-f show update` for the error; the uplink's DNS and route to the repository.

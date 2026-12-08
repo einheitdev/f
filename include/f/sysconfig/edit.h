@@ -23,6 +23,8 @@
 #include <string_view>
 #include <vector>
 
+#include "f/sysconfig/model.h"
+
 namespace f::sysconfig {
 
 /// How to declare an interface the document does not mention yet.
@@ -292,6 +294,12 @@ auto ClearDnsHost(std::string_view document, const std::string& name)
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Write the `metrics:` section as `m` says, replacing whatever was
+/// there. The result is re-parsed and validated before it is handed
+/// back.
+auto SetMetrics(std::string_view document, const MetricsConfig& m)
+    -> std::expected<std::string, std::string>;
+
 /// Add or replace the log collector at `host`.
 ///
 /// Keyed on host: re-stating a collector changes it rather than

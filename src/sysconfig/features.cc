@@ -72,6 +72,11 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "confirm window and the way back; f-update.service. Off, the "
      "system's own apt updates f",
      true, false, false},
+    {Feature::kMetrics, "metrics", "the metrics endpoint",
+     "the box's own Prometheus endpoint (`metrics:`, `set metrics`, "
+     "Settings, Monitoring); f-metrics.service. Off on a Kubernetes "
+     "node, where f-agent serves the node's metrics",
+     true, true, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -449,6 +454,12 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
           "system.yaml configures time (`services.ntp`)"));
     }
   }
+  if (off(Feature::kMetrics) && cfg.metrics.enabled) {
+    out.push_back(Contradiction(features, Feature::kMetrics,
+                                cfg.metrics.span,
+                                "system.yaml serves metrics "
+                                "(`metrics.enabled`)"));
+  }
   if (off(Feature::kLogForwarding)) {
     for (const auto& t : cfg.log_targets) {
       out.push_back(Contradiction(
@@ -476,6 +487,7 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   }
   if (unit == "f-chrony.service") return {Feature::kNtp};
   if (unit == "f-update.service") return {Feature::kUpdates};
+  if (unit == "f-metrics.service") return {Feature::kMetrics};
   return {};
 }
 
@@ -495,6 +507,7 @@ auto GateUnit(const std::string& unit, const SystemConfig* cfg,
       case Feature::kDhcp: return !cfg->dhcp.empty();
       case Feature::kDns: return !cfg->dns.empty();
       case Feature::kNtp: return !cfg->ntp.empty();
+      case Feature::kMetrics: return cfg->metrics.enabled;
       default: return false;
     }
   };

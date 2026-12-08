@@ -166,7 +166,13 @@ auto PlanChrony(const SystemConfig& cfg) -> ChronyPlan {
     o << "local stratum 10\n";
   }
   // The command socket is how `show time` asks what the reference is.
-  o << "\ncmdport 0\n";
+  // The UDP command port is on the loopback only, where chronyd answers
+  // monitoring requests (tracking, sources) and nothing that changes
+  // the clock: it is how f-metrics, which may not open the socket,
+  // reads the stratum and the offset.
+  o << "\ncmdport 323\n";
+  o << "bindcmdaddress 127.0.0.1\n";
+  o << "cmdallow 127.0.0.1\n";
   o << "bindcmdaddress /run/chrony/chronyd.sock\n";
 
   plan.content = WrapWithDigest(o.str());

@@ -16,16 +16,16 @@ cannot exist without its help text and its type -- nor, through a test
 that reads docs/observability.md, without its documentation.
 """
 
-import http.server
 import logging
-import math
 import os
-import re
-import socket
 import threading
 import time
 
+from f_agent import expo
 from f_agent import fdctl
+from f_agent.expo import COUNTER, GAUGE, Sample  # noqa: F401 - re-exported
+from f_agent.expo import escape_help, escape_label  # noqa: F401
+from f_agent.expo import format_value  # noqa: F401
 
 LOG = logging.getLogger("f-agent")
 
@@ -36,9 +36,6 @@ LOG = logging.getLogger("f-agent")
 # 6443, 10257, 10259), node-exporter's (9100), CoreDNS's (9153),
 # Calico's (9091, 9099) or Cilium's (9962-9965).
 DEFAULT_PORT = 9890
-
-COUNTER = "counter"
-GAUGE = "gauge"
 
 # name -> (type, help). The order is the order of the output.
 CATALOGUE = {
@@ -281,88 +278,14 @@ CATALOGUE = {
                       "open."),
 }
 
-_NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
-_LABEL = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
-
-def escape_label(value):
-  """A label value as the exposition format quotes it."""
-  return (str(value).replace("\\", "\\\\").replace("\"", "\\\"")
-          .replace("\n", "\\n"))
-
-def escape_help(text):
-  """HELP text as the exposition format writes it."""
-  return text.replace("\\", "\\\\").replace("\n", "\\n")
-
-def format_value(value):
-  """A sample value: integers as integers, the rest as Go reads them."""
-  if isinstance(value, bool):
-    return "1" if value else "0"
-  if isinstance(value, int):
-    return str(value)
-  v = float(value)
-  if math.isnan(v):
-    return "NaN"
-  if math.isinf(v):
-    return "+Inf" if v > 0 else "-Inf"
-  if v == int(v) and abs(v) < 1e15:
-    return str(int(v))
-  return repr(v)
-
-class Sample:
-  """One series' value: a name of CATALOGUE, its labels, a number."""
-
-  __slots__ = ("name", "labels", "value")
-
-  def __init__(self, name, value, **labels):
-    self.name = name
-    self.value = value
-    self.labels = labels
-
-  def __repr__(self):
-    return f"Sample({self.name}, {self.labels}, {self.value})"
-
 def render(samples, catalogue=None):
-  """The exposition text for `samples`, in catalogue order.
-
-  Raises ValueError for a name not in the catalogue, a malformed name
-  or label, or two samples of one series.
-  """
-  catalogue = CATALOGUE if catalogue is None else catalogue
-  by_name = {}
-  for s in samples:
-    if s.name not in catalogue:
-      raise ValueError(f"metric {s.name!r} is not in the catalogue")
-    by_name.setdefault(s.name, []).append(s)
-  out = []
-  for name, (kind, help_text) in catalogue.items():
-    rows = by_name.get(name)
-    if not rows:
-      continue
-    if not _NAME.match(name):
-      raise ValueError(f"metric name {name!r} is not valid")
-    out.append(f"# HELP {name} {escape_help(help_text)}")
-    out.append(f"# TYPE {name} {kind}")
-    seen = set()
-    for s in rows:
-      key = tuple(sorted(s.labels.items()))
-      if key in seen:
-        raise ValueError(f"{name}{dict(key)} appears twice")
-      seen.add(key)
-      for label in s.labels:
-        if not _LABEL.match(label) or label.startswith("__"):
-          raise ValueError(f"label name {label!r} of {name} is not valid")
-      if s.labels:
-        inner = ",".join(f'{k}="{escape_label(v)}"'
-                         for k, v in sorted(s.labels.items()))
-        out.append(f"{name}{{{inner}}} {format_value(s.value)}")
-      else:
-        out.append(f"{name} {format_value(s.value)}")
-  return "\n".join(out) + "\n" if out else ""
+  """The exposition text for `samples`, in catalogue order (CATALOGUE
+  unless another is given). Raises ValueError as expo.render does."""
+  return expo.render(samples, CATALOGUE if catalogue is None else catalogue)
 
 # -- fd ----------------------------------------------------------------------
 
-def _num(v):
-  return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+_num = expo.num
 
 def fd_status_samples(st):
   """Samples from fd's `status` reply."""
@@ -499,55 +422,13 @@ def collect_fd(fd, stats=None, timeout=5.0):
 
 # -- the agent's process -----------------------------------------------------
 
-def parse_stat(text, ticks, page, btime):
-  """{cpu, rss, vsize, start} of /proc/<pid>/stat's `text`, with `ticks`
-  clock ticks a second, `page`-byte pages and boot time `btime`; {} when
-  it is not a stat line."""
-  # The command name is in parentheses and may hold spaces or ')'.
-  _head, sep, rest = text.rpartition(")")
-  fields = rest.split()
-  if not sep or len(fields) < 22:
-    return {}
-  # fields[0] is proc(5)'s field 3: field N is fields[N - 3].
-  f = lambda n: float(fields[n - 3])  # noqa: E731 - a local shorthand
-  return {"cpu": (f(14) + f(15)) / ticks, "rss": f(24) * page,
-          "vsize": f(23), "start": btime + f(22) / ticks if btime else 0}
-
-def _read(path):
-  with open(path, encoding="utf-8") as fh:
-    return fh.read()
+parse_stat = expo.parse_stat
+_read = expo.read_text
 
 def process_samples(proc="/proc", read=_read, listdir=os.listdir):
   """The standard process_* series for this process; [] where /proc
   cannot be read."""
-  try:
-    stat = parse_stat(read(f"{proc}/self/stat"), os.sysconf("SC_CLK_TCK"),
-                      os.sysconf("SC_PAGE_SIZE"),
-                      next((float(line.split()[1]) for line in
-                            read(f"{proc}/stat").splitlines()
-                            if line.startswith("btime ")), 0.0))
-  except (OSError, ValueError):
-    return []
-  if not stat:
-    return []
-  out = [Sample("process_cpu_seconds_total", stat["cpu"]),
-         Sample("process_resident_memory_bytes", stat["rss"]),
-         Sample("process_virtual_memory_bytes", stat["vsize"]),
-         Sample("process_start_time_seconds", stat["start"])]
-  try:
-    out.append(Sample("process_open_fds",
-                      len(listdir(f"{proc}/self/fd"))))
-  except OSError:
-    pass
-  try:
-    for line in read(f"{proc}/self/limits").splitlines():
-      if line.startswith("Max open files"):
-        soft = line.split()[3]
-        if soft.isdigit():
-          out.append(Sample("process_max_fds", int(soft)))
-  except OSError:
-    pass
-  return out
+  return expo.process_samples(proc, read, listdir)
 
 # -- the agent ---------------------------------------------------------------
 
@@ -674,69 +555,8 @@ def observe_plan(stats, cluster, plan, records):
 
 # -- the server --------------------------------------------------------------
 
-CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
-
-class _Handler(http.server.BaseHTTPRequestHandler):
-  """GET /metrics; anything else is a 404 with a pointer."""
-
-  server_version = "f-agent"
-  protocol_version = "HTTP/1.1"
-
-  def _send(self, code, body, ctype):
-    data = body.encode()
-    self.send_response(code)
-    self.send_header("Content-Type", ctype)
-    self.send_header("Content-Length", str(len(data)))
-    self.end_headers()
-    if self.command != "HEAD":
-      self.wfile.write(data)
-
-  def do_GET(self):  # noqa: N802 - the stdlib's name
-    """Answer one path of the server's routes."""
-    path = self.path.split("?", 1)[0]
-    route = self.server.routes.get(path)
-    if route is None:
-      self._send(404, "f-agent serves " + ", ".join(
-        sorted(self.server.routes)) + "\n", "text/plain; charset=utf-8")
-      return
-    try:
-      code, body, ctype = route(self.path)
-    except Exception as exc:  # noqa: BLE001 - a scrape must get an answer
-      LOG.warning("metrics: %s failed: %s", path, exc)
-      self._send(500, f"{exc}\n", "text/plain; charset=utf-8")
-      return
-    self._send(code, body, ctype)
-
-  do_HEAD = do_GET  # noqa: N815 - the stdlib's name
-
-  def log_message(self, fmt, *args):
-    """Quiet: Prometheus asks every few seconds."""
-    LOG.debug("metrics: " + fmt, *args)
-
-class _Server(http.server.ThreadingHTTPServer):
-  daemon_threads = True
-  allow_reuse_address = True
-
-  def __init__(self, address, routes):
-    host, _port = address
-    if ":" in host:
-      self.address_family = socket.AF_INET6
-    self.routes = routes
-    super().__init__(address, _Handler)
-
-  def server_bind(self):
-    """Take IPv4 too on an IPv6 wildcard socket."""
-    if self.address_family == socket.AF_INET6:
-      self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-    super().server_bind()
-
-def _wildcard():
-  try:
-    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-  except OSError:
-    return "0.0.0.0"
-  s.close()
-  return "::"
+CONTENT_TYPE = expo.CONTENT_TYPE
+_wildcard = expo.wildcard
 
 class Exporter:
   """The metrics endpoint: renders fd's and the agent's samples on every
@@ -751,7 +571,6 @@ class Exporter:
     self.routes = {"/metrics": self._metrics}
     self.routes.update(routes or {})
     self._server = None
-    self._thread = None
 
   def text(self):
     """One scrape's exposition text."""
@@ -765,18 +584,11 @@ class Exporter:
 
   def start(self, port, host=None):
     """Listen on `host` (every address when None) and `port`."""
-    self._server = _Server((host or _wildcard(), port), self.routes)
-    self._thread = threading.Thread(target=self._server.serve_forever,
-                                    name="metrics", daemon=True)
-    self._thread.start()
-    LOG.info("metrics: serving %s on port %d", ", ".join(
-      sorted(self.routes)), self._server.server_address[1])
-    return self._server.server_address[1]
+    self._server = expo.Endpoint(self.routes, name="f-agent")
+    return self._server.start(port, host)
 
   def close(self):
     """Stop serving."""
     if self._server is not None:
-      self._server.shutdown()
-      self._server.server_close()
-      self._thread.join(timeout=5)
+      self._server.close()
       self._server = None

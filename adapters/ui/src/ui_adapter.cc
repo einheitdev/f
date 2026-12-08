@@ -83,6 +83,8 @@
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/lease_watch.h"
+#include "adapters/fw/console_listen.h"
+#include "adapters/fw/metrics_view.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
@@ -798,6 +800,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
+        {"/settings/monitoring", "Monitoring", "system.monitoring",
+         "monitor"},
     };
   }
 
@@ -1541,6 +1545,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (op.starts_with("log_remote")) {
                 return Done("/network/logging");
               }
+              if (op == "metrics") return Done("/settings/monitoring");
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
                               : "/network/interfaces?iface=" +
@@ -1858,6 +1863,83 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "system", {"box", "dev", "widgets"});
     });
 #endif
+    // -- Settings: Monitoring --
+    //
+    // The box's Prometheus endpoint (f-metrics): `metrics:` of the
+    // system configuration, edited through the system candidate like
+    // every other part of it (POST /network/edit, op `metrics`), where
+    // it listens by the console's own rule, its account (an admin's,
+    // through f-confd, hashed here) and a sample of what it serves.
+    CROW_ROUTE(app, "/settings/monitoring")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/monitoring", MonitoringData(req),
+                  "Monitoring", "system.monitoring", "system",
+                  {"box", "settings", "monitoring"},
+                  {"/brand/services.js", "/brand/monitoring.js"});
+    });
+    CROW_ROUTE(app, "/settings/monitoring/password")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the metrics account is an admin's to set",
+                              403);
+              }
+              if (req.body.size() > 4096) return Failed("too long", 413);
+              const auto body = BodyJson(req);
+              const auto user = Field(body, "user");
+              auto password = Field(body, "password");
+              std::vector<std::string> args;
+              if (!user.empty()) {
+                auto hash = HashMetricsPassword(password);
+                std::fill(password.begin(), password.end(), '\0');
+                if (!hash) return Failed(hash.error());
+                args = {user, *hash};
+              }
+              const auto got = confd_.Ask(who, "metrics_password", args, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the metrics account, "
+                              "is not answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "metrics account",
+                              user.empty() ? std::string("removed")
+                                           : "set for " + user);
+              return JsonReply({{"ok", true}, {"user", user}});
+            });
+    // What f-metrics serves now: one scrape, run as this console's
+    // user (which may ask fd and f-confd), the first lines of it.
+    CROW_ROUTE(app, "/settings/monitoring/sample")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      {
+        std::lock_guard<std::mutex> lk(log_test_mu_);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < sample_next_) {
+          return Failed("a sample was taken a moment ago", 429);
+        }
+        sample_next_ = now + std::chrono::seconds(3);
+      }
+      const auto got = RunTool({"f-metrics", "--once"});
+      std::string text;
+      size_t lines = 0;
+      for (size_t at = 0; at < got.out.size() && lines < 80;) {
+        auto end = got.out.find('\n', at);
+        if (end == std::string::npos) end = got.out.size();
+        const auto line = got.out.substr(at, end - at);
+        at = end + 1;
+        if (line.starts_with("# HELP")) continue;
+        text += line + "\n";
+        ++lines;
+      }
+      return JsonReply({{"ok", got.rc == 0},
+                        {"text", text},
+                        {"error", got.rc == 0 ? std::string()
+                                              : got.out.substr(0, 400)}});
+    });
     CROW_ROUTE(app, "/settings/backup")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/backup", BackupData(req), "Backup",
@@ -2183,6 +2265,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   // other three, is destroyed first.
   std::unique_ptr<ui::EventStream> lease_stream_;
   std::unique_ptr<LeaseHistory> lease_history_;
+  // When the next metrics sample may be taken.
+  std::chrono::steady_clock::time_point sample_next_{};
   OuiTable oui_;
   std::unique_ptr<LeaseWatch> lease_watch_;
   // When the next log forwarding test may be written.
@@ -3642,6 +3726,49 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     (*data)["confd_error"] = status.value("error", std::string());
     (*data)["system_file"] =
         std::filesystem::path(cfg_.system_config).filename().string();
+  }
+
+  /// Settings, Monitoring: the live endpoint and where it listens, the
+  /// candidate's settings for the form, and who may change what.
+  auto MonitoringData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    namespace sc = ::f::sysconfig;
+    const auto live = sc::ParseSystemConfigString(system_.LiveText());
+    const auto cand = sc::ParseSystemConfigString(system_.Text(who.user));
+    const auto lm = live ? live->metrics : sc::MetricsConfig{};
+    const auto cm = cand ? cand->metrics : lm;
+    const bool feature =
+        CurrentFeatures().Enabled(sc::Feature::kMetrics);
+    std::string policy;
+    {
+      std::ifstream in(console_.SourcePath(), std::ios::binary);
+      policy.assign(std::istreambuf_iterator<char>(in),
+                    std::istreambuf_iterator<char>());
+    }
+    const auto listen = ChooseListen(policy,
+                                     static_cast<std::uint16_t>(lm.port),
+                                     feature, KernelAddressesOf);
+    json data;
+    data["parses"] = cand.has_value();
+    data["error"] =
+        cand || cand.error().diagnostics.empty()
+            ? std::string(cand ? "" : "the configuration does not parse")
+            : cand.error().diagnostics.front().Format();
+    data["live"] = MetricsView(lm, feature,
+                               listen.zone.empty() ? std::string()
+                                                   : listen.address,
+                               listen.zone, listen.why);
+    data["form"] = {{"enabled", cm.enabled ? "on" : "off"},
+                    {"port", cm.port},
+                    {"bind", cm.bind.empty() ? "management" : cm.bind},
+                    {"tls", cm.tls ? "on" : "off"},
+                    {"auth", cm.auth ? "on" : "off"}};
+    data["candidate_differs"] =
+        cm.enabled != lm.enabled || cm.port != lm.port ||
+        cm.bind != lm.bind || cm.tls != lm.tls || cm.auth != lm.auth;
+    data["is_admin"] = who.role == "admin";
+    SystemPageCommon(who, &data);
+    return data;
   }
 
   /// Network, NTP. The clock's state is asked of the kernel and of

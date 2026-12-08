@@ -148,6 +148,12 @@ No Secrets, no writes to any workload or policy, and of a Service only its statu
 
 f opens nothing else. NodePorts and LoadBalancer addresses are the Services you create.
 
+## The metrics endpoint on an appliance
+
+`f-metrics.service` runs only when `metrics: enabled: on` and the `metrics` feature is on. Its user is made for each run (`DynamicUser=yes`) with the `f-control` group, so it may ask `fd` and `f-confd` what any member may; it opens no BPF map and may write nothing. It reads the kernel's interface counters, `/proc`, the lease file, dnsmasq's statistics over a CHAOS query on the loopback, and chronyd's tracking over chronyd's command port on the loopback, which answers monitoring requests only (`cmdallow 127.0.0.1`; anything that changes the clock needs chronyd's socket, which stays root's and `_chrony`'s). What it learns of the configuration plane comes from f-confd's `observe` verb, which takes no argument.
+
+It listens where the policy admits its port, by the console's rule, never on the uplink, and loopback otherwise; nothing changes the policy for it. HTTPS uses the console's certificate and basic auth the one account `set metrics password` makes: the client hashes the password (PBKDF2-SHA256, 200000 rounds, salted) and f-confd writes the hash to `/etc/f/metrics-users`, `0600 root`. systemd hands the certificate, its key and that file to the process (`LoadCredential=`); its user can read none of them. Without `auth` the endpoint is read-only and tells whoever reaches it the box's zones, ports and table names, never a secret or a payload: no label carries an address of a client, a password or a key.
+
 ## Updates on an appliance
 
 An appliance updates f when an admin asks ([install.md § Updating](install.md#updating)). What that path trusts:

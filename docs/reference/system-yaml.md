@@ -304,6 +304,26 @@ services:
 
 The client half has no placement, because a client is outbound and needs none. The server answers only on the addresses derived from its zone, so it cannot answer the uplink.
 
+## `metrics`
+
+The box's own Prometheus endpoint, served by `f-metrics` ([observability.md § On an appliance](../observability.md#on-an-appliance)). `einheit-f set metrics ...` and Settings › Monitoring write it.
+
+```yaml
+metrics:
+  enabled: on
+  port: 9890
+  tls: on
+  auth: on
+```
+
+| Key | Default | |
+|---|---|---|
+| `enabled` | `off` | `on` starts `f-metrics.service`, `off` stops it. |
+| `port` | `9890` | TCP. Not one the box serves already (`SC090`). |
+| `bind` | none | An IPv4 address to listen on. Left out, the policy decides: the first zone that admits the port and that no zone leaves through, else loopback. |
+| `tls` | `on` | HTTPS with the console's certificate. |
+| `auth` | `off` | HTTP basic auth against the account `set metrics password` makes. |
+
 ---
 
 ## What gets generated from this
@@ -316,6 +336,7 @@ The client half has no placement, because a client is outbound and needs none. T
 | `/etc/chrony/f-generated.conf` | `services.ntp`, **not** under `/etc/f/`, because Debian's AppArmor profile confines chronyd to `/etc/chrony/` |
 | `/etc/sysctl.d/10-f-ipv6.conf` | the per-zone `ipv6` stance, for f-owned ports only; the `default`/`all` autoconfiguration keys only when every port is f's |
 | `/etc/systemd/journald.conf.d/10-f.conf` | fixed policy: journal cap, rate limiter disabled |
+| `/etc/f/generated/metrics.conf` | `metrics`, what `f-metrics` reads |
 
 Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model: a leftover `.link` still competes for a MAC, and udev decides that by filename order.
 

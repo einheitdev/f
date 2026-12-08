@@ -120,9 +120,10 @@ auto MapCapacity(int fd) -> uint32_t {
 /// timeout of its kind (`mgr.TimeoutFor`), scaled by `scale`
 /// thousandths. Adds the closed entries it saw to `closed_seen`.
 template <typename Key>
-auto SweepConntrackMap(int fd, uint64_t now_ns, const ConntrackMgr& mgr,
-                       uint32_t scale, uint32_t& closed_seen)
-    -> uint32_t {
+auto SweepConntrackMap(
+    int fd, uint64_t now_ns, const ConntrackMgr& mgr, uint32_t scale,
+    uint32_t& closed_seen,
+    std::array<uint32_t, kConnKinds.size()>& by_kind) -> uint32_t {
   if (fd < 0) return 0;
   Key key{}, next{};
   ConnValue val{};
@@ -150,6 +151,8 @@ auto SweepConntrackMap(int fd, uint64_t now_ns, const ConntrackMgr& mgr,
       if (now_ns > val.last_seen_ns &&
           now_ns - val.last_seen_ns > limit) {
         stale.push_back(next);
+      } else {
+        ++by_kind[static_cast<size_t>(ConnKindOf(next.proto, val.state))];
       }
     }
     key = next;
@@ -231,6 +234,15 @@ auto ConntrackMgr::TimeoutFor(uint8_t proto, uint8_t state) const
   return s;
 }
 
+auto ConntrackMgr::ByKindJson() const -> nlohmann::json {
+  if (!swept) return nullptr;
+  nlohmann::json out = nlohmann::json::object();
+  for (size_t i = 0; i < kConnKinds.size(); ++i) {
+    out[ConnKindName(kConnKinds[i])] = last_by_kind[i];
+  }
+  return out;
+}
+
 auto ConntrackMgr::GetState() const -> nlohmann::json {
   nlohmann::json by_kind = nlohmann::json::object();
   for (const auto kind : kConnKinds) {
@@ -253,6 +265,7 @@ auto ConntrackMgr::GetState() const -> nlohmann::json {
       // The IPv6 flows, in `conntrack6`: 0 when no unit tracks IPv6.
       {"entries6", CountEntries<ConnKey6>(map6_fd)},
       {"total_evicted", total_evicted},
+      {"by_kind", ByKindJson()},
   };
 }
 
@@ -299,10 +312,13 @@ auto ConntrackMgr::RunGc(uint64_t now_ns) -> uint32_t {
   }
   last_scale = scale;
   uint32_t closed_seen = 0;
-  uint32_t evicted = SweepConntrackMap<ConnKey>(map_fd, now_ns, *this,
-                                                scale4, closed_seen);
+  std::array<uint32_t, kConnKinds.size()> by_kind{};
+  uint32_t evicted = SweepConntrackMap<ConnKey>(
+      map_fd, now_ns, *this, scale4, closed_seen, by_kind);
   evicted += SweepConntrackMap<ConnKey6>(map6_fd, now_ns, *this, scale6,
-                                         closed_seen);
+                                         closed_seen, by_kind);
+  last_by_kind = by_kind;
+  swept = true;
   last_closed = closed_seen;
   total_evicted += evicted;
   return evicted;

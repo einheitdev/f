@@ -77,6 +77,8 @@ struct Activation {
   /// True when the rsyslog forwarding config was rewritten and the
   /// daemon needs restarting to pick it up.
   bool rsyslog_changed = false;
+  /// True when f-metrics' settings file changed: the unit restarts.
+  bool metrics_changed = false;
   /// True when the model names a time source or serves time.
   ///
   /// Same reason as `serves_dhcp_or_dns`: a chronyd that is inactive
@@ -122,6 +124,9 @@ struct SystemBackendOptions {
   std::string dnsmasq_conf = "/etc/f/generated/dnsmasq.conf";
   std::string chrony_conf = "/etc/chrony/f-generated.conf";
   std::string rsyslog_conf = "/etc/rsyslog.d/10-f-remote.conf";
+  /// f-metrics' settings (f/sysconfig/metrics.h). Empty: beside
+  /// `dnsmasq_conf`, in the generated directory.
+  std::string metrics_conf;
   /// dnsmasq binary, used for its own config check.
   std::string dnsmasq_path = "/usr/sbin/dnsmasq";
   /// Generated networkd unit directory.

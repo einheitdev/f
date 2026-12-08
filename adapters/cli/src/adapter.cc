@@ -3061,6 +3061,49 @@ auto RenderLogRemote(const Response& response, Renderer& renderer)
   }
 }
 
+/// The metrics endpoint: `show metrics`, `set metrics`, its password.
+auto RenderMetrics(const Response& response, Renderer& renderer)
+    -> void {
+  auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  if (j.contains("cleared")) {
+    if (j.value("cleared", false)) {
+      out << "the metrics endpoint has no account now";
+      out << (j.value("auth", false) ? ": every scrape is refused\n"
+                                     : "\n");
+    } else {
+      out << std::format("metrics account {} set\n",
+                         j.value("user", ""));
+    }
+    return;
+  }
+  if (j.contains("metrics")) j = j["metrics"];
+  const bool on = j.value("enabled", false);
+  out << std::format("metrics   {}\n", on ? "on" : "off");
+  if (!j.value("feature", true)) {
+    out << "          the metrics feature is off on this box\n";
+  }
+  out << std::format("url       {}\n", j.value("url", ""));
+  out << std::format("tls       {}\n", j.value("tls", false) ? "on" : "off");
+  out << std::format("auth      {}\n",
+                     j.value("auth", false) ? "on" : "off");
+  out << std::format("where     {}\n", j.value("why", ""));
+  if (!j.value("admitted", false)) {
+    out << std::format(
+        "          loopback only: allow TCP {} in the management zone's "
+        "block to reach it from the network\n",
+        j.value("port", 9890));
+  }
+  if (on) {
+    out << "\n# Prometheus\n" << j.value("scrape_config", "");
+  }
+}
+
 /// What this box is running.
 auto RenderShowVersion(const Response& response, Renderer& renderer)
     -> void {
@@ -5033,6 +5076,10 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoVlan(),
         MakeSetLogRemote(),
         MakeNoLogRemote(),
+        MakeSetMetrics(),
+        MakeShowMetrics(),
+        MakeSetMetricsPassword(),
+        MakeNoMetricsPassword(),
         MakeNoRoute(),
         MakeShowRoutes(),
         MakeShowVersion(),
@@ -5234,6 +5281,10 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "log_remote_set" ||
                wc == "log_remote_delete") {
       RenderLogRemote(response, renderer);
+    } else if (wc == "show_metrics" || wc == "metrics_set" ||
+               wc == "metrics_password_set" ||
+               wc == "metrics_password_delete") {
+      RenderMetrics(response, renderer);
     } else if (wc == "vlan_set" || wc == "vlan_delete") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
@@ -6752,6 +6803,59 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetMetrics() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set metrics";
+    c.wire_command = "metrics_set";
+    c.help = "The box's Prometheus endpoint (f-metrics): `enabled on`, "
+             "`port <n>` (9890), `tls on|off` (the console's "
+             "certificate), `auth on|off` (the account `set metrics "
+             "password` makes), `bind <address>|management`. It listens "
+             "where the policy admits its port, as the console does, and "
+             "never on the uplink: allow TCP to the port in the "
+             "management zone's block, or it stays on loopback. "
+             "`show metrics` says where and why.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "enabled|port|bind|tls|auth <value>, repeated",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeShowMetrics() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show metrics";
+    c.wire_command = "show_metrics";
+    c.help = "The metrics endpoint: on or off, where it listens and why, "
+             "its URL, and a scrape configuration for Prometheus.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeSetMetricsPassword() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set metrics password";
+    c.wire_command = "metrics_password_set";
+    c.help = "The metrics endpoint's one account, for `auth on`. The "
+             "password is asked for (twice, unechoed), or read from "
+             "stdin; it is hashed here and only the hash reaches the "
+             "box's files.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "user", .help = "e.g. prometheus", .required = true}};
+    return c;
+  }
+
+  static auto MakeNoMetricsPassword() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no metrics password";
+    c.wire_command = "metrics_password_delete";
+    c.help = "Remove the metrics endpoint's account: with `auth on`, "
+             "every scrape is refused until one is set again.";
+    c.role = RoleGate::AdminOnly;
     return c;
   }
 

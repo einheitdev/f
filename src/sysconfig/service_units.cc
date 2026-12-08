@@ -220,6 +220,14 @@ auto PlanServiceUnits(const SystemConfig& cfg)
                           : "ntp client (chrony)";
   out.push_back(std::move(chrony));
 
+  // The box's Prometheus endpoint. Where it listens is the policy's
+  // business (f_agent/appliance.py), so no zone or interface is named.
+  ServiceUnit metrics;
+  metrics.unit = "f-metrics.service";
+  metrics.name = "metrics (f-metrics)";
+  metrics.wanted = cfg.metrics.enabled;
+  out.push_back(std::move(metrics));
+
   return out;
 }
 
@@ -533,7 +541,8 @@ auto EnforceUnitGates(const SystemConfig* cfg,
     -> std::vector<std::string> {
   std::vector<std::string> lines;
   if (!ops.observe) return lines;
-  for (const char* unit : {"f-dnsmasq.service", "f-chrony.service"}) {
+  for (const char* unit :
+       {"f-dnsmasq.service", "f-chrony.service", "f-metrics.service"}) {
     const auto gate = GateUnit(unit, cfg, features);
     if (gate.allowed) continue;
     const auto before = ops.observe(unit);
