@@ -41,6 +41,16 @@ RestrictSUIDSGID=true
 SystemCallArchitectures=native
 
 ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f
+# The services' generated files that cannot live under /etc/f: chrony's
+# (Debian's AppArmor profile confines chronyd to /etc/chrony), rsyslog's
+# forwarding fragment, and the sysctl drop-in. Optional (`-`), because
+# a box without chrony or rsyslog has no such directory, and a missing
+# path here would stop the unit from starting at all. Until 2026-12
+# they were not listed, so on every packaged box `set ntp` and `set log
+# remote` were refused with "cannot write": nothing had run f-confd
+# under its own unit with either configured (the KVM chaos walk,
+# deploy/image/console_vm_chaos.py, did).
+ReadWritePaths=-/etc/chrony -/etc/rsyslog.d -/etc/sysctl.d
 StateDirectory=f
 RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes
