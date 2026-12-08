@@ -124,3 +124,13 @@ def test_the_dev_box_runs_the_console_as_shipped_by_default():
   devbox = (REPO / "tests/ui/devbox.py").read_text()
   assert 'default="shipped"' in devbox
   assert "AS_SHIPPED = True" in devbox
+
+def test_the_daemons_may_write_what_the_console_hands_them():
+  # The console writes nothing under /etc/f; the two daemons it hands
+  # the text to must be able to, under ProtectSystem=strict.
+  for unit in ("fd.service", "f-confd.service"):
+    service = shipped.parse_unit(
+        (REPO / "deploy" / "systemd" / unit).read_text())
+    assert service["ProtectSystem"] == ["strict"]
+    writable = " ".join(service["ReadWritePaths"]).split()
+    assert "/etc/f" in writable, unit

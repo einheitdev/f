@@ -245,7 +245,23 @@ echo {marker} > /opt/f-build
 
 
 def start_fd(container):
-  """Start fd if it is not answering, and wait until it is."""
+  """Start fd if it is not answering, and wait until it is.
+
+  As shipped, the control group is made first, as the package's
+  postinst makes it, and an fd that started before the group existed
+  (its socket is root's alone) is started again: the socket is granted
+  when fd binds it.
+  """
+  if AS_SHIPPED:
+    sh(container, """
+getent group f-control >/dev/null || groupadd --system f-control
+[ -S /run/f/control.sock ] || exit 0
+[ "$(stat -c %G:%a /run/f/control.sock)" = f-control:660 ] && exit 0
+pid=$(pgrep -x fd || true)
+[ -n "$pid" ] || exit 0
+kill $pid
+for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
+""")
   sh(container, """
 fctl status >/dev/null 2>&1 ||
   setsid nohup /usr/bin/fd -c /etc/f/fd.yaml run \
