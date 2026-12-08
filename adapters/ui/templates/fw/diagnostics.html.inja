@@ -6,6 +6,7 @@
    stream (toolstream.js) and draws each tool's view from its events. #}
 <div class="c-toolbar">
   <span class="c-title">Diagnostics</span>
+  <span hidden data-terminal-hint="show routes"></span>
   <span class="c-note">from this box</span>
 </div>
 <div class="c-content" id="diagnostics-page" data-may-run="{{ may_run }}" data-may-scan="{{ may_scan }}" data-tool="{{ tool }}">

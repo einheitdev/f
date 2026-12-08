@@ -399,6 +399,15 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kDhcp})},
       {"route", "/traffic/leases/events", "the stream that says a lease "
        "changed", All({Feature::kDhcp})},
+      // -- web-terminal ----------------------------------------------
+      {"route", "/terminal", "the terminal, a page of its own",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/stream", "the terminal's socket",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/sessions", "the caller's terminals",
+       All({Feature::kWebTerminal})},
+      {"form", "terminal-drawer", "the terminal button and its drawer",
+       All({Feature::kWebTerminal})},
       {"route", "/network/edit#dhcp", "a zone's DHCP server",
        All({Feature::kDhcp})},
       {"route", "/network/edit#dhcp_off", "remove a DHCP server",

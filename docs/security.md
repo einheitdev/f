@@ -136,6 +136,58 @@ The console runs programs for its users: ping, a path trace, DNS queries, a TCP 
 
 **What it does not stop:** an operator can make the box send pings, traces and DNS queries anywhere the box can reach, and an admin can make it connect to the TCP ports of any address after confirming it. That is what the tools are for; the rate limits bound how much, and the logs say who.
 
+### The terminal
+
+The console offers its operators and admins `einheit-f` in the browser ([dashboard.md](dashboard.md#terminal)). The console itself cannot run it: it is `www-data` under a read-only root, and the CLI makes its changes by writing `/etc/f` and `/var/lib/f/policy` and takes its role from the OS. So a small root program does it for the console, and the question this section answers is why that is not a way for anybody to be root, or somebody else.
+
+**How a terminal is made** (`include/f/terminal.h`):
+
+1. The console asks on `/run/f/terminal.sock` (`f-terminal.socket`: `0660 root:f-control`, `Accept=yes`, eight connections at most), one line: the user, the role, the size, the address the user came from. The user and the role are the console's own reading of the session cookie on the server; nothing the page sends goes into them.
+2. `f-terminal` (one per connection, root, `f-terminal@.service`) believes that line only from the console: the peer's uid, as the kernel reports it (`SO_PEERCRED`), must be the console's account (`www-data`) or root. The socket's group is not enough on its own: a person added to `f-control` is not the console.
+3. The user must be an account of the console (`/etc/f/ui-users`) whose role is at least the one asked for, and that role must be `operator` or `admin`. The `web-terminal` feature must be on.
+4. It opens a pseudo-terminal with suspend and quit turned off, and starts `/usr/bin/einheit-f --locked` on it in a session of its own, with an environment it writes itself: `EINHEIT_USER=<user>`, which the CLI honours only for root, so this is the one place it can be set; `EINHEIT_ROLE=<role>`, which can only lower a role, so root's admin becomes the user's; `HOME=/nonexistent`; a fixed `PATH`. Nothing of the request reaches the argument vector.
+5. It hands the terminal's master side to the console (`SCM_RIGHTS`) and keeps the connection: when the console closes it, after 8 hours, or when the CLI ends, the CLI's whole session is ended. A CLI that stops itself (its line editor raises `SIGSTOP` on Ctrl-Z, which nothing can ignore) is continued at once.
+
+**Why it cannot be abused:**
+
+| Somebody tries to | What stands in the way |
+|---|---|
+| Ask for a terminal from another process on the box | The peer's uid must be www-data or root (the kernel's word, not the request's); the socket is `f-control`'s alone besides. A www-data process without the console's group cannot connect; with it, it is the console's own unit. |
+| Ask for a role the account does not have, or for a viewer | The role is checked against `/etc/f/ui-users` by root, and a viewer's account is refused. A console that asked for more than the account has would be refused too. |
+| Be somebody else | The name is the console's session's, and must be an account; it reaches the CLI as `EINHEIT_USER`, honoured only because `einheit-f` runs as root, and set only by `f-terminal`. A local user cannot set `EINHEIT_USER` for themselves (not root) or raise their role with `EINHEIT_ROLE` (it only lowers). |
+| Raise their role inside the CLI | The CLI's role gate is its own (`RoleGate`), from `EINHEIT_ROLE`; an operator's terminal refuses an admin's verb. |
+| Reach a shell | `--locked`: see the audit below. |
+| Outlive their session | The console asks the session again before every message (a logout, a removed account, a lost role or the feature turned off ends what the socket may do); a terminal ends after 15 minutes without a key and after 8 hours. |
+| Another user's terminal | A session is attached to, typed into, resized and closed by the user who opened it only. |
+| Many terminals | Two per user, eight on the box (in the console), eight connections (in systemd). |
+| Cross-site | The socket needs a same-origin upgrade with a live session, and the page's CSRF token sent over it before it does anything. |
+
+**The unit's restrictions** (`f-terminal@.service`): `NoNewPrivileges`, `ProtectSystem=yes` (`/usr` and `/boot` read-only), `ProtectHome`, `PrivateTmp`, `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`, `KillMode=control-group`. It stays root with `/etc` writable, because the CLI's own changes need that.
+
+**The shell-escape audit.** Every way `einheit-f` (and the einheit-cli framework under it) could start a program or reach a file named by its user, and what `--locked` does with it:
+
+| Way out | Where | In the terminal |
+|---|---|---|
+| `shell` builtin | framework `globals.cc` | refused (`locked_policy.h`) |
+| `!!`, `!<id>`, `!<prefix>` | framework `shell.cc` | re-run a CLI line from history; no program; history is in memory only |
+| Pager (`less` for long output) | framework `render/pager.cc` | never started when locked; `PAGER` is unset |
+| `edit`, `set editor` | f `transport.cc` (`RunInteractive`, an `execvp` of the editor) | refused (`adapters/fw/locked.h`); `EDITOR`, `VISUAL` unset |
+| `load config <file>`, `set ui certificate <cert> <key>` | f `transport.cc` | refused: they read a file named on the command line, as root |
+| `new`/`rename`/`delete file` | f `transport.cc` (`ResolveFwPath` takes absolute paths) | a plain name in the policy's directory only |
+| `macro record/run/list/show/delete` | framework `shell.cc` (files under `~/.einheit/macros`, the name in the path) | refused |
+| `alias <name> ...`, `alias delete`, `~/.einheit/aliases.yaml` | framework `shell.cc`, `aliases.cc` | refused, and the file is not read |
+| `theme use`, `statusbar` | framework `shell.cc` (`workstation::Save`) | the session only, nothing written |
+| `daemon start/status` | framework `shell.cc` (`std::system`) | refused |
+| `--record`, `--replay` | framework main | `einheit-f` has neither flag |
+| Ctrl-Z | replxx raises `SIGSTOP` | `f-terminal` continues the CLI at once; the terminal's `VSUSP` is off |
+| Ctrl-\ | the terminal's `VQUIT` | off |
+| `fwl check/test`, `fwl interpret` (`show verdict`) | f `transport.cc` `RunSubprocess` | stay: a fixed program, arguments the CLI builds, output to a pipe |
+| `ip`, `journalctl` (`show log`), `f-install verify` (`show install`), `systemctl` | f `transport.cc`, `src/sysconfig` | stay: fixed programs, output to a pipe (so `journalctl` starts no pager) |
+| `popen` of `systemctl` and `journalctl -u` (a service's state), `dnsmasq --test`, `chronyc`, `journalctl --disk-usage` | f `src/sysconfig/service_status.cc`, `dnsmasq.cc`, `chrony.cc`, `storage.cc` | stay: a command line built from the CLI's own words (unit names from its own table, its own paths), through `/bin/sh -c`, output to a pipe; no text the user types reaches them. Moving them to argument vectors is a follow-up. |
+| The framework's seccomp filter (`--locked` in the reference `einheit` main denies every `execve`) | framework `locked_sandbox.cc` | not installed by `einheit-f`: it would refuse `fwl check`, so every policy change. The table above is what holds instead. |
+
+**What it does not stop:** an operator or an admin can do in the terminal what they can do in the CLI at the box, as root's process: that is what it is for. The console's own trust is unchanged: a stolen `www-data` with the group was root on the firewall before (the control socket), and is now also able to ask for a terminal in the name of any account.
+
 ## Through the Kubernetes API
 
 The ServiceAccount `kube-system/f-agent` has one ClusterRole and two Roles (`deploy/k8s/f-cni.yaml` says why each rule is there):

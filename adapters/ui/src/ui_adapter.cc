@@ -86,6 +86,7 @@
 #include "adapters/fw/lease_watch.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
+#include "adapters/fw/terminal_sessions.h"
 #include "adapters/fw/tool_parsers.h"
 #include "adapters/fw/tool_plans.h"
 #include "adapters/fw/tool_runs.h"
@@ -101,6 +102,7 @@
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
+#include "f/terminal.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
 #include "f/sysconfig/backup.h"
@@ -855,6 +857,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     StartSampler(events);
     StartLeases(*eng, app);
     StartTools(app);
+    StartTerminal(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -2093,6 +2096,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   bool clock_read_ = false;
   // Network, Diagnostics: the runs of a tool and their history.
   std::unique_ptr<ToolRuns> tools_;
+  // The terminal's sessions, kept while their pages come and go.
+  std::unique_ptr<TerminalSessions> terminals_;
   std::mutex neigh_mu_;
   json neigh_rows_;
   bool neigh_ok_ = false;
@@ -2559,6 +2564,17 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // The network tools' views (and the terminal's drawer, which is on
     // every page).
     shell["styles"] = json::array({"/brand/tools.css"});
+    // The terminal: a button in the top bar on every page, for whoever
+    // may have one, and the drawer behind it.
+    if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
+      shell["tools"] = json::array(
+          {{{"id", "c-term-button"},
+            {"icon", "code"},
+            {"label", "Terminal"},
+            {"key", "Ctrl `"},
+            {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});
+      shell["scripts"] = json::array({"/brand/terminal.js"});
+    }
     const auto pending = changes_.Pending();
     if (pending.is_object()) {
       const auto left = PendingLeft(pending);
@@ -3878,6 +3894,224 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (tools_->Stop(id, who.user)) {
         changes_.Record(who, "diagnostic stopped", id);
       }
+    }
+  }
+
+  /// One page's socket to its terminal.
+  struct TermSocket {
+    ui::auth::UpgradeCaller caller;
+    std::string from;
+    bool shown = false;
+    std::mutex mu;
+    std::string session;
+    std::uint64_t handle = 0;
+  };
+
+  /// The terminal: the page, the caller's sessions, and the socket a
+  /// page (the drawer on every page, or /terminal) types into and
+  /// reads from. The session is f-terminal's (include/f/terminal.h),
+  /// asked for with the caller's name and role as the session cookie
+  /// says them, never as the page does.
+  ///
+  ///   page -> box   {op: hello, csrf}  {op: open, cols, rows}
+  ///                 {op: attach, id, from}  {op: input, d}
+  ///                 {op: resize, cols, rows}  {op: close}
+  ///   box -> page   binary: 8 bytes of offset, then what the terminal
+  ///                 printed; {type: opened|attached|ended|error, ...}
+  auto StartTerminal(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    const auto socket = cfg_.terminal_socket;
+    terminals_ = std::make_unique<TerminalSessions>(
+        TerminalLimits{},
+        [socket](const ::f::terminal::TerminalAsk& ask) {
+          return ::f::terminal::Open(socket, ask);
+        },
+        [this](const json& e) {
+          const Who who{e.value("user", ""), e.value("role", ""),
+                        e.value("from", "")};
+          if (e.value("event", "") == "opened") {
+            changes_.Record(who, "terminal opened",
+                            std::format("session {}, einheit-f pid {}",
+                                        e.value("id", ""),
+                                        e.value("pid", 0LL)));
+            spdlog::info("terminal {} opened by {} ({}) from {}",
+                         e.value("id", ""), who.user, who.role, who.from);
+          } else {
+            changes_.Record(who, "terminal ended",
+                            std::format("session {} after {}s: {}",
+                                        e.value("id", ""),
+                                        e.value("seconds", 0LL),
+                                        e.value("why", "")));
+            spdlog::info("terminal {} of {} ended after {}s: {}",
+                         e.value("id", ""), who.user,
+                         e.value("seconds", 0LL), e.value("why", ""));
+          }
+        });
+    CROW_ROUTE(app, "/terminal")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      json data = {{"may_run", MayChange(who.role)},
+                   {"role", who.role},
+                   {"user", who.user}};
+      return Page(eng, req, "fw/terminal", std::move(data), "Terminal",
+                  "system.terminal", "system", {"box", "terminal"});
+    });
+    CROW_ROUTE(app, "/terminal/sessions")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("the terminal is an operator's or an admin's", 403);
+      }
+      return JsonReply(
+          {{"ok", true}, {"sessions", terminals_->List(who.user)}});
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/terminal/stream")
+        .onaccept([&app](const crow::request& req, void** data) {
+          auto caller =
+              ui::auth::UpgradeCallerOf(ui::auth::GateOf(app), req);
+          if (!caller ||
+              !MayChange(
+                  std::string(ui::auth::RoleName(caller->principal.role))) ||
+              !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+            return false;
+          }
+          auto* sock = new TermSocket;
+          sock->caller = std::move(*caller);
+          sock->from = req.remote_ip_address;
+          *data = sock;
+          return true;
+        })
+        .onopen([](crow::websocket::connection& /*conn*/) {})
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr) return;
+          {
+            std::lock_guard<std::mutex> lk(sock->mu);
+            terminals_->Detach(sock->handle);
+            sock->handle = 0;
+          }
+          conn.userdata(nullptr);
+          delete sock;
+        })
+        .onmessage([this, &app](crow::websocket::connection& conn,
+                                const std::string& data, bool binary) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr || binary || data.size() > 80 * 1024) return;
+          try {
+            OnTermMessage(app, conn, *sock, data);
+          } catch (...) {
+            conn.send_text(json{{"type", "error"},
+                                {"error", "the box could not read that"}}
+                               .dump());
+          }
+        });
+  }
+
+  auto OnTermMessage(ui::App& app, crow::websocket::connection& conn,
+                     TermSocket& sock, const std::string& data) -> void {
+    const auto say = [&conn](const json& m) { conn.send_text(m.dump()); };
+    const auto msg = json::parse(data, nullptr, false);
+    if (!msg.is_object()) return;
+    const auto op = msg.value("op", std::string());
+    // The session as it is now: a logout, a removed account, a lost
+    // role or the feature turned off end what this socket may do.
+    const auto now =
+        ui::auth::SessionPrincipal(ui::auth::GateOf(app), sock.caller.session);
+    const auto role =
+        now ? std::string(ui::auth::RoleName(now->role)) : std::string();
+    if (!now || !MayChange(role) ||
+        !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+      say({{"type", "error"}, {"error", "your session ended"}});
+      conn.close("session ended");
+      return;
+    }
+    const TerminalCaller who{now->user, role, sock.from};
+    if (op == "hello") {
+      sock.shown = ui::auth::TokensEqual(msg.value("csrf", std::string()),
+                                         sock.caller.csrf);
+      if (!sock.shown) {
+        say({{"type", "error"}, {"error", "this page's token is not "
+                                          "this session's: reload it"}});
+        conn.close("token");
+      }
+      return;
+    }
+    if (!sock.shown) return;
+    const auto number = [&msg](const char* key, int fallback) {
+      const auto it = msg.find(key);
+      return it != msg.end() && it->is_number_integer()
+                 ? static_cast<int>(std::clamp<long long>(
+                       it->get<long long>(), 1, 1000))
+                 : fallback;
+    };
+    std::lock_guard<std::mutex> lk(sock.mu);
+    const auto attach = [&](const std::string& id, std::uint64_t from) {
+      terminals_->Detach(sock.handle);
+      sock.handle = 0;
+      const auto h = terminals_->Attach(
+          id, who.user, from, [&conn](const TerminalOut& o) {
+            if (o.ended) {
+              conn.send_text(
+                  json{{"type", "ended"}, {"why", o.why}}.dump());
+              return;
+            }
+            std::string frame(8, '\0');
+            for (int i = 0; i < 8; ++i) {
+              frame[static_cast<std::size_t>(i)] =
+                  static_cast<char>((o.offset >> (56 - 8 * i)) & 0xff);
+            }
+            frame += o.bytes;
+            conn.send_binary(std::move(frame));
+          });
+      if (!h) {
+        say({{"type", "error"}, {"id", id}, {"error", h.error()}});
+        return;
+      }
+      sock.session = id;
+      sock.handle = *h;
+    };
+    if (op == "open") {
+      const auto id =
+          terminals_->Open(who, number("cols", 80), number("rows", 24));
+      if (!id) {
+        say({{"type", "error"}, {"error", id.error()}});
+        return;
+      }
+      say({{"type", "opened"},
+           {"id", *id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(*id, 0);
+      return;
+    }
+    if (op == "attach") {
+      std::uint64_t from = 0;
+      if (const auto it = msg.find("from");
+          it != msg.end() && it->is_number_unsigned()) {
+        from = it->get<std::uint64_t>();
+      }
+      const auto id = msg.value("id", std::string());
+      say({{"type", "attached"},
+           {"id", id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(id, from);
+      return;
+    }
+    if (sock.session.empty()) return;
+    if (op == "input") {
+      const auto it = msg.find("d");
+      if (it != msg.end() && it->is_string()) {
+        terminals_->Input(sock.session, who.user, it->get<std::string>());
+      }
+    } else if (op == "resize") {
+      terminals_->Resize(sock.session, who.user, number("cols", 80),
+                         number("rows", 24));
+    } else if (op == "close") {
+      terminals_->Close(sock.session, who.user);
     }
   }
 

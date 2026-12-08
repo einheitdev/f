@@ -759,6 +759,10 @@ TEST(ConsoleAllowJson, SaysWhatATemplateMayShow) {
   EXPECT_FALSE(host["address"].get<bool>());
   EXPECT_FALSE(host["vlan"].get<bool>());
   EXPECT_FALSE(host["mtu_hint"].get<bool>());
+  // The terminal is the appliance's; a host firewall's console has none.
+  EXPECT_FALSE(host["terminal"].get<bool>());
+  EXPECT_FALSE(ConsoleAllowJson(Box("features:\n  web-terminal: off\n"))
+                   ["terminal"].get<bool>());
   const auto ro = ConsoleAllowJson(Box("features:\n  policy-edit: off\n"));
   EXPECT_FALSE(ro["policy_edit"].get<bool>());
   // Declaring a table is a policy edit; its entries are not.

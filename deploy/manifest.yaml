@@ -85,6 +85,21 @@ components:
       layer, which is what you have left when einheit-f is the thing
       that is broken. docs/recovery.md is written around it.
 
+  - id: f-terminal
+    group: binaries
+    kind: binary
+    source: f-terminal
+    dest: "{prefix}/bin/f-terminal"
+    mode: "0755"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: f-terminal.socket, the console's terminal
+    why: >-
+      Runs einheit-f on a terminal for a user of the web console, as
+      that user with that user's role, and hands the terminal to the
+      console. Without it the console has no terminal and says so.
+
   - id: f-probe
     group: binaries
     kind: binary
@@ -283,6 +298,34 @@ components:
     requirement: required
     needed_by: f-confd.service
     why: Starts the configuration daemon that owns the revert timer.
+
+  - id: unit-f-terminal-socket
+    group: units
+    kind: file
+    source: deploy/systemd/f-terminal.socket
+    dest: /usr/lib/systemd/system/f-terminal.socket
+    mode: "0644"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: the console's terminal
+    why: >-
+      Where the console asks for a terminal: 0660 root:f-control, one
+      f-terminal per connection, eight at most.
+
+  - id: unit-f-terminal-service
+    group: units
+    kind: file
+    source: deploy/systemd/f-terminal@.service
+    dest: /usr/lib/systemd/system/f-terminal@.service
+    mode: "0644"
+    requirement: optional
+    required_when: the web-terminal feature is on
+    features: [web-terminal]
+    needed_by: f-terminal.socket
+    why: >-
+      One terminal session: f-terminal as root under the unit's
+      restrictions, running einheit-f --locked for the console's user.
 
   - id: unit-einheit-f-ui
     group: units

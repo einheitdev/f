@@ -12,6 +12,7 @@
    640 px a rule is a card (console.css, `.c-rules`). #}
 <div class="c-toolbar">
   <span class="c-title">Rules</span>
+{% if zone != "" %}<span hidden data-terminal-hint="show policy {{ zone }}"></span>{% endif %}
 {% if length(zones) > 0 %}
   <div class="c-picker" id="zone-picker" data-picker data-picker-key="rules-zone" data-label="Zone whose rules to show" data-placeholder="choose a zone" data-search-placeholder="zone, or a port in it" data-go="/policy/rules?zone={value}" data-options="{{ zones_json }}">
     <input type="hidden" name="zone" value="{{ zone }}">

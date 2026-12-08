@@ -698,6 +698,24 @@ tail -20 {log}; exit 1
              f"{r.stdout}{r.stderr}")
 
 
+def start_terminal(container):
+  """f-terminal, root's, on the socket the console asks: where the
+  package has systemd's f-terminal.socket start one per connection,
+  here one listener forks one. As the unit has it, it runs einheit-f
+  --locked for the console's user (include/f/terminal.h)."""
+  stop_by_pidfile(container, "terminal")
+  sh(container, """
+install -m 755 /opt/console/f-terminal /usr/bin/f-terminal
+getent group f-control >/dev/null || groupadd --system f-control
+setsid nohup /usr/bin/f-terminal listen /run/f/terminal.sock \
+  --group f-control > /var/log/f/terminal.log 2>&1 &
+echo $! > /run/terminal.pid
+for i in $(seq 1 40); do [ -S /run/f/terminal.sock ] && exit 0; sleep 0.1; done
+tail -5 /var/log/f/terminal.log; exit 1
+""")
+  print(f"{container}: f-terminal listening on /run/f/terminal.sock")
+
+
 def ui_tree(build):
   """The einheit-ui tree this build used."""
   return pathlib.Path(
@@ -719,8 +737,10 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   run("cp", "-r", F_TREE / "adapters" / "ui" / "assets", stage / "brand")
   run("cp", build / "fwl-vocab.json", stage / "brand")
   run("cp", build / "einheit-f-ui", stage / "einheit-f-ui")
-  # The console's own tools, where the package puts them.
+  # The console's own tools, where the package puts them, and the
+  # terminal's spawner.
   run("cp", build / "f-probe", stage / "f-probe")
+  run("cp", build / "f-terminal", stage / "f-terminal")
   stop_by_pidfile(container, "console-ui")
   if FEATURES == "none":
     sh(container, "rm -f /etc/f/features.yaml")
@@ -734,6 +754,7 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   sh(container, "rm -rf /opt/console")
   run("docker", "cp", stage, f"{container}:/opt/console")
   sh(container, "install -m 755 /opt/console/f-probe /usr/bin/f-probe")
+  start_terminal(container)
   common = ("--socket ipc:///run/f/control.sock "
             "--confd-socket ipc:///run/f/confd.sock "
             "--system-config /etc/f/system.yaml "

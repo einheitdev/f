@@ -4,6 +4,7 @@
    selected row loads fw/drop_inspect into the dock. #}
 <div class="c-toolbar">
   <span class="c-title">Drops</span>
+  <span hidden data-terminal-hint="show drops"></span>
 {% if exists("zones_json") %}
   <div class="c-picker" id="drops-zone" data-picker data-picker-key="drops-zone" data-label="Only the drops of one zone" data-placeholder="any" data-search-placeholder="zone, or a port in it" data-options="{{ zones_json }}">
     <input type="hidden" name="zone" value="">

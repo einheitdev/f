@@ -2,6 +2,7 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/locked.h"
 #include "adapters/fw/console_listen.h"
 
 #include "adapters/fw/dhcp_view.h"
@@ -812,6 +813,15 @@ class FLocalTransport final
                      "`show features` lists what this box does; the "
                      "switches are in " + cfg_.features.etc +
                          " and are root's to change");
+    }
+    // Locked (the console's terminal): nothing that runs an editor or
+    // reads or writes a file named on the command line (locked.h).
+    if (cfg_.locked) {
+      if (auto why = LockedRefusal(req.command, req.args)) {
+        return MakeErr(req.id, "locked", *why,
+                       "this is the web console's terminal, which runs "
+                       "einheit-f --locked");
+      }
     }
     if (req.command == "show_features") {
       return HandleShowFeatures(req);

@@ -47,6 +47,8 @@ struct FwUiConfig {
   /// f-confd's control socket: the system configuration is applied,
   /// counted down and reverted there.
   std::string confd_socket = "ipc:///run/f/confd.sock";
+  /// f-terminal's socket: the terminal's sessions (include/f/terminal.h).
+  std::string terminal_socket = "/run/f/terminal.sock";
   /// The system configuration Network, Interfaces reads and edits.
   std::string system_config = "/etc/f/system.yaml";
   /// The box's change rules: what an apply must have gone through

@@ -65,6 +65,7 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `endpoints` | Attaching and listing endpoints (containers, pods). | on | on | on |
 | `console-users` | The web console's own accounts. | on | on | off |
 | `console-lan` | The web console listens on a management zone's address, over HTTPS. Off, it is on loopback only. | on | off | off |
+| `web-terminal` | The web console's terminal: `einheit-f` in the browser for an operator or an admin, run by `f-terminal` as that person ([dashboard.md](../dashboard.md#terminal)). Off, the console has no terminal button, page or socket, and `f-terminal` refuses. | on | off | off |
 
 `host` gives up the network and keeps the firewall: zones, the policy, port forwards and tables stay. `kubernetes` is a node where `f-agent` delivers the policy and the endpoints: what is left is reading the datapath, the tables (`kubectl f unban` and `einheit-f table forget` write them) and the endpoints.
 

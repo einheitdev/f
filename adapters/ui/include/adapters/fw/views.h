@@ -175,7 +175,8 @@ auto GateRoute(std::string_view path, bool get, std::string_view op,
 
 /// What a template may show, by feature: `policy_edit`, `tables`,
 /// `declare` (both), `sysdoc` (the system candidate and its review),
-/// `address`, `syszone`, `vlan`, `mtu_hint`. A thing that is off is not
+/// `address`, `syszone`, `vlan`, `mtu_hint`, `terminal`. A thing that is
+/// off is not
 /// rendered at all: its form, its panel, its link and its CLI line.
 auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features)
     -> nlohmann::json;

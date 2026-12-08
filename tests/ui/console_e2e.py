@@ -5361,9 +5361,11 @@ FEATURE_BOXES = {
         # addressing a port, VLANs, and the hints for both.
         "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
                 "Interfaces", "Zones", "Change"],
-        # A host serves no DHCP: the page goes with the feature.
+        # A host serves no DHCP: the page goes with the feature, and it
+        # has no terminal (web-terminal is the appliance's).
         "no_nav": ["DHCP"],
-        "gone": ["/network/dhcp"],
+        "gone": ["/network/dhcp", "/terminal", "/terminal/sessions"],
+        "no_stream": ["/terminal/stream"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
                    "/network/review"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
@@ -7333,8 +7335,8 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, tools (or diagnostics), as --user, who "
-                       "is an admin")
+                       "services, tools (or diagnostics), terminal, as "
+                       "--user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -7411,6 +7413,9 @@ def main():
       run_settings(c, args, url, password)
     if only & {"reject", "gateway", "conntrack", "forwards", "services"}:
       run_catchup(c, args, url, password, only)
+    if "terminal" in only:
+      import e2e_terminal  # pylint: disable=import-outside-toplevel
+      e2e_terminal.run_all(c, args, url, password, sys.modules[__name__])
     # Diagnostics' checks are the tools' (tests/ui/e2e_tools.py).
     if only & {"tools", "diagnostics"}:
       import e2e_tools  # pylint: disable=import-outside-toplevel

@@ -44,6 +44,11 @@ foreach(test_source ${test_sources})
       cppzmq
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_terminal")
+    target_link_libraries(${test_name} PRIVATE
+      libf-terminal
+      GTest::gtest_main
+    )
   elseif(test_name MATCHES "^test_probe")
     target_link_libraries(${test_name} PRIVATE
       libf-probe

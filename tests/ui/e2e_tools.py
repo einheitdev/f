@@ -194,6 +194,17 @@ def setup_dns(box, e2e):
     in_box(e2e, box, "einheit-f", "confirm")
 
 
+def teardown_dns(box, e2e):
+  """The box as the other checks expect it: no forwarder, no record."""
+  _, out = in_box(e2e, box, "einheit-f", "show", "dns")
+  if "router.lab.test" in out:
+    in_box(e2e, box, "einheit-f", "no", "dns", "host", "router.lab.test")
+    in_box(e2e, box, "einheit-f", "confirm")
+  if "10.9.0.2" in out:
+    in_box(e2e, box, "einheit-f", "no", "dns", "lan")
+    in_box(e2e, box, "einheit-f", "confirm")
+
+
 def finished(b, c, form, what, seconds=40):
   """Run `form` and wait for its end; the run's id. A run waits out
   the three seconds a user waits between two."""
@@ -569,6 +580,8 @@ def run(c, args, url, password, e2e):
     shots(b, c, url, args.shots, e2e)
   finally:
     b.close()
+    if args.box:
+      teardown_dns(args.box, e2e)
   if args.policy_user:
     print("tools: an operator")
     operator_checks(c, args, url, e2e)

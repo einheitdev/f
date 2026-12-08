@@ -66,6 +66,10 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "whose policy admits its port and that no zone leaves through); "
      "off, it is on loopback only",
      true, false, false},
+    {Feature::kWebTerminal, "web-terminal", "the console's terminal",
+     "einheit-f in the web console, for an operator or an admin "
+     "(f-terminal.socket); off, the console has no terminal",
+     true, false, false},
 }};
 
 auto Index(Feature f) -> std::size_t {

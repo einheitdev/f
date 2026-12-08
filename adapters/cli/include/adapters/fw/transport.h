@@ -132,6 +132,9 @@ struct FLocalConfig {
   /// so `show features` and every refusal say what the file says now;
   /// which commands exist was decided when the CLI started.
   ::f::sysconfig::FeaturePaths features;
+  /// `--locked`: the verbs locked.h names are refused. The web
+  /// console's terminal runs einheit-f so.
+  bool locked = false;
 };
 
 /// Whether a response says the command did not do what was asked.

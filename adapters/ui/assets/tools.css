@@ -96,3 +96,72 @@
 
 /* A row's Diagnostics actions stay whole. */
 #diag-neighbours td.c-act { white-space: nowrap; overflow: visible; }
+
+/* ---- the terminal drawer (terminal.js) -------------------------------- */
+
+/* The last of the shell's rows: it takes its height from the page,
+ * which stays usable above it. */
+.t-drawer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--c-bg);
+  border-top: 1px solid var(--c-border-strong);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.18);
+  position: relative;
+}
+.t-drawer-grip {
+  position: absolute; left: 0; right: 0; top: -4px; height: 8px;
+  cursor: ns-resize; z-index: 2;
+}
+.t-drawer-grip:focus-visible { outline: 2px solid var(--c-blue); }
+.t-drawer-head {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  min-height: 36px; padding: 0 6px 0 var(--c-pad);
+  background: var(--c-panel); border-bottom: 1px solid var(--c-border);
+  font-size: var(--c-fs-sm); white-space: nowrap; min-width: 0;
+}
+.t-drawer-title { font-weight: 600; }
+.t-drawer-state { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.t-hint { display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+          overflow: hidden; }
+.t-hint-cmd { font-family: var(--c-mono); cursor: pointer;
+              overflow: hidden; text-overflow: ellipsis; }
+.t-drawer-acts { margin-left: auto; display: inline-flex; gap: 2px;
+                 flex: none; }
+.t-drawer-acts .c-btn { min-width: 30px; height: 28px; }
+.t-term { flex: 1 1 0; min-height: 0; padding: 4px 0 0 6px;
+          background: var(--c-bg); overflow: hidden; }
+.t-keys { display: none; flex: none; gap: 4px; padding: 6px;
+          overflow-x: auto; background: var(--c-panel);
+          border-top: 1px solid var(--c-border); }
+.t-key { flex: none; min-width: 44px; font-family: var(--c-mono); }
+.t-drawer[data-size="min"] .t-term,
+.t-drawer[data-size="min"] .t-keys,
+.t-drawer[data-size="min"] .t-drawer-grip { display: none; }
+/* Maximised: the whole height under the top bar. */
+body[data-terminal="max"] > .c-body,
+body[data-terminal="max"] > .c-pending,
+body[data-terminal="max"] > .c-status { display: none; }
+body[data-terminal="max"] > .t-drawer { flex: 1 1 0; }
+/* A touch screen gets the keys its keyboard lacks. */
+@media (pointer: coarse) { .t-keys { display: flex; } }
+/* A phone: a sheet over the whole screen. */
+@media (max-width: 640px) {
+  .t-drawer:not([hidden]) { position: fixed; inset: 0; z-index: 50;
+                            height: auto !important; }
+  .t-drawer[data-size="min"]:not([hidden]) { top: auto; }
+  .t-drawer-grip { display: none; }
+  .t-keys { display: flex; }
+  .t-hint, .t-drawer-head .c-note:not(.t-drawer-state) { display: none; }
+  /* A sheet over the whole screen has no height to choose and nowhere
+   * to pop out to. */
+  .t-drawer-acts [data-term-act="min"],
+  .t-drawer-acts [data-term-act="max"],
+  .t-drawer-acts [data-term-act="popout"] { display: none; }
+}
+/* The pop-out page: the terminal is the page. */
+.t-term-page { display: flex; flex-direction: column; min-height: 0;
+               flex: 1 1 0; padding: 0; }
+.t-term-full { flex: 1 1 0; min-height: 300px; }

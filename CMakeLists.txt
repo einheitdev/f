@@ -558,6 +558,17 @@ add_executable(f-probe cmd/f_probe.cc)
 target_link_libraries(f-probe PRIVATE libf-probe)
 
 # ============================================================================
+# f-terminal — einheit-f on a terminal for the web console
+# (include/f/terminal.h)
+# ============================================================================
+add_library(libf-terminal STATIC src/terminal.cc)
+target_include_directories(libf-terminal PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(libf-terminal PUBLIC libf-sysconfig
+  nlohmann_json::nlohmann_json util)
+add_executable(f-terminal cmd/f_terminal.cc)
+target_link_libraries(f-terminal PRIVATE libf-terminal CLI11::CLI11)
+
+# ============================================================================
 # fctl — engine control CLI
 # ============================================================================
 add_executable(fctl cmd/fctl.cc)
@@ -652,6 +663,12 @@ install(TARGETS f-probe
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT f
 )
+# The web console's terminal (include/f/terminal.h), started by systemd
+# for each connection to f-terminal.socket.
+install(TARGETS f-terminal
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
+)
 install(PROGRAMS deploy/f_install.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
 install(PROGRAMS deploy/f_datapath_tune.py
@@ -740,6 +757,13 @@ install(FILES
   deploy/systemd/f-chrony.service
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
+)
+# The web console's terminal (include/f/terminal.h).
+install(FILES
+  deploy/systemd/f-terminal.socket
+  deploy/systemd/f-terminal@.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )
