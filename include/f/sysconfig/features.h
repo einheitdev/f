@@ -84,7 +84,7 @@ enum class Feature {
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 15;
+inline constexpr std::size_t kFeatureCount = 16;
 
 /// A preset: one answer for every feature.
 enum class Profile {
