@@ -4,6 +4,8 @@
 
 #include "adapters/fw/system_change.h"
 
+#include <arpa/inet.h>
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +33,9 @@ namespace sc = ::f::sysconfig;
 // kConfigKey, kForceKey). Spelt here so this file needs no daemon
 // header; test_ui_system_change holds the two together.
 constexpr const char* kConfigKey = "system.config";
+// f-confd's verb that takes the configuration as text
+// (f/confd/system_verbs.h).
+constexpr const char* kStageVerb = "stage_system";
 constexpr const char* kForceKey = "system.force";
 
 auto ReadFile(const fs::path& p) -> std::string {
@@ -122,6 +127,37 @@ auto AddressRefusal(const std::string& address) -> std::string {
                        address);
   }
   return {};
+}
+
+auto IsIpv6(const std::string& s) -> bool {
+  in6_addr a{};
+  return inet_pton(AF_INET6, s.c_str(), &a) == 1;
+}
+
+// A name of letters, digits, `-`, `_` and dots, with no empty part:
+// the shape of a host name and of a port's name.
+auto IsDottedName(std::string_view s) -> bool {
+  if (s.empty() || s.size() > 63 || s.front() == '-' || s.back() == '-') {
+    return false;
+  }
+  for (const char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                    c == '.';
+    if (!ok) return false;
+  }
+  return s.find("..") == std::string_view::npos && s.front() != '.' &&
+         s.back() != '.';
+}
+
+// A host name (labels joined by dots) or an IPv4 or IPv6 address:
+// what a collector or a time server is named by. Nothing else, so no
+// word of a form reaches a generated file that is not one.
+auto IsHostOrAddress(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 253) return false;
+  if (sc::ParseIpv4(s) || IsIpv6(s)) return true;
+  if (s.find(':') != std::string::npos) return false;
+  return IsDottedName(s) && s.find('_') == std::string::npos;
 }
 
 // The words of a field that holds several values, however they are
@@ -453,36 +489,92 @@ auto EditSystem(std::string_view document, const json& op,
           "one address goes on one port: several ports can be set to "
           "dhcp or to none together, not to the same address"));
     }
+    // The form also says the port's default gateway (`gateway`, empty
+    // for none), which only a static address has. A caller that does
+    // not name the key leaves the gateway alone, as `set address`
+    // does.
+    //
+    // Only a static address has one: a DHCP port is told its router by
+    // the lease. A form that changes a port to DHCP or to no address
+    // still carries the gateway its field held, and that is not asked
+    // for: the port's gateway goes with its static address.
+    const bool says_gateway = op.contains("gateway");
+    const bool is_static = address != "dhcp" && address != "none";
+    const auto gateway = is_static ? Str(op, "gateway") : std::string();
+    std::vector<std::string> said;
     for (const auto& iface : ifaces) {
       // What the CLI takes for the same edit. On a port with an
       // address of each family `no address <iface>` is refused until
       // it names one, and what this form removes is the IPv4 one.
       std::string clear = "einheit-f no address " + iface;
-      if (address == "none") {
-        if (auto was = sc::ParseSystemConfigString(out.document)) {
-          const auto* i = was->FindInterface(iface);
-          if (i != nullptr && !i->address.empty() &&
+      std::string old_gateway;
+      bool same_address = false;
+      if (auto was = sc::ParseSystemConfigString(out.document)) {
+        const auto* i = was->FindInterface(iface);
+        if (i != nullptr) {
+          old_gateway = i->gateway;
+          same_address =
+              is_static && i->mode == sc::AddressMode::kStatic &&
+              (address == i->address || address == i->address6);
+          if (address == "none" && !i->address.empty() &&
               !i->address6.empty()) {
             clear += " " + i->address;
           }
         }
       }
-      auto edited = address == "none"
-                        ? sc::ClearInterfaceAddress(out.document, iface)
-                        : sc::SetInterfaceAddress(out.document, iface,
-                                                  address, seed_of(iface));
-      if (!edited) return std::unexpected(edited.error());
-      out.document = std::move(*edited);
-      out.cli.push_back(address == "none"
-                            ? clear
-                            : std::format("einheit-f set address {} {}",
-                                          iface, address));
+      auto no_gateway = [&]() -> std::optional<std::string> {
+        auto edited = sc::ClearInterfaceGateway(out.document, iface);
+        if (!edited) return edited.error();
+        out.document = std::move(*edited);
+        out.cli.push_back("einheit-f no gateway " + iface);
+        return std::nullopt;
+      };
+      // A gateway does not outlive the static address it was a
+      // neighbour of: it goes first, so the address edit is judged
+      // without it.
+      if (says_gateway && !is_static && !old_gateway.empty()) {
+        if (const auto why = no_gateway()) return std::unexpected(*why);
+      }
+      // A form that only changes the gateway leaves the address line
+      // as it is.
+      if (!(says_gateway && same_address)) {
+        auto edited = address == "none"
+                          ? sc::ClearInterfaceAddress(out.document, iface)
+                          : sc::SetInterfaceAddress(out.document, iface,
+                                                    address, seed_of(iface));
+        if (!edited) return std::unexpected(edited.error());
+        out.document = std::move(*edited);
+        out.cli.push_back(address == "none"
+                              ? clear
+                              : std::format("einheit-f set address {} {}",
+                                            iface, address));
+        if (said.empty()) {
+          said.push_back(address == "none" ? std::string("no address")
+                                           : "address " + address);
+        }
+      }
+      if (says_gateway && is_static && gateway != old_gateway) {
+        if (gateway.empty()) {
+          if (const auto why = no_gateway()) return std::unexpected(*why);
+          said.push_back("no gateway");
+        } else {
+          auto edited =
+              sc::SetInterfaceGateway(out.document, iface, gateway);
+          if (!edited) return std::unexpected(edited.error());
+          out.document = std::move(*edited);
+          out.cli.push_back(std::format("einheit-f set gateway {} {}",
+                                        iface, gateway));
+          said.push_back("gateway " + gateway);
+        }
+      }
+    }
+    if (said.empty()) {
+      return std::unexpected(std::format(
+          "nothing to change: {} has that address{} already",
+          Listed(ifaces), gateway.empty() ? "" : " and that gateway"));
     }
     out.ifaces = ifaces;
-    out.summary = address == "none"
-                      ? std::format("{}: no address", Listed(ifaces))
-                      : std::format("{}: address {}", Listed(ifaces),
-                                    address);
+    out.summary = std::format("{}: {}", Listed(ifaces), Joined(said, ", "));
     return out;
   }
   if (what == "zone") {
@@ -568,9 +660,226 @@ auto EditSystem(std::string_view document, const json& op,
     out.summary = std::format("no reservation for {}", mac);
     return out;
   }
+  // -- the services with a page each: one edit, by the function the
+  //    CLI verb of the same name uses, and refused when it would
+  //    change nothing --
+  const auto done = [&](std::expected<std::string, std::string> edited,
+                        std::string cli, std::string summary)
+      -> std::expected<SystemEdit, std::string> {
+    if (!edited) return std::unexpected(edited.error());
+    if (*edited == out.document) {
+      return std::unexpected(std::format(
+          "nothing to change: the configuration already says {}",
+          summary));
+    }
+    out.document = std::move(*edited);
+    out.cli.push_back(std::move(cli));
+    out.summary = std::move(summary);
+    return out;
+  };
+  if (what == "dns" || what == "dns_off") {
+    const auto zone = Str(op, "zone");
+    if (zone.empty()) return std::unexpected(std::string("which zone?"));
+    if (what == "dns_off") {
+      return done(sc::ClearDnsForwarder(out.document, zone),
+                  "einheit-f no dns " + zone,
+                  std::format("no DNS forwarder on {}", zone));
+    }
+    const auto upstreams = Words(Str(op, "upstreams"));
+    for (const auto& u : upstreams) {
+      if (!sc::ParseIpv4(u) && !IsIpv6(u)) {
+        return std::unexpected(std::format(
+            "'{}' is not an address: an upstream resolver is named by "
+            "its IPv4 or IPv6 address",
+            u));
+      }
+    }
+    // Back to the system resolver: `set dns <zone>` with no upstream
+    // leaves a forwarder that names some as it is, so the forwarder is
+    // taken out and declared again, as it is done at the CLI.
+    if (upstreams.empty()) {
+      const auto was = sc::ParseSystemConfigString(out.document);
+      bool names_some = false;
+      if (was) {
+        for (const auto& d : was->dns) {
+          names_some = names_some ||
+                       (d.bind.zone == zone && !d.upstreams.empty());
+        }
+      }
+      if (names_some) {
+        auto cleared = sc::ClearDnsForwarder(out.document, zone);
+        if (!cleared) return std::unexpected(cleared.error());
+        auto again = sc::SetDnsForwarder(*cleared, zone, {});
+        if (!again) return std::unexpected(again.error());
+        out.cli.push_back("einheit-f no dns " + zone);
+        return done(std::move(again), "einheit-f set dns " + zone,
+                    std::format("DNS forwarded for {}, to the system "
+                                "resolver",
+                                zone));
+      }
+    }
+    return done(
+        sc::SetDnsForwarder(out.document, zone, upstreams),
+        std::format("einheit-f set dns {}{}{}", zone,
+                    upstreams.empty() ? "" : " ", Joined(upstreams, " ")),
+        std::format("DNS forwarded for {}, to {}", zone,
+                    upstreams.empty() ? std::string("the system resolver")
+                                      : Joined(upstreams, ", ")));
+  }
+  if (what == "dns_host" || what == "dns_host_off") {
+    const auto name = Str(op, "name");
+    if (what == "dns_host_off") {
+      return done(sc::ClearDnsHost(out.document, name),
+                  "einheit-f no dns host " + name,
+                  std::format("{} is no longer answered here", name));
+    }
+    const auto address = Str(op, "address");
+    // A sheet that renames a record takes the old name out in the same
+    // edit: one name, where there was one.
+    const auto was = Str(op, "was");
+    if (!was.empty() && was != name) {
+      auto cleared = sc::ClearDnsHost(out.document, was);
+      if (!cleared) return std::unexpected(cleared.error());
+      auto renamed = sc::SetDnsHost(*cleared, name, address);
+      if (!renamed) return std::unexpected(renamed.error());
+      out.cli.push_back("einheit-f no dns host " + was);
+      return done(std::move(renamed),
+                  std::format("einheit-f set dns host {} {}", name,
+                              address),
+                  std::format("{} is answered here with {} (was {})",
+                              name, address, was));
+    }
+    return done(sc::SetDnsHost(out.document, name, address),
+                std::format("einheit-f set dns host {} {}", name, address),
+                std::format("{} is answered here with {}", name, address));
+  }
+  if (what == "ntp" || what == "ntp_off") {
+    const auto zone = Str(op, "zone");
+    if (zone.empty()) return std::unexpected(std::string("which zone?"));
+    if (what == "ntp_off") {
+      return done(sc::ClearNtp(out.document, zone),
+                  "einheit-f no ntp " + zone,
+                  std::format("no time service on {}", zone));
+    }
+    const auto upstreams = Words(Str(op, "upstreams"));
+    for (const auto& u : upstreams) {
+      if (!IsHostOrAddress(u)) {
+        return std::unexpected(std::format(
+            "'{}' is not a time server: a host name or an address", u));
+      }
+    }
+    const auto serve_word = Str(op, "serve");
+    const bool serve = serve_word == "true" || serve_word == "yes" ||
+                       serve_word == "on";
+    return done(
+        sc::SetNtp(out.document, zone, upstreams, serve),
+        std::format("einheit-f set ntp {}{}{}{}", zone,
+                    serve ? " serve" : "", upstreams.empty() ? "" : " ",
+                    Joined(upstreams, " ")),
+        std::format("time on {}: learned from {}, {}", zone,
+                    upstreams.empty() ? std::string("nowhere")
+                                      : Joined(upstreams, ", "),
+                    serve ? "served to the zone" : "not served"));
+  }
+  if (what == "route" || what == "route_off") {
+    const auto to = Str(op, "to");
+    if (!sc::ParseCidr4(to) && !sc::ParseCidr6(to)) {
+      return std::unexpected(std::format(
+          "'{}' is not a destination: a prefix with its length, like "
+          "10.20.0.0/16 (0.0.0.0/0 is the default route)",
+          to));
+    }
+    if (what == "route_off") {
+      return done(sc::ClearRoute(out.document, to),
+                  "einheit-f no route " + to,
+                  std::format("no route to {}", to));
+    }
+    const auto via = Str(op, "via");
+    if (!sc::ParseIpv4(via) && !IsIpv6(via)) {
+      return std::unexpected(std::format(
+          "'{}' is not a next hop: the address of the router that "
+          "reaches {}",
+          via, to));
+    }
+    const auto iface = Str(op, "interface");
+    if (!iface.empty() && !IsDottedName(iface)) {
+      return std::unexpected(
+          std::format("'{}' is not the name of a port", iface));
+    }
+    const auto metric_word = Str(op, "metric");
+    if (!metric_word.empty() &&
+        (metric_word.size() > 6 ||
+         metric_word.find_first_not_of("0123456789") != std::string::npos)) {
+      return std::unexpected(
+          std::format("metric '{}' is not a number", metric_word));
+    }
+    const int metric = metric_word.empty() ? 0 : std::stoi(metric_word);
+    if (!iface.empty()) out.ifaces = {iface};
+    return done(
+        sc::SetRoute(out.document, to, via, iface, metric),
+        std::format("einheit-f set route {} via {}{}{}", to, via,
+                    iface.empty() ? std::string() : " interface " + iface,
+                    metric == 0 ? std::string()
+                                : std::format(" metric {}", metric)),
+        std::format("route to {} via {}{}", to, via,
+                    iface.empty() ? std::string() : " on " + iface));
+  }
+  if (what == "log_remote" || what == "log_remote_off") {
+    const auto host = Str(op, "host");
+    if (!IsHostOrAddress(host)) {
+      return std::unexpected(std::format(
+          "'{}' is not a collector: a host name or an address", host));
+    }
+    if (what == "log_remote_off") {
+      return done(sc::ClearLogRemote(out.document, host),
+                  "einheit-f no log remote " + host,
+                  std::format("the log is no longer copied to {}", host));
+    }
+    const auto port_word = Str(op, "port");
+    if (!port_word.empty() &&
+        (port_word.size() > 5 ||
+         port_word.find_first_not_of("0123456789") != std::string::npos ||
+         std::stoi(port_word) < 1 || std::stoi(port_word) > 65535)) {
+      return std::unexpected(
+          std::format("port '{}' is not from 1 to 65535", port_word));
+    }
+    const int port = port_word.empty() ? 514 : std::stoi(port_word);
+    auto protocol = Str(op, "protocol");
+    if (protocol.empty()) protocol = "udp";
+    if (protocol != "udp" && protocol != "tcp") {
+      return std::unexpected(std::format(
+          "'{}' is not a transport: udp or tcp", protocol));
+    }
+    return done(
+        sc::SetLogRemote(out.document, host, port, protocol),
+        std::format("einheit-f set log remote {} port {} protocol {}",
+                    host, port, protocol),
+        std::format("the log is copied to {}:{} over {}", host, port,
+                    protocol));
+  }
+  if (what == "restore") {
+    // The system configuration out of a backup, whole: the candidate
+    // becomes that document. The caller has read the backup and joined
+    // it to this box's hardware (`f/sysconfig/backup.h`); here it only
+    // has to be a system configuration at all.
+    const auto text = Str(op, "document");
+    const auto parsed = sc::ParseSystemConfigString(text);
+    if (!parsed) {
+      return std::unexpected(std::format(
+          "the backup's system configuration does not parse: {}",
+          parsed.error().diagnostics.empty()
+              ? std::string("no reason given")
+              : parsed.error().diagnostics.front().Format()));
+    }
+    const auto from = Str(op, "from");
+    return done(std::string(text), "einheit-f load config <file>",
+                std::format("the system configuration of the backup{}",
+                            from.empty() ? std::string() : " " + from));
+  }
   return std::unexpected(std::string(
       "what should be changed: an address, a zone, a VLAN, a DHCP "
-      "server or a reservation?"));
+      "server, a reservation, a DNS forwarder, the time service, a "
+      "route or a log collector?"));
 }
 
 auto CheckSystem(std::string_view document,
@@ -633,16 +942,9 @@ auto SystemChanges::Unwritable() const -> std::string {
         "one.",
         files_.config_path);
   }
-  const auto dir = fs::path(files_.config_path).parent_path();
-  if (::access(files_.config_path.c_str(), W_OK) != 0 ||
-      ::access(dir.c_str(), W_OK) != 0) {
-    return std::format(
-        "The dashboard may not write {}: f-confd applies the file a "
-        "client has written and has no verb that takes the text, and "
-        "this service does not run as a user that may write it. The "
-        "interfaces are shown as they are; change them with einheit-f.",
-        files_.config_path);
-  }
+  // The file is f-confd's to write: an apply hands it the text
+  // (`stage_system`). On a packaged box this process could not write
+  // it, and is not asked to.
   return {};
 }
 
@@ -780,7 +1082,7 @@ auto SystemChanges::StatusLocked() const -> json {
     out["error"] = "f-confd is not configured";
     return out;
   }
-  const auto got = deps_.confd(Who{}, "show_status", {}, "");
+  const auto got = deps_.confd(Who{}, "show_status", {}, "", {});
   if (!got.reached || !got.ok) {
     out["error"] = got.error.empty() ? "f-confd is not answering"
                                      : got.error;
@@ -870,7 +1172,8 @@ auto SystemChanges::Last() const -> json {
 }
 
 auto SystemChanges::Apply(const Who& who, int minutes,
-                          const std::string& busy)
+                          const std::string& busy,
+                          const sc::ChangeFacts& facts)
     -> std::expected<json, std::string> {
   if (!MayChange(who.role)) {
     return std::unexpected(
@@ -932,44 +1235,59 @@ auto SystemChanges::Apply(const Who& who, int minutes,
   auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
   if (!edits.is_array()) edits = json::array();
 
-  // f-confd applies the file it finds: the candidate becomes the file,
-  // and is taken back if the daemon refuses it.
-  const auto installed = sc::InstallArtifact(files_.config_path, text);
-  if (!installed) {
-    return std::unexpected(std::format("{} could not be written: {}",
-                                       files_.config_path,
-                                       installed.error()));
+  // The candidate goes to f-confd as text. It checks it as it will
+  // at the apply and keeps it under its digest; the commit then names
+  // that digest, and f-confd writes the file. Nothing is written from
+  // here, so a refusal at any step leaves nothing to take back but
+  // the session.
+  const auto staged = deps_.confd(who, kStageVerb, {text}, "", {});
+  if (!staged.reached || !staged.ok) {
+    return std::unexpected("f-confd did not take the configuration: " +
+                           staged.error + ". Nothing was applied");
+  }
+  const auto digest =
+      ParseConfdReply(staged.data).value("digest", std::string());
+  if (digest.empty() || digest != sc::BodyDigest(text)) {
+    return std::unexpected(std::string(
+        "f-confd did not name the configuration it was handed. Nothing "
+        "was applied"));
   }
   std::string session;
   auto undo = [&](const std::string& why) {
-    (void)sc::InstallArtifact(files_.config_path, live);
     if (!session.empty()) {
-      (void)deps_.confd(who, "rollback", {"candidate"}, session);
+      (void)deps_.confd(who, "rollback", {"candidate"}, session, {});
     }
     return std::unexpected(why);
   };
-  const auto opened = deps_.confd(who, "configure", {}, "");
+  const auto opened = deps_.confd(who, "configure", {}, "", {});
   if (!opened.reached || !opened.ok) {
     return undo("f-confd did not open a candidate: " + opened.error +
                 ". Nothing was applied");
   }
   session = opened.data;
   for (const auto& [key, value] :
-       {std::pair<std::string, std::string>{kConfigKey,
-                                            sc::BodyDigest(text)},
-        std::pair<std::string, std::string>{kForceKey,
-                                            "false"}}) {
-    const auto set = deps_.confd(who, "set", {key, value}, session);
+       {std::pair<std::string, std::string>{kConfigKey, digest},
+        std::pair<std::string, std::string>{kForceKey, "false"}}) {
+    const auto set = deps_.confd(who, "set", {key, value}, session, {});
     if (!set.reached || !set.ok) {
       return undo("f-confd refused the candidate: " + set.error +
                   ". Nothing was applied");
     }
   }
+  // What the change went through, for the box's change rules, and
+  // what it was started from: f-confd refuses a candidate whose base
+  // is no longer what runs.
+  auto said = facts;
+  said.document = "system";
+  std::map<std::string, std::string> flags = {
+      {"evidence", sc::FactsJson(said).dump()},
+      {"base", sc::BodyDigest(live)}};
+  if (!said.comment.empty()) flags["comment"] = said.comment;
   const auto committed = deps_.confd(
-      who, "commit_confirmed", {std::to_string(minutes)}, session);
+      who, "commit_confirmed", {std::to_string(minutes)}, session, flags);
   if (!committed.reached || !committed.ok) {
     return undo("f-confd refused the apply: " + committed.error +
-                ". The configuration that was running is back in place");
+                ". The configuration that was running still is");
   }
   session.clear();
   const auto reply = ParseConfdReply(committed.data);
@@ -1032,7 +1350,7 @@ auto SystemChanges::Confirm(const Who& who)
         std::string("your role may look and may not change anything"));
   }
   std::lock_guard<std::mutex> lk(mu_);
-  const auto got = deps_.confd(who, "confirm", {}, "");
+  const auto got = deps_.confd(who, "confirm", {}, "", {});
   if (!got.reached) {
     return std::unexpected("f-confd is not answering: " + got.error +
                            ". The change is not confirmed");
@@ -1066,7 +1384,7 @@ auto SystemChanges::Revert(const Who& who)
     return std::unexpected(
         std::string("no system change is waiting to be confirmed"));
   }
-  const auto got = deps_.confd(who, "rollback_previous", {}, "");
+  const auto got = deps_.confd(who, "rollback_previous", {}, "", {});
   if (!got.reached || !got.ok) {
     // The first revision f-confd ever recorded has nothing before it
     // in its history; only its own timer can take that one back.

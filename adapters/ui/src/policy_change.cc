@@ -2,6 +2,7 @@
 /// @brief The change pipeline. See policy_change.h.
 
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/prefs.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -197,13 +198,10 @@ auto PolicyChanges::Unwritable() const -> std::string {
     return "fd has not said which file the policy is, so there is "
            "nothing to change yet";
   }
-  if (::access(source_.c_str(), W_OK) != 0 ||
-      ::access(fs::path(source_).parent_path().c_str(), W_OK) != 0) {
-    return std::format(
-        "the dashboard runs as a user that may not write {}; the policy "
-        "can be read here and is changed with einheit-f",
-        source_);
-  }
+  // The policy file is fd's to write: an apply hands it the text
+  // (`files` of `Cmd::kReloadProgConfirmed`). Whether this process
+  // could write the file itself is therefore not asked, and on a
+  // packaged box it cannot.
   std::error_code ec;
   fs::create_directories(cfg_.state_dir, ec);
   if (::access(cfg_.state_dir.c_str(), W_OK) != 0) {
@@ -482,11 +480,29 @@ auto PolicyChanges::Review(const Who& who) const -> json {
               {"pending", Pending()},
               {"may_change", MayChange(who.role)},
               {"unwritable", Unwritable()}};
+  namespace sc = ::f::sysconfig;
+  const auto doc = Rules();
+  const auto& rules = doc.rules;
+  // The change rule `tests: off`: they are not run for an apply.
+  const bool run_tests = !doc.Ok() || rules.tests != sc::TestRule::kOff;
   out["check"] = Check(who.user);
-  out["test"] = out["check"].value("ok", false)
+  out["test"] = out["check"].value("ok", false) && run_tests
                     ? Test(who.user)
                     : json{{"state", "skipped"}, {"passed", 0}, {"total", 0},
                            {"cases", json::array()}, {"raw", ""}};
+  out["tests_off"] = !run_tests;
+  out["rules"] = sc::ChangeRulesJson(doc)["rules"];
+  out["windows"] = WindowOptions(rules);
+  const auto test_state = out["test"].value("state", std::string());
+  const bool failing = test_state == "fail" || test_state == "error";
+  // Failing tests may be overridden here only with a reason: under
+  // plain `override` the console applies no failing policy, as it
+  // never did.
+  const bool overridable =
+      failing && doc.Ok() && rules.tests == sc::TestRule::kOverrideReason;
+  out["needs"] = {{"ack", doc.Ok() && rules.review},
+                  {"comment", doc.Ok() && rules.comment},
+                  {"reason", overridable}};
   std::string why;
   if (!MayChange(who.role)) {
     why = Refuse(who);
@@ -503,8 +519,24 @@ auto PolicyChanges::Review(const Who& who) const -> json {
           "started; rebase it and look at the diff again";
   } else {
     // The one rule, shared with `einheit-f commit`.
-    why = ApplyRefusal(out["check"], out["test"]);
+    why = ApplyRefusal(out["check"], out["test"], overridable);
+    if (why.empty() || (failing && rules.tests == sc::TestRule::kMustPass)) {
+      // What the box's change rules refuse whatever is said with the
+      // apply: a rules file in error, tests that must pass. What they
+      // only want said (`needs`) is taken as said here.
+      sc::ChangeFacts facts;
+      facts.confirmed = true;
+      facts.minutes = rules.confirm_default;
+      facts.reviewed = true;
+      facts.tests = run_tests ? test_state : std::string("skipped");
+      facts.override_tests = overridable;
+      facts.reason = "given";
+      facts.comment = "given";
+      if (const auto no = sc::JudgeChange(doc, facts)) why = no->message;
+    }
   }
+  // The sentence is put in "Not applicable: <why>."
+  while (!why.empty() && why.back() == '.') why.pop_back();
   out["can_apply"] = why.empty();
   out["why_not"] = why;
   return out;
@@ -572,22 +604,6 @@ auto PolicyChanges::Log(size_t n) const -> json {
   return out;
 }
 
-auto PolicyChanges::RestoreLive(const json& pending) -> bool {
-  bool ok = WriteFile(source_, pending.value("before", ""));
-  // The tests as they were: remove what the change added, put back
-  // what it changed.
-  const auto dir = fs::path(source_).parent_path() / "tests";
-  const auto& before = pending.value("before_tests", json::object());
-  std::error_code ec;
-  for (const auto& [name, _] : ListPkt(dir)) {
-    if (!before.contains(name)) fs::remove(dir / name, ec);
-  }
-  for (const auto& [name, text] : before.items()) {
-    ok = WriteFile(dir / name, text.get<std::string>()) && ok;
-  }
-  return ok;
-}
-
 auto PolicyChanges::Finish(json pending, const std::string& state,
                            const Who& who, const std::string& note)
     -> json {
@@ -607,10 +623,52 @@ auto PolicyChanges::Finish(json pending, const std::string& state,
   return pending;
 }
 
+auto PolicyChanges::Rules() const -> ::f::sysconfig::ChangeRulesDoc {
+  return ::f::sysconfig::LoadChangeRules(cfg_.change_rules);
+}
+
+auto PolicyChanges::CandidateDigest(const std::string& user) const
+    -> std::string {
+  const auto cand = Candidate(user);
+  return Sha256Hex(cand.value("text", std::string()) + '\0' +
+                   cand.value("tests", json::array()).dump());
+}
+
+auto PolicyChanges::MarkReviewed(const Who& who) -> void {
+  const auto digest = CandidateDigest(who.user);
+  std::lock_guard<std::mutex> lk(mu_);
+  reviewed_[who.user] = digest;
+}
+
+auto PolicyChanges::WasReviewed(const std::string& user) const -> bool {
+  const auto digest = CandidateDigest(user);
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = reviewed_.find(user);
+  return it != reviewed_.end() && it->second == digest;
+}
+
 auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
     -> std::expected<json, std::string> {
   if (!MayChange(who.role)) return std::unexpected(Refuse(who));
   if (!owner_) return std::unexpected(NotOwner());
+  // A window that was named: 0 is not the default here.
+  if (minutes < 1 || minutes > 1440) {
+    return std::unexpected("the confirm window is 1 to 1440 minutes");
+  }
+  ApplyAsk ask;
+  ask.minutes = minutes;
+  return Apply(who, ask, baseline);
+}
+
+auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
+                          const json& baseline)
+    -> std::expected<json, std::string> {
+  namespace sc = ::f::sysconfig;
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  const auto doc = Rules();
+  const int minutes =
+      asked.minutes == 0 ? doc.rules.confirm_default : asked.minutes;
   if (minutes < 1 || minutes > 1440) {
     return std::unexpected("the confirm window is 1 to 1440 minutes");
   }
@@ -619,6 +677,25 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   const auto review = Review(who);
   if (!review.value("can_apply", false)) {
     return std::unexpected(review.value("why_not", "not applicable"));
+  }
+  // What the box's change rules ask of this apply. The diff counts as
+  // read when this user was served the review page of the candidate
+  // as it is now AND ticked the box under it: the first is this
+  // server's own knowledge, so a request that only claims the tick
+  // does not pass.
+  sc::ChangeFacts facts;
+  facts.confirmed = true;
+  facts.minutes = minutes;
+  facts.reviewed = asked.ack && WasReviewed(who.user);
+  facts.tests = review.value("tests_off", false)
+                    ? std::string("skipped")
+                    : review["test"].value("state", std::string());
+  facts.override_tests =
+      asked.override_tests && review["needs"].value("reason", false);
+  facts.reason = asked.reason;
+  facts.comment = asked.comment;
+  if (const auto no = sc::JudgeChange(doc, facts)) {
+    return std::unexpected(no->message);
   }
   std::lock_guard<std::mutex> lk(mu_);
   const fs::path dir = UserDir(who.user);
@@ -629,46 +706,43 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
                               Sha256Hex(after + who.user).substr(0, 6));
 
   json before_tests = json::object();
-  std::vector<std::pair<std::string, std::string>> snapshot = {
-      {source_, before}};
-  for (const auto& [name, text] : LiveTests()) {
-    before_tests[name] = text;
-    snapshot.emplace_back(
-        (fs::path(source_).parent_path() / "tests" / name).string(), text);
-  }
+  for (const auto& [name, text] : LiveTests()) before_tests[name] = text;
+  // Somebody configuring the policy with einheit-f holds its lock,
+  // and their candidate is the file itself: nothing is applied over
+  // it. The lock is read here, never taken: while this change waits,
+  // fd's open window is what refuses the CLI's `configure`.
   if (deps_.lock) {
-    if (auto why = deps_.lock("ui:" + who.user, id, snapshot);
-        !why.empty()) {
+    if (auto why = deps_.lock("ui:" + who.user, id, {}); !why.empty()) {
       return std::unexpected(why);
     }
   }
   auto give_up = [&](const std::string& why) {
-    json was = {{"before", before}, {"before_tests", before_tests}};
-    RestoreLive(was);
     if (deps_.unlock) deps_.unlock(id);
     return std::unexpected(why);
   };
 
-  // The candidate becomes the file fd compiles, tests beside it.
+  // The candidate goes to fd as text. fd keeps what the files held,
+  // writes them, compiles, and puts them back itself when the compile
+  // fails, when somebody reverts and when the window runs out
+  // (f/policy_confirm.h). This process writes nothing outside its own
+  // state directory.
   const auto tests_dir = fs::path(source_).parent_path() / "tests";
   const auto mine = ListPkt(dir / "tests");
-  bool wrote = true;
-  std::error_code ec;
-  for (const auto& [name, _] : ListPkt(tests_dir)) {
+  json files = json::object();
+  json remove = json::array();
+  files[source_] = after;
+  for (const auto& [name, text] : mine) {
+    if (!before_tests.contains(name) ||
+        before_tests[name].get<std::string>() != text) {
+      files[(tests_dir / name).string()] = text;
+    }
+  }
+  for (const auto& [name, _] : before_tests.items()) {
     const bool kept = std::any_of(mine.begin(), mine.end(),
                                   [&](const auto& t) {
                                     return t.first == name;
                                   });
-    if (!kept) fs::remove(tests_dir / name, ec);
-  }
-  for (const auto& [name, text] : mine) {
-    wrote = WriteFile(tests_dir / name, text) && wrote;
-  }
-  wrote = WriteFile(source_, after) && wrote;
-  if (!wrote) {
-    return give_up(std::format("{} could not be written; nothing was "
-                               "applied",
-                               source_));
+    if (!kept) remove.push_back((tests_dir / name).string());
   }
 
   auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
@@ -683,27 +757,18 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
     summary += std::format(" (+{} more)", edits.size() - 1);
   }
 
-  // fd is told whose change this is and what the files held before
-  // it, so `einheit-f show status` names it, and so the files go back
-  // with the bundle whoever reverts it: this console, the CLI or the
-  // deadline.
-  json was = json::object();
-  was[source_] = before;
-  for (const auto& [name, text] : before_tests.items()) {
-    was[(tests_dir / name).string()] = text;
-  }
-  for (const auto& [name, _] : mine) {
-    if (!before_tests.contains(name)) {
-      was[(tests_dir / name).string()] = nullptr;
-    }
-  }
-  const json ask = {{"minutes", minutes},
-                    {"who", who.user},
-                    {"from", who.from.empty() ? std::string("console")
-                                              : "console " + who.from},
-                    {"summary", summary},
-                    {"id", id},
-                    {"before", std::move(was)}};
+  // fd is told whose change this is, so `einheit-f show status` names
+  // it, and holds the same change rules against what it is told here.
+  json ask = {{"minutes", minutes},
+              {"who", who.user},
+              {"from", who.from.empty() ? std::string("console")
+                                        : "console " + who.from},
+              {"summary", summary},
+              {"id", id},
+              {"files", std::move(files)},
+              {"remove", std::move(remove)},
+              {"evidence", sc::FactsJson(facts)}};
+  if (!facts.comment.empty()) ask["comment"] = facts.comment;
   const auto reply = deps_.fd(kOpReloadConfirmed, ask.dump());
   if (!reply.ok) {
     return give_up(std::format(
@@ -713,19 +778,18 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   const auto version = reply.body.value("version", std::string());
   const auto revert_to = reply.body.value("revert_to", std::string());
   if (revert_to.empty() || revert_to == version) {
-    // fd's file watcher loaded the candidate by itself in the instant
-    // between the write and the request, so the way back fd recorded
-    // is the candidate. That is no safety net: take it down now.
-    deps_.fd(kOpConfirm, WhoJson(who));
-    json back = {{"before", before}, {"before_tests", before_tests}};
-    RestoreLive(back);
-    deps_.fd(kOpReload, "");
+    // The way back fd recorded is the candidate itself: something
+    // loaded it before the window opened. That is no safety net: take
+    // it down now. fd puts the files back, and the reload that follows
+    // is a way out, said as one, so the change rules do not hold it.
+    deps_.fd(kOpRevert, WhoJson(who));
+    deps_.fd(kOpReload,
+             json{{"restore", true}, {"who", who.user}}.dump());
     if (deps_.unlock) deps_.unlock(id);
     return std::unexpected(
-        "fd had already loaded the change by itself (its file watcher) "
-        "before the confirm window could be opened, so there was "
-        "nothing to revert to. The previous policy was put back; apply "
-        "again.");
+        "fd had already loaded the change before the confirm window "
+        "could be opened, so there was nothing to revert to. The "
+        "previous policy was put back; apply again.");
   }
 
   json pending = {
@@ -739,6 +803,9 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
       {"version", version},
       {"revert_to", revert_to},
       {"summary", summary},
+      {"comment", facts.comment},
+      {"override_reason",
+       facts.override_tests ? facts.reason : std::string()},
       {"edits", edits},
       {"before", before},
       {"after", after},
@@ -759,7 +826,15 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   };
   StorePending(pending);
   SaveChange(pending);
-  Note(who, "applied", summary, id);
+  Note(who, "applied",
+       summary +
+           (facts.comment.empty() ? std::string()
+                                  : " (" + facts.comment + ")") +
+           (facts.override_tests
+                ? " [tests overridden: " + facts.reason + "]"
+                : std::string()),
+       id);
+  reviewed_.erase(who.user);
   pending.erase("before");
   pending.erase("after");
   pending.erase("before_tests");
@@ -810,22 +885,13 @@ auto PolicyChanges::Revert(const Who& who)
         "show status` says what is loaded.",
         reply.error));
   }
-  // A change fd holds no text for (applied by an older client) has
-  // its file put back from this side's record.
-  const bool fd_restored =
-      !reply.body.value("source_restored", json::array()).empty();
+  // The files are fd's to put back, and it says when it could not.
   const bool fd_failed =
       !reply.body.value("source_errors", json::array()).empty();
-  bool restored = fd_restored && !fd_failed;
-  if (!restored && pending.contains("before")) {
-    restored = RestoreLive(pending);
-  }
-  const bool nothing_to_restore =
-      !fd_restored && !fd_failed && !pending.contains("before");
   return Finish(std::move(pending), "reverted", who,
-                restored || nothing_to_restore
-                    ? ""
-                    : "the policy file could not be restored");
+                fd_failed ? "fd could not put the policy file back; "
+                            "`einheit-f show policy` says what differs"
+                          : "");
 }
 
 auto PolicyChanges::Extend(const Who& who, int minutes)
@@ -979,15 +1045,20 @@ auto PolicyChanges::Tick(const json& status, int64_t asked_s) -> void {
            "confirmed outside the dashboard");
     return;
   }
-  // Not confirmed in time: fd went back to the previous bundle, and
-  // the file goes back to the previous text with it. The candidate
-  // stays, so its author can see what it was and try again.
-  const bool restored =
-      !pending.contains("before") || RestoreLive(pending);
+  // Not confirmed in time: fd went back to the previous bundle and
+  // put the previous text in the file with it. The candidate stays,
+  // so its author can see what it was and try again. An fd that
+  // restarted inside the window no longer says how it ended; whether
+  // the file went back with the bundle is what `show policy` reports,
+  // and it is not this process's to repair.
+  const bool file_back =
+      !pending.contains("before_sha") ||
+      Sha256Hex(LiveText()) == pending.value("before_sha", std::string());
   Finish(std::move(pending), "expired", Who{"fd", "", ""},
-         restored ? "not confirmed in time; the previous policy is back"
-                  : "not confirmed in time; fd reverted, but the policy "
-                    "file could not be restored");
+         file_back ? "not confirmed in time; the previous policy is back"
+                   : "not confirmed in time; the previous policy is "
+                     "running, and the policy file does not hold it: "
+                     "`einheit-f show policy` says what differs");
 }
 
 }  // namespace einheit::adapters::fw

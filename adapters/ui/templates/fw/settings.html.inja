@@ -1,0 +1,125 @@
+{# Settings: what the signed-in user chose (theme, rows, times, the
+   editor), the box's change rules (an admin's to set, everybody's to
+   read), and what the System page showed about the box.
+
+   Every control saves when it is changed: there is no Save button.
+   /brand/settings.js posts the one value and writes "saved", or why
+   not, beside it. A preference is `data-pref`, a rule `data-rule`.
+
+   Two sections are still to come and have their place here: "Users"
+   (an admin's, beside "Change rules") and "My account" (everybody's,
+   beside "My preferences"). #}
+<div class="c-toolbar"><span class="c-title">Settings</span><span class="c-note">{{ host }}</span>{% if exists("features") %}<span class="c-note" id="features-profile" title="{{ features.summary }}">profile {{ features.profile }}</span>{% endif %}</div>
+<div class="c-content" id="settings">
+  <h2 class="c-section" id="my-preferences"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My preferences<button type="button" class="c-info" popovertarget="about-prefs" aria-label="About my preferences" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-prefs" popover>Yours alone, kept on this box with your account ({{ user }}), so they are the same in every browser you sign in from. Each is saved when you change it.</span></h2>
+  <div class="c-row" data-settings="prefs">
+{% for g in groups %}
+    <section class="c-panel c-f4" aria-label="{{ g.title }}" id="prefs-{{ g.key }}">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.icon }}"/></svg><span>{{ g.title }}</span></div>
+      <div class="c-panel-body">
+        <ul class="c-set c-set-stack">
+{% for it in g.items %}
+          <li data-setting="{{ it.key }}">
+            <span class="c-set-label"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{{ it.icon }}"/></svg><span id="label-{{ it.key }}">{{ it.label }}</span><button type="button" class="c-info" popovertarget="about-{{ it.key }}" aria-label="About {{ it.label }}" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-{{ it.key }}" popover>{{ it.about }}</span></span>
+            <span class="c-set-control">
+{% if it.kind == "choice" or it.kind == "switch" %}
+              <span class="c-seg" data-choice="{{ it.key }}" data-pref="{{ it.key }}" data-chosen="{{ it.value }}" role="group" aria-labelledby="label-{{ it.key }}">{% for o in it.options %}<button type="button" data-value="{{ o.value }}" aria-pressed="{% if o.on %}true{% else %}false{% endif %}">{{ o.label }}</button>{% endfor %}</span>
+{% else if it.kind == "select" %}
+              <select data-pref="{{ it.key }}" aria-labelledby="label-{{ it.key }}">{% for o in it.options %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select>
+{% else %}
+              <input type="number" data-pref="{{ it.key }}" min="{{ it.min }}" max="{{ it.max }}" step="1" value="{{ it.value }}" inputmode="numeric" aria-labelledby="label-{{ it.key }}"><span class="c-set-unit">{{ it.unit }}</span>
+{% endif %}
+              <span class="c-set-state" data-set-state role="status"></span>
+            </span>
+          </li>
+{% endfor %}
+        </ul>
+      </div>
+    </section>
+{% endfor %}
+  </div>
+{% if rules.shown %}
+  <h2 class="c-section" id="change-rules"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Change rules<span class="c-word" data-state="{% if rules.may_set %}info{% else %}muted{% endif %}">{% if rules.may_set %}admin{% else %}read only{% endif %}</span><button type="button" class="c-info" popovertarget="about-rules" aria-label="About the change rules" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-rules" popover><p>What a change must have gone through before this box applies it. They bind everybody, an admin included, in this console and at the CLI alike: the daemon and both clients ask the same rules, and a refusal names the rule.</p><p>An admin sets them here or with <code>einheit-f set change-rule &lt;rule&gt; &lt;value&gt;</code>; each is in force for the next apply. They are kept in <code>{{ rules.source }}</code>{% if not rules.from_file %}, which does not exist yet: every rule has its default{% endif %}.</p></span></h2>
+{% if not rules.ok %}
+  <div class="c-banner-box" data-state="bad" id="rules-error"><p class="c-hint c-pad" data-state="bad">The change rules cannot be read, so no change is applied until the file is fixed or removed: {% for e in rules.errors %}{{ e }} {% endfor %}</p></div>
+{% endif %}
+  <div class="c-row" data-settings="rules">
+    <section class="c-panel" aria-label="Change rules">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Rules</span>{% if not rules.may_set %}<span class="c-panel-tools">an admin sets these</span>{% endif %}</div>
+      <div class="c-panel-body">
+        <ul class="c-set" id="rules-list">
+{% for it in rules.items %}
+          <li data-setting="{{ it.key }}" data-default="{{ it.default }}" data-changed="{% if it.changed %}true{% else %}false{% endif %}">
+            <span class="c-set-label"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{{ it.icon }}"/></svg><span id="label-{{ it.key }}">{{ it.label }}</span><span class="c-word c-set-changed" data-state="warn" title="Not the default, which is {{ it.default }}">set</span><button type="button" class="c-info" popovertarget="about-{{ it.key }}" aria-label="About {{ it.label }}" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-{{ it.key }}" popover><p>{{ it.about }}</p><p>The rule is <code>{{ it.key }}</code>; without a setting it is <code>{{ it.default }}</code>.</p></span></span>
+            <span class="c-set-control">
+{% if not rules.may_set %}
+              <span class="c-set-value" data-rule-value="{{ it.key }}">{{ it.shown }}</span>
+{% else if it.kind == "choice" or it.kind == "switch" %}
+              <span class="c-seg" data-choice="{{ it.key }}" data-rule="{{ it.key }}" data-chosen="{{ it.value }}" role="group" aria-labelledby="label-{{ it.key }}">{% for o in it.options %}<button type="button" data-value="{{ o.value }}" aria-pressed="{% if o.on %}true{% else %}false{% endif %}">{{ o.label }}</button>{% endfor %}</span>
+{% else %}
+              <input type="number" data-rule="{{ it.key }}" data-was="{{ it.value }}" min="{{ it.min }}" max="{{ it.max }}" step="1" value="{{ it.value }}" inputmode="numeric" aria-labelledby="label-{{ it.key }}"><span class="c-set-unit">{{ it.unit }}</span>
+{% endif %}
+              <span class="c-set-state" data-set-state role="status"></span>
+            </span>
+          </li>
+{% endfor %}
+        </ul>
+      </div>
+    </section>
+  </div>
+{% endif %}
+{% if exists("cert") %}{% if cert.shown %}
+  <h2 class="c-section" id="console-certificate"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Console certificate<span class="c-word" data-state="{% if cert.self_signed %}warn{% else %}good{% endif %}" id="cert-origin">{% if cert.self_signed %}self-signed{% else %}installed{% endif %}</span><button type="button" class="c-info" popovertarget="about-cert" aria-label="About the console's certificate" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-cert" popover><p>What this console proves its identity with. The box made a self-signed certificate at its first start, which a browser cannot check: compare the fingerprint below with the one the browser shows, once, and with <code>einheit-f show setup-code</code> on the box.</p><p>An admin replaces it with a certificate a browser accepts, here or with <code>einheit-f set ui certificate &lt;certificate&gt; &lt;key&gt;</code>. The box checks that the two belong together before it changes anything, and the console starts again with the new one.</p></span></h2>
+  <div class="c-row" data-settings="certificate">
+    <section class="c-panel c-panel-form" aria-label="Console certificate">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Certificate</span>{% if not cert.may_set %}<span class="c-panel-tools">an admin replaces it</span>{% endif %}</div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs c-kvs-wide">
+          <div class="c-kv"><dt>SHA-256 fingerprint</dt><dd class="c-mono c-wrap" id="cert-fingerprint">{{ cert.fingerprint }}</dd></div>
+          <div class="c-kv"><dt>Valid until</dt><dd id="cert-until">{{ cert.until }}</dd></div>
+          <div class="c-kv"><dt>From</dt><dd>{% if cert.self_signed %}made by this box at its first start{% else %}installed by an admin{% endif %}</dd></div>
+        </dl>
+{% if cert.may_set %}
+        <form id="cert-form" class="c-form" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" for="cert-pem"><span>Certificate<small class="c-fld-q">PEM, with its chain</small></span>
+              <textarea id="cert-pem" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label>
+            <label class="c-fld c-fld-wide" for="cert-key"><span>Private key<small class="c-fld-q">PEM, no passphrase</small></span>
+              <textarea id="cert-key" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label>
+          </div>
+          <p class="c-hint">The key is sent to this box over this connection and kept in a file only the box's services read. The console restarts when the pair is accepted, and you sign in again.</p>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="cert-install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Install</button><span class="c-hint" id="cert-said" role="status"></span></div>
+        </form>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% endif %}{% endif %}
+  <h2 class="c-section" id="this-box"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#system"/></svg>This box</h2>
+  <div class="c-row">
+    <section class="c-panel c-f5" aria-label="fd">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Firewall daemon</span></div>
+      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+{% for f in fd %}
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+{% endfor %}
+      </dl></div>
+    </section>
+    <section class="c-panel c-f4" aria-label="Dashboard">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>This dashboard</span></div>
+      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+{% for f in ui %}
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+{% endfor %}
+      </dl></div>
+    </section>
+    <section class="c-panel c-f4" aria-label="Account">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Signed in</span></div>
+      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+{% for f in account %}
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+{% endfor %}
+      </dl></div>
+    </section>
+  </div>
+</div>

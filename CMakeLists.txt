@@ -213,6 +213,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
+  src/sysconfig/change_rules.cc
   src/sysconfig/features.cc
   src/sysconfig/ipv6.cc
   src/sysconfig/model.cc
@@ -233,6 +234,7 @@ target_include_directories(libf-sysconfig PUBLIC
 
 target_link_libraries(libf-sysconfig PUBLIC
   libf-sha256
+  nlohmann_json::nlohmann_json
   yaml-cpp::yaml-cpp
 )
 
@@ -373,6 +375,7 @@ target_include_directories(libf-policy-confirm PUBLIC
 )
 
 target_link_libraries(libf-policy-confirm PUBLIC
+  libf-sysconfig
   nlohmann_json::nlohmann_json
 )
 
@@ -489,6 +492,13 @@ add_subdirectory(
 # ============================================================================
 add_library(libf-confd STATIC
   src/confd/system_backend.cc
+  # The verb that takes the system configuration as text, and the
+  # change rules held against every apply.
+  src/confd/system_verbs.cc
+  # The console's first account, behind a one-time setup code, and
+  # its certificate: written by this daemon because the console may
+  # write nothing under /etc/f.
+  src/confd/console_setup.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -506,6 +516,8 @@ target_link_libraries(libf-confd PUBLIC
   libf-sysconfig
   libf-counters
   einheit_cli
+  einheit_ui_auth
+  OpenSSL::Crypto
   cppzmq
 )
 
@@ -709,6 +721,7 @@ install(FILES
 install(FILES
   deploy/systemd/fd.service
   deploy/systemd/einheit-f-ui.service
+  deploy/systemd/einheit-f-ui-notice.service
   deploy/systemd/f-firstboot.service
   deploy/systemd/f-dnsmasq.service
   deploy/systemd/f-chrony.service

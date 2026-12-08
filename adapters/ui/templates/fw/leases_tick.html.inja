@@ -1,0 +1,3 @@
+{# What /traffic/leases/events carries when a lease changed: only a
+   version. leases.js fetches the rows again on it. #}
+<i id="leases-tick" data-v="{{ v }}" hidden></i>

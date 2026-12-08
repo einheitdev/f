@@ -52,6 +52,16 @@ a dev box is created here, from the image f-ui-scale is made from
 (f-ui-devbox:snapshot, which is only read), with the same caps; its
 own snapshot is NAME-devbox:snapshot.
 
+The console runs as the package runs it (`--as shipped`, the default):
+as `www-data` with the group `f-control`, in a file system it may not
+write but for its state directory, with a /tmp of its own and no
+capability but binding its port. The restrictions are read from
+`deploy/systemd/einheit-f-ui.service` (tests/ui/shipped.py), so the
+unit is the one list of them. fd and f-confd stay root's, as their
+units have them. `--as root` runs the console as root, which is how
+every test ran until a packaged box turned out to be read-only; it
+is for looking at something, never for calling a test passed.
+
 `--features FILE` puts FILE in the box as /etc/f/features.yaml before
 the console is (re)started, and `--features none` takes it away again:
 the box's feature switches (docs/reference/features.md), for looking at
@@ -65,6 +75,10 @@ import pathlib
 import socket
 import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import shipped  # noqa: E402  pylint: disable=wrong-import-position
 
 HERE = pathlib.Path(__file__).resolve().parent
 F_TREE = HERE.parents[1]
@@ -80,6 +94,9 @@ DEFAULT_PREFIX = "f-ui"
 # The features file to put in a box before its console starts: None
 # leaves the box as it is, "none" removes the file.
 FEATURES = None
+# Whether the console runs as the packaged unit runs it (tests/ui/
+# shipped.py), or as root.
+AS_SHIPPED = True
 DEV_PORT = 8444
 SCALE_PORT = 8446
 # The dev box's address on its LAN, and the port the LAN's policy lets
@@ -228,7 +245,23 @@ echo {marker} > /opt/f-build
 
 
 def start_fd(container):
-  """Start fd if it is not answering, and wait until it is."""
+  """Start fd if it is not answering, and wait until it is.
+
+  As shipped, the control group is made first, as the package's
+  postinst makes it, and an fd that started before the group existed
+  (its socket is root's alone) is started again: the socket is granted
+  when fd binds it.
+  """
+  if AS_SHIPPED:
+    sh(container, """
+getent group f-control >/dev/null || groupadd --system f-control
+[ -S /run/f/control.sock ] || exit 0
+[ "$(stat -c %G:%a /run/f/control.sock)" = f-control:660 ] && exit 0
+pid=$(pgrep -x fd || true)
+[ -n "$pid" ] || exit 0
+kill $pid
+for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
+""")
   sh(container, """
 fctl status >/dev/null 2>&1 ||
   setsid nohup /usr/bin/fd -c /etc/f/fd.yaml run \
@@ -472,6 +505,62 @@ echo $! > /run/traffic.pid
   print(f"{DEV}: g1 attached to guests, traffic running")
 
 
+def shipped_ready(container, users_file):
+  """What the package and its daemons give a packaged console, checked
+  and where it is a file's owner made so: the control group, the
+  sockets granted to it, and an accounts file its user may read."""
+  r = sh(container, f"""
+getent group f-control >/dev/null || groupadd --system f-control
+getent passwd www-data >/dev/null || exit 3
+[ ! -e {users_file} ] || {{ chown root:www-data {users_file};
+                            chmod 640 {users_file}; }}
+for s in /run/f/control.sock /run/f/confd.sock; do
+  [ -S $s ] || continue
+  [ "$(stat -c %G:%a $s)" = f-control:660 ] || {{
+    echo "$s is $(stat -c %U:%G:%a $s), not root:f-control:660"; exit 4; }}
+done
+""", check=False)
+  if r.returncode == 3:
+    sys.exit(f"{container} has no www-data account: the package's "
+             "dependencies are not installed in it")
+  if r.returncode == 4:
+    sys.exit(f"{container}: {r.stdout.strip()}. fd and f-confd grant "
+             "their sockets to f-control when the group exists as they "
+             "start: restart them (devbox.py dev)")
+  if r.returncode != 0:
+    sys.exit(f"{container}: {r.stdout}{r.stderr}")
+
+
+def start_console(container, name, argv, state_dir, users_file,
+                  wait_url=""):
+  """Start one console in the container, as shipped or as root, with
+  its log in /var/log/f/<name>.log and its pid in /run/<name>.pid."""
+  log = f"/var/log/f/{name}.log"
+  pidfile = f"/run/{name}.pid"
+  command = list(argv) + ["--users-file", users_file,
+                          "--state-dir", state_dir]
+  if AS_SHIPPED:
+    shipped_ready(container, users_file)
+    held = shipped.from_unit()
+    script = shipped.launcher(held, command, log, pidfile,
+                              extra_state=[state_dir])
+  else:
+    script = (f"setsid nohup {' '.join(command)} > {log} 2>&1 &\n"
+              f"echo $! > {pidfile}\n")
+  if wait_url:
+    script += f"""
+for i in $(seq 1 40); do
+  curl -s -o /dev/null {wait_url} && exit 0
+  sleep 0.3
+done
+tail -20 {log}; exit 1
+"""
+  r = sh(container, script, check=False)
+  if r.returncode != 0:
+    sys.exit(f"{container}: the console did not start:\n"
+             f"{r.stdout}{r.stderr}")
+
+
 def ui_tree(build):
   """The einheit-ui tree this build used."""
   return pathlib.Path(
@@ -511,37 +600,30 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
             "--templates /opt/console/templates "
             "--assets /opt/console/assets "
             "--brand-assets /opt/console/brand")
-  sh(container, f"""
-setsid nohup /opt/console/einheit-f-ui --bind 127.0.0.1 --port {port} \
-  --users-file /etc/f/ui-users --state-dir /var/lib/f/ui {common} \
-  > /var/log/f/console-ui.log 2>&1 &
-echo $! > /run/console-ui.pid
-for i in $(seq 1 40); do
-  curl -s -o /dev/null http://127.0.0.1:{port}/login && exit 0
-  sleep 0.3
-done
-tail -20 /var/log/f/console-ui.log; exit 1
-""")
+  console = ["/opt/console/einheit-f-ui"] + common.split()
+  start_console(container, "console-ui",
+                console + ["--bind", "127.0.0.1", "--port", str(port)],
+                "/var/lib/f/ui", "/etc/f/ui-users",
+                wait_url=f"http://127.0.0.1:{port}/login")
   forwarder(container, port, port, state)
   if setup:
     # A second instance with no account, for the setup page's test.
-    sh(container, f"""
-setsid nohup /opt/console/einheit-f-ui --bind 127.0.0.1 --port {port + 1} \
-  --users-file /nonexistent/ui-users --state-dir /var/lib/f/ui-setup \
-  {common} > /var/log/f/console-setup.log 2>&1 &
-echo $! > /run/console-setup.pid
-""", check=False)
+    # With the form, as the unit starts it: f-confd holds the code.
+    start_console(container, "console-setup",
+                  console + ["--bind", "127.0.0.1", "--port", str(port + 1),
+                             "--setup-code"],
+                  "/var/lib/f/ui-setup", "/nonexistent/ui-users")
     forwarder(container, port + 1, port + 1, state)
   if lan:
     # Plain HTTP on a network that exists only inside this container.
     # A state directory of its own: one process owns one.
-    sh(container, f"""
-setsid nohup /opt/console/einheit-f-ui --bind {LAN_ADDRESS} \
-  --port {LAN_PORT} --insecure-http --users-file /etc/f/ui-users \
-  --state-dir /var/lib/f/ui-lan {common} \
-  > /var/log/f/console-lan.log 2>&1 &
-echo $! > /run/console-lan.pid
-""", check=False)
+    start_console(container, "console-lan",
+                  console + ["--bind", LAN_ADDRESS, "--port", str(LAN_PORT),
+                             "--insecure-http"],
+                  "/var/lib/f/ui-lan", "/etc/f/ui-users")
+  how = ("as www-data, held as the unit holds it" if AS_SHIPPED
+         else "AS ROOT: not how it ships")
+  print(f"{container}: the console runs {how}")
   print(f"{container}: the console of this tree on http://127.0.0.1:{port}")
 
 
@@ -577,6 +659,16 @@ def forwarder(container, host_port, inner_port, state):
         f"pid {p.pid} ({pidfile})")
 
 
+def base_settings(container):
+  """No change rule set and no preference stored: the box as it comes.
+
+  The rules are fd's file and the preferences the console's; a run
+  that set either would otherwise hand the next one a box whose applies
+  are refused, or a console in another theme.
+  """
+  sh(container, "rm -f /etc/f/change-rules.yaml; rm -rf /var/lib/f/ui/prefs")
+  print(f"{container}: no change rule set, no preference stored")
+
 def dev(args):
   """f-ui-dev at its base state."""
   if not exists(DEV):
@@ -592,6 +684,7 @@ def dev(args):
   dev_policy_and_traffic()
   start_confd(DEV, dev_system_yaml())
   gen_container()
+  base_settings(DEV)
   deploy_ui(DEV, DEV_PORT, args.build, args.state, setup=True, lan=True)
   host_unchanged()
 
@@ -843,6 +936,7 @@ pkill -x traffic.sh 2>/dev/null || true
 setsid nohup /root/traffic.sh >/dev/null 2>&1 &
 echo $! > /run/traffic.pid
 """)
+  base_settings(SCALE)
   deploy_ui(SCALE, SCALE_PORT, args.build, args.state)
   host_unchanged()
 
@@ -947,12 +1041,18 @@ def main():
   ap.add_argument("--scale-port", type=int, default=0,
                   help="host port of the scale box's console; required "
                        "with --prefix")
+  ap.add_argument("--as", dest="run_as", choices=["shipped", "root"],
+                  default="shipped",
+                  help="run the console as the packaged unit does "
+                       "(www-data, read-only file system; the default) "
+                       "or as root")
   ap.add_argument("--features", default=None,
                   help="a features.yaml to put in the box before its "
                        "console starts, or `none` to remove the box's")
   args = ap.parse_args()
-  global FEATURES  # pylint: disable=global-statement
+  global FEATURES, AS_SHIPPED  # pylint: disable=global-statement
   FEATURES = args.features
+  AS_SHIPPED = args.run_as == "shipped"
   name_boxes(args.prefix, args.dev_port, args.scale_port)
   if args.prefix != DEFAULT_PREFIX and \
       args.state.name == f"{DEFAULT_PREFIX}-devbox":

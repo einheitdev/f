@@ -1991,6 +1991,127 @@ auto SetDnsForwarder(std::string_view document,
       "the edit did not take — nothing was changed");
 }
 
+namespace {
+
+// A name as two records of it are compared: without regard to case.
+auto LowerName(std::string s) -> std::string {
+  for (auto& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+auto IsIpv6Literal(const std::string& s) -> bool {
+  return ParseCidr6(s + "/128").has_value();
+}
+
+// The `services.dns_hosts` items that are records of `name`.
+auto DnsHostItems(const Lines& lines, const ServiceSequence& seq,
+                  const std::string& name) -> std::vector<ItemRange> {
+  std::vector<ItemRange> out;
+  for (const auto& it : SequenceItems(lines, seq.begin, seq.end)) {
+    const auto nl = ItemKeyLine(lines, it, "name");
+    if (nl == std::string::npos) continue;
+    if (LowerName(ValueAfterColon(lines[nl])) == LowerName(name)) {
+      out.push_back(it);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+auto SetDnsHost(std::string_view document, const std::string& name,
+                const std::string& address)
+    -> std::expected<std::string, std::string> {
+  if (!IsDomainName(name)) {
+    return std::unexpected(std::format(
+        "'{}' is not a name: labels of letters, digits and `-`, joined "
+        "by dots, like nas.lab.example",
+        name));
+  }
+  const bool v4 = ParseIpv4(address).has_value();
+  if (!v4 && !IsIpv6Literal(address)) {
+    return std::unexpected(std::format(
+        "'{}' is not an IPv4 or IPv6 address: a host record is a name "
+        "and the address it resolves to",
+        address));
+  }
+  auto lines = SplitLines(document);
+  auto opened = OpenServiceSequence(&lines, "dns_hosts");
+  if (!opened) return std::unexpected(opened.error());
+  const auto& seq = *opened;
+  // The record of this name in this family, if it has one.
+  std::optional<ItemRange> same;
+  for (const auto& it : DnsHostItems(lines, seq, name)) {
+    const auto al = ItemKeyLine(lines, it, "address");
+    if (al == std::string::npos) continue;
+    const auto had = ValueAfterColon(lines[al]);
+    if (had == address) {
+      return std::unexpected(std::format(
+          "{} already resolves to {}; nothing was changed", name,
+          address));
+    }
+    if (ParseIpv4(had).has_value() == v4) same = it;
+  }
+  if (same) {
+    const auto al = ItemKeyLine(lines, *same, "address");
+    lines[al] = std::format("{}address: {}",
+                            std::string(same->dash_indent + 2, ' '),
+                            address);
+  } else {
+    const std::string pad(seq.item_indent, ' ');
+    const Lines block = {std::format("{}- name: {}", pad, name),
+                         std::format("{}  address: {}", pad, address)};
+    lines.insert(lines.begin() + static_cast<long>(seq.end),
+                 block.begin(), block.end());
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& h : parsed->dns_hosts) {
+    if (LowerName(h.name) == LowerName(name) && h.address == address) {
+      return out;
+    }
+  }
+  return std::unexpected("the edit did not take: nothing was changed");
+}
+
+auto ClearDnsHost(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  const auto none = std::format("no host record names '{}'", name);
+  auto services = FindTopLevelKey(lines, "services");
+  if (services == std::string::npos) return std::unexpected(none);
+  // One at a time, from the top: removing an item moves the others.
+  bool removed = false;
+  while (true) {
+    services = FindTopLevelKey(lines, "services");
+    if (services == std::string::npos) break;
+    auto [sbegin, send] = BlockRange(lines, services);
+    const auto key = FindChildKey(lines, sbegin, send, "dns_hosts");
+    if (key == std::string::npos) break;
+    auto [kbegin, kend] =
+        KeyBlockRange(lines, key, Indent(lines[key]), send);
+    const auto items =
+        DnsHostItems(lines, ServiceSequence{kbegin, kend, 4}, name);
+    if (items.empty()) break;
+    EraseServiceItem(&lines, "dns_hosts", items.front());
+    removed = true;
+  }
+  if (!removed) return std::unexpected(none);
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  for (const auto& h : parsed->dns_hosts) {
+    if (LowerName(h.name) == LowerName(name)) {
+      return std::unexpected(
+          "the host record is still there: nothing was changed");
+    }
+  }
+  return out;
+}
+
 auto SetDhcpDnsServers(std::string_view document,
                        const std::string& zone,
                        const std::vector<std::string>& servers)

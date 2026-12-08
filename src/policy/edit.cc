@@ -601,6 +601,17 @@ auto AddForward(std::string_view document, const std::string& zone,
   return out;
 }
 
+auto GuardStartsWith(std::string_view statement, std::string_view guard)
+    -> bool {
+  constexpr std::string_view kIf = " if ";
+  const auto at = statement.find(kIf);
+  if (at == std::string_view::npos) return false;
+  const auto rest = statement.substr(at + kIf.size());
+  if (!rest.starts_with(guard)) return false;
+  return rest.size() == guard.size() ||
+         rest.substr(guard.size()).starts_with(" and ");
+}
+
 auto RemoveForward(std::string_view document, const std::string& zone,
                    const std::string& proto, int port)
     -> std::expected<EditResult, std::string> {
@@ -617,7 +628,9 @@ auto RemoveForward(std::string_view document, const std::string& zone,
     if (s->verb != Verb::kTranslate && s->verb != Verb::kRedirect) {
       continue;
     }
-    if (s->text.find(needle) == std::string::npos) continue;
+    // The whole guard, not its first characters: `no forward wan tcp
+    // 80` must leave a forward of port 8080 where it is.
+    if (!GuardStartsWith(s->text, needle)) continue;
     hits.push_back(s);
   }
   if (hits.empty()) {
@@ -634,12 +647,39 @@ auto RemoveForward(std::string_view document, const std::string& zone,
     if (s->verb == Verb::kRedirect) saw_redirect = true;
   }
   // Erase from the bottom so the earlier line numbers stay valid.
+  // The comment `set forward` wrote above its `dnat` goes with it:
+  // left behind, it would go on saying that the port is forwarded.
+  // Only that comment; a line somebody else wrote above the pair is
+  // theirs.
+  const auto own_comment =
+      std::format("# {}/{} on this zone -> ", proto, port);
+  std::size_t stood = lines.size();
   for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
     auto at = static_cast<std::size_t>((*it)->line) - 1;
+    auto n = static_cast<std::size_t>((*it)->lines);
+    if ((*it)->verb == Verb::kTranslate && at >= 1) {
+      const auto& above = lines[at - 1];
+      const auto text = above.find_first_not_of(" \t");
+      if (text != std::string::npos &&
+          std::string_view(above).substr(text).starts_with(own_comment)) {
+        --at;
+        ++n;
+      }
+    }
     lines.erase(lines.begin() + static_cast<long>(at),
-                lines.begin() +
-                    static_cast<long>(at + static_cast<std::size_t>(
-                                               (*it)->lines)));
+                lines.begin() + static_cast<long>(at + n));
+    stood = at;
+  }
+  // `set forward` parts the pair from its neighbours with an empty
+  // line on each side. With the pair gone the two meet: one is kept,
+  // or adding and removing forwards would leave a taller gap each
+  // time.
+  const auto blank = [&lines](std::size_t i) {
+    return lines[i].find_first_not_of(" \t") == std::string::npos;
+  };
+  while (stood >= 1 && stood < lines.size() && blank(stood) &&
+         blank(stood - 1)) {
+    lines.erase(lines.begin() + static_cast<long>(stood));
   }
   if (!saw_dnat) {
     out.warnings.push_back(

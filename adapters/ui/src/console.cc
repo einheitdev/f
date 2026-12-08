@@ -11,6 +11,7 @@
 #include <set>
 #include <utility>
 
+#include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/fwl_highlight.h"
 
 namespace einheit::adapters::fw {
@@ -187,9 +188,13 @@ auto NavTree() -> const std::vector<NavSection>& {
          NavRole::kViewer},
         {"Connections", "traffic.connections", "/traffic/connections",
          "n_conns", NavRole::kViewer},
-        {"NAT", "traffic.nat", "/traffic/nat", "n_nat", NavRole::kViewer}}},
+        {"NAT", "traffic.nat", "/traffic/nat", "n_nat", NavRole::kViewer},
+        {"Leases", "traffic.leases", "/traffic/leases", "n_leases",
+         NavRole::kViewer}}},
       {"Policy", "policy", "/policy/rules", "policy", "p", NavRole::kViewer,
        {{"Rules", "policy.rules", "/policy/rules", "n_rules",
+         NavRole::kViewer},
+        {"Forwards", "policy.forwards", "/policy/forwards", "n_forwards",
          NavRole::kViewer},
         {"Tables", "policy.tables", "/policy/tables", "n_tables",
          NavRole::kViewer},
@@ -208,9 +213,20 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
         {"DHCP", "network.dhcp", "/network/dhcp", "n_dhcp",
          NavRole::kViewer},
+        {"DNS", "network.dns", "/network/dns", "n_dns", NavRole::kViewer},
+        {"NTP", "network.ntp", "/network/ntp", "n_ntp", NavRole::kViewer},
+        {"Routes", "network.routes", "/network/routes", "n_routes",
+         NavRole::kViewer},
+        {"Logging", "network.logging", "/network/logging", "n_logging",
+         NavRole::kViewer},
+        {"Diagnostics", "network.diagnostics", "/network/diagnostics",
+         "n_diagnostics", NavRole::kViewer},
         {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
-      {"System", "system", "/system", "system", "s", NavRole::kViewer, {}},
+      // Settings is a page of its own, with one more under it.
+      {"Settings", "system", "/settings", "system", "s", NavRole::kViewer,
+       {{"Backup", "system.backup", "/settings/backup", "n_backup",
+         NavRole::kViewer}}},
   };
   return kTree;
 }
@@ -829,9 +845,13 @@ auto Console::Shell(std::string_view user, NavRole role,
                        {"live", i.live},
                        {"count", text.value(i.live, "")}});
     }
-    // A section leads to its first entry that is there.
+    // A section leads to its first entry that is there. One that is
+    // a page of its own (its address is none of its entries') keeps
+    // its address, and stays when none of its entries does.
     std::string href = s.href;
-    if (!s.items.empty()) {
+    bool own_page = true;
+    for (const auto& i : s.items) own_page = own_page && s.href != i.href;
+    if (!s.items.empty() && !own_page) {
       if (items.empty()) continue;
       bool there = false;
       for (const auto& i : items) there = there || i["href"] == href;
@@ -1255,6 +1275,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
   for (const auto& r : reloads_) {
     if (reload_rows.size() >= 12) break;
     reload_rows.push_back({{"when", When(r.when_s, now_s_)},
+                           {"when_s", r.when_s},
                            {"result", r.result},
                            {"state", r.state},
                            {"detail", r.detail},
@@ -1537,6 +1558,12 @@ auto Console::CodeAround(const std::string& zone, int line) const -> json {
   return out;
 }
 
+auto DropActionWord(std::string_view rule) -> std::string {
+  const bool rejected = rule == "default reject" || rule == "reject" ||
+                        rule.starts_with("reject ");
+  return rejected ? "reject" : "drop";
+}
+
 auto Console::DropInspect(uint64_t seq) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   const json* found = nullptr;
@@ -1565,6 +1592,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   const auto file = Str(source, "name").empty() ? std::string("the policy")
                                                 : Str(source, "name");
 
+  // A reject is recorded as the drop it is, and its rule says which
+  // of the two the packet met.
+  const auto act = DropActionWord(rule);
+  const bool rejected = act == "reject";
   std::string headline, prose;
   if (rule.empty()) {
     headline = "Dropped by a policy that is no longer loaded";
@@ -1576,14 +1607,20 @@ auto Console::DropInspect(uint64_t seq) const -> json {
     headline = "No rule allowed it";
     prose = std::format(
         "Nothing in zone {}'s {} block matched this packet, so the "
-        "block's default on line {} of {} dropped it.",
-        zone, hook, line, file);
+        "block's default on line {} of {} {} it.",
+        zone, hook, line, file, rejected ? "rejected" : "dropped");
   } else {
-    headline = "Dropped by a rule";
+    headline = rejected ? "Rejected by a rule" : "Dropped by a rule";
     prose = std::format(
         "The rule on line {} of {} matched this packet in zone {}'s {} "
         "block.",
         line, file, zone, hook);
+  }
+  if (rejected) {
+    prose += " A reject discards the packet and answers its sender (a "
+             "TCP reset, or an ICMP unreachable), unless the zone has "
+             "answered 100 times this second or the packet is one that "
+             "is never answered; then it is a silent drop.";
   }
 
   json facts = json::array();
@@ -1641,7 +1678,9 @@ auto Console::DropInspect(uint64_t seq) const -> json {
       code_html += std::format(
           "<div class=\"c-code-line\"{}><span class=\"c-code-no\">{}</span>"
           "<span class=\"c-code-text\">{}</span></div>",
-          l.value("mark", false) ? " data-mark=\"drop\"" : "",
+          !l.value("mark", false) ? ""
+          : rejected              ? " data-mark=\"reject\""
+                                  : " data-mark=\"drop\"",
           l.value("no", 0), HighlightFwl(l.value("text", "")));
     }
     code_html += "</div>";
@@ -1698,6 +1737,7 @@ auto Console::DropInspect(uint64_t seq) const -> json {
           {"dport", dport},
           {"line", line},
           {"forget_table", forget_table},
+          {"act", act},
           {"headline", headline},
           {"prose", prose},
           {"facts", std::move(facts)},
@@ -1751,6 +1791,16 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
     if (rows.size() >= kMaxRows) continue;
     const auto seen = static_cast<uint64_t>(Num(*c, "last_seen_ns"));
     const bool delivered = c->value("delivered", true);
+    // The kind its idle timeout is chosen by and the timeout the sweep
+    // applies to it now: fd's own words. An fd older than the kinds
+    // sends neither, and the row says so with a dash.
+    const auto kind = Str(*c, "kind");
+    // The flow as a request to forget it names it.
+    const json forget = {{"proto", proto},
+                         {"src", src},
+                         {"src_port", Num(*c, "src_port")},
+                         {"dst", dst},
+                         {"dst_port", Num(*c, "dst_port")}};
     rows.push_back({
         {"id", proto + " " + src_ep + " " + dst_ep},
         {"proto", proto},
@@ -1762,11 +1812,18 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
         {"delivered", delivered ? "yes" : "not yet"},
         {"packets",
          FormatCount(static_cast<uint64_t>(Num(*c, "packets")))},
-        {"idle", mono_ns > seen && seen > 0
-                     ? FormatDuration(static_cast<int64_t>(
-                           (mono_ns - seen) / 1'000'000'000ULL))
-                     : "–"},
+        {"kind", kind.empty() ? std::string("–") : ConnKindWord(kind)},
+        {"idle", c->contains("idle_s")
+                     ? FormatDuration(Num(*c, "idle_s"))
+                     : mono_ns > seen && seen > 0
+                           ? FormatDuration(static_cast<int64_t>(
+                                 (mono_ns - seen) / 1'000'000'000ULL))
+                           : "–"},
+        {"timeout", c->contains("timeout_s")
+                        ? FormatDuration(Num(*c, "timeout_s"))
+                        : "–"},
         {"title", src_ep + kArrow + dst_ep},
+        {"forget", forget.dump()},
         {"raw", c->dump()},
     });
   }
@@ -1793,10 +1850,21 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
                           FormatCount(rows.size()), FormatCount(matched),
                           FormatCount(all.size()));
   if (all.size() >= 4096) foot += " (fd lists at most 4,096)";
+  // How full the table is, beside what is listed: a list of 200 says
+  // nothing about a table of 65,536.
+  auto ct = ConntrackSettingsView(Sub(status_, "conntrack"));
+  if (ct.value("known", false)) {
+    const auto& fill = ct["fill"];
+    foot += std::format(" · table: {}", fill.value("words", ""));
+    if (!fill.value("v6", std::string()).empty()) {
+      foot += ", " + fill.value("v6", std::string());
+    }
+  }
   return {{"state", state},
           {"rows", std::move(rows)},
           {"empty_title", title},
           {"empty_text", text},
+          {"ct", std::move(ct)},
           {"foot", foot}};
 }
 

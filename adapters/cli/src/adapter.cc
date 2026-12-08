@@ -619,6 +619,12 @@ auto RenderShowStatus(const Response& resp,
     row("features", features + " (`show features`)",
         j.value("features_ok", true) ? Semantic::Info : Semantic::Bad);
   }
+  // The uplink's lease landed in the LAN's own network.
+  if (const auto clash = j.value("lan_clash", std::string());
+      !clash.empty()) {
+    row("network", "LAN AND UPLINK ARE ONE NETWORK: " + clash,
+        Semantic::Bad);
+  }
   RenderFormatted(t, renderer);
 }
 
@@ -1924,6 +1930,57 @@ auto RenderShowDhcp(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto fingerprint = j.value("fingerprint", std::string());
+  if (j.value("action", std::string()) == "installed") {
+    RenderNote("CONSOLE CERTIFICATE",
+               "installed, SHA-256 " + fingerprint,
+               j.value("restarted", false)
+                   ? "the console was started again with it"
+                   : "the console uses it from its next start",
+               Semantic::Good, renderer);
+    return;
+  }
+  // Every row fits an 80 column screen: this is printed on the box's
+  // own console, where a table that has to drop a column drops the
+  // code. The fingerprint is 95 characters, so it is two rows.
+  Table t;
+  AddColumn(t, "CONSOLE");
+  AddColumn(t, "SETUP");
+  AddRow(t, {Cell{"browse to"}, Cell{j.value("url", std::string("-"))}});
+  if (j.value("pending", false)) {
+    AddRow(t, {Cell{"setup code"},
+               Cell{j.value("code", std::string()), Semantic::Warn}});
+    AddRow(t, {Cell{"use it"},
+               Cell{"once, on the console's setup page"}});
+  } else {
+    AddRow(t, {Cell{"setup code"},
+               Cell{j.value("accounts", 0) > 0
+                        ? "none: the box has an account (`show ui users`)"
+                        : "none yet: f-confd makes one as it starts"}});
+  }
+  AddRow(t, {Cell{"certificate"},
+             Cell{j.value("certificate", std::string()).empty()
+                      ? std::string("none yet")
+                      : j.value("certificate", std::string())}});
+  // 16 bytes are 47 characters, and one more for the colon between.
+  if (fingerprint.size() == 95) {
+    AddRow(t, {Cell{"SHA-256"}, Cell{fingerprint.substr(0, 47)}});
+    AddRow(t, {Cell{""}, Cell{fingerprint.substr(48)}});
+  } else {
+    AddRow(t, {Cell{"SHA-256"},
+               Cell{fingerprint.empty() ? std::string("-") : fingerprint}});
+  }
+  RenderFormatted(t, renderer);
+  if (const auto clash = j.value("lan_clash", std::string());
+      !clash.empty()) {
+    RenderNote("NETWORK", "the LAN and the uplink are one network", clash,
+               Semantic::Bad, renderer);
+  }
+}
+
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   if (!j.is_object()) return;
@@ -2099,6 +2156,9 @@ auto RenderIfaceConfig(const Response& resp,
   if (j.contains("interface")) {
     row("interface", j["interface"].get<std::string>(),
         Semantic::Emphasis);
+  }
+  if (j.contains("host") && j["host"].is_string()) {
+    row("host", j["host"].get<std::string>(), Semantic::Emphasis);
   }
   if (j.contains("zone")) {
     row("zone", j["zone"].get<std::string>(), Semantic::Emphasis);
@@ -3250,6 +3310,47 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
 /// model, this table printed byte-identical output whether dnsmasq was
 /// bound to lan0 or to nothing at all. A column that cannot disagree
 /// with the config it reports on is not evidence.
+/// `show dns`: forwarders, then host records.
+auto RenderShowDns(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto forwarders = j.value("forwarders", json::array());
+  const auto hosts = j.value("hosts", json::array());
+  Table t;
+  AddColumn(t, "ZONE", Align::Left, Priority::High);
+  AddColumn(t, "ANSWERS ON", Align::Left, Priority::High);
+  AddColumn(t, "ASKS", Align::Left, Priority::High);
+  for (const auto& f : forwarders) {
+    const auto on = JoinStrings(f.value("answers_on", json::array()));
+    const auto ups = JoinStrings(f.value("upstreams", json::array()));
+    AddRow(t, {Cell{f.value("zone", ""), Semantic::Emphasis},
+               Cell{on.empty() ? "nowhere" : on,
+                    on.empty() ? Semantic::Warn : Semantic::Default},
+               Cell{ups.empty() ? "the system resolver" : ups,
+                    ups.empty() ? Semantic::Dim : Semantic::Default}});
+  }
+  if (forwarders.empty()) {
+    AddRow(t, {Cell{"no zone forwards DNS", Semantic::Dim}, Cell{""},
+               Cell{""}});
+  }
+  RenderFormatted(t, renderer);
+  Table h;
+  AddColumn(h, "HOST", Align::Left, Priority::High);
+  AddColumn(h, "ADDRESS", Align::Left, Priority::High);
+  for (const auto& r : hosts) {
+    AddRow(h, {Cell{r.value("name", ""), Semantic::Emphasis},
+               Cell{r.value("address", "")}});
+  }
+  if (hosts.empty()) {
+    AddRow(h, {Cell{"no host record", Semantic::Dim}, Cell{""}});
+  }
+  RenderFormatted(h, renderer);
+  if (!hosts.empty() && forwarders.empty()) {
+    Prose(renderer) << "no zone forwards DNS, so nothing answers with "
+                       "these names: `set dns <zone>` does\n";
+  }
+}
+
 auto RenderShowServices(const Response& resp, Renderer& renderer)
     -> void {
   auto j = ParseData(resp);
@@ -3312,6 +3413,16 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     Prose(renderer) << "  dhcp on " << d.value("zone", "")
                     << " advertises " << list
                     << " as the resolver(s)\n";
+  }
+  // The names the box answers itself: how many, and whether anything
+  // answers with them. `show dns` has the list.
+  if (const auto n = j.value("dns_hosts", 0); n > 0) {
+    Prose(renderer) << std::format(
+        "  {} dns host record{}{} (`show dns` lists them)\n", n,
+        n == 1 ? "" : "s",
+        j.value("dns_forwarders", 0) == 0
+            ? ", and no zone forwards DNS: nothing answers with them"
+            : "");
   }
 
 
@@ -4453,6 +4564,58 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
 // -- Adapter class ---------------------------------------------------
 
 /// The switches as a table, then what to do about them.
+// `show change-rules`, and what `set change-rule` leaves.
+auto RenderChangeRules(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, 78)) out << l << "\n";
+  };
+  if (j.contains("changed")) {
+    const auto& c = j["changed"];
+    say(std::format("change rule {} is now {} (was {}). It is in force "
+                    "for the next apply, here and in the web console.",
+                    c.value("key", ""), c.value("to", ""),
+                    c.value("from", "")));
+  }
+  Table t;
+  AddColumn(t, "RULE", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  AddColumn(t, "DEFAULT", Align::Left, Priority::Medium);
+  AddColumn(t, "WHAT IT DOES", Align::Left, Priority::Low);
+  for (const auto& row : j.value("rows", json::array())) {
+    const auto value = row.value("value", "");
+    AddRow(t, {Cell{row.value("rule", "")},
+               value == row.value("default", "")
+                   ? Cell{value}
+                   : Cell{value, Semantic::Warn},
+               Cell{row.value("default", "")},
+               Cell{row.value("what", "")}});
+  }
+  RenderFormatted(t, renderer);
+  for (const auto& e : j.value("errors", json::array())) {
+    say(e.get<std::string>());
+  }
+  if (!j.value("ok", true)) {
+    say("The change rules are in error, so no change is applied until "
+        "the file is fixed or removed: a rule that exists to hold "
+        "changes back does not stop holding because of a typing "
+        "mistake. `confirm` and `rollback now` still work.");
+  }
+  if (j.contains("changed")) return;
+  const auto source = j.value("source", std::string());
+  say(source.empty()
+          ? "No rules file: every rule has its default, which is what "
+            "this box did before the rules existed. " +
+                j.value("file", std::string()) + " would change that."
+          : "Read from " + source + ", again for every apply.");
+  say("An admin changes one with `set change-rule <rule> <value>`, or "
+      "in the web console under Settings. `tests` is about the policy "
+      "only; the others bind the system configuration too.");
+}
+
 auto RenderShowFeatures(const Response& response, Renderer& renderer)
     -> void {
   const auto j = ParseData(response);
@@ -4564,6 +4727,14 @@ class FwAdapter final : public cli::ProductAdapter {
              "and where that was decided. Features are turned off "
              "in /etc/f/features.yaml by whoever builds or installs "
              "the box; nothing in this shell changes them."),
+        Show("change-rules", "show_change_rules",
+             "What a change must have gone through before this box "
+             "applies it: whether the diff must have been looked at, "
+             "what failing tests mean, the confirm window anybody may "
+             "ask for, whether an apply may go without one, and "
+             "whether it must say what it is for. An admin sets them "
+             "with `set change-rule`; they bind this shell and the web "
+             "console alike."),
         Show("status", "show_status",
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
@@ -4588,10 +4759,16 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetUiUser(),
         MakeNoUiUser(),
         MakeShowUiUsers(),
+        MakeShowSetupCode(),
+        MakeSetUiCertificate(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
              "DHCP/DNS health, and what they are bound to"),
+        Show("dns", "show_dns",
+             "The DNS forwarder of each zone, where it answers and whom "
+             "it asks, and the names this box answers itself (`set dns "
+             "host`)"),
         Show("storage", "show_storage",
              "Disk, compiled bundles, and whether log events are "
              "being dropped"),
@@ -4653,6 +4830,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoDhcp(),
         MakeSetDns(),
         MakeNoDns(),
+        MakeSetDnsHost(),
+        MakeNoDnsHost(),
         MakeSetDhcpDns(),
         MakeSetDhcpKey("ntp", "dhcp_ntp_set",
             "Time servers the DHCP server advertises to clients "
@@ -4687,6 +4866,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowDhcp(),
         MakeSetLogLevel(),
         MakeSetAutoreload(),
+        MakeSetChangeRule(),
         MakeSetConntrack(),
         MakeShowTables(),
         MakeShowTable(),
@@ -4774,6 +4954,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowStatus(response, renderer);
     } else if (wc == "show_features") {
       RenderShowFeatures(response, renderer);
+    } else if (wc == "show_change_rules" || wc == "change_rule_set") {
+      RenderChangeRules(response, renderer);
     } else if (wc == "show_interfaces") {
       RenderShowInterfaces(response, renderer);
     } else if (wc == "show_zones") {
@@ -4804,10 +4986,14 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
                wc == "show_ui_users") {
       RenderUiUsers(response, renderer);
+    } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
+      RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
       RenderShowLog(response, renderer);
     } else if (wc == "show_system") {
       RenderShowSystem(response, renderer);
+    } else if (wc == "show_dns") {
+      RenderShowDns(response, renderer);
     } else if (wc == "show_services") {
       RenderShowServices(response, renderer);
     } else if (wc == "show_ipv6") {
@@ -4860,6 +5046,7 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "dhcp_static_set" || wc == "dhcp_option_set" ||
                wc == "dhcp_option_delete" ||
                wc == "dns_set" || wc == "dns_delete" ||
+               wc == "dns_host_set" || wc == "dns_host_delete" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
@@ -5181,6 +5368,39 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeShowSetupCode() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show setup-code";
+    c.wire_command = "show_setup_code";
+    c.help = "The one-time code that creates the web console's first "
+             "account from its setup page, and the SHA-256 fingerprint "
+             "of the certificate the console serves, to compare with "
+             "what the browser shows. Root reads the code; it works "
+             "once, and there is none once an account exists.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetUiCertificate() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ui certificate";
+    c.wire_command = "ui_certificate_set";
+    c.help = "Replace the web console's self-signed certificate with "
+             "your own: a PEM certificate (with its chain) and its PEM "
+             "key, without a passphrase. f-confd checks that they belong "
+             "together before anything is replaced, and the console "
+             "starts again with them.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "certificate", .help = "PEM file: the certificate, "
+                                        "then its chain",
+         .required = true},
+        {.name = "key", .help = "PEM file: its private key",
+         .required = true},
+    };
+    return c;
+  }
+
   static auto MakeShowUiUsers() -> CommandSpec {
     CommandSpec c;
     c.path = "show ui users";
@@ -5267,12 +5487,20 @@ class FwAdapter final : public cli::ProductAdapter {
     // invocations refuse session commands outright, which made
     // `einheit-f apply system confirmed 5` over SSH impossible. That
     // is the one context the command exists for.
+    // `comment` takes the rest of the line.
+    c.variadic = true;
     c.args = {{
-        .name = "force",
-        .help = "Pass 'force' to overwrite artifacts that were "
-                "edited by hand",
-        .required = false,
-    }};
+                  .name = "force",
+                  .help = "Pass 'force' to overwrite artifacts that "
+                          "were edited by hand",
+                  .required = false,
+              },
+              {
+                  .name = "comment <text>",
+                  .help = "What the change is for; the change rule "
+                          "`comment` can require it",
+                  .required = false,
+              }};
     return c;
   }
 
@@ -5303,7 +5531,15 @@ class FwAdapter final : public cli::ProductAdapter {
                     "were edited by hand",
             .required = false,
         },
+        {
+            .name = "comment <text>",
+            .help = "What the change is for; the change rule "
+                    "`comment` can require it",
+            .required = false,
+        },
     };
+    // `comment` takes the rest of the line.
+    c.variadic = true;
     return c;
   }
 
@@ -5486,9 +5722,19 @@ class FwAdapter final : public cli::ProductAdapter {
              "`ignore-failing-tests` is given.";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
+    // `comment` and `reason` take the rest of the line.
+    c.variadic = true;
     c.args = {{.name = "ignore-failing-tests",
                .help = "The literal word, to apply a candidate whose "
                        "tests fail",
+               .required = false},
+              {.name = "comment <text>",
+               .help = "What the change is for; the change rule "
+                       "`comment` can require it",
+               .required = false},
+              {.name = "reason <text>",
+               .help = "Why failing tests are overridden; the change "
+                       "rule `tests: override-reason` requires it",
                .required = false}};
     return c;
   }
@@ -5509,13 +5755,25 @@ class FwAdapter final : public cli::ProductAdapter {
              "the same way.";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
+    // `comment` and `reason` take the rest of the line.
+    c.variadic = true;
     c.args = {
         {.name = "minutes",
-         .help = "How long you have to confirm; 5 when left out",
+         .help = "How long you have to confirm; the change rule "
+                 "`confirm-default` when left out (5 unless an admin "
+                 "set another)",
          .required = false},
         {.name = "ignore-failing-tests",
          .help = "The literal word, to apply a candidate whose tests "
                  "fail",
+         .required = false},
+        {.name = "comment <text>",
+         .help = "What the change is for; the change rule `comment` "
+                 "can require it",
+         .required = false},
+        {.name = "reason <text>",
+         .help = "Why failing tests are overridden; the change rule "
+                 "`tests: override-reason` requires it",
          .required = false},
     };
     return c;
@@ -6146,6 +6404,41 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeSetDnsHost() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dns host";
+    c.wire_command = "dns_host_set";
+    c.help = "A name this box answers itself, wherever it forwards "
+             "DNS: `set dns host nas.lab.example 10.9.0.7`. The name "
+             "is answered exactly (not its subdomains), never asked "
+             "upstream, and the address resolves back to it.\n\n"
+             "A name has at most one IPv4 and one IPv6 address: "
+             "naming it again with another address of the same family "
+             "replaces that one. Nothing answers until a zone forwards "
+             "DNS (`set dns <zone>`).";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name",
+         .help = "The name: nas.lab.example, or a bare nas",
+         .required = true},
+        {.name = "address",
+         .help = "The IPv4 or IPv6 address it resolves to",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeNoDnsHost() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no dns host";
+    c.wire_command = "dns_host_delete";
+    c.help = "Stop answering a name here: every record of it goes, "
+             "and the name is asked upstream like any other.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name", .help = "The name", .required = true}};
+    return c;
+  }
+
   static auto MakeSetLogLevel() -> CommandSpec {
     CommandSpec c;
     c.path = "set log level";
@@ -6159,6 +6452,31 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "level",
                .help = "trace, debug, info, warn or error",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeSetChangeRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set change-rule";
+    c.wire_command = "change_rule_set";
+    c.help = "Set one of the box's change rules: `review` on|off, "
+             "`tests` must-pass|override-reason|override|off, "
+             "`comment` on|off, `confirm-default`, `confirm-min` and "
+             "`confirm-max` in minutes, `confirm-required` on|off. In "
+             "force at once, for this shell and the web console, and "
+             "not itself a change that waits for a confirmation. "
+             "`show change-rules` says what each is and does.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "rule",
+         .help = "review, tests, comment, confirm-default, "
+                 "confirm-min, confirm-max or confirm-required",
+         .required = true},
+        {.name = "value",
+         .help = "on or off, a number of minutes, or for `tests` "
+                 "must-pass, override-reason, override or off",
+         .required = true},
+    };
     return c;
   }
 

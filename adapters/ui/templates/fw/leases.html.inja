@@ -1,0 +1,64 @@
+{# Traffic, Leases: who holds an address from this box's DHCP server,
+   live. The list is the fragment fw/leases_rows, fetched again the
+   moment the console sees dnsmasq write its lease file (leases.js
+   listens on /traffic/leases/events) and every few seconds besides; a
+   selected row loads fw/lease_inspect, the device and its history,
+   into the dock. The box's own lease events are fw/lease_events. The
+   configuration of the servers is Network, DHCP. #}
+<div class="c-toolbar">
+  <span class="c-title">Leases</span>
+  <span class="c-note" id="leases-count">{{ active }} held{% if total != active %} &#183; {{ total - active }} gone{% endif %}</span>
+{% if length(zones) > 1 %}
+  <div class="c-picker" id="leases-zone" data-picker data-picker-key="leases-zone" data-label="Only the leases of one zone" data-placeholder="any" data-search-placeholder="zone" data-options="{{ zones_json }}">
+    <input type="hidden" name="zone" value="">
+    <button type="button" class="c-picker-btn" data-tip="Only the leases of one zone"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
+  </div>
+{% endif %}
+  <div class="c-seg" data-seg="state" data-default="" role="group" aria-label="Which leases">
+    <button type="button" data-value="">all</button>
+    <button type="button" data-value="active">held</button>
+    <button type="button" data-value="offline">offline</button>
+    <button type="button" data-value="static">static</button>
+    <button type="button" data-value="expired">gone</button>
+  </div>
+  <div class="c-seg" data-seg="new" data-default="" role="group" aria-label="Only new devices">
+    <button type="button" data-value="">any time</button>
+    <button type="button" data-value="1h">new, 1h</button>
+  </div>
+  <input class="c-input" type="search" data-filter spellcheck="false" autocomplete="off"
+         aria-label="Search the leases" style="width: 260px; max-width: 100%"
+         title="An address, a MAC, a host name, a maker or a zone; / goes here"
+         placeholder="search: address, MAC, name">
+  <span class="c-live" id="leases-live" title="{% if source == "inotify" %}Told the moment dnsmasq writes its lease file{% else %}Read every second{% endif %}"><span class="c-dot" data-state="live" data-live-dot></span><span data-live-word>live</span></span>
+  <i id="leases-tick" hidden></i>
+</div>
+<div class="c-content" id="leases-page">
+  <div class="c-row c-row-fill">
+    <section class="c-panel c-f13" aria-label="Leases">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Leases</span>
+        <button type="button" class="c-info" popovertarget="leases-about" aria-label="About this list" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="leases-about" popover><p>Who holds an address from this box's DHCP server, read from its lease file{% if source == "inotify" %} the moment the server writes it{% else %} every second{% endif %}. Online is what the neighbour table says of the address now: yes when it answered a moment ago, idle when it is known and has not been asked lately.</p><p>{% if vendors_known %}The maker is looked up in {{ vendors_from }}.{% else %}The maker of a network card needs the IEEE's list, which this box does not have (Debian's ieee-data package), so there is no Maker column. Nothing is fetched.{% endif %}</p><p>j and k move through the rows, Enter shows a device and its history, / searches. The servers and reservations are on <a href="/network/dhcp">DHCP</a>. From the CLI: <span class="c-inline-code">einheit-f show leases</span>.</p></div>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll" id="leases-rows" data-poll="/traffic/leases/rows" data-poll-ms="5000" data-flash
+             data-keys data-inspect-url="/traffic/leases/inspect">
+{% include "fw/leases_rows" %}
+        </div>
+      </div>
+    </section>
+{% include "fw/inspector" %}
+  </div>
+  <div class="c-row">
+    <section class="c-panel" aria-label="Lease events" id="lease-events-panel">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Events</span>
+        <button type="button" class="c-info" popovertarget="lease-events-about" aria-label="About the events" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="lease-events-about" popover><p>What happened to the leases while the console watched: a device took an address, renewed it, let it go, let it run out, or took one another device held. Kept 30 days, at most 20,000 events, in the console's state directory.</p></div>
+      </div>
+      <div class="c-panel-body" id="lease-events" data-poll="/traffic/leases/history" data-poll-ms="15000">
+{% include "fw/lease_events" %}
+      </div>
+    </section>
+  </div>
+</div>

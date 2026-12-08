@@ -1,0 +1,17 @@
+{# The kernel's routing table, read from /proc: re-fetched, never
+   written. Not being able to read it is not an empty table. #}
+{% if not kernel_read %}
+<div class="c-empty" data-state="warn" id="routes-kernel-unread"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><strong>Routes unavailable</strong><p>/proc/net/route did not open. That is not the same as no routes.</p></div>
+{% else if length(kernel) == 0 %}
+<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No routes</strong><p>No port of this box has an address.</p></div>
+{% else %}
+<table class="c-table" data-sortable style="min-width: 640px">
+  <colgroup><col><col style="width: 30%"><col style="width: 140px"><col style="width: 90px"></colgroup>
+  <thead><tr><th data-sort="text">Destination</th><th data-sort="text">Next hop</th><th data-sort="text">Port</th><th class="c-right" data-sort="num">Metric</th></tr></thead>
+  <tbody>
+{% for r in kernel %}
+    <tr data-kernel-route="{{ r.to }}"><td>{{ r.to }}</td><td>{% if r.via != "" %}{{ r.via }}{% else %}<span class="c-muted">on the link</span>{% endif %}</td><td>{{ r.dev }}</td><td class="c-right">{{ r.metric }}</td></tr>
+{% endfor %}
+  </tbody>
+</table>
+{% endif %}

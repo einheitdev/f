@@ -65,20 +65,21 @@
         },
         normalise: function (v) { return v.trim(); },
       }, {
-        name: 'kind', label: 'Kind: what an entry is',
+        name: 'kind', label: 'Kind',
         options: options, value: decl.kind || 'ipv4',
-        hint: 'ipv4 and ipv6 hold single addresses, cidr4 and cidr6 ' +
-              'prefixes, port ports.',
+        hint: 'What an entry is: ipv4 and ipv6 hold single addresses, ' +
+              'cidr4 and cidr6 prefixes, port ports.',
       }, {
-        name: 'max', label: 'Most entries it may hold',
+        name: 'max', label: 'Max entries',
         value: decl.max || '1024',
+        hint: 'The most entries the table may hold.',
         validate: function (v) {
           return /^[1-9][0-9]{0,8}$/.test(v.trim())
               ? '' : 'A number from 1.';
         },
         normalise: function (v) { return v.trim(); },
       }, {
-        name: 'fed', label: 'Where its entries come from',
+        name: 'fed', label: 'Source',
         options: [
           { value: 'hand', label: 'by hand, from here and the CLI ' +
                                   '(kept in a file)' },
@@ -89,8 +90,9 @@
         value: decl.ttl ? 'rules' : (decl.source && !decl.writable
             ? 'file' : 'hand'),
       }, {
-        name: 'ttl', label: 'Seconds a remembered entry lives',
+        name: 'ttl', label: 'TTL',
         value: decl.ttl || '600',
+        hint: 'Seconds a remembered entry lives.',
         showIf: function (v) { return v.fed === 'rules'; },
         validate: function (v) {
           return /^[1-9][0-9]{0,8}$/.test(v.trim())

@@ -75,6 +75,16 @@ SUPERSEDED_KEYS = {
   "dns": "use `system.services.dns`, which binds to a zone",
 }
 DEFAULT_MANAGEMENT_PORTS = [22, 443]
+# The factory gateway: what an appliance with two ports or more is
+# when nobody told it anything. The first port, by name, is the
+# uplink and asks for an address; the second is the LAN, with this
+# address, a DHCP server and a DNS forwarder, so a laptop plugged into
+# it gets an address and reaches the console at https://192.168.0.1.
+FACTORY_UPLINK_ZONE = "wan"
+FACTORY_LAN_ZONE = "lan"
+FACTORY_LAN_ADDRESS = "192.168.0.1/24"
+FACTORY_DHCP_RANGE = "192.168.0.100-192.168.0.199"
+FACTORY_DHCP_LEASE = "12h"
 # The first line that marks a provisioning document, in a file, on
 # stdin, or as one part of cloud-init user-data. cloud-init skips a
 # part it has no handler for, so the same user-data can carry a
@@ -646,6 +656,21 @@ class Firstboot:
     return self.record("fd.yaml", Outcome.DONE,
                        f"from {self.fd_yaml_template}")
 
+  def features_profile(self):
+    """The profile of this box's feature switches, `appliance` when no
+    document says. Read here only to decide the factory shape: a
+    `host` or `kubernetes` box never gets a LAN address or a DHCP
+    server from a default."""
+    for path in (self.etc_f / "features.yaml",
+                 self._at("/usr/share/f/features.yaml")):
+      try:
+        doc = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+      except (OSError, yaml.YAMLError):
+        continue
+      if isinstance(doc, dict):
+        return str(doc.get("profile", "appliance"))
+    return "appliance"
+
   def build_system_config(self):
     """Write /etc/f/system.yaml and validate it.
 
@@ -681,11 +706,22 @@ class Firstboot:
           f"no ethernet ports found under {self.sysfs_net}",
           "A firewall with no ports is not a box that can be "
           "provisioned into anything. Check the driver loaded.")
-      self.model = default_model(ports, self.addressing, self.match)
-      text = render_default_system(ports, self.now(), self.addressing,
-                                   self.match)
-      note = (f"default shape for {len(ports)} port(s): "
-              f"{', '.join(p.name for p in ports)}")
+      self.factory_gateway = factory_gateway_applies(
+        ports, self.addressing, self.features_profile())
+      if self.factory_gateway:
+        self.model = factory_gateway_model(ports, self.match)
+        text = render_factory_gateway(ports, self.now(), self.match)
+        note = (f"factory gateway: uplink {ports[0].name} (DHCP "
+                f"client), LAN {ports[1].name} at {FACTORY_LAN_ADDRESS} "
+                f"with DHCP and DNS"
+                + (f"; {', '.join(p.name for p in ports[2:])} in the "
+                   f"LAN zone with no address" if len(ports) > 2 else ""))
+      else:
+        self.model = default_model(ports, self.addressing, self.match)
+        text = render_default_system(ports, self.now(), self.addressing,
+                                     self.match)
+        note = (f"default shape for {len(ports)} port(s): "
+                f"{', '.join(p.name for p in ports)}")
 
     self.system_yaml.write_text(text, encoding="utf-8")
     proc = self._exec([self.f_sysconf, "-c", str(self.system_yaml),
@@ -763,6 +799,9 @@ class Firstboot:
       note = f"from {source}"
     else:
       policy = self.provision.get("policy") or {}
+      if getattr(self, "factory_gateway", False):
+        # The factory gateway knows which side is the outside.
+        policy = {"uplink_zone": FACTORY_UPLINK_ZONE, **policy}
       self.rules.write_text(
         render_policy(self.model,
                       uplink_zone=policy.get("uplink_zone"),
@@ -1142,6 +1181,101 @@ def default_model(ports, addressing="f", match="path"):
     "interfaces": interfaces,
     "services": {},
   }
+def factory_gateway_applies(ports, addressing, profile):
+  """Whether a box nobody provisioned becomes the factory gateway: f
+  owns its ports (the appliance image), its features are the
+  appliance's, and it has a port for each side."""
+  return addressing == "f" and profile == "appliance" and len(ports) >= 2
+
+def factory_gateway_model(ports, match="path"):
+  """The factory gateway's model. `ports` is sorted by name: the first
+  is the uplink, the second the LAN, and any further port is in the
+  LAN zone with no address (two ports cannot hold one subnet without
+  a bridge, which f does not make; give it an address of its own)."""
+  interfaces = {}
+  for i, p in enumerate(ports):
+    key, value = port_pin(p, match)
+    entry = {key: value}
+    if i == 0:
+      entry.update({"address": "dhcp", "zone": FACTORY_UPLINK_ZONE})
+    elif i == 1:
+      entry.update({"address": FACTORY_LAN_ADDRESS,
+                    "zone": FACTORY_LAN_ZONE})
+    else:
+      entry.update({"zone": FACTORY_LAN_ZONE})
+    interfaces[p.name] = entry
+  return {
+    "addressing": "f",
+    "zones": {FACTORY_UPLINK_ZONE: {"ipv6": "off"},
+              FACTORY_LAN_ZONE: {"ipv6": "off"}},
+    "interfaces": interfaces,
+    "services": {
+      "dhcp": [{"zone": FACTORY_LAN_ZONE, "range": FACTORY_DHCP_RANGE,
+                "lease": FACTORY_DHCP_LEASE}],
+      "dns": [{"zone": FACTORY_LAN_ZONE}],
+    },
+  }
+
+def render_factory_gateway(ports, when, match="path"):
+  """The factory gateway's system.yaml, with the reasoning in it."""
+  lines = [
+    "# f system configuration, written by firstboot because nobody",
+    "# said what this box is.",
+    f"# {when.isoformat(timespec='seconds')}.",
+    "#",
+    "# THE FACTORY GATEWAY. The first port by name is the uplink and",
+    "# asks its network for an address. The second is the LAN: it has",
+    f"# {FACTORY_LAN_ADDRESS}, hands out addresses and forwards DNS, so",
+    "# a machine plugged into it reaches the console at",
+    f"# https://{FACTORY_LAN_ADDRESS.split('/')[0]}/ . If the uplink's",
+    "# own network is 192.168.0.0/24 too, the two sides are the same",
+    "# network and nothing is routed: `einheit-f show status` says so,",
+    "# and how to move the LAN.",
+    "#",
+    "#   f-sysconf -c /etc/f/system.yaml check",
+    "#   f-sysconf -c /etc/f/system.yaml apply",
+    "",
+    "addressing: f",
+    "",
+    "zones:",
+    f"  {FACTORY_UPLINK_ZONE}:",
+    "    ipv6: off",
+    f"  {FACTORY_LAN_ZONE}:",
+    "    ipv6: off",
+    "",
+    "interfaces:",
+  ]
+  for i, port in enumerate(ports):
+    carrier = "link up" if port.carrier else "no link at first boot"
+    key, value = port_pin(port, match)
+    role = ("the uplink" if i == 0 else "the LAN" if i == 1
+            else "in the LAN zone, with no address yet")
+    lines += [
+      f"  {port.name}:",
+      f"    # {role}",
+      f"    # {carrier}" + (f", MAC {port.mac}" if key == "path" else ""),
+      f"    {key}: \"{value}\"",
+    ]
+    if i == 0:
+      lines += ["    address: dhcp", f"    zone: {FACTORY_UPLINK_ZONE}"]
+    elif i == 1:
+      lines += [f"    address: {FACTORY_LAN_ADDRESS}",
+                f"    zone: {FACTORY_LAN_ZONE}"]
+    else:
+      lines += [f"    zone: {FACTORY_LAN_ZONE}"]
+  lines += [
+    "",
+    "services:",
+    "  dhcp:",
+    f"    - zone: {FACTORY_LAN_ZONE}",
+    f"      range: {FACTORY_DHCP_RANGE}",
+    f"      lease: {FACTORY_DHCP_LEASE}",
+    "  dns:",
+    f"    - zone: {FACTORY_LAN_ZONE}",
+    "",
+  ]
+  return "\n".join(lines)
+
 def render_default_system(ports, when, addressing="f", match="path"):
   """Render the default system.yaml, with the reasoning in it."""
   if addressing == "external":

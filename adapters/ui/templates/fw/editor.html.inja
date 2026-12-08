@@ -34,13 +34,14 @@
         <button type="button" class="c-ibtn" id="ed-revert" data-tip aria-label="Revert to saved" disabled><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg></button>
 {% endif %}
         <button type="button" class="c-info" popovertarget="editor-keys" aria-label="Keys of the editor" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="editor-keys" popover>Ctrl+S saves into your candidate, Ctrl+F finds and replaces, Ctrl+Space completes from FWL's own words and the policy's names, Ctrl+Z and Ctrl+Y undo and redo. The text is checked as it is typed.</div>
+        <div class="c-pop" id="editor-keys" popover>Ctrl+S saves into your candidate, Ctrl+F finds and replaces, Ctrl+Space completes from FWL's own words and the policy's names, Ctrl+Z and Ctrl+Y undo and redo. The text is checked as it is typed. Vim keys, the editor's colours, its font size, line wrap and tab width are yours to choose under Settings.</div>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-editor" id="fwl-editor" data-may-change="{{ may_change }}" data-file="{{ file }}" data-line="{{ line }}" data-tests="{{ tests_json }}"></div>
         <textarea id="fwl-source" hidden>{{ text }}</textarea>
       </div>
       <div class="c-panel-foot c-edfoot" id="editor-foot">
+        <span class="c-word" id="editor-mode" title="Vim mode" hidden></span>
         <span id="editor-cursor">Ln 1, Col 1</span>
         <a href="#diagnostics" id="editor-problems" data-state="">not checked yet</a>
         <span class="c-word c-edfoot-state" id="editor-state" data-state="">loaded</span>

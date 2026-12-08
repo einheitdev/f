@@ -122,6 +122,31 @@ TEST(FwHelp, HelpSetListsTheSetCommandsUnderTheirHeadings) {
   for (const auto& line : Lines(text)) EXPECT_LE(line.size(), 82U) << line;
 }
 
+TEST(FwHelp, TheChangeRulesAreListedWhereApplyingIs) {
+  const auto tree = Tree();
+  for (const char* path : {"show change-rules", "set change-rule"}) {
+    ASSERT_TRUE(tree.by_path.contains(path)) << path;
+    EXPECT_EQ(tree.by_path.at(path).group, "apply") << path;
+  }
+  // `set change-rule` is an admin's; reading the rules is anybody's.
+  EXPECT_EQ(tree.by_path.at("set change-rule").role, RoleGate::AdminOnly);
+  EXPECT_EQ(tree.by_path.at("show change-rules").role,
+            RoleGate::AnyAuthenticated);
+  const auto answer =
+      help::Resolve(tree, fw::FwHelpGroups(), {"set"}, help::Layout{});
+  const auto text = help::PlainText(answer.lines);
+  EXPECT_LT(text.find("Apply and confirm"), text.find("set change-rule"))
+      << text;
+  // And a commit takes the words the rules may ask for.
+  help::Layout layout;
+  const auto commit = help::PlainText(
+      help::Resolve(tree, fw::FwHelpGroups(), {"commit", "confirmed"},
+                    layout)
+          .lines);
+  EXPECT_NE(commit.find("comment <text>"), std::string::npos) << commit;
+  EXPECT_NE(commit.find("reason <text>"), std::string::npos) << commit;
+}
+
 TEST(FwHelp, HelpSetRuleShowsTheGrammarTheArgumentsAndExamples) {
   const auto tree = Tree();
   help::Layout layout;

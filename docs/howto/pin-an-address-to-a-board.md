@@ -91,7 +91,7 @@ The address may be inside the server's range or outside it, as long as it is on 
 
 ## From the console
 
-Network › DHCP lists the leases; **make static** on a lease opens the reservation sheet with its MAC, address and name filled in, and **Add** in the Reservations panel opens an empty one. Either way it goes into your candidate of `system.yaml` and through **Review network change**, like every other change made there.
+Network › DHCP lists the leases; **make static** on a lease opens the reservation sheet with its MAC, address and name filled in, and **Add reservation** in the Reservations panel opens an empty one. Either way it goes into your candidate of `system.yaml` and through **Review network change**, like every other change made there.
 
 ## Only reserved devices
 

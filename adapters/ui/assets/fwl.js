@@ -21,6 +21,7 @@
 
   function wordClass(word, call) {
     if (word === 'drop') return 'e-tok-drop';
+    if (word === 'reject') return 'e-tok-reject';
     if (word === 'allow') return 'e-tok-allow';
     if (ACTIONS.indexOf(word) >= 0) return 'e-tok-action';
     if (KEYWORDS.indexOf(word) >= 0) return 'e-tok-keyword';

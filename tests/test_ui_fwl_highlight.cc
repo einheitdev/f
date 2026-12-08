@@ -32,6 +32,8 @@ auto Joined(const Tokens& tokens) -> std::string {
 TEST(FwlWords, AllowAndDropAreApartFromEveryOtherAction) {
   EXPECT_EQ(FwlWordClass("allow"), "e-tok-allow");
   EXPECT_EQ(FwlWordClass("drop"), "e-tok-drop");
+  // A reject has a class of its own: beside drop, never as it.
+  EXPECT_EQ(FwlWordClass("reject"), "e-tok-reject");
   EXPECT_EQ(FwlWordClass("remember"), "e-tok-action");
   EXPECT_EQ(FwlWordClass("count"), "e-tok-action");
   EXPECT_EQ(FwlWordClass("if"), "e-tok-keyword");

@@ -371,4 +371,50 @@ TEST_F(TtyPrompt, AMismatchIsRefused) {
   EXPECT_EQ(screen_.find("tty password"), std::string::npos) << screen_;
 }
 
+// ---- show setup-code, set ui certificate --------------------------------
+
+TEST_F(UiUsers, ShowSetupCodeReadsTheCodeAndTheFingerprint) {
+  cfg_.ui_setup_code_path = (dir_ / "ui-setup-code").string();
+  cfg_.ui_tls_dir = (dir_ / "tls").string();
+  std::filesystem::create_directories(dir_ / "tls");
+  std::ofstream(dir_ / "ui-setup-code") << "ABCDE-FGHJK-MNPQR-STVWX\n";
+  std::ofstream(dir_ / "tls" / "console.fingerprint") << "AB:CD:EF\n";
+  std::ofstream(dir_ / "tls" / "console.origin") << "self-signed\n";
+  const auto shown = Body(Send("show_setup_code"));
+  EXPECT_EQ(shown.value("pending", false), true);
+  EXPECT_EQ(shown.value("code", ""), "ABCDE-FGHJK-MNPQR-STVWX");
+  EXPECT_EQ(shown.value("fingerprint", ""), "AB:CD:EF");
+  EXPECT_EQ(shown.value("certificate", ""), "self-signed");
+}
+
+TEST_F(UiUsers, OnceAnAccountExistsThereIsNoCodeToShow) {
+  cfg_.ui_setup_code_path = (dir_ / "ui-setup-code").string();
+  cfg_.ui_tls_dir = (dir_ / "tls").string();
+  next_password_ = kPassword;
+  ASSERT_EQ(Code(Send("ui_user_set", {"alice", "role", "admin"})), "ok");
+  const auto shown = Body(Send("show_setup_code"));
+  EXPECT_EQ(shown.value("pending", true), false);
+  EXPECT_FALSE(shown.contains("code"));
+  EXPECT_EQ(shown.value("accounts", 0), 1);
+}
+
+TEST_F(UiUsers, ACertificateIsReadHereAndRefusedBeforeFConfdIsAsked) {
+  EXPECT_EQ(Code(Send("ui_certificate_set", {"only-one"})), "missing_args");
+  EXPECT_EQ(Code(Send("ui_certificate_set",
+                      {(dir_ / "nope.crt").string(),
+                       (dir_ / "nope.key").string()})),
+            "not_found");
+  std::ofstream(dir_ / "big.crt") << std::string(70000, 'x');
+  std::ofstream(dir_ / "a.key") << "key\n";
+  EXPECT_EQ(Code(Send("ui_certificate_set",
+                      {(dir_ / "big.crt").string(),
+                       (dir_ / "a.key").string()})),
+            "too_large");
+  // With no f-confd there is nobody to keep it: said, not pretended.
+  std::ofstream(dir_ / "a.crt") << "cert\n";
+  const auto r = Send("ui_certificate_set", {(dir_ / "a.crt").string(),
+                                             (dir_ / "a.key").string()});
+  EXPECT_EQ(Code(r), "confd_error");
+}
+
 }  // namespace

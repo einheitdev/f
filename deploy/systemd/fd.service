@@ -73,7 +73,19 @@ SystemCallArchitectures=native
 
 # Bundles are state, under /var/lib/f (StateDirectory= below creates
 # it). The old /usr/share/f/compiled is no longer read or written.
-ReadWritePaths=/sys/fs/bpf /var/lib/f /var/log/f
+#
+# /etc/f is fd's own configuration, and fd is its one writer for
+# everything a client asks it to keep: the policy source and its tests
+# (a confirmed reload that carries the text, and the revert that puts
+# the old text back), a writable table's `source`, the change rules,
+# and fd.yaml for `set log level`, `set autoreload` and the conntrack
+# timeouts. Until 0.19 it was not listed here, so under this unit
+# every one of those answered "Read-only file system": a log level
+# was "applied, NOT persisted", `set change-rule` failed, and a table
+# kept under /etc/f/tables could not be written. Nothing saw it,
+# because no test ran fd under its own unit; the check that now does
+# is deploy/image/console_vm.py.
+ReadWritePaths=/sys/fs/bpf /var/lib/f /var/log/f /etc/f
 StateDirectory=f
 
 # /run/f is shared: fd puts control.sock there and f-confd puts

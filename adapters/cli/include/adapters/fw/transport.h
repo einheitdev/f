@@ -23,6 +23,7 @@
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
 #include "f/paths.h"
+#include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
@@ -100,6 +101,9 @@ struct FLocalConfig {
   /// this is the binary it runs and reads state back out of. A test
   /// bench points it at a stub; nothing else should.
   std::string systemctl_path = "systemctl";
+  /// The box's change rules (f/sysconfig/change_rules.h): read before
+  /// every apply; `set change-rule` has fd write it.
+  std::string change_rules = ::f::sysconfig::kChangeRulesPath;
   /// f-confd's control socket. f-confd owns the commit-confirmed
   /// revert timer, which has to outlive the session that armed it —
   /// so applying the system configuration goes through it whenever it
@@ -112,6 +116,10 @@ struct FLocalConfig {
   /// Group the account file is given: the group einheit-f-ui runs as
   /// (`deploy/systemd/einheit-f-ui.service`). Applied only as root.
   std::string ui_users_group = "www-data";
+  /// The console's one-time setup code, kept by f-confd, root's alone
+  /// (`show setup-code`), and where its certificate's fingerprint is.
+  std::string ui_setup_code_path = "/var/lib/f/confd/ui-setup-code";
+  std::string ui_tls_dir = "/etc/f/tls";
   /// argon2id cost for new UI passwords. Tests lower it; nothing else
   /// should.
   einheit::ui::auth::HashCost ui_hash_cost;

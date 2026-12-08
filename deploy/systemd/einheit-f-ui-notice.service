@@ -1,0 +1,32 @@
+[Unit]
+Description=f — the console's setup code and certificate fingerprint, on the local console
+Documentation=https://github.com/einheitdev/f
+
+# Pulled in by einheit-f-ui.service (Wants=), so it runs whenever the
+# console starts and needs no enabling of its own. After f-confd,
+# which makes the code and the certificate as it starts; `show
+# setup-code` waits a few seconds for them, because f-confd is
+# Type=simple and "started" is before "has written".
+After=f-confd.service
+
+[Service]
+Type=oneshot
+
+# What somebody standing at the box needs to set the console up from
+# a browser on the LAN: the one-time setup code (while no account
+# exists) and the SHA-256 fingerprint of the certificate the console
+# serves, to hold against what the browser shows.
+# --width: there is no terminal to ask, and the table is made to fit
+# 80 columns. Without it the renderer assumed a narrow screen and hid
+# the column that holds the code.
+ExecStart=/usr/bin/einheit-f --width 80 show setup-code
+
+# To the local console and NOWHERE else. Not `journal+console`: the
+# code is a secret until it is used, and the journal is read by more
+# than root (the groups adm and systemd-journal, and whatever ships
+# logs off the box). The screen or the serial port of the box is the
+# one place that proves who is standing in front of it.
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/console
+SyslogIdentifier=einheit-f-ui-notice

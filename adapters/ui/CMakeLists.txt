@@ -11,7 +11,13 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/policy_change.cc
   src/system_change.cc
   src/interfaces_view.cc
+  src/prefs.cc
   src/dhcp_page.cc
+  src/lease_watch.cc
+  src/leases_page.cc
+  src/conntrack_page.cc
+  src/services_page.cc
+  src/diagnostics.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -54,6 +60,14 @@ target_compile_definitions(einheit_ui_adapter_fw PRIVATE
   EINHEIT_UI_ADAPTER_FW_ASSETS_DIR="${F_UI_FW_ASSETS_DIR}"
   EINHEIT_UI_ADAPTER_FW_VOCAB="${F_UI_FW_VOCAB}"
 )
+
+# The framework's widget gallery (/dev/widgets) is a page of a
+# development build: the release and ci presets, which turn
+# F_EMBED_SOURCE_PATHS off, do not route it.
+if(F_EMBED_SOURCE_PATHS)
+  target_compile_definitions(einheit_ui_adapter_fw PRIVATE
+    F_UI_DEV_GALLERY=1)
+endif()
 
 # The words the editor completes from, read out of fwl itself at build
 # time (tools/fwl_vocab.py): its fields, enums and grammar. A field fwl

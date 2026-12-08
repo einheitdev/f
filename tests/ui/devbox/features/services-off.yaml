@@ -1,0 +1,5 @@
+features:
+  dns: off
+  ntp: off
+  log-forwarding: off
+  forwards: off

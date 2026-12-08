@@ -102,6 +102,18 @@ f# commit confirmed ignore-failing-tests
 
 `commit` without `confirmed` applies with no window. It is for a change made at the box itself; over the network it is the one way left to lock yourself out.
 
+## A box may ask for more
+
+Everything above is how a box behaves when nobody has said otherwise. An admin can make it stricter, or looser, with the box's change rules ([reference/change-rules.md](../reference/change-rules.md)):
+
+```
+$ einheit-f show change-rules
+$ sudo einheit-f set change-rule confirm-required on
+$ sudo einheit-f set change-rule review on
+```
+
+With those two, a plain `commit` is refused and says to use `commit confirmed`, and a `commit confirmed` is refused until `show diff` has been run in the session after its last edit. A box can also ask for a comment (`commit confirmed comment <text>`), narrow the windows anybody may open, and decide what failing tests mean. A refusal names the rule and where it is set, and the same rules hold in the web console.
+
 ## After a change was confirmed
 
 Every applied system configuration is a recorded revision, which is the way back after the fact:

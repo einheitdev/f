@@ -184,7 +184,7 @@ With `set dns lan` as well, the forwarder's socket is on the port's address and 
 
 With `set address wan0 dhcp` the uplink's address is the provider's to give, and to change. `masquerade` translates to the address the uplink has now: `fd` reads it again every second, so a box that loaded its policy before the lease arrived starts translating when it does, and a lease that comes back with another address is followed (one line in fd's log, `zone 'lan' masquerade address 192.0.2.110 -> 192.0.2.120`). `show nat` names the address in its first line. Connections that were open through the old address do not survive the change; nothing could make them.
 
-What the box was leased (address, gateway, DNS servers, when it runs out) is on Network › DHCP in the console, under "This box as a client", and in `networkctl status wan0` on the box.
+What the box was leased (address, gateway, DNS servers, when it runs out) is on Network › DHCP in the console, under *Uplink lease*, and in `networkctl status wan0` on the box.
 
 ## Check it worked
 

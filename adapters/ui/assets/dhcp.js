@@ -142,6 +142,19 @@
       var go = $('button.c-btn-solid[data-post]', sheetForm);
       if (go) go.click();
     });
+    // Make static, from Traffic, Leases: the sheet opens with the
+    // lease's own values, once (the address bar forgets the asking).
+    var q = new URLSearchParams(location.search);
+    if (q.get('reserve') && $('#dhcp-reservation-sheet') &&
+        page.dataset.mayChange === 'true') {
+      var asked = doc.createElement('span');
+      asked.dataset.form = JSON.stringify({
+        mac: q.get('reserve'), was: '', address: q.get('address') || '',
+        hostname: q.get('hostname') || ''
+      });
+      history.replaceState(null, '', location.pathname);
+      openReservation(asked);
+    }
     doc.documentElement.dataset.dhcpReady = 'true';
   }
 

@@ -40,7 +40,7 @@ There was no such list until recently, and the cost of not having one was this: 
 
 ### 1. Put the provisioning file on the boot partition
 
-Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up in the safe default shape described in [step 4](#4-what-you-get): every port pinned to the bus path it was found on (or its MAC, where udev knows no path), all in one zone, each asking for a DHCP address, and a policy that drops what it was not asked for. That box filters and does not route, and the `system.yaml` it writes says so in its own comments.
+Optional, and skipping it is a real choice rather than a mistake. Without it the box comes up as the factory gateway described in [step 4](#4-what-you-get): every port pinned to the bus path it was found on (or its MAC, where udev knows no path), the first port by name as the uplink asking for a DHCP address, the second as the LAN at `192.168.0.1/24` with a DHCP server and a DNS forwarder, and a policy that drops what it was not asked for. A box with one port has no second side: it filters and does not route, and the `system.yaml` it writes says so in its own comments.
 
 With it, the box comes up as the gateway you described. Copy `/usr/share/f/f-provision.yaml.example` to the boot partition as `f-provision.yaml` and edit it:
 
@@ -146,11 +146,50 @@ $ einheit-f show zones
 
 **With a provisioning file**, a gateway: the uplink zone admits replies to flows the inside started, the box's own client traffic, your management ports and ICMP, and drops the rest. The inside zone delivers to the box first (DHCP by port, the gateway address, the management ports), then drops its own broadcast, then masquerades what is left out of the uplink. That ordering is the policy; it is [the storm-shield ordering](../fwl/examples/storm_shield.fw) and it exists because a testnet's DHCP DISCOVER once got masqueraded onto an office network by a policy that had the two verbs in the wrong place.
 
-**Without one**, a filtering box that does not route: every port in zone `mgmt`, each on DHCP, `default drop`, and SSH, HTTPS and ICMP admitted so you can reach it. `/etc/f/system.yaml` says `THIS BOX FILTERS AND DOES NOT ROUTE` in its own header, with what to change.
+**Without one**, the factory gateway (*since 0.19*; before, every port was in one zone `mgmt` on DHCP and the box did not route):
+
+| port, by name | zone | what it is |
+|---|---|---|
+| the first | `wan` | the uplink: a DHCP client. Nothing is admitted on it for management |
+| the second | `lan` | `192.168.0.1/24`, a DHCP server handing out `192.168.0.100` to `.199` (12 h), a DNS forwarder, SSH and the console |
+| any further | `lan` | in the LAN zone with no address: two ports cannot share a subnet without a bridge, which f does not make. Give it an address of its own |
+
+Plug a laptop into the second port: it gets an address, and the console is at `https://192.168.0.1/` ([step 5](#5-reaching-the-console)). The LAN's traffic leaves through the uplink, masqueraded.
+
+**If the uplink's own network is `192.168.0.0/24` too** (many home routers use it), both sides of the box are one network and neither works reliably. The box changes nothing by itself, because moving the LAN moves the console and every lease. It says so, on its local console beside the setup code and in `einheit-f show status` (`network: LAN AND UPLINK ARE ONE NETWORK`), with the two commands that move the LAN to `192.168.1.1/24`.
+
+This is the appliance image's default only. A box with one port, a host that keeps its network ([the host path](#the-host-path-a-vm-or-server-that-keeps-its-network)), and a box whose `/etc/f/features.yaml` says `profile: host` or `profile: kubernetes` get what they got before: every port in zone `mgmt`, no address from f beyond DHCP, no DHCP server, and a console on loopback. Such a box's `/etc/f/system.yaml` says `THIS BOX FILTERS AND DOES NOT ROUTE` in its own header, with what to change.
 
 Either way the starting policy is `default drop`. The provisioner this replaces wrote an allow-everything default, which is a box that passes every packet while every counter, every dashboard and every status line says the firewall is up.
 
 > **One hole in the default policy is deliberate and is named in the file: the box's DHCP client, udp 67→68.** A DISCOVER goes from 0.0.0.0 to the broadcast address, so the server's answer matches no tracked flow. Everything else the box itself starts (DNS, NTP, `apt`) is tracked on egress, so its answers are `established` ([FWL_V04_SPEC.md § 6.9](FWL_V04_SPEC.md#69-egress-conntrack-tracking-flows-the-box-originates)). Before 0.14 the generated policy also admitted udp 53 and udp 123 by source port, from before that tracker existed. It also drops IPv6 first, explicitly, which is what a policy naming no IPv6 field did anyway; `fwl check` on it prints `ok` and no warning.
+
+### 5. Reaching the console
+
+The web console is on the LAN, over HTTPS, as soon as the box is up. It has no default account and no default password. The first administrator is made from its setup page, and the page asks for something only a person at the box has.
+
+1. **Read the box's screen or serial console.** When the console starts, the box prints two things there and nowhere else:
+
+   ```
+    CONSOLE     │ SETUP
+    browse to   │ https://192.168.0.1/
+    setup code  │ K7QFM-92XWT-HHP4B-C3VDN
+    use it      │ once, on the console's setup page
+    certificate │ self-signed
+    SHA-256     │ A7:A0:5D:57:7E:49:1E:FE:72:71:BA:C5:EA:89:38:5D
+                │ 6D:5E:5B:B5:7D:53:FE:50:8E:C9:2B:B2:8D:A1:BA:2C
+   ```
+
+   The fingerprint is one value of 32 bytes, written over two rows.
+
+   Over SSH, `sudo einheit-f show setup-code` prints the same.
+2. **Browse to `https://<the box's LAN address>/`** from a machine on the LAN. `http://` works too and is redirected. The browser warns about the certificate, because the box made it for itself and no authority vouches for it. Open the certificate's details in the browser and compare its SHA-256 fingerprint with the one the box printed. If they are the same, you are talking to your box; accept it.
+3. **Type the setup code, a name and a password** (10 characters or more). The code works once. A wrong one is refused, and after five wrong tries from an address nothing is accepted from it for fifteen minutes.
+4. **Log in.** Under Settings, Console certificate, an administrator can replace the certificate with one a browser accepts (`einheit-f set ui certificate <certificate.pem> <key.pem>` does the same); the console starts again with it.
+
+**Where the console listens** is decided by the policy: on the address of the first zone that admits TCP 443 and that no other zone leaves through, which is the LAN of the policy firstboot generated, and never on the uplink. On the factory gateway that is `192.168.0.1`. If the policy names no uplink (a box with one port, a host firewall) or the `console-lan` feature is off, it is on loopback only: `ssh -L 8443:127.0.0.1:443 <box>` and `https://127.0.0.1:8443/`. `journalctl -u einheit-f-ui -g bind` says which address it chose and why. [security.md § The web console](security.md#the-web-console) has the whole of it.
+
+`sudo einheit-f set ui user <name> role admin` still makes an account at the shell, with no code.
 
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 

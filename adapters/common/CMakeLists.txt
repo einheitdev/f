@@ -11,9 +11,13 @@
 add_library(einheit_adapter_fw_policy STATIC
   src/policy_builder.cc
   src/policy_check.cc
+  src/policy_forwards.cc
   src/policy_tables.cc
   src/policy_verdict.cc
   src/policy_zones.cc
+  # Where the console listens, and whether the LAN and the uplink
+  # have become one network: the console and the CLI both ask.
+  src/console_listen.cc
 )
 
 target_include_directories(einheit_adapter_fw_policy PUBLIC
@@ -30,6 +34,9 @@ add_library(einheit_adapter_fw_features STATIC
   # it needs what this library needs (the system model and JSON) and
   # both adapters already link it.
   src/dhcp_view.cc
+  # Which zone an address lives in, for a forward's target: the system
+  # model answers it for both clients.
+  src/zone_holding.cc
 )
 
 target_include_directories(einheit_adapter_fw_features PUBLIC

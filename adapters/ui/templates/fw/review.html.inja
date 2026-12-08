@@ -5,8 +5,8 @@
   <span class="c-title">Review change</span>
   <span class="c-note">{{ file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>
   <span class="c-toolbar-right">
-    <a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Back to the builder</a>
-    <a class="c-btn" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Back to the editor</a>
+    <a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Rules</a>
+    <a class="c-btn" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Editor</a>
   </span>
 </div>
 <div class="c-content" data-post-scope>
@@ -40,14 +40,24 @@
       </section>
     </div>
     <div class="c-col c-f5">
-      <section class="c-panel" aria-label="Apply">
-        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply, confirmed</span></div>
+      <section class="c-panel c-panel-form" aria-label="Apply">
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply</span></div>
         <div class="c-panel-body">
-          <form class="c-form" id="apply-form">
+          <form class="c-form" id="apply-form" data-post-scope>
 {% if can_apply %}
-            <p class="c-hint">If nobody confirms within the window, the previous policy comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="apply-about" aria-expanded="false">more</button><span class="c-pop" id="apply-about" popover>The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</span></p>
-            <label class="c-fld"><span>Revert unless confirmed within</span>
-              <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
+            <p class="c-hint">If nobody confirms within the window, the previous policy comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="apply-about" aria-expanded="false">more</button><span class="c-pop" id="apply-about" popover>The candidate becomes the policy now. The confirm window is how long the box waits for a confirmation: if nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</span></p>
+            <label class="c-fld"><span>Confirm window</span>
+              <select name="minutes">{% for w in windows %}<option value="{{ w.minutes }}"{% if w.selected %} selected{% endif %}>{{ w.label }}</option>{% endfor %}</select></label>
+            <label class="c-fld c-fld-wide" id="apply-comment"><span>Comment{% if needs.comment %} <span class="c-word" data-state="warn">required</span>{% else %}<small class="c-fld-q">optional</small>{% endif %}</span>
+              <input type="text" name="comment" maxlength="200" placeholder="what the change is for" autocomplete="off" spellcheck="true"{% if needs.comment %} required aria-required="true"{% endif %}></label>
+{% if needs.reason %}
+            <label class="c-tick" id="apply-override"><input type="checkbox" name="override_tests" value="yes"><span>Override failing tests</span></label>
+            <label class="c-fld c-fld-wide" id="apply-reason"><span>Reason <span class="c-word" data-state="warn">required</span></span>
+              <input type="text" name="reason" maxlength="200" placeholder="why it is applied although the tests fail; kept with the change" autocomplete="off" spellcheck="true"></label>
+{% endif %}
+{% if needs.ack %}
+            <label class="c-tick" id="apply-ack"><input type="checkbox" name="ack" value="yes"><span>I have read the diff</span><button type="button" class="c-info" popovertarget="ack-about" aria-label="About reading the diff" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="ack-about" popover>This box's change rule <code>review</code> is on: a change is applied only by someone who was shown its diff after its last edit and says so here. Edit the candidate again and the diff has to be read again.</span></label>
+{% endif %}
 {% else %}
             <p class="c-hint" data-state="bad" id="why-not">Not applicable: {{ why_not }}.</p>
 {% endif %}
@@ -55,19 +65,19 @@
             <div class="c-form-actions">
               <button type="button" class="c-btn c-btn-solid" id="apply-button" data-post="/policy/apply"{% if not can_apply %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
 {% if stale and may_change %}
-              <button type="button" class="c-btn" data-post="/policy/rebase"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Rebase on the policy as it is now</button>
+              <button type="button" class="c-btn" data-post="/policy/rebase"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Rebase</button>
 {% endif %}
 {% if may_change and candidate.exists %}
-              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard candidate</button>
+              <button type="button" class="c-btn c-btn-danger" data-post="/policy/discard" data-confirm="Discard your candidate?" data-confirm-effect="Your candidate and its edits are deleted. The policy that is loaded and the policy file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard</button>
 {% endif %}
             </div>
             <div class="c-cli-label">The same from the CLI, after editing {{ file }}</div>
-            <div class="c-cli">$ einheit-f reload firewall confirmed 5<br>$ einheit-f confirm firewall</div>
+            <div class="c-cli">$ einheit-f reload firewall confirmed {{ default_minutes }}<br>$ einheit-f confirm firewall</div>
           </form>
         </div>
       </section>
       <section class="c-panel" aria-label="Edits">
-        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Edits in this candidate</span></div>
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Edits</span></div>
         <div class="c-panel-body">
 {% if length(edits) == 0 %}
           <div class="c-empty"><p>None recorded.</p></div>

@@ -61,6 +61,11 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      true},
     {Feature::kConsoleUsers, "console-users", "console accounts",
      "the web console's own accounts", true, true, false},
+    {Feature::kConsoleLan, "console-lan", "console on the LAN",
+     "the web console listens on a management zone's address (a zone "
+     "whose policy admits its port and that no zone leaves through); "
+     "off, it is on loopback only",
+     true, false, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -420,6 +425,15 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
           std::format("system.yaml forwards DNS in zone '{}' "
                       "(`services.dns`)",
                       d.bind.zone)));
+    }
+  }
+  if (off(Feature::kDns)) {
+    for (const auto& h : cfg.dns_hosts) {
+      out.push_back(Contradiction(
+          features, Feature::kDns, h.span,
+          std::format("system.yaml names the host {} "
+                      "(`services.dns_hosts`)",
+                      h.name)));
     }
   }
   if (off(Feature::kNtp)) {

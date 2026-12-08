@@ -4,6 +4,7 @@
 #ifndef INCLUDE_ADAPTERS_FW_UI_ADAPTER_H_
 #define INCLUDE_ADAPTERS_FW_UI_ADAPTER_H_
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -48,11 +49,35 @@ struct FwUiConfig {
   std::string confd_socket = "ipc:///run/f/confd.sock";
   /// The system configuration Network, Interfaces reads and edits.
   std::string system_config = "/etc/f/system.yaml";
+  /// The box's change rules: what an apply must have gone through
+  /// (docs/reference/change-rules.md). Read for every review and
+  /// apply; an admin sets one under Settings, and fd writes the file.
+  std::string change_rules_path = "/etc/f/change-rules.yaml";
+  /// End this process so that its supervisor starts it again: called
+  /// a moment after the console's certificate was replaced, because a
+  /// server reads its certificate once. Unset: nothing restarts, and
+  /// the page says the new certificate is used from the next start.
+  std::function<void()> restart;
+};
+
+/// What became of a first-run setup (FwSetupFirstAccount).
+struct FwSetupOutcome {
+  bool ok = false;
+  /// The code was wrong, as opposed to anything else being refused.
+  bool wrong_code = false;
+  /// Why not, for the setup page.
+  std::string error;
 };
 
 /// Create the f firewall UI adapter.
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter>;
+
+/// The page `user`'s console starts on: their own choice, `/` when
+/// they made none.
+/// @param adapter An adapter NewFwUiAdapter made.
+auto FwStartPage(const ui::ProductUiAdapter& adapter,
+                 const std::string& user) -> std::string;
 
 /// What the login and setup pages may show a caller who has not
 /// logged in: `host`, `version` and `state_text`, one line that is
@@ -60,6 +85,17 @@ auto NewFwUiAdapter(FwUiConfig cfg)
 /// address, no policy, no path.
 /// @param adapter An adapter NewFwUiAdapter made.
 auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> nlohmann::json;
+
+/// Make the box's first console account: hash `password` here, and
+/// hand `f-confd` the setup code, the name and the hash (`ui_setup`).
+/// `f-confd` decides: it holds the code, compares it, writes the
+/// accounts file and forgets the code. This process could do none of
+/// it, and the password itself never leaves it.
+/// @param adapter An adapter NewFwUiAdapter made.
+auto FwSetupFirstAccount(ui::ProductUiAdapter& adapter,
+                         const std::string& code, const std::string& user,
+                         const std::string& password,
+                         const std::string& from) -> FwSetupOutcome;
 
 }  // namespace einheit::adapters::fw
 

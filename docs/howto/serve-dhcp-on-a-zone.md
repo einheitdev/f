@@ -210,7 +210,7 @@ $ einheit-f show leases
 
 ## In the console
 
-Network › DHCP is the same thing in a browser ([dashboard.md](../dashboard.md#dhcp)): the servers with what each hands out, the reservations, and the leases, which refresh by themselves. **Add server** and a row's **Change** open a sheet with the fields of the table above; a lease has **make static**, which opens the reservation sheet with the lease's MAC, address and name filled in. Nothing is written to the box from there: every save is an edit of your candidate of `system.yaml`, and **Review network change** takes it through the check, the apply with a confirm window, and the confirm.
+Network › DHCP is the same thing in a browser ([dashboard.md](../dashboard.md#dhcp)): the servers with what each hands out, the reservations, and the leases, which refresh by themselves. **Add server** and a row's **Change** open a sheet with the fields of the table above; a lease has **make static**, which opens the reservation sheet with the lease's MAC, address and name filled in. Nothing is written to the box from there: every save is an edit of your candidate of `system.yaml`, and **Review** takes it through the check, the apply with a confirm window, and the confirm.
 
 ## Turning it off
 

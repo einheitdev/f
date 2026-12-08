@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -65,6 +66,7 @@
 
 #include "adapters/fw/policy_check.h"
 #include "adapters/fw/views.h"
+#include "f/sysconfig/change_rules.h"
 
 namespace einheit::adapters::fw {
 
@@ -104,6 +106,23 @@ struct ChangeConfig {
   /// change log.
   std::string state_dir = "/var/lib/f/ui";
   std::string fwl = "/usr/bin/fwl";
+  /// The box's change rules (f/sysconfig/change_rules.h), read again
+  /// for every review and every apply.
+  std::string change_rules = ::f::sysconfig::kChangeRulesPath;
+};
+
+/// What an Apply was asked with: the window, and what the box's
+/// change rules may want to hear.
+struct ApplyAsk {
+  /// The confirm window; 0 is the rules' default.
+  int minutes = 0;
+  /// The box under the diff was ticked: whoever applies has read it.
+  bool ack = false;
+  /// What the change is for.
+  std::string comment;
+  /// Apply although the tests fail, and why.
+  bool override_tests = false;
+  std::string reason;
 };
 
 /// The pipeline. Thread-safe.
@@ -166,14 +185,36 @@ class PolicyChanges {
   /// `fwl test` with the candidate and its tests.
   auto Test(const std::string& user) const -> nlohmann::json;
 
+  /// The box's change rules, read now.
+  auto Rules() const -> ::f::sysconfig::ChangeRulesDoc;
+
   /// Everything the review page shows, and whether Apply is offered:
-  /// `{candidate, diff, check, test, can_apply, why_not, pending}`.
+  /// `{candidate, diff, check, test, can_apply, why_not, pending,
+  /// rules: {review, tests, ...}, windows: [{minutes, label,
+  /// selected}], needs: {ack, comment, reason}}`. `needs` is what the
+  /// change rules want said with this apply: `can_apply` is true when
+  /// nothing but those stands in the way.
   auto Review(const Who& who) const -> nlohmann::json;
 
-  /// Apply `who`'s candidate, confirmed, with a window of `minutes`.
+  /// Remember that `who` was shown the diff of their candidate as it
+  /// is now. The change rule `review` asks for this and for the tick
+  /// under the diff; an edit after it makes it void.
+  auto MarkReviewed(const Who& who) -> void;
+
+  /// Whether `who` was shown the diff of the candidate as it is now.
+  auto WasReviewed(const std::string& user) const -> bool;
+
+  /// Apply `who`'s candidate, confirmed.
+  /// @param ask The window, and what the change rules want to hear.
   /// @param baseline What the box measured just before, for the
   ///   change page's "since apply".
   /// @returns The pending change, or why nothing was applied.
+  auto Apply(const Who& who, const ApplyAsk& ask,
+             const nlohmann::json& baseline)
+      -> std::expected<nlohmann::json, std::string>;
+
+  /// The same with nothing said but a window of `minutes`, which has
+  /// to be 1 to 1440.
   auto Apply(const Who& who, int minutes, const nlohmann::json& baseline)
       -> std::expected<nlohmann::json, std::string>;
 
@@ -237,7 +278,6 @@ class PolicyChanges {
   auto SaveChange(const nlohmann::json& change) -> void;
   auto LoadPending() const -> nlohmann::json;
   auto StorePending(const nlohmann::json& pending) -> void;
-  auto RestoreLive(const nlohmann::json& pending) -> bool;
   auto Finish(nlohmann::json pending, const std::string& state,
               const Who& who, const std::string& note) -> nlohmann::json;
   auto Note(const Who& who, const std::string& action,
@@ -245,7 +285,12 @@ class PolicyChanges {
 
   ChangeConfig cfg_;
   ChangeDeps deps_;
+  /// A digest of `user`'s candidate: its text and its tests.
+  auto CandidateDigest(const std::string& user) const -> std::string;
+
   mutable std::mutex mu_;
+  /// By user: the candidate digest whose diff they were last shown.
+  std::map<std::string, std::string> reviewed_;
   std::string source_;
   /// The state directory's lock, held for this object's life.
   int lock_fd_ = -1;

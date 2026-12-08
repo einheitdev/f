@@ -60,6 +60,10 @@ $ einheit-f confirm
 
 Taking a forward away is a change like adding one: it has a window too, and an unconfirmed removal puts the forward back.
 
+## From the console
+
+Policy › Forwards in the web console lists the forwards and adds, changes and removes them in a form ([dashboard.md](../dashboard.md#port-forwards)). It writes the same two rules with the same function, as an edit of your policy candidate: *Review* shows the pair, and applying it has the same confirm window.
+
 ## What it writes, and why it is two rules
 
 Two rules, not one. `dnat` rewrites the destination and **falls through**; `redirect` is what actually emits the frame into the other zone.
@@ -103,6 +107,7 @@ From the office side, connect. From this side, watch the translation appear.
 
 - **IPv4 only.** A v6 frame is never rewritten.
 - **The port range is 1–65535**; anything else is a compile error.
+- **One port to one port.** `dnat to <address>:<port>` names a single target port. A rule can match a range of ports (`pkt.dst_port in 8000..8010`), but every port of it would land on that one target port, so a range cannot be forwarded port for port. `set forward` and the console's form take one port; forward each port you need.
 - **The NAT map is finite and shared.** Both directions of translation live in it. See [recovery.md](../recovery.md#nat-stops-working-for-new-flows).
 - **This punches a hole through the stateful rule above it.** The `dnat`/`redirect` pair sits *before* the conntrack rule, so office-initiated traffic on that port reaches the bench machine whether or not anything asked for it. That is what a port forward is; be deliberate about which port and, where you can, which source:
 

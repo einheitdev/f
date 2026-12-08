@@ -43,8 +43,10 @@ auto RunEngine(const std::string& sock_addr,
                const std::string& bundle_dir,
                const f::DaemonConfig& cfg,
                const std::string& config_path,
-               const std::string& log_level) -> int {
+               const std::string& log_level,
+               const std::string& change_rules) -> int {
   f::Engine engine;
+  engine.change_rules_path = change_rules;
   // Where a runtime log level goes to survive a restart, and what is
   // running now so `show status` reports the level rather than a
   // belief about it.
@@ -191,6 +193,10 @@ int main(int argc, char** argv) {
                              f::kBundleDir));
   // F_LOG_LEVEL: f-cni-config's `log-level` on Kubernetes, which sets
   // the agent's level too. Empty is unset, and the config file's holds.
+  std::string change_rules = f::sysconfig::kChangeRulesPath;
+  app.add_option("--change-rules", change_rules,
+                 "The box's change rules: read for every apply, "
+                 "written by `set change-rule`");
   auto* opt_log = app.add_option("-l,--log-level", log_level,
                                  "Log level")
                       ->envname("F_LOG_LEVEL")
@@ -381,7 +387,7 @@ int main(int argc, char** argv) {
   // the fork, but the pid it records must be the child's.
   f::StampPidLock(lock_fd);
   int rc = RunEngine(socket_addr, pin_path, bundle_dir, cfg,
-                     resolved_config, log_level);
+                     resolved_config, log_level, change_rules);
   f::ReleasePidLock(lock_fd, f::kEnginePidPath);
   return rc;
 }

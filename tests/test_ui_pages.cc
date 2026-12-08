@@ -18,9 +18,15 @@
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/leases_page.h"
+#include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
+#include "adapters/fw/policy_forwards.h"
 #include "adapters/fw/policy_zones.h"
+#include "adapters/fw/prefs.h"
+#include "adapters/fw/services_page.h"
+#include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
@@ -304,6 +310,32 @@ TEST(PolicyPage, AnUnguardedRuleSaysSoRatherThanShowingABlank) {
   EXPECT_NE(html.find("stops here"), std::string::npos);
 }
 
+TEST(PolicyPage, ARejectIsDrawnAsOneInARuleAndAsTheDefault) {
+  auto html = RenderFragment(
+      "fw/policy_rules",
+      json{{"rules",
+            PolicyRulesView(Ok(RulesBody(
+                "edge", "listed",
+                json::array({Rule("reject", "pkt.dst_port == 23", true)}),
+                json{{"action", "reject"}, {"line", 9},
+                     {"stated", true}})))}});
+  EXPECT_NE(html.find("<tr class=\"c-act-bar\" data-act=\"reject\">"),
+            std::string::npos);
+  EXPECT_NE(html.find("c-default-line\" data-act=\"reject\">"),
+            std::string::npos);
+  EXPECT_NE(html.find("default reject"), std::string::npos);
+  // Every other default keeps the default's edge.
+  auto drop = RenderFragment(
+      "fw/policy_rules",
+      json{{"rules",
+            PolicyRulesView(Ok(RulesBody(
+                "edge", "listed", json::array({Rule("drop", "", true)}),
+                json{{"action", "drop"}, {"line", 9},
+                     {"stated", true}})))}});
+  EXPECT_NE(drop.find("c-default-line\" data-act=\"default\">"),
+            std::string::npos);
+}
+
 TEST(PolicyPage, AnUnstatedDefaultNamesTheFallThrough) {
   auto html = RenderFragment(
       "fw/policy_rules",
@@ -383,7 +415,7 @@ TEST(ConsoleLayout, TheShellRendersAroundAnyPage) {
   for (const char* want :
        {"data-nav=\"Overview\"", "data-nav=\"Traffic \u203a Drops\"",
         "data-nav=\"Policy \u203a Rules\"", "data-nav=\"Network\"",
-        "data-nav=\"System\"", "fw-edge-01", "fd connected",
+        "data-nav=\"Settings\"", "fw-edge-01", "fd connected",
         "armed 3/3 ports", "policy rules.fw f6bab8f in sync",
         "f 0.15.1", "in memory", "/brand/lockup-dark.svg",
         "/brand/lockup-light.svg", "action=\"/logout\"",
@@ -605,9 +637,14 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
       "dst": "146.75.122.132", "src_port": 47670, "dst_port": 80,
       "state": "established", "delivered": true, "packets": 402,
       "last_seen_ns": 5000000000}])");
+  // What the route adds: whether the caller is an admin.
+  const auto as = [](json data, bool admin) {
+    data["may_admin"] = admin;
+    return data;
+  };
   const auto page = RenderWith(
       eng, "fw/connections",
-      c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL));
+      as(c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL), false));
   for (const char* want :
        {"data-poll=\"/traffic/connections/rows\"", "data-keys",
         "172.17.0.3:47670", "146.75.122.132:80", ">established<",
@@ -616,9 +653,15 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
         "data-raw=\"{&quot;delivered&quot;:true"}) {
     EXPECT_TRUE(Has(page, want)) << want;
   }
+  // The fixture's fd is from before the kinds: a dash, no sheet, and
+  // nothing that claims a fill level.
+  EXPECT_TRUE(Has(page, "<td>\u2013</td>"));
+  EXPECT_FALSE(Has(page, "ct-settings-sheet"));
+  EXPECT_FALSE(Has(page, "table:"));
   const auto down = RenderWith(
       eng, "fw/connections_rows",
-      c.Connections(fixture::Down("fd is not answering"), {}, 0));
+      as(c.Connections(fixture::Down("fd is not answering"), {}, 0),
+         false));
   EXPECT_TRUE(Has(down, "data-empty=\"down\""));
   EXPECT_FALSE(Has(down, "<table"));
 
@@ -629,14 +672,270 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
   EXPECT_TRUE(Has(nat, "data-poll=\"/traffic/nat/rows\""));
 }
 
-TEST(SystemPage, Renders) {
+// A box whose fd knows the kinds of flow: its status and one flow.
+auto KindsConsole(Console* c, int pressure_scale, int entries) -> void {
+  c->Ingest(fixture::FirstTick(kT0));
+  auto in = fixture::Tick(kT0 + 1);
+  in.status["conntrack"] = json::parse(R"({
+    "enabled": true, "timeout_s": 86400,
+    "timeouts": {"tcp_established": 86400, "tcp_opening": 60,
+                 "tcp_closing": 300, "tcp_closed": 10, "udp": 60,
+                 "udp_stream": 300, "icmp": 30, "other": 600},
+    "marks": true, "capacity": 65536, "capacity6": 0,
+    "gc_interval_s": 10, "entries6": 0})");
+  in.status["conntrack"]["pressure_scale"] = pressure_scale;
+  in.status["conntrack"]["entries"] = entries;
+  c->Ingest(std::move(in));
+}
+
+auto KindsFlows() -> json {
+  return json::parse(R"([{"proto": "tcp", "src": "10.9.0.2",
+      "dst": "203.0.113.10", "src_port": 40000, "dst_port": 22,
+      "state": "established", "kind": "tcp_established", "idle_s": 75,
+      "timeout_s": 86400, "delivered": true, "packets": 402,
+      "last_seen_ns": 5000000000},
+     {"proto": "udp", "src": "10.9.0.3", "dst": "9.9.9.9",
+      "src_port": 5353, "dst_port": 53, "state": "established",
+      "kind": "udp_stream", "idle_s": 2, "timeout_s": 300,
+      "delivered": true, "packets": 2, "last_seen_ns": 5500000000}])");
+}
+
+TEST(ConnectionsPage, AFlowSaysItsKindItsIdleTimeAndItsTimeout) {
   const auto eng = ConsoleEngine();
   Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  for (const char* want :
+       {">Kind</th>", ">Idle</th>", ">Timeout</th>",
+        "<td>tcp-established</td>", "<td>udp-stream</td>",
+        "<td class=\"c-right\">1m 15s</td><td class=\"c-right\">1d</td>",
+        "<td class=\"c-right\">2s</td><td class=\"c-right\">5m</td>",
+        // How full the table is, beside what is listed.
+        "2 tracked \u00b7 table: 2 of 65,536 flows (under 0.01%)",
+        "id=\"ct-foot\" data-fill=\"good\"",
+        // An admin forgets one flow from its row, after being told
+        // that it is immediate, and all of them behind a typed word.
+        "data-forget-flow data-post=\"/traffic/conntrack/forget\"",
+        "data-body=\"{&quot;dst&quot;:&quot;203.0.113.10&quot;,"
+        "&quot;dst_port&quot;:22,&quot;proto&quot;:&quot;tcp&quot;,"
+        "&quot;src&quot;:&quot;10.9.0.2&quot;,&quot;src_port&quot;:40000}\"",
+        "data-confirm-kind=\"immediate\"",
+        "id=\"ct-forget-all\" data-forget-all data-word=\"forget all\"",
+        // And sets the eight timeouts in a sheet.
+        "<dialog class=\"c-sheet\" id=\"ct-settings-sheet\"",
+        "data-sheet-open=\"ct-settings-sheet\"",
+        "name=\"tcp_established\" value=\"86400\"",
+        "name=\"tcp_closed\" value=\"10\"", "name=\"other\" value=\"600\"",
+        "id=\"ct-settings-save\" data-post=\"/traffic/conntrack/set\"",
+        "einheit-f set conntrack tcp-established 86400",
+        "swept every 10s."}) {
+    EXPECT_TRUE(Has(page, want)) << want;
+  }
+  EXPECT_FALSE(Has(page, "id=\"ct-pressure\""));
+  std::size_t fields = 0;
+  for (auto at = page.find("<label class=\"c-fld\" data-kind=");
+       at != std::string::npos;
+       at = page.find("<label class=\"c-fld\" data-kind=", at + 1)) {
+    ++fields;
+  }
+  EXPECT_EQ(fields, 8U);
+}
+
+TEST(ConnectionsPage, AnyoneButAnAdminReadsTheTimeoutsAndChangesNothing) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = false;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  // The values are there to read.
+  EXPECT_TRUE(Has(page, "<dt>tcp-established</dt><dd>1d"));
+  EXPECT_TRUE(Has(page, "<td>tcp-established</td>"));
+  EXPECT_TRUE(Has(page, "An admin sets them."));
+  for (const char* gone :
+       {"data-post=\"/traffic/conntrack/forget\"", "data-forget-all",
+        "data-post=\"/traffic/conntrack/set\"", "name=\"tcp_established\"",
+        ">Forget</span>"}) {
+    EXPECT_FALSE(Has(page, gone)) << gone;
+  }
+}
+
+TEST(ConnectionsPage, ATableUnderPressureSaysSoOverTheList) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 500, 52429);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto rows = RenderWith(eng, "fw/connections_rows", data);
+  EXPECT_TRUE(Has(rows, "id=\"ct-pressure\" data-state=\"warn\""));
+  EXPECT_TRUE(Has(rows, "every idle timeout is at 50%"));
+  EXPECT_TRUE(Has(rows, "data-fill=\"warn\""));
+  const auto page = RenderWith(eng, "fw/connections", data);
+  // The sheet says what is set and what applies now.
+  EXPECT_TRUE(Has(page, "tcp-established <span class=\"c-word\" "
+                        "data-state=\"warn\">now 12h</span>"));
+  Console full(ConsoleConfig{});
+  KindsConsole(&full, 333, 65536);
+  auto full_data = full.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  full_data["may_admin"] = false;
+  const auto full_rows =
+      RenderWith(eng, "fw/connections_rows", full_data);
+  EXPECT_TRUE(Has(full_rows, "id=\"ct-pressure\" data-state=\"bad\""));
+  EXPECT_TRUE(Has(full_rows, "The table is full"));
+}
+
+// What the Settings page is given: the System page's three panels, a
+// user's preferences and the box's change rules.
+auto SettingsPage(const std::string& role, const std::string& rules_text,
+                  bool policy = true, bool system = true) -> json {
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
   Sample(&c);
-  const auto html = RenderWith(eng, "fw/system", c.System("karl", "admin"));
+  auto data = c.System("karl", role);
+  SettingsInput in;
+  in.starts = {{"/", "Overview"}, {"/policy/rules", "Policy, Rules"}};
+  in.prefs.theme = "light";
+  in.prefs.editor_vim = true;
+  in.prefs.start = "/policy/rules";
+  in.rules = f::sysconfig::ParseChangeRules(
+      rules_text, rules_text.empty() ? "" : "/etc/f/change-rules.yaml");
+  if (rules_text.empty()) in.rules.source.clear();
+  in.role = role;
+  in.policy_changes = policy;
+  in.system_changes = system;
+  const auto view = SettingsView(in);
+  data["groups"] = view["groups"];
+  data["rules"] = view["rules"];
+  data["user"] = "karl";
+  data["role"] = role;
+  return data;
+}
+
+TEST(SettingsPage, KeepsWhatTheSystemPageShowed) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/settings", SettingsPage("admin", ""));
   EXPECT_TRUE(Has(html, "0.15.1 (c43eb3f6989d, Release)"));
   EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
   EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
+  // In three sections, each under its own heading.
+  for (const char* want :
+       {"id=\"my-preferences\"", "id=\"change-rules\"",
+        "id=\"this-box\"", ">Settings</span>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(SettingsPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/settings", SettingsPage("viewer", ""));
+  for (const char* want :
+       {// A choice of one, with the chosen option pressed.
+        "data-choice=\"theme\" data-pref=\"theme\" "
+        "data-chosen=\"light\"",
+        "data-value=\"light\" aria-pressed=\"true\">Light<",
+        "data-value=\"dark\" aria-pressed=\"false\">Dark<",
+        "data-value=\"system\" aria-pressed=\"false\">System<",
+        "data-pref=\"density\"", "data-pref=\"time_style\"",
+        "data-pref=\"time_zone\"", "data-pref=\"editor_theme\"",
+        "data-pref=\"editor_wrap\"", "data-pref=\"editor_tab\"",
+        // Vim keys are on for this user.
+        "data-pref=\"editor_vim\" data-chosen=\"on\"",
+        // The start page is one of the pages this user can open.
+        "<option value=\"/policy/rules\" selected>Policy, Rules</option>",
+        // A number with its range and unit.
+        "data-pref=\"editor_font\" min=\"11\" max=\"22\"",
+        ">px<",
+        // The long of it is behind an i, not on the page.
+        "popovertarget=\"about-theme\"", "id=\"about-editor_vim\"",
+        // Each control has somewhere to say that it was saved.
+        "data-set-state"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(SettingsPage, AnAdminSetsTheChangeRulesAndTheOthersReadThem) {
+  const auto eng = ConsoleEngine();
+  const auto text =
+      "review: on\ntests: must-pass\nconfirm-default: 10\n";
+  const auto admin =
+      RenderWith(eng, "fw/settings", SettingsPage("admin", text));
+  for (const char* want :
+       {"data-rule=\"review\" data-chosen=\"on\"",
+        "data-rule=\"tests\" data-chosen=\"must-pass\"",
+        "data-value=\"must-pass\" aria-pressed=\"true\">Must pass<",
+        "data-value=\"override-reason\" aria-pressed=\"false\"",
+        "data-rule=\"confirm-default\" data-was=\"10\"",
+        "data-rule=\"confirm-min\"", "data-rule=\"confirm-max\"",
+        "data-rule=\"confirm-required\"", "data-rule=\"comment\"",
+        // A rule that is not at its default says so.
+        "data-setting=\"review\" data-default=\"off\" "
+        "data-changed=\"true\"",
+        "data-setting=\"comment\" data-default=\"off\" "
+        "data-changed=\"false\"",
+        "class=\"c-word c-set-changed\"",
+        // Where they are kept and how the CLI sets them, behind the i.
+        "einheit-f set change-rule", "/etc/f/change-rules.yaml",
+        ">admin</span>"}) {
+    EXPECT_TRUE(Has(admin, want)) << want;
+  }
+  EXPECT_FALSE(Has(admin, "data-rule-value"));
+
+  for (const char* role : {"operator", "viewer"}) {
+    const auto html =
+        RenderWith(eng, "fw/settings", SettingsPage(role, text));
+    // Their values, and no control that would be refused.
+    EXPECT_FALSE(Has(html, "data-rule=\"")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"review\">On<")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"tests\">Must pass<")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"confirm-default\">10 min<"))
+        << role;
+    EXPECT_TRUE(Has(html, "an admin sets these")) << role;
+    EXPECT_TRUE(Has(html, ">read only</span>")) << role;
+    // Their own preferences are still theirs to set.
+    EXPECT_TRUE(Has(html, "data-pref=\"theme\"")) << role;
+  }
+}
+
+TEST(SettingsPage, ARuleAboutWhatThisBoxDoesNotDoIsNotThere) {
+  const auto eng = ConsoleEngine();
+  // The policy is not edited from this box: no tests rule, no editor
+  // preferences; the rules that bind the system configuration stay.
+  const auto no_policy = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "", false, true));
+  EXPECT_FALSE(Has(no_policy, "data-rule=\"tests\""));
+  EXPECT_FALSE(Has(no_policy, "data-pref=\"editor_vim\""));
+  EXPECT_FALSE(Has(no_policy, "id=\"prefs-editor\""));
+  EXPECT_TRUE(Has(no_policy, "data-rule=\"confirm-required\""));
+  EXPECT_TRUE(Has(no_policy, "data-pref=\"theme\""));
+  // Nothing is changed from this box at all: no rules section.
+  const auto nothing = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "", false, false));
+  EXPECT_FALSE(Has(nothing, "id=\"change-rules\""));
+  EXPECT_FALSE(Has(nothing, "data-rule=\""));
+  EXPECT_TRUE(Has(nothing, "id=\"my-preferences\""));
+  EXPECT_TRUE(Has(nothing, "id=\"this-box\""));
+}
+
+TEST(SettingsPage, ARulesFileInErrorIsSaidOnThePage) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "review: maybe\n"));
+  EXPECT_TRUE(Has(html, "id=\"rules-error\""));
+  EXPECT_TRUE(Has(html, "neither on nor off"));
+  EXPECT_TRUE(Has(html, "no change is applied until the file is fixed"));
+}
+
+TEST(SettingsPage, NoCopyCarriesAnEmDash) {
+  const auto eng = ConsoleEngine();
+  for (const char* role : {"admin", "viewer"}) {
+    const auto html = RenderWith(
+        eng, "fw/settings", SettingsPage(role, "review: on\n"));
+    EXPECT_FALSE(Has(html, "\u2014")) << role;
+    EXPECT_FALSE(Has(html, "&mdash;")) << role;
+  }
 }
 
 // -- The policy pages ----------------------------------------------------
@@ -731,6 +1030,9 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
         // The action is a word with the row's edge, never a pill.
         "data-act=\"allow\"", "<span class=\"c-act\">allow</span>",
         "data-act=\"default\"", "data-move=\"up\"", "data-edit",
+        // The form offers the four actions the builder writes.
+        "<option value=\"drop\">drop</option><option value=\"reject\">"
+        "reject</option><option value=\"count\">count</option>",
         "id=\"rule-preview\"", "candidate: 2 edits, not applied",
         "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
         // A row the form holds carries its values; one it does not is
@@ -762,7 +1064,7 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   EXPECT_TRUE(Has(html, "id=\"rules-live\" aria-live=\"assertive\""));
   // What the zone does not observe yet can be turned on, as an edit of
   // the candidate.
-  EXPECT_TRUE(Has(html, "Turn on drop events for this zone"));
+  EXPECT_TRUE(Has(html, "Enable drop events"));
   EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
               Has(html, "\"what\": \"drop_events\""));
   EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
@@ -784,7 +1086,7 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_FALSE(Has(html, "data-grip"));
   // He is told what the zone observes and offered no way to change it.
   EXPECT_TRUE(Has(html, "data-observing=\"drop_events\">off<"));
-  EXPECT_FALSE(Has(html, "Turn on drop events"));
+  EXPECT_FALSE(Has(html, "Enable drop events"));
 }
 
 // The Tables page as the route assembles it (TablesData).
@@ -908,7 +1210,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   // Only in the candidate: review and apply, on the row and in the
   // panel.
   auto data = TablesPage(true, false);
-  data["tables"][1]["action"] = "Review and apply";
+  data["tables"][1]["action"] = "Review";
   data["tables"][1]["action_href"] = "/policy/review";
   data["sel"]["can_write"] = false;
   data["sel"]["can_reload"] = false;
@@ -919,7 +1221,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   const auto fresh = RenderWith(eng, "fw/tables", data);
   EXPECT_TRUE(Has(fresh, "data-table-action href=\"/policy/review\""));
   EXPECT_TRUE(Has(fresh, "id=\"entries-step\" href=\"/policy/review\""));
-  EXPECT_TRUE(Has(fresh, "Review and apply</a>"));
+  EXPECT_TRUE(Has(fresh, "Review</a>"));
   EXPECT_TRUE(Has(fresh, "not on the box yet"));
   EXPECT_FALSE(Has(fresh, "id=\"entry-one\""));
 
@@ -931,11 +1233,494 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   data["sel"]["writable_body"] = R"({"op":"replace","writable":"true"})";
   const auto fed = RenderWith(eng, "fw/tables", data);
   EXPECT_TRUE(Has(fed, "data-post=\"/policy/tables/declare\""));
-  EXPECT_TRUE(Has(fed, "Make it writable</button>"));
+  EXPECT_TRUE(Has(fed, "Make writable</button>"));
   EXPECT_TRUE(Has(fed, "&quot;writable&quot;:&quot;true&quot;"));
   EXPECT_TRUE(Has(fed, "data-confirm=\"Make blocked writable?\""));
   // It can still be re-read from its file.
   EXPECT_TRUE(Has(fed, "data-entries=\"reload\""));
+}
+
+// Policy, Forwards as the route assembles it (ForwardsData): a loaded
+// policy with one forward, and a candidate that adds one and holds a
+// dnat the form cannot.
+auto ForwardsPage(bool may_change) -> json {
+  const std::string base =
+      "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\n"
+      "allow if conntrack(pkt).state in [established, related]\n"
+      "default drop\n\n@xdp(lan)\nmasquerade\nredirect to wan\n";
+  f::policy::ForwardSpec web;
+  web.proto = "tcp";
+  web.port = 80;
+  web.target_ip = "10.10.0.20";
+  web.target_port = 8080;
+  web.inside_zone = "lan";
+  const auto loaded = f::policy::AddForward(base, "wan", web)->document;
+  f::policy::ForwardSpec sip = web;
+  sip.proto = "udp";
+  sip.port = 5060;
+  sip.target_port = 5060;
+  sip.from = "203.0.113.0/24";
+  auto cand = f::policy::AddForward(loaded, "wan", sip)->document;
+  cand.insert(cand.find("allow if conntrack"),
+              "dnat to 10.10.0.30:25 if pkt.proto == tcp and "
+              "pkt.dst_port in [25, 587]\n");
+  auto data = PolicyCommon(may_change, true);
+  data.update(ForwardsView(cand, loaded));
+  data["inside"] = json::array(
+      {{{"zone", "lan"}, {"address", "10.10.0.1/24"}}});
+  data["view"] = "forwards";
+  return data;
+}
+
+TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(true));
+  for (const char* want :
+       {"<span class=\"c-title\">Forwards</span>",
+        "<span>3 in your candidate</span>",
+        // The candidate, and the way on, as on every policy page.
+        "candidate: 2 edits, not applied", "href=\"/policy/review\"",
+        // One body of rows per zone the forwards arrive on.
+        "<tbody data-zone=\"wan\">",
+        "data-forward-row=\"wan udp/5060\"",
+        "data-forward-row=\"wan tcp/80\"",
+        ">10.10.0.20:8080</td>", ">203.0.113.0/24</td>",
+        "<span class=\"c-muted\">anyone</span>",
+        // What the candidate adds is marked on its row.
+        "title=\"Your candidate adds this forward\">candidate</span>",
+        // A row is changed in the sheet and removed with a dialog that
+        // says it is the candidate that changes.
+        "data-forward data-form=\"{&quot;from&quot;:&quot;&quot;,"
+        "&quot;port&quot;:80,",
+        "data-post=\"/policy/forwards/edit\" data-body=\"{&quot;op&quot;: "
+        "&quot;remove&quot;, &quot;zone&quot;: &quot;wan&quot;, "
+        "&quot;proto&quot;: &quot;tcp&quot;, &quot;port&quot;: 80}\"",
+        "data-confirm-ok=\"Remove\"",
+        "id=\"forward-new\" data-forward data-form=\"{&quot;new&quot;: "
+        "true}\"",
+        "<dialog class=\"c-sheet\" id=\"forward-sheet\"",
+        "name=\"zone\"><option value=\"wan\">wan</option>"
+        "<option value=\"lan\">lan</option>",
+        "name=\"proto\"><option value=\"tcp\">tcp</option>"
+        "<option value=\"udp\">udp</option>",
+        "name=\"port\"", "name=\"target\"", "name=\"target_port\"",
+        "name=\"from\"",
+        "id=\"forward-save\" data-post=\"/policy/forwards/edit\"",
+        // Where a target can live is said, not asked.
+        "A target is in lan (10.10.0.1/24).",
+        // A dnat the form cannot hold is shown as what it is, with why
+        // and the way to the editor, and no button that rewrites it.
+        "<code data-fwl>dnat to 10.10.0.30:25 if pkt.proto == tcp and "
+        "pkt.dst_port in [25, 587]</code>",
+        "Not a forward this page changes: its guard is more than a "
+        "protocol, a port and a source.",
+        "href=\"/policy/editor?line=", "FWL cannot forward a range",
+        "einheit-f set forward wan tcp 80 10.10.0.20:8080"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "id=\"forwards-empty\""));
+  EXPECT_FALSE(Has(html, "\u2014"));
+}
+
+TEST(ForwardsPage, AViewerReadsTheListAndIsOfferedNoChange) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(false));
+  EXPECT_TRUE(Has(html, "data-forward-row=\"wan tcp/80\""));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  for (const char* gone :
+       {"id=\"forward-sheet\"", "id=\"forward-new\"", "data-post=",
+        "data-forward-remove", "data-form=", "Change or remove"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+}
+
+TEST(ForwardsPage, APolicyWithNoneSaysSoAndOneZoneSaysWhyNoneCanBe) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data.update(ForwardsView(
+      "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\ndefault drop\n"
+      "\n@xdp(lan)\ndefault drop\n",
+      ""));
+  data["inside"] = json::array();
+  data["view"] = "forwards";
+  const auto none = RenderWith(eng, "fw/forwards", data);
+  EXPECT_TRUE(Has(none, "id=\"forwards-empty\""));
+  EXPECT_TRUE(Has(none, "No port forward"));
+  EXPECT_TRUE(Has(none, "id=\"forward-new\""));
+  EXPECT_TRUE(Has(none, "has a static address in no zone"));
+  auto one = PolicyCommon(true, false);
+  one.update(ForwardsView("@xdp(eth0)\ndefault drop\n", ""));
+  one["inside"] = json::array();
+  one["view"] = "forwards";
+  const auto single = RenderWith(eng, "fw/forwards", one);
+  EXPECT_TRUE(Has(single, "A forward needs two zones with rules"));
+  EXPECT_FALSE(Has(single, "id=\"forward-new\""));
+}
+
+// What the route adds to a page of the system configuration
+// (SystemPageCommon).
+auto SystemPage(json data, bool may_change) -> json {
+  data["may_system"] = may_change;
+  data["system_why"] =
+      may_change ? "" : "Your role (viewer) may look and may not change "
+                        "anything.";
+  data["sys_candidate"] = {{"exists", may_change}, {"dirty", may_change}};
+  data["net_pending"] = false;
+  data["confd_up"] = true;
+  data["confd_error"] = "";
+  data["system_file"] = "system.yaml";
+  return data;
+}
+
+constexpr const char* kServicesLive =
+    "addressing: f\n"
+    "zones:\n  wan:\n    ipv6: off\n  lan:\n    ipv6: off\n"
+    "interfaces:\n"
+    "  wan0:\n    mac: \"02:00:00:00:00:10\"\n    address: 192.0.2.2/24\n"
+    "    gateway: 192.0.2.1\n    zone: wan\n"
+    "  lan0:\n    mac: \"02:00:00:00:00:11\"\n    address: 10.9.0.1/24\n"
+    "    zone: lan\n"
+    "services:\n"
+    "  dns:\n    - zone: lan\n      upstream: [9.9.9.9]\n"
+    "  ntp:\n    - zone: lan\n      upstream: [pool.ntp.org]\n"
+    "      serve: true\n"
+    "routes:\n  - to: 10.20.0.0/16\n    via: 10.9.0.254\n"
+    "logging:\n  remote:\n    - host: 192.0.2.5\n";
+
+// The candidate: one more of each.
+auto ServicesCandidate() -> std::string {
+  std::string doc = kServicesLive;
+  for (const json& op : std::vector<json>{
+           {{"op", "dns_host"}, {"name", "nas.lab.example"},
+            {"address", "10.9.0.7"}},
+           {{"op", "route"}, {"to", "10.30.0.0/16"},
+            {"via", "10.9.0.253"}},
+           {{"op", "log_remote"}, {"host", "logs.example.net"},
+            {"port", "6514"}, {"protocol", "tcp"}}}) {
+    const auto edit = EditSystem(doc, op, {});
+    EXPECT_TRUE(edit.has_value()) << op.dump();
+    if (edit) doc = edit->document;
+  }
+  return doc;
+}
+
+// No control that changes anything: what a viewer's page must lack.
+auto ExpectReadOnly(const std::string& html, const char* page) -> void {
+  for (const char* gone :
+       {"data-post=", "<dialog", "data-sheet-fill", "data-form=",
+        "data-log-test", "<input"}) {
+    EXPECT_FALSE(Has(html, gone)) << page << ": " << gone;
+  }
+  EXPECT_TRUE(Has(html, "data-readonly")) << page;
+}
+
+TEST(DnsPageHtml, ForwardersHostRecordsAndASheetForEach) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(ServicesCandidate(), kServicesLive), true));
+  for (const char* want :
+       {"<span class=\"c-title\">DNS</span>",
+        "1 forwarder &#183; 1 host record",
+        "<tr data-forwarder=\"lan\">", "<td>10.9.0.1</td>", "9.9.9.9",
+        "data-sheet-fill=\"dns-forwarder-sheet\"",
+        "id=\"dns-forwarder-new\"",
+        // The zones still free are the ones a new forwarder is offered.
+        "<select name=\"zone\" data-key-field><option value=\"wan\">wan"
+        "</option></select>",
+        "data-body=\"{&quot;op&quot;: &quot;dns&quot;}\"",
+        "data-body=\"{&quot;op&quot;: &quot;dns_off&quot;}\"",
+        // A host record the candidate adds, changed and removed.
+        "<tr data-host=\"nas.lab.example 10.9.0.7\">",
+        "title=\"Your candidate adds this\">candidate</span>",
+        "&quot;op&quot;: &quot;dns_host_off&quot;, &quot;name&quot;: "
+        "&quot;nas.lab.example&quot;",
+        "data-body=\"{&quot;op&quot;: &quot;dns_host&quot;}\"",
+        "einheit-f set dns host nas.lab.example 10.9.0.7",
+        "href=\"/network/review\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "\u2014"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/dns",
+                 SystemPage(DnsPageView(kServicesLive, kServicesLive),
+                            false)),
+      "dns");
+  // No forwarder, and names kept: both said.
+  const auto idle = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(
+                     "zones:\n  lan:\nservices:\n  dns_hosts:\n"
+                     "    - name: nas\n      address: 10.9.0.7\n",
+                     ""),
+                 true));
+  EXPECT_TRUE(Has(idle, "No forwarder"));
+  EXPECT_TRUE(Has(idle, "id=\"dns-idle\""));
+}
+
+TEST(NtpPageHtml, TheServiceAndTheClockApart) {
+  const auto eng = ConsoleEngine();
+  f::sysconfig::TimeStatus clock;
+  clock.trust = f::sysconfig::TimeTrust::kSynchronised;
+  clock.max_error_us = 12000;
+  clock.wall_seconds = 1796731391;
+  clock.detail = "the kernel reports the clock is disciplined";
+  const auto data =
+      SystemPage(NtpPageView(kServicesLive, kServicesLive, clock), true);
+  const auto html = RenderWith(eng, "fw/ntp", data);
+  for (const char* want :
+       {"<tr data-ntp=\"lan\">", "pool.ntp.org", "yes, on 10.9.0.1",
+        "data-sheet-fill=\"ntp-sheet\"",
+        "<input type=\"checkbox\" name=\"serve\" value=\"true\">",
+        "data-body=\"{&quot;op&quot;: &quot;ntp&quot;}\"",
+        "data-body=\"{&quot;op&quot;: &quot;ntp_off&quot;}\"",
+        // The clock is read again by itself and is never a form.
+        "id=\"ntp-clock\" data-poll=\"/network/ntp/clock\"",
+        "data-trust=\"synchronised\"",
+        "<span class=\"c-word\" data-state=\"good\">synchronised</span> "
+        "within 12 ms",
+        "<time data-ts=\"1796731391\"", "einheit-f show time"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  f::sysconfig::TimeStatus none;
+  none.trust = f::sysconfig::TimeTrust::kNoTimeSource;
+  const auto bad = RenderWith(
+      eng, "fw/ntp",
+      SystemPage(NtpPageView("zones:\n  lan:\n", "", none), false));
+  EXPECT_TRUE(Has(bad, "data-state=\"bad\">no time source</span>"));
+  EXPECT_TRUE(Has(bad, "No time source"));
+  EXPECT_TRUE(Has(bad, "id=\"ntp-banner\""));
+  ExpectReadOnly(bad, "ntp");
+  // The fragment the page polls is the clock and nothing of the form.
+  const auto part = RenderWith(eng, "fw/ntp_clock", data);
+  EXPECT_TRUE(Has(part, "id=\"ntp-clock-facts\""));
+  EXPECT_FALSE(Has(part, "<dialog"));
+}
+
+TEST(RoutesPageHtml, StaticRoutesGatewaysAndTheKernelsTable) {
+  const auto eng = ConsoleEngine();
+  const json kernel = json::array(
+      {{{"to", "0.0.0.0/0"}, {"via", "192.0.2.1"}, {"dev", "wan0"},
+        {"metric", 0}, {"family", 4}, {"up", true}},
+       {{"to", "10.9.0.0/24"}, {"via", ""}, {"dev", "lan0"},
+        {"metric", 0}, {"family", 4}, {"up", true}}});
+  const auto data = SystemPage(
+      RoutesPageView(ServicesCandidate(), kServicesLive, kernel, true),
+      true);
+  const auto html = RenderWith(eng, "fw/routes", data);
+  for (const char* want :
+       {"2 static &#183; 2 in the kernel",
+        "<tr data-route=\"10.20.0.0/16\">",
+        "<tr data-route=\"10.30.0.0/16\">", ">worked out</span>",
+        "&quot;op&quot;: &quot;route_off&quot;, &quot;to&quot;: "
+        "&quot;10.30.0.0/16&quot;",
+        // A gateway is a route too, and is changed on its port.
+        "<tr data-gateway=\"wan0\">",
+        "href=\"/network/interfaces?iface=wan0\"",
+        "data-body=\"{&quot;op&quot;: &quot;route&quot;}\"",
+        "<option value=\"\">work it out</option><option value=\"wan0\">",
+        // The kernel's table: read again by itself, with no control.
+        "id=\"routes-kernel\" data-poll=\"/network/routes/kernel\"",
+        "<tr data-kernel-route=\"0.0.0.0/0\">",
+        "<span class=\"c-muted\">on the link</span>",
+        "einheit-f set route 10.20.0.0/16 via 10.9.0.254"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  const auto part = RenderWith(eng, "fw/routes_kernel", data);
+  EXPECT_FALSE(Has(part, "data-post"));
+  EXPECT_FALSE(Has(part, "<button"));
+  // A table that could not be read is not an empty table.
+  const auto unread = RenderWith(
+      eng, "fw/routes_kernel",
+      SystemPage(RoutesPageView(kServicesLive, kServicesLive,
+                                json::array(), false),
+                 true));
+  EXPECT_TRUE(Has(unread, "id=\"routes-kernel-unread\""));
+  EXPECT_FALSE(Has(unread, "No routes"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/routes",
+                 SystemPage(RoutesPageView(kServicesLive, kServicesLive,
+                                           kernel, true),
+                            false)),
+      "routes");
+}
+
+TEST(LoggingPageHtml, CollectorsATestForWhatIsAppliedAndASheet) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView(ServicesCandidate(), kServicesLive),
+                 true));
+  for (const char* want :
+       {"2 collectors", "<tr data-log-target=\"192.0.2.5\">",
+        "data-state=\"good\">copied to</span>",
+        "<tr data-log-target=\"logs.example.net\">",
+        "<span class=\"c-muted\">once applied</span>",
+        "id=\"log-test\" data-log-test", "id=\"log-test-result\"",
+        "data-body=\"{&quot;op&quot;: &quot;log_remote&quot;}\"",
+        "&quot;op&quot;: &quot;log_remote_off&quot;, &quot;host&quot;: "
+        "&quot;192.0.2.5&quot;",
+        "<option value=\"udp\">udp</option><option value=\"tcp\">tcp"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing applied: nothing to test, and the page says what that means.
+  const auto none = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView("zones:\n  lan:\n", ""), true));
+  EXPECT_TRUE(Has(none, "No collector"));
+  EXPECT_FALSE(Has(none, "data-log-test"));
+  ExpectReadOnly(
+      RenderWith(eng, "fw/logging",
+                 SystemPage(LoggingPageView(kServicesLive, kServicesLive),
+                            false)),
+      "logging");
+}
+
+// Settings, Backup as the route assembles it (BackupData).
+auto BackupPage(const std::string& role) -> json {
+  json data = {{"role", role},
+               {"may_download", role != "viewer"},
+               {"may_restore", role == "admin"},
+               {"most_bytes", kBackupMostBytes},
+               {"most_words", "1 MiB"},
+               {"policy_file", "rules.fw"},
+               {"fd_file", "/etc/f/fd.yaml"}};
+  data = SystemPage(std::move(data), role != "viewer");
+  data["candidate"] = {{"exists", false}, {"dirty", false}};
+  data["sys_candidate"] = {{"exists", false}, {"dirty", false}};
+  return data;
+}
+
+TEST(BackupPageHtml, AnAdminTakesOneAndPutsOneBackIntoCandidates) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/backup", BackupPage("admin"));
+  for (const char* want :
+       {"id=\"backup-download\" href=\"/settings/backup/download\" "
+        "download",
+        "id=\"restore-file\"", "id=\"restore-stage\" disabled",
+        // The file is chosen with the console's own control.
+        "class=\"c-file\" data-file", "data-file-choose",
+        "</svg>Choose file</button>", "<span>Restore</span>",
+        "data-most-bytes=\"1048576\"",
+        // It says where a backup goes, and where it does not.
+        "nothing is applied from this page",
+        "your network candidate", "shown to you and not restored",
+        "einheit-f load config box.f-backup",
+        "einheit-f save config &gt; box.f-backup"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing on the page posts by itself: staging is asked for first.
+  EXPECT_FALSE(Has(html, "data-post="));
+  EXPECT_FALSE(Has(html, "id=\"restore-candidates\""));
+  // With candidates that wait, the way on is there.
+  auto waiting = BackupPage("admin");
+  waiting["candidate"]["dirty"] = true;
+  waiting["sys_candidate"]["dirty"] = true;
+  const auto on = RenderWith(eng, "fw/backup", waiting);
+  EXPECT_TRUE(Has(on, "id=\"review-network\" href=\"/network/review\""));
+  EXPECT_TRUE(Has(on, "id=\"review-policy\" href=\"/policy/review\""));
+  EXPECT_TRUE(Has(on, "a network candidate and a policy candidate that "
+                      "are not applied"));
+}
+
+TEST(BackupPageHtml, AnOperatorTakesOneAndAViewerNeither) {
+  const auto eng = ConsoleEngine();
+  const auto op = RenderWith(eng, "fw/backup", BackupPage("operator"));
+  EXPECT_TRUE(Has(op, "id=\"backup-download\""));
+  EXPECT_FALSE(Has(op, "id=\"restore-file\""));
+  EXPECT_TRUE(Has(op, "id=\"restore-not-yours\""));
+  EXPECT_TRUE(Has(op, "you are signed in as operator"));
+  const auto viewer = RenderWith(eng, "fw/backup", BackupPage("viewer"));
+  EXPECT_FALSE(Has(viewer, "id=\"backup-download\""));
+  EXPECT_FALSE(Has(viewer, "/settings/backup/download"));
+  EXPECT_FALSE(Has(viewer, "<input"));
+  EXPECT_FALSE(Has(viewer, "id=\"restore-stage\""));
+  EXPECT_TRUE(Has(viewer, "id=\"backup-no-download\""));
+}
+
+// Network, Diagnostics as the route assembles it (DiagnosticsData).
+auto DiagnosticsPage(const std::string& role, bool has_trace) -> json {
+  auto data = NeighboursView(
+      ParseIpNeighbours(R"([
+        {"dst":"10.9.0.2","dev":"lan0","lladdr":"de:17:b1:98:4c:4c",
+         "state":["REACHABLE"]},
+        {"dst":"10.9.0.9","dev":"lan0","state":["FAILED"]}])"),
+      true, "ip neigh",
+      "zones:\n  lan:\ninterfaces:\n  lan0:\n"
+      "    mac: \"02:00:00:00:00:11\"\n    address: 10.9.0.1/24\n"
+      "    zone: lan\n");
+  data["may_run"] = role != "viewer";
+  data["role"] = role;
+  data["has_ping"] = true;
+  data["has_trace"] = has_trace;
+  data["has_lookup"] = true;
+  data["most_count"] = kDiagMostCount;
+  data["probe_count"] = kDiagCount;
+  data["most_wait"] = kDiagMostWaitS;
+  data["probe_wait"] = kDiagWaitS;
+  return data;
+}
+
+TEST(DiagnosticsPageHtml, AFormOfFourWordsAndTheNeighbourTable) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("operator", true));
+  for (const char* want :
+       {"<form class=\"c-fields\" id=\"diag-form\"",
+        "<option value=\"ping\">ping</option><option "
+        "value=\"traceroute\">traceroute</option><option "
+        "value=\"lookup\">DNS lookup</option>",
+        "name=\"target\"", "maxlength=\"253\"",
+        "name=\"count\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"10\"",
+        "data-w-msg=\"count: {} is not from 1 to 10\" value=\"4\"",
+        "name=\"wait\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"5\"",
+        "data-w-msg=\"wait: {} is not from 1 to 5\" value=\"2\"",
+        // A target is judged where it is typed, in the server's words.
+        "name=\"target\" data-w=\"host\" data-w-msg=\"'{}' is not a "
+        "target: an IPv4 or IPv6 address, or a host name",
+        "id=\"diag-run\"", "id=\"diag-stop\" hidden",
+        "<pre class=\"c-pre\" id=\"diag-output\"",
+        // The neighbours: read again by themselves, never a form.
+        "id=\"diag-neighbours\" data-poll="
+        "\"/network/diagnostics/neighbours\"",
+        "<tr data-neighbour=\"10.9.0.2\">", "de:17:b1:98:4c:4c",
+        "<td>lan</td>", "data-state=\"good\">reachable</span>",
+        "<span class=\"c-muted\">no answer</span>",
+        "data-state=\"bad\">failed</span>",
+        "2 neighbours, from ip neigh"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The page holds no command line: what runs is decided on the box.
+  EXPECT_FALSE(Has(html, "data-post="));
+  EXPECT_FALSE(Has(html, "id=\"diag-no-trace\""));
+  // A box without a traceroute says so and does not offer one.
+  const auto bare = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("admin", false));
+  EXPECT_TRUE(Has(bare, "<option value=\"traceroute\" disabled>"));
+  EXPECT_TRUE(Has(bare, "id=\"diag-no-trace\""));
+}
+
+TEST(DiagnosticsPageHtml, AViewerReadsTheNeighboursAndRunsNothing) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("viewer", true));
+  EXPECT_TRUE(Has(html, "id=\"diag-not-yours\""));
+  EXPECT_TRUE(Has(html, "You are signed in as viewer"));
+  EXPECT_TRUE(Has(html, "<tr data-neighbour=\"10.9.0.2\">"));
+  for (const char* gone :
+       {"<form", "<input", "<select", "id=\"diag-run\"",
+        "id=\"diag-output\""}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+  // A table that could not be read is not an empty one.
+  auto unread = DiagnosticsPage("viewer", true);
+  unread.update(NeighboursView(json::array(), false, "", ""));
+  const auto part =
+      RenderWith(eng, "fw/diagnostics_neighbours", unread);
+  EXPECT_TRUE(Has(part, "id=\"neigh-unread\""));
+  EXPECT_FALSE(Has(part, "No neighbours"));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {
@@ -997,7 +1782,59 @@ auto ReviewPage(bool compiles, const std::string& tests) -> json {
   data["stale"] = false;
   data["dirty"] = true;
   data["edits"] = json::array({"add to wan: allow if pkt.proto == icmp"});
+  // A box with no change rules set.
+  const f::sysconfig::ChangeRules rules;
+  data["windows"] = WindowOptions(rules);
+  data["needs"] = {{"ack", false}, {"comment", false}, {"reason", false}};
+  data["tests_off"] = false;
+  data["default_minutes"] = rules.confirm_default;
   return data;
+}
+
+TEST(ReviewPage, TheChangeRulesAskForWhatTheyWantSaid) {
+  const auto eng = ConsoleEngine();
+  auto data = ReviewPage(true, "fail");
+  // `tests: override-reason`, `review: on`, `comment: on`, and windows
+  // of 3 to 20 minutes with 10 the default.
+  auto rules = f::sysconfig::ChangeRules{};
+  rules.confirm_min = 3;
+  rules.confirm_max = 20;
+  rules.confirm_default = 10;
+  data["windows"] = WindowOptions(rules);
+  data["default_minutes"] = 10;
+  data["needs"] = {{"ack", true}, {"comment", true}, {"reason", true}};
+  data["can_apply"] = true;
+  data["why_not"] = "";
+  const auto html = RenderWith(eng, "fw/review", data);
+  for (const char* want :
+       {"<option value=\"3\">3 minutes</option>",
+        "<option value=\"10\" selected>10 minutes</option>",
+        "<option value=\"20\">20 minutes</option>",
+        "name=\"comment\"", "required aria-required=\"true\"",
+        "id=\"apply-override\"", "name=\"override_tests\" value=\"yes\"",
+        "name=\"reason\"", "id=\"apply-ack\"",
+        "name=\"ack\" value=\"yes\"", "I have read the diff",
+        "einheit-f reload firewall confirmed 10"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing outside the range is offered.
+  EXPECT_FALSE(Has(html, "<option value=\"1\">"));
+  EXPECT_FALSE(Has(html, "<option value=\"30\">"));
+
+  // With no rule set: a window, an optional comment, nothing to tick.
+  const auto plain =
+      RenderWith(eng, "fw/review", ReviewPage(true, "pass"));
+  EXPECT_TRUE(Has(plain, "Comment<small class=\"c-fld-q\">optional</small>"));
+  EXPECT_FALSE(Has(plain, "id=\"apply-ack\""));
+  EXPECT_FALSE(Has(plain, "id=\"apply-override\""));
+  EXPECT_FALSE(Has(plain, "aria-required"));
+
+  // `tests: off`: the page says why there is no verdict.
+  auto off = ReviewPage(true, "skipped");
+  off["tests_off"] = true;
+  const auto skipped = RenderWith(eng, "fw/review", off);
+  EXPECT_TRUE(Has(skipped, "change rule <code>tests</code> is off"));
+  EXPECT_FALSE(Has(skipped, "does not compile"));
 }
 
 TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
@@ -1009,7 +1846,7 @@ TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
         "id=\"apply-button\" data-post=\"/policy/apply\">",
         "<option value=\"5\" selected>5 minutes</option>",
         "<option value=\"1\">1 minute</option>",
-        "The policy has no tests", "einheit-f reload firewall confirmed 5",
+        "No tests", "einheit-f reload firewall confirmed 5",
         "add to wan: allow if pkt.proto == icmp"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
@@ -1047,13 +1884,15 @@ TEST(ChangePage, AnUnconfirmedChangeOffersThreeThingsAndRefreshesItself) {
   data["unconfirmed"] = true;
   data["summary"] = "add to wan: allow tcp 8443";
   data["left"] = "4:12";
+  data["default_minutes"] = 5;
   data["impact"] = json::array(
       {{{"k", "ports armed"}, {"v", "3 of 3"}, {"state", "good"}},
        {{"k", "fd"}, {"v", "not answering"}, {"state", "bad"}}});
   data["session"] = "alive: this page was just served to 192.0.2.7";
   data["meta"] = json::array({{{"k", "by"}, {"v", "ada, from 192.0.2.7"}}});
   data["events"] = json::array(
-      {{{"when", "14:02:11"}, {"who", "ada"}, {"what", "applied"}}});
+      {{{"when", "14:02:11"}, {"when_s", 1700000000}, {"who", "ada"},
+        {"what", "applied"}}});
   data["window_min"] = 5;
   const auto html = RenderWith(eng, "fw/change", data);
   for (const char* want :
@@ -1086,16 +1925,21 @@ TEST(ChangesPage, TheRecordSaysWhoFromWhereAndWhat) {
   auto data = PolicyCommon(true, false);
   data["pending_id"] = "";
   data["rows"] = json::array(
-      {{{"when", "14:07"}, {"who", "fd"}, {"from", ""},
+      {{{"when", "14:07"}, {"when_s", 1700000300}, {"who", "fd"},
+        {"from", ""},
         {"action", "expired"}, {"state", "warn"},
         {"summary", "add to wan: allow tcp 8444"}, {"id", "c2"}},
-       {{"when", "14:02"}, {"who", "ada"}, {"from", "192.0.2.7"},
+       {{"when", "14:02"}, {"when_s", 1700000000}, {"who", "ada"},
+        {"from", "192.0.2.7"},
         {"action", "table forget"}, {"state", "info"},
         {"summary", "banned 203.0.113.9"}, {"id", ""}}});
   const auto html = RenderWith(eng, "fw/changes", data);
   for (const char* want :
        {">ada<", ">192.0.2.7<", ">expired<", ">table forget<",
-        "banned 203.0.113.9", "href=\"/policy/changes/c2\""}) {
+        "banned 203.0.113.9", "href=\"/policy/changes/c2\"",
+        // A moment is epoch seconds for the console to write the
+        // user's way, with the box's clock inside for no script.
+        "<time data-ts=\"1700000300\" data-ts-form=\"time\">14:07</time>"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
   data["rows"] = json::array();
@@ -1383,6 +2227,20 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         // configuration, through f-confd.
         "data-post=\"/network/edit\"", "&quot;op&quot;: &quot;address&quot;",
         "name=\"mode\" data-address-mode", "value=\"10.0.0.1/24\"",
+        // A static port's gateway is a field of the same form.
+        "data-address-static><span>Gateway<small class=\"c-fld-q\">"
+        "optional</small></span>",
+        // Names are a word or two; the first of the form is the
+        // kind of address, not a sentence about it.
+        "<span>Address type</span>",
+        // Typed fields (einheit-ui's widgets.js): what each takes is
+        // said in the markup, and judged where it is typed.
+        "data-w=\"cidr\" placeholder=\"10.0.0.1/24\"",
+        "data-w=\"ipv4\" placeholder=\"none\"",
+        "name=\"name\" data-w=\"ifname\"",
+        "name=\"id\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"4094\"",
+        "name=\"gateway\" value=\"\"", "einheit-f set gateway eth1",
         "einheit-f set address eth1", "einheit-f set interface zone eth1",
         "&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: "
         "&quot;eth1&quot;",
@@ -1390,6 +2248,16 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         "id=\"detail-not-here\"", "einheit-f set mtu"}) {
     EXPECT_TRUE(Has(lan, want)) << want;
   }
+  // With fd silent the dock says so where the attach word would be,
+  // and does not leave the line out.
+  auto silent = InterfacesPage(true, "eth1");
+  silent["sel"]["attach"] = "";
+  silent["sel"]["attach_unknown"] = "fd is not answering";
+  const auto quiet = RenderWith(eng, "fw/interface_detail", silent);
+  EXPECT_TRUE(Has(quiet, "id=\"detail-fd-silent\""));
+  EXPECT_TRUE(Has(quiet, "not known: fd is not answering (fd is not "
+                         "answering). That is not the same as no program"));
+  EXPECT_FALSE(Has(lan, "id=\"detail-fd-silent\""));
   // A port the host addresses has no address form, and says why.
   const auto wan = RenderWith(eng, "fw/interface_detail",
                               InterfacesPage(true, "eth0"));
@@ -1442,6 +2310,9 @@ auto NetworkReview(bool live, bool can_apply) -> json {
         {"cli", {"einheit-f set address lan0 10.9.0.5/24"}}}});
   data["confd_up"] = true;
   data["confd_error"] = "";
+  data["windows"] = WindowOptions(f::sysconfig::ChangeRules{});
+  data["needs"] = {{"ack", false}, {"comment", false}, {"reason", false}};
+  data["default_minutes"] = 5;
   data["commits"] = 3;
   data["system_file"] = "/etc/f/system.yaml";
   data["session"] = {{"known", true}, {"iface", "lan0"},
@@ -1479,6 +2350,14 @@ TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
   }
   EXPECT_FALSE(Has(html, "id=\"net-confirm\""));
   EXPECT_FALSE(Has(html, "data-poll="));
+  // No rule set: a comment may be given, nothing has to be ticked.
+  EXPECT_TRUE(Has(html, "id=\"net-apply-comment\""));
+  EXPECT_FALSE(Has(html, "id=\"net-apply-ack\""));
+  auto ruled = NetworkReview(false, true);
+  ruled["needs"] = {{"ack", true}, {"comment", true}, {"reason", false}};
+  const auto asked = RenderWith(eng, "fw/network_review", ruled);
+  EXPECT_TRUE(Has(asked, "id=\"net-apply-ack\""));
+  EXPECT_TRUE(Has(asked, "required aria-required=\"true\""));
 
   const auto refused =
       RenderWith(eng, "fw/network_review", NetworkReview(false, false));
@@ -1486,6 +2365,32 @@ TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
   EXPECT_TRUE(Has(refused, "SC081: an address on a port the host owns"));
   EXPECT_TRUE(Has(refused, "id=\"net-apply\" data-post=\"/network/apply\""
                            " disabled"));
+}
+
+// The error box console.js writes a refusal into is the first
+// `[data-error]` inside the button's nearest `[data-post-scope]`. On
+// both review pages that has to be the one in the apply form, beside
+// the button, and not a box at the top of the page.
+auto RefusalLandsInForm(const std::string& html, const std::string& form,
+                        const std::string& button) -> bool {
+  const auto open = html.find("<form class=\"c-form\" id=\"" + form +
+                              "\" data-post-scope>");
+  if (open == std::string::npos) return false;
+  const auto close = html.find("</form>", open);
+  const auto box = html.find("data-error", open);
+  const auto press = html.find("id=\"" + button + "\"", open);
+  return box != std::string::npos && press != std::string::npos &&
+         box < press && press < close;
+}
+
+TEST(ReviewPages, ARefusedApplyIsSaidBesideTheButtonOnBoth) {
+  const auto eng = ConsoleEngine();
+  EXPECT_TRUE(RefusalLandsInForm(
+      RenderWith(eng, "fw/review", ReviewPage(true, "none")), "apply-form",
+      "apply-button"));
+  EXPECT_TRUE(RefusalLandsInForm(
+      RenderWith(eng, "fw/network_review", NetworkReview(false, true)),
+      "net-apply-form", "net-apply"));
 }
 
 TEST(NetworkChangePage, ALiveChangeCountsDownAndOffersConfirmAndRevert) {
@@ -1583,17 +2488,16 @@ auto DhcpPage(bool may_change, bool with_leases) -> json {
   return data;
 }
 
-TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
+TEST(DhcpPageHtml, ServersReservationsAndTheUplinksOwnLease) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
   for (const char* want :
        {"data-server=\"lan\"", ">reserved only<",
         "gateway 10.9.0.1 (this box), no DNS server",
         "data-reservation=\"aa:bb:cc:dd:ee:01\"", ">holds it<",
-        // The lease list refreshes itself and is only read.
-        "id=\"dhcp-leases\" data-poll=\"/network/dhcp/leases\"",
-        "data-lease=\"aa:bb:cc:dd:ee:09\"", "data-dhcp-reserve",
-        ">static<",
+        // Who holds a lease is a page of its own, and the count leads
+        // there.
+        "<a href=\"/traffic/leases\" id=\"dhcp-to-leases\">",
         // Every change is an edit of the candidate, by the same route.
         "data-post=\"/network/edit\"", "op&quot;: &quot;dhcp&quot;",
         "op&quot;: &quot;reservation_off&quot;",
@@ -1603,26 +2507,20 @@ TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
         // What this box was leased where it is the client.
         "data-uplink=\"wan0\"", "192.0.2.110/24", "in 1m", "in 40s",
         // The CLI that does the same is said.
-        "einheit-f set dhcp lan", "einheit-f show leases"}) {
+        "einheit-f set dhcp lan"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
-  // A device that has a reservation is not offered a second one.
-  EXPECT_EQ(html.find("data-dhcp-reserve"),
-            html.rfind("data-dhcp-reserve"));
+  EXPECT_FALSE(Has(html, "data-lease="));
+  EXPECT_FALSE(Has(html, "data-poll=\"/network/dhcp/leases\""));
   EXPECT_FALSE(Has(html, "data-readonly"));
   // No em dash (U+2014) in what the console says.
   EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
-  // A device names itself, and the page shows that name as text: in
-  // the cell and in the attribute the sheet is filled from.
-  EXPECT_FALSE(Has(html, "<b>x"));
-  EXPECT_TRUE(Has(html, "&lt;b&gt;x"));
 }
 
 TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(false, true));
   EXPECT_TRUE(Has(html, "data-server=\"lan\""));
-  EXPECT_TRUE(Has(html, "data-lease=\"aa:bb:cc:dd:ee:09\""));
   EXPECT_TRUE(Has(html, "data-readonly"));
   for (const char* gone :
        {"data-post=", "data-dhcp-server", "data-dhcp-reservation",
@@ -1631,21 +2529,278 @@ TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
   }
 }
 
-TEST(DhcpPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
+// Traffic, Leases, as it is drawn: a lease that is held, one that is
+// gone, the actions an operator has and a viewer has not, the cards a
+// phone gets, and a lease file that cannot be read.
+auto LeasesData(const std::string& role) -> json {
+  LeasesPageInput in;
+  in.now_s = 10000;
+  ::f::lease::Device a;
+  a.mac = "52:54:00:00:00:01";
+  a.address = "10.9.0.50";
+  a.hostname = "<b>alpha";
+  a.zone = "lan";
+  a.active = true;
+  a.expiry = 12000;
+  a.first_seen = 9000;
+  ::f::lease::Device g = a;
+  g.mac = "52:54:00:00:00:02";
+  g.address = "10.9.0.51";
+  g.hostname = "bravo";
+  g.active = false;
+  in.report.devices = {a, g};
+  in.system_text = kDhcpYaml;
+  in.may_system = role != "viewer";
+  in.neighbours = json::parse(
+      R"([{"address": "10.9.0.50", "mac": "52:54:00:00:00:01",
+           "dev": "lan0", "state": "reachable"}])");
+  in.neighbours_read = true;
+  in.source = "inotify";
+  auto data = LeasesPageView(in);
+  data["role"] = role;
+  data["zones_json"] = "[]";
+  data["history"] = {{"events", json::array()}, {"error", ""}};
+  return data;
+}
+
+TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
   const auto eng = ConsoleEngine();
-  const auto unreadable =
-      RenderWith(eng, "fw/dhcp_leases", DhcpPage(true, false));
+  const auto html = RenderWith(eng, "fw/leases", LeasesData("operator"));
+  for (const char* want :
+       {"<span class=\"c-title\">Leases</span>",
+        "<span class=\"c-note\" id=\"leases-count\">1 held &#183; 1 gone",
+        "data-seg=\"state\"", "data-value=\"offline\">offline</button>",
+        "data-seg=\"new\"", "data-value=\"1h\">new, 1h</button>",
+        "type=\"search\" data-filter",
+        // Live: fetched when told, every few seconds besides, rows lit
+        // up when they change, j, k and Enter.
+        "id=\"leases-rows\" data-poll=\"/traffic/leases/rows\" "
+        "data-poll-ms=\"5000\" data-flash",
+        "data-keys data-inspect-url=\"/traffic/leases/inspect\"",
+        "<i id=\"leases-tick\" hidden></i>",
+        "id=\"lease-events\" data-poll=\"/traffic/leases/history\"",
+        // A phone gets cards.
+        "class=\"c-table c-table-cards\" id=\"leases-table\"",
+        "<td data-label=\"MAC\">52:54:00:00:00:01</td>",
+        "data-sig=\"10.9.0.50|", "data-state=\"active\"",
+        "data-state=\"expired\"",
+        "<span data-expires=\"12000\">33m 20s</span>",
+        "<span class=\"c-word\" data-state=\"good\">yes</span>",
+        // A held lease's actions, a gone one has no Make static.
+        "href=\"/network/dhcp?reserve=52:54:00:00:00:01&amp;address="
+        "10.9.0.50&amp;hostname=\" data-lease-act=\"reserve\"",
+        "data-lease-act=\"copy\"",
+        "href=\"/network/diagnostics?target=10.9.0.50\" "
+        "data-lease-act=\"ping\"",
+        "href=\"/traffic/connections?q=10.9.0.50\"",
+        "href=\"/traffic/drops?src=10.9.0.50\"",
+        // No maker list on this box is said, not hidden.
+        "Debian's ieee-data package), so there is no Maker column",
+        "the moment the server writes it",
+        "einheit-f show leases", "href=\"/network/dhcp\">DHCP</a>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_EQ(html.find("data-lease-act=\"reserve\""),
+            html.rfind("data-lease-act=\"reserve\""));
+  // A device's name is text.
+  EXPECT_FALSE(Has(html, "<b>alpha"));
+  EXPECT_TRUE(Has(html, "&lt;b&gt;alpha"));
+  EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
+}
+
+TEST(LeasesPageHtml, TheMakerColumnIsThereWhereTheBoxHasTheList) {
+  const auto eng = ConsoleEngine();
+  auto without = LeasesData("operator");
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/leases_rows", without), ">Maker<"));
+  without["vendors_known"] = true;
+  without["rows"][0]["vendor"] = "QEMU virtual NIC";
+  const auto with = RenderWith(eng, "fw/leases_rows", without);
+  EXPECT_TRUE(Has(with, ">Maker</th>"));
+  EXPECT_TRUE(Has(with, "<td data-label=\"Maker\">QEMU virtual NIC</td>"));
+}
+
+TEST(LeasesPageHtml, AViewerSeesEveryLeaseAndNoAction) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/leases_rows", LeasesData("viewer"));
+  EXPECT_TRUE(Has(html, "data-lease=\"52:54:00:00:00:01\""));
+  EXPECT_TRUE(Has(html, "data-lease=\"52:54:00:00:00:02\""));
+  EXPECT_FALSE(Has(html, "data-lease-act"));
+  EXPECT_FALSE(Has(html, "Actions"));
+}
+
+TEST(LeasesPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
+  const auto eng = ConsoleEngine();
+  LeasesPageInput in;
+  in.report.leases = ::f::lease::LeaseAvailability::kUnreadable;
+  in.report.lease_path = "/var/lib/f/dnsmasq.leases";
+  in.report.detail = "Permission denied";
+  auto data = LeasesPageView(in);
+  data["role"] = "operator";
+  const auto unreadable = RenderWith(eng, "fw/leases_rows", data);
   EXPECT_TRUE(Has(unreadable, "The lease file cannot be read"));
   EXPECT_TRUE(Has(unreadable, "Permission denied"));
   EXPECT_TRUE(Has(unreadable, "data-state=\"warn\""));
-  auto empty = DhcpPage(true, true);
-  empty["leases"] = json::array();
-  empty["leases_state"] = {{"ok", true},
-                           {"headline", "No device holds a lease"},
-                           {"detail", "x"}};
-  const auto none = RenderWith(eng, "fw/dhcp_leases", empty);
+  LeasesPageInput empty;
+  auto none_data = LeasesPageView(empty);
+  none_data["role"] = "operator";
+  const auto none = RenderWith(eng, "fw/leases_rows", none_data);
   EXPECT_TRUE(Has(none, "No device holds a lease"));
-  EXPECT_NE(none, unreadable);
+}
+
+TEST(LeasesPageHtml, ADeviceInTheDockAndTheBoxsEvents) {
+  const auto eng = ConsoleEngine();
+  LeaseHistory h("");
+  h.Append({{9000, "new", "52:54:00:00:00:01", "10.9.0.50", "", ""},
+            {9500, "conflict", "52:54:00:00:00:01", "10.9.0.50", "",
+             "52:54:00:00:00:07"}},
+           10000);
+  LeasesPageInput in;
+  in.now_s = 10000;
+  ::f::lease::Device a;
+  a.mac = "52:54:00:00:00:01";
+  a.address = "10.9.0.50";
+  a.zone = "lan";
+  a.active = true;
+  a.expiry = 12000;
+  in.report.devices = {a};
+  in.history = &h;
+  const auto dock =
+      RenderWith(eng, "fw/lease_inspect",
+                 LeaseDeviceView(in, "52:54:00:00:00:01"));
+  EXPECT_TRUE(Has(dock, "data-title=\"10.9.0.50\""));
+  EXPECT_TRUE(Has(dock, "10.9.0.50 was held by 52:54:00:00:00:07"));
+  EXPECT_TRUE(Has(dock, "took 10.9.0.50"));
+  const auto events = RenderWith(
+      eng, "fw/lease_events", {{"history", LeaseEventsView(h, 10, 10000)}});
+  EXPECT_TRUE(Has(events, "<tr data-event=\"conflict\">"));
+  EXPECT_TRUE(Has(events, "data-state=\"bad\">conflict</span>"));
+  const auto tick = RenderWith(eng, "fw/leases_tick", {{"v", 7}});
+  EXPECT_TRUE(Has(tick, "<i id=\"leases-tick\" data-v=\"7\" hidden></i>"));
+}
+
+// Typed fields (einheit-ui's widgets.js): each says what it takes, and
+// its refusal is the server's own sentence, with {} for the value.
+TEST(TypedFields, TheServicesSheetsSayWhatTheirFieldsTake) {
+  const auto eng = ConsoleEngine();
+  const auto dns = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(ServicesCandidate(), kServicesLive), true));
+  for (const char* want :
+       {"name=\"upstreams\" data-w=\"ip\" data-w-list=\"space\" "
+        "data-w-msg=\"'{}' is not an address: an upstream resolver",
+        "name=\"name\" data-w=\"hostname\" data-w-msg=\"'{}' is not a "
+        "name: labels of letters",
+        "name=\"address\" data-w=\"ip\" data-w-msg=\"'{}' is not an IPv4 "
+        "or IPv6 address: a host record"}) {
+    EXPECT_TRUE(Has(dns, want)) << want;
+  }
+  f::sysconfig::TimeStatus clock;
+  const auto ntp = RenderWith(
+      eng, "fw/ntp",
+      SystemPage(NtpPageView(kServicesLive, kServicesLive, clock), true));
+  EXPECT_TRUE(Has(ntp, "name=\"upstreams\" data-w=\"host\" "
+                       "data-w-list=\"space\" data-w-msg=\"'{}' is not a "
+                       "time server: a host name or an address\""));
+  const auto logging = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView(ServicesCandidate(), kServicesLive),
+                 true));
+  for (const char* want :
+       {"name=\"host\" data-w=\"host\" data-w-msg=\"'{}' is not a "
+        "collector: a host name or an address\"",
+        "name=\"port\" data-w=\"port\" data-w-msg=\"port '{}' is not from "
+        "1 to 65535\""}) {
+    EXPECT_TRUE(Has(logging, want)) << want;
+  }
+  const auto routes = RenderWith(
+      eng, "fw/routes",
+      SystemPage(RoutesPageView(ServicesCandidate(), kServicesLive,
+                                json::array(), true),
+                 true));
+  for (const char* want :
+       {"name=\"to\" data-w=\"cidr\" data-w-msg=\"'{}' is not a "
+        "destination: a prefix with its length",
+        "name=\"via\" data-w=\"ip\" data-w-msg=\"'{}' is not a next hop",
+        "name=\"metric\" data-w=\"int\" data-w-max=\"999999\" "
+        "data-w-msg=\"metric '{}' is not a number\""}) {
+    EXPECT_TRUE(Has(routes, want)) << want;
+  }
+}
+
+TEST(TypedFields, TheDhcpSheetsSayWhatTheirFieldsTake) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
+  for (const char* want :
+       {"name=\"ranges\" data-w=\"ip4-range\" data-w-list=\"comma\" "
+        "data-w-msg=\"'{}' is not a pair of IPv4 addresses, "
+        "&lt;first&gt;-&lt;last&gt;\"",
+        "name=\"lease\" data-w=\"duration\" data-w-msg=\"'{}' is not a "
+        "lease time: 600s, 30m, 12h or 2d\"",
+        "name=\"gateway\" data-w=\"ipv4\"",
+        "name=\"dns\" data-w=\"ipv4\" data-w-list=\"comma\"",
+        "name=\"ntp\" data-w=\"ipv4\" data-w-list=\"comma\"",
+        "name=\"domain\" data-w=\"hostname\" data-w-msg=\"'{}' is not a "
+        "domain name\"",
+        "name=\"search\" data-w=\"hostname\" data-w-list=\"space\"",
+        "data-option-code data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"254\"",
+        "name=\"mac\" data-w=\"mac\" data-w-msg=\"'{}' is not a MAC "
+        "address, like 52:54:00:f1:00:aa\"",
+        "name=\"address\" data-w=\"ipv4\"",
+        "name=\"hostname\" data-w=\"label\" data-w-msg=\"'{}' is not a "
+        "hostname: letters, digits, - and _\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(TypedFields, AForwardsPortIsOnePortAndItsSourceAnIpv4Prefix) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(true));
+  for (const char* want :
+       {"name=\"port\" data-w=\"port\" data-w-msg=\"port: '{}' is not one "
+        "port number, 1 to 65535.",
+        "names a single target port",
+        "name=\"target_port\" data-w=\"port\" data-w-msg=\"target port: "
+        "'{}' is not one port number",
+        "name=\"from\" data-w=\"ip4-or-cidr4\" data-w-msg=\"'{}' is not an "
+        "IPv4 address or prefix (203.0.113.0/24)\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The target may carry its port (10.10.0.20:8080), which no type of
+  // the kit takes: the server alone judges it.
+  EXPECT_TRUE(Has(html, "name=\"target\" spellcheck=\"false\""));
+}
+
+TEST(TypedFields, ACertificateAndItsKeyArePemText) {
+  const auto eng = ConsoleEngine();
+  auto data = SettingsPage("admin", "");
+  data["cert"] = {{"shown", true},         {"may_set", true},
+                  {"self_signed", true},   {"fingerprint", "AB:CD"},
+                  {"until", "2027-12-08"}};
+  const auto html = RenderWith(eng, "fw/settings", data);
+  for (const char* want :
+       {"<span>Certificate<small class=\"c-fld-q\">PEM, with its chain"
+        "</small></span>",
+        "<textarea id=\"cert-pem\" rows=\"6\" data-w=\"pem\"",
+        "<span>Private key<small class=\"c-fld-q\">PEM, no passphrase"
+        "</small></span>",
+        "<textarea id=\"cert-key\" rows=\"6\" data-w=\"pem\"",
+        "id=\"cert-install\"", "</svg>Install</button>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(TypedFields, AFlowTimeoutIsSecondsUpToThirtyDays) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  EXPECT_TRUE(Has(page, "data-w=\"int\" data-w-min=\"1\" "
+                        "data-w-max=\"2592000\""));
+  EXPECT_TRUE(Has(page, "'{}' is not a whole number of seconds from 1 to "
+                        "2592000 (thirty days)"));
 }
 
 }  // namespace

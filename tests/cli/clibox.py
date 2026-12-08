@@ -183,7 +183,7 @@ def e2e(_args):
         "left")
   fd_status = sh("fctl status")
   w.has("fd itself says whose it is", fd_status, '"policy_pending_by":"root"',
-        '"control_protocol":2')
+        '"control_protocol":3')
 
   print("== one change waits at a time")
   rc, out = cli("set rule lan allow udp 5353")

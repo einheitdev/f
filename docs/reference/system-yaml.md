@@ -264,6 +264,28 @@ services:
 
 **`stop_dns_rebind` is off by default and that is a decision, not an oversight.** This box lives inside a company, where internal names are private-addressed by definition. Turning it on makes every one of them return an empty answer with no error code, traceable only to one journal line. Turn it on for a zone that resolves nothing but public names, and name the exceptions in `rebind_ok`. `SC045` warns when it is on with nothing exempted.
 
+### `dns_hosts`
+
+```yaml
+services:
+  dns_hosts:
+    - name: nas.lab.example
+      address: 10.9.0.7
+    - name: nas.lab.example
+      address: fd00:9::7
+```
+
+Names this box answers itself, on every zone it forwards DNS for: a host override. A forwarder alone repeats what its upstream says, and no upstream knows the NAS in the next room. `einheit-f set dns host <name> <address>` adds a record or replaces the name's address of that family, `no dns host <name>` removes every record of the name, and the console lists and edits them on Network › DNS.
+
+| Key | |
+|---|---|
+| `name` | A domain name: labels of letters, digits and `-`, joined by dots. A bare `nas` is one (`SC047`). |
+| `address` | An IPv4 or IPv6 address (`SC047`). A name has at most one of each family (`SC048`). |
+
+A record is written into the generated dnsmasq configuration as `host-record=<name>,<address>`: the name is answered exactly (not what is under it, as `address=/name/` would), it is never asked upstream, and the address resolves back to the name. The records are the box's, not a zone's: dnsmasq is one resolver, so a name is the same answer on every zone. With no forwarder bound to any zone nothing answers DNS, the records are not written, and `check system` warns (`SC049`).
+
+There is no local domain setting (`local=/<domain>/`, which would keep unknown names of a domain from being asked upstream): a DHCP server's `domain` already names its leases under one, and host records answer what is listed.
+
 ### `ntp`
 
 ```yaml

@@ -202,10 +202,20 @@ auto AddForward(std::string_view document, const std::string& zone,
                 const ForwardSpec& spec)
     -> std::expected<EditResult, std::string>;
 
+/// True when `statement`'s `if` guard is `guard`, or `guard` followed
+/// by further terms (` and ...`). A guard that merely begins with the
+/// same characters is another guard: `pkt.dst_port == 80` is not the
+/// start of `pkt.dst_port == 8080`.
+auto GuardStartsWith(std::string_view statement, std::string_view guard)
+    -> bool;
+
 /// Remove both halves of the forward for `proto`/`port` from `zone`.
 ///
 /// Removing only one half is the failure mode; when only one is
 /// found, it is removed and the result says which half was missing.
+/// The comment `AddForward` wrote above the pair is removed with it
+/// when it still stands there, and no more than one empty line is left
+/// where the pair stood.
 auto RemoveForward(std::string_view document, const std::string& zone,
                    const std::string& proto, int port)
     -> std::expected<EditResult, std::string>;

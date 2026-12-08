@@ -40,10 +40,10 @@
   <div class="c-col c-f5">
 {% if live %}
     <section class="c-panel" aria-label="Unconfirmed">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Live, unconfirmed</span></div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Unconfirmed</span></div>
       <div class="c-panel-body c-pad">
         <dl class="c-kvs c-kvs-wide">
-          <div class="c-kv"><dt>reverts by itself in</dt><dd id="net-left">{{ left }}</dd></div>
+          <div class="c-kv"><dt>reverts in</dt><dd id="net-left">{{ left }}</dd></div>
           <div class="c-kv"><dt>applied by</dt><dd>{{ by }}</dd></div>
           <div class="c-kv"><dt>your session</dt><dd>alive: {{ alive }}</dd></div>
         </dl>
@@ -53,14 +53,19 @@
       </div>
     </section>
 {% else %}
-    <section class="c-panel" aria-label="Apply">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply, confirmed</span></div>
+    <section class="c-panel c-panel-form" aria-label="Apply">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply</span></div>
       <div class="c-panel-body">
-        <form class="c-form" id="net-apply-form">
+        <form class="c-form" id="net-apply-form" data-post-scope>
 {% if can_apply %}
-          <p class="c-hint">If nobody confirms within the window, the previous configuration comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="net-apply-about" aria-expanded="false">more</button><span class="c-pop" id="net-apply-about" popover>The candidate becomes {{ system_file }} and f-confd applies it now. If nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</span></p>
-          <label class="c-fld"><span>Revert unless confirmed within</span>
-            <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
+          <p class="c-hint">If nobody confirms within the window, the previous configuration comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="net-apply-about" aria-expanded="false">more</button><span class="c-pop" id="net-apply-about" popover>The candidate becomes {{ system_file }} and f-confd applies it now. The confirm window is how long it waits for a confirmation: if nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</span></p>
+          <label class="c-fld"><span>Confirm window</span>
+            <select name="minutes">{% for w in windows %}<option value="{{ w.minutes }}"{% if w.selected %} selected{% endif %}>{{ w.label }}</option>{% endfor %}</select></label>
+          <label class="c-fld c-fld-wide" id="net-apply-comment"><span>Comment{% if needs.comment %} <span class="c-word" data-state="warn">required</span>{% else %}<small class="c-fld-q">optional</small>{% endif %}</span>
+            <input type="text" name="comment" maxlength="200" placeholder="what the change is for" autocomplete="off" spellcheck="true"{% if needs.comment %} required aria-required="true"{% endif %}></label>
+{% if needs.ack %}
+          <label class="c-tick" id="net-apply-ack"><input type="checkbox" name="ack" value="yes"><span>I have read the diff</span></label>
+{% endif %}
 {% else %}
           <p class="c-hint" data-state="bad" id="net-why-not">Not applicable: {{ why_not }}.</p>
 {% endif %}
@@ -68,17 +73,17 @@
           <div class="c-form-actions">
             <button type="button" class="c-btn c-btn-solid" id="net-apply" data-post="/network/apply"{% if not can_apply %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
 {% if may_change and candidate.exists %}
-            <button type="button" class="c-btn c-btn-danger" id="net-discard" data-post="/network/discard" data-confirm="Discard your network candidate?" data-confirm-effect="Your candidate of the system configuration and its edits are deleted. The configuration that runs and its file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard candidate</button>
+            <button type="button" class="c-btn c-btn-danger" id="net-discard" data-post="/network/discard" data-confirm="Discard your network candidate?" data-confirm-effect="Your candidate of the system configuration and its edits are deleted. The configuration that runs and its file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard</button>
 {% endif %}
           </div>
           <div class="c-cli-label">The same from the CLI, after editing {{ system_file }}</div>
-          <div class="c-cli">$ einheit-f apply system confirmed 5<br>$ einheit-f confirm system</div>
+          <div class="c-cli">$ einheit-f apply system confirmed {{ default_minutes }}<br>$ einheit-f confirm system</div>
         </form>
       </div>
     </section>
 {% endif %}
     <section class="c-panel" aria-label="Edits">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Edits in this {% if live %}change{% else %}candidate{% endif %}</span></div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Edits</span></div>
       <div class="c-panel-body">
 {% if length(edits) == 0 %}
         <div class="c-empty"><p>{% if live %}None recorded here.{% else %}None yet. Addresses, service zones and VLANs are changed on <a href="/network/interfaces">Interfaces</a>.{% endif %}</p></div>

@@ -69,26 +69,41 @@
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/transport/zmq_local.h"
 #include "einheit/ui/auth/gate.h"
+#include "einheit/ui/auth/password.h"
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
+#include "einheit/ui/auth/routes.h"
+#include "einheit/ui/widgets/gallery.h"
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/lease_watch.h"
+#include "adapters/fw/leases_page.h"
+#include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/policy_forwards.h"
+#include "adapters/fw/prefs.h"
+#include "adapters/fw/services_page.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
+#include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
+#include "f/sysconfig/backup.h"
+#include "f/sysconfig/chrony.h"
 #include "f/sysconfig/model.h"
+#include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
 #include "f/types.h"
+#include "f/version.h"
 
 namespace einheit::adapters::fw {
 namespace {
@@ -174,7 +189,7 @@ auto GatherInterfaces() -> json {
 auto ActionSemantic(const std::string& a)
     -> std::string {
   if (a == "allow") return "good";
-  if (a == "drop") return "bad";
+  if (a == "drop" || a == "reject") return "bad";
   return "warn";
 }
 
@@ -532,6 +547,13 @@ auto IntField(const json& body, const char* key) -> int {
   return std::stoi(v);
 }
 
+// Words in a row, with commas.
+auto JoinWords(const std::vector<std::string>& words) -> std::string {
+  std::string out;
+  for (const auto& w : words) out += (out.empty() ? "" : ", ") + w;
+  return out;
+}
+
 // The answer every action gives: `{ok, next}` or `{ok: false, error}`.
 auto Done(const std::string& next = "") -> crow::response {
   crow::response r{200, json{{"ok", true}, {"next", next}}.dump()};
@@ -615,7 +637,8 @@ class ConfdClient {
 
   /// One request in `who`'s name. See `SystemDeps::confd`.
   auto Ask(const Who& who, const std::string& command,
-           const std::vector<std::string>& args, const std::string& session)
+           const std::vector<std::string>& args, const std::string& session,
+           const std::map<std::string, std::string>& flags = {})
       -> ConfdAnswer {
     namespace cli = einheit::cli;
     std::lock_guard<std::mutex> lk(mu_);
@@ -652,6 +675,7 @@ class ConfdClient {
     req.role = who.role.empty() ? std::string("viewer") : who.role;
     req.command = command;
     req.args = args;
+    for (const auto& [name, value] : flags) req.flags[name] = value;
     if (!session.empty()) req.session_id = session;
     // An apply writes units and reloads services before it answers.
     const bool slow = command.starts_with("commit") ||
@@ -707,8 +731,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             .sample_ms = cfg_.sample_interval_ms,
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
-                              .fwl = cfg_.fwl_path},
+                              .fwl = cfg_.fwl_path,
+                              .change_rules = cfg_.change_rules_path},
                  MakeChangeDeps()),
+        prefs_(cfg_.state_dir + "/prefs"),
         confd_(cfg_.confd_socket),
         system_(SystemFiles{.config_path = cfg_.system_config,
                             .state_dir = cfg_.state_dir},
@@ -744,7 +770,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/traffic/connections", "Connections", "traffic.connections",
          "activity"},
         {"/traffic/nat", "NAT", "traffic.nat", "shuffle"},
+        {"/traffic/leases", "Leases", "traffic.leases", "activity"},
         {"/policy/rules", "Rules", "policy.rules", "shield"},
+        {"/policy/forwards", "Forwards", "policy.forwards", "shield"},
         {"/policy/tables", "Tables", "policy.tables", "shield"},
         {"/policy/editor", "Editor", "policy.editor", "shield"},
         {"/policy/changes", "Changes", "policy.changes", "shield"},
@@ -754,12 +782,34 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
          "network"},
         {"/zones", "Zones", "network.zones", "layers"},
         {"/network/dhcp", "DHCP", "network.dhcp", "network"},
+        {"/network/dns", "DNS", "network.dns", "network"},
+        {"/network/ntp", "NTP", "network.ntp", "network"},
+        {"/network/routes", "Routes", "network.routes", "network"},
+        {"/network/logging", "Logging", "network.logging", "network"},
+        {"/network/diagnostics", "Diagnostics", "network.diagnostics",
+         "network"},
         {"/network/review", "Network change", "network.review", "network"},
-        {"/system", "System", "system", "monitor"},
+        {"/settings", "Settings", "system", "monitor"},
+        {"/settings/backup", "Backup", "system.backup", "monitor"},
     };
   }
 
   auto LoginInfo() const -> json { return console_.LoginInfo(); }
+
+  /// The box's first account, made through f-confd
+  /// (FwSetupFirstAccount).
+  auto FirstAccount(const std::string& code, const std::string& user,
+                    const std::string& password, const std::string& from)
+      -> FwSetupOutcome {
+    return SetupFirstAccount(code, user, password, from);
+  }
+
+  /// Where `user`'s console starts. Asked at login, before there is a
+  /// session, so the role is not known here: a page the user turns out
+  /// not to reach answers for itself.
+  auto StartOf(const std::string& user) const -> std::string {
+    return prefs_.Get(user).start;
+  }
 
   auto Mount(ui::AdapterContext ctx) -> void override {
     auto* eng = ctx.templates;
@@ -772,11 +822,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ui::SetDefaultLayout("console");
     ui::SetLayoutMetaProvider([this] {
       const auto who = ui::auth::CurrentPrincipal();
-      return json{{"console",
-                   ShellMeta(who ? who->user : std::string(),
-                             who ? std::string(
-                                       ui::auth::RoleName(who->role))
-                                 : std::string())}};
+      const auto user = who ? who->user : std::string();
+      const auto role = who ? std::string(ui::auth::RoleName(who->role))
+                            : std::string();
+      auto shell = ShellMeta(user, role);
+      // What this user chose, for the layout to draw the page with
+      // from its first byte. Nobody signed in: nothing is kept, and
+      // the layout falls back to the browser's own theme.
+      if (!user.empty()) {
+        shell["prefs"] = LayoutPrefs(
+            Reachable(prefs_.Get(user), StartPagesOf(shell)),
+            "/settings/prefs", !prefs_.Has(user));
+        shell["settings"] = {{"href", "/settings"}, {"label", "Settings"}};
+      }
+      return json{{"console", std::move(shell)}};
     });
     ui::MountStatic(app, "/brand",
                     cfg_.assets_dir.empty()
@@ -788,6 +847,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     events_ = events;
     SampleOnce(events);
     StartSampler(events);
+    StartLeases(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -897,8 +957,85 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/connections", ConnectionsData(req),
                   "Connections", "traffic.connections", "traffic",
-                  {"box", "traffic", "connections"});
+                  {"box", "traffic", "connections"}, {"/brand/traffic.js"});
     });
+    // The idle timeout of each kind of flow: `{<kind>: <seconds>}` for
+    // every field of the sheet, of which those that differ from what
+    // fd has are set. At once, and written to fd.yaml by fd, as `set
+    // conntrack` does; an admin's, as that verb is.
+    CROW_ROUTE(app, "/traffic/conntrack/set")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the idle timeouts are an admin's to set; "
+                              "you are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto status =
+                  AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+              if (!status.ok) return Failed(status.error);
+              const auto edits = ConntrackEdits(
+                  status.body.value("conntrack", json()), BodyJson(req));
+              if (!edits) return Failed(edits.error());
+              std::vector<std::string> said;
+              for (const auto& e : *edits) {
+                const auto reply = AskDaemon(
+                    cfg_.fd_socket, f::Cmd::kSetConntrack,
+                    std::format("{}:{}", e.key, e.seconds), 5000,
+                    Ask::kCommand);
+                if (!reply.ok) {
+                  // What was set before this one stays set, and is
+                  // said: fd applies each at once.
+                  return Failed(std::format(
+                      "{}: {}{}", e.name, reply.error,
+                      said.empty() ? std::string()
+                                   : " (already set: " +
+                                         JoinWords(said) + ")"));
+                }
+                said.push_back(std::format("{} {}s (was {}s)", e.name,
+                                           e.seconds, e.was));
+              }
+              changes_.Record(who, "conntrack timeout", JoinWords(said));
+              SampleOnce(events_);
+              return Done("/traffic/connections");
+            });
+    // Forget tracked flows now: one, as its row names it, or every one
+    // behind the typed word. fd does it at once (`clear conntrack`);
+    // there is nothing to confirm afterwards and nothing to revert.
+    CROW_ROUTE(app, "/traffic/conntrack/forget")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("forgetting a tracked flow cuts a "
+                              "connection and is an admin's to do; you "
+                              "are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto ask = ForgetRequest(BodyJson(req));
+              if (!ask) return Failed(ask.error());
+              const auto reply =
+                  AskDaemon(cfg_.fd_socket, f::Cmd::kConntrackDelete,
+                            ask->dump(), 5000, Ask::kCommand);
+              if (!reply.ok) return Failed(reply.error);
+              const auto gone = reply.body.value("deleted", 0);
+              if (!ask->contains("all") && gone == 0) {
+                return Failed(std::format(
+                    "no tracked flow {}, in either direction: it ended "
+                    "before it could be forgotten. Nothing was changed",
+                    ForgetWords(*ask)));
+              }
+              changes_.Record(who, "conntrack forget",
+                              std::format("{} ({} forgotten)",
+                                          ForgetWords(*ask), gone));
+              SampleOnce(events_);
+              return Done("/traffic/connections");
+            });
     CROW_ROUTE(app, "/traffic/connections/rows")
     ([eng, this](const crow::request& req) {
       return Fragment(*eng, req, "fw/connections_rows",
@@ -945,6 +1082,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               return EditRules(req);
+            });
+
+    // -- Policy: port forwards --
+    //
+    // The `dnat` and `redirect` pairs of the caller's candidate, by
+    // the zone they arrive on. A forward is added, changed and removed
+    // as `einheit-f set forward` and `no forward` do it, as one edit of
+    // the policy candidate; applying is the pipeline's.
+    CROW_ROUTE(app, "/policy/forwards")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/forwards", ForwardsData(req), "Forwards",
+                  "policy.forwards", "policy",
+                  {"box", "policy", "forwards"},
+                  {"/brand/fwl.js", "/brand/forwards.js"});
+    });
+    CROW_ROUTE(app, "/policy/forwards/edit")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              return EditForwards(req);
             });
 
     // -- Policy: tables --
@@ -1063,6 +1221,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/review")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // This user is being shown the diff of the candidate as it is.
+      changes_.MarkReviewed(WhoOf(req));
       return Page(*eng, req, "fw/review", ReviewData(req), "Review change",
                   "policy.changes", "policy",
                   {"box", "policy", "changes", "review"},
@@ -1073,8 +1233,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              const auto ask = AskOf(BodyJson(req));
               // One change waits for its confirmation at a time: two
               // windows could not say which of them cut the session.
               if (SystemPending().is_object()) {
@@ -1083,7 +1242,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                               "Change)");
               }
               const auto applied =
-                  changes_.Apply(who, minutes, console_.Baseline());
+                  changes_.Apply(who, ask, console_.Baseline());
               if (!applied) return Failed(applied.error());
               SampleOnce(events_);
               return Done("/policy/changes/" +
@@ -1114,7 +1273,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              if (minutes == 0) {
+                minutes = changes_.Rules().rules.confirm_default;
+              }
               const auto r = changes_.Extend(WhoOf(req), minutes);
               if (!r) return Failed(r.error());
               return Done();
@@ -1189,18 +1350,132 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               return Done();
             });
 
-    // -- System --
-    CROW_ROUTE(app, "/system")
+    // -- Settings: what the user chose, the box's change rules, and
+    //    what the System page showed --
+    CROW_ROUTE(app, "/system")([] { return Moved("/settings"); });
+    CROW_ROUTE(app, "/settings")
     ([eng, this](const crow::request& req) {
-      const auto who = ui::auth::CurrentPrincipal();
-      auto data = console_.System(
-          who ? who->user : std::string(),
-          who ? std::string(ui::auth::RoleName(who->role))
-              : std::string());
-      data["features"] = FeaturesJson(CurrentFeatures());
-      return Page(*eng, req, "fw/system", std::move(data), "System",
-                  "system", "system", {"box", "system"});
+      return Page(*eng, req, "fw/settings", SettingsData(req), "Settings",
+                  "system", "system", {"box", "settings"},
+                  {"/brand/settings.js"});
     });
+    // The console's own certificate, replaced by an admin's: the PEM
+    // texts go to f-confd, which checks that they belong together and
+    // writes them; this process may not write /etc/f. Then it ends,
+    // and systemd starts it again with the new certificate: a server
+    // reads its certificate once.
+    CROW_ROUTE(app, "/settings/certificate")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the console's certificate is an admin's "
+                              "to replace",
+                              403);
+              }
+              // Twice what a chain and a key may be, and the JSON
+              // around them: nothing larger is even parsed.
+              if (req.body.size() > 2 * 64 * 1024 + 4096) {
+                return Failed("a certificate and key of that size are "
+                              "not taken",
+                              413);
+              }
+              const auto body = BodyJson(req);
+              const auto cert = Field(body, "certificate");
+              const auto key = Field(body, "key");
+              if (cert.empty() || key.empty()) {
+                return Failed("paste the certificate and its key, both "
+                              "as PEM");
+              }
+              const auto got =
+                  confd_.Ask(who, "ui_tls_install", {cert, key}, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the certificate, is "
+                              "not answering; nothing was replaced",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              const auto kv = ParseConfdReply(got.data);
+              changes_.Record(
+                  who, "console certificate",
+                  "replaced, SHA-256 " +
+                      kv.value("fingerprint", std::string("?")));
+              if (cfg_.restart) {
+                // After the answer has left.
+                std::thread([restart = cfg_.restart] {
+                  std::this_thread::sleep_for(std::chrono::seconds(1));
+                  restart();
+                }).detach();
+              }
+              return JsonReply(
+                  {{"ok", true},
+                   {"fingerprint", kv.value("fingerprint", std::string())},
+                   {"restarting", static_cast<bool>(cfg_.restart)}});
+            });
+    // One preference of whoever is signed in: `{key: value}`. Every
+    // role may; it is their own.
+    CROW_ROUTE(app, "/settings/prefs")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              if (body.empty()) return Failed("no preference was named");
+              const auto starts =
+                  StartPagesOf(ShellMeta(who.user, who.role));
+              json now;
+              for (const auto& [key, value] : body.items()) {
+                const auto word =
+                    value.is_boolean()
+                        ? std::string(value.get<bool>() ? "on" : "off")
+                        : Field(body, key.c_str());
+                const auto set = prefs_.Set(who.user, key, word, starts);
+                if (!set) return Failed(set.error());
+                now = PrefsToJson(*set);
+              }
+              return JsonReply({{"ok", true}, {"prefs", now}});
+            });
+    // One change rule of the box: `{key, value}`. An admin's, and fd
+    // writes the file, as for `einheit-f set change-rule`.
+    CROW_ROUTE(app, "/settings/rules")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the box's change rules are an admin's to "
+                              "set; you are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto body = BodyJson(req);
+              const auto key = Field(body, "key");
+              const auto value = Field(body, "value");
+              if (!RuleShown(key)) {
+                return Failed("there is no such change rule on this box",
+                              404);
+              }
+              const auto reply = AskDaemon(
+                  cfg_.fd_socket, f::Cmd::kChangeRules,
+                  json{{"key", key}, {"value", value}, {"who", who.user}}
+                      .dump(),
+                  5000, Ask::kCommand);
+              if (!reply.ok) {
+                return Failed(reply.error.empty()
+                                  ? std::string("fd did not set the rule")
+                                  : reply.error);
+              }
+              const auto changed =
+                  reply.body.value("changed", json::object());
+              changes_.Record(
+                  who, "change rule",
+                  std::format("{}: {} (was {})", key,
+                              changed.value("to", value),
+                              changed.value("from", std::string())));
+              return JsonReply(
+                  {{"ok", true},
+                   {"value", reply.body.value("rules", json::object())
+                                 .value(key, value)}});
+            });
 
     // -- Network: interfaces --
     //
@@ -1237,10 +1512,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               const auto body = BodyJson(req);
               const auto edit = system_.Edit(who, body);
               if (!edit) return Failed(edit.error());
-              // An edit made on the DHCP page comes back to it.
+              // An edit made on a service's page comes back to it.
               const auto op = Field(body, "op");
               if (op.starts_with("dhcp") || op.starts_with("reservation")) {
                 return Done("/network/dhcp");
+              }
+              if (op.starts_with("dns")) return Done("/network/dns");
+              if (op.starts_with("ntp")) return Done("/network/ntp");
+              if (op.starts_with("route")) return Done("/network/routes");
+              if (op.starts_with("log_remote")) {
+                return Done("/network/logging");
               }
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
@@ -1261,15 +1542,398 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "network.dhcp", "network", {"box", "network", "dhcp"},
                   {"/brand/dhcp.js"});
     });
-    CROW_ROUTE(app, "/network/dhcp/leases")
+    // -- Traffic: Leases --
+    //
+    // Who holds an address from this box's DHCP server, live: the lease
+    // file read as on DHCP, with the neighbour table, the IEEE's list of
+    // makers and the console's own lease history. An open page is told
+    // a lease changed over /traffic/leases/events (StartLeases) and
+    // fetches its rows again; it also fetches them every few seconds.
+    CROW_ROUTE(app, "/traffic/leases")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      return Fragment(*eng, req, "fw/dhcp_leases", DhcpData(req, false));
+      auto data = LeasesData(req);
+      json zones = json::array();
+      for (const auto& z : data["zones"]) {
+        zones.push_back({{"value", z}, {"label", z}});
+      }
+      data["zones_json"] = zones.dump();
+      data["history"] = LeaseEventsView(*lease_history_, 40, NowS());
+      return Page(*eng, req, "fw/leases", std::move(data), "Leases",
+                  "traffic.leases", "traffic", {"box", "traffic", "leases"},
+                  {"/brand/leases.js"});
     });
+    CROW_ROUTE(app, "/traffic/leases/rows")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/leases_rows", LeasesData(req));
+    });
+    CROW_ROUTE(app, "/traffic/leases/history")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/lease_events",
+                      {{"history", LeaseEventsView(*lease_history_, 40,
+                                                   NowS())}});
+    });
+    CROW_ROUTE(app, "/traffic/leases/inspect")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto in = LeasesInputOf(req, who);
+      auto data = LeaseDeviceView(in, Param(req, "id"));
+      return Fragment(*eng, req, "fw/lease_inspect", std::move(data));
+    });
+    // -- Network: DNS, NTP, Routes, Logging --
+    //
+    // A page each, modelled on DHCP: what system.yaml says of the
+    // service in the caller's candidate, changed through POST
+    // /network/edit and applied by f-confd from Network, Change. What
+    // the box itself reports beside it (the clock, the kernel's
+    // routes) is read and never written.
+    CROW_ROUTE(app, "/network/dns")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto data = DnsPageView(system_.Text(who.user), system_.LiveText());
+      SystemPageCommon(who, &data);
+      return Page(*eng, req, "fw/dns", std::move(data), "DNS",
+                  "network.dns", "network", {"box", "network", "dns"},
+                  {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/ntp")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/ntp", NtpData(req), "NTP", "network.ntp",
+                  "network", {"box", "network", "ntp"},
+                  {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/ntp/clock")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/ntp_clock", NtpData(req));
+    });
+    CROW_ROUTE(app, "/network/routes")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/routes", RoutesData(req), "Routes",
+                  "network.routes", "network",
+                  {"box", "network", "routes"}, {"/brand/services.js"});
+    });
+    CROW_ROUTE(app, "/network/routes/kernel")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/routes_kernel", RoutesData(req));
+    });
+    CROW_ROUTE(app, "/network/logging")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto data =
+          LoggingPageView(system_.Text(who.user), system_.LiveText());
+      SystemPageCommon(who, &data);
+      return Page(*eng, req, "fw/logging", std::move(data), "Logging",
+                  "network.logging", "network",
+                  {"box", "network", "logging"}, {"/brand/services.js"});
+    });
+    // One line into this box's own log, with a token to look for at
+    // the collector. The line takes the path every log line takes
+    // (syslog, and from there whatever the applied configuration
+    // forwards): the test is of that path, and the console opens no
+    // connection to the collector itself. An operator's or an admin's,
+    // and at most one every few seconds for the box.
+    CROW_ROUTE(app, "/network/logging/test")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
+              const auto live = ::f::sysconfig::ParseSystemConfigString(
+                  system_.LiveText());
+              if (!live || live->log_targets.empty()) {
+                return Failed("the configuration that is applied copies "
+                              "the log nowhere, so a test line would go "
+                              "nowhere: apply a collector first");
+              }
+              {
+                std::lock_guard<std::mutex> lk(log_test_mu_);
+                const auto now = std::chrono::steady_clock::now();
+                if (now < log_test_next_) {
+                  return Failed("a test line was written a moment ago: "
+                                "wait a few seconds before the next",
+                                429);
+                }
+                log_test_next_ = now + std::chrono::seconds(5);
+              }
+              const auto token =
+                  std::format("{:08x}", static_cast<uint32_t>(MonoNs()));
+              const auto line = LogTestLine(token, who.user);
+              WriteBoxLog(line);
+              changes_.Record(who, "log test", line);
+              std::string to;
+              for (const auto& t : live->log_targets) {
+                to += std::format("{}{}:{} ({})", to.empty() ? "" : ", ",
+                                  t.host, t.port, t.protocol);
+              }
+              return JsonReply(
+                  {{"ok", true}, {"line", line}, {"token", token},
+                   {"to", to}, {"at", TimeOfDay(NowS())}});
+            });
+
+    // -- Network: Diagnostics --
+    //
+    // ping, traceroute and a DNS lookup run from the box, and its
+    // neighbour table. A run is an argument vector decided from the
+    // form (adapters/fw/diagnostics.h): no shell, a target that is an
+    // address or a host name, every number capped, a deadline, one run
+    // at a time and a pause between a user's runs. The programs run as
+    // the console's own user, with no privilege of their own. An
+    // operator's or an admin's; a viewer reads the neighbour table.
+    CROW_ROUTE(app, "/network/diagnostics")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/diagnostics", DiagnosticsData(req),
+                  "Diagnostics", "network.diagnostics", "network",
+                  {"box", "network", "diagnostics"},
+                  {"/brand/diagnostics.js"});
+    });
+    CROW_ROUTE(app, "/network/diagnostics/neighbours")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/diagnostics_neighbours",
+                      DiagnosticsData(req));
+    });
+    CROW_ROUTE(app, "/network/diagnostics/run")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("running a program on the box is an "
+                              "operator's or an admin's; your role may "
+                              "look",
+                              403);
+              }
+              const auto plan = PlanDiagnostic(
+                  BodyJson(req), [](const std::string& name) {
+                    return !FindDiagProgram(name).empty();
+                  });
+              if (!plan) return Failed(plan.error());
+              if (diag_.Busy()) {
+                return Failed("another diagnostic is still running on "
+                              "this box: one at a time. It ends by "
+                              "itself within a minute",
+                              429);
+              }
+              if (const auto wait = diag_limit_.Admit(
+                      who.user, std::chrono::steady_clock::now());
+                  !wait.empty()) {
+                return Failed(wait, 429);
+              }
+              const auto id = diag_.Start(
+                  *plan, FindDiagProgram(plan->argv.front()), who.user);
+              if (!id) return Failed(id.error());
+              changes_.Record(who, "diagnostic", plan->words);
+              return JsonReply(
+                  {{"ok", true}, {"id", *id}, {"words", plan->words}});
+            });
+    CROW_ROUTE(app, "/network/diagnostics/job")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("your role may look and may not run anything", 403);
+      }
+      const auto from = Param(req, "from");
+      const std::size_t at =
+          from.empty() || from.size() > 7 ||
+                  from.find_first_not_of("0123456789") != std::string::npos
+              ? 0
+              : static_cast<std::size_t>(std::stoul(from));
+      return JsonReply(diag_.Read(Param(req, "id"), who.user, at));
+    });
+    CROW_ROUTE(app, "/network/diagnostics/stop")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not run "
+                              "anything",
+                              403);
+              }
+              diag_.Stop(Field(BodyJson(req), "id"), who.user);
+              return JsonReply({{"ok", true}});
+            });
+
+    // -- Settings: Backup --
+    //
+    // The box's configuration as the one document `einheit-f save
+    // config` writes, and a backup put back: read, joined to this
+    // box's ports, and then put into the caller's candidates of the
+    // system configuration and of the policy. Nothing is applied from
+    // here: each candidate goes through its own review and its own
+    // confirm window.
+#ifdef F_UI_DEV_GALLERY
+    // Every typed field of the framework in every state: a page of a
+    // development build, routed nowhere in a release.
+    CROW_ROUTE(app, "/dev/widgets")
+    ([eng](const crow::request& req) {
+      return Page(*eng, req, "partials/widget_gallery",
+                  ui::widgets::GalleryData(), "Widgets", "system.widgets",
+                  "system", {"box", "dev", "widgets"});
+    });
+#endif
+    CROW_ROUTE(app, "/settings/backup")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/backup", BackupData(req), "Backup",
+                  "system.backup", "system", {"box", "settings", "backup"},
+                  {"/brand/backup.js"});
+    });
+    CROW_ROUTE(app, "/settings/backup/download")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("a backup holds the whole configuration of the "
+                      "box: an operator or an admin takes one",
+                      403);
+      }
+      ::f::sysconfig::Backup b;
+      b.format = 1;
+      b.system_yaml = system_.LiveText();
+      if (b.system_yaml.empty()) {
+        return Failed("the system configuration is empty or cannot be "
+                      "read: there is nothing to back up",
+                      500);
+      }
+      b.rules_fw = changes_.Live();
+      // fd's own configuration, from the path fd says it keeps it at.
+      const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+      if (status.ok) {
+        const auto path =
+            status.body.value("log_level_persisted_to", std::string());
+        if (!path.empty()) b.fd_yaml = ReadWhole(path);
+      }
+      b.source_version = ::f::kVersion;
+      b.source_git_sha = ::f::kGitSha;
+      const auto now = NowS();
+      {
+        const auto t = static_cast<std::time_t>(now);
+        std::tm tm{};
+        gmtime_r(&t, &tm);
+        char buf[32] = {};
+        std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S.000Z", &tm);
+        b.taken_at = buf;
+      }
+      // The name the box answers to: the one the configuration gives
+      // it, or the one the image did where the model manages none. A
+      // backup that says where it came from is not restored blind.
+      std::string hostname = Hostname();
+      if (const auto parsed =
+              ::f::sysconfig::ParseSystemConfigString(b.system_yaml)) {
+        if (!parsed->hostname.empty()) hostname = parsed->hostname;
+      }
+      b.source_hostname = hostname;
+      changes_.Record(who, "backup taken",
+                      std::format("{}{}{}", BackupFileName(hostname, now),
+                                  b.rules_fw.empty() ? ", no policy" : "",
+                                  b.fd_yaml.empty()
+                                      ? ", no daemon configuration"
+                                      : ""));
+      crow::response r{200, ::f::sysconfig::RenderBackup(b)};
+      r.set_header("Content-Type", "application/yaml; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   "attachment; filename=\"" +
+                       BackupFileName(hostname, now) + "\"");
+      r.set_header("Cache-Control", "no-store");
+      r.set_header("X-Content-Type-Options", "nosniff");
+      return r;
+    });
+    // What a backup would mean on this box: `{"document": "<text>"}`.
+    // Nothing is written.
+    CROW_ROUTE(app, "/settings/backup/check")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              auto plan = UploadedBackup(req);
+              if (!plan) return std::move(plan.error());
+              return JsonReply(
+                  {{"ok", true}, {"plan", RestorePlanView(*plan)}});
+            });
+    // The same backup into the caller's candidates, when it fits this
+    // box. Never further: applying is each candidate's review.
+    CROW_ROUTE(app, "/settings/backup/restore")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              auto plan = UploadedBackup(req);
+              if (!plan) return std::move(plan.error());
+              const auto view = RestorePlanView(*plan);
+              if (!plan->Clean()) {
+                return Failed("this backup is not put into your "
+                              "candidates: " +
+                              view.value("why_not", std::string()));
+              }
+              const auto who = WhoOf(req);
+              const auto from = std::format(
+                  "of {}, taken {}",
+                  view.value("from", std::string()).empty()
+                      ? std::string("a box with no name")
+                      : view.value("from", std::string()),
+                  plan->backup.taken_at);
+              json staged = {{"system", false}, {"policy", false},
+                             {"notes", json::array()}};
+              // The system configuration, when it is another one.
+              if (plan->backup.system_yaml == system_.Text(who.user)) {
+                staged["notes"].push_back(
+                    "the system configuration is the one your candidate "
+                    "has already");
+              } else if (!ConsoleAllows("/network/review",
+                                        CurrentFeatures())) {
+                staged["notes"].push_back(
+                    "the system configuration is not changed from this "
+                    "box (features.yaml)");
+              } else {
+                const auto edit = system_.Edit(
+                    who, {{"op", "restore"},
+                          {"document", plan->backup.system_yaml},
+                          {"from", from}});
+                if (!edit) return Failed(edit.error());
+                staged["system"] = true;
+              }
+              // The policy, when the backup carries one.
+              if (plan->backup.rules_fw.empty()) {
+                staged["notes"].push_back("the backup carries no policy");
+              } else if (plan->backup.rules_fw ==
+                         changes_.Text(who.user)) {
+                staged["notes"].push_back(
+                    "the policy is the one your candidate has already");
+              } else if (!ConsoleAllows("/policy/rules/edit",
+                                        CurrentFeatures())) {
+                staged["notes"].push_back(
+                    "the policy is not changed from this box "
+                    "(features.yaml)");
+              } else {
+                const auto saved = changes_.Save(
+                    who, plan->backup.rules_fw,
+                    "the policy of the backup " + from);
+                if (!saved) return Failed(saved.error());
+                staged["policy"] = true;
+              }
+              changes_.Record(
+                  who, "backup restored into candidates",
+                  std::format("{}: system {}, policy {}", from,
+                              staged["system"].get<bool>() ? "staged"
+                                                           : "unchanged",
+                              staged["policy"].get<bool>() ? "staged"
+                                                           : "unchanged"));
+              return JsonReply({{"ok", true},
+                                {"next", "/settings/backup"},
+                                {"staged", staged}});
+            });
+
     CROW_ROUTE(app, "/network/review")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       auto data = NetworkReviewData(req);
+      // This user is being shown the diff of what is staged now.
+      MarkNetworkSeen(WhoOf(req));
       if (Param(req, "part") == "live") {
         return Fragment(*eng, req, "fw/network_review_live", data);
       }
@@ -1282,8 +1946,25 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              const auto ask = AskOf(BodyJson(req));
+              const auto doc = changes_.Rules();
+              const int minutes = ask.minutes == 0
+                                      ? doc.rules.confirm_default
+                                      : ask.minutes;
+              // The box's change rules, before anything is written:
+              // f-confd applies what it is handed.
+              ::f::sysconfig::ChangeFacts facts;
+              {
+                facts.document = "system";
+                facts.confirmed = true;
+                facts.minutes = minutes;
+                facts.reviewed = ask.ack && NetworkSeen(who);
+                facts.comment = ask.comment;
+                if (const auto no =
+                        ::f::sysconfig::JudgeChange(doc, facts)) {
+                  return Failed(no->message);
+                }
+              }
               const auto applied = system_.Apply(
                   who, minutes,
                   changes_.Pending().is_object()
@@ -1291,11 +1972,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                             "a policy change is live and unconfirmed. "
                             "Confirm it or revert it first (Policy, "
                             "Changes)")
-                      : std::string());
+                      : std::string(),
+                  facts);
               ForgetSystemPending();
               if (!applied) return Failed(applied.error());
-              changes_.Record(who, "network applied",
-                              applied->value("summary", std::string()));
+              changes_.Record(
+                  who, "network applied",
+                  applied->value("summary", std::string()) +
+                      (ask.comment.empty() ? std::string()
+                                           : " (" + ask.comment + ")"));
               return Done("/network/review");
             });
     CROW_ROUTE(app, "/network/confirm")
@@ -1388,6 +2073,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   const ui::render::TemplateEngine* eng_ = nullptr;
   Console console_;
   PolicyChanges changes_;
+  /// What each user chose (adapters/fw/prefs.h).
+  PrefsStore prefs_;
+  /// By user: a digest of the staged system edits whose diff the
+  /// network review page last showed them. The change rule `review`.
+  std::mutex net_seen_mu_;
+  std::map<std::string, std::string> net_seen_;
   ConfdClient confd_;
   SystemChanges system_;
   // What f-confd last said is waiting, kept for a second: the shell of
@@ -1397,6 +2088,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   std::map<std::string,
            std::pair<std::chrono::steady_clock::time_point, UplinkLease>>
       uplinks_;
+  // What the box last said of its clock, and when.
+  std::mutex clock_mu_;
+  ::f::sysconfig::TimeStatus clock_;
+  std::chrono::steady_clock::time_point clock_at_{};
+  bool clock_read_ = false;
+  // The diagnostics page: the one run at a time, how often a user may
+  // start one, and the neighbour table as last read.
+  DiagRunner diag_;
+  DiagLimiter diag_limit_{std::chrono::milliseconds(3000)};
+  std::mutex neigh_mu_;
+  json neigh_rows_;
+  bool neigh_ok_ = false;
+  bool neigh_read_ = false;
+  std::string neigh_source_;
+  std::chrono::steady_clock::time_point neigh_at_{};
+  // Traffic, Leases. Declared so that the watch, whose thread uses the
+  // other three, is destroyed first.
+  std::unique_ptr<ui::EventStream> lease_stream_;
+  std::unique_ptr<LeaseHistory> lease_history_;
+  OuiTable oui_;
+  std::unique_ptr<LeaseWatch> lease_watch_;
+  // When the next log forwarding test may be written.
+  std::mutex log_test_mu_;
+  std::chrono::steady_clock::time_point log_test_next_{};
   std::mutex system_mu_;
   json system_pending_;
   std::chrono::steady_clock::time_point system_pending_at_{};
@@ -1528,9 +2243,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   }
 
   auto ConnectionsData(const crow::request& req) -> json {
-    return console_.Connections(
+    auto data = console_.Connections(
         AskDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack), RowFilterOf(req),
         MonoNs());
+    // The timeouts are set and flows forgotten by an admin, as at the
+    // CLI; everybody else reads them.
+    data["may_admin"] = WhoOf(req).role == "admin";
+    return data;
   }
 
   auto NatData(const crow::request& req) -> json {
@@ -1554,56 +2273,29 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               std::chrono::system_clock::now().time_since_epoch())
               .count());
     };
-    // The CLI's own configure lock, taken in the dashboard user's
-    // name, with what the session started from recorded where
-    // `einheit-f configure force` looks for it (transport.cc,
-    // RecordSessionStart): a takeover stashes it instead of losing it.
-    d.lock = [this](const std::string& holder, const std::string& session,
-                    const auto& before) -> std::string {
+    // The CLI's configure lock, read and never taken. Somebody
+    // configuring the policy with einheit-f is editing the files
+    // themselves, so nothing is applied over them. The console used
+    // to take the lock for as long as its own change waited, and to
+    // write what the files held beside it; both are writes in root's
+    // /var/lib/f/policy, which the packaged console may not make and
+    // no longer needs to: fd holds the open window and the text to go
+    // back to, and `einheit-f configure` is refused while a window is
+    // open (transport.cc, RefuseIfPending).
+    d.lock = [this](const std::string&, const std::string&,
+                    const auto&) -> std::string {
       namespace confd = einheit::cli::confd;
-      confd::EditLock want;
-      want.holder = holder;
-      want.session_id = session;
-      want.pid = static_cast<std::int64_t>(::getpid());
-      want.client = confd::SelfClientIdentity();
-      want.acquired_at = std::format(
-          "{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(
-                           std::chrono::system_clock::now()));
-      const auto got =
-          confd::AcquireEditLock(cfg_.policy_state_dir, want, false);
-      if (!got) {
-        if (got.error().code == confd::LockError::Held) {
-          return "somebody is configuring the policy with einheit-f (" +
-                 got.error().message +
-                 "); `einheit-f show configure lock` says who";
-        }
-        return "the configure lock could not be taken: " +
-               got.error().message;
-      }
-      if (before.empty()) return {};
-      const auto dir = std::filesystem::path(cfg_.policy_state_dir) /
-                       "session" / session;
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      std::string manifest;
-      int n = 0;
-      for (const auto& [path, text] : before) {
-        const auto base = std::format(
-            "{:03d}-{}", n++,
-            std::filesystem::path(path).filename().string());
-        std::ofstream(dir / base, std::ios::binary) << text;
-        manifest += base + " " + path + "\n";
-      }
-      std::ofstream(dir / "MANIFEST") << manifest;
-      return {};
+      const auto held = confd::ReadEditLock(cfg_.policy_state_dir);
+      if (!held || !held->has_value()) return {};
+      if (!confd::EditLockHolderAlive(**held)) return {};
+      return std::format(
+          "{} is configuring the policy with einheit-f; `einheit-f show "
+          "configure lock` says since when. Apply when that session has "
+          "committed or left",
+          (*held)->holder.empty() ? std::string("somebody")
+                                  : (*held)->holder);
     };
-    d.unlock = [this](const std::string& session) {
-      einheit::cli::confd::ReleaseEditLock(cfg_.policy_state_dir, session);
-      std::error_code ec;
-      std::filesystem::remove_all(
-          std::filesystem::path(cfg_.policy_state_dir) / "session" / session,
-          ec);
-    };
+    d.unlock = [](const std::string&) {};
     d.log = [](const std::string& line) { spdlog::info("{}", line); };
     return d;
   }
@@ -1612,8 +2304,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     SystemDeps d;
     d.confd = [this](const Who& who, const std::string& command,
                      const std::vector<std::string>& args,
-                     const std::string& session) {
-      return confd_.Ask(who, command, args, session);
+                     const std::string& session,
+                     const std::map<std::string, std::string>& flags) {
+      return confd_.Ask(who, command, args, session, flags);
     };
     d.now_s = [] {
       return static_cast<int64_t>(
@@ -1701,6 +2394,164 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return pending.value("deadline_s", int64_t{0}) - NowS();
   }
 
+  /// What an Apply carried: the window, and what the change rules may
+  /// want to hear.
+  static auto AskOf(const json& body) -> ApplyAsk {
+    ApplyAsk ask;
+    ask.minutes = IntField(body, "minutes");
+    ask.ack = Field(body, "ack") == "yes";
+    ask.comment = Field(body, "comment");
+    ask.override_tests = Field(body, "override_tests") == "yes";
+    ask.reason = Field(body, "reason");
+    return ask;
+  }
+
+  /// The pages of a shell's navigation, as places a console may start:
+  /// what this user's role reaches and this box's features have.
+  static auto StartPagesOf(const json& shell) -> std::vector<StartPage> {
+    std::vector<StartPage> out;
+    for (const auto& s : shell.value("sections", json::array())) {
+      const auto label = s.value("label", std::string());
+      const auto items = s.value("items", json::array());
+      if (items.empty()) {
+        out.push_back({s.value("href", std::string("/")), label});
+        continue;
+      }
+      for (const auto& i : items) {
+        out.push_back({i.value("href", std::string("/")),
+                       label + ", " + i.value("label", std::string())});
+      }
+    }
+    return out;
+  }
+
+  /// Whether this box's console changes the policy, and the system
+  /// configuration, at all.
+  static auto ChangesPolicy() -> bool {
+    return ConsoleAllows("/policy/apply", CurrentFeatures());
+  }
+  static auto ChangesSystem() -> bool {
+    return ConsoleAllows("/network/apply", CurrentFeatures());
+  }
+
+  /// Whether the settings page shows the rule `key` on this box: a
+  /// rule that is not shown is not set from here either.
+  static auto RuleShown(const std::string& key) -> bool {
+    if (!ChangesPolicy() && !ChangesSystem()) return false;
+    for (const auto& row : ::f::sysconfig::ChangeRuleTable()) {
+      if (key == row.key) return !row.policy_only || ChangesPolicy();
+    }
+    return false;
+  }
+
+  /// A digest of what `who` has staged for the system configuration.
+  auto NetworkDigest(const Who& who) -> std::string {
+    const auto review = system_.Review(who);
+    return Sha256Hex(review.value("diff", json::object()).dump());
+  }
+  auto MarkNetworkSeen(const Who& who) -> void {
+    const auto digest = NetworkDigest(who);
+    std::lock_guard<std::mutex> lk(net_seen_mu_);
+    net_seen_[who.user] = digest;
+  }
+  auto NetworkSeen(const Who& who) -> bool {
+    const auto digest = NetworkDigest(who);
+    std::lock_guard<std::mutex> lk(net_seen_mu_);
+    const auto it = net_seen_.find(who.user);
+    return it != net_seen_.end() && it->second == digest;
+  }
+
+  /// What a review page needs of the box's change rules: the windows
+  /// it offers and what an apply has to say.
+  auto RulesForReview(json* data) -> void {
+    const auto doc = changes_.Rules();
+    (*data)["windows"] = WindowOptions(doc.rules);
+    (*data)["default_minutes"] = doc.rules.confirm_default;
+    (*data)["needs"] = {{"ack", doc.Ok() && doc.rules.review},
+                        {"comment", doc.Ok() && doc.rules.comment},
+                        {"reason", false}};
+    (*data)["rules_error"] =
+        doc.Ok() ? std::string() : doc.errors.front();
+  }
+
+  /// The first account, through f-confd (FwSetupFirstAccount).
+  auto SetupFirstAccount(const std::string& code, const std::string& user,
+                         const std::string& password,
+                         const std::string& from) -> FwSetupOutcome {
+    FwSetupOutcome out;
+    const auto hash = ui::auth::HashPassword(password);
+    if (!hash) {
+      out.error = "The password could not be hashed on this box.";
+      return out;
+    }
+    const Who who{user, "admin", from};
+    const auto got = confd_.Ask(who, "ui_setup", {code, user, *hash}, "");
+    if (!got.reached) {
+      out.error = "f-confd, which makes the account, is not answering. "
+                  "Nothing was made.";
+      return out;
+    }
+    if (got.ok) {
+      spdlog::info("ui setup: f-confd made the first account '{}' for {}",
+                   user, from.empty() ? "?" : from);
+      out.ok = true;
+      return out;
+    }
+    // f-confd's own words, but for a wrong code: the page says only
+    // that it was wrong, and the gate counts it against the address.
+    out.wrong_code = got.error.find("not this box's setup code") !=
+                     std::string::npos;
+    out.error = out.wrong_code ? "That is not this box's setup code."
+                               : got.error;
+    return out;
+  }
+
+  /// The console's certificate as f-confd describes it, for Settings:
+  /// `{shown, may_set, origin, self_signed, fingerprint, until}`.
+  auto CertificateData(const Who& who) -> json {
+    json out = {{"shown", false}, {"may_set", who.role == "admin"}};
+    const auto got = confd_.Ask(who, "ui_console_status", {}, "");
+    if (!got.reached || !got.ok) return out;
+    const auto kv = ParseConfdReply(got.data);
+    const auto origin = kv.value("tls_origin", std::string());
+    if (origin.empty()) return out;
+    out["shown"] = true;
+    out["origin"] = origin;
+    out["self_signed"] = origin != "installed";
+    out["fingerprint"] = kv.value("tls_fingerprint", std::string());
+    const auto until = kv.value("tls_not_after", std::string());
+    if (!until.empty() &&
+        until.find_first_not_of("0123456789") == std::string::npos &&
+        until.size() < 12) {
+      const auto at = std::chrono::sys_seconds(
+          std::chrono::seconds(std::stoll(until)));
+      out["until"] = std::format("{:%Y-%m-%d}", at);
+    } else {
+      out["until"] = "";
+    }
+    return out;
+  }
+
+  auto SettingsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = console_.System(who.user, who.role);
+    data["features"] = FeaturesJson(CurrentFeatures());
+    SettingsInput in;
+    in.starts = StartPagesOf(ShellMeta(who.user, who.role));
+    in.prefs = prefs_.Get(who.user);
+    in.rules = changes_.Rules();
+    in.role = who.role;
+    in.policy_changes = ChangesPolicy();
+    in.system_changes = ChangesSystem();
+    const auto view = SettingsView(in);
+    data["groups"] = view["groups"];
+    data["rules"] = view["rules"];
+    data["user"] = who.user;
+    data["role"] = who.role;
+    data["cert"] = CertificateData(who);
+    return data;
+  }
+
   auto ShellMeta(const std::string& user, const std::string& role) -> json {
     const auto features = CurrentFeatures();
     auto shell = console_.Shell(
@@ -1725,8 +2576,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"confirm_effect", kRevertEffect},
               {"confirm_ok", "Revert now"},
               {"confirm_kind", "immediate"}},
-             {{"label", "Extend 5 min"}, {"post", "/policy/extend"},
-              {"body", R"({"minutes": 5})"}, {"solid", false},
+             {{"label",
+               std::format("Extend {} min",
+                           changes_.Rules().rules.confirm_default)},
+              {"post", "/policy/extend"},
+              {"body", "{}"}, {"solid", false},
               {"confirm", ""}}});
       }
     }
@@ -1759,13 +2613,28 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         if (item.value("live", "") == "n_netchange") {
           item["count"] = net.is_object() ? "1 pending" : "";
         }
+        if (item.value("live", "") == "n_leases") {
+          item["count"] = LeasesCount();
+        }
       }
     }
     return shell;
   }
 
+  /// Leases held now, for the navigation; "" before the watch looked.
+  auto LeasesCount() const -> std::string {
+    if (!lease_watch_ || lease_watch_->Source().empty()) return "";
+    const auto now = NowS();
+    std::size_t n = 0;
+    for (const auto& l : lease_watch_->Held()) {
+      if (l.expiry == 0 || l.expiry > now) ++n;
+    }
+    return FormatCount(n);
+  }
+
   auto LiveJson() -> json {
     auto live = console_.Live();
+    live["text"]["n_leases"] = LeasesCount();
     const auto pending = changes_.Pending();
     live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
     if (pending.is_object()) {
@@ -2038,6 +2907,73 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return Done("/policy/rules?zone=" + zone);
   }
 
+  /// Policy, Forwards: the candidate's forwards against what is
+  /// loaded, and where a target may live.
+  auto ForwardsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = PolicyCommon(req);
+    const auto text = changes_.Text(who.user);
+    data.update(ForwardsView(text, changes_.Live()));
+    // The zones a target can be in: those the box has a static IPv4
+    // address in, with it. The form's hint, and why a target is
+    // refused when it is in none.
+    json inside = json::array();
+    if (const auto cfg = ::f::sysconfig::ParseSystemConfigString(
+            system_.LiveText())) {
+      for (const auto& i : cfg->interfaces) {
+        if (i.mode != ::f::sysconfig::AddressMode::kStatic ||
+            i.zone.empty() || i.address.empty()) {
+          continue;
+        }
+        inside.push_back({{"zone", i.zone}, {"address", i.address}});
+      }
+    }
+    data["inside"] = std::move(inside);
+    data["view"] = "forwards";
+    return data;
+  }
+
+  /// One edit of the candidate's forwards: `{"op": "set", ...}` with
+  /// the form's fields, or `{"op": "remove", "zone", "proto", "port"}`.
+  auto EditForwards(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto text = changes_.Text(who.user);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the forward?"));
+    if (op == "set") {
+      auto ask = ForwardFromForm(body);
+      if (!ask) return Failed(ask.error());
+      // Which zone the target is in is the system configuration's to
+      // say, as for `set forward`: nobody types it.
+      const auto cfg =
+          ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+      if (!cfg) {
+        return Failed("the system configuration cannot be read, so "
+                      "nothing says which zone the target is in");
+      }
+      const auto inside = ZoneHolding(*cfg, ask->spec.target_ip);
+      if (!inside) return Failed(inside.error());
+      ask->spec.inside_zone = *inside;
+      edit = SetForward(text, *ask);
+    } else if (op == "remove") {
+      const auto proto = Field(body, "proto");
+      const int port = IntField(body, "port");
+      if ((proto != "tcp" && proto != "udp") || port < 1 || port > 65535) {
+        return Failed("which forward? A zone, tcp or udp, and a port");
+      }
+      edit = DropForward(text, Field(body, "zone"), proto, port);
+    }
+    if (!edit) return Failed(edit.error());
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    return Done("/policy/forwards");
+  }
+
   /// The table kinds the compiler has, as the vocabulary generated
   /// from fwl lists them.
   auto TableKinds() -> json {
@@ -2208,10 +3144,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         r.value("run_writable", false);
       r["action"] = !on_box && r.value("state", "") == "new" && dirty &&
                             data.value("may_change", false)
-                        ? "Review and apply"
+                        ? "Review"
                         : fill ? "Add entries" : "Entries";
       r["action_href"] =
-          r["action"] == "Review and apply"
+          r["action"] == "Review"
               ? std::string("/policy/review")
               // No fragment where the entry field takes the focus: a
               // browser that scrolls to one takes the focus away again.
@@ -2556,23 +3492,291 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       }
     }
     auto data = DhcpPageView(in);
+    SystemPageCommon(who, &data);
+    return data;
+  }
+
+  /// What every page of the system configuration says about the
+  /// caller's candidate and about f-confd: whether they may change it
+  /// and why not, the candidate, a change that waits, the daemon.
+  auto SystemPageCommon(const Who& who, json* data) -> void {
     const auto unwritable = system_.Unwritable();
     const bool role_may = MayChange(who.role);
-    data["may_system"] = role_may && unwritable.empty() &&
-                         ConsoleAllows("/network/review", CurrentFeatures());
-    data["system_why"] =
+    (*data)["may_system"] =
+        role_may && unwritable.empty() &&
+        ConsoleAllows("/network/review", CurrentFeatures());
+    (*data)["system_why"] =
         !role_may ? std::string("Your role (") +
                         (who.role.empty() ? "none" : who.role) +
                         ") may look and may not change anything."
                   : unwritable;
-    data["sys_candidate"] = system_.Candidate(who.user);
-    data["net_pending"] = SystemPending().is_object();
+    (*data)["sys_candidate"] = system_.Candidate(who.user);
+    (*data)["net_pending"] = SystemPending().is_object();
     const auto status = system_.Status();
-    data["confd_up"] = status.value("up", false);
-    data["confd_error"] = status.value("error", std::string());
-    data["system_file"] =
+    (*data)["confd_up"] = status.value("up", false);
+    (*data)["confd_error"] = status.value("error", std::string());
+    (*data)["system_file"] =
         std::filesystem::path(cfg_.system_config).filename().string();
+  }
+
+  /// Network, NTP. The clock's state is asked of the kernel and of
+  /// chronyd at most every five seconds: every open page asks.
+  auto NtpData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto live_text = system_.LiveText();
+    ::f::sysconfig::TimeStatus clock;
+    {
+      std::lock_guard<std::mutex> lk(clock_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!clock_read_ || now - clock_at_ > std::chrono::seconds(5)) {
+        const auto live =
+            ::f::sysconfig::ParseSystemConfigString(live_text);
+        clock_ = ::f::sysconfig::QueryTime(
+            live ? *live : ::f::sysconfig::SystemConfig{},
+            ::f::sysconfig::TimeSource{});
+        clock_at_ = now;
+        clock_read_ = true;
+      }
+      clock = clock_;
+    }
+    auto data = NtpPageView(system_.Text(who.user), live_text, clock);
+    SystemPageCommon(who, &data);
     return data;
+  }
+
+  /// Network, Routes: with the kernel's own tables, read from /proc.
+  auto RoutesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto v4 = ReadWhole("/proc/net/route");
+    json kernel = ParseKernelRoutes4(v4);
+    for (auto& row : ParseKernelRoutes6(ReadWhole("/proc/net/ipv6_route"))) {
+      kernel.push_back(std::move(row));
+    }
+    auto data = RoutesPageView(system_.Text(who.user), system_.LiveText(),
+                               kernel, !v4.empty());
+    SystemPageCommon(who, &data);
+    return data;
+  }
+
+  /// Traffic, Leases: the history, the watch on the lease file that
+  /// fills it, the makers' list, and the stream that tells an open
+  /// page a lease changed. The stream is an EventStream of its own on
+  /// its own route: what it carries is only a version, so every page
+  /// fetches its rows with its own session, its own role and its own
+  /// filter, and no other page is sent a fragment it has no place for.
+  auto StartLeases(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    lease_stream_ = std::make_unique<ui::EventStream>(eng);
+    lease_stream_->Bind(ui::TopicBinding{.topic = "fw.leases",
+                                         .fragment = "fw/leases_tick",
+                                         .swap_target = "leases-tick"});
+    const auto dir = std::filesystem::path(cfg_.state_dir) / "leases";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    lease_history_ =
+        std::make_unique<LeaseHistory>((dir / "events.jsonl").string());
+    lease_history_->Load(NowS());
+    oui_ = OuiTable::LoadFirst(OuiPaths());
+    const std::string path = ::f::lease::kLeaseFilePath;
+    lease_watch_ = std::make_unique<LeaseWatch>(
+        path,
+        [path]() -> std::optional<std::vector<::f::lease::Lease>> {
+          auto got = ::f::lease::ReadLeases(path);
+          if (!got) {
+            // No file is no lease; a file that cannot be read is not.
+            if (got.error().code == ::f::lease::LeaseError::kAbsent) {
+              return std::vector<::f::lease::Lease>{};
+            }
+            return std::nullopt;
+          }
+          return std::move(got->leases);
+        },
+        [] { return static_cast<std::int64_t>(std::time(nullptr)); },
+        lease_history_.get());
+    // Whatever the features say now: features.yaml is read again when
+    // it changes, and the gate decides what is served. Without a lease
+    // file the watch only learns that there is none.
+    lease_watch_->Start([this](std::uint64_t v) {
+      (void)lease_stream_->Publish("fw.leases", json{{"v", v}});
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/traffic/leases/events")
+        .onaccept([&app](const crow::request& req, void** /*data*/) {
+          return ui::auth::UpgradeAllowed(ui::auth::GateOf(app), req) &&
+                 ConsoleAllows("/traffic/leases/events", CurrentFeatures());
+        })
+        .onopen([this](crow::websocket::connection& conn) {
+          try {
+            lease_stream_->OnOpen(conn);
+          } catch (...) {
+          }
+        })
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          try {
+            lease_stream_->OnClose(conn);
+          } catch (...) {
+          }
+        })
+        .onmessage([](crow::websocket::connection& /*conn*/,
+                      const std::string& /*data*/, bool /*binary*/) {});
+  }
+
+  /// The neighbour table, read at most every three seconds with
+  /// `ip -j neigh show` (a fixed argument vector) or, on a box without
+  /// `ip`, from /proc/net/arp. Diagnostics shows it; Leases says from
+  /// it which device answers.
+  auto Neighbours(json* rows, std::string* source) -> bool {
+    bool read = false;
+    {
+      std::lock_guard<std::mutex> lk(neigh_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!neigh_read_ || now - neigh_at_ > std::chrono::seconds(3)) {
+        neigh_rows_ = json::array();
+        neigh_ok_ = false;
+        neigh_source_.clear();
+        if (const auto ip = FindDiagProgram("ip"); !ip.empty()) {
+          const auto got = RunTool({ip, "-j", "neigh", "show"});
+          if (got.rc == 0) {
+            neigh_rows_ = ParseIpNeighbours(got.out);
+            neigh_ok_ = true;
+            neigh_source_ = "ip neigh";
+          }
+        }
+        if (!neigh_ok_) {
+          const auto arp = ReadWhole("/proc/net/arp");
+          if (!arp.empty()) {
+            neigh_rows_ = ParseProcArp(arp);
+            neigh_ok_ = true;
+            neigh_source_ = "/proc/net/arp";
+          }
+        }
+        neigh_at_ = now;
+        neigh_read_ = true;
+      }
+      *rows = neigh_rows_;
+      read = neigh_ok_;
+      *source = neigh_source_;
+    }
+    return read;
+  }
+
+  /// What the Leases page and its rows are made from, for this caller
+  /// and the filter of its query.
+  auto LeasesInputOf(const crow::request& req, const Who& who)
+      -> LeasesPageInput {
+    LeasesPageInput in;
+    in.now_s = NowS();
+    in.system_text = system_.Text(who.user);
+    in.system_live = system_.LiveText();
+    if (const auto live =
+            ::f::sysconfig::ParseSystemConfigString(in.system_live)) {
+      ::f::lease::ViewOptions opts;
+      // Looking is not an observation of the network: the device
+      // journal is `einheit-f show leases`'s to write.
+      opts.record = false;
+      in.report = ::f::lease::CollectDevices(*live, opts, in.now_s);
+    }
+    std::string source;
+    in.neighbours_read = Neighbours(&in.neighbours, &source);
+    in.oui = &oui_;
+    in.history = lease_history_.get();
+    in.may_system = MayChange(who.role) &&
+                    system_.Unwritable().empty() &&
+                    ConsoleAllows("/network/review", CurrentFeatures());
+    in.q = Param(req, "q");
+    in.zone = Param(req, "zone");
+    in.state = Param(req, "state");
+    in.new_only = Param(req, "new") == "1h";
+    in.source = lease_watch_ ? lease_watch_->Source() : std::string();
+    return in;
+  }
+
+  auto LeasesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = LeasesPageView(LeasesInputOf(req, who));
+    data["role"] = who.role;
+    return data;
+  }
+
+  /// Network, Diagnostics: who may run something, which programs the
+  /// box has, and its neighbour table.
+  auto DiagnosticsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    json rows;
+    std::string source;
+    const bool read = Neighbours(&rows, &source);
+    auto data = NeighboursView(rows, read, source, system_.LiveText());
+    data["may_run"] = MayChange(who.role);
+    data["role"] = who.role;
+    data["has_ping"] = !FindDiagProgram("ping").empty();
+    data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
+                        !FindDiagProgram("tracepath").empty();
+    data["has_lookup"] = !FindDiagProgram("getent").empty();
+    // ?target= fills the form (a lease's Ping, on Traffic, Leases); it
+    // is only a value in a field, run when somebody presses Run.
+    const char* asked = req.url_params.get("target");
+    data["target"] = asked && std::string_view(asked).size() <= 253
+                         ? std::string(asked)
+                         : std::string();
+    data["most_count"] = kDiagMostCount;
+    data["probe_count"] = kDiagCount;
+    data["most_wait"] = kDiagMostWaitS;
+    data["probe_wait"] = kDiagWaitS;
+    return data;
+  }
+
+  /// Settings, Backup: who may take one and who may put one back, and
+  /// the candidates a restore went into.
+  auto BackupData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    json data = {{"role", who.role},
+                 {"may_download", MayChange(who.role)},
+                 {"may_restore", who.role == "admin"},
+                 {"most_bytes", kBackupMostBytes},
+                 {"most_words", "1 MiB"}};
+    SystemPageCommon(who, &data);
+    data["candidate"] = CandidateBrief(who.user);
+    data["policy_file"] =
+        std::filesystem::path(changes_.Source()).filename().string();
+    const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+    data["fd_file"] =
+        status.ok ? status.body.value("log_level_persisted_to",
+                                      std::string())
+                  : std::string();
+    return data;
+  }
+
+  /// The backup a restore request carries, read defensively and joined
+  /// to this box's ports, or the answer that refuses the request: an
+  /// admin's, at most `kBackupMostBytes` of text.
+  auto UploadedBackup(const crow::request& req)
+      -> std::expected<::f::sysconfig::LoadPlan, crow::response> {
+    const auto who = WhoOf(req);
+    if (who.role != "admin") {
+      return std::unexpected(Failed(
+          "putting a backup back replaces the whole configuration and "
+          "is an admin's to do; you are signed in as " +
+              (who.role.empty() ? std::string("nobody") : who.role),
+          403));
+    }
+    // Before anything is parsed: JSON escaping at most doubles a
+    // document, so a body past that is not a backup of any size taken.
+    if (req.body.size() > 2 * kBackupMostBytes + 4096) {
+      return std::unexpected(Failed(
+          std::format("the upload is {} bytes, and a backup is at most "
+                      "{}",
+                      req.body.size(), kBackupMostBytes),
+          413));
+    }
+    const auto body = BodyJson(req);
+    const auto it = body.find("document");
+    if (it == body.end() || !it->is_string()) {
+      return std::unexpected(Failed("which backup? No document was sent"));
+    }
+    auto plan = ReadBackupUpload(it->get_ref<const std::string&>(),
+                                 ::f::sysconfig::ObservePorts());
+    if (!plan) return std::unexpected(Failed(plan.error()));
+    return std::move(*plan);
   }
 
   auto InterfacesData(const crow::request& req, const std::string& selected)
@@ -2586,7 +3790,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     in.policy_zones = ReadPolicyZones(policy_text);
     in.policy_live = ReadPolicyZones(changes_.Live());
     const auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
-    if (zones.ok) in.fd_zones = zones.body;
+    if (zones.ok) {
+      in.fd_zones = zones.body;
+    } else {
+      in.fd_why = zones.error.empty() ? std::string("fd did not answer")
+                                      : zones.error;
+    }
     in.default_route = DefaultRouteInterfaces(ReadWhole("/proc/net/route"));
     in.session = SessionInterface(req.remote_ip_address, in.kernel);
     json counts = json::object();
@@ -2774,6 +3983,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["confd_error"] = status.value("error", std::string());
     data["commits"] = status.value("commits", int64_t{0});
     data["system_file"] = cfg_.system_config;
+    RulesForReview(&data);
     // Whether the change is about the port the session arrives on.
     bool touches = false;
     const auto& ifaces = live ? pending.value("ifaces", json::array())
@@ -2898,6 +4108,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["stale"] = review["candidate"].value("stale", false);
     data["dirty"] = review["candidate"].value("dirty", false);
     data["edits"] = review["candidate"].value("edits", json::array());
+    // What the box's change rules ask of this apply.
+    data["windows"] = review["windows"];
+    data["needs"] = review["needs"];
+    data["tests_off"] = review["tests_off"];
+    data["default_minutes"] = changes_.Rules().rules.confirm_default;
     return data;
   }
 
@@ -2908,7 +4123,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         : action == "applied" || action == "extended" ? "warn"
                         : action == "reverted" || action == "expired" ? "warn"
                                                                       : "info";
+    // `when` is what a page with no script shows (the box's clock);
+    // `when_s` is what the console writes the user's way.
     return {{"when", TimeOfDay(e.value("when_s", int64_t{0})).substr(0, 5)},
+            {"when_s", e.value("when_s", int64_t{0})},
             {"who", e.value("who", "")},
             {"from", e.value("from", "")},
             {"action", action},
@@ -2938,6 +4156,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["id"] = id;
     data["state"] = state;
     data["unconfirmed"] = state == "unconfirmed";
+    data["default_minutes"] = changes_.Rules().rules.confirm_default;
     data["summary"] = change.value("summary", "");
     data["steps"] = Steps(json(nullptr), change.value("check", json::object()),
                           change.value("test", json::object()), change);
@@ -2959,6 +4178,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       meta.push_back({{"k", k}, {"v", std::move(v)}});
     };
     kv("id", id);
+    // What whoever applied it said it is for, and why it went ahead
+    // although its tests fail: only when something was said.
+    if (const auto c = change.value("comment", std::string()); !c.empty()) {
+      kv("comment", c);
+    }
+    if (const auto r = change.value("override_reason", std::string());
+        !r.empty()) {
+      kv("tests overridden", r);
+    }
     kv("by", std::format("{}, from {}", change.value("user", ""),
                          change.value("from", "")));
     kv("applied", TimeOfDay(applied));
@@ -2975,12 +4203,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     json events = json::array();
     for (const auto& e : change.value("events", json::array())) {
       events.push_back({{"when", TimeOfDay(e.value("when_s", int64_t{0}))},
+                        {"when_s", e.value("when_s", int64_t{0})},
                         {"who", e.value("who", "")},
                         {"what", e.value("what", "")}});
     }
     if (change.contains("ended_s")) {
       events.push_back(
           {{"when", TimeOfDay(change.value("ended_s", int64_t{0}))},
+           {"when_s", change.value("ended_s", int64_t{0})},
            {"who", change.value("ended_by", "")},
            {"what", state}});
     }
@@ -3155,6 +4385,21 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 };
 
 }  // namespace
+
+auto FwStartPage(const ui::ProductUiAdapter& adapter,
+                 const std::string& user) -> std::string {
+  const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);
+  return fw != nullptr ? fw->StartOf(user) : std::string("/");
+}
+
+auto FwSetupFirstAccount(ui::ProductUiAdapter& adapter,
+                         const std::string& code, const std::string& user,
+                         const std::string& password,
+                         const std::string& from) -> FwSetupOutcome {
+  auto* fw = dynamic_cast<FwUiAdapter*>(&adapter);
+  if (fw == nullptr) return {.ok = false, .wrong_code = false, .error = ""};
+  return fw->FirstAccount(code, user, password, from);
+}
 
 auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> json {
   const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);

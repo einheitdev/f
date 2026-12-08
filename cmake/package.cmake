@@ -75,7 +75,10 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS
 python3-yaml, clang, llvm, libbpf-dev, systemd")
 # dnsmasq and chrony only when a zone binds dhcp, dns or ntp; `f-install
 # verify` says so. An editor because `edit` has nothing to run without one.
-set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "dnsmasq, chrony, nano | editor")
+# ieee-data for the maker of a network card on Traffic, Leases, read from
+# disk (the console fetches nothing); without it the column is empty.
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
+  "dnsmasq, chrony, nano | editor, ieee-data")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst

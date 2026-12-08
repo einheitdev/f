@@ -322,6 +322,13 @@ auto SpliceRaw(std::string html, std::string_view marker,
 /// 1842 as "1,842".
 auto FormatCount(uint64_t n) -> std::string;
 
+/// What a drop event's rule did to the packet: `reject` for a rule
+/// that rejects and for `default reject`, `drop` for everything else
+/// (an event with no rule named included). A reject is recorded as
+/// the drop it is, so the rule's own word is the only place that says
+/// which of the two it was.
+auto DropActionWord(std::string_view rule) -> std::string;
+
 /// A rate with a unit suffix: "48.2k/s", "312/s", "0.4/s".
 auto FormatRate(double per_s) -> std::string;
 

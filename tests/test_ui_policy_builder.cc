@@ -413,6 +413,25 @@ TEST(BuilderView, RowsSayWhatTheFormCanHold) {
   EXPECT_EQ(v["zones"][1]["rows"][0]["rule"]["ports"], "53, 67, 123");
 }
 
+TEST(BuilderView, ARowSaysWhatItIsDrawnAs) {
+  const auto v = BuilderView(
+      "zone wan = [eth0]\n\n@xdp(wan)\n"
+      "reject if pkt.proto == tcp and pkt.dst_port == 23\n"
+      "drop if pkt.proto == udp\n"
+      "default reject\n");
+  const auto& rows = v["zones"][0]["rows"];
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0]["action"], "reject");
+  EXPECT_EQ(rows[0]["act"], "reject");
+  EXPECT_TRUE(rows[0]["editable"].get<bool>());
+  EXPECT_EQ(rows[1]["act"], "drop");
+  // A default that rejects is drawn as a reject; its word stays.
+  EXPECT_EQ(rows[2]["action"], "default");
+  EXPECT_EQ(rows[2]["act"], "reject");
+  const auto plain = BuilderView(kPolicy);
+  EXPECT_EQ(plain["zones"][0]["rows"][5]["act"], "default");
+}
+
 TEST(BuilderView, AnEndpointsBlockBelowAZoneIsNotThatZonesRules) {
   // f::policy knows @xdp blocks only: to it the tc block's statements
   // are more of `lan`. The builder must not list, number or edit them

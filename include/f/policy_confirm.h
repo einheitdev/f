@@ -45,6 +45,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "f/sysconfig/change_rules.h"
+
 namespace f {
 
 /// The shortest and longest confirm window, in minutes. Under a
@@ -90,6 +92,10 @@ struct PolicyConfirm {
   std::string summary;
   /// The client's own name for the change, so it can recognise it.
   std::string id;
+  /// What whoever applied it said it is for, and why it was applied
+  /// although its tests fail. Empty when nothing was said.
+  std::string comment;
+  std::string override_reason;
   /// The source files as they were when the window opened. Put back
   /// on a revert. Like `revert_to`, an entry is never replaced by a
   /// later apply inside the same window.
@@ -127,6 +133,11 @@ struct ConfirmRequest {
   /// itself (a CLI session edits the files in place): path and text,
   /// or nothing for a file that did not exist.
   SourceSnapshot before;
+  /// What the client says the change went through (`"evidence"`) and
+  /// what it is for (`"comment"`): held against the box's change
+  /// rules before anything is written. A client that says nothing has
+  /// reviewed nothing and tested nothing.
+  sysconfig::ChangeFacts facts;
 };
 
 /// Read the payload of `Cmd::kReloadProgConfirmed`.
@@ -135,11 +146,24 @@ struct ConfirmRequest {
 /// 0.17 sends and still means what it meant. A JSON object is
 /// `{"minutes": N, "who": "", "from": "", "summary": "", "id": "",
 /// "files": {"<path>": "<text>"}, "remove": ["<path>"], "before":
-/// {"<path>": "<text>" | null}}` with everything but `minutes`
-/// optional.
+/// {"<path>": "<text>" | null}, "comment": "", "evidence": {"reviewed":
+/// false, "tests": "pass", "override_tests": false, "reason": ""}}`
+/// with everything but `minutes` optional.
 auto ParseConfirmRequest(std::string_view payload)
     -> std::expected<ConfirmRequest, std::string>;
 
+/// What an apply with no window says (`Cmd::kReloadProg`): nothing,
+/// which is what every client before 0.18 sends, or `{"who": "",
+/// "comment": "", "evidence": {...}}`.
+auto ParsePlainRequest(std::string_view payload) -> sysconfig::ChangeFacts;
+/// Whether a `Cmd::kReloadProg` payload says the reload puts back what
+/// ran before (`{"restore": true}`): a client that applied a change,
+/// found it could not be given a confirm window, and wrote the
+/// previous files back. That is a way out of a change, not a change,
+/// and like `confirm` and `rollback now` it is not held to the change
+/// rules: a rule that refused it would leave the box running what
+/// nobody may confirm.
+auto IsRestoreRequest(std::string_view payload) -> bool;
 /// Minutes and the caller of `Cmd::kExtendConfirm`: a bare number, or
 /// `{"minutes": N, "who": ""}`.
 auto ParseExtendRequest(std::string_view payload)
@@ -195,7 +219,14 @@ struct ConfirmDeps {
   /// Whether the file watcher is running: a client that wrote the
   /// files itself may have had its edit loaded before it asked.
   std::function<bool()> autoreload;
+  /// The box's change rules, read now. Unset: the defaults, which
+  /// refuse nothing a box without the rules accepted.
+  std::function<sysconfig::ChangeRulesDoc()> rules;
 };
+/// The reply for an apply the change rules refuse: `{error, rule,
+/// hint, stage: "rules"}`. Nothing when they let it through.
+auto RulesRefusal(const ConfirmDeps& deps, const sysconfig::ChangeFacts& facts)
+    -> std::optional<nlohmann::json>;
 
 /// The three file operations `fd` really uses for `ConfirmDeps`.
 ///
@@ -243,7 +274,8 @@ auto ConfirmTick(PolicyConfirm* state, ConfirmOutcome* last,
 /// when one is open `policy_pending`, `policy_revert_to`,
 /// `policy_revert_in_s`, `policy_window_s`, `policy_applied_s`,
 /// `policy_pending_by`, `policy_pending_from`, `policy_pending_summary`,
-/// `policy_pending_id` and `policy_restores_source`. `policy_last_change`
+/// `policy_pending_id`, `policy_pending_comment`,
+/// `policy_pending_override` and `policy_restores_source`. `policy_last_change`
 /// is how the last window ended, when one has.
 auto ConfirmStatus(const PolicyConfirm& state, const ConfirmOutcome& last,
                    std::int64_t now_s, nlohmann::json* status) -> void;

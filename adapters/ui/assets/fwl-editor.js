@@ -13,7 +13,12 @@
 //   - an outline.
 //
 // Saving writes the caller's candidate and nothing else. Applying is
-// "Review change".
+// "Review".
+//
+// How it looks and behaves is the user's own (Settings, My
+// preferences), read from Console.prefs.editor: `theme` (the console's,
+// or a palette of its own), `vim` (modal keys; `:w` saves), `font` in
+// pixels, `wrap`, and `tab` (columns a tab is and spaces an indent is).
 (function () {
   'use strict';
   var doc = document;
@@ -34,6 +39,37 @@
   var current = 0;
   var vocab = null;
   var view = null;
+
+  // ---- what the user chose ------------------------------------------------
+
+  var chosen = (window.Console && window.Console.prefs &&
+                window.Console.prefs.editor) || {};
+  var prefs = {
+    theme: chosen.theme || 'console',
+    // Vim keys only when the bundle carries them.
+    vim: !!chosen.vim && typeof CM.vim === 'function',
+    font: Number(chosen.font) || 0,
+    wrap: !!chosen.wrap,
+    tab: Number(chosen.tab) || 2,
+  };
+  // A palette of its own, whatever the console's theme is.
+  if (prefs.theme !== 'console') host.dataset.palette = prefs.theme;
+  if (prefs.font) {
+    host.dataset.fontSize = String(prefs.font);
+    host.style.setProperty('--c-editor-fs', prefs.font + 'px');
+  }
+  host.dataset.vim = prefs.vim ? 'on' : 'off';
+  host.dataset.wrap = prefs.wrap ? 'on' : 'off';
+  host.dataset.tab = String(prefs.tab);
+
+  function behaviour() {
+    var out = [CM.EditorState.tabSize.of(prefs.tab)];
+    if (CM.indentUnit) {
+      out.push(CM.indentUnit.of(new Array(prefs.tab + 1).join(' ')));
+    }
+    if (prefs.wrap) out.push(CM.EditorView.lineWrapping);
+    return out;
+  }
 
   // ---- highlighting -------------------------------------------------------
 
@@ -312,6 +348,7 @@
       if (!yes) return;
       files.forEach(function (f) { f.text = f.saved; });
       view.setState(makeState(files[current].text));
+      hookVim();
       markState();
       showCursor();
       outline();
@@ -342,6 +379,7 @@
     files[current].text = view.state.doc.toString();
     current = i;
     view.setState(makeState(files[i].text));
+    hookVim();
     tabs();
     outline();
     check();
@@ -363,7 +401,7 @@
       link.id = 'review-link';
       link.href = '/policy/review';
       link.innerHTML = '<svg class="c-ic c-ic-13" aria-hidden="true">' +
-          '<use href="/assets/console/icons.svg#check"/></svg>Review change';
+          '<use href="/assets/console/icons.svg#check"/></svg>Review';
       right.appendChild(link);
     }
   }
@@ -552,7 +590,9 @@
   function makeState(text) {
     return CM.EditorState.create({
       doc: text,
-      extensions: [
+      // Vim's keys come before every other keymap, or they never get
+      // the keys the others also take.
+      extensions: (prefs.vim ? [CM.vim()] : []).concat(behaviour(), [
         CM.lineNumbers(),
         CM.highlightActiveLineGutter(),
         CM.highlightActiveLine(),
@@ -579,15 +619,45 @@
           outline();
           scheduleCheck();
         }),
-      ],
+      ]),
     });
   }
 
+  // Vim: `:w` saves into the candidate, and the mode is said under the
+  // text, where the cursor's place is.
+  function showVimMode(mode) {
+    var badge = $('#editor-mode');
+    host.dataset.vimMode = mode;
+    if (!badge) return;
+    badge.hidden = false;
+    badge.textContent = mode.toUpperCase();
+    badge.dataset.state = mode === 'insert' ? 'good'
+        : mode === 'normal' ? 'info' : 'warn';
+  }
+
+  // A new state (another file, a revert) starts in normal mode with a
+  // Vim of its own to listen to.
+  function hookVim() {
+    if (!prefs.vim) return;
+    showVimMode('normal');
+    var cm = CM.getCM ? CM.getCM(view) : null;
+    if (cm && cm.on) {
+      cm.on('vim-mode-change', function (e) {
+        showVimMode(e && e.mode ? e.mode : 'normal');
+      });
+    }
+  }
+
   view = new CM.EditorView({ state: makeState(files[0].text), parent: host });
+  if (prefs.vim && CM.Vim) {
+    CM.Vim.defineEx('write', 'w', function () { save(); });
+  }
+  hookVim();
   window.fwlEditor = {
     view: view,
     files: files,
     save: save,
+    prefs: prefs,
     // For the end-to-end test: put text in as typing would.
     setText: function (text) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length,

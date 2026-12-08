@@ -51,12 +51,24 @@ auto Int(const json& j, const char* key) -> std::int64_t {
 
 }  // namespace
 
-auto ParseCommitArgs(const std::vector<std::string>& args, bool confirmed)
+auto ParseCommitArgs(const std::vector<std::string>& args, bool confirmed,
+                     int default_minutes)
     -> std::expected<CommitArgs, std::string> {
   CommitArgs out;
-  out.minutes = kDefaultConfirmMinutes;
+  out.minutes = default_minutes;
   bool have_minutes = false;
+  // Which text the words are being added to, once a keyword was met.
+  std::string* into = nullptr;
   for (const auto& a : args) {
+    if (a == kCommentWord || a == kReasonWord) {
+      into = a == kCommentWord ? &out.comment : &out.reason;
+      continue;
+    }
+    if (into != nullptr) {
+      if (!into->empty()) *into += ' ';
+      *into += a;
+      continue;
+    }
     if (a == kIgnoreTestsFlag) {
       out.ignore_tests = true;
       continue;
@@ -65,25 +77,67 @@ auto ParseCommitArgs(const std::vector<std::string>& args, bool confirmed)
       auto m = Minutes(a);
       if (!m) {
         return std::unexpected(std::format(
-            "{}. Usage: commit confirmed [minutes] [{}]", m.error(),
-            kIgnoreTestsFlag));
+            "{}. Usage: commit confirmed [minutes] [{}] [comment <text>] "
+            "[reason <text>]",
+            m.error(), kIgnoreTestsFlag));
       }
       out.minutes = *m;
       have_minutes = true;
       continue;
     }
     return std::unexpected(std::format(
-        "unexpected '{}'. Usage: {} [{}]", a,
-        confirmed ? "commit confirmed [minutes]" : "commit",
+        "unexpected '{}'. Usage: {} [{}] [comment <text>] [reason "
+        "<text>]",
+        a, confirmed ? "commit confirmed [minutes]" : "commit",
         kIgnoreTestsFlag));
   }
   return out;
 }
 
+auto SplitComment(const std::vector<std::string>& args)
+    -> std::pair<std::vector<std::string>, std::string> {
+  std::vector<std::string> rest;
+  std::string comment;
+  bool in_comment = false;
+  for (const auto& a : args) {
+    if (!in_comment && a == kCommentWord) {
+      in_comment = true;
+      continue;
+    }
+    if (!in_comment) {
+      rest.push_back(a);
+      continue;
+    }
+    if (!comment.empty()) comment += ' ';
+    comment += a;
+  }
+  return {std::move(rest), std::move(comment)};
+}
+
+auto AddEvidence(json request, const ::f::sysconfig::ChangeFacts& facts)
+    -> json {
+  if (!facts.comment.empty()) request["comment"] = facts.comment;
+  request["evidence"] = ::f::sysconfig::FactsJson(facts);
+  return request;
+}
+
+auto ChangeRuleRows(const json& doc) -> json {
+  json rows = json::array();
+  if (!doc.is_object() || !doc.contains("table")) return rows;
+  for (const auto& r : doc["table"]) {
+    rows.push_back({{"rule", r.value("key", std::string())},
+                    {"value", r.value("value", std::string())},
+                    {"default", r.value("default", std::string())},
+                    {"values", r.value("values", std::string())},
+                    {"what", r.value("what", std::string())}});
+  }
+  return rows;
+}
+
 auto ParseWindowMinutes(const std::vector<std::string>& args,
-                        std::size_t at)
+                        std::size_t at, int default_minutes)
     -> std::expected<int, std::string> {
-  if (args.size() <= at) return kDefaultConfirmMinutes;
+  if (args.size() <= at) return default_minutes;
   return Minutes(args[at]);
 }
 
@@ -233,7 +287,11 @@ auto FdTooOld(const json& status) -> std::string {
   const int have = status.is_object()
                        ? status.value("control_protocol", 1)
                        : 1;
-  if (have >= ::f::kControlProtocol) return {};
+  // What the pipeline needs is the window of protocol 2. The change
+  // rules came with 3, and an fd without them is still judged by this
+  // client before it is asked.
+  constexpr int kWindowProtocol = 2;
+  if (have >= kWindowProtocol) return {};
   return std::format(
       "the fd that is running ({}) is older than this einheit-f and "
       "has no confirm window that names its author or puts the policy "

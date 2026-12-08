@@ -64,11 +64,54 @@ Who can open it is the file's owner, group and mode, which `fd` sets when it bin
 
 **On a packaged box** (the `.deb`, or an image built from the same set) it is the first row, *since 0.16*. The package creates `f-control` as a system group with no members (`postinst`, and `/usr/lib/sysusers.d/f.conf` for a box built from an image). The only thing it lets in is its own dashboard: `einheit-f-ui.service` runs as `www-data` with `SupplementaryGroups=f-control`, so that one process has the group and the `www-data` account does not; a web server running as `www-data` on the same box cannot open the socket. Through 0.15 the socket was `0600` root on these boxes too, and the packaged dashboard, which does not run as root, could not reach `fd` at all: it logged in and then reported the daemon disconnected.
 
-What that means for the dashboard: it holds full control of the firewall, not read access, whatever its pages offer. Its unit binds loopback, every page needs a login, and it should not be exposed without TLS.
+What that means for the dashboard: it holds full control of the firewall, not read access, whatever its pages offer. [The web console](#the-web-console) says what that authority is, how it is reached and what stands in front of it.
 
-To let a person run `einheit-f` and `fctl` without `sudo`, add them to the group (`sudo usermod -aG f-control <user>`), knowing that this makes them root on the firewall: there is no smaller grant. The commands that write files under `/etc/f` (`set ui user`, the policy and system edits) still need root for the files. Do not add `www-data` to it. To let nobody in but root, set `control_group: ""` and restart `fd` and `f-confd`; the dashboard then logs `permission denied` and has nothing to show.
+To let a person run `einheit-f` and `fctl` without `sudo`, add them to the group (`sudo usermod -aG f-control <user>`), knowing that this makes them root on the firewall: there is no smaller grant. `set ui user`, which writes `/etc/f/ui-users` itself, still needs root for the file. Do not add `www-data` to it. To let nobody in but root, set `control_group: ""` and restart `fd` and `f-confd`; the dashboard then logs `permission denied` and has nothing to show.
 
 An upgrade from 0.15 does not restart `fd`, so the package hands the running daemons' sockets to the group itself, unless `fd.yaml` already says anything about `control_group`, and restarts the dashboard if it was running.
+
+## The web console
+
+On an appliance (the `.deb`, or an image built from the same set) the console is `einheit-f-ui.service`. This section is what a review of it needs: who it runs as, what it may write, what it can make the two daemons do, how it is reached and how its first account is made.
+
+### What it runs as, and what it may write
+
+`www-data`, with the supplementary group `f-control` (on the unit, not on the account), one capability (`CAP_NET_BIND_SERVICE`, for ports 443 and 80), `NoNewPrivileges`, and `ProtectSystem=strict`: the whole file system is read-only to it except `/var/lib/f/ui` (`StateDirectory=f/ui`, mode `0750`), its own state: each user's candidates, the record of the pending change, the change log and preferences. It has a private `/tmp` and sees no home directory.
+
+**It writes nothing under `/etc/f`.** *Since 0.19* every change it makes is text handed to a daemon over that daemon's socket, and the daemon decides what is written:
+
+| what changes | who writes it | how the console asks |
+|---|---|---|
+| `/etc/f/rules.fw` and `/etc/f/tests/*.pkt` | `fd` | the confirmed reload (`kReloadProgConfirmed`) carries the text (`files`, `remove`); `fd` keeps what the files held and puts it back on a failed compile, a revert and the deadline |
+| a writable table's file | `fd` | the table opcodes, as before |
+| `/etc/f/change-rules.yaml`, `/etc/f/fd.yaml` | `fd` | `kChangeRules`, `kSetConntrack`, as before |
+| `/etc/f/system.yaml` and what is generated from it | `f-confd` | `stage_system` takes the text; the commit names its digest |
+| `/etc/f/ui-users`, the first account only | `f-confd` | `ui_setup`, with the box's one-time setup code |
+| `/etc/f/tls/console.crt`, `console.key` | `f-confd` | `ui_tls_install` |
+
+Through 0.18 the console wrote `rules.fw`, the tests and `system.yaml` itself, and took `einheit-f`'s configure lock in `/var/lib/f/policy`. The packaged unit never let it: it had no state directory and no write access to `/etc/f`, so on every installed box every page that changes something was read-only, while every test ran the console as root and passed. The tests now run it as the unit does ([dashboard.md § Testing it](dashboard.md#testing-it)).
+
+### What its user can make the daemons do
+
+Whoever controls the console's process (a logged-in admin through its pages, or an attacker who has taken the process over) has what the group `f-control` has. That is, and was before 0.19, **full control of the firewall**: load any policy, change any table, stop `fd`, and change the box's addresses, zones and services through `f-confd`. 0.19 does not make that smaller. What it changes:
+
+- **Nothing in a request is a path the caller chooses, except within the policy's own directory.** `fd` writes only a `.fw` file directly in the policy's directory and a `.pkt` file in its `tests/` (`IsPolicySourcePath`), at most 8 MiB in one request. `f-confd`'s three verbs name no path at all: the one system configuration, the one accounts file, the one certificate.
+- **Size caps, before anything is parsed:** 1 MiB for a system configuration, 64 KiB each for a certificate chain and a key, 4 MiB for a policy candidate in the console.
+- **Checked before anything is replaced, where the daemon can check:** a system configuration is parsed and validated on this box (the model's rules and the feature switches) before it is kept, and again at the apply; a certificate and key must parse, belong together and not have expired. A policy is the exception, said plainly: `fd` writes the file, compiles it, and puts the previous text back if the compile fails. The running policy never changes for a text that does not compile, and the console runs `fwl check` on its copy first, but for the length of a compile the file holds text nobody has validated.
+- **`f-confd` holds the change rules itself.** Through 0.18 `review`, `comment`, `confirm-required` and the window's range were checked for a system change by the two clients only, so a request made by hand was held to nothing. The daemon now judges every apply (`SystemCommitGuard`), from what it knows itself (whether there is a window, and its length) and what the client says of the rest.
+- **The first account is not the console's to make.** `ui_setup` creates one admin, on a box that has none, for a caller that names the setup code. A process that has the socket and not the code can make no account; once an account exists the verb refuses whatever it is told.
+
+What it does **not** fix: `fd` and `f-confd` still check no role. The roles (viewer, operator, admin) are the console's own, checked on every route in the console's process, so they bind a person using the pages and not a process that has the socket. A stolen `www-data` with the group is root on the firewall, as before. Two smaller things a holder of the socket can do that are new: fill `/var/lib/f/confd/snapshots` with staged configurations (each is validated and at most 1 MiB; nothing prunes them), and replace the console's certificate.
+
+### How it is reached
+
+**HTTPS, on one management address.** The unit starts it with `--bind management`: the address of the first zone whose policy admits TCP 443 and that no other zone leaves through (`redirect to`). That is the LAN of the policy firstboot generates; it is never the uplink, whatever the uplink admits. On an appliance nobody provisioned that LAN is the factory gateway's, `192.168.0.1/24` on the second port ([install.md](install.md#4-what-you-get)): the console is on a network the box itself made, behind the setup code, and the first port, the uplink, admits nothing for management. A policy that names no uplink at all (a host firewall with every port in one zone, a box nobody provisioned) has not said which side is the outside, and the console stays on loopback, as it does when the `console-lan` feature is off (`/etc/f/features.yaml`; off in the `host` and `kubernetes` profiles). It binds one address, not every management address: a second management zone is reached by naming its address in a drop-in (`--bind <address>`). It looks again every ten seconds and starts over when the answer changes.
+
+**The certificate** is self-signed, made by `f-confd` at its first start: a P-256 key in `/etc/f/tls/console.key` (`0640 root:www-data`), valid ten years. A browser cannot check it, so the box says its SHA-256 fingerprint where only somebody at the box reads it: on the local console and in `einheit-f show setup-code`. An admin replaces it under Settings, Console certificate, or with `einheit-f set ui certificate <certificate> <key>`. `Strict-Transport-Security` is sent only once the certificate is one the user installed. Port 80 on the same address answers every request with a redirect to HTTPS and serves nothing. The session cookie is `Secure`, `HttpOnly` and `SameSite=Strict`.
+
+**The first account.** While `/etc/f/ui-users` holds no account the console serves one page, a form, on every path. The form creates the first administrator for whoever names the box's **setup code**: twenty characters from 100 random bits, made by `f-confd` when it starts on a box with no account, kept in `/var/lib/f/confd/ui-setup-code` (`0600 root`). It is printed on the box's local console at every start of the console (by `einheit-f-ui-notice.service`, to the tty and not to the journal) and shown to root by `einheit-f show setup-code`. It is compared in constant time, works once (the file is removed with the account's creation), and wrong tries are limited twice: five per address in the console (then fifteen minutes), five in all in `f-confd` (then fifteen minutes, for everybody). The password is hashed (argon2id) in the console; `f-confd` is handed the hash. `einheit-f set ui user <name> role admin`, as root, still makes an account without any code.
+
+What this protects and what it does not: a stranger on the LAN who reaches the page first cannot claim the box, and neither can a process on the box that is not root. Somebody who can read the box's screen or serial console can: that is who the code is for.
 
 ## Through the Kubernetes API
 

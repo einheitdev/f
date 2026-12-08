@@ -185,3 +185,81 @@ def test_other_actions_do_nothing(tmp_path, action):
   box = Box(tmp_path)
   assert box.run(action).returncode == 0
   assert box.calls.read_text() == ""
+
+
+# ---- what an upgrade restarts -----------------------------------------
+
+STUB = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$F_STUB_LOG"
+case "$(basename "$0") $*" in
+  "systemctl show -p MainPID --value fd.service") echo 4242;;
+  "systemctl is-active --quiet fd.service") exit ${F_FD_ACTIVE:-0};;
+  "fctl status") echo "{\\"policy_unconfirmed\\": ${F_WINDOW:-false}}";;
+esac
+exit 0
+"""
+
+
+def _upgrade(tmp_path, **env):
+  """Run `postinst configure` as an upgrade on a box with systemd, with
+  systemctl and fctl replaced by a recorder; what it ran and said."""
+  root = tmp_path / "root"
+  (root / "etc/f").mkdir(parents=True)
+  (root / "usr/share/f").mkdir(parents=True)
+  (root / "usr/share/f/fd.yaml").write_text("log_level: info\n")
+  bins = tmp_path / "bin"
+  bins.mkdir()
+  for name in ("systemctl", "fctl", "groupadd", "getent"):
+    stub = bins / name
+    stub.write_text(STUB)
+    stub.chmod(0o755)
+  log = tmp_path / "ran.log"
+  log.write_text("")
+  # fd's mount namespace as /proc/<pid>/mountinfo shows it.
+  mounts = tmp_path / "mountinfo"
+  mounts.write_text(
+      "100 90 0:30 / / ro,relatime - overlay overlay rw\n" +
+      "".join(f"10{i} 100 0:30 {path} {path} rw,relatime - ext4 /dev/x rw\n"
+              for i, path in enumerate(env.pop("F_FD_PATHS", "").split())))
+  env["F_FD_MOUNTINFO"] = str(mounts)
+  full = dict(os.environ, DPKG_ROOT=str(root), F_POSTINST_SYSTEMD="1",
+              F_SYSTEMCTL=str(bins / "systemctl"),
+              F_FCTL=str(bins / "fctl"), F_STUB_LOG=str(log),
+              PATH=f"{bins}:{os.environ['PATH']}", **env)
+  proc = subprocess.run(["sh", str(POSTINST), "configure", "0.17.0"],
+                        env=full, capture_output=True, text=True,
+                        check=False)
+  assert proc.returncode == 0, proc.stderr
+  ran = [line for line in log.read_text().splitlines()
+         if line.startswith("systemctl") and "restart" in line]
+  return ran, proc.stderr
+
+
+def test_an_upgrade_restarts_confd_then_fd_then_the_console(tmp_path):
+  ran, said = _upgrade(tmp_path,
+                       F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f")
+  assert ran == ["systemctl try-restart f-confd.service",
+                 "systemctl try-restart fd.service",
+                 "systemctl try-restart einheit-f-ui.service"]
+  assert "does not forward for the few seconds" in said
+
+
+def test_an_fd_that_may_already_write_etc_f_is_not_restarted(tmp_path):
+  ran, said = _upgrade(
+      tmp_path, F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
+  assert ran == ["systemctl try-restart f-confd.service",
+                 "systemctl try-restart einheit-f-ui.service"]
+  assert said == ""
+
+
+def test_fd_is_never_restarted_inside_a_confirm_window(tmp_path):
+  ran, said = _upgrade(tmp_path, F_FD_PATHS="/sys/fs/bpf /var/lib/f",
+                       F_WINDOW="true")
+  assert "systemctl try-restart fd.service" not in ran
+  assert "NOT restarted" in said and "systemctl restart fd" in said
+
+
+def test_an_fd_that_is_not_running_is_not_started(tmp_path):
+  ran, _ = _upgrade(tmp_path, F_FD_PATHS="", F_FD_ACTIVE="3")
+  assert "systemctl try-restart fd.service" not in ran
+  assert not any(" start " in line for line in ran)

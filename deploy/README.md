@@ -95,17 +95,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fd.service f-confd.service einheit-f-ui.service
 ```
 
-**Reaching the dashboard.** As shipped, `einheit-f-ui` binds `127.0.0.1:443` and nothing else, and speaks plain HTTP there: 443 is the port it will have once it is given a certificate, and no TLS is spoken on it until then. Every page needs a login, against `/etc/f/ui-users`; there is no default account, and until `sudo einheit-f set ui user <name> role admin` has created one it serves only a page saying so. What it renders is the whole firewall state: the loaded ruleset, the zone topology, the NAT table and live conntrack. So it is reachable over a tunnel and not over the wire:
-
-```sh
-ssh -L 8443:127.0.0.1:443 <box>     # then browse http://127.0.0.1:8443/
-```
-
-To serve it on a management address instead, give the unit `--tls-cert` and `--tls-key` (it is HTTPS from then on) and change `--bind`; plain HTTP on anything but loopback is refused at startup unless `--insecure-http` says to.
+**Reaching the dashboard.** `einheit-f-ui` serves HTTPS on port 443 of one management address: the address of the first zone whose policy admits TCP 443 and that no other zone leaves through (`--bind management`), which is the LAN of a generated policy and never the uplink. With no uplink named in the policy, or with the `console-lan` feature off, it is on loopback. The certificate is self-signed and made by `f-confd` at its first start; port 80 on the same address only redirects. Every page needs a login, against `/etc/f/ui-users`; there is no default account, and until one exists the console serves only a setup form that asks for the box's one-time setup code, which the box prints on its local console and `sudo einheit-f show setup-code` shows. [docs/install.md](../docs/install.md#5-reaching-the-console) walks it; [docs/security.md](../docs/security.md#the-web-console) says what it protects.
 
 **How the dashboard reaches `fd`.** The unit runs as `www-data` with `SupplementaryGroups=f-control`, and `fd` grants `/run/f/control.sock` to that group (`0660 root:f-control`). The package creates the group, empty. That socket is full control of the firewall, not read access, so the unit is as trusted as root is on the firewall; [docs/security.md](../docs/security.md#the-control-socket) says who else may be let in and how to let nobody in. When the dashboard cannot reach `fd` it says which of three things happened, in place of each table it could not fill and in `journalctl -u einheit-f-ui` (one line per change, not one per refresh): no socket (`fd` is not running), permission denied (the process does not have the group, or `fd` started before the group existed), or no answer.
 
-It bound `0.0.0.0:443` until 2026-08-16, and firstboot's generated policy admitted 443 on the **uplink** zone, so a stock box published all of the above to the internet. Both halves are fixed; **do not widen the bind back to `0.0.0.0` to "make the dashboard work"**, because the firewall policy is no protection in the state that matters: `fd` down means no XDP program on any interface and nothing filtered at all.
+It bound `0.0.0.0:443` until 2026-08-16, and firstboot's generated policy admitted 443 on the **uplink** zone, so a stock box published the whole firewall state to the internet. **Do not widen the bind to `0.0.0.0` to "make the dashboard work"**, because the firewall policy is no protection in the state that matters: `fd` down means no XDP program on any interface and nothing filtered at all. `--bind <address>` in a drop-in names another management address.
 
 Status:
 
@@ -183,7 +177,7 @@ The unit grants `fd` the smallest cap set that supports the BPF program lifecycl
 | `CAP_SYS_RESOURCE` | Older kernels (≤ 5.10) need this to uplift `RLIMIT_MEMLOCK`; newer kernels ignore it |
 | `CAP_CHOWN` | One call: giving `/run/f/control.sock` to the control group. root without it may only give a file to a group root is in |
 
-`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` whitelists the three locations it must write to: `/sys/fs/bpf`, `/var/lib/f/compiled`, and `/var/log/f`.
+`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, and `RestrictAddressFamilies` are enabled; the daemon runs in a hardened sandbox. `ReadWritePaths` names the four locations it must write to: `/sys/fs/bpf`, `/var/lib/f`, `/var/log/f`, and `/etc/f`, its own configuration, where it is the one writer of the policy source a client hands it, a writable table's file, the change rules and `fd.yaml`. (Until 0.19 `/etc/f` was missing, and under the unit every one of those failed with `Read-only file system`.)
 
 ## Troubleshooting cold-boot
 

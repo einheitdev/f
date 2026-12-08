@@ -122,9 +122,9 @@
             <span id="entries-why-text" class="c-clamp1">{{ sel.why_no_write }}</span><button type="button" class="c-info c-info-more" popovertarget="entries-why-more" aria-expanded="false">more</button><span class="c-pop" id="entries-why-more" popover>{{ sel.why_no_write }}</span>
 {% if not allow.declare %}
 {% else if sel.step == "review" %}
-            <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review and apply</a>
+            <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review</a>
 {% else if sel.step == "writable" %}
-            <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Make it writable</button>
+            <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Make writable</button>
 {% else if sel.step == "new" %}
             <button type="button" class="c-btn c-btn-sm" id="entries-step" data-new-table><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New table</button>
 {% endif %}
@@ -139,7 +139,7 @@
             <button type="button" class="c-btn c-btn-sm" data-entries="replace"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Replace all</button>
 {% endif %}
 {% if sel.can_reload %}
-            <button type="button" class="c-btn c-btn-sm" data-entries="reload"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Reload from source</button>
+            <button type="button" class="c-btn c-btn-sm" data-entries="reload"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Reload</button>
 {% endif %}
 {% if sel.can_forget %}
             <span class="c-word c-word-ic" data-state="warn"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>immediate</span>

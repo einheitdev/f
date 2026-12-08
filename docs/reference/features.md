@@ -2,7 +2,7 @@
 
 f runs in three shapes: its own appliance, where it owns the whole network; a firewall on a host that already has a network; and a Kubernetes node. Most of what the appliance needs (addresses, VLANs, the hostname, DHCP, DNS, NTP) belongs to somebody else on the other two. The feature switches say which of it this box does at all.
 
-A feature that is off is not a feature that is unused. It has no commands in `einheit-f`, `f-confd` refuses a `system.yaml` that configures it, and a service that belongs to it is not running. Nothing in the CLI or the console turns one on. (The console is not held to the switches yet; see [Where it is enforced](#where-it-is-enforced).)
+A feature that is off is not a feature that is unused. It has no commands in `einheit-f`, `f-confd` refuses a `system.yaml` that configures it, and a service that belongs to it is not running. Nothing in the CLI or the console turns one on. (Where each of them is enforced, the console included, is under [Where it is enforced](#where-it-is-enforced).)
 
 ```
 $ einheit-f show features
@@ -55,15 +55,16 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `vlans` | 802.1Q subinterfaces (`vlan`, `parent`). | on | off | off |
 | `identity` | `hostname` and `timezone`. | on | off | off |
 | `zones` | `zones`, and each interface's `zone`, in `system.yaml`. | on | on | off |
-| `dhcp` | The DHCP server (`services.dhcp`), its reservations, the lease and device views, and the console's Network › DHCP page. | on | off | off |
-| `dns` | The DNS forwarder (`services.dns`). | on | off | off |
-| `ntp` | Time sources and the NTP server (`services.ntp`), and `show time`. | on | off | off |
-| `log-forwarding` | Copying the log to a collector (`logging.remote`). | on | off | off |
+| `dhcp` | The DHCP server (`services.dhcp`), its reservations, the lease and device views, and the console's Network › DHCP and Traffic › Leases pages. | on | off | off |
+| `dns` | The DNS forwarder (`services.dns`), the host records (`services.dns_hosts`), and the console's Network › DNS page. | on | off | off |
+| `ntp` | Time sources and the NTP server (`services.ntp`), `show time`, and the console's Network › NTP page. | on | off | off |
+| `log-forwarding` | Copying the log to a collector (`logging.remote`), and the console's Network › Logging page. | on | off | off |
 | `policy-edit` | Changing the policy from this box: the candidate, the editor, rules, commit. For a box whose policy is delivered from elsewhere. | on | on | off |
-| `forwards` | Port forwards written from this box. | on | on | off |
+| `forwards` | Port forwards written from this box: `set forward`, `no forward` and the console's Policy › Forwards page. | on | on | off |
 | `tables` | Bans and table entries written from this box. | on | on | on |
 | `endpoints` | Attaching and listing endpoints (containers, pods). | on | on | on |
 | `console-users` | The web console's own accounts. | on | on | off |
+| `console-lan` | The web console listens on a management zone's address, over HTTPS. Off, it is on loopback only. | on | off | off |
 
 `host` gives up the network and keeps the firewall: zones, the policy, port forwards and tables stay. `kubernetes` is a node where `f-agent` delivers the policy and the endpoints: what is left is reading the datapath, the tables (`kubectl f unban` and `einheit-f table forget` write them) and the endpoints.
 
@@ -129,7 +130,7 @@ Do not change `features.yaml` while a confirm window is open on a system change.
 | `f-confd` | Refuses a candidate that configures a feature that is off (`FT010`, `FT011`); stops and disables units that may not run; reads the file on every apply. |
 | The service units | `ExecCondition` asks `f-sysconf gate`, so a unit that may not run does not start. |
 | `einheit-f` | Does not register the commands of a feature that is off: they are absent from `help`, the overview, completion and `help all`. Run as `einheit-f <command>`, a hidden command answers with the feature and the file (`DHCP is turned off on this box (/etc/f/features.yaml)`), and exits 1. `show status` and `show system` carry one line when a features file is in force. |
-| The console | **Not yet.** The table of what hangs on each feature is there for it (`adapters/common`, `ConsoleSurfaces` and `ConsoleAllows`: navigation entries, routes and forms), and the console does not call it yet. Until it does, a console form of a feature that is off is still shown. A change to `system.yaml` staged from one is refused by `f-confd` at apply with `FT010`; the console's policy pages (rules, editor, tables) are not held to `policy-edit`, `forwards` or `tables` by anything yet. |
+| The console | A feature that is off is not in the console: its navigation entry and its entry in *Go to a page* are gone, its forms and CLI lines are not rendered, a GET of one of its pages is the console's own 404 and a POST to one of its routes is refused with 403 and the reason. That is decided on the server before a handler runs (`GateRoute`, from `ConsoleSurfaces` and `ConsoleAllows` in `adapters/common`), and the file is read again whenever it changes. `policy-edit` takes the builder, Forwards, the editor, the review and the change log; `forwards`, `tables`, `dns`, `ntp` and `log-forwarding` each take their page, `dhcp` takes DHCP and Leases with the lease stream; `interfaces` takes the address form and Network › Routes. The review of a system change validates as `f-confd` will (`FT010`). See [dashboard.md](../dashboard.md#feature-switches). |
 | `f-install verify` | Does not look for `dnsmasq` or `chronyd` when their features are off. |
 
 `fd` does not read the file. A control-socket client that is not `einheit-f` (`fctl`, `f-agent`) is not held to `policy-edit` or `tables`: on a Kubernetes node the agent writing the policy and the tables is the point.

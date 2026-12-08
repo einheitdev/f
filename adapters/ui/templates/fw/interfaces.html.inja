@@ -13,10 +13,10 @@
   <span class="c-note" id="if-counts">{{ counts.total }} interface{% if counts.total != 1 %}s{% endif %} &#183; {{ counts.up }} up{% if counts.vlans > 0 %} &#183; {{ counts.vlans }} VLAN{% if counts.vlans != 1 %}s{% endif %}{% endif %}{% if counts.unfiltered > 0 %} &#183; {{ counts.unfiltered }} not filtered{% endif %}</span>
   <span class="c-toolbar-right">
 {% if candidate.dirty and allow.policy_edit %}
-    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy change</a>
+    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy</a>
 {% endif %}
 {% if sys_candidate.dirty and allow.sysdoc %}
-    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network change</a>
+    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
 {% endif %}
   </span>
 </div>
@@ -55,7 +55,7 @@
           </div>
           <button type="button" class="c-btn c-btn-sm c-btn-solid" id="bulk-assign"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add to candidate</button>
           <button type="button" class="c-btn c-btn-sm" id="bulk-new"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New zone&#8230;</button>
-          <button type="button" class="c-btn c-btn-sm" id="bulk-unassign"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Take out of the policy</button>
+          <button type="button" class="c-btn c-btn-sm" id="bulk-unassign"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Unassign</button>
           <button type="button" class="c-btn c-btn-sm" id="bulk-clear"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Clear</button>
           <span class="c-word" data-state="info" title="Which zone filters a port is the policy's: the change goes into your policy candidate and through review, apply and confirm">policy change</span>
         </div>

@@ -277,8 +277,22 @@ components:
     requirement: required
     needed_by: einheit-f-ui.service
     why: >-
-      Starts the dashboard, on loopback, as www-data with the
-      f-control group.
+      Starts the dashboard as www-data with the f-control group, over
+      HTTPS on the management zone's address.
+
+  - id: unit-einheit-f-ui-notice
+    group: units
+    kind: file
+    source: deploy/systemd/einheit-f-ui-notice.service
+    dest: /usr/lib/systemd/system/einheit-f-ui-notice.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f-ui.service
+    why: >-
+      Prints the console's one-time setup code and its certificate's
+      fingerprint on the box's local console and nowhere else. Without
+      it the first account can still be made, by root reading the code
+      with `einheit-f show setup-code`.
 
   # -- Accounts -------------------------------------------------------
   # A unit that names a group nothing created exits 216 at step GROUP

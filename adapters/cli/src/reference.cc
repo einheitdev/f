@@ -84,7 +84,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "iface_set_address", "iface_del_address", "iface_set_gateway",
       "iface_del_gateway", "zone_set",
       "zone_delete", "iface_set_zone", "iface_del_zone", "dhcp_set",
-      "dhcp_delete", "dns_set", "dns_delete", "dhcp_dns_set",
+      "dhcp_delete", "dns_set", "dns_delete", "dns_host_set",
+      "dns_host_delete", "dhcp_dns_set",
       "dhcp_ntp_set", "dhcp_gateway_set", "dhcp_domain_set",
       "dhcp_search_set", "dhcp_lease_set", "dhcp_static_set",
       "dhcp_option_set", "dhcp_option_delete",
@@ -108,9 +109,11 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "table_reload", "table_list", "ban", "unban", "endpoint_attach",
       "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
+      "change_rule_set",
       "conntrack_set", "conntrack_clear", "iface_set_mtu",
       "iface_set_state",
-      "ui_user_set", "ui_user_delete", "set_editor", "save_config",
+      "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
+      "save_config",
       "clear_configure_lock"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
@@ -150,7 +153,9 @@ auto Usage(const CommandSpec& spec) -> std::string {
     const bool last = i + 1 == spec.args.size();
     std::string name = "<" + a.name + ">";
     // A flag that is a literal word is shown as the word.
-    if (a.name.find('-') != std::string::npos || a.name == "force") {
+    // So is a keyword with its text: `comment <text>`.
+    if (a.name.find('-') != std::string::npos || a.name == "force" ||
+        a.name.find(' ') != std::string::npos) {
       name = a.name;
     }
     if (last && spec.variadic) name += "...";

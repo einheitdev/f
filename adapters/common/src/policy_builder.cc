@@ -922,6 +922,11 @@ auto BuilderView(std::string_view document) -> json {
           {"line", s->line},
           {"text", s->text},
           {"action", s->text.substr(0, s->text.find(' '))},
+          // What the row is drawn as: a default that rejects is a
+          // reject, with its edge, and every other default a default.
+          {"act", is_default && s->text == "default reject"
+                      ? std::string("reject")
+                      : s->text.substr(0, s->text.find(' '))},
           {"is_default", is_default},
           {"editable", rule.has_value()},
           {"comment", CommentText(lines, first, last)},

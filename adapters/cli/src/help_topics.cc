@@ -108,6 +108,8 @@ auto GroupByPipeline(const CommandSpec& spec) -> std::string {
   static const std::map<std::string, const char*> kByPath = {
       {"configure force", kPolicy}, {"new file", kPolicy},
       {"rename file", kPolicy},     {"delete file", kPolicy},
+      // The rules an apply is held to are read where applying is.
+      {"show change-rules", kApply}, {"set change-rule", kApply},
   };
   if (const auto it = kByPath.find(spec.path); it != kByPath.end()) {
     return it->second;

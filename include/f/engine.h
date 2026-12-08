@@ -18,6 +18,7 @@
 #include <zmq.hpp>
 
 #include "f/policy_confirm.h"
+#include "f/sysconfig/change_rules.h"
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
 #include "f/flow_events.h"
@@ -101,6 +102,9 @@ struct Engine {
   // when fd was started with no config file, in which case a level
   // change applies and says it could not be persisted.
   std::string config_path;
+  /// The box's change rules, read for every apply and written by
+  /// `Cmd::kChangeRules` (f/sysconfig/change_rules.h).
+  std::string change_rules_path = sysconfig::kChangeRulesPath;
   // The level in force, so `show status` can report what is running
   // rather than what someone believes they set.
   std::string log_level = "info";

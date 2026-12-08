@@ -23,6 +23,7 @@ import base64
 import itertools
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -67,7 +68,7 @@ LAYOUTS = [
 
 # What a layout may never do, found by measuring the page. Returns a
 # list of sentences, empty when the page holds.
-LAYOUT_AUDIT = r"""
+SHELL_AUDIT = r"""
 (() => {
   const bad = [];
   const vw = window.innerWidth, vh = window.innerHeight;
@@ -240,6 +241,262 @@ LAYOUT_AUDIT = r"""
   return bad;
 })()
 """
+
+# How the controls of a page stand, found by measuring them. Returns
+# {bad: sentences, heads: [...], feet: [...]}: `heads` is the size of
+# every button in a panel's title bar and `feet` that of every sheet's
+# footer, for comparing one page with another.
+#
+#  a. A button's content (its icon and its words) is in the middle of
+#     the button: within 1 px vertically, and with the same room on
+#     both sides within 2 px. Its icon is as readable as its words.
+#  b. In a row of a form the names stand on one line and the controls
+#     on one line, with one height.
+#  c. The buttons in a panel's title bar have one size; so have a
+#     sheet's footer and its buttons.
+#  d. An action row keeps the standard inset (--c-pad, --c-pad-y)
+#     between its buttons and the border of what holds it, and the
+#     panel it is in does not scroll it under its own edge.
+POLISH_AUDIT = r"""
+(() => {
+  const bad = [];
+  const heads = [];
+  const feet = [];
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (getComputedStyle(el).visibility === 'hidden') return false;
+    return !el.checkVisibility || el.checkVisibility();
+  };
+  const said = (el) => {
+    const words = (el.getAttribute('aria-label') ||
+                   el.textContent.trim().replace(/\s+/g, ' ') ||
+                   el.id || el.className.toString()).slice(0, 32);
+    return el.tagName.toLowerCase() + ' "' + words + '"';
+  };
+  const px = (v) => Math.round(v * 10) / 10;
+  // What can be seen of an element: what its scrolling ancestors leave.
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    let top = r.top, bottom = r.bottom, left = r.left, right = r.right;
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const cs = getComputedStyle(p);
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+      const q = p.getBoundingClientRect();
+      top = Math.max(top, q.top); bottom = Math.min(bottom, q.bottom);
+      left = Math.max(left, q.left); right = Math.min(right, q.right);
+    }
+    if (bottom <= top || right <= left) return 'none';
+    return (top > r.top + 0.5 || bottom < r.bottom - 0.5 ||
+            left > r.left + 0.5 || right < r.right - 0.5) ? 'part' : 'all';
+  };
+  // The box of what a button holds: its words and its icons.
+  const content = (el) => {
+    let box = null;
+    const add = (r) => {
+      if (!r || r.width <= 0 || r.height <= 0) return;
+      box = box ? {left: Math.min(box.left, r.left),
+                   right: Math.max(box.right, r.right),
+                   top: Math.min(box.top, r.top),
+                   bottom: Math.max(box.bottom, r.bottom)}
+                : {left: r.left, right: r.right, top: r.top,
+                   bottom: r.bottom};
+    };
+    for (const n of el.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        if (!n.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        add(range.getBoundingClientRect());
+      } else if (n.nodeType === Node.ELEMENT_NODE) {
+        const cs = getComputedStyle(n);
+        if (cs.position === 'absolute' || cs.position === 'fixed') continue;
+        if (cs.display === 'none') continue;
+        add(n.getBoundingClientRect());
+      }
+    }
+    return box;
+  };
+  const lum = (c) => {
+    const m = c.match(/[\d.]+/g);
+    if (!m) return null;
+    const f = (v) => { v /= 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    return {l: 0.2126 * f(+m[0]) + 0.7152 * f(+m[1]) + 0.0722 * f(+m[2]),
+            a: m.length > 3 ? +m[3] : 1};
+  };
+  const ground = (el) => {
+    for (let p = el; p; p = p.parentElement) {
+      const g = lum(getComputedStyle(p).backgroundColor);
+      if (g && g.a > 0.5) return g.l;
+    }
+    return null;
+  };
+  // a. Buttons. One that is a field (a picker shows its value at the
+  // start and its mark at the end), a row of a menu or of the rail, a
+  // column heading and a tab are laid out as what they are.
+  const fieldlike = '.c-picker-btn, .c-picker-opt, .c-menu-item, ' +
+      '.c-rail-item, .c-rail-sub, .c-tab, th button, .c-cmd-box, ' +
+      '.c-node, .c-avatar, .c-chip button, .cm-editor button';
+  for (const el of document.querySelectorAll(
+           'button, a.c-btn, a.c-ibtn, label.c-btn')) {
+    if (!shown(el) || el.matches(fieldlike) ||
+        el.closest('.cm-editor, .c-picker-pop')) continue;
+    if (visible(el) !== 'all') continue;
+    const box = content(el);
+    if (!box) continue;
+    const r = el.getBoundingClientRect();
+    const above = box.top - r.top, below = r.bottom - box.bottom;
+    const before = box.left - r.left, after = r.right - box.right;
+    if (Math.abs(above - below) > 2) {
+      bad.push('the content of ' + said(el) + ' is not in the middle of ' +
+               'the button: ' + px(above) + 'px above it, ' + px(below) +
+               'px below');
+    }
+    if (Math.abs(before - after) > 2) {
+      bad.push('the content of ' + said(el) + ' has ' + px(before) +
+               'px before it and ' + px(after) + 'px after it');
+    }
+    if (el.matches('.c-btn')) {
+      const g = ground(el);
+      const words = lum(getComputedStyle(el).color);
+      for (const ic of el.querySelectorAll(':scope > svg.c-ic')) {
+        const i = lum(getComputedStyle(ic).color);
+        if (g === null || !i || !words) continue;
+        const ratio = (a, b) => (Math.max(a, b) + 0.05) /
+                                (Math.min(a, b) + 0.05);
+        if (ratio(i.l, g) < Math.min(3, ratio(words.l, g) - 0.01)) {
+          bad.push('the icon of ' + said(el) + ' is fainter than its ' +
+                   'words: ' + px(ratio(i.l, g)) + ' to 1 on its ground');
+        }
+      }
+    }
+  }
+  // b. Rows of a form.
+  const control = 'input:not([type="hidden"]):not([type="checkbox"])' +
+      ':not([type="radio"]):not([type="file"]), select, textarea, ' +
+      '.c-picker-btn';
+  for (const fields of document.querySelectorAll('.c-fields')) {
+    const rows = new Map();
+    for (const fld of fields.querySelectorAll(':scope > .c-fld')) {
+      if (!shown(fld)) continue;
+      const key = Math.round(fld.getBoundingClientRect().top);
+      let row = null;
+      for (const [k, v] of rows) if (Math.abs(k - key) <= 1) row = v;
+      if (!row) { row = []; rows.set(key, row); }
+      row.push(fld);
+    }
+    for (const row of rows.values()) {
+      if (row.length < 2) continue;
+      const first = (fld, sel) => {
+        for (const el of fld.querySelectorAll(sel)) if (shown(el)) return el;
+        return null;
+      };
+      const names = row.map((f) => first(f, ':scope > span'))
+          .filter(Boolean).map((e) => e.getBoundingClientRect());
+      const ctls = row.map((f) => first(f, control)).filter(Boolean);
+      const boxes = ctls.map((e) => e.getBoundingClientRect());
+      const spread = (list, key) => list.length
+          ? Math.max(...list.map((r) => r[key])) -
+            Math.min(...list.map((r) => r[key])) : 0;
+      const what = '"' + row.map((f) => (f.querySelector(':scope > span') ||
+          f).textContent.trim().slice(0, 18)).join('", "') + '"';
+      if (spread(names, 'top') > 1 || spread(names, 'height') > 1) {
+        bad.push('the names of the row ' + what + ' do not stand on one ' +
+                 'line: tops ' + names.map((r) => px(r.top)).join(', ') +
+                 ', heights ' + names.map((r) => px(r.height)).join(', '));
+      }
+      if (spread(boxes, 'top') > 1) {
+        bad.push('the controls of the row ' + what + ' do not stand on ' +
+                 'one line: tops ' + boxes.map((r) => px(r.top)).join(', '));
+      }
+      const high = boxes.filter((r, i) => ctls[i].tagName !== 'TEXTAREA');
+      if (spread(high, 'height') > 1) {
+        bad.push('the controls of the row ' + what + ' differ in height: ' +
+                 high.map((r) => px(r.height)).join(', '));
+      }
+    }
+  }
+  // c. Title-bar buttons and sheet footers.
+  const face = (el) => {
+    const cs = getComputedStyle(el);
+    return px(el.getBoundingClientRect().height) + 'px high, ' +
+           cs.fontSize + ' ' + cs.fontWeight;
+  };
+  for (const head of document.querySelectorAll('.c-panel-head')) {
+    if (!shown(head)) continue;
+    for (const el of head.querySelectorAll('.c-btn')) {
+      if (shown(el) && !heads.includes(face(el))) heads.push(face(el));
+    }
+  }
+  if (heads.length > 1) {
+    bad.push('the buttons in the title bars of this page differ: ' +
+             heads.join(' / '));
+  }
+  for (const foot of document.querySelectorAll('.c-sheet-foot')) {
+    if (!shown(foot)) continue;
+    const cs = getComputedStyle(foot);
+    const faces = [];
+    for (const el of foot.querySelectorAll('.c-btn')) {
+      if (shown(el) && !faces.includes(face(el))) faces.push(face(el));
+    }
+    if (faces.length > 1) {
+      bad.push('the buttons of a sheet\'s footer differ: ' +
+               faces.join(' / '));
+    }
+    const sig = 'padding ' + cs.padding + ', buttons ' + faces.join(' / ');
+    if (!feet.includes(sig)) feet.push(sig);
+  }
+  // d. Action rows.
+  const root = getComputedStyle(document.documentElement);
+  const padX = parseFloat(root.getPropertyValue('--c-pad')) || 12;
+  const padY = parseFloat(root.getPropertyValue('--c-pad-y')) || 8;
+  const holder = '.c-panel, .c-sheet, .c-dialog, .c-auth-card, ' +
+                 '.c-sheet-foot, .c-banner-box';
+  for (const row of document.querySelectorAll(
+           '.c-form-actions, .c-sheet-foot, .c-dialog-actions')) {
+    if (!shown(row)) continue;
+    // A panel whose body is one form; a dock that lists several
+    // things and their forms scrolls, as any list does.
+    const body = row.closest('.c-panel-body');
+    if (body && body.querySelector(':scope > form') &&
+        body.scrollHeight > body.clientHeight + 1 &&
+        getComputedStyle(body).overflowY !== 'visible') {
+      bad.push('the panel ' + said(body.parentElement).slice(0, 40) +
+               ' scrolls the form its buttons are in (' +
+               body.scrollHeight + 'px in ' + body.clientHeight + 'px)');
+    }
+    for (const el of row.querySelectorAll('.c-btn')) {
+      if (!shown(el) || visible(el) !== 'all') continue;
+      const r = el.getBoundingClientRect();
+      const host = row.matches('.c-sheet-foot') ? row : row.closest(holder);
+      if (!host) continue;
+      const h = host.getBoundingClientRect();
+      const gaps = {left: r.left - h.left, right: h.right - r.right,
+                    top: r.top - h.top, bottom: h.bottom - r.bottom};
+      for (const side of ['left', 'right']) {
+        if (gaps[side] < padX - 1) {
+          bad.push(said(el) + ' is ' + px(gaps[side]) + 'px from the ' +
+                   side + ' border of what holds it: less than ' + padX);
+        }
+      }
+      for (const side of ['top', 'bottom']) {
+        if (gaps[side] < padY - 1) {
+          bad.push(said(el) + ' is ' + px(gaps[side]) + 'px from the ' +
+                   side + ' border of what holds it: less than ' + padY);
+        }
+      }
+    }
+  }
+  return {bad: bad, heads: heads, feet: feet};
+})()
+"""
+
+# Both, as one list of sentences: wherever a page's layout is audited,
+# its controls are measured as well.
+LAYOUT_AUDIT = ("(() => { const shell = " + SHELL_AUDIT.strip() +
+                "; const polish = " + POLISH_AUDIT.strip() +
+                "; return shell.concat(polish.bad); })()")
 
 # The rule list may never cut a rule: no cell narrower than its text,
 # no ellipsis in effect, nothing outside its panel, and the document
@@ -502,6 +759,15 @@ class Browser:
                 button="left", buttons=1 if kind == "mousePressed" else 0,
                 clickCount=1, modifiers=8 if shift else 0)
 
+  def own_focus(self):
+    """Act as a window that has the system's focus.
+
+    A headless tab does not: focus() then moves activeElement and fires
+    no focus, blur or focusout, and a field that judges itself when it
+    is left is never judged.
+    """
+    self.call("Emulation.setFocusEmulationEnabled", enabled=True)
+
   def set_files(self, selector, paths):
     """Choose files in a file input, as its dialog would."""
     root = self.call("DOM.getDocument")["root"]["nodeId"]
@@ -593,8 +859,11 @@ class Firefox:
 
   def js(self, expression):
     """Evaluate JavaScript in the page and return its value."""
+    # A promise is awaited and its value returned, as Browser.js does.
     r = self.call("script.evaluate",
-                  expression=f"JSON.stringify(eval({json.dumps(expression)}))",
+                  expression="Promise.resolve(eval("
+                             f"{json.dumps(expression)}))"
+                             ".then(v => JSON.stringify(v))",
                   target={"context": self._ctx}, awaitPromise=True)
     if r.get("type") != "success":
       raise RuntimeError(f"js failed: {expression}: {r}")
@@ -645,6 +914,14 @@ class Firefox:
         {"type": "pointer", "id": "mouse",
          "parameters": {"pointerType": "mouse"}, "actions": actions}])
 
+  def own_focus(self):
+    """Nothing: a headless Firefox window never gets the focus.
+
+    Neither its focus test mode nor a pointer or key action over BiDi
+    gives it one, so blur() fires no focusout there. A check that needs
+    it sends the event the window would (LEAVE).
+    """
+
   def shot(self, path):
     data = self.call("browsingContext.captureScreenshot",
                      context=self._ctx)["data"]
@@ -687,6 +964,7 @@ PAGES = [
     ("/traffic/connections", "Connections", "#rows"),
     ("/traffic/nat", "NAT", "#rows"),
     ("/policy/rules", "Rules", "#rules-table"),
+    ("/policy/forwards", "Forwards", "#forwards-list"),
     ("/policy/tables", "Tables", "#tables-list"),
     ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
     ("/policy/review", "Review change", ".c-steps"),
@@ -696,8 +974,14 @@ PAGES = [
     ("/zones", "Zones", "#zones-table"),
     ("/network/interfaces", "Interfaces", "#if-table tr[data-row]"),
     ("/network/dhcp", "DHCP", "#dhcp-servers"),
+    ("/network/dns", "DNS", "#dns-forwarders"),
+    ("/network/ntp", "NTP", "#ntp-clock-facts"),
+    ("/network/routes", "Routes", "#routes-kernel"),
+    ("/network/logging", "Logging", "#logging-targets"),
+    ("/network/diagnostics", "Diagnostics", "#diag-neighbours"),
+    ("/settings/backup", "Backup", "#backup-page"),
     ("/network/review", "Network change", ".c-steps"),
-    ("/system", "System", ".c-kvs"),
+    ("/settings", "Settings", "#settings .c-set"),
 ]
 
 def login(b, c, url, user, password):
@@ -853,9 +1137,14 @@ def drops_checks(b, c, url, expect_drops, expect_stats=False):
   b.wait("!document.querySelector('[data-inspector]').hidden && "
          "!!document.querySelector('[data-inspector] .c-verdict')",
          "Enter to open the inspector")
-  c.that(b.js("/drop/i.test(document.querySelector("
-              "'[data-inspector] .c-verdict').textContent)"),
-         "the inspector says the packet was dropped")
+  # The verdict is the action's keyword, as a rule writes it. (This
+  # asked for "DROP" anywhere on the page, which the verdict has not
+  # said since it stopped being a pill, and held only while some row
+  # happened to carry the word.)
+  verdict = b.js("(document.querySelector('[data-inspector] .c-verdict "
+                 ".c-act[data-act=\"drop\"]') || {}).textContent || ''")
+  c.that(verdict == "drop",
+         f"the inspector's verdict is the keyword drop ({verdict!r})")
   c.has(b, "[data-inspector] .c-code .c-code-line[data-mark='drop']",
         "the deciding rule is marked in its place")
   c.has(b, "[data-inspector] .c-code .e-tok-keyword",
@@ -932,9 +1221,8 @@ def theme_and_shots(b, c, url, shots):
   for theme in ("dark", "light"):
     for name, (w, h) in (("1440", DESKTOP), ("390", PHONE)):
       b.size(w, h)
+      _set_pref(b, url, "theme", theme)
       for path, title, _ in PAGES:
-        b.goto(url + path)
-        b.js(f"localStorage.setItem('einheit:theme', {theme!r})")
         b.goto(url + path)
         c.that(b.js("document.documentElement.dataset.theme") == theme,
                f"{title} is in the {theme} theme")
@@ -945,6 +1233,9 @@ def theme_and_shots(b, c, url, shots):
         b.pump(1.2)
         slug = path.strip("/").replace("/", "-") or "overview"
         b.shot(shots / f"{slug}-{theme}-{name}.png")
+        # A column heading is small text like any other: 4.5 to 1.
+        _legible(b, c, f"{title}, column headings ({theme}, {w}px)",
+                 "th", 0)
         # Nothing may be wider than a phone's screen.
         if w < 600:
           c.that(b.js("document.documentElement.scrollWidth <= "
@@ -961,7 +1252,12 @@ def theme_and_shots(b, c, url, shots):
   b.js("document.querySelector('[data-theme-toggle]').click()")
   c.that(b.js("document.documentElement.dataset.theme") != now,
          "the theme switch switches")
-  b.js("localStorage.setItem('einheit:theme', 'dark')")
+  # And the switch is kept with the account, not in this browser.
+  b.pump(0.5)
+  b.goto(url + "/")
+  c.that(b.js("document.documentElement.dataset.theme") != now,
+         "what the theme switch chose is still chosen on the next page")
+  _set_pref(b, url, "theme", "dark")
 
 def auth_page_checks(b, c, url, setup_url, shots, tag=""):
   """The login and setup pages, before anybody is logged in."""
@@ -1035,6 +1331,51 @@ def auth_page_checks(b, c, url, setup_url, shots, tag=""):
   b.shot(shots / f"layout-login-wrong-password{tag}.png")
   b.js("localStorage.setItem('einheit:theme', 'dark')")
   b.errors.clear()
+  if setup_url:
+    setup_form_checks(b, c, setup_url.rstrip("/"), shots, tag)
+
+def setup_form_checks(b, c, setup_url, shots, tag=""):
+  """A console with no account: every path is the setup form, which
+  asks for the box's setup code and makes nothing without it."""
+  shots.mkdir(parents=True, exist_ok=True)
+  b.size(*DESKTOP)
+  b.goto(setup_url + "/policy/rules", ready=False)
+  c.has(b, '#setup-form input[name="code"]',
+        "with no account every path is the setup form")
+  c.has(b, '#setup-form input[name="csrf"]',
+        "the setup form carries a CSRF token")
+  c.that(b.js("Array.from(document.querySelectorAll('#setup-form "
+              "input[type=password]')).length") == 2,
+         "the password is asked for twice, unshown")
+  c.that(not b.js("!!document.querySelector('.c-side, .c-main')"),
+         "nothing of the console is behind the form")
+  c.that(b.js("performance.getEntriesByType('resource').every(e => "
+              "new URL(e.name).origin === location.origin)"),
+         "the setup page asks nothing of any other host")
+  guess = "ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ"
+  b.js(f"document.querySelector('#setup-code').value = {guess!r};"
+       "document.querySelector('#setup-user').value = 'e2e-setup';"
+       "document.querySelector('#setup-password').value = "
+       "'a long password';"
+       "document.querySelector('#setup-password2').value = "
+       "'a long password';"
+       "document.querySelector('#setup-form').submit()")
+  b.wait("!!document.querySelector('#setup-error')", "the setup refusal")
+  c.that(guess not in b.js("document.body.innerText") and
+         guess not in b.js("document.querySelector('#setup-code').value"),
+         "a refused code is not repeated on the page")
+  c.has(b, '#setup-form input[name="code"]',
+        "after a refusal the form is still the only thing served")
+  b.shot(shots / f"layout-setup-refused{tag}.png")
+  b.js("document.querySelector('#setup-password').value = 'a long "
+       "password'; document.querySelector('#setup-password2').value = "
+       "'another long one'; document.querySelector('#setup-code').value = "
+       f"{guess!r}; document.querySelector('#setup-user').value = 'e2e';"
+       "document.querySelector('#setup-form').submit()")
+  b.wait("(document.querySelector('#setup-error') || {}).innerText && "
+         "document.querySelector('#setup-error').innerText.includes("
+         "'not the same')", "two passwords that differ are refused")
+  b.errors.clear()
 
 def layout_checks(b, c, url, shots, tag=""):
   """Every page at every window size: measured, then photographed."""
@@ -1105,6 +1446,17 @@ def firefox_layout(c, args, url, password):
     drag_checks(f, c, url, args.shots, "-firefox")
   finally:
     f.close()
+
+# What a form refuses, as text: the refusal of the box (its
+# [data-error]) or, where a typed field held the request back, the
+# fields' own refusals (widgets.js). '' when nothing is refused. Takes
+# the form's selector.
+REFUSAL = ("(function (s) { var f = document.querySelector(s);"
+           " if (!f) return ''; var e = f.querySelector('[data-error]');"
+           " if (e && !e.hidden && e.textContent) return e.textContent;"
+           " return Array.from(f.querySelectorAll('.c-fld-err'))"
+           ".filter(x => !x.hidden).map(x => x.textContent).join(' '); "
+           "})(%r)")
 
 def _login_as(b, url, user, password):
   b.goto(url + "/login", ready=False)
@@ -1205,6 +1557,32 @@ def _add_rule(b, c, url, zone, port, comment):
   b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
          f"=== {before + 1}", "the new rule to be a row")
   return want
+
+def _forget(b, path):
+  """A refusal of `path` that a check asked for is not an error of the
+  page: drop what the browser noted about it."""
+  b.pump(0.2)
+  b.errors[:] = [e for e in b.errors if path not in e]
+
+def _post(b, path, body):
+  """POST JSON as the page would; returns [status, the reply's text].
+  The caller judges the answer, so a refusal is not noted as an error."""
+  got = b.js(
+      "fetch(" + json.dumps(path) + ", {method: 'POST', credentials: "
+      "'same-origin', headers: {'Content-Type': 'application/json', "
+      "'X-CSRF-Token': document.querySelector('meta[name=csrf-token]')"
+      ".content}, body: " + json.dumps(json.dumps(body)) + "})"
+      ".then(r => r.text().then(t => [r.status, t]))")
+  _forget(b, path)
+  return got
+
+def _set_pref(b, url, key, value):
+  """Set one of the signed-in user's preferences, from any page."""
+  if b.js("location.origin") != url:
+    b.goto(url + "/settings")
+  got = _post(b, "/settings/prefs", {key: value})
+  if got[0] != 200 or '"ok":true' not in got[1]:
+    raise AssertionError(f"the preference {key}={value} was not kept: {got}")
 
 def _apply(b, c, url, minutes):
   """Review the candidate and apply it; returns the change's id."""
@@ -2056,10 +2434,10 @@ def tables_checks(b, c, url, shots):
              "document.querySelector('#entries-why-text').textContent") and
          b.js("document.querySelector('#entries-step')"
               ".getAttribute('href')") == "/policy/review",
-         "it says why, and offers Review and apply right there")
+         "it says why, and offers Review right there")
   c.that(b.js(f"document.querySelector('tr[data-table=\"{name}\"] "
               "[data-table-action]').textContent.trim()") ==
-         "Review and apply", "and so does its row in the list")
+         "Review", "and so does its row in the list")
   fwl = b.js("document.querySelector('#table-decl pre').textContent")
   c.that(f"table {name} {{" in fwl and "writable = true" in fwl,
          "the declaration is shown as the FWL it is")
@@ -2488,11 +2866,14 @@ def network_checks(b, c, url, shots):
   b.js("document.querySelector('#detail-address').elements.address.value = "
        "'10.9.0.5'")
   b.js("document.querySelector('#detail-address-save').click()")
-  b.wait("!document.querySelector('#detail-address [data-error]').hidden",
-         "the refusal")
-  c.that("needs its prefix length" in b.js(
-      "document.querySelector('#detail-address [data-error]').textContent"),
-         "an address without its prefix length is refused in plain words")
+  # Refused at the field (a cidr), before anything is sent.
+  b.wait(REFUSAL % "#detail-address", "the refusal")
+  said = b.js(REFUSAL % "#detail-address")
+  c.that("prefix length" in said and b.js(
+      "document.querySelector('#detail-address [name=address]')"
+      ".getAttribute('aria-invalid')") == "true",
+         f"an address without its prefix length is refused at its field, "
+         f"in plain words ({said!r})")
   b.pump(0.3)
   b.errors.clear()
 
@@ -2537,11 +2918,12 @@ def network_checks(b, c, url, shots):
   b.js("var f = document.querySelector('#detail-vlan');"
        "f.elements.name.value = 'lan0v120'; f.elements.id.value = '4095'")
   b.js("document.querySelector('#detail-vlan-save').click()")
-  b.wait("!document.querySelector('#detail-vlan [data-error]').hidden",
-         "the refusal of a VLAN id")
-  c.that(b.js("document.querySelector('#detail-vlan [data-error]')"
-              ".textContent") != "",
-         "a VLAN id out of range is refused where it is typed")
+  b.wait(REFUSAL % "#detail-vlan", "the refusal of a VLAN id")
+  c.that("1 to 4094" in b.js(REFUSAL % "#detail-vlan") and
+         b.js("document.querySelector('#detail-vlan [name=id]')"
+              ".getAttribute('aria-invalid')") == "true",
+         "a VLAN id out of range is refused at the field it is typed "
+         "in, with the range")
   b.pump(0.3)
   b.errors.clear()
   b.js("document.querySelector('#detail-vlan').elements.id.value = '120'")
@@ -2740,6 +3122,134 @@ def _confirm_network(b, c, url):
   b.wait("!document.querySelector('#net-confirm')", "the confirm",
          seconds=30)
 
+# How long after dnsmasq wrote its lease file an open Leases page was
+# told, each time it was measured (seconds).
+LEASE_DELAY = []
+
+def _leases_page(b, url, query=""):
+  b.goto(url + "/traffic/leases" + query)
+  b.wait("document.documentElement.dataset.leasesReady === 'true'",
+         "leases.js")
+
+def _lease_macs(b):
+  """The MACs the Leases page lists, in order."""
+  return b.js("Array.from(document.querySelectorAll('#leases-rows "
+              "tr[data-lease]')).map(r => r.dataset.lease)")
+
+def _lease_filter_checks(b, c, url, mac):
+  """One held lease on the page: the search, as it is typed and from
+  the address bar, and each filter narrow the list to what they say."""
+  _leases_page(b, url)
+  b.js("var f = document.querySelector('[data-filter]'); f.focus();"
+       "f.value = 'alph'; f.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.wait("location.search.includes('q=alph')", "the search in the query")
+  b.wait("document.querySelectorAll('#leases-rows tr[data-lease]')"
+         ".length === 1", "the search to narrow the list")
+  b.js("var f = document.querySelector('[data-filter]');"
+       "f.value = 'nothing-like-it'; f.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.wait("!!document.querySelector('#leases-none')", "no match")
+  c.that("No device matches" in b.js(
+      "document.querySelector('#leases-none').textContent"),
+         "a search that matches nothing says so")
+  for query, want, what in (
+      (f"?q={mac[:8]}", [mac], "a MAC's first half"),
+      ("?q=10.9.0", [mac], "part of an address"),
+      ("?q=LAN", [mac], "a zone, in capitals"),
+      ("?zone=lan", [mac], "the zone"),
+      ("?zone=wan", [], "another zone"),
+      ("?state=active", [mac], "held"),
+      ("?state=expired", [], "gone"),
+      ("?state=static", [], "static, before it is"),
+      ("?new=1h", [mac], "new in the last hour")):
+    _leases_page(b, url, query)
+    got = _lease_macs(b)
+    c.that(got == want, f"Leases{query}: {what} ({got})")
+  _leases_page(b, url, "?state=offline")
+  offline = _lease_macs(b)
+  _leases_page(b, url)
+  says_no = b.js("Array.from(document.querySelectorAll('#leases-rows "
+                 "tr[data-state=offline]')).map(r => r.dataset.lease)")
+  c.that(offline == says_no,
+         f"Leases?state=offline: the leases whose device does not answer "
+         f"({offline})")
+  # / is the search.
+  b.js("document.activeElement.blur()")
+  b.key("/")
+  c.that(b.js("document.activeElement === "
+              "document.querySelector('[data-filter]')"),
+         "/ puts the cursor in the search")
+  b.key("Escape")
+
+def _leases_has_rows(b, url):
+  """Whether Leases lists a lease; the DHCP page is open again after."""
+  _leases_page(b, url)
+  has = b.js("!!document.querySelector('#leases-rows tr[data-lease]')")
+  _dhcp_page(b, url)
+  return has
+
+def _leases_shots(b, c, url, shots, name):
+  """Leases and the slimmer DHCP page at 1440 and 390, in both themes,
+  measured."""
+  try:
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        for page, path, ready in (
+            ("leases", "/traffic/leases", "leasesReady"),
+            ("dhcp", "/network/dhcp", "dhcpReady")):
+          b.goto(url + path)
+          b.wait(f"document.documentElement.dataset.{ready} === 'true'",
+                 path)
+          b.pump(0.5)
+          where = f"{page}, {theme}, {w}px"
+          for problem in b.js(LAYOUT_AUDIT):
+            c.that(False, f"{where}: {problem}")
+          _legible(b, c, where, ".c-toolbar, .c-content", 10)
+          b.shot(shots / f"{page}-{theme}-{w}.png")
+          if page == "leases" and w == PHONE[0]:
+            # A lease is a card on a phone, not a table to scroll.
+            wide = b.js("(function () { var t = document.querySelector("
+                        "'#leases-table'); return t ? t.scrollWidth - "
+                        "t.parentElement.clientWidth : 0; })()")
+            cards = b.js("getComputedStyle(document.querySelector("
+                         "'#leases-table tbody tr')).display")
+            c.that(wide <= 1 and cards == "block",
+                   f"{where}: each lease is a card, and nothing scrolls "
+                   f"sideways ({wide}px, {cards})")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+
+def _lease_release_checks(b, c, url, box):
+  """A device that lets its address go: its row says so on the open
+  page, and the events say it was let go."""
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
+  # busybox's udhcpc lets its lease go on SIGUSR2 (-R does not when -q
+  # makes it quit).
+  subprocess.run(
+      ["docker", "exec", box, "sh", "-c",
+       "ip netns exec lanhost busybox udhcpc -i eth0 -f -n -t 4 -T 2 "
+       "-x hostname:alpha -s /opt/dhcpbox/udhcpc_script & p=$!; "
+       "sleep 4; kill -USR2 $p; sleep 1; kill $p"],
+      capture_output=True, text=True, timeout=90, check=False)
+  b.wait("document.querySelector('#leases-rows tr[data-lease]') && "
+         "document.querySelector('#leases-rows tr[data-lease]')"
+         ".dataset.state === 'expired'", "the release on the open page",
+         seconds=6)
+  c.that(True, "a lease let go is gone from the open page's held leases")
+  b.wait("document.querySelector('#lease-events').textContent"
+         ".includes('go')", "the release among the events", seconds=6)
+  c.that("let 10.9.0.50 go" in b.js(
+      "document.querySelector('#lease-events').textContent"),
+         "and the events say it was let go")
+  _leases_page(b, url, "?state=expired")
+  c.that(len(_lease_macs(b)) == 1, "Leases?state=expired: the one let go")
+
 def dhcp_checks(b, c, url, shots, box):
   """Network, DHCP against a box that really serves (dhcpbox.py
   console): a server added in the sheet and applied, a client that
@@ -2755,12 +3265,18 @@ def dhcp_checks(b, c, url, shots, box):
     b.pump(0.5)
     _dhcp_page(b, url)
   c.that(b.js("!document.querySelector('tr[data-server]')") and
-         "No DHCP server yet" in b.js(
+         "No server" in b.js(
              "document.querySelector('#dhcp-servers').textContent"),
          "a box with no server says so and offers to add one")
+  _leases_page(b, url)
   c.that("No DHCP server is live" in b.js(
-      "document.querySelector('#dhcp-leases').textContent"),
-         "and the lease list says why it is empty, not just that it is")
+      "document.querySelector('#leases-rows').textContent"),
+         "and Leases says why it is empty, not just that it is")
+  c.that(b.js("!!document.querySelector('.c-rail [aria-current=page]') && "
+              "document.querySelector('.c-rail [aria-current=page]')"
+              ".textContent.includes('Leases')"),
+         "Leases is an entry of Traffic in the navigation")
+  _dhcp_page(b, url)
   uplink = _dhcp_row(b, 'tr[data-uplink="wan0"]')
   c.that(uplink is not None and "192.0.2.110/24" in uplink and
          "192.0.2.1" in uplink and "192.0.2.53" in uplink and
@@ -2783,12 +3299,13 @@ def dhcp_checks(b, c, url, shots, box):
        "'lan'; p.dispatchEvent(new Event('change', {bubbles: true}))")
   _dhcp_fill(b, "#dhcp-server-form", {"ranges": "10.9.0.100"})
   b.js("document.querySelector('#dhcp-server-save').click()")
-  b.wait("!document.querySelector('#dhcp-server-sheet [data-error]').hidden",
-         "the refusal")
-  c.that("is not a pair of IPv4 addresses" in b.js(
-      "document.querySelector('#dhcp-server-sheet [data-error]')"
-      ".textContent"),
-         "a range that is not one is refused in the sheet, in plain words")
+  b.wait(REFUSAL % "#dhcp-server-sheet", "the refusal")
+  said = b.js(REFUSAL % "#dhcp-server-sheet")
+  c.that("'10.9.0.100' is not a pair of IPv4 addresses" in said and
+         b.js("document.querySelector('#dhcp-server-form [name=ranges]')"
+              ".getAttribute('aria-invalid')") == "true",
+         f"a range that is not one is refused at its field, in the "
+         f"server's words ({said!r})")
   b.pump(0.3)
   b.errors.clear()
   _dhcp_fill(b, "#dhcp-server-form", {
@@ -2821,22 +3338,63 @@ def dhcp_checks(b, c, url, shots, box):
          f"and each edit with the CLI verb that makes it ({edits})")
   _confirm_network(b, c, url)
 
-  # ---- a real client, and its lease on the page
+  # ---- a real client, and its lease on Traffic, Leases, pushed: the
+  # page is open before the client asks and is never reloaded.
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
+  b.js("window.__notReloaded = true")
   c.that(_dhcp_client(box), "a client on the LAN is given a lease by the "
                             "server the page configured")
-  _dhcp_page(b, url)
-  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
+  b.wait("!!document.querySelector('#leases-rows tr[data-lease]')",
+         "the lease, without a reload", seconds=6)
+  told = b.js("Number(document.documentElement.dataset.leasesTold || 0)")
+  _, wrote = _box(box, "stat", "-c", "%.3Y", "/var/lib/f/dnsmasq.leases")
+  delay = told / 1000 - float(wrote.strip() or 0)
+  LEASE_DELAY.append(delay)
+  c.that(b.js("window.__notReloaded === true") and 0 <= delay < 2,
+         f"the lease is on the open page without a reload, the page told "
+         f"{delay * 1000:.0f} ms after dnsmasq wrote its file")
+  lease = _dhcp_row(b, "#leases-rows tr[data-lease]")
   c.that(lease is not None and "10.9.0.1" in lease and "alpha" in lease
          and "lan" in lease,
          f"the lease is listed: address, MAC, name, zone, time ({lease})")
-  row = _dhcp_row(b, 'tr[data-server="lan"]')
-  c.that("candidate" not in row, "the applied server is no candidate")
-  mac = b.js("document.querySelector('#dhcp-leases tr[data-lease]')"
+  c.that(b.js("document.querySelector('#leases-rows tr[data-lease]')"
+              ".dataset.state") in ("active", "offline"),
+         "and it is held")
+  mac = b.js("document.querySelector('#leases-rows tr[data-lease]')"
              ".dataset.lease")
-  # The list is fetched again by itself, and its button still works.
-  b.pump(5.5)
-  b.js("document.querySelector('#dhcp-leases [data-dhcp-reserve]').click()")
-  b.wait("document.querySelector('#dhcp-reservation-sheet').open",
+  # Expires in counts down between two fetches.
+  first = b.js("document.querySelector('#leases-rows [data-expires]')"
+               ".textContent")
+  b.pump(2.2)
+  then = b.js("document.querySelector('#leases-rows [data-expires]')"
+              ".textContent")
+  c.that(first != then and re.match(r"^\d+m \d\ds$", then),
+         f"expires in counts down ({first!r}, then {then!r})")
+  _lease_filter_checks(b, c, url, mac)
+  # Enter on a row shows the device and its history in the dock.
+  _leases_page(b, url)
+  b.js("document.querySelector('#leases-rows').focus()")
+  b.key("j")
+  b.key("Enter")
+  b.wait("!document.querySelector('[data-inspector]').hidden && "
+         "!!document.querySelector('#lease-device')", "the device")
+  c.that("took 10.9.0.1" in b.js(
+      "document.querySelector('#lease-device').textContent"),
+         "j and Enter show the device and its events")
+  c.that("took 10.9.0.1" in b.js(
+      "document.querySelector('#lease-events').textContent"),
+         "and the box's events list the new lease")
+  _, kept = _box(box, "cat", "/var/lib/f/ui-dhcp/leases/events.jsonl")
+  c.that(f'"mac":"{mac}"' in kept,
+         "the event is kept in the console's state directory")
+  # Make static: the DHCP page's reservation sheet, with its values.
+  b.js("document.querySelector('#leases-rows [data-lease-act=reserve]')"
+       ".click()")
+  b.wait("location.pathname === '/network/dhcp' && "
+         "document.documentElement.dataset.dhcpReady === 'true' && "
+         "document.querySelector('#dhcp-reservation-sheet').open",
          "the reservation sheet, from a lease")
   got = b.js("(function () { var f = document.querySelector("
              "'#dhcp-reservation-form'); return [f.elements.mac.value, "
@@ -2844,13 +3402,13 @@ def dhcp_checks(b, c, url, shots, box):
   c.that(got[0] == mac and got[1].startswith("10.9.0.1") and
          got[2] == "alpha",
          f"make static opens the sheet with the lease's own values ({got})")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that("candidate" not in row, "the applied server is no candidate")
   _dhcp_fill(b, "#dhcp-reservation-form", {"address": "10.99.0.50"})
   b.js("document.querySelector('#dhcp-reservation-save').click()")
-  b.wait("!document.querySelector('#dhcp-reservation-sheet [data-error]')"
-         ".hidden", "the refusal")
+  b.wait(REFUSAL % "#dhcp-reservation-sheet", "the refusal")
   c.that("on no segment a DHCP server here serves" in b.js(
-      "document.querySelector('#dhcp-reservation-sheet [data-error]')"
-      ".textContent"),
+      REFUSAL % "#dhcp-reservation-sheet"),
          "an address no server here serves is refused in the sheet")
   b.pump(0.3)
   b.errors.clear()
@@ -2862,15 +3420,31 @@ def dhcp_checks(b, c, url, shots, box):
          f"the reservation is in the candidate, and its row says the "
          f"device still holds another address ({res})")
   _confirm_network(b, c, url)
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
   c.that(_dhcp_client(box), "the client asks again")
-  _dhcp_page(b, url)
-  res = _dhcp_row(b, f'tr[data-reservation="{mac}"]')
-  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
-  c.that("holds it" in res and "10.9.0.50" in lease and "static" in lease,
+  b.wait("(document.querySelector('#leases-rows tr[data-lease]') || {})"
+         ".textContent.includes('10.9.0.50')",
+         "the reserved address on the open page", seconds=6)
+  lease = _dhcp_row(b, "#leases-rows tr[data-lease]")
+  c.that("10.9.0.50" in lease and "static" in lease,
          f"applied, the device holds the reserved address and its lease "
-         f"is marked static ({res} / {lease})")
-  c.that(b.js("!document.querySelector('#dhcp-leases [data-dhcp-reserve]')"),
+         f"is marked static ({lease})")
+  c.that(b.js("!document.querySelector('#leases-rows "
+              "[data-lease-act=reserve]')"),
          "a lease that is static already offers no make static")
+  c.that(b.js("Array.from(document.querySelectorAll('#leases-rows "
+              "[data-lease-act]')).map(e => e.dataset.leaseAct).join()")
+         == "copy,ping,connections,drops",
+         "and copy, ping, its connections and its drops")
+  ping = b.js("document.querySelector('#leases-rows [data-lease-act=ping]')"
+              ".getAttribute('href')")
+  b.goto(url + ping)
+  c.that(b.js("document.querySelector('#diag-form').elements.target.value")
+         == "10.9.0.50", "ping opens Diagnostics with the address in it")
+  _leases_shots(b, c, url, shots, "leases")
+  _dhcp_page(b, url)
   b.shot(shots / "dhcp-1440.png")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"DHCP at 1440: {problem}")
@@ -2956,11 +3530,15 @@ def dhcp_checks(b, c, url, shots, box):
          "removes the DHCP server on lan" in b.js(
              "(document.querySelector('#dhcp-removed') || {}).textContent"
              " || ''") and
-         _dhcp_row(b, "#dhcp-leases tr[data-lease]") is not None,
+         _leases_has_rows(b, url),
          "the server is gone from the candidate, the page says it still "
          "answers, and the leases it gave are still listed")
   b.js("window.Console.postJson('/network/discard', {})")
   b.pump(0.5)
+
+  # ---- a device lets its address go
+  _lease_release_checks(b, c, url, box)
+  _dhcp_page(b, url)
 
   # ---- a phone
   b.size(*PHONE)
@@ -2991,10 +3569,13 @@ def dhcp_viewer_checks(c, args, url, password):
   try:
     v.size(*DESKTOP)
     _login_as(v, url, args.viewer_user, password)
+    _leases_page(v, url)
+    c.that(v.js("!!document.querySelector('#leases-rows tr[data-lease]')")
+           and v.js("!document.querySelector('[data-lease-act]')"),
+           "a viewer sees every lease and is offered no action on it")
     _dhcp_page(v, url)
-    c.that(v.js("!!document.querySelector('tr[data-server]') && "
-                "!!document.querySelector('#dhcp-leases tr[data-lease]')"),
-           "a viewer sees the servers and the leases")
+    c.that(v.js("!!document.querySelector('tr[data-server]')"),
+           "a viewer sees the servers")
     c.that(v.js("!document.querySelector('[data-dhcp-server]') && "
                 "!document.querySelector('[data-dhcp-reservation]') && "
                 "!document.querySelector('[data-dhcp-reserve]') && "
@@ -3019,6 +3600,353 @@ def dhcp_viewer_checks(c, args, url, password):
     c.no_errors(v, "dhcp, a viewer")
   finally:
     v.close()
+
+# What on a page cannot be read: every element that holds text of its
+# own, its colour against the ground it is drawn on, by WCAG's formula
+# (4.5, or 3 for large text). A ground is what the element and those
+# around it paint, one over the other; an opacity dims the text. A
+# column's heading is held to 4.5 like any other small text: the shared
+# stylesheet draws it in --c-head, which was chosen to meet that.
+LEGIBLE_JS = r"""
+(() => {
+  const parse = (s) => {
+    const n = (s.match(/-?[\d.]+(e-?\d+)?/g) || []).map(Number);
+    const k = s.startsWith('color(') ? 255 : 1;
+    return [n[0] * k, n[1] * k, n[2] * k, n.length > 3 ? n[3] : 1];
+  };
+  const known = (s) => s.startsWith('rgb') || s.startsWith('color(srgb');
+  const over = (top, under) => [0, 1, 2].map(
+      i => top[i] * top[3] + under[i] * (1 - top[3])).concat([1]);
+  const ground = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const c = parse(getComputedStyle(e).backgroundColor);
+      if (c[3] > 0) layers.push(c);
+      if (c[3] >= 1) break;
+    }
+    let bg = [255, 255, 255, 1];
+    for (const c of layers.reverse()) bg = over(c, bg);
+    return bg;
+  };
+  const lum = (c) => {
+    const [r, g, b] = c.slice(0, 3).map(v => v / 255)
+        .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const fields = ['INPUT', 'SELECT', 'TEXTAREA'];
+  const words = (el) => fields.includes(el.tagName)
+      ? (el.type === 'checkbox' ? '' : el.value.trim())
+      : Array.from(el.childNodes).filter(n => n.nodeType === 3)
+            .map(n => n.textContent.trim()).join(' ').trim();
+  const out = {read: 0, bad: []};
+  const told = new Set();
+  for (const root of document.querySelectorAll(ROOTS)) {
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      const text = words(el);
+      if (!text || el.tagName === 'OPTION' || el.closest(':disabled')) {
+        continue;
+      }
+      if (!el.checkVisibility({visibilityProperty: true})) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1) continue;
+      const cs = getComputedStyle(el);
+      if (!known(cs.color)) {
+        out.bad.push(text.slice(0, 30) + ': a colour not measured, ' +
+                     cs.color);
+        continue;
+      }
+      const fg = parse(cs.color);
+      for (let e = el; e; e = e.parentElement) {
+        fg[3] *= Number(getComputedStyle(e).opacity);
+      }
+      const bg = ground(el);
+      const [x, y] = [lum(over(fg, bg)), lum(bg)].sort((p, q) => q - p);
+      const ratio = (x + 0.05) / (y + 0.05);
+      const px = parseFloat(cs.fontSize);
+      const large = px >= 24 || (px >= 18.66 && Number(cs.fontWeight) >= 700);
+      out.read += 1;
+      if (ratio >= (large ? 3 : 4.5)) continue;
+      const key = cs.color + bg.map(Math.round).join();
+      if (told.has(key)) continue;
+      told.add(key);
+      out.bad.push(JSON.stringify(text.slice(0, 30)) + ' in ' +
+                   el.tagName.toLowerCase() + '.' +
+                   el.className.toString().split(' ')[0] + ' is ' +
+                   cs.color + ' on rgb(' +
+                   bg.slice(0, 3).map(Math.round).join(', ') +
+                   '), a contrast of ' + ratio.toFixed(2));
+    }
+  }
+  return out;
+})()
+"""
+
+def _legible(b, c, where, roots, least):
+  """Every text under `roots` can be read where it stands."""
+  got = b.js(LEGIBLE_JS.replace("ROOTS", json.dumps(roots)))
+  c.that(got["read"] >= least and not got["bad"],
+         f"{where}: all {got['read']} texts can be read against their "
+         f"ground ({'; '.join(got['bad'][:6])})")
+
+def dhcp_look_checks(b, c, url, shots):
+  """The DHCP page in the looks Settings offers: light and compact.
+
+  Runs after dhcp_checks, on a page with a server, a reservation and a
+  lease, as the account that made them; it leaves that account's
+  preferences at their defaults.
+  """
+  page = ".c-toolbar, #dhcp-page"
+  try:
+    for theme, density, (w, h) in (
+        ("dark", "comfortable", DESKTOP), ("light", "comfortable", DESKTOP),
+        ("light", "compact", DESKTOP), ("dark", "compact", DESKTOP),
+        ("light", "compact", PHONE)):
+      look = f"DHCP, {theme} and {density} at {w}px"
+      _set_pref(b, url, "theme", theme)
+      _set_pref(b, url, "density", density)
+      b.size(w, h)
+      _dhcp_page(b, url)
+      root = b.js("[document.documentElement.dataset.theme, "
+                  "document.documentElement.dataset.density, "
+                  "getComputedStyle(document.documentElement)"
+                  ".getPropertyValue('--c-row-h').trim()]")
+      c.that(root == [theme, density,
+                      "32px" if density == "compact" else "40px"],
+             f"{look}: the page is drawn that way ({root})")
+      c.that(b.js("!!document.querySelector('tr[data-server]') && "
+                  "!!document.querySelector('tr[data-reservation]')"),
+             f"{look}: a server and a reservation are on it")
+      _legible(b, c, look, page, 30)
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{look}: {problem}")
+      # A shorter row still holds what is written in it.
+      cut = b.js("Array.from(document.querySelectorAll('#dhcp-page td'))"
+                 ".filter(td => td.scrollHeight > td.clientHeight + 1 || "
+                 "Array.from(td.children).some(e => "
+                 "e.getBoundingClientRect().bottom > "
+                 "td.getBoundingClientRect().bottom + 1))"
+                 ".map(td => td.textContent.trim().slice(0, 30))")
+      c.that(not cut, f"{look}: no cell cuts off what is in it ({cut})")
+      b.pump(0.3)
+      b.shot(shots / f"dhcp-{theme}-{density}-{w}.png")
+      # The sheet a server is changed in, in the same look.
+      b.js("document.querySelector('tr[data-server=\"lan\"] "
+           "[data-dhcp-server]').click()")
+      b.wait("document.querySelector('#dhcp-server-sheet').open",
+             f"the server sheet ({look})")
+      b.pump(0.4)
+      _legible(b, c, f"{look}, the server sheet", "#dhcp-server-sheet", 10)
+      lost = b.js(
+          "Array.from(document.querySelectorAll('#dhcp-server-sheet input, "
+          "#dhcp-server-sheet select, #dhcp-server-sheet "
+          "button:not(.c-info)')).filter(e => e.checkVisibility())"
+          ".filter(e => { const r = "
+          "e.getBoundingClientRect(); return r.left < -1 || "
+          "r.right > innerWidth + 1 || r.height < 20; })"
+          ".map(e => e.name || e.id || e.textContent.trim())")
+      c.that(not lost,
+             f"{look}: every field and button of the sheet is inside the "
+             f"window and tall enough to hit ({lost})")
+      b.shot(shots / f"dhcp-server-sheet-{theme}-{density}-{w}.png")
+      b.js("document.querySelector('#dhcp-server-sheet [data-sheet-close]')"
+           ".click()")
+      c.no_errors(b, look)
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def _dhcp_lease_time(b, url, lease):
+  """Put another lease time for the server on lan into the candidate,
+  in its sheet; the text of its row afterwards."""
+  _dhcp_page(b, url)
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet")
+  _dhcp_fill(b, "#dhcp-server-form", {"lease": lease})
+  _dhcp_save(b, "#dhcp-server-save")
+  return _dhcp_row(b, 'tr[data-server="lan"]')
+
+def _dhcp_served(box):
+  """The lease times dnsmasq was last told to hand out, in seconds."""
+  _, conf = _box(box, "cat", "/etc/f/generated/dnsmasq.conf")
+  return sorted({line.rsplit(",", 1)[-1] for line in conf.splitlines()
+                 if line.startswith("dhcp-range=")})
+
+# The refusal of an apply on the network review: the form's own error
+# box, beside the button that was pressed, as on the policy review.
+NET_ERROR = "document.querySelector('#net-apply-form [data-error]')"
+NET_PAGE_ERROR = "document.querySelector('.c-content > [data-error]')"
+
+def _net_refusal(b, c, rule):
+  """Press Apply on the network review and wait to be refused by
+  `rule`; what the page said."""
+  b.js("document.querySelector('#net-apply').click()")
+  b.wait(f"!{NET_ERROR}.hidden && {NET_ERROR}.textContent.includes("
+         f"{rule!r})", f"the apply to be refused by {rule}")
+  _forget(b, "/network/apply")
+  box = b.js(f"(function () {{ var r = {NET_ERROR}.getBoundingClientRect();"
+             " return [r.top, r.bottom, innerHeight]; })()")
+  c.that(box[0] >= 0 and box[1] <= box[2] and box[1] > box[0],
+         f"the refusal by {rule} is in view, not above or below the "
+         f"window ({box})")
+  c.that(b.js(f"{NET_PAGE_ERROR}.hidden"),
+         f"the refusal by {rule} is beside Apply and nowhere else: the "
+         "box at the top of the page stays empty")
+  near = b.js(
+      f"(function () {{ var e = {NET_ERROR}.getBoundingClientRect();"
+      " var a = document.querySelector('#net-apply')"
+      ".getBoundingClientRect(); return a.top - e.bottom; })()")
+  c.that(0 <= near <= 40,
+         f"the refusal by {rule} stands directly above the Apply button "
+         f"({near} px)")
+  return b.js(f"{NET_ERROR}.textContent")
+
+def dhcp_rules_checks(b, c, url, shots, box):
+  """A change made on the DHCP page is a network change: the box's
+  change rules hold it exactly as they hold an address.
+
+  Runs after dhcp_checks, against the server on lan that it left live
+  with leases of 30 minutes. Each rule is set with `einheit-f` in the
+  box, as an admin would, and the box is left with no rule set.
+  """
+  def rule(key, value):
+    _box(box, "einheit-f", "set", "change-rule", key, value, check=True)
+
+  def cli(*argv):
+    rc, out = _box(box, "einheit-f", *argv)
+    return rc, " ".join(out.replace("│", " ").split())
+
+  b.size(*DESKTOP)
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  _dhcp_page(b, url)
+  if _net_pending(b) or _dhcp_served(box) != ["1800"]:
+    c.that(False, "DHCP under change rules can be tested: the server on "
+                  f"lan is live with 30 minute leases ({_dhcp_served(box)})")
+    return
+  try:
+    _post(b, "/network/discard", {})
+    # What this account was last shown is the review of no change at
+    # all, whatever an earlier run had on that page.
+    b.goto(url + "/network/review")
+    # ---- review and comment: refused until both are said
+    rule("review", "on")
+    rule("comment", "on")
+    row = _dhcp_lease_time(b, url, "45m")
+    c.that("45m" in row and "candidate" in row,
+           f"with rules set, a DHCP edit still goes into the candidate "
+           f"({row})")
+    # Straight from the DHCP page, claiming a tick: nobody was shown
+    # the diff of this candidate.
+    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+                                      "comment": "claimed"})
+    c.that('"ok":false' in got[1] and "change rule `review: on`" in got[1],
+           "review: on refuses a DHCP change applied from the DHCP page "
+           f"by a request that claims the tick ({got[1][:90]!r})")
+    b.goto(url + "/network/review")
+    c.has(b, "#net-apply-ack input[name=ack]",
+          "the network review asks that the diff was read")
+    c.has(b, "#net-apply-comment input[required]",
+          "and for what the change is for")
+    c.that("einheit-f set dhcp lan" in b.js(
+        "document.querySelector('#net-edits').textContent"),
+           "and it is the DHCP edit that is under review")
+    said = _net_refusal(b, c, "review: on")
+    c.that("change rule `review: on`" in said and
+           "set change-rule review" in said and
+           "/etc/f/change-rules.yaml" in said,
+           f"untouched, the apply of a DHCP change is refused by the "
+           f"review rule, which is named with where it is set ({said!r})")
+    b.js("document.querySelector('#net-apply-ack input').checked = true")
+    said = _net_refusal(b, c, "comment: on")
+    c.that("change rule `comment: on`" in said,
+           f"ticked and with no comment, by the comment rule "
+           f"({said[:70]!r})")
+    b.shot(shots / "dhcp-refused-by-rule.png")
+    c.that(_dhcp_served(box) == ["1800"] and
+           b.js("!document.querySelector('#net-confirm')"),
+           "and dnsmasq still hands out what it did: nothing was applied")
+    # An edit after the diff was read: the tick no longer counts.
+    mac = "52:54:00:f1:00:aa"
+    _post(b, "/network/edit", {"op": "reservation", "mac": mac,
+                               "address": "10.9.0.60"})
+    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+                                      "comment": "e2e: read before"})
+    c.that('"ok":false' in got[1] and "review: on" in got[1],
+           "a reservation added after the diff was read makes it unread "
+           f"again ({got[1][:90]!r})")
+    _post(b, "/network/edit", {"op": "reservation_off", "mac": mac})
+    # The CLI is held by the same two rules, in the same words.
+    rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
+    c.that("change rule `review: on`" in flat and
+           "Nothing was applied" in flat,
+           f"`set dhcp` at the CLI is refused by the same rule "
+           f"({flat[:110]!r})")
+    # ---- both said: applied, and the record keeps what it was for
+    b.goto(url + "/network/review")
+    b.js("document.querySelector('#net-apply-ack input').checked = true;"
+         "document.querySelector('#net-apply-comment input').value = "
+         "'e2e: leases of 45 minutes';"
+         "document.querySelector('#net-apply-form select').value = '1'")
+    b.js("document.querySelector('#net-apply').click()")
+    b.wait("!!document.querySelector('#net-confirm')",
+           "the DHCP change to be applied once both are said", seconds=45)
+    c.that(_dhcp_served(box) == ["2700"],
+           f"read and commented, the DHCP change is applied: dnsmasq "
+           f"hands out 45 minute leases ({_dhcp_served(box)})")
+    b.js("document.querySelector('#net-confirm').click()")
+    b.wait("!document.querySelector('#net-confirm')", "the confirm",
+           seconds=30)
+    b.goto(url + "/policy/changes")
+    c.text(b, "e2e: leases of 45 minutes",
+           "and the record of changes says what it was for")
+    rule("review", "off")
+    rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
+    c.that("change rule `comment: on`" in flat,
+           f"with only comment: on, `set dhcp` is refused by that "
+           f"({flat[:110]!r})")
+    rule("comment", "off")
+
+    # ---- the window: its longest, and no apply without one
+    rule("confirm-max", "20")
+    rule("confirm-required", "on")
+    row = _dhcp_lease_time(b, url, "50m")
+    c.that("50m" in row and "candidate" in row,
+           f"a second DHCP edit is in the candidate ({row})")
+    b.goto(url + "/network/review")
+    offered = b.js("Array.from(document.querySelectorAll('#net-apply-form "
+                   "select option')).map(o => Number(o.value))")
+    c.that(offered and max(offered) == 20 and
+           b.js("!document.querySelector('#net-apply-ack')"),
+           f"the review offers windows up to the rule's 20 minutes, and "
+           f"no tick when review is off ({offered})")
+    got = _post(b, "/network/apply", {"minutes": "45"})
+    c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
+           f"a DHCP change with a longer window is refused "
+           f"({got[1][:90]!r})")
+    rc, flat = cli("apply", "system")
+    c.that("change rule `confirm-required: on`" in flat,
+           f"at the CLI an apply with no window is refused ({flat[:90]!r})")
+    c.that(_dhcp_served(box) == ["2700"], "and neither was applied")
+    # The console's apply always opens a window: the rule lets it by,
+    # and the window does what a window does.
+    _apply_network(b, c, url, 1)
+    c.that(_dhcp_served(box) == ["3000"],
+           "with confirm-required: on the console's apply, which always "
+           f"has a window, goes through ({_dhcp_served(box)})")
+    got = _post(b, "/network/revert", {})
+    c.that('"ok":true' in got[1] and _dhcp_served(box) == ["2700"],
+           f"and reverted, the leases are 45 minutes again "
+           f"({got[1][:60]!r}, {_dhcp_served(box)})")
+    _dhcp_page(b, url)
+    row = _dhcp_row(b, 'tr[data-server="lan"]')
+    c.that("45m" in row and "candidate" not in row,
+           f"which is what the DHCP page shows ({row})")
+    c.no_errors(b, "dhcp under change rules")
+  finally:
+    _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+    _post(b, "/network/discard", {})
 
 def _visible_rows(b, table="#if-table"):
   return b.js("Array.from(document.querySelectorAll('" + table +
@@ -3411,10 +4339,20 @@ def scale_checks(b, c, url, shots, change=False):
            _iface_row(b, "eth9")["Filtered in"] == "storage",
            "two ports selected by a range are filtered in another zone, "
            "applied and confirmed")
-    _open_iface(b, url, "eth10")
-    said = b.js("Array.from(document.querySelectorAll('.c-detail .c-kv'))"
-                ".map(e => e.textContent.trim()).filter(t => "
-                "t.startsWith('firewall')).join(' | ')")
+    # Straight after a change of a thirty zone policy fd is still
+    # loading and the console does not ask it again for a few seconds.
+    # A dock drawn then says that fd is not answering, which is fd
+    # being busy and not a port without its program: asked again until
+    # fd has said.
+    said = ""
+    for _ in range(12):
+      _open_iface(b, url, "eth10")
+      said = b.js("Array.from(document.querySelectorAll('.c-detail "
+                  ".c-kv')).map(e => e.textContent.trim()).filter(t => "
+                  "t.startsWith('firewall')).join(' | ')")
+      if said and "fd is not answering" not in said:
+        break
+      b.pump(2.0)
     c.that("native" in said,
            f"and fd has its program on them ({said!r})")
     _bulk_move(b, c, url, "eth10-eth11", "storage")
@@ -3561,6 +4499,803 @@ def logout(b, c, url):
          "after logging out the pages are gone")
   b.errors.clear()
 
+# ---- Settings: my preferences, the box's change rules ---------------------
+
+PREF_DEFAULTS = {
+    "theme": "dark", "density": "comfortable", "time_style": "absolute",
+    "time_zone": "browser", "start": "/", "editor_theme": "console",
+    "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
+    "editor_tab": "2",
+}
+
+# The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
+CONTRAST_JS = r"""
+(() => {
+  const lum = (rgb) => {
+    const [r, g, b] = rgb.match(/[\d.]+/g).slice(0, 3).map(Number)
+        .map(v => v / 255)
+        .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const probe = document.createElement('span');
+  document.body.appendChild(probe);
+  const of = (name) => {
+    probe.style.color = 'var(' + name + ')';
+    return getComputedStyle(probe).color;
+  };
+  const ratio = (a, b) => {
+    const [x, y] = [lum(of(a)), lum(of(b))].sort((p, q) => q - p);
+    return (x + 0.05) / (y + 0.05);
+  };
+  const pairs = PAIRS;
+  const out = {};
+  for (const [fg, bg] of pairs) out[fg + ' on ' + bg] = ratio(fg, bg);
+  probe.remove();
+  return out;
+})()
+"""
+
+# What must be readable in either theme: text, the two action colours a
+# rule is known by, a state's word, and a solid button's label.
+CONTRAST_PAIRS = [
+    ["--c-text", "--c-bg"], ["--c-text", "--c-panel"],
+    ["--c-muted", "--c-panel"],
+    ["--c-act-allow", "--c-panel"], ["--c-act-drop", "--c-panel"],
+    ["--c-act-allow", "--c-hover"], ["--c-act-drop", "--c-hover"],
+    ["--c-green", "--c-panel"], ["--c-red-text", "--c-panel"],
+    ["--c-amber", "--c-panel"], ["--c-solid-fg", "--c-solid-bg"],
+]
+
+def _contrast(b):
+  return b.js(CONTRAST_JS.replace("PAIRS", json.dumps(CONTRAST_PAIRS)))
+
+def _box(box, *argv, check=False):
+  """Run a command in the box's container; (exit code, its output)."""
+  r = subprocess.run(["docker", "exec", box] + list(argv),
+                     capture_output=True, text=True, timeout=120,
+                     check=False)
+  if check and r.returncode != 0:
+    raise AssertionError(f"{' '.join(argv)} failed in {box}: "
+                         f"{r.stdout}{r.stderr}")
+  return r.returncode, r.stdout + r.stderr
+
+FD_RAW = """
+import sys, zmq
+ctx = zmq.Context()
+s = ctx.socket(zmq.REQ)
+s.setsockopt(zmq.LINGER, 0)
+s.setsockopt(zmq.RCVTIMEO, 20000)
+s.connect("ipc:///run/f/control.sock")
+s.send(bytes([int(sys.argv[1])]) + sys.argv[2].encode())
+print(s.recv().decode())
+"""
+
+def _fd_raw(box, opcode, payload):
+  """One request to fd's control socket as no client of ours sends it:
+  an opcode and a payload. Returns fd's answer."""
+  rc, out = _box(box, "python3", "-c", FD_RAW, str(opcode), payload)
+  try:
+    return json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"error": f"no answer from fd (exit {rc}): {out[-200:]}"}
+
+def _choose(b, kind, key, value):
+  """Press an option of a segmented setting, as a click would."""
+  b.js(f"document.querySelector('[data-{kind}=\"{key}\"] "
+       f"button[data-value=\"{value}\"]').click()")
+
+def _saved(b, key, what, seconds=10):
+  """Wait for the control of `key` to say it was saved."""
+  b.wait(f"document.querySelector('[data-setting=\"{key}\"] "
+         "[data-set-state]').dataset.state === 'good'", what, seconds)
+
+def _state_text(b, key):
+  return b.js(f"document.querySelector('[data-setting=\"{key}\"] "
+              "[data-set-state]').textContent")
+
+def _set_number(b, kind, key, value):
+  """Type a number into a setting and leave the field."""
+  b.js(f"var i = document.querySelector('input[data-{kind}=\"{key}\"]');"
+       f"i.value = '{value}';"
+       "i.dispatchEvent(new Event('change', {bubbles: true}))")
+
+def _html_attr(b, url, path, attr):
+  """An attribute of <html> as the server sent it: before any script."""
+  return b.js(
+      f"fetch({url + path!r}, {{credentials: 'same-origin'}})"
+      ".then(r => r.text()).then(t => {"
+      "const m = t.match(/<html[^>]*>/);"
+      f"const a = m && m[0].match(/{attr}=\"([^\"]*)\"/);"
+      "return a ? a[1] : ''; })")
+
+def _reset_settings(b, url, box):
+  """No preference set, no change rule set: where every check starts."""
+  for key, value in PREF_DEFAULTS.items():
+    _set_pref(b, url, key, value)
+  if box:
+    _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+
+def settings_page_checks(b, c, url, shots):
+  """The page itself: its sections, what it kept, and how it holds."""
+  b.size(*DESKTOP)
+  b.goto(url + "/system")
+  c.that(b.js("location.pathname") == "/settings",
+         "the System page's address leads to Settings")
+  for sel, what in (
+      ("#my-preferences", "a section My preferences"),
+      ("#change-rules", "a section Change rules"),
+      ("#this-box", "and what the System page showed, under This box"),
+      ("#prefs-look [data-pref=theme]", "the theme, under Look"),
+      ("#prefs-time [data-pref=time_zone]", "the time zone, under Time"),
+      ("#prefs-editor [data-pref=editor_vim]", "Vim keys, under Editor"),
+      ("#rules-list [data-rule=review]", "the review rule, for an admin"),
+      ("#features-profile", "the box's profile")):
+    c.has(b, sel, f"Settings has {what}")
+  kept = b.js("document.querySelector('#settings').innerText")
+  for word in ("Firewall daemon", "This dashboard", "Signed in",
+               "sampling", "autoreload"):
+    c.that(word in kept, f"Settings still shows {word!r}")
+  c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
+              ".dataset.nav") == "Settings",
+         "Settings is the marked entry of the rail")
+  # Icons first, short labels, and the long of it behind an i.
+  labels = b.js("Array.from(document.querySelectorAll('#settings "
+                ".c-set-label > span:not(.c-pop)')).map(e => "
+                "e.textContent.trim())")
+  c.that(labels and max(len(t) for t in labels) <= 20,
+         f"every setting's label is a few words ({labels})")
+  c.that(b.js("Array.from(document.querySelectorAll('#settings .c-set > li'))"
+              ".every(li => li.querySelector('.c-set-label > svg.c-ic') && "
+              "li.querySelector('.c-info[popovertarget]'))"),
+         "every setting has its icon and an i for what it does")
+  c.that(not b.js("document.querySelector('#about-theme')"
+                  ".matches(':popover-open')"),
+         "the explanation is not on the page until it is asked for")
+  b.js("document.querySelector('[popovertarget=about-theme]').click()")
+  b.wait("document.querySelector('#about-theme').matches(':popover-open')",
+         "the i to open its popover")
+  said = b.js("document.querySelector('#about-theme').textContent")
+  c.that("every browser" in said, f"and it says what the setting does "
+                                  f"({said[:60]!r})")
+  b.key("Escape")
+  b.wait("!document.querySelector('#about-theme').matches(':popover-open')",
+         "Esc to close the popover")
+  # The account menu leads here.
+  b.goto(url + "/")
+  b.js("document.querySelector('.c-avatar').click()")
+  c.that(b.js("document.querySelector('#c-menu-settings')"
+              ".getAttribute('href')") == "/settings",
+         "the account menu has a link to Settings")
+  b.js("document.querySelector('.c-avatar').click()")
+  # Both themes, a desktop and a phone: nothing clipped, nothing wider
+  # than the window, and the screenshots.
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for name, (w, h) in (("1440", DESKTOP), ("390", PHONE)):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      c.that(b.js("document.documentElement.dataset.theme") == theme,
+             f"Settings is in the {theme} theme at {w}px")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"Settings, {theme}, {w}px: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"Settings does not scroll sideways at {w}px ({theme})")
+      # Every control can be reached: none is wider than the page area.
+      c.that(b.js(
+          "Array.from(document.querySelectorAll('#settings .c-set-control "
+          "> *')).every(e => { const r = e.getBoundingClientRect(); "
+          "return r.width === 0 || (r.left >= 0 && "
+          "r.right <= window.innerWidth + 1); })"),
+             f"every control is inside the window at {w}px ({theme})")
+      b.pump(0.6)
+      b.shot(shots / f"settings-{theme}-{name}.png")
+      b.js("document.querySelector('#change-rules').scrollIntoView()")
+      b.pump(0.4)
+      b.shot(shots / f"settings-rules-{theme}-{name}.png")
+      c.no_errors(b, f"Settings ({theme}, {w}px)")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def theme_checks(b, c, args, url, password):
+  """Dark, light and the system's, kept with the account, and readable."""
+  b.size(*DESKTOP)
+  b.goto(url + "/settings")
+  dark_bg = b.js("getComputedStyle(document.body).backgroundColor")
+  _choose(b, "pref", "theme", "light")
+  c.that(b.js("document.documentElement.dataset.theme") == "light",
+         "choosing Light makes this page light at once")
+  _saved(b, "theme", "the theme to be saved")
+  c.that(_state_text(b, "theme") == "saved",
+         "and the control says it was saved")
+  light_bg = b.js("getComputedStyle(document.body).backgroundColor")
+  c.that(light_bg != dark_bg,
+         f"light is another ground than dark ({dark_bg} -> {light_bg})")
+  # No flash: the theme is in the HTML the server sends, on <html>,
+  # before any stylesheet or script.
+  for path in ("/", "/settings", "/policy/rules"):
+    c.that(_html_attr(b, url, path, "data-theme") == "light",
+           f"the server writes the light theme into {path} itself")
+  b.goto(url + "/policy/rules")
+  c.that(b.js("document.documentElement.dataset.theme") == "light" and
+         b.js("getComputedStyle(document.body).backgroundColor") == light_bg,
+         "and another page is light")
+  # Readable in both: text, both action colours, the solid button.
+  for theme in ("light", "dark"):
+    _set_pref(b, url, "theme", theme)
+    b.goto(url + "/policy/rules")
+    for pair, ratio in _contrast(b).items():
+      c.that(ratio >= 4.5,
+             f"{theme}: {pair} has a contrast of {ratio:.2f} (4.5 needed)")
+    actions = b.js("Array.from(new Set(Array.from(document.querySelectorAll("
+                   "'#rules-table [data-act]')).map(e => "
+                   "getComputedStyle(e).getPropertyValue('--c-act')"
+                   ".trim()))).length")
+    c.that(actions >= 2,
+           f"{theme}: allow and drop are told apart by colour ({actions})")
+  # Follow the system: the browser's own choice, live.
+  b.goto(url + "/settings")
+  b.call("Emulation.setEmulatedMedia",
+         features=[{"name": "prefers-color-scheme", "value": "light"}])
+  _choose(b, "pref", "theme", "system")
+  _saved(b, "theme", "the system theme to be saved")
+  c.that(b.js("document.documentElement.dataset.theme") == "light",
+         "System is light where the browser's system is light")
+  b.call("Emulation.setEmulatedMedia",
+         features=[{"name": "prefers-color-scheme", "value": "dark"}])
+  b.wait("document.documentElement.dataset.theme === 'dark'",
+         "the page to follow the system to dark, without a reload")
+  c.that(True, "and goes dark with the system, while the page is open")
+  b.goto(url + "/")
+  c.that(b.js("document.documentElement.dataset.theme") == "dark" and
+         b.js("document.documentElement.dataset.themePref") == "system",
+         "a page loaded under System is drawn in the system's theme")
+  b.call("Emulation.setEmulatedMedia", features=[])
+  # With the account, not the browser: a browser that has never been
+  # here gets it at its first page.
+  _set_pref(b, url, "theme", "light")
+  _set_pref(b, url, "density", "compact")
+  other = Browser(args.chromium)
+  try:
+    other.size(*DESKTOP)
+    _login_as(other, url, args.user, password)
+    c.that(other.js("document.documentElement.dataset.theme") == "light",
+           "another browser, signed in as the same user, is light")
+    c.that(other.js("document.documentElement.dataset.density") == "compact",
+           "and compact")
+    c.that(other.js("localStorage.getItem('einheit:theme')") is None,
+           "with nothing kept in that browser's own storage")
+    c.no_errors(other, "theme in another browser")
+  finally:
+    other.close()
+  # Rows: compact is the density tokens, and nothing else.
+  b.goto(url + "/traffic/connections")
+  c.that(b.js("getComputedStyle(document.documentElement)"
+              ".getPropertyValue('--c-row-h').trim()") == "32px",
+         "compact rows are 32px")
+  c.that(_html_attr(b, url, "/", "data-density") == "compact",
+         "and the server writes the density into the page too")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"Connections, compact: {problem}")
+  _set_pref(b, url, "density", "comfortable")
+  b.goto(url + "/traffic/connections")
+  c.that(b.js("getComputedStyle(document.documentElement)"
+              ".getPropertyValue('--c-row-h').trim()") == "40px",
+         "comfortable rows are 40px, as they were")
+  _set_pref(b, url, "theme", "dark")
+  # What is not a theme is refused by the server, whoever asks.
+  got = _post(b, "/settings/prefs", {"theme": "blue"})
+  c.that(got[0] == 400 and "dark, light, system" in got[1],
+         f"a theme that is none is refused and told what there is ({got})")
+  got = _post(b, "/settings/prefs", {"start": "//evil.example"})
+  c.that(got[0] == 400, f"a start page off this site is refused ({got})")
+
+def time_and_start_checks(b, c, args, url, password):
+  """How a moment is written, and where the console starts."""
+  # A change-rule set and unset: two lines in the record, with a time.
+  for value in ("10", "5"):
+    got = _post(b, "/settings/rules",
+                {"key": "confirm-default", "value": value})
+    c.that(got[0] == 200, f"an admin sets a rule by a request ({got})")
+  b.goto(url + "/policy/changes")
+  first = "document.querySelector('.c-table time[data-ts]')"
+  b.wait(f"!!{first}", "a change with its time")
+  absolute = b.js(f"{first}.textContent")
+  c.that(len(absolute) == 8 and absolute[2] == ":" and absolute[5] == ":",
+         f"a time is a 24 hour clock by default ({absolute!r})")
+  _set_pref(b, url, "time_style", "relative")
+  b.goto(url + "/policy/changes")
+  relative = b.js(f"{first}.textContent")
+  c.that(relative == "just now" or relative.endswith(" ago"),
+         f"relative times say how long ago ({relative!r})")
+  c.that(len(b.js(f"{first}.title")) >= 19,
+         "with the exact moment in the tip")
+  _set_pref(b, url, "time_style", "absolute")
+  _set_pref(b, url, "time_zone", "utc")
+  b.goto(url + "/policy/changes")
+  utc = b.js(f"{first}.textContent")
+  c.that(utc.endswith(" UTC"), f"UTC times say they are UTC ({utc!r})")
+  want = b.js(f"new Date(Number({first}.dataset.ts) * 1000)"
+              ".toISOString().slice(11, 19)")
+  c.that(utc.startswith(want), f"and are the UTC clock ({utc!r}, {want})")
+  b.wait("document.querySelector('[data-clock]').textContent"
+         ".endsWith('UTC')", "the status bar's clock to be UTC")
+  c.that(True, "the clock in the status bar is in the same zone")
+  _set_pref(b, url, "time_zone", "browser")
+  # The start page: where a login lands, and only a login going nowhere.
+  b.goto(url + "/settings")
+  options = b.js("Array.from(document.querySelector('select[data-pref="
+                 "start]').options).map(o => o.value)")
+  c.that("/policy/rules" in options and "/" in options,
+         f"the start page is one of the console's pages ({options[:6]})")
+  b.js("var s = document.querySelector('select[data-pref=start]');"
+       "s.value = '/policy/rules';"
+       "s.dispatchEvent(new Event('change', {bubbles: true}))")
+  _saved(b, "start", "the start page to be saved")
+  other = Browser(args.chromium)
+  try:
+    other.size(*DESKTOP)
+    _login_as(other, url, args.user, password)
+    c.that(other.js("location.pathname") == "/policy/rules",
+           "a login lands on the user's start page "
+           f"({other.js('location.pathname')})")
+    other.js("document.querySelector('form[action=\"/logout\"]').submit()")
+    other.wait("location.pathname === '/login'", "the logout")
+    other.goto(url + "/counters", ready=False)
+    other.js(f"document.querySelector('#user').value = {args.user!r};"
+             f"document.querySelector('#password').value = {password!r};"
+             "document.querySelector('form').submit()")
+    other.wait("location.pathname !== '/login' && "
+               "document.readyState === 'complete'", "the second login")
+    c.that(other.js("location.pathname") == "/counters",
+           "a login that was going to a page still goes to that page")
+  finally:
+    other.close()
+  _set_pref(b, url, "start", "/")
+
+def _editor_doc(b):
+  return b.js("window.fwlEditor.view.state.doc.toString()")
+
+def _focus_editor(b):
+  b.js("window.fwlEditor.view.focus()")
+  b.pump(0.2)
+
+def editor_pref_checks(b, c, url, shots):
+  """The editor's theme, Vim keys, font size, wrap and tab width."""
+  b.size(*DESKTOP)
+  b.goto(url + "/policy/editor")
+  facts = b.js("({vim: window.fwlEditor.prefs.vim, size: getComputedStyle("
+               "document.querySelector('.cm-scroller')).fontSize, wrap: "
+               "document.querySelector('.cm-content').classList.contains("
+               "'cm-lineWrapping'), tab: window.fwlEditor.view.state.tabSize,"
+               " palette: document.querySelector('#fwl-editor').dataset"
+               ".palette || '', mode: document.querySelector('#editor-mode')"
+               ".hidden})")
+  c.that(facts == {"vim": False, "size": "14px", "wrap": False, "tab": 2,
+                   "palette": "", "mode": True},
+         f"with nothing chosen the editor is as it was ({facts})")
+  # Without Vim keys a letter is a letter.
+  text = _editor_doc(b)
+  _focus_editor(b)
+  b.js("window.fwlEditor.view.dispatch({selection: {anchor: 0}})")
+  b.key("d")
+  b.key("d")
+  c.that(_editor_doc(b) == "dd" + text,
+         "without Vim keys, typing dd writes dd")
+  b.js("window.fwlEditor.setText(" + json.dumps(text) + ")")
+
+  # Vim keys, on the Settings page, as a click.
+  b.goto(url + "/settings")
+  _choose(b, "pref", "editor_vim", "on")
+  _saved(b, "editor_vim", "Vim keys to be saved")
+  _set_number(b, "pref", "editor_font", 18)
+  _saved(b, "editor_font", "the font size to be saved")
+  _choose(b, "pref", "editor_wrap", "on")
+  _saved(b, "editor_wrap", "line wrap to be saved")
+  _choose(b, "pref", "editor_tab", "4")
+  _saved(b, "editor_tab", "the tab width to be saved")
+  _choose(b, "pref", "editor_theme", "light")
+  _saved(b, "editor_theme", "the editor theme to be saved")
+  b.js("document.querySelector('#prefs-editor').scrollIntoView()")
+  b.shot(shots / "settings-editor-chosen.png")
+  # A font size that is none is put back, and said.
+  _set_number(b, "pref", "editor_font", 99)
+  b.wait("document.querySelector('[data-setting=editor_font] "
+         "[data-set-state]').dataset.state === 'bad'",
+         "a font size of 99 to be refused")
+  c.that(b.js("document.querySelector('input[data-pref=editor_font]')"
+              ".value") == "18",
+         "a font size outside the range is refused and the field goes "
+         "back to what is kept")
+  _forget(b, "/settings/prefs")
+
+  b.goto(url + "/policy/editor")
+  facts = b.js("({vim: window.fwlEditor.prefs.vim, size: getComputedStyle("
+               "document.querySelector('.cm-scroller')).fontSize, wrap: "
+               "document.querySelector('.cm-content').classList.contains("
+               "'cm-lineWrapping'), tab: window.fwlEditor.view.state.tabSize,"
+               " palette: document.querySelector('#fwl-editor').dataset"
+               ".palette || ''})")
+  c.that(facts == {"vim": True, "size": "18px", "wrap": True, "tab": 4,
+                   "palette": "light"},
+         f"the editor is what was chosen ({facts})")
+  # A light editor on a dark console: its own ground, readable.
+  grounds = b.js("[getComputedStyle(document.body).backgroundColor, "
+                 "getComputedStyle(document.querySelector('#fwl-editor "
+                 ".cm-editor')).backgroundColor, getComputedStyle("
+                 "document.querySelector('#fwl-editor .cm-content')).color]")
+  c.that(grounds[0] != grounds[1],
+         f"the editor keeps its own theme on a dark console ({grounds})")
+  # Modal: in normal mode dd removes a line and u brings it back.
+  text = _editor_doc(b)
+  lines = text.split("\n")
+  c.that(b.js("document.querySelector('#editor-mode').textContent") ==
+         "NORMAL" and not b.js("document.querySelector('#editor-mode')"
+                               ".hidden"),
+         "with Vim keys the editor says it is in normal mode")
+  _focus_editor(b)
+  b.js("window.fwlEditor.view.dispatch({selection: {anchor: 0}})")
+  b.key("d")
+  b.key("d")
+  c.that(_editor_doc(b) == "\n".join(lines[1:]),
+         "dd deletes the first line and writes nothing")
+  b.key("u")
+  c.that(_editor_doc(b) == text, "u undoes it")
+  # Insert mode types, Esc leaves it.
+  b.key("i")
+  b.wait("document.querySelector('#editor-mode').textContent === 'INSERT'",
+         "insert mode to be said")
+  b.key("#")
+  b.key("x")
+  c.that(_editor_doc(b) == "#x" + text, "in insert mode a letter is a letter")
+  b.key("Escape", code="Escape")
+  b.wait("document.querySelector('#editor-mode').textContent === 'NORMAL'",
+         "Esc to leave insert mode")
+  c.that(True, "Esc goes back to normal mode")
+  b.key("u")
+  c.that(_editor_doc(b) == text, "and the text is what it was")
+  b.shot(shots / "editor-vim-light-on-dark.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"Editor with its own theme: {problem}")
+  c.no_errors(b, "the editor with Vim keys")
+
+  # Off again, and the editor is the plain one.
+  for key, value in PREF_DEFAULTS.items():
+    if key.startswith("editor_"):
+      _set_pref(b, url, key, value)
+  b.goto(url + "/policy/editor")
+  c.that(not b.js("window.fwlEditor.prefs.vim") and
+         b.js("document.querySelector('#editor-mode').hidden"),
+         "Vim keys off: no mode, no modal keys")
+
+def _candidate(b, c, url, port):
+  """A candidate with one new rule, and nothing pending."""
+  _post(b, "/policy/discard", {})
+  b.goto(url + "/")
+  if not b.js("document.querySelector('.c-pending').hidden"):
+    raise Interfered("a change is live and unconfirmed on the box")
+  return _add_rule(b, c, url, "lan", port, "e2e: held by a change rule")
+
+def rules_checks(b, c, args, url, shots):
+  """The box's change rules: set by an admin, binding the console and
+  the CLI, and refused by the server whatever a page sends."""
+  box = args.box
+  b.size(*DESKTOP)
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  b.goto(url + "/settings")
+  c.that(b.js("Array.from(document.querySelectorAll('#rules-list "
+              "li[data-changed=\"true\"]')).length") == 0 and
+         not b.js("Array.from(document.querySelectorAll('#rules-list "
+                  ".c-set-changed')).some(e => e.offsetWidth > 0)"),
+         "with no rules file every rule is at its default")
+  rc, shown = _box(box, "einheit-f", "show", "change-rules")
+  c.that(rc == 0 and "No rules file" in shown,
+         f"and the CLI says the same ({shown[-160:]!r})")
+
+  # ---- a rule set in the console is the CLI's rule too
+  _choose(b, "rule", "comment", "on")
+  _saved(b, "comment", "the comment rule to be saved")
+  rc, text = _box(box, "cat", "/etc/f/change-rules.yaml")
+  c.that(rc == 0 and "comment: on" in text,
+         "fd wrote the rule into /etc/f/change-rules.yaml")
+  c.that(b.js("document.querySelector('[data-setting=comment] "
+              ".c-set-changed').offsetWidth > 0"),
+         "a rule that is not at its default is marked as set, in a word")
+  rc, shown = _box(box, "einheit-f", "show", "change-rules")
+  c.that("comment" in shown and "Read from /etc/f/change-rules.yaml" in shown,
+         "einheit-f show change-rules reads it")
+  # ---- and one set at the CLI is the console's
+  rc, out = _box(box, "einheit-f", "set", "change-rule", "review", "on")
+  c.that(rc == 0 and "review is now on" in out,
+         f"an admin sets a rule at the CLI ({out[:80]!r})")
+  b.goto(url + "/settings")
+  c.that(b.js("document.querySelector('[data-rule=review]').dataset.chosen")
+         == "on" and b.js("document.querySelector('[data-setting=review]')"
+                          ".dataset.changed") == "true",
+         "the console shows the rule the CLI set, as not the default")
+  b.js("document.querySelector('#change-rules').scrollIntoView()")
+  b.shot(shots / "settings-rules-set.png")
+
+  # ---- the console is refused: no comment, and nobody read the diff
+  want = _candidate(b, c, url, 9461)
+  b.goto(url + "/policy/review")
+  c.has(b, "#apply-ack input[name=ack]",
+        "the review page asks that the diff was read")
+  c.has(b, "#apply-comment input[required]",
+        "and for what the change is for")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("!document.querySelector('#apply-form [data-error]').hidden",
+         "the apply to be refused")
+  said = b.js("document.querySelector('#apply-form [data-error]')"
+              ".textContent")
+  c.that("change rule `review: on`" in said and
+         "set change-rule review" in said and
+         "/etc/f/change-rules.yaml" in said,
+         f"the console's refusal names the rule and where it is set "
+         f"({said!r})")
+  c.that(b.js("location.pathname") == "/policy/review" and
+         b.js("document.querySelector('.c-pending').hidden"),
+         "and nothing was applied")
+  _forget(b, "/policy/apply")
+  b.shot(shots / "review-refused-by-rule.png")
+  # Ticked, and still no comment: the other rule.
+  b.js("document.querySelector('#apply-ack input').checked = true")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("document.querySelector('#apply-form [data-error]').textContent"
+         ".includes('comment: on')", "the comment rule to refuse")
+  said = b.js("document.querySelector('#apply-form [data-error]')"
+              ".textContent")
+  c.that("change rule `comment: on`" in said,
+         f"without a comment the comment rule refuses ({said[:70]!r})")
+  _forget(b, "/policy/apply")
+  # A request that only claims the tick, for a candidate edited since
+  # the review page was served: the server knows it was not read.
+  _post(b, "/policy/rules/edit", {"op": "add", "zone": "lan",
+                                  "action": "allow", "proto": "tcp",
+                                  "ports": "9462"})
+  got = _post(b, "/policy/apply", {"minutes": "5", "ack": "yes",
+                                   "comment": "claimed"})
+  c.that('"ok":false' in got[1] and "review: on" in got[1],
+         "a request that claims the tick for a diff nobody was shown is "
+         f"refused by the server ({got[1][:90]!r})")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_unconfirmed":false' in status,
+         "fd has no change waiting after three refusals")
+
+  # The system configuration is held to the same rules, by the server.
+  got = _post(b, "/network/apply", {"minutes": "5"})
+  c.that('"ok":false' in got[1] and "change rule `review: on`" in got[1],
+         f"a network apply is refused by the same rule ({got[1][:90]!r})")
+  rc, out = _box(box, "einheit-f", "apply", "system", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat and
+         "show diff system" in flat,
+         f"and so is `apply system confirmed` at the CLI ({flat[:90]!r})")
+  # In the browser that refusal stands where the policy review puts
+  # its own: in the apply form, beside the button that was pressed.
+  got = _post(b, "/network/edit", {"op": "address", "iface": "lan0",
+                                   "address": "10.9.0.5/24"})
+  c.that('"ok":true' in got[1],
+         f"a network candidate to be refused is made ({got[1][:90]!r})")
+  b.goto(url + "/network/review")
+  said = _net_refusal(b, c, "review: on")
+  c.that("set change-rule review" in said and
+         "/etc/f/change-rules.yaml" in said,
+         f"the network review's refusal names the rule and where it is "
+         f"set ({said!r})")
+  b.shot(shots / "network-review-refused-by-rule.png")
+  _post(b, "/network/discard", {})
+
+  # ---- the same rule refuses the same thing at the CLI
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat and
+         "set change-rule review" in flat,
+         f"the CLI is refused by the same rule, in the same words "
+         f"({flat[:150]!r})")
+  rc, out = _box(box, "einheit-f", "set", "rule", "lan", "allow", "tcp",
+                 "9463")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat,
+         f"and so is a single `set rule` outside configure ({flat[:90]!r})")
+  rc, rules = _box(box, "cat", "/etc/f/rules.fw")
+  c.that("9463" not in rules and "9461" not in rules,
+         "the policy file holds none of the refused changes")
+
+  # ---- with both said, it is applied, and fd keeps the comment
+  b.goto(url + "/policy/review")
+  b.js("document.querySelector('#apply-ack input').checked = true;"
+       "document.querySelector('#apply-comment input').value = "
+       "'e2e: the proxy moves to 9461'")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("location.pathname.startsWith('/policy/changes/')",
+         "the apply to land on the change's page", seconds=45)
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the change page")
+  c.text(b, "e2e: the proxy moves to 9461",
+         "the change's page shows what it is for")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_pending_comment":"e2e: the proxy moves to 9461"' in status,
+         "and fd holds the comment with the window")
+  rc, rules = _box(box, "cat", "/etc/f/rules.fw")
+  c.that(want in rules, "the rule is in the policy file")
+  got = _post(b, "/policy/revert", {})
+  c.that('"ok":true' in got[1], f"the change is reverted ({got[1][:80]!r})")
+  b.pump(1.0)
+
+  # ---- the window: its range, its default, and no way without one
+  for key, value in (("review", "off"), ("comment", "off")):
+    _box(box, "einheit-f", "set", "change-rule", key, value, check=True)
+  b.goto(url + "/settings")
+  _set_number(b, "rule", "confirm-max", 20)
+  _saved(b, "confirm-max", "the longest window to be saved")
+  _set_number(b, "rule", "confirm-default", 10)
+  _saved(b, "confirm-default", "the default window to be saved")
+  # A default outside the range is refused and the field goes back.
+  _set_number(b, "rule", "confirm-min", 15)
+  b.wait("document.querySelector('[data-setting=confirm-min] "
+         "[data-set-state]').dataset.state === 'bad'",
+         "a shortest window above the default to be refused")
+  said = _state_text(b, "confirm-min")
+  c.that("confirm-default (10)" in said and
+         b.js("document.querySelector('input[data-rule=confirm-min]')"
+              ".value") == "1",
+         f"a range that leaves the default outside is refused ({said!r})")
+  _forget(b, "/settings/rules")
+  _choose(b, "rule", "confirm-required", "on")
+  _saved(b, "confirm-required", "the window to be required")
+  _candidate(b, c, url, 9464)
+  b.goto(url + "/policy/review")
+  offered = b.js("Array.from(document.querySelectorAll('#apply-form select "
+                 "option')).map(o => [Number(o.value), o.selected])")
+  c.that(offered and max(m for m, _ in offered) == 20 and
+         [m for m, sel in offered if sel] == [10],
+         f"the review offers windows up to 20 with 10 chosen ({offered})")
+  got = _post(b, "/policy/apply", {"minutes": "45"})
+  c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
+         f"a longer window is refused by the server ({got[1][:90]!r})")
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "45")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `confirm-max: 20`" in flat,
+         f"and by the CLI ({flat[:90]!r})")
+  rc, out = _box(box, "einheit-f", "reload", "firewall")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `confirm-required: on`" in flat and
+         "commit confirmed" in flat,
+         "an apply with no window is refused at the CLI, which says what "
+         f"to use instead ({flat[:120]!r})")
+  # fd itself, asked by a client that is neither: the bare requests
+  # every client before the rules sent.
+  said = _fd_raw(box, 4, "")
+  c.that(said.get("rule") == "confirm-required" and
+         said.get("stage") == "rules",
+         f"fd itself refuses a reload with no window, whoever asks ({said})")
+  said = _fd_raw(box, 17, "45")
+  c.that(said.get("rule") == "confirm-max",
+         f"and a window longer than the rule allows ({said})")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_unconfirmed":false' in status,
+         "and nothing was loaded by either")
+  _post(b, "/policy/discard", {})
+
+  # ---- failing tests: only where the rule says, and with a reason
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  b.goto(url + "/settings")
+  c.that(b.js("document.querySelector('[data-rule=tests]').dataset.chosen")
+         == "override", "with the file gone the tests rule is its default")
+  _choose(b, "rule", "tests", "must-pass")
+  _saved(b, "tests", "must-pass to be saved")
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `tests: must-pass`" in flat and
+         "were not run" in flat,
+         "with tests: must-pass the CLI's reload, which runs none, is "
+         f"refused ({flat[:110]!r})")
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+
+def roles_checks(c, args, url, shots):
+  """Whoever is no admin reads the rules and sets their own preferences."""
+  accounts = []
+  if args.policy_user:
+    accounts.append((args.policy_user, pathlib.Path(
+        args.policy_password_file).read_text().strip(), "operator"))
+  if args.viewer_user:
+    accounts.append((args.viewer_user, pathlib.Path(
+        args.viewer_password_file).read_text().strip(), "viewer"))
+  for user, secret, role in accounts:
+    v = Browser(args.chromium)
+    try:
+      v.size(*DESKTOP)
+      _login_as(v, url, user, secret)
+      v.goto(url + "/settings")
+      c.that(v.js("document.querySelectorAll('#settings [data-rule]')"
+                  ".length") == 0 and
+             v.js("document.querySelectorAll('#settings [data-rule-value]')"
+                  ".length") >= 6,
+             f"{role}: the change rules are shown, with no control")
+      c.text(v, "an admin sets these", f"{role}: and whose they are is said")
+      got = _post(v, "/settings/rules", {"key": "review", "value": "on"})
+      c.that(got[0] == 403 and "admin" in got[1],
+             f"{role}: a request to set one is refused ({got})")
+      # Their own preferences are theirs.
+      c.that(v.js("document.documentElement.dataset.theme") == "dark",
+             f"{role}: the admin's theme is not this user's")
+      _choose(v, "pref", "theme", "light")
+      _saved(v, "theme", f"{role}: the theme to be saved")
+      v.goto(url + "/")
+      c.that(v.js("document.documentElement.dataset.theme") == "light",
+             f"{role}: a {role} sets their own theme")
+      if role == "viewer":
+        # A theme this browser chose before the console kept any: it
+        # is carried over to the account once, and the browser's own
+        # copy is dropped.
+        _set_pref(v, url, "theme", "dark")
+        _box(args.box, "rm", "-f", f"/var/lib/f/ui/prefs/{user}.json")
+        v.js("localStorage.setItem('einheit:theme', 'light')")
+        v.goto(url + "/")
+        v.wait("document.documentElement.dataset.theme === 'light'",
+               "the browser's old theme to be taken over")
+        v.pump(0.5)
+        rc, kept = _box(args.box, "cat",
+                        f"/var/lib/f/ui/prefs/{user}.json")
+        c.that(rc == 0 and '"theme": "light"' in kept and
+               v.js("localStorage.getItem('einheit:theme')") is None,
+               f"{role}: a theme from before is now the account's "
+               f"({kept[:60]!r})")
+        v.goto(url + "/settings")
+        v.shot(shots / "settings-viewer.png")
+        starts = v.js("Array.from(document.querySelector('select[data-pref="
+                      "start]').options).map(o => o.textContent)")
+        c.that(len(starts) >= 5, f"{role}: and a start page ({starts[:4]})")
+      _set_pref(v, url, "theme", "dark")
+      c.no_errors(v, f"Settings as {role}")
+    finally:
+      v.close()
+  rc, _ = _box(args.box, "test", "-e", "/etc/f/change-rules.yaml")
+  c.that(rc != 0, "and no rule was set by any of it")
+
+def run_settings(c, args, url, password):
+  """Settings, as the admin account, in a browser of its own."""
+  if not args.box:
+    c.that(False, "--only settings needs --box, the container the console "
+                  "runs in: the CLI's half of the checks runs there")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    if role != "admin":
+      c.that(False, f"--user is an admin, for the change rules ({role})")
+      return
+    _reset_settings(b, url, args.box)
+    try:
+      steps = [
+          ("settings: the page",
+           lambda: settings_page_checks(b, c, url, args.shots)),
+          ("settings: theme and rows",
+           lambda: theme_checks(b, c, args, url, password)),
+          ("settings: times and the start page",
+           lambda: time_and_start_checks(b, c, args, url, password)),
+          ("settings: the editor, with Vim keys",
+           lambda: editor_pref_checks(b, c, url, args.shots)),
+          ("settings: change rules, in the console and at the CLI",
+           lambda: rules_checks(b, c, args, url, args.shots)),
+      ]
+      for name, step in steps:
+        print(name)
+        step()
+        c.no_errors(b, name)
+      print("settings: an operator and a viewer")
+      roles_checks(c, args, url, args.shots)
+    except Interfered as e:
+      c.that(False, f"STOPPED, not a fault of the dashboard: {e}")
+    finally:
+      _reset_settings(b, url, args.box)
+  finally:
+    b.close()
+
 # What a box's feature switches leave of the console: the navigation
 # entries that are there and those that are not, pages that do not
 # exist, POSTs that are refused, and ids no page may contain.
@@ -3588,8 +5323,10 @@ FEATURE_BOXES = {
         # DHCP alone turned off: the page, its routes and its edits go,
         # and nothing else does.
         "nav": ["Rules", "Tables", "Interfaces", "Zones", "Change"],
-        "no_nav": ["DHCP"],
-        "gone": ["/network/dhcp", "/network/dhcp/leases"],
+        "no_nav": ["DHCP", "Leases"],
+        "gone": ["/network/dhcp", "/traffic/leases", "/traffic/leases/rows",
+                 "/traffic/leases/inspect", "/traffic/leases/history"],
+        "no_stream": ["/traffic/leases/events"],
         "served": ["/network/interfaces", "/network/review"],
         "refused": [("/network/edit", {"op": "dhcp", "zone": "lan",
                                        "ranges": "10.9.0.100-10.9.0.200"}),
@@ -3602,14 +5339,49 @@ FEATURE_BOXES = {
         "detail_gone": [],
         "profile": "appliance",
     },
+    "services-off": {
+        # DNS, NTP, log forwarding and port forwards turned off, each a
+        # page: every one of them goes, with its routes and its edits,
+        # and what has no switch of its own (routes, the backup) stays.
+        "nav": ["Rules", "Tables", "Interfaces", "DHCP", "Routes",
+                "Change", "Backup"],
+        "no_nav": ["DNS", "NTP", "Logging", "Forwards"],
+        "gone": ["/network/dns", "/network/ntp", "/network/ntp/clock",
+                 "/network/logging", "/policy/forwards"],
+        "served": ["/network/routes", "/network/dhcp", "/settings/backup",
+                   "/policy/rules"],
+        "refused": [("/network/edit", {"op": "dns", "zone": "lan",
+                                       "upstreams": "9.9.9.9"}),
+                    ("/network/edit", {"op": "dns_off", "zone": "lan"}),
+                    ("/network/edit", {"op": "dns_host", "name": "nas",
+                                       "address": "10.9.0.7"}),
+                    ("/network/edit", {"op": "dns_host_off",
+                                       "name": "nas"}),
+                    ("/network/edit", {"op": "ntp", "zone": "lan",
+                                       "upstreams": "pool.ntp.org"}),
+                    ("/network/edit", {"op": "ntp_off", "zone": "lan"}),
+                    ("/network/edit", {"op": "log_remote",
+                                       "host": "192.0.2.5"}),
+                    ("/network/edit", {"op": "log_remote_off",
+                                       "host": "192.0.2.5"}),
+                    ("/network/logging/test", {}),
+                    ("/policy/forwards/edit",
+                     {"op": "set", "zone": "wan", "proto": "tcp",
+                      "port": "80", "target": "10.9.0.20"})],
+        "detail_gone": [],
+        "profile": "appliance",
+    },
     "policy-edit-off": {
         "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
-        "no_nav": ["Rules", "Editor", "Changes"],
-        "gone": ["/policy/rules", "/policy/editor", "/policy/review",
-                 "/policy/changes", "/policy/vocab.json"],
+        "no_nav": ["Rules", "Forwards", "Editor", "Changes"],
+        "gone": ["/policy/rules", "/policy/forwards", "/policy/editor",
+                 "/policy/review", "/policy/changes", "/policy/vocab.json"],
         "served": ["/policy", "/counters", "/policy/tables"],
         "refused": [("/policy/rules/edit", {"op": "add", "zone": "wan",
                                             "action": "allow"}),
+                    ("/policy/forwards/edit",
+                     {"op": "set", "zone": "wan", "proto": "tcp",
+                      "port": "80", "target": "10.9.0.20"}),
                     ("/policy/apply", {"minutes": "1"}),
                     ("/policy/editor/save", {"text": "x"}),
                     ("/network/edit", {"op": "vlan", "parent": "lan0",
@@ -3652,6 +5424,16 @@ def features_checks(b, c, url, box, shots):
     c.that(facts == 404 and shell,
            f"{box}: {path} is a 404 inside the console ({facts}, "
            f"shell {shell})")
+  # A stream is not a page: what is gone is that it can be opened.
+  for path in want.get("no_stream", []):
+    opened = b.js(
+        "new Promise(done => { var ws = new WebSocket((location.protocol "
+        "=== 'https:' ? 'wss://' : 'ws://') + location.host + "
+        + json.dumps(path) + "); ws.onopen = () => { ws.close(); "
+        "done('open'); }; ws.onerror = () => done('refused'); "
+        "setTimeout(() => done('nothing'), 4000); })")
+    c.that(opened == "refused",
+           f"{box}: the stream {path} cannot be opened ({opened})")
   b.errors.clear()
   for path in want["served"]:
     b.goto(url + path)
@@ -3680,11 +5462,33 @@ def features_checks(b, c, url, box, shots):
            "einheit-f set mtu" not in cli,
            f"{box}: and no CLI line for what is off")
   b.goto(url + "/system")
+  c.that(b.js("location.pathname") == "/settings",
+         f"{box}: the System page's address leads to Settings here too")
   c.that(want["profile"] in b.js(
       "document.querySelector('#features-profile').textContent"),
-         f"{box}: System says the profile")
+         f"{box}: Settings says the profile")
+  # No setting of something this box does not do: not on the page, and
+  # not set by a request either.
+  policy = "/policy/review" not in want["gone"]
+  shown = b.js("Array.from(document.querySelectorAll('#settings "
+               "[data-setting]')).map(e => e.dataset.setting)")
+  for key in ("tests", "editor_vim", "editor_theme"):
+    c.that((key in shown) == policy,
+           f"{box}: the setting {key} is "
+           f"{'there' if policy else 'not there'} ({shown})")
+  c.that("theme" in shown and "confirm-required" in shown,
+         f"{box}: what the box still does is still set here ({shown})")
+  if not policy:
+    # For an admin there is no such rule here; anybody else sets no
+    # rule on any box, and is told that first.
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    got = _post(b, "/settings/rules", {"key": "tests", "value": "off"})
+    c.that(got[0] == (404 if role == "admin" else 403),
+           f"{box}: the tests rule is not set from a console that edits "
+           f"no policy ({role}: {got})")
   for problem in b.js(LAYOUT_AUDIT):
-    c.that(False, f"{box}, System: {problem}")
+    c.that(False, f"{box}, Settings: {problem}")
   c.no_errors(b, f"features: {box}")
 
 def _policy_account(args, password):
@@ -3714,6 +5518,1927 @@ def run_policy(c, args, url, password):
       c.that(False, f"STOPPED, not a fault of the dashboard: {e}")
   finally:
     b.close()
+
+# ---- what the console learned from the CLI: reject, the gateway of a
+#      static uplink, and conntrack by kind ---------------------------------
+
+# How a rule's row is drawn: the colour of its action word, and its edge.
+RULE_LOOK_JS = """
+(function () {
+  var out = {};
+  document.querySelectorAll('#rules-table tr[data-row]').forEach(
+      function (row) {
+    var word = row.querySelector('.c-act');
+    out[row.dataset.text] = {
+      act: row.dataset.act, word: word.textContent,
+      colour: getComputedStyle(word).color,
+      edge: getComputedStyle(row).boxShadow,
+      ground: getComputedStyle(row).backgroundColor,
+    };
+  });
+  return out;
+})()
+"""
+
+def _ratio(fg, bg):
+  """The WCAG contrast of two opaque CSS colours as `rgb(r, g, b)`."""
+  def lum(colour):
+    parts = [float(v) / 255 for v in re.findall(r"[\d.]+", colour)[:3]]
+    lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+           for v in parts]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+  hi, lo = sorted((lum(fg), lum(bg)), reverse=True)
+  return (hi + 0.05) / (lo + 0.05)
+
+def reject_checks(b, c, url, shots):
+  """`reject` is an action of the rule form, and a rule that rejects is
+  drawn beside one that drops and never as it. Leaves no candidate."""
+  reject = "reject if pkt.proto == tcp and pkt.dst_port == 9471"
+  drop = "drop if pkt.proto == tcp and pkt.dst_port == 9472"
+  _post(b, "/policy/discard", {})
+  try:
+    b.goto(url + "/policy/rules?zone=lan")
+    offered = b.js("Array.from(document.querySelectorAll('#rule-form "
+                   "select[name=action] option')).map(o => o.value)")
+    c.that(offered == ["allow", "drop", "reject", "count"],
+           f"the rule form offers allow, drop, reject and count ({offered})")
+    b.js("document.querySelector('[data-rule-add]').click()")
+    b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+    b.js("var f = document.querySelector('#rule-form');"
+         "f.elements.action.value = 'reject';"
+         "f.elements.proto.value = 'tcp';"
+         "f.elements.ports.value = '9471';"
+         "f.dispatchEvent(new Event('input', {bubbles: true}))")
+    b.wait("document.querySelector('#rule-preview').textContent"
+           f".includes({reject!r})", "the FWL a reject writes")
+    c.that(b.js("!!document.querySelector('#rule-preview .e-tok-reject')"),
+           "the preview draws the word reject in its own colour")
+    b.js("document.querySelector('#rule-form button[type=submit]"
+         ":not([hidden])').click()")
+    b.wait("!!document.querySelector('#rules-table tr[data-act=reject]')",
+           "the reject rule to be a row")
+    got = _post(b, "/policy/rules/edit",
+                {"op": "add", "zone": "lan", "action": "drop",
+                 "proto": "tcp", "ports": "9472"})
+    c.that('"ok":true' in got[1], f"a drop rule beside it ({got[1][:80]})")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + "/policy/rules?zone=lan")
+        b.pump(0.4)
+        look = b.js(RULE_LOOK_JS)
+        r, d = look.get(reject), look.get(drop)
+        where = f"{theme}, {w}px"
+        c.that(bool(r) and bool(d) and r["act"] == "reject" and
+               r["word"] == "reject" and d["act"] == "drop",
+               f"{where}: a reject and a drop are rows ({r}, {d})")
+        if not r or not d:
+          continue
+        c.that(r["colour"] != d["colour"],
+               f"{where}: the word reject is not drop's colour "
+               f"({r['colour']} and {d['colour']})")
+        c.that(r["edge"] != d["edge"] and r["edge"].count("inset") >= 3,
+               f"{where}: a reject's edge is drawn twice, a drop's once "
+               f"({r['edge']!r} and {d['edge']!r})")
+        # Both are warm: more red than green, more green than blue is
+        # not asked of drop, so only the red lead is.
+        rgb = [int(v) for v in re.findall(r"\d+", r["colour"])[:3]]
+        c.that(rgb[0] > rgb[1] > rgb[2],
+               f"{where}: reject stays with drop in the warm colours "
+               f"({r['colour']})")
+        ratio = _ratio(r["colour"], r["ground"])
+        c.that(ratio >= 4.5,
+               f"{where}: the word reject can be read on its row "
+               f"({ratio:.2f})")
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"rules with a reject, {where}: {problem}")
+        b.shot(shots / f"reject-rules-{theme}-{w}.png")
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    # The review names it, and the candidate compiles.
+    b.goto(url + "/policy/review")
+    c.that(b.js("document.querySelector('#review-diff').textContent"
+                f".includes({reject!r})"),
+           "the review's diff holds the reject")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "a candidate with a reject compiles and may be applied")
+    c.no_errors(b, "reject")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/policy/discard", {})
+
+def _iface_form(b, url, iface):
+  """Open a port's panel on Network, Interfaces."""
+  b.goto(url + f"/network/interfaces?iface={iface}")
+  b.wait("!!document.querySelector('#detail-address')",
+         f"the address form of {iface}")
+
+def _iface_save(b, fields):
+  """Fill the address form and press its Save; the form's refusal, or
+  '' when the page went on."""
+  for name, value in fields.items():
+    b.js(f"var e = document.querySelector('#detail-address [name={name}]');"
+         f"e.value = {value!r};"
+         "e.dispatchEvent(new Event('change', {bubbles: true}))")
+  b.js("document.querySelector('#detail-address-save').click()")
+  b.pump(0.8)
+  if not b.js("!!document.querySelector('#detail-address')"):
+    return ""
+  said = b.js(REFUSAL % "#detail-address")
+  if said:
+    _forget(b, "/network/edit")
+  return said
+
+def gateway_checks(b, c, url, shots):
+  """A static port's default gateway is a field of its address form,
+  an edit of the system candidate like the address, and is shown in the
+  list. Nothing is applied; the candidate is discarded."""
+  _post(b, "/network/discard", {})
+  try:
+    _iface_form(b, url, "lan0")
+    c.that(b.js("!document.querySelector('#detail-address "
+                "[name=gateway]').closest('label').hidden"),
+           "a static port's form has a gateway field")
+    # Not a neighbour on the port's own subnet: refused where it is typed.
+    said = _iface_save(b, {"gateway": "198.51.100.1"})
+    c.that("198.51.100.1" in said and "10.9.0.1/24" in said,
+           f"a gateway off the port's subnet is refused in the form, "
+           f"naming both ({said!r})")
+    b.shot(shots / "gateway-refused.png")
+    said = _iface_save(b, {"gateway": "not an address"})
+    c.that(said != "", f"what is not an address is refused ({said!r})")
+    # A neighbour: one edit of the candidate.
+    said = _iface_save(b, {"gateway": "10.9.0.254"})
+    c.that(said == "", f"a neighbour is taken ({said!r})")
+    _iface_form(b, url, "lan0")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".value") == "10.9.0.254",
+           "the form opens with the gateway the candidate holds")
+    row = b.js("Array.from(document.querySelectorAll('#if-table "
+               "tr[data-row]')).filter(r => r.dataset.row === 'lan0')"
+               ".map(r => r.textContent)[0] || ''")
+    c.that("gateway 10.9.0.254" in row,
+           f"the list says the gateway with the address ({row[:160]!r})")
+    b.shot(shots / "gateway-interfaces-1440.png")
+    b.size(*PHONE)
+    _iface_form(b, url, "lan0")
+    b.pump(0.4)
+    c.that(b.js("document.documentElement.scrollWidth <= "
+                "window.innerWidth + 1"),
+           "the port's panel with its gateway does not scroll sideways "
+           "on a phone")
+    b.shot(shots / "gateway-interfaces-390.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/network/review")
+    edits = b.js("document.querySelector('#net-edits').textContent")
+    c.that("lan0: gateway 10.9.0.254" in edits and
+           "einheit-f set gateway lan0 10.9.0.254" in edits,
+           f"the review lists it with the CLI verb ({edits[:200]!r})")
+    c.that(b.js("document.querySelector('#net-diff').textContent"
+                ".includes('gateway: 10.9.0.254')"),
+           "the diff is the line `set gateway` writes")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes it: it may be applied")
+    # Saved again as it is: said, not staged twice.
+    _iface_form(b, url, "lan0")
+    said = _iface_save(b, {})
+    c.that("nothing to change" in said,
+           f"a save that changes nothing says so ({said!r})")
+    # The field emptied takes it away again.
+    said = _iface_save(b, {"gateway": ""})
+    c.that(said == "", f"an emptied field removes the gateway ({said!r})")
+    _iface_form(b, url, "lan0")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".value") == "",
+           "and the form opens without one")
+    # Only a static address has a gateway.
+    b.js("var m = document.querySelector('#detail-address [name=mode]');"
+         "m.value = 'dhcp';"
+         "m.dispatchEvent(new Event('change', {bubbles: true}))")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".closest('label').hidden && document.querySelector("
+                "'#detail-address [name=address]').closest('label').hidden"),
+           "a DHCP port is offered neither an address nor a gateway")
+    c.no_errors(b, "gateway")
+  finally:
+    b.size(*DESKTOP)
+    _post(b, "/network/discard", {})
+
+def _ct_rows(b):
+  """The flows the Connections page lists, as {id: cells}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      "'#rows tr[data-row]')).map(r => [r.dataset.row, "
+      "Array.from(r.cells).map(e => e.textContent.trim())]))")
+
+def _ct_tracked(b):
+  """How many flows the table holds, from the page's foot."""
+  foot = b.js("document.querySelector('#ct-foot').textContent")
+  got = re.search(r"table: ([\d,]+) of ([\d,]+) flows", foot)
+  return (int(got.group(1).replace(",", "")) if got else -1), foot
+
+def conntrack_checks(b, c, url, shots, box):
+  """Traffic, Connections: each flow's kind, idle time and timeout, the
+  table's fill level, the eight idle timeouts in a sheet, one flow
+  forgotten from its row and every flow behind a typed word. As an
+  admin; the timeouts are left as they were found."""
+  path = "/traffic/connections"
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the Connections page to wire itself up")
+  heads = b.js("Array.from(document.querySelectorAll('#rows th'))"
+               ".map(e => e.textContent.trim())")
+  c.that(heads[:9] == ["Proto", "Source", "Destination", "State", "Kind",
+                       "Delivered", "Packets", "Idle", "Timeout"],
+         f"the list has Kind, Idle and Timeout ({heads})")
+  rows = _ct_rows(b)
+  kinds = {cells[4] for cells in rows.values()}
+  known = {"tcp-established", "tcp-opening", "tcp-closing", "tcp-closed",
+           "udp", "udp-stream", "icmp", "other"}
+  c.that(bool(rows) and kinds <= known,
+         f"every flow names one of the eight kinds ({sorted(kinds)})")
+  c.that(all(re.fullmatch(r"\d+[smhd]( \d+[smh])?", cells[7]) and
+             re.fullmatch(r"\d+[smhd]( \d+[smh])?", cells[8])
+             for cells in rows.values()),
+         "and says how long it has been idle and when it times out")
+  tracked, foot = _ct_tracked(b)
+  c.that(tracked >= 0 and
+         b.js("document.querySelector('#ct-foot').dataset.fill") == "good",
+         f"the foot says how full the table is, and that it is not under "
+         f"pressure ({foot!r})")
+  if box:
+    _, cli = _box(box, "einheit-f", "show", "conntrack", "settings")
+    flat = " ".join(cli.replace("│", " ").split())
+    c.that("65536 IPv4 flows tracked" in flat and "of 65,536" in foot,
+           f"against the capacity the CLI names ({flat[-120:]!r})")
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + path)
+      b.pump(0.5)
+      where = f"connections, {theme} at {w}px"
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{where}: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"{where}: the page does not scroll sideways")
+      _legible(b, c, where, ".c-toolbar, .c-content", 20)
+      b.shot(shots / f"connections-{theme}-{w}.png")
+      b.js("document.querySelector('#ct-settings-open').click()")
+      b.wait("document.querySelector('#ct-settings-sheet').open",
+             f"the timeouts sheet ({where})")
+      b.pump(0.3)
+      _legible(b, c, f"{where}, the timeouts sheet", "#ct-settings-sheet",
+               10)
+      lost = b.js(
+          "Array.from(document.querySelectorAll('#ct-settings-sheet input, "
+          "#ct-settings-sheet button:not(.c-info)'))"
+          ".filter(e => e.checkVisibility()).filter(e => { const r = "
+          "e.getBoundingClientRect(); return r.left < -1 || "
+          "r.right > innerWidth + 1 || r.height < 20; })"
+          ".map(e => e.name || e.id || e.textContent.trim())")
+      c.that(not lost, f"{where}: every field and button of the sheet is "
+                       f"inside the window ({lost})")
+      b.shot(shots / f"connections-timeouts-{theme}-{w}.png")
+      b.js("document.querySelector('#ct-settings-sheet [data-sheet-close]')"
+           ".click()")
+      c.no_errors(b, where)
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "compact")
+  b.goto(url + path)
+  b.pump(0.4)
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"connections, compact: {problem}")
+  b.shot(shots / "connections-dark-compact-1440.png")
+  _set_pref(b, url, "density", "comfortable")
+
+  # ---- the eight timeouts, in the sheet
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the page")
+  b.js("document.querySelector('#ct-settings-open').click()")
+  b.wait("document.querySelector('#ct-settings-sheet').open", "the sheet")
+  fields = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
+                "'#ct-kinds input')).map(e => [e.name, e.value]))")
+  c.that(sorted(fields) == sorted(k.replace("-", "_") for k in known),
+         f"the sheet has a field for each of the eight kinds ({fields})")
+  was = fields.get("icmp", "30")
+  error = ("document.querySelector('#ct-settings-sheet [data-error]')")
+  # The sheet's refusal: the server's, or a typed field's.
+  refusal = REFUSAL % "#ct-settings-sheet"
+
+  def save(value):
+    b.js("document.querySelector('#ct-kinds input[name=icmp]').value = "
+         f"{value!r}")
+    b.js("document.querySelector('#ct-settings-save').click()")
+
+  save("0")
+  b.wait(refusal, "a timeout of 0 to be refused")
+  said = b.js(refusal)
+  c.that("icmp" in said and "1 to 2592000" in said,
+         f"a timeout of 0 is refused in the sheet, in plain words "
+         f"({said!r})")
+  _forget(b, "/traffic/conntrack/set")
+  save("half a minute")
+  b.wait(f"{refusal}.includes('whole number')", "words to be refused")
+  _forget(b, "/traffic/conntrack/set")
+  b.shot(shots / "connections-timeouts-refused.png")
+  save(was)
+  b.wait(f"{error}.textContent.includes('nothing to change')",
+         "a save that changes nothing to say so")
+  _forget(b, "/traffic/conntrack/set")
+  want = "31" if was != "31" else "32"
+  try:
+    save(want)
+    b.wait("!document.querySelector('#ct-settings-sheet').open && "
+           "document.readyState === 'complete' && "
+           "!!document.querySelector('#ct-kinds input[name=icmp]')",
+           "the save to load the page again")
+    c.that(b.js("document.querySelector('#ct-kinds input[name=icmp]')"
+                ".value") == want,
+           f"the sheet now opens with icmp at {want} s")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "conntrack", "settings")
+      flat = " ".join(cli.replace("│", " ").split())
+      c.that(re.search(rf"\bicmp {want}s\b", flat) is not None,
+             f"einheit-f show conntrack settings says the same "
+             f"({flat[:300]!r})")
+      _, yaml = _box(box, "sh", "-c", "cat /etc/f/fd.yaml")
+      c.that(f"icmp: {want}" in yaml,
+             "and fd wrote it to fd.yaml")
+    b.goto(url + "/policy/changes")
+    c.that(b.js("document.body.textContent.includes("
+                f"'icmp {want}s (was {was}s)')"),
+           "the change log says who set which timeout, and from what")
+  finally:
+    got = _post(b, "/traffic/conntrack/set", {"icmp": was})
+    c.that('"ok":true' in got[1],
+           f"icmp is put back to {was} s ({got[1][:90]})")
+
+  # ---- one flow, forgotten from its row
+  b.goto(url + path + "?proto=tcp")
+  b.wait("!!document.querySelector('#rows [data-forget-flow]')",
+         "a TCP flow with its forget button")
+  b.js("document.querySelector('[data-pause]').click()")
+  flow = b.js("document.querySelector('#rows tr[data-row]').dataset.row")
+  b.js("document.querySelector('#rows [data-forget-flow]').click()")
+  facts = _dialog(b, c, "forget one flow",
+                  shots / "connections-forget-one")
+  c.that("at once" in facts["effect"] and "nothing to revert" in
+         facts["effect"] and facts["ok"].strip() == "Forget the flow",
+         f"it says that it is immediate before it asks ({facts})")
+  c.that(flow in b.js(OPEN_DIALOG + ".textContent"),
+         f"and names the flow ({flow})")
+  _dialog_press(b)
+  b.wait("document.readyState === 'complete' && "
+         "!!document.querySelector('#ct-foot')", "the page again")
+  b.goto(url + "/policy/changes")
+  c.that(b.js(f"document.body.textContent.includes({flow!r})") and
+         b.js("document.body.textContent.includes('conntrack forget')"),
+         f"the change log says which flow was forgotten ({flow})")
+
+  # ---- every flow, behind a word that has to be typed
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the page")
+  before, _ = _ct_tracked(b)
+  b.js("document.querySelector('#ct-forget-all').click()")
+  facts = _dialog(b, c, "forget every flow",
+                  shots / "connections-forget-all")
+  c.that("every open connection" in facts["effect"] and
+         "at once" in facts["effect"],
+         f"forgetting all says what it cuts ({facts['effect'][:90]!r})")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.pump(0.3)
+  c.that(b.js(f"!!{OPEN_DIALOG}") and "forget all" in b.js(
+      OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent"),
+         "with nothing typed the dialog stays and says what to type")
+  b.js("var i = " + OPEN_DIALOG + ".querySelector('input[name=confirm]');"
+       "i.value = 'yes';"
+       "i.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.pump(0.3)
+  c.that(b.js(f"!!{OPEN_DIALOG}"),
+         "another word does not do it either")
+  got = _post(b, "/traffic/conntrack/forget", {"all": True})
+  c.that(got[0] == 400 and "type 'forget all'" in got[1],
+         f"and the server refuses a request without the word "
+         f"({got[1][:90]})")
+  b.js("var i = " + OPEN_DIALOG + ".querySelector('input[name=confirm]');"
+       "i.value = 'forget all';"
+       "i.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait(f"!{OPEN_DIALOG}", "the typed word to be taken")
+  b.pump(1.0)
+  b.goto(url + "/policy/changes")
+  said = b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
+              ".map(r => r.textContent).filter(t => t.includes("
+              "'every flow'))[0] || ''")
+  got = re.search(r"every flow \((\d+) forgotten\)", said)
+  c.that(got is not None and before > 0 and int(got.group(1)) > 0,
+         f"every flow was forgotten, and the log says how many "
+         f"({said[:120]!r}, {before} before)")
+  c.no_errors(b, "connections")
+
+# ---- Network: DNS, NTP, Routes, Logging; Settings: Backup -------------
+
+def _sheet(b, opener, sheet):
+  """Open a service sheet from `opener` (a selector)."""
+  b.js(f"document.querySelector({opener!r}).click()")
+  b.wait(f"document.querySelector('#{sheet}').open", f"the sheet {sheet}")
+
+def _sheet_save(b, sheet, fields):
+  """Fill a service sheet and press Save; the sheet's refusal, or ''
+  when the page went on."""
+  for name, value in fields.items():
+    if isinstance(value, bool):
+      b.js(f"document.querySelector('#{sheet} [name={name}]').checked = "
+           f"{'true' if value else 'false'}")
+    else:
+      b.js(f"document.querySelector('#{sheet} [name={name}]').value = "
+           f"{value!r}")
+  b.js(f"document.querySelector('#{sheet} [data-save]').click()")
+  b.pump(0.8)
+  if not b.js(f"!!document.querySelector('#{sheet}') && "
+              f"document.querySelector('#{sheet}').open"):
+    return ""
+  # The server's refusal, or a typed field's that held the save back.
+  said = b.js(REFUSAL % f"#{sheet}")
+  if said:
+    _forget(b, "/network/edit")
+  return said
+
+def _rows(b, attr):
+  """Rows that carry data-<attr>, as {its value: the row's text}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      f"'tr[data-{attr}]')).map(r => [r.getAttribute('data-{attr}'), "
+      "r.textContent.replace(/\\s+/g, ' ').trim()]))")
+
+def _service_page(b, url, path):
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.servicesReady === 'true'",
+         f"{path} to wire itself up")
+
+def _service_looks(b, c, url, shots, path, slug, sheet_opener, sheet):
+  """A service page and its sheet in both themes at 1440 and 390 px,
+  and compact: nothing overlaps or is cut, every text can be read."""
+  try:
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        _service_page(b, url, path)
+        b.pump(0.4)
+        where = f"{slug}, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, .c-content", 8)
+        b.shot(shots / f"{slug}-{theme}-{w}.png")
+        if sheet:
+          _sheet(b, sheet_opener, sheet)
+          b.pump(0.3)
+          _legible(b, c, f"{where}, the sheet", f"#{sheet}", 4)
+          lost = b.js(
+              f"Array.from(document.querySelectorAll('#{sheet} input, "
+              f"#{sheet} select, #{sheet} button:not(.c-info)'))"
+              ".filter(e => e.checkVisibility()).filter(e => { const r = "
+              "e.getBoundingClientRect(); return r.left < -1 || "
+              "r.right > innerWidth + 1 || "
+              "(e.type !== 'checkbox' && r.height < 20); })"
+              ".map(e => e.name || e.id || e.textContent.trim())")
+          c.that(not lost, f"{where}: every field and button of the "
+                           f"sheet is inside the window ({lost})")
+          b.shot(shots / f"{slug}-sheet-{theme}-{w}.png")
+          b.js(f"document.querySelector('#{sheet} [data-sheet-close]')"
+               ".click()")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "compact")
+    _service_page(b, url, path)
+    b.pump(0.4)
+    for problem in b.js(LAYOUT_AUDIT):
+      c.that(False, f"{slug}, compact: {problem}")
+    b.shot(shots / f"{slug}-dark-compact-1440.png")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def _review_lists(b, c, url, what, cli):
+  """Network, Change lists the edit with its CLI verb, and the
+  validator takes the candidate."""
+  b.goto(url + "/network/review")
+  edits = b.js("(document.querySelector('#net-edits') || {}).textContent "
+               "|| ''")
+  c.that(what in edits and cli in edits,
+         f"the review lists {what!r} with {cli!r} ({edits[:240]!r})")
+  return edits
+
+def dns_checks(b, c, url, shots):
+  """Network, DNS: a forwarder and a host record, in their sheets, as
+  edits of the system candidate. Nothing is applied; no candidate is
+  left."""
+  path = "/network/dns"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    c.that("No forwarder" in b.js(
+        "document.querySelector('#dns-forwarders').textContent"),
+           "a box that forwards for no zone says so")
+    # ---- a forwarder: refused where it is wrong, then taken
+    _sheet(b, "#dns-forwarder-new", "dns-forwarder-sheet")
+    said = _sheet_save(b, "dns-forwarder-sheet",
+                       {"zone": "lan", "upstreams": "dns.example"})
+    c.that("is not an address" in said,
+           f"a resolver that is a name is refused in the sheet ({said!r})")
+    b.shot(shots / "dns-forwarder-refused.png")
+    said = _sheet_save(b, "dns-forwarder-sheet",
+                       {"upstreams": "9.9.9.9, 1.1.1.1"})
+    c.that(said == "", f"a forwarder is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-forwarder=lan]')",
+           "the forwarder to be a row")
+    row = _rows(b, "forwarder").get("lan", "")
+    c.that("10.9.0.1" in row and "9.9.9.9, 1.1.1.1" in row and
+           "candidate" in row,
+           f"its row says where it answers, whom it asks and that it is "
+           f"the candidate's ({row!r})")
+    # ---- a host record
+    _sheet(b, "#dns-host-new", "dns-host-sheet")
+    said = _sheet_save(b, "dns-host-sheet",
+                       {"name": "nas lab", "address": "10.9.0.7"})
+    c.that("is not a name" in said,
+           f"a name with a space is refused ({said!r})")
+    said = _sheet_save(b, "dns-host-sheet",
+                       {"name": "nas.lab.example", "address": "the NAS"})
+    c.that("is not an IPv4 or IPv6 address" in said,
+           f"an address that is not one is refused ({said!r})")
+    said = _sheet_save(b, "dns-host-sheet", {"address": "10.9.0.7"})
+    c.that(said == "", f"a host record is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-host]')",
+           "the record to be a row")
+    c.that("nas.lab.example 10.9.0.7" in _rows(b, "host"),
+           "the record is listed with its address")
+    # Changed in the sheet: another name for the same address.
+    _sheet(b, "tr[data-host] [data-sheet-fill]", "dns-host-sheet")
+    c.that(b.js("document.querySelector('#dns-host-sheet [name=name]')"
+                ".value") == "nas.lab.example",
+           "the sheet opens with the record")
+    said = _sheet_save(b, "dns-host-sheet", {"name": "store.lab.example"})
+    c.that(said == "", f"a rename is taken ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('tr[data-host]')", "the page")
+    hosts = _rows(b, "host")
+    c.that(list(hosts) == ["store.lab.example 10.9.0.7"],
+           f"one record, under the new name ({list(hosts)})")
+    edits = _review_lists(b, c, url, "DNS forwarded for lan",
+                          "einheit-f set dns lan 9.9.9.9 1.1.1.1")
+    c.that("einheit-f set dns host store.lab.example 10.9.0.7" in edits,
+           "and the host record with its verb")
+    diff = b.js("document.querySelector('#net-diff').textContent")
+    c.that("dns_hosts:" in diff and "name: store.lab.example" in diff and
+           "upstream: [9.9.9.9, 1.1.1.1]" in diff,
+           "the diff is the lines the verbs write")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes the candidate")
+    _service_looks(b, c, url, shots, path, "dns", "#dns-host-new",
+                   "dns-host-sheet")
+    # ---- removed again, each after being told
+    _service_page(b, url, path)
+    b.js("document.querySelector('tr[data-host] [data-post]').click()")
+    facts = _dialog(b, c, "remove a host record")
+    c.that("candidate" in facts["effect"] and "asked upstream" in
+           facts["effect"], "removing a record says what follows")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-host]')", "the record to go")
+    _sheet(b, "tr[data-forwarder=lan] [data-sheet-fill]",
+           "dns-forwarder-sheet")
+    c.that(b.js("document.querySelector('#dns-forwarder-sheet "
+                "[name=zone]').disabled && document.querySelector("
+                "'#dns-forwarder-sheet [name=upstreams]').value") ==
+           "9.9.9.9 1.1.1.1",
+           "a forwarder's sheet opens with its zone fixed and its "
+           "resolvers")
+    b.js("document.querySelector('#dns-forwarder-sheet [data-if-exists]')"
+         ".click()")
+    _dialog(b, c, "remove a forwarder")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-forwarder]')",
+           "the forwarder to go")
+    c.no_errors(b, "dns")
+  finally:
+    _post(b, "/network/discard", {})
+
+def ntp_checks(b, c, url, shots, box):
+  """Network, NTP: the time service in its sheet, and the clock, which
+  is read. Nothing is applied."""
+  path = "/network/ntp"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    trust = b.js("document.querySelector('#ntp-clock-facts').dataset.trust")
+    words = b.js("document.querySelector('#ntp-clock-facts .c-word')"
+                 ".textContent")
+    c.that(trust in ("synchronised", "not-yet-synchronised",
+                     "no-time-source", "unknown") and words != "",
+           f"the page says what the clock is ({trust}: {words!r})")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "time")
+      flat = " ".join(cli.replace("│", " ").split())
+      c.that(trust.replace("-", " ") in flat.replace("-", " ") or
+             words in flat,
+             f"and it is what einheit-f show time says ({flat[:160]!r})")
+    c.that(b.js("!document.querySelector('#ntp-clock [data-post]') && "
+                "!document.querySelector('#ntp-clock input')"),
+           "the clock is read and has no control")
+    _sheet(b, "#ntp-new", "ntp-sheet")
+    said = _sheet_save(b, "ntp-sheet",
+                       {"zone": "lan", "upstreams": "pool.ntp.org; reboot"})
+    c.that("is not a time server" in said,
+           f"what is not a host name is refused in the sheet ({said!r})")
+    said = _sheet_save(b, "ntp-sheet",
+                       {"upstreams": "pool.ntp.org 192.0.2.123",
+                        "serve": True})
+    c.that(said == "", f"a time service is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-ntp=lan]')", "its row")
+    row = _rows(b, "ntp").get("lan", "")
+    c.that("pool.ntp.org, 192.0.2.123" in row and "yes, on 10.9.0.1" in row
+           and "candidate" in row,
+           f"its row says where the time comes from and that the zone is "
+           f"served ({row!r})")
+    _review_lists(b, c, url, "time on lan",
+                  "einheit-f set ntp lan serve pool.ntp.org 192.0.2.123")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes the candidate")
+    _service_looks(b, c, url, shots, path, "ntp",
+                   "tr[data-ntp=lan] [data-sheet-fill]", "ntp-sheet")
+    _service_page(b, url, path)
+    _sheet(b, "tr[data-ntp=lan] [data-sheet-fill]", "ntp-sheet")
+    c.that(b.js("document.querySelector('#ntp-sheet [name=serve]')"
+                ".checked"), "the sheet opens with Serve ticked")
+    said = _sheet_save(b, "ntp-sheet", {"serve": False})
+    c.that(said == "", f"serving is taken back ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('tr[data-ntp=lan]')", "the page")
+    c.that("yes, on" not in _rows(b, "ntp").get("lan", ""),
+           "the row no longer says the zone is served")
+    c.no_errors(b, "ntp")
+  finally:
+    _post(b, "/network/discard", {})
+
+def logging_checks(b, c, url, shots):
+  """Network, Logging: a collector in its sheet. Nothing is applied, so
+  there is nothing to test a line against, and the page says so."""
+  path = "/network/logging"
+  _post(b, "/network/discard", {})
+  try:
+    _service_page(b, url, path)
+    c.that("No collector" in b.js(
+        "document.querySelector('#logging-targets').textContent"),
+           "a box that copies its log nowhere says what that means")
+    c.that(b.js("!document.querySelector('[data-log-test]')"),
+           "with no collector applied there is no test to send")
+    got = _post(b, "/network/logging/test", {})
+    c.that('"ok":false' in got[1] and "apply a collector first" in got[1],
+           f"and the server says the same ({got[1][:90]})")
+    _sheet(b, "#log-new", "log-sheet")
+    c.that(b.js("[document.querySelector('#log-sheet [name=port]').value, "
+                "document.querySelector('#log-sheet [name=protocol]')"
+                ".value]") == ["514", "udp"],
+           "a new collector starts at 514 over udp")
+    said = _sheet_save(b, "log-sheet", {"host": "log host"})
+    c.that("is not a collector" in said,
+           f"a host with a space is refused ({said!r})")
+    said = _sheet_save(b, "log-sheet", {"host": "192.0.2.5",
+                                        "port": "70000"})
+    c.that("is not from 1 to 65535" in said,
+           f"a port out of range is refused ({said!r})")
+    b.shot(shots / "logging-refused.png")
+    said = _sheet_save(b, "log-sheet", {"port": "6514", "protocol": "tcp"})
+    c.that(said == "", f"a collector is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-log-target]')", "its row")
+    row = _rows(b, "log-target").get("192.0.2.5", "")
+    c.that("6514" in row and "tcp" in row and "once applied" in row and
+           "candidate" in row,
+           f"its row says the port, the transport and that it is not "
+           f"applied yet ({row!r})")
+    _review_lists(b, c, url, "the log is copied to 192.0.2.5:6514 over tcp",
+                  "einheit-f set log remote 192.0.2.5 port 6514 protocol "
+                  "tcp")
+    _service_looks(b, c, url, shots, path, "logging", "#log-new",
+                   "log-sheet")
+    _service_page(b, url, path)
+    b.js("document.querySelector('tr[data-log-target] [data-post]')"
+         ".click()")
+    _dialog(b, c, "remove a collector")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-log-target]')",
+           "the collector to go")
+    c.no_errors(b, "logging")
+  finally:
+    _post(b, "/network/discard", {})
+
+def _apply_and_confirm(b, c, url, what, comment=""):
+  """Apply the network candidate with a one minute window and confirm
+  it, from Network, Change."""
+  b.goto(url + "/network/review")
+  c.that(not b.js("document.querySelector('#net-apply').disabled"),
+         f"{what}: the candidate may be applied")
+  if comment:
+    b.js("document.querySelector('#net-apply-comment input').value = "
+         f"{comment!r}")
+  b.js("document.querySelector('#net-apply-form select').value = '1'")
+  b.js("document.querySelector('#net-apply').click()")
+  b.wait("!!document.querySelector('#net-confirm')",
+         f"{what}: the apply to come back with the change live", 45)
+  b.js("document.querySelector('#net-confirm').click()")
+  b.wait("!document.querySelector('#net-confirm') && "
+         "document.readyState === 'complete'", f"{what}: the confirm", 45)
+
+def _kernel_routes(b, url):
+  """The kernel's table as the Routes page shows it."""
+  _service_page(b, url, "/network/routes")
+  return _rows(b, "kernel-route")
+
+def _fetch_backup(b):
+  """Download the backup as the page's link would; [status, the
+  Content-Disposition, the text]."""
+  return b.js("fetch('/settings/backup/download', {credentials: "
+              "'same-origin'}).then(r => r.text().then(t => [r.status, "
+              "r.headers.get('Content-Disposition') || '', t]))")
+
+def routes_and_backup_checks(b, c, url, shots, box):
+  """Network, Routes and Settings, Backup, together because a backup is
+  only worth restoring when it differs from the box: a static route is
+  added in the sheet, applied by f-confd and seen in the kernel's table;
+  a backup is taken; the route is removed and that applied; and the
+  backup is put back into the candidates, where the route is again, and
+  nowhere else. With a change rule set the apply is refused. Leaves the
+  box as it found it."""
+  to, via = "10.77.0.0/16", "10.9.0.254"
+  _post(b, "/network/discard", {})
+  _post(b, "/policy/discard", {})
+  backup = ""
+  try:
+    before = _kernel_routes(b, url)
+    c.that("10.9.0.0/24" in before and "on the link" in
+           before["10.9.0.0/24"] and "lan0" in before["10.9.0.0/24"],
+           f"the kernel's table has the LAN's own network on lan0 "
+           f"({list(before)})")
+    c.that(to not in before, f"and no route to {to} yet")
+    c.that(b.js("!document.querySelector('#routes-kernel [data-post]') && "
+                "!document.querySelector('#routes-kernel button')"),
+           "the kernel's table is read and has no control")
+    # ---- a route: refused where it is wrong, then taken
+    _sheet(b, "#route-new", "route-sheet")
+    said = _sheet_save(b, "route-sheet", {"to": "10.77.0.0",
+                                          "via": via})
+    c.that("is not a destination" in said,
+           f"a destination without its prefix length is refused "
+           f"({said!r})")
+    said = _sheet_save(b, "route-sheet", {"to": to, "via": "the router"})
+    c.that("is not a next hop" in said,
+           f"a next hop that is not an address is refused ({said!r})")
+    b.shot(shots / "routes-refused.png")
+    said = _sheet_save(b, "route-sheet", {"via": via})
+    c.that(said == "", f"a route is taken ({said!r})")
+    b.wait("!!document.querySelector('tr[data-route]')", "its row")
+    row = _rows(b, "route").get(to, "")
+    c.that(via in row and "lan0" in row and "worked out" in row and
+           "candidate" in row,
+           f"its row says the next hop and the port that was worked out "
+           f"({row!r})")
+    _review_lists(b, c, url, f"route to {to} via {via}",
+                  f"einheit-f set route {to} via {via}")
+    _service_looks(b, c, url, shots, "/network/routes", "routes",
+                   "#route-new", "route-sheet")
+    # ---- a change rule refuses the apply, beside the button
+    if box:
+      _box(box, "einheit-f", "set", "change-rule", "comment", "on",
+           check=True)
+      try:
+        b.goto(url + "/network/review")
+        said = _net_refusal(b, c, "comment: on")
+        c.that("change rule `comment: on`" in said,
+               f"a route is held by the box's change rules ({said[:80]!r})")
+        b.shot(shots / "routes-refused-by-rule.png")
+      finally:
+        _box(box, "sh", "-c", "rm -f /etc/f/change-rules.yaml")
+        _box(box, "einheit-f", "show", "change-rules")
+    # ---- applied by f-confd: the kernel has it
+    _apply_and_confirm(b, c, url, "the route")
+    after = _kernel_routes(b, url)
+    c.that(to in after and via in after[to] and "lan0" in after[to],
+           f"once applied the kernel's table has the route "
+           f"({after.get(to)!r})")
+    c.that("candidate" not in _rows(b, "route").get(to, ""),
+           "and its row is the configuration's, not a candidate's")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "routes")
+      c.that(to in cli and via in cli,
+             "einheit-f show routes lists it")
+    b.shot(shots / "routes-applied-1440.png")
+
+    # ---- a backup, with the route in it
+    b.goto(url + "/settings/backup")
+    b.wait("document.documentElement.dataset.backupReady === 'true'",
+           "the Backup page to wire itself up")
+    c.has(b, "#backup-download", "an admin is offered the download")
+    status, disposition, backup = _fetch_backup(b)
+    c.that(status == 200 and re.search(
+        r'attachment; filename="[A-Za-z0-9.-]+-\d{8}T\d{6}Z\.f-backup"',
+        disposition) is not None,
+           f"the download is a file named after the box and the time "
+           f"({disposition!r})")
+    c.that(to in backup and "default drop" in backup and
+           "digest" in backup,
+           "it holds the system configuration with the route, the "
+           "policy, and a digest")
+    if box:
+      _, cli = _box(box, "einheit-f", "save", "config")
+      same = [line for line in cli.splitlines() if to in line]
+      c.that(bool(same) and all(line in backup for line in same),
+             "and says of the route what einheit-f save config says")
+
+    # ---- the route removed again, and that applied
+    _service_page(b, url, "/network/routes")
+    b.js("document.querySelector('tr[data-route] [data-post]').click()")
+    facts = _dialog(b, c, "remove a route")
+    c.that("candidate" in facts["effect"], "removing says it is the "
+                                           "candidate that changes")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!document.querySelector('tr[data-route]')", "the route to go")
+    _apply_and_confirm(b, c, url, "the removal")
+    c.that(to not in _kernel_routes(b, url),
+           "once that is applied the kernel no longer has the route")
+
+    # ---- what is not a backup is refused before anything is staged
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="f-backup-"))
+    (tmp / "good.f-backup").write_text(backup)
+    (tmp / "words.f-backup").write_text("these are just words\n")
+    (tmp / "edited.f-backup").write_text(
+        backup.replace(via, "10.9.0.253"))
+    (tmp / "cut.f-backup").write_text(backup[:len(backup) // 2])
+    (tmp / "binary.f-backup").write_bytes(b"\x00\x01\xff" * 100)
+    (tmp / "big.f-backup").write_text("a" * (1024 * 1024 + 10))
+    b.goto(url + "/settings/backup")
+    b.wait("document.documentElement.dataset.backupReady === 'true'",
+           "the page")
+    error = "document.querySelector('#restore-error')"
+    for name, why in (("words", "not a backup"), ("edited", "digest"),
+                      ("cut", ""), ("binary", "not text"),
+                      ("big", "at most")):
+      b.set_files("#restore-file", [str(tmp / f"{name}.f-backup")])
+      b.js("document.querySelector('#restore-file').dispatchEvent("
+           "new Event('change', {bubbles: true}))")
+      b.wait(f"!{error}.hidden", f"{name}: to be refused")
+      said = b.js(f"{error}.textContent")
+      c.that(why.lower() in said.lower() and
+             b.js("document.querySelector('#restore-plan').hidden"),
+             f"a file that is {name} is refused and nothing is offered "
+             f"to stage ({said[:110]!r})")
+      _forget(b, "/settings/backup/check")
+      b.js(f"{error}.hidden = true")
+    b.shot(shots / "backup-refused.png")
+    got = _post(b, "/settings/backup/check",
+                {"document": "a" * (2 * 1024 * 1024 + 8192)})
+    c.that(got[0] == 413,
+           f"an upload past the cap is refused by the server before it "
+           f"is parsed ({got[0]})")
+    got = _post(b, "/settings/backup/restore", {"document": "words"})
+    c.that(got[0] == 400 and '"ok":false' in got[1],
+           "a restore of what is not a backup stages nothing")
+
+    # ---- the backup, read and put into the candidates
+    b.set_files("#restore-file", [str(tmp / "good.f-backup")])
+    b.js("document.querySelector('#restore-file').dispatchEvent("
+         "new Event('change', {bubbles: true}))")
+    b.wait("!document.querySelector('#restore-plan').hidden",
+           "the box to say what the backup would mean here")
+    facts = b.js("document.querySelector('#restore-facts').textContent")
+    verdict = b.js("document.querySelector('#restore-verdict').textContent")
+    c.that("the system configuration, the policy" in facts and
+           "It fits this box" in verdict and
+           not b.js("document.querySelector('#restore-stage').disabled"),
+           f"the page says what it carries and that it fits "
+           f"({verdict[:80]!r})")
+    ports = b.js("document.querySelector('#restore-findings').textContent")
+    c.that("lan0" in ports,
+           f"and names the ports it was checked against ({ports[:120]!r})")
+    b.shot(shots / "backup-plan-1440.png")
+    b.js("document.querySelector('#restore-stage').click()")
+    facts = _dialog(b, c, "put a backup into the candidates",
+                    shots / "backup-stage")
+    c.that("The box itself is not touched" in facts["effect"] and
+           "replaced" in facts["effect"],
+           f"it says what is replaced and that the box is not touched "
+           f"({facts['effect'][:90]!r})")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('#restore-staged') && "
+           "!document.querySelector('#restore-staged').hidden",
+           "the page to say what was staged")
+    said = b.js("document.querySelector('#restore-staged').textContent")
+    c.that("its system configuration is your network candidate" in said
+           and "Nothing was applied" in said and
+           "the policy is the one your candidate has already" in said,
+           f"the system configuration was staged, the policy was the "
+           f"same, and nothing was applied ({said!r})")
+    c.has(b, "#review-network", "the way on is the network review")
+    b.shot(shots / "backup-staged-1440.png")
+    c.that(to not in _kernel_routes(b, url),
+           "the box itself is as it was: the kernel has no such route")
+    if box:
+      _, text = _box(box, "cat", "/etc/f/system.yaml")
+      c.that(to not in text, "and system.yaml on the box is untouched")
+    c.that("candidate" in _rows(b, "route").get(to, ""),
+           "the route is back, in the candidate")
+    b.goto(url + "/network/review")
+    diff = b.js("document.querySelector('#net-diff').textContent")
+    c.that(to in diff and b.js(
+        "(document.querySelector('#net-edits') || {}).textContent || ''")
+           .count("the system configuration of the backup") == 1,
+           "the review shows the backup's route as a diff, and names the "
+           "edit as a restore")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "and it goes on from there like any network change")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + "/settings/backup")
+        b.pump(0.4)
+        where = f"backup, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, .c-content", 6)
+        b.shot(shots / f"backup-{theme}-{w}.png")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    c.no_errors(b, "routes and backup")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/network/discard", {})
+    _post(b, "/policy/discard", {})
+    if box:
+      _, text = _box(box, "cat", "/etc/f/system.yaml")
+      if to in text:
+        _box(box, "einheit-f", "no", "route", to)
+        _box(box, "einheit-f", "confirm", "system")
+
+def services_lesser_checks(c, args, url, user, password):
+  """What an operator and a viewer get of these pages."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, user, password)
+    role = v.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    v.goto(url + "/settings/backup")
+    v.wait("!!document.querySelector('#backup-page')", "the Backup page")
+    c.that(v.js("!document.querySelector('#restore-file') && "
+                "!document.querySelector('#restore-stage')"),
+           f"a {role} is offered no restore")
+    got = _post(v, "/settings/backup/restore", {"document": "x"})
+    c.that(got[0] == 403 and "admin" in got[1],
+           f"and the server refuses a {role}'s restore ({got[1][:80]})")
+    got = _post(v, "/settings/backup/check", {"document": "x"})
+    c.that(got[0] == 403, f"and their check of one ({got[0]})")
+    status, _, text = _fetch_backup(v)
+    if role == "viewer":
+      c.that(v.js("!document.querySelector('#backup-download')") and
+             status == 403 and "system_yaml" not in text,
+             f"a viewer is offered no download and gets none ({status})")
+      for path in ("/network/dns", "/network/ntp", "/network/routes",
+                   "/network/logging"):
+        v.goto(url + path)
+        v.wait("!!document.querySelector('[data-service-page]')", path)
+        c.that(v.js("!document.querySelector('[data-service-page] "
+                    "[data-post]') && !document.querySelector('dialog."
+                    "c-sheet') && !document.querySelector("
+                    "'[data-sheet-fill]') && !document.querySelector("
+                    "'[data-log-test]')"),
+               f"a viewer sees {path} and no control on it")
+        c.has(v, "[data-readonly]", f"{path}: and is told why")
+        v.shot(args.shots / f"{path.strip('/').replace('/', '-')}-viewer"
+               ".png")
+      for body in ({"op": "dns", "zone": "lan", "upstreams": "9.9.9.9"},
+                   {"op": "dns_host", "name": "nas",
+                    "address": "10.9.0.7"},
+                   {"op": "ntp", "zone": "lan", "upstreams": "a.example"},
+                   {"op": "route", "to": "10.77.0.0/16",
+                    "via": "10.9.0.254"},
+                   {"op": "log_remote", "host": "192.0.2.5"},
+                   {"op": "restore", "document": "zones: {}\n"}):
+        got = _post(v, "/network/edit", body)
+        c.that('"ok":false' in got[1],
+               f"the server refuses a viewer's {body['op']}")
+      got = _post(v, "/network/logging/test", {})
+      c.that(got[0] == 403, "and a viewer's log test")
+    else:
+      c.that(v.js("!!document.querySelector('#backup-download')") and
+             status == 200 and "digest" in text,
+             f"an {role} takes a backup ({status})")
+    v.pump(0.3)
+    v.errors.clear()
+  finally:
+    v.close()
+
+# ---- Network: Diagnostics ---------------------------------------------
+
+def _diag_run(b, tool, target, count="", wait=""):
+  """Fill the diagnostics form and press Run; the form's refusal, or ''
+  when a run started."""
+  b.js("var f = document.querySelector('#diag-form');"
+       f"f.elements.tool.value = {tool!r};"
+       "f.elements.tool.dispatchEvent(new Event('change', {bubbles: true}));"
+       f"f.elements.target.value = {target!r};"
+       f"f.elements.count.value = {count!r};"
+       f"f.elements.wait.value = {wait!r};"
+       "document.querySelector('#diag-error').hidden = true;"
+       "document.querySelector('#diag-run').click()")
+  # A refusal is the server's (#diag-error) or, where a typed field
+  # held the run back, the field's.
+  b.wait("!document.querySelector('#diag-error').hidden || "
+         "!!document.querySelector('#diag-form [aria-invalid=true]') || "
+         "!document.querySelector('#diag-stop').hidden || "
+         "document.querySelector('#diag-state').textContent !== ''",
+         f"an answer to {tool} {target}")
+  b.pump(0.2)
+  said = b.js(REFUSAL % "#diag-form")
+  if said:
+    _forget(b, "/network/diagnostics/run")
+  return said
+
+def _diag_done(b, what, seconds=40):
+  """Wait for the run to end; (its state line, what it printed)."""
+  b.wait("document.querySelector('#diag-stop').hidden && "
+         "!document.querySelector('#diag-run').disabled && "
+         "document.querySelector('#diag-state').textContent !== 'running'",
+         f"{what} to end", seconds)
+  return (b.js("document.querySelector('#diag-state').textContent"),
+          b.js("document.querySelector('#diag-output').textContent"))
+
+def diagnostics_checks(b, c, url, shots, box):
+  """Network, Diagnostics: a ping and a lookup run from the box with
+  what they print arriving on the page, everything that is not a target
+  or a number refused, one run at a time, and the neighbour table."""
+  path = "/network/diagnostics"
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.diagnosticsReady === 'true'",
+         "the Diagnostics page to wire itself up")
+  rows = _rows(b, "neighbour")
+  c.that("10.9.0.2" in rows and "lan0" in rows["10.9.0.2"] and
+         "lan" in rows["10.9.0.2"] and re.search(
+             r"([0-9a-f]{2}:){5}[0-9a-f]{2}", rows["10.9.0.2"]),
+         f"the neighbour table has the LAN's host with its MAC, port and "
+         f"zone ({rows.get('10.9.0.2')!r})")
+  if box:
+    _, cli = _box(box, "ip", "neigh", "show", "dev", "lan0")
+    c.that("10.9.0.2" in cli, "and it is what ip neigh says on the box")
+  c.that(b.js("!document.querySelector('#diag-neighbours [data-post]') && "
+              "!document.querySelector('#diag-neighbours button')"),
+         "the neighbour table is read and has no control")
+
+  # ---- what is not a target or a number is refused, and nothing runs
+  for target, why in (("-c 100000 10.9.0.2", "is not a target"),
+                      ("10.9.0.2; id", "is not a target"),
+                      ("$(reboot)", "is not a target"),
+                      ("10.9.0.2 -f", "is not a target"),
+                      ("--help", "is not a target"),
+                      ("", "which target")):
+    said = _diag_run(b, "ping", target)
+    c.that(why in said,
+           f"the target {target!r} is refused in the form ({said[:70]!r})")
+  said = _diag_run(b, "ping", "10.9.0.2", "500", "2")
+  c.that("count: 500 is not from 1 to 10" in said,
+         f"a count past the cap is refused ({said!r})")
+  said = _diag_run(b, "ping", "10.9.0.2", "2", "60")
+  c.that("wait: 60 is not from 1 to 5" in said,
+         f"a wait past the cap is refused ({said!r})")
+  b.shot(shots / "diagnostics-refused.png")
+  got = _post(b, "/network/diagnostics/run",
+              {"tool": "sh", "target": "10.9.0.2"})
+  c.that(got[0] == 400 and "is not something this page runs" in got[1],
+         f"a tool that is not one of the three is refused by the server "
+         f"({got[1][:80]})")
+  c.that(b.js("document.querySelector('#diag-output').hidden"),
+         "nothing ran for any of them")
+
+  # ---- a ping, run on the box, printed as it arrives
+  said = _diag_run(b, "ping", "10.9.0.2", "2", "1")
+  c.that(said == "", f"a ping of the LAN's host is taken ({said!r})")
+  words = b.js("document.querySelector('#diag-words').textContent")
+  c.that(words == "$ ping -n -c 2 -W 1 -w 3 -- 10.9.0.2",
+         f"the page says what is run, as an argument list ({words!r})")
+  # While it runs: another run is refused, for the box and for the user.
+  got = _post(b, "/network/diagnostics/run",
+              {"tool": "ping", "target": "10.9.0.2"})
+  c.that(got[0] == 429 and '"ok":false' in got[1],
+         f"a second run while one is going is refused ({got[1][:90]})")
+  state, out = _diag_done(b, "the ping")
+  c.that(state == "finished" and "2 packets transmitted, 2 received" in out
+         and "bytes from 10.9.0.2" in out,
+         f"the ping's own output is on the page ({state!r}, "
+         f"{out[-120:]!r})")
+  c.that(b.js("document.querySelector('#diag-output').children.length") ==
+         0, "what it printed is text, with no markup in it")
+  b.shot(shots / "diagnostics-ping-1440.png")
+  got = _post(b, "/network/diagnostics/run",
+              {"tool": "ping", "target": "10.9.0.2", "count": "1"})
+  c.that(got[0] == 429 and "one run every 3 seconds" in got[1],
+         f"and so is one straight after it ({got[1][:90]})")
+  b.pump(3.2)
+  # ---- an address nobody answers: the run ends by itself, and says so
+  said = _diag_run(b, "ping", "10.9.0.199", "1", "1")
+  c.that(said == "", f"a ping of a silent address is taken ({said!r})")
+  state, out = _diag_done(b, "the unanswered ping")
+  c.that(state.startswith("failed") and "0 received" in out,
+         f"a ping nobody answers ends by itself and is a failure, in "
+         f"ping's words ({state!r})")
+  b.pump(3.2)
+  # ---- a lookup, by the box's own resolver
+  said = _diag_run(b, "lookup", "localhost")
+  c.that(said == "", f"a lookup is taken ({said!r})")
+  c.that(b.js("Array.from(document.querySelectorAll('#diag-form "
+              "[data-diag-numbers]')).every(e => e.hidden)"),
+         "a lookup has no probes and no wait to set")
+  state, out = _diag_done(b, "the lookup")
+  c.that(state == "finished" and ("127.0.0.1" in out or "::1" in out),
+         f"the lookup answers with the box's own resolver ({out[:80]!r})")
+  b.pump(3.2)
+  if b.js("document.querySelector('#diag-form [name=tool] "
+          "option[value=traceroute]').disabled"):
+    c.has(b, "#diag-no-trace",
+          "a box with no traceroute says so, and offers none")
+    got = _post(b, "/network/diagnostics/run",
+                {"tool": "traceroute", "target": "10.9.0.2"})
+    c.that(got[0] == 400 and "neither traceroute nor tracepath" in got[1],
+           f"and the server says the same ({got[1][:90]})")
+  else:
+    said = _diag_run(b, "traceroute", "10.9.0.2", "", "1")
+    c.that(said == "", f"a traceroute is taken ({said!r})")
+    state, out = _diag_done(b, "the traceroute", 60)
+    c.that("10.9.0.2" in out, f"it reaches the LAN's host ({state!r})")
+    b.pump(3.2)
+  b.goto(url + "/policy/changes")
+  c.that(b.js("document.body.textContent.includes("
+              "'ping -n -c 2 -W 1 -w 3 -- 10.9.0.2')"),
+         "the change log says who ran what")
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + path)
+      b.wait("document.documentElement.dataset.diagnosticsReady === "
+             "'true'", "the page")
+      said = _diag_run(b, "lookup", "localhost")
+      _diag_done(b, "a lookup")
+      b.pump(0.3)
+      where = f"diagnostics, {theme} at {w}px"
+      c.that(said == "", f"{where}: a run starts ({said!r})")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{where}: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"{where}: the page does not scroll sideways")
+      _legible(b, c, where, ".c-toolbar, .c-content", 10)
+      b.shot(shots / f"diagnostics-{theme}-{w}.png")
+      c.no_errors(b, where)
+      b.pump(3.0)
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "compact")
+  b.goto(url + path)
+  b.pump(0.4)
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"diagnostics, compact: {problem}")
+  b.shot(shots / "diagnostics-dark-compact-1440.png")
+  _set_pref(b, url, "density", "comfortable")
+  c.no_errors(b, "diagnostics")
+
+def diagnostics_viewer_checks(c, args, url, user, password):
+  """A viewer reads the neighbour table and runs nothing."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, user, password)
+    v.goto(url + "/network/diagnostics")
+    v.wait("!!document.querySelector('#diag-neighbours')", "the page")
+    c.that(v.js("!document.querySelector('#diag-form') && "
+                "!document.querySelector('#diag-run') && "
+                "!!document.querySelector('#diag-not-yours') && "
+                "!!document.querySelector('tr[data-neighbour]')"),
+           "a viewer sees the neighbours, no form, and why")
+    got = _post(v, "/network/diagnostics/run",
+                {"tool": "ping", "target": "10.9.0.2"})
+    c.that(got[0] == 403 and '"ok":false' in got[1],
+           f"the server refuses a viewer's run ({got[1][:80]})")
+    job = v.js("fetch('/network/diagnostics/job?id=x&from=0', "
+               "{credentials: 'same-origin'}).then(r => r.status)")
+    c.that(job == 403, f"and a viewer reads no run ({job})")
+    got = _post(v, "/network/diagnostics/stop", {"id": "x"})
+    c.that(got[0] == 403, "and stops none")
+    v.shot(args.shots / "diagnostics-viewer-1440.png")
+    v.pump(0.3)
+    v.errors.clear()
+  finally:
+    v.close()
+
+def _forward_sheet(b, opener):
+  """Open the forward sheet from `opener` (a selector)."""
+  b.js(f"document.querySelector({opener!r}).click()")
+  b.wait("document.querySelector('#forward-sheet').open",
+         "the forward sheet")
+
+def _forward_save(b, fields):
+  """Fill the forward sheet and press Save; the sheet's refusal, or ''
+  when the page went on."""
+  for name, value in fields.items():
+    b.js(f"document.querySelector('#forward-form [name={name}]').value = "
+         f"{value!r}")
+  b.js("document.querySelector('#forward-save').click()")
+  b.pump(0.8)
+  if not b.js("!!document.querySelector('#forward-sheet') && "
+              "document.querySelector('#forward-sheet').open"):
+    return ""
+  # The server's refusal, or a typed field's that held the save back.
+  said = b.js(REFUSAL % "#forward-sheet")
+  if said:
+    _forget(b, "/policy/forwards/edit")
+  return said
+
+def _forward_rows(b):
+  """The forwards the page lists, as {"zone proto/port": cells}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      "'[data-forward-row]')).map(r => [r.dataset.forwardRow, "
+      "Array.from(r.cells).map(e => e.textContent.trim())]))")
+
+def forwards_checks(b, c, url, shots, box):
+  """Policy, Forwards: a forward added, changed and removed in the
+  sheet, as edits of the policy candidate that write what `set forward`
+  writes; what is not a forward refused where it is typed. With `box`,
+  one is applied with a window, seen in the policy file and by the CLI,
+  and removed again. Leaves no candidate and no forward."""
+  path = "/policy/forwards"
+  pair = ("dnat to 10.9.0.20:8080 if pkt.proto == tcp and pkt.dst_port "
+          "== 9480")
+  _post(b, "/policy/discard", {})
+  try:
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the Forwards page to wire itself up")
+    c.that(b.js("!!document.querySelector('.c-rail [aria-current=page]') "
+                "&& document.querySelector('.c-rail [aria-current=page]')"
+                ".textContent.includes('Forwards')"),
+           "Forwards is an entry of Policy in the navigation")
+    c.has(b, "#forwards-empty", "a policy with no forward says so")
+    b.shot(shots / "forwards-empty-1440.png")
+
+    # ---- what is not a forward is refused in the sheet
+    _forward_sheet(b, "#forward-new")
+    zones = b.js("Array.from(document.querySelectorAll('#forward-form "
+                 "[name=zone] option')).map(o => o.value)")
+    c.that("wan" in zones and "lan" in zones,
+           f"the sheet offers the zones that have rules ({zones})")
+    said = _forward_save(b, {"zone": "wan", "proto": "tcp",
+                             "port": "9480-9490", "target": "10.9.0.20"})
+    c.that("is not one port" in said and "single target port" in said,
+           f"a range of ports is refused, with why FWL cannot forward "
+           f"one ({said!r})")
+    b.shot(shots / "forwards-range-refused.png")
+    said = _forward_save(b, {"port": "9480", "target": "rig.example"})
+    c.that("is not an IPv4 address" in said,
+           f"a name is not a target ({said!r})")
+    said = _forward_save(b, {"target": "192.0.2.77"})
+    c.that("not in the subnet of any zone" in said,
+           f"a target in no zone of the box is refused, saying so "
+           f"({said!r})")
+    said = _forward_save(b, {"target": "10.9.0.20", "from": "the office"})
+    c.that("is not an IPv4 address or prefix" in said,
+           f"a source that is not one is refused ({said!r})")
+    # ---- a forward, as one edit of the candidate
+    said = _forward_save(b, {"from": "", "target_port": "8080"})
+    c.that(said == "", f"a forward is taken ({said!r})")
+    b.wait("!!document.querySelector('[data-forward-row]')",
+           "the forward to be a row")
+    rows = _forward_rows(b)
+    row = rows.get("wan tcp/9480", [])
+    c.that(len(row) >= 5 and row[1] == "tcp/9480" and
+           row[2] == "10.9.0.20:8080" and row[3] == "lan" and
+           row[4] == "anyone" and "candidate" in row[0],
+           f"its row says the port, the target, the zone the target is "
+           f"in, and that it is the candidate's ({rows})")
+    c.that("candidate: 1 edit" in b.js(
+        "document.querySelector('#candidate-note').textContent"),
+           "it is one edit of the policy candidate")
+    b.goto(url + "/policy/review")
+    diff = b.js("document.querySelector('#review-diff').textContent")
+    c.that(pair in diff and "redirect to lan if pkt.proto == tcp and "
+           "pkt.dst_port == 9480" in diff,
+           "the review's diff is the dnat and the redirect with one guard")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "the candidate compiles and may be applied")
+    if box:
+      # What the CLI would have written for the same words.
+      _, text = _box(box, "cat", "/etc/f/rules.fw")
+      c.that("9480" not in text,
+             "nothing is in the policy file before the apply")
+    # ---- changed in the sheet: another target, a source
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the page")
+    _forward_sheet(b, "[data-forward-row] [data-forward]")
+    opened = b.js("(function () { var f = document.querySelector("
+                  "'#forward-form'); return [f.elements.zone.value, "
+                  "f.elements.zone.disabled, f.elements.proto.value, "
+                  "f.elements.port.value, f.elements.target.value, "
+                  "f.elements.target_port.value]; })()")
+    c.that(opened == ["wan", True, "tcp", "9480", "10.9.0.20", "8080"],
+           f"the sheet opens with what the policy says ({opened})")
+    said = _forward_save(b, {})
+    c.that("nothing to change" in said,
+           f"a save that changes nothing says so ({said!r})")
+    said = _forward_save(b, {"target": "10.9.0.21",
+                             "from": "203.0.113.0/24"})
+    c.that(said == "", f"a change is taken ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('[data-forward-row]')", "the page")
+    rows = _forward_rows(b)
+    row = rows.get("wan tcp/9480", [])
+    c.that(len(rows) == 1 and len(row) >= 5 and
+           row[2] == "10.9.0.21:8080" and row[4] == "203.0.113.0/24",
+           f"the row is the changed forward, and there is one ({rows})")
+    # A second one, so the list has two zones' worth to draw.
+    got = _post(b, "/policy/forwards/edit",
+                {"op": "set", "zone": "wan", "proto": "udp",
+                 "port": "9481", "target": "10.9.0.22"})
+    c.that('"ok":true' in got[1], f"a second forward ({got[1][:80]})")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + path)
+        b.pump(0.5)
+        where = f"forwards, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, #forwards-page", 12)
+        b.shot(shots / f"forwards-{theme}-{w}.png")
+        _forward_sheet(b, "#forward-new")
+        b.pump(0.3)
+        _legible(b, c, f"{where}, the sheet", "#forward-sheet", 8)
+        lost = b.js(
+            "Array.from(document.querySelectorAll('#forward-sheet input, "
+            "#forward-sheet select, #forward-sheet button:not(.c-info)'))"
+            ".filter(e => e.checkVisibility()).filter(e => { const r = "
+            "e.getBoundingClientRect(); return r.left < -1 || "
+            "r.right > innerWidth + 1 || r.height < 20; })"
+            ".map(e => e.name || e.id || e.textContent.trim())")
+        c.that(not lost, f"{where}: every field and button of the sheet "
+                         f"is inside the window ({lost})")
+        b.shot(shots / f"forwards-sheet-{theme}-{w}.png")
+        b.js("document.querySelector('#forward-sheet [data-sheet-close]')"
+             ".click()")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "compact")
+    b.goto(url + path)
+    b.pump(0.4)
+    for problem in b.js(LAYOUT_AUDIT):
+      c.that(False, f"forwards, compact: {problem}")
+    b.shot(shots / "forwards-dark-compact-1440.png")
+    _set_pref(b, url, "density", "comfortable")
+
+    # ---- removed from its row, after being told what goes
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the page")
+    b.js("document.querySelector('[data-forward-row=\"wan udp/9481\"] "
+         "[data-forward-remove]').click()")
+    facts = _dialog(b, c, "remove a forward", shots / "forwards-remove")
+    c.that("Both of its rules" in facts["effect"] and
+           "candidate" in facts["effect"] and
+           facts["ok"].strip() == "Remove",
+           f"removing says that both rules go, in the candidate "
+           f"({facts['effect'][:80]!r})")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "document.querySelectorAll('[data-forward-row]').length === 1",
+           "the forward to be gone from the list")
+
+    # ---- a change rule refuses the apply, the page says which
+    if box:
+      _box(box, "einheit-f", "set", "change-rule", "comment", "on",
+           check=True)
+      try:
+        b.goto(url + "/policy/review")
+        b.js("document.querySelector('#apply-button').click()")
+        b.wait("!document.querySelector('#apply-form [data-error]').hidden",
+               "the apply to be refused by the comment rule")
+        said = b.js("document.querySelector('#apply-form [data-error]')"
+                    ".textContent")
+        c.that("change rule `comment: on`" in said,
+               f"a forward is held by the box's change rules like any "
+               f"policy change ({said[:90]!r})")
+        _forget(b, "/policy/apply")
+        b.shot(shots / "forwards-refused-by-rule.png")
+      finally:
+        _box(box, "sh", "-c", "rm -f /etc/f/change-rules.yaml")
+        _box(box, "einheit-f", "show", "change-rules")
+      # ---- applied with a window: the file, the CLI and fd agree
+      b.goto(url + "/policy/review")
+      b.pump(0.5)
+      b.js("document.querySelector('#apply-form select').value = '1'")
+      b.js("document.querySelector('#apply-button').click()")
+      b.wait("location.pathname.startsWith('/policy/changes/')",
+             "the apply to land on its change", 40)
+      _, text = _box(box, "cat", "/etc/f/rules.fw")
+      c.that("dnat to 10.9.0.21:8080 if pkt.proto == tcp and pkt.dst_port "
+             "== 9480 and pkt.src_ip in 203.0.113.0/24" in text and
+             "redirect to lan if pkt.proto == tcp and pkt.dst_port == 9480 "
+             "and pkt.src_ip in 203.0.113.0/24" in text,
+             "the applied policy file holds the pair, with one guard")
+      _, shown = _box(box, "einheit-f", "show", "policy")
+      c.that("dnat to 10.9.0.21:8080" in shown,
+             "einheit-f show policy lists it")
+      b.js("document.querySelector('[data-post=\"/policy/confirm\"]')"
+           ".click()")
+      b.wait("document.readyState === 'complete' && "
+             "!document.querySelector('[data-post=\"/policy/confirm\"]')",
+             "the confirm", 40)
+      b.goto(url + path)
+      rows = _forward_rows(b)
+      row = rows.get("wan tcp/9480", [])
+      c.that(len(row) >= 1 and "candidate" not in row[0],
+             f"once applied the row is the loaded policy's, not a "
+             f"candidate's ({rows})")
+      # The CLI takes it away again: what the console wrote is what
+      # `no forward` looks for.
+      rc, out = _box(box, "einheit-f", "no", "forward", "wan", "tcp",
+                     "9480")
+      flat = " ".join(out.replace("│", " ").split())
+      c.that(rc == 0 and "remove forward" in flat,
+             f"einheit-f no forward removes what the console wrote "
+             f"({flat[:120]!r})")
+      _box(box, "einheit-f", "confirm")
+      b.goto(url + path)
+      c.has(b, "#forwards-empty",
+            "and the page has no forward once the CLI removed it")
+    c.no_errors(b, "forwards")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/policy/discard", {})
+
+def catchup_lesser_checks(c, args, url, user, password):
+  """What somebody who is not an admin gets of the above: the lists,
+  the timeouts to read, and no control; the server refuses the rest."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, user, password)
+    role = v.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    v.goto(url + "/traffic/connections")
+    v.wait("!!document.querySelector('#ct-foot')", "the Connections page")
+    c.that(v.js("!document.querySelector('[data-forget-flow]') && "
+                "!document.querySelector('#ct-forget-all') && "
+                "!document.querySelector('#ct-settings-sheet input') && "
+                "!document.querySelector('#ct-settings-save')"),
+           f"a {role} is offered no forget button and no field")
+    v.js("document.querySelector('#ct-settings-open').click()")
+    v.wait("document.querySelector('#ct-settings-sheet').open",
+           f"the timeouts, for a {role}")
+    c.that(v.js("document.querySelectorAll('#ct-kinds .c-kv').length") == 8
+           and "An admin sets them" in v.js(
+               "document.querySelector('#ct-settings-sheet').textContent"),
+           f"a {role} reads the eight timeouts and is told whose they are")
+    v.shot(args.shots / f"connections-timeouts-{role}.png")
+    v.js("document.querySelector('#ct-settings-sheet [data-sheet-close]')"
+         ".click()")
+    for path, body in (
+        ("/traffic/conntrack/set", {"icmp": "31"}),
+        ("/traffic/conntrack/forget",
+         {"all": True, "confirm": "forget all"}),
+        ("/traffic/conntrack/forget",
+         {"proto": "tcp", "src": "10.9.0.2", "src_port": 1,
+          "dst": "10.9.0.1", "dst_port": 2})):
+      got = _post(v, path, body)
+      c.that(got[0] == 403 and "admin" in got[1],
+             f"the server refuses a {role}'s {path} ({got[1][:80]})")
+    if role == "viewer":
+      v.goto(url + "/network/interfaces?iface=lan0")
+      v.wait("!document.querySelector('[data-inspector]').hidden",
+             "the port's panel, for a viewer")
+      c.that(v.js("!document.querySelector('[name=gateway]')"),
+             "a viewer has no gateway field")
+      got = _post(v, "/network/edit", {"op": "address", "iface": "lan0",
+                                       "mode": "static",
+                                       "address": "10.9.0.1/24",
+                                       "gateway": "10.9.0.254"})
+      c.that('"ok":false' in got[1],
+             f"and the server refuses a viewer's gateway ({got[1][:80]})")
+      v.goto(url + "/policy/rules?zone=lan")
+      c.that(v.js("!document.querySelector('#rule-form')"),
+             "a viewer has no rule form to choose reject in")
+      v.goto(url + "/policy/forwards")
+      v.wait("!!document.querySelector('#forwards-list')",
+             "the Forwards page, for a viewer")
+      c.that(v.js("!document.querySelector('#forward-sheet') && "
+                  "!document.querySelector('#forward-new') && "
+                  "!document.querySelector('#forwards-page [data-post]')"),
+             "a viewer sees the forwards and no sheet and no button")
+      c.has(v, "[data-readonly]", "and is told why")
+      got = _post(v, "/policy/forwards/edit",
+                  {"op": "set", "zone": "wan", "proto": "tcp",
+                   "port": "9480", "target": "10.9.0.20"})
+      c.that(got[0] == 403 and '"ok":false' in got[1],
+             f"the server refuses a viewer's forward ({got[1][:80]})")
+      v.shot(args.shots / "forwards-viewer-1440.png")
+    v.pump(0.3)
+    v.errors.clear()
+  finally:
+    v.close()
+
+def run_catchup(c, args, url, password, only):
+  """`--only reject,gateway,conntrack,forwards`: as --user, who is an
+  admin."""
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    if role != "admin":
+      c.that(False, f"--user is an admin, for the conntrack settings "
+                    f"({role})")
+      return
+    if "reject" in only:
+      print("reject: in the rule form and in the list")
+      reject_checks(b, c, url, args.shots)
+    if "gateway" in only:
+      print("gateway: a static port's default route")
+      gateway_checks(b, c, url, args.shots)
+    if "conntrack" in only:
+      print("conntrack: kinds, timeouts, fill level, forget")
+      conntrack_checks(b, c, url, args.shots, args.box)
+    if "forwards" in only:
+      print("forwards: add, change, remove, apply")
+      forwards_checks(b, c, url, args.shots, args.box)
+    if "services" in only:
+      print("dns: a forwarder and a host record")
+      dns_checks(b, c, url, args.shots)
+      print("ntp: the time service and the clock")
+      ntp_checks(b, c, url, args.shots, args.box)
+      print("logging: a collector")
+      logging_checks(b, c, url, args.shots)
+      print("routes and backup: applied, backed up, put back")
+      routes_and_backup_checks(b, c, url, args.shots, args.box)
+    if "diagnostics" in only:
+      print("diagnostics: ping, lookup, neighbours")
+      diagnostics_checks(b, c, url, args.shots, args.box)
+  finally:
+    b.close()
+  if "diagnostics" in only and args.viewer_user:
+    print("diagnostics: a viewer")
+    diagnostics_viewer_checks(
+        c, args, url, args.viewer_user,
+        pathlib.Path(args.viewer_password_file).read_text().strip())
+  if "services" in only:
+    for user, secret in ((args.policy_user, args.policy_password_file),
+                         (args.viewer_user, args.viewer_password_file)):
+      if user:
+        print(f"services: as {user}")
+        services_lesser_checks(c, args, url, user, pathlib.Path(
+            secret).read_text().strip())
+  if only & {"conntrack", "forwards"}:
+    for user, secret in ((args.policy_user, args.policy_password_file),
+                         (args.viewer_user, args.viewer_password_file)):
+      if user:
+        print(f"conntrack and the rest: as {user}")
+        catchup_lesser_checks(c, args, url, user, pathlib.Path(
+            secret).read_text().strip())
+
+# What `--only polish` opens on a page before it measures: a path, and
+# the control that opens a sheet or a dialog there ("" for the page as
+# it is).
+POLISH_PAGES = [(path, "") for path, _, _ in PAGES] + [
+    ("/network/interfaces?iface=lan0", ""),
+    ("/network/dns", "#dns-forwarder-new"),
+    ("/network/dns", "#dns-host-new"),
+    ("/network/ntp", "#ntp-new"),
+    ("/network/logging", "#log-new"),
+    ("/network/routes", "#route-new"),
+    ("/network/dhcp", "#dhcp-server-new"),
+    ("/policy/forwards", "#forward-new"),
+    ("/policy/rules", "#rule-add"),
+    ("/policy/tables", "#table-new"),
+    ("/traffic/connections", "#ct-settings-open"),
+]
+
+def polish_checks(b, c, url, shots, tag):
+  """Every page, sheet and dialog in both themes and both densities at
+  1440 and 390 px: buttons centred, form rows on one line, title-bar
+  buttons and sheet footers of one size on every page, action rows
+  inset (POLISH_AUDIT)."""
+  try:
+    for theme in ("dark", "light"):
+      for density in ("comfortable", "compact"):
+        _set_pref(b, url, "theme", theme)
+        _set_pref(b, url, "density", density)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          where = f"{tag}, {theme}, {density}, {w}px"
+          heads, feet, problems = {}, {}, []
+          for path, opener in POLISH_PAGES:
+            b.goto(url + path)
+            b.pump(0.5)
+            if opener:
+              if not b.js(f"!!document.querySelector({opener!r})"):
+                c.that(False, f"{where}: {path} has {opener}")
+                continue
+              b.js(f"document.querySelector({opener!r}).click()")
+              b.pump(0.6)
+            got = b.js(POLISH_AUDIT)
+            at = path + (" " + opener if opener else "")
+            problems += [f"{at}: {p}" for p in got["bad"]]
+            for face in got["heads"]:
+              heads.setdefault(face, at)
+            for face in got["feet"]:
+              feet.setdefault(face, at)
+          for problem in problems:
+            c.that(False, f"{where}: {problem}")
+          c.that(not problems,
+                 f"{where}: every button is centred, every form row "
+                 f"stands on one line, every action row is inset")
+          c.that(len(heads) == 1,
+                 f"{where}: the buttons in title bars have one size on "
+                 f"every page ({heads})")
+          c.that(len(feet) == 1,
+                 f"{where}: sheets have one footer on every page ({feet})")
+          if theme == "dark" and density == "comfortable":
+            b.goto(url + "/network/dns")
+            b.pump(0.4)
+            b.shot(shots / f"polish-dns-{w}-{tag}.png")
+          b.errors.clear()
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def run_polish(c, args, url, password):
+  """`--only polish`: the alignment audit in Chromium and in Firefox,
+  as --user, who has to be an admin (the sheets are an admin's)."""
+  for tag, make in (("chromium", lambda: Browser(args.chromium)),
+                    ("firefox", lambda: Firefox(args.firefox))):
+    if tag == "firefox" and not args.firefox:
+      c.that(False, "polish: there is a Firefox to measure in")
+      continue
+    print(f"polish: buttons, form rows and action rows, in {tag}")
+    b = make()
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, args.user, password)
+      _post(b, "/network/discard", {})
+      polish_checks(b, c, url, args.shots, tag)
+    finally:
+      b.close()
+
+def _widget_vectors(args):
+  """The vectors the framework's validators are tested with: the file
+  of the einheit-ui tree this build used."""
+  if args.widget_vectors:
+    return pathlib.Path(args.widget_vectors)
+  here = pathlib.Path(__file__).resolve().parents[2]
+  for build in ("build", "build-ci"):
+    stamp = here / build / "frameworks.json"
+    if stamp.exists():
+      ui = json.loads(stamp.read_text())["ui_dir"]
+      return pathlib.Path(ui) / "tests" / "widget_vectors.json"
+  return here.parent / "ui" / "tests" / "widget_vectors.json"
+
+# One typed field of the gallery, by its type, its list and its state.
+WIDGET_FIELD = ("document.querySelector('[data-widget=\"%s\"]"
+                "[data-widget-list=\"%s\"] [data-state=\"%s\"] [data-w]')")
+
+# Leave a field `e`, as Tab does. A window that has the focus fires
+# focusout on blur(); a headless Firefox never has it (Firefox.own_focus),
+# and there the event the window would fire is sent instead.
+LEAVE = (" var was = document.activeElement === e && document.hasFocus();"
+         " e.blur(); if (!was) e.dispatchEvent(new FocusEvent('focusout',"
+         " {bubbles: true}));")
+
+def widgets_checks(b, c, url, shots, vectors, tag):
+  """The framework's typed fields, on the gallery of a development
+  build (/dev/widgets): the script's validators against the vectors
+  the C++ ones are tested with, every type in every state, what a
+  refused field says and to whom, the keyboard, and the layout in both
+  themes and densities at 1440 and 390 px."""
+  b.size(*DESKTOP)
+  b.own_focus()
+  b.goto(url + "/dev/widgets")
+  b.wait("document.documentElement.dataset.widgetsReady === 'true'",
+         "widgets.js on the gallery")
+  c.that(b.js("document.hasFocus()") or tag == "firefox",
+         f"{tag}: the page has the focus a person's window has")
+  # ---- the validators, against the shared vectors
+  cases = json.loads(vectors.read_text())
+  got = b.js(
+      "(function (cases) { var w = window.ConsoleWidgets; var bad = [];"
+      " cases.forEach(function (v) { var o = v.opts || {};"
+      " var why = w.validate(v.type, v.value, o);"
+      " if ((why === '') !== v.ok) bad.push([v.type, v.value, why]);"
+      " if (v.why !== undefined && why !== v.why)"
+      " bad.push([v.type, v.value, 'says: ' + why]);"
+      " if (v.tidy !== undefined && w.tidy(v.type, v.value, o) !== v.tidy)"
+      " bad.push([v.type, v.value, 'tidied: ' + w.tidy(v.type, v.value, o)]);"
+      " }); return bad; })(" + json.dumps(cases) + ")")
+  c.that(len(cases) > 100 and not got,
+         f"{tag}: widgets.js takes and refuses what the {len(cases)} "
+         f"vectors say, in the C++ validators' words ({got[:3]})")
+  # ---- every type, in every state
+  widgets = b.js(
+      "Array.from(document.querySelectorAll('[data-widget]'))"
+      ".filter(s => s.querySelector('[data-w]'))"
+      ".map(s => [s.dataset.widget, s.dataset.widgetList])")
+  types = b.js("Object.keys(window.ConsoleWidgets.TYPES)")
+  shown = {w[0] for w in widgets}
+  c.that(set(types) <= shown,
+         f"{tag}: the gallery shows every type of widgets.js "
+         f"({sorted(set(types) - shown)})")
+  for kind, lst in widgets:
+    what = f"{tag}: {kind}{' list' if lst else ''}"
+    field = {s: WIDGET_FIELD % (kind, lst, s)
+             for s in ("empty", "filled", "focused", "invalid", "disabled",
+                       "read-only")}
+    facts = b.js(
+        "(function () { var out = {};"
+        + "".join(
+            f" (function (e) {{ if (!e) return; var d = "
+            f"e.getAttribute('aria-describedby'); var err = d ? "
+            f"document.getElementById(d.split(' ').pop()) : null;"
+            f" var r = e.getBoundingClientRect();"
+            f" out[{s!r}] = {{invalid: e.getAttribute('aria-invalid'),"
+            f" err: err && !err.hidden ? err.textContent : '',"
+            f" mode: e.getAttribute('inputmode'),"
+            f" complete: e.getAttribute('autocomplete'),"
+            f" disabled: e.disabled, readonly: e.readOnly,"
+            f" named: !!(e.labels && e.labels.length && "
+            f"e.labels[0].textContent.trim()),"
+            f" h: Math.round(r.height), value: e.value}}; }})({sel});"
+            for s, sel in field.items())
+        + " return out; })()")
+    c.that(len(facts) == 6, f"{what}: all six states are shown "
+                            f"({sorted(facts)})")
+    if len(facts) != 6:
+      continue
+    c.that(facts["invalid"]["invalid"] == "true" and
+           facts["invalid"]["err"] != "",
+           f"{what}: a refused value is marked aria-invalid and its "
+           f"refusal is named by aria-describedby ({facts['invalid']})")
+    c.that(facts["filled"]["invalid"] is None and
+           facts["filled"]["err"] == "",
+           f"{what}: a value that is taken is not marked")
+    c.that(all(f["mode"] and f["complete"] == "off" and f["named"]
+               for f in facts.values()),
+           f"{what}: every field has an inputmode, no autocomplete and "
+           f"a name")
+    c.that(facts["disabled"]["disabled"] and facts["read-only"]["readonly"],
+           f"{what}: the disabled and the read-only field are that")
+    heights = {f["h"] for s, f in facts.items()}
+    c.that(len(heights) == 1 or kind == "pem",
+           f"{what}: every state has one height ({heights})")
+    # ---- the keyboard: a refusal when the field is left, gone when
+    # the value is taken.
+    bad = facts["invalid"]["value"]
+    good = facts["filled"]["value"]
+    if kind == "secret":
+      continue
+    b.js(f"(function (e) {{ e.focus(); e.value = {bad!r};"
+         " e.dispatchEvent(new Event('input', {bubbles: true}));" +
+         LEAVE + f" }})({field['empty']})")
+    b.pump(0.1)
+    c.that(b.js(f"{field['empty']}.getAttribute('aria-invalid')") == "true",
+           f"{what}: leaving the field with {bad!r} in it refuses it")
+    b.js(f"(function (e) {{ e.focus(); e.value = {good!r};"
+         " e.dispatchEvent(new Event('input', {bubbles: true}));" +
+         LEAVE + f" }})({field['empty']})")
+    b.pump(0.1)
+    c.that(b.js(f"{field['empty']}.getAttribute('aria-invalid')") is None,
+           f"{what}: and with {good!r} the refusal is gone")
+    b.js("(function (e) { e.value = '';" + LEAVE +
+         f" }})({field['empty']})")
+  # ---- what is pasted is tidied, and the arrows step a number
+  mac = WIDGET_FIELD % ("mac", "", "empty")
+  b.js("(function (e) { e.focus(); e.value = ' 52-54-00-F1-00-AA ';" +
+       LEAVE + f" }})({mac})")
+  c.that(b.js(f"{mac}.value") == "52:54:00:f1:00:aa",
+         f"{tag}: a MAC pasted with hyphens and capitals is written in "
+         f"colons ({b.js(mac + '.value')!r})")
+  ports = WIDGET_FIELD % ("port-range", "comma", "empty")
+  # Pasted as a person pastes a column of a table: a paste event with
+  # line breaks in it, which an <input> would otherwise drop. Firefox
+  # gives a paste event a script made an empty clipboard, so this is
+  # driven in Chromium; a real paste runs the same handler in both.
+  if tag == "chromium":
+    b.js("(function (e) { e.focus(); e.value = '';"
+         " var dt = new DataTransfer();"
+         " dt.setData('text/plain', '80;443\\r\\n8000-8010\\n');"
+         " e.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt,"
+         " bubbles: true, cancelable: true}));" +
+         LEAVE + f" }})({ports})")
+    c.that(b.js(f"{ports}.value") == "80, 443, 8000-8010",
+           f"{tag}: a pasted list has its separators made one, line breaks "
+           f"too ({b.js(ports + '.value')!r})")
+  if hasattr(b, "set_files"):
+    b.js(f"(function (e) {{ e.value = '120'; e.focus(); }})"
+         f"({WIDGET_FIELD % ('int', '', 'empty')})")
+    b.key("ArrowUp")
+    b.key("ArrowUp")
+    b.key("ArrowDown")
+    vlan = WIDGET_FIELD % ("int", "", "empty")
+    c.that(b.js(f"{vlan}.value") == "121",
+           f"{tag}: the arrow keys step a number "
+           f"({b.js(vlan + '.value')!r})")
+  shown = WIDGET_FIELD % ("secret", "", "filled")
+  b.js(f"{shown}.parentElement.querySelector('.c-fld-reveal').click()")
+  c.that(b.js(f"{shown}.type") == "text" and
+         b.js(f"{shown}.parentElement.querySelector('.c-fld-reveal')"
+              ".getAttribute('aria-pressed')") == "true",
+         f"{tag}: a secret can be shown while it is typed")
+  # ---- the look
+  try:
+    for theme in ("dark", "light"):
+      for density in ("comfortable", "compact"):
+        _set_pref(b, url, "theme", theme)
+        _set_pref(b, url, "density", density)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          b.goto(url + "/dev/widgets")
+          b.wait("document.documentElement.dataset.widgetsReady === 'true'",
+                 "widgets.js on the gallery")
+          b.pump(0.4)
+          where = f"{tag}: the gallery, {theme}, {density}, {w}px"
+          problems = b.js(LAYOUT_AUDIT)
+          for problem in problems:
+            c.that(False, f"{where}: {problem}")
+          c.that(not problems, f"{where}: nothing is cut, every row "
+                               f"stands on one line")
+          _legible(b, c, where, "#widget-gallery", 20)
+          if density == "comfortable":
+            b.shot(shots / f"widgets-{theme}-{w}-{tag}.png")
+            b.js("document.querySelector('.c-content').scrollTo(0, 1e6)")
+            b.pump(0.3)
+            b.shot(shots / f"widgets-{theme}-{w}-{tag}-end.png")
+    c.no_errors(b, f"{tag}: the gallery")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def run_widgets(c, args, url, password):
+  """`--only widgets`: the typed fields, in Chromium and in Firefox,
+  against a development build (the gallery is not in a release)."""
+  vectors = _widget_vectors(args)
+  if not vectors.exists():
+    c.that(False, f"widgets: the vectors are at {vectors}")
+    return
+  for tag, make in (("chromium", lambda: Browser(args.chromium)),
+                    ("firefox", lambda: Firefox(args.firefox))):
+    if tag == "firefox" and not args.firefox:
+      c.that(False, "widgets: there is a Firefox to measure in")
+      continue
+    print(f"widgets: every typed field in every state, in {tag}")
+    b = make()
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, args.user, password)
+      widgets_checks(b, c, url, args.shots, vectors, tag)
+    finally:
+      b.close()
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
@@ -3758,7 +7483,13 @@ def main():
                        "bulk move of ports through the pipeline")
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
-                       "account: fill, network, scale, features, dhcp")
+                       "account: fill, network, scale, features, dhcp; and "
+                       "settings, reject, gateway, conntrack, forwards, "
+                       "services, diagnostics, as --user, who is an admin")
+  ap.add_argument("--box", default="",
+                  help="the container the console under --url runs in "
+                       "(devbox.py's): the settings checks run einheit-f "
+                       "there, and change the box's change rules")
   ap.add_argument("--dhcp-box", default="f-dhcp-box",
                   help="for --only dhcp: the container of "
                        "tests/cli/dhcpbox.py whose console --url is; its "
@@ -3767,6 +7498,10 @@ def main():
                   choices=[""] + sorted(FEATURE_BOXES),
                   help="for --only features: which features.yaml the box "
                        "was brought up with (devbox.py --features)")
+  ap.add_argument("--widget-vectors", default="",
+                  help="for --only widgets: einheit-ui's "
+                       "tests/widget_vectors.json (default: the tree this "
+                       "build used)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -3805,6 +7540,10 @@ def main():
         _login_as(b, url, user, secret)
         print(f"dhcp, as {user}: a server, a real lease, make static")
         dhcp_checks(b, c, url, args.shots, args.dhcp_box)
+        print("dhcp: light and compact")
+        dhcp_look_checks(b, c, url, args.shots)
+        print("dhcp: under the box's change rules")
+        dhcp_rules_checks(b, c, url, args.shots, args.dhcp_box)
       finally:
         b.close()
       if args.viewer_user:
@@ -3819,8 +7558,21 @@ def main():
         features_checks(b, c, url, args.features_box, args.shots)
       finally:
         b.close()
+    if "settings" in only:
+      run_settings(c, args, url, password)
+    if only & {"reject", "gateway", "conntrack", "forwards", "services",
+               "diagnostics"}:
+      run_catchup(c, args, url, password, only)
     if "scale" in only:
       run_scale(c, args, password)
+    if "polish" in only:
+      run_polish(c, args, url, password)
+    if "widgets" in only:
+      run_widgets(c, args, url, password)
+    if LEASE_DELAY:
+      print("leases: the open page was told "
+            + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)
+            + " after dnsmasq wrote its lease file")
     c.that(not NATIVE_DIALOGS,
            f"no native browser dialog opened: {NATIVE_DIALOGS}")
     print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "
@@ -3866,6 +7618,8 @@ def main():
       c.no_errors(b, title)
     if args.policy:
       run_policy(c, args, url, password)
+    if args.policy and args.box:
+      run_settings(c, args, url, password)
     print("layout at every window size")
     layout_checks(b, c, url, args.shots)
     print("themes and screenshots")

@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-122 commands, and 26 of the shell's own.
+129 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -46,9 +46,9 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `apply system [force]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
+| `apply system [force] [comment <text>...]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | any system | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
-| `apply system confirmed [<minutes>] [force]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+| `apply system confirmed [<minutes>] [force] [comment <text>...]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
 
 ### ban
 
@@ -74,8 +74,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `commit [ignore-failing-tests]` | operator | policy-edit | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
-| `commit confirmed [<minutes>] [ignore-failing-tests]` | operator | policy-edit | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
+| `commit [ignore-failing-tests] [comment <text>] [reason <text>...]` | operator | policy-edit | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
+| `commit confirmed [<minutes>] [ignore-failing-tests] [comment <text>] [reason <text>...]` | operator | policy-edit | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
 
 ### configure
 
@@ -150,6 +150,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
 | `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
+| `no dns host <name>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop answering a name here: every record of it goes, and the name is asked upstream like any other. |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no gateway <interface>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an interface's default gateway. |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
@@ -197,6 +198,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
 | `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set change-rule <rule> <value>` | admin | - | immediate, not through the pipeline | Set one of the box's change rules: `review` on\|off, `tests` must-pass\|override-reason\|override\|off, `comment` on\|off, `confirm-default`, `confirm-min` and `confirm-max` in minutes, `confirm-required` on\|off. |
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow of one kind stays tracked, or how often the daemon sweeps expired ones (`gc-interval`). |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
 | `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
@@ -208,6 +210,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set dhcp search <zone> [<domain>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The DNS search list DHCP clients are given (option 119). |
 | `set dhcp static-only <zone> <state>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Answer only devices that have a reservation. |
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
+| `set dns host <name> <address>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | A name this box answers itself, wherever it forwards DNS: `set dns host nas.lab.example 10.9.0.7`. |
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
 | `set gateway <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set the default gateway of a statically addressed interface: the router everything without a route of its own is sent to. |
@@ -223,6 +226,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set rule <zone> <action> [<match>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
 | `set table <name> [<attributes>...]` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
+| `set ui certificate <certificate> <key>` | admin | console-users + console-lan | immediate, not through the pipeline | Replace the web console's self-signed certificate with your own: a PEM certificate (with its chain) and its PEM key, without a passphrase. |
 | `set ui user <name> <role>...` | admin | console-users | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
 | `set vlan <name> <spec>...` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
 | `set zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
@@ -232,6 +236,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `show boot` | any | - | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
+| `show change-rules` | any | - | reads | What a change must have gone through before this box applies it: whether the diff must have been looked at, what failing tests mean, the confirm window anybody may ask for, whether an apply may go without one, and whether it must say what it is for. |
 | `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
 | `show config` | any | - | reads | The policy files as text. |
 | `show configure lock` | any | policy-edit | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
@@ -242,6 +247,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show dhcp [<zone>]` | any | dhcp | reads | The DHCP server of each zone: its ranges, its lease time and everything it hands a client, defaults applied, with its reservations. |
 | `show diff` | any | policy-edit | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
 | `show diff system` | any | any system | reads | The system edits this session has staged, against the system configuration on the box |
+| `show dns` | any | dns | reads | The DNS forwarder of each zone, where it answers and whom it asks, and the names this box answers itself (`set dns host`) |
 | `show drops [<filter>...]` | any | - | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
 | `show endpoints` | any | endpoints | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show features` | any | - | reads | What this box does at all: each feature, on or off, and where that was decided. |
@@ -255,6 +261,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show policy [<zone>]` | any | - | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
 | `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
 | `show services` | any | dhcp / dns / ntp | reads | DHCP/DNS health, and what they are bound to |
+| `show setup-code` | admin | console-users | reads | The one-time code that creates the web console's first account from its setup page, and the SHA-256 fingerprint of the certificate the console serves, to compare with what the browser shows. |
 | `show status` | any | - | reads | Daemon status, uptime, attach state |
 | `show storage` | any | - | reads | Disk, compiled bundles, and whether log events are being dropped |
 | `show system` | any | any system | reads | Interfaces, zones and where services will answer |
@@ -335,9 +342,11 @@ There are two documents, and a change to either goes the same way, here and in t
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
 
-Two limits are `f-confd`'s: a system window cannot be extended, and on a box nothing was ever applied to, the first revision cannot be reverted by hand (its window still reverts by itself). Both commands say so when they meet it.
+One limit is `f-confd`'s: a system window cannot be extended, and the command says so when it meets it. (Until 0.19 the first revision a box ever recorded could also not be reverted by hand, only by its deadline.)
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
+
+**How strict all of this is, is the box's change rules** ([change-rules.md](change-rules.md)): whether `show diff` must have been run before a commit, whether the word above is enough, needs a `reason <why>` or is no use at all, how long a window may be and what it is when none is named, whether `commit`, `apply system` and `reload firewall` may go without one, and whether a change must carry `comment <text>`. `show change-rules` lists them; an admin sets one with `set change-rule <rule> <value>`, here or in the console, and it binds both. With none set, everything above is exactly as written.
 
 ### Global options
 
@@ -499,8 +508,9 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
 - **An IPv6 default gateway is a route, not `set gateway`.** `set gateway <interface> <address>` writes a static interface's IPv4 default route (`gateway:`), and refuses an address that is not a neighbour on the interface's own subnet. A static IPv6 address exists only on a zone this box advertises on (`ipv6: ra`), which is never an uplink, so there is no `gateway6:`; `set route ::/0 via <address> interface <name>` is the IPv6 default route.
-- **`set rule` says what the console's rule form says, and `reject`.** Every term is `and`-ed together: an action (`allow`, `drop`, or `reject`, which the form does not offer yet) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
+- **`set rule` says what the console's rule form says.** Every term is `and`-ed together: an action (`allow`, `drop` or `reject`) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
-- **The UI has no view for `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. The leases have one now (Network › DHCP: who holds an address, with the servers and reservations beside it), without the arrival history `show leases` keeps. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
+- **A name this box answers itself is `set dns host`.** `set dns host nas.lab.example 10.9.0.7` adds a host record (`services.dns_hosts`), answered on every zone the box forwards DNS for and never asked upstream; the name is matched exactly and the address resolves back to it. A name has one IPv4 and one IPv6 address at most, and naming it again replaces the one of that family. `no dns host <name>` removes every record of the name. Nothing answers until a zone forwards DNS, and the verb says so. `show dns` lists the forwarder of each zone (where it answers, whom it asks) and the host records, and `show services` says how many records there are and whether anything answers with them.
+- **The UI has no view for `show device`, `show ipv6`, `show storage`.** Those exist only on the CLI. `show time` has one now (Network › NTP: the clock's state beside the time service), and so have `show routes` (Network › Routes, with the kernel's own table), `ping` (Network › Diagnostics, which also takes a host name, runs a traceroute and a lookup, and lists the neighbours) and `save config` and `load config` (Settings › Backup, where a backup goes into candidates). The leases have one now (Network › DHCP: who holds an address, with the servers and reservations beside it), without the arrival history `show leases` keeps. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
 - **An unrecognised `--option` becomes a command token.** The CLI accepts extra arguments so that command words can reach the shell, so `einheit-f --no-such-flag show system` reports `no matching command` rather than an unknown option.

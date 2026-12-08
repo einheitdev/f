@@ -7,17 +7,27 @@
 /// deployed. Every page here asks `fd` over the control socket, which
 /// is why this binary needs no capability of any kind.
 
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
+#include <thread>
 
 #include <CLI/CLI.hpp>
 #include <crow.h>
 #include <spdlog/spdlog.h>
 
+#include "adapters/fw/console_listen.h"
 #include "adapters/fw/ui_adapter.h"
+#include "einheit/ui/redirect.h"
+#include "f/sysconfig/features.h"
 #include "einheit/ui/app.h"
 #include "einheit/ui/auth/authenticator.h"
 #include "einheit/ui/auth/routes.h"
@@ -85,9 +95,27 @@ auto main(int argc, char** argv) -> int {
   std::string confd_socket = "ipc:///run/f/confd.sock";
   std::string system_config = "/etc/f/system.yaml";
   std::string features = "/etc/f/features.yaml";
+  std::string change_rules = "/etc/f/change-rules.yaml";
   std::string theme_name = "psychotropic";
+  std::string policy_file = "/etc/f/rules.fw";
+  uint16_t redirect_port = 0;
+  bool setup_code = false;
 
-  app.add_option("--bind", bind, "Bind address");
+  app.add_option("--bind", bind,
+                 "Bind address, or `management`: the address of the "
+                 "first zone whose policy admits this port and that no "
+                 "zone leaves through (never the uplink), and loopback "
+                 "when there is none or the console-lan feature is off");
+  app.add_option("--policy-file", policy_file,
+                 "The policy `--bind management` reads the zones from");
+  app.add_option("--http-redirect-port", redirect_port,
+                 "With TLS: also listen here on the same address and "
+                 "send every request to HTTPS (0: do not)");
+  app.add_flag("--setup-code", setup_code,
+               "While no account exists, serve a form that makes the "
+               "first one for whoever names the box's setup code "
+               "(`einheit-f show setup-code`); f-confd checks the code "
+               "and writes the account");
   app.add_option("--port", port, "TCP port");
   app.add_option("--tls-cert", tls_cert,
                  "PEM certificate chain; enables HTTPS with --tls-key");
@@ -120,6 +148,8 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--confd-socket", confd_socket,
                  "f-confd's control socket: a system configuration "
                  "change is applied, counted down and reverted there");
+  app.add_option("--change-rules", change_rules,
+                 "The box's change rules, as fd reads them");
   app.add_option("--features", features,
                  "The box's feature switches: what is off has no page, "
                  "no form and no route in the console");
@@ -134,7 +164,74 @@ auto main(int argc, char** argv) -> int {
     return app.exit(e);
   }
 
+  // `--bind management`: where this box's own policy admits the
+  // console, decided now and looked at again while it runs. When the
+  // answer changes (the LAN got its address, the policy moved
+  // management, the feature was switched) this process ends with a
+  // failure status and its unit starts it again on the new address: a
+  // server binds once.
+  const bool tls = !tls_cert.empty() && !tls_key.empty();
+  // f-confd makes the certificate as it starts, and this process may
+  // have been started in the same second: wait for the files a short
+  // while rather than fail on a box that is merely still booting.
+  if (tls) {
+    std::error_code ec;
+    for (int i = 0; i < 100; ++i) {
+      if (std::filesystem::exists(tls_cert, ec) &&
+          ::access(tls_key.c_str(), R_OK) == 0) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  }
+  const bool by_policy = bind == "management";
+  auto resolve = [&] {
+    f::sysconfig::FeaturePaths paths;
+    paths.etc = features;
+    const auto switches = f::sysconfig::LoadFeatures(paths);
+    std::ifstream in(policy_file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    return einheit::adapters::fw::ChooseListen(
+        text, port,
+        switches.Enabled(f::sysconfig::Feature::kConsoleLan),
+        einheit::adapters::fw::KernelAddressesOf);
+  };
+  if (by_policy) {
+    const auto choice = resolve();
+    bind = choice.address;
+    spdlog::info("--bind management: {} ({})", bind, choice.why);
+    if (!tls && bind != "127.0.0.1") {
+      // Never plain HTTP on a network because a policy admitted it.
+      spdlog::warn("no certificate was given, so the console stays on "
+                   "loopback instead of {}",
+                   bind);
+      bind = "127.0.0.1";
+    }
+  }
+  std::atomic<bool> stop_watch{false};
+  std::thread watch;
+  if (by_policy && tls) {
+    watch = std::thread([&, bound = bind] {
+      for (int tick = 0; !stop_watch.load(); ++tick) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (tick % 10 != 9) continue;
+        const auto now = resolve();
+        if (now.address == bound) continue;
+        spdlog::warn("the management address is now {} ({}), not {}: "
+                     "ending so that the console starts on it",
+                     now.address, now.why, bound);
+        std::_Exit(75);
+      }
+    });
+  }
+
   einheit::adapters::fw::FwUiConfig ucfg;
+  ucfg.restart = [] {
+    spdlog::info("ending so that the console starts with its new "
+                 "certificate");
+    std::_Exit(75);
+  };
   ucfg.fd_socket = fd_socket;
   ucfg.sample_interval_ms = sample_ms;
   ucfg.assets_dir = brand_dir;
@@ -144,6 +241,7 @@ auto main(int argc, char** argv) -> int {
   ucfg.confd_socket = confd_socket;
   ucfg.system_config = system_config;
   ucfg.features_path = features;
+  ucfg.change_rules_path = change_rules;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));
@@ -162,6 +260,7 @@ auto main(int argc, char** argv) -> int {
   einheit::ui::App crow_app;
   einheit::ui::ServerConfig scfg;
   scfg.bind_addr = bind;
+  // (`bind` is an address by now, whatever was asked for.)
   scfg.port = port;
   scfg.tls_cert_path = tls_cert;
   scfg.tls_key_path = tls_key;
@@ -190,7 +289,26 @@ auto main(int argc, char** argv) -> int {
   einheit::ui::auth::Authenticator authn(acfg);
   einheit::ui::auth::GateConfig gcfg;
   gcfg.product = adapter->DisplayName();
-  gcfg.secure_cookie = !tls_cert.empty() && !tls_key.empty();
+  gcfg.secure_cookie = tls;
+  // HSTS only with a certificate the user installed: with the box's
+  // self-signed one it would turn a warning the user may pass into
+  // an error they may not, on the day the certificate is replaced.
+  if (tls) {
+    std::ifstream origin(
+        (std::filesystem::path(tls_cert).parent_path() / "console.origin"));
+    std::string word;
+    origin >> word;
+    gcfg.hsts = word == "installed";
+  }
+  if (setup_code) {
+    gcfg.setup = [raw = adapter.get()](
+                     const einheit::ui::auth::SetupAsk& ask) {
+      const auto got = einheit::adapters::fw::FwSetupFirstAccount(
+          *raw, ask.code, ask.user, ask.password, ask.remote);
+      return einheit::ui::auth::SetupResult{
+          .ok = got.ok, .error = got.error, .wrong_code = got.wrong_code};
+    };
+  }
   // What the login and setup pages load, and nothing else. Neither
   // carries any firewall state.
   gcfg.public_paths = {
@@ -205,10 +323,17 @@ auto main(int argc, char** argv) -> int {
       "/brand/lockup-light.svg",
       "/brand/favicon-32.png",
   };
-  gcfg.setup_command = "sudo einheit-f set ui user <name> role admin";
+  gcfg.setup_command = setup_code
+                           ? "sudo einheit-f show setup-code"
+                           : "sudo einheit-f set ui user <name> role admin";
   // The host name, the version and one line of state, for the login
   // page: what an operator should see before logging in, and nothing
   // a stranger should learn.
+  // A login going nowhere in particular lands on the user's own
+  // start page (Settings, My preferences).
+  gcfg.landing = [raw = adapter.get()](const std::string& user) {
+    return einheit::adapters::fw::FwStartPage(*raw, user);
+  };
   gcfg.page_extra = [raw = adapter.get()] {
     return einheit::adapters::fw::FwLoginInfo(*raw);
   };
@@ -257,10 +382,25 @@ auto main(int argc, char** argv) -> int {
   // check like any other, so only a logged-in caller is told 404.
   einheit::ui::auth::InstallNotFound(crow_app, &engine);
 
+  // Plain HTTP on the same address answers with a redirect to HTTPS
+  // and serves nothing.
+  einheit::ui::HttpsRedirector redirect;
+  if (tls && redirect_port != 0) {
+    if (auto ok = redirect.Start(bind, redirect_port, port); !ok) {
+      spdlog::warn("no HTTP redirect on {}: {}", bind, ok.error());
+    } else {
+      spdlog::info("http://{}:{} redirects to https", bind, redirect_port);
+    }
+  }
+
   if (auto r = einheit::ui::Run(crow_app, scfg); !r) {
     std::cerr << std::format("server: {}\n",
                              r.error().message);
+    stop_watch.store(true);
+    if (watch.joinable()) watch.join();
     return 1;
   }
+  stop_watch.store(true);
+  if (watch.joinable()) watch.join();
   return 0;
 }

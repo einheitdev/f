@@ -201,6 +201,15 @@ enum class Cmd : uint8_t {
   /// nothing; the policy and the way back stay what they were.
   kExtendConfirm = 33,
 
+  /// The box's change rules (f/sysconfig/change_rules.h). An empty
+  /// payload reads them; `{"key": "<rule>", "value": "<word>", "who":
+  /// "<caller>"}` sets one, writes the file and answers with the rules
+  /// as they now are. The reply is `ChangeRulesJson`'s shape, or
+  /// `{"error": ...}` when the value is not one the rule takes or the
+  /// file could not be written. Like `kSetAutoreload` it is in force
+  /// at once and is not a change that waits for a confirmation.
+  kChangeRules = 34,
+
   /// Forget tracked flows now: `{"all": true}` for every entry of
   /// both families, or one flow by its 5-tuple, in either direction,
   /// `{"proto": "tcp", "src": "10.0.0.2", "src_port": 40000, "dst":
@@ -210,9 +219,6 @@ enum class Cmd : uint8_t {
   /// tracked: a TCP segment without SYN reads `invalid`. A NAT
   /// mapping behind a forgotten flow is freed by the NAT collector
   /// as for any ended flow.
-  ///
-  /// 35, not 34: the Settings work not yet on master writes its
-  /// change rules with 34.
   kConntrackDelete = 35,
 };
 
@@ -229,14 +235,18 @@ enum class Cmd : uint8_t {
 ///  - 2 (0.17): `kRevertProg`, `kExtendConfirm`; `kReloadProgConfirmed`
 ///    also takes a JSON object naming who applied, and may carry the
 ///    source text; `GetStatus` names the pending change's author.
+///  - 3 (0.18): `kChangeRules`; `kReloadProg` and
+///    `kReloadProgConfirmed` take `comment` and `evidence` and are
+///    held to the change rules; `kReloadProg` with `{"restore": true}`
+///    is a client putting back what ran before, and is not.
 ///
-/// 0.18 added `kConntrackDelete`, a kind of flow as `kSetConntrack`'s
-/// field, and `kind`, `idle_s` and `timeout_s` in a conntrack
-/// listing's entries, without a new number: nothing has to ask first.
-/// An older fd answers the opcode `unknown command` and the field by
-/// naming the two it knows, and a reader of an older listing finds the
-/// fields absent.
-inline constexpr int kControlProtocol = 2;
+/// 0.18 also added `kConntrackDelete`, a kind of flow as
+/// `kSetConntrack`'s field, and `kind`, `idle_s` and `timeout_s` in a
+/// conntrack listing's entries, which needed no new number: nothing
+/// has to ask first. An older fd answers the opcode `unknown command`
+/// and the field by naming the two it knows, and a reader of an older
+/// listing finds the fields absent.
+inline constexpr int kControlProtocol = 3;
 
 }  // namespace f
 

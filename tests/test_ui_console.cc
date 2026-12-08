@@ -108,20 +108,27 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   for (const auto& s : shell["sections"]) labels.push_back(s["label"]);
   EXPECT_EQ(labels, (std::vector<std::string>{"Overview", "Traffic",
                                               "Policy", "Network",
-                                              "System"}));
+                                              "Settings"}));
+  // What was System is Settings, at its own address, on the same key.
+  EXPECT_EQ(shell["sections"][4]["href"], "/settings");
+  EXPECT_EQ(shell["sections"][4]["key"], "s");
   // Policy: the builder first, then the editor and the record.
   std::vector<std::string> policy;
   for (const auto& i : shell["sections"][2]["items"]) {
     policy.push_back(i["label"]);
   }
-  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Tables", "Editor",
-                                              "Changes",
-                                              "Loaded", "Counters"}));
+  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Forwards",
+                                              "Tables", "Editor",
+                                              "Changes", "Loaded",
+                                              "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
-  ASSERT_EQ(traffic.size(), 3U);
+  ASSERT_EQ(traffic.size(), 4U);
   EXPECT_EQ(traffic[1]["label"], "Connections");
   EXPECT_EQ(traffic[1]["count"], "5");
+  // Leases is looked at every day, as Drops and Connections are.
+  EXPECT_EQ(traffic[3]["label"], "Leases");
+  EXPECT_EQ(traffic[3]["href"], "/traffic/leases");
   EXPECT_EQ(shell["node"]["name"], "fw-edge-01");
   EXPECT_EQ(shell["node"]["state"], "good");
   EXPECT_EQ(shell["user"]["initials"], "KA");
@@ -263,14 +270,16 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   const auto has = [](const std::vector<std::string>& v, const char* s) {
     return std::find(v.begin(), v.end(), s) != v.end();
   };
-  // policy-edit off: Rules, Editor and Changes are gone, what is read
-  // stays, and the section leads to the first entry that is there.
+  // policy-edit off: Rules, Forwards, Editor and Changes are gone,
+  // what is read stays, and the section leads to the first entry that
+  // is there.
   const auto shell = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
-    return slug != "policy.rules" && slug != "policy.editor" &&
-           slug != "policy.changes";
+    return slug != "policy.rules" && slug != "policy.forwards" &&
+           slug != "policy.editor" && slug != "policy.changes";
   });
   const auto nav = slugs(shell);
   EXPECT_FALSE(has(nav, "policy.rules"));
+  EXPECT_FALSE(has(nav, "policy.forwards"));
   EXPECT_FALSE(has(nav, "policy.editor"));
   EXPECT_FALSE(has(nav, "policy.changes"));
   EXPECT_TRUE(has(nav, "policy.loaded"));
@@ -286,6 +295,31 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
+  // Settings is a page of its own with one more under it: it keeps
+  // its address, and stays when what is under it is filtered out.
+  for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
+    if (sec["slug"] != "system") continue;
+    EXPECT_EQ(sec["href"], "/settings");
+    ASSERT_EQ(sec["items"].size(), 1U);
+    EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
+  }
+  const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return slug != "system.backup";
+  });
+  bool settings = false;
+  for (const auto& sec : bare["sections"]) {
+    if (sec["slug"] != "system") continue;
+    settings = true;
+    EXPECT_EQ(sec["href"], "/settings");
+    EXPECT_TRUE(sec["items"].empty());
+  }
+  EXPECT_TRUE(settings);
+  // The services of the network have an entry each.
+  const auto all = slugs(c.Shell("karl", NavRole::kViewer));
+  for (const char* slug : {"network.dns", "network.ntp", "network.routes",
+                           "network.logging", "system.backup"}) {
+    EXPECT_TRUE(has(all, slug)) << slug;
+  }
   // With no predicate nothing is filtered.
   EXPECT_TRUE(has(slugs(c.Shell("karl", NavRole::kAdmin)), "policy.rules"));
 }
@@ -821,6 +855,47 @@ TEST(Explain, TheDefaultIsNamedAsNoRuleHavingAllowedIt) {
   EXPECT_NE(x["code_html"].get<std::string>().find(
                 "data-mark=\"drop\"><span class=\"c-code-no\">15"),
             std::string::npos);
+}
+
+TEST(Explain, ARejectIsNamedARejectAndNotADrop) {
+  EXPECT_EQ(DropActionWord("reject if pkt.dst_port == 23"), "reject");
+  EXPECT_EQ(DropActionWord("default reject"), "reject");
+  EXPECT_EQ(DropActionWord("reject"), "reject");
+  EXPECT_EQ(DropActionWord("drop if pkt.dst_port == 23"), "drop");
+  EXPECT_EQ(DropActionWord("default drop"), "drop");
+  EXPECT_EQ(DropActionWord(""), "drop");
+  // A table that happens to be called rejected is not the action.
+  EXPECT_EQ(DropActionWord("rejected"), "drop");
+
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  auto in = Tick(kT0 + 1);
+  in.drops = Ok(Drops(
+      json::array({Event(1, kT0 + 1, "10.9.1.2", 23,
+                         "reject if pkt.dst_port == 23", 99),
+                   Event(2, kT0 + 1, "10.9.1.3", 81, "default reject",
+                         98)}),
+      2, 2));
+  c.Ingest(std::move(in));
+  const auto x = c.DropInspect(1);
+  EXPECT_EQ(x["act"], "reject");
+  EXPECT_EQ(x["headline"], "Rejected by a rule");
+  EXPECT_NE(x["prose"].get<std::string>().find("answers its sender"),
+            std::string::npos);
+  const auto html = x["code_html"].get<std::string>();
+  EXPECT_NE(html.find("data-mark=\"reject\""), std::string::npos);
+  EXPECT_NE(html.find("<span class=\"e-tok-reject\">reject</span>"),
+            std::string::npos);
+  EXPECT_EQ(html.find("data-mark=\"drop\""), std::string::npos);
+  const auto d = c.DropInspect(2);
+  EXPECT_EQ(d["act"], "reject");
+  EXPECT_EQ(d["headline"], "No rule allowed it");
+  EXPECT_NE(d["prose"].get<std::string>().find("rejected it"),
+            std::string::npos);
+  // And a drop is still a drop.
+  auto plain = Healthy();
+  WithDrops(&plain, kT0);
+  EXPECT_EQ(plain.DropInspect(1)["act"], "drop");
 }
 
 TEST(Explain, AFileThatIsNotWhatIsLoadedIsNeverQuoted) {

@@ -302,6 +302,25 @@ struct DnsForwarder {
   std::vector<std::string> rebind_ok;
 };
 
+/// A name this box answers itself, wherever it forwards DNS: a host
+/// override.
+///
+/// A forwarder alone can only repeat what its upstream says, and no
+/// upstream knows the name of the NAS in the next room. A record is
+/// box-wide and not a zone's: dnsmasq is one resolver with one set of
+/// local data, so a name is the same answer on every zone it serves.
+///
+/// One record is one name and one address. A name may have one IPv4
+/// and one IPv6 record; the name is answered exactly (not its
+/// subdomains), and the address resolves back to it.
+struct DnsHost {
+  /// The name, a domain name: `nas.lab.example`, or a bare `nas`.
+  std::string name;
+  /// The IPv4 or IPv6 address it resolves to.
+  std::string address;
+  Span span;
+};
+
 /// NTP: a client on the uplink, and optionally a server for a zone.
 ///
 /// Both halves are one entry because they are one daemon and one
@@ -405,6 +424,9 @@ struct SystemConfig {
   std::vector<Interface> interfaces;
   std::vector<DhcpServer> dhcp;
   std::vector<DnsForwarder> dns;
+  /// Names the box answers itself (`services.dns_hosts`), in
+  /// declaration order.
+  std::vector<DnsHost> dns_hosts;
   std::vector<NtpService> ntp;
   /// Static routes, in declaration order.
   std::vector<Route> routes;

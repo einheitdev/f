@@ -60,7 +60,7 @@
                 'policy change: nothing changes on the box until the ' +
                 'candidate is reviewed, applied and confirmed.',
         kind: 'danger',
-        ok: 'Take out, in the candidate',
+        ok: 'Take out',
       }).then(function (yes) {
         if (yes) post({ op: 'unassign', ifaces: picked });
       });
@@ -110,8 +110,10 @@
     doc.addEventListener('change', function (e) {
       var mode = e.target.closest('[data-address-mode]');
       if (!mode) return;
-      var field = $('[data-address-static]', mode.closest('form'));
-      if (field) field.hidden = mode.value !== 'static';
+      mode.closest('form').querySelectorAll('[data-address-static]')
+          .forEach(function (field) {
+            field.hidden = mode.value !== 'static';
+          });
     });
     doc.addEventListener('submit', function (e) {
       var form = e.target.closest('.c-detail form');

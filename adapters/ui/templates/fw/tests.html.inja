@@ -1,9 +1,9 @@
 {% if test.state == "none" %}
-<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>The policy has no tests</strong><p>A test is a <code>.pkt</code> file in <code>tests/</code> beside the policy: one packet and the verdict it must get. Write one in the editor; it then runs before every apply.</p></div>
+<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No tests</strong><p>A test is a <code>.pkt</code> file in <code>tests/</code> beside the policy: one packet and the verdict it must get. Write one in the editor; it then runs before every apply.</p></div>
 {% else if test.state == "skipped" %}
-<div class="c-empty"><p>Not run: the candidate does not compile.</p></div>
+<div class="c-empty"><p>{% if exists("tests_off") and tests_off %}Not run: this box's change rule <code>tests</code> is off (Settings, Change rules).{% else %}Not run: the candidate does not compile.{% endif %}</p></div>
 {% else if test.state == "error" %}
-<div class="c-empty" data-state="bad"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>The tests could not be run</strong><p>{{ test.raw }}</p></div>
+<div class="c-empty" data-state="bad"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>Tests did not run</strong><p>{{ test.raw }}</p></div>
 {% else %}
 <table class="c-table">
   <colgroup><col style="width: 34%"><col><col style="width: 92px"></colgroup>

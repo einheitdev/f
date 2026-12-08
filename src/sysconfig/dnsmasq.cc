@@ -214,6 +214,21 @@ auto PlanDnsmasq(const SystemConfig& cfg) -> DnsmasqPlan {
       }
     }
   }
+  // Names this box answers itself (`services.dns_hosts`). host-record
+  // and not address=/name/: it answers the name and not everything
+  // under it, and gives the address its name back.
+  if (!cfg.dns_hosts.empty()) {
+    if (cfg.dns.empty()) {
+      o << "# " << cfg.dns_hosts.size()
+        << " host record(s) are configured and not written: nothing "
+           "answers DNS\n";
+    } else {
+      o << "# host records: answered here, never asked upstream\n";
+      for (const auto& h : cfg.dns_hosts) {
+        o << "host-record=" << h.name << "," << h.address << "\n";
+      }
+    }
+  }
   o << "\n";
 
   o << "# --- dhcp "

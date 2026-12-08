@@ -1,0 +1,137 @@
+{# Network, DNS: which zones this box forwards DNS for and to whom,
+   and the names it answers itself. Both are your candidate of the
+   system configuration: every change goes through review, apply and
+   confirm, by f-confd. A sheet each; services.js fills it from the row
+   and the console posts it to /network/edit. #}
+<div class="c-toolbar">
+  <span class="c-title">DNS</span>
+  <span class="c-note" id="dns-counts">{{ counts.forwarders }} forwarder{% if counts.forwarders != 1 %}s{% endif %} &#183; {{ counts.hosts }} host record{% if counts.hosts != 1 %}s{% endif %}</span>
+{% include "fw/system_review" %}
+</div>
+<div class="c-content" id="dns-page" data-service-page data-may-change="{{ may_system }}">
+{% include "fw/system_head" %}
+{% if length(removed) > 0 %}
+  <div class="c-banner c-banner-box" id="dns-removed" data-state="warn">Your candidate stops forwarding DNS for{% for z in removed %} {{ z }}{% endfor %}. It answers until the candidate is applied.</div>
+{% endif %}
+{% if hosts_idle %}
+  <div class="c-banner c-banner-box" id="dns-idle" data-state="warn">Host records are kept and no zone forwards DNS: nothing on this box answers with them.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="DNS forwarders" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Forwarders</span>
+        <button type="button" class="c-info" popovertarget="dns-about" aria-label="About DNS forwarders" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dns-about" popover><p>A forwarder answers DNS for a zone on the box's own address there, and asks the resolvers named. With none named it asks the system resolver, which on a DHCP uplink is whatever the provider handed out.</p><p>A DHCP server hands the box out as DNS server only on a zone it forwards for. The same from the CLI: <span class="c-inline-code">einheit-f set dns lan 9.9.9.9 1.1.1.1</span> and <span class="c-inline-code">einheit-f no dns lan</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_system and length(free_zones) > 0 %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="dns-forwarder-new" data-sheet-fill="dns-forwarder-sheet" data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add forwarder</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="dns-forwarders">
+{% if length(forwarders) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><strong>No forwarder</strong><p>{% if length(free_zones) > 0 %}This box forwards DNS for no zone: its clients have to be given a resolver elsewhere.{% else %}A forwarder needs a zone to answer in. Network, Interfaces puts a port in one.{% endif %}</p></div>
+{% else %}
+        <table class="c-table c-table-wrap" style="min-width: 760px">
+          <colgroup><col style="width: 150px"><col style="width: 170px"><col>{% if may_system %}<col style="width: 64px">{% endif %}</colgroup>
+          <thead><tr><th>Zone</th><th>Listens on</th><th>Upstreams</th>{% if may_system %}<th><span class="c-visually-hidden">Change</span></th>{% endif %}</tr></thead>
+          <tbody>
+{% for f in forwarders %}
+            <tr data-forwarder="{{ f.zone }}">
+              <td class="c-nowrap">{{ f.zone }}{% if f.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if f.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td>
+              <td>{% if f.served %}{{ f.answers_on }}{% else %}<span class="c-word" data-state="warn" title="The zone has no port with a static address">nowhere</span>{% endif %}</td>
+              <td>{% if f.inherits %}<span class="c-muted">the system resolver</span>{% else %}{{ f.upstreams_text }}{% endif %}{% if f.rebind != "" %} <span class="c-word" data-state="info" title="stop_dns_rebind in {{ system_file }}: set in the file, no verb sets it">{{ f.rebind }}</span>{% endif %}</td>
+{% if may_system %}
+              <td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="dns-forwarder-sheet" data-form="{{ f.form }}" aria-label="Change the forwarder of {{ f.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button></td>
+{% endif %}
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Host records" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Host records</span>
+        <button type="button" class="c-info" popovertarget="dns-hosts-about" aria-label="About host records" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dns-hosts-about" popover><p>A name this box answers itself, on every zone it forwards DNS for: the NAS, the printer, a service that has no entry anywhere upstream. The name is answered exactly (not what is under it), never asked upstream, and the address resolves back to it.</p><p>A name has at most one IPv4 and one IPv6 address. From the CLI: <span class="c-inline-code">einheit-f set dns host nas.lab.example 10.9.0.7</span> and <span class="c-inline-code">einheit-f no dns host nas.lab.example</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_system %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="dns-host-new" data-sheet-fill="dns-host-sheet" data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add record</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="dns-hosts">
+{% if length(hosts_removed) > 0 %}
+        <div class="c-banner" id="dns-hosts-removed" data-state="warn">Your candidate removes{% for h in hosts_removed %}{% if not loop.is_first %},{% endif %} {{ h }}{% endfor %}.</div>
+{% endif %}
+{% if length(hosts) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><strong>No host record</strong><p>Every name is asked upstream.</p></div>
+{% else %}
+        <table class="c-table" data-sortable style="min-width: 620px">
+          <colgroup><col><col style="width: 260px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
+          <thead><tr><th data-sort="text">Name</th><th data-sort="text">Address</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
+          <tbody>
+{% for h in hosts %}
+            <tr data-host="{{ h.name }} {{ h.address }}"><td>{{ h.name }}{% if h.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if h.state == "new" %}adds{% else %}changes{% endif %} this">candidate</span>{% endif %}</td><td>{{ h.address }}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-sheet-fill="dns-host-sheet" data-form="{{ h.form }}" aria-label="Change the record of {{ h.name }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dns_host_off&quot;, &quot;name&quot;: &quot;{{ h.name }}&quot;}" data-confirm="Stop answering {{ h.name }} here?" data-confirm-effect="Every record of the name leaves your candidate. Once it is applied the name is asked upstream like any other. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove the records of {{ h.name }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% if may_system %}
+  <dialog class="c-sheet" id="dns-forwarder-sheet" aria-labelledby="dns-forwarder-title" data-post-scope data-title-new="New DNS forwarder" data-title-edit="DNS forwarder on {zone}">
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="dns-forwarder-title" data-title>DNS forwarder</h2>
+      <button type="button" class="c-info" popovertarget="dns-forwarder-about" aria-label="About this form" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="dns-forwarder-about" popover>Resolvers are named by address, several separated by spaces. An empty field is the system resolver. Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</span>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide"><span>Zone</span>
+              <select name="zone" data-key-field>{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
+            <label class="c-fld c-fld-wide"><span>Upstreams</span>
+              <input name="upstreams" data-w="ip" data-w-list="space" data-w-msg="'{}' is not an address: an upstream resolver is named by its IPv4 or IPv6 address" placeholder="the system resolver" data-sheet-focus></label>
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" data-save data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dns&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn c-btn-danger" data-if-exists hidden data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dns_off&quot;}" data-confirm="Stop forwarding DNS for this zone?" data-confirm-effect="Once your candidate is applied the zone's devices get no answer from this box, and a DHCP server here no longer hands it out as their resolver. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove forwarder</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="c-sheet" id="dns-host-sheet" aria-labelledby="dns-host-title" data-post-scope data-title-new="New host record" data-title-edit="Host record {name}">
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="dns-host-title" data-title>Host record</h2>
+      <button type="button" class="c-info" popovertarget="dns-host-form-about" aria-label="About this form" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="dns-host-form-about" popover>The address is IPv4 or IPv6; a name has at most one of each. Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</span>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <input type="hidden" name="was" value="">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide"><span>Name</span>
+              <input name="name" data-w="hostname" data-w-msg="'{}' is not a name: labels of letters, digits and `-`, joined by dots, like nas.lab.example" placeholder="nas.lab.example" data-sheet-focus></label>
+            <label class="c-fld c-fld-wide"><span>Address</span>
+              <input name="address" data-w="ip" data-w-msg="'{}' is not an IPv4 or IPv6 address: a host record is a name and the address it resolves to" placeholder="10.9.0.7"></label>
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" data-save data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dns_host&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+{% endif %}
+</div>

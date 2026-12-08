@@ -21,9 +21,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "f/sysconfig/change_rules.h"
 
 namespace einheit::adapters::fw {
 
@@ -32,22 +35,45 @@ namespace einheit::adapters::fw {
 /// verdict has no such word.
 inline constexpr std::string_view kIgnoreTestsFlag = "ignore-failing-tests";
 
-/// What `commit [confirmed [minutes]] [ignore-failing-tests]` asked.
+/// The word before what a commit is for, and the word before why it
+/// goes ahead although its tests fail. Each takes the words after it,
+/// up to the other or the end of the line.
+inline constexpr std::string_view kCommentWord = "comment";
+inline constexpr std::string_view kReasonWord = "reason";
+
+/// What `commit [confirmed [minutes]] [ignore-failing-tests] [comment
+/// <text>] [reason <text>]` asked.
 struct CommitArgs {
-  /// The confirm window; the shared default when none was named.
+  /// The confirm window; the box's default when none was named.
   int minutes = 0;
   bool ignore_tests = false;
+  /// What the change is for.
+  std::string comment;
+  /// Why failing tests are overridden.
+  std::string reason;
 };
 
 /// Read the arguments of `commit` (`confirmed` false: no minutes are
 /// accepted) or `commit confirmed`.
-auto ParseCommitArgs(const std::vector<std::string>& args, bool confirmed)
+/// @param default_minutes The window when none is named: the box's
+///   `confirm-default` change rule.
+auto ParseCommitArgs(const std::vector<std::string>& args, bool confirmed,
+                     int default_minutes =
+                         ::f::sysconfig::ChangeRules{}.confirm_default)
     -> std::expected<CommitArgs, std::string>;
+
+/// The words after `comment` in a command's arguments, joined, and the
+/// arguments without them: `apply system confirmed 5 comment new
+/// uplink` is `{"5"}` and "new uplink".
+auto SplitComment(const std::vector<std::string>& args)
+    -> std::pair<std::vector<std::string>, std::string>;
 
 /// Minutes from one optional argument, the shared default when there
 /// is none (`extend`, and the window of a one-edit apply).
 auto ParseWindowMinutes(const std::vector<std::string>& args,
-                        std::size_t at)
+                        std::size_t at,
+                        int default_minutes =
+                         ::f::sysconfig::ChangeRules{}.confirm_default)
     -> std::expected<int, std::string>;
 
 /// `4 min 10 s`, `45 s`, `2 h 5 min`.
@@ -97,6 +123,16 @@ auto ApplyRequest(
     const std::string& id, const std::map<std::string, std::string>& files,
     const std::map<std::string, std::optional<std::string>>& before)
     -> nlohmann::json;
+
+/// What goes with an apply for fd to hold against the change rules:
+/// `{"comment": "", "evidence": {...}}`, merged into `request`.
+auto AddEvidence(nlohmann::json request,
+                 const ::f::sysconfig::ChangeFacts& facts)
+    -> nlohmann::json;
+
+/// One table row per rule for `show change-rules`, out of fd's answer
+/// or `ChangeRulesJson`: `[{rule, value, default, values, what}]`.
+auto ChangeRuleRows(const nlohmann::json& doc) -> nlohmann::json;
 
 /// A name for a change: when, and a digest of who and what.
 auto ChangeId(std::int64_t now_s, const std::string& who,
