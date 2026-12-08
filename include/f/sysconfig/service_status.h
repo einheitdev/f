@@ -67,6 +67,13 @@ struct ServiceStatus {
   /// the config, so it can never disagree with the config and is
   /// therefore not evidence that the config worked.
   std::vector<std::string> interfaces;
+  /// The subset of `interfaces` on which the unit serves DHCP and
+  /// nothing else. dnsmasq answers DHCP from one wildcard socket
+  /// (0.0.0.0:67/udp) and decides per packet which port it may answer
+  /// on, so on such a port there is no socket with the port's own
+  /// address to find: the wildcard DHCP socket is all the evidence
+  /// the kernel has, and its absence is the only mismatch.
+  std::vector<std::string> dhcp_only_interfaces;
   /// Where the daemon is *actually* listening, read from the kernel.
   /// This is the column an operator is entitled to trust, and the one
   /// that told the truth when a config named a port that did not

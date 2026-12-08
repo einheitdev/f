@@ -210,7 +210,10 @@ enum class Cmd : uint8_t {
   /// tracked: a TCP segment without SYN reads `invalid`. A NAT
   /// mapping behind a forgotten flow is freed by the NAT collector
   /// as for any ended flow.
-  kConntrackDelete = 34,
+  ///
+  /// 35, not 34: the Settings work not yet on master writes its
+  /// change rules with 34.
+  kConntrackDelete = 35,
 };
 
 /// What this daemon's control socket understands, as one number in

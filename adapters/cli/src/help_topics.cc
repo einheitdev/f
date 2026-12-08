@@ -75,7 +75,9 @@ auto Topics() -> const std::map<std::string, Topic>& {
          "set zone wan drop-events on"}}},
       {"set dhcp",
        {kSystem, 3, "Serve DHCP on a zone",
-        {"set dhcp lan 10.9.0.100-10.9.0.200 12h"}}},
+        {"set dhcp lan 10.9.0.100-10.9.0.200 12h",
+         "set dhcp domain lan lab.example",
+         "set dhcp option lan 66 10.9.0.5", "show dhcp"}}},
 
       {"show diff",
        {kApply, 1, "What the candidate changes", {"show diff"}}},

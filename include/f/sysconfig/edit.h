@@ -173,6 +173,66 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
                    const std::string& lease = "")
     -> std::expected<std::string, std::string>;
 
+/// Declare the DHCP server on `zone`, or give the one that is there
+/// other pools.
+///
+/// @param zone The zone to serve.
+/// @param ranges The pools, each `<first>-<last>`; at least one. They
+///     are written on the one `range:` line, separated by commas.
+/// @param lease Lease duration as written in the document; empty
+///     leaves an existing one alone and omits the key on a new entry.
+auto SetDhcpRanges(std::string_view document, const std::string& zone,
+                   const std::vector<std::string>& ranges,
+                   const std::string& lease = "")
+    -> std::expected<std::string, std::string>;
+
+/// What `SetDhcpKey` sets on a DHCP server.
+enum class DhcpKey {
+  /// `dns_servers:` the resolvers handed out (IPv4 addresses).
+  kDnsServers,
+  /// `ntp_servers:` the time servers handed out (IPv4 addresses).
+  kNtpServers,
+  /// `gateway:` the router handed out, when it is not this box.
+  kGateway,
+  /// `domain:` the clients' domain.
+  kDomain,
+  /// `search:` the DNS search list.
+  kSearch,
+  /// `lease:` how long an address is lent.
+  kLease,
+  /// `static_only:` answer only devices with a reservation
+  /// (`on`/`off`).
+  kStaticOnly,
+};
+
+/// Set one key of the DHCP server on `zone`, or with no value take it
+/// out so that its default applies again.
+///
+/// The values are checked for being what the key holds before a line
+/// is written, because every one of them ends up in the generated
+/// dnsmasq file. Whether a gateway is on the segment is the
+/// validator's to say (SC033).
+/// @param key Which key.
+/// @param values Its value or values; empty restores the default.
+auto SetDhcpKey(std::string_view document, const std::string& zone,
+                DhcpKey key, const std::vector<std::string>& values)
+    -> std::expected<std::string, std::string>;
+
+/// Set DHCP option number `code` on the server bound to `zone`:
+/// what the model has no key for (66 and 67 for network boot, 121 for
+/// classless routes). The value is what dnsmasq reads after
+/// `dhcp-option=<code>,`. Which numbers may be set this way is the
+/// validator's to say (SC035).
+auto SetDhcpOption(std::string_view document, const std::string& zone,
+                   int code, const std::string& value)
+    -> std::expected<std::string, std::string>;
+
+/// Take option number `code` off the server bound to `zone`. One that
+/// is not set is an error, not a no-op.
+auto ClearDhcpOption(std::string_view document, const std::string& zone,
+                     int code)
+    -> std::expected<std::string, std::string>;
+
 /// Set the resolvers the DHCP server on `zone` advertises.
 ///
 /// Empty restores the default, which is to advertise the zone's own

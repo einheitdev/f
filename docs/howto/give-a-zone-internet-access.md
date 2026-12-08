@@ -125,9 +125,16 @@ After that, the everyday changes have verbs: `einheit-f show policy lan` numbers
 
 ```
 $ einheit-f set dhcp lan 10.10.0.100-10.10.0.150 12h
- zone     │ lan
- applied  │ yes
- service  │ f-dnsmasq.service: STARTED — it was not running, and systemd now reports it active
+ FIELD       │ VALUE
+ zone        │ lan
+ action      │ serve dhcp
+ value       │ 10.10.0.100-10.10.0.150 lease 12h
+ applied     │ yes
+ persisted   │ /etc/f/system.yaml
+ reloaded    │ yes
+ applied via │ f-confd
+ revision    │ 2
+ service     │ f-dnsmasq.service: now RUNNING — it was STOPPED before this apply
 live but NOT CONFIRMED: reverts in 5 min unless confirmed
 `confirm` keeps it, `rollback now` puts the previous system configuration back
 at once
@@ -136,7 +143,13 @@ the next change is refused while this one waits; several share one window when
 made inside `configure`
 
 $ einheit-f confirm
+ FIELD     │ VALUE
+ status    │ confirmed
+ confirmed │ system change by root
+kept: the revert timer is disarmed
 ```
+
+(As a box said it: `tests/cli/dhcpbox.py howto`, in a container with a real dnsmasq. What else the server can hand its clients, and the same in the console, is [serve-dhcp-on-a-zone.md](serve-dhcp-on-a-zone.md).)
 
 Like every change, it has a window: check that a bench machine gets a lease, then `confirm`. Without the confirm the binding is taken back out after five minutes and the unit stopped again.
 
@@ -153,6 +166,25 @@ $ einheit-f show services   # ANSWERS ON should name the zone's port
 ```
 
 `BOUND TO` is what the model asks for; `ANSWERS ON` is what the daemon's sockets actually say. A service that is `running` and answering on nothing is a real state and this is where it shows.
+
+One case reads differently and is healthy: a box that serves DHCP on the zone and forwards no DNS there. dnsmasq answers DHCP from a single socket on every address (`0.0.0.0:67`) and decides per request which port it may answer on, so there is no socket with the port's own address to find, and `ANSWERS ON` says `every port (wildcard socket)` with the state `running`:
+
+```
+ SERVICE             │ STATE          │ ZONES │ BOUND TO │ ANSWERS ON                   │ UNIT
+ dhcp (dnsmasq)      │ running        │ lan   │ lan0     │ every port (wildcard socket) │ f-dnsmasq.service
+ ntp client (chrony) │ not configured │ -     │ -        │ ? (not running)              │ f-chrony.service
+
+dhcp (dnsmasq) sockets: 0.0.0.0:67/udp
+  a wildcard socket (0.0.0.0/::) is on every port, so it is not evidence about any one of them. dnsmasq's DHCP socket is always one: DHCP containment is enforced per received packet, not by binding.
+```
+
+With `set dns lan` as well, the forwarder's socket is on the port's address and the column names the port.
+
+## The uplink's address is whatever it was leased
+
+With `set address wan0 dhcp` the uplink's address is the provider's to give, and to change. `masquerade` translates to the address the uplink has now: `fd` reads it again every second, so a box that loaded its policy before the lease arrived starts translating when it does, and a lease that comes back with another address is followed (one line in fd's log, `zone 'lan' masquerade address 192.0.2.110 -> 192.0.2.120`). `show nat` names the address in its first line. Connections that were open through the old address do not survive the change; nothing could make them.
+
+What the box was leased (address, gateway, DNS servers, when it runs out) is on Network › DHCP in the console, under "This box as a client", and in `networkctl status wan0` on the box.
 
 ## Check it worked
 

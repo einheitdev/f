@@ -775,7 +775,7 @@ def gateway(_args):
           "reload", status, "nat_masquerade[lan]", "198.51.100.10")
     w.has("fd says why", sh("grep 'masquerade address' /var/log/f/fd.log "
                             "| tail -1"),
-          "-> 198.51.100.10", "changed under the loaded policy")
+          "-> 198.51.100.10", "the zone it redirects to changed")
     rc, out = cli("show routes")
     w.has("show routes says the box reaches only its own subnets", out,
           "no default gateway")

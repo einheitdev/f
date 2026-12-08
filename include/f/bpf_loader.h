@@ -217,9 +217,6 @@ struct ZoneProgramHandle {
   std::vector<int> ifindexes;  ///< interfaces it was attached to
   std::vector<std::string> interfaces;  ///< zone interface names
   std::vector<std::string> redirects_to;  ///< redirect destinations
-  /// The interfaces of each redirect destination, in the order of
-  /// `redirects_to`: where the masquerade source address is read.
-  std::vector<std::vector<std::string>> redirect_interfaces;
   bool masquerades = false;    ///< true if this zone masquerades
   /// This zone's private `fwl_counters_<zone>` per-CPU array, or -1
   /// when the policy declares no `count` statement (the emitter then
@@ -254,6 +251,14 @@ struct ZoneProgramHandle {
   /// or 0 when it wrote none (this zone does not masquerade, or no
   /// redirect-destination interface carried an IPv4 address).
   uint32_t masq_addr = 0;
+  /// The interfaces whose first IPv4 address is this zone's
+  /// masquerade source, in the order they are asked: the ports of
+  /// each zone it redirects to. Empty when the zone does not
+  /// masquerade. Kept past the load so the address can be read again
+  /// (`RefreshMasqueradeAddresses`): an uplink that is a DHCP client
+  /// has no address yet when the box boots and another one when its
+  /// lease changes.
+  std::vector<std::string> masq_interfaces;
   /// The name->slot table for that map, read from the same bundle
   /// directory, in the same call, as the object it describes.
   ///
@@ -918,50 +923,44 @@ auto RejectOnVethNote(const std::string& zone, const ZoneRules& rules,
                       const std::vector<std::string>& veth_ports)
     -> std::string;
 
-/// One masquerading zone whose source address was written anew.
-struct MasqueradeChange {
-  /// The masquerading zone.
-  std::string zone;
-  /// The zone it redirects to, whose address it translates to.
-  std::string to_zone;
-  /// What it translated to until now, 0 for nothing; network order.
-  uint32_t before = 0;
-  /// What it translates to from the next packet; network order.
-  uint32_t now = 0;
+/// What `RefreshMasqueradeAddresses` asks of the kernel. Unset members
+/// are the kernel itself; a test sets both.
+struct MasqueradeOps {
+  /// The first IPv4 address on the named interfaces, network byte
+  /// order, or 0. Unset: `FirstZoneIpv4`.
+  std::function<uint32_t(const std::vector<std::string>&)> first_ipv4;
+  /// Write `addr` into slot 0 of a zone's masquerade map. Unset:
+  /// `bpf_map_update_elem`.
+  std::function<bool(int nat_cfg_fd, uint32_t addr)> write;
 };
 
-/// Bring every masquerading zone's source address up to what its
-/// redirect destination carries now.
-///
-/// The loader writes the address once, when the bundle is loaded, and
-/// an uplink's address is not a property of the bundle: `set address
-/// wan0 <new>` on a running box, a first address on a port that had
-/// none when the policy was loaded, a DHCP lease that came back
-/// different. Until this ran, such a box went on translating to the
-/// old address (or to none) until the next policy reload, with every
-/// status row green.
-///
-/// A destination that carries no address now changes nothing: the
-/// last address stays, since translating to nothing would send the
-/// inside's own addresses out of the uplink.
-///
-/// @param handles The loaded bundle; `masq_addr` of a changed zone is
-///     updated.
-/// @param address_of The first IPv4 address on a list of interfaces,
-///     network order, 0 for none (`FirstZoneIpv4`).
-/// @param write Writes an address into a zone's `fwl_nat_cfg` slot,
-///     given its descriptor; 0 on success.
-/// @returns the zones that changed, for the log.
-auto RefreshMasqueradeAddresses(
-    ZoneBundleHandles* handles,
-    const std::function<uint32_t(const std::vector<std::string>&)>&
-        address_of,
-    const std::function<int(int, uint32_t)>& write)
-    -> std::vector<MasqueradeChange>;
+/// One zone whose masquerade source was rewritten.
+struct MasqueradeChange {
+  std::string zone;
+  /// Network byte order; `before` is 0 when the zone had none.
+  uint32_t before = 0;
+  uint32_t after = 0;
+};
 
-/// `RefreshMasqueradeAddresses` against the kernel: the interfaces'
-/// addresses now, written into the maps the programs read.
-auto RefreshMasqueradeAddresses(ZoneBundleHandles* handles)
+/// Read every masquerading zone's source address again and write the
+/// ones that changed into their maps.
+///
+/// The load writes the address once. That is right for a static
+/// uplink and wrong for one that is a DHCP client, which is most
+/// uplinks: fd loads the policy before the lease arrives (so there
+/// was no address and nothing was translated until the next reload),
+/// and a lease that comes back with another address left every new
+/// connection leaving with the old one. Measured in a container with
+/// a real upstream DHCP server: the uplink moved from .110 to .120
+/// and the LAN's traffic went on leaving as .110.
+///
+/// An uplink that has NO address now keeps what its zone had: nothing
+/// can leave through it either way, and zero is not an address to
+/// translate to. A bundle from before the per-zone map (one slot for
+/// every zone) is left alone, for the reason `legacy_nat_cfg` gives.
+/// @returns the zones whose address was rewritten.
+auto RefreshMasqueradeAddresses(ZoneBundleHandles* handles,
+                                const MasqueradeOps& ops = {})
     -> std::vector<MasqueradeChange>;
 
 /// One devmap slot `FillDevmap` could not write.

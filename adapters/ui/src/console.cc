@@ -206,6 +206,8 @@ auto NavTree() -> const std::vector<NavSection>& {
        {{"Interfaces", "network.interfaces", "/network/interfaces",
          "n_ifaces", NavRole::kViewer},
         {"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
+        {"DHCP", "network.dhcp", "/network/dhcp", "n_dhcp",
+         NavRole::kViewer},
         {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
       {"System", "system", "/system", "system", "s", NavRole::kViewer, {}},

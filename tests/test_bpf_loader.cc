@@ -952,6 +952,108 @@ TEST(FirstZoneIpv4Test, FallsThroughToLaterInterface) {
             htonl(0x7F000001u));
 }
 
+// --- the masquerade source follows the uplink's address ---------------
+//
+// The load writes the address once, and an uplink that is a DHCP
+// client has none at boot and another one after its lease changes.
+// These hold the refresh to what it may and may not do, with the
+// kernel replaced by two functions.
+
+struct MasqFixture {
+  ZoneBundleHandles handles;
+  uint32_t now = 0;
+  std::vector<std::pair<int, uint32_t>> writes;
+  bool write_ok = true;
+
+  MasqFixture() {
+    ZoneProgramHandle lan;
+    lan.zone = "lan";
+    lan.nat_cfg_fd = 7;
+    lan.masquerades = true;
+    lan.masq_interfaces = {"wan0"};
+    ZoneProgramHandle wan;
+    wan.zone = "wan";
+    wan.nat_cfg_fd = 8;
+    handles.programs = {lan, wan};
+  }
+
+  auto Ops() -> MasqueradeOps {
+    MasqueradeOps ops;
+    ops.first_ipv4 = [this](const std::vector<std::string>& ifaces) {
+      EXPECT_EQ(ifaces, std::vector<std::string>{"wan0"});
+      return now;
+    };
+    ops.write = [this](int fd, uint32_t addr) {
+      if (write_ok) writes.emplace_back(fd, addr);
+      return write_ok;
+    };
+    return ops;
+  }
+};
+
+TEST(MasqueradeRefreshTest, AnUplinkThatGetsItsLeaseAfterTheLoad) {
+  MasqFixture f;
+  // Nothing yet: nothing is written, and zero is never an address.
+  EXPECT_TRUE(RefreshMasqueradeAddresses(&f.handles, f.Ops()).empty());
+  EXPECT_TRUE(f.writes.empty());
+
+  f.now = htonl(0xC000026Eu);
+  auto changes = RefreshMasqueradeAddresses(&f.handles, f.Ops());
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(changes[0].zone, "lan");
+  EXPECT_EQ(changes[0].before, 0u);
+  EXPECT_EQ(changes[0].after, htonl(0xC000026Eu));
+  // The masquerading zone's own map, and not the uplink's.
+  ASSERT_EQ(f.writes.size(), 1u);
+  EXPECT_EQ(f.writes[0].first, 7);
+  EXPECT_EQ(f.handles.programs[0].masq_addr, htonl(0xC000026Eu));
+
+  // The same address again is not a change.
+  EXPECT_TRUE(RefreshMasqueradeAddresses(&f.handles, f.Ops()).empty());
+  EXPECT_EQ(f.writes.size(), 1u);
+}
+
+TEST(MasqueradeRefreshTest, ALeaseThatComesBackWithAnotherAddress) {
+  MasqFixture f;
+  f.handles.programs[0].masq_addr = htonl(0xC000026Eu);
+  f.now = htonl(0xC0000278u);
+  auto changes = RefreshMasqueradeAddresses(&f.handles, f.Ops());
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(changes[0].before, htonl(0xC000026Eu));
+  EXPECT_EQ(changes[0].after, htonl(0xC0000278u));
+  EXPECT_EQ(f.writes.back().second, htonl(0xC0000278u));
+}
+
+TEST(MasqueradeRefreshTest, AnUplinkWithNoAddressKeepsTheLastOne) {
+  MasqFixture f;
+  f.handles.programs[0].masq_addr = htonl(0xC000026Eu);
+  f.now = 0;
+  EXPECT_TRUE(RefreshMasqueradeAddresses(&f.handles, f.Ops()).empty());
+  EXPECT_TRUE(f.writes.empty());
+  EXPECT_EQ(f.handles.programs[0].masq_addr, htonl(0xC000026Eu));
+}
+
+TEST(MasqueradeRefreshTest, AFailedWriteIsTriedAgain) {
+  MasqFixture f;
+  f.now = htonl(0xC000026Eu);
+  f.write_ok = false;
+  EXPECT_TRUE(RefreshMasqueradeAddresses(&f.handles, f.Ops()).empty());
+  // What is remembered is what the map holds.
+  EXPECT_EQ(f.handles.programs[0].masq_addr, 0u);
+  f.write_ok = true;
+  EXPECT_EQ(RefreshMasqueradeAddresses(&f.handles, f.Ops()).size(), 1u);
+}
+
+// One slot for every zone: a refresh per zone would have each zone
+// overwrite the other's address once a second.
+TEST(MasqueradeRefreshTest, ABundleWithOneSharedSlotIsLeftAlone) {
+  MasqFixture f;
+  f.handles.legacy_nat_cfg = true;
+  f.now = htonl(0xC000026Eu);
+  EXPECT_TRUE(RefreshMasqueradeAddresses(&f.handles, f.Ops()).empty());
+  EXPECT_TRUE(f.writes.empty());
+}
+
 // --- pinned-map conflict diagnostic ---------------------------------
 //
 // libbpf answers a pin-shape mismatch with -EINVAL and nothing else,
@@ -978,117 +1080,6 @@ TEST(RejectOnVethTest, SaysSoOnlyForARejectingZoneOnAVeth) {
     EXPECT_NE(note.find("lan0, lan1 is a veth"), std::string::npos);
     EXPECT_NE(note.find("XDP program of its own"), std::string::npos);
   }
-}
-
-// A masquerading zone follows the address of the zone it redirects
-// to, after the bundle was loaded.
-class MasqueradeRefreshTest : public ::testing::Test {
- protected:
-  MasqueradeRefreshTest() {
-    ZoneProgramHandle lan;
-    lan.zone = "lan";
-    lan.interfaces = {"lan0"};
-    lan.redirects_to = {"wan"};
-    lan.redirect_interfaces = {{"wan0"}};
-    lan.masquerades = true;
-    lan.nat_cfg_fd = 7;
-    ZoneProgramHandle wan;
-    wan.zone = "wan";
-    wan.interfaces = {"wan0"};
-    wan.redirects_to = {"lan"};
-    wan.redirect_interfaces = {{"lan0"}};
-    // Every object of a NAT bundle carries the map; only `lan` uses it.
-    wan.nat_cfg_fd = 8;
-    handles_.programs = {lan, wan};
-  }
-
-  auto Refresh() -> std::vector<MasqueradeChange> {
-    return RefreshMasqueradeAddresses(
-        &handles_,
-        [this](const std::vector<std::string>& ifaces) -> uint32_t {
-          for (const auto& i : ifaces) {
-            if (const auto it = addresses_.find(i);
-                it != addresses_.end()) {
-              return it->second;
-            }
-          }
-          return 0;
-        },
-        [this](int fd, uint32_t addr) {
-          if (write_fails_) return -1;
-          written_.emplace_back(fd, addr);
-          return 0;
-        });
-  }
-
-  ZoneBundleHandles handles_;
-  std::map<std::string, uint32_t> addresses_;
-  std::vector<std::pair<int, uint32_t>> written_;
-  bool write_fails_ = false;
-};
-
-TEST_F(MasqueradeRefreshTest, AFirstAddressAfterTheLoadIsWritten) {
-  // Loaded while the uplink had no address: nothing was seeded.
-  EXPECT_TRUE(Refresh().empty());
-  addresses_["wan0"] = 0x0a0000c6;
-  addresses_["lan0"] = 0x0100090a;
-  const auto changes = Refresh();
-  ASSERT_EQ(changes.size(), 1u);
-  EXPECT_EQ(changes[0].zone, "lan");
-  EXPECT_EQ(changes[0].to_zone, "wan");
-  EXPECT_EQ(changes[0].before, 0u);
-  EXPECT_EQ(changes[0].now, 0x0a0000c6u);
-  // Into the masquerading zone's own slot, and no other zone's.
-  ASSERT_EQ(written_.size(), 1u);
-  EXPECT_EQ(written_[0], std::make_pair(7, 0x0a0000c6u));
-  EXPECT_EQ(handles_.programs[0].masq_addr, 0x0a0000c6u);
-  EXPECT_EQ(handles_.programs[1].masq_addr, 0u);
-}
-
-TEST_F(MasqueradeRefreshTest, AnUnchangedAddressWritesNothing) {
-  addresses_["wan0"] = 0x0a0000c6;
-  ASSERT_EQ(Refresh().size(), 1u);
-  written_.clear();
-  EXPECT_TRUE(Refresh().empty());
-  EXPECT_TRUE(written_.empty());
-}
-
-TEST_F(MasqueradeRefreshTest, AChangedAddressIsFollowed) {
-  addresses_["wan0"] = 0x0a0000c6;
-  ASSERT_EQ(Refresh().size(), 1u);
-  addresses_["wan0"] = 0x0b0000c6;
-  const auto changes = Refresh();
-  ASSERT_EQ(changes.size(), 1u);
-  EXPECT_EQ(changes[0].before, 0x0a0000c6u);
-  EXPECT_EQ(changes[0].now, 0x0b0000c6u);
-}
-
-TEST_F(MasqueradeRefreshTest, AnAddressThatWentAwayKeepsTheLast) {
-  addresses_["wan0"] = 0x0a0000c6;
-  ASSERT_EQ(Refresh().size(), 1u);
-  written_.clear();
-  addresses_.clear();
-  EXPECT_TRUE(Refresh().empty());
-  EXPECT_TRUE(written_.empty());
-  EXPECT_EQ(handles_.programs[0].masq_addr, 0x0a0000c6u);
-}
-
-TEST_F(MasqueradeRefreshTest, AFailedWriteIsTriedAgain) {
-  addresses_["wan0"] = 0x0a0000c6;
-  write_fails_ = true;
-  EXPECT_TRUE(Refresh().empty());
-  EXPECT_EQ(handles_.programs[0].masq_addr, 0u);
-  write_fails_ = false;
-  EXPECT_EQ(Refresh().size(), 1u);
-}
-
-TEST_F(MasqueradeRefreshTest, ABundleOlderThanTheFlagFollowsWhatWasSeeded) {
-  handles_.programs[0].masquerades = false;
-  addresses_["wan0"] = 0x0a0000c6;
-  // No flag and nothing seeded: not a masquerading zone.
-  EXPECT_TRUE(Refresh().empty());
-  handles_.programs[0].masq_addr = 0x090000c6;
-  EXPECT_EQ(Refresh().size(), 1u);
 }
 
 TEST(DescribePinConflictTest, NamesTheMapZonesAndValues) {

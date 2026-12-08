@@ -1765,7 +1765,6 @@ auto EngineRun(Engine& e, std::stop_token stop)
 
   const std::int64_t watchdog_period_s = WatchdogPeriodS();
   std::int64_t last_watchdog_s = 0;
-  uint64_t last_masq_refresh_ns = 0;
   if (watchdog_period_s > 0) {
     spdlog::info("systemd watchdog: petting every {}s",
                  watchdog_period_s);
@@ -1914,6 +1913,21 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
     }
 
+    // The masquerade source follows the uplink's address: once a
+    // second, on this thread, so it cannot run under a reload that is
+    // replacing the maps it writes.
+    if (const auto now_s = static_cast<std::int64_t>(CurrentTimeS());
+        now_s != e.last_masq_refresh_s) {
+      e.last_masq_refresh_s = now_s;
+      for (const auto& c : RefreshMasqueradeAddresses(&e.zone_bundle)) {
+        spdlog::info(
+            "zone '{}' masquerade address {} -> {}: the address of "
+            "the zone it redirects to changed",
+            c.zone, c.before == 0 ? "none" : Ipv4Str(c.before),
+            Ipv4Str(c.after));
+      }
+    }
+
     auto evicted = e.conntrack.MaybeRunGc(now_ns);
     if (evicted > 0) {
       spdlog::debug("conntrack gc: evicted {} entries",
@@ -1936,19 +1950,6 @@ auto EngineRun(Engine& e, std::stop_token stop)
     // own symptom would leave an operator with a box that heals
     // sometimes and says nothing either way.
     e.neigh.MaybeResolve(now_ns);
-    // An uplink's address can change under a loaded policy (`set
-    // address`, a new lease), and the masquerade source is that
-    // address: follow it, every two seconds.
-    if (now_ns - last_masq_refresh_ns >= 2'000'000'000ULL) {
-      last_masq_refresh_ns = now_ns;
-      for (const auto& c : RefreshMasqueradeAddresses(&e.zone_bundle)) {
-        spdlog::info(
-            "zone '{}' masquerade address {} -> {}: the address of zone "
-            "'{}' changed under the loaded policy",
-            c.zone, c.before == 0 ? "(none)" : Ipv4Str(c.before),
-            Ipv4Str(c.now), c.to_zone);
-      }
-    }
     // The one knob this daemon owns, checked against what the kernel
     // actually holds. Corrects an unarmed box that somebody opened;
     // reports, and does not fight, an armed box that somebody closed.

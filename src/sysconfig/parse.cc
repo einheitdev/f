@@ -99,6 +99,32 @@ class Parser {
     return n[key].as<std::string>("");
   }
 
+  /// A list of scalars under `key`; a single scalar is a list of one.
+  auto StrList(const YAML::Node& n, const std::string& key,
+               const std::string& what) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    auto v = n[key];
+    if (!v) return out;
+    if (v.IsScalar()) {
+      out.push_back(v.as<std::string>(""));
+      return out;
+    }
+    if (!v.IsSequence()) {
+      Err("SC102", SpanOf(v),
+          std::format("{}: {} must be a list", what, key));
+      return out;
+    }
+    for (const auto& e : v) out.push_back(e.as<std::string>(""));
+    return out;
+  }
+
+  static auto Trimmed(const std::string& s) -> std::string {
+    auto b = s.find_first_not_of(" \t");
+    if (b == std::string::npos) return "";
+    auto e = s.find_last_not_of(" \t");
+    return s.substr(b, e - b + 1);
+  }
+
   /// `f` or `external`. Anything else is refused by name rather than
   /// read as either one: guessing wrong in one direction takes over a
   /// host's network, and in the other leaves an appliance's ports
@@ -341,25 +367,48 @@ class Parser {
       }
       RequireMapKeys(item,
                      {"zone", "range", "lease", "reservations",
-                      "dns_servers"},
+                      "dns_servers", "ntp_servers", "gateway",
+                      "domain", "search", "static_only", "options"},
                      "services.dhcp entry");
       d.bind.zone = Str(item, "zone");
       if (item["zone"]) d.bind.span = SpanOf(item["zone"]);
 
+      // One pool, or several separated by commas: a pool with a hole
+      // in it is two pools.
       auto range = Str(item, "range");
-      auto dash = range.find('-');
       if (range.empty()) {
         Err("SC105", d.bind.span,
             std::format("dhcp on zone '{}' has no range",
                         d.bind.zone),
             "range: <first>-<last>, e.g. 10.10.0.100-10.10.0.200");
-      } else if (dash == std::string::npos) {
-        Err("SC105", SpanOf(item["range"]),
-            std::format("dhcp range '{}' is not <first>-<last>",
-                        range));
-      } else {
-        d.range_start = range.substr(0, dash);
-        d.range_end = range.substr(dash + 1);
+      }
+      bool first = true;
+      std::size_t pos = 0;
+      while (!range.empty() && pos <= range.size()) {
+        auto comma = range.find(',', pos);
+        auto one = Trimmed(range.substr(
+            pos, comma == std::string::npos ? std::string::npos
+                                            : comma - pos));
+        pos = comma == std::string::npos ? range.size() + 1
+                                         : comma + 1;
+        auto dash = one.find('-');
+        if (dash == std::string::npos) {
+          Err("SC105", SpanOf(item["range"]),
+              std::format("dhcp range '{}' is not <first>-<last>",
+                          one),
+              "several pools are separated by commas: "
+              "10.10.0.50-10.10.0.99, 10.10.0.150-10.10.0.199");
+          continue;
+        }
+        DhcpRange r{Trimmed(one.substr(0, dash)),
+                    Trimmed(one.substr(dash + 1))};
+        if (first) {
+          d.range_start = r.start;
+          d.range_end = r.end;
+          first = false;
+        } else {
+          d.more_ranges.push_back(std::move(r));
+        }
       }
 
       auto lease = Str(item, "lease");
@@ -374,8 +423,53 @@ class Parser {
         }
       }
 
-      for (const auto& s : item["dns_servers"]) {
-        d.dns_servers.push_back(s.as<std::string>(""));
+      d.dns_servers = StrList(item, "dns_servers", "services.dhcp");
+      d.ntp_servers = StrList(item, "ntp_servers", "services.dhcp");
+      d.search = StrList(item, "search", "services.dhcp");
+      d.gateway = Str(item, "gateway");
+      d.domain = Str(item, "domain");
+      if (auto so = item["static_only"]; so) {
+        try {
+          d.static_only = so.as<bool>();
+        } catch (const YAML::Exception&) {
+          Err("SC102", SpanOf(so),
+              "static_only must be true or false");
+        }
+      }
+      if (auto opts = item["options"]; opts) {
+        if (!opts.IsMap()) {
+          Err("SC102", SpanOf(opts),
+              "options must be a map of option number -> value",
+              "options:\n  66: \"10.10.0.5\"\n  67: \"pxelinux.0\"");
+        } else {
+          for (const auto& kv : opts) {
+            DhcpOption o;
+            o.span = SpanOf(kv.first);
+            auto code = kv.first.as<std::string>("");
+            auto n = ParseSeconds(code);
+            // Digits only: ParseSeconds would read `66s` as well.
+            if (!n || code.find_first_not_of("0123456789") !=
+                          std::string::npos) {
+              Err("SC102", o.span,
+                  std::format("dhcp option '{}' is not an option "
+                              "number",
+                              code),
+                  "options are keyed by their number, e.g. 66");
+              continue;
+            }
+            o.code = static_cast<int>(*n);
+            if (!kv.second.IsScalar()) {
+              Err("SC102", SpanOf(kv.second),
+                  std::format("dhcp option {} must have one value",
+                              o.code),
+                  "several values go in one text, separated by "
+                  "commas");
+              continue;
+            }
+            o.value = kv.second.as<std::string>("");
+            d.options.push_back(std::move(o));
+          }
+        }
       }
 
       if (item["reservations"] && !item["reservations"].IsSequence()) {

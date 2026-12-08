@@ -192,18 +192,86 @@ struct ServiceBinding {
   Span span;
 };
 
+/// One pool of addresses a DHCP server hands out, both ends included.
+struct DhcpRange {
+  std::string start;
+  std::string end;
+};
+
+/// One DHCP option by its number, for what the model has no key for:
+/// 66 and 67 for network boot, 121 for classless routes, a vendor's
+/// own.
+struct DhcpOption {
+  /// The option's code, 1 to 254.
+  int code = 0;
+  /// The value as dnsmasq reads it after `dhcp-option=<code>,`:
+  /// an address, a text, or several separated by commas.
+  std::string value;
+  Span span;
+};
+
 /// DHCP server, bound to a zone.
 struct DhcpServer {
   ServiceBinding bind;
+  /// The first pool. `range:` is written `<first>-<last>`.
   std::string range_start;
   std::string range_end;
+  /// Further pools on the same segment, for a range with a hole in
+  /// it: `range: 10.0.0.50-10.0.0.99, 10.0.0.150-10.0.0.199`.
+  std::vector<DhcpRange> more_ranges;
   /// Lease time in seconds.
   std::uint32_t lease_seconds = 43200;
   std::vector<Reservation> reservations;
   /// Optional DNS servers to advertise. Empty means "advertise the
-  /// zone's own interface address", which is what you want when the
-  /// same box forwards DNS.
+  /// zone's own interface address" when a DNS forwarder is bound to
+  /// the zone, and no DNS server at all when none is: an address
+  /// that answers nothing on port 53 is worse than no address.
   std::vector<std::string> dns_servers;
+  /// Optional NTP servers to advertise (option 42). Empty means the
+  /// zone's own interface address when this box serves NTP on the
+  /// zone, and no option otherwise.
+  std::vector<std::string> ntp_servers;
+  /// The router to advertise (option 3). Empty means the zone's own
+  /// interface address, which is right whenever this box routes the
+  /// segment.
+  std::string gateway;
+  /// The domain clients are given (option 15), and the one a lease's
+  /// hostname is known under in this box's DNS forwarder.
+  std::string domain;
+  /// The DNS search list (option 119).
+  std::vector<std::string> search;
+  /// True to answer only clients that have a reservation. A device
+  /// nobody listed gets no address from this server.
+  bool static_only = false;
+  /// Options by number, in the order written.
+  std::vector<DhcpOption> options;
+
+  /// Every pool, the first one first.
+  auto Ranges() const -> std::vector<DhcpRange>;
+};
+
+/// What a DHCP server hands a client, after the defaults are applied:
+/// the one derivation the generated dnsmasq file, `show dhcp` and the
+/// console read, so none of them can say something the others do not.
+struct DhcpHandout {
+  /// False when the zone has no statically addressed interface: the
+  /// server has no segment to serve and nothing below is filled in.
+  bool served = false;
+  /// The zone's own address on the segment.
+  std::string address;
+  /// The segment, as `10.9.0.0/24`, and its mask.
+  std::string subnet;
+  std::string netmask;
+  /// The router handed out, and whether it is this box (the default).
+  std::string gateway;
+  bool gateway_is_box = false;
+  /// The DNS servers handed out. Empty with `dns_is_box` false means
+  /// clients get none.
+  std::vector<std::string> dns;
+  bool dns_is_box = false;
+  /// The NTP servers handed out; empty means no option 42.
+  std::vector<std::string> ntp;
+  bool ntp_is_box = false;
 };
 
 /// DNS forwarder/cache, bound to a zone.
@@ -365,6 +433,15 @@ struct SystemConfig {
 
   /// True when a DNS forwarder is bound to `zone`.
   auto ZoneServesDns(const std::string& zone) const -> bool;
+
+  /// True when this box answers NTP on `zone`.
+  auto ZoneServesNtp(const std::string& zone) const -> bool;
+
+  /// The DHCP server bound to `zone`, or null.
+  auto FindDhcp(const std::string& zone) const -> const DhcpServer*;
+
+  /// What the DHCP server `d` hands its clients.
+  auto Handout(const DhcpServer& d) const -> DhcpHandout;
 
   /// True when `zone` carries a service dnsmasq provides. This is
   /// the predicate the dnsmasq interface list derives from, and it

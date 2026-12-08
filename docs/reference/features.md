@@ -55,7 +55,7 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `vlans` | 802.1Q subinterfaces (`vlan`, `parent`). | on | off | off |
 | `identity` | `hostname` and `timezone`. | on | off | off |
 | `zones` | `zones`, and each interface's `zone`, in `system.yaml`. | on | on | off |
-| `dhcp` | The DHCP server (`services.dhcp`), its reservations, the lease and device views. | on | off | off |
+| `dhcp` | The DHCP server (`services.dhcp`), its reservations, the lease and device views, and the console's Network › DHCP page. | on | off | off |
 | `dns` | The DNS forwarder (`services.dns`). | on | off | off |
 | `ntp` | Time sources and the NTP server (`services.ntp`), and `show time`. | on | off | off |
 | `log-forwarding` | Copying the log to a collector (`logging.remote`). | on | off | off |

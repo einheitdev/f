@@ -45,7 +45,14 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC024` | DHCP zone has no statically addressed interface. | A DHCP server needs a fixed address on the segment it serves. |
 | `SC025` | Malformed DHCP range. | `range: 10.10.0.100-10.10.0.200`. |
 | `SC026` | DHCP range outside the zone's subnet. | |
-| `SC027` | Bad or out-of-subnet reservation. | The reserved address must be inside the serving zone's subnet. |
+| `SC027` | Bad or out-of-subnet reservation. | The reserved address must be inside the serving zone's subnet. Also: a MAC or an address reserved twice, and a hostname that is not one (letters, digits, `-`, `_`). |
+| `SC033` | A DHCP server hands out something that is not an address: a `dns_servers` or `ntp_servers` entry, or a `gateway` that is not IPv4 or not on the zone's subnet. | A client can only reach a router on its own segment. |
+| `SC034` | A DHCP `domain` or `search` entry is not a domain name. | Labels of letters, digits and `-`, joined by dots. |
+| `SC035` | A DHCP option set by number is refused: not 1 to 254, set twice, a value that cannot be written, or a number the model has a key for. | Router, DNS, NTP, domain, search list and lease time have their own keys (`gateway`, `dns_servers`, `ntp_servers`, `domain`, `search`, `lease`). |
+| `SC036` | Two DHCP pools of one server overlap. | Two pools that share an address are one pool: write it as one range. |
+| `SC037` | *(warning)* A DHCP server hands its clients no DNS server: none is named and the box forwards no DNS on the zone. | `set dns <zone>` has the box answer and be handed out; `set dhcp dns <zone> <server>` names another. |
+| `SC038` | *(warning)* A DHCP server answers only reserved devices and has no reservation. | Nobody gets an address. Add a reservation or set `static_only: false`. |
+| `SC039` | *(warning)* A DHCP lease time is under two minutes. | Clients get two minutes: dnsmasq gives nothing shorter. Write `lease: 2m` or longer so the file says what happens. |
 | `SC028` | More than one DNS forwarder bound to one zone, or a malformed upstream. | |
 | `SC045` | *(warning)* DNS rebind protection is on and exempts no domain. | See below; this one has bitten people. |
 | `SC046` | *(warning)* `rebind_ok` listed while protection is off, so it exempts nothing. | Remove it, or set `stop_dns_rebind: true`. |

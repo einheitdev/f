@@ -1,0 +1,225 @@
+{# Network, DHCP. Three things live here and the page keeps them
+   apart: the SERVERS the system configuration binds to zones and the
+   RESERVATIONS it holds (your candidate of it: every change goes
+   through review, apply and confirm, by f-confd), and the LEASES, which
+   are what dnsmasq has handed out and are only read. Where this box is
+   itself a DHCP client on a port, what it was leased is at the bottom.
+
+   Each list is the width of the page, one under the other: a MAC, an
+   address and a name do not fit side by side with a second list at
+   any window this console is used in. A server and a reservation are
+   edited in a sheet; dhcp.js fills it from the row and posts to
+   /network/edit. #}
+<div class="c-toolbar">
+  <span class="c-title">DHCP</span>
+  <span class="c-note" id="dhcp-counts">{{ counts.servers }} server{% if counts.servers != 1 %}s{% endif %} &#183; {{ counts.reservations }} reservation{% if counts.reservations != 1 %}s{% endif %} &#183; {{ counts.leases }} lease{% if counts.leases != 1 %}s{% endif %}</span>
+  <span class="c-toolbar-right">
+{% if sys_candidate.dirty and allow.sysdoc %}
+    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network change</a>
+{% endif %}
+  </span>
+</div>
+<div class="c-content" id="dhcp-page" data-may-change="{{ may_system }}">
+{% if system_why != "" %}
+  <div class="c-banner c-banner-box" data-readonly>{{ system_why }}</div>
+{% endif %}
+{% if not parses %}
+  <div class="c-banner c-banner-box" id="dhcp-unparsed" data-state="warn">Your candidate of {{ system_file }} does not parse: {{ error }}</div>
+{% endif %}
+{% if not confd_up %}
+  <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Changes can be prepared here and not applied.</div>
+{% endif %}
+{% if net_pending %}
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/network/review">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
+{% endif %}
+{% if length(removed) > 0 %}
+  <div class="c-banner c-banner-box" id="dhcp-removed" data-state="warn">Your candidate removes the DHCP server on{% for z in removed %} {{ z }}{% endfor %}. It answers until the candidate is applied.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="DHCP servers" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Servers</span>
+        <button type="button" class="c-info" popovertarget="dhcp-about" aria-label="About DHCP servers" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dhcp-about" popover><p>A server is bound to a zone and answers on that zone's ports, never on a port by name. The zone needs a port with a static address.</p><p>A change goes into your candidate of {{ system_file }} and is applied by f-confd with a confirm window. The same from the CLI: <span class="c-inline-code">einheit-f set dhcp lan 10.9.0.100-10.9.0.200 12h</span>, and <span class="c-inline-code">einheit-f show dhcp</span>.</p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_system and length(free_zones) > 0 %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="dhcp-server-new" data-dhcp-server data-form="{&quot;exists&quot;: false}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add server</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="dhcp-servers">
+{% if length(servers) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><strong>No DHCP server yet</strong><p>{% if length(free_zones) > 0 %}A server hands the devices of a zone their addresses.{% else %}A server needs a zone to answer in. Network, Interfaces puts a port in one.{% endif %}</p></div>
+{% else %}
+        <table class="c-table c-table-wrap" style="min-width: 900px">
+          <colgroup><col style="width: 130px"><col style="width: 110px"><col style="width: 22%"><col style="width: 70px"><col style="width: 124px"><col><col style="width: 64px"><col style="width: 104px"></colgroup>
+          <thead><tr><th>Zone</th><th>Answers on</th><th>Ranges</th><th>Lease</th><th>Clients</th><th>Hands out</th><th class="c-right">Leases</th><th><span class="c-visually-hidden">Change</span></th></tr></thead>
+          <tbody>
+{% for s in servers %}
+            <tr data-server="{{ s.zone }}">
+              <td class="c-nowrap">{{ s.zone }}{% if s.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if s.state == "new" %}adds{% else %}changes{% endif %} this server">candidate</span>{% endif %}</td>
+{% if s.served %}
+              <td>{% for i in s.interfaces %}{{ i }}{% if not loop.is_last %}, {% endif %}{% endfor %}</td>
+              <td>{{ s.ranges_text }}</td>
+              <td class="c-nowrap">{{ s.lease }}</td>
+              <td>{% if s.static_only %}<span class="c-word" data-state="warn" title="A device with no reservation gets no answer">reserved only</span>{% else %}any device{% endif %}</td>
+              <td>{{ s.handout }}</td>
+              <td class="c-right">{{ s.leases_held }}</td>
+{% else %}
+              <td colspan="6" class="c-warn">Not served: no port in zone {{ s.zone }} has a static address.</td>
+{% endif %}
+              <td class="c-right">{% if may_system %}<button type="button" class="c-btn c-btn-sm" data-dhcp-server data-form="{{ s.form }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Change</button>{% endif %}</td>
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Reservations" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Reservations</span>
+        <button type="button" class="c-info" popovertarget="dhcp-res-about" aria-label="About reservations" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dhcp-res-about" popover><p>A reservation gives one device, by its MAC, the same address every time. It belongs to the server whose segment the address is on.</p><p>The device keeps the address it holds until it renews. From the CLI: <span class="c-inline-code">einheit-f set reservation 52:54:00:f1:00:aa 10.9.0.50 bench-3</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_system and length(servers) > 0 %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="dhcp-reservation-new" data-dhcp-reservation data-form="{&quot;mac&quot;: &quot;&quot;, &quot;was&quot;: &quot;&quot;, &quot;address&quot;: &quot;&quot;, &quot;hostname&quot;: &quot;&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="dhcp-reservations">
+{% if length(reservations) == 0 %}
+          <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><strong>No reservation yet</strong><p>{% if length(servers) > 0 %}Add one, or make a lease static from the list of leases.{% else %}A reservation needs a server to belong to.{% endif %}</p></div>
+{% else %}
+          <table class="c-table" data-sortable style="min-width: 960px">
+            <colgroup><col style="width: 190px"><col style="width: 170px"><col><col style="width: 110px"><col style="width: 270px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
+            <thead><tr><th data-sort="text">MAC</th><th data-sort="text">Address</th><th data-sort="text">Hostname</th><th data-sort="text">Zone</th><th data-sort="text" title="What the device holds now, from the lease file">Now</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
+            <tbody>
+{% for r in reservations %}
+              <tr data-reservation="{{ r.mac }}"><td>{{ r.mac }}</td><td>{{ r.address }}</td><td>{% if r.hostname != "" %}{{ r.hostname }}{% else %}<span class="c-sub">none</span>{% endif %}</td><td>{{ r.zone }}</td><td>{% if r.now_state != "" %}<span class="c-word" data-state="{{ r.now_state }}">{{ r.now }}</span>{% else %}<span class="c-sub">{{ r.now }}</span>{% endif %}</td>{% if may_system %}<td class="c-right"><button type="button" class="c-ibtn" data-tip data-dhcp-reservation data-form="{{ r.form }}" aria-label="Change the reservation of {{ r.mac }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/network/edit" data-body="{&quot;op&quot;: &quot;reservation_off&quot;, &quot;mac&quot;: &quot;{{ r.mac }}&quot;}" data-confirm="Remove the reservation of {{ r.mac }}?" data-confirm-effect="{{ r.address }} is no longer kept for this device once your candidate is applied: it gets an address from the pool the next time it asks. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the reservation of {{ r.mac }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>{% endif %}</tr>
+{% endfor %}
+            </tbody>
+          </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row c-row-fill">
+    <section class="c-panel c-f13" aria-label="Leases">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Leases</span>
+        <button type="button" class="c-info" popovertarget="dhcp-leases-about" aria-label="About leases" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dhcp-leases-about" popover><p>What the server has handed out, read from its lease file every few seconds. Make static turns a lease into a reservation in your candidate.</p><p>A lease is not released from here: the server has no clean way to take one back, and the device would go on using the address. Remove its reservation or shorten the lease time instead. From the CLI: <span class="c-inline-code">einheit-f show leases</span>, and <span class="c-inline-code">einheit-f show device &lt;address&gt;</span> for one device.</p></div>
+        <span class="c-live"><span class="c-dot" data-state="live"></span>live</span>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll" id="dhcp-leases" data-poll="/network/dhcp/leases" data-poll-ms="5000">
+{% include "fw/dhcp_leases" %}
+        </div>
+      </div>
+    </section>
+  </div>
+{% if length(uplinks) > 0 %}
+  <div class="c-row">
+    <section class="c-panel" aria-label="This box as a DHCP client" id="dhcp-uplinks">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg><span>This box as a client</span>
+        <button type="button" class="c-info" popovertarget="dhcp-uplink-about" aria-label="About the uplink's lease" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="dhcp-uplink-about" popover><p>A port whose address is <span class="c-inline-code">dhcp</span> takes it from somebody else's server. This is what systemd-networkd holds for it now. A zone that masquerades to this port leaves with this address, and follows it when the lease changes.</p><p>A lease is renewed by networkd on its own, at the time shown; this page has no button for it. On the box: <span class="c-inline-code">networkctl renew &lt;port&gt;</span></p></div>
+      </div>
+      <div class="c-panel-body">
+        <table class="c-table c-table-wrap" style="min-width: 760px">
+          <thead><tr><th>Port</th><th>Zone</th><th>Address</th><th>Gateway</th><th>DNS</th><th>Leased by</th><th>Expires</th><th>Renews</th></tr></thead>
+          <tbody>
+{% for u in uplinks %}
+            <tr data-uplink="{{ u.iface }}"><td class="c-nowrap"><a href="/network/interfaces?iface={{ u.iface }}">{{ u.iface }}</a></td><td>{{ u.zone }}</td>{% if u.state == "leased" %}<td class="c-nowrap">{{ u.address }}</td><td>{{ u.gateway }}</td><td>{{ u.dns }}</td><td>{{ u.server }}{% if u.held != "" %}, {{ u.held }}{% endif %}</td><td class="c-nowrap">{{ u.left }}</td><td class="c-nowrap">{{ u.renews }}</td>{% else %}<td colspan="6" class="c-warn">{{ u.words }}</td>{% endif %}</tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+{% endif %}
+{% if may_system %}
+  <dialog class="c-sheet" id="dhcp-server-sheet" aria-labelledby="dhcp-server-title" data-post-scope>
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="dhcp-server-title">DHCP server</h2>
+      <button type="button" class="c-info" popovertarget="dhcp-server-about" aria-label="About these settings" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="dhcp-server-about" popover>An empty field is its default: this box as the gateway, as the DNS server where it forwards DNS on the zone, and as the NTP server where it serves time there. Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</span>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" id="dhcp-server-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <input type="hidden" name="zone" value="">
+          <input type="hidden" name="options" value="">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" id="dhcp-zone-pick"><span>Zone</span>
+              <select data-zone-pick aria-label="Zone to serve">{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
+            <label class="c-fld c-fld-wide"><span>Address ranges (several separated by commas)</span>
+              <input name="ranges" spellcheck="false" placeholder="10.9.0.100-10.9.0.200" data-sheet-focus></label>
+            <label class="c-fld"><span>Lease time</span>
+              <input name="lease" spellcheck="false" placeholder="12h"></label>
+            <label class="c-fld"><span>Answers</span>
+              <select name="static_only"><option value="">any device</option><option value="true">reserved devices only</option></select></label>
+            <label class="c-fld"><span>Gateway</span>
+              <input name="gateway" spellcheck="false" placeholder="this box"></label>
+            <label class="c-fld"><span>DNS servers</span>
+              <input name="dns" spellcheck="false" placeholder="this box, where it forwards DNS"></label>
+            <label class="c-fld"><span>NTP servers</span>
+              <input name="ntp" spellcheck="false" placeholder="this box, where it serves time"></label>
+            <label class="c-fld"><span>Domain</span>
+              <input name="domain" spellcheck="false" placeholder="none"></label>
+            <label class="c-fld c-fld-wide"><span>DNS search list</span>
+              <input name="search" spellcheck="false" placeholder="none"></label>
+          </div>
+          <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Other options, by number</div>
+          <div id="dhcp-options"></div>
+          <template id="dhcp-option-row">
+            <div class="c-fields" data-option>
+              <label class="c-fld"><span>Number</span>
+                <input data-option-code spellcheck="false" inputmode="numeric" placeholder="66"></label>
+              <label class="c-fld"><span>Value</span>
+                <input data-option-value spellcheck="false" placeholder="10.9.0.5"></label>
+            </div>
+          </template>
+          <p class="c-hint"><button type="button" class="c-btn c-btn-sm" id="dhcp-option-add"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Another option</button> <button type="button" class="c-info c-info-more" popovertarget="dhcp-options-about" aria-expanded="false">more</button><span class="c-pop" id="dhcp-options-about" popover>For what has no field above: 66 and 67 for network boot, 121 for classless routes. A value is an address, a text, or several separated by commas. An emptied row is removed.</span></p>
+          <p class="c-hint" id="dhcp-server-note"></p>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" id="dhcp-server-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dhcp&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn c-btn-danger" id="dhcp-server-off" hidden data-post="/network/edit" data-body="{&quot;op&quot;: &quot;dhcp_off&quot;}" data-confirm="Remove this DHCP server?" data-confirm-effect="Its reservations go with it. Once your candidate is applied the zone's devices get no address from this box: those that hold a lease keep it until it runs out. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove server</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="c-sheet" id="dhcp-reservation-sheet" aria-labelledby="dhcp-reservation-title" data-post-scope>
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="dhcp-reservation-title">Reservation</h2>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" id="dhcp-reservation-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <input type="hidden" name="was" value="">
+          <div class="c-fields">
+            <label class="c-fld"><span>MAC address</span>
+              <input name="mac" spellcheck="false" placeholder="52:54:00:f1:00:aa" data-sheet-focus></label>
+            <label class="c-fld"><span>Address to keep for it</span>
+              <input name="address" spellcheck="false" placeholder="10.9.0.50"></label>
+            <label class="c-fld c-fld-wide"><span>Hostname (optional)</span>
+              <input name="hostname" spellcheck="false" placeholder="bench-3"></label>
+          </div>
+          <p class="c-hint">The address decides the server: the one whose segment it is on. It may be inside a range or outside it. The device keeps what it holds until it renews.</p>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" id="dhcp-reservation-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;reservation&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+{% endif %}
+</div>

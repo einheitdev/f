@@ -601,7 +601,7 @@ TEST(ControlProtocol, TheNewOpcodesHaveTheirNumbers) {
   EXPECT_EQ(static_cast<int>(f::Cmd::kConfirmProg), 18);
   EXPECT_EQ(static_cast<int>(f::Cmd::kRevertProg), 32);
   EXPECT_EQ(static_cast<int>(f::Cmd::kExtendConfirm), 33);
-  EXPECT_EQ(static_cast<int>(f::Cmd::kConntrackDelete), 34);
+  EXPECT_EQ(static_cast<int>(f::Cmd::kConntrackDelete), 35);
   EXPECT_EQ(f::kControlProtocol, 2);
 }
 

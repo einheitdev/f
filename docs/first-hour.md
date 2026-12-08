@@ -103,7 +103,7 @@ wrote /etc/f/generated/dnsmasq.conf
 applied without a confirm window — use `apply system confirmed
 <minutes>` when the change could cut your own access
 dhcp answers on: lan0
-f-dnsmasq.service: STARTED — it was not running, and systemd now reports it active
+f-dnsmasq.service: now RUNNING — it was STOPPED before this apply
 ```
 
 This generated the dnsmasq config from the model, had dnsmasq validate it, and installed it. The generated files are derived artifacts: digest-stamped, never hand-edited, and an edit to one is reported as drift rather than quietly overwritten.
@@ -138,8 +138,9 @@ Two rows earn their place here.
 
 ```
 $ einheit-f show services
- SERVICE            │ STATE   │ ZONES   │ BOUND TO │ ANSWERS ON │ UNIT
- dhcp+dns (dnsmasq) │ running │ testnet │ lan0     │ lan0       │ f-dnsmasq.service
+ SERVICE             │ STATE          │ ZONES   │ BOUND TO │ ANSWERS ON      │ UNIT
+ dhcp+dns (dnsmasq)  │ running        │ testnet │ lan0     │ lan0            │ f-dnsmasq.service
+ ntp client (chrony) │ not configured │ -       │ -        │ ? (not running) │ f-chrony.service
 ```
 
 `BOUND TO` is what you asked for. `ANSWERS ON` is read out of the kernel's socket table: where the daemon actually is. They are two columns because the whole reason this view exists is the case where they disagree, and a column computed from the config cannot disagree with the config.
@@ -153,6 +154,8 @@ $ einheit-f show leases
 ```
 
 Most recent arrival first, always: the board you just plugged in is row one and you do not have to diff anything by eye. `NEW` means the box *watched it arrive*, not that it noticed it was there.
+
+What else the server can hand a board (a domain, time servers, boot options, a second range) and how to answer only the boards you listed is [howto/serve-dhcp-on-a-zone.md](howto/serve-dhcp-on-a-zone.md).
 
 At this point the bench has addresses and can resolve names. It cannot yet reach anything, because no policy is loaded and nothing is forwarding.
 

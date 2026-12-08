@@ -11,6 +11,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/policy_change.cc
   src/system_change.cc
   src/interfaces_view.cc
+  src/dhcp_page.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -25,6 +26,7 @@ target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   libf-policy
   libf-sha256
   libf-sysconfig
+  libf-lease
   nlohmann_json::nlohmann_json
 )
 
