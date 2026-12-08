@@ -5097,6 +5097,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
              "DHCP/DNS health, and what they are bound to"),
+        MakeRestartService(),
         Show("dns", "show_dns",
              "The DNS forwarder of each zone, where it answers and whom "
              "it asks, and the names this box answers itself (`set dns "
@@ -5748,6 +5749,23 @@ class FwAdapter final : public cli::ProductAdapter {
   // The box's own update (f/confd/update_verb.h, deploy/f_update.py).
   // Admin only: it installs software as root and restarts the
   // firewall. `show update` is everybody's.
+  static auto MakeRestartService() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restart service";
+    c.wire_command = "service_restart";
+    c.help = "Start one of f's services again when its configuration is "
+             "fine and it has stopped, or systemd has given up on it (a "
+             "port another program held, memory): clears the failure, "
+             "restarts it and says what systemd reports afterwards. A "
+             "change to a service restarts it by itself; this is for "
+             "the rest. Never fd, f-confd or another unit.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name",
+               .help = "dnsmasq, chrony, rsyslog or ssh",
+               .required = true}};
+    return c;
+  }
+
   static auto MakeShowUpdate() -> CommandSpec {
     return Show("update", "show_update",
                 "The box's own update: the version installed, the "

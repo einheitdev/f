@@ -119,6 +119,7 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/service_module.h"
 #include "f/sysconfig/service_status.h"
 #include "f/types.h"
 #include "f/version.h"
@@ -711,7 +712,8 @@ class ConfdClient {
     // An apply writes units and reloads services before it answers;
     // f-confd runs f-update for `update`, which asks fd and systemd.
     const bool slow = command.starts_with("commit") ||
-                      command.starts_with("rollback") || command == "update";
+                      command.starts_with("rollback") || command == "update" ||
+                      command == "service_restart";
     auto resp = tx_->SendRequest(
         req, std::chrono::milliseconds(slow ? 30000 : 1500));
     if (!resp) {
@@ -954,13 +956,41 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       // part of its own, polled less often than the counters.
       if (part == "services") {
         return Fragment(*eng, req, "fw/overview_services",
-                        json{{"service_faults", ServiceFaults()}});
+                        json{{"service_faults", ServiceFaults()},
+                             {"role", WhoOf(req).role}});
       }
       const char* fragment = part == "cells"    ? "fw/overview_cells"
                              : part == "byrule" ? "fw/overview_byrule"
                                                 : "fw/overview_bottom";
       return Fragment(*eng, req, fragment, OverviewData(req));
     });
+    // `restart service <name>` from the overview's banner: f-confd
+    // clears the unit's failure, restarts it and reads it back
+    // (f/confd/service_verb.h).
+    CROW_ROUTE(app, "/services/restart/<string>")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req, const std::string& unit) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin" && who.role != "operator") {
+                return Failed("restarting a service is an operator's or "
+                              "an admin's",
+                              403);
+              }
+              if (!::f::sysconfig::ServiceModuleUnit(unit)) {
+                return Failed("that is not one of f's services", 404);
+              }
+              const auto got =
+                  confd_.Ask(who, "service_restart", {unit}, "");
+              if (!got.reached) {
+                return Failed("f-confd, which restarts services, is not "
+                              "answering; nothing was done",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "restart service", unit);
+              return JsonReply({{"ok", true}});
+            });
     CROW_ROUTE(app, "/api/plot")
     ([this](const crow::request& req) {
       crow::response r{
@@ -5342,7 +5372,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     for (auto& u : ::f::sysconfig::QueryApplianceUnits()) {
       units.push_back(std::move(u));
     }
-    return ::f::sysconfig::ServiceFaults(units);
+    // One entry per unit that is down: the line `show status` prints,
+    // and whether `restart service` may name it (f's own services; fd,
+    // f-confd and the console are not restarted from a page).
+    json out = json::array();
+    for (const auto& u : units) {
+      const auto line = ::f::sysconfig::ServiceFaults({u});
+      if (line.empty()) continue;
+      out.push_back(
+          {{"text", line.front()},
+           {"unit", u.unit},
+           {"restartable",
+            ::f::sysconfig::ServiceModuleUnit(u.unit).has_value()}});
+    }
+    return out;
   }
 
   /// Publish one live fragment, and say so when it does not go out.

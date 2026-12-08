@@ -89,6 +89,20 @@ auto CheckWithRsyslog(const std::string& content,
   return output;
 }
 
+auto ServiceModuleUnit(const std::string& name)
+    -> std::optional<std::string> {
+  static const std::pair<const char*, const char*> kUnits[] = {
+      {"dnsmasq", "f-dnsmasq.service"},
+      {"chrony", "f-chrony.service"},
+      {"rsyslog", "rsyslog.service"},
+      {"ssh", "ssh.service"},
+  };
+  for (const auto& [short_name, unit] : kUnits) {
+    if (name == short_name || name == unit) return std::string(unit);
+  }
+  return std::nullopt;
+}
+
 auto StandardModules(const ModulePaths& paths)
     -> std::vector<ServiceModule> {
   std::vector<ServiceModule> out;

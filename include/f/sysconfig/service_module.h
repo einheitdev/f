@@ -34,6 +34,7 @@
 
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -168,6 +169,12 @@ auto TouchedUnits(const std::vector<ModuleChange>& changes)
 /// what the change left alone, so it is said rather than discovered.
 auto UntouchedDrift(const std::vector<ModuleChange>& changes)
     -> std::vector<std::string>;
+
+/// The unit of one of f's service modules, by the name the CLI and the
+/// console use (`dnsmasq`, `chrony`, `rsyslog`, `ssh`) or by its unit;
+/// nothing for any other name. What `restart service` may restart.
+auto ServiceModuleUnit(const std::string& name)
+    -> std::optional<std::string>;
 
 /// rsyslog's own check, `rsyslogd -N1 -f <file>`, over `content`.
 auto CheckWithRsyslog(const std::string& content,

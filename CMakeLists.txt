@@ -530,6 +530,7 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  src/confd/service_verb.cc
   # SSH keys handed to the one writer of the key store
   # (f/confd/ssh_verbs.h).
   src/confd/ssh_verbs.cc

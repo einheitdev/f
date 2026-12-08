@@ -118,7 +118,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
       "save_config",
       "clear_configure_lock", "update_check", "update_download",
-      "update_channel", "ssh_key_add", "ssh_key_delete"};
+      "update_channel", "ssh_key_add", "ssh_key_delete",
+      "service_restart"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
            "`drop-events`, `stats`, `policy`): each its own candidate "

@@ -861,6 +861,7 @@ class FLocalTransport final
     if (req.command == "show_update" || req.command.starts_with("update_")) {
       return HandleUpdate(req);
     }
+    if (req.command == "service_restart") return HandleServiceRestart(req);
     if (req.command == "show_ssh") return HandleShowSsh(req);
     if (req.command == "ssh_set" || req.command == "ssh_delete") {
       return HandleSshSet(req);
@@ -7158,6 +7159,22 @@ class FLocalTransport final
     const auto j =
         json::parse(resp->data.begin(), resp->data.end(), nullptr, false);
     return MakeOk(req.id, j.is_object() ? j : json::object());
+  }
+
+  /// `restart service <name>`: f-confd clears the unit's failure,
+  /// restarts it and reads it back (f/confd/service_verb.h). Only f's
+  /// own services; f-confd refuses anything else, and refuses a viewer.
+  auto HandleServiceRestart(const proto::Request& req) -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "service_restart", req.args, {},
+                             std::chrono::seconds(30));
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd restarts services; start it (systemctl "
+                     "start f-confd)");
+    }
+    resp->id = req.id;
+    return *resp;
   }
 
   /// `show update` and `update <verb>`: f-confd runs f-update

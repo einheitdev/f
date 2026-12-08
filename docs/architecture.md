@@ -25,15 +25,19 @@ f must make that structurally impossible: a service that is broken, missing, cra
 
 A service is a module of one shape, declared in [`include/f/sysconfig/service_module.h`](../include/f/sysconfig/service_module.h):
 
-| part | what it is | dnsmasq | chrony | rsyslog |
-|---|---|---|---|---|
-| section | the part of `system.yaml` it reads | `services.dhcp`, `services.dns`, `dns_hosts` | `services.ntp` | `logging.remote` |
-| generator | `render`: the document to one artifact | `PlanDnsmasq` | `PlanChrony` | `PlanRsyslog` |
-| validator | `check`: the service's own checker, over the candidate artifact, before anything is replaced | `dnsmasq --test` | `chronyd -p` | `rsyslogd -N1` |
-| unit | its own systemd unit, never shared with another service | `f-dnsmasq.service` | `f-chrony.service` | `rsyslog.service` (the distribution's; f adds a fragment and never stops it) |
-| health | the unit's state read back from systemd (`ClassifyState`), and for a server where the kernel shows it listening | `show services` | `show services` | `show services` |
-| revert | the prior document applied again by the same path | | | |
-| feature switch | [`reference/features.md`](reference/features.md), by unit | `dhcp`, `dns` | `ntp` | |
+| part | what it is | dnsmasq | chrony | rsyslog | sshd |
+|---|---|---|---|---|---|
+| section | the part of `system.yaml` it reads | `services.dhcp`, `services.dns`, `dns_hosts` | `services.ntp` | `logging.remote` | `ssh` |
+| generator | `render`: the document to one artifact | `PlanDnsmasq` | `PlanChrony` | `PlanRsyslog` | `PlanSshd` (the drop-in `/etc/ssh/sshd_config.d/10-f.conf`) |
+| validator | `check`: the service's own checker, over the candidate artifact, before anything is replaced | `dnsmasq --test` | `chronyd -p` | `rsyslogd -N1` | `sshd -t`, with the candidate in place and the old file put back |
+| unit | its own systemd unit, never shared with another service | `f-dnsmasq.service` | `f-chrony.service` | `rsyslog.service` (the distribution's; f adds a fragment and never stops it) | `ssh.service` (the distribution's; reloaded, so open sessions stay; stopped only when `ssh: enabled: off`) |
+| health | the unit's state read back from systemd (`ClassifyState`), and for a server where the kernel shows it listening | `show services` | `show services` | `show services` | `show services` |
+| revert | the prior document applied again by the same path | | | | |
+| feature switch | [`reference/features.md`](reference/features.md), by unit | `dhcp`, `dns` | `ntp` | | `ssh` |
+
+sshd does two things the shape has no slot for, in its own activation step and only for a change that touches `ssh:`: the accounts of console users with keys are synced first (`f-ssh-sync.service`), and a document that would let nobody sign in is refused (passwords off with no key, the last key), measured against the document f-confd last made live. Before, every apply of a document with `ssh:` synced, reloaded and required sshd to be active afterwards, so an sshd that was down refused a route.
+
+A service whose configuration is fine but that stopped for another reason (a port another program held, memory) is started again with `restart service <name>` (operator or admin; `dnsmasq`, `chrony`, `rsyslog`, `ssh`, never fd, f-confd or another unit), or the Restart button on its banner in the console: `reset-failed`, `restart`, and the state systemd reports afterwards.
 
 A service's failure is reported against that service: by its unit name in `show services`, as a `SERVICE DOWN` line in `show status`, and as a banner on the console's overview that says the firewall does not depend on it.
 
@@ -73,7 +77,8 @@ Before this (until December 2026), every apply re-rendered and re-checked every 
 - `fd` loads `current`, and with `bundle.on_load_failure: fallback` (the default in `fd.yaml`) the previous good bundle when `current` will not load.
 - **Fail closed.** If no policy can be loaded, `fd` exits with `net.ipv4.ip_forward` lowered (it lowers it on the way in and the way out, and `ExecStopPost=fd close-forwarding` lowers it again after a crash or a kill). After three failures in five minutes systemd leaves it `failed` and releases `network.target`: the box comes up reachable for management (SSH, the console on the LAN) and does not route. The sysctl drop-in f-confd writes keeps the boot-time floor at `ip_forward = 0`, so nothing routes before `fd` raises it.
 - **fd stops or crashes while services run.** The services keep running; none is ordered to stop with it (measured: every service kept its pid). On a clean stop with `on_stop: detach` (the appliance's default in `fd.yaml`) the programs come off the ports and forwarding is lowered: the box forwards nothing until `fd` is back, and never forwards unfiltered. Measured on the KVM guest, `systemctl stop fd`, two seconds, `systemctl start fd`: 2.5 s without forwarding, the blocked flow never passed.
-- **A crashed fd does not come back under the shipped unit (open).** On a crash, a kill or an OOM kill the programs stay attached and `ExecStopPost` lowers forwarding, so the box fails closed. The restarted `fd` then has to recognise the program its predecessor left on each port, and reading a program by its id (`BPF_PROG_GET_FD_BY_ID`) needs `CAP_SYS_ADMIN`, which `fd.service` does not grant: `fd` sees `already runs XDP program id N '?', which fd did not attach; refusing to replace it`, fails three times and stays `failed`. The box stays reachable and does not route until somebody runs `ip link set dev <port> xdp off` on every port and starts `fd`. Verified on the KVM guest: with `CAP_SYS_ADMIN` added by a drop-in, a SIGKILLed `fd` was back and forwarding after 1.95 s (`RestartSec=2s`). Granting it, or having `fd` pin its attached programs in bpffs so that a successor can open them without it, is a decision for the datapath, not made here. Independently, `StartLimitBurst=3` in five minutes means a third crash in that time leaves `fd` `failed` by design.
+- **A crashed fd comes back.** On a crash, a kill or an OOM kill the programs stay attached and `ExecStopPost` lowers forwarding, so the box fails closed until `fd` is back. The `fd` systemd starts then recognises the program its predecessor left on each port as its own: `fd` pins every program it attaches at `<pin_root>/attached/xdp-<ifindex>` (replaced with every swap, removed with every detach), and a successor that may not read the incumbent by id (that needs `CAP_SYS_ADMIN`, which `fd.service` does not grant) opens the pin instead and replaces the program when the pin is the one on the port. Anything else on a port is refused, as before. Until December 2026 it read the incumbent's name as '?', refused it as somebody else's, and never came back.
+- **fd never stays down.** `fd.service` keeps `StartLimitBurst=3` in five minutes, because at boot its start job is what holds `network.target` (and sshd): without a limit, a policy that cannot load would hold the box's own management access for as long as `fd` kept trying. Once systemd gives up, `OnFailure=f-fd-retry.service` clears the failure and starts `fd` again without blocking anything, after 10 s and backing off to 60 s (back to 10 s after ten quiet minutes). The pins are of programs rather than BPF links: every reload, rollback and stop path swaps XDP programs with `XDP_FLAGS_REPLACE` over netlink, and a link-attached program cannot be replaced or detached that way.
 
 ### 6. Future services
 

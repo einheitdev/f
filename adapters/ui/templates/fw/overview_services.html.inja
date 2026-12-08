@@ -1,6 +1,9 @@
 {# A service that is down, named as that service, above the numbers
    that show the firewall is still filtering: fd depends on none of
-   them (docs/architecture.md). Empty when every service is healthy. #}
-{% if exists("service_faults") %}{% for line in service_faults %}
-<div class="c-banner c-banner-box" data-state="bad" role="status">Service down: {{ line }}. The firewall does not depend on it and keeps filtering.</div>
+   them (docs/architecture.md). Empty when every service is healthy.
+   An operator or an admin may start one of f's own services again
+   (`restart service`); fd, f-confd and the console are not restarted
+   from here. #}
+{% if exists("service_faults") %}{% for f in service_faults %}
+<div class="c-banner c-banner-box" data-state="bad" role="status" data-service="{{ f.unit }}">Service down: {{ f.text }}. The firewall does not depend on it and keeps filtering.{% if f.restartable and exists("role") and role != "viewer" %} <button type="button" class="c-btn" data-post="/services/restart/{{ f.unit }}" data-confirm data-confirm-text="Start {{ f.unit }} again?" data-confirm-effect="Its failure is cleared and it is restarted. Its configuration is not changed." data-confirm-ok="Restart">Restart</button><span data-error></span>{% endif %}</div>
 {% endfor %}{% endif %}
