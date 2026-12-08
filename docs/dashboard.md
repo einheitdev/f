@@ -21,7 +21,7 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 | **Traffic › NAT** | What is being translated now, and to what. |
 | **Policy › Rules** | The builder: each zone's rules in policy order as rows, a form that adds, changes, moves and removes them, and the FWL each row is. |
 | **Policy › Forwards** | Which ports are sent on to a machine inside, from which zone, to where and for whom. A forward is added, changed and removed here ([Port forwards](#port-forwards)). |
-| **Policy › Editor** | The same policy as FWL source, with the compiler's diagnostics in place, completion, the tests and an outline. |
+| **Policy › Editor** | The same policy as FWL source, with the compiler's diagnostics in place, completion, the tests and an outline; a policy in several files has a tab per file. |
 | **Policy › Changes** | Who changed what, from where, and how it ended. One page per change: its diff, its tests, and what the box has measured since. |
 | **Policy › Loaded** | What `fd` has in the packet path: zones, their rules in order, the policy-wide settings. Not the file on disk. |
 | **Policy › Counters** | The policy's own `count` statements, by name. |
@@ -64,7 +64,17 @@ Every change, from one rule in the builder to a rewrite in the editor, takes the
 
 **What is immediate.** Lifting a ban from a drop's inspector (`table forget`), forgetting tracked flows and setting an idle timeout on Traffic › Connections are not policy changes: `fd` does each at once, there is no window and nothing to revert, and the dashboard says so before it asks. It is on the change log like everything else. "Allow this" from a drop is not immediate: it opens the builder with the rule filled in, as a candidate.
 
-**What the box needs.** `fd` writes the policy file: an apply hands it the candidate as text, and `fd` keeps what the file held and puts it back on a failed compile, a revert and the deadline. The dashboard writes only its own state directory (`/var/lib/f/ui`, which its unit creates); where it cannot write that, every policy page is read-only and says why. *Through 0.18* the dashboard wrote the policy file itself, which the packaged unit (`www-data`, a read-only file system) never allowed, so on an installed box these pages were read-only.
+**What the box needs.** `fd` writes the policy file: an apply hands it the candidate as text (a policy directory's changed files, and those that are gone), and `fd` keeps what the files held and puts them back on a failed compile, a revert and the deadline. The dashboard writes only its own state directory (`/var/lib/f/ui`, which its unit creates); where it cannot write that, every policy page is read-only and says why. *Through 0.18* the dashboard wrote the policy file itself, which the packaged unit (`www-data`, a read-only file system) never allowed, so on an installed box these pages were read-only.
+
+### A policy in several files
+
+The policy may be one file (`/etc/f/rules.fw`) or a policy directory (`/etc/f/policy`: `main.fw` with the declarations, tables and helpers, and `zones/<zone>.fw` with each zone's blocks; [FWL_V04_SPEC.md § Policy directories](FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files)). An appliance starts with the directory.
+
+- **The Editor** has a tab per file, `main.fw` first and the zones in the order `main.fw` declares them, then the tests. The files are checked together, as `fd` compiles them: a problem is listed as `zones/wan.fw:12:9` and marked in its file, and a click opens that file at that line. *New zone file* (`+`) makes a zone's file with its block; declare the zone in `main.fw` too. A zone file saved empty is taken away. A link to a line of the policy from elsewhere (a rule, a table, a forward) opens the file that line is in.
+- **The builder** edits the whole policy and every edit lands in the file it belongs in: a rule in its zone's file, a declaration or a table in `main.fw`, a new zone in `main.fw` and a file of its own. Nothing else is touched: a file the edit did not reach keeps its text byte for byte. A row's line is its line in its zone's file, and the page's *Editor* opens that file. An edit the files cannot hold (a zone's block moved above another zone's whose declaration comes first) is refused and says why.
+- **Split by zone** and **One file** (the Editor's toolbar) turn your candidate into the other form: the same text, comments and order kept exactly, so the same program. The review says that only the form changes; applying it hands `fd` the new files, takes the old ones away and switches `fd`'s policy source with them, all of it inside the one confirm window, and a revert or the deadline puts all of it back.
+- **The review and a change's page** show the diff file by file: each changed, added or removed file with its own diff, and the files that did not change named in a line.
+- **Drops** name the deciding rule by file and line (`zones/wan.fw:17`), and the code around it is that file's; Policy › Loaded shows a rule's file and line.
 
 ### Feature switches
 

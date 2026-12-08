@@ -8,7 +8,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 | Document | What it is | Applied by | The window is held by |
 |---|---|---|---|
-| `/etc/f/*.fw` | The firewall policy. What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
+| `/etc/f/rules.fw`, or `/etc/f/policy/` | The firewall policy, one file or a policy directory (`main.fw`, `zones/<zone>.fw`). What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
 | `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system confirmed [minutes]`, or a single `set` verb outside a session | `f-confd` |
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
@@ -122,6 +122,8 @@ Three things about these are decisions rather than details.
 The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the compiler folds some of them away and the default action is not among them at all), so a position taken from a loaded row would delete a statement nobody was looking at.
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
+
+**A policy in several files.** With the policy as a directory (`/etc/f/policy`: `main.fw` and `zones/<zone>.fw`), every verb reads the files in the order the compiler puts them together and writes into the one an edit belongs in: `set rule`, `insert rule`, `move rule`, `no rule` and `set forward` into the zone's file, `set table` and `set zone ... drop-events` into `main.fw`, and `set zone <z> interfaces` for a new zone (or `no zone <z> policy`) into both, the zone's file made (or taken away) with it. An edit is compiled with the other files, as `fd` compiles them, and a problem is named by its file and line. `edit` opens `main.fw`, `edit <zone>` the zone's file (made with its block when it is new). `show files` and `show policy` list the files in that order, `check` and `test` run once on the whole, and the drift verdict digests the files together, which is what the bundle records. `policy split` writes the one file as the directory (`fwl split`: the same text, comments and order kept) and `policy join` the directory as `rules.fw`; each is one change with a confirm window that switches `fd`'s `watch.source` with the files, and a revert or the deadline puts back the files and the source together. Neither runs inside `configure`. `save config` keeps a directory's files beside their text and `load config` puts them back as files.
 
 ### Tracked flows and their idle timeouts
 

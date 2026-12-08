@@ -89,6 +89,8 @@ policy:
 
 It is run through `fwl check` before anything is compiled. A policy that does not compile stops the first boot rather than leaving the box running something else.
 
+On the appliance image the policy firstboot generates is written as a directory, `/etc/f/policy`: `main.fw` with the zone declarations, and `zones/<zone>.fw` with each zone's rules (`fwl split` of the generated text, so the same policy), and `fd.yaml`'s `watch.source` names it. A host the package was installed on, and a policy you supply, stay one file, `/etc/f/rules.fw`. `policy: {form: directory}` or `{form: file}` chooses either way; `einheit-f policy split` and `policy join` convert later, as a change you confirm ([FWL_V04_SPEC.md § Policy directories](FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files)).
+
 > **The v0.1 provisioning format is refused, not ignored.** If your file has `management:`, a top-level `interfaces:`, or `dns:`, firstboot stops and names each key with what replaced it. Those keys described a box that no longer exists; honouring them silently would produce a box that is not the one the file describes.
 
 ### 2. Turn it on, with a console attached
@@ -413,7 +415,7 @@ The package starts nothing. `fd` refuses to start without a compiled bundle, and
 | `/usr/lib/systemd/system` | the units |
 | `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
 | `/usr/share/einheit-ui` | the dashboard's pages and assets |
-| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
+| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, and the policy: `policy/` (`main.fw` and one file per zone) on the appliance image, `rules.fw` elsewhere (`policy.form` chooses) |
 | `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.6.0. 0.6.0 was the last release that still booted from there; from 0.7.0 `fd` only says how to move them. |
 
 A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.
