@@ -461,6 +461,71 @@ TEST_F(ConfigVerbs, SetDhcpTakesSeveralPools) {
       << conf;
 }
 
+TEST_F(ConfigVerbs, SetDhcpTakesANetwork) {
+  ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.0/24", "12h"}).status,
+            proto::ResponseStatus::Ok);
+  // The document says what was typed; dnsmasq gets the addresses.
+  EXPECT_NE(ReadText(SystemPath()).find("range: 10.10.0.0/24\n"),
+            std::string::npos)
+      << ReadText(SystemPath());
+  EXPECT_EQ(Model().dhcp[0].lease_seconds, 43200u);
+  const auto conf = ReadText(cfg_.dnsmasq_conf);
+  EXPECT_NE(conf.find("10.10.0.2,10.10.0.254,255.255.255.0"),
+            std::string::npos)
+      << conf;
+  // With a pair beside it, and the lease after both.
+  ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.0/25,",
+                              "10.10.0.200-10.10.0.210", "30m"})
+                .status,
+            proto::ResponseStatus::Ok);
+  EXPECT_EQ(Model().dhcp[0].Ranges().size(), 2u);
+  EXPECT_EQ(Model().dhcp[0].lease_seconds, 1800u);
+}
+
+TEST_F(ConfigVerbs, SetDhcpSaysWhyANetworkIsNotAPool) {
+  const auto before = ReadText(SystemPath());
+  struct Case {
+    const char* range;
+    const char* says;
+  };
+  for (const auto& c : std::vector<Case>{
+           {"10.10.0.4/31",
+            "10.10.0.4/31 is too small to hand addresses out of: a "
+            "prefix needs to be /30 or wider"},
+           {"10.10.0.9/32",
+            "10.10.0.9/32 is too small to hand addresses out of: a "
+            "prefix needs to be /30 or wider"},
+           {"10.10.0.5/24",
+            "10.10.0.5/24 has host bits set: the network is "
+            "10.10.0.0/24"},
+           {"10.10.0.7",
+            "10.10.0.7 is not a range of two IPv4 addresses or a "
+            "prefix, like 192.0.2.100-192.0.2.200 or 192.0.2.0/24"},
+       }) {
+    auto r = Send("dhcp_set", {"testnet", c.range});
+    ASSERT_EQ(r.status, proto::ResponseStatus::Error) << c.range;
+    ASSERT_TRUE(r.error.has_value());
+    EXPECT_EQ(r.error->message, c.says) << c.range;
+    EXPECT_EQ(ReadText(SystemPath()), before) << c.range;
+  }
+  // Wider than the zone's own /24: the validator's diagnostic, which
+  // names both.
+  const auto j = Body(Send("dhcp_set", {"testnet", "10.10.0.0/23"}));
+  EXPECT_FALSE(j.value("applied", true));
+  bool named = false;
+  for (const auto& d : j.value("diagnostics", json::array())) {
+    if (d.value("text", "").find(
+            "SC026") != std::string::npos &&
+        d.value("text", "").find(
+            "dhcp range 10.10.0.0/23 is outside zone 'testnet' subnet "
+            "10.10.0.0/24") != std::string::npos) {
+      named = true;
+    }
+  }
+  EXPECT_TRUE(named) << j.dump();
+  EXPECT_EQ(ReadText(SystemPath()), before);
+}
+
 TEST_F(ConfigVerbs, EveryDhcpKeyHasAVerbAndADefaultToGoBackTo) {
   ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.100-10.10.0.200"})
                 .status,

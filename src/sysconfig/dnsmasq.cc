@@ -258,7 +258,15 @@ auto PlanDnsmasq(const SystemConfig& cfg) -> DnsmasqPlan {
       auto tag = ZoneTag(zone);
       // Every pool carries the zone's tag, so what follows applies
       // to a client whichever pool its address came from.
+      // A pool written as a network is its host addresses without
+      // this box's own; dnsmasq is given the pieces.
       for (const auto& r : d.Ranges()) {
+        if (r.prefix.empty()) continue;
+        o << std::format("# range {}: every host address but this "
+                         "box's own\n",
+                         r.prefix);
+      }
+      for (const auto& r : hand.pools) {
         o << std::format("dhcp-range=set:{},{},{},{},{}\n", tag,
                          r.start, r.end, hand.netmask,
                          d.lease_seconds);

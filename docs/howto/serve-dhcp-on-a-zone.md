@@ -61,7 +61,7 @@ $ einheit-f show dhcp
 
 | What | Default | To change it |
 |---|---|---|
-| Address ranges | none: a server needs one | `set dhcp <zone> <first>-<last>[,<first>-<last>...] [<lease>]` |
+| Address ranges | none: a server needs one | `set dhcp <zone> <pool>[,<pool>...] [<lease>]`, a pool being `<first>-<last>` or a prefix ([below](#a-whole-network)) |
 | Lease time | 12h | `set dhcp lease <zone> <time>`, or the third word of `set dhcp`. Two minutes is the shortest a client gets. |
 | Gateway (router) | this box's address on the zone | `set dhcp gateway <zone> <address>` |
 | DNS servers | this box, **if** it forwards DNS on the zone (`set dns <zone>`); otherwise none | `set dhcp dns <zone> <server>...` |
@@ -137,6 +137,33 @@ A client that asked after that was given exactly this (a busybox `udhcpc`, print
 ### Two ranges
 
 A pool with a hole in it is two pools, separated by a comma: `10.10.0.100-10.10.0.149,10.10.0.160-10.10.0.200`. All of them are on the zone's one network; pools that overlap are refused (`SC036`). A zone has one network, so pools on different subnets behind one port are not something this model has words for.
+
+### A whole network
+
+A pool may be written as a prefix: every host address of that network is handed out, except the network address, the broadcast address and the box's own address on the zone's ports. A LAN of 510 devices behind a port at `192.168.0.1/23`:
+
+```
+$ einheit-f set address lan0 192.168.0.1/23
+$ einheit-f set dhcp lan 192.168.0.0/23
+$ einheit-f show dhcp lan
+ DHCP         │ lan
+ answers on   │ lan0
+ subnet       │ 192.168.0.0/23
+ ranges       │ 192.168.0.0/23
+ hands out    │ 192.168.0.2-192.168.1.254
+ ...
+```
+
+`system.yaml` keeps `range: 192.168.0.0/23` as written, and the generated dnsmasq file has the addresses: `dhcp-range=set:zone_lan,192.168.0.2,192.168.1.254,255.255.254.0,43200`. A box whose address is in the middle of the network splits the pool in two around it. A prefix and a pair mix on one line (`192.168.0.0/24,192.168.2.100-192.168.2.150`), and the rules for pairs hold for a prefix too: it must lie inside the zone's own subnet (a `/23` on a port that is a `/24` is refused, naming both) and must not overlap another pool.
+
+What is refused, in the words the CLI and the console both use:
+
+| You write | You are told |
+|---|---|
+| `192.168.0.4/31`, `192.168.0.7/32` | `192.168.0.4/31 is too small to hand addresses out of: a prefix needs to be /30 or wider` |
+| `192.168.0.5/23` | `192.168.0.5/23 has host bits set: the network is 192.168.0.0/23` |
+| `192.168.0.0/23` on a port at `192.168.0.1/24` | `dhcp range 192.168.0.0/23 is outside zone 'lan' subnet 192.168.0.0/24` |
+| `192.168.0.0/24,192.168.0.100-192.168.0.150` | `dhcp ranges on zone 'lan' overlap: 192.168.0.0/24 and 192.168.0.100-192.168.0.150` |
 
 ### Options by number
 

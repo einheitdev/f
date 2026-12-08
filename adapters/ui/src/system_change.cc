@@ -233,7 +233,7 @@ auto EditDhcpServer(const json& op, SystemEdit out)
   if (ranges.empty()) {
     return std::unexpected(std::string(
         "a DHCP server needs a range to hand addresses out of, like "
-        "10.9.0.100-10.9.0.200"));
+        "10.9.0.100-10.9.0.200 or 10.9.0.0/24"));
   }
   const auto lease = Str(op, "lease");
   const auto was = sc::ParseSystemConfigString(out.document);
@@ -252,7 +252,7 @@ auto EditDhcpServer(const json& op, SystemEdit out)
   };
 
   std::vector<std::string> have;
-  for (const auto& r : now.Ranges()) have.push_back(r.start + "-" + r.end);
+  for (const auto& r : now.Ranges()) have.push_back(r.Written());
   const bool lease_differs =
       !lease.empty() && (old == nullptr ||
                          sc::ParseSeconds(lease) != now.lease_seconds);

@@ -2731,9 +2731,12 @@ TEST(TypedFields, TheDhcpSheetsSayWhatTheirFieldsTake) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
   for (const char* want :
+       // No data-w-msg: einheit-ui's own sentences are this box's,
+       // and there are three of them (not a pool, too small, host
+       // bits), which one sentence would flatten.
        {"name=\"ranges\" data-w=\"ip4-range\" data-w-list=\"comma\" "
-        "data-w-msg=\"'{}' is not a pair of IPv4 addresses, "
-        "&lt;first&gt;-&lt;last&gt;\"",
+        "placeholder=\"10.9.0.100-10.9.0.200 or 10.9.0.0/24\"",
+        "first-last or a prefix, comma-separated",
         "name=\"lease\" data-w=\"duration\" data-w-msg=\"'{}' is not a "
         "lease time: 600s, 30m, 12h or 2d\"",
         "name=\"gateway\" data-w=\"ipv4\"",

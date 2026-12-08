@@ -203,7 +203,7 @@ A server's row says what a client is handed, with the defaults filled in and nam
 
 | Change | In the sheet | The same from the CLI |
 |---|---|---|
-| A server for a zone, or other settings for one | **Add server**, or **Change** on its row: ranges (several separated by commas), lease time, any device or reserved devices only, gateway, DNS servers, NTP servers, domain, search list, and further options by number | `set dhcp`, `set dhcp gateway`, `dns`, `ntp`, `domain`, `search`, `static-only`, `option` |
+| A server for a zone, or other settings for one | **Add server**, or **Change** on its row: ranges (first-last or a prefix, several separated by commas; the row's *Hands out* says the addresses a prefix stands for), lease time, any device or reserved devices only, gateway, DNS servers, NTP servers, domain, search list, and further options by number | `set dhcp`, `set dhcp gateway`, `dns`, `ntp`, `domain`, `search`, `static-only`, `option` |
 | No server on a zone any more | **Remove server** in its sheet; it asks first and says its reservations go with it | `no dhcp <zone>` |
 | An address kept for a device | **Add reservation**, the pencil on a row, or **make static** on a lease on Traffic › Leases, which opens this page's sheet with the lease's MAC, address and name | `set reservation <mac> <address> [<hostname>]` |
 | A reservation removed | the bin on its row; it asks first | `no reservation <mac>` |
@@ -383,7 +383,7 @@ A field that takes an address, a prefix, a port, a number or a name says so in i
 | NTP | Upstreams | host names or addresses | `host`, a list |
 | Logging | Host, Port | a host name or an address; a port | `host`; `port` |
 | Routes | Destination, Next hop, Metric | a prefix; an address; a number | `cidr`; `ip`; `int` |
-| DHCP | Ranges | first-last pairs of IPv4 addresses | `ip4-range`, a list |
+| DHCP | Ranges | first-last pairs of IPv4 addresses, or prefixes (a /30 or wider, host bits clear) | `ip4-range`, a list |
 | DHCP | Lease time | 600s, 30m, 12h, 2d | `duration` |
 | DHCP | Gateway; DNS servers, NTP servers | an IPv4 address; several | `ipv4`; `ipv4`, a list |
 | DHCP | Domain; Search domains | a domain name; several | `hostname`; `hostname`, a list |

@@ -186,7 +186,7 @@ auto ShowModel(const SystemConfig& cfg) -> void {
     std::string ranges;
     for (const auto& r : d.Ranges()) {
       if (!ranges.empty()) ranges += ",";
-      ranges += r.start + "-" + r.end;
+      ranges += r.Written();
     }
     std::cout << std::format(
         "  dhcp   zone={:<10} range={} lease={}s{} -> {}\n",

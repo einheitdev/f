@@ -76,6 +76,7 @@ auto Topics() -> const std::map<std::string, Topic>& {
       {"set dhcp",
        {kSystem, 3, "Serve DHCP on a zone",
         {"set dhcp lan 10.9.0.100-10.9.0.200 12h",
+         "set dhcp lan 192.168.0.0/23",
          "set dhcp domain lan lab.example",
          "set dhcp option lan 66 10.9.0.5", "show dhcp"}}},
 

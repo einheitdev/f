@@ -88,12 +88,101 @@ auto SystemConfig::FindDhcp(const std::string& zone) const
   return nullptr;
 }
 
+auto DhcpRange::Written() const -> std::string {
+  return prefix.empty() ? start + "-" + end : prefix;
+}
+
+auto ParseDhcpRange(const std::string& text)
+    -> std::expected<DhcpRange, std::string> {
+  const auto first = text.find_first_not_of(" \t");
+  const auto last = text.find_last_not_of(" \t");
+  const auto t = first == std::string::npos
+                     ? std::string()
+                     : text.substr(first, last - first + 1);
+  const auto refused = std::format(
+      "{} is not a range of two IPv4 addresses or a prefix, like "
+      "192.0.2.100-192.0.2.200 or 192.0.2.0/24",
+      t);
+  if (t.find('/') != std::string::npos) {
+    auto p = ParseCidr4(t);
+    if (!p) return std::unexpected(refused);
+    // Without a network and a broadcast address a /31 leaves two
+    // addresses and a /32 one, and the box needs one of them: no pool.
+    if (p->bits > 30) {
+      return std::unexpected(std::format(
+          "{} is too small to hand addresses out of: a prefix needs "
+          "to be /30 or wider",
+          t));
+    }
+    if (p->addr != p->Network()) {
+      return std::unexpected(std::format(
+          "{} has host bits set: the network is {}/{}", t,
+          FormatIpv4(p->Network()), p->bits));
+    }
+    return DhcpRange{FormatIpv4(p->Network() + 1),
+                     FormatIpv4(p->Broadcast() - 1),
+                     std::format("{}/{}", FormatIpv4(p->Network()),
+                                 p->bits)};
+  }
+  const auto dash = t.find('-');
+  if (dash == std::string::npos) return std::unexpected(refused);
+  DhcpRange r{t.substr(0, dash), t.substr(dash + 1), ""};
+  if (!ParseIpv4(r.start) || !ParseIpv4(r.end)) {
+    return std::unexpected(refused);
+  }
+  return r;
+}
+
+auto ExpandDhcpPools(const std::vector<DhcpRange>& ranges,
+                     const std::vector<std::uint32_t>& own)
+    -> std::vector<DhcpRange> {
+  std::vector<DhcpRange> out;
+  for (const auto& r : ranges) {
+    const auto lo = ParseIpv4(r.start);
+    const auto hi = ParseIpv4(r.end);
+    if (r.prefix.empty() || !lo || !hi) {
+      out.push_back(r);
+      continue;
+    }
+    std::vector<std::uint32_t> holes;
+    for (auto a : own) {
+      if (a >= *lo && a <= *hi) holes.push_back(a);
+    }
+    std::sort(holes.begin(), holes.end());
+    holes.erase(std::unique(holes.begin(), holes.end()), holes.end());
+    // 64 bits: the address after 255.255.255.254 must not wrap to 0.
+    std::uint64_t from = *lo;
+    for (auto h : holes) {
+      if (from < h) {
+        out.push_back({FormatIpv4(static_cast<std::uint32_t>(from)),
+                       FormatIpv4(h - 1), ""});
+      }
+      from = std::uint64_t{h} + 1;
+    }
+    if (from <= *hi) {
+      out.push_back({FormatIpv4(static_cast<std::uint32_t>(from)),
+                     FormatIpv4(*hi), ""});
+    }
+  }
+  return out;
+}
+
 auto DhcpServer::Ranges() const -> std::vector<DhcpRange> {
   std::vector<DhcpRange> out;
   if (!range_start.empty() || !range_end.empty()) {
-    out.push_back({range_start, range_end});
+    out.push_back({range_start, range_end, range_prefix});
   }
   out.insert(out.end(), more_ranges.begin(), more_ranges.end());
+  return out;
+}
+
+auto SystemConfig::OwnAddressesInZone(const std::string& zone) const
+    -> std::vector<std::uint32_t> {
+  std::vector<std::uint32_t> out;
+  for (const auto* i : InterfacesInZone(zone)) {
+    if (i->mode != AddressMode::kStatic) continue;
+    if (auto p = ParseCidr4(i->address)) out.push_back(p->addr);
+  }
   return out;
 }
 
@@ -112,6 +201,7 @@ auto SystemConfig::Handout(const DhcpServer& d) const -> DhcpHandout {
     break;
   }
   if (!out.served) return out;
+  out.pools = ExpandDhcpPools(d.Ranges(), OwnAddressesInZone(zone));
   out.gateway_is_box = d.gateway.empty();
   out.gateway = d.gateway.empty() ? out.address : d.gateway;
   if (!d.dns_servers.empty()) {
