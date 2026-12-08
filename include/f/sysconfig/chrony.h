@@ -175,8 +175,9 @@ struct TimeSource {
   std::string rtc_dir = "/sys/class/rtc";
   /// Seconds since boot.
   std::string uptime_path = "/proc/uptime";
-  /// Command that reports the reference; empty to skip.
-  std::string chronyc_cmd = "chronyc -n tracking";
+  /// Command that reports the reference, an argument vector (run.h);
+  /// empty to skip.
+  std::vector<std::string> chronyc_cmd = {"chronyc", "-n", "tracking"};
   /// When non-zero, used instead of the real wall clock.
   std::int64_t fake_wall_seconds = 0;
   /// When non-zero, used instead of a real adjtimex() call: 1 means

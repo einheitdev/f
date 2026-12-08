@@ -310,8 +310,8 @@ TEST(StorageReportTest, TheBundleCountAndOverageAreReported) {
   src.retention.keep = 4;
   // No journal on a build machine, and the report must survive that
   // by saying so rather than by reporting zero.
-  src.journal_usage_cmd = "";
-  src.suppressed_cmd = "";
+  src.journal_usage_cmd = {};
+  src.suppressed_cmd = {};
 
   auto r = QueryStorage(src);
   EXPECT_EQ(r.availability, StorageAvailability::kObserved);
@@ -327,8 +327,8 @@ TEST(StorageReportTest, TheBundleCountAndOverageAreReported) {
 TEST(StorageReportTest, AnUnreadableBundleDirSaysSo) {
   StorageSource src;
   src.retention.compiled_dir = "/nonexistent/f/compiled";
-  src.journal_usage_cmd = "";
-  src.suppressed_cmd = "";
+  src.journal_usage_cmd = {};
+  src.suppressed_cmd = {};
   auto r = QueryStorage(src);
   EXPECT_EQ(r.availability, StorageAvailability::kUnreadable);
   EXPECT_NE(r.detail.find("does not exist"), std::string::npos);
@@ -347,8 +347,8 @@ TEST(StorageReportTest, NoSuppressionRecordsIsACleanRead) {
   MakeBundle(dir, "202608140001", 10);
   StorageSource src;
   src.retention.compiled_dir = dir.Path();
-  src.journal_usage_cmd = "";
-  src.suppressed_cmd = "false";
+  src.journal_usage_cmd = {};
+  src.suppressed_cmd = {"false"};
   auto r = QueryStorage(src);
   EXPECT_TRUE(r.suppression_read);
   EXPECT_EQ(r.suppressed_messages, 0u);
@@ -360,9 +360,9 @@ TEST(StorageReportTest, SuppressionLinesAreCounted) {
   MakeBundle(dir, "202608140001", 10);
   StorageSource src;
   src.retention.compiled_dir = dir.Path();
-  src.journal_usage_cmd = "";
-  src.suppressed_cmd =
-      "printf 'Suppressed 41 messages\\nSuppressed 9 messages\\n'";
+  src.journal_usage_cmd = {};
+  src.suppressed_cmd = {"printf",
+                        "Suppressed 41 messages\\nSuppressed 9 messages\\n"};
   auto r = QueryStorage(src);
   EXPECT_TRUE(r.suppression_read);
   EXPECT_EQ(r.suppression_bursts, 2u);
@@ -376,10 +376,10 @@ TEST(StorageReportTest, JournalUsageIsParsedWithItsUnit) {
   MakeBundle(dir, "202608140001", 10);
   StorageSource src;
   src.retention.compiled_dir = dir.Path();
-  src.suppressed_cmd = "";
-  src.journal_usage_cmd =
-      "echo 'Archived and active journals take up 96.0M in the file "
-      "system.'";
+  src.suppressed_cmd = {};
+  src.journal_usage_cmd = {
+      "echo",
+      "Archived and active journals take up 96.0M in the file system."};
   auto r = QueryStorage(src);
   EXPECT_TRUE(r.journal_read);
   EXPECT_EQ(r.journal_bytes, 96ULL * 1024 * 1024);

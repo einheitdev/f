@@ -223,6 +223,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/parse.cc
   src/sysconfig/service_status.cc
   src/sysconfig/service_units.cc
+  src/sysconfig/run.cc
   src/sysconfig/sysctl.cc
   src/sysconfig/storage.cc
   src/sysconfig/validate.cc

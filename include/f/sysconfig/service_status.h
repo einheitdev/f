@@ -99,28 +99,32 @@ struct ServiceStatus {
 /// How to reach systemd. Injected so the query is testable without a
 /// running init.
 struct ServiceProbe {
-  /// Command that prints a unit's ActiveState, given the unit name.
-  std::string is_active_cmd = "systemctl is-active";
+  // Each command is an argument vector (run.h: no shell); `{}` in a
+  // word is the unit's name.
+  /// Command that prints a unit's ActiveState.
+  std::vector<std::string> is_active_cmd = {"systemctl", "is-active", "{}"};
   /// Command that prints how many times the unit has been restarted.
   /// A non-zero count turns `activating` from progress into flapping.
-  std::string restarts_cmd =
-      "systemctl show {} -p NRestarts --value";
+  std::vector<std::string> restarts_cmd = {
+      "systemctl", "show", "{}", "-p", "NRestarts", "--value"};
   /// Command that prints the unit's last Result. systemd sets this to
   /// `exit-code` on the first failed start, before NRestarts has
   /// incremented, so it catches a flap one restart earlier.
-  std::string result_cmd = "systemctl show {} -p Result --value";
+  std::vector<std::string> result_cmd = {
+      "systemctl", "show", "{}", "-p", "Result", "--value"};
   /// Command that prints whether the unit file exists at all.
   /// `not-found` here outranks every other signal: systemd keeps
   /// reporting a deleted unit's last ActiveState, so ActiveState alone
   /// says "failed" for a unit that was never installed.
-  std::string load_state_cmd =
-      "systemctl show {} -p LoadState --value";
+  std::vector<std::string> load_state_cmd = {
+      "systemctl", "show", "{}", "-p", "LoadState", "--value"};
   /// Command that prints recent log lines for a unit.
-  std::string log_cmd =
-      "journalctl -u {} -n 5 --no-pager -o cat";
+  std::vector<std::string> log_cmd = {
+      "journalctl", "-u", "{}", "-n", "5", "--no-pager", "-o", "cat"};
   /// Command that prints the unit's main PID. Everything about where
   /// the daemon is actually listening hangs off this one number.
-  std::string main_pid_cmd = "systemctl show {} -p MainPID --value";
+  std::vector<std::string> main_pid_cmd = {
+      "systemctl", "show", "{}", "-p", "MainPID", "--value"};
   /// Where the socket observation reads from. Injected together with
   /// the port table so the whole "green while broken" case can be
   /// reproduced from a fixture.

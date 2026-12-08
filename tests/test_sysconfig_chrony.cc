@@ -280,7 +280,7 @@ TEST(TimeStatusTest, TheEpochIsDetectedFromTheWallClock) {
   TimeSource src;
   src.rtc_dir = dir.Mkdir("rtc");
   src.uptime_path = dir.Write("uptime", "12.34 40.00\n");
-  src.chronyc_cmd = "";
+  src.chronyc_cmd = {};
   src.fake_wall_seconds = 30;
   src.fake_trust = 2;
 
@@ -297,7 +297,7 @@ TEST(TimeStatusTest, AnRtcIsFoundAndNamed) {
   TimeSource src;
   src.rtc_dir = dir.File("rtc");
   src.uptime_path = dir.Write("uptime", "900.00 3600.00\n");
-  src.chronyc_cmd = "";
+  src.chronyc_cmd = {};
   src.fake_wall_seconds = 1755000000;
   src.fake_trust = 1;
 
@@ -328,7 +328,7 @@ TEST(TimeStatusTest, NoUpstreamIsItsOwnState) {
   TimeSource src;
   src.rtc_dir = dir.Mkdir("rtc");
   src.uptime_path = dir.Write("uptime", "60.0 60.0\n");
-  src.chronyc_cmd = "";
+  src.chronyc_cmd = {};
   src.fake_wall_seconds = 1755000000;
   src.fake_trust = 2;
 
@@ -411,11 +411,11 @@ TEST(ChronyApplyTest, AMissingDaemonIsNamed) {
 // because chronyd never started must say chronyd never started.
 TEST(ChronyServiceTest, TheTimeServiceIsReportedLikeAnyOther) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo inactive #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo not-found #";
-  probe.log_cmd = "echo '' #";
+  probe.is_active_cmd = {"echo", "inactive"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "not-found"};
+  probe.log_cmd = {"echo", ""};
 
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   const ServiceStatus* chrony = nullptr;
@@ -435,11 +435,11 @@ TEST(ChronyServiceTest, TheTimeServiceIsReportedLikeAnyOther) {
 // absence must not read as a fault.
 TEST(ChronyServiceTest, NoNtpMeansNotConfiguredNotFailed) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo inactive #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo not-found #";
-  probe.log_cmd = "echo '' #";
+  probe.is_active_cmd = {"echo", "inactive"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "not-found"};
+  probe.log_cmd = {"echo", ""};
 
   auto out = QueryServices(MustParse(R"YAML(
 zones:

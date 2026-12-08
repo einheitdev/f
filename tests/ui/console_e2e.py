@@ -4567,7 +4567,7 @@ PREF_DEFAULTS = {
     "time_zone": "browser", "start": "/", "editor_theme": "console",
     "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
     "editor_tab": "2", "num_style": "grouped", "num_group": "browser",
-    "num_bytes": "binary",
+    "num_bytes": "binary", "terminal_height": "320", "terminal_open": "off",
 }
 
 # The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
