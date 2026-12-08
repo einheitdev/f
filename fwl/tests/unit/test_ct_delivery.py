@@ -66,11 +66,13 @@ class TestTheObjects:
     c = _object("xdp")
     assert "ct_pend" not in c
     assert "0x08" not in c
-    assert ".packets = 1, .state = 1,\n" in c
+    # `tracked`, and what the GC chooses the idle timeout by.
+    assert (".packets = 1, .state = 1 | (ct_k_proto == IPPROTO_TCP ? 0x80 "
+            ": ct_k_proto == IPPROTO_UDP ? 0x40 : 0),\n") in c
 
   def test_a_tc_ingress_entry_is_undelivered(self):
     c = _object("tc_ingress")
-    assert ".state = 1 | 0x08," in c
+    assert ".state = 1 | 0x08 | (ct_k_proto == IPPROTO_TCP ? 0x80 " in c
     assert "ct_pend" not in c
 
   def test_a_tc_egress_block_delivers(self):

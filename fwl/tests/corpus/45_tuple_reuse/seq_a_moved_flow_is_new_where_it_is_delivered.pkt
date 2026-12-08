@@ -59,8 +59,8 @@ sequence:
         src_port: 61392
       service_stats: {moved: 1}
       conntrack:
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked, undelivered] }
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 8080, state: [tracked, undelivered] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked, undelivered, opening] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 8080, state: [tracked, undelivered, opening] }
   - name: "the backend's @tc_egress admits it as new and delivers it"
     hook: tc_egress
     builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=61392, dst_port=8080, syn=true)
@@ -70,4 +70,4 @@ sequence:
         src_port: 61392
       service_stats: {}
       conntrack:
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 61392, dst_port: 8080, state: [tracked, opening] }

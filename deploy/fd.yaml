@@ -39,12 +39,44 @@ log_level: info
 #
 # control_group: f-admin
 
-# How long an idle flow stays tracked and how often expired ones are
-# swept. Both are also settable at runtime with `set conntrack`,
-# which writes back here — the moment they matter is a table filling
-# up on a live box, not the next reboot.
+# How long an idle flow stays tracked, by what kind of flow it is,
+# and how often expired ones are swept. Each is also settable at
+# runtime with `set conntrack <kind> <seconds>`, which writes back
+# here: the moment they matter is a table filling up on a live box,
+# not the next reboot. `einheit-f show conntrack settings` lists what
+# is in force.
+#
+#   tcp_established  past its handshake, neither end closed. A day, so
+#                    a quiet SSH or database session through the box
+#                    stays open (RFC 5382 asks a NAT for at least
+#                    2 h 4 min).
+#   tcp_opening      a SYN its sender has not followed up: nobody
+#                    answered yet, or nobody is there.
+#   tcp_closing      one end sent a FIN.
+#   tcp_closed       a FIN from each end, or a RST. Short, and not
+#                    zero: the last ACK of a clean close comes after.
+#   udp              seen one way: a query nobody answered.
+#   udp_stream       seen both ways, and every translated UDP flow
+#                    (RFC 4787 recommends five minutes for a NAT).
+#   icmp             an echo and its replies.
+#   other            every other protocol.
+#
+# Above 60% full the sweep shortens every timeout, down to a third
+# when the table is full, and says so in the log and in `show
+# conntrack settings`.
+#
+# A file from before 0.18 has one key, `timeout: 300s`, for every kind
+# of flow. That shipped value is no longer read; a `timeout:` somebody
+# changed still applies to every kind that has no key of its own.
 conntrack:
-  timeout: 300s
+  tcp_established: 86400s
+  tcp_opening: 60s
+  tcp_closing: 300s
+  tcp_closed: 10s
+  udp: 60s
+  udp_stream: 300s
+  icmp: 30s
+  other: 600s
   gc_interval: 30s
 
 # File watcher — recompiles and hot-reloads on source changes.

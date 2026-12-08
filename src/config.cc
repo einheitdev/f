@@ -212,8 +212,27 @@ auto ParseConfigString(std::string_view yaml)
   // Conntrack section.
   if (auto c = doc["conntrack"]; c && c.IsMap()) {
     if (auto n = c["timeout"]; n) {
-      duration(n, "conntrack.timeout", 1, 86400,
+      duration(n, "conntrack.timeout", 1, kConnTimeoutMaxS,
                cfg.conntrack_timeout_s);
+      // The one timeout of every kind of flow, before 0.18. A file
+      // that still says the shipped 300 s says nothing: its box gets
+      // the per-kind defaults. A value somebody chose still applies
+      // to every kind, as it did, until a kind has a key of its own.
+      if (cfg.conntrack_timeout_s != kConnLegacyTcpS) {
+        for (const auto kind : kConnKinds) {
+          if (kind == ConnKind::kTcpClosed) continue;
+          cfg.conntrack_timeouts.Set(kind, cfg.conntrack_timeout_s);
+        }
+      }
+    }
+    for (const auto kind : kConnKinds) {
+      const std::string key = ConnKindName(kind);
+      if (auto n = c[key]; n) {
+        uint32_t seconds = cfg.conntrack_timeouts.Of(kind);
+        duration(n, ("conntrack." + key).c_str(), 1, kConnTimeoutMaxS,
+                 seconds);
+        cfg.conntrack_timeouts.Set(kind, seconds);
+      }
     }
     if (auto n = c["gc_interval"]; n) {
       duration(n, "conntrack.gc_interval", 1, 86400,

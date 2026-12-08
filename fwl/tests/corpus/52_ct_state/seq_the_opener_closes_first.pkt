@@ -10,7 +10,7 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40001, dst_port: 80, state: [tracked] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40001, dst_port: 80, state: [tracked, opening] }
   - name: "the client's FIN marks its own direction"
     builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40001, dst_port=80, fin=true, ack=true)
     expected:

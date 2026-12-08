@@ -563,8 +563,25 @@ The four states:
   | `0x08` | `undelivered` | a `@tc_ingress` block made the entry, until a `@tc_egress` block delivers the flow |
   | `0x10` | `fin_forward` | a TCP FIN from the side that opened the flow hits the entry's own key |
   | `0x20` | `fin_reverse` | a TCP FIN from the other side hits its reverse key |
+  | `0x40` | `unreplied` | a rule's admission makes a UDP entry; cleared by the first hit on its reverse key |
+  | `0x80` | `opening` | a TCP SYN makes the entry (an admission, or the XDP NAT's anchor); cleared by the first segment without SYN that hits its own key |
 
-  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block). The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. `fd`'s GC gives an entry with both FIN bits or `reset` its `closed_timeout_s` (10 s) and every other entry `timeout_s` (a half-closed connection keeps the idle timeout, since its open half may stay quiet as long as any open connection), and `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
+  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block), with `0x80` beside it when a TCP SYN made it and `0x40` when a rule admitted a UDP packet. The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. The XDP NAT (`masquerade`, `snat`, `dnat`) marks its own anchor, which is keyed on the translated tuple and so is hit by no rule's probe on the way out: `opening` from a SYN until the opener's next segment, the opener's FIN, a RST. An entry the tc NAT or the egress tracker makes carries `tracked` alone.
+
+  **Idle timeouts.** `fd`'s GC gives each entry the idle timeout of its kind (`ConnKindOf` in `include/f/conntrack_mgr.h`; the keys of `conntrack:` in `fd.yaml` and the fields of `set conntrack`):
+
+  | Kind | An entry that is | Default |
+  |------|------------------|---------|
+  | `tcp_closed` | TCP with both FIN bits, or `reset` | 10 s |
+  | `tcp_opening` | TCP and `opening` | 60 s |
+  | `tcp_closing` | TCP with one FIN bit | 300 s |
+  | `tcp_established` | any other TCP entry | 86400 s |
+  | `udp` | UDP and `unreplied` | 60 s |
+  | `udp_stream` | any other UDP entry | 300 s |
+  | `icmp` | ICMP or ICMPv6 | 30 s |
+  | `other` | any other protocol | 600 s |
+
+  `opening` ends on the opener's segment and not on the other side's answer, because the opener sends a segment without SYN only once its SYN was answered: a SYN to a port nobody answers, a scan, and a flood from addresses nobody is at all stay `opening`, whatever the destination sends back. The datapath checks no sequence numbers, so a sender that forges both a SYN and a later ACK from one address makes an entry read established; the destination's RST for the forged ACK then marks it `reset`. Both marks are set when the entry is made and cleared later, so an entry without them (one a datapath before 0.18 made, in a pinned map that outlived the upgrade) reads as the longer-lived kind, established or a stream: never reaped sooner than it would have been. A translated UDP flow is a stream from its first packet (its anchor is written where no reply is seen), and so is a UDP flow this box originates. A bundle says that its datapath writes the marks (`"ct_marks": 1` in `manifest.json`); for one that does not, `fd` holds `tcp_established` to 300 s, the one timeout every flow had through 0.17, because that datapath cannot tell an established flow from a SYN nobody answered and every SYN let through would hold a slot for a day. A half-closed connection gets `tcp_closing`, as long as every flow got before, since its open half may stay quiet. Above 60% of the table's capacity the GC applies a falling share of every timeout (a third when the table is full; `ConnPressureScale`), because a table at its cap refuses new flows, and a flow that is not tracked is one whose replies a stateful policy drops. `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart, and beside it its kind, how long it has been idle and the timeout that applies to it now. Corpus `fwl/tests/corpus/56_ct_kinds`; `fwl/tests/unit/test_ct_kinds.py` plants each defect in each oracle. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
 - **IPv6: in a program that parses it.** A program whose block has the
   IPv6 parse path (it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
   address or prefix, an ICMPv6 field or `icmp6`) tracks IPv6 flows
@@ -3461,7 +3478,8 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
   IPv6 NAT, and the egress tracker of § 6.9 tracks IPv4 only.
 - **Conntrack on fragments** in an `@xdp` block: no special handling; only the first fragment carries the L4 header that the 5-tuple needs. A tc block reads a later fragment with its first fragment's ports when its rules admitted that one (§ IP fragments, "The rules").
 - **Configurable UDP/TCP conntrack timeouts in the language**: timeouts
-  live in the daemon (`fd.yaml`) and its GC, not the `.fw` surface.
+  live in the daemon (`fd.yaml`, one per kind of flow: § Conntrack,
+  "Idle timeouts") and its GC, not the `.fw` surface.
 - **ICMP-error translation for IPv6 / ICMPv6**: RFC 5508 covers IPv4
   only here, as all of v0.4's NAT and conntrack do.
 - **Rewriting the embedded transport checksum.** An ICMP error carries

@@ -1,0 +1,36 @@
+name: "a SYN its sender never follows up stays opening, whatever comes back"
+# What fd's GC gives the short `tcp_opening` timeout: a SYN to a port
+# nobody answers, a scan, a flood from addresses nobody is at. A
+# retransmitted SYN and the other side's SYN-ACK are not the opener
+# going on, so neither ends it.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 22
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: "the SYN opens the flow: opening"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41000, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41000, dst_port: 22, state: [tracked, opening] }
+  - name: "the SYN again: still opening"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41000, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41000, dst_port: 22, state: [tracked, opening] }
+  - name: "the SYN-ACK is the other side's: still opening"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=22, dst_port=41000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41000, dst_port: 22, state: [tracked, opening] }
+  - name: "and so is its data"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=22, dst_port=41000, ack=true, psh=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41000, dst_port: 22, state: [tracked, opening] }

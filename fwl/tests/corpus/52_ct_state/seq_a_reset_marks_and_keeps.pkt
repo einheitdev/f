@@ -13,13 +13,13 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, opening] }
   - name: "the server's RST: reset, nothing else"
     builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=443, dst_port=40002, rst=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, reset] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40002, dst_port: 443, state: [tracked, reset, opening] }
   - name: "the client's next segment is still established"
     builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40002, dst_port=443, ack=true)
     expected:

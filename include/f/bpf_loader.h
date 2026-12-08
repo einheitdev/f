@@ -411,6 +411,11 @@ struct ZoneBundleHandles {
   /// on the wire. Recompiling the policy is the fix; nothing here can
   /// be.
   bool legacy_nat_cfg = false;
+  /// The manifest's `ct_marks`: this bundle's datapath marks a
+  /// conntrack entry `opening` and `unreplied` (f/conntrack_mgr.h),
+  /// which is what lets the GC give an established TCP flow its long
+  /// idle timeout. False for a bundle compiled before 0.18.
+  bool ct_marks = false;
   /// The loaded bpf_object per zone; owned by this bundle and closed
   /// by CloseZoneBundle once the bundle is replaced or shut down.
   std::vector<::bpf_object*> objs;

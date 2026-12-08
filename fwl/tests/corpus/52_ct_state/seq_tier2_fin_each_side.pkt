@@ -13,13 +13,13 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked, opening] }
   - name: "the server's FIN"
     builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=40003, fin=true, ack=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked, fin_reverse] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40003, dst_port: 80, state: [tracked, fin_reverse, opening] }
   - name: "the client's FIN"
     builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40003, dst_port=80, fin=true, ack=true)
     expected:

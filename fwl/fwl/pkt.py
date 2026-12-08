@@ -1663,6 +1663,8 @@ CT_STATE_BITS = {
   "undelivered": 0x08,
   "fin_forward": 0x10,
   "fin_reverse": 0x20,
+  "unreplied": 0x40,
+  "opening": 0x80,
 }
 # An IPv4 seed's proto is one of these three; an IPv6 one's (the
 # `conntrack6` map) one of the next.

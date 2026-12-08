@@ -7872,6 +7872,33 @@ static __always_inline int fwl_nat_claim(
   return -1;
 }
 
+// The `state` byte of a NAT anchor, which no rule's conntrack probe
+// may ever see a forward packet of (a zone that only translates and
+// redirects reads no state). A TCP anchor a SYN makes is `opening`
+// (0x80) until the opener sends a segment without SYN, which it does
+// only once the other side has answered; its FIN (0x10) and a RST
+// (0x04) are marked as a probe marks them. Without these an anchor
+// read `established` from its SYN, and a connection closed from both
+// ends read half closed for the whole idle timeout.
+static __always_inline __u8 fwl_ct_anchor_marks(__u8 state, __u8 proto,
+                                                __u8 tcp_fl) {
+  if (proto != IPPROTO_TCP) return state;
+  if (!(tcp_fl & 0x02)) state &= ~0x80;
+  if (tcp_fl & 0x01) state |= 0x10;
+  if (tcp_fl & 0x04) state |= 0x04;
+  return state;
+}
+
+// A new anchor: `opening` when a SYN makes it, and the packet's own
+// FIN or RST marked on it at once. The last matters for a segment of
+// a connection nobody tracks any more (its entry timed out, or was
+// flushed): a stray FIN must not make an entry that reads established
+// and holds its slot, and its NAT mapping, for a day.
+static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
+  __u8 state = 1 | ((proto == IPPROTO_TCP && (tcp_fl & 0x02)) ? 0x80 : 0);
+  return fwl_ct_anchor_marks(state, proto, tcp_fl);
+}
+
 // SNAT/masquerade egress: rewrite source -> new_saddr, fix L3 + L4
 // checksums, install the reply mapping so return traffic de-NATs the
 // destination back to the original source.
@@ -7895,10 +7922,12 @@ static __always_inline int fwl_snat_egress(
   __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, dport = 0;
   int has_ports = 0;
+  __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
     struct tcphdr *t = (void *)((__u8 *)data + l4_off);
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; dport = t->dest; has_ports = 1;
+    tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
     struct udphdr *u = (void *)((__u8 *)data + l4_off);
     if ((void *)(u + 1) > data_end) return 0;
@@ -7937,9 +7966,13 @@ static __always_inline int fwl_snat_egress(
   if (_ct_ev) {
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
+    // Every packet here is the opener's, on the anchor's own key, so
+    // this is where its marks are made (fwl_ct_anchor_marks).
+    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
-      .last_seen_ns = now, .packets = 1, .state = 1,
+      .last_seen_ns = now, .packets = 1,
+      .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
@@ -7992,10 +8025,12 @@ static __always_inline int fwl_dnat_ingress(
   void *data_end = (void *)(long)ctx->data_end;
   __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, old_dport = 0;
+  __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
     struct tcphdr *t = (void *)((__u8 *)data + l4_off);
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; old_dport = t->dest;
+    tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
     struct udphdr *u = (void *)((__u8 *)data + l4_off);
     if ((void *)(u + 1) > data_end) return 0;
@@ -8031,9 +8066,13 @@ static __always_inline int fwl_dnat_ingress(
   if (_ct_ev) {
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
+    // Every packet here is the opener's, on the anchor's own key, so
+    // this is where its marks are made (fwl_ct_anchor_marks).
+    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
-      .last_seen_ns = now, .packets = 1, .state = 1,
+      .last_seen_ns = now, .packets = 1,
+      .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
@@ -9402,6 +9441,15 @@ def _emit_parse_prelude(
           ct_state = 1;
           _ct_v->last_seen_ns = bpf_ktime_get_ns();
           _ct_v->packets += 1;
+          // What the idle timeout is chosen by (fd's GC): a reply ends
+          // `unreplied` (0x40, a UDP flow seen one way), and a segment
+          // without SYN from the side that opened a TCP flow ends
+          // `opening` (0x80) -- it sends one only once the other side
+          // has answered its SYN.
+          if (_ct_rev)
+            _ct_v->state &= ~0x40;
+          else if (proto == IPPROTO_TCP && !tcp_syn)
+            _ct_v->state &= ~0x80;
           // Teardown. `ct_state` is set to ESTABLISHED first and on
           // purpose: a RST and a FIN belong to the conversation they
           // end, so a rule admitting established traffic must admit
@@ -9576,6 +9624,11 @@ def _emit_ct6_block(delivers: bool = False) -> str:
           ct_state = 1;
           _ct6_v->last_seen_ns = bpf_ktime_get_ns();
           _ct6_v->packets += 1;
+          // `unreplied` and `opening`, as for IPv4.
+          if (_ct6_rev)
+            _ct6_v->state &= ~0x40;
+          else if (proto == IPPROTO_TCP && !tcp_syn)
+            _ct6_v->state &= ~0x80;
           // Teardown marks, as for IPv4 (see the IPv4 branch).
           if (proto == IPPROTO_TCP) {
             if (tcp_fin)
@@ -10334,6 +10387,19 @@ CT_UNDELIVERED = 0x08
 # a closed connection, which fd's GC reaps after `closed_timeout_s`.
 CT_FIN_FORWARD = 0x10
 CT_FIN_REVERSE = 0x20
+# What fd's GC chooses an entry's idle timeout by, each set when the
+# entry is made and cleared by the packet that ends it, so that an
+# entry of a datapath older than the bits (which has neither) reads as
+# the longer-lived kind, never the shorter.
+#
+# `unreplied`: a UDP flow a rule admitted that nothing has answered.
+# Cleared by a hit on the entry's reverse key.
+CT_UNREPLIED = 0x40
+# `opening`: a TCP flow whose SYN was seen and nothing more from the
+# side that sent it. Cleared by a segment without SYN on the entry's
+# own key: the opener sends one only once its SYN was answered, so a
+# flood of SYNs from addresses nobody is at never clears it.
+CT_OPENING = 0x80
 
 # A @tc_egress block's forward probe: an undelivered entry is a miss
 # here, remembered in `ct_pend` for the admission that delivers it. Its
@@ -10377,6 +10443,11 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False,
   state = f"{CT_TRACKED}"
   if hook == ast.HOOK_TC_INGRESS:
     state = f"{CT_TRACKED} | 0x{CT_UNDELIVERED:02x}"
+  # What fd's GC chooses the idle timeout by. A new TCP flow is always
+  # a SYN here (without one the probe read `invalid`, not `new`), so it
+  # is `opening`; a new UDP flow has been seen one way, `unreplied`.
+  state += (f" | (ct_k_proto == IPPROTO_TCP ? 0x{CT_OPENING:02x} : "
+            f"ct_k_proto == IPPROTO_UDP ? 0x{CT_UNREPLIED:02x} : 0)")
 
   def make(table, key, value):
     insert = (f"bpf_map_update_elem("
@@ -13328,7 +13399,13 @@ int fwl_egress_ct(struct __sk_buff *skb) {
   };
   __u64 now = bpf_ktime_get_ns();
   struct fwl_conn_value *v = bpf_map_lookup_elem(&conntrack, &fwd);
-  if (!v) v = bpf_map_lookup_elem(&conntrack, &rev);
+  if (!v) {
+    v = bpf_map_lookup_elem(&conntrack, &rev);
+    // This box answering a flow a rule admitted is that flow's reply:
+    // it is no longer `unreplied` (0x40), as after a reverse hit in a
+    // rule's own probe.
+    if (v) v->state &= ~0x40;
+  }
   if (v) {
     // Refresh, never re-create. The GC ages on last_seen_ns, so an
     // entry whose traffic is mostly OUTBOUND (a long upload, a held DNS

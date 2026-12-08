@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-111 commands, and 26 of the shell's own.
+113 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -68,6 +68,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `clear configure lock [force]` | admin | policy-edit | immediate, not through the pipeline | Free configure mode without taking it, the verb for a session whose SSH connection dropped. |
+| `clear conntrack <what>...` | admin | - | immediate, not through the pipeline | Forget tracked flows now, without waiting for them to go idle. |
 
 ### commit
 
@@ -195,7 +196,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
 | `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
-| `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
+| `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow of one kind stays tracked, or how often the daemon sweeps expired ones (`gc-interval`). |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
 | `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
@@ -226,7 +227,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
 | `show config` | any | - | reads | The policy files as text. |
 | `show configure lock` | any | policy-edit | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
-| `show conntrack` | any | - | reads | Connection-tracking table entries |
+| `show conntrack` | any | - | reads | The tracked flows: each one's state, the kind its idle timeout is chosen by, how long it has been idle and the timeout that applies to it now. |
+| `show conntrack settings` | any | - | reads | The idle timeout of each kind of flow as the daemon applies it now, how often it sweeps, and how full the table is. |
 | `show counters [<counter>]` | any | - | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
 | `show device <device>` | any | dhcp | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
 | `show diff` | any | policy-edit | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
@@ -425,6 +427,29 @@ Three things about these are decisions rather than details.
 The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the compiler folds some of them away and the default action is not among them at all), so a position taken from a loaded row would delete a statement nobody was looking at.
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
+
+### Tracked flows and their idle timeouts
+
+A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps one entry per flow, and `fd` removes an entry that has been idle for longer than the timeout of its kind. `show conntrack settings` lists the kinds with what is set and what applies now; `show conntrack` lists the flows, each with its kind, how long it has been idle and its timeout.
+
+| Kind | A flow that is | Default |
+|---|---|---|
+| `tcp-established` | TCP past its handshake, neither end closed | 1 day |
+| `tcp-opening` | TCP, a SYN its sender has not followed up | 60 s |
+| `tcp-closing` | TCP, one end sent a FIN | 5 min |
+| `tcp-closed` | TCP, a FIN from each end or a RST | 10 s |
+| `udp` | UDP seen one way | 60 s |
+| `udp-stream` | UDP seen both ways, and every translated UDP flow | 5 min |
+| `icmp` | ICMP and ICMPv6 | 30 s |
+| `other` | every other protocol | 10 min |
+
+`set conntrack <kind> <seconds>` changes one, at once, and writes it to `fd.yaml` (`conntrack.<kind>`, with `_` for `-`). `set conntrack timeout <seconds>` sets every kind but `tcp-closed`: through 0.17 that was the one timeout there was, 300 s, and it ended every SSH and database session through the box that was quiet for five minutes. An `fd.yaml` that still says `timeout: 300s` gets the defaults above; a `timeout:` somebody changed still applies to every kind without a key of its own.
+
+**A day and not longer**, because the table is a fixed 65,536 flows of each address family. When it is full a new flow is not tracked and the answers to it are dropped by any rule that asks for `established`: connections that were open go on, new ones hang, and `show status` reads `65536 flows`. So the sweep gives ground before that: above 60% full it applies a falling share of every timeout, a third of it when the table is full (`show conntrack settings` shows the share under NOW, and `fd` logs when it starts and stops). What a full table then holds is what was most recently used.
+
+**What the kinds cannot tell.** A translated UDP flow counts as a stream from its first packet, and so does a UDP flow this box itself starts: both are recorded where no answer is seen. The datapath checks no TCP sequence numbers, so `tcp-opening` ends when the side that sent the SYN sends anything without one. A policy compiled before 0.18 does not mark `tcp-opening` at all, and until it is recompiled (`reload firewall`) `fd` holds `tcp-established` to the old 300 s, and both `show` commands say so.
+
+`clear conntrack flow <proto> <address[:port]> <address[:port]>` forgets one flow, named as `show conntrack` lists it and in either direction; `clear conntrack all` forgets every flow. The next packet of a forgotten TCP connection reads `invalid`, so under a stateful policy the connection is cut, yours to the box included. A translated flow's NAT mapping is freed by the next sweeps, as for any flow that ended.
 
 ### The policy candidate
 

@@ -90,7 +90,8 @@ auto EgressMgr::Report() -> void {
         "the conntrack table is at its cap. Their replies read NEW and "
         "this policy will drop them, so DNS forwarding, NTP and "
         "updates fail from here on with nothing else to show for it. "
-        "Raise conntrack capacity or lower conntrack.timeout_s.",
+        "`einheit-f show conntrack` says what holds the table; `set "
+        "conntrack <kind> <seconds>` shortens an idle timeout.",
         refused - reported_refusals);
     reported_refusals = refused;
   }

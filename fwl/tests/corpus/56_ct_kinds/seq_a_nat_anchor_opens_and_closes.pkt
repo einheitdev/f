@@ -1,0 +1,74 @@
+name: "a masqueraded flow's anchor: opening from its SYN, then the opener's marks"
+# A zone that only translates reads no conntrack state, so no probe
+# sees the inside's packets: the NAT helper marks its own anchor.
+# Without that an anchor read established from its SYN (a scan
+# through the gateway held a slot a day each) and a connection the
+# inside closed never read closed.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+sequence:
+  - name: "the SYN: the anchor is opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, opening] }
+  - name: "the SYN again: still opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, opening] }
+  - name: "the opener's ACK: established"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked] }
+  - name: "the opener's FIN is marked where it is translated"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50000, dst_port=443, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50000, dst_port: 443, state: [tracked, fin_forward] }
+  - name: "a second flow reset by its opener"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50001, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50001, dst_port: 443, state: [tracked, opening] }
+  - name: "its RST: reset, and no longer opening"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50001, dst_port=443, rst=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50001, dst_port: 443, state: [tracked, reset] }
+  - name: "a translated UDP flow is a stream from its first packet"
+    builder: udp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50002, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50002, dst_port: 53, state: [tracked] }
+  - name: "a stray FIN of a connection nobody tracks: closing from the start"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50003, dst_port=443, fin=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50003, dst_port: 443, state: [tracked, fin_forward] }
+  - name: "a stray RST: closed from the start"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50004, dst_port=443, rst=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50004, dst_port: 443, state: [tracked, reset] }
+  - name: "a segment of a session nobody tracks is picked up as established"
+    builder: tcp(src_ip="10.255.0.1", dst_ip="8.8.8.8", src_port=50005, dst_port=443, ack=true, psh=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 198.51.100.9, dst_ip: 8.8.8.8, src_port: 50005, dst_port: 443, state: [tracked] }

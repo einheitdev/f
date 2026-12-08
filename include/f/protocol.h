@@ -79,8 +79,11 @@ enum class Cmd : uint8_t {
   /// discovers at the worst moment.
   kSetAutoreload = 15,
 
-  /// Change the conntrack idle timeout or GC sweep interval.
-  /// Payload is "timeout:<seconds>" or "gc_interval:<seconds>".
+  /// Change one conntrack idle timeout or the GC sweep interval.
+  /// Payload is "<kind>:<seconds>" (a `ConnKindName`:
+  /// `tcp_established`, `udp_stream` ...), "gc_interval:<seconds>",
+  /// or "timeout:<seconds>", which until 0.18 was the one timeout
+  /// there was and still sets every kind but `tcp_closed`.
   ///
   /// Runtime, because the case that needs it is a table filling up
   /// on a running box: `egress:` already tells the operator to lower
@@ -197,6 +200,17 @@ enum class Cmd : uint8_t {
   /// `{"minutes": N, "who": "<caller>"}`. Compiles nothing and loads
   /// nothing; the policy and the way back stay what they were.
   kExtendConfirm = 33,
+
+  /// Forget tracked flows now: `{"all": true}` for every entry of
+  /// both families, or one flow by its 5-tuple, in either direction,
+  /// `{"proto": "tcp", "src": "10.0.0.2", "src_port": 40000, "dst":
+  /// "203.0.113.10", "dst_port": 22}` (ports 0 or absent for a
+  /// protocol without them). Answers `{"deleted": N}`. The next
+  /// packet of a forgotten flow is judged as one of a flow nobody
+  /// tracked: a TCP segment without SYN reads `invalid`. A NAT
+  /// mapping behind a forgotten flow is freed by the NAT collector
+  /// as for any ended flow.
+  kConntrackDelete = 34,
 };
 
 /// What this daemon's control socket understands, as one number in
@@ -212,6 +226,13 @@ enum class Cmd : uint8_t {
 ///  - 2 (0.17): `kRevertProg`, `kExtendConfirm`; `kReloadProgConfirmed`
 ///    also takes a JSON object naming who applied, and may carry the
 ///    source text; `GetStatus` names the pending change's author.
+///
+/// 0.18 added `kConntrackDelete`, a kind of flow as `kSetConntrack`'s
+/// field, and `kind`, `idle_s` and `timeout_s` in a conntrack
+/// listing's entries, without a new number: nothing has to ask first.
+/// An older fd answers the opcode `unknown command` and the field by
+/// naming the two it knows, and a reader of an older listing finds the
+/// fields absent.
 inline constexpr int kControlProtocol = 2;
 
 }  // namespace f

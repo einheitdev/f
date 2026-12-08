@@ -81,7 +81,7 @@ auto RunEngine(const std::string& sock_addr,
   // the default and the sweep would run at the configured value.
   // Before EngineInit, which binds and secures the control socket.
   engine.control_group = cfg.control_group;
-  engine.conntrack.timeout_s = cfg.conntrack_timeout_s;
+  engine.conntrack.timeouts = cfg.conntrack_timeouts;
   engine.conntrack.gc_interval_s = cfg.conntrack_gc_interval_s;
   auto res = f::EngineInit(
       engine, sock_addr, pin_path, bundle_dir);

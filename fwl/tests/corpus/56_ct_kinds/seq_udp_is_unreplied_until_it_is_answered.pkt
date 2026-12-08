@@ -1,0 +1,35 @@
+name: "a UDP flow is unreplied until something comes back, and a stream after"
+# `udp` (a query nobody answered) against `udp_stream`. More packets
+# the same way do not make a stream.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 22
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: "a query opens the flow: unreplied"
+    builder: udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41002, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41002, dst_port: 53, state: [tracked, unreplied] }
+  - name: "the query again: still unreplied"
+    builder: udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41002, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41002, dst_port: 53, state: [tracked, unreplied] }
+  - name: "the answer: a stream"
+    builder: udp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=53, dst_port=41002)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41002, dst_port: 53, state: [tracked] }
+  - name: "another flow's answer is not this one's"
+    builder: udp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41003, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41002, dst_port: 53, state: [tracked] }
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41003, dst_port: 53, state: [tracked, unreplied] }

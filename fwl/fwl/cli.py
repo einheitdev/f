@@ -759,6 +759,12 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 
   manifest = {
     "version": "0.4",
+    # The conntrack entries these objects write carry the marks fd's
+    # GC chooses an idle timeout by (`opening`, `unreplied`:
+    # emitter.CT_OPENING). fd gives a bundle without this key the one
+    # short timeout TCP had before the marks: it cannot tell a SYN
+    # nobody answered from a session.
+    "ct_marks": 1,
     # The BPF ISA these objects were assembled for, and the kernel that
     # implies. `null` is clang's default and loads anywhere; "v4" needs
     # 6.6 for `gotol`, and on an older kernel the verifier rejects the

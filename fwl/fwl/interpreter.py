@@ -529,6 +529,12 @@ CT_RESET = 0x04
 CT_UNDELIVERED = 0x08
 CT_FIN_FORWARD = 0x10
 CT_FIN_REVERSE = 0x20
+# What the daemon's GC chooses an entry's idle timeout by. `unreplied`:
+# a UDP flow a rule admitted, until something answers it. `opening`: a
+# TCP flow a SYN opened, until the side that sent the SYN sends a
+# segment without one.
+CT_UNREPLIED = 0x40
+CT_OPENING = 0x80
 
 
 class ConntrackTable:
@@ -588,7 +594,11 @@ class ConntrackTable:
       hook == ast.HOOK_TC_EGRESS and self._fwd[key] & CT_UNDELIVERED)
     hit = key if fwd else rev if rev in self._fwd else None
     if hit is not None:
+      if mark and not fwd:
+        self._fwd[hit] &= ~CT_UNREPLIED
       if mark and proto == "tcp":
+        if fwd and not packet.get("syn", False):
+          self._fwd[hit] &= ~CT_OPENING
         if packet.get("fin", False):
           self._fwd[hit] |= CT_FIN_FORWARD if fwd else CT_FIN_REVERSE
         if packet.get("rst", False):
@@ -610,9 +620,13 @@ class ConntrackTable:
     return ast.CtState.NEW
 
   def create(self, packet: dict[str, Any], v6: bool = False,
-             hook: str | None = None) -> bool:
+             hook: str | None = None, marks: bool = True) -> bool:
     """Insert `packet`'s forward key (no-op for untracked frames);
     whether that made an entry -- the flow opened.
+
+    `marks`: the entry is an admission's, which starts `opening` (TCP)
+    or `unreplied` (UDP). The tc NAT's anchor (`marks=False`) starts
+    with neither, as the helper that writes it leaves it.
 
     In a `@tc_ingress` block the entry is undelivered; in a
     `@tc_egress` block an undelivered one is delivered instead, which
@@ -628,7 +642,42 @@ class ConntrackTable:
     self._fwd[key] = CT_TRACKED
     if hook == ast.HOOK_TC_INGRESS:
       self._fwd[key] |= CT_UNDELIVERED
+    # An admission makes an entry only for a packet that read `new`,
+    # which a TCP segment without SYN never does: a TCP entry made here
+    # was made by a SYN.
+    if marks and key[0] == "tcp":
+      self._fwd[key] |= CT_OPENING
+    elif marks and key[0] == "udp":
+      self._fwd[key] |= CT_UNREPLIED
     return True
+
+  def anchor(self, packet: dict[str, Any]) -> None:
+    """Track a flow the XDP NAT translated (`fwl_snat_egress`,
+    `fwl_dnat_ingress`): `packet` is the translated packet, always one
+    from the side that opened the flow.
+
+    The first makes the entry, `opening` when it is a TCP SYN. Every
+    packet, the first included, leaves the marks a probe would on a
+    hit on the entry's own key: the end of `opening`, the opener's
+    FIN, a RST. A NAT anchor is never `unreplied`: no reply is seen
+    where it is written.
+    """
+    key = _ct_key(packet)
+    if key is None:
+      return
+    tcp = key[0] == "tcp"
+    if key not in self._fwd:
+      self._fwd[key] = CT_TRACKED
+      if tcp and packet.get("syn", False):
+        self._fwd[key] |= CT_OPENING
+    if not tcp:
+      return
+    if not packet.get("syn", False):
+      self._fwd[key] &= ~CT_OPENING
+    if packet.get("fin", False):
+      self._fwd[key] |= CT_FIN_FORWARD
+    if packet.get("rst", False):
+      self._fwd[key] |= CT_RESET
 
 
 class NatState:
@@ -1299,6 +1348,10 @@ def _evaluate_policy(
   # program rewrites the destination of a reply before the rule body
   # runs, so the oracle does too.
   ctx.work = _nat_work_init(packet)
+  # The TCP flags, which no rewrite touches and the NAT's anchor is
+  # marked by (`ConntrackTable.anchor`).
+  ctx.tcp_flags = {k: bool(packet.get(k, False))
+                   for k in ("syn", "fin", "rst")}
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
   log_events: list[LogEvent] = []
@@ -2700,7 +2753,7 @@ def _track_source_nat(action: ast.Action, ctx: "_Ctx",
   # such case (SNAT to self, DNAT of a frame with no L4 ports).
   if (ctx.work.get("src_ip"), ctx.work.get("dst_ip")) == before_src:
     return
-  ctx.ct.create(ctx.work)
+  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags})
 
 
 def _apply_nat(action: ast.Action, nat_addr: int | None,
@@ -4740,7 +4793,7 @@ def _masq_snat(work: dict[str, Any], me: int, nat: "NatState",
   rewrite = {"src_ip": _int_to_ipv4(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite})
+  ct.create({**work, **rewrite}, marks=False)
   return rewrite
 
 
@@ -4981,7 +5034,7 @@ def _masq6_snat(work: dict[str, Any], me, nat: "NatState",
   rewrite = {"src_ip6": str(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite}, v6=True)
+  ct.create({**work, **rewrite}, v6=True, marks=False)
   return rewrite
 
 

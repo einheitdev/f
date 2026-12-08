@@ -2400,6 +2400,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   const bool manifest_states_masq = ManifestStatesMasquerade(bundle_dir);
 
   ZoneBundleHandles handles;
+  handles.ct_marks = manifest.value("ct_marks", 0) >= 1;
   // The policy text this bundle was compiled from, taken from the
   // manifest already parsed above rather than looked up later. It is
   // the other half of the drift answer: the digest of what was

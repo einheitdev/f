@@ -440,6 +440,13 @@ TEST(ConntrackConfigTest, TimeoutAndSweepRoundTrip) {
   ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
   EXPECT_EQ(cfg->conntrack_timeout_s, 120u);
   EXPECT_EQ(cfg->conntrack_gc_interval_s, 10u);
+  // What `set conntrack <kind>` writes is read back as that kind.
+  ASSERT_FALSE(PersistBlockKey(path.string(), "conntrack",
+                               "tcp_established", "7200s").has_value());
+  cfg = ParseConfigFile(path.string());
+  ASSERT_TRUE(cfg.has_value()) << cfg.error().message;
+  EXPECT_EQ(cfg->conntrack_timeouts.tcp_established, 7200u);
+  EXPECT_EQ(cfg->conntrack_timeouts.udp, 120u);
   std::filesystem::remove(path);
 }
 
@@ -481,6 +488,63 @@ TEST(SocketsConfigTest, ARelativePathIsNamedAndTheDefaultKept) {
   EXPECT_EQ(cfg->sockets_cgroup, "/sys/fs/cgroup");
   ASSERT_EQ(cfg->problems.size(), 1u);
   EXPECT_NE(cfg->problems[0].find("kubepods"), std::string::npos);
+}
+
+TEST(ConntrackConfigTest, EachKindHasItsOwnKey) {
+  auto cfg = ParseConfigString(
+      "conntrack:\n  tcp_established: 2h\n  tcp_opening: 20s\n"
+      "  udp: 15s\n  udp_stream: 120s\n  icmp: 5s\n  other: 60s\n"
+      "  tcp_closing: 90s\n  tcp_closed: 4s\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_TRUE(cfg->problems.empty());
+  const auto& t = cfg->conntrack_timeouts;
+  EXPECT_EQ(t.tcp_established, 7200u);
+  EXPECT_EQ(t.tcp_opening, 20u);
+  EXPECT_EQ(t.tcp_closing, 90u);
+  EXPECT_EQ(t.tcp_closed, 4u);
+  EXPECT_EQ(t.udp, 15u);
+  EXPECT_EQ(t.udp_stream, 120u);
+  EXPECT_EQ(t.icmp, 5u);
+  EXPECT_EQ(t.other, 60u);
+}
+
+TEST(ConntrackConfigTest, TheShippedOldTimeoutSaysNothing) {
+  // Every fd.yaml before 0.18 carries `timeout: 300s`. Read as "every
+  // kind", an upgraded box would keep ending idle sessions at 300 s.
+  auto cfg = ParseConfigString("conntrack:\n  timeout: 300s\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->conntrack_timeouts.tcp_established, 86400u);
+  EXPECT_EQ(cfg->conntrack_timeouts.udp, 60u);
+  EXPECT_TRUE(cfg->problems.empty());
+}
+
+TEST(ConntrackConfigTest, AnOldTimeoutSomebodyChoseStillMeansEveryKind) {
+  auto cfg = ParseConfigString("conntrack:\n  timeout: 3600s\n");
+  ASSERT_TRUE(cfg.has_value());
+  const auto& t = cfg->conntrack_timeouts;
+  EXPECT_EQ(t.tcp_established, 3600u);
+  EXPECT_EQ(t.tcp_opening, 3600u);
+  EXPECT_EQ(t.udp, 3600u);
+  EXPECT_EQ(t.other, 3600u);
+  // It never meant a closed connection.
+  EXPECT_EQ(t.tcp_closed, 10u);
+  // A kind's own key wins, wherever it stands in the file.
+  auto both = ParseConfigString(
+      "conntrack:\n  udp: 20s\n  timeout: 3600s\n");
+  ASSERT_TRUE(both.has_value());
+  EXPECT_EQ(both->conntrack_timeouts.udp, 20u);
+  EXPECT_EQ(both->conntrack_timeouts.icmp, 3600u);
+}
+
+TEST(ConntrackConfigTest, AKindOutOfRangeKeepsItsDefaultAndIsNamed) {
+  auto cfg = ParseConfigString(
+      "conntrack:\n  tcp_established: 0s\n  udp: 40d\n");
+  ASSERT_TRUE(cfg.has_value());
+  EXPECT_EQ(cfg->conntrack_timeouts.tcp_established, 86400u);
+  EXPECT_EQ(cfg->conntrack_timeouts.udp, 60u);
+  ASSERT_EQ(cfg->problems.size(), 2u);
+  EXPECT_NE(cfg->problems[0].find("conntrack.tcp_established"),
+            std::string::npos);
 }
 
 TEST(ConntrackConfigTest, DefaultsAreTheDocumentedOnes) {

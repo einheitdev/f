@@ -142,6 +142,7 @@ enum : uint8_t {
   // The policy's recent drop events and their tally: `show drops`.
   kGetDropEvents = 29,
   kTableForget = 31,
+  kConntrackDelete = 34,
   // The confirm window (f/policy_confirm.h): the previous policy and
   // its text back now, and a new deadline for the window that is open.
   kRevertProg = 32,
@@ -845,6 +846,12 @@ class FLocalTransport final
     }
     if (req.command == "show_conntrack") {
       return FdQuery(req.id, fd_cmd::kGetConntrack);
+    }
+    if (req.command == "show_conntrack_settings") {
+      return HandleShowConntrackSettings(req);
+    }
+    if (req.command == "conntrack_clear") {
+      return HandleClearConntrack(req);
     }
     if (req.command == "show_counters") {
       return HandleShowCounters(req);
@@ -1863,35 +1870,133 @@ class FLocalTransport final
 
   auto HandleSetConntrack(const proto::Request& req)
       -> proto::Response {
+    static const char* const kUsage =
+        "set conntrack <kind> <seconds>, a kind being tcp-established, "
+        "tcp-opening, tcp-closing, tcp-closed, udp, udp-stream, icmp or "
+        "other; or timeout <seconds> for all of them but tcp-closed; or "
+        "gc-interval <seconds>";
     if (req.args.size() != 2) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set conntrack <timeout|gc-interval> <seconds>");
+                     std::string("Usage: ") + kUsage,
+                     "`show conntrack settings` lists what is set");
     }
-    const auto& what = req.args[0];
     // Hyphen at the CLI, underscore on the wire and in YAML. The
     // command surface is hyphenated everywhere else and there is no
-    // reason for this one field to spell itself differently.
-    std::string key;
-    if (what == "timeout") {
-      key = "timeout";
-    } else if (what == "gc-interval") {
-      key = "gc_interval";
-    } else {
+    // reason for this one field to spell itself differently. Which
+    // words are fields is fd's to say: it has the list.
+    std::string key = req.args[0];
+    std::replace(key.begin(), key.end(), '-', '_');
+    if (key.empty() || key.find_first_not_of(
+                           "abcdefghijklmnopqrstuvwxyz_") !=
+                           std::string::npos) {
       return MakeErr(req.id, "bad_argument",
-          std::format("'{}' is not timeout or gc-interval", what),
-          "set conntrack timeout <s> | gc-interval <s>");
+          std::format("'{}' is not a conntrack setting", req.args[0]),
+          kUsage);
     }
     const auto& secs = req.args[1];
-    if (secs.empty() ||
+    if (secs.empty() || secs.size() > 9 ||
         secs.find_first_not_of("0123456789") != std::string::npos) {
       return MakeErr(req.id, "bad_argument",
           std::format("'{}' is not a whole number of seconds", secs),
-          "1 to 86400");
+          "1 to 2592000 (thirty days); 1 to 86400 for gc-interval");
     }
     if (auto err = RequireFd(req.id)) return *err;
     auto reply = AskFd(fd_cmd::kSetConntrack, key + ":" + secs);
-    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    if (!reply.ok) {
+      return MakeErr(req.id, "fd_error", reply.error, kUsage);
+    }
     return MakeOk(req.id, reply.body);
+  }
+
+  /// `show conntrack settings`: the idle timeout of each kind of
+  /// flow, the sweep, and how full the table is.
+  auto HandleShowConntrackSettings(const proto::Request& req)
+      -> proto::Response {
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kGetStatus, "");
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    if (!reply.body.contains("conntrack") ||
+        !reply.body["conntrack"].is_object()) {
+      return MakeErr(req.id, "fd_error",
+                     "fd's status has no conntrack section");
+    }
+    json j = reply.body["conntrack"];
+    j["settings"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// An address with an optional port, as `show conntrack` prints it:
+  /// `10.0.0.2:40000`, `10.0.0.2`, `[2001:db8::1]:443`, `2001:db8::1`.
+  static auto SplitEndpoint(const std::string& text)
+      -> std::optional<std::pair<std::string, int>> {
+    std::string addr = text;
+    std::string port;
+    if (!text.empty() && text.front() == '[') {
+      const auto close = text.find(']');
+      if (close == std::string::npos) return std::nullopt;
+      addr = text.substr(1, close - 1);
+      if (close + 1 < text.size()) {
+        if (text[close + 1] != ':') return std::nullopt;
+        port = text.substr(close + 2);
+      }
+    } else if (std::count(text.begin(), text.end(), ':') == 1) {
+      addr = text.substr(0, text.find(':'));
+      port = text.substr(text.find(':') + 1);
+    }
+    if (addr.empty()) return std::nullopt;
+    if (port.empty()) return std::make_pair(addr, 0);
+    if (port.size() > 5 ||
+        port.find_first_not_of("0123456789") != std::string::npos ||
+        std::stoi(port) > 65535) {
+      return std::nullopt;
+    }
+    return std::make_pair(addr, std::stoi(port));
+  }
+
+  /// `clear conntrack all` and `clear conntrack flow <proto> <source>
+  /// <destination>`.
+  auto HandleClearConntrack(const proto::Request& req)
+      -> proto::Response {
+    static const char* const kUsage =
+        "clear conntrack flow <proto> <address[:port]> "
+        "<address[:port]>, as `show conntrack` lists it (an IPv6 "
+        "address with a port in brackets); or clear conntrack all";
+    json ask;
+    if (req.args.size() == 1 && req.args[0] == "all") {
+      ask = {{"all", true}};
+    } else if (req.args.size() == 4 && req.args[0] == "flow") {
+      const auto src = SplitEndpoint(req.args[2]);
+      const auto dst = SplitEndpoint(req.args[3]);
+      if (!src || !dst) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not an address with an optional port",
+                        !src ? req.args[2] : req.args[3]),
+            kUsage);
+      }
+      ask = {{"proto", req.args[1]},
+             {"src", src->first},
+             {"src_port", src->second},
+             {"dst", dst->first},
+             {"dst_port", dst->second}};
+    } else {
+      return MakeErr(req.id, "missing_args",
+                     std::string("Usage: ") + kUsage);
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kConntrackDelete, ask.dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "fd_error", reply.error, kUsage);
+    }
+    json j = reply.body;
+    j["asked"] = ask;
+    if (!ask.contains("all") && j.value("deleted", 0) == 0) {
+      return MakeErr(req.id, "no_such_flow",
+          std::format("no tracked flow {} {} {}, in either direction. "
+                      "Nothing was changed",
+                      req.args[1], req.args[2], req.args[3]),
+          "`show conntrack` lists the flows");
+    }
+    return MakeOk(req.id, j);
   }
 
   /// `table add|del|forget|replace|reload <name> [<entry>|@<file>|

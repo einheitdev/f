@@ -105,7 +105,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "table_reload", "table_list", "ban", "unban", "endpoint_attach",
       "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
-      "conntrack_set", "iface_set_mtu", "iface_set_state",
+      "conntrack_set", "conntrack_clear", "iface_set_mtu",
+      "iface_set_state",
       "ui_user_set", "ui_user_delete", "set_editor", "save_config",
       "clear_configure_lock"};
   if (w == "zone_set" || w == "zone_delete") {

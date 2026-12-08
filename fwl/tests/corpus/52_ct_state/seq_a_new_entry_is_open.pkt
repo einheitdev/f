@@ -12,24 +12,24 @@ source_fw: |
   allow if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 80
   default drop
 sequence:
-  - name: "the SYN opens the flow: tracked, nothing else"
+  - name: "the SYN opens the flow: tracked and opening"
     builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40000, dst_port=80, syn=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked, opening] }
   - name: "the SYN-ACK changes nothing"
     builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=40000, syn=true, ack=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked, opening] }
   - name: "the server's FIN: half closed, from the other side"
     builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=80, dst_port=40000, fin=true, ack=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked, fin_reverse] }
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40000, dst_port: 80, state: [tracked, fin_reverse, opening] }
   - name: "the client still sends: established, still half closed"
     builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=40000, dst_port=80, ack=true, psh=true)
     expected:
