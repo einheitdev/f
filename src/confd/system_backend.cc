@@ -167,6 +167,9 @@ auto DefaultActivator(std::string systemctl) -> Activator {
       if (act.metrics_changed) {
         ropts.config_changed.push_back("f-metrics.service");
       }
+      if (act.events_changed) {
+        ropts.config_changed.push_back("f-events.service");
+      }
       auto services = sc::ReconcileServices(*act.model, ropts);
       auto said = services.Format();
       if (!services.Ok()) {
@@ -561,6 +564,20 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
                                   mc.error().message));
     }
     activation.metrics_changed = mc->changed;
+  }
+
+  // f-events' settings, beside them: which streams it writes.
+  {
+    const auto path =
+        (std::filesystem::path(opts_.dnsmasq_conf).parent_path() /
+         "events.conf")
+            .string();
+    auto ev = sc::InstallArtifact(path, sc::PlanEventsConf(*parsed));
+    if (!ev) {
+      return std::unexpected(
+          Fail(cc::ApplyError::HardwareRejected, ev.error()));
+    }
+    activation.events_changed = *ev;
   }
 
   // The configuration itself becomes the running one only once

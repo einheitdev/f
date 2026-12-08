@@ -319,11 +319,24 @@ class Parser {
         cfg->log_targets.push_back(t);
         continue;
       }
-      RequireMapKeys(item, {"host", "port", "protocol"},
+      RequireMapKeys(item,
+                     {"host", "port", "protocol", "format", "streams",
+                      "ca", "server_name", "rate"},
                      "log target");
       t.host = Str(item, "host");
       auto proto = Str(item, "protocol");
       if (!proto.empty()) t.protocol = proto;
+      if (auto f = Str(item, "format"); !f.empty()) t.format = f;
+      t.streams = StrList(item, "streams", "log target");
+      t.ca = Str(item, "ca");
+      t.server_name = Str(item, "server_name");
+      if (auto rn = item["rate"]; rn) {
+        try {
+          t.rate = rn.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC070", SpanOf(rn), "log target rate must be a number");
+        }
+      }
       if (auto pn = item["port"]; pn) {
         try {
           t.port = pn.as<int>();

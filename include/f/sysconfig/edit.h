@@ -308,6 +308,12 @@ auto SetLogRemote(std::string_view document, const std::string& host,
                   int port, const std::string& protocol)
     -> std::expected<std::string, std::string>;
 
+/// Add or replace the collector `t.host` with every setting of `t`:
+/// transport, format, streams, CA, server name and rate. A setting at
+/// its default is not written. Validated before it is handed back.
+auto SetLogRemote(std::string_view document, const LogTarget& t)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the log collector at `host`.
 auto ClearLogRemote(std::string_view document,
                     const std::string& host)

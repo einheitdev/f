@@ -212,6 +212,24 @@ components:
       with f-agent's renderer and the names f-agent uses where they mean
       the same.
 
+  - id: f-events
+    group: compiler
+    kind: python-package
+    source: agent/f_agent
+    dest: "{prefix}/bin/f-events"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/f_events_launcher.py
+    requirement: optional
+    required_when: a log collector asks for drops, flows or leases
+    needed_by: f-events.service
+    provided_by: this package; the standard library
+    features: [log-forwarding]
+    verify_command: ["f-events", "--help"]
+    why: >-
+      Asks fd for its drop events and flow records and reads the lease
+      file once a second, and writes each as one syslog line held to a
+      rate per stream, for the collectors that ask for them.
+
   - id: kubectl-f
     group: compiler
     kind: python-package
@@ -314,6 +332,20 @@ components:
       Runs f-metrics as a user of its own with the control group, its
       certificate and account handed over by systemd. Without it
       `metrics: enabled: on` is accepted and nothing serves /metrics.
+
+  - id: unit-f-events
+    group: units
+    kind: file
+    source: deploy/systemd/f-events.service
+    dest: /usr/lib/systemd/system/f-events.service
+    mode: "0644"
+    requirement: required
+    needed_by: the drops, flows and leases streams of a log collector
+    features: [log-forwarding]
+    why: >-
+      Runs f-events, which writes fd's drop events and flow records and
+      the lease changes as rate-limited syslog lines. Without it a
+      collector asked for those streams receives nothing of them.
 
   - id: unit-einheit-f-ui
     group: units

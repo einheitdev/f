@@ -324,7 +324,60 @@ def logs(c, args, url, password, _viewer):
                   "mv /usr/bin/journalctl.real /usr/bin/journalctl || true",
         check=False)
 
-CHECKS = {"monitoring": monitoring, "history": history, "logs": logs}
+def a_ca(shots):
+  """A self-signed CA's PEM, made for the check."""
+  d = shots / "ca"
+  d.mkdir(exist_ok=True)
+  subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                  "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+                  "-subj", "/CN=e2e collector CA", "-keyout",
+                  str(d / "ca.key"), "-out", str(d / "ca.crt")],
+                 check=True, capture_output=True)
+  return (d / "ca.crt").read_text()
+
+def logging_page(c, args, url, password, _viewer):
+  """Network, Logging: a TLS collector with its CA, a format and
+  streams, into the candidate."""
+  pem = a_ca(args.shots)
+  host = "logs.e2e.test"
+  b = e2e.Browser(args.chromium)
+  try:
+    b.size(*e2e.DESKTOP)
+    e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
+    b.goto(url + "/network/logging")
+    b.js("document.querySelector('#log-new').click()")
+    b.wait("document.querySelector('#log-sheet').open", "the sheet")
+    c.that(b.js("[...document.querySelectorAll('#log-sheet "
+                "select[name=protocol] option')].map(o => o.value)"
+                ".join(',')") == "udp,tcp,tls", "udp, tcp and tls")
+    b.js(f"var f = document.querySelector('#log-sheet form');"
+         f"f.host.value = {host!r}; f.port.value = '6514';"
+         "f.protocol.value = 'tls'; f.format.value = 'json';"
+         "f.rate.value = '200';"
+         "f.querySelector('[name=stream_system]').checked = true;"
+         "f.querySelector('[name=stream_drops]').checked = true;"
+         f"f.ca_pem.value = {pem!r};"
+         f"f.server_name.value = {host!r};"
+         "f.querySelectorAll('input,textarea').forEach(e => "
+         "e.dispatchEvent(new Event('input', {bubbles: true})));")
+    b.shot(args.shots / "logging-sheet-1440-dark.png")
+    b.js("document.querySelector('#log-sheet [data-save]').click()")
+    b.wait(f"!!document.querySelector('tr[data-log-target=\"{host}\"]')",
+           "the collector in the candidate", 20)
+    row = b.js(f"document.querySelector('tr[data-log-target=\"{host}\"]')"
+               ".textContent")
+    c.that("tls" in row and "CA" in row and "json" in row and
+           "system, drops" in row, f"the row says it ({row.strip()[:90]!r})")
+    kept = box(args.box, f"cat /etc/f/logging/{host}.pem", check=False)
+    c.that(kept.strip() == pem.strip(), "f-confd keeps the CA where the "
+           "drop-in will name it")
+    b.shot(args.shots / "logging-1440-dark.png")
+    c.no_errors(b, "logging")
+  finally:
+    b.close()
+
+CHECKS = {"monitoring": monitoring, "history": history, "logs": logs,
+          "logging": logging_page}
 
 def main():
   """Run the named checks."""

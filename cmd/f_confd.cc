@@ -376,6 +376,15 @@ auto main(int argc, char** argv) -> int {
             });
   }
 
+  // The CA of a TLS log collector (logging.remote[].ca), kept where the
+  // rsyslog drop-in names it. A certificate is no secret: 0644.
+  rt_opts.verbs[f::confd::kLogCaVerb] = f::confd::LogCaVerb(
+      f::sysconfig::kLogCaDir,
+      [](const std::string& path, const std::string& text) {
+        auto put = f::sysconfig::InstallArtifact(path, text);
+        return put ? std::string() : put.error();
+      });
+
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
   std::atomic<bool> stop_plane{false};
   std::thread plane_watch([&runtime, plane, &stop_plane] {

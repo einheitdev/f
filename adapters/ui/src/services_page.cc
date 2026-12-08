@@ -488,26 +488,45 @@ auto LoggingPageView(std::string_view system_text,
     return nullptr;
   };
   json targets = json::array();
+  const auto same = [](const sc::LogTarget& a, const sc::LogTarget& b) {
+    return a.port == b.port && a.protocol == b.protocol &&
+           a.format == b.format && a.streams == b.streams && a.ca == b.ca &&
+           a.server_name == b.server_name && a.rate == b.rate;
+  };
   for (const auto& t : docs.cand.log_targets) {
     const auto* was = find(docs.live, t.host);
-    const json form = {{"host", t.host},
-                       {"port", t.port},
-                       {"protocol", t.protocol},
-                       {"exists", true}};
+    json form = {{"host", t.host},
+                 {"port", t.port},
+                 {"protocol", t.protocol},
+                 {"format", t.format},
+                 {"server_name", t.server_name},
+                 {"rate", t.rate == 0 ? std::string()
+                                      : std::to_string(t.rate)},
+                 {"exists", true}};
+    std::string streams;
+    for (const auto& st : t.streams) {
+      form["stream_" + st] = "on";
+      streams += (streams.empty() ? "" : ", ") + st;
+    }
     targets.push_back(
         {{"host", t.host},
          {"port", t.port},
          {"protocol", t.protocol},
-         {"state", was == nullptr
-                       ? "new"
-                       : was->port == t.port && was->protocol == t.protocol
-                             ? ""
-                             : "changed"},
+         {"format", t.format},
+         {"streams", streams.empty() ? std::string("all") : streams},
+         {"rate", t.rate == 0 ? sc::kLogRateDefault : t.rate},
+         {"pinned", !t.ca.empty()},
+         {"state", was == nullptr ? "new" : same(*was, t) ? "" : "changed"},
          // Only what is applied receives anything, a test line too.
-         {"live", was != nullptr && was->port == t.port &&
-                      was->protocol == t.protocol},
+         {"live", was != nullptr && same(*was, t)},
          {"form", form.dump()}});
   }
+  json streams = json::array();
+  for (const char* st : sc::kLogStreams) {
+    if (std::string_view(st) == "all") continue;
+    streams.push_back(st);
+  }
+  out["streams"] = std::move(streams);
   out["targets"] = std::move(targets);
   json removed = json::array();
   for (const auto& t : docs.live.log_targets) {

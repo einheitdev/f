@@ -79,6 +79,8 @@ struct Activation {
   bool rsyslog_changed = false;
   /// True when f-metrics' settings file changed: the unit restarts.
   bool metrics_changed = false;
+  /// True when f-events' settings file changed: the unit restarts.
+  bool events_changed = false;
   /// True when the model names a time source or serves time.
   ///
   /// Same reason as `serves_dhcp_or_dns`: a chronyd that is inactive

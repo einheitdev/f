@@ -77,8 +77,11 @@ python3-yaml, clang, llvm, libbpf-dev, systemd")
 # verify` says so. An editor because `edit` has nothing to run without one.
 # ieee-data for the maker of a network card on Traffic, Leases, read from
 # disk (the console fetches nothing); without it the column is empty.
+# rsyslog and its TLS driver for copying the log to a collector
+# (logging.remote); without them the drop-in is written and nothing reads
+# it, which `apply system` says.
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "dnsmasq, chrony, nano | editor, ieee-data")
+  "dnsmasq, chrony, nano | editor, ieee-data, rsyslog, rsyslog-gnutls")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst

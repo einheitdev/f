@@ -694,6 +694,8 @@ install(PROGRAMS deploy/f_agent_launcher.py
 # own launcher (deploy/f_metrics_launcher.py).
 install(PROGRAMS deploy/f_metrics_launcher.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-metrics COMPONENT f)
+install(PROGRAMS deploy/f_events_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-events COMPONENT f)
 install(DIRECTORY agent/f_agent/
   DESTINATION lib/f/python/f_agent
   COMPONENT f
@@ -754,6 +756,7 @@ install(FILES
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-update.service
   deploy/systemd/f-metrics.service
+  deploy/systemd/f-events.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

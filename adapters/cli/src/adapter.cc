@@ -3052,9 +3052,16 @@ auto RenderLogRemote(const Response& response, Renderer& renderer)
   if (j.value("removed", false)) {
     out << std::format("no longer forwarding the log to {}\n", host);
   } else {
-    out << std::format("forwarding this box's log to {}:{} over {}\n",
-                       host, j.value("port", 514),
-                       j.value("protocol", "udp"));
+    std::string streams;
+    if (j.contains("streams") && j["streams"].is_array()) {
+      for (const auto& st : j["streams"]) {
+        streams += (streams.empty() ? "" : ", ") + st.get<std::string>();
+      }
+    }
+    out << std::format("forwarding {} to {}:{} over {}, {}\n",
+                       streams.empty() ? "this box's log" : streams, host,
+                       j.value("port", 514), j.value("protocol", "udp"),
+                       j.value("format", "legacy"));
   }
   if (j.value("applied", false)) {
     out << std::format("  written to {}\n", j.value("config", ""));
@@ -6786,20 +6793,25 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "set log remote";
     c.wire_command = "log_remote_set";
     c.help = "Copy this box's log to a collector. Everything the "
-             "box logs is forwarded, not only firewall lines — the "
-             "kernel oops and the disk error that explain an outage "
-             "are exactly what would otherwise stay on the box that "
-             "had it.\n\n"
-             "UDP by default because every collector accepts it; "
-             "`protocol tcp` where losing lines silently is not "
-             "acceptable.";
+             "box logs is forwarded unless `streams` says less (system, "
+             "drops, flows, leases, changes, updates, audit): the kernel "
+             "oops and the disk error that explain an outage are exactly "
+             "what would otherwise stay on the box that had it.\n\n"
+             "UDP by default because every collector accepts it; `tcp` "
+             "where losing lines silently is not acceptable; `tls` with "
+             "`ca <pem file>`, the only CA the collector's certificate "
+             "may chain to, and `name` when the certificate's name is "
+             "not the host. `format rfc5424` or `json` for collectors "
+             "that read those; `rate` caps the lines a second (500).";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "host",
          .help = "address of the collector",
          .required = true},
         {.name = "spec",
-         .help = "[port <n>] [protocol udp|tcp]",
+         .help = "[port <n>] [protocol udp|tcp|tls] [format "
+                 "legacy|rfc5424|json] [streams <a,b>] [ca <pem file>] "
+                 "[name <server name>] [rate <n>]",
          .required = false},
     };
     c.variadic = true;

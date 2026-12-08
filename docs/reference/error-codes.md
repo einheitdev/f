@@ -98,6 +98,13 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC084` | A zone asks for `ipv6: ra` in a document that has an externally addressed port. | Being the v6 router turns on IPv6 forwarding for the whole host, and the kernel then ignores the router advertisements the external ports take their addresses from. Use `ipv6: off`, or let f own every port. |
 | `SC085` | An f-addressed VLAN rides on an externally addressed parent. | f attaches a VLAN through its parent's `.network`, which it does not write for an external port. Create the VLAN on the host and mark it external too, or let f own the parent. |
 
+### Log shipping
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC073` | A collector's `format`, a stream or its `rate` is not one f knows. | `legacy`, `rfc5424` or `json`; streams `all`, `system`, `drops`, `flows`, `leases`, `changes`, `updates`, `audit`; a rate of 1 to 100000. |
+| `SC074` | A `tls` collector has no `ca`, or one outside `/etc/f/logging/`; or `ca`/`server_name` on a collector that is not `tls`; or a `server_name` that is not a host name. | `einheit-f set log remote <host> protocol tls ca <pem file>`. |
+
 ### Metrics
 
 | Code | Meaning | Usual fix |

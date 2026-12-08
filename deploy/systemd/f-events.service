@@ -1,0 +1,47 @@
+[Unit]
+Description=f — drops, flows and leases as log lines for a collector
+Documentation=https://github.com/einheitdev/f
+
+# Enabled and started by f-confd when a collector of system.yaml's
+# logging.remote asks for the drops, flows or leases stream, stopped
+# when none does, restarted when /etc/f/generated/events.conf changes.
+# It writes each record as one syslog line (f-drops, f-flows,
+# f-leases), held to a rate per stream: docs/observability.md § Log
+# shipping.
+After=fd.service f-confd.service
+Wants=fd.service
+
+[Service]
+Type=simple
+ExecCondition=/usr/bin/f-sysconf gate f-events.service
+ExecStart=/usr/bin/f-events
+
+# As f-metrics: a user of its own, in the group that may ask fd; it
+# reads fd's rings and the lease file and writes to /dev/log.
+DynamicUser=yes
+SupplementaryGroups=f-control
+Restart=always
+RestartSec=3s
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=64M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-events
+
+[Install]
+WantedBy=multi-user.target

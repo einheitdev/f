@@ -13,6 +13,8 @@
 #include <mutex>
 #include <utility>
 
+#include "f/confd/console_setup.h"
+
 namespace f::confd {
 namespace {
 
@@ -191,6 +193,47 @@ auto MetricsPasswordVerb(std::string path, CredentialsWriter write,
     }
     if (restart) restart();
     return Reply(said + "\n");
+  };
+}
+
+auto LogCaVerb(std::string dir, CredentialsWriter write)
+    -> einheit::cli::confd::ProductVerb {
+  return [dir = std::move(dir),
+          write = std::move(write)](const proto::Request& req) {
+    if (req.args.size() != 2) {
+      return Refusal("bad_args", "log_ca takes a collector and a PEM CA");
+    }
+    const auto& host = req.args[0];
+    bool ok = !host.empty() && host.size() <= 253;
+    for (const char c : host) {
+      ok = ok && (std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
+                  c == '-' || c == ':');
+    }
+    if (!ok || host.front() == '.' || host.find("..") != std::string::npos) {
+      return Refusal("invalid", "a collector is a host name or an address");
+    }
+    const auto& pem = req.args[1];
+    if (pem.size() > 64 * 1024) {
+      return Refusal("invalid", "a CA of that size is not taken");
+    }
+    // One certificate, and nothing that is not one.
+    const auto begin = pem.find("-----BEGIN CERTIFICATE-----");
+    if (begin == std::string::npos ||
+        pem.find("-----BEGIN CERTIFICATE-----", begin + 1) !=
+            std::string::npos ||
+        pem.find("PRIVATE KEY") != std::string::npos || !DescribeCert(pem)) {
+      return Refusal("invalid",
+                     "that is not one PEM certificate (the collector's CA)");
+    }
+    std::string name = host;
+    for (auto& c : name) {
+      if (c == ':') c = '_';
+    }
+    const auto path = dir + "/" + name + ".pem";
+    if (const auto err = write(path, pem); !err.empty()) {
+      return Refusal("write_failed", err);
+    }
+    return Reply("path=" + path + "\n");
   };
 }
 

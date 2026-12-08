@@ -63,28 +63,30 @@ TEST(RsyslogPlanTest, NoCollectorMeansNoArtifact) {
   EXPECT_TRUE(plan.content.empty());
 }
 
-TEST(RsyslogPlanTest, OneAtIsUdpAndTwoIsTcp) {
-  // The single most error-prone character in an rsyslog config,
-  // which is exactly why it is generated rather than typed.
+TEST(RsyslogPlanTest, EachCollectorIsAnActionOfItsTransport) {
+  // Generated rather than typed: one `@` too many was the commonest
+  // mistake of the old forwarding syntax.
   auto plan = PlanRsyslog(ParseOk(WithTargets(
       "    - host: 10.0.0.5\n      protocol: udp\n"
       "    - host: 10.0.0.6\n      port: 6514\n"
       "      protocol: tcp\n")));
   ASSERT_TRUE(plan.needed);
-  EXPECT_NE(plan.content.find("*.* @10.0.0.5:514\n"),
+  EXPECT_NE(plan.content.find("target=\"10.0.0.5\" port=\"514\"\n"
+                              "       protocol=\"udp\""),
             std::string::npos) << plan.content;
-  EXPECT_NE(plan.content.find("*.* @@10.0.0.6:6514\n"),
+  EXPECT_NE(plan.content.find("target=\"10.0.0.6\" port=\"6514\"\n"
+                              "       protocol=\"tcp\""),
             std::string::npos) << plan.content;
 }
 
 TEST(RsyslogPlanTest, EverythingIsForwardedNotJustOurOwnLines) {
   // An appliance that shipped only its firewall messages would
   // leave the kernel oops and the OOM kill that explain the outage
-  // on the box that had it.
+  // on the box that had it: no stream named is every line.
   auto plan = PlanRsyslog(ParseOk(WithTargets(
       "    - host: 10.0.0.5\n")));
-  EXPECT_NE(plan.content.find("*.* "), std::string::npos)
-      << plan.content;
+  EXPECT_EQ(plan.content.find("if "), std::string::npos) << plan.content;
+  EXPECT_NE(plan.content.find("action(type=\"omfwd\""), std::string::npos);
 }
 
 TEST(RsyslogPlanTest, TheQueueKeepsAMissingCollectorFromBlocking) {
@@ -93,10 +95,114 @@ TEST(RsyslogPlanTest, TheQueueKeepsAMissingCollectorFromBlocking) {
   // turned an audit convenience into an outage.
   auto plan = PlanRsyslog(ParseOk(WithTargets(
       "    - host: 10.0.0.5\n")));
-  EXPECT_NE(plan.content.find("$ActionQueueType LinkedList"),
+  EXPECT_NE(plan.content.find("queue.type=\"LinkedList\""),
             std::string::npos) << plan.content;
-  EXPECT_NE(plan.content.find("$ActionResumeRetryCount -1"),
+  EXPECT_NE(plan.content.find("queue.timeoutEnqueue=\"0\""),
             std::string::npos) << plan.content;
+  EXPECT_NE(plan.content.find("action.resumeRetryCount=\"-1\""),
+            std::string::npos) << plan.content;
+}
+
+TEST(RsyslogPlanTest, TheRateIsTheQueuesPace) {
+  // 500 a second by default: two milliseconds between lines.
+  auto plan = PlanRsyslog(ParseOk(WithTargets(
+      "    - host: 10.0.0.5\n"
+      "    - host: 10.0.0.6\n      rate: 50\n")));
+  EXPECT_NE(plan.content.find("queue.dequeueSlowdown=\"2000\""),
+            std::string::npos) << plan.content;
+  EXPECT_NE(plan.content.find("queue.dequeueSlowdown=\"20000\""),
+            std::string::npos) << plan.content;
+  EXPECT_NE(plan.content.find("queue.discardMark=\"9000\""),
+            std::string::npos);
+}
+
+TEST(RsyslogPlanTest, TlsChecksTheCollectorAgainstItsCaAlone) {
+  auto plan = PlanRsyslog(ParseOk(WithTargets(
+      "    - host: 10.0.0.5\n      port: 6514\n      protocol: tls\n"
+      "      ca: /etc/f/logging/10.0.0.5.pem\n"
+      "      server_name: logs.example.net\n")));
+  for (const char* want :
+       {"StreamDriver=\"gtls\"", "StreamDriverMode=\"1\"",
+        "StreamDriverAuthMode=\"x509/name\"",
+        "StreamDriverPermittedPeers=\"logs.example.net\"",
+        "StreamDriver.CAFile=\"/etc/f/logging/10.0.0.5.pem\"",
+        "protocol=\"tcp\""}) {
+    EXPECT_NE(plan.content.find(want), std::string::npos) << want;
+  }
+}
+
+TEST(RsyslogPlanTest, FormatsAreTemplates) {
+  auto plan = PlanRsyslog(ParseOk(WithTargets(
+      "    - host: a\n      format: rfc5424\n"
+      "    - host: b\n      format: json\n"
+      "    - host: c\n")));
+  EXPECT_NE(plan.content.find("template=\"RSYSLOG_SyslogProtocol23Format\""),
+            std::string::npos);
+  EXPECT_NE(plan.content.find("template=\"f_json\""), std::string::npos);
+  EXPECT_NE(plan.content.find("template=\"RSYSLOG_TraditionalForwardFormat\""),
+            std::string::npos);
+  EXPECT_NE(plan.content.find("option.jsonf=\"on\""), std::string::npos);
+}
+
+TEST(RsyslogPlanTest, StreamsAreSelectedByIdentifier) {
+  LogTarget t;
+  t.streams = {"drops", "updates"};
+  const auto f = LogFilter(t);
+  EXPECT_NE(f.find("\"f-drops\""), std::string::npos);
+  EXPECT_NE(f.find("\"f-update\""), std::string::npos);
+  EXPECT_EQ(f.find("f-leases"), std::string::npos);
+  t.streams = {"system"};
+  EXPECT_NE(LogFilter(t).find("\"fd\""), std::string::npos);
+  t.streams = {"audit"};
+  EXPECT_NE(LogFilter(t).find("audit user="), std::string::npos);
+  t.streams = {"drops", "all"};
+  EXPECT_EQ(LogFilter(t), "");
+  auto plan = PlanRsyslog(ParseOk(WithTargets(
+      "    - host: a\n      streams: [drops, leases]\n")));
+  EXPECT_NE(plan.content.find("if $programname == \"f-drops\" or "),
+            std::string::npos) << plan.content;
+}
+
+TEST(RsyslogValidate, NewSettingsAreHeldToTheirWords) {
+  for (const char* bad :
+       {"      format: xml\n", "      streams: [drops, kernel]\n",
+        "      rate: -1\n      protocol: tcp\n", "      rate: 1000001\n",
+        "      protocol: tls\n",
+        "      protocol: tls\n      ca: /tmp/ca.pem\n",
+        "      protocol: tls\n      ca: /etc/f/logging/../ui-users\n",
+        "      ca: /etc/f/logging/a.pem\n",
+        "      protocol: tls\n      ca: /etc/f/logging/a.pem\n"
+        "      server_name: \"a b\"\n"}) {
+    auto cfg = ParseSystemConfigString(
+        WithTargets(std::string("    - host: 10.0.0.5\n") + bad));
+    ASSERT_TRUE(cfg.has_value()) << bad;
+    EXPECT_TRUE(Validate(*cfg).HasErrors()) << bad;
+  }
+}
+
+TEST(RsyslogEdit, EverySettingIsWrittenAndReadBack) {
+  LogTarget t;
+  t.host = "10.0.0.5";
+  t.port = 6514;
+  t.protocol = "tls";
+  t.format = "json";
+  t.streams = {"system", "drops"};
+  t.ca = "/etc/f/logging/10.0.0.5.pem";
+  t.server_name = "logs.example.net";
+  t.rate = 200;
+  auto doc = SetLogRemote(kBase, t);
+  ASSERT_TRUE(doc.has_value()) << doc.error();
+  const auto cfg = ParseOk(*doc);
+  ASSERT_EQ(cfg.log_targets.size(), 1u);
+  const auto& got = cfg.log_targets[0];
+  EXPECT_EQ(got.protocol, "tls");
+  EXPECT_EQ(got.format, "json");
+  EXPECT_EQ(got.streams, t.streams);
+  EXPECT_EQ(got.ca, t.ca);
+  EXPECT_EQ(got.server_name, t.server_name);
+  EXPECT_EQ(got.rate, 200);
+  t.ca.clear();
+  EXPECT_FALSE(SetLogRemote(kBase, t).has_value());
 }
 
 TEST(RsyslogPlanTest, TargetsAreReportedForTheOperator) {

@@ -6654,46 +6654,124 @@ class FLocalTransport final
 
   auto HandleLogRemoteSet(const proto::Request& req)
       -> proto::Response {
-    // `set log remote <host> [port <n>] [protocol udp|tcp]`
-    std::string host, proto = "udp";
-    int port = 514;
+    // `set log remote <host> [port <n>] [protocol udp|tcp|tls]
+    //  [format legacy|rfc5424|json] [streams <a,b>] [ca <pem file>]
+    //  [name <server name>] [rate <lines a second>]`
+    constexpr const char* kUsage =
+        "set log remote <host> [port <n>] [protocol udp|tcp|tls] "
+        "[format legacy|rfc5424|json] [streams all|system,drops,...] "
+        "[ca <pem file>] [name <server name>] [rate <n>]";
+    sc::LogTarget t;
+    std::string ca_file;
+    auto number = [&](const std::string& v, int* out) {
+      if (v.empty() || v.size() > 6 ||
+          v.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+      }
+      *out = std::stoi(v);
+      return true;
+    };
     for (std::size_t i = 0; i < req.args.size(); ++i) {
       const auto& a = req.args[i];
+      const bool has = i + 1 < req.args.size();
       if (i == 0) {
-        host = a;
-      } else if (a == "port" && i + 1 < req.args.size()) {
-        const auto& v = req.args[++i];
-        if (v.empty() ||
-            v.find_first_not_of("0123456789") != std::string::npos) {
+        t.host = a;
+      } else if (a == "port" && has) {
+        if (!number(req.args[++i], &t.port)) {
           return MakeErr(req.id, "bad_argument",
-              std::format("port '{}' is not a number", v));
+              std::format("port '{}' is not a number", req.args[i]));
         }
-        port = std::stoi(v);
-      } else if (a == "protocol" && i + 1 < req.args.size()) {
-        proto = req.args[++i];
+      } else if (a == "protocol" && has) {
+        t.protocol = req.args[++i];
+      } else if (a == "format" && has) {
+        t.format = req.args[++i];
+      } else if (a == "streams" && has) {
+        const auto& list = req.args[++i];
+        for (std::size_t at = 0; at <= list.size();) {
+          auto end = list.find(',', at);
+          if (end == std::string::npos) end = list.size();
+          if (end > at) t.streams.push_back(list.substr(at, end - at));
+          at = end + 1;
+        }
+      } else if (a == "ca" && has) {
+        ca_file = req.args[++i];
+      } else if (a == "name" && has) {
+        t.server_name = req.args[++i];
+      } else if (a == "rate" && has) {
+        if (!number(req.args[++i], &t.rate)) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("rate '{}' is not a number", req.args[i]));
+        }
       } else {
         return MakeErr(req.id, "bad_argument",
-            std::format("unexpected '{}'", a),
-            "set log remote <host> [port <n>] "
-            "[protocol udp|tcp]");
+                       std::format("unexpected '{}'", a), kUsage);
       }
     }
-    if (host.empty()) {
+    if (t.host.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set log remote <host> [port <n>] "
-          "[protocol udp|tcp]");
+                     std::string("Usage: ") + kUsage);
     }
-    auto edited = sc::SetLogRemote(SystemDocument(),
-                                   host, port, proto);
+    // The CA travels as text to f-confd, which checks it is one
+    // certificate and keeps it where the drop-in names it.
+    if (!ca_file.empty()) {
+      const auto pem = ReadFile(ca_file);
+      if (pem.empty()) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("{} cannot be read", ca_file));
+      }
+      if (auto denied = ConfdDenied(req.id)) return *denied;
+      auto resp = ConfdRequest(req, "log_ca", {t.host, pem});
+      if (!resp) return MakeErr(req.id, "confd_error", resp.error());
+      if (resp->status != proto::ResponseStatus::Ok) {
+        return MakeErr(req.id, "refused",
+                       resp->error ? resp->error->message : "refused");
+      }
+      const std::string kv(resp->data.begin(), resp->data.end());
+      const auto at = kv.find("path=");
+      if (at == std::string::npos) {
+        return MakeErr(req.id, "confd_error", "f-confd said no path");
+      }
+      t.ca = kv.substr(at + 5, kv.find('\n', at) - at - 5);
+    } else if (t.protocol == "tls") {
+      // Keep the CA a collector already has.
+      if (auto live = sc::ParseSystemConfigString(SystemDocument())) {
+        for (const auto& old : live->log_targets) {
+          if (old.host == t.host) t.ca = old.ca;
+        }
+      }
+    }
+    auto edited = sc::SetLogRemote(SystemDocument(), t);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
     json j = {
-        {"host", host},
-        {"port", port},
-        {"protocol", proto},
+        {"host", t.host},
+        {"port", t.port},
+        {"protocol", t.protocol},
+        {"format", t.format},
+        {"streams", t.streams},
         {"config", SystemConfigPath()},
     };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleLogRemoteDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no log remote <host>");
+    }
+    auto edited =
+        sc::ClearLogRemote(SystemDocument(), req.args[0]);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {{"host", req.args[0]},
+              {"removed", true},
+              {"config", SystemConfigPath()}};
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
     j["applied"] = true;
     j["persisted"] = true;
@@ -6779,26 +6857,6 @@ class FLocalTransport final
     return MakeOk(req.id, {{"user", user},
                            {"cleared", user.empty()},
                            {"auth", LiveMetrics().auth}});
-  }
-
-  auto HandleLogRemoteDelete(const proto::Request& req)
-      -> proto::Response {
-    if (req.args.empty()) {
-      return MakeErr(req.id, "missing_args",
-                     "Usage: no log remote <host>");
-    }
-    auto edited =
-        sc::ClearLogRemote(SystemDocument(), req.args[0]);
-    if (!edited) {
-      return MakeErr(req.id, "invalid_edit", edited.error());
-    }
-    json j = {{"host", req.args[0]},
-              {"removed", true},
-              {"config", SystemConfigPath()}};
-    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
-    j["applied"] = true;
-    j["persisted"] = true;
-    return MakeOk(req.id, j);
   }
 
   auto HandleVlanSet(const proto::Request& req) -> proto::Response {

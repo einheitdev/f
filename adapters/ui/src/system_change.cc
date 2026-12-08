@@ -868,18 +868,57 @@ auto EditSystem(std::string_view document, const json& op,
           std::format("port '{}' is not from 1 to 65535", port_word));
     }
     const int port = port_word.empty() ? 514 : std::stoi(port_word);
-    auto protocol = Str(op, "protocol");
-    if (protocol.empty()) protocol = "udp";
-    if (protocol != "udp" && protocol != "tcp") {
+    sc::LogTarget t;
+    t.host = host;
+    t.port = port;
+    t.protocol = Str(op, "protocol").empty() ? "udp" : Str(op, "protocol");
+    if (t.protocol != "udp" && t.protocol != "tcp" && t.protocol != "tls") {
       return std::unexpected(std::format(
-          "'{}' is not a transport: udp or tcp", protocol));
+          "'{}' is not a transport: udp, tcp or tls", t.protocol));
     }
-    return done(
-        sc::SetLogRemote(out.document, host, port, protocol),
-        std::format("einheit-f set log remote {} port {} protocol {}",
-                    host, port, protocol),
-        std::format("the log is copied to {}:{} over {}", host, port,
-                    protocol));
+    t.format = Str(op, "format").empty() ? "legacy" : Str(op, "format");
+    // The streams: checkboxes stream_<name>, or a list.
+    for (const char* st : sc::kLogStreams) {
+      if (Str(op, (std::string("stream_") + st).c_str()) == "on") {
+        t.streams.push_back(st);
+      }
+    }
+    t.ca = Str(op, "ca");
+    t.server_name = Str(op, "server_name");
+    const auto rate_word = Str(op, "rate");
+    if (!rate_word.empty()) {
+      if (rate_word.size() > 6 ||
+          rate_word.find_first_not_of("0123456789") != std::string::npos) {
+        return std::unexpected(
+            std::format("rate '{}' is not a number", rate_word));
+      }
+      t.rate = std::stoi(rate_word);
+    }
+    // A TLS collector keeps the CA it has unless a new one was given.
+    if (t.protocol == "tls" && t.ca.empty()) {
+      if (const auto cur = sc::ParseSystemConfigString(out.document)) {
+        for (const auto& old : cur->log_targets) {
+          if (old.host == host) t.ca = old.ca;
+        }
+      }
+    }
+    if (t.protocol != "tls") {
+      t.ca.clear();
+      t.server_name.clear();
+    }
+    std::string cli = std::format(
+        "einheit-f set log remote {} port {} protocol {}", host, port,
+        t.protocol);
+    if (t.format != "legacy") cli += " format " + t.format;
+    if (!t.streams.empty()) {
+      std::string list;
+      for (const auto& st : t.streams) list += (list.empty() ? "" : ",") + st;
+      cli += " streams " + list;
+    }
+    if (t.rate != 0) cli += std::format(" rate {}", t.rate);
+    return done(sc::SetLogRemote(out.document, t), cli,
+                std::format("the log is copied to {}:{} over {}", host,
+                            port, t.protocol));
   }
   if (what == "restore") {
     // The system configuration out of a backup, whole: the candidate

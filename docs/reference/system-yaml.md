@@ -304,6 +304,33 @@ services:
 
 The client half has no placement, because a client is outbound and needs none. The server answers only on the addresses derived from its zone, so it cannot answer the uplink.
 
+## `logging`
+
+Where the box's log is copied to (`einheit-f set log remote ...`, Network › Logging). [observability.md § Log shipping](../observability.md#log-shipping) is the long form.
+
+```yaml
+logging:
+  remote:
+    - host: logs.example.net
+      port: 6514
+      protocol: tls
+      format: json
+      streams: [system, drops, audit]
+      ca: /etc/f/logging/logs.example.net.pem
+      rate: 200
+```
+
+| Key | Default | |
+|---|---|---|
+| `host` | required | The collector's name or address. |
+| `port` | `514` | |
+| `protocol` | `udp` | `udp`, `tcp` or `tls`. |
+| `format` | `legacy` | `legacy` (rsyslog's traditional forward format), `rfc5424` or `json` (one object a line: time, host, ident, severity, facility, message). |
+| `streams` | everything | Any of `system`, `drops`, `flows`, `leases`, `changes`, `updates`, `audit`; `all` or none is everything the box logs. |
+| `ca` | none | With `tls`, required: the one CA the collector's certificate must chain to, a file under `/etc/f/logging/` that `set log remote ... ca <file>` or the Logging page puts there (`SC074`). |
+| `server_name` | `host` | With `tls`: the name the collector's certificate must carry. |
+| `rate` | `500` | Lines a second this collector is sent at most, 1 to 100000. |
+
 ## `metrics`
 
 The box's own Prometheus endpoint, served by `f-metrics` ([observability.md § On an appliance](../observability.md#on-an-appliance)). `einheit-f set metrics ...` and Settings › Monitoring write it.
@@ -337,6 +364,8 @@ metrics:
 | `/etc/sysctl.d/10-f-ipv6.conf` | the per-zone `ipv6` stance, for f-owned ports only; the `default`/`all` autoconfiguration keys only when every port is f's |
 | `/etc/systemd/journald.conf.d/10-f.conf` | fixed policy: journal cap, rate limiter disabled |
 | `/etc/f/generated/metrics.conf` | `metrics`, what `f-metrics` reads |
+| `/etc/rsyslog.d/10-f-remote.conf` | `logging.remote`: one action a collector, with its filter, template, TLS and queue |
+| `/etc/f/generated/events.conf` | the `drops`, `flows` and `leases` streams `logging.remote` asks for, what `f-events` reads |
 
 Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model: a leftover `.link` still competes for a MAC, and udev decides that by filename order.
 

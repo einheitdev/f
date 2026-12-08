@@ -392,12 +392,45 @@ struct LogTarget {
   std::string host;
   /// Syslog port. 514 is the convention for both transports.
   int port = 514;
-  /// "udp" or "tcp". UDP is the default because it is what every
-  /// collector accepts; TCP is what you want if losing lines
-  /// silently is not acceptable.
+  /// "udp", "tcp" or "tls". UDP is the default because it is what
+  /// every collector accepts; TCP is what you want if losing lines
+  /// silently is not acceptable; TLS is TCP that the collector has to
+  /// prove itself on (`ca`) and nobody on the way can read.
   std::string protocol = "udp";
+  /// How each line is written: `legacy` (rsyslog's traditional
+  /// forward format, what this box sent before there was a choice),
+  /// `rfc5424` or `json` (one JSON object per line).
+  std::string format = "legacy";
+  /// What goes: `all` (everything the box logs, the default) or any
+  /// of `system` (the journal of f's own units), `drops`, `flows`,
+  /// `leases`, `changes`, `updates`, `audit`. See
+  /// `f/sysconfig/rsyslog.h` for what each one selects.
+  std::vector<std::string> streams;
+  /// With `tls`: the PEM file of the one CA the collector's
+  /// certificate must chain to, under `/etc/f/logging/`. Nothing else
+  /// is trusted for this collector, the system's store included.
+  std::string ca;
+  /// With `tls`: the name the collector's certificate must carry.
+  /// Empty: `host`.
+  std::string server_name;
+  /// Lines a second this collector is sent at most; what is over is
+  /// dropped and counted, so a drop flood cannot fill the link. 0:
+  /// the default, `kLogRateDefault`.
+  int rate = 0;
   Span span;
 };
+
+/// The default and the ceiling of `LogTarget::rate`, lines a second.
+inline constexpr int kLogRateDefault = 500;
+inline constexpr int kLogRateMax = 100000;
+
+/// Where a TLS collector's CA files live.
+inline constexpr const char* kLogCaDir = "/etc/f/logging";
+
+/// The streams a log target may name.
+inline constexpr const char* kLogStreams[] = {
+    "all", "system", "drops", "flows", "leases", "changes", "updates",
+    "audit"};
 
 /// The box's own Prometheus endpoint (`metrics:`), served by
 /// f-metrics. docs/observability.md § On an appliance.

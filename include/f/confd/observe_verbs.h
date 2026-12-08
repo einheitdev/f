@@ -27,6 +27,7 @@ namespace f::confd {
 /// The verbs' names on the wire.
 inline constexpr const char* kObserveVerb = "observe";
 inline constexpr const char* kMetricsPasswordVerb = "metrics_password";
+inline constexpr const char* kLogCaVerb = "log_ca";
 
 /// What the `observe` verb reads, each at every call.
 struct ObserveSources {
@@ -82,6 +83,16 @@ using CredentialsWriter =
 /// @param restart What restarts f-metrics to read it again.
 auto MetricsPasswordVerb(std::string path, CredentialsWriter write,
                          std::function<void()> restart)
+    -> einheit::cli::confd::ProductVerb;
+
+/// `log_ca <host> <pem>`: keep the CA a TLS log collector's certificate
+/// must chain to, as `<dir>/<host>.pem`, and answer `path=<file>`, the
+/// value `ca:` then names. Refused: a host that is not a name or an
+/// address, a text that is not one PEM certificate (checked with
+/// OpenSSL), more than 64 KiB.
+/// @param dir kLogCaDir on a box.
+/// @param write (path, text) -> error or "".
+auto LogCaVerb(std::string dir, CredentialsWriter write)
     -> einheit::cli::confd::ProductVerb;
 
 /// Whether `hash` has the shape `pbkdf2-sha256$<n>$<b64>$<b64>`.

@@ -35,6 +35,7 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/service_status.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/storage.h"
@@ -373,7 +374,7 @@ auto main(int argc, char** argv) -> int {
   std::string what;
   render->add_option("what", what,
                      "dnsmasq | networkd | sysctl | ipv6 "
-                     "| chrony | units")
+                     "| chrony | rsyslog | units")
       ->required();
   auto* storage = app.add_subcommand(
       "storage", "Disk, bundles, and what logging has lost");
@@ -483,6 +484,8 @@ auto main(int argc, char** argv) -> int {
       std::cout << PlanIpv6(*cfg).sysctl_content;
     } else if (what == "chrony") {
       std::cout << PlanChrony(*cfg).content;
+    } else if (what == "rsyslog") {
+      std::cout << PlanRsyslog(*cfg).content;
     } else if (what == "units") {
       // The units the model implies, in the one derivation the apply
       // path acts on and `show services` reports against. Printed so
@@ -497,7 +500,7 @@ auto main(int argc, char** argv) -> int {
       }
     } else {
       std::cerr << "render: expected 'dnsmasq', 'networkd', 'sysctl', "
-                   "'ipv6', 'chrony' or 'units'\n";
+                   "'ipv6', 'chrony', 'rsyslog' or 'units'\n";
       return 2;
     }
     return 0;

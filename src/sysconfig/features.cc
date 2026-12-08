@@ -488,6 +488,7 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   if (unit == "f-chrony.service") return {Feature::kNtp};
   if (unit == "f-update.service") return {Feature::kUpdates};
   if (unit == "f-metrics.service") return {Feature::kMetrics};
+  if (unit == "f-events.service") return {Feature::kLogForwarding};
   return {};
 }
 
@@ -508,6 +509,7 @@ auto GateUnit(const std::string& unit, const SystemConfig* cfg,
       case Feature::kDns: return !cfg->dns.empty();
       case Feature::kNtp: return !cfg->ntp.empty();
       case Feature::kMetrics: return cfg->metrics.enabled;
+      case Feature::kLogForwarding: return !cfg->log_targets.empty();
       default: return false;
     }
   };

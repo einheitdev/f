@@ -1575,7 +1575,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              const auto body = BodyJson(req);
+              auto body = BodyJson(req);
+              // A TLS collector's CA goes to f-confd first, which keeps
+              // it under /etc/f/logging and says where; the candidate
+              // names that file.
+              if (Field(body, "op") == "log_remote" &&
+                  !Field(body, "ca_pem").empty()) {
+                if (!MayChange(who.role)) {
+                  return Failed("your role may look and may not change "
+                                "anything",
+                                403);
+                }
+                const auto got = confd_.Ask(
+                    who, "log_ca", {Field(body, "host"),
+                                    Field(body, "ca_pem")}, "");
+                if (!got.reached) {
+                  return Failed("f-confd, which keeps the CA, is not "
+                                "answering; nothing was changed",
+                                503);
+                }
+                if (!got.ok) return Failed(got.error);
+                body["ca"] = ParseConfdReply(got.data).value(
+                    "path", std::string());
+                body.erase("ca_pem");
+              }
               const auto edit = system_.Edit(who, body);
               if (!edit) return Failed(edit.error());
               // An edit made on a service's page comes back to it.

@@ -41,6 +41,22 @@ struct RsyslogPlan {
   std::vector<std::string> targets;
 };
 
+/// The RainerScript test that selects `t`'s streams, or "" for every
+/// line (`all`, or no stream named). The streams are told apart by
+/// the syslog identifier: f's units' own (`system`), f-events'
+/// `f-drops`, `f-flows` and `f-leases`, the console's `change:` lines
+/// (`changes`), f-update's and f-backup's (`updates`), and f-confd's
+/// `audit` lines with the console's changes (`audit`).
+auto LogFilter(const LogTarget& t) -> std::string;
+
+/// The streams of every collector that f-events must write (drops,
+/// flows, leases), sorted, each once.
+auto EventStreams(const SystemConfig& cfg) -> std::vector<std::string>;
+
+/// f-events' settings (`streams=drops,leases` and `rate=` the largest
+/// rate a collector of them names), digest header included. Pure.
+auto PlanEventsConf(const SystemConfig& cfg) -> std::string;
+
 /// Render the model as an rsyslog forwarding config. Pure.
 auto PlanRsyslog(const SystemConfig& cfg) -> RsyslogPlan;
 

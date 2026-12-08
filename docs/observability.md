@@ -524,6 +524,37 @@ The names it shares with f-agent mean what the tables above say: `f_fd_up`, `f_f
 
 Backups and their push to a remote have no metrics yet: they are other work, and get them with it.
 
+### Log shipping
+
+*Since 0.17.* Each collector of `logging.remote` (`einheit-f set log remote`, Network › Logging) chooses how and what:
+
+```
+einheit-f set log remote logs.example.net port 6514 protocol tls \
+    ca /root/logs-ca.pem format json streams system,drops,audit rate 200
+```
+
+**Transports.** `udp` (514; every collector takes it, lines lost on the way are lost silently), `tcp`, and `tls`: TCP to a collector that must prove itself with a certificate chaining to the CA given for it, and to no other (the system's store is not trusted for it), carrying the name `server_name` (or `host`). The CA is handed to f-confd, which checks that it is one certificate and keeps it in `/etc/f/logging/`.
+
+**Formats.** `legacy` (rsyslog's traditional forward format, what the box sent before 0.17), `rfc5424`, or `json`: one object a line with `time`, `host`, `ident`, `severity`, `facility` and `message`.
+
+**Streams.** None named is everything the box logs, the kernel's lines included. Otherwise any of:
+
+| stream | what | by identifier |
+|---|---|---|
+| `system` | the journal of f's own services: fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, f-events, firstboot, sshd, rsyslog | their `SyslogIdentifier` |
+| `drops` | each drop event the policy records (`drop_events = on`), one line: zone, port, protocol, addresses and ports, TCP flags, the rule and its line | `f-drops`, written by f-events |
+| `flows` | each flow record fd keeps (where the policy records flows) | `f-flows`, by f-events |
+| `leases` | each lease taken, renewed, released or run out | `f-leases`, by f-events |
+| `changes` | each change made in the console (`ui change: ...`) | the console's |
+| `updates` | the box's update (and backup) runs | `f-update`, `f-backup` |
+| `audit` | who did what: every command f-confd ran for a client (`audit user=...`) and every change in the console | f-confd's, the console's |
+
+Drops, flows and leases are records, not log lines: `f-events` (`f-events.service`, started only when a collector asks for one of them) asks fd for them once a second and writes each as one syslog line.
+
+**Rates.** Two limits keep a flood (a scan's drops) from filling the journal and the link. f-events writes at most `rate` lines a second a stream (twice that at once) and says every ten seconds how many it left out. And each collector has an rsyslog queue of its own, in memory, that sends it at most `rate` lines a second (500 by default); a collector that stops answering blocks nothing, and past 9,000 queued lines those of notice and below are dropped.
+
+**Proof.** `tests/system/test_log_shipping.py` runs the drop-in `f-sysconf render rsyslog` makes in one container and a collector in another (Debian's rsyslog and rsyslog-gnutls) and finds each line where it belongs: UDP `system` without a stranger's line, TCP JSON `drops` and nothing else, a flood of 2,000 drops at 50 a second arriving at that pace, TLS RFC 5424 with the pinned CA and name, and nothing at all for a collector pinned to another CA. A Loki push is not built: Loki reads syslog through promtail's or Alloy's syslog receiver, which takes the `rfc5424` format over `tcp` or `tls` as it is.
+
 ### Appliance alert runbooks
 
 One per alert of `f-appliance-rules.yaml`. `instance` is the box as Prometheus scrapes it. The first look is almost always `einheit-f show status` on the box, or the console's Overview.

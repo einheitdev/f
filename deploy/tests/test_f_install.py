@@ -226,6 +226,7 @@ def _complete_a_staged_root(root):
   """Stand in for the pieces `stage --no-fwl` leaves out."""
   for launcher, name in (("fwl", "fwl"), ("f-agent", "f_agent"),
                          ("f-metrics", "f_agent"),
+                         ("f-events", "f_agent"),
                          ("kubectl-f", "kubectl_f")):
     path = root / "usr/bin" / launcher
     path.parent.mkdir(parents=True, exist_ok=True)
