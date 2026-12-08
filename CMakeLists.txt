@@ -492,6 +492,9 @@ add_subdirectory(
 # ============================================================================
 add_library(libf-confd STATIC
   src/confd/system_backend.cc
+  # The verb that takes the system configuration as text, and the
+  # change rules held against every apply.
+  src/confd/system_verbs.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a

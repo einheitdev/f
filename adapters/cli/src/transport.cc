@@ -1639,6 +1639,13 @@ class FLocalTransport final
     req.command = command;
     req.args = std::move(args);
     req.session_id = std::move(session);
+    // f-confd holds the box's change rules against every apply
+    // itself: a commit carries what SystemGate just judged, so the
+    // daemon judges the same facts and not a client that says nothing.
+    if (command.starts_with("commit")) {
+      req.flags = system_evidence_;
+      system_evidence_.clear();
+    }
     auto resp = confd_->SendRequest(req, timeout);
     if (!resp) return std::unexpected(resp.error().message);
     return *resp;
@@ -2356,8 +2363,13 @@ class FLocalTransport final
         static_cast<int>(std::ceil(std::atof(window.c_str())));
     facts.comment = comment;
     facts.reviewed = reviewed;
+    system_evidence_ = {{"evidence", sc::FactsJson(facts).dump()}};
+    if (!comment.empty()) system_evidence_["comment"] = comment;
     return RulesGate(req, facts);
   }
+
+  /// What the next commit sent to f-confd says of itself (SystemGate).
+  std::unordered_map<std::string, std::string> system_evidence_;
 
   /// A digest of the policy candidate as it is on disk now.
   auto PolicyCandidateDigest() -> std::string {

@@ -632,7 +632,8 @@ class ConfdClient {
 
   /// One request in `who`'s name. See `SystemDeps::confd`.
   auto Ask(const Who& who, const std::string& command,
-           const std::vector<std::string>& args, const std::string& session)
+           const std::vector<std::string>& args, const std::string& session,
+           const std::map<std::string, std::string>& flags = {})
       -> ConfdAnswer {
     namespace cli = einheit::cli;
     std::lock_guard<std::mutex> lk(mu_);
@@ -669,6 +670,7 @@ class ConfdClient {
     req.role = who.role.empty() ? std::string("viewer") : who.role;
     req.command = command;
     req.args = args;
+    for (const auto& [name, value] : flags) req.flags[name] = value;
     if (!session.empty()) req.session_id = session;
     // An apply writes units and reloads services before it answers.
     const bool slow = command.starts_with("commit") ||
@@ -1837,8 +1839,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                                       : ask.minutes;
               // The box's change rules, before anything is written:
               // f-confd applies what it is handed.
+              ::f::sysconfig::ChangeFacts facts;
               {
-                ::f::sysconfig::ChangeFacts facts;
                 facts.document = "system";
                 facts.confirmed = true;
                 facts.minutes = minutes;
@@ -1856,7 +1858,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                             "a policy change is live and unconfirmed. "
                             "Confirm it or revert it first (Policy, "
                             "Changes)")
-                      : std::string());
+                      : std::string(),
+                  facts);
               ForgetSystemPending();
               if (!applied) return Failed(applied.error());
               changes_.Record(
@@ -2150,56 +2153,29 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               std::chrono::system_clock::now().time_since_epoch())
               .count());
     };
-    // The CLI's own configure lock, taken in the dashboard user's
-    // name, with what the session started from recorded where
-    // `einheit-f configure force` looks for it (transport.cc,
-    // RecordSessionStart): a takeover stashes it instead of losing it.
-    d.lock = [this](const std::string& holder, const std::string& session,
-                    const auto& before) -> std::string {
+    // The CLI's configure lock, read and never taken. Somebody
+    // configuring the policy with einheit-f is editing the files
+    // themselves, so nothing is applied over them. The console used
+    // to take the lock for as long as its own change waited, and to
+    // write what the files held beside it; both are writes in root's
+    // /var/lib/f/policy, which the packaged console may not make and
+    // no longer needs to: fd holds the open window and the text to go
+    // back to, and `einheit-f configure` is refused while a window is
+    // open (transport.cc, RefuseIfPending).
+    d.lock = [this](const std::string&, const std::string&,
+                    const auto&) -> std::string {
       namespace confd = einheit::cli::confd;
-      confd::EditLock want;
-      want.holder = holder;
-      want.session_id = session;
-      want.pid = static_cast<std::int64_t>(::getpid());
-      want.client = confd::SelfClientIdentity();
-      want.acquired_at = std::format(
-          "{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(
-                           std::chrono::system_clock::now()));
-      const auto got =
-          confd::AcquireEditLock(cfg_.policy_state_dir, want, false);
-      if (!got) {
-        if (got.error().code == confd::LockError::Held) {
-          return "somebody is configuring the policy with einheit-f (" +
-                 got.error().message +
-                 "); `einheit-f show configure lock` says who";
-        }
-        return "the configure lock could not be taken: " +
-               got.error().message;
-      }
-      if (before.empty()) return {};
-      const auto dir = std::filesystem::path(cfg_.policy_state_dir) /
-                       "session" / session;
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      std::string manifest;
-      int n = 0;
-      for (const auto& [path, text] : before) {
-        const auto base = std::format(
-            "{:03d}-{}", n++,
-            std::filesystem::path(path).filename().string());
-        std::ofstream(dir / base, std::ios::binary) << text;
-        manifest += base + " " + path + "\n";
-      }
-      std::ofstream(dir / "MANIFEST") << manifest;
-      return {};
+      const auto held = confd::ReadEditLock(cfg_.policy_state_dir);
+      if (!held || !held->has_value()) return {};
+      if (!confd::EditLockHolderAlive(**held)) return {};
+      return std::format(
+          "{} is configuring the policy with einheit-f; `einheit-f show "
+          "configure lock` says since when. Apply when that session has "
+          "committed or left",
+          (*held)->holder.empty() ? std::string("somebody")
+                                  : (*held)->holder);
     };
-    d.unlock = [this](const std::string& session) {
-      einheit::cli::confd::ReleaseEditLock(cfg_.policy_state_dir, session);
-      std::error_code ec;
-      std::filesystem::remove_all(
-          std::filesystem::path(cfg_.policy_state_dir) / "session" / session,
-          ec);
-    };
+    d.unlock = [](const std::string&) {};
     d.log = [](const std::string& line) { spdlog::info("{}", line); };
     return d;
   }
@@ -2208,8 +2184,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     SystemDeps d;
     d.confd = [this](const Who& who, const std::string& command,
                      const std::vector<std::string>& args,
-                     const std::string& session) {
-      return confd_.Ask(who, command, args, session);
+                     const std::string& session,
+                     const std::map<std::string, std::string>& flags) {
+      return confd_.Ask(who, command, args, session, flags);
     };
     d.now_s = [] {
       return static_cast<int64_t>(

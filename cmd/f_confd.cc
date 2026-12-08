@@ -19,6 +19,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +36,10 @@
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
 #include "f/confd/system_backend.h"
+#include "f/confd/system_verbs.h"
+#include "f/sysconfig/artifact.h"
+#include "f/sysconfig/change_rules.h"
+#include "f/sysconfig/features.h"
 #include "f/control_socket.h"
 #include "f/health_probes.h"
 
@@ -60,6 +66,7 @@ auto main(int argc, char** argv) -> int {
   std::string fd_socket = "ipc:///run/f/fd.sock";
   std::string control_group;
   std::string fd_config = "/etc/f/fd.yaml";
+  std::string change_rules = f::sysconfig::kChangeRulesPath;
   bool no_activate = false;
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
@@ -93,6 +100,8 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--packaged-features", opts.features.packaged,
                  "The feature switches the image or package ships, "
                  "read when --features does not exist");
+  app.add_option("--change-rules", change_rules,
+                 "The box's change rules, held against every apply");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -191,6 +200,26 @@ auto main(int argc, char** argv) -> int {
       static_cast<long long>(health_timeout_s * 1000.0));
   rt_opts.health_interval = std::chrono::milliseconds(
       static_cast<long long>(health_interval_s * 1000.0));
+
+  // A client that may reach this socket and may not write /etc/f
+  // hands the configuration over as text (f/confd/system_verbs.h):
+  // the console, which runs as www-data in a read-only file system.
+  rt_opts.verbs[f::confd::kStageSystemVerb] = f::confd::StageSystemVerb(
+      &backend, [features = opts.features] {
+        return f::sysconfig::LoadFeatures(features);
+      });
+  // The box's change rules, read for every apply, so an edit of the
+  // file counts at once. The clients make the same judgement first;
+  // this is the one that holds whoever the client is.
+  rt_opts.commit_guard = f::confd::SystemCommitGuard(
+      [change_rules] { return f::sysconfig::LoadChangeRules(change_rules); },
+      [path = opts.config_path]() -> std::string {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return {};
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        return f::sysconfig::BodyDigest(text);
+      });
 
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 

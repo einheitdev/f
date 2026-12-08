@@ -700,21 +700,20 @@ def console(args):
       devbox.put(BOX, pathlib.Path(args.features).read_text(),
                  "/etc/f/features.yaml")
   port = args.port
-  sh(f"""
-setsid nohup /opt/console/einheit-f-ui --bind 127.0.0.1 --port {port} \
-  --users-file /etc/f/ui-users-dhcp --state-dir /var/lib/f/ui-dhcp \
-  --socket ipc:///run/f/control.sock \
-  --confd-socket ipc:///run/f/confd.sock \
-  --system-config /etc/f/system.yaml \
-  --templates /opt/console/templates --assets /opt/console/assets \
-  --brand-assets /opt/console/brand > /var/log/f/console-dhcp.log 2>&1 &
-echo $! > /run/console-dhcp.pid
-for i in $(seq 1 40); do
-  curl -s -o /dev/null http://127.0.0.1:{port}/login && exit 0
-  sleep 0.3
-done
-tail -20 /var/log/f/console-dhcp.log; exit 1
-""")
+  # As the package runs it, unless the caller says otherwise.
+  devbox.AS_SHIPPED = args.run_as == "shipped"
+  devbox.start_console(
+      BOX, "console-dhcp",
+      ["/opt/console/einheit-f-ui", "--bind", "127.0.0.1",
+       "--port", str(port),
+       "--socket", "ipc:///run/f/control.sock",
+       "--confd-socket", "ipc:///run/f/confd.sock",
+       "--system-config", "/etc/f/system.yaml",
+       "--templates", "/opt/console/templates",
+       "--assets", "/opt/console/assets",
+       "--brand-assets", "/opt/console/brand"],
+      "/var/lib/f/ui-dhcp", "/etc/f/ui-users-dhcp",
+      wait_url=f"http://127.0.0.1:{port}/login")
   devbox.forwarder(BOX, port, port, args.state)
   print(f"{BOX}: the console on http://127.0.0.1:{port}; accounts "
         f"{', '.join(u for u, _ in CONSOLE_ACCOUNTS)}, passwords in "
@@ -745,6 +744,10 @@ def main():
   p.add_argument("--port", type=int, default=8464,
                  help="for `console`: the port it listens on, in the box "
                       "and on this machine's loopback")
+  p.add_argument("--as", dest="run_as", choices=["shipped", "root"],
+                 default="shipped",
+                 help="for `console`: run it as the packaged unit does "
+                      "(the default) or as root")
   p.add_argument("--features", default="keep",
                  help="for `console`: a features.yaml to put in the box "
                       "first, or `none` to take the box's away")

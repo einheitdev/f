@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -36,6 +37,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/policy_change.h"
+#include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
@@ -55,10 +57,13 @@ struct ConfdAnswer {
 /// The outside world of the system pipeline.
 struct SystemDeps {
   /// One request to `f-confd` in the caller's name: a wire command,
-  /// its arguments and the session it belongs to (empty for none).
-  std::function<ConfdAnswer(const Who& who, const std::string& command,
-                            const std::vector<std::string>& args,
-                            const std::string& session)>
+  /// its arguments, the session it belongs to (empty for none) and
+  /// its named flags (what a commit says of itself for the box's
+  /// change rules).
+  std::function<ConfdAnswer(
+      const Who& who, const std::string& command,
+      const std::vector<std::string>& args, const std::string& session,
+      const std::map<std::string, std::string>& flags)>
       confd;
   /// Unix seconds.
   std::function<int64_t()> now_s;
@@ -140,7 +145,8 @@ class SystemChanges {
   SystemChanges(SystemFiles files, SystemDeps deps);
 
   /// Why the configuration cannot be changed from here, or empty: the
-  /// file is missing or not writable by this process.
+  /// box has none. Whether this process may write the file is not
+  /// asked: `f-confd` is handed the text and writes it.
   auto Unwritable() const -> std::string;
 
   /// The configuration on disk.
@@ -165,11 +171,15 @@ class SystemChanges {
   auto Review(const Who& who) const -> nlohmann::json;
 
   /// Apply the caller's candidate with a confirm window of `minutes`:
-  /// write it, hand `f-confd` its digest and `commit_confirmed`. On a
-  /// refusal the file is put back. `busy` is why nothing may be
-  /// applied now for a reason outside this class (a policy change
-  /// waiting), or empty.
-  auto Apply(const Who& who, int minutes, const std::string& busy)
+  /// hand `f-confd` the text (`stage_system`), then its digest and
+  /// `commit_confirmed`. This process writes nothing outside its
+  /// state directory; on a refusal nothing was written at all.
+  /// `busy` is why nothing may be applied now for a reason outside
+  /// this class (a policy change waiting), or empty. `facts` is what
+  /// the change went through, which `f-confd` holds against the box's
+  /// change rules.
+  auto Apply(const Who& who, int minutes, const std::string& busy,
+             const ::f::sysconfig::ChangeFacts& facts = {})
       -> std::expected<nlohmann::json, std::string>;
 
   /// Keep the change that is waiting (`confirm`).

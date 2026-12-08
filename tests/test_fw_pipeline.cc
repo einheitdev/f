@@ -870,21 +870,19 @@ TEST_F(Pipeline, ASystemSetOutsideASessionIsAppliedWithAWindow) {
 
 // f-confd's own gap, said as what it is: its timer goes back before
 // its first revision and its `rollback previous` does not.
-TEST_F(Pipeline, TheFirstRevisionOfABoxCannotBeRevertedByHand) {
+TEST_F(Pipeline, TheFirstRevisionOfABoxIsRevertedByHandToo) {
+  // f-confd could not go back before the first revision it recorded
+  // except by its deadline, so the one change nobody could take back
+  // at once was the first one. `rollback previous` with a window open
+  // now goes where the window goes.
   StartNewConfd();
   auto& tx = Login();
   ASSERT_TRUE(
       Ok(Ask(tx, "ada", "iface_set_address", {"lo", "10.99.0.1/24"})));
+  ASSERT_TRUE(confd_->runtime.PendingConfirmState().armed);
   const auto r = Ask(tx, "ada", "rollback_now");
-  ASSERT_FALSE(Ok(r));
-  EXPECT_EQ(r.error->code, "first_revision");
-  EXPECT_NE(r.error->message.find("THE CHANGE IS STILL RUNNING"),
-            std::string::npos);
-  EXPECT_NE(r.error->message.find("first revision"), std::string::npos);
-  EXPECT_NE(r.error->hint.find("`confirm`"), std::string::npos);
-  // Nothing was pretended: the window is still open.
-  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
-  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  ASSERT_TRUE(Ok(r)) << (r.error ? r.error->message : "");
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
 }
 
 // f-confd keeps a candidate it refused to apply, and it does not exit:

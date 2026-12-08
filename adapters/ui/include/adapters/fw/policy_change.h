@@ -278,7 +278,6 @@ class PolicyChanges {
   auto SaveChange(const nlohmann::json& change) -> void;
   auto LoadPending() const -> nlohmann::json;
   auto StorePending(const nlohmann::json& pending) -> void;
-  auto RestoreLive(const nlohmann::json& pending) -> bool;
   auto Finish(nlohmann::json pending, const std::string& state,
               const Who& who, const std::string& note) -> nlohmann::json;
   auto Note(const Who& who, const std::string& action,

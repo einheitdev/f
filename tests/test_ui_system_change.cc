@@ -404,7 +404,8 @@ class Box : public ::testing::Test {
     SystemDeps d;
     d.confd = [this](const Who& who, const std::string& command,
                      const std::vector<std::string>& args,
-                     const std::string& session) {
+                     const std::string& session,
+                     const std::map<std::string, std::string>& flags) {
       asked_.push_back(command);
       ConfdAnswer a;
       if (!up_) {
@@ -420,6 +421,15 @@ class Box : public ::testing::Test {
                                     "\nconfirm_seconds_remaining={}\n",
                                     commits_, deadline_ - now_)
                       : std::string("confirm_pending=no\n");
+      } else if (command == "stage_system") {
+        // f-confd keeps the text it is handed under its digest.
+        if (refuse_stage_) {
+          a.ok = false;
+          a.error = "SC010 lan0: not an address";
+          return a;
+        }
+        staged_[::f::sysconfig::BodyDigest(args.at(0))] = args.at(0);
+        a.data = "digest=" + ::f::sysconfig::BodyDigest(args.at(0));
       } else if (command == "configure") {
         a.data = "sid-1";
       } else if (command == "set") {
@@ -432,10 +442,13 @@ class Box : public ::testing::Test {
           a.error = "networkctl reload failed";
           return a;
         }
-        // The digest names the file as it is now: the candidate.
-        EXPECT_EQ(set_[::f::confd::kConfigKey],
-                  ::f::sysconfig::BodyDigest(Read(Config())));
+        // The digest names a text f-confd was handed, and f-confd is
+        // the one that writes the file.
+        flags_ = flags;
+        EXPECT_TRUE(staged_.contains(set_[::f::confd::kConfigKey]));
         EXPECT_EQ(set_[::f::confd::kForceKey], "false");
+        std::ofstream(Config(), std::ios::trunc)
+            << staged_[set_[::f::confd::kConfigKey]];
         pending_ = true;
         ++commits_;
         deadline_ = now_ + std::stoi(args.at(0)) * 60;
@@ -484,6 +497,11 @@ class Box : public ::testing::Test {
   bool up_ = true;
   bool pending_ = false;
   bool refuse_commit_ = false;
+  bool refuse_stage_ = false;
+  /// What f-confd was handed as text, by digest, and the flags of the
+  /// last commit it was asked for.
+  std::map<std::string, std::string> staged_;
+  std::map<std::string, std::string> flags_;
   int commits_ = 1;
   int64_t deadline_ = 0;
   std::map<std::string, std::string> set_;
@@ -699,6 +717,53 @@ TEST_F(Box, AChangeElsewhereOrAPolicyChangeWaitingStopsAnApply) {
   ASSERT_FALSE(stale.has_value());
   EXPECT_TRUE(Has(stale.error(), "changed after you started"));
   EXPECT_FALSE(s->Apply(admin_, 0, "").has_value());
+}
+
+TEST_F(Box, AFileThisProcessMayNotWriteIsChangedThroughFConfd) {
+  auto s = Make();
+  // As on a packaged box: root's file in root's directory.
+  fs::permissions(Config(), fs::perms::owner_read);
+  fs::permissions(Config().parent_path(),
+                  fs::perms::owner_read | fs::perms::owner_exec);
+  EXPECT_EQ(s->Unwritable(), "");
+  const auto edited = s->Edit(admin_, Address("10.9.0.5/24"));
+  fs::permissions(Config().parent_path(), fs::perms::owner_all);
+  fs::permissions(Config(), fs::perms::owner_read | fs::perms::owner_write);
+  ASSERT_TRUE(edited.has_value()) << edited.error();
+  ::f::sysconfig::ChangeFacts facts;
+  facts.reviewed = true;
+  facts.comment = "ticket 12";
+  const auto applied = s->Apply(admin_, 2, "", facts);
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  // The text went over the socket, and with it what the change rules
+  // ask about and what the candidate was started from.
+  ASSERT_EQ(staged_.size(), 1U);
+  EXPECT_TRUE(Has(staged_.begin()->second, "10.9.0.5/24"));
+  const auto said = json::parse(flags_["evidence"]);
+  EXPECT_EQ(said["document"], "system");
+  EXPECT_EQ(said["reviewed"], true);
+  EXPECT_EQ(flags_["comment"], "ticket 12");
+  EXPECT_EQ(flags_["base"], ::f::sysconfig::BodyDigest(kLive));
+}
+
+TEST_F(Box, AnApplyFConfdRefusesWritesNothingOutsideTheStateDirectory) {
+  for (const bool at_stage : {true, false}) {
+    auto s = Make();
+    ASSERT_TRUE(s->Edit(admin_, Address("10.9.0.5/24")).has_value());
+    refuse_stage_ = at_stage;
+    refuse_commit_ = !at_stage;
+    const auto applied = s->Apply(admin_, 5, "");
+    ASSERT_FALSE(applied.has_value());
+    EXPECT_TRUE(Has(applied.error(), at_stage ? "did not take" : "refused"));
+    EXPECT_EQ(Read(Config()), kLive);
+    for (const auto& e : fs::recursive_directory_iterator(root_)) {
+      if (!e.is_regular_file()) continue;
+      const auto rel = fs::relative(e.path(), root_).string();
+      EXPECT_TRUE(rel.starts_with("state/") || rel == "etc/system.yaml")
+          << rel << " was written outside the state directory";
+    }
+    ASSERT_TRUE(s->Discard(admin_).has_value());
+  }
 }
 
 TEST_F(Box, ABoxWithNoConfigurationOrOneItMayNotWriteSaysSo) {

@@ -109,13 +109,26 @@ class Box : public ::testing::Test {
       a.ok = true;
       if (op == 17) {
         if (fd_refuses_) {
+          // Refused: fd leaves the files as they were.
           a.ok = false;
           a.error = "rules.fw:3: the kernel verifier refused it";
           return a;
         }
-        // What is in the file is what fd compiles and loads. fd is
-        // told who applies and what the files were before.
-        const auto ask = json::parse(payload);
+        // fd writes the text it is handed, having kept what the
+        // files held, and compiles what is then in the file.
+        auto ask = json::parse(payload);
+        json was = json::object();
+        for (const auto& [path, text] :
+             ask.value("files", json::object()).items()) {
+          was[path] = fs::exists(path) ? json(Read(path)) : json(nullptr);
+          Write(path, text.get<std::string>());
+        }
+        for (const auto& path : ask.value("remove", json::array())) {
+          const auto file = path.get<std::string>();
+          was[file] = fs::exists(file) ? json(Read(file)) : json(nullptr);
+          fs::remove(file);
+        }
+        ask["before"] = was;
         applied_ = ask;
         loaded_ = Read(Source());
         armed_ = true;
@@ -437,7 +450,6 @@ TEST_F(Box, TheHappyPath) {
   EXPECT_EQ(Asked(asked_, 17), 1);
   EXPECT_EQ(json::parse(asked_.back().second)["minutes"], 5);
   EXPECT_EQ(lock_held_by_, "ui:ole");
-  EXPECT_EQ(locked_files_, 1U);
   EXPECT_EQ(p.Pending()["id"], (*applied)["id"]);
   // A second change waits for the first.
   ASSERT_TRUE(p.Save(kAda, std::string(kEdited) + "# more\n", "more"));
@@ -675,12 +687,15 @@ TEST_F(Box, FdIsToldWhoseChangeItIsAndWhatTheFilesWere) {
   EXPECT_EQ(applied_["from"], "console 192.0.2.7");
   EXPECT_EQ(applied_["summary"], "open 8080");
   EXPECT_EQ(applied_["id"], (*applied)["id"]);
-  // The policy as it was, and a test the change created as "nothing".
-  EXPECT_EQ(applied_["before"][Source().string()], kLive);
+  // The text itself goes to fd, which is the one to write it: the
+  // policy, and the test the change adds.
+  const auto asked = json::parse(asked_.back().second);
+  EXPECT_EQ(asked["files"][Source().string()], kEdited);
   const auto added =
       (Source().parent_path() / "tests" / "new.pkt").string();
-  ASSERT_TRUE(applied_["before"].contains(added));
-  EXPECT_TRUE(applied_["before"][added].is_null());
+  EXPECT_EQ(asked["files"][added], "case\n");
+  // What the files held is fd's own knowledge, not this client's word.
+  EXPECT_FALSE(asked.contains("before"));
 }
 
 TEST_F(Box, AChangeMadeOnTheCliIsTakenUpAndConfirmedHere) {
@@ -933,11 +948,53 @@ TEST_F(Box, ThingsThatAreNotPolicyChangesAreOnTheRecordToo) {
   EXPECT_EQ(log[0]["when_s"], now_);
 }
 
-TEST_F(Box, ABoxWhosePolicyTheDashboardMayNotWriteSaysSo) {
+TEST_F(Box, APolicyFileThisProcessMayNotWriteIsStillChangedThroughFd) {
   auto owned = Make();
   auto& p = *owned;
-  p.SetSource((root_ / "nowhere" / "rules.fw").string());
-  EXPECT_NE(p.Unwritable().find("may not write"), std::string::npos);
+  // As on a packaged box: the file and its directory are root's, and
+  // the console is not root. (Skipped where the test itself is root,
+  // which no mode stops.)
+  fs::permissions(Source(), fs::perms::owner_read);
+  fs::permissions(Source().parent_path(),
+                  fs::perms::owner_read | fs::perms::owner_exec);
+  EXPECT_EQ(p.Unwritable(), "");
+  ASSERT_TRUE(p.Save(kAda, kEdited, "open 8080"));
+  const bool root = ::geteuid() == 0;
+  if (!root) {
+    // The console's own write would fail here, so an apply that
+    // reaches fd proves the text went over the socket.
+    std::ofstream probe(Source(), std::ios::app);
+    EXPECT_FALSE(probe.good());
+  }
+  fs::permissions(Source().parent_path(), fs::perms::owner_all);
+  fs::permissions(Source(), fs::perms::owner_read | fs::perms::owner_write);
+  const auto applied = p.Apply(kAda, 5, {});
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_EQ(json::parse(asked_.back().second)["files"][Source().string()],
+            kEdited);
+}
+
+TEST_F(Box, AnApplyWritesNothingOutsideTheStateDirectory) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "open 8080"));
+  ASSERT_TRUE(p.SaveTest(kAda, "new.pkt", "case\n"));
+  // An fd that takes the request and writes nothing: whatever is on
+  // disk outside the state directory afterwards, this process wrote.
+  fd_refuses_ = true;
+  EXPECT_FALSE(p.Apply(kAda, 5, {}).has_value());
+  EXPECT_EQ(Read(Source()), kLive);
+  EXPECT_FALSE(fs::exists(Source().parent_path() / "tests" / "new.pkt"));
+  for (const auto& e : fs::recursive_directory_iterator(root_)) {
+    if (!e.is_regular_file()) continue;
+    const auto rel = fs::relative(e.path(), root_).string();
+    EXPECT_TRUE(rel.starts_with("state/") || rel == "etc/rules.fw")
+        << rel << " was written outside the state directory";
+  }
+}
+
+TEST_F(Box, ABoxWithNoPolicySourceSaysSo) {
+  auto owned = Make();
   PolicyChanges none(
       ChangeConfig{.state_dir = (root_ / "other-state").string()}, {});
   EXPECT_NE(none.Unwritable().find("has not said which file"),
@@ -1181,7 +1238,8 @@ TEST_F(Box, PuttingThePolicyBackAfterAWatcherRaceIsSaidToBeARestore) {
   ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
   const auto applied = p.Apply(kAda, ApplyAsk{}, {});
   ASSERT_FALSE(applied.has_value());
-  EXPECT_NE(applied.error().find("file watcher"), std::string::npos);
+  EXPECT_NE(applied.error().find("nothing to revert to"),
+            std::string::npos);
   EXPECT_EQ(Read(Source()), kLive);
   bool restored = false;
   for (const auto& [op, payload] : asked_) {

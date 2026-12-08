@@ -33,6 +33,9 @@ namespace sc = ::f::sysconfig;
 // kConfigKey, kForceKey). Spelt here so this file needs no daemon
 // header; test_ui_system_change holds the two together.
 constexpr const char* kConfigKey = "system.config";
+// f-confd's verb that takes the configuration as text
+// (f/confd/system_verbs.h).
+constexpr const char* kStageVerb = "stage_system";
 constexpr const char* kForceKey = "system.force";
 
 auto ReadFile(const fs::path& p) -> std::string {
@@ -939,16 +942,9 @@ auto SystemChanges::Unwritable() const -> std::string {
         "one.",
         files_.config_path);
   }
-  const auto dir = fs::path(files_.config_path).parent_path();
-  if (::access(files_.config_path.c_str(), W_OK) != 0 ||
-      ::access(dir.c_str(), W_OK) != 0) {
-    return std::format(
-        "The dashboard may not write {}: f-confd applies the file a "
-        "client has written and has no verb that takes the text, and "
-        "this service does not run as a user that may write it. The "
-        "interfaces are shown as they are; change them with einheit-f.",
-        files_.config_path);
-  }
+  // The file is f-confd's to write: an apply hands it the text
+  // (`stage_system`). On a packaged box this process could not write
+  // it, and is not asked to.
   return {};
 }
 
@@ -1086,7 +1082,7 @@ auto SystemChanges::StatusLocked() const -> json {
     out["error"] = "f-confd is not configured";
     return out;
   }
-  const auto got = deps_.confd(Who{}, "show_status", {}, "");
+  const auto got = deps_.confd(Who{}, "show_status", {}, "", {});
   if (!got.reached || !got.ok) {
     out["error"] = got.error.empty() ? "f-confd is not answering"
                                      : got.error;
@@ -1176,7 +1172,8 @@ auto SystemChanges::Last() const -> json {
 }
 
 auto SystemChanges::Apply(const Who& who, int minutes,
-                          const std::string& busy)
+                          const std::string& busy,
+                          const sc::ChangeFacts& facts)
     -> std::expected<json, std::string> {
   if (!MayChange(who.role)) {
     return std::unexpected(
@@ -1238,44 +1235,59 @@ auto SystemChanges::Apply(const Who& who, int minutes,
   auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
   if (!edits.is_array()) edits = json::array();
 
-  // f-confd applies the file it finds: the candidate becomes the file,
-  // and is taken back if the daemon refuses it.
-  const auto installed = sc::InstallArtifact(files_.config_path, text);
-  if (!installed) {
-    return std::unexpected(std::format("{} could not be written: {}",
-                                       files_.config_path,
-                                       installed.error()));
+  // The candidate goes to f-confd as text. It checks it as it will
+  // at the apply and keeps it under its digest; the commit then names
+  // that digest, and f-confd writes the file. Nothing is written from
+  // here, so a refusal at any step leaves nothing to take back but
+  // the session.
+  const auto staged = deps_.confd(who, kStageVerb, {text}, "", {});
+  if (!staged.reached || !staged.ok) {
+    return std::unexpected("f-confd did not take the configuration: " +
+                           staged.error + ". Nothing was applied");
+  }
+  const auto digest =
+      ParseConfdReply(staged.data).value("digest", std::string());
+  if (digest.empty() || digest != sc::BodyDigest(text)) {
+    return std::unexpected(std::string(
+        "f-confd did not name the configuration it was handed. Nothing "
+        "was applied"));
   }
   std::string session;
   auto undo = [&](const std::string& why) {
-    (void)sc::InstallArtifact(files_.config_path, live);
     if (!session.empty()) {
-      (void)deps_.confd(who, "rollback", {"candidate"}, session);
+      (void)deps_.confd(who, "rollback", {"candidate"}, session, {});
     }
     return std::unexpected(why);
   };
-  const auto opened = deps_.confd(who, "configure", {}, "");
+  const auto opened = deps_.confd(who, "configure", {}, "", {});
   if (!opened.reached || !opened.ok) {
     return undo("f-confd did not open a candidate: " + opened.error +
                 ". Nothing was applied");
   }
   session = opened.data;
   for (const auto& [key, value] :
-       {std::pair<std::string, std::string>{kConfigKey,
-                                            sc::BodyDigest(text)},
-        std::pair<std::string, std::string>{kForceKey,
-                                            "false"}}) {
-    const auto set = deps_.confd(who, "set", {key, value}, session);
+       {std::pair<std::string, std::string>{kConfigKey, digest},
+        std::pair<std::string, std::string>{kForceKey, "false"}}) {
+    const auto set = deps_.confd(who, "set", {key, value}, session, {});
     if (!set.reached || !set.ok) {
       return undo("f-confd refused the candidate: " + set.error +
                   ". Nothing was applied");
     }
   }
+  // What the change went through, for the box's change rules, and
+  // what it was started from: f-confd refuses a candidate whose base
+  // is no longer what runs.
+  auto said = facts;
+  said.document = "system";
+  std::map<std::string, std::string> flags = {
+      {"evidence", sc::FactsJson(said).dump()},
+      {"base", sc::BodyDigest(live)}};
+  if (!said.comment.empty()) flags["comment"] = said.comment;
   const auto committed = deps_.confd(
-      who, "commit_confirmed", {std::to_string(minutes)}, session);
+      who, "commit_confirmed", {std::to_string(minutes)}, session, flags);
   if (!committed.reached || !committed.ok) {
     return undo("f-confd refused the apply: " + committed.error +
-                ". The configuration that was running is back in place");
+                ". The configuration that was running still is");
   }
   session.clear();
   const auto reply = ParseConfdReply(committed.data);
@@ -1338,7 +1350,7 @@ auto SystemChanges::Confirm(const Who& who)
         std::string("your role may look and may not change anything"));
   }
   std::lock_guard<std::mutex> lk(mu_);
-  const auto got = deps_.confd(who, "confirm", {}, "");
+  const auto got = deps_.confd(who, "confirm", {}, "", {});
   if (!got.reached) {
     return std::unexpected("f-confd is not answering: " + got.error +
                            ". The change is not confirmed");
@@ -1372,7 +1384,7 @@ auto SystemChanges::Revert(const Who& who)
     return std::unexpected(
         std::string("no system change is waiting to be confirmed"));
   }
-  const auto got = deps_.confd(who, "rollback_previous", {}, "");
+  const auto got = deps_.confd(who, "rollback_previous", {}, "", {});
   if (!got.reached || !got.ok) {
     // The first revision f-confd ever recorded has nothing before it
     // in its history; only its own timer can take that one back.

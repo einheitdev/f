@@ -59,6 +59,21 @@ Group=www-data
 # created by the deployable set: deploy/tests holds the unit to that.
 SupplementaryGroups=f-control
 
+# Its own state: each user's candidates, the record of the pending
+# change, the change log, preferences. This is the ONLY place this
+# process writes. It changes the policy and the system configuration
+# by handing fd and f-confd the text over their sockets, and they
+# write /etc/f; there is deliberately no ReadWritePaths here.
+#
+# Until 0.19 there was no line here at all, and none for /etc/f
+# either, so under ProtectSystem=strict the packaged dashboard could
+# save no candidate and apply nothing: every page that changes
+# something was read-only on every box the package was installed on,
+# and no test saw it, because every test ran the dashboard as root.
+# tests/ui/shipped.py now starts the test consoles from this file.
+StateDirectory=f/ui
+StateDirectoryMode=0750
+
 # Hardening.
 ProtectSystem=strict
 ProtectHome=yes
