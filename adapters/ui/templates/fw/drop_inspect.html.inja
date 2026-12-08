@@ -12,7 +12,7 @@
   <button type="button" class="c-tab" role="tab" data-tab="raw">Raw</button>
 </div>
 <div class="c-tabpanel" data-tabpanel="explain">
-  <div class="c-verdict"><span class="c-act" data-act="drop">drop</span><strong>{{ headline }}</strong></div>
+  <div class="c-verdict"><span class="c-act" data-act="{{ act }}">{{ act }}</span><strong>{{ headline }}</strong></div>
   <div class="c-prose"><p>{{ prose }}</p></div>
   <dl class="c-kvs">
 {% for f in facts %}

@@ -99,6 +99,8 @@ auto OperatorEnd(std::string_view s, size_t i) -> size_t {
 
 auto FwlWordClass(std::string_view word, bool call) -> std::string {
   if (word == "drop") return "e-tok-drop";
+  // A drop that answers: drawn beside drop, never as it.
+  if (word == "reject") return "e-tok-reject";
   if (word == "allow") return "e-tok-allow";
   if (Has(kActions, word)) return "e-tok-action";
   if (Has(kKeywords, word)) return "e-tok-keyword";

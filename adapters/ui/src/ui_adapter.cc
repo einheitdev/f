@@ -75,6 +75,7 @@
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
@@ -175,7 +176,7 @@ auto GatherInterfaces() -> json {
 auto ActionSemantic(const std::string& a)
     -> std::string {
   if (a == "allow") return "good";
-  if (a == "drop") return "bad";
+  if (a == "drop" || a == "reject") return "bad";
   return "warn";
 }
 
@@ -531,6 +532,13 @@ auto IntField(const json& body, const char* key) -> int {
     return 0;
   }
   return std::stoi(v);
+}
+
+// Words in a row, with commas.
+auto JoinWords(const std::vector<std::string>& words) -> std::string {
+  std::string out;
+  for (const auto& w : words) out += (out.empty() ? "" : ", ") + w;
+  return out;
 }
 
 // The answer every action gives: `{ok, next}` or `{ok: false, error}`.
@@ -916,8 +924,85 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/connections", ConnectionsData(req),
                   "Connections", "traffic.connections", "traffic",
-                  {"box", "traffic", "connections"});
+                  {"box", "traffic", "connections"}, {"/brand/traffic.js"});
     });
+    // The idle timeout of each kind of flow: `{<kind>: <seconds>}` for
+    // every field of the sheet, of which those that differ from what
+    // fd has are set. At once, and written to fd.yaml by fd, as `set
+    // conntrack` does; an admin's, as that verb is.
+    CROW_ROUTE(app, "/traffic/conntrack/set")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the idle timeouts are an admin's to set; "
+                              "you are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto status =
+                  AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
+              if (!status.ok) return Failed(status.error);
+              const auto edits = ConntrackEdits(
+                  status.body.value("conntrack", json()), BodyJson(req));
+              if (!edits) return Failed(edits.error());
+              std::vector<std::string> said;
+              for (const auto& e : *edits) {
+                const auto reply = AskDaemon(
+                    cfg_.fd_socket, f::Cmd::kSetConntrack,
+                    std::format("{}:{}", e.key, e.seconds), 5000,
+                    Ask::kCommand);
+                if (!reply.ok) {
+                  // What was set before this one stays set, and is
+                  // said: fd applies each at once.
+                  return Failed(std::format(
+                      "{}: {}{}", e.name, reply.error,
+                      said.empty() ? std::string()
+                                   : " (already set: " +
+                                         JoinWords(said) + ")"));
+                }
+                said.push_back(std::format("{} {}s (was {}s)", e.name,
+                                           e.seconds, e.was));
+              }
+              changes_.Record(who, "conntrack timeout", JoinWords(said));
+              SampleOnce(events_);
+              return Done("/traffic/connections");
+            });
+    // Forget tracked flows now: one, as its row names it, or every one
+    // behind the typed word. fd does it at once (`clear conntrack`);
+    // there is nothing to confirm afterwards and nothing to revert.
+    CROW_ROUTE(app, "/traffic/conntrack/forget")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("forgetting a tracked flow cuts a "
+                              "connection and is an admin's to do; you "
+                              "are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto ask = ForgetRequest(BodyJson(req));
+              if (!ask) return Failed(ask.error());
+              const auto reply =
+                  AskDaemon(cfg_.fd_socket, f::Cmd::kConntrackDelete,
+                            ask->dump(), 5000, Ask::kCommand);
+              if (!reply.ok) return Failed(reply.error);
+              const auto gone = reply.body.value("deleted", 0);
+              if (!ask->contains("all") && gone == 0) {
+                return Failed(std::format(
+                    "no tracked flow {}, in either direction: it ended "
+                    "before it could be forgotten. Nothing was changed",
+                    ForgetWords(*ask)));
+              }
+              changes_.Record(who, "conntrack forget",
+                              std::format("{} ({} forgotten)",
+                                          ForgetWords(*ask), gone));
+              SampleOnce(events_);
+              return Done("/traffic/connections");
+            });
     CROW_ROUTE(app, "/traffic/connections/rows")
     ([eng, this](const crow::request& req) {
       return Fragment(*eng, req, "fw/connections_rows",
@@ -1639,9 +1724,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   }
 
   auto ConnectionsData(const crow::request& req) -> json {
-    return console_.Connections(
+    auto data = console_.Connections(
         AskDaemon(cfg_.fd_socket, f::Cmd::kGetConntrack), RowFilterOf(req),
         MonoNs());
+    // The timeouts are set and flows forgotten by an admin, as at the
+    // CLI; everybody else reads them.
+    data["may_admin"] = WhoOf(req).role == "admin";
+    return data;
   }
 
   auto NatData(const crow::request& req) -> json {

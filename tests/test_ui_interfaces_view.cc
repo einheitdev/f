@@ -228,6 +228,26 @@ TEST(InterfacesView, ARowSaysWhatEachOfTheThreeSourcesSays) {
             std::string::npos);
 }
 
+TEST(InterfacesView, AStaticPortsGatewayIsSaidWithItsAddress) {
+  InterfacesInput in;
+  in.kernel = Box();
+  in.system_live = kSystem;
+  in.system_text = kSystem;
+  const std::string line = "    address: 10.2.0.1/24\n";
+  in.system_text.replace(in.system_text.find(line), line.size(),
+                         line + "    gateway: 10.2.0.254\n");
+  const auto view = InterfacesView(in);
+  const auto up = Row(view, "eth2");
+  EXPECT_EQ(up["gateway"], "10.2.0.254");
+  EXPECT_EQ(up["cfg_text"], "10.2.0.1/24, gateway 10.2.0.254");
+  // A gateway the candidate adds is a change of that port.
+  EXPECT_TRUE(up["changed"].get<bool>());
+  // A port with none, and one that is not static, say none.
+  EXPECT_EQ(Row(view, "eth1")["gateway"], "");
+  EXPECT_EQ(Row(view, "eth9")["gateway"], "");
+  EXPECT_EQ(Row(view, "eth9")["cfg_text"], "dhcp");
+}
+
 TEST(InterfacesView, AVlanFollowsItsPortAndIsNotWhereThePolicyFilters) {
   const auto view = View();
   std::vector<std::string> order;

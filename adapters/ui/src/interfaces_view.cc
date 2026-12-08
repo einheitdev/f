@@ -458,13 +458,20 @@ auto InterfacesView(const InterfacesInput& in) -> json {
     if (c != nullptr && !c->address6.empty()) {
       cfg_text += (cfg_text.empty() ? "" : ", ") + c->address6;
     }
+    // A static port's default gateway is said with its address: it is
+    // the same line of the configuration to whoever reads the list.
+    const std::string gateway =
+        c != nullptr && !external && mode == "static" ? c->gateway
+                                                      : std::string();
+    if (!gateway.empty()) cfg_text += ", gateway " + gateway;
     const auto pz = zone_in(in.policy_zones, name);
     const auto pz_live = zone_in(in.policy_live, name);
     const bool sys_changed =
         (c == nullptr) != (l == nullptr) ||
         (c != nullptr && l != nullptr &&
          (c->address != l->address || c->address6 != l->address6 ||
-          c->mode != l->mode || c->zone != l->zone || c->vlan != l->vlan ||
+          c->gateway != l->gateway || c->mode != l->mode ||
+          c->zone != l->zone || c->vlan != l->vlan ||
           c->parent != l->parent));
     const bool changed = sys_changed || pz != pz_live;
     if (changed) ++changed_n;
@@ -519,6 +526,7 @@ auto InterfacesView(const InterfacesInput& in) -> json {
         {"mode", mode},
         {"address", c != nullptr ? c->address : std::string()},
         {"address6", c != nullptr ? c->address6 : std::string()},
+        {"gateway", gateway},
         {"cfg_text", cfg_text},
         {"drift", drift},
         {"sys_zone", c != nullptr ? c->zone : std::string()},

@@ -33,7 +33,7 @@
   </table>
 {% endif %}
 {% if existsIn(z, "default") and z.default %}
-  <p class="cell-{{ z.default.semantic }} c-act-bar c-default-line" data-act="default"><span class="mono c-act">{{ z.default.text }}</span></p>
+  <p class="cell-{{ z.default.semantic }} c-act-bar c-default-line" data-act="{% if z.default.action == "reject" %}reject{% else %}default{% endif %}"><span class="mono c-act">{{ z.default.text }}</span></p>
 {% endif %}
 </div>
 {% endfor %}

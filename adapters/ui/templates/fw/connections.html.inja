@@ -9,6 +9,12 @@
          placeholder="filter: text, or proto=, port=">
   <span class="c-live"><span class="c-dot" data-state="live" data-live-dot></span><span data-live-word>live</span></span>
   <span class="c-toolbar-right">
+{% if ct.known %}
+    <button type="button" class="c-btn" id="ct-settings-open" data-sheet-open="ct-settings-sheet"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Timeouts</button>
+{% if may_admin %}
+    <button type="button" class="c-btn c-btn-danger" id="ct-forget-all" data-forget-all data-word="forget all"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Forget all</button>
+{% endif %}
+{% endif %}
     <button type="button" class="c-btn" data-pause aria-pressed="false"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#pause"/></svg><span data-pause-label>Pause</span></button>
   </span>
 </div>
@@ -17,7 +23,7 @@
     <section class="c-panel c-f13" aria-label="Tracked connections">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Tracked connections</span>
-        <button type="button" class="c-info" popovertarget="rows-keys" aria-label="Keys of this list" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="rows-keys" popover>j and k move through the rows, Enter inspects the selected one, Space pauses the list, / goes to the filter. The filter takes free text, or key=value and Enter for a chip: proto, state, src, dst, port.</span>
+        <button type="button" class="c-info" popovertarget="rows-keys" aria-label="Keys of this list" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="rows-keys" popover>j and k move through the rows, Enter inspects the selected one, Space pauses the list, / goes to the filter. The filter takes free text, or key=value and Enter for a chip: proto, state, src, dst, port. Kind is what a flow's idle timeout is chosen by, Idle how long since its last packet, and Timeout the idle time after which fd forgets it, as it applies now. The same from the CLI: <span class="c-inline-code">einheit-f show conntrack</span></span>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-scroll" id="rows" data-poll="/traffic/connections/rows" data-poll-ms="2000" data-pausable data-keys>
@@ -28,3 +34,45 @@
 {% include "fw/inspector" %}
   </div>
 </div>
+{% if ct.known %}
+<dialog class="c-sheet" id="ct-settings-sheet" aria-labelledby="ct-settings-title" data-post-scope>
+  <div class="c-sheet-head">
+    <h2 class="c-sheet-title" id="ct-settings-title">Idle timeouts</h2>
+    <button type="button" class="c-info" popovertarget="ct-settings-about" aria-label="About the idle timeouts" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="ct-settings-about" popover>How long a flow of each kind stays tracked after its last packet, in seconds (1 to 2592000, thirty days). A save is in force at once and fd writes it to fd.yaml: it is not a change that waits for a confirmation. Above 60% full the sweep shortens every timeout until the table is not. The same from the CLI: <span class="c-inline-code">einheit-f set conntrack tcp-established 86400</span></span>
+    <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+  </div>
+  <form class="c-sheet-form" id="ct-settings-form" autocomplete="off">
+    <div class="c-sheet-body">
+      <div class="c-form">
+        <p class="c-hint" id="ct-fill"><span class="c-word" data-state="{{ ct.fill.state }}">{{ ct.fill.words }}</span>{% if ct.fill.v6 != "" %}, {{ ct.fill.v6 }}{% endif %}, swept every {{ ct.gc_interval_s }}s.{% if ct.fill.pressure != "" %} {{ ct.fill.pressure }}{% endif %}{% if not ct.enabled %} The loaded policy tracks no connections, so nothing uses these yet.{% endif %}</p>
+{% if not ct.marks %}
+        <p class="c-hint" data-state="warn" id="ct-marks">The loaded policy was compiled before 0.18 and does not tell an established TCP flow from a SYN nobody answered, so tcp-established is held to the old timeout until the policy is applied again.</p>
+{% endif %}
+{% if may_admin %}
+        <div class="c-fields" id="ct-kinds">
+{% for k in ct.kinds %}
+          <label class="c-fld" data-kind="{{ k.key }}"><span>{{ k.name }}{% if k.shortened %} <span class="c-word" data-state="warn">now {{ k.now }}</span>{% endif %}</span>
+            <input name="{{ k.key }}" value="{{ k.set_s }}" inputmode="numeric" spellcheck="false" aria-describedby="ct-what-{{ k.key }}"{% if loop.is_first %} data-sheet-focus{% endif %}>
+            <small class="c-fld-note" id="ct-what-{{ k.key }}">{{ k.what }} ({{ k.set }})</small></label>
+{% endfor %}
+        </div>
+{% else %}
+        <dl class="c-kvs c-kvs-wide" id="ct-kinds">
+{% for k in ct.kinds %}
+          <div class="c-kv" data-kind="{{ k.key }}"><dt>{{ k.name }}</dt><dd>{{ k.set }}{% if k.shortened %} <span class="c-word" data-state="warn">now {{ k.now }}</span>{% endif %} <span class="c-sub">{{ k.what }}</span></dd></div>
+{% endfor %}
+        </dl>
+        <p class="c-hint">An admin sets them.</p>
+{% endif %}
+        <div class="c-form-error" data-error hidden></div>
+      </div>
+    </div>
+    <div class="c-sheet-foot">
+{% if may_admin %}
+      <button type="button" class="c-btn c-btn-solid" id="ct-settings-save" data-post="/traffic/conntrack/set"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save, at once</button>
+{% endif %}
+      <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>{% if may_admin %}Cancel{% else %}Close{% endif %}</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}

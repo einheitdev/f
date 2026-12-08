@@ -826,6 +826,47 @@ TEST(Explain, TheDefaultIsNamedAsNoRuleHavingAllowedIt) {
             std::string::npos);
 }
 
+TEST(Explain, ARejectIsNamedARejectAndNotADrop) {
+  EXPECT_EQ(DropActionWord("reject if pkt.dst_port == 23"), "reject");
+  EXPECT_EQ(DropActionWord("default reject"), "reject");
+  EXPECT_EQ(DropActionWord("reject"), "reject");
+  EXPECT_EQ(DropActionWord("drop if pkt.dst_port == 23"), "drop");
+  EXPECT_EQ(DropActionWord("default drop"), "drop");
+  EXPECT_EQ(DropActionWord(""), "drop");
+  // A table that happens to be called rejected is not the action.
+  EXPECT_EQ(DropActionWord("rejected"), "drop");
+
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  auto in = Tick(kT0 + 1);
+  in.drops = Ok(Drops(
+      json::array({Event(1, kT0 + 1, "10.9.1.2", 23,
+                         "reject if pkt.dst_port == 23", 99),
+                   Event(2, kT0 + 1, "10.9.1.3", 81, "default reject",
+                         98)}),
+      2, 2));
+  c.Ingest(std::move(in));
+  const auto x = c.DropInspect(1);
+  EXPECT_EQ(x["act"], "reject");
+  EXPECT_EQ(x["headline"], "Rejected by a rule");
+  EXPECT_NE(x["prose"].get<std::string>().find("answers its sender"),
+            std::string::npos);
+  const auto html = x["code_html"].get<std::string>();
+  EXPECT_NE(html.find("data-mark=\"reject\""), std::string::npos);
+  EXPECT_NE(html.find("<span class=\"e-tok-reject\">reject</span>"),
+            std::string::npos);
+  EXPECT_EQ(html.find("data-mark=\"drop\""), std::string::npos);
+  const auto d = c.DropInspect(2);
+  EXPECT_EQ(d["act"], "reject");
+  EXPECT_EQ(d["headline"], "No rule allowed it");
+  EXPECT_NE(d["prose"].get<std::string>().find("rejected it"),
+            std::string::npos);
+  // And a drop is still a drop.
+  auto plain = Healthy();
+  WithDrops(&plain, kT0);
+  EXPECT_EQ(plain.DropInspect(1)["act"], "drop");
+}
+
 TEST(Explain, AFileThatIsNotWhatIsLoadedIsNeverQuoted) {
   // The file changed after the load: its line 14 is some other text.
   auto c = Healthy();

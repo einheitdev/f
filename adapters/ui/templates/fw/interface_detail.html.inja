@@ -71,6 +71,8 @@
       <select name="mode" data-address-mode><option value="static"{% if sel.mode == "static" %} selected{% endif %}>static</option><option value="dhcp"{% if sel.mode == "dhcp" %} selected{% endif %}>DHCP client</option><option value="none"{% if sel.mode == "none" or sel.mode == "" %} selected{% endif %}>no address</option></select></label>
     <label class="c-fld" data-address-static{% if sel.mode != "static" %} hidden{% endif %}><span>Address with prefix length (IPv4 or IPv6)</span>
       <input name="address" value="{{ sel.address }}" spellcheck="false" placeholder="10.0.0.1/24"></label>
+    <label class="c-fld" data-address-static{% if sel.mode != "static" %} hidden{% endif %}><span>Gateway (IPv4, optional)</span>
+      <input name="gateway" value="{{ sel.gateway }}" spellcheck="false" placeholder="none" inputmode="decimal"></label>
 {% if sel.address6 != "" %}
     <p class="c-hint c-fld-wide">IPv6: {{ sel.address6 }}. An IPv6 address typed above replaces it; the configuration has no verb that removes one.</p>
 {% endif %}
@@ -78,7 +80,7 @@
       <button type="button" class="c-btn c-btn-solid" id="detail-address-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;address&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
     </div>
     <div class="c-form-error c-fld-wide" data-error hidden></div>
-    <p class="c-hint c-fld-wide">Applied by f-confd, with a confirm window. <button type="button" class="c-info c-info-more" popovertarget="d-address-about" aria-expanded="false">more</button><span class="c-pop" id="d-address-about" popover>It goes into your candidate of {{ system_file }} and is applied by f-confd with a confirm window. From the CLI, which applies it at once and without one: <span class="c-inline-code">einheit-f set address {{ sel.name }} 10.0.0.1/24</span></span></p>
+    <p class="c-hint c-fld-wide">Applied by f-confd, with a confirm window. <button type="button" class="c-info c-info-more" popovertarget="d-address-about" aria-expanded="false">more</button><span class="c-pop" id="d-address-about" popover>It goes into your candidate of {{ system_file }} and is applied by f-confd with a confirm window. From the CLI, which applies it at once and without one: <span class="c-inline-code">einheit-f set address {{ sel.name }} 10.0.0.1/24</span>. The gateway is this port's default route, for an uplink with a static address: a neighbour on the address's own subnet, and the only default route of the box. Leave it empty on every other port. <span class="c-inline-code">einheit-f set gateway {{ sel.name }} 10.0.0.254</span></span></p>
   </form>
 {% endif %}
 

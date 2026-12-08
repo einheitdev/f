@@ -305,6 +305,32 @@ TEST(PolicyPage, AnUnguardedRuleSaysSoRatherThanShowingABlank) {
   EXPECT_NE(html.find("stops here"), std::string::npos);
 }
 
+TEST(PolicyPage, ARejectIsDrawnAsOneInARuleAndAsTheDefault) {
+  auto html = RenderFragment(
+      "fw/policy_rules",
+      json{{"rules",
+            PolicyRulesView(Ok(RulesBody(
+                "edge", "listed",
+                json::array({Rule("reject", "pkt.dst_port == 23", true)}),
+                json{{"action", "reject"}, {"line", 9},
+                     {"stated", true}})))}});
+  EXPECT_NE(html.find("<tr class=\"c-act-bar\" data-act=\"reject\">"),
+            std::string::npos);
+  EXPECT_NE(html.find("c-default-line\" data-act=\"reject\">"),
+            std::string::npos);
+  EXPECT_NE(html.find("default reject"), std::string::npos);
+  // Every other default keeps the default's edge.
+  auto drop = RenderFragment(
+      "fw/policy_rules",
+      json{{"rules",
+            PolicyRulesView(Ok(RulesBody(
+                "edge", "listed", json::array({Rule("drop", "", true)}),
+                json{{"action", "drop"}, {"line", 9},
+                     {"stated", true}})))}});
+  EXPECT_NE(drop.find("c-default-line\" data-act=\"default\">"),
+            std::string::npos);
+}
+
 TEST(PolicyPage, AnUnstatedDefaultNamesTheFallThrough) {
   auto html = RenderFragment(
       "fw/policy_rules",
@@ -606,9 +632,14 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
       "dst": "146.75.122.132", "src_port": 47670, "dst_port": 80,
       "state": "established", "delivered": true, "packets": 402,
       "last_seen_ns": 5000000000}])");
+  // What the route adds: whether the caller is an admin.
+  const auto as = [](json data, bool admin) {
+    data["may_admin"] = admin;
+    return data;
+  };
   const auto page = RenderWith(
       eng, "fw/connections",
-      c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL));
+      as(c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL), false));
   for (const char* want :
        {"data-poll=\"/traffic/connections/rows\"", "data-keys",
         "172.17.0.3:47670", "146.75.122.132:80", ">established<",
@@ -617,9 +648,15 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
         "data-raw=\"{&quot;delivered&quot;:true"}) {
     EXPECT_TRUE(Has(page, want)) << want;
   }
+  // The fixture's fd is from before the kinds: a dash, no sheet, and
+  // nothing that claims a fill level.
+  EXPECT_TRUE(Has(page, "<td>\u2013</td>"));
+  EXPECT_FALSE(Has(page, "ct-settings-sheet"));
+  EXPECT_FALSE(Has(page, "table:"));
   const auto down = RenderWith(
       eng, "fw/connections_rows",
-      c.Connections(fixture::Down("fd is not answering"), {}, 0));
+      as(c.Connections(fixture::Down("fd is not answering"), {}, 0),
+         false));
   EXPECT_TRUE(Has(down, "data-empty=\"down\""));
   EXPECT_FALSE(Has(down, "<table"));
 
@@ -628,6 +665,120 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
       c.Nat(fixture::Ok(json{{"translations", json::array()}}), {}));
   EXPECT_TRUE(Has(nat, "This policy translates nothing"));
   EXPECT_TRUE(Has(nat, "data-poll=\"/traffic/nat/rows\""));
+}
+
+// A box whose fd knows the kinds of flow: its status and one flow.
+auto KindsConsole(Console* c, int pressure_scale, int entries) -> void {
+  c->Ingest(fixture::FirstTick(kT0));
+  auto in = fixture::Tick(kT0 + 1);
+  in.status["conntrack"] = json::parse(R"({
+    "enabled": true, "timeout_s": 86400,
+    "timeouts": {"tcp_established": 86400, "tcp_opening": 60,
+                 "tcp_closing": 300, "tcp_closed": 10, "udp": 60,
+                 "udp_stream": 300, "icmp": 30, "other": 600},
+    "marks": true, "capacity": 65536, "capacity6": 0,
+    "gc_interval_s": 10, "entries6": 0})");
+  in.status["conntrack"]["pressure_scale"] = pressure_scale;
+  in.status["conntrack"]["entries"] = entries;
+  c->Ingest(std::move(in));
+}
+
+auto KindsFlows() -> json {
+  return json::parse(R"([{"proto": "tcp", "src": "10.9.0.2",
+      "dst": "203.0.113.10", "src_port": 40000, "dst_port": 22,
+      "state": "established", "kind": "tcp_established", "idle_s": 75,
+      "timeout_s": 86400, "delivered": true, "packets": 402,
+      "last_seen_ns": 5000000000},
+     {"proto": "udp", "src": "10.9.0.3", "dst": "9.9.9.9",
+      "src_port": 5353, "dst_port": 53, "state": "established",
+      "kind": "udp_stream", "idle_s": 2, "timeout_s": 300,
+      "delivered": true, "packets": 2, "last_seen_ns": 5500000000}])");
+}
+
+TEST(ConnectionsPage, AFlowSaysItsKindItsIdleTimeAndItsTimeout) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  for (const char* want :
+       {">Kind</th>", ">Idle</th>", ">Timeout</th>",
+        "<td>tcp-established</td>", "<td>udp-stream</td>",
+        "<td class=\"c-right\">1m 15s</td><td class=\"c-right\">1d</td>",
+        "<td class=\"c-right\">2s</td><td class=\"c-right\">5m</td>",
+        // How full the table is, beside what is listed.
+        "2 tracked \u00b7 table: 2 of 65,536 flows (under 0.01%)",
+        "id=\"ct-foot\" data-fill=\"good\"",
+        // An admin forgets one flow from its row, after being told
+        // that it is immediate, and all of them behind a typed word.
+        "data-forget-flow data-post=\"/traffic/conntrack/forget\"",
+        "data-body=\"{&quot;dst&quot;:&quot;203.0.113.10&quot;,"
+        "&quot;dst_port&quot;:22,&quot;proto&quot;:&quot;tcp&quot;,"
+        "&quot;src&quot;:&quot;10.9.0.2&quot;,&quot;src_port&quot;:40000}\"",
+        "data-confirm-kind=\"immediate\"",
+        "id=\"ct-forget-all\" data-forget-all data-word=\"forget all\"",
+        // And sets the eight timeouts in a sheet.
+        "<dialog class=\"c-sheet\" id=\"ct-settings-sheet\"",
+        "data-sheet-open=\"ct-settings-sheet\"",
+        "name=\"tcp_established\" value=\"86400\"",
+        "name=\"tcp_closed\" value=\"10\"", "name=\"other\" value=\"600\"",
+        "id=\"ct-settings-save\" data-post=\"/traffic/conntrack/set\"",
+        "einheit-f set conntrack tcp-established 86400",
+        "swept every 10s."}) {
+    EXPECT_TRUE(Has(page, want)) << want;
+  }
+  EXPECT_FALSE(Has(page, "id=\"ct-pressure\""));
+  std::size_t fields = 0;
+  for (auto at = page.find("<label class=\"c-fld\" data-kind=");
+       at != std::string::npos;
+       at = page.find("<label class=\"c-fld\" data-kind=", at + 1)) {
+    ++fields;
+  }
+  EXPECT_EQ(fields, 8U);
+}
+
+TEST(ConnectionsPage, AnyoneButAnAdminReadsTheTimeoutsAndChangesNothing) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = false;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  // The values are there to read.
+  EXPECT_TRUE(Has(page, "<dt>tcp-established</dt><dd>1d"));
+  EXPECT_TRUE(Has(page, "<td>tcp-established</td>"));
+  EXPECT_TRUE(Has(page, "An admin sets them."));
+  for (const char* gone :
+       {"data-post=\"/traffic/conntrack/forget\"", "data-forget-all",
+        "data-post=\"/traffic/conntrack/set\"", "name=\"tcp_established\"",
+        ">Forget</span>"}) {
+    EXPECT_FALSE(Has(page, gone)) << gone;
+  }
+}
+
+TEST(ConnectionsPage, ATableUnderPressureSaysSoOverTheList) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 500, 52429);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto rows = RenderWith(eng, "fw/connections_rows", data);
+  EXPECT_TRUE(Has(rows, "id=\"ct-pressure\" data-state=\"warn\""));
+  EXPECT_TRUE(Has(rows, "every idle timeout is at 50%"));
+  EXPECT_TRUE(Has(rows, "data-fill=\"warn\""));
+  const auto page = RenderWith(eng, "fw/connections", data);
+  // The sheet says what is set and what applies now.
+  EXPECT_TRUE(Has(page, "tcp-established <span class=\"c-word\" "
+                        "data-state=\"warn\">now 12h</span>"));
+  Console full(ConsoleConfig{});
+  KindsConsole(&full, 333, 65536);
+  auto full_data = full.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  full_data["may_admin"] = false;
+  const auto full_rows =
+      RenderWith(eng, "fw/connections_rows", full_data);
+  EXPECT_TRUE(Has(full_rows, "id=\"ct-pressure\" data-state=\"bad\""));
+  EXPECT_TRUE(Has(full_rows, "The table is full"));
 }
 
 // What the Settings page is given: the System page's three panels, a
@@ -874,6 +1025,9 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
         // The action is a word with the row's edge, never a pill.
         "data-act=\"allow\"", "<span class=\"c-act\">allow</span>",
         "data-act=\"default\"", "data-move=\"up\"", "data-edit",
+        // The form offers the four actions the builder writes.
+        "<option value=\"drop\">drop</option><option value=\"reject\">"
+        "reject</option><option value=\"count\">count</option>",
         "id=\"rule-preview\"", "candidate: 2 edits, not applied",
         "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
         // A row the form holds carries its values; one it does not is
@@ -1585,6 +1739,9 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         // configuration, through f-confd.
         "data-post=\"/network/edit\"", "&quot;op&quot;: &quot;address&quot;",
         "name=\"mode\" data-address-mode", "value=\"10.0.0.1/24\"",
+        // A static port's gateway is a field of the same form.
+        "data-address-static><span>Gateway (IPv4, optional)</span>",
+        "name=\"gateway\" value=\"\"", "einheit-f set gateway eth1",
         "einheit-f set address eth1", "einheit-f set interface zone eth1",
         "&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: "
         "&quot;eth1&quot;",

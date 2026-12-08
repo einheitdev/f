@@ -121,6 +121,113 @@ TEST(EditSystem, DhcpAndNoAddressAreModesNotAddresses) {
   EXPECT_EQ(none->cli[0], "einheit-f no address eth0");
 }
 
+// A static uplink, as `set address` and `set gateway` leave it.
+auto StaticUplink() -> std::string {
+  std::string doc = kLive;
+  const std::string dhcp = "    address: dhcp\n";
+  doc.replace(doc.find(dhcp), dhcp.size(),
+              "    address: 192.0.2.2/24\n    gateway: 192.0.2.1\n");
+  return doc;
+}
+
+TEST(EditSystem, AStaticPortsGatewayIsSetWithItsAddress) {
+  // A DHCP uplink made static, with its gateway, in one save.
+  const auto both = EditSystem(
+      kLive, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+              {"address", "192.0.2.2/24"}, {"gateway", "192.0.2.1"}},
+      NoMac);
+  ASSERT_TRUE(both.has_value()) << both.error();
+  EXPECT_TRUE(Has(both->document, "    address: 192.0.2.2/24\n"));
+  EXPECT_TRUE(Has(both->document, "gateway: 192.0.2.1\n"));
+  EXPECT_EQ(both->cli,
+            (std::vector<std::string>{
+                "einheit-f set address eth0 192.0.2.2/24",
+                "einheit-f set gateway eth0 192.0.2.1"}));
+  EXPECT_EQ(both->summary,
+            "eth0: address 192.0.2.2/24, gateway 192.0.2.1");
+  // It is the document `set gateway` writes.
+  const auto addressed =
+      f::sysconfig::SetInterfaceAddress(kLive, "eth0", "192.0.2.2/24", {});
+  ASSERT_TRUE(addressed.has_value());
+  const auto cli =
+      f::sysconfig::SetInterfaceGateway(*addressed, "eth0", "192.0.2.1");
+  ASSERT_TRUE(cli.has_value());
+  EXPECT_EQ(both->document, *cli);
+}
+
+TEST(EditSystem, OnlyWhatTheFormChangedIsAnEdit) {
+  const auto doc = StaticUplink();
+  // Another gateway, the address as it was: one edit, one command.
+  const auto moved = EditSystem(
+      doc, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+            {"address", "192.0.2.2/24"}, {"gateway", "192.0.2.254"}},
+      NoMac);
+  ASSERT_TRUE(moved.has_value()) << moved.error();
+  EXPECT_EQ(moved->cli,
+            std::vector<std::string>{
+                "einheit-f set gateway eth0 192.0.2.254"});
+  EXPECT_EQ(moved->summary, "eth0: gateway 192.0.2.254");
+  // The field emptied: the gateway goes, the address stays.
+  const auto gone = EditSystem(
+      doc, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+            {"address", "192.0.2.2/24"}, {"gateway", ""}},
+      NoMac);
+  ASSERT_TRUE(gone.has_value()) << gone.error();
+  EXPECT_FALSE(Has(gone->document, "gateway:"));
+  EXPECT_TRUE(Has(gone->document, "    address: 192.0.2.2/24\n"));
+  EXPECT_EQ(gone->cli,
+            std::vector<std::string>{"einheit-f no gateway eth0"});
+  EXPECT_EQ(gone->summary, "eth0: no gateway");
+  // Nothing changed: said, not staged as an edit that edits nothing.
+  const auto same = EditSystem(
+      doc, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+            {"address", "192.0.2.2/24"}, {"gateway", "192.0.2.1"}},
+      NoMac);
+  ASSERT_FALSE(same.has_value());
+  EXPECT_TRUE(Has(same.error(), "nothing to change"));
+  // A caller that does not name the gateway leaves it alone, as
+  // `set address` does.
+  const auto kept = EditSystem(
+      doc, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+            {"address", "192.0.2.3/24"}},
+      NoMac);
+  ASSERT_TRUE(kept.has_value()) << kept.error();
+  EXPECT_TRUE(Has(kept->document, "gateway: 192.0.2.1\n"));
+}
+
+TEST(EditSystem, AGatewayGoesWhenThePortIsNoLongerStatic) {
+  // The form still carries what its gateway field held.
+  const auto dhcp = EditSystem(
+      StaticUplink(),
+      {{"op", "address"}, {"iface", "eth0"}, {"mode", "dhcp"},
+       {"address", "192.0.2.2/24"}, {"gateway", "192.0.2.1"}},
+      NoMac);
+  ASSERT_TRUE(dhcp.has_value()) << dhcp.error();
+  EXPECT_FALSE(Has(dhcp->document, "gateway:"));
+  EXPECT_TRUE(Has(dhcp->document, "    address: dhcp\n"));
+  EXPECT_EQ(dhcp->cli,
+            (std::vector<std::string>{"einheit-f no gateway eth0",
+                                      "einheit-f set address eth0 dhcp"}));
+}
+
+TEST(EditSystem, AGatewayThatCannotBeOneIsRefusedInTheEditsOwnWords) {
+  // Not a neighbour on the port's subnet.
+  const auto off = EditSystem(
+      kLive, {{"op", "address"}, {"iface", "eth0"}, {"mode", "static"},
+              {"address", "192.0.2.2/24"}, {"gateway", "198.51.100.1"}},
+      NoMac);
+  ASSERT_FALSE(off.has_value());
+  EXPECT_TRUE(Has(off.error(), "198.51.100.1")) << off.error();
+  // A second default route beside the uplink's.
+  const auto second = EditSystem(
+      StaticUplink(),
+      {{"op", "address"}, {"iface", "lan0"}, {"mode", "static"},
+       {"address", "10.9.0.1/24"}, {"gateway", "10.9.0.254"}},
+      NoMac);
+  ASSERT_FALSE(second.has_value());
+  EXPECT_TRUE(Has(second.error(), "eth0")) << second.error();
+}
+
 // The CLI refuses `no address <iface>` on a port with an address of
 // each family until it is told which. The command the console shows
 // for its own edit has to be one the CLI would take.

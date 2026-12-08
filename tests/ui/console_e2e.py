@@ -23,6 +23,7 @@ import base64
 import itertools
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -4920,6 +4921,519 @@ def run_policy(c, args, url, password):
   finally:
     b.close()
 
+# ---- what the console learned from the CLI: reject, the gateway of a
+#      static uplink, and conntrack by kind ---------------------------------
+
+# How a rule's row is drawn: the colour of its action word, and its edge.
+RULE_LOOK_JS = """
+(function () {
+  var out = {};
+  document.querySelectorAll('#rules-table tr[data-row]').forEach(
+      function (row) {
+    var word = row.querySelector('.c-act');
+    out[row.dataset.text] = {
+      act: row.dataset.act, word: word.textContent,
+      colour: getComputedStyle(word).color,
+      edge: getComputedStyle(row).boxShadow,
+      ground: getComputedStyle(row).backgroundColor,
+    };
+  });
+  return out;
+})()
+"""
+
+def _ratio(fg, bg):
+  """The WCAG contrast of two opaque CSS colours as `rgb(r, g, b)`."""
+  def lum(colour):
+    parts = [float(v) / 255 for v in re.findall(r"[\d.]+", colour)[:3]]
+    lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+           for v in parts]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+  hi, lo = sorted((lum(fg), lum(bg)), reverse=True)
+  return (hi + 0.05) / (lo + 0.05)
+
+def reject_checks(b, c, url, shots):
+  """`reject` is an action of the rule form, and a rule that rejects is
+  drawn beside one that drops and never as it. Leaves no candidate."""
+  reject = "reject if pkt.proto == tcp and pkt.dst_port == 9471"
+  drop = "drop if pkt.proto == tcp and pkt.dst_port == 9472"
+  _post(b, "/policy/discard", {})
+  try:
+    b.goto(url + "/policy/rules?zone=lan")
+    offered = b.js("Array.from(document.querySelectorAll('#rule-form "
+                   "select[name=action] option')).map(o => o.value)")
+    c.that(offered == ["allow", "drop", "reject", "count"],
+           f"the rule form offers allow, drop, reject and count ({offered})")
+    b.js("document.querySelector('[data-rule-add]').click()")
+    b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+    b.js("var f = document.querySelector('#rule-form');"
+         "f.elements.action.value = 'reject';"
+         "f.elements.proto.value = 'tcp';"
+         "f.elements.ports.value = '9471';"
+         "f.dispatchEvent(new Event('input', {bubbles: true}))")
+    b.wait("document.querySelector('#rule-preview').textContent"
+           f".includes({reject!r})", "the FWL a reject writes")
+    c.that(b.js("!!document.querySelector('#rule-preview .e-tok-reject')"),
+           "the preview draws the word reject in its own colour")
+    b.js("document.querySelector('#rule-form button[type=submit]"
+         ":not([hidden])').click()")
+    b.wait("!!document.querySelector('#rules-table tr[data-act=reject]')",
+           "the reject rule to be a row")
+    got = _post(b, "/policy/rules/edit",
+                {"op": "add", "zone": "lan", "action": "drop",
+                 "proto": "tcp", "ports": "9472"})
+    c.that('"ok":true' in got[1], f"a drop rule beside it ({got[1][:80]})")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + "/policy/rules?zone=lan")
+        b.pump(0.4)
+        look = b.js(RULE_LOOK_JS)
+        r, d = look.get(reject), look.get(drop)
+        where = f"{theme}, {w}px"
+        c.that(bool(r) and bool(d) and r["act"] == "reject" and
+               r["word"] == "reject" and d["act"] == "drop",
+               f"{where}: a reject and a drop are rows ({r}, {d})")
+        if not r or not d:
+          continue
+        c.that(r["colour"] != d["colour"],
+               f"{where}: the word reject is not drop's colour "
+               f"({r['colour']} and {d['colour']})")
+        c.that(r["edge"] != d["edge"] and r["edge"].count("inset") >= 3,
+               f"{where}: a reject's edge is drawn twice, a drop's once "
+               f"({r['edge']!r} and {d['edge']!r})")
+        # Both are warm: more red than green, more green than blue is
+        # not asked of drop, so only the red lead is.
+        rgb = [int(v) for v in re.findall(r"\d+", r["colour"])[:3]]
+        c.that(rgb[0] > rgb[1] > rgb[2],
+               f"{where}: reject stays with drop in the warm colours "
+               f"({r['colour']})")
+        ratio = _ratio(r["colour"], r["ground"])
+        c.that(ratio >= 4.5,
+               f"{where}: the word reject can be read on its row "
+               f"({ratio:.2f})")
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"rules with a reject, {where}: {problem}")
+        b.shot(shots / f"reject-rules-{theme}-{w}.png")
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    # The review names it, and the candidate compiles.
+    b.goto(url + "/policy/review")
+    c.that(b.js("document.querySelector('#review-diff').textContent"
+                f".includes({reject!r})"),
+           "the review's diff holds the reject")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "a candidate with a reject compiles and may be applied")
+    c.no_errors(b, "reject")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/policy/discard", {})
+
+def _iface_form(b, url, iface):
+  """Open a port's panel on Network, Interfaces."""
+  b.goto(url + f"/network/interfaces?iface={iface}")
+  b.wait("!!document.querySelector('#detail-address')",
+         f"the address form of {iface}")
+
+def _iface_save(b, fields):
+  """Fill the address form and press its Save; the form's refusal, or
+  '' when the page went on."""
+  for name, value in fields.items():
+    b.js(f"var e = document.querySelector('#detail-address [name={name}]');"
+         f"e.value = {value!r};"
+         "e.dispatchEvent(new Event('change', {bubbles: true}))")
+  b.js("document.querySelector('#detail-address-save').click()")
+  b.pump(0.8)
+  if not b.js("!!document.querySelector('#detail-address')"):
+    return ""
+  said = b.js("(function () { var e = document.querySelector("
+              "'#detail-address [data-error]');"
+              " return e && !e.hidden ? e.textContent : ''; })()")
+  if said:
+    _forget(b, "/network/edit")
+  return said
+
+def gateway_checks(b, c, url, shots):
+  """A static port's default gateway is a field of its address form,
+  an edit of the system candidate like the address, and is shown in the
+  list. Nothing is applied; the candidate is discarded."""
+  _post(b, "/network/discard", {})
+  try:
+    _iface_form(b, url, "lan0")
+    c.that(b.js("!document.querySelector('#detail-address "
+                "[name=gateway]').closest('label').hidden"),
+           "a static port's form has a gateway field")
+    # Not a neighbour on the port's own subnet: refused where it is typed.
+    said = _iface_save(b, {"gateway": "198.51.100.1"})
+    c.that("198.51.100.1" in said and "10.9.0.1/24" in said,
+           f"a gateway off the port's subnet is refused in the form, "
+           f"naming both ({said!r})")
+    b.shot(shots / "gateway-refused.png")
+    said = _iface_save(b, {"gateway": "not an address"})
+    c.that(said != "", f"what is not an address is refused ({said!r})")
+    # A neighbour: one edit of the candidate.
+    said = _iface_save(b, {"gateway": "10.9.0.254"})
+    c.that(said == "", f"a neighbour is taken ({said!r})")
+    _iface_form(b, url, "lan0")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".value") == "10.9.0.254",
+           "the form opens with the gateway the candidate holds")
+    row = b.js("Array.from(document.querySelectorAll('#if-table "
+               "tr[data-row]')).filter(r => r.dataset.row === 'lan0')"
+               ".map(r => r.textContent)[0] || ''")
+    c.that("gateway 10.9.0.254" in row,
+           f"the list says the gateway with the address ({row[:160]!r})")
+    b.shot(shots / "gateway-interfaces-1440.png")
+    b.size(*PHONE)
+    _iface_form(b, url, "lan0")
+    b.pump(0.4)
+    c.that(b.js("document.documentElement.scrollWidth <= "
+                "window.innerWidth + 1"),
+           "the port's panel with its gateway does not scroll sideways "
+           "on a phone")
+    b.shot(shots / "gateway-interfaces-390.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/network/review")
+    edits = b.js("document.querySelector('#net-edits').textContent")
+    c.that("lan0: gateway 10.9.0.254" in edits and
+           "einheit-f set gateway lan0 10.9.0.254" in edits,
+           f"the review lists it with the CLI verb ({edits[:200]!r})")
+    c.that(b.js("document.querySelector('#net-diff').textContent"
+                ".includes('gateway: 10.9.0.254')"),
+           "the diff is the line `set gateway` writes")
+    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+           "the validator takes it: it may be applied")
+    # Saved again as it is: said, not staged twice.
+    _iface_form(b, url, "lan0")
+    said = _iface_save(b, {})
+    c.that("nothing to change" in said,
+           f"a save that changes nothing says so ({said!r})")
+    # The field emptied takes it away again.
+    said = _iface_save(b, {"gateway": ""})
+    c.that(said == "", f"an emptied field removes the gateway ({said!r})")
+    _iface_form(b, url, "lan0")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".value") == "",
+           "and the form opens without one")
+    # Only a static address has a gateway.
+    b.js("var m = document.querySelector('#detail-address [name=mode]');"
+         "m.value = 'dhcp';"
+         "m.dispatchEvent(new Event('change', {bubbles: true}))")
+    c.that(b.js("document.querySelector('#detail-address [name=gateway]')"
+                ".closest('label').hidden && document.querySelector("
+                "'#detail-address [name=address]').closest('label').hidden"),
+           "a DHCP port is offered neither an address nor a gateway")
+    c.no_errors(b, "gateway")
+  finally:
+    b.size(*DESKTOP)
+    _post(b, "/network/discard", {})
+
+def _ct_rows(b):
+  """The flows the Connections page lists, as {id: cells}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      "'#rows tr[data-row]')).map(r => [r.dataset.row, "
+      "Array.from(r.cells).map(e => e.textContent.trim())]))")
+
+def _ct_tracked(b):
+  """How many flows the table holds, from the page's foot."""
+  foot = b.js("document.querySelector('#ct-foot').textContent")
+  got = re.search(r"table: ([\d,]+) of ([\d,]+) flows", foot)
+  return (int(got.group(1).replace(",", "")) if got else -1), foot
+
+def conntrack_checks(b, c, url, shots, box):
+  """Traffic, Connections: each flow's kind, idle time and timeout, the
+  table's fill level, the eight idle timeouts in a sheet, one flow
+  forgotten from its row and every flow behind a typed word. As an
+  admin; the timeouts are left as they were found."""
+  path = "/traffic/connections"
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the Connections page to wire itself up")
+  heads = b.js("Array.from(document.querySelectorAll('#rows th'))"
+               ".map(e => e.textContent.trim())")
+  c.that(heads[:9] == ["Proto", "Source", "Destination", "State", "Kind",
+                       "Delivered", "Packets", "Idle", "Timeout"],
+         f"the list has Kind, Idle and Timeout ({heads})")
+  rows = _ct_rows(b)
+  kinds = {cells[4] for cells in rows.values()}
+  known = {"tcp-established", "tcp-opening", "tcp-closing", "tcp-closed",
+           "udp", "udp-stream", "icmp", "other"}
+  c.that(bool(rows) and kinds <= known,
+         f"every flow names one of the eight kinds ({sorted(kinds)})")
+  c.that(all(re.fullmatch(r"\d+[smhd]( \d+[smh])?", cells[7]) and
+             re.fullmatch(r"\d+[smhd]( \d+[smh])?", cells[8])
+             for cells in rows.values()),
+         "and says how long it has been idle and when it times out")
+  tracked, foot = _ct_tracked(b)
+  c.that(tracked >= 0 and
+         b.js("document.querySelector('#ct-foot').dataset.fill") == "good",
+         f"the foot says how full the table is, and that it is not under "
+         f"pressure ({foot!r})")
+  if box:
+    _, cli = _box(box, "einheit-f", "show", "conntrack", "settings")
+    flat = " ".join(cli.replace("│", " ").split())
+    c.that("65536 IPv4 flows tracked" in flat and "of 65,536" in foot,
+           f"against the capacity the CLI names ({flat[-120:]!r})")
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + path)
+      b.pump(0.5)
+      where = f"connections, {theme} at {w}px"
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{where}: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"{where}: the page does not scroll sideways")
+      _legible(b, c, where, ".c-toolbar, .c-content", 20)
+      b.shot(shots / f"connections-{theme}-{w}.png")
+      b.js("document.querySelector('#ct-settings-open').click()")
+      b.wait("document.querySelector('#ct-settings-sheet').open",
+             f"the timeouts sheet ({where})")
+      b.pump(0.3)
+      _legible(b, c, f"{where}, the timeouts sheet", "#ct-settings-sheet",
+               10)
+      lost = b.js(
+          "Array.from(document.querySelectorAll('#ct-settings-sheet input, "
+          "#ct-settings-sheet button:not(.c-info)'))"
+          ".filter(e => e.checkVisibility()).filter(e => { const r = "
+          "e.getBoundingClientRect(); return r.left < -1 || "
+          "r.right > innerWidth + 1 || r.height < 20; })"
+          ".map(e => e.name || e.id || e.textContent.trim())")
+      c.that(not lost, f"{where}: every field and button of the sheet is "
+                       f"inside the window ({lost})")
+      b.shot(shots / f"connections-timeouts-{theme}-{w}.png")
+      b.js("document.querySelector('#ct-settings-sheet [data-sheet-close]')"
+           ".click()")
+      c.no_errors(b, where)
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "compact")
+  b.goto(url + path)
+  b.pump(0.4)
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"connections, compact: {problem}")
+  b.shot(shots / "connections-dark-compact-1440.png")
+  _set_pref(b, url, "density", "comfortable")
+
+  # ---- the eight timeouts, in the sheet
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the page")
+  b.js("document.querySelector('#ct-settings-open').click()")
+  b.wait("document.querySelector('#ct-settings-sheet').open", "the sheet")
+  fields = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
+                "'#ct-kinds input')).map(e => [e.name, e.value]))")
+  c.that(sorted(fields) == sorted(k.replace("-", "_") for k in known),
+         f"the sheet has a field for each of the eight kinds ({fields})")
+  was = fields.get("icmp", "30")
+  error = ("document.querySelector('#ct-settings-sheet [data-error]')")
+
+  def save(value):
+    b.js("document.querySelector('#ct-kinds input[name=icmp]').value = "
+         f"{value!r}")
+    b.js("document.querySelector('#ct-settings-save').click()")
+
+  save("0")
+  b.wait(f"!{error}.hidden", "a timeout of 0 to be refused")
+  said = b.js(f"{error}.textContent")
+  c.that("icmp" in said and "1 to 2592000" in said,
+         f"a timeout of 0 is refused in the sheet, in plain words "
+         f"({said!r})")
+  _forget(b, "/traffic/conntrack/set")
+  save("half a minute")
+  b.wait(f"{error}.textContent.includes('whole number')",
+         "words to be refused")
+  _forget(b, "/traffic/conntrack/set")
+  b.shot(shots / "connections-timeouts-refused.png")
+  save(was)
+  b.wait(f"{error}.textContent.includes('nothing to change')",
+         "a save that changes nothing to say so")
+  _forget(b, "/traffic/conntrack/set")
+  want = "31" if was != "31" else "32"
+  try:
+    save(want)
+    b.wait("!document.querySelector('#ct-settings-sheet').open && "
+           "document.readyState === 'complete' && "
+           "!!document.querySelector('#ct-kinds input[name=icmp]')",
+           "the save to load the page again")
+    c.that(b.js("document.querySelector('#ct-kinds input[name=icmp]')"
+                ".value") == want,
+           f"the sheet now opens with icmp at {want} s")
+    if box:
+      _, cli = _box(box, "einheit-f", "show", "conntrack", "settings")
+      flat = " ".join(cli.replace("│", " ").split())
+      c.that(re.search(rf"\bicmp {want}s\b", flat) is not None,
+             f"einheit-f show conntrack settings says the same "
+             f"({flat[:300]!r})")
+      _, yaml = _box(box, "sh", "-c", "cat /etc/f/fd.yaml")
+      c.that(f"icmp: {want}" in yaml,
+             "and fd wrote it to fd.yaml")
+    b.goto(url + "/policy/changes")
+    c.that(b.js("document.body.textContent.includes("
+                f"'icmp {want}s (was {was}s)')"),
+           "the change log says who set which timeout, and from what")
+  finally:
+    got = _post(b, "/traffic/conntrack/set", {"icmp": was})
+    c.that('"ok":true' in got[1],
+           f"icmp is put back to {was} s ({got[1][:90]})")
+
+  # ---- one flow, forgotten from its row
+  b.goto(url + path + "?proto=tcp")
+  b.wait("!!document.querySelector('#rows [data-forget-flow]')",
+         "a TCP flow with its forget button")
+  b.js("document.querySelector('[data-pause]').click()")
+  flow = b.js("document.querySelector('#rows tr[data-row]').dataset.row")
+  b.js("document.querySelector('#rows [data-forget-flow]').click()")
+  facts = _dialog(b, c, "forget one flow",
+                  shots / "connections-forget-one")
+  c.that("at once" in facts["effect"] and "nothing to revert" in
+         facts["effect"] and facts["ok"].strip() == "Forget the flow",
+         f"it says that it is immediate before it asks ({facts})")
+  c.that(flow in b.js(OPEN_DIALOG + ".textContent"),
+         f"and names the flow ({flow})")
+  _dialog_press(b)
+  b.wait("document.readyState === 'complete' && "
+         "!!document.querySelector('#ct-foot')", "the page again")
+  b.goto(url + "/policy/changes")
+  c.that(b.js(f"document.body.textContent.includes({flow!r})") and
+         b.js("document.body.textContent.includes('conntrack forget')"),
+         f"the change log says which flow was forgotten ({flow})")
+
+  # ---- every flow, behind a word that has to be typed
+  b.goto(url + path)
+  b.wait("document.documentElement.dataset.trafficReady === 'true'",
+         "the page")
+  before, _ = _ct_tracked(b)
+  b.js("document.querySelector('#ct-forget-all').click()")
+  facts = _dialog(b, c, "forget every flow",
+                  shots / "connections-forget-all")
+  c.that("every open connection" in facts["effect"] and
+         "at once" in facts["effect"],
+         f"forgetting all says what it cuts ({facts['effect'][:90]!r})")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.pump(0.3)
+  c.that(b.js(f"!!{OPEN_DIALOG}") and "forget all" in b.js(
+      OPEN_DIALOG + ".querySelector('.c-dialog-note').textContent"),
+         "with nothing typed the dialog stays and says what to type")
+  b.js("var i = " + OPEN_DIALOG + ".querySelector('input[name=confirm]');"
+       "i.value = 'yes';"
+       "i.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.pump(0.3)
+  c.that(b.js(f"!!{OPEN_DIALOG}"),
+         "another word does not do it either")
+  got = _post(b, "/traffic/conntrack/forget", {"all": True})
+  c.that(got[0] == 400 and "type 'forget all'" in got[1],
+         f"and the server refuses a request without the word "
+         f"({got[1][:90]})")
+  b.js("var i = " + OPEN_DIALOG + ".querySelector('input[name=confirm]');"
+       "i.value = 'forget all';"
+       "i.dispatchEvent(new Event('input', {bubbles: true}))")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait(f"!{OPEN_DIALOG}", "the typed word to be taken")
+  b.pump(1.0)
+  b.goto(url + "/policy/changes")
+  said = b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
+              ".map(r => r.textContent).filter(t => t.includes("
+              "'every flow'))[0] || ''")
+  got = re.search(r"every flow \((\d+) forgotten\)", said)
+  c.that(got is not None and before > 0 and int(got.group(1)) > 0,
+         f"every flow was forgotten, and the log says how many "
+         f"({said[:120]!r}, {before} before)")
+  c.no_errors(b, "connections")
+
+def catchup_lesser_checks(c, args, url, user, password):
+  """What somebody who is not an admin gets of the above: the lists,
+  the timeouts to read, and no control; the server refuses the rest."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, user, password)
+    role = v.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    v.goto(url + "/traffic/connections")
+    v.wait("!!document.querySelector('#ct-foot')", "the Connections page")
+    c.that(v.js("!document.querySelector('[data-forget-flow]') && "
+                "!document.querySelector('#ct-forget-all') && "
+                "!document.querySelector('#ct-settings-sheet input') && "
+                "!document.querySelector('#ct-settings-save')"),
+           f"a {role} is offered no forget button and no field")
+    v.js("document.querySelector('#ct-settings-open').click()")
+    v.wait("document.querySelector('#ct-settings-sheet').open",
+           f"the timeouts, for a {role}")
+    c.that(v.js("document.querySelectorAll('#ct-kinds .c-kv').length") == 8
+           and "An admin sets them" in v.js(
+               "document.querySelector('#ct-settings-sheet').textContent"),
+           f"a {role} reads the eight timeouts and is told whose they are")
+    v.shot(args.shots / f"connections-timeouts-{role}.png")
+    v.js("document.querySelector('#ct-settings-sheet [data-sheet-close]')"
+         ".click()")
+    for path, body in (
+        ("/traffic/conntrack/set", {"icmp": "31"}),
+        ("/traffic/conntrack/forget",
+         {"all": True, "confirm": "forget all"}),
+        ("/traffic/conntrack/forget",
+         {"proto": "tcp", "src": "10.9.0.2", "src_port": 1,
+          "dst": "10.9.0.1", "dst_port": 2})):
+      got = _post(v, path, body)
+      c.that(got[0] == 403 and "admin" in got[1],
+             f"the server refuses a {role}'s {path} ({got[1][:80]})")
+    if role == "viewer":
+      v.goto(url + "/network/interfaces?iface=lan0")
+      v.wait("!document.querySelector('[data-inspector]').hidden",
+             "the port's panel, for a viewer")
+      c.that(v.js("!document.querySelector('[name=gateway]')"),
+             "a viewer has no gateway field")
+      got = _post(v, "/network/edit", {"op": "address", "iface": "lan0",
+                                       "mode": "static",
+                                       "address": "10.9.0.1/24",
+                                       "gateway": "10.9.0.254"})
+      c.that('"ok":false' in got[1],
+             f"and the server refuses a viewer's gateway ({got[1][:80]})")
+      v.goto(url + "/policy/rules?zone=lan")
+      c.that(v.js("!document.querySelector('#rule-form')"),
+             "a viewer has no rule form to choose reject in")
+    v.pump(0.3)
+    v.errors.clear()
+  finally:
+    v.close()
+
+def run_catchup(c, args, url, password, only):
+  """`--only reject,gateway,conntrack`: as --user, who is an admin."""
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    if role != "admin":
+      c.that(False, f"--user is an admin, for the conntrack settings "
+                    f"({role})")
+      return
+    if "reject" in only:
+      print("reject: in the rule form and in the list")
+      reject_checks(b, c, url, args.shots)
+    if "gateway" in only:
+      print("gateway: a static port's default route")
+      gateway_checks(b, c, url, args.shots)
+    if "conntrack" in only:
+      print("conntrack: kinds, timeouts, fill level, forget")
+      conntrack_checks(b, c, url, args.shots, args.box)
+  finally:
+    b.close()
+  if "conntrack" in only:
+    for user, secret in ((args.policy_user, args.policy_password_file),
+                         (args.viewer_user, args.viewer_password_file)):
+      if user:
+        print(f"conntrack and the rest: as {user}")
+        catchup_lesser_checks(c, args, url, user, pathlib.Path(
+            secret).read_text().strip())
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -4964,7 +5478,8 @@ def main():
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
-                       "settings, as --user, who is an admin")
+                       "settings, reject, gateway, conntrack, as --user, "
+                       "who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -5035,6 +5550,8 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
+    if only & {"reject", "gateway", "conntrack"}:
+      run_catchup(c, args, url, password, only)
     if "scale" in only:
       run_scale(c, args, password)
     c.that(not NATIVE_DIALOGS,

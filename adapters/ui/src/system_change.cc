@@ -453,36 +453,92 @@ auto EditSystem(std::string_view document, const json& op,
           "one address goes on one port: several ports can be set to "
           "dhcp or to none together, not to the same address"));
     }
+    // The form also says the port's default gateway (`gateway`, empty
+    // for none), which only a static address has. A caller that does
+    // not name the key leaves the gateway alone, as `set address`
+    // does.
+    //
+    // Only a static address has one: a DHCP port is told its router by
+    // the lease. A form that changes a port to DHCP or to no address
+    // still carries the gateway its field held, and that is not asked
+    // for: the port's gateway goes with its static address.
+    const bool says_gateway = op.contains("gateway");
+    const bool is_static = address != "dhcp" && address != "none";
+    const auto gateway = is_static ? Str(op, "gateway") : std::string();
+    std::vector<std::string> said;
     for (const auto& iface : ifaces) {
       // What the CLI takes for the same edit. On a port with an
       // address of each family `no address <iface>` is refused until
       // it names one, and what this form removes is the IPv4 one.
       std::string clear = "einheit-f no address " + iface;
-      if (address == "none") {
-        if (auto was = sc::ParseSystemConfigString(out.document)) {
-          const auto* i = was->FindInterface(iface);
-          if (i != nullptr && !i->address.empty() &&
+      std::string old_gateway;
+      bool same_address = false;
+      if (auto was = sc::ParseSystemConfigString(out.document)) {
+        const auto* i = was->FindInterface(iface);
+        if (i != nullptr) {
+          old_gateway = i->gateway;
+          same_address =
+              is_static && i->mode == sc::AddressMode::kStatic &&
+              (address == i->address || address == i->address6);
+          if (address == "none" && !i->address.empty() &&
               !i->address6.empty()) {
             clear += " " + i->address;
           }
         }
       }
-      auto edited = address == "none"
-                        ? sc::ClearInterfaceAddress(out.document, iface)
-                        : sc::SetInterfaceAddress(out.document, iface,
-                                                  address, seed_of(iface));
-      if (!edited) return std::unexpected(edited.error());
-      out.document = std::move(*edited);
-      out.cli.push_back(address == "none"
-                            ? clear
-                            : std::format("einheit-f set address {} {}",
-                                          iface, address));
+      auto no_gateway = [&]() -> std::optional<std::string> {
+        auto edited = sc::ClearInterfaceGateway(out.document, iface);
+        if (!edited) return edited.error();
+        out.document = std::move(*edited);
+        out.cli.push_back("einheit-f no gateway " + iface);
+        return std::nullopt;
+      };
+      // A gateway does not outlive the static address it was a
+      // neighbour of: it goes first, so the address edit is judged
+      // without it.
+      if (says_gateway && !is_static && !old_gateway.empty()) {
+        if (const auto why = no_gateway()) return std::unexpected(*why);
+      }
+      // A form that only changes the gateway leaves the address line
+      // as it is.
+      if (!(says_gateway && same_address)) {
+        auto edited = address == "none"
+                          ? sc::ClearInterfaceAddress(out.document, iface)
+                          : sc::SetInterfaceAddress(out.document, iface,
+                                                    address, seed_of(iface));
+        if (!edited) return std::unexpected(edited.error());
+        out.document = std::move(*edited);
+        out.cli.push_back(address == "none"
+                              ? clear
+                              : std::format("einheit-f set address {} {}",
+                                            iface, address));
+        if (said.empty()) {
+          said.push_back(address == "none" ? std::string("no address")
+                                           : "address " + address);
+        }
+      }
+      if (says_gateway && is_static && gateway != old_gateway) {
+        if (gateway.empty()) {
+          if (const auto why = no_gateway()) return std::unexpected(*why);
+          said.push_back("no gateway");
+        } else {
+          auto edited =
+              sc::SetInterfaceGateway(out.document, iface, gateway);
+          if (!edited) return std::unexpected(edited.error());
+          out.document = std::move(*edited);
+          out.cli.push_back(std::format("einheit-f set gateway {} {}",
+                                        iface, gateway));
+          said.push_back("gateway " + gateway);
+        }
+      }
+    }
+    if (said.empty()) {
+      return std::unexpected(std::format(
+          "nothing to change: {} has that address{} already",
+          Listed(ifaces), gateway.empty() ? "" : " and that gateway"));
     }
     out.ifaces = ifaces;
-    out.summary = address == "none"
-                      ? std::format("{}: no address", Listed(ifaces))
-                      : std::format("{}: address {}", Listed(ifaces),
-                                    address);
+    out.summary = std::format("{}: {}", Listed(ifaces), Joined(said, ", "));
     return out;
   }
   if (what == "zone") {
