@@ -299,7 +299,11 @@ def install(state, ssh_port, deb, name="f-firewall.deb"):
   installed = guest(
       state, ssh_port,
       "export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null "
-      f"; apt-get install -y -q --allow-downgrades /root/{name} 2>&1")
+      # A fetch through QEMU's user network can stall for good; apt's
+      # own timeout and retries end it.
+      f"; apt-get install -y -q -o Acquire::https::Timeout=30 "
+      f"-o Acquire::http::Timeout=30 -o Acquire::Retries=5 "
+      f"--allow-downgrades /root/{name} 2>&1")
   return installed.stdout
 
 
