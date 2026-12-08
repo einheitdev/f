@@ -74,6 +74,8 @@
 #include "f/policy/edit.h"
 #include "f/rules.h"
 #include "f/sha256.h"
+#include "f/ssh/pubkey.h"
+#include "f/sysconfig/ssh.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
@@ -839,6 +841,14 @@ class FLocalTransport final
     }
     if (req.command == "show_update" || req.command.starts_with("update_")) {
       return HandleUpdate(req);
+    }
+    if (req.command == "show_ssh") return HandleShowSsh(req);
+    if (req.command == "ssh_set" || req.command == "ssh_delete") {
+      return HandleSshSet(req);
+    }
+    if (req.command == "show_ssh_keys" || req.command == "ssh_key_add" ||
+        req.command == "ssh_key_delete") {
+      return HandleSshKeys(req);
     }
     if (req.command == "ui_certificate_set") {
       return HandleUiCertificateSet(req);
@@ -6372,6 +6382,7 @@ class FLocalTransport final
                    ? std::string("loopback only: ssh -L 8443:127.0.0.1:443")
                    : std::format("https://{}/", listen.address);
     AddLanClashNote(&j);
+    j["ssh_host_keys"] = SshHostKeysJson();
     const auto dir = std::filesystem::path(cfg_.ui_tls_dir);
     j["fingerprint"] =
         first_line((dir / "console.fingerprint").string()).value_or("");
@@ -6401,6 +6412,210 @@ class FLocalTransport final
     const auto users = ui::auth::LoadUsersFile(cfg_.ui_users_path);
     j["accounts"] = users ? users->size() : 0;
     return MakeOk(req.id, j);
+  }
+
+  // -- SSH ----------------------------------------------------------
+  //
+  // sshd's settings are `ssh:` in system.yaml, edited and applied with
+  // a window like any other system edit; the keys are f-confd's, the
+  // one writer of the key store (f/confd/ssh_verbs.h).
+
+  /// The host keys, as `show ssh` and `show setup-code` list them.
+  auto SshHostKeysJson() const -> json {
+    auto out = json::array();
+    for (const auto& h : ::f::ssh::ReadHostKeys(cfg_.ssh_dir)) {
+      out.push_back({{"family", h.family},
+                     {"type", h.type},
+                     {"bits", h.bits},
+                     {"fingerprint", h.fingerprint}});
+    }
+    return out;
+  }
+
+  /// f-confd's `ssh_keys` answer, or why there is none.
+  auto AskSshKeys(const proto::Request& req, const std::string& who)
+      -> std::expected<json, proto::Response> {
+    auto resp = ConfdRequest(req, "ssh_keys",
+                             who.empty() ? std::vector<std::string>{}
+                                         : std::vector<std::string>{who});
+    if (!resp) {
+      return std::unexpected(MakeErr(req.id, "confd_error", resp.error(),
+                                     "f-confd keeps the SSH keys; start "
+                                     "it (systemctl start f-confd)"));
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return std::unexpected(MakeErr(
+          req.id, resp->error ? resp->error->code : "refused",
+          resp->error ? resp->error->message : std::string("refused"),
+          resp->error ? resp->error->hint : std::string()));
+    }
+    const auto j =
+        json::parse(resp->data.begin(), resp->data.end(), nullptr, false);
+    if (!j.is_object()) {
+      return std::unexpected(
+          MakeErr(req.id, "confd_error", "f-confd answered no JSON"));
+    }
+    return j;
+  }
+
+  /// The zones of the policy, each with whether it admits TCP `port`.
+  auto SshZonesJson(int port) const -> json {
+    auto out = json::array();
+    for (const auto& z : fw::ListenZones(ReadFile(cfg_.fw_source),
+                                         static_cast<std::uint16_t>(port))) {
+      out.push_back(
+          {{"zone", z.name}, {"admits", z.admits}, {"uplink", z.uplink}});
+    }
+    return out;
+  }
+
+  auto HandleShowSsh(const proto::Request& req) -> proto::Response {
+    const auto parsed =
+        sc::ParseSystemConfigString(ReadFile(SystemConfigPath()));
+    const auto ssh = parsed ? parsed->ssh : sc::SshService{};
+    json j = {{"managed", ssh.stated},
+              {"enabled", ssh.enabled},
+              {"port", ssh.port},
+              {"root_login", ssh.root_login == "off"
+                                 ? "off"
+                                 : "keys only (prohibit-password)"},
+              {"host_keys", SshHostKeysJson()},
+              {"zones", SshZonesJson(ssh.stated ? ssh.port : 22)}};
+    const auto obs =
+        sc::ReadOnlySystemdOps(cfg_.systemctl_path).observe(sc::kSshUnit);
+    j["service"] = obs.unreachable ? std::string("unknown")
+                                   : obs.active_state;
+    std::string password =
+        ssh.password ? (*ssh.password ? "on" : "off") : "default";
+    if (req.role == "admin" || req.role == "operator") {
+      if (auto keys = AskSshKeys(req, ""); keys) {
+        j["accounts"] = keys->value("accounts", json::array());
+        if (!ssh.password) {
+          password = keys->value("password_effective", false)
+                         ? "on (the default while nobody has a key)"
+                         : "off (the default once anybody has a key)";
+        }
+        if (req.role == "admin") {
+          j["root_keys"] = keys->value("root", json::array()).size();
+          j["root_file_keys"] = keys->value("root_file_keys", 0);
+          j["root_file"] = keys->value("root_file", std::string());
+        }
+      }
+    }
+    j["password"] = password;
+    if (!Features().Enabled(sc::Feature::kSsh)) {
+      j["note"] = Features().WhyOff(sc::Feature::kSsh);
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// `set ssh <setting> <value>` and `no ssh [password]`.
+  auto HandleSshSet(const proto::Request& req) -> proto::Response {
+    std::expected<std::string, std::string> edited;
+    std::string what;
+    if (req.command == "ssh_delete") {
+      if (req.args.empty()) {
+        edited = sc::ClearSsh(SystemDocument());
+        what = "f no longer manages sshd";
+      } else if (req.args.size() == 1 && req.args[0] == "password") {
+        edited = sc::SetSshSetting(SystemDocument(), "password", "");
+        what = "passwords back to the default";
+      } else {
+        return MakeErr(req.id, "bad_argument",
+                       "Usage: no ssh [password]");
+      }
+    } else {
+      if (req.args.size() != 2) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set ssh enabled|port|password|root-login "
+                       "<value>");
+      }
+      auto key = req.args[0];
+      std::replace(key.begin(), key.end(), '-', '_');
+      edited = sc::SetSshSetting(SystemDocument(), key, req.args[1]);
+      what = std::format("ssh {} {}", req.args[0], req.args[1]);
+    }
+    if (!edited) return MakeErr(req.id, "invalid_edit", edited.error());
+    // Never a port nobody can reach: the policy is what admits it,
+    // and this changes only sshd.
+    const auto parsed = sc::ParseSystemConfigString(*edited);
+    if (parsed && parsed->ssh.stated && parsed->ssh.enabled) {
+      const auto zones = SshZonesJson(parsed->ssh.port);
+      const bool admitted = std::any_of(
+          zones.begin(), zones.end(),
+          [](const json& z) { return z.value("admits", false); });
+      if (!admitted) {
+        return MakeErr(
+            req.id, "not_admitted",
+            std::format("the policy admits TCP {} on no zone, so SSH would "
+                        "be reachable from nowhere",
+                        parsed->ssh.port),
+            std::format("admit it first, where it should be reachable: "
+                        "`set rule <zone> allow tcp {}`",
+                        parsed->ssh.port));
+      }
+    }
+    json j = {{"action", what}, {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    if (parsed) {
+      j["managed"] = parsed->ssh.stated;
+      j["enabled"] = parsed->ssh.enabled;
+      j["port"] = parsed->ssh.port;
+      j["zones"] = SshZonesJson(parsed->ssh.port);
+    }
+    j["note"] = what;
+    return MakeOk(req.id, j);
+  }
+
+  /// `show ssh keys`, `add ssh key`, `no ssh key`: f-confd's.
+  auto HandleSshKeys(const proto::Request& req) -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    if (req.command == "show_ssh_keys") {
+      auto keys = AskSshKeys(req, req.args.empty() ? "" : req.args[0]);
+      if (!keys) return keys.error();
+      return MakeOk(req.id, *keys);
+    }
+    if (req.args.size() < 2) {
+      return MakeErr(req.id, "missing_args",
+                     req.command == "ssh_key_add"
+                         ? "Usage: add ssh key <user> <key>|-"
+                         : "Usage: no ssh key <user> <fingerprint>");
+    }
+    std::string text;
+    if (req.command == "ssh_key_add" && req.args.size() == 2 &&
+        req.args[1] == "-") {
+      // Lines from stdin: `einheit-f add ssh key ana - < ana.pub`.
+      std::string line;
+      while (std::getline(std::cin, line)) text += line + "\n";
+    } else {
+      for (std::size_t i = 1; i < req.args.size(); ++i) {
+        text += (i > 1 ? " " : "") + req.args[i];
+      }
+    }
+    // A private key is said to be one here, and goes nowhere.
+    if (req.command == "ssh_key_add" && ::f::ssh::LooksPrivate(text)) {
+      return MakeErr(req.id, "private_key",
+                     "This is a private key: paste the public key instead, "
+                     "the line in the .pub file. A private key is never "
+                     "kept",
+                     "it was not sent to f-confd");
+    }
+    auto resp = ConfdRequest(req, req.command, {req.args[0], text}, {},
+                             std::chrono::seconds(70));
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd keeps the SSH keys; start it (systemctl "
+                     "start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, resp->error ? resp->error->code : "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"),
+                     resp->error ? resp->error->hint : std::string());
+    }
+    const auto j =
+        json::parse(resp->data.begin(), resp->data.end(), nullptr, false);
+    return MakeOk(req.id, j.is_object() ? j : json::object());
   }
 
   /// `show update` and `update <verb>`: f-confd runs f-update

@@ -157,6 +157,13 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"update_confirm", All({Feature::kUpdates})},
       {"update_rollback", All({Feature::kUpdates})},
       {"update_channel", All({Feature::kUpdates})},
+      // ssh: f runs sshd and keeps its keys.
+      {"show_ssh", All({Feature::kSsh})},
+      {"ssh_set", All({Feature::kSsh})},
+      {"ssh_delete", All({Feature::kSsh})},
+      {"show_ssh_keys", All({Feature::kSsh})},
+      {"ssh_key_add", All({Feature::kSsh})},
+      {"ssh_key_delete", All({Feature::kSsh})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -392,6 +399,12 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kVlans})},
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
+      // -- ssh -------------------------------------------------------
+      {"route", "/settings/ssh", "Settings, SSH: sshd's settings (POST)",
+       All({Feature::kSsh})},
+      {"route", "/settings/ssh/keys",
+       "My account, SSH keys; everybody's keys (POST)",
+       All({Feature::kSsh})},
       // -- updates ---------------------------------------------------
       {"nav", "system.updates", "Updates: the box's own update",
        All({Feature::kUpdates})},

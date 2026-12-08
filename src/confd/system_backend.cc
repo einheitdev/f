@@ -22,6 +22,7 @@
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/service_units.h"
+#include "f/sysconfig/ssh.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/validate.h"
 
@@ -105,6 +106,74 @@ auto FormatDiagnostics(const std::vector<sc::Diagnostic>& diags)
     out += d.Format();
   }
   return out;
+}
+
+auto Trimmed(std::string s) -> std::string {
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+  return s;
+}
+
+/// ssh.service into the state the document asks for, read back from
+/// systemd. sshd re-reads its configuration on a reload and keeps the
+/// sessions it has; so does a stop (Debian's unit kills only the
+/// listener).
+auto ActivateSsh(const Activation& act, const std::string& systemctl)
+    -> std::expected<std::string, std::string> {
+  const std::string unit = sysconfig::kSshUnit;
+  auto state = [&] {
+    return Trimmed(RunCommand({systemctl, "is-active", unit}).second);
+  };
+  if (!act.ssh_managed) {
+    // f let go: the drop-in is gone, and sshd reads the system's own
+    // configuration again. Whether it runs stays as it was.
+    if (act.ssh_changed && state() == "active") {
+      auto [rc, out] = RunCommand({systemctl, "reload", unit});
+      if (rc != 0) {
+        return std::unexpected(
+            std::format("reloading {} failed ({}): {}", unit, rc, out));
+      }
+      return std::string("sshd reloaded: f no longer manages it");
+    }
+    return std::string();
+  }
+  if (!act.ssh_enabled) {
+    auto [rc, out] = RunCommand({systemctl, "disable", "--now", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("stopping {} failed ({}): {}", unit, rc, out));
+    }
+    const auto now = state();
+    if (now == "active") {
+      return std::unexpected(std::format("{} is still running", unit));
+    }
+    return std::string("sshd stopped and disabled (SSH is off; open "
+                       "sessions keep going until they end)");
+  }
+  const bool was = state() == "active";
+  (void)RunCommand({systemctl, "enable", unit});
+  std::string did;
+  if (!was) {
+    auto [rc, out] = RunCommand({systemctl, "start", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("starting {} failed ({}): {}", unit, rc, out));
+    }
+    did = "sshd started";
+  } else if (act.ssh_changed) {
+    auto [rc, out] = RunCommand({systemctl, "reload", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("reloading {} failed ({}): {}", unit, rc, out));
+    }
+    did = "sshd reloaded with f's settings";
+  }
+  const auto now = state();
+  if (now != "active") {
+    return std::unexpected(std::format(
+        "{} is {} after the change: `journalctl -u ssh` says why", unit,
+        now.empty() ? std::string("unknown") : now));
+  }
+  return did;
 }
 
 }  // namespace
@@ -205,6 +274,24 @@ auto DefaultActivator(std::string systemctl) -> Activator {
       report += std::format(
           "timezone is now '{}' (timestamps already written keep the "
           "offset they were written with)", act.timezone);
+    }
+    if (act.ssh_managed || act.ssh_changed) {
+      // The accounts first: sshd told to admit a group whose members do
+      // not exist yet would refuse the person who just added a key.
+      if (act.ssh_sync) {
+        if (auto failed = act.ssh_sync()) {
+          return std::unexpected(
+              std::format("the SSH accounts could not be brought up to "
+                          "date: {}",
+                          *failed));
+        }
+      }
+      auto said = ActivateSsh(act, systemctl);
+      if (!said) return std::unexpected(said.error());
+      if (!said->empty()) {
+        if (!report.empty()) report += "; ";
+        report += *said;
+      }
     }
     if (act.rsyslog_changed) {
       // Same trap as chrony: `try-restart` exits 0 on a unit that is
@@ -414,6 +501,25 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
         Fail(cc::ApplyError::ValidationFailed, std::move(message)));
   }
 
+  // Nobody locked out of SSH by a change somebody asked for. The way
+  // back from a change (a revert, or a rollback to what ran before it)
+  // is never refused for it: refusing that would leave the box
+  // running what nobody may confirm.
+  std::string running_digest;
+  if (auto live = ReadWholeFile(opts_.config_path); live) {
+    running_digest = sc::BodyDigest(*live);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool way_back = !prior_digest_.empty() && digest == prior_digest_;
+    if (opts_.ssh_lockout && !way_back && digest != running_digest) {
+      if (auto no = opts_.ssh_lockout(parsed->ssh)) {
+        return std::unexpected(
+            Fail(cc::ApplyError::ValidationFailed, "ssh: " + *no));
+      }
+    }
+  }
+
   // Derived artifacts first: if one of them refuses, the running
   // configuration file is still the old one.
   sc::NetworkdOptions net_opts;
@@ -541,6 +647,26 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     activation.rsyslog_changed = rs->changed;
   }
 
+  // sshd, when the document hands it to f. Checked with `sshd -t`
+  // where it lies, and taken back if sshd refuses it.
+  {
+    const bool any_key = opts_.ssh_any_key && opts_.ssh_any_key();
+    sc::SshdOptions ssh_opts;
+    ssh_opts.conf_path = opts_.sshd_conf;
+    ssh_opts.authorized_dir = opts_.ssh_authorized_dir;
+    ssh_opts.check = opts_.sshd_check;
+    ssh_opts.refuse_on_drift = !force;
+    auto sshd = sc::ApplySshd(*parsed, any_key, ssh_opts);
+    if (!sshd) {
+      return std::unexpected(Fail(cc::ApplyError::HardwareRejected,
+                                  sshd.error().message));
+    }
+    activation.ssh_managed = sshd->plan.managed;
+    activation.ssh_enabled = sshd->plan.enabled;
+    activation.ssh_changed = sshd->changed;
+    activation.ssh_sync = opts_.ssh_sync;
+  }
+
   // The configuration itself becomes the running one only once
   // everything derived from it is on disk.
   auto installed = sc::InstallArtifact(opts_.config_path, text);
@@ -594,6 +720,7 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;
+    if (running_digest != digest) prior_digest_ = running_digest;
   }
   return ++generation_;
 }

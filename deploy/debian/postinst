@@ -19,6 +19,13 @@ if [ "$1" = "configure" ]; then
   if ! getent group "$GROUP" >/dev/null 2>&1; then
     groupadd --system "$GROUP"
   fi
+  # The two roles einheit-f gives a caller who is not root; f-ssh-sync
+  # keeps console users' SSH accounts in them (docs/security.md).
+  for role in f-admin f-operator; do
+    if ! getent group "$role" >/dev/null 2>&1; then
+      groupadd --system "$role"
+    fi
+  done
   # The template, once. An operator's fd.yaml is never overwritten.
   if [ ! -e "$root/etc/f/fd.yaml" ]; then
     cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"

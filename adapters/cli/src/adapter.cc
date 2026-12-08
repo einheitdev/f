@@ -1979,6 +1979,12 @@ auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
     AddRow(t, {Cell{"SHA-256"},
                Cell{fingerprint.empty() ? std::string("-") : fingerprint}});
   }
+  // The box's SSH host keys, for whoever's first `ssh` asks whether
+  // the fingerprint is right: SHA256:... fits the 80 columns.
+  for (const auto& h : j.value("ssh_host_keys", json::array())) {
+    AddRow(t, {Cell{"SSH " + h.value("family", std::string())},
+               Cell{h.value("fingerprint", std::string())}});
+  }
   RenderFormatted(t, renderer);
   if (const auto clash = j.value("lan_clash", std::string());
       !clash.empty()) {
@@ -2102,6 +2108,150 @@ auto RenderUpdate(const Response& resp, Renderer& renderer) -> void {
       }
     }
   }
+}
+
+/// One key as `show ssh keys` lists it.
+auto SshKeyRow(const json& k) -> std::vector<Cell> {
+  const auto added = k.value("added", std::string());
+  return {Cell{k.value("fingerprint", std::string())},
+          Cell{std::format("{} {}", k.value("bits", 0),
+                           k.value("type", std::string()))},
+          Cell{k.value("comment", std::string())},
+          Cell{added.substr(0, 10) + " " +
+               k.value("added_by", std::string())}};
+}
+
+/// `show ssh`: f's sshd settings, where the policy admits them, the
+/// box's host keys and who has SSH.
+auto RenderSsh(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "SSH");
+  AddColumn(t, "");
+  const bool managed = j.value("managed", false);
+  AddRow(t, {Cell{"managed by"},
+             managed ? Cell{"f (system.yaml, ssh:)"}
+                     : Cell{"the system: f writes nothing for sshd "
+                            "(`set ssh enabled on` hands it to f)",
+                            Semantic::Warn}});
+  AddRow(t, {Cell{"sshd"},
+             Cell{j.value("service", std::string("-")),
+                  j.value("service", std::string()) == "active"
+                      ? Semantic::Good
+                      : Semantic::Warn}});
+  if (managed) {
+    AddRow(t, {Cell{"enabled"},
+               Cell{j.value("enabled", true) ? "on" : "off"}});
+    AddRow(t, {Cell{"port"}, Cell{std::to_string(j.value("port", 22))}});
+    AddRow(t, {Cell{"passwords"}, Cell{j.value("password", std::string())}});
+    AddRow(t, {Cell{"root login"},
+               Cell{j.value("root_login", std::string())}});
+  }
+  for (const auto& z : j.value("zones", json::array())) {
+    const bool admits = z.value("admits", false);
+    const bool uplink = z.value("uplink", false);
+    AddRow(t, {Cell{"zone " + z.value("zone", std::string())},
+               Cell{!admits  ? std::string("not admitted by the policy")
+                    : uplink ? std::string("ADMITTED from the uplink")
+                             : std::string("admitted by the policy"),
+                    !admits  ? Semantic::Dim
+                    : uplink ? Semantic::Bad
+                             : Semantic::Good}});
+  }
+  for (const auto& h : j.value("host_keys", json::array())) {
+    AddRow(t, {Cell{"host key " + h.value("family", std::string())},
+               Cell{h.value("fingerprint", std::string())}});
+  }
+  for (const auto& a : j.value("accounts", json::array())) {
+    const auto state = a.value("state", std::string());
+    AddRow(t, {Cell{"account " + a.value("name", std::string())},
+               Cell{std::format("{}, {} key{}: {}",
+                                a.value("role", std::string()),
+                                a.value("keys", 0),
+                                a.value("keys", 0) == 1 ? "" : "s",
+                                state == "active"
+                                    ? std::string("signs in with a key")
+                                    : a.value("detail", state)),
+                    state == "active"  ? Semantic::Default
+                    : state == "error" ? Semantic::Bad
+                                       : Semantic::Dim}});
+  }
+  if (j.contains("root_keys")) {
+    AddRow(t, {Cell{"root (break-glass)"},
+               Cell{std::format("{} key{} on f's list, {} in {}",
+                                j.value("root_keys", 0),
+                                j.value("root_keys", 0) == 1 ? "" : "s",
+                                j.value("root_file_keys", 0),
+                                j.value("root_file", std::string()))}});
+  }
+  RenderFormatted(t, renderer);
+  if (const auto n = j.value("note", std::string()); !n.empty()) {
+    RenderNote("SSH", n, "", Semantic::Dim, renderer);
+  }
+}
+
+/// `show ssh keys`, and what adding or removing one answers.
+auto RenderSshKeys(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  if (j.contains("added")) {
+    const auto n = j["added"].size();
+    std::string said = std::format("{} key{} added to {}", n,
+                                   n == 1 ? "" : "s",
+                                   j.value("who", std::string()));
+    for (const auto& fp : j.value("already", json::array())) {
+      said += "; already there: " + fp.get<std::string>();
+    }
+    RenderNote("SSH KEY", said,
+               j.value("sync_error", std::string()).empty()
+                   ? std::string("the account is up to date")
+                   : "the account sync failed: " +
+                         j.value("sync_error", std::string()),
+               j.value("sync_error", std::string()).empty() ? Semantic::Good
+                                                            : Semantic::Bad,
+               renderer);
+    return;
+  }
+  if (j.contains("removed")) {
+    RenderNote("SSH KEY",
+               std::format("{} removed from {}",
+                           j["removed"].value("fingerprint", std::string()),
+                           j.value("who", std::string())),
+               j.value("sync_error", std::string()), Semantic::Good,
+               renderer);
+    return;
+  }
+  Table t;
+  AddColumn(t, "WHO");
+  AddColumn(t, "FINGERPRINT");
+  AddColumn(t, "KEY");
+  AddColumn(t, "COMMENT");
+  AddColumn(t, "ADDED");
+  std::size_t rows = 0;
+  for (const auto& [name, u] : j.value("users", json::object()).items()) {
+    for (const auto& k : u.value("keys", json::array())) {
+      auto row = SshKeyRow(k);
+      row.insert(row.begin(),
+                 Cell{name + " (" + u.value("role", std::string()) + ")"});
+      AddRow(t, row);
+      ++rows;
+    }
+  }
+  for (const auto& k : j.value("root", json::array())) {
+    auto row = SshKeyRow(k);
+    row.insert(row.begin(), Cell{"root (break-glass)", Semantic::Warn});
+    AddRow(t, row);
+    ++rows;
+  }
+  if (rows == 0) {
+    RenderNote("SSH KEYS", "none",
+               "`add ssh key <user> <key>` adds one: the line of a .pub "
+               "file",
+               Semantic::Dim, renderer);
+    return;
+  }
+  RenderFormatted(t, renderer);
 }
 
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
@@ -4882,6 +5032,12 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetUiUser(),
         MakeNoUiUser(),
         MakeShowUiUsers(),
+        MakeShowSsh(),
+        MakeShowSshKeys(),
+        MakeSetSsh(),
+        MakeNoSsh(),
+        MakeAddSshKey(),
+        MakeNoSshKey(),
         MakeShowSetupCode(),
         MakeSetUiCertificate(),
         MakeShowUpdate(),
@@ -5129,6 +5285,11 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
                wc == "show_ui_users") {
       RenderUiUsers(response, renderer);
+    } else if (wc == "show_ssh" || wc == "ssh_set" || wc == "ssh_delete") {
+      RenderSsh(response, renderer);
+    } else if (wc == "show_ssh_keys" || wc == "ssh_key_add" ||
+               wc == "ssh_key_delete") {
+      RenderSshKeys(response, renderer);
     } else if (wc == "show_update" || wc.starts_with("update_")) {
       RenderUpdate(response, renderer);
     } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
@@ -5612,6 +5773,95 @@ class FwAdapter final : public cli::ProductAdapter {
              "Then checks it.";
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "channel", .help = "stable or testing",
+               .required = true}};
+    return c;
+  }
+
+  // SSH (f/sysconfig/ssh.h, f/confd/ssh_verbs.h). sshd's settings are
+  // an admin's, like the accounts; a key is its owner's, and an
+  // admin's for anybody.
+  static auto MakeShowSsh() -> CommandSpec {
+    return Show("ssh", "show_ssh",
+                "SSH on this box: whether f runs sshd, its port, "
+                "passwords and root's login, which zones the policy "
+                "admits it on, the host keys' fingerprints to compare "
+                "on a first connection, and who has SSH.");
+  }
+
+  static auto MakeShowSshKeys() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show ssh keys";
+    c.wire_command = "show_ssh_keys";
+    c.help = "The SSH keys this box admits: yours, or (an admin) "
+             "everybody's and root's break-glass list, each with its "
+             "fingerprint, comment, and when and by whom it was added.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "One console account's keys",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeSetSsh() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ssh";
+    c.wire_command = "ssh_set";
+    c.help = "One of sshd's settings, applied with a confirm window: "
+             "`enabled on|off`, `port <n>` (the policy must admit it), "
+             "`password on|off`, `root-login keys|off`. The first one "
+             "hands sshd to f.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "enabled, port, password or root-login",
+               .required = true},
+              {.name = "value", .help = "Its value", .required = true}};
+    return c;
+  }
+
+  static auto MakeNoSsh() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ssh";
+    c.wire_command = "ssh_delete";
+    c.help = "`no ssh password` puts passwords back to their default "
+             "(off once anybody has a key); `no ssh` alone gives sshd "
+             "back to the system: f's drop-in and accounts go.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "password, or nothing",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeAddSshKey() -> CommandSpec {
+    CommandSpec c;
+    c.path = "add ssh key";
+    c.wire_command = "ssh_key_add";
+    c.help = "Let a console account in over SSH with a public key: the "
+             "line of its .pub file, or `-` to read lines from stdin. "
+             "`root` is the break-glass list. Yours as an operator, "
+             "anybody's as an admin.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "A console account, or root",
+               .required = true},
+              {.name = "key",
+               .help = "ssh-ed25519 AAAA... comment, or -",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoSshKey() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no ssh key";
+    c.wire_command = "ssh_key_delete";
+    c.help = "Take a key away, by its fingerprint (`show ssh keys`).";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "user",
+               .help = "A console account, or root",
+               .required = true},
+              {.name = "fingerprint",
+               .help = "SHA256:...",
                .required = true}};
     return c;
   }

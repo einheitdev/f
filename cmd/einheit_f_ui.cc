@@ -96,6 +96,7 @@ auto main(int argc, char** argv) -> int {
   std::string system_config = "/etc/f/system.yaml";
   std::string features = "/etc/f/features.yaml";
   std::string change_rules = "/etc/f/change-rules.yaml";
+  std::string ssh_dir = "/etc/ssh";
   std::string theme_name = "psychotropic";
   std::string policy_file = "/etc/f/rules.fw";
   uint16_t redirect_port = 0;
@@ -155,6 +156,8 @@ auto main(int argc, char** argv) -> int {
                  "no form and no route in the console");
   app.add_option("--system-config", system_config,
                  "The system configuration Network, Interfaces edits");
+  app.add_option("--ssh-dir", ssh_dir,
+                 "Where sshd's host keys are, for Settings, SSH");
   app.add_option("--theme", theme_name,
                  "Color theme name");
 
@@ -242,6 +245,7 @@ auto main(int argc, char** argv) -> int {
   ucfg.system_config = system_config;
   ucfg.features_path = features;
   ucfg.change_rules_path = change_rules;
+  ucfg.ssh_dir = ssh_dir;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));

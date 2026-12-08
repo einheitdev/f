@@ -427,6 +427,28 @@ struct Route {
   Span span;
 };
 
+/// `ssh:`, the box's SSH server, when f runs it (f/sysconfig/ssh.h).
+///
+/// A document without the section leaves sshd as the image or the
+/// distribution set it up: f writes no drop-in and touches no unit.
+/// Any `ssh:` at all, even an empty one, hands sshd to f.
+struct SshService {
+  /// The section is there: f owns sshd's settings.
+  bool stated = false;
+  /// `enabled: off` stops and disables ssh.service.
+  bool enabled = true;
+  /// TCP port sshd listens on. Which zones reach it is the policy's
+  /// to say (the rule that admits it), never this document's.
+  int port = 22;
+  /// `password: on|off`. Unstated, it is off once any account has a
+  /// key and on while none has (`ResolvePassword`).
+  std::optional<bool> password;
+  /// `keys` (root signs in with a key from its break-glass list and
+  /// never with a password) or `off`.
+  std::string root_login = "keys";
+  Span span;
+};
+
 struct SystemConfig {
   /// The document-wide `addressing:`, the default for every
   /// interface that does not state its own. It also decides who owns
@@ -472,6 +494,8 @@ struct SystemConfig {
   std::vector<Route> routes;
   /// Where the log is copied to, in declaration order.
   std::vector<LogTarget> log_targets;
+  /// The SSH server's settings; `ssh.stated` false leaves sshd alone.
+  SshService ssh;
 
   /// Interfaces belonging to `zone`, in declaration order. This is the
   /// single derivation from zone to devices; every backend goes

@@ -89,10 +89,23 @@ def _mode(path):
   return stat.S_IMODE(path.stat().st_mode)
 
 def test_a_first_install_creates_the_group(tmp_path):
+  """f-control, and the two roles SSH accounts are kept in."""
   box = Box(tmp_path)
   assert box.run("configure").returncode == 0
-  assert box.called("getent") == [f"getent group {GROUP}"]
-  assert box.called("groupadd") == [f"groupadd --system {GROUP}"]
+  groups = [GROUP, "f-admin", "f-operator"]
+  assert box.called("getent") == [f"getent group {g}" for g in groups]
+  assert box.called("groupadd") == [f"groupadd --system {g}"
+                                    for g in groups]
+
+def test_the_role_groups_are_the_ones_sysusers_and_sshd_name():
+  """postinst, sysusers and the sshd drop-in name the same two groups."""
+  sysusers = (DEPLOY / "sysusers" / "f.conf").read_text()
+  header = (DEPLOY.parent / "include" / "f" / "sysconfig" /
+            "ssh.h").read_text()
+  for group in ("f-admin", "f-operator"):
+    assert f"\ng {group} - -\n" in sysusers
+    assert f'"{group}"' in header
+    assert group in POSTINST.read_text()
 
 def test_a_group_that_exists_is_not_created_again(tmp_path):
   box = Box(tmp_path, has_group=True)

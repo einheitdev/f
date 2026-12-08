@@ -37,6 +37,17 @@ these may never do to this machine: they keep to it).
       loaded. The firewall's time off the ports is measured as the
       upgrade walk measures it.
 
+  console_vm_scenarios.py ssh --deb NEW --alt-port PORT
+      SSH as f runs it. Two console users, an admin and an operator,
+      add their keys in the console; sshd is handed to f from the
+      console and applied with a window; each signs in over the
+      guest's SSH port into einheit-f with their own role, and the
+      operator's admin-only commands are refused. Passwords are turned
+      off; the port is moved to 2222 (admitted in the policy first,
+      reached on PORT) and left unconfirmed until it goes back by
+      itself; the host keys the console and the CLI show are the ones
+      the SSH client is shown; a demoted operator's account goes.
+
   console_vm_scenarios.py owner --deb OLD --repo-url URL
                           --password-file FILE [--admin NAME]
       The same box, left running for somebody to try the update on:
@@ -50,6 +61,7 @@ import json
 import pathlib
 import re
 import secrets
+import subprocess
 import sys
 import time
 
@@ -670,11 +682,224 @@ def owner(state, args, ssh_port, console_port):
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   return 0 if not c.failed else 1
 
+SSH_ADMIN = "ana"
+SSH_OPERATOR = "bo"
+
+def _user_ssh(state, port, key, user, command, extra=(), timeout=60):
+  """`ssh <user>@guest <command>` with this run's key for `user` only:
+  never an agent, never another identity."""
+  argv = ["ssh", "-i", str(key), "-p", str(port),
+          "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+          "-o", "StrictHostKeyChecking=no",
+          "-o", f"UserKnownHostsFile={state / 'known_hosts_users'}",
+          "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+          "-o", "LogLevel=ERROR", *extra, f"{user}@127.0.0.1"]
+  try:
+    return subprocess.run(argv + list(command), capture_output=True,
+                          text=True, timeout=timeout, check=False)
+  except subprocess.TimeoutExpired:
+    return subprocess.CompletedProcess(argv, 124, "", "timed out")
+
+def _fingerprints_seen(state, port):
+  """The SHA-256 fingerprints an SSH client is shown on `port`."""
+  scan = subprocess.run(["ssh-keyscan", "-p", str(port), "127.0.0.1"],
+                        capture_output=True, text=True, timeout=30,
+                        check=False).stdout
+  path = state / "keyscan"
+  path.write_text(scan)
+  listed = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f",
+                           str(path)], capture_output=True, text=True,
+                          check=False).stdout
+  return {line.split()[1] for line in listed.splitlines()
+          if len(line.split()) > 1}
+
+def _wait(what, limit=240, step=3):
+  """Call `what` until it is true; whether it became so."""
+  end = time.time() + limit
+  while time.time() < end:
+    if what():
+      return True
+    time.sleep(step)
+  return what()
+
+def ssh(state, args, ssh_port, console_port):
+  """The SSH walk; 0 when every check held."""
+  alt = args.alt_port
+
+  def sh(script, check=True, stdin=None, port=None):
+    return console_vm.guest(state, port or ssh_port, script, check=check,
+                            stdin=stdin)
+  c = walk.Checks()
+  keys = state / "user-keys"
+  keys.mkdir(exist_ok=True)
+  for name, kind in ((SSH_ADMIN, ["-t", "ed25519"]),
+                     (SSH_OPERATOR, ["-t", "ecdsa", "-b", "256"])):
+    if not (keys / name).exists():
+      console_vm.run(["ssh-keygen", "-q", "-N", "", "-C", f"{name}@walk",
+                      "-f", keys / name] + kind)
+  console_vm.boot(state, ssh_port, console_port, extra_fwd=[(alt, 2222)])
+  console_vm.install(state, ssh_port, args.deb)
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
+            check=False, stdin=console_vm.provision_document(wan, lan))
+  c.that(done.returncode == 0, "installed and provisioned",
+         done.stdout[-300:])
+  password = secrets.token_urlsafe(12)
+  for user, role in ((SSH_ADMIN, "admin"), (SSH_OPERATOR, "operator")):
+    sh(f"einheit-f set ui user {user} role {role}",
+       stdin=password + "\n" + password + "\n")
+  # A short window, so that the walk can let one run out.
+  sh("einheit-f set change-rule confirm-default 2")
+  before = sh("einheit-f --format json show ssh").stdout
+  c.that('"managed": false' in before.replace('":false', '": false'),
+         "before: f does not run sshd", before[:300])
+
+  print("ssh: keys added in the console")
+  ana = _console_back(console_port, password, user=SSH_ADMIN)
+  bo = _console_back(console_port, password, user=SSH_OPERATOR)
+  c.that(ana is not None and bo is not None, "both log in over HTTPS")
+  status, got = ana.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / f"{SSH_ADMIN}.pub").read_text()})
+  c.that(status == 200 and got.get("ok"), "the admin adds her key", got)
+  status, got = bo.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / f"{SSH_OPERATOR}.pub").read_text()})
+  c.that(status == 200 and got.get("ok"), "the operator adds his", got)
+  status, got = bo.post("/settings/ssh/keys", {
+      "op": "add", "who": SSH_ADMIN,
+      "keys": (keys / f"{SSH_OPERATOR}.pub").read_text()})
+  c.that(status == 403, "but not to the admin's list", got)
+  status, got = ana.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / SSH_ADMIN).read_text()})
+  c.that(status != 200 and "private key" in str(got),
+         "a private key is refused as one", got)
+  c.that("PRIVATE" not in sh("cat /etc/f/ssh/keys.json").stdout,
+         "and is not kept")
+
+  print("ssh: sshd handed to f from the console, with a window")
+  status, got = bo.post("/settings/ssh", {"enabled": "on"})
+  c.that(status == 403, "an operator may not change sshd", got)
+  status, got = ana.post("/settings/ssh", {"enabled": "on", "port": "22"})
+  c.that(status == 200 and got.get("next") == "/network/review",
+         "the admin stages it", got)
+  ana.get("/network/review")
+  status, got = ana.post("/network/apply", {"minutes": 2, "ack": "yes",
+                                            "comment": "ssh by f"})
+  c.that(status == 200 and got.get("ok"), "and applies it", got)
+  status, got = ana.post("/network/confirm", {})
+  c.that(status == 200 and got.get("ok"), "and confirms it", got)
+  dropin = sh("stat -c '%U %a' /etc/ssh/sshd_config.d/10-f.conf; "
+              "sshd -T | grep -E '^(allowgroups|passwordauthentication|"
+              "permitrootlogin|port) '", check=False).stdout
+  c.that("root 644" in dropin and "allowgroups f-admin" in dropin and
+         "permitrootlogin without-password" in dropin,
+         "the drop-in is root's, 0644, and sshd reads it", dropin)
+  accounts = sh(f"getent passwd {SSH_ADMIN} {SSH_OPERATOR}; "
+                f"id {SSH_ADMIN}; id {SSH_OPERATOR}; "
+                f"stat -c '%U %a %n' /etc/f/ssh/authorized_keys/*",
+                check=False).stdout
+  c.that(f"{SSH_ADMIN}:" in accounts and "/usr/bin/einheit-f" in accounts
+         and "(f-admin)" in accounts and "(f-operator)" in accounts and
+         f"root 644 /etc/f/ssh/authorized_keys/{SSH_ADMIN}" in accounts,
+         "each has an account in their role's group, with the CLI as its "
+         "shell, and a key file only root writes", accounts)
+
+  print("ssh: each signs in with their own role")
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                ["einheit-f", "show", "status"])
+  c.that(r.returncode == 0 and "fd" in r.stdout,
+         "the admin runs `einheit-f show status` over SSH",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "status"])
+  c.that(r.returncode == 0, "so does the operator",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["set", "ssh", "port", "2200"])
+  c.that(r.returncode != 0 and "higher role" in r.stdout + r.stderr,
+         "the operator's `set ssh` is refused for his role",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "ui", "users"])
+  c.that(r.returncode != 0 and "higher role" in r.stdout + r.stderr,
+         "and so is `show ui users`", r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                ["show", "ui", "users"])
+  c.that("higher role" not in r.stdout + r.stderr,
+         "which the admin's role passes", r.stdout[-200:] + r.stderr[-200:])
+  # -W opens the forwarded channel at once: refused, or a TLS byte.
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR, [],
+                extra=["-W", "127.0.0.1:443"], timeout=10)
+  c.that(r.returncode == 255 and "prohibited" in r.stderr,
+         "the operator forwards nothing", r.stderr[-200:])
+
+  print("ssh: the host keys")
+  seen = _fingerprints_seen(state, ssh_port)
+  shown = sh("einheit-f --format json show ssh").stdout
+  notice = sh("einheit-f --width 80 show setup-code").stdout
+  status, page, _ = ana.get("/settings")
+  c.that(len(seen) >= 2 and all(fp in shown and fp in page and fp in notice
+                                for fp in seen),
+         "every fingerprint the client is shown is in `show ssh`, Settings "
+         "and the local console's notice", sorted(seen))
+
+  print("ssh: passwords off")
+  r = sh("einheit-f set ssh password off && einheit-f confirm system",
+         check=False)
+  c.that(r.returncode == 0, "set and confirmed", r.stdout[-300:])
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN, ["true"],
+                extra=["-o", "PubkeyAuthentication=no",
+                       "-o", "PreferredAuthentications=password,"
+                       "keyboard-interactive"])
+  c.that(r.returncode != 0 and "Permission denied (publickey)" in r.stderr,
+         "sshd offers keys alone", r.stderr[-200:])
+
+  print("ssh: the port, moved and left to go back by itself")
+  r = sh("einheit-f set rule wan allow tcp 2222 && einheit-f confirm",
+         check=False)
+  c.that(r.returncode == 0, "the policy admits 2222 on the uplink first",
+         r.stdout[-300:])
+  r = sh("einheit-f set ssh port 2222", check=False)
+  c.that(r.returncode == 0, "the port is set, with a two-minute window",
+         r.stdout[-300:])
+  moved = _wait(lambda: _user_ssh(state, alt, keys / SSH_ADMIN, SSH_ADMIN,
+                                  ["show", "status"]).returncode == 0, 60)
+  c.that(moved, "the admin signs in on 2222")
+  old = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                  ["show", "status"])
+  c.that(old.returncode != 0, "and no longer on 22")
+  started = time.time()
+  back = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                 SSH_ADMIN,
+                                 ["show", "status"]).returncode == 0, 300, 5)
+  c.that(back, f"nobody confirmed: SSH is back on 22 by itself, after "
+               f"{time.time() - started:.0f} s")
+  gone = _user_ssh(state, alt, keys / SSH_ADMIN, SSH_ADMIN, ["true"])
+  c.that(gone.returncode != 0, "and 2222 is closed again")
+  c.that("Port 22\n" in sh("cat /etc/ssh/sshd_config.d/10-f.conf").stdout,
+         "the drop-in says 22")
+
+  print("ssh: a demoted operator")
+  sh(f"einheit-f set ui user {SSH_OPERATOR} role viewer",
+     stdin=password + "\n" + password + "\n")
+  removed = _wait(lambda: sh(f"getent passwd {SSH_OPERATOR}",
+                             check=False).returncode != 0, 30, 1)
+  c.that(removed, "a viewer has no account any more")
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "status"])
+  c.that(r.returncode != 0, "and signs in no more")
+  log = sh("journalctl -u f-confd -u f-ssh-sync --no-pager",
+           check=False).stdout
+  c.that(f"ssh key added to {SSH_ADMIN} by {SSH_ADMIN}" in log and
+         "BEGIN OPENSSH" not in log and "AAAA" not in log,
+         "the log says who added which key, and no key's text")
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  return 0 if not c.failed else 1
+
 def main():
   """Parse the command line and run one walk."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
-                                   "owner"])
+                                   "owner", "ssh"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -690,6 +915,9 @@ def main():
                   help="for `owner`: the admin's password")
   ap.add_argument("--admin", default="admin",
                   help="for `owner`: the admin's name")
+  ap.add_argument("--alt-port", type=int, default=0,
+                  help="for `ssh`: a loopback port forwarded to the "
+                       "guest's 2222")
   ap.add_argument("--keep", action="store_true",
                   help="leave the guest running afterwards")
   args = ap.parse_args()
@@ -705,6 +933,10 @@ def main():
       return owner(args.state, args, args.ssh_port, args.console_port)
     if args.what == "update":
       return update(args.state, args, args.ssh_port, args.console_port)
+    if args.what == "ssh":
+      if not args.alt_port:
+        sys.exit("--alt-port is required")
+      return ssh(args.state, args, args.ssh_port, args.console_port)
     if args.what == "factory":
       return factory(args.state, args.deb, args.ssh_port, args.console_port)
     return clash(args.state, args.deb, args.ssh_port, args.console_port)

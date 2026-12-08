@@ -19,6 +19,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/services_page.cc
   src/diagnostics.cc
   src/updates_page.cc
+  src/ssh_page.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -50,6 +51,8 @@ target_link_libraries(einheit_ui_adapter_fw PUBLIC
   einheit_cli
   einheit_ui_adapter_fw_views
   libf-engine
+  # Settings, SSH: the box's host keys (f/ssh/pubkey.h).
+  libf-ssh
   nlohmann_json::nlohmann_json
 )
 

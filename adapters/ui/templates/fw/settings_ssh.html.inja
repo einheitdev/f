@@ -1,0 +1,129 @@
+{# Settings, SSH: sshd as f runs it (adapters/fw/ssh_page.h,
+   f/sysconfig/ssh.h). An admin changes it, an operator reads it, a
+   viewer does not see it. A change is an edit of the admin's system
+   candidate, applied from Network, Change with the confirm window: a
+   port or a setting that cuts the session it came from goes back by
+   itself. Where SSH is reached from is the policy's to say: the page
+   shows which zones admit the port and makes the rule that would admit
+   another in the policy candidate, never more. #}
+{% if exists("ssh") %}{% if ssh.shown %}
+  <h2 class="c-section" id="ssh"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#terminal"/></svg>SSH<span class="c-word" id="ssh-managed" data-state="{% if ssh.managed %}good{% else %}muted{% endif %}">{% if ssh.managed %}on{% else %}{% if ssh.service.managed %}off{% else %}system{% endif %}{% endif %}</span>{% if not ssh.may_set %}<span class="c-word" data-state="muted">read only</span>{% endif %}<button type="button" class="c-info" popovertarget="about-ssh" aria-label="About SSH" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-ssh" popover><p>The box's SSH server. Once f runs it, admins and operators sign in with their own keys (My account, SSH keys) into <code>einheit-f</code> with their console role; viewers have no SSH, and root signs in only with a key from its break-glass list.</p><p>A change here is staged with your other network changes and applied from Network, Change with a confirm window, as <code>einheit-f set ssh</code> does. Which zones reach the port is the policy's: this page never opens one.</p></span></h2>
+{% if ssh.service.staged %}
+  <div class="c-banner-box" data-state="warn" id="ssh-staged"><p class="c-hint c-pad">Your candidate changes SSH. Nothing is different on the box until it is applied: <a href="/network/review">Network, Change</a>.</p></div>
+{% endif %}
+  <div class="c-row" data-settings="ssh">
+    <section class="c-panel c-panel-form c-f4" aria-label="SSH server" id="ssh-service">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Server</span><span class="c-word" data-state="{% if ssh.service.state == "active" %}good{% else %}warn{% endif %}" id="ssh-service-state">{{ ssh.service.state }}</span>{% if not ssh.may_set %}<span class="c-panel-tools">an admin changes it</span>{% endif %}</div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs c-kvs-wide">
+          <div class="c-kv"><dt>Run by</dt><dd id="ssh-run-by">{% if ssh.service.managed %}f, from system.yaml{% else %}the system: f writes nothing for sshd{% endif %}</dd></div>
+{% if ssh.service.managed %}
+          <div class="c-kv"><dt>Port</dt><dd id="ssh-port">{{ ssh.service.port }}</dd></div>
+          <div class="c-kv"><dt>Passwords</dt><dd id="ssh-password">{% if ssh.service.password == "default" %}{% if ssh.service.password_effective != "" %}{{ ssh.service.password_effective }}{% else %}default{% endif %}<span class="c-sub">, off once anybody has a key</span>{% else %}{{ ssh.service.password }}{% endif %}</dd></div>
+          <div class="c-kv"><dt>root</dt><dd id="ssh-root-login">{% if ssh.service.root_login == "off" %}does not sign in{% else %}with a break-glass key only{% endif %}</dd></div>
+{% endif %}
+        </dl>
+{% if ssh.may_set %}
+        <form class="c-form" id="ssh-form" data-post="/settings/ssh" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld" for="ssh-enabled"><span>SSH</span>
+              <select id="ssh-enabled" name="enabled"><option value="on"{% if ssh.service.form.enabled == "on" %} selected{% endif %}>on</option><option value="off"{% if ssh.service.form.enabled == "off" %} selected{% endif %}>off</option></select></label>
+            <label class="c-fld" for="ssh-port-field"><span>Port</span>
+              <input id="ssh-port-field" name="port" data-w="port" value="{{ ssh.service.form.port }}" required></label>
+            <label class="c-fld" for="ssh-password-field"><span>Passwords</span>
+              <select id="ssh-password-field" name="password"><option value="default"{% if ssh.service.form.password == "default" %} selected{% endif %}>default</option><option value="off"{% if ssh.service.form.password == "off" %} selected{% endif %}>off</option><option value="on"{% if ssh.service.form.password == "on" %} selected{% endif %}>on</option></select></label>
+            <label class="c-fld" for="ssh-root-field"><span>root</span>
+              <select id="ssh-root-field" name="root_login"><option value="keys"{% if ssh.service.form.root_login == "keys" %} selected{% endif %}>key only</option><option value="off"{% if ssh.service.form.root_login == "off" %} selected{% endif %}>off</option></select></label>
+          </div>
+          <div class="c-form-error" data-error hidden id="ssh-form-error"></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="ssh-stage"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>{% if ssh.service.managed %}Stage{% else %}Run SSH with f{% endif %}</button>{% if ssh.service.managed %}<button type="button" class="c-btn" id="ssh-release" data-post="/settings/ssh" data-body="{&quot;op&quot;: &quot;release&quot;}" data-confirm="Give sshd back to the system?" data-confirm-effect="Once your candidate is applied, f's settings and the accounts it keeps for console users go, and sshd runs as the image set it up. Nothing changes until the candidate is reviewed, applied and confirmed." data-confirm-ok="Stage it"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>To the system</button>{% endif %}</div>
+          <p class="c-hint">Staged in your network candidate, applied from Network, Change with a confirm window.</p>
+        </form>
+{% endif %}
+      </div>
+    </section>
+    <section class="c-panel c-f4" aria-label="Reached from" id="ssh-zones">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><span>Reached from</span><span class="c-panel-tools">TCP {{ ssh.service.form.port }}, by the policy</span></div>
+      <div class="c-panel-body">
+{% if length(ssh.zones) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><strong>No zone</strong><p>The policy declares none.</p></div>
+{% else %}
+        <ul class="c-set" id="ssh-zone-list">
+{% for z in ssh.zones %}
+          <li data-ssh-zone="{{ z.zone }}"><span class="c-set-label"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>{{ z.zone }}</span>{% if z.uplink %}<span class="c-word" data-state="warn">uplink</span>{% endif %}</span><span class="c-set-control">{% if z.admits %}<span class="c-word" data-state="{% if z.uplink %}bad{% else %}good{% endif %}">admitted</span>{% else %}<span class="c-word" data-state="muted">not admitted</span>{% if ssh.may_set and not z.uplink %}<form style="display: inline" data-post="/policy/rules/edit"><input type="hidden" name="op" value="add"><input type="hidden" name="zone" value="{{ z.zone }}"><input type="hidden" name="action" value="allow"><input type="hidden" name="proto" value="tcp"><input type="hidden" name="src_kind" value="any"><input type="hidden" name="dst_kind" value="any"><input type="hidden" name="ports" value="{{ z.port }}"><input type="hidden" name="comment" value="SSH to this box"><button type="submit" class="c-btn" data-w-skip aria-label="Admit TCP {{ z.port }} on {{ z.zone }} in the policy candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Admit</button></form>{% endif %}{% endif %}</span></li>
+{% endfor %}
+        </ul>
+{% endif %}
+        <p class="c-hint c-pad">{% if ssh.admitted %}The rules that admit TCP {{ ssh.service.form.port }} are in Policy, Rules.{% else %}No zone admits TCP {{ ssh.service.form.port }}: SSH on it is reached from nowhere.{% endif %} Admit makes the rule in your policy candidate; it is applied from Policy, Changes.</p>
+      </div>
+    </section>
+    <section class="c-panel c-f4" aria-label="Host keys" id="ssh-host-keys">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>Host keys</span><button type="button" class="c-info" popovertarget="about-host-keys" aria-label="About the host keys" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-host-keys" popover>What this box proves itself with to an SSH client. The first time you connect, compare the fingerprint ssh shows with the one here, or with the box's local console and <code>einheit-f show ssh</code>.</span></div>
+      <div class="c-panel-body c-pad">
+{% if length(ssh.host_keys) == 0 %}
+        <p class="c-hint">This box has no SSH host key.</p>
+{% else %}
+        <dl class="c-kvs c-kvs-wide" id="ssh-host-key-list">
+{% for h in ssh.host_keys %}
+          <div class="c-kv" data-host-key="{{ h.family }}"><dt>{{ h.family }}</dt><dd class="c-mono c-wrap">{{ h.fingerprint }}</dd></div>
+{% endfor %}
+        </dl>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% if ssh.may_set %}
+  <div class="c-row" data-settings="ssh-keys-all">
+    <section class="c-panel" aria-label="Everybody's SSH keys" id="ssh-everyone">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Everybody's keys</span><span class="c-panel-tools">an admin may take any away</span></div>
+      <div class="c-panel-body">
+{% if length(ssh.sync_errors) > 0 %}
+        <p class="c-hint c-pad" data-state="bad" id="ssh-sync-errors">The last account sync failed: {% for e in ssh.sync_errors %}{{ e }} {% endfor %}</p>
+{% endif %}
+        <table class="c-table c-table-wrap" id="ssh-all-keys" style="min-width: 520px">
+          <colgroup><col style="width: 150px"><col><col style="width: 140px"><col style="width: 52px"></colgroup>
+          <thead><tr><th>Account</th><th>Key</th><th>Added</th><th><span class="c-visually-hidden">Remove</span></th></tr></thead>
+          <tbody>
+{% for u in ssh.everyone %}
+{% if length(u.keys) == 0 %}
+            <tr data-ssh-user="{{ u.name }}"><td>{{ u.name }}<br><span class="c-sub">{{ u.role }}</span></td><td colspan="3"><span class="c-word" data-state="{{ u.status.tone }}">{{ u.status.word }}</span></td></tr>
+{% endif %}
+{% for k in u.keys %}
+            <tr data-ssh-user="{{ u.name }}" data-ssh-key="{{ k.fingerprint }}"><td>{{ u.name }}<br><span class="c-sub">{{ u.role }}</span> <span class="c-word" data-state="{{ u.status.tone }}" title="{{ u.status.text }}">{{ u.status.word }}</span></td><td><span class="c-mono c-wrap">{{ k.fingerprint }}</span><br><span class="c-wrap">{% if k.comment != "" %}{{ k.comment }}{% else %}<span class="c-sub">no comment</span>{% endif %}</span> <span class="c-sub">{{ k.type }}, {{ k.bits }} bits</span></td><td><span title="{{ k.added_at }}">{{ k.added }}</span><br><span class="c-sub">by {{ k.added_by }}</span></td><td class="c-right"><button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/settings/ssh/keys" data-body="{&quot;op&quot;: &quot;delete&quot;, &quot;who&quot;: &quot;{{ u.name }}&quot;, &quot;fingerprint&quot;: &quot;{{ k.fingerprint }}&quot;}" data-confirm="Take {{ u.name }}'s key away?" data-confirm-effect="{{ k.fingerprint }} no longer lets {{ u.name }} in, at once. Without a key left, {{ u.name }}'s SSH account and its open sessions end." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove {{ u.name }}'s key {{ k.fingerprint }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td></tr>
+{% endfor %}
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <div class="c-row" data-settings="ssh-root">
+    <section class="c-panel" aria-label="root, break-glass" id="ssh-root">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>root, break-glass</span><span class="c-word" data-state="warn">a full shell</span><button type="button" class="c-info" popovertarget="about-root-keys" aria-label="About root's keys" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-root-keys" popover><p>The way in when the console and everybody's accounts are of no help. A key here signs in as root, into a shell, and is meant to be kept offline. Use your own key, under My account, for every day.</p><p>root also reads {{ ssh.root_file }} ({{ ssh.root_file_keys }} key{% if ssh.root_file_keys != 1 %}s{% endif %} now), which provisioning writes; it is shown here and changed on the box.</p></span></div>
+      <div class="c-panel-body">
+{% if length(ssh.root) == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><strong>No break-glass key</strong><p>{{ ssh.root_file_keys }} in {{ ssh.root_file }}.</p></div>
+{% else %}
+        <table class="c-table c-table-wrap" id="ssh-root-keys">
+          <colgroup><col><col style="width: 30%"><col style="width: 52px"></colgroup>
+          <thead><tr><th>Key</th><th>Added</th><th><span class="c-visually-hidden">Remove</span></th></tr></thead>
+          <tbody>
+{% for k in ssh.root %}
+            <tr data-ssh-key="{{ k.fingerprint }}"><td><span class="c-mono c-wrap">{{ k.fingerprint }}</span><br><span class="c-wrap">{% if k.comment != "" %}{{ k.comment }}{% else %}<span class="c-sub">no comment</span>{% endif %}</span> <span class="c-sub">{{ k.type }}, {{ k.bits }} bits</span></td><td><span title="{{ k.added_at }}">{{ k.added }}</span><br><span class="c-sub">by {{ k.added_by }}</span></td><td class="c-right"><button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/settings/ssh/keys" data-body="{&quot;op&quot;: &quot;delete&quot;, &quot;who&quot;: &quot;root&quot;, &quot;fingerprint&quot;: &quot;{{ k.fingerprint }}&quot;}" data-confirm="Take this break-glass key away?" data-confirm-effect="{{ k.fingerprint }} no longer signs in as root." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove root's key {{ k.fingerprint }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+        <form class="c-form c-pad" id="ssh-root-form" data-post="/settings/ssh/keys" data-body="{&quot;op&quot;: &quot;add&quot;, &quot;who&quot;: &quot;root&quot;}" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" for="ssh-root-text"><span>Break-glass key<small class="c-fld-q">signs in as root</small></span>
+              <textarea id="ssh-root-text" name="keys" rows="2" data-w="ssh-pubkey" spellcheck="false" autocapitalize="off" placeholder="ssh-ed25519 AAAA... offline@safe" required></textarea></label>
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn" id="ssh-root-add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add to root's list</button></div>
+        </form>
+      </div>
+    </section>
+  </div>
+{% endif %}
+{% endif %}{% endif %}
