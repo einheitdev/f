@@ -94,6 +94,7 @@
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/backup_page.h"
+#include "adapters/fw/config_history_page.h"
 #include "adapters/fw/updates_page.h"
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
@@ -685,7 +686,7 @@ class ConfdClient {
     // f-confd runs f-update for `update`, which asks fd and systemd.
     const bool slow = command.starts_with("commit") ||
                       command.starts_with("rollback") || command == "update" ||
-                      command == "backup";
+                      command == "backup" || command == "history";
     auto resp = tx_->SendRequest(
         req, std::chrono::milliseconds(slow ? 30000 : 1500));
     if (!resp) {
@@ -798,6 +799,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
+        {"/settings/history", "History", "system.history", "monitor"},
     };
   }
 
@@ -1931,6 +1933,112 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!plan) return std::move(plan.error());
               return StageRestore(WhoOf(req), *plan);
             });
+
+    // -- Settings: History --
+    //
+    // The configuration's history in git (deploy/f_history.py) through
+    // f-confd's `history` verb. Commits are the box's, written when a
+    // change is confirmed; here they are read, a commit is restored into
+    // the caller's candidates, and an admin sets the remote and pushes.
+    CROW_ROUTE(app, "/settings/history")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/config_history", HistoryData(req),
+                  "History", "system.history", "system",
+                  {"box", "settings", "history"});
+    });
+    CROW_ROUTE(app, "/settings/history/<string>")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [eng, this](const crow::request& req, const std::string& what) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (req.method == crow::HTTPMethod::Get) {
+                const auto got = confd_.Ask(who, "history", {"show", what},
+                                            "");
+                if (!got.reached) {
+                  return Failed("f-confd is not answering", 503);
+                }
+                if (!got.ok) {
+                  return ui::RenderError(*eng, req, 404, "not_found",
+                                         got.error);
+                }
+                const auto show = json::parse(got.data, nullptr, false);
+                json data = {{"commit", ConfigCommitView(show, who.role)},
+                             {"role", who.role}};
+                return Page(*eng, req, "fw/config_commit", data, "Commit",
+                            "system.history", "system",
+                            {"box", "settings", "history"});
+              }
+              if (who.role != "admin") {
+                return Failed("the history's remote and a push are an "
+                              "admin's",
+                              403);
+              }
+              std::vector<std::string> args;
+              std::map<std::string, std::string> flags;
+              if (what == "remote") {
+                const auto body = BodyJson(req);
+                args = {"remote", Field(body, "url")};
+                if (const auto b = Field(body, "branch"); !b.empty()) {
+                  flags["branch"] = b;
+                }
+              } else if (what == "remote-clear") {
+                args = {"remote-clear"};
+              } else if (what == "push") {
+                args = {"push"};
+              } else {
+                return Failed("there is no such thing to do with the history",
+                              404);
+              }
+              const auto got = confd_.Ask(who, "history", args, "", flags);
+              if (!got.reached) return Failed("f-confd is not answering", 503);
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "history " + what,
+                              args.size() > 1 ? args[1] : std::string());
+              return JsonReply({{"ok", true}});
+            });
+    CROW_ROUTE(app, "/settings/history/<string>/<string>")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req,
+                                                const std::string& rev,
+                                                const std::string& what) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (who.role != "admin") {
+            return Failed("restoring a version replaces the whole "
+                          "configuration and is an admin's to do",
+                          403);
+          }
+          if (what != "restore" && what != "check") {
+            return Failed("there is no such thing to do with a commit", 404);
+          }
+          const auto got = confd_.Ask(who, "history", {"get", rev}, "");
+          if (!got.reached) return Failed("f-confd is not answering", 503);
+          if (!got.ok) return Failed(got.error, 404);
+          const auto j = json::parse(got.data, nullptr, false);
+          if (!j.is_object() || j.value("system_yaml", "").empty()) {
+            return Failed("that commit holds no system configuration");
+          }
+          // The version as a backup document, so it is checked against
+          // this box and staged exactly as a backup is.
+          ::f::sysconfig::Backup b;
+          b.format = 1;
+          b.system_yaml = j.value("system_yaml", std::string());
+          b.rules_fw = j.value("rules_fw", std::string());
+          b.fd_yaml = j.value("fd_yaml", std::string());
+          b.taken_at = std::format(
+              "{:%Y-%m-%dT%H:%M:%SZ}",
+              std::chrono::sys_seconds(std::chrono::seconds(
+                  j.value("at_s", std::int64_t{0}))));
+          b.source_hostname = "commit " + rev.substr(0, 10);
+          auto plan = ReadBackupUpload(::f::sysconfig::RenderBackup(b),
+                                       ::f::sysconfig::ObservePorts());
+          if (!plan) return Failed(plan.error());
+          if (what == "check") {
+            return JsonReply({{"ok", true}, {"plan", RestorePlanView(*plan)}});
+          }
+          changes_.Record(who, "history restored", rev.substr(0, 10));
+          return StageRestore(who, *plan, "");
+        });
 
     // -- Settings, Backup: the backups the box keeps by itself --
     //
@@ -3917,6 +4025,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
+  /// Settings, History: f-history's status and its log.
+  auto HistoryData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto st = confd_.Ask(who, "history", {"status"}, "");
+    const auto lg = confd_.Ask(who, "history", {"log", "100"}, "");
+    json status = json(nullptr), log = json::object();
+    if (st.reached && st.ok) {
+      status = json::parse(st.data, nullptr, false);
+      if (status.is_discarded()) status = json(nullptr);
+    }
+    if (lg.reached && lg.ok) {
+      log = json::parse(lg.data, nullptr, false);
+      if (log.is_discarded()) log = json::object();
+    }
+    json data = {{"hist", ConfigHistoryView(status, log, who.role, NowS())},
+                 {"hist_repo", "/var/lib/f/config.git"},
+                 {"role", who.role}};
+    data["hist_error"] =
+        st.reached && st.ok ? std::string()
+        : st.error.empty()  ? std::string("f-confd did not answer")
+                            : st.error;
+    return data;
+  }
+
   /// Settings, Backup: who may take one and who may put one back, and
   /// the candidates a restore went into.
   auto BackupData(const crow::request& req) -> json {
@@ -3987,7 +4119,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   /// configuration into the network candidate and its policy into the
   /// policy candidate, each to be reviewed and applied with its confirm
   /// window. What an upload and a stored backup both come to.
-  auto StageRestore(const Who& who, const ::f::sysconfig::LoadPlan& plan)
+  /// `next` is where the page goes afterwards; empty: the review of what
+  /// was staged.
+  auto StageRestore(const Who& who, const ::f::sysconfig::LoadPlan& plan,
+                    const std::string& next = "/settings/backup")
       -> crow::response {
     const auto view = RestorePlanView(plan);
     if (!plan.Clean()) {
@@ -4039,8 +4174,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         std::format("{}: system {}, policy {}", from,
                     staged["system"].get<bool>() ? "staged" : "unchanged",
                     staged["policy"].get<bool>() ? "staged" : "unchanged"));
-    return JsonReply(
-        {{"ok", true}, {"next", "/settings/backup"}, {"staged", staged}});
+    std::string to = next;
+    if (to.empty()) {
+      to = staged["policy"].get<bool>()   ? "/policy/review"
+           : staged["system"].get<bool>() ? "/network/review"
+                                          : "/settings/history";
+    }
+    return JsonReply({{"ok", true}, {"next", to}, {"staged", staged}});
   }
 
   /// One stored backup: `download` (GET, an operator's or an admin's),

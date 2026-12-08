@@ -46,6 +46,14 @@ these may never do to this machine: they keep to it).
       confirmed and the backup it takes, and one rolled back that
       takes none.
 
+  console_vm_scenarios.py history --deb NEW --git-port PORT
+      The configuration's history in git: two changes from the console
+      by two users and one from the CLI become three commits with
+      those authors (and a change left to run out becomes none), pushed
+      to a git server in a container (git_server.py, on this machine's
+      loopback, reached as 10.0.2.2:PORT), and the first commit
+      restored into the candidates.
+
   console_vm_scenarios.py owner --deb OLD --repo-url URL
                           --password-file FILE [--admin NAME]
       The same box, left running for somebody to try the update on:
@@ -821,6 +829,174 @@ def backups(state, args, ssh_port, console_port):
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   return 0 if not c.failed else 1
 
+HIST_ADMIN = "hist-admin"
+HIST_OTHER = "hist-other"
+GIT_NAME = "f-bak-git"
+
+def _log(sh, n=20):
+  """f-history's log in the guest."""
+  try:
+    return json.loads(sh(f"f-history log --limit {n}",
+                         check=False).stdout).get("commits", [])
+  except ValueError:
+    return []
+
+def _wait_commits(sh, n, limit):
+  """Wait for `n` commits; the log."""
+  end = time.time() + limit
+  got = []
+  while time.time() < end:
+    got = _log(sh)
+    if len(got) >= n:
+      return got
+    time.sleep(3)
+  return got
+
+def history(state, args, ssh_port, console_port):
+  """The history walk; 0 when every check held."""
+  sys.path.insert(0, str(HERE))
+  import git_server  # pylint: disable=import-outside-toplevel
+
+  def sh(script, check=True, stdin=None):
+    return console_vm.guest(state, ssh_port, script, check=check,
+                            stdin=stdin)
+  c = walk.Checks()
+  fingerprints = git_server.up(GIT_NAME, args.git_port)
+  console_vm.boot(state, ssh_port, console_port)
+  console_vm.install(state, ssh_port, args.deb, "new.deb")
+  c.that(sh("command -v git && command -v ssh", check=False).returncode
+         == 0, "git and ssh came with the package (Recommends)")
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
+            check=False, stdin=console_vm.provision_document(wan, lan))
+  c.that(done.returncode == 0, "installed and provisioned",
+         done.stdout[-300:])
+  passwords = {}
+  for user in (HIST_ADMIN, HIST_OTHER):
+    passwords[user] = secrets.token_urlsafe(18)
+    sh(f"einheit-f set ui user {user} role admin", check=False,
+       stdin=passwords[user] + "\n" + passwords[user] + "\n")
+  # The import: f-confd's start recorded the configuration as it was.
+  sh("systemctl restart f-confd")
+  log = _wait_commits(sh, 1, 60)
+  c.that(len(log) == 1 and log[0]["author"] == "the box",
+         "the configuration was imported as the first commit",
+         json.dumps(log)[:300])
+  c.that(sh("stat -c '%a %U' /var/lib/f/config.git /var/lib/f/history")
+         .stdout.split() == ["700", "root", "700", "root"],
+         "the repository and its state are root's alone")
+  tree = sh("git --git-dir=/var/lib/f/config.git ls-tree -r --name-only "
+            "HEAD").stdout.split()
+  c.that("system.yaml" in tree and "policy/rules.fw" in tree and
+         not any("ui-users" in t or "tls" in t for t in tree),
+         "it holds the configuration and no account or key", str(tree))
+  web = _console_back(console_port, passwords[HIST_ADMIN], user=HIST_ADMIN)
+  other = _console_back(console_port, passwords[HIST_OTHER],
+                        user=HIST_OTHER)
+  if not c.that(web is not None and other is not None,
+                "both admins log in"):
+    return 1
+
+  print("the remote, from the console")
+  url = f"ssh://git@10.0.2.2:{args.git_port}/srv/git/config.git"
+  status, said = web.post("/settings/history/remote",
+                          {"url": url, "branch": "gw-walk"})
+  c.that(status == 200 and said.get("ok"), "the remote is saved",
+         str(said)[:200])
+  _, page, _ = web.get("/settings/history")
+  key = re.search(r"(ssh-ed25519 [A-Za-z0-9+/=]+ f-history@[^<\s]+)", page)
+  if not c.that(key is not None, "the page shows the box's deploy key"):
+    return 1
+  git_server.key(GIT_NAME, key.group(1))
+
+  print("two changes from the console, one from the CLI")
+  rules = sh("cat /etc/f/rules.fw").stdout
+  anchor = "@xdp(lan)\n"
+
+  def console_change(session, text, comment):
+    session.post("/policy/editor/save", {"text": text})
+    session.get("/policy/review")
+    status, applied = session.post("/policy/apply",
+                                   {"minutes": 5, "comment": comment})
+    time.sleep(2)
+    status2, kept = session.post("/policy/confirm", {})
+    return status == 200 and status2 == 200 and "error" not in applied
+
+  ok = console_change(web, rules.replace(anchor, anchor + walk.RULE + "\n",
+                                         1), "open 18080 for the walk")
+  c.that(ok, f"{HIST_ADMIN} applies and confirms a policy change")
+  log = _wait_commits(sh, 2, 90)
+  c.that(len(log) >= 2 and log[0]["author"] == HIST_ADMIN and
+         log[0]["email"] == f"{HIST_ADMIN}@{sh('hostname').stdout.strip()}",
+         "it is a commit by its author, at this box", json.dumps(log[:1]))
+  now = sh("cat /etc/f/rules.fw").stdout
+  ok = console_change(other, now.replace("18080", "18081", 1),
+                      "move it to 18081")
+  c.that(ok, f"{HIST_OTHER} applies and confirms another")
+  log = _wait_commits(sh, 3, 90)
+  c.that(len(log) >= 3 and log[0]["author"] == HIST_OTHER and
+         log[0]["subject"] == "move it to 18081",
+         "a commit by the second author, the comment its subject",
+         json.dumps(log[:1]))
+  out = sh("einheit-f set dns lan 9.9.9.9 2>&1", check=False)
+  time.sleep(2)
+  out = sh("einheit-f confirm system 2>&1", check=False)
+  log = _wait_commits(sh, 4, 120)
+  c.that(len(log) >= 4 and log[0]["author"] == "root" and
+         "system.yaml" in log[0]["files"],
+         "the CLI's system change is a commit by root",
+         json.dumps(log[:1]) + out.stdout[-200:])
+  print("a change that runs out")
+  now = sh("cat /etc/f/rules.fw").stdout
+  web.post("/policy/editor/save", {"text": now.replace("18081", "18089", 1)})
+  web.get("/policy/review")
+  web.post("/policy/apply", {"minutes": 1})
+  print("       (waiting 80 s for fd's deadline)")
+  time.sleep(90)
+  c.that(len(_log(sh)) == 4, "a change rolled back is no commit")
+  web.post("/policy/discard", {})
+
+  print("pushed")
+  end = time.time() + 120
+  landed = []
+  while time.time() < end:
+    landed = git_server.log(GIT_NAME, "config.git", "gw-walk",
+                            "%an|%s")
+    if len(landed) >= 4:
+      break
+    sh("systemctl start f-history-push.service", check=False)
+    time.sleep(5)
+  c.that(len(landed) == 4 and landed[1].startswith(f"{HIST_OTHER}|") and
+         landed[2].startswith(f"{HIST_ADMIN}|"),
+         "the four commits are on the server's gw-walk branch",
+         json.dumps(landed))
+  _, page, _ = web.get("/settings/history")
+  pinned = re.findall(r"SHA256:[A-Za-z0-9+/]+", page)
+  c.that(pinned and any(p in " ".join(fingerprints) for p in pinned),
+         "the host key pinned is the server's, shown for comparison",
+         str(pinned))
+  c.that("up to date" in page, "the push is up to date")
+
+  print("restore the first commit")
+  first = _log(sh)[-1]
+  _, shown, _ = web.get(f"/settings/history/{log[0]['sha']}")
+  c.that("system.yaml" in shown and "9.9.9.9" in shown,
+         "a commit's page shows its diff")
+  status, staged = web.post(f"/settings/history/{first['sha']}/restore",
+                            {})
+  c.that(status == 200 and staged.get("staged", {}).get("policy") and
+         staged.get("staged", {}).get("system"),
+         "the first commit is staged into the admin's candidates",
+         str(staged)[:300])
+  c.that("18081" in sh("cat /etc/f/rules.fw").stdout,
+         "and nothing is applied")
+  _, review, _ = web.get("/policy/review")
+  c.that("18081" in review, "the policy review shows the way back")
+  web.post("/policy/discard", {})
+  git_server.down(GIT_NAME)
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  return 0 if not c.failed else 1
+
 def owner(state, args, ssh_port, console_port):
   """A guest left running for somebody to try the update on: OLD
   installed and provisioned as the walk's box, f's source pointing at
@@ -856,7 +1032,7 @@ def main():
   """Parse the command line and run one walk."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
-                                   "owner", "backups"])
+                                   "owner", "backups", "history"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -872,6 +1048,8 @@ def main():
                   help="for `owner`: the admin's password")
   ap.add_argument("--admin", default="admin",
                   help="for `owner`: the admin's name")
+  ap.add_argument("--git-port", type=int, default=25311,
+                  help="for `history`: the git server's port on loopback")
   ap.add_argument("--keep", action="store_true",
                   help="leave the guest running afterwards")
   args = ap.parse_args()
@@ -885,6 +1063,8 @@ def main():
     if args.what == "owner":
       args.keep = True
       return owner(args.state, args, args.ssh_port, args.console_port)
+    if args.what == "history":
+      return history(args.state, args, args.ssh_port, args.console_port)
     if args.what == "backups":
       return backups(args.state, args, args.ssh_port, args.console_port)
     if args.what == "update":

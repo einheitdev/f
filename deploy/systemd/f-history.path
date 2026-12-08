@@ -1,0 +1,22 @@
+[Unit]
+Description=f: watch the configuration for its history
+Documentation=https://github.com/einheitdev/f
+
+# Pulled in by f-confd.service (Wants=), so it runs wherever f-confd
+# does; f-history.service decides by the `history` feature.
+
+[Path]
+# Directories that exist on every box, not files: fd and f-confd replace
+# a file by renaming a new one into place, which a watch on the file
+# does not see; and on systemd 257 a watch on a directory beside one on
+# a child of it that does not exist yet fires once and then never again
+# (both measured). /var/lib/f/compiled changes with every policy fd
+# loads, whatever the policy's files are (one file or a directory);
+# /var/lib/f/confd with every system commit and window; /etc/f with the
+# daemon's settings, the rules and features. A change of anything else
+# there runs the service too, which keeps nothing when nothing it keeps
+# changed.
+PathChanged=/var/lib/f/compiled
+PathChanged=/var/lib/f/confd
+PathChanged=/etc/f
+Unit=f-history.service

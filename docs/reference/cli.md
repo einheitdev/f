@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-142 commands, and 26 of the shell's own.
+147 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -129,6 +129,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `extend [<minutes>]` | operator | policy-edit | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
 
+### history
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `history push` | admin | history | immediate, not through the pipeline | Push the history to its remote now, without waiting for the next try. |
+
 ### load
 
 | Command | Role | Feature | Goes through | What it does |
@@ -160,6 +166,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no dns host <name>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop answering a name here: every record of it goes, and the name is asked upstream like any other. |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no gateway <interface>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an interface's default gateway. |
+| `no history remote` | admin | history | immediate, not through the pipeline | Stop pushing the history, and forget the remote's pinned host key. |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
 | `no interface zone <interface>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
 | `no log remote <host>` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
@@ -190,6 +197,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `restore backup <id> [force]` | admin | backups | works on the candidate | Stage a backup this box keeps into the candidate, in `configure`: its system configuration as the staged system edit, its policy as the candidate policy. |
+| `restore history <commit> [force]` | admin | history | works on the candidate | Stage a version of the configuration from the history into the candidate, in `configure`: its system configuration and its policy, checked against this box's ports first. |
 
 ### rollback
 
@@ -229,6 +237,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
 | `set gateway <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set the default gateway of a statically addressed interface: the router everything without a route of its own is sent to. |
+| `set history remote <url> [branch <name>...]` | admin | history | immediate, not through the pipeline | Push the history to a git server over SSH after every commit: git@host:path.git or ssh://git@host:port/path.git, to the branch named after the box unless `branch <name>`. |
 | `set hostname <name>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
 | `set interface zone <interface> <zone>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
 | `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
@@ -268,6 +277,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show endpoints` | any | endpoints | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show features` | any | - | reads | What this box does at all: each feature, on or off, and where that was decided. |
 | `show files` | any | - | reads | List firewall rule files |
+| `show history [<commit>]` | any | history | reads | The configuration's history: one commit for every change that was applied and confirmed, with who made it, and where it is pushed. |
 | `show install` | any | - | reads | What this box has of the deployable set, and what it is missing |
 | `show interfaces` | any | - | reads | Network interfaces, addresses, counters |
 | `show ipv6` | any | zones / interfaces | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |

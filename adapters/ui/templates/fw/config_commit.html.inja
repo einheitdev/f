@@ -1,0 +1,58 @@
+{# Settings, History, one commit: who, when, the message with its
+   trailers, and per file the diff as the reviews draw it. #}
+<div class="c-toolbar">
+  <a class="c-btn c-btn-sm" href="/settings/history"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-left"/></svg>History</a>
+  <span class="c-title c-mono" title="{{ commit.sha }}">{{ commit.short }}</span>
+  <span class="c-note">{{ commit.author }} &#183; <time data-ts="{{ commit.at_s }}">{{ commit.at_s }}</time></span>
+  <span class="c-toolbar-right">
+{% if commit.may_restore and commit.parent != "" %}
+    <button type="button" class="c-btn" id="commit-restore" data-post="/settings/history/{{ commit.sha }}/restore" data-confirm="Restore this version?" data-confirm-effect="Its system configuration and its policy go into your candidates, in place of what they hold. Nothing is applied: each is reviewed and applied with a confirm window, like any change." data-confirm-ok="Restore"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Restore this version</button>
+{% endif %}
+  </span>
+</div>
+<div class="c-content" id="commit-page">
+  <div class="c-form-error c-banner-box" data-error hidden></div>
+  <div class="c-row">
+    <section class="c-panel" aria-label="Commit" id="commit-meta">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><span>{{ commit.subject }}</span></div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>Who</dt><dd title="{{ commit.email }}">{{ commit.author }}</dd></div>
+          <div class="c-kv"><dt>When</dt><dd><time data-ts="{{ commit.at_s }}">{{ commit.at_s }}</time></dd></div>
+          <div class="c-kv"><dt>Kind</dt><dd><span class="c-word" data-state="info">{{ commit.kind }}</span></dd></div>
+          <div class="c-kv"><dt>Window</dt><dd>{% if commit.window != "" %}<span class="c-word" data-state="{{ commit.window_state }}">{{ commit.window }}</span>{% else %}none{% endif %}</dd></div>
+{% if commit.change_id != "" %}
+          <div class="c-kv"><dt>Change</dt><dd class="c-mono">{{ commit.change_id }}</dd></div>
+{% endif %}
+          <div class="c-kv"><dt>Version</dt><dd class="c-mono">{{ commit.version }}</dd></div>
+          <div class="c-kv"><dt>Commit</dt><dd class="c-mono" title="{{ commit.sha }}">{{ commit.short }}</dd></div>
+        </dl>
+      </div>
+    </section>
+  </div>
+{% for f in commit.changes %}
+  <div class="c-row">
+    <section class="c-panel" aria-label="{{ f.path }}" data-file="{{ f.path }}">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><span class="c-mono">{{ f.path }}</span><span class="c-panel-tools"><span class="c-word" data-state="{% if f.status == "D" %}bad{% else if f.status == "A" %}good{% else %}info{% endif %}">{{ f.words }}</span> +{{ f.added }} &#8722;{{ f.removed }}</span></div>
+      <div class="c-panel-body">
+{% if f.diff.same %}
+        <div class="c-empty"><p>No line differs.</p></div>
+{% else %}
+        <div class="c-diff">
+{% for r in f.diff.rows %}
+{% if r.kind == "gap" %}
+          <div class="c-diff-row" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-sign"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+          <div class="c-diff-row" data-kind="{{ r.kind }}"><span class="c-diff-no">{% if r.kind == "add" %}{{ r.b }}{% else %}{{ r.a }}{% endif %}</span><span class="c-diff-sign">{% if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text">{{ r.text }}</span></div>
+{% endif %}
+{% endfor %}
+        </div>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% endfor %}
+{% if commit.cut %}
+  <p class="c-hint">The diff is longer than the page shows: <span class="c-inline-code">einheit-f show history {{ commit.short }}</span> has all of it.</p>
+{% endif %}
+</div>

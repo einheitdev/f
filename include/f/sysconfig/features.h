@@ -82,10 +82,14 @@ enum class Feature {
   /// after every change, into /var/lib/f/backups (`backup now`,
   /// Settings, Backup). Off, only the download remains.
   kBackups,
+  /// The configuration's history in git: a commit for every confirmed
+  /// change, optionally pushed to a remote (`show history`, Settings,
+  /// History). Off, nothing is recorded.
+  kHistory,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 16;
+inline constexpr std::size_t kFeatureCount = 17;
 
 /// A preset: one answer for every feature.
 enum class Profile {

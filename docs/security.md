@@ -172,6 +172,18 @@ A box keeps backups of its configuration when an admin schedules them ([install.
 - **Restoring** never applies anything: a stored backup goes into candidates, checked against this box's ports, and from there through the review and the confirm window of every change.
 - **Not yet:** an encrypted backup, and a copy off the box. A stolen disk has the configuration in clear, as `/etc/f` itself is.
 
+## The configuration's history
+
+The box keeps its configuration in git and can push it ([howto/keep-the-configuration-in-git.md](howto/keep-the-configuration-in-git.md)). What it holds, where, and what the remote gets:
+
+- **What is in it.** `system.yaml`, `fd.yaml`, `change-rules.yaml`, `features.yaml`, the policy and its tests: everything the configuration is, as text, with every confirmed change since the first commit and who made it. **Not** the console's accounts or their argon2id hashes (`/etc/f/ui-users`), not the console's certificate and private key (`/etc/f/tls`), not the setup code, not the deploy key, not the generated files, and not what runtime tables hold (`/etc/f/tables`). The accounts and the certificate are backed up nowhere by f: an account is made again on a new box, and a certificate is installed again from where it was issued. f writes no secret into the files that are committed; a comment or a DHCP option typed into one is committed as typed.
+- **Where.** `/var/lib/f/config.git` (a bare repository) and `/var/lib/f/history` (the deploy key, the pinned host key, the push's state, f-confd's notes of who commented a system commit), both `0700 root`. The remote and the branch are `/etc/f/history.yaml`.
+- **Who writes it.** `f-history.service`, as root, started by `f-history.path` when the configuration or `f-confd`'s confirm state changes. Not the console and not the CLI: they read it through `f-confd`'s `history` verb (`f-history`, with the caller's name; nothing a client sends is a path or reaches a shell: a commit is hex, a remote an SSH address, a branch a ref name). Who made a change is taken from the daemons: `fd` names the user of a policy window, `f-confd`'s state the user of every system commit, and `f-confd` notes a system commit's comment. An author is that user at this box (`alice@gw1`) and nothing else; a name that is not a user name becomes `the box`.
+- **Roles.** Reading the log and a commit is everybody's; the remote, a push and a restore are an admin's. As for every verb of `f-confd`'s socket, a process with the group `f-control` and no role is not held by the role check.
+- **What the remote gets.** The whole configuration and its history: the network's layout, the zones and their addresses, the rules, the DHCP reservations with their MAC addresses, who changed what and when. Treat the remote repository as you treat the box's configuration: private, write access for the box's deploy key alone. Only SSH: the box makes an ed25519 key without a passphrase (it has to push unattended) and shows only its public half; the server's host key is pinned on the first push (trust on first use: compare the fingerprint the page shows with the server's), and a changed host key is refused. Removing the remote forgets the pinned key.
+- **What the box takes from the remote.** Nothing. It pushes, and never fetches a branch to apply it.
+- **Logged.** Every commit and every push, with its outcome, in `journalctl -t f-history`; the console's remote changes, pushes and restores are also on its change log.
+
 ## Supply chain
 
 What is there, and what is not yet:

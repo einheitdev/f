@@ -77,8 +77,10 @@ python3-yaml, clang, llvm, libbpf-dev, systemd")
 # verify` says so. An editor because `edit` has nothing to run without one.
 # ieee-data for the maker of a network card on Traffic, Leases, read from
 # disk (the console fetches nothing); without it the column is empty.
+# git for the configuration's history (f-history) and openssh-client for
+# its push; without them the history says so and records nothing.
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "dnsmasq, chrony, nano | editor, ieee-data")
+  "dnsmasq, chrony, nano | editor, ieee-data, git, openssh-client")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst

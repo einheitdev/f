@@ -8,6 +8,9 @@ Documentation=https://github.com/einheitdev/f
 # cannot start must not take the firewall with it.
 After=network-pre.target fd.service
 Wants=network-pre.target
+# The configuration's history (deploy/f_history.py): watched wherever
+# f-confd runs, and recorded once when it starts.
+Wants=f-history.path f-history.service
 
 [Service]
 Type=simple

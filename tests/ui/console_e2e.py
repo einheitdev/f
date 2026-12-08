@@ -5599,7 +5599,7 @@ GRID_AUDIT = r"""
     }
   }
   for (const table of document.querySelectorAll(
-           '#upd-history-table, #backup-table')) {
+           '#upd-history-table, #backup-table, #hist-table')) {
     if (!shown(table)) continue;
     const heads = [...table.querySelectorAll('thead th')].map(
         (th) => Math.round(th.getBoundingClientRect().left));
@@ -5874,6 +5874,139 @@ def run_backups(c, args, url, password):
   finally:
     b.close()
   backups_role_checks(c, args, url, args.box)
+
+# -- Settings, History: the configuration in git -----------------------
+
+def _prepare_history_box(box):
+  """git and ssh in the box (the package recommends them), this tree's
+  f-history, and a history of three commits by three authors."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  r = subprocess.run(["docker", "exec", box, "sh", "-c",
+                      "command -v git >/dev/null && command -v ssh-keygen "
+                      ">/dev/null || (apt-get update -q >/dev/null && "
+                      "DEBIAN_FRONTEND=noninteractive apt-get install -y -q "
+                      "git openssh-client >/dev/null)"],
+                     capture_output=True, text=True, timeout=600,
+                     check=False)
+  if r.returncode != 0:
+    raise AssertionError(f"git could not be installed: {r.stderr[-300:]}")
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_history.py"),
+                  f"{box}:/usr/bin/f-history"], check=True,
+                 capture_output=True)
+  script = """
+set -e
+export PATH=/opt/devbox/bin:$PATH
+chmod 755 /usr/bin/f-history
+rm -rf /var/lib/f/config.git /var/lib/f/history /etc/f/history.yaml
+cp /etc/f/rules.fw /tmp/rules.keep
+f-history record >/dev/null
+printf '# for the history check\n' >> /etc/f/rules.fw
+mkdir -p /var/lib/f/history
+f-history record >/dev/null
+cp /tmp/rules.keep /etc/f/rules.fw
+f-history record >/dev/null
+"""
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c", script],
+                 input="", text=True, check=True, capture_output=True,
+                 timeout=120)
+
+def history_checks(b, c, url, box, shots):
+  """As the admin: the log, a commit's diff, the remote with its key,
+  a restore into the candidates; the page measured as Settings is."""
+  _prepare_history_box(box)
+  b.goto(url + "/settings/history")
+  c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
+              "history\"]')"), "History is under Settings")
+  rows = b.js("document.querySelectorAll('#hist-table tbody tr').length")
+  c.that(rows == 3, f"three commits are listed ({rows})")
+  for theme in ("dark", "light"):
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      _set_pref(b, url, "theme", theme)
+      b.size(w, h)
+      b.goto(url + "/settings/history")
+      bad = b.js(GRID_AUDIT) + b.js(LAYOUT_AUDIT)
+      c.that(not bad, f"history {size} {theme}: the page holds ({bad[:3]})")
+      b.shot(shots / f"settings-history-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  b.goto(url + "/settings/history")
+  b.js("document.querySelector('#hist-table a[href^=\"/settings/history/"
+       "\"]').click()")
+  b.wait("!!document.querySelector('#commit-page')", "the commit's page")
+  c.that(b.js("!!document.querySelector('.c-diff-row[data-kind=\"del\"]')"),
+         "the commit shows its diff")
+  b.shot(shots / "settings-history-commit.png")
+  # The remote: refused where it is not SSH, then the key is shown.
+  b.goto(url + "/settings/history")
+  got = _post(b, "/settings/history/remote",
+              {"url": "https://example.com/c.git", "branch": "gw1"})
+  c.that(got[0] != 200 and "HTTPS remote is not supported" in got[1],
+         f"an HTTPS remote is refused, and says why ({got})")
+  got = _post(b, "/settings/history/remote",
+              {"url": "ssh://git@192.0.2.1:2222/srv/git/c.git",
+               "branch": "gw1"})
+  c.that(got[0] == 200, f"an SSH remote is kept ({got})")
+  b.goto(url + "/settings/history")
+  c.that(b.js("document.querySelector('#hist-key').value")
+         .startswith("ssh-ed25519 "), "the deploy key is shown to copy")
+  # A restore of the oldest commit: staged, nothing applied.
+  # The middle commit: the policy with the line the others have not.
+  oldest = b.js("document.querySelectorAll('#hist-table tbody tr')[1]"
+                ".dataset.commit")
+  b.js("document.querySelector('[data-post=\"/settings/history/" + oldest +
+       "/restore\"]').click()")
+  _dialog(b, c, "Restore this version?", shots / "settings-history-restore")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  time.sleep(2)
+  c.that(b.js("location.pathname") == "/policy/review",
+         "the restore leads to the review of what it staged")
+  c.that("for the history check" not in _box(box, "cat",
+                                             "/etc/f/rules.fw")[1],
+         "and nothing is applied")
+  b.goto(url + "/policy/review")
+  c.that("for the history check" in b.js("document.body.textContent"),
+         "the policy review shows the restored version")
+  _post(b, "/settings/history/remote-clear", {})
+  _post(b, "/policy/discard", {})
+  _post(b, "/network/discard", {})
+  c.no_errors(b, "Settings, History")
+
+def history_role_checks(c, args, url):
+  """A viewer reads the history and is refused the rest."""
+  if not args.viewer_user:
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.viewer_user,
+              pathlib.Path(args.viewer_password_file).read_text().strip())
+    b.goto(url + "/settings/history")
+    c.that(b.js("!!document.querySelector('#hist-table')") and
+           not b.js("!!document.querySelector('[data-post]')"),
+           "a viewer reads the history and is offered nothing")
+    commit = b.js("document.querySelector('#hist-table tbody tr')"
+                  ".dataset.commit")
+    for path in ("/settings/history/push", "/settings/history/remote",
+                 f"/settings/history/{commit}/restore"):
+      got = _post(b, path, {"url": "ssh://git@h/x.git"})
+      c.that(got[0] == 403, f"a viewer: {path} answers {got[0]}")
+    c.no_errors(b, "Settings, History as a viewer")
+  finally:
+    b.close()
+
+def run_history(c, args, url, password):
+  """`--only history`."""
+  if not args.box:
+    c.that(False, "--only history needs --box")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    history_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  history_role_checks(c, args, url)
 
 def run_settings_look(c, args, url, password):
   """`--only settings-look`: the grids and tables of Settings."""
@@ -8122,7 +8255,7 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, updates, backups, "
+                       "services, diagnostics, updates, backups, history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
@@ -8213,6 +8346,8 @@ def main():
       run_backups(c, args, url, password)
     if "settings-look" in only:
       run_settings_look(c, args, url, password)
+    if "history" in only:
+      run_history(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

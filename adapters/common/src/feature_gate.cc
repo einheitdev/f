@@ -164,6 +164,12 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"backup_keep_set", All({Feature::kBackups})},
       {"backup_restore", All({Feature::kBackups})},
       {"backup_delete", All({Feature::kBackups})},
+      // The configuration's history (f-history).
+      {"show_history", All({Feature::kHistory})},
+      {"history_remote_set", All({Feature::kHistory})},
+      {"history_remote_delete", All({Feature::kHistory})},
+      {"history_push", All({Feature::kHistory})},
+      {"history_restore", All({Feature::kHistory})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -418,6 +424,14 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kBackups})},
       {"panel", "backup-stored", "Backup: the backups the box keeps",
        All({Feature::kBackups})},
+      // -- history ---------------------------------------------------
+      {"nav", "system.history", "History: the configuration in git",
+       All({Feature::kHistory})},
+      {"route", "/settings/history", "History page",
+       All({Feature::kHistory})},
+      {"route", "/settings/history/<what>",
+       "a commit, its restore, the remote, a push",
+       All({Feature::kHistory})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},

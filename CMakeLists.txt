@@ -504,6 +504,8 @@ add_library(libf-confd STATIC
   src/confd/update_verb.cc
   # The door to the box's stored backups (f/confd/backup_verb.h).
   src/confd/backup_verb.cc
+  # The door to the configuration's history (f/confd/history_verb.h).
+  src/confd/history_verb.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -655,6 +657,8 @@ install(PROGRAMS deploy/f_update.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-update COMPONENT f)
 install(PROGRAMS deploy/f_backup.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-backup COMPONENT f)
+install(PROGRAMS deploy/f_history.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-history COMPONENT f)
 # The key f's APT repository is signed with, when this tree has it
 # (deploy/apt/einheit-archive-keyring.asc, the public half of the
 # site's repository key). f-update pins the source to it. A build
@@ -756,6 +760,10 @@ install(FILES
   deploy/systemd/f-backup.timer
   deploy/systemd/f-backup-change.path
   deploy/systemd/f-backup-schedule.service
+  deploy/systemd/f-history.service
+  deploy/systemd/f-history.path
+  deploy/systemd/f-history-push.service
+  deploy/systemd/f-history-push.timer
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

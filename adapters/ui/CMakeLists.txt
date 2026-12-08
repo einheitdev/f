@@ -20,6 +20,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/diagnostics.cc
   src/updates_page.cc
   src/backup_page.cc
+  src/config_history_page.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC

@@ -330,6 +330,54 @@ components:
     why: >-
       Writes the timer's drop-in and enables the timer or the path as root, which f-confd may not. Without it a changed schedule is written down and never takes effect.
 
+  - id: unit-f-history
+    group: units
+    kind: file
+    source: deploy/systemd/f-history.service
+    dest: /usr/lib/systemd/system/f-history.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Commits the configuration when a change is confirmed, and pushes it. Without it the history stays as it was.
+
+  - id: unit-f-history-path
+    group: units
+    kind: file
+    source: deploy/systemd/f-history.path
+    dest: /usr/lib/systemd/system/f-history.path
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Starts f-history.service when the configuration or f-confd's confirm state changes. Without it a change is committed only at f-confd's next start.
+
+  - id: unit-f-history-push
+    group: units
+    kind: file
+    source: deploy/systemd/f-history-push.service
+    dest: /usr/lib/systemd/system/f-history-push.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Pushes the history when it is due; f-confd, which has no network, starts it for `history push`.
+
+  - id: unit-f-history-push-timer
+    group: units
+    kind: file
+    source: deploy/systemd/f-history-push.timer
+    dest: /usr/lib/systemd/system/f-history-push.timer
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f history verbs, the console's Settings, History
+    features: [history]
+    why: >-
+      Tries a failed push again. Without it a push that failed waits for the next change.
+
   - id: unit-einheit-f-ui
     group: units
     kind: file
@@ -491,6 +539,20 @@ components:
       The box's own backups: takes the `save config` document into
       /var/lib/f/backups (root only), applies the retention, and writes
       the schedule. f-confd runs it for the CLI and the console.
+
+  - id: f-history
+    group: data
+    kind: file
+    source: deploy/f_history.py
+    dest: "{prefix}/bin/f-history"
+    mode: "0755"
+    requirement: required
+    needed_by: f-history.service, f-confd's history verbs
+    features: [history]
+    why: >-
+      The configuration's history in git: a commit per confirmed change
+      with its author, the log and the diffs, and the push to a remote
+      over SSH with the box's deploy key.
 
   - id: f-datapath-tune
     group: data

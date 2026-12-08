@@ -595,7 +595,9 @@ The time is the box's clock (its `timezone`). A daily or weekly schedule is a sy
 
 What runs: `f-backup` (Python) does the work as root. `f-confd` runs it for the CLI and the console (`backup status|now|get|delete|schedule|keep`). A schedule is written by `f-backup-schedule.service`, because `f-confd` may not write `/etc/systemd`: it writes the timer's drop-in (`/etc/systemd/system/f-backup.timer.d/schedule.conf`) and enables `f-backup.timer` or `f-backup-change.path`, which start `f-backup@schedule.service` and `f-backup@change.service`. `journalctl -t f-backup` has every backup taken, read and deleted. The `backups` feature is on for `appliance` and `host` and off for `kubernetes`, whose configuration is the cluster's.
 
-**Not built:** a copy to another host (SFTP or SCP with a key the box makes) and encryption of the stored backups. A disk that fails takes the stored backups with it; until the box copies them off by itself, download one now and then.
+**Its history, off the box.** The configuration's history in git, pushed to a git server over SSH after every confirmed change, is the copy off the box that is built: [howto/keep-the-configuration-in-git.md](howto/keep-the-configuration-in-git.md). It holds the configuration, not the stored backups.
+
+**Not built:** a copy of the stored backups to another host (SFTP or SCP with a key the box makes) and encryption of the stored backups. A disk that fails takes the stored backups with it; until the box copies them off by itself, download one now and then.
 
 ---
 

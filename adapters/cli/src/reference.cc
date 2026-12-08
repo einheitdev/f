@@ -104,7 +104,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
   static const std::set<std::string> kCandidate = {
       "configure", "configure_force", "rollback", "discard_system",
       "check_policy", "test_policy", "check_system", "edit", "new_file",
-      "rename_file", "delete_file", "backup_restore"};
+      "rename_file", "delete_file", "backup_restore", "history_restore"};
   static const std::set<std::string> kImmediate = {
       "table_add", "table_del", "table_forget", "table_replace",
       "table_reload", "table_list", "ban", "unban", "endpoint_attach",
@@ -117,7 +117,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "save_config",
       "clear_configure_lock", "update_check", "update_download",
       "update_channel", "backup_now", "backup_schedule_set",
-      "backup_keep_set", "backup_delete"};
+      "backup_keep_set", "backup_delete", "history_remote_set",
+      "history_remote_delete", "history_push"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
            "`drop-events`, `stats`, `policy`): each its own candidate "
