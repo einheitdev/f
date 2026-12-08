@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-145 commands, and 26 of the shell's own.
+156 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -55,6 +55,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `apply system [force] [comment <text>...]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | any system | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
 | `apply system confirmed [<minutes>] [force] [comment <text>...]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+
+### backup
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `backup now` | operator | backups | immediate, not through the pipeline | Take a backup now and keep it on this box: the document `save config` writes (system, policy, daemon settings; no accounts, no keys), root's alone. |
 
 ### ban
 
@@ -129,6 +135,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `extend [<minutes>]` | operator | policy-edit | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
 
+### history
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `history push` | admin | history | immediate, not through the pipeline | Push the history to its remote now, without waiting for the next try. |
+
 ### insert
 
 | Command | Role | Feature | Goes through | What it does |
@@ -159,12 +171,14 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `no address <interface> [<address>]` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
 | `no autoreload` | admin | - | immediate, not through the pipeline | Turn off source-file autoreload. |
+| `no backup <id>` | admin | backups | immediate, not through the pipeline | Remove a backup this box keeps. |
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
 | `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
 | `no dns host <name>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop answering a name here: every record of it goes, and the name is asked upstream like any other. |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no gateway <interface>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an interface's default gateway. |
+| `no history remote` | admin | history | immediate, not through the pipeline | Stop pushing the history, and forget the remote's pinned host key. |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
 | `no interface zone <interface>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
 | `no log remote <host>` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
@@ -199,6 +213,13 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file |
 
+### restore
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `restore backup <id> [force]` | admin | backups | works on the candidate | Stage a backup this box keeps into the candidate, in `configure`: its system configuration as the staged system edit, its policy as the candidate policy. |
+| `restore history <commit> [force]` | admin | history | works on the candidate | Stage a version of the configuration from the history into the candidate, in `configure`: its system configuration and its policy, checked against this box's ports first. |
+
 ### rollback
 
 | Command | Role | Feature | Goes through | What it does |
@@ -219,6 +240,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
 | `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set backup keep [last <n>] [days <n>...]` | admin | backups | immediate, not through the pipeline | How many backups the box keeps: `last <n>` backups, `days <n>` days, or both (a backup goes when either says so; the newest stays). |
+| `set backup schedule <mode> [at <HH:MM>] [on <day>...]` | admin | backups | immediate, not through the pipeline | When the box backs itself up: `off`, `daily at 03:00`, `weekly on sun at 03:00`, or `change` (after every applied change, once its confirm window is closed, when the configuration differs from the newest backup). |
 | `set change-rule <rule> <value>` | admin | - | immediate, not through the pipeline | Set one of the box's change rules: `review` on\|off, `tests` must-pass\|override-reason\|override\|off, `comment` on\|off, `confirm-default`, `confirm-min` and `confirm-max` in minutes, `confirm-required` on\|off. |
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow of one kind stays tracked, or how often the daemon sweeps expired ones (`gc-interval`). |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
@@ -235,6 +258,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
 | `set gateway <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set the default gateway of a statically addressed interface: the router everything without a route of its own is sent to. |
+| `set history remote <url> [branch <name>...]` | admin | history | immediate, not through the pipeline | Push the history to a git server over SSH after every commit: git@host:path.git or ssh://git@host:port/path.git, to the branch named after the box unless `branch <name>`. |
 | `set hostname <name>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
 | `set interface zone <interface> <zone>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
 | `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
@@ -257,6 +281,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
+| `show backups` | any | backups | reads | The backups this box keeps in /var/lib/f/backups: the schedule, how many are kept, and each with when it was taken, what took it, its size, the version that took it and its digest. |
 | `show boot` | any | - | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
 | `show change-rules` | any | - | reads | What a change must have gone through before this box applies it: whether the diff must have been looked at, what failing tests mean, the confirm window anybody may ask for, whether an apply may go without one, and whether it must say what it is for. |
 | `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
@@ -274,6 +299,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show endpoints` | any | endpoints | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show features` | any | - | reads | What this box does at all: each feature, on or off, and where that was decided. |
 | `show files` | any | - | reads | List firewall rule files |
+| `show history [<commit>]` | any | history | reads | The configuration's history: one commit for every change that was applied and confirmed, with who made it, and where it is pushed. |
 | `show install` | any | - | reads | What this box has of the deployable set, and what it is missing |
 | `show interfaces` | any | - | reads | Network interfaces, addresses, counters |
 | `show ipv6` | any | zones / interfaces | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |

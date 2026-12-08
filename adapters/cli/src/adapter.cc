@@ -2110,6 +2110,168 @@ auto RenderUpdate(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// `show backups` and what the `backup` verbs answer: the backups the
+/// box keeps by itself (deploy/f_backup.py), as f-confd reports them.
+auto RenderBackups(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto str = [](const json& o, const char* k) {
+    return o.contains(k) && o[k].is_string() ? o[k].get<std::string>()
+                                             : std::string();
+  };
+  if (!j.contains("backups")) {
+    // A verb's answer: what was done.
+    std::string words = str(j, "message");
+    if (words.empty() && !str(j, "id").empty()) {
+      words = str(j, "skipped").empty()
+                  ? "backup " + str(j, "id") + " taken"
+                  : str(j, "skipped");
+    }
+    // A warning is said by the shell itself, under the note.
+    RenderNote("BACKUP", words.empty() ? std::string("done") : words,
+               str(j, "warning").empty() ? "`show backups` lists them" : "",
+               str(j, "warning").empty() ? Semantic::Good : Semantic::Warn,
+               renderer);
+    return;
+  }
+  const auto& cfg = j.contains("config") ? j["config"] : json::object();
+  const auto mode = str(cfg, "schedule");
+  std::string when = "off";
+  if (mode == "daily") when = "daily at " + str(cfg, "at");
+  if (mode == "weekly") {
+    when = "weekly on " + str(cfg, "day") + " at " + str(cfg, "at");
+  }
+  if (mode == "change") when = "after every applied change";
+  const auto keep_last = cfg.value("keep_last", 0);
+  const auto keep_days = cfg.value("keep_days", 0);
+  std::string keep;
+  if (keep_last > 0) keep = std::format("the last {}", keep_last);
+  if (keep_days > 0) {
+    keep += std::format("{}{} days", keep.empty() ? "" : ", and ",
+                        keep_days);
+  }
+  Table head;
+  AddColumn(head, "BACKUPS");
+  AddColumn(head, "");
+  AddRow(head, {Cell{"schedule"}, Cell{when}});
+  if (j.value("next_s", std::int64_t{0}) > 0) {
+    AddRow(head, {Cell{"next"},
+                  Cell{UtcMinute(j.value("next_s", std::int64_t{0}))}});
+  }
+  AddRow(head, {Cell{"keep"}, Cell{keep.empty() ? "-" : keep}});
+  AddRow(head, {Cell{"stored in"}, Cell{str(j, "store")}});
+  if (!str(j, "feature_off").empty()) {
+    AddRow(head, {Cell{"off"}, Cell{str(j, "feature_off"), Semantic::Dim}});
+  }
+  if (!str(j, "config_error").empty()) {
+    AddRow(head, {Cell{"error"}, Cell{str(j, "config_error"), Semantic::Bad}});
+  }
+  RenderFormatted(head, renderer);
+  if (j["backups"].empty()) {
+    Prose(renderer) << "\nNo backup on this box yet: `backup now`.\n";
+    return;
+  }
+  Prose(renderer) << "\n";
+  Table t;
+  AddColumn(t, "ID");
+  AddColumn(t, "WHEN");
+  AddColumn(t, "TRIGGER");
+  AddColumn(t, "SIZE");
+  AddColumn(t, "VERSION");
+  AddColumn(t, "DIGEST");
+  for (const auto& b : j["backups"]) {
+    auto trigger = str(b, "trigger");
+    if (trigger == "manual" && !str(b, "by").empty()) {
+      trigger += " (" + str(b, "by") + ")";
+    }
+    AddRow(t, {Cell{str(b, "id")},
+               Cell{UtcMinute(b.value("at_s", std::int64_t{0}))},
+               Cell{trigger},
+               Cell{std::format("{} B", b.value("size", std::int64_t{0}))},
+               Cell{str(b, "version")},
+               Cell{str(b, "digest").substr(0, 12)}});
+  }
+  RenderFormatted(t, renderer);
+}
+
+/// `show history` and what the `history` verbs answer.
+auto RenderHistory(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto str = [](const json& o, const char* k) {
+    return o.is_object() && o.contains(k) && o[k].is_string()
+               ? o[k].get<std::string>()
+               : std::string();
+  };
+  if (j.contains("diff")) {
+    // One commit.
+    Table t;
+    AddColumn(t, "COMMIT");
+    AddColumn(t, "");
+    AddRow(t, {Cell{"commit"}, Cell{str(j, "sha")}});
+    AddRow(t, {Cell{"author"},
+               Cell{str(j, "author") + " <" + str(j, "email") + ">"}});
+    AddRow(t, {Cell{"when"},
+               Cell{UtcMinute(j.value("at_s", std::int64_t{0}))}});
+    RenderFormatted(t, renderer);
+    Prose(renderer) << "\n" << str(j, "body") << "\n" << str(j, "diff");
+    return;
+  }
+  if (!j.contains("commits")) {
+    std::string words = str(j, "message");
+    RenderNote("HISTORY", words.empty() ? std::string("done") : words,
+               str(j, "public_key").empty()
+                   ? std::string("`show history` says how the push went")
+                   : "Add this deploy key to the remote, with write "
+                     "access:\n" + str(j, "public_key"),
+               Semantic::Good, renderer);
+    return;
+  }
+  const auto& st = j.contains("status") ? j["status"] : json::object();
+  if (st.is_object() && !st.empty()) {
+    Table head;
+    AddColumn(head, "HISTORY");
+    AddColumn(head, "");
+    AddRow(head, {Cell{"repository"}, Cell{str(st, "repository")}});
+    AddRow(head, {Cell{"commits"},
+                  Cell{std::to_string(st.value("commits", 0))}});
+    if (str(st, "remote").empty()) {
+      AddRow(head, {Cell{"remote"}, Cell{"none: `set history remote`"}});
+    } else {
+      AddRow(head, {Cell{"remote"}, Cell{str(st, "remote")}});
+      AddRow(head, {Cell{"branch"}, Cell{str(st, "branch")}});
+      const auto& push = st.contains("push") ? st["push"] : json::object();
+      const auto err = str(push, "error");
+      AddRow(head, {Cell{"push"},
+                    !err.empty()
+                        ? Cell{"FAILED: " + err, Semantic::Bad}
+                    : st.value("behind", false)
+                        ? Cell{"behind", Semantic::Warn}
+                        : Cell{"up to date, " +
+                                   UtcMinute(push.value(
+                                       "pushed_s", std::int64_t{0})),
+                               Semantic::Good}});
+      for (const auto& k : st.value("host_keys", json::array())) {
+        AddRow(head, {Cell{"host key"}, Cell{k.get<std::string>()}});
+      }
+      AddRow(head, {Cell{"deploy key"}, Cell{str(st, "public_key")}});
+    }
+    RenderFormatted(head, renderer);
+    Prose(renderer) << "\n";
+  }
+  Table t;
+  AddColumn(t, "COMMIT");
+  AddColumn(t, "WHEN");
+  AddColumn(t, "WHO");
+  AddColumn(t, "CHANGE");
+  for (const auto& c : j["commits"]) {
+    AddRow(t, {Cell{str(c, "short")},
+               Cell{UtcMinute(c.value("at_s", std::int64_t{0}))},
+               Cell{str(c, "author")}, Cell{str(c, "subject")}});
+  }
+  RenderFormatted(t, renderer);
+}
+
 /// One key as `show ssh keys` lists it.
 auto SshKeyRow(const json& k) -> std::vector<Cell> {
   const auto added = k.value("added", std::string());
@@ -3375,6 +3537,25 @@ auto RenderLoadConfig(const Response& response, Renderer& renderer)
 
   RenderDiagnostics(j, renderer);
 
+  if (j.contains("staged")) {
+    // `restore backup`: into the candidate, never onto the box.
+    if (j.value("staged", false)) {
+      out << "\nstaged in this session's candidate"
+          << (j.value("forced", false) ? " (forced: fix the interface pins "
+                                         "before `apply system`)"
+                                       : "")
+          << ". Nothing is applied:\n  `show diff` and `show diff "
+             "system`, then `commit` and `apply system`, each with its "
+             "window\n";
+    } else {
+      out << "\nnothing was staged. Re-pin the interfaces to this box's "
+             "hardware, or `restore backup <id> force`\n";
+    }
+    for (const auto& n : j.value("notes", json::array())) {
+      out << "  note: " << n.get<std::string>() << "\n";
+    }
+    return;
+  }
   if (j.value("written", false)) {
     if (j.value("forced", false)) {
       out << "\nwritten anyway (forced). Fix the interface pins "
@@ -5060,6 +5241,17 @@ class FwAdapter final : public cli::ProductAdapter {
                    "that is waiting to be confirmed, and /etc/f as it "
                    "was, now."),
         MakeUpdateChannel(),
+        MakeShowBackups(),
+        MakeBackupNow(),
+        MakeSetBackupSchedule(),
+        MakeSetBackupKeep(),
+        MakeRestoreBackup(),
+        MakeNoBackup(),
+        MakeShowHistory(),
+        MakeSetHistoryRemote(),
+        MakeNoHistoryRemote(),
+        MakeHistoryPush(),
+        MakeRestoreHistory(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -5295,6 +5487,15 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderSshKeys(response, renderer);
     } else if (wc == "show_update" || wc.starts_with("update_")) {
       RenderUpdate(response, renderer);
+    } else if (wc == "show_backups" || wc == "backup_now" ||
+               wc == "backup_schedule_set" || wc == "backup_keep_set" ||
+               wc == "backup_delete") {
+      RenderBackups(response, renderer);
+    } else if (wc == "backup_restore" || wc == "history_restore") {
+      RenderLoadConfig(response, renderer);
+    } else if (wc == "show_history" || wc == "history_remote_set" ||
+               wc == "history_remote_delete" || wc == "history_push") {
+      RenderHistory(response, renderer);
     } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
       RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
@@ -5868,6 +6069,172 @@ class FwAdapter final : public cli::ProductAdapter {
               {.name = "fingerprint",
                .help = "SHA256:...",
                .required = true}};
+    return c;
+  }
+
+  // The backups the box keeps by itself (f/confd/backup_verb.h,
+  // deploy/f_backup.py). Reading the list is everybody's; taking one is
+  // an operator's, like `save config`; the schedule, a restore and a
+  // delete are an admin's, like `load config`.
+  static auto MakeShowBackups() -> CommandSpec {
+    return Show("backups", "show_backups",
+                "The backups this box keeps in /var/lib/f/backups: the "
+                "schedule, how many are kept, and each with when it was "
+                "taken, what took it, its size, the version that took "
+                "it and its digest.");
+  }
+
+  static auto MakeBackupNow() -> CommandSpec {
+    CommandSpec c;
+    c.path = "backup now";
+    c.wire_command = "backup_now";
+    c.help = "Take a backup now and keep it on this box: the document "
+             "`save config` writes (system, policy, daemon settings; no "
+             "accounts, no keys), root's alone. The retention applies.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeSetBackupSchedule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup schedule";
+    c.wire_command = "backup_schedule_set";
+    c.help = "When the box backs itself up: `off`, `daily at 03:00`, "
+             "`weekly on sun at 03:00`, or `change` (after every applied "
+             "change, once its confirm window is closed, when the "
+             "configuration differs from the newest backup). The time is "
+             "the box's.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "mode", .help = "off, daily, weekly or change",
+         .required = true},
+        {.name = "at <HH:MM>", .help = "at <HH:MM>: the time of day",
+         .required = false},
+        {.name = "on <day>", .help = "on <day>: mon to sun, for weekly",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetBackupKeep() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup keep";
+    c.wire_command = "backup_keep_set";
+    c.help = "How many backups the box keeps: `last <n>` backups, "
+             "`days <n>` days, or both (a backup goes when either says "
+             "so; the newest stays). 0 is no limit; never both 0.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "last <n>", .help = "last <n>: the newest n, 0 to 1000",
+         .required = false},
+        {.name = "days <n>", .help = "days <n>: n days, 0 to 3650",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeRestoreBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restore backup";
+    c.wire_command = "backup_restore";
+    c.help = "Stage a backup this box keeps into the candidate, in "
+             "`configure`: its system configuration as the staged "
+             "system edit, its policy as the candidate policy. It is "
+             "checked against this box's ports first, as `load config` "
+             "does. Nothing is applied: `show diff`, then `commit` and "
+             "`apply system`, each with its window.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "id", .help = "a backup's id, from `show backups`",
+         .required = true},
+        {.name = "force",
+         .help = "stage it even though the hardware does not match",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeNoBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no backup";
+    c.wire_command = "backup_delete";
+    c.help = "Remove a backup this box keeps.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "id", .help = "a backup's id, from `show backups`",
+               .required = true}};
+    return c;
+  }
+
+  // The configuration's history in git (f/confd/history_verb.h,
+  // deploy/f_history.py). Reading it is everybody's; the remote, a push
+  // and a restore are an admin's.
+  static auto MakeShowHistory() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show history";
+    c.wire_command = "show_history";
+    c.help = "The configuration's history: one commit for every change "
+             "that was applied and confirmed, with who made it, and where "
+             "it is pushed. With a commit, that commit and its diff.";
+    c.role = RoleGate::AnyAuthenticated;
+    c.args = {{.name = "commit", .help = "a commit, from `show history`",
+               .required = false}};
+    return c;
+  }
+
+  static auto MakeSetHistoryRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set history remote";
+    c.wire_command = "history_remote_set";
+    c.help = "Push the history to a git server over SSH after every "
+             "commit: git@host:path.git or ssh://git@host:port/path.git, "
+             "to the branch named after the box unless `branch <name>`. "
+             "Prints the box's deploy key to add with write access; the "
+             "server's host key is pinned on the first push.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "url", .help = "an SSH git address",
+               .required = true},
+              {.name = "branch <name>", .help = "branch <name>: the branch",
+               .required = false}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoHistoryRemote() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no history remote";
+    c.wire_command = "history_remote_delete";
+    c.help = "Stop pushing the history, and forget the remote's pinned "
+             "host key. The history on the box stays.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeHistoryPush() -> CommandSpec {
+    CommandSpec c;
+    c.path = "history push";
+    c.wire_command = "history_push";
+    c.help = "Push the history to its remote now, without waiting for "
+             "the next try. `show history` says how it went.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeRestoreHistory() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restore history";
+    c.wire_command = "history_restore";
+    c.help = "Stage a version of the configuration from the history into "
+             "the candidate, in `configure`: its system configuration and "
+             "its policy, checked against this box's ports first. Nothing "
+             "is applied: `show diff`, then `commit` and `apply system`.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "commit", .help = "a commit, from `show history`",
+               .required = true},
+              {.name = "force",
+               .help = "stage it even though the hardware does not match",
+               .required = false}};
     return c;
   }
 

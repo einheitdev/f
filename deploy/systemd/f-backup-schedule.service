@@ -1,0 +1,18 @@
+[Unit]
+Description=f: the backup schedule, from /etc/f/backup.yaml
+Documentation=https://github.com/einheitdev/f
+
+# Started by f-backup when an admin changes the schedule (f-confd may
+# not write /etc/systemd), and at boot. Writes the timer's drop-in and
+# enables or disables f-backup.timer and f-backup-change.path.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/f-backup reschedule
+StandardOutput=null
+StandardError=journal
+SyslogIdentifier=f-backup
+
+[Install]
+WantedBy=multi-user.target

@@ -115,6 +115,9 @@ struct ConfirmOutcome {
   std::string id;
   std::string who;
   std::string summary;
+  /// What whoever applied it said it is for (the configuration's
+  /// history uses it as its commit's message).
+  std::string comment;
   /// Who ended it; `fd` for the deadline.
   std::string ended_by;
   std::int64_t ended_s = 0;

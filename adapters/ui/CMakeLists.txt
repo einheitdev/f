@@ -19,6 +19,8 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/services_page.cc
   src/diagnostics.cc
   src/updates_page.cc
+  src/backup_page.cc
+  src/config_history_page.cc
   src/tool_runs.cc
   src/tool_plans.cc
   src/tool_parsers.cc

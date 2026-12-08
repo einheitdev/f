@@ -861,6 +861,20 @@ class FLocalTransport final
     if (req.command == "show_update" || req.command.starts_with("update_")) {
       return HandleUpdate(req);
     }
+    if (req.command == "show_backups" || req.command == "backup_now" ||
+        req.command == "backup_schedule_set" ||
+        req.command == "backup_keep_set" ||
+        req.command == "backup_delete") {
+      return HandleBackup(req);
+    }
+    if (req.command == "backup_restore") return HandleRestoreBackup(req);
+    if (req.command == "show_history" ||
+        req.command == "history_remote_set" ||
+        req.command == "history_remote_delete" ||
+        req.command == "history_push") {
+      return HandleHistory(req);
+    }
+    if (req.command == "history_restore") return HandleRestoreHistory(req);
     if (req.command == "show_ssh") return HandleShowSsh(req);
     if (req.command == "ssh_set" || req.command == "ssh_delete") {
       return HandleSshSet(req);
@@ -7203,6 +7217,306 @@ class FLocalTransport final
                                "minutes",
                                verb),
                    "show update; journalctl -u f-update");
+  }
+
+  /// `show backups`, `backup now`, `set backup schedule|keep`, `no
+  /// backup`: f-confd runs f-backup (f/confd/backup_verb.h).
+  auto HandleBackup(const proto::Request& req) -> proto::Response {
+    std::vector<std::string> args;
+    std::unordered_map<std::string, std::string> flags;
+    const auto& c = req.command;
+    auto pairs = [&](std::initializer_list<const char*> words,
+                     std::size_t from) -> std::optional<proto::Response> {
+      for (std::size_t i = from; i < req.args.size(); ++i) {
+        bool known = false;
+        for (const auto* w : words) {
+          if (req.args[i] == w && i + 1 < req.args.size()) {
+            flags[std::string(w) == "on" ? "day" : w] = req.args[++i];
+            known = true;
+            break;
+          }
+        }
+        if (!known) {
+          return MakeErr(req.id, "bad_args",
+                         std::format("'{}' is not understood here",
+                                     req.args[i]));
+        }
+      }
+      return std::nullopt;
+    };
+    if (c == "show_backups") {
+      args = {"status"};
+    } else if (c == "backup_now") {
+      args = {"now"};
+    } else if (c == "backup_delete") {
+      if (req.args.size() != 1) {
+        return MakeErr(req.id, "missing_args", "Usage: no backup <id>");
+      }
+      args = {"delete", req.args[0]};
+    } else if (c == "backup_schedule_set") {
+      if (req.args.empty()) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set backup schedule off | daily at <HH:MM> "
+                       "| weekly on <day> at <HH:MM> | change");
+      }
+      args = {"schedule", req.args[0]};
+      if (auto bad = pairs({"at", "on"}, 1)) return *bad;
+    } else {
+      args = {"keep"};
+      if (auto bad = pairs({"last", "days"}, 0)) return *bad;
+      if (flags.empty()) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set backup keep [last <n>] [days <n>]");
+      }
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "backup", args, {},
+                             std::chrono::seconds(130), std::move(flags));
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd keeps the box's backups; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"),
+                     resp->error ? resp->error->hint : std::string());
+    }
+    resp->id = req.id;
+    return *resp;
+  }
+
+  /// `restore backup <id> [force]`: a backup the box keeps, checked
+  /// against this box's ports as `load config` checks a file, and put
+  /// into this session's candidate: the system configuration as the
+  /// staged system edit, the policy as the candidate policy file (with
+  /// its snapshot, so `rollback candidate` takes it back). Nothing is
+  /// applied.
+  auto HandleRestoreBackup(const proto::Request& req) -> proto::Response {
+    if (req.args.empty() || req.args.size() > 2 ||
+        (req.args.size() == 2 && req.args[1] != "force")) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: restore backup <id> [force]");
+    }
+    if (!candidate_.active) {
+      return MakeErr(req.id, "no_session",
+                     "a restore is staged in the candidate: enter "
+                     "`configure` first",
+                     "configure; restore backup <id>; show diff; commit");
+    }
+    const bool force = req.args.size() == 2;
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto got = ConfdRequest(req, "backup", {"get", req.args[0]}, {},
+                            std::chrono::seconds(60));
+    if (!got) return MakeErr(req.id, "confd_error", got.error());
+    if (got->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     got->error ? got->error->message
+                                : std::string("refused"));
+    }
+    const auto j = json::parse(got->data.begin(), got->data.end(), nullptr,
+                               false);
+    if (!j.is_object() || !j.contains("document") ||
+        !j["document"].is_string()) {
+      return MakeErr(req.id, "bad_backup", "f-confd's answer holds no "
+                                           "backup");
+    }
+    return StageDocument(req, j["document"].get<std::string>(),
+                         "backup " + req.args[0], force);
+  }
+
+  /// A configuration document (a backup, or a version of the history)
+  /// checked against this box's ports and staged into this session's
+  /// candidate. Nothing is applied.
+  auto StageDocument(const proto::Request& req, const std::string& text,
+                     const std::string& label, bool force)
+      -> proto::Response {
+    auto plan = sc::PlanLoad(text, sc::ObservePorts());
+    if (!plan) return MakeErr(req.id, "bad_backup", plan.error());
+    json ifaces = json::array();
+    for (const auto& p : plan->interfaces) {
+      ifaces.push_back({{"interface", p.interface},
+                        {"identity", p.identity},
+                        {"presence", sc::PortPresenceName(p.presence)},
+                        {"detail", p.detail}});
+    }
+    json out = {
+        {"file", label},
+        {"from_hostname", plan->backup.source_hostname},
+        {"from_version", plan->backup.source_version},
+        {"taken_at", plan->backup.taken_at},
+        {"has_policy", !plan->backup.rules_fw.empty()},
+        {"interfaces", ifaces},
+        {"missing_pins", plan->missing_pins},
+        {"hardware_checked", plan->hardware_checked},
+        {"diagnostics", DiagsToJson(plan->diagnostics)},
+        {"clean", plan->Clean()},
+        {"staged", false},
+        {"notes", json::array()},
+    };
+    if (!plan->Clean() && !force) return MakeOk(req.id, out);
+    // The system configuration, as this session's staged system edit.
+    if (plan->backup.system_yaml == SystemDocument()) {
+      out["notes"].push_back("the system configuration is the one the "
+                             "candidate has already");
+    } else {
+      if (!candidate_.system) {
+        candidate_.system_base = ReadFile(SystemConfigPath());
+      }
+      candidate_.system = plan->backup.system_yaml;
+      candidate_.system_edits.push_back("restore " + label);
+    }
+    // The policy, as the candidate's policy files: the one file, or a
+    // policy directory's files (WritePolicyBack, as `load config`),
+    // each with its snapshot so `rollback candidate` takes it back.
+    if (plan->backup.rules_fw.empty()) {
+      out["notes"].push_back("the backup carries no policy");
+    } else if (plan->backup.rules_fw == SourceText()) {
+      out["notes"].push_back("the policy is the one the candidate has "
+                             "already");
+    } else {
+      namespace fs = std::filesystem;
+      std::vector<std::string> touched;
+      if (SourceIsDir()) {
+        if (auto now = ::f::policy::ReadPolicyDir(SourcePath())) {
+          for (const auto& f : *now) {
+            touched.push_back((fs::path(SourcePath()) / f.name).string());
+          }
+        }
+        for (const auto& [name, text] : plan->backup.policy_files) {
+          touched.push_back((fs::path(SourcePath()) / name).string());
+        }
+      } else {
+        touched.push_back(SourcePath());
+      }
+      for (const auto& path : touched) {
+        if (candidate_.snapshots.contains(path)) continue;
+        if (fs::exists(path)) {
+          candidate_.snapshots[path] = ReadFile(path);
+        } else {
+          candidate_.snapshots[path] = "";
+          candidate_.created.insert(path);
+        }
+      }
+      if (auto why = WritePolicyBack(plan->backup); !why.empty()) {
+        return MakeErr(req.id, "write_failed", why);
+      }
+      candidate_.edits.push_back("restore " + label);
+    }
+    out["staged"] = true;
+    out["forced"] = force && !plan->Clean();
+    return MakeOk(req.id, out);
+  }
+
+  /// `show history [<commit>]`, `set history remote <url> [branch <b>]`,
+  /// `no history remote`, `history push`: f-confd runs f-history
+  /// (f/confd/history_verb.h).
+  auto HandleHistory(const proto::Request& req) -> proto::Response {
+    std::vector<std::string> args;
+    std::unordered_map<std::string, std::string> flags;
+    const auto& c = req.command;
+    if (c == "show_history") {
+      args = req.args.empty() ? std::vector<std::string>{"log", "30"}
+                              : std::vector<std::string>{"show",
+                                                         req.args[0]};
+    } else if (c == "history_remote_set") {
+      if (req.args.empty()) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set history remote <url> [branch <name>]");
+      }
+      args = {"remote", req.args[0]};
+      if (req.args.size() == 3 && req.args[1] == "branch") {
+        flags["branch"] = req.args[2];
+      } else if (req.args.size() != 1) {
+        return MakeErr(req.id, "bad_args",
+                       "Usage: set history remote <url> [branch <name>]");
+      }
+    } else if (c == "history_remote_delete") {
+      args = {"remote-clear"};
+    } else {
+      args = {"push"};
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "history", args, {},
+                             std::chrono::seconds(70), std::move(flags));
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd keeps the configuration's history; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"));
+    }
+    if (c == "show_history" && req.args.empty()) {
+      // The log, with where it is pushed.
+      auto st = ConfdRequest(req, "history", {"status"}, {},
+                             std::chrono::seconds(30));
+      auto j = json::parse(resp->data.begin(), resp->data.end(), nullptr,
+                           false);
+      if (st && st->status == proto::ResponseStatus::Ok && j.is_object()) {
+        j["status"] = json::parse(st->data.begin(), st->data.end(),
+                                  nullptr, false);
+        const auto body = j.dump();
+        resp->data.assign(body.begin(), body.end());
+      }
+    }
+    resp->id = req.id;
+    return *resp;
+  }
+
+  /// `restore history <commit> [force]`: a version of the configuration
+  /// staged into this session's candidate, as `restore backup` does.
+  auto HandleRestoreHistory(const proto::Request& req) -> proto::Response {
+    if (req.args.empty() || req.args.size() > 2 ||
+        (req.args.size() == 2 && req.args[1] != "force")) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: restore history <commit> [force]");
+    }
+    if (!candidate_.active) {
+      return MakeErr(req.id, "no_session",
+                     "a restore is staged in the candidate: enter "
+                     "`configure` first",
+                     "configure; restore history <commit>; show diff");
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto got = ConfdRequest(req, "history", {"get", req.args[0]}, {},
+                            std::chrono::seconds(60));
+    if (!got) return MakeErr(req.id, "confd_error", got.error());
+    if (got->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     got->error ? got->error->message
+                                : std::string("refused"));
+    }
+    const auto j = json::parse(got->data.begin(), got->data.end(), nullptr,
+                               false);
+    if (!j.is_object() || j.value("system_yaml", "").empty()) {
+      return MakeErr(req.id, "bad_commit",
+                     "that commit holds no system configuration");
+    }
+    sc::Backup b;
+    b.format = 1;
+    b.system_yaml = j.value("system_yaml", std::string());
+    b.rules_fw = j.value("rules_fw", std::string());
+    // A policy directory's commit is its files, assembled for the text.
+    if (const auto it = j.find("policy_files");
+        it != j.end() && it->is_array() && !it->empty()) {
+      ::f::policy::PolicyFiles files;
+      for (const auto& f : *it) {
+        files.push_back({f.value("name", std::string()),
+                         f.value("text", std::string())});
+        b.policy_files.emplace_back(files.back().name, files.back().text);
+      }
+      b.rules_fw = ::f::policy::PolicyText(files);
+    }
+    b.fd_yaml = j.value("fd_yaml", std::string());
+    b.taken_at = Rfc3339(j.value("at_s", std::int64_t{0}));
+    b.source_hostname = "commit " + req.args[0].substr(0, 10);
+    return StageDocument(req, sc::RenderBackup(b),
+                         "history " + req.args[0].substr(0, 10),
+                         req.args.size() == 2);
   }
 
   /// `set ui certificate <certificate file> <key file>`: read the two

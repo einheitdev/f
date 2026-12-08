@@ -1,0 +1,13 @@
+[Unit]
+Description=f: try again to push the configuration's history
+Documentation=https://github.com/einheitdev/f
+
+# Enabled by `set history remote`, disabled by `no history remote`.
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+Unit=f-history-push.service
+
+[Install]
+WantedBy=timers.target

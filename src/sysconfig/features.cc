@@ -83,6 +83,17 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "Settings, SSH; My account, SSH keys); f-ssh-sync.service. Off, "
      "sshd and the box's accounts are the host's own administrator's",
      true, false, false},
+    {Feature::kBackups, "backups", "scheduled backups",
+     "the box backs its configuration up by itself, on a schedule or "
+     "after every applied change, into /var/lib/f/backups (`backup now`, "
+     "Settings, Backup); f-backup.timer. Off, a backup is a download",
+     true, true, false},
+    {Feature::kHistory, "history", "configuration history",
+     "the configuration in a git repository on the box, a commit for "
+     "every confirmed change with who made it, pushed to a remote over "
+     "SSH when one is set (`show history`, Settings, History); "
+     "f-history.path. Off, nothing is recorded",
+     true, true, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -491,6 +502,8 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   }
   if (unit == "f-chrony.service") return {Feature::kNtp};
   if (unit == "f-update.service") return {Feature::kUpdates};
+  if (unit.starts_with("f-backup")) return {Feature::kBackups};
+  if (unit.starts_with("f-history")) return {Feature::kHistory};
   return {};
 }
 

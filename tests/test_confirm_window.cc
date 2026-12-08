@@ -494,6 +494,7 @@ TEST(ConfirmWindow, ConfirmKeepsItAndSaysWhoseItWas) {
   ConfirmOutcome last;
   auto req = Request(5);
   req.files = {{"/etc/f/rules.fw", "default allow\n"}};
+  req.facts.comment = "open 443 for the web server";
   ApplyConfirmed(&state, &last, box.Deps(), req);
   box.now = 1100;
   const auto reply = ConfirmPolicy(&state, &last, box.Deps(), "bob");
@@ -513,6 +514,10 @@ TEST(ConfirmWindow, ConfirmKeepsItAndSaysWhoseItWas) {
   EXPECT_FALSE(status.contains("policy_pending_by"));
   EXPECT_EQ(status["policy_last_change"]["state"], "confirmed");
   EXPECT_EQ(status["policy_last_change"]["ended_by"], "bob");
+  // What it was for outlives the window, for the configuration's
+  // history to say.
+  EXPECT_EQ(status["policy_last_change"]["comment"],
+            "open 443 for the web server");
 }
 
 TEST(ConfirmWindow, ConfirmWithNothingWaitingKeepsItsOldWords) {

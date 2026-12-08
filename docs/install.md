@@ -578,6 +578,39 @@ An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must
 
 **The repository is not published yet.** Until its key exists and the site serves it, `https://einheit.dev/repo` answers 404, and a package built without the key (`deploy/apt/einheit-archive-keyring.asc`) says so on `update check` instead of trusting anything.
 
+## Backups
+
+A backup is one document: the system configuration (`/etc/f/system.yaml`), the policy (the file `fd` runs, `/etc/f/rules.fw`) and the daemon's settings (`/etc/f/fd.yaml`), each verbatim, with a digest over the three, so a backup that was edited or cut off is refused when it is put back. It holds **no** console accounts, no password hashes and no private key: `/etc/f/ui-users` and the console's certificate (`/etc/f/tls`) are not in it, and an account is made again on a new box (`einheit-f set ui user`). It is not encrypted. Where it is kept and who reads it: [security.md § Backups on the box](security.md#backups-on-the-box).
+
+**Off the box, by hand.** `ssh <box> sudo einheit-f save config > box.f-backup`, or *Download* on Settings › Backup. `einheit-f load config box.f-backup` checks it against the ports of the box in front of it and writes the files; the console's *Restore* stages it into your candidates instead.
+
+**On the box, by itself.** The box keeps backups in `/var/lib/f/backups` on a schedule ([dashboard.md § Backup](dashboard.md#backup) for the console):
+
+```
+$ sudo einheit-f set backup schedule daily at 03:00
+$ sudo einheit-f set backup schedule weekly on sun at 03:00
+$ sudo einheit-f set backup schedule change     # after every applied change
+$ sudo einheit-f set backup schedule off
+$ sudo einheit-f set backup keep last 14 days 90
+$ sudo einheit-f backup now
+$ sudo einheit-f show backups
+$ sudo einheit-f configure
+[edit]# restore backup 20261208T030000Z-1a2b    # into the candidate
+[edit]# show diff
+[edit]# commit confirmed 10                     # and apply system
+$ sudo einheit-f no backup 20261208T030000Z-1a2b
+```
+
+The time is the box's clock (its `timezone`). A daily or weekly schedule is a systemd timer, `f-backup.timer`, with `Persistent=true`: a box that was off at the time takes the backup when it starts. `change` takes one when the system configuration, the policy or `fd.yaml` changes, or `f-confd`'s confirm state does, and only once no change waits to be confirmed, so what is kept is what was confirmed; it takes none when the configuration is the one the newest backup holds. The retention keeps the last N backups, those of the last N days, or both (a backup goes when either says so); the newest is never removed, and `0` is no limit. It applies to every backup, the ones taken by hand too. The schedule is kept in `/etc/f/backup.yaml`.
+
+`restore backup` stages: in `configure`, the backup's system configuration becomes the session's staged system edit and its policy the candidate policy, after the same check against this box's ports as `load config` (`force` stages it anyway). `show diff`, then `commit` and `apply system` apply them, each with its window; `rollback candidate` and `discard system` drop them.
+
+What runs: `f-backup` (Python) does the work as root. `f-confd` runs it for the CLI and the console (`backup status|now|get|delete|schedule|keep`). A schedule is written by `f-backup-schedule.service`, because `f-confd` may not write `/etc/systemd`: it writes the timer's drop-in (`/etc/systemd/system/f-backup.timer.d/schedule.conf`) and enables `f-backup.timer` or `f-backup-change.path`, which start `f-backup@schedule.service` and `f-backup@change.service`. `journalctl -t f-backup` has every backup taken, read and deleted. The `backups` feature is on for `appliance` and `host` and off for `kubernetes`, whose configuration is the cluster's.
+
+**Its history, off the box.** The configuration's history in git, pushed to a git server over SSH after every confirmed change, is the copy off the box that is built: [howto/keep-the-configuration-in-git.md](howto/keep-the-configuration-in-git.md). It holds the configuration, not the stored backups.
+
+**Not built:** a copy of the stored backups to another host (SFTP or SCP with a key the box makes) and encryption of the stored backups. A disk that fails takes the stored backups with it; until the box copies them off by itself, download one now and then.
+
 ---
 
 ## What the release publishes

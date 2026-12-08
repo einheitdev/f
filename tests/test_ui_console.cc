@@ -7,6 +7,7 @@
 /// kind of empty it is, a rule quoted from a file that is not what is
 /// loaded, a rate invented across a counter that started again.
 
+#include <cctype>
 #include <set>
 #include <string>
 #include <vector>
@@ -320,17 +321,19 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
-  // Settings is a page of its own with two more under it: it keeps
+  // Settings is a page of its own with three more under it: it keeps
   // its address, and stays when what is under it is filtered out.
   for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
     if (sec["slug"] != "system") continue;
     EXPECT_EQ(sec["href"], "/settings");
-    ASSERT_EQ(sec["items"].size(), 2U);
+    ASSERT_EQ(sec["items"].size(), 3U);
     EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
     EXPECT_EQ(sec["items"][1]["href"], "/settings/updates");
+    EXPECT_EQ(sec["items"][2]["href"], "/settings/history");
   }
   const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
-    return slug != "system.backup" && slug != "system.updates";
+    return slug != "system.backup" && slug != "system.updates" &&
+           slug != "system.history";
   });
   bool settings = false;
   for (const auto& sec : bare["sections"]) {
@@ -1095,25 +1098,48 @@ TEST(System, WhatIsRunningAndWhatIsRemembered) {
   auto c = Healthy();
   c.Ingest(FirstTick(kT0));
   const auto s = c.System("karl", "admin");
-  EXPECT_EQ(s["fd"][0]["k"], "version");
-  EXPECT_EQ(s["fd"][0]["v"], "0.15.1 (c43eb3f6989d, Release)");
+  // Short labels and short values; what is long is behind "more".
+  EXPECT_EQ(s["fd"][0]["k"], "Version");
+  EXPECT_EQ(s["fd"][0]["v"], "0.15.1");
+  EXPECT_EQ(s["fd"][0]["sub"], "c43eb3f6");
   EXPECT_EQ(s["account"][0]["v"], "karl");
-  EXPECT_NE(s["account"][2]["v"].get<std::string>().find("the policy"),
+  EXPECT_EQ(s["account"][1]["word"], "admin");
+  EXPECT_EQ(s["account"][2]["v"], "the policy");
+  EXPECT_NE(s["account"][2]["more"].get<std::string>().find("the policy"),
             std::string::npos);
-  EXPECT_NE(c.System("vic", "viewer")["account"][2]["v"]
+  EXPECT_NE(c.System("vic", "viewer")["account"][2]["more"]
                 .get<std::string>()
                 .find("nothing: a viewer looks"),
             std::string::npos);
-  EXPECT_NE(s["ui"][1]["v"].get<std::string>().find("lost when the "
-                                                    "dashboard restarts"),
+  EXPECT_NE(s["ui"][1]["more"].get<std::string>().find("lost when the "
+                                                       "dashboard restarts"),
             std::string::npos);
+  // A moment is a time the page writes in the reader's way.
+  EXPECT_EQ(s["ui"][2]["k"], "Since");
+  EXPECT_GT(s["ui"][2]["ts"].get<int64_t>(), 0);
+  for (const auto& panel : {s["fd"], s["ui"], s["account"]}) {
+    for (const auto& row : panel) {
+      const auto k = row["k"].get<std::string>();
+      EXPECT_LE(k.size(), 12u) << k;
+      EXPECT_TRUE(std::isupper(static_cast<unsigned char>(k[0]))) << k;
+      EXPECT_LE(row["v"].get<std::string>().size(), 24u) << k;
+    }
+  }
   auto d = Healthy();
   auto in = DownTick(kT0);
   in.status["reason"] = "socket_missing";
   d.Ingest(std::move(in));
   const auto down = d.System("", "");
-  EXPECT_EQ(down["fd"][0]["v"], "not connected");
+  EXPECT_EQ(down["fd"][0]["word"], "down");
   EXPECT_EQ(down["fd"][2]["v"], "socket_missing");
+}
+
+TEST(System, ABundleStampIsAMoment) {
+  EXPECT_EQ(StampSeconds("20261207T082737Z"), 1796632057);
+  EXPECT_EQ(StampSeconds("19700101T000000Z"), 0);
+  EXPECT_EQ(StampSeconds("2026-12-07"), 0);
+  EXPECT_EQ(StampSeconds("20261207X082737Z"), 0);
+  EXPECT_EQ(StampSeconds("2026120aT082737Z"), 0);
 }
 
 TEST(Change, WhatTheBoxMeasuredBeforeAndSince) {
@@ -1184,7 +1210,7 @@ TEST(History, APolicysCountersDoNotSpendTheDashboardsMemory) {
                                        {"counters", counters}}})}});
   c.Ingest(std::move(in));
   const auto series = c.System("", "")["ui"][3];
-  EXPECT_EQ(series["k"], "series");
+  EXPECT_EQ(series["k"], "Series");
   EXPECT_EQ(series["v"], "256");
 }
 

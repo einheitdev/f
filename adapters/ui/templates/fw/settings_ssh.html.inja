@@ -16,7 +16,7 @@
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Server</span><span class="c-word" data-state="{% if ssh.service.state == "active" %}good{% else %}warn{% endif %}" id="ssh-service-state">{{ ssh.service.state }}</span>{% if not ssh.may_set %}<span class="c-panel-tools">an admin changes it</span>{% endif %}</div>
       <div class="c-panel-body c-pad">
         <dl class="c-kvs c-kvs-wide">
-          <div class="c-kv"><dt>Run by</dt><dd id="ssh-run-by">{% if ssh.service.managed %}f, from system.yaml{% else %}the system: f writes nothing for sshd{% endif %}</dd></div>
+          <div class="c-kv"><dt>Run by</dt><dd id="ssh-run-by">{% if ssh.service.managed %}f<button type="button" class="c-info c-info-more" popovertarget="ssh-run-by-more" aria-expanded="false">more</button><span class="c-pop" id="ssh-run-by-more" popover>f runs sshd from system.yaml.</span>{% else %}the system<button type="button" class="c-info c-info-more" popovertarget="ssh-run-by-more" aria-expanded="false">more</button><span class="c-pop" id="ssh-run-by-more" popover>The system runs sshd: f writes nothing for it.</span>{% endif %}</dd></div>
 {% if ssh.service.managed %}
           <div class="c-kv"><dt>Port</dt><dd id="ssh-port">{{ ssh.service.port }}</dd></div>
           <div class="c-kv"><dt>Passwords</dt><dd id="ssh-password">{% if ssh.service.password == "default" %}{% if ssh.service.password_effective != "" %}{{ ssh.service.password_effective }}{% else %}default{% endif %}<span class="c-sub">, off once anybody has a key</span>{% else %}{{ ssh.service.password }}{% endif %}</dd></div>

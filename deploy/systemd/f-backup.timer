@@ -1,0 +1,18 @@
+[Unit]
+Description=f: scheduled backups of the configuration
+Documentation=https://github.com/einheitdev/f
+
+# Enabled, and given its time, by `f-backup reschedule`
+# (f-backup-schedule.service) from /etc/f/backup.yaml: the drop-in
+# f-backup.timer.d/schedule.conf in /etc/systemd/system sets OnCalendar.
+# Off by default.
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+# A box that was off at the time backs up when it comes back.
+Persistent=true
+RandomizedDelaySec=0
+Unit=f-backup@schedule.service
+
+[Install]
+WantedBy=timers.target

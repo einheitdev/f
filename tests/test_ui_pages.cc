@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/backup_page.h"
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/leases_page.h"
@@ -865,9 +866,26 @@ TEST(SettingsPage, KeepsWhatTheSystemPageShowed) {
   const auto eng = ConsoleEngine();
   const auto html =
       RenderWith(eng, "fw/settings", SettingsPage("admin", ""));
-  EXPECT_TRUE(Has(html, "0.15.1 (c43eb3f6989d, Release)"));
+  // Short values in a grid of short labels; the long of a value is
+  // behind "more", and a moment is written in the reader's way.
+  EXPECT_TRUE(Has(html, "<dt>Version</dt><dd>0.15.1 <span "
+                        "class=\"c-dim\">c43eb3f6</span></dd>"));
+  EXPECT_TRUE(Has(html, "<dt>History</dt><dd>24 h <span class=\"c-dim\">"
+                        "in memory</span><button type=\"button\" "
+                        "class=\"c-info c-info-more\""));
   EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
-  EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
+  EXPECT_TRUE(Has(html, "<dt>Since</dt><dd><time data-ts=\""));
+  EXPECT_TRUE(Has(html, "<dt>User</dt><dd>karl</dd>"));
+  EXPECT_TRUE(Has(html, "<dt>Role</dt><dd><span class=\"c-word\" "
+                        "data-state=\"info\">admin</span></dd>"));
+  // Every row of This box is a key/value pair of the one grid, and no
+  // label is the long kind that wraps.
+  EXPECT_FALSE(Has(html, "c-kvs-wide\">\n{% for"));
+  for (const char* gone :
+       {"<dt>last known good</dt>", "<dt>collecting since</dt>",
+        "<dt>can change</dt>", "(c43eb3f6989d, Release)"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
   // In three sections, each under its own heading.
   for (const char* want :
        {"id=\"my-preferences\"", "id=\"change-rules\"",
@@ -1659,6 +1677,10 @@ auto BackupPage(const std::string& role) -> json {
                {"most_words", "1 MiB"},
                {"policy_file", "rules.fw"},
                {"fd_file", "/etc/f/fd.yaml"}};
+  // f-confd did not answer for the stored backups: the page is the
+  // download and the restore it always was.
+  data["stored"] = BackupsView(json(nullptr), role);
+  data["stored"]["error"] = "";
   data = SystemPage(std::move(data), role != "viewer");
   data["candidate"] = {{"exists", false}, {"dirty", false}};
   data["sys_candidate"] = {{"exists", false}, {"dirty", false}};

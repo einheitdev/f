@@ -4695,7 +4695,7 @@ def settings_page_checks(b, c, url, shots):
     c.has(b, sel, f"Settings has {what}")
   kept = b.js("document.querySelector('#settings').innerText")
   for word in ("Firewall daemon", "This dashboard", "Signed in",
-               "sampling", "autoreload"):
+               "Sampling", "Autoreload"):
     c.that(word in kept, f"Settings still shows {word!r}")
   c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
               ".dataset.nav") == "Settings",
@@ -5531,6 +5531,505 @@ def run_updates(c, args, url, password):
   finally:
     b.close()
   _update_state(args.box, "idle", now)
+
+# -- Settings: key/value grids and history tables --------------------------
+
+# What a key/value grid and a table of rows may never do, measured on the
+# page: every value of a grid starts on one column; no label wraps; no
+# value runs out of its box; a token (a state word, a moment, a version)
+# is never cut by its cell; and the rows of a history table are one line
+# each, in the columns the header gives. Returns sentences, empty when
+# it holds.
+GRID_AUDIT = r"""
+(() => {
+  const bad = [];
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const name = (el) => (el.closest('[id]') || {}).id || el.className;
+  for (const dl of document.querySelectorAll('dl.c-kvs')) {
+    if (!shown(dl)) continue;
+    const lefts = new Set();
+    for (const kv of dl.querySelectorAll(':scope > .c-kv')) {
+      const dt = kv.querySelector('dt'), dd = kv.querySelector('dd');
+      if (!dt || !dd) continue;
+      // The room a value has: from where it starts to the row's end.
+      const room = kv.getBoundingClientRect().right -
+                   dd.getBoundingClientRect().left;
+      if (shown(dt) && room < 48) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" has no room (' + Math.round(room) + 'px)');
+        continue;
+      }
+      if (!shown(dd)) continue;
+      lefts.add(Math.round(dd.getBoundingClientRect().left));
+      const line = parseFloat(getComputedStyle(dt).lineHeight) || 16;
+      if (dt.getBoundingClientRect().height > line * 1.6) {
+        bad.push(name(dl) + ': the label "' + dt.textContent +
+                 '" wraps');
+      }
+      if (dd.scrollWidth > dd.clientWidth + 1) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" runs out of its box (' + dd.scrollWidth + ' in ' +
+                 dd.clientWidth + ')');
+      }
+      // A value is a value: one or two lines, never a paragraph.
+      const ddLine = parseFloat(getComputedStyle(dd).lineHeight) || 18;
+      if (dd.getBoundingClientRect().height > ddLine * 2.6) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" is ' + Math.round(dd.getBoundingClientRect().height) +
+                 'px tall: a paragraph, not a value');
+      }
+    }
+    if (lefts.size > 1) {
+      bad.push(name(dl) + ': its values start at ' +
+               [...lefts].join(', ') + ', not on one column');
+    }
+  }
+  for (const td of document.querySelectorAll(
+           '.c-table td .c-word, .c-table td time, .c-table td.c-mono, '
+           + '.c-table td .c-ibtn')) {
+    const cell = td.closest('td');
+    // A clamped sentence ends in "more" on purpose; what it cuts is
+    // in the popover.
+    if (!shown(cell) || td.closest('.c-clamp1, .c-pop')) continue;
+    const r = td.getBoundingClientRect(), c = cell.getBoundingClientRect();
+    if (td.tagName === 'TD') {
+      if (td.scrollWidth > td.clientWidth + 1) {
+        bad.push(name(cell) + ': "' + td.textContent + '" is cut by its ' +
+                 'cell');
+      }
+    } else if (r.right > c.right + 1) {
+      bad.push(name(cell) + ': "' + td.textContent + '" runs out of its ' +
+               'cell');
+    }
+  }
+  for (const table of document.querySelectorAll(
+           '#upd-history-table, #backup-table, #hist-table')) {
+    if (!shown(table)) continue;
+    const heads = [...table.querySelectorAll('thead th')].map(
+        (th) => Math.round(th.getBoundingClientRect().left));
+    if (!table.querySelector('colgroup')) {
+      bad.push(table.id + ' has no fixed columns');
+    }
+    for (const tr of table.querySelectorAll('tbody tr')) {
+      const cells = [...tr.children];
+      if (cells.length !== heads.length) {
+        bad.push(table.id + ': a row of ' + cells.length + ' cells under ' +
+                 heads.length + ' headings');
+        continue;
+      }
+      cells.forEach((td, i) => {
+        if (Math.abs(td.getBoundingClientRect().left - heads[i]) > 1) {
+          bad.push(table.id + ': a cell out of its column');
+        }
+      });
+      const h = tr.getBoundingClientRect().height;
+      const want = parseFloat(getComputedStyle(document.documentElement)
+                              .getPropertyValue('--c-row-h')) || 40;
+      // Rows of buttons are as tall as a finger needs; a row of text
+      // is one line.
+      if (!tr.querySelector('.c-ibtn') && h > want + 2) {
+        bad.push(table.id + ': a row ' + Math.round(h) + 'px tall, not ' +
+                 'one line of ' + want);
+      }
+    }
+  }
+  return bad;
+})()
+"""
+
+def _settings_history(box, now):
+  """f-update's history as a box that lived through updates has it:
+  long apt errors, a refusal with code in it, a rollback with a moment
+  in it, and a long user name."""
+  rows = [
+      (now - 86400 * 3, "check", "failed", "admin",
+       "apt-get update of f's source failed: E: Failed to fetch "
+       "https://einheit.dev/repo/dists/stable/InRelease  Could not "
+       "resolve 'einheit.dev'\nE: Some index files failed to download.",
+       ""),
+      (now - 86400 * 2, "apply", "installed", "admin",
+       "0.17.1-1 is installed and the box is healthy; it goes back to "
+       "0.17.0-1 at 2026-12-06T14:15:00Z unless confirmed", "0.17.1-1"),
+      (now - 86400 * 2 + 900, "rollback", "rolled-back", "",
+       "0.17.1-1 was rolled back to 0.17.0-1 (nobody confirmed it within "
+       "10 minutes); 3 file(s) of the configuration put back",
+       "0.17.0~rc1+deb13u1-1"),
+      (now - 86400, "apply", "refused", "administrator-with-a-long-name",
+       "not now: a network change (revision 42) is waiting to be "
+       "confirmed: confirm it or roll it back first (`einheit-f confirm "
+       "system` or `einheit-f rollback system`)", ""),
+      (now - 600, "check", "ok", "admin",
+       "0.18.0~rc1-1 is available (0.17.1-1 is installed)", "0.18.0~rc1-1"),
+  ]
+  text = "".join(json.dumps({"at_s": at, "verb": v, "outcome": o, "by": by,
+                             "message": m, "version": ver}) + "\n"
+                 for at, v, o, by, m, ver in rows)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /var/lib/f/update && cat > "
+                  "/var/lib/f/update/history.jsonl"],
+                 input=text, text=True, check=True, capture_output=True)
+
+def settings_look_checks(b, c, url, box, shots):
+  """Settings, Settings, Updates and Settings, Backup at 1440 and 390,
+  dark and light, both densities: the grids align, no value runs out,
+  the history is a table of one-line rows."""
+  now = int(b.js("Math.floor(Date.now() / 1000)"))
+  _prepare_update_box(box)
+  _update_state(box, "available", now)
+  _settings_history(box, now)
+  for theme in ("dark", "light"):
+    for density in ("comfortable", "compact"):
+      _set_pref(b, url, "theme", theme)
+      _set_pref(b, url, "density", density)
+      for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+        b.size(w, h)
+        for path in ("/settings", "/settings/updates", "/settings/backup"):
+          b.goto(url + path)
+          b.wait("document.readyState === 'complete'", path)
+          time.sleep(0.3)
+          where = f"{path} {size} {theme} {density}"
+          bad = b.js(GRID_AUDIT)
+          c.that(not bad, f"{where}: grids and tables hold ({bad[:3]})")
+          layout = b.js(LAYOUT_AUDIT)
+          c.that(not layout, f"{where}: the layout holds ({layout[:3]})")
+          b.shot(shots / (path.strip("/").replace("/", "-") +
+                          f"-{size}-{theme}-{density}.png"))
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "comfortable")
+  b.goto(url + "/settings/updates")
+  c.that(b.js("document.querySelectorAll('#upd-history-table tbody tr')"
+              ".length") == 5, "the history has its five rows")
+  c.that(b.js("!!document.querySelector('#upd-history-table time[data-ts]"
+              "[data-ts=\"' + Date.parse('2026-12-06T14:15:00Z') / 1000 + "
+              "'\"]')"), "a moment inside a message is written as a time")
+  more = b.js("[...document.querySelectorAll('#upd-history-table "
+              "[popovertarget]')].length")
+  c.that(more >= 3, f"long details are behind more ({more})")
+  b.js("[...document.querySelectorAll('#upd-history-table "
+       "[popovertarget]')].pop().click()")
+  c.that(b.js("!!document.querySelector('#upd-history-table .c-pop"
+              ":popover-open')"), "more opens the whole message")
+  c.that("Could not resolve" in b.js(
+      "document.querySelector('#upd-history-table .c-pop:popover-open')"
+      ".textContent"), "with all of it")
+  c.no_errors(b, "Settings look")
+  _update_state(box, "idle", now)
+
+# -- Settings, Backup: the backups the box keeps -------------------------
+
+BACKUP_SYSTEMCTL = """#!/bin/sh
+# devbox: f-update's and f-backup's units are not started here; anything
+# else goes to the real systemctl.
+for a in "$@"; do
+  case "$a" in f-update.service|f-backup*) exit 0 ;; esac
+done
+exec /usr/bin/systemctl "$@"
+"""
+
+def _prepare_backup_box(box):
+  """This tree's f-backup in the box with an empty store."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_backup.py"),
+                  f"{box}:/usr/bin/f-backup"], check=True,
+                 capture_output=True)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /opt/devbox/bin && cat > /opt/devbox/bin/"
+                  "systemctl && chmod 755 /opt/devbox/bin/systemctl "
+                  "/usr/bin/f-backup && rm -rf /var/lib/f/backups "
+                  "/etc/f/backup.yaml"],
+                 input=BACKUP_SYSTEMCTL, text=True, check=True,
+                 capture_output=True)
+
+def _stored(box):
+  """What the box's store holds: f-backup's status."""
+  r = subprocess.run(["docker", "exec", box, "f-backup", "status"],
+                     capture_output=True, text=True, timeout=60,
+                     check=False)
+  return json.loads(r.stdout) if r.returncode == 0 else {}
+
+def backups_checks(b, c, url, box, shots):
+  """As the admin: back up now, the list, the schedule form and its
+  refusals, a download, a restore into the candidates, a delete."""
+  _prepare_backup_box(box)
+  b.goto(url + "/settings/backup")
+  c.that(b.js("!!document.querySelector('#backup-stored .c-empty')"),
+         "an empty store says so")
+  b.js("document.querySelector('#backup-now').click()")
+  b.wait("document.querySelectorAll('#backup-table tbody tr').length === 1",
+         "the backup to be listed", seconds=20)
+  st = _stored(box)
+  c.that(len(st.get("backups", [])) == 1 and
+         st["backups"][0]["trigger"] == "manual" and
+         st["backups"][0]["by"], f"Back up now took one, in the admin's "
+         f"name ({st.get('backups')})")
+  _, mode = _box(box, "stat", "-c", "%a %U", "/var/lib/f/backups")
+  c.that(mode.strip() == "700 root", f"the store is root's alone ({mode})")
+  ident = st["backups"][0]["id"]
+  got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+             "{credentials: 'same-origin'}).then(r => r.text().then(t => "
+             "[r.status, r.headers.get('Content-Disposition') || '', t]))")
+  c.that(got[0] == 200 and got[1].endswith(f'-{ident}.f-backup"') and
+         got[2].startswith("# f appliance configuration backup."),
+         f"Download gives the document ({got[0]}, {got[1]})")
+  b.goto(url + "/policy/changes")
+  c.that("backup downloaded" in b.js("document.body.textContent"),
+         "the download is on the change record")
+  # The schedule: a refusal where it is typed, then saved.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('#backup-mode [data-value=\"weekly\"]')"
+       ".click()")
+  c.that(not b.js("document.querySelector('[data-when=\"weekly\"]')"
+                  ".hidden"), "weekly asks for a day")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'5000'; k.dispatchEvent(new Event('input', {bubbles: true}));")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  time.sleep(0.5)
+  c.that(b.js("document.querySelector('#backup-keep-last')"
+              ".getAttribute('aria-invalid')") == "true",
+         "5000 backups is refused where it is typed")
+  c.that(_stored(box)["config"]["schedule"] == "off",
+         "and nothing is sent")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'7'; k.dispatchEvent(new Event('input', {bubbles: true}));"
+       "document.querySelector('#backup-at').value = '04:45';"
+       "document.querySelector('#backup-day').value = 'tue';")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  b.wait("document.querySelector('#backup-schedule-words') && "
+         "document.querySelector('#backup-schedule-words').textContent"
+         ".includes('Tuesday')", "the schedule to be saved", seconds=15)
+  cfg = _stored(box)["config"]
+  c.that((cfg["schedule"], cfg["at"], cfg["day"], cfg["keep_last"]) ==
+         ("weekly", "04:45", "tue", 7), f"the schedule is kept ({cfg})")
+  # A restore from the store: checked, staged into the candidates.
+  b.js("document.querySelector('[data-restore=\"" + ident + "\"]').click()")
+  b.wait("!document.querySelector('#restore-plan').hidden",
+         "the stored backup to be checked", seconds=15)
+  c.that(b.js("!document.querySelector('#restore-stage').disabled"),
+         "it fits this box")
+  b.shot(shots / "backup-restore-plan.png")
+  b.js("document.querySelector('#restore-stage').click()")
+  _dialog(b, c, "Stage this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('#restore-staged').hidden",
+         "the stage to be said", seconds=15)
+  said = b.js("document.querySelector('#restore-staged').textContent")
+  c.that("Nothing was applied" in said, f"staged, nothing applied ({said})")
+  # A delete asks first.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('[data-post$=\"" + ident + "/delete\"]')"
+       ".click()")
+  _dialog(b, c, "Delete this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('[data-backup=\"" + ident + "\"]')",
+         "the backup to go", seconds=15)
+  c.that(not _stored(box)["backups"], "the delete removed it")
+  c.no_errors(b, "Settings, Backup")
+
+def backups_role_checks(c, args, url, box):
+  """An operator takes and downloads and nothing more; a viewer only
+  reads the list. The server refuses what the page does not offer."""
+  _box(box, "f-backup", "take")
+  ident = _stored(box)["backups"][0]["id"]
+  for user, pwfile, role in ((args.policy_user, args.policy_password_file,
+                              "operator"),
+                             (args.viewer_user, args.viewer_password_file,
+                              "viewer")):
+    if not user:
+      continue
+    b = Browser(args.chromium)
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, user, pathlib.Path(pwfile).read_text().strip())
+      b.goto(url + "/settings/backup")
+      offered = b.js("[!!document.querySelector('#backup-now'), "
+                     "!!document.querySelector('[data-restore]'), "
+                     "!!document.querySelector('#backup-schedule'), "
+                     "!!document.querySelector('a[href$=\"/download\"]')]")
+      want = [role == "operator", False, False, role == "operator"]
+      c.that(offered == want, f"{role}: offered {offered}, want {want}")
+      for path, body, code in (
+          ("/settings/backup/schedule", {"mode": "off"}, 403),
+          (f"/settings/backup/stored/{ident}/restore", {}, 403),
+          (f"/settings/backup/stored/{ident}/delete", {}, 403),
+          ("/settings/backup/now", {}, 200 if role == "operator" else 403)):
+        got = _post(b, path, body)
+        c.that(got[0] == code, f"{role}: {path} answers {got[0]}, want "
+               f"{code}")
+      got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+                 "{credentials: 'same-origin'}).then(r => r.status)")
+      _forget(b, f"/settings/backup/stored/{ident}/download")
+      c.that(got == (200 if role == "operator" else 403),
+             f"{role}: a download answers {got}")
+      c.no_errors(b, f"Settings, Backup as {role}")
+    finally:
+      b.close()
+
+def run_backups(c, args, url, password):
+  """`--only backups`: the stored backups as the admin, then the roles."""
+  if not args.box:
+    c.that(False, "--only backups needs --box, the dev box's container")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    backups_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  backups_role_checks(c, args, url, args.box)
+
+# -- Settings, History: the configuration in git -----------------------
+
+def _prepare_history_box(box):
+  """git and ssh in the box (the package recommends them), this tree's
+  f-history, and a history of three commits by three authors."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  r = subprocess.run(["docker", "exec", box, "sh", "-c",
+                      "command -v git >/dev/null && command -v ssh-keygen "
+                      ">/dev/null || (apt-get update -q >/dev/null && "
+                      "DEBIAN_FRONTEND=noninteractive apt-get install -y -q "
+                      "git openssh-client >/dev/null)"],
+                     capture_output=True, text=True, timeout=600,
+                     check=False)
+  if r.returncode != 0:
+    raise AssertionError(f"git could not be installed: {r.stderr[-300:]}")
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_history.py"),
+                  f"{box}:/usr/bin/f-history"], check=True,
+                 capture_output=True)
+  script = """
+set -e
+export PATH=/opt/devbox/bin:$PATH
+chmod 755 /usr/bin/f-history
+rm -rf /var/lib/f/config.git /var/lib/f/history /etc/f/history.yaml
+cp /etc/f/rules.fw /tmp/rules.keep
+f-history record >/dev/null
+printf '# for the history check\n' >> /etc/f/rules.fw
+mkdir -p /var/lib/f/history
+f-history record >/dev/null
+cp /tmp/rules.keep /etc/f/rules.fw
+f-history record >/dev/null
+"""
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c", script],
+                 input="", text=True, check=True, capture_output=True,
+                 timeout=120)
+
+def history_checks(b, c, url, box, shots):
+  """As the admin: the log, a commit's diff, the remote with its key,
+  a restore into the candidates; the page measured as Settings is."""
+  _prepare_history_box(box)
+  b.goto(url + "/settings/history")
+  c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
+              "history\"]')"), "History is under Settings")
+  rows = b.js("document.querySelectorAll('#hist-table tbody tr').length")
+  c.that(rows == 3, f"three commits are listed ({rows})")
+  for theme in ("dark", "light"):
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      _set_pref(b, url, "theme", theme)
+      b.size(w, h)
+      b.goto(url + "/settings/history")
+      bad = b.js(GRID_AUDIT) + b.js(LAYOUT_AUDIT)
+      c.that(not bad, f"history {size} {theme}: the page holds ({bad[:3]})")
+      b.shot(shots / f"settings-history-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  b.goto(url + "/settings/history")
+  b.js("document.querySelector('#hist-table a[href^=\"/settings/history/"
+       "\"]').click()")
+  b.wait("!!document.querySelector('#commit-page')", "the commit's page")
+  c.that(b.js("!!document.querySelector('.c-diff-row[data-kind=\"del\"]')"),
+         "the commit shows its diff")
+  b.shot(shots / "settings-history-commit.png")
+  # The remote: refused where it is not SSH, then the key is shown.
+  b.goto(url + "/settings/history")
+  got = _post(b, "/settings/history/remote",
+              {"url": "https://example.com/c.git", "branch": "gw1"})
+  c.that(got[0] != 200 and "HTTPS remote is not supported" in got[1],
+         f"an HTTPS remote is refused, and says why ({got})")
+  got = _post(b, "/settings/history/remote",
+              {"url": "ssh://git@192.0.2.1:2222/srv/git/c.git",
+               "branch": "gw1"})
+  c.that(got[0] == 200, f"an SSH remote is kept ({got})")
+  b.goto(url + "/settings/history")
+  c.that(b.js("document.querySelector('#hist-key').value")
+         .startswith("ssh-ed25519 "), "the deploy key is shown to copy")
+  # A restore of the oldest commit: staged, nothing applied.
+  # The middle commit: the policy with the line the others have not.
+  oldest = b.js("document.querySelectorAll('#hist-table tbody tr')[1]"
+                ".dataset.commit")
+  b.js("document.querySelector('[data-post=\"/settings/history/" + oldest +
+       "/restore\"]').click()")
+  _dialog(b, c, "Restore this version?", shots / "settings-history-restore")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  time.sleep(2)
+  c.that(b.js("location.pathname") == "/policy/review",
+         "the restore leads to the review of what it staged")
+  c.that("for the history check" not in _box(box, "cat",
+                                             "/etc/f/rules.fw")[1],
+         "and nothing is applied")
+  b.goto(url + "/policy/review")
+  c.that("for the history check" in b.js("document.body.textContent"),
+         "the policy review shows the restored version")
+  _post(b, "/settings/history/remote-clear", {})
+  _post(b, "/policy/discard", {})
+  _post(b, "/network/discard", {})
+  c.no_errors(b, "Settings, History")
+
+def history_role_checks(c, args, url):
+  """A viewer reads the history and is refused the rest."""
+  if not args.viewer_user:
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.viewer_user,
+              pathlib.Path(args.viewer_password_file).read_text().strip())
+    b.goto(url + "/settings/history")
+    c.that(b.js("!!document.querySelector('#hist-table')") and
+           not b.js("!!document.querySelector('[data-post]')"),
+           "a viewer reads the history and is offered nothing")
+    commit = b.js("document.querySelector('#hist-table tbody tr')"
+                  ".dataset.commit")
+    for path in ("/settings/history/push", "/settings/history/remote",
+                 f"/settings/history/{commit}/restore"):
+      got = _post(b, path, {"url": "ssh://git@h/x.git"})
+      c.that(got[0] == 403, f"a viewer: {path} answers {got[0]}")
+    c.no_errors(b, "Settings, History as a viewer")
+  finally:
+    b.close()
+
+def run_history(c, args, url, password):
+  """`--only history`."""
+  if not args.box:
+    c.that(False, "--only history needs --box")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    history_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  history_role_checks(c, args, url)
+
+def run_settings_look(c, args, url, password):
+  """`--only settings-look`: the grids and tables of Settings."""
+  if not args.box:
+    c.that(False, "--only settings-look needs --box")
+    return
+  _prepare_backup_box(args.box)
+  _box(args.box, "f-backup", "take")
+  _box(args.box, "f-backup", "take", "--trigger", "schedule")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    settings_look_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
 
 def run_settings(c, args, url, password):
   """Settings, as the admin account, in a browser of its own."""
@@ -8528,8 +9027,8 @@ def main():
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
-                       "updates, ssh, paste, policydir, as --user, who is "
-                       "an admin")
+                       "updates, ssh, paste, policydir, backups, history, "
+                       "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -8624,6 +9123,12 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
+    if "backups" in only:
+      run_backups(c, args, url, password)
+    if "settings-look" in only:
+      run_settings_look(c, args, url, password)
+    if "history" in only:
+      run_history(c, args, url, password)
     if "numbers" in only:
       run_numbers(c, args, url, password)
     if only & {"paste", "policydir"}:

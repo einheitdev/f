@@ -35,12 +35,16 @@
 #include <CLI/CLI.hpp>
 #include <spdlog/spdlog.h>
 
+#include <ctime>
+
 #include "einheit/cli/audit.h"
 #include "einheit/cli/confd/health.h"
 #include "einheit/cli/confd/runtime.h"
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
+#include "f/confd/backup_verb.h"
 #include "f/confd/console_setup.h"
+#include "f/confd/history_verb.h"
 #include "f/confd/ssh_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
@@ -82,6 +86,9 @@ auto main(int argc, char** argv) -> int {
   bool no_console = false;
   bool no_activate = false;
   std::string update_tool = "/usr/bin/f-update";
+  std::string backup_tool = "/usr/bin/f-backup";
+  std::string history_tool = "/usr/bin/f-history";
+  std::string history_notes = f::confd::kHistoryNotes;
   f::confd::SshVerbDeps ssh_deps;
   std::string sshd_path = "/usr/sbin/sshd";
   std::string ssh_sync_cmd = "systemctl start f-ssh-sync.service";
@@ -135,6 +142,15 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--update-tool", update_tool,
                  "The updater f-confd runs for `update ...` (the box's "
                  "own update; f/confd/update_verb.h)");
+  app.add_option("--backup-tool", backup_tool,
+                 "The tool f-confd runs for `backup ...` (the box's "
+                 "stored backups; f/confd/backup_verb.h)");
+  app.add_option("--history-tool", history_tool,
+                 "The tool f-confd runs for `history ...` (the "
+                 "configuration's history; f/confd/history_verb.h)");
+  app.add_option("--history-notes", history_notes,
+                 "Where a system commit's author and comment are noted "
+                 "for f-history");
   app.add_option("--ssh-keys", ssh_deps.store_path,
                  "The SSH key store (f/ssh/keystore.h)");
   app.add_option("--sshd-conf", opts.sshd_conf,
@@ -324,7 +340,7 @@ auto main(int argc, char** argv) -> int {
   // The box's change rules, read for every apply, so an edit of the
   // file counts at once. The clients make the same judgement first;
   // this is the one that holds whoever the client is.
-  rt_opts.commit_guard = f::confd::SystemCommitGuard(
+  auto guard = f::confd::SystemCommitGuard(
       [change_rules] { return f::sysconfig::LoadChangeRules(change_rules); },
       [path = opts.config_path]() -> std::string {
         std::ifstream in(path, std::ios::binary);
@@ -333,6 +349,12 @@ auto main(int argc, char** argv) -> int {
                                std::istreambuf_iterator<char>());
         return f::sysconfig::BodyDigest(text);
       });
+  // A commit the guard lets through leaves its author and comment for
+  // f-history, which writes the configuration's history commit once
+  // the change is confirmed (f/confd/history_verb.h).
+  rt_opts.commit_guard = f::confd::HistoryNotingGuard(
+      std::move(guard), history_notes,
+      [] { return static_cast<std::int64_t>(std::time(nullptr)); });
 
   // The console's first account and its certificate
   // (f/confd/console_setup.h). Prepared before the socket exists, so
@@ -368,6 +390,16 @@ auto main(int argc, char** argv) -> int {
   // package it would be installing.
   rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
       update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
+  // The stored backups, root's alone: f-backup reads and writes them,
+  // and a reply carries at most one backup document (1 MiB, escaped).
+  // The configuration's history (f-history): read here, pushed by
+  // f-history-push.service, which has the network f-confd has not.
+  rt_opts.verbs[f::confd::kHistoryVerb] = f::confd::HistoryVerb(
+      history_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60),
+                                               4 * 1024 * 1024));
+  rt_opts.verbs[f::confd::kBackupVerb] = f::confd::BackupVerb(
+      backup_tool, f::confd::RealUpdateRunner(std::chrono::seconds(120),
+                                              4 * 1024 * 1024));
 
   rt_opts.verbs[f::confd::kSshKeysVerb] = ssh_verbs.KeysVerb();
   rt_opts.verbs[f::confd::kSshKeyAddVerb] = ssh_verbs.AddVerb();
