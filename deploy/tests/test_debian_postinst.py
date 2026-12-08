@@ -192,7 +192,7 @@ def test_other_actions_do_nothing(tmp_path, action):
 STUB = """#!/bin/sh
 echo "$(basename "$0") $*" >> "$F_STUB_LOG"
 case "$(basename "$0") $*" in
-  "systemctl show -p ReadWritePaths --value fd.service") echo "$F_FD_PATHS";;
+  "systemctl show -p MainPID --value fd.service") echo 4242;;
   "systemctl is-active --quiet fd.service") exit ${F_FD_ACTIVE:-0};;
   "fctl status") echo "{\\"policy_unconfirmed\\": ${F_WINDOW:-false}}";;
 esac
@@ -215,6 +215,13 @@ def _upgrade(tmp_path, **env):
     stub.chmod(0o755)
   log = tmp_path / "ran.log"
   log.write_text("")
+  # fd's mount namespace as /proc/<pid>/mountinfo shows it.
+  mounts = tmp_path / "mountinfo"
+  mounts.write_text(
+      "100 90 0:30 / / ro,relatime - overlay overlay rw\n" +
+      "".join(f"10{i} 100 0:30 {path} {path} rw,relatime - ext4 /dev/x rw\n"
+              for i, path in enumerate(env.pop("F_FD_PATHS", "").split())))
+  env["F_FD_MOUNTINFO"] = str(mounts)
   full = dict(os.environ, DPKG_ROOT=str(root), F_POSTINST_SYSTEMD="1",
               F_SYSTEMCTL=str(bins / "systemctl"),
               F_FCTL=str(bins / "fctl"), F_STUB_LOG=str(log),

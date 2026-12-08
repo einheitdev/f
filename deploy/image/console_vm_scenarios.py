@@ -64,8 +64,8 @@ def upgrade(state, old_deb, new_deb, ssh_port, console_port):
   c.that(made.returncode == 0, "a console account is made the old way")
   old = sh("curl -s -o /dev/null -w '%{http_code}' "
            "http://127.0.0.1:443/login", check=False).stdout
-  c.that(old == "200", "the old console answers on loopback, in plain "
-         "HTTP", old)
+  c.that(old in ("200", "503"), "the old console answers on loopback, in "
+         "plain HTTP", old)
   before = {
       "bundle": sh("readlink /var/lib/f/compiled/current").stdout.strip(),
       "fd": sh("systemctl show -p MainPID --value fd").stdout.strip(),

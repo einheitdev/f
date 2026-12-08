@@ -65,14 +65,25 @@ if [ "$1" = "configure" ]; then
   fctl="${F_FCTL:-fctl}"
   if { [ -z "$root" ] && [ -d /run/systemd/system ]; } ||
      [ -n "${F_POSTINST_SYSTEMD:-}" ]; then
-    # Asked before the reload: what the RUNNING fd was started with.
-    fd_paths=$("$systemctl" show -p ReadWritePaths --value fd.service \
-                 2>/dev/null || true)
     "$systemctl" daemon-reload || true
     "$systemctl" try-restart f-confd.service || true
     if "$systemctl" is-active --quiet fd.service; then
-      case " $fd_paths " in
-        *" /etc/f "*) ;;
+      # What the RUNNING fd may write is read from its own mount
+      # namespace: under ProtectSystem=strict a path it may write is a
+      # mount of its own, read-write. (Not from `systemctl show`: by
+      # now systemd has read the new unit, whoever reloaded it, and
+      # answers for an fd it has not started yet.)
+      fd_pid=$("$systemctl" show -p MainPID --value fd.service \
+                 2>/dev/null || true)
+      mounts="${F_FD_MOUNTINFO:-/proc/${fd_pid:-0}/mountinfo}"
+      if awk '$5 == "/etc/f" && $6 ~ /^rw/ { found = 1 }
+              END { exit found ? 0 : 1 }' "$mounts" 2>/dev/null; then
+        fd_writes=yes
+      else
+        fd_writes=no
+      fi
+      case "$fd_writes" in
+        yes) ;;
         *)
           if "$fctl" status 2>/dev/null |
                grep -Eq '"policy_unconfirmed"[[:space:]]*:[[:space:]]*true'
