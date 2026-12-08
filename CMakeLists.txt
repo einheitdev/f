@@ -713,6 +713,10 @@ install(TARGETS f-terminal
 )
 install(PROGRAMS deploy/f_install.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
+install(PROGRAMS deploy/f_fd_retry.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-fd-retry
+  COMPONENT f
+)
 install(PROGRAMS deploy/f_datapath_tune.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
   COMPONENT f)
@@ -814,6 +818,7 @@ install(FILES
   deploy/systemd/f-chrony.service
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
+  deploy/systemd/f-fd-retry.service
   deploy/systemd/f-update.service
   deploy/systemd/f-ssh-sync.service
   deploy/systemd/f-ssh-sync.path

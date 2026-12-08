@@ -465,6 +465,19 @@ components:
       generated config exists, so it is safe to install unconditionally
       and enable only when the model binds a service.
 
+  - id: unit-f-fd-retry
+    group: units
+    kind: file
+    source: deploy/systemd/f-fd-retry.service
+    dest: /usr/lib/systemd/system/f-fd-retry.service
+    mode: "0644"
+    requirement: required
+    needed_by: fd.service
+    why: >-
+      fd.service's OnFailure=: starts fd again, backing off from 10 s to
+      60 s, after systemd gave up on it. Without it a third crash of fd
+      in five minutes left the box not routing until somebody came.
+
   - id: unit-f-datapath-tune
     group: units
     kind: file
@@ -546,6 +559,18 @@ components:
       of /etc/f, a health check and a confirm window, and the way back
       to the version the box had. f-confd runs it for the CLI and the
       console.
+
+  - id: f-fd-retry
+    group: data
+    kind: file
+    source: deploy/f_fd_retry.py
+    dest: "{prefix}/bin/f-fd-retry"
+    mode: "0755"
+    requirement: required
+    needed_by: f-fd-retry.service
+    why: >-
+      What f-fd-retry.service runs: the backoff, and the start of fd
+      that nothing waits on.
 
   - id: f-datapath-tune
     group: data

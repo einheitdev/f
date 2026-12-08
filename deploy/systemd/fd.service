@@ -24,6 +24,14 @@ ConditionPathIsMountPoint=/sys/fs/bpf
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
+# ...and on a running box that limit must not be the end of the
+# firewall. Until 2026-12 it was: a third crash in five minutes left fd
+# `failed` for good. f-fd-retry.service clears the failure and starts
+# fd again, 10 s after the first time systemd gives up and backing off
+# to 60 s, with --no-block so nothing waits on it
+# (docs/architecture.md, rule 5).
+OnFailure=f-fd-retry.service
+
 [Service]
 # Readiness is signalled by fd itself once XDP is attached, so
 # systemd holds network.target until the datapath is actually armed

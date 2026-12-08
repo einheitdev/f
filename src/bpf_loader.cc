@@ -171,6 +171,51 @@ auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp {
   return inc;
 }
 
+auto AttachedXdpPin(std::string_view pin_root, int ifindex) -> std::string {
+  return std::format("{}/attached/xdp-{}", pin_root, ifindex);
+}
+
+auto RecordAttachedXdp(std::string_view pin_root, int ifindex, int prog_fd)
+    -> void {
+  if (pin_root.empty() || prog_fd < 0) return;
+  const auto path = AttachedXdpPin(pin_root, ifindex);
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(path).parent_path(), ec);
+  ::unlink(path.c_str());
+  if (bpf_obj_pin(prog_fd, path.c_str()) != 0) {
+    spdlog::warn("could not pin the program attached to ifindex {} at {} "
+                 "({}): an fd that dies will not be able to adopt it",
+                 ifindex, path, std::strerror(errno));
+  }
+}
+
+auto ForgetAttachedXdp(std::string_view pin_root, int ifindex) -> void {
+  if (pin_root.empty()) return;
+  ::unlink(AttachedXdpPin(pin_root, ifindex).c_str());
+}
+
+auto QueryIncumbentXdp(int ifindex, std::string_view pin_root)
+    -> IncumbentXdp {
+  IncumbentXdp inc = QueryIncumbentXdp(ifindex);
+  if (inc.id == 0 || !inc.name.empty() || pin_root.empty()) return inc;
+  // Not readable by id. Is it the one fd pinned when it attached it?
+  // The pin is fd's own file, so opening it needs no capability beyond
+  // the ones fd has; the id says whether the program on the port is
+  // still that one.
+  const auto path = AttachedXdpPin(pin_root, ifindex);
+  int fd = bpf_obj_get(path.c_str());
+  if (fd < 0) return inc;
+  struct bpf_prog_info info = {};
+  __u32 len = sizeof(info);
+  if (bpf_prog_get_info_by_fd(fd, &info, &len) == 0 && info.id == inc.id) {
+    inc.name = info.name;
+    inc.pinned_by_fd = true;
+  }
+  close(fd);
+  return inc;
+}
+
 auto DetachXdp(int ifindex)
     -> std::expected<void, Error<BpfError>> {
   int err = bpf_xdp_detach(ifindex, 0, nullptr);
@@ -2456,6 +2501,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   const bool manifest_states_masq = ManifestStatesMasquerade(bundle_dir);
 
   ZoneBundleHandles handles;
+  handles.pin_root = pin_root_str;
   handles.ct_marks = manifest.value("ct_marks", 0) >= 1;
   // The policy text this bundle was compiled from, taken from the
   // manifest already parsed above rather than looked up later. It is
@@ -2487,9 +2533,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
       -> std::unexpected<Error<BpfError>> {
     for (const auto& [idx, old_fd] : flipped) {
       ReplaceXdp(idx, old_fd, -1);
+      RecordAttachedXdp(pin_root_str, idx, old_fd);
     }
     for (int idx : fresh_attached) {
       bpf_xdp_detach(idx, 0, nullptr);
+      ForgetAttachedXdp(pin_root_str, idx);
     }
     CloseZoneBundle(handles);
     return MakeError(code, std::move(message));
@@ -2877,7 +2925,12 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         // replace it, which is the restart working. Anyone else's:
         // refuse and name it. Without this check a cold start on a
         // Kubernetes node silently evicted the CNI's program.
-        const IncumbentXdp inc = QueryIncumbentXdp(ifindex);
+        const IncumbentXdp inc = QueryIncumbentXdp(ifindex, pin_root_str);
+        if (inc.pinned_by_fd) {
+          spdlog::info("zone '{}' ifindex {}: adopting program id {} that "
+                       "the previous fd attached and pinned",
+                       zone, ifindex, inc.id);
+        }
         if (inc.id != 0 && !IsFwlXdpProgramName(inc.name)) {
           char ifname[IF_NAMESIZE] = {};
           if_indextoname(static_cast<unsigned>(ifindex), ifname);
@@ -2907,6 +2960,8 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         }
         fresh_attached.push_back(ifindex);
       }
+      // Pinned as what fd attached here, for the fd after this one.
+      RecordAttachedXdp(pin_root_str, ifindex, zh.prog_fd);
       zh.ifindexes.push_back(ifindex);
     }
     if (zh.ifindexes.empty()) {
@@ -3145,6 +3200,8 @@ auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {
       if (err) {
         spdlog::warn("detach zone '{}' from ifindex {} failed: {}",
                      prog.zone, ifindex, std::strerror(-err));
+      } else {
+        ForgetAttachedXdp(handles.pin_root, ifindex);
       }
     }
   }
