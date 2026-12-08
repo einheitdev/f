@@ -1,0 +1,6 @@
+{# A service that is down, named as that service, above the numbers
+   that show the firewall is still filtering: fd depends on none of
+   them (docs/architecture.md). Empty when every service is healthy. #}
+{% if exists("service_faults") %}{% for line in service_faults %}
+<div class="c-banner c-banner-box" data-state="bad" role="status">Service down: {{ line }}. The firewall does not depend on it and keeps filtering.</div>
+{% endfor %}{% endif %}

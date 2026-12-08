@@ -51,6 +51,21 @@ Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s
 
+# A crash loop backs off instead of churning the box: 2s, then longer,
+# up to a minute between tries. It never gives up, because this process
+# holds the anti-lockout revert timer, so there is no StartLimit here.
+RestartSteps=5
+RestartMaxDelaySec=60s
+
+# Resource isolation (docs/architecture.md). Below fd and above the
+# services it manages: it holds the revert timer, so it is among the
+# last things an OOM picks. Bounded, because the service checkers it
+# runs (dnsmasq --test, chronyd -p, rsyslogd -N1) run in its cgroup.
+OOMScoreAdjust=-500
+MemoryMax=256M
+TasksMax=128
+CPUWeight=100
+
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=f-confd

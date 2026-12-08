@@ -1,0 +1,93 @@
+# Architecture: the datapath and the services around it
+
+An f appliance runs one thing that matters to every packet and several things that matter to some people some of the time. `fd` loads the policy into the kernel and keeps it there. Around it, `f-confd` applies `system.yaml`: interfaces and addresses through systemd-networkd, DHCP and DNS through dnsmasq, time through chrony, log forwarding through rsyslog, and more services to come (SSH, a metrics exporter, backups, perhaps a VPN or a reverse proxy). The console and the CLI are clients of both.
+
+This page is the rule for how those parts are allowed to depend on each other, and why. Every new service follows it.
+
+## Why: the pfSense failure
+
+pfSense keeps one configuration document, and a filter reload that also regenerates the configuration of every installed package. A broken HAProxy configuration (the classic) can therefore stop the rules from loading, block a change that has nothing to do with HAProxy, or take the box down. The firewall is held hostage by its least reliable add-on.
+
+f must make that structurally impossible: a service that is broken, missing, crash-looping or starved can cost the users of that service, and nothing else.
+
+## The rules
+
+### 1. The datapath never depends on a service
+
+`fd` starts, loads the last good policy and filters with no `f-confd`, no network service and no console running.
+
+- `fd.service` is ordered after `network-pre.target`, `sys-fs-bpf.mount` and `systemd-networkd.service`, and before `network.target`. It names no f unit in `After=`, `Wants=`, `Requires=` or `BindsTo=`.
+- A policy apply (`reload firewall`, `commit`, the console's policy pages) goes to `fd` over `/run/f/control.sock` and never waits on, calls, or is refused because of a system service. `fd` does not know `f-confd` exists.
+- A system apply never reloads or restarts `fd`. `f-confd` writes networkd units, service fragments and sysctl drop-ins; the running `net.ipv4.ip_forward` is `fd`'s alone (see `src/confd/system_backend.cc`, the sysctl comment in `SystemBackend::Install`).
+- Packets do not run in any process. XDP and tc programs run in the kernel's softirq context, outside every cgroup, so a service that spins, leaks or forks cannot slow the datapath by being busy. What it can starve is `fd`'s control loop (the watchdog, the conntrack and NAT collectors), which rule 4 protects.
+
+### 2. Each service is an island
+
+A service is a module of one shape, declared in [`include/f/sysconfig/service_module.h`](../include/f/sysconfig/service_module.h):
+
+| part | what it is | dnsmasq | chrony | rsyslog |
+|---|---|---|---|---|
+| section | the part of `system.yaml` it reads | `services.dhcp`, `services.dns`, `dns_hosts` | `services.ntp` | `logging.remote` |
+| generator | `render`: the document to one artifact | `PlanDnsmasq` | `PlanChrony` | `PlanRsyslog` |
+| validator | `check`: the service's own checker, over the candidate artifact, before anything is replaced | `dnsmasq --test` | `chronyd -p` | `rsyslogd -N1` |
+| unit | its own systemd unit, never shared with another service | `f-dnsmasq.service` | `f-chrony.service` | `rsyslog.service` (the distribution's; f adds a fragment and never stops it) |
+| health | the unit's state read back from systemd (`ClassifyState`), and for a server where the kernel shows it listening | `show services` | `show services` | `show services` |
+| revert | the prior document applied again by the same path | | | |
+| feature switch | [`reference/features.md`](reference/features.md), by unit | `dhcp`, `dns` | `ntp` | |
+
+A service's failure is reported against that service: by its unit name in `show services`, as a `SERVICE DOWN` line in `show status`, and as a banner on the console's overview that says the firewall does not depend on it.
+
+### 3. A change is judged by what it touches
+
+`PlanModuleChanges` decides, once per apply, which modules a change touches: those whose section renders differently between the running document and the new one, whose generated file is missing or out of date, or every one on `apply system force`.
+
+- Only touched services are validated, written, restarted and judged. An untouched service's file is not rewritten, its checker is not run, and its unit is not started, restarted or stopped.
+- An untouched service's state is reported and never used to refuse. A dnsmasq that was already failing does not block an interface address or a route; a box without the `dnsmasq` binary can still change a route; a hand edit of one service's file does not refuse a change to another.
+- A change that fixes a broken service is applicable. The change touches that service, so its unit is cleared (`systemctl reset-failed`, which a unit systemd gave up on needs before it will start again), started, and judged on the result. A hand edit that the service's own checker refuses is replaced by the change that repairs it rather than refused as drift.
+- Atomic for what was submitted together. If anything fails after the first byte is written (a touched service will not run on its new configuration, `networkctl reload` fails, a hostname will not set) the prior document is installed again by the same path: the networkd units, the service files and `system.yaml` are what they were, the touched services are restarted on their old files, and the refusal says `the change was NOT applied ... taken back whole and the configuration that was running still is`. Only if that way back itself fails is the change reported as `written but NOT live`.
+- A service's own checker refusing its new file refuses the change before anything is written.
+- `apply system force` is the repair: every service is touched, its file written again from the document and its unit brought to the state the document asks for. A running service whose file did not change is not restarted.
+
+Before this (until December 2026), every apply re-rendered and re-checked every service and judged every unit the document implied. The case that showed it: `set dhcp ...` on a test box was refused with `configuration written but NOT live: f-dnsmasq.service: systemd did not answer`, and so would have been a static route.
+
+### 4. Resource isolation
+
+`fd` gets priority and protection; every other unit gets a fence. All of it is in the unit files under [`deploy/systemd/`](../deploy/systemd/).
+
+| unit | OOMScoreAdjust | memory | tasks | CPUWeight | restart |
+|---|---|---|---|---|---|
+| `fd` | -900 | `MemoryMin=64M`, `MemoryLow=256M`, no cap | | 1000 (and `IOWeight=1000`) | on-failure, 2s, three tries in five minutes, then `failed` |
+| `f-confd` | -500 | `MemoryMax=256M` | 128 | 100 | on-failure, 2s backing off to 60s, never gives up (it holds the revert timer) |
+| `f-dnsmasq` | 300 | `MemoryMax=256M` | 64 | 50 | on-failure, 5s backing off to 60s, five tries in five minutes |
+| `f-chrony` | 300 | `MemoryMax=128M` | 16 | 50 | the same |
+| `rsyslog` (drop-in `50-f-limits.conf`) | 300 | `MemoryMax=256M` | 64 | 50 | the distribution's, five tries in five minutes |
+| `einheit-f-ui` (the console) | 500 | `MemoryMax=512M` | 256 | 50 | on-failure, 3s backing off to 30s, ten tries in five minutes |
+
+`fd` has no `MemoryMax` on purpose: its cgroup is charged for its BPF maps, and a cap would turn a large conntrack table into a refused map allocation. Protection (`MemoryMin`, `MemoryLow`) is the right direction. `OOMScoreAdjust` is not -1000, so a leaking `fd` stays killable as the very last resort; what the box does then is rule 5.
+
+### 5. Boot, and what the box does when fd cannot run
+
+- `fd` is `Type=notify` and tells systemd it is ready once a policy is in the packet path, so `network.target` is held until the box filters. Every service is ordered `After=fd.service` (and `f-dnsmasq`, `f-chrony` after `network-online.target`), so no DHCP server answers a LAN before the filter is on its port.
+- No service `Requires=` or `BindsTo=` `fd`, and `fd` requires none of them: a service that fails at boot never delays or prevents `fd`, and `fd` failing does not stop the services (the console then says the daemon is disconnected).
+- The longest a service can wait for `fd` at boot is `fd`'s `TimeoutStartSec=90`.
+- `fd` loads `current`, and with `bundle.on_load_failure: fallback` (the default in `fd.yaml`) the previous good bundle when `current` will not load.
+- **Fail closed.** If no policy can be loaded, `fd` exits with `net.ipv4.ip_forward` lowered (it lowers it on the way in and the way out, and `ExecStopPost=fd close-forwarding` lowers it again after a crash or a kill). After three failures in five minutes systemd leaves it `failed` and releases `network.target`: the box comes up reachable for management (SSH, the console on the LAN) and does not route. The sysctl drop-in f-confd writes keeps the boot-time floor at `ip_forward = 0`, so nothing routes before `fd` raises it.
+- **fd stops or crashes while services run.** The services keep running; none is ordered to stop with it. On a clean stop with `on_stop: detach` (the appliance's default in `fd.yaml`) the programs come off the ports and forwarding is lowered: the box forwards nothing until `fd` is back. On a crash or a kill the programs stay attached, `ExecStopPost` lowers forwarding, and systemd starts `fd` again after `RestartSec=2s`; the new `fd` attaches its policy and raises forwarding. Both windows are measured in the chaos walk below.
+
+### 6. Future services
+
+HAProxy, WireGuard, an exporter, sshd: each plugs in as one more `ServiceModule` in `StandardModules` and nothing else.
+
+1. A declared section of `system.yaml`, parsed and validated with the rest of the document.
+2. A generator that reads only that section and writes one artifact.
+3. A validator: the daemon's own check over the candidate artifact (`haproxy -c -f`, `sshd -t -f`, `wg-quick strip`).
+4. Its own unit, with the fence of rule 4 and a `StartLimit` so a crash loop gives up instead of churning.
+5. A health check: the unit's state through `ClassifyState`, and for a server where the kernel shows it listening.
+6. A feature switch.
+7. Ports admitted only through the policy pipeline: the operator's policy allows the port, reviewed and applied like any other rule. A module has no hook into `fd`, the policy compiler or another module.
+
+The apply path names no service. A module that needs something the shape does not have (sshd's account sync) does it in its own activation step and reports against its own unit; it never fails a change it is not part of.
+
+## The proof
+
+The rules are held by unit tests ([`tests/test_sysconfig_service_module.cc`](../tests/test_sysconfig_service_module.cc), [`tests/test_confd_isolation.cc`](../tests/test_confd_isolation.cc), the `ReconcileServices` and `ReconcileSharedUnit` cases in [`tests/test_sysconfig_service_units.cc`](../tests/test_sysconfig_service_units.cc)) and by a chaos walk with traffic flowing through the box ([`tests/cli/chaosbox.py`](../tests/cli/chaosbox.py) in a container, `deploy/image/console_vm_scenarios.py chaos` on a KVM guest from the real package under real systemd).

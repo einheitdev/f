@@ -101,6 +101,31 @@ RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes
 
 LimitMEMLOCK=infinity
+
+# Resource isolation (docs/architecture.md, "System services are
+# islands"). fd is the one process on the box that the rest exists to
+# serve, so the kernel reaches for anything else first.
+#
+# OOMScoreAdjust: an OOM on a small box kills a service, never the
+# datapath's daemon. Not -1000: a daemon that leaks must still be
+# killable as the very last resort, and fd's ExecStopPost and the
+# attached programs (on_stop) decide what the box does then.
+#
+# MemoryLow/MemoryMin, not MemoryMax: fd's cgroup is charged for its
+# BPF maps, and a cap here would turn a large conntrack table into a
+# refused map allocation. Protection is the right direction: memory
+# under these lines is reclaimed from fd only after every unprotected
+# cgroup has given up its own.
+#
+# CPUWeight and IOWeight cover fd's control loop (the watchdog, the
+# conntrack and NAT collectors, autoreload). Packets do not run here:
+# XDP and tc run in the kernel's softirq context, outside every cgroup,
+# which is why no service can slow the datapath by being busy.
+OOMScoreAdjust=-900
+MemoryMin=64M
+MemoryLow=256M
+CPUWeight=1000
+IOWeight=1000
 # A hung fd is invisible without this. The datapath keeps filtering
 # through a deadlock, so the only symptoms are silent: conntrack and
 # NAT stop being collected, autoreload stops reloading, and a pending

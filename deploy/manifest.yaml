@@ -388,6 +388,21 @@ components:
       Time, on the same terms as f-dnsmasq: installed always, enabled
       only when a zone binds ntp.
 
+  - id: unit-rsyslog-limits
+    group: units
+    kind: file
+    source: deploy/systemd/rsyslog.service.d/50-f-limits.conf
+    dest: /usr/lib/systemd/system/rsyslog.service.d/50-f-limits.conf
+    mode: "0644"
+    requirement: required
+    needed_by: rsyslog.service
+    why: >-
+      Bounds the distribution's rsyslog on an f box (memory, tasks, CPU
+      weight, OOM order, a start limit), so a log collector that stops
+      answering cannot grow rsyslog's queue into the memory fd needs.
+      f only adds a forwarding fragment to rsyslog; the drop-in is
+      harmless where rsyslog is not installed.
+
   # -- Data and tooling that ships with them --------------------------
 
   - id: manifest

@@ -42,6 +42,16 @@ ExecStart=/usr/sbin/chronyd -d -f /etc/chrony/f-generated.conf
 
 Restart=on-failure
 RestartSec=5s
+# Backing off between tries, as f-dnsmasq does.
+RestartSteps=4
+RestartMaxDelaySec=60s
+
+# Resource isolation (docs/architecture.md, "System services are
+# islands"): chronyd is small and single-threaded; these are its fence.
+OOMScoreAdjust=300
+MemoryMax=128M
+TasksMax=16
+CPUWeight=50
 
 # CAP_SYS_TIME is the whole point; the rest are for binding the
 # server port and for hardware timestamping.

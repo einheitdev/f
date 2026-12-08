@@ -751,6 +751,13 @@ install(FILES
   COMPONENT f
 )
 
+# rsyslog's fence on an f box (docs/architecture.md): a drop-in for the
+# distribution's own unit, which f adds a forwarding fragment to.
+install(FILES deploy/systemd/rsyslog.service.d/50-f-limits.conf
+  DESTINATION ${F_UNIT_DIR}/rsyslog.service.d
+  COMPONENT f
+)
+
 # The f-control group, for a box no postinst ran on (an image): read by
 # systemd-sysusers at boot, from <prefix>/lib/sysusers.d.
 install(FILES deploy/sysusers/f.conf

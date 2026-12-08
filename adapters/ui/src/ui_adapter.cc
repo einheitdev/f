@@ -105,6 +105,7 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/observe.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/service_status.h"
 #include "f/types.h"
 #include "f/version.h"
 
@@ -921,6 +922,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/overview/part")
     ([eng, this](const crow::request& req) {
       const auto part = Param(req, "part");
+      // The services' state is asked of systemd, not of fd, so it is a
+      // part of its own, polled less often than the counters.
+      if (part == "services") {
+        return Fragment(*eng, req, "fw/overview_services",
+                        json{{"service_faults", ServiceFaults()}});
+      }
       const char* fragment = part == "cells"    ? "fw/overview_cells"
                              : part == "byrule" ? "fw/overview_byrule"
                                                 : "fw/overview_bottom";
@@ -4447,7 +4454,25 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     json rows = json::array();
     for (const auto& e : changes_.Log(8)) rows.push_back(LogRow(e));
     data["changes"] = std::move(rows);
+    if (Param(req, "part").empty()) data["service_faults"] = ServiceFaults();
     return data;
+  }
+
+  /// Every service and f unit that is not healthy, one line each
+  /// (`f::sysconfig::ServiceFaults`, the same lines `show status`
+  /// prints). A failing service is reported against that service: the
+  /// datapath depends on none of them (docs/architecture.md).
+  auto ServiceFaults() -> json {
+    std::vector<::f::sysconfig::ServiceStatus> units;
+    if (auto cfg = ::f::sysconfig::ParseSystemConfigString(
+            system_.LiveText());
+        cfg) {
+      units = ::f::sysconfig::QueryServices(*cfg);
+    }
+    for (auto& u : ::f::sysconfig::QueryApplianceUnits()) {
+      units.push_back(std::move(u));
+    }
+    return ::f::sysconfig::ServiceFaults(units);
   }
 
   /// Publish one live fragment, and say so when it does not go out.

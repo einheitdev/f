@@ -2548,6 +2548,18 @@ class FLocalTransport final
       pending.push_back(std::move(p));
     }
     body["pending_changes"] = pending;
+    // Every service and f unit that is not healthy, one line each and
+    // against its own name. The datapath does not depend on any of
+    // them (docs/architecture.md), and these lines are how a failing
+    // service is seen without being mistaken for a failing firewall.
+    {
+      std::vector<sc::ServiceStatus> units;
+      if (auto cfg = sc::ParseSystemConfigFile(SystemConfigPath()); cfg) {
+        units = sc::QueryServices(*cfg);
+      }
+      for (auto& u : sc::QueryApplianceUnits()) units.push_back(std::move(u));
+      body["service_faults"] = sc::ServiceFaults(units);
+    }
     AddFeaturesNote(&body);
     AddLanClashNote(&body);
     if (candidate_.active) {
@@ -7692,10 +7704,8 @@ class FLocalTransport final
           {"unit", s.unit},
           {"state", sc::ServiceStateName(s.state)},
           {"expected", s.expected},
-          {"healthy", (s.state == sc::ServiceState::kRunning ||
-                       s.state == sc::ServiceState::kNotConfigured ||
-                       s.state == sc::ServiceState::kActivating) &&
-                          !s.Mismatched()},
+          {"healthy", s.Healthy()},
+          {"serves_clients", s.serves_clients},
           {"zones", s.zones},
           // Intent and observation are two keys, never one. A single
           // "interfaces" key is what let this view print identical
@@ -7715,10 +7725,23 @@ class FLocalTransport final
           {"detail", s.detail.empty() ? s.observed.detail : s.detail},
       });
     }
+    // f's own units, beside the services and apart from them: a
+    // service that fails is reported against that service, and these
+    // rows say what the datapath and the configuration daemon are
+    // doing meanwhile.
+    json appliance = json::array();
+    for (const auto& s : sc::QueryApplianceUnits()) {
+      appliance.push_back({{"name", s.name},
+                           {"unit", s.unit},
+                           {"state", sc::ServiceStateName(s.state)},
+                           {"healthy", s.Healthy()},
+                           {"detail", s.detail}});
+    }
     auto plan = sc::PlanDnsmasq(cfg);
     auto drift = sc::CheckDnsmasqDrift(cfg, cfg_.dnsmasq_conf);
     return MakeOk(req.id, {
         {"services", services},
+        {"appliance", appliance},
         {"dhcp_dns", [&] {
            // Only the zones that override it. The default -- point
            // clients at this box -- is the common case and saying so
