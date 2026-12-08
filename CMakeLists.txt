@@ -231,6 +231,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/sysctl.cc
   src/sysconfig/storage.cc
   src/sysconfig/validate.cc
+  src/sysconfig/yaml_shape.cc
 )
 
 target_include_directories(libf-sysconfig PUBLIC
