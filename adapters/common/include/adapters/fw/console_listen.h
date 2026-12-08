@@ -37,6 +37,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -82,6 +83,33 @@ auto ChooseListen(
 /// link-local ones.
 auto KernelAddressesOf(const std::string& interface)
     -> std::vector<std::string>;
+
+/// The kernel's IPv4 networks of an interface, as `address/prefix`.
+auto KernelNetworksOf(const std::string& interface)
+    -> std::vector<std::string>;
+
+/// The uplink and an inside port on one network.
+struct LanClash {
+  std::string uplink_interface;
+  std::string uplink_network;
+  std::string lan_interface;
+  std::string lan_network;
+  /// What is wrong and what to do, for a person at the box.
+  auto Sentence() const -> std::string;
+};
+
+/// Whether an uplink port of the policy (a zone others `redirect to`)
+/// and a port of another zone hold addresses in the same IPv4
+/// network: the factory LAN is 192.168.0.1/24, and so is half the
+/// world's home routers, so an uplink lease can land in it. The box
+/// then has two connected routes for one network, and neither the LAN
+/// nor the way out works reliably. Nothing is changed for it; this
+/// only finds it, so that it can be said.
+/// @param networks_of An interface's networks as `address/prefix`.
+auto FindLanClash(
+    std::string_view policy,
+    const std::function<std::vector<std::string>(const std::string&)>&
+        networks_of) -> std::optional<LanClash>;
 
 }  // namespace einheit::adapters::fw
 

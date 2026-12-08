@@ -121,8 +121,22 @@ users:
       - {public_key}
 """
 
-def qemu_argv(state, ssh_port, console_port):
-  """The QEMU command line: KVM, two user-mode NICs, no display."""
+def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net=""):
+  """The QEMU command line: KVM, two NICs, no display.
+
+  The first NIC is always QEMU's user-mode network (`wan_net` names
+  another network than its default for it). The second is user-mode
+  too, or with `lan_socket` (`listen=127.0.0.1:PORT` in one guest,
+  `connect=127.0.0.1:PORT` in the other) a wire between two guests:
+  a TCP connection between two QEMU processes over this machine's
+  loopback, and nothing this machine's network stack routes.
+  """
+  wan = f"user,id=wan,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
+  if wan_net:
+    wan += f",net={wan_net}"
+  lan = (f"socket,id=lan,{lan_socket}" if lan_socket else
+         f"user,id=lan,restrict=on,net={LAN_NET},"
+         f"hostfwd=tcp:127.0.0.1:{console_port}-{LAN_ADDRESS}:443")
   return [
       "qemu-system-x86_64", "-name", "f-console-vm",
       "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
@@ -133,14 +147,13 @@ def qemu_argv(state, ssh_port, console_port):
       "-drive", f"file={state / 'seed.iso'},if=virtio,format=raw,readonly=on",
       # The uplink: QEMU's own NAT, and SSH from this machine's
       # loopback.
-      "-netdev", f"user,id=wan,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+      "-netdev", wan,
       "-device", f"virtio-net-pci,netdev=wan,mac={WAN_MAC}",
       # The LAN: a network with nothing on it but QEMU's DHCP server
       # and, from this machine's loopback, the console's port. What
       # arrives there arrives on the guest's LAN port, as a browser on
       # the LAN would.
-      "-netdev", f"user,id=lan,restrict=on,net={LAN_NET},"
-                 f"hostfwd=tcp:127.0.0.1:{console_port}-{LAN_ADDRESS}:443",
+      "-netdev", lan,
       "-device", f"virtio-net-pci,netdev=lan,mac={LAN_MAC}",
   ]
 
@@ -227,9 +240,10 @@ def down(state):
   for name in ("disk.qcow2", "seed.iso", "known_hosts"):
     (state / name).unlink(missing_ok=True)
 
-def up(state, deb, ssh_port, console_port):
-  """Boot a new guest, install the package, provision the box."""
-  image = state / IMAGE
+def boot(state, ssh_port, console_port, image=None, **network):
+  """Boot a new guest from the cloud image and wait for its SSH.
+  `network` is `qemu_argv`'s `lan_socket` and `wan_net`."""
+  image = image or state / IMAGE
   if not image.exists():
     sys.exit(f"no image at {image}: run `console_vm.py fetch` first")
   if not os.access("/dev/kvm", os.R_OK | os.W_OK):
@@ -252,7 +266,7 @@ def up(state, deb, ssh_port, console_port):
        "-b", image, state / "disk.qcow2", "12G"])
   with open(state / "qemu.log", "ab") as log:
     subprocess.Popen(  # pylint: disable=consider-using-with
-        scope_argv(qemu_argv(state, ssh_port, console_port)),
+        scope_argv(qemu_argv(state, ssh_port, console_port, **network)),
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True)
   (state / "ports").write_text(f"{ssh_port} {console_port}\n")
@@ -266,15 +280,27 @@ def up(state, deb, ssh_port, console_port):
   print("guest is up: " + guest(
       state, ssh_port, "systemctl --version | head -1; uname -r; "
       "systemd-detect-virt").stdout.replace("\n", "; "))
-  run(["scp", "-i", key, "-P", ssh_port, "-o", "StrictHostKeyChecking=no",
+
+
+def install(state, ssh_port, deb, name="f-firewall.deb"):
+  """Copy a .deb into the guest and install it with apt; what apt and
+  the package's scripts said."""
+  run(["scp", "-i", state / "id_ed25519", "-P", ssh_port,
+       "-o", "StrictHostKeyChecking=no",
        "-o", f"UserKnownHostsFile={state / 'known_hosts'}",
        "-o", "IdentityAgent=none", "-o", "LogLevel=ERROR",
-       deb, "root@127.0.0.1:/root/f-firewall.deb"])
+       deb, f"root@127.0.0.1:/root/{name}"])
   installed = guest(
       state, ssh_port,
       "export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null "
-      "&& apt-get install -y -q /root/f-firewall.deb 2>&1 | tail -3")
-  print(installed.stdout.strip())
+      f"; apt-get install -y -q --allow-downgrades /root/{name} 2>&1")
+  return installed.stdout
+
+
+def up(state, deb, ssh_port, console_port):
+  """Boot a new guest, install the package, provision the box."""
+  boot(state, ssh_port, console_port)
+  print("\n".join(install(state, ssh_port, deb).strip().splitlines()[-3:]))
   wan, lan = port_names(guest(state, ssh_port, "ip -br link").stdout)
   print(f"the guest's ports: uplink {wan}, LAN {lan}")
   provisioned = guest(

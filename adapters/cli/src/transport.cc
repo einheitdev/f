@@ -2,6 +2,7 @@
 /// @brief Local transport: BPF map reads + raw ZMQ to fd.
 
 #include "adapters/fw/transport.h"
+#include "adapters/fw/console_listen.h"
 
 #include "adapters/fw/dhcp_view.h"
 #include "adapters/fw/feature_gate.h"
@@ -2338,6 +2339,16 @@ class FLocalTransport final
     (*body)["features_ok"] = features.Ok();
   }
 
+  /// When the uplink's address and an inside port's are in one
+  /// network (the factory LAN is 192.168.0.1/24, and so is many an
+  /// upstream router): what is wrong and what to do, for `show status`
+  /// and the local console. Nothing is changed for it.
+  auto AddLanClashNote(json* body) const -> void {
+    const auto clash =
+        fw::FindLanClash(ReadFile(cfg_.fw_source), fw::KernelNetworksOf);
+    if (clash) (*body)["lan_clash"] = clash->Sentence();
+  }
+
   /// The box's change rules, read now (f/sysconfig/change_rules.h).
   auto Rules() -> sc::ChangeRulesDoc {
     return sc::LoadChangeRules(cfg_.change_rules);
@@ -2533,6 +2544,7 @@ class FLocalTransport final
     }
     body["pending_changes"] = pending;
     AddFeaturesNote(&body);
+    AddLanClashNote(&body);
     if (candidate_.active) {
       body["session"] = {
           {"policy_dirty", PolicyDirty()},
@@ -6345,6 +6357,16 @@ class FLocalTransport final
       return line;
     };
     json j = {{"code_file", cfg_.ui_setup_code_path}};
+    // Where a browser finds the console: the address it binds, by the
+    // rule it binds by (adapters/fw/console_listen.h).
+    const auto listen = fw::ChooseListen(
+        ReadFile(cfg_.fw_source), 443,
+        Features().Enabled(sc::Feature::kConsoleLan),
+        fw::KernelAddressesOf);
+    j["url"] = listen.zone.empty()
+                   ? std::string("loopback only: ssh -L 8443:127.0.0.1:443")
+                   : std::format("https://{}/", listen.address);
+    AddLanClashNote(&j);
     const auto dir = std::filesystem::path(cfg_.ui_tls_dir);
     j["fingerprint"] =
         first_line((dir / "console.fingerprint").string()).value_or("");
