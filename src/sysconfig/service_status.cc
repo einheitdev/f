@@ -1,6 +1,7 @@
 /// @file service_status.cc
 /// @brief Query the backing services' health.
 
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/service_status.h"
 
 #include <sys/wait.h>
@@ -19,20 +20,6 @@
 namespace f::sysconfig {
 namespace {
 
-auto RunCapture(const std::string& cmd)
-    -> std::pair<int, std::string> {
-  std::string out;
-  FILE* p = popen((cmd + " 2>/dev/null").c_str(), "r");
-  if (p == nullptr) return {-1, ""};
-  std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), buf.size(), p) != nullptr) {
-    out += buf.data();
-  }
-  int rc = pclose(p);
-  return {rc == -1 ? -1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1),
-          out};
-}
-
 auto Trim(std::string s) -> std::string {
   while (!s.empty() &&
          (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
@@ -41,12 +28,10 @@ auto Trim(std::string s) -> std::string {
   return s;
 }
 
-/// Substitute the unit name into a probe command template.
-auto Format(const std::string& tmpl, const std::string& unit)
-    -> std::string {
-  auto brace = tmpl.find("{}");
-  if (brace == std::string::npos) return tmpl + " " + unit;
-  return tmpl.substr(0, brace) + unit + tmpl.substr(brace + 2);
+/// A probe command for one unit, run: its standard output only.
+auto Probe(const std::vector<std::string>& tmpl, const std::string& unit)
+    -> std::pair<int, std::string> {
+  return RunArgv(FillArgv(tmpl, unit), Output::kStdout);
 }
 
 }  // namespace
@@ -177,12 +162,11 @@ namespace {
 /// that a second service cannot accidentally get a laxer reading of
 /// "healthy" than the first.
 auto Probe(const ServiceProbe& probe, ServiceStatus* out) -> void {
-  auto [rc, active] = RunCapture(Format(probe.is_active_cmd,
-                                        out->unit));
+  auto [rc, active] = Probe(probe.is_active_cmd, out->unit);
   (void)rc;
   int restarts = 0;
   auto [rrc, restart_text] =
-      RunCapture(Format(probe.restarts_cmd, out->unit));
+      Probe(probe.restarts_cmd, out->unit);
   (void)rrc;
   try {
     auto trimmed = Trim(restart_text);
@@ -190,11 +174,10 @@ auto Probe(const ServiceProbe& probe, ServiceStatus* out) -> void {
   } catch (...) {
     restarts = 0;
   }
-  auto [src, result] = RunCapture(Format(probe.result_cmd,
-                                         out->unit));
+  auto [src, result] = Probe(probe.result_cmd, out->unit);
   (void)src;
   auto [lsrc, load_state] =
-      RunCapture(Format(probe.load_state_cmd, out->unit));
+      Probe(probe.load_state_cmd, out->unit);
   (void)lsrc;
   out->state = ClassifyState(active, out->expected, restarts, result,
                              load_state);
@@ -213,7 +196,7 @@ auto Probe(const ServiceProbe& probe, ServiceStatus* out) -> void {
       out->state != ServiceState::kUnknown) {
     return;
   }
-  auto [lrc, log] = RunCapture(Format(probe.log_cmd, out->unit));
+  auto [lrc, log] = Probe(probe.log_cmd, out->unit);
   (void)lrc;
   out->detail = Trim(log);
   if (out->state == ServiceState::kRestarting) {
@@ -251,7 +234,7 @@ auto ObserveBinding(const ServiceProbe& probe, const PortTable& ports,
     return;
   }
   auto [rc, pid_text] =
-      RunCapture(Format(probe.main_pid_cmd, out->unit));
+      Probe(probe.main_pid_cmd, out->unit);
   (void)rc;
   int pid = 0;
   try {

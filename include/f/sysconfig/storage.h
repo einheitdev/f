@@ -192,14 +192,16 @@ struct StorageReport {
 /// against fixtures rather than against the build machine's disk.
 struct StorageSource {
   RetentionPolicy retention;
-  /// Command reporting journal disk usage; empty to skip.
-  std::string journal_usage_cmd = "journalctl --disk-usage";
+  /// Command reporting journal disk usage, an argument vector
+  /// (run.h); empty to skip.
+  std::vector<std::string> journal_usage_cmd = {"journalctl",
+                                                "--disk-usage"};
   /// Command listing suppression records; empty to skip. The count
   /// is parsed out of each message, so what is reported is what was
   /// actually lost rather than how many times it happened.
-  std::string suppressed_cmd =
-      "journalctl --since=-24h --no-pager --quiet "
-      "--grep='Suppressed [0-9]+ messages'";
+  std::vector<std::string> suppressed_cmd = {
+      "journalctl", "--since=-24h", "--no-pager", "--quiet",
+      "--grep=Suppressed [0-9]+ messages"};
 };
 
 auto QueryStorage(const StorageSource& src) -> StorageReport;
