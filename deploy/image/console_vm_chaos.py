@@ -446,7 +446,7 @@ def step(box, c, n, name, how, results):
       # Down, or up and answering nowhere (chronyd runs on when its
       # bind address is taken): either way named as broken.
       cells = row[0].split("\u2502") if row else []
-      answers = cells[5] if len(cells) > 5 else ""
+      answers = cells[4] if len(cells) > 4 else ""
       down = bool(state) and "running" not in state
       listed = listed or down or "nothing" in answers
       status = box.sh("einheit-f --color never --width 200 show status"

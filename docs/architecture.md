@@ -92,3 +92,22 @@ The apply path names no service. A module that needs something the shape does no
 ## The proof
 
 The rules are held by unit tests ([`tests/test_sysconfig_service_module.cc`](../tests/test_sysconfig_service_module.cc), [`tests/test_confd_isolation.cc`](../tests/test_confd_isolation.cc), the `ReconcileServices` and `ReconcileSharedUnit` cases in [`tests/test_sysconfig_service_units.cc`](../tests/test_sysconfig_service_units.cc)) and by a chaos walk with traffic flowing through the box ([`tests/cli/chaosbox.py`](../tests/cli/chaosbox.py) in a container, `deploy/image/console_vm_scenarios.py chaos` on a KVM guest from the real package under real systemd).
+
+### Results (December 2026)
+
+Traffic, in both: a TCP connect from a LAN client to a server past the uplink every 100 ms (allowed by the policy) and to a second server that would answer (port 9000, dropped by the policy).
+
+| where | service | killed | crash loop | file corrupted by hand | port taken | memory eaten in its own unit |
+|---|---|---|---|---|---|---|
+| container | dnsmasq | 0 lost, 0 passed | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| container | rsyslog | 0 / 0 | 0 / 0 | 0 / 0 (runs on) | binds no port | 0 / 0 |
+| KVM | f-dnsmasq | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0, OOM in its cgroup |
+| KVM | f-chrony | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 (runs on, answering nowhere) | 0 / 0, OOM in its cgroup |
+| KVM | rsyslog | 0 / 0 | 0 / 0 | 0 / 0 (runs on) | binds no port | 0 / 0, OOM in its cgroup |
+| KVM | console | 0 / 0 | 0 / 0 | writes no generated file | 0 / 0 | 0 / 0 |
+
+"0 / 0" is allowed connections lost / blocked connections that passed, over the whole step. In every step a policy change applied and confirmed, an address on another port applied and confirmed and was live, the counter of the LAN zone moved, `fd` kept its pid, the failing service was named in `show services`, `show status` and (for a service that was down) the console's overview, and a normal change to the service brought it back. With a service's port taken, a change that bundled a new address with a change to that service was refused and taken back whole: the address was not applied.
+
+`fd` while the services ran: every service kept its pid. A clean stop, two seconds and a start cost 1.95 to 2.5 s without forwarding on the KVM guest and 1.55 s in the container, and the blocked flow never passed. A SIGKILL is the open defect of rule 5: under the shipped unit `fd` did not come back (21 s measured, then `failed`); in the container, with no systemd to lower forwarding, the programs left attached kept filtering with no gap.
+
+What the walks found on the way, and what was fixed: the CLI judged every unit after f-confd applied (an untouched failing service made a live change exit non-zero); f-confd measured a change against `system.yaml`, which the CLI writes first (a change to DHCP touched nothing); a unit that had been restarting was restarted without `reset-failed` and refused by its start limit; f-confd could not write `/etc/chrony`, `/etc/rsyslog.d` or `/etc/sysctl.d` under its own unit; `f-chrony` could not start beside the distribution's `chrony.service`, nor with `/run/chrony` missing.
