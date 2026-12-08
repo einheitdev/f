@@ -6713,8 +6713,9 @@ def diagnostics_checks(b, c, url, shots, box):
          and "bytes from 10.9.0.2" in out,
          f"the ping's own output is on the page ({state!r}, "
          f"{out[-120:]!r})")
-  c.that(b.js("document.querySelector('#diag-output').children.length") ==
-         0, "what it printed is text, with no markup in it")
+  c.that(b.js("[...document.querySelectorAll('#diag-output > *')].every("
+              "l => l.matches('span.c-line') && l.children.length === 0)"),
+         "what it printed is text, a line each, with no markup in it")
   b.shot(shots / "diagnostics-ping-1440.png")
   got = _post(b, "/network/diagnostics/run",
               {"tool": "ping", "target": "10.9.0.2", "count": "1"})
@@ -6806,9 +6807,16 @@ def diagnostics_viewer_checks(c, args, url, user, password):
                 {"tool": "ping", "target": "10.9.0.2"})
     c.that(got[0] == 403 and '"ok":false' in got[1],
            f"the server refuses a viewer's run ({got[1][:80]})")
-    job = v.js("fetch('/network/diagnostics/job?id=x&from=0', "
+    job = v.js("fetch('/network/diagnostics/runs?id=x&from=1', "
                "{credentials: 'same-origin'}).then(r => r.status)")
     c.that(job == 403, f"and a viewer reads no run ({job})")
+    # The stream refuses a viewer's socket outright.
+    sock = v.js("new Promise(ok => { const w = new WebSocket("
+                "location.origin.replace('http', 'ws') + "
+                "'/network/diagnostics/stream'); "
+                "w.onopen = () => { w.close(); ok('open'); }; "
+                "w.onerror = () => ok('refused'); })")
+    c.that(sock == "refused", f"and opens no stream ({sock})")
     got = _post(v, "/network/diagnostics/stop", {"id": "x"})
     c.that(got[0] == 403, "and stops none")
     v.shot(args.shots / "diagnostics-viewer-1440.png")
@@ -7618,6 +7626,9 @@ def main():
     if only & {"reject", "gateway", "conntrack", "forwards", "services",
                "diagnostics"}:
       run_catchup(c, args, url, password, only)
+    if "tools" in only:
+      import e2e_tools  # pylint: disable=import-outside-toplevel
+      e2e_tools.run(c, args, url, password, sys.modules[__name__])
     if "scale" in only:
       run_scale(c, args, password)
     if "polish" in only:

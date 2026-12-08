@@ -18,8 +18,9 @@
 /// - **Every number is capped**: how many probes, how long each may
 ///   wait, how many hops, and the whole run has a deadline after which
 ///   it is killed. Its output is capped too.
-/// - **Rate limited**: one run at a time for the box, and a pause
-///   between runs of one user.
+/// - **Rate limited**: the runner (tool_runs.h) holds a few runs at a
+///   time on the box, one per user, and a pause between runs of one
+///   user.
 /// - **No privilege.** The programs are run as the console's own user
 ///   (www-data on an appliance, with NoNewPrivileges): `ping` through
 ///   the kernel's unprivileged ICMP sockets, `traceroute` or
@@ -27,8 +28,9 @@
 ///   read the neighbour table. There is no helper, no sudo rule and no
 ///   capability for this page.
 ///
-/// What is decided is a function of its inputs and is tested as one;
-/// the runner is tested with programs that only print and sleep.
+/// What is decided is a function of its inputs and is tested as one.
+/// The runs themselves, their stream and their history are
+/// tool_runs.h's.
 
 #ifndef INCLUDE_ADAPTERS_FW_DIAGNOSTICS_H_
 #define INCLUDE_ADAPTERS_FW_DIAGNOSTICS_H_
@@ -101,66 +103,6 @@ auto DiagProgramDirs() -> const std::vector<std::string>&;
 /// The full path of `name` in `DiagProgramDirs()`, or empty. `name` is
 /// one of the runner's own words, never a browser's.
 auto FindDiagProgram(const std::string& name) -> std::string;
-
-/// How often somebody may start a run.
-class DiagLimiter {
- public:
-  /// @param pause How long one user waits between two runs.
-  explicit DiagLimiter(std::chrono::milliseconds pause)
-      : pause_(pause) {}
-
-  /// Empty when `user` may start a run at `now`, which is then counted;
-  /// otherwise why not.
-  auto Admit(const std::string& user,
-             std::chrono::steady_clock::time_point now) -> std::string;
-
- private:
-  std::chrono::milliseconds pause_;
-  std::mutex mu_;
-  std::map<std::string, std::chrono::steady_clock::time_point> last_;
-};
-
-/// Runs one program at a time and keeps what it printed.
-class DiagRunner {
- public:
-  DiagRunner();
-  ~DiagRunner();
-  DiagRunner(const DiagRunner&) = delete;
-  auto operator=(const DiagRunner&) -> DiagRunner& = delete;
-
-  /// Start `plan` for `user`. The id of the run, or why it was not
-  /// started: another run is still going, or the program is not on
-  /// this box.
-  /// @param program The full path to run as `argv[0]`.
-  auto Start(const DiagnosticPlan& plan, const std::string& program,
-             const std::string& user)
-      -> std::expected<std::string, std::string>;
-
-  /// What run `id` has printed from byte `from` on, for its owner:
-  ///
-  ///     {"ok": true, "out": "...", "next": 812, "done": false,
-  ///      "state": "running|finished|failed|killed|stopped",
-  ///      "words": "ping -n -c 4 ...", "note": "..."}
-  ///
-  /// `{"ok": false, "error": ...}` for a run that is not `user`'s or
-  /// is no longer kept.
-  auto Read(const std::string& id, const std::string& user,
-            std::size_t from) -> nlohmann::json;
-
-  /// End run `id` now, for its owner. True when it was running.
-  auto Stop(const std::string& id, const std::string& user) -> bool;
-
-  /// True while a run is going.
-  auto Busy() -> bool;
-
- private:
-  struct Job;
-
-  std::mutex mu_;
-  std::map<std::string, std::shared_ptr<Job>> jobs_;
-  std::vector<std::string> order_;
-  std::uint64_t seq_ = 0;
-};
 
 /// The neighbour table from `ip -j neigh show`, as rows `{"address",
 /// "mac", "dev", "state", "family", "router"}` sorted by port and

@@ -4,30 +4,19 @@
 #include "adapters/fw/diagnostics.h"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cstring>
 #include <format>
-#include <random>
 #include <sstream>
-#include <thread>
 #include <utility>
 
 #include "f/sysconfig/parse.h"
-
-extern "C" char** environ;
 
 namespace einheit::adapters::fw {
 namespace {
 
 using nlohmann::json;
-using Clock = std::chrono::steady_clock;
 
 auto Word(const json& j, const char* key) -> std::string {
   const auto it = j.find(key);
@@ -64,11 +53,6 @@ auto Joined(const std::vector<std::string>& words) -> std::string {
   std::string out;
   for (const auto& w : words) out += (out.empty() ? "" : " ") + w;
   return out;
-}
-
-auto RandomId() -> std::string {
-  std::random_device rd;
-  return std::format("{:08x}{:08x}", rd(), rd());
 }
 
 }  // namespace
@@ -188,229 +172,6 @@ auto FindDiagProgram(const std::string& name) -> std::string {
     if (access(path.c_str(), X_OK) == 0) return path;
   }
   return {};
-}
-
-auto DiagLimiter::Admit(const std::string& user, Clock::time_point now)
-    -> std::string {
-  std::lock_guard<std::mutex> lk(mu_);
-  const auto it = last_.find(user);
-  if (it != last_.end() && now - it->second < pause_) {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-        pause_ - (now - it->second));
-    return std::format(
-        "one run every {} seconds: wait {} more", pause_.count() / 1000,
-        std::max<long>(1, (left.count() + 999) / 1000));
-  }
-  last_[user] = now;
-  return {};
-}
-
-struct DiagRunner::Job {
-  std::string id;
-  std::string user;
-  std::string words;
-  std::mutex mu;
-  std::string out;
-  bool done = false;
-  bool cut = false;
-  std::string state = "running";
-  std::string note;
-  pid_t pid = -1;
-  bool stop = false;
-  std::thread reader;
-};
-
-DiagRunner::DiagRunner() = default;
-
-DiagRunner::~DiagRunner() {
-  std::vector<std::shared_ptr<Job>> jobs;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto& [id, job] : jobs_) jobs.push_back(job);
-  }
-  for (auto& job : jobs) {
-    {
-      std::lock_guard<std::mutex> lk(job->mu);
-      job->stop = true;
-      if (!job->done && job->pid > 0) kill(job->pid, SIGKILL);
-    }
-    if (job->reader.joinable()) job->reader.join();
-  }
-}
-
-auto DiagRunner::Busy() -> bool {
-  std::lock_guard<std::mutex> lk(mu_);
-  for (const auto& [id, job] : jobs_) {
-    std::lock_guard<std::mutex> jl(job->mu);
-    if (!job->done) return true;
-  }
-  return false;
-}
-
-auto DiagRunner::Start(const DiagnosticPlan& plan,
-                       const std::string& program, const std::string& user)
-    -> std::expected<std::string, std::string> {
-  if (plan.argv.empty() || program.empty() || program.front() != '/') {
-    return std::unexpected(std::string("there is nothing to run"));
-  }
-  if (Busy()) {
-    return std::unexpected(std::string(
-        "another diagnostic is still running on this box: one at a "
-        "time. It ends by itself within a minute"));
-  }
-  int fds[2];
-  if (pipe2(fds, O_CLOEXEC) != 0) {
-    return std::unexpected(std::string("the box is out of file handles"));
-  }
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  // Nothing to read from, and both streams into the pipe.
-  posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY,
-                                   0);
-  posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
-  posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
-  std::vector<char*> args;
-  for (const auto& a : plan.argv) {
-    args.push_back(const_cast<char*>(a.c_str()));
-  }
-  args.push_back(nullptr);
-  // The program's own words, and nothing of the console's environment.
-  char path_env[] = "PATH=/usr/bin:/usr/sbin:/bin:/sbin";
-  char lang_env[] = "LC_ALL=C";
-  char* env[] = {path_env, lang_env, nullptr};
-  pid_t pid = 0;
-  // posix_spawn, not posix_spawnp: the full path, and no search.
-  const int rc =
-      posix_spawn(&pid, program.c_str(), &fa, nullptr, args.data(), env);
-  posix_spawn_file_actions_destroy(&fa);
-  close(fds[1]);
-  if (rc != 0) {
-    close(fds[0]);
-    return std::unexpected(std::format("{} could not be started: {}",
-                                       plan.argv[0], std::strerror(rc)));
-  }
-  auto job = std::make_shared<Job>();
-  job->user = user;
-  job->words = plan.words;
-  job->pid = pid;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    job->id = RandomId();
-    jobs_[job->id] = job;
-    order_.push_back(job->id);
-    // The last few runs are kept for whoever is still reading one.
-    while (order_.size() > 8) {
-      const auto old = jobs_.find(order_.front());
-      if (old != jobs_.end()) {
-        bool finished = false;
-        {
-          std::lock_guard<std::mutex> jl(old->second->mu);
-          finished = old->second->done;
-        }
-        if (!finished) break;
-        if (old->second->reader.joinable()) old->second->reader.join();
-        jobs_.erase(old);
-      }
-      order_.erase(order_.begin());
-    }
-  }
-  const int fd = fds[0];
-  const auto deadline = Clock::now() + std::chrono::seconds(plan.deadline_s);
-  job->reader = std::thread([job, fd, deadline, pid] {
-    char buf[4096];
-    bool killed = false;
-    while (true) {
-      bool stop = false;
-      {
-        std::lock_guard<std::mutex> lk(job->mu);
-        stop = job->stop;
-      }
-      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - Clock::now());
-      if (stop || left.count() <= 0) {
-        kill(pid, SIGKILL);
-        killed = !stop;
-        break;
-      }
-      pollfd p{fd, POLLIN, 0};
-      const int ready = poll(
-          &p, 1, static_cast<int>(std::min<long>(left.count(), 200)));
-      if (ready <= 0) continue;
-      const auto n = read(fd, buf, sizeof(buf));
-      if (n <= 0) break;
-      std::lock_guard<std::mutex> lk(job->mu);
-      if (job->out.size() < kDiagMostOutput) {
-        job->out.append(buf, std::min(static_cast<std::size_t>(n),
-                                      kDiagMostOutput - job->out.size()));
-      } else {
-        job->cut = true;
-      }
-    }
-    close(fd);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    std::lock_guard<std::mutex> lk(job->mu);
-    job->done = true;
-    if (job->stop) {
-      job->state = "stopped";
-      job->note = "stopped";
-    } else if (killed) {
-      job->state = "killed";
-      job->note = "ended after its time was up";
-    } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-      job->state = "finished";
-    } else {
-      job->state = "failed";
-      job->note = WIFEXITED(status)
-                      ? std::format("exit status {}", WEXITSTATUS(status))
-                      : std::string("ended by a signal");
-    }
-    if (job->cut) job->note += (job->note.empty() ? "" : "; ") +
-                               std::string("output cut at 64 KiB");
-  });
-  return job->id;
-}
-
-auto DiagRunner::Read(const std::string& id, const std::string& user,
-                      std::size_t from) -> json {
-  std::shared_ptr<Job> job;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    const auto it = jobs_.find(id);
-    if (it != jobs_.end()) job = it->second;
-  }
-  if (!job || job->user != user) {
-    return {{"ok", false},
-            {"error", "there is no such run of yours: it ended and was "
-                      "forgotten, or it was never started"}};
-  }
-  std::lock_guard<std::mutex> lk(job->mu);
-  from = std::min(from, job->out.size());
-  // What a program printed is bytes; the page is given text.
-  std::string out = job->out.substr(from);
-  for (auto& c : out) {
-    const auto u = static_cast<unsigned char>(c);
-    if ((u < 0x20 && c != '\n' && c != '\t') || u >= 0x7f) c = '?';
-  }
-  return {{"ok", true},      {"out", out},
-          {"next", job->out.size()}, {"done", job->done},
-          {"state", job->state},     {"words", job->words},
-          {"note", job->note}};
-}
-
-auto DiagRunner::Stop(const std::string& id, const std::string& user)
-    -> bool {
-  std::shared_ptr<Job> job;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    const auto it = jobs_.find(id);
-    if (it != jobs_.end()) job = it->second;
-  }
-  if (!job || job->user != user) return false;
-  std::lock_guard<std::mutex> lk(job->mu);
-  if (job->done) return false;
-  job->stop = true;
-  return true;
 }
 
 namespace {

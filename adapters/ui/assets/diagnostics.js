@@ -1,12 +1,15 @@
-// diagnostics.js: Network, Diagnostics. Posts the form, and asks for
-// what the run has printed since the last answer until it is done.
-// What is run is the server's to decide from the form's four words;
+// diagnostics.js: Network, Diagnostics. Starts a run over the page's
+// stream (toolstream.js) and shows each line the box sends as it
+// comes. What is run is the server's to decide from the form's words;
 // what comes back is put on the page as text, never as markup.
 (function () {
   'use strict';
   var doc = document;
   function $(sel, el) { return (el || doc).querySelector(sel); }
+  // Lines kept on the page; the box keeps its own scrollback.
+  var MOST_LINES = 3000;
   var run = null;
+  var stream = null;
 
   function state(text) { $('#diag-state').textContent = text; }
 
@@ -22,34 +25,36 @@
     $('#diag-stop').hidden = true;
   }
 
-  function poll() {
-    if (!run) return;
-    var mine = run;
-    fetch('/network/diagnostics/job?id=' + encodeURIComponent(mine.id) +
-          '&from=' + mine.next, { credentials: 'same-origin' })
-        .then(function (r) { return r.json(); })
-        .then(function (j) {
-          if (run !== mine) return;
-          if (!j.ok) { refuse(j.error || 'The run is gone.'); finish(); return; }
-          var out = $('#diag-output');
-          if (j.out) {
-            out.appendChild(doc.createTextNode(j.out));
-            out.scrollTop = out.scrollHeight;
-          }
-          mine.next = j.next;
-          if (j.done) {
-            state(j.state + (j.note ? ': ' + j.note : ''));
-            out.dataset.state = j.state;
-            finish();
-            return;
-          }
-          state('running');
-          setTimeout(poll, 400);
-        }).catch(function () {
-          if (run !== mine) return;
-          refuse('The dashboard did not answer.');
-          finish();
-        });
+  function line(text, kind) {
+    var out = $('#diag-output');
+    var el = doc.createElement('span');
+    el.className = 'c-line' + (kind ? ' c-line-' + kind : '');
+    el.textContent = text + '\n';
+    out.appendChild(el);
+    while (out.childNodes.length > MOST_LINES) out.removeChild(out.firstChild);
+    out.scrollTop = out.scrollHeight;
+  }
+
+  function onMessage(m) {
+    if (!run || m.id !== run.id) return;
+    if (m.type === 'line') {
+      line(m.t, m.s === 'err' ? 'err' : '');
+    } else if (m.type === 'note') {
+      if (m.t.indexOf('$ ') !== 0) line(m.t, 'note');
+    } else if (m.type === 'gap') {
+      line('[lines ' + m.from + ' to ' + (m.to - 1) +
+           ' are no longer kept]', 'note');
+    } else if (m.type === 'state') {
+      var out = $('#diag-output');
+      out.dataset.seq = String(m.seq);
+      if (m.done) {
+        state(m.state + (m.note ? ': ' + m.note : ''));
+        out.dataset.state = m.state;
+        finish();
+      } else {
+        state('running');
+      }
+    }
   }
 
   function start(form) {
@@ -59,33 +64,35 @@
       body[name] = form.elements[name].value;
     });
     $('#diag-run').disabled = true;
-    window.Console.postJson('/network/diagnostics/run', body)
-        .then(function (j) {
-          if (!j.ok) {
-            $('#diag-run').disabled = false;
-            refuse(j.error || 'The box did not say why.');
-            return;
-          }
-          var out = $('#diag-output');
-          out.textContent = '';
-          out.hidden = false;
-          delete out.dataset.state;
-          var words = $('#diag-words');
-          words.textContent = '$ ' + j.words;
-          words.hidden = false;
-          $('#diag-stop').hidden = false;
-          state('running');
-          run = { id: j.id, next: 0 };
-          poll();
-        }).catch(function () {
-          $('#diag-run').disabled = false;
-          refuse('The dashboard did not answer.');
-        });
+    stream.start(body).then(function (j) {
+      var out = $('#diag-output');
+      out.textContent = '';
+      out.hidden = false;
+      delete out.dataset.state;
+      var words = $('#diag-words');
+      words.textContent = '$ ' + j.words;
+      words.hidden = false;
+      $('#diag-stop').hidden = false;
+      state('running');
+      run = {id: j.id};
+      out.dataset.run = j.id;
+      stream.follow(j.id);
+    }, function (why) {
+      $('#diag-run').disabled = false;
+      refuse(why || 'The box did not say why.');
+    });
   }
 
   function init() {
     var form = $('#diag-form');
     if (form) {
+      stream = window.ToolStream.open({
+        onMessage: onMessage,
+        onLink: function (up) {
+          doc.documentElement.dataset.diagnosticsLink = up ? 'up' : 'down';
+        }
+      });
+      window.DiagStream = stream;
       form.addEventListener('submit', function (e) {
         e.preventDefault();
         // A typed field that refuses its value says so where it stands
@@ -103,16 +110,14 @@
             function (el) { el.hidden = lookup; });
       });
       $('#diag-stop').addEventListener('click', function () {
-        if (!run) return;
-        window.Console.postJson('/network/diagnostics/stop',
-                                { id: run.id });
+        if (run) stream.stop(run.id);
       });
     }
     doc.documentElement.dataset.diagnosticsReady = 'true';
   }
 
   function begin() {
-    if (window.Console) { init(); return; }
+    if (window.Console && window.ToolStream) { init(); return; }
     setTimeout(begin, 20);
   }
   if (doc.readyState === 'loading') {

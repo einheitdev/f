@@ -18,6 +18,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/conntrack_page.cc
   src/services_page.cc
   src/diagnostics.cc
+  src/tool_runs.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC

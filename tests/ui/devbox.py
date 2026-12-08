@@ -340,6 +340,16 @@ command -v ethtool >/dev/null && command -v ping >/dev/null || {
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ethtool \
     iputils-ping >/dev/null 2>&1
 }
+# What Diagnostics runs: the package recommends them.
+command -v nmap >/dev/null && command -v dig >/dev/null &&
+  command -v mtr >/dev/null && command -v tracepath >/dev/null &&
+  command -v arping >/dev/null && command -v curl >/dev/null || {
+  apt-get update -qq >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    --no-install-recommends \
+    nmap bind9-dnsutils mtr-tiny iputils-tracepath iputils-arping curl \
+    >/dev/null 2>&1
+}
 ip link show lan0 >/dev/null 2>&1 || {
   ip netns del lanhost 2>/dev/null || true
   rm -f /run/netns/lanhost
@@ -447,6 +457,33 @@ while :; do
 done
 """
 
+# The LAN host's services, for a scan: what is open is known, and the
+# rest of the ports are closed (they answer with a reset).
+LAN_PORTS = (22, 80, 5432)
+LAN_LISTEN = r"""#!/usr/bin/env python3
+# Accepts on the LAN host's known ports and closes at once; port 80
+# answers one line of HTTP, so a service scan has something to read.
+import selectors, socket
+sel = selectors.DefaultSelector()
+for port in (%s):
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.bind(("0.0.0.0", port))
+  s.listen(16)
+  sel.register(s, selectors.EVENT_READ, port)
+while True:
+  for key, _ in sel.select():
+    try:
+      c, _ = key.fileobj.accept()
+      if key.data == 80:
+        c.sendall(b"HTTP/1.0 200 OK\r\nServer: lanhost\r\n\r\n")
+      elif key.data == 22:
+        c.sendall(b"SSH-2.0-lanhost\r\n")
+      c.close()
+    except OSError:
+      pass
+""" % ", ".join(str(p) for p in LAN_PORTS)
+
 GEN_LOOP = r"""#!/bin/sh
 # The other machine on the uplink: pings, a page that is served, a port
 # that is not.
@@ -515,6 +552,16 @@ if ! { [ -f /run/http8080.pid ] &&
   setsid nohup python3 -m http.server 8080 --directory /usr/share/doc \
     >/dev/null 2>&1 &
   echo $! > /run/http8080.pid
+fi
+""")
+  put(DEV, LAN_LISTEN, "/root/lan-listen.py", "755")
+  sh(DEV, """
+# The LAN host answers on known ports, for a scan from Diagnostics.
+if ! { [ -f /run/lan-listen.pid ] &&
+       kill -0 $(cat /run/lan-listen.pid) 2>/dev/null; }; then
+  setsid nohup ip netns exec lanhost python3 /root/lan-listen.py \
+    >/dev/null 2>&1 &
+  echo $! > /run/lan-listen.pid
 fi
 """)
   put(DEV, TRAFFIC, "/root/traffic.sh", "755")

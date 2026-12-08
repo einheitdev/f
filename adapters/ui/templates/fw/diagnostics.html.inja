@@ -13,7 +13,7 @@
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Run</span>
         <button type="button" class="c-info" popovertarget="diag-about" aria-label="About these diagnostics" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. Count is the number of probes a ping sends, at most {{ most_count }}; Timeout is how long each may wait for its answer, at most {{ most_wait }} seconds; a traceroute follows at most 20 hops, and a run that has not ended by then is ended. One run at a time for the box. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
+        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. Count is the number of probes a ping sends, at most {{ most_count }}; Timeout is how long each may wait for its answer, at most {{ most_wait }} seconds; a traceroute follows at most 20 hops, and a run that has not ended by then is ended. Two runs at a time on the box, one of them yours. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
       </div>
       <div class="c-panel-body c-pad">
 {% if may_run %}
