@@ -52,7 +52,7 @@
         <div class="c-fields" id="ct-kinds">
 {% for k in ct.kinds %}
           <label class="c-fld" data-kind="{{ k.key }}"><span>{{ k.name }}{% if k.shortened %} <span class="c-word" data-state="warn">now {{ k.now }}</span>{% endif %}</span>
-            <input name="{{ k.key }}" value="{{ k.set_s }}" inputmode="numeric" spellcheck="false" aria-describedby="ct-what-{{ k.key }}"{% if loop.is_first %} data-sheet-focus{% endif %}>
+            <input name="{{ k.key }}" value="{{ k.set_s }}" data-w="int" data-w-min="1" data-w-max="{{ ct.most_s }}" data-w-msg="{{ k.name }}: '{}' is not a whole number of seconds from 1 to {{ ct.most_s }} (thirty days)" aria-describedby="ct-what-{{ k.key }}"{% if loop.is_first %} data-sheet-focus{% endif %}>
             <small class="c-fld-note" id="ct-what-{{ k.key }}">{{ k.what }} ({{ k.set }})</small></label>
 {% endfor %}
         </div>

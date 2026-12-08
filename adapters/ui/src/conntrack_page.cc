@@ -108,6 +108,9 @@ auto ConntrackSettingsView(const json& ct) -> json {
     return out;
   }
   out["known"] = true;
+  // The longest timeout a form takes: its fields say so, and refuse
+  // more where they are typed.
+  out["most_s"] = kConnTimeoutMostS;
   out["enabled"] = ct.value("enabled", false);
   const bool marks = ct.value("marks", true);
   out["marks"] = marks;

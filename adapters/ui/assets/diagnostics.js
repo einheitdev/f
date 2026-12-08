@@ -88,6 +88,11 @@
     if (form) {
       form.addEventListener('submit', function (e) {
         e.preventDefault();
+        // A typed field that refuses its value says so where it stands
+        // (widgets.js), and nothing is run.
+        if (window.ConsoleWidgets && !window.ConsoleWidgets.check(form)) {
+          return;
+        }
         if (!run) start(form);
       });
       // The two numbers are a ping's and a traceroute's.

@@ -346,6 +346,41 @@ A button looks the same wherever it stands and whatever element it is: its icon 
 
 `console_e2e.py --only polish` measures all of this on every page, sheet and dialog in Chromium and Firefox, in both themes and both densities, at 1440 and 390 pixels, and every other browser check measures it on the pages it draws.
 
+## Typed fields
+
+A field that takes an address, a prefix, a port, a number or a name says so in its markup (`data-w`, einheit-ui's `widgets.js`), and the same field is drawn the same way on every page: its name first, the control second, its refusal last, under the control. A value that is not one is refused when the field is left and before anything is sent, with `aria-invalid` and the refusal named by `aria-describedby`; the refusal is the server's own sentence wherever the server has one (`data-w-msg`, where `{}` is the value refused). What is pasted is tidied: spaces trimmed, a MAC written in colons, a list's spaces, commas, semicolons and line breaks made one separator. A phone is offered the keyboard the field needs. Without the script every field is a plain input and the form posts as it always did: the server stays the authority, and a field never refuses what the server takes.
+
+| Page | Field | Takes | Widget |
+| --- | --- | --- | --- |
+| Rules | Counter | a counter's name | `ident` |
+| Rules | Destination port | ports and ranges | `port-range`, a list |
+| Rules | Source address, Destination address | an address or a prefix | `ip-or-cidr` |
+| Rules | Rate limit | packets per second, 1 or more | `int` |
+| Rules | Comment | one line | `comment` |
+| Interfaces | Address | an address with its prefix | `cidr` |
+| Interfaces | Gateway | an IPv4 address | `ipv4` |
+| Interfaces | VLAN name, VLAN ID | an interface name; 1 to 4094 | `ifname`; `int` |
+| DNS | Upstreams | IPv4 or IPv6 addresses | `ip`, a list |
+| DNS | Host record: Name, Address | a domain name; an address | `hostname`; `ip` |
+| NTP | Upstreams | host names or addresses | `host`, a list |
+| Logging | Host, Port | a host name or an address; a port | `host`; `port` |
+| Routes | Destination, Next hop, Metric | a prefix; an address; a number | `cidr`; `ip`; `int` |
+| DHCP | Ranges | first-last pairs of IPv4 addresses | `ip4-range`, a list |
+| DHCP | Lease time | 600s, 30m, 12h, 2d | `duration` |
+| DHCP | Gateway; DNS servers, NTP servers | an IPv4 address; several | `ipv4`; `ipv4`, a list |
+| DHCP | Domain; Search domains | a domain name; several | `hostname`; `hostname`, a list |
+| DHCP | Option number | 1 to 254 | `int` |
+| DHCP | Reservation: MAC, Address, Hostname | a MAC; an IPv4 address; one name | `mac`; `ipv4`; `label` |
+| Forwards | Port, Target port | one port | `port` |
+| Forwards | Source | an IPv4 address or prefix | `ip4-or-cidr4` |
+| Diagnostics | Target; Count; Timeout | an address or a host name; 1 to 10; 1 to 5 | `host`; `int`; `int` |
+| Connections | the eight timeouts | seconds, 1 to 2592000 | `int` |
+| Settings | Certificate, Private key | PEM text | `pem` |
+
+Left as they are, and why: the DHCP option's value (an address, a text or several: the server reads it by the option's number); a forward's target address (it may carry its port, `10.10.0.20:8080`, which no type takes); a table's entry (its kind is the table's, and fd judges each entry as it is written); the review's comment and reason (an empty one is refused by the server in words that name the change rule asking for it); the numbers of Settings (native number fields that save as they change, bounded by the browser); filters and searches; the editor; and the setup and login pages, which load no script of the console. Every choice (zone, protocol, action, transport, confirm window) is a native select, and a file is chosen with the console's own button with the file's name beside it.
+
+`/dev/widgets` in a development build shows every type in every state (empty, filled, focused, refused, disabled, read-only); `console_e2e.py --only widgets` checks it in Chromium and Firefox against the vectors einheit-ui's C++ validators are tested with.
+
 ## Dialogs
 
 The console never opens the browser's own `confirm`, `prompt` or `alert`. Whatever it asks, it asks in its own dialog: focus stays inside, Esc closes it, Enter presses its primary button, and focus returns to what opened it. A dialog for something destructive or immediate says what will happen before the button that does it (discarding a candidate, removing a rule, reverting now, lifting a ban, any table write). A field is checked where it is typed: a new test's name takes letters, digits, `-` and `_`, gets its `.pkt` once, and is refused if a test of that name exists. Leaving the editor with unsaved text is asked about when you follow a link of the page (*Save and leave*, *Leave without saving*, *Stay*); closing the tab is not, because the only way to ask then is the browser's dialog.

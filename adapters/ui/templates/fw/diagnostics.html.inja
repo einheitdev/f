@@ -21,11 +21,11 @@
           <label class="c-fld"><span>Tool</span>
             <select name="tool"><option value="ping"{% if not has_ping %} disabled{% endif %}>ping</option><option value="traceroute"{% if not has_trace %} disabled{% endif %}>traceroute</option><option value="lookup"{% if not has_lookup %} disabled{% endif %}>DNS lookup</option></select></label>
           <label class="c-fld"><span>Target</span>
-            <input name="target" spellcheck="false" placeholder="192.0.2.1, or example.net" maxlength="253"></label>
+            <input name="target" data-w="host" data-w-msg="'{}' is not a target: an IPv4 or IPv6 address, or a host name of letters, digits, hyphens and dots" placeholder="192.0.2.1, or example.net" maxlength="253"></label>
           <label class="c-fld" data-diag-numbers><span>Count<small class="c-fld-q">1 to {{ most_count }}</small></span>
-            <input name="count" spellcheck="false" inputmode="numeric" value="{{ probe_count }}"></label>
+            <input name="count" data-w="int" data-w-min="1" data-w-max="{{ most_count }}" data-w-msg="count: {} is not from 1 to {{ most_count }}" value="{{ probe_count }}"></label>
           <label class="c-fld" data-diag-numbers><span>Timeout<small class="c-fld-q">1 to {{ most_wait }} s</small></span>
-            <input name="wait" spellcheck="false" inputmode="numeric" value="{{ probe_wait }}"></label>
+            <input name="wait" data-w="int" data-w-min="1" data-w-max="{{ most_wait }}" data-w-msg="wait: {} is not from 1 to {{ most_wait }}" value="{{ probe_wait }}"></label>
           <div class="c-form-actions c-fld-wide">
             <button type="submit" class="c-btn c-btn-solid" id="diag-run"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run</button>
             <button type="button" class="c-btn" id="diag-stop" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Stop</button>

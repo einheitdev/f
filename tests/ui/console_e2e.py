@@ -5614,6 +5614,8 @@ def conntrack_checks(b, c, url, shots, box):
          f"the sheet has a field for each of the eight kinds ({fields})")
   was = fields.get("icmp", "30")
   error = ("document.querySelector('#ct-settings-sheet [data-error]')")
+  # The sheet's refusal: the server's, or a typed field's.
+  refusal = REFUSAL % "#ct-settings-sheet"
 
   def save(value):
     b.js("document.querySelector('#ct-kinds input[name=icmp]').value = "
@@ -5621,15 +5623,14 @@ def conntrack_checks(b, c, url, shots, box):
     b.js("document.querySelector('#ct-settings-save').click()")
 
   save("0")
-  b.wait(f"!{error}.hidden", "a timeout of 0 to be refused")
-  said = b.js(f"{error}.textContent")
+  b.wait(refusal, "a timeout of 0 to be refused")
+  said = b.js(refusal)
   c.that("icmp" in said and "1 to 2592000" in said,
          f"a timeout of 0 is refused in the sheet, in plain words "
          f"({said!r})")
   _forget(b, "/traffic/conntrack/set")
   save("half a minute")
-  b.wait(f"{error}.textContent.includes('whole number')",
-         "words to be refused")
+  b.wait(f"{refusal}.includes('whole number')", "words to be refused")
   _forget(b, "/traffic/conntrack/set")
   b.shot(shots / "connections-timeouts-refused.png")
   save(was)
@@ -6359,13 +6360,15 @@ def _diag_run(b, tool, target, count="", wait=""):
        f"f.elements.wait.value = {wait!r};"
        "document.querySelector('#diag-error').hidden = true;"
        "document.querySelector('#diag-run').click()")
+  # A refusal is the server's (#diag-error) or, where a typed field
+  # held the run back, the field's.
   b.wait("!document.querySelector('#diag-error').hidden || "
+         "document.querySelector('#diag-form [aria-invalid=true]') || "
          "!document.querySelector('#diag-stop').hidden || "
          "document.querySelector('#diag-state').textContent !== ''",
          f"an answer to {tool} {target}")
   b.pump(0.2)
-  said = b.js("(function () { var e = document.querySelector("
-              "'#diag-error'); return e.hidden ? '' : e.textContent; })()")
+  said = b.js(REFUSAL % "#diag-form")
   if said:
     _forget(b, "/network/diagnostics/run")
   return said

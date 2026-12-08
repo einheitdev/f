@@ -83,9 +83,9 @@
         <form id="cert-form" class="c-form" autocomplete="off">
           <div class="c-fields">
             <label class="c-fld c-fld-wide" for="cert-pem"><span>Certificate<small class="c-fld-q">PEM, with its chain</small></span>
-              <textarea id="cert-pem" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label>
+              <textarea id="cert-pem" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label>
             <label class="c-fld c-fld-wide" for="cert-key"><span>Private key<small class="c-fld-q">PEM, no passphrase</small></span>
-              <textarea id="cert-key" rows="6" spellcheck="false" autocapitalize="off" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label>
+              <textarea id="cert-key" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label>
           </div>
           <p class="c-hint">The key is sent to this box over this connection and kept in a file only the box's services read. The console restarts when the pair is accepted, and you sign in again.</p>
           <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="cert-install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Install</button><span class="c-hint" id="cert-said" role="status"></span></div>

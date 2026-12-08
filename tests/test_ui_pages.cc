@@ -1670,10 +1670,15 @@ TEST(DiagnosticsPageHtml, AFormOfFourWordsAndTheNeighbourTable) {
         "value=\"traceroute\">traceroute</option><option "
         "value=\"lookup\">DNS lookup</option>",
         "name=\"target\"", "maxlength=\"253\"",
-        "name=\"count\" spellcheck=\"false\" inputmode=\"numeric\" "
-        "value=\"4\"",
-        "name=\"wait\" spellcheck=\"false\" inputmode=\"numeric\" "
-        "value=\"2\"",
+        "name=\"count\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"10\"",
+        "data-w-msg=\"count: {} is not from 1 to 10\" value=\"4\"",
+        "name=\"wait\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"5\"",
+        "data-w-msg=\"wait: {} is not from 1 to 5\" value=\"2\"",
+        // A target is judged where it is typed, in the server's words.
+        "name=\"target\" data-w=\"host\" data-w-msg=\"'{}' is not a "
+        "target: an IPv4 or IPv6 address, or a host name",
         "id=\"diag-run\"", "id=\"diag-stop\" hidden",
         "<pre class=\"c-pre\" id=\"diag-output\"",
         // The neighbours: read again by themselves, never a form.
@@ -2638,6 +2643,38 @@ TEST(TypedFields, AForwardsPortIsOnePortAndItsSourceAnIpv4Prefix) {
   // The target may carry its port (10.10.0.20:8080), which no type of
   // the kit takes: the server alone judges it.
   EXPECT_TRUE(Has(html, "name=\"target\" spellcheck=\"false\""));
+}
+
+TEST(TypedFields, ACertificateAndItsKeyArePemText) {
+  const auto eng = ConsoleEngine();
+  auto data = SettingsPage("admin", "");
+  data["cert"] = {{"shown", true},         {"may_set", true},
+                  {"self_signed", true},   {"fingerprint", "AB:CD"},
+                  {"until", "2027-12-08"}};
+  const auto html = RenderWith(eng, "fw/settings", data);
+  for (const char* want :
+       {"<span>Certificate<small class=\"c-fld-q\">PEM, with its chain"
+        "</small></span>",
+        "<textarea id=\"cert-pem\" rows=\"6\" data-w=\"pem\"",
+        "<span>Private key<small class=\"c-fld-q\">PEM, no passphrase"
+        "</small></span>",
+        "<textarea id=\"cert-key\" rows=\"6\" data-w=\"pem\"",
+        "id=\"cert-install\"", "</svg>Install</button>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(TypedFields, AFlowTimeoutIsSecondsUpToThirtyDays) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{.hostname = "fw-edge-01"});
+  KindsConsole(&c, 1000, 2);
+  auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
+  data["may_admin"] = true;
+  const auto page = RenderWith(eng, "fw/connections", data);
+  EXPECT_TRUE(Has(page, "data-w=\"int\" data-w-min=\"1\" "
+                        "data-w-max=\"2592000\""));
+  EXPECT_TRUE(Has(page, "'{}' is not a whole number of seconds from 1 to "
+                        "2592000 (thirty days)"));
 }
 
 }  // namespace

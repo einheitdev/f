@@ -135,6 +135,11 @@
   if (certForm) {
     certForm.addEventListener('submit', function (e) {
       e.preventDefault();
+      // Text that is not PEM is said under its field (widgets.js), and
+      // nothing is sent.
+      if (window.ConsoleWidgets && !window.ConsoleWidgets.check(certForm)) {
+        return;
+      }
       var said = document.getElementById('cert-said');
       var button = document.getElementById('cert-install');
       var key = document.getElementById('cert-key');
