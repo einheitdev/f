@@ -731,7 +731,7 @@ def policydir(state, deb, ssh_port, console_port):
   web = walk.Console(f"https://127.0.0.1:{console_port}", walk._unverified())
   if not walk.first_run(c, web, sh, state, password):
     return 1
-  status, cand = web.get("/policy/editor")
+  status, cand, _ = web.get("/policy/editor")
   c.that(status == 200 and 'data-file' in cand, "the editor opens")
   main_before = sh(f"cat {POLICY_DIR}/main.fw").stdout
   wan_text = sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout
@@ -784,6 +784,13 @@ def policydir(state, deb, ssh_port, console_port):
          "show policy shows the rule in its file", shown[-300:])
 
   print("a change left to revert by itself")
+  # The console learns of the CLI's confirm from fd's status, on its
+  # next sample.
+  for _ in range(30):
+    _, page, _ = web.get("/policy/review")
+    if "another change is live" not in page:
+      break
+    time.sleep(1)
   lan_kept = sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout
   status, saved = web.post(
       "/policy/editor/save",
