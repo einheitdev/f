@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-111 commands, and 26 of the shell's own.
+120 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -147,6 +147,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no address <interface> [<address>]` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
 | `no autoreload` | admin | - | immediate, not through the pipeline | Turn off source-file autoreload. |
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
+| `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
@@ -198,6 +199,13 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
 | `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
+| `set dhcp domain <zone> [<domain>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The domain DHCP clients are given, and the one their hostnames are known under in this box's DNS forwarder. |
+| `set dhcp gateway <zone> [<address>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The router the DHCP server advertises to clients. |
+| `set dhcp lease <zone> [<time>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | How long the DHCP server lends an address. |
+| `set dhcp ntp <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Time servers the DHCP server advertises to clients (option 42). |
+| `set dhcp option <zone> <number> <value>...` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Send a DHCP option by its number, for what has no verb of its own: 66 and 67 for network boot, 121 for classless routes. |
+| `set dhcp search <zone> [<domain>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The DNS search list DHCP clients are given (option 119). |
+| `set dhcp static-only <zone> <state>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Answer only devices that have a reservation. |
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
@@ -229,6 +237,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show conntrack` | any | - | reads | Connection-tracking table entries |
 | `show counters [<counter>]` | any | - | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
 | `show device <device>` | any | dhcp | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
+| `show dhcp [<zone>]` | any | dhcp | reads | The DHCP server of each zone: its ranges, its lease time and everything it hands a client, defaults applied, with its reservations. |
 | `show diff` | any | policy-edit | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
 | `show diff system` | any | any system | reads | The system edits this session has staged, against the system configuration on the box |
 | `show drops [<filter>...]` | any | - | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
@@ -368,6 +377,12 @@ Inside the interactive shell the answer is the shell's own `no matching command`
 
 `/etc/f/system.yaml`. Every `set` and `no` verb for it edits that file in place (comments, ordering and formatting preserved). Outside `configure` the edit is applied at once through `f-confd` with a confirm window; inside, it is staged with the session's other edits. Without `f-confd` there is no window and no revision, and the reply says so.
 
+#### DHCP
+
+`set dhcp <zone> <range>[,<range>...] [<lease>]` declares a zone's server; `set dhcp gateway`, `dns`, `ntp`, `domain`, `search`, `lease` and `static-only` each set one thing it hands out or does, and with nothing after the zone put the default back; `set dhcp option <zone> <number> <value>` and `no dhcp option` are for what has no verb. `show dhcp [<zone>]` says what a client is handed, defaults applied. The recipe, with what a real box said, is [howto/serve-dhcp-on-a-zone.md](../howto/serve-dhcp-on-a-zone.md).
+
+The box is handed out as DNS server only on a zone where it forwards DNS (`set dns <zone>`), and as NTP server only where it serves time (`set ntp <zone> serve`). A server with neither a forwarder nor a named resolver hands out none and `check system` warns (`SC037`).
+
 #### The checks `apply system auto` accepts
 
 They run **on the box**, inside `f-confd`; a checker anywhere else cannot confirm a commit that just cut off management, which is the only situation this verb exists for. Each is schema-validated when you type it, so a check this box does not have is refused before anything is applied, and the refusal lists what it would have accepted.
@@ -464,5 +479,5 @@ Recorded here because a reader looking for one of these should find out it does 
 - **`set rule` says what the console's rule form says, and no more.** Every term is `and`-ed together: an action or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
-- **The UI has no view for `show leases`, `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
+- **The UI has no view for `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. The leases have one now (Network › DHCP: who holds an address, with the servers and reservations beside it), without the arrival history `show leases` keeps. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
 - **An unrecognised `--option` becomes a command token.** The CLI accepts extra arguments so that command words can reach the shell, so `einheit-f --no-such-flag show system` reports `no matching command` rather than an unknown option.

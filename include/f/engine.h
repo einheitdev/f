@@ -145,6 +145,9 @@ struct Engine {
   LinkWatch links;
   /// When the last rescan of every endpoint against the kernel ran.
   std::int64_t last_endpoint_sweep_s = 0;
+  /// When the masquerade source addresses were last read again
+  /// (`RefreshMasqueradeAddresses`), unix seconds.
+  std::int64_t last_masq_refresh_s = 0;
 
   /// `on_stop: keep` in fd.yaml: a clean stop leaves the datapath --
   /// every XDP program, every endpoint's tc programs, the record and

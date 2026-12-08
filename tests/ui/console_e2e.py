@@ -695,6 +695,7 @@ PAGES = [
     ("/counters", "Counters", "#counters-table"),
     ("/zones", "Zones", "#zones-table"),
     ("/network/interfaces", "Interfaces", "#if-table tr[data-row]"),
+    ("/network/dhcp", "DHCP", "#dhcp-servers"),
     ("/network/review", "Network change", ".c-steps"),
     ("/settings", "Settings", "#settings .c-set"),
 ]
@@ -2734,6 +2735,326 @@ def network_checks(b, c, url, shots):
          f"the change log filters by every word typed ({len(shown)} of "
          f"{total})")
 
+def _dhcp_page(b, url):
+  b.goto(url + "/network/dhcp")
+  b.wait("document.documentElement.dataset.dhcpReady === 'true'",
+         "dhcp.js")
+
+def _dhcp_client(box):
+  """One run of the DHCP client on the LAN host of tests/cli/dhcpbox.py's
+  box: True when it was given a lease."""
+  r = subprocess.run(
+      ["docker", "exec", box, "sh", "-c",
+       "ip netns exec lanhost busybox udhcpc -i eth0 -f -q -n -t 4 -T 2 "
+       "-x hostname:alpha -s /opt/dhcpbox/udhcpc_script"],
+      capture_output=True, text=True, timeout=90, check=False)
+  return r.returncode == 0
+
+def _dhcp_fill(b, form, values):
+  """Set fields of one of the DHCP sheets by name."""
+  for name, value in values.items():
+    b.js(f"document.querySelector({form!r}).elements[{name!r}].value = "
+         f"{value!r}")
+
+def _dhcp_save(b, button):
+  """Press a sheet's Save and wait for the page it comes back to."""
+  b.js("document.documentElement.dataset.dhcpReady = ''")
+  b.js(f"document.querySelector({button!r}).click()")
+  b.wait("document.documentElement.dataset.dhcpReady === 'true'",
+         "the page after the save", seconds=20)
+
+def _dhcp_row(b, selector):
+  """The text of one row of the DHCP page, or None."""
+  return b.js(f"(document.querySelector({selector!r}) || {{}}).textContent"
+              " || null")
+
+def _confirm_network(b, c, url):
+  """Apply the network candidate with a window and keep it."""
+  _apply_network(b, c, url, 1)
+  b.js("document.querySelector('#net-confirm').click()")
+  b.wait("!document.querySelector('#net-confirm')", "the confirm",
+         seconds=30)
+
+def dhcp_checks(b, c, url, shots, box):
+  """Network, DHCP against a box that really serves (dhcpbox.py
+  console): a server added in the sheet and applied, a client that
+  takes a lease, the lease made static, and what this box was itself
+  leased on its uplink."""
+  _dhcp_page(b, url)
+  if _net_pending(b) or b.js("!!document.querySelector('#confd-down')"):
+    c.that(False, "the DHCP page can be tested: f-confd answers and no "
+                  "network change is pending (dhcpbox.py console)")
+    return
+  if b.js("!!document.querySelector('#review-network')"):
+    b.js("window.Console.postJson('/network/discard', {})")
+    b.pump(0.5)
+    _dhcp_page(b, url)
+  c.that(b.js("!document.querySelector('tr[data-server]')") and
+         "No DHCP server yet" in b.js(
+             "document.querySelector('#dhcp-servers').textContent"),
+         "a box with no server says so and offers to add one")
+  c.that("No DHCP server is live" in b.js(
+      "document.querySelector('#dhcp-leases').textContent"),
+         "and the lease list says why it is empty, not just that it is")
+  uplink = _dhcp_row(b, 'tr[data-uplink="wan0"]')
+  c.that(uplink is not None and "192.0.2.110/24" in uplink and
+         "192.0.2.1" in uplink and "192.0.2.53" in uplink and
+         "in " in uplink,
+         f"the uplink's own lease is shown: address, gateway, DNS and "
+         f"when it runs out ({uplink})")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"DHCP, empty: {problem}")
+
+  # ---- a server, in the sheet: refused where it is wrong
+  b.js("document.querySelector('#dhcp-server-new').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet")
+  zones = b.js("Array.from(document.querySelectorAll('[data-zone-pick] "
+               "option')).map(o => o.value)")
+  c.that("lan" in zones and "wan" not in zones,
+         f"the sheet offers the zones a server can be in: not one whose "
+         f"port is itself a DHCP client ({zones})")
+  b.js("var p = document.querySelector('[data-zone-pick]'); p.value = "
+       "'lan'; p.dispatchEvent(new Event('change', {bubbles: true}))")
+  _dhcp_fill(b, "#dhcp-server-form", {"ranges": "10.9.0.100"})
+  b.js("document.querySelector('#dhcp-server-save').click()")
+  b.wait("!document.querySelector('#dhcp-server-sheet [data-error]').hidden",
+         "the refusal")
+  c.that("is not a pair of IPv4 addresses" in b.js(
+      "document.querySelector('#dhcp-server-sheet [data-error]')"
+      ".textContent"),
+         "a range that is not one is refused in the sheet, in plain words")
+  b.pump(0.3)
+  b.errors.clear()
+  _dhcp_fill(b, "#dhcp-server-form", {
+      "ranges": "10.9.0.100-10.9.0.120, 10.9.0.140-10.9.0.150",
+      "lease": "30m", "domain": "lab.example",
+      "search": "lab.example example.com", "ntp": "10.9.0.7"})
+  b.js("var r = document.querySelector('#dhcp-options [data-option]');"
+       "r.querySelector('[data-option-code]').value = '66';"
+       "r.querySelector('[data-option-value]').value = '10.9.0.5'")
+  b.shot(shots / "dhcp-server-sheet-1440.png")
+  _dhcp_save(b, "#dhcp-server-save")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that(row is not None and "candidate" in row and
+         "10.9.0.100-10.9.0.120, 10.9.0.140-10.9.0.150" in row and
+         "30m" in row and "no DNS server" in row and "NTP 10.9.0.7" in row
+         and "1 option" in row,
+         f"the server is in the candidate, and its row says what a client "
+         f"would be handed ({row})")
+  c.has(b, "#review-network", "and the page offers the review")
+  b.goto(url + "/network/review")
+  diff = b.js("document.querySelector('#net-diff').textContent")
+  edits = b.js("document.querySelector('#net-edits').textContent")
+  c.that("range: 10.9.0.100-10.9.0.120, 10.9.0.140-10.9.0.150" in diff and
+         '66: "10.9.0.5"' in diff,
+         "the review shows the lines of system.yaml it writes")
+  c.that("einheit-f set dhcp lan 10.9.0.100-10.9.0.120,10.9.0.140-"
+         "10.9.0.150 30m" in edits and
+         "einheit-f set dhcp domain lan lab.example" in edits and
+         "einheit-f set dhcp option lan 66 10.9.0.5" in edits,
+         f"and each edit with the CLI verb that makes it ({edits})")
+  _confirm_network(b, c, url)
+
+  # ---- a real client, and its lease on the page
+  c.that(_dhcp_client(box), "a client on the LAN is given a lease by the "
+                            "server the page configured")
+  _dhcp_page(b, url)
+  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
+  c.that(lease is not None and "10.9.0.1" in lease and "alpha" in lease
+         and "lan" in lease,
+         f"the lease is listed: address, MAC, name, zone, time ({lease})")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that("candidate" not in row, "the applied server is no candidate")
+  mac = b.js("document.querySelector('#dhcp-leases tr[data-lease]')"
+             ".dataset.lease")
+  # The list is fetched again by itself, and its button still works.
+  b.pump(5.5)
+  b.js("document.querySelector('#dhcp-leases [data-dhcp-reserve]').click()")
+  b.wait("document.querySelector('#dhcp-reservation-sheet').open",
+         "the reservation sheet, from a lease")
+  got = b.js("(function () { var f = document.querySelector("
+             "'#dhcp-reservation-form'); return [f.elements.mac.value, "
+             "f.elements.address.value, f.elements.hostname.value]; })()")
+  c.that(got[0] == mac and got[1].startswith("10.9.0.1") and
+         got[2] == "alpha",
+         f"make static opens the sheet with the lease's own values ({got})")
+  _dhcp_fill(b, "#dhcp-reservation-form", {"address": "10.99.0.50"})
+  b.js("document.querySelector('#dhcp-reservation-save').click()")
+  b.wait("!document.querySelector('#dhcp-reservation-sheet [data-error]')"
+         ".hidden", "the refusal")
+  c.that("on no segment a DHCP server here serves" in b.js(
+      "document.querySelector('#dhcp-reservation-sheet [data-error]')"
+      ".textContent"),
+         "an address no server here serves is refused in the sheet")
+  b.pump(0.3)
+  b.errors.clear()
+  _dhcp_fill(b, "#dhcp-reservation-form", {"address": "10.9.0.50"})
+  _dhcp_save(b, "#dhcp-reservation-save")
+  res = _dhcp_row(b, f'tr[data-reservation="{mac}"]')
+  c.that(res is not None and "10.9.0.50" in res and "alpha" in res and
+         "until it renews" in res,
+         f"the reservation is in the candidate, and its row says the "
+         f"device still holds another address ({res})")
+  _confirm_network(b, c, url)
+  c.that(_dhcp_client(box), "the client asks again")
+  _dhcp_page(b, url)
+  res = _dhcp_row(b, f'tr[data-reservation="{mac}"]')
+  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
+  c.that("holds it" in res and "10.9.0.50" in lease and "static" in lease,
+         f"applied, the device holds the reserved address and its lease "
+         f"is marked static ({res} / {lease})")
+  c.that(b.js("!document.querySelector('#dhcp-leases [data-dhcp-reserve]')"),
+         "a lease that is static already offers no make static")
+  b.shot(shots / "dhcp-1440.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"DHCP at 1440: {problem}")
+  b.js("document.documentElement.dataset.theme = 'light'")
+  b.pump(0.3)
+  b.shot(shots / "dhcp-1440-light.png")
+  b.js("document.documentElement.dataset.theme = 'dark'")
+
+  # ---- a reservation changed and removed, in the candidate only
+  b.js(f"document.querySelector('tr[data-reservation=\"{mac}\"] "
+       "[data-dhcp-reservation]').click()")
+  b.wait("document.querySelector('#dhcp-reservation-sheet').open",
+         "the reservation sheet, from its row")
+  _dhcp_fill(b, "#dhcp-reservation-form",
+             {"hostname": "bench-1", "address": "10.9.0.51"})
+  _dhcp_save(b, "#dhcp-reservation-save")
+  res = _dhcp_row(b, f'tr[data-reservation="{mac}"]')
+  c.that("10.9.0.51" in res and "bench-1" in res,
+         f"a reservation is changed in its sheet ({res})")
+  b.js(f"document.querySelector('tr[data-reservation=\"{mac}\"] "
+       "[data-post]').click()")
+  facts = _dialog(b, c, "remove a reservation")
+  c.that("no longer kept" in facts["effect"],
+         "removing one says what it means for the device")
+  b.js("document.documentElement.dataset.dhcpReady = ''")
+  _dialog_press(b)
+  b.wait("document.documentElement.dataset.dhcpReady === 'true'",
+         "the page after the removal", seconds=20)
+  c.that(_dhcp_row(b, f'tr[data-reservation="{mac}"]') is None,
+         "and it is gone from the candidate")
+
+  # ---- an existing server: its sheet holds what the file says
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet, from its row")
+  held = b.js("(function () { var f = document.querySelector("
+              "'#dhcp-server-form'); return {zone: f.elements.zone.value, "
+              "ranges: f.elements.ranges.value, lease: "
+              "f.elements.lease.value, gateway: f.elements.gateway.value, "
+              "dns: f.elements.dns.value, codes: Array.from("
+              "document.querySelectorAll('[data-option-code]')).map("
+              "i => i.value), pick: document.querySelector("
+              "'#dhcp-zone-pick').hidden}; })()")
+  c.that(held["zone"] == "lan" and held["lease"] == "30m" and
+         held["gateway"] == "" and held["dns"] == "" and
+         held["codes"] == ["66", ""] and held["pick"],
+         f"its fields are the document's: a default stays an empty field, "
+         f"and the options are rows ({held})")
+  _dhcp_fill(b, "#dhcp-server-form",
+             {"gateway": "10.77.0.1", "static_only": "true"})
+  _dhcp_save(b, "#dhcp-server-save")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that("reserved only" in row and "gateway 10.77.0.1" in row and
+         "candidate" in row,
+         f"a changed server is marked on its row ({row})")
+  b.goto(url + "/network/review")
+  said = b.js("document.querySelector('#net-live').textContent")
+  c.that("SC033" in said and b.js(
+      "document.querySelector('#net-apply').disabled"),
+         "a gateway off the segment is refused by the validator in the "
+         "review, and cannot be applied")
+  b.js("window.Console.postJson('/network/discard', {})")
+  b.pump(0.5)
+
+  # ---- removing a server asks first
+  _dhcp_page(b, url)
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet")
+  b.js("document.querySelector('#dhcp-server-off').click()")
+  facts = _dialog(b, c, "remove a DHCP server")
+  c.that("on lan" in facts["title"] and "reservations go with it" in
+         facts["effect"],
+         f"removing a server names the zone and what goes with it "
+         f"({facts['title']})")
+  b.js("document.documentElement.dataset.dhcpReady = ''")
+  _dialog_press(b)
+  b.wait("document.documentElement.dataset.dhcpReady === 'true'",
+         "the page after the removal", seconds=20)
+  c.that(b.js("!document.querySelector('tr[data-server=\"lan\"]')") and
+         "removes the DHCP server on lan" in b.js(
+             "(document.querySelector('#dhcp-removed') || {}).textContent"
+             " || ''") and
+         _dhcp_row(b, "#dhcp-leases tr[data-lease]") is not None,
+         "the server is gone from the candidate, the page says it still "
+         "answers, and the leases it gave are still listed")
+  b.js("window.Console.postJson('/network/discard', {})")
+  b.pump(0.5)
+
+  # ---- a phone
+  b.size(*PHONE)
+  _dhcp_page(b, url)
+  b.pump(0.5)
+  b.shot(shots / "dhcp-390.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"DHCP at 390: {problem}")
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet on a phone")
+  b.pump(0.4)
+  wide = b.js("(function () { var r = document.querySelector("
+              "'#dhcp-server-sheet').getBoundingClientRect(); return "
+              "[r.left, r.right, innerWidth]; })()")
+  c.that(wide[0] >= 0 and wide[1] <= wide[2] + 1,
+         f"on a phone the sheet is the screen, not wider ({wide})")
+  b.shot(shots / "dhcp-server-sheet-390.png")
+  b.js("document.querySelector('#dhcp-server-sheet [data-sheet-close]')"
+       ".click()")
+  b.size(*DESKTOP)
+  c.no_errors(b, "dhcp")
+
+def dhcp_viewer_checks(c, args, url, password):
+  """A viewer reads the DHCP page and changes nothing on it."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, args.viewer_user, password)
+    _dhcp_page(v, url)
+    c.that(v.js("!!document.querySelector('tr[data-server]') && "
+                "!!document.querySelector('#dhcp-leases tr[data-lease]')"),
+           "a viewer sees the servers and the leases")
+    c.that(v.js("!document.querySelector('[data-dhcp-server]') && "
+                "!document.querySelector('[data-dhcp-reservation]') && "
+                "!document.querySelector('[data-dhcp-reserve]') && "
+                "!document.querySelector('#dhcp-page [data-post]') && "
+                "!document.querySelector('#dhcp-server-sheet')"),
+           "and is offered no change: no button, no sheet")
+    c.has(v, "[data-readonly]", "and is told why")
+    for body in ({"op": "dhcp", "zone": "lan",
+                  "ranges": "10.9.0.100-10.9.0.200"},
+                 {"op": "dhcp_off", "zone": "lan"},
+                 {"op": "reservation", "mac": "52:54:00:f1:00:aa",
+                  "address": "10.9.0.60"},
+                 {"op": "reservation_off", "mac": "52:54:00:f1:00:aa"}):
+      r = v.js(f"window.Console.postJson('/network/edit', "
+               f"{json.dumps(body)})")
+      c.that(r.get("ok") is False and "may" in r.get("error", ""),
+             f"the server refuses a viewer's {body['op']}")
+    # The refusals are what was asked for, not faults of the page.
+    v.pump(0.3)
+    v.errors.clear()
+    v.shot(args.shots / "dhcp-viewer-1440.png")
+    c.no_errors(v, "dhcp, a viewer")
+  finally:
+    v.close()
+
 def _visible_rows(b, table="#if-table"):
   return b.js("Array.from(document.querySelectorAll('" + table +
               " tr[data-row]')).filter(r => !r.hidden)"
@@ -4068,8 +4389,9 @@ FEATURE_BOXES = {
         # addressing a port, VLANs, and the hints for both.
         "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
                 "Interfaces", "Zones", "Change"],
-        "no_nav": [],
-        "gone": [],
+        # A host serves no DHCP: the page goes with the feature.
+        "no_nav": ["DHCP"],
+        "gone": ["/network/dhcp"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
                    "/network/review"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
@@ -4079,6 +4401,24 @@ FEATURE_BOXES = {
         "detail_gone": ["#detail-address", "#detail-vlan",
                         "#detail-not-here"],
         "profile": "host",
+    },
+    "dhcp-off": {
+        # DHCP alone turned off: the page, its routes and its edits go,
+        # and nothing else does.
+        "nav": ["Rules", "Tables", "Interfaces", "Zones", "Change"],
+        "no_nav": ["DHCP"],
+        "gone": ["/network/dhcp", "/network/dhcp/leases"],
+        "served": ["/network/interfaces", "/network/review"],
+        "refused": [("/network/edit", {"op": "dhcp", "zone": "lan",
+                                       "ranges": "10.9.0.100-10.9.0.200"}),
+                    ("/network/edit", {"op": "dhcp_off", "zone": "lan"}),
+                    ("/network/edit", {"op": "reservation",
+                                       "mac": "52:54:00:f1:00:aa",
+                                       "address": "10.9.0.60"}),
+                    ("/network/edit", {"op": "reservation_off",
+                                       "mac": "52:54:00:f1:00:aa"})],
+        "detail_gone": [],
+        "profile": "appliance",
     },
     "policy-edit-off": {
         "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
@@ -4252,12 +4592,16 @@ def main():
                        "bulk move of ports through the pipeline")
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
-                       "account: fill, network, scale, features; and "
+                       "account: fill, network, scale, features, dhcp; and "
                        "settings, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
                        "there, and change the box's change rules")
+  ap.add_argument("--dhcp-box", default="f-dhcp-box",
+                  help="for --only dhcp: the container of "
+                       "tests/cli/dhcpbox.py whose console --url is; its "
+                       "LAN host is asked to take a lease")
   ap.add_argument("--features-box", default="",
                   choices=[""] + sorted(FEATURE_BOXES),
                   help="for --only features: which features.yaml the box "
@@ -4292,6 +4636,20 @@ def main():
         c.no_errors(b, "fill and network")
       finally:
         b.close()
+    if "dhcp" in only:
+      user, secret = _policy_account(args, password)
+      b = Browser(args.chromium)
+      try:
+        b.size(*DESKTOP)
+        _login_as(b, url, user, secret)
+        print(f"dhcp, as {user}: a server, a real lease, make static")
+        dhcp_checks(b, c, url, args.shots, args.dhcp_box)
+      finally:
+        b.close()
+      if args.viewer_user:
+        print("dhcp: a viewer")
+        dhcp_viewer_checks(c, args, url, pathlib.Path(
+            args.viewer_password_file).read_text().strip())
     if "features" in only:
       user, secret = _policy_account(args, password)
       b = Browser(args.chromium)

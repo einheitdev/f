@@ -1700,6 +1700,101 @@ auto RenderReservation(const Response& resp, Renderer& renderer)
   }
 }
 
+/// `show dhcp`: per zone what the server hands out, defaults applied
+/// and said to be defaults, then its reservations.
+auto RenderShowDhcp(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (RenderDiagnostics(j, renderer)) return;
+  const auto servers = j.value("servers", json::array());
+  if (servers.empty()) {
+    RenderNote("DHCP", "no DHCP server is configured",
+               "`set dhcp <zone> <first>-<last>` serves a zone. The "
+               "zone needs a port with a static address first.",
+               Semantic::Dim, renderer);
+    return;
+  }
+  auto list = [](const json& arr, const char* none) {
+    auto text = JoinStrings(arr);
+    return text.empty() ? std::string(none) : text;
+  };
+  bool first = true;
+  for (const auto& s : servers) {
+    if (!first) renderer.Out() << "\n";
+    first = false;
+    Table t;
+    AddColumn(t, "DHCP", Align::Left, Priority::High);
+    AddColumn(t, s.value("zone", ""), Align::Left, Priority::High);
+    auto row = [&](const std::string& f, const std::string& v,
+                   Semantic sem = Semantic::Default) {
+      AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+    };
+    if (!s.value("served", false)) {
+      row("state",
+          "NOT SERVED: no port in the zone has a static address",
+          Semantic::Bad);
+      RenderFormatted(t, renderer);
+      continue;
+    }
+    row("answers on", list(s.value("interfaces", json::array()),
+                           "no port"));
+    row("subnet", s.value("subnet", ""));
+    row("ranges", list(s.value("ranges", json::array()), "none"));
+    row("lease", s.value("lease", ""));
+    row("clients", s.value("static_only", false)
+                       ? "reserved devices only"
+                       : "any device",
+        s.value("static_only", false) ? Semantic::Warn
+                                      : Semantic::Default);
+    row("gateway", s.value("gateway", "") +
+                       (s.value("gateway_is_box", false)
+                            ? " (this box)" : ""));
+    const auto dns = s.value("dns", json::array());
+    row("dns", dns.empty()
+                   ? "none handed out"
+                   : JoinStrings(dns) + (s.value("dns_is_box", false)
+                                             ? " (this box)" : ""),
+        dns.empty() ? Semantic::Warn : Semantic::Default);
+    const auto ntp = s.value("ntp", json::array());
+    row("ntp", ntp.empty()
+                   ? "none handed out"
+                   : JoinStrings(ntp) + (s.value("ntp_is_box", false)
+                                             ? " (this box)" : ""),
+        ntp.empty() ? Semantic::Dim : Semantic::Default);
+    if (!s.value("domain", "").empty()) {
+      row("domain", s.value("domain", ""));
+    }
+    if (!s.value("search", json::array()).empty()) {
+      row("search", JoinStrings(s["search"]));
+    }
+    for (const auto& o : s.value("options", json::array())) {
+      const auto name = o.value("name", "");
+      row(std::format("option {}", o.value("code", 0)),
+          name.empty() ? o.value("value", "")
+                       : std::format("{} ({})", o.value("value", ""),
+                                     name));
+    }
+    row("reservations",
+        std::to_string(s.value("reservations", json::array()).size()));
+    if (j.value("leases", "") == "ok") {
+      row("leases held", std::to_string(s.value("leases_held", 0)));
+    }
+    RenderFormatted(t, renderer);
+    const auto res = s.value("reservations", json::array());
+    if (res.empty()) continue;
+    Table r;
+    AddColumn(r, "RESERVED FOR", Align::Left, Priority::High);
+    AddColumn(r, "ADDRESS", Align::Left, Priority::High);
+    AddColumn(r, "HOSTNAME", Align::Left, Priority::Medium);
+    for (const auto& e : res) {
+      AddRow(r, {Cell{e.value("mac", "")}, Cell{e.value("address", "")},
+                 Cell{e.value("hostname", "").empty()
+                          ? "-" : e.value("hostname", ""),
+                      Semantic::Dim}});
+    }
+    RenderFormatted(r, renderer);
+  }
+}
+
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   if (!j.is_object()) return;
@@ -4455,6 +4550,37 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDns(),
         MakeNoDns(),
         MakeSetDhcpDns(),
+        MakeSetDhcpKey("ntp", "dhcp_ntp_set",
+            "Time servers the DHCP server advertises to clients "
+            "(option 42). With none named, clients are pointed at "
+            "this box when it serves NTP on the zone, and get no "
+            "time server when it does not.",
+            "server", "Time servers to advertise, e.g. 10.9.0.1",
+            true),
+        MakeSetDhcpKey("gateway", "dhcp_gateway_set",
+            "The router the DHCP server advertises to clients. With "
+            "none named it is this box's own address on the zone.",
+            "address", "The router's address on the zone's subnet",
+            false),
+        MakeSetDhcpKey("domain", "dhcp_domain_set",
+            "The domain DHCP clients are given, and the one their "
+            "hostnames are known under in this box's DNS forwarder. "
+            "With none named, clients get no domain.",
+            "domain", "e.g. lan.example.com", false),
+        MakeSetDhcpKey("search", "dhcp_search_set",
+            "The DNS search list DHCP clients are given (option "
+            "119). With none named, clients get none.",
+            "domain", "Domains to search, e.g. lan.example.com "
+            "example.com", true),
+        MakeSetDhcpKey("lease", "dhcp_lease_set",
+            "How long the DHCP server lends an address. With none "
+            "named it is 12h.",
+            "time", "e.g. 30m, 12h, 2d; a client gets two minutes at least",
+            false),
+        MakeSetDhcpStaticOnly(),
+        MakeSetDhcpOption(),
+        MakeNoDhcpOption(),
+        MakeShowDhcp(),
         MakeSetLogLevel(),
         MakeSetAutoreload(),
         MakeSetChangeRule(),
@@ -4563,6 +4689,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowLeases(response, renderer);
     } else if (wc == "show_device") {
       RenderShowDevice(response, renderer);
+    } else if (wc == "show_dhcp") {
+      RenderShowDhcp(response, renderer);
     } else if (wc == "set_reservation" ||
                wc == "no_reservation") {
       RenderReservation(response, renderer);
@@ -4617,6 +4745,11 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "iface_set_zone" ||
                wc == "iface_del_zone" ||
                wc == "dhcp_set" || wc == "dhcp_delete" ||
+               wc == "dhcp_dns_set" || wc == "dhcp_ntp_set" ||
+               wc == "dhcp_gateway_set" || wc == "dhcp_domain_set" ||
+               wc == "dhcp_search_set" || wc == "dhcp_lease_set" ||
+               wc == "dhcp_static_set" || wc == "dhcp_option_set" ||
+               wc == "dhcp_option_delete" ||
                wc == "dns_set" || wc == "dns_delete" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
@@ -5895,12 +6028,14 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Serve DHCP on a zone. There is no interface argument "
              "and there cannot be one: the ports the server answers "
              "on are derived from zone membership every time the "
-             "config is generated.";
+             "config is generated. Several pools are separated by "
+             "commas.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone to serve", .required = true},
         {.name = "range",
-         .help = "<first>-<last>, e.g. 10.10.0.100-10.10.0.200",
+         .help = "<first>-<last>, e.g. 10.10.0.100-10.10.0.200, or "
+                 "several: 10.10.0.50-10.10.0.99,10.10.0.150-10.10.0.199",
          .required = true},
         {.name = "lease", .help = "Lease duration, e.g. 12h",
          .required = false},
@@ -6398,14 +6533,106 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  /// `set dhcp <what> <zone> [value ...]`: one key of a zone's
+  /// DHCP server, whose default comes back when no value is named.
+  static auto MakeSetDhcpKey(const std::string& what,
+                             const std::string& wire,
+                             const std::string& help,
+                             const std::string& arg,
+                             const std::string& arg_help, bool many)
+      -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dhcp " + what;
+    c.wire_command = wire;
+    c.help = help;
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = arg, .help = arg_help, .required = false},
+    };
+    c.variadic = many;
+    return c;
+  }
+
+  static auto MakeSetDhcpStaticOnly() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dhcp static-only";
+    c.wire_command = "dhcp_static_set";
+    c.help = "Answer only devices that have a reservation. A device "
+             "nobody listed with `set reservation` gets no address "
+             "from this server.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = "state", .help = "on or off", .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeSetDhcpOption() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set dhcp option";
+    c.wire_command = "dhcp_option_set";
+    c.help = "Send a DHCP option by its number, for what has no verb "
+             "of its own: 66 and 67 for network boot, 121 for "
+             "classless routes. Router, DNS, NTP, domain, search "
+             "list and lease time have their own verbs and are "
+             "refused here.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = "number", .help = "Option number, 1 to 254",
+         .required = true},
+        {.name = "value",
+         .help = "The value as dnsmasq reads it: an address, a "
+                 "text, or several separated by commas",
+         .required = true},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoDhcpOption() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no dhcp option";
+    c.wire_command = "dhcp_option_delete";
+    c.help = "Stop sending a DHCP option that was set by number";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose DHCP server",
+         .required = true},
+        {.name = "number", .help = "Option number", .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeShowDhcp() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show dhcp";
+    c.wire_command = "show_dhcp";
+    c.help = "The DHCP server of each zone: its ranges, its lease "
+             "time and everything it hands a client, defaults "
+             "applied, with its reservations. `show leases` lists "
+             "who holds an address.";
+    c.args = {{
+        .name = "zone",
+        .help = "Only this zone's server",
+        .required = false,
+    }};
+    return c;
+  }
+
   static auto MakeSetDhcpDns() -> CommandSpec {
     CommandSpec c;
     c.path = "set dhcp dns";
     c.wire_command = "dhcp_dns_set";
     c.help = "Resolvers the DHCP server advertises to clients. With "
              "none named, clients are pointed at this box's own "
-             "address on the zone — what you want when it also "
-             "forwards DNS.";
+             "address on the zone when it forwards DNS there, and "
+             "are handed no resolver when it does not.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "zone", .help = "Zone whose DHCP server",

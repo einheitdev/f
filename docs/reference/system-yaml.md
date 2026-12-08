@@ -161,22 +161,43 @@ Every service binds to a **zone**. There is no key in any service block that nam
 services:
   dhcp:
     - zone: testnet
-      range: 10.10.0.100-10.10.0.200
+      range: 10.10.0.100-10.10.0.149, 10.10.0.160-10.10.0.200
       lease: 12h
-      dns_servers: [10.10.0.1]
+      gateway: 10.10.0.254
+      dns_servers: [10.10.0.1, 9.9.9.9]
+      ntp_servers: [10.10.0.7]
+      domain: bench.example
+      search: [bench.example, example.com]
+      static_only: false
+      options:
+        66: "10.10.0.5"
+        67: "pxelinux.0"
+        121: "10.20.0.0/16,10.10.0.254"
       reservations:
         - mac: "aa:bb:cc:dd:ee:01"
           address: 10.10.0.50
           hostname: bench1
 ```
 
-| Key | | |
+| Key | Default | |
 |---|---|---|
 | `zone` | required | The zone must have a statically addressed interface (`SC024`) and must not also hold a DHCP client (`SC022`). |
-| `range` | required | `start-end`, inside the zone's subnet (`SC026`). |
-| `lease` | `12h` | Duration. |
-| `dns_servers` | zone's own address | Servers to advertise to clients. Empty means "advertise this box", which is what you want when the same box forwards DNS. |
-| `reservations` | | `mac`, `address`, optional `hostname`. The address must be in the zone's subnet (`SC027`). |
+| `range` | required | `start-end`, inside the zone's subnet (`SC026`). Several pools on that one subnet are written on the one line, separated by commas; they may not overlap (`SC036`). |
+| `lease` | `12h` | Duration (`30m`, `12h`, `2d`). Under two minutes, clients still get two: dnsmasq gives nothing shorter, and `SC039` warns. |
+| `gateway` | the zone's own address | The router handed out (option 3). An IPv4 address on the zone's subnet (`SC033`). |
+| `dns_servers` | the zone's own address **when a DNS forwarder is bound to the zone**, otherwise none | IPv4 addresses handed out (option 6). With neither a list nor a forwarder, clients are handed no resolver, and `SC037` warns. |
+| `ntp_servers` | the zone's own address **when the time service serves the zone**, otherwise none | IPv4 addresses handed out (option 42). |
+| `domain` | none | The clients' domain (option 15), and the name a lease's hostname gets in the forwarder beside the bare one. |
+| `search` | none | The DNS search list (option 119). |
+| `static_only` | `false` | `true`: a device with no reservation is not answered. `SC038` warns when there is no reservation at all. |
+| `options` | none | A map of option number (1 to 254) to value, for what has no key: 66/67 for network boot, 121 for classless routes. The value is what dnsmasq reads after `dhcp-option=<number>,`: an address, a text, or several separated by commas, in printable ASCII without `"`, `\` and `#`. The numbers a key above stands for (1, 3, 6, 15, 42, 51, 119) and those the protocol fills in itself are refused (`SC035`). |
+| `reservations` | | `mac`, `address`, optional `hostname` (letters, digits, `-`, `_`). The address must be in the zone's subnet, inside a pool or outside it; one address, one device (`SC027`). |
+
+Every value here ends up in the generated dnsmasq file, so every one is checked for being what its key holds before that file is written.
+
+A lease's hostname (sent by the device, or the reservation's) resolves through the forwarder when one is bound to a zone: DHCP and DNS are the same dnsmasq. DHCPv6 is not served; a zone with `ipv6: ra` is advertised into and its devices configure themselves (see [IPv6](#ipv6)).
+
+The verbs: `set dhcp`, `set dhcp gateway|dns|ntp|domain|search|lease|static-only|option`, `no dhcp option`, `set reservation`, `no reservation`, `show dhcp`; the recipe is [howto/serve-dhcp-on-a-zone.md](../howto/serve-dhcp-on-a-zone.md).
 
 One DHCP server per zone (`SC023`).
 

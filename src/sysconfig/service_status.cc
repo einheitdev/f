@@ -57,12 +57,25 @@ auto ServiceStatus::MissingInterfaces() const
   if (observed.availability != BindingAvailability::kObserved) {
     return missing;
   }
+  // The DHCP server's one socket, wherever it is bound.
+  const bool dhcp_socket = std::any_of(
+      observed.listeners.begin(), observed.listeners.end(),
+      [](const Listener& l) { return l.udp && l.port == 67; });
   for (const auto& want : interfaces) {
     if (std::find(observed.interfaces.begin(),
                   observed.interfaces.end(),
-                  want) == observed.interfaces.end()) {
-      missing.push_back(want);
+                  want) != observed.interfaces.end()) {
+      continue;
     }
+    // A port that carries DHCP alone has no socket of its own to
+    // show. Calling it unanswered because of that marked every
+    // DHCP-only box as failed while its clients held leases.
+    const bool dhcp_only =
+        std::find(dhcp_only_interfaces.begin(),
+                  dhcp_only_interfaces.end(),
+                  want) != dhcp_only_interfaces.end();
+    if (dhcp_only && dhcp_socket) continue;
+    missing.push_back(want);
   }
   return missing;
 }
@@ -276,6 +289,14 @@ auto QueryServices(const SystemConfig& cfg,
     s.expected = want.wanted;
     s.zones = want.zones;
     s.interfaces = want.interfaces;
+    if (want.unit == "f-dnsmasq.service") {
+      for (const auto& z : want.zones) {
+        if (cfg.ZoneServesDns(z) || !cfg.ZoneServesDhcp(z)) continue;
+        for (const auto& n : cfg.InterfaceNamesInZone(z)) {
+          s.dhcp_only_interfaces.push_back(n);
+        }
+      }
+    }
     Probe(probe, &s);
     out.push_back(std::move(s));
   }

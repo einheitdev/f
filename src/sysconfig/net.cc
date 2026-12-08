@@ -134,6 +134,56 @@ auto ParseSeconds(const std::string& s)
   return static_cast<std::uint32_t>(total);
 }
 
+auto IsHostLabel(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 63) return false;
+  if (s.front() == '-' || s.back() == '-') return false;
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '-') {
+      return false;
+    }
+  }
+  return true;
+}
+
+auto IsDhcpHostname(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 63) return false;
+  if (std::isalnum(static_cast<unsigned char>(s.front())) == 0) {
+    return false;
+  }
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '-' &&
+        c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
+
+auto IsDomainName(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 253) return false;
+  std::size_t pos = 0;
+  while (true) {
+    auto dot = s.find('.', pos);
+    if (!IsHostLabel(s.substr(pos, dot == std::string::npos
+                                       ? std::string::npos
+                                       : dot - pos))) {
+      return false;
+    }
+    if (dot == std::string::npos) return true;
+    pos = dot + 1;
+  }
+}
+
+auto IsDhcpOptionValue(const std::string& s) -> bool {
+  if (s.empty()) return false;
+  for (unsigned char c : s) {
+    if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '#') {
+      return false;
+    }
+  }
+  return true;
+}
+
 auto IsMacAddress(const std::string& s) -> bool {
   auto parts = Split(s, ':');
   if (parts.size() != 6) return false;

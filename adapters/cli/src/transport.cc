@@ -3,6 +3,7 @@
 
 #include "adapters/fw/transport.h"
 
+#include "adapters/fw/dhcp_view.h"
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
@@ -1025,6 +1026,45 @@ class FLocalTransport final
     }
     if (req.command == "dhcp_dns_set") {
       return HandleDhcpDnsSet(req);
+    }
+    if (req.command == "dhcp_ntp_set") {
+      return HandleDhcpKeySet(
+          req, sc::DhcpKey::kNtpServers, "ntp", "[<server> ...]",
+          "advertise time servers over dhcp",
+          "this box, when it serves NTP on the zone; otherwise none");
+    }
+    if (req.command == "dhcp_gateway_set") {
+      return HandleDhcpKeySet(req, sc::DhcpKey::kGateway, "gateway",
+                              "[<address>]", "advertise the gateway",
+                              "this box");
+    }
+    if (req.command == "dhcp_domain_set") {
+      return HandleDhcpKeySet(req, sc::DhcpKey::kDomain, "domain",
+                              "[<domain>]", "give clients a domain",
+                              "none");
+    }
+    if (req.command == "dhcp_search_set") {
+      return HandleDhcpKeySet(req, sc::DhcpKey::kSearch, "search",
+                              "[<domain> ...]",
+                              "give clients a DNS search list", "none");
+    }
+    if (req.command == "dhcp_lease_set") {
+      return HandleDhcpKeySet(req, sc::DhcpKey::kLease, "lease",
+                              "[<time>]", "set the lease time", "12h");
+    }
+    if (req.command == "dhcp_static_set") {
+      return HandleDhcpKeySet(req, sc::DhcpKey::kStaticOnly,
+                              "static-only", "<on|off>",
+                              "answer reserved devices only", "off");
+    }
+    if (req.command == "dhcp_option_set") {
+      return HandleDhcpOptionSet(req);
+    }
+    if (req.command == "dhcp_option_delete") {
+      return HandleDhcpOptionDelete(req);
+    }
+    if (req.command == "show_dhcp") {
+      return HandleShowDhcp(req);
     }
     if (req.command == "hostname_set") {
       return HandleHostnameSet(req);
@@ -5688,23 +5728,47 @@ class FLocalTransport final
   auto HandleDhcpSet(const proto::Request& req) -> proto::Response {
     if (req.args.size() < 2) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set dhcp <zone> <first>-<last> [lease]");
+          "Usage: set dhcp <zone> <first>-<last>[,<first>-<last>...] "
+          "[lease]");
     }
     const auto& zone = req.args[0];
-    const auto& range = req.args[1];
-    auto dash = range.find('-');
-    if (dash == std::string::npos) {
-      return MakeErr(req.id, "bad_argument",
-          std::format("'{}' is not <first>-<last>", range),
-          "e.g. 10.10.0.100-10.10.0.200");
+    // Pools are separated by commas, with or without a space after
+    // them: `a-b,c-d` and `a-b, c-d` are both two pools, and what
+    // follows the last pool is the lease time.
+    std::vector<std::string> ranges;
+    std::string lease;
+    for (std::size_t i = 1; i < req.args.size(); ++i) {
+      const auto& arg = req.args[i];
+      if (arg.find('-') == std::string::npos && !ranges.empty() &&
+          i + 1 == req.args.size()) {
+        lease = arg;
+        break;
+      }
+      std::size_t pos = 0;
+      while (pos <= arg.size()) {
+        auto comma = arg.find(',', pos);
+        auto one = arg.substr(pos, comma == std::string::npos
+                                       ? std::string::npos
+                                       : comma - pos);
+        pos = comma == std::string::npos ? arg.size() + 1 : comma + 1;
+        if (one.empty()) continue;
+        if (one.find('-') == std::string::npos) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("'{}' is not <first>-<last>", one),
+              "e.g. 10.10.0.100-10.10.0.200");
+        }
+        ranges.push_back(one);
+      }
     }
-    const std::string lease =
-        req.args.size() > 2 ? req.args[2] : std::string();
-    auto edited = sc::SetDhcpServer(
-        SystemDocument(), zone, range.substr(0, dash),
-        range.substr(dash + 1), lease);
+    auto edited =
+        sc::SetDhcpRanges(SystemDocument(), zone, ranges, lease);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string range;
+    for (const auto& r : ranges) {
+      if (!range.empty()) range += ", ";
+      range += r;
     }
     json j = {
         {"zone", zone},
@@ -5717,6 +5781,166 @@ class FLocalTransport final
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
     j["applied"] = true;
     j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `set dhcp <what> <zone> [value ...]`: one key of a zone's DHCP
+  /// server. No value puts its default back, and the answer says what
+  /// that default is.
+  auto HandleDhcpKeySet(const proto::Request& req, sc::DhcpKey key,
+                        const char* what, const char* shape,
+                        const char* action, const char* by_default)
+      -> proto::Response {
+    const bool needs_value = key == sc::DhcpKey::kStaticOnly;
+    if (req.args.empty() || (needs_value && req.args.size() < 2)) {
+      return MakeErr(req.id, "missing_args",
+          std::format("Usage: set dhcp {} <zone> {}", what, shape));
+    }
+    const auto& zone = req.args[0];
+    std::vector<std::string> values(req.args.begin() + 1,
+                                    req.args.end());
+    auto edited = sc::SetDhcpKey(SystemDocument(), zone, key, values);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    std::string list;
+    for (const auto& v : values) {
+      if (!list.empty()) list += ", ";
+      list += v;
+    }
+    json j = {
+        {"zone", zone},
+        {"action", action},
+        {"value", list.empty() ? std::string(by_default) : list},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    if (values.empty()) {
+      j["note"] = std::format("nothing named: the default applies ({})",
+                              by_default);
+    } else if (key == sc::DhcpKey::kStaticOnly &&
+               (values[0] == "on" || values[0] == "true")) {
+      j["note"] = "a device with no reservation gets no answer from "
+                  "this server; `set reservation` lists one";
+    }
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleDhcpOptionSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() < 3) {
+      return MakeErr(req.id, "missing_args",
+          "Usage: set dhcp option <zone> <number> <value>",
+          "e.g. set dhcp option lan 66 10.9.0.5");
+    }
+    const auto code = OptionNumber(req.args[1]);
+    if (!code) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not an option number (1 to 254)",
+                      req.args[1]));
+    }
+    // Several words are one value: a boot file name has none, a list
+    // of routes is written with commas and may be typed with spaces.
+    std::string value;
+    for (std::size_t i = 2; i < req.args.size(); ++i) {
+      if (!value.empty() && value.back() != ',') value += ",";
+      value += req.args[i];
+    }
+    auto edited = sc::SetDhcpOption(SystemDocument(), req.args[0],
+                                    *code, value);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    const auto name = DhcpOptionName(*code);
+    json j = {
+        {"zone", req.args[0]},
+        {"action", name.empty()
+                       ? std::format("send dhcp option {}", *code)
+                       : std::format("send dhcp option {} ({})", *code,
+                                     name)},
+        {"value", value},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto HandleDhcpOptionDelete(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() < 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no dhcp option <zone> <number>");
+    }
+    const auto code = OptionNumber(req.args[1]);
+    if (!code) {
+      return MakeErr(req.id, "bad_argument",
+          std::format("'{}' is not an option number (1 to 254)",
+                      req.args[1]));
+    }
+    auto edited =
+        sc::ClearDhcpOption(SystemDocument(), req.args[0], *code);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"zone", req.args[0]},
+        {"action", std::format("stop sending dhcp option {}", *code)},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `66` as 66; anything that is not 1 to 254 in digits as nullopt.
+  static auto OptionNumber(const std::string& text)
+      -> std::optional<int> {
+    if (text.empty() || text.size() > 3 ||
+        text.find_first_not_of("0123456789") != std::string::npos) {
+      return std::nullopt;
+    }
+    const int n = std::stoi(text);
+    if (n < 1 || n > 254) return std::nullopt;
+    return n;
+  }
+
+  /// `show dhcp [zone]`: every DHCP server with what it hands out,
+  /// defaults applied, and how many devices hold a lease from it.
+  auto HandleShowDhcp(const proto::Request& req) -> proto::Response {
+    sc::SystemConfig cfg;
+    std::optional<proto::Response> fail;
+    if (!LoadSystem(req, &cfg, &fail)) return *fail;
+    auto j = DhcpServersJson(cfg);
+    const auto now = NowSeconds();
+    auto opts = ViewOptions();
+    // Looking at the configuration is not an observation of the
+    // network: the device journal is `show leases`'s to write.
+    opts.record = false;
+    const auto report = lease::CollectDevices(cfg, opts, now);
+    j["leases"] = lease::LeaseAvailabilityName(report.leases);
+    json kept = json::array();
+    for (auto& s : j["servers"]) {
+      const auto zone = s.value("zone", std::string());
+      if (!req.args.empty() && req.args[0] != zone) continue;
+      std::size_t held = 0;
+      for (const auto& d : report.devices) {
+        if (d.active && d.zone == zone) ++held;
+      }
+      s["leases_held"] = held;
+      kept.push_back(s);
+    }
+    if (!req.args.empty() && kept.empty()) {
+      return MakeErr(req.id, "not_found",
+          std::format("no DHCP server is bound to zone '{}'",
+                      req.args[0]),
+          "`show dhcp` lists the zones that have one");
+    }
+    j["servers"] = kept;
     return MakeOk(req.id, j);
   }
 
@@ -5804,7 +6028,10 @@ class FLocalTransport final
     json j = {
         {"zone", zone},
         {"action", "advertise resolvers over dhcp"},
-        {"value", list.empty() ? "this box" : list},
+        {"value", list.empty()
+                      ? "this box, when it forwards DNS on the zone; "
+                        "otherwise none"
+                      : list},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
@@ -5812,8 +6039,9 @@ class FLocalTransport final
     j["persisted"] = true;
     if (servers.empty()) {
       j["note"] = "no server named: clients are pointed at this "
-                  "box's own address on the zone, which is what you "
-                  "want when it also forwards DNS";
+                  "box's own address on the zone when it forwards DNS "
+                  "there (`set dns`), and are handed no resolver when "
+                  "it does not";
     }
     return MakeOk(req.id, j);
   }

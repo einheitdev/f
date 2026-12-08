@@ -1,0 +1,27 @@
+#!/bin/sh
+# What busybox udhcpc runs when it has an answer, in the client's
+# namespace: put the address on the interface and write down every
+# option the server sent, one `name=value` per line, where
+# tests/cli/dhcpbox.py reads it. It writes no resolv.conf: the
+# namespace shares the container's /etc.
+out=${DHCPBOX_OUT:-/run/dhcpbox/client.env}
+case "$1" in
+  bound|renew)
+    ip addr flush dev "$interface" scope global
+    ip addr add "$ip/${mask:-24}" dev "$interface"
+    ip route replace default via "${router%% *}" dev "$interface" \
+      2>/dev/null || true
+    mkdir -p "$(dirname "$out")"
+    env | grep -E '^(ip|mask|subnet|router|dns|domain|search|ntpsrv|lease|serverid|hostname|tftp|bootfile|boot_file|staticroutes|siaddr|sname|opt[0-9]+)=' \
+      | sort > "$out"
+    ;;
+  deconfig)
+    ip addr flush dev "$interface" scope global
+    ip link set "$interface" up
+    ;;
+  leasefail|nak)
+    mkdir -p "$(dirname "$out")"
+    echo "result=$1" > "$out"
+    ;;
+esac
+exit 0
