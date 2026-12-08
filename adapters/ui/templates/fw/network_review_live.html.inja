@@ -56,7 +56,7 @@
     <section class="c-panel" aria-label="Apply">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply, confirmed</span></div>
       <div class="c-panel-body">
-        <form class="c-form" id="net-apply-form">
+        <form class="c-form" id="net-apply-form" data-post-scope>
 {% if can_apply %}
           <p class="c-hint">If nobody confirms within the window, the previous configuration comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="net-apply-about" aria-expanded="false">more</button><span class="c-pop" id="net-apply-about" popover>The candidate becomes {{ system_file }} and f-confd applies it now. If nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</span></p>
           <label class="c-fld"><span>Revert unless confirmed within</span>

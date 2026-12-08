@@ -1701,6 +1701,32 @@ TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
                            " disabled"));
 }
 
+// The error box console.js writes a refusal into is the first
+// `[data-error]` inside the button's nearest `[data-post-scope]`. On
+// both review pages that has to be the one in the apply form, beside
+// the button, and not a box at the top of the page.
+auto RefusalLandsInForm(const std::string& html, const std::string& form,
+                        const std::string& button) -> bool {
+  const auto open = html.find("<form class=\"c-form\" id=\"" + form +
+                              "\" data-post-scope>");
+  if (open == std::string::npos) return false;
+  const auto close = html.find("</form>", open);
+  const auto box = html.find("data-error", open);
+  const auto press = html.find("id=\"" + button + "\"", open);
+  return box != std::string::npos && press != std::string::npos &&
+         box < press && press < close;
+}
+
+TEST(ReviewPages, ARefusedApplyIsSaidBesideTheButtonOnBoth) {
+  const auto eng = ConsoleEngine();
+  EXPECT_TRUE(RefusalLandsInForm(
+      RenderWith(eng, "fw/review", ReviewPage(true, "none")), "apply-form",
+      "apply-button"));
+  EXPECT_TRUE(RefusalLandsInForm(
+      RenderWith(eng, "fw/network_review", NetworkReview(false, true)),
+      "net-apply-form", "net-apply"));
+}
+
 TEST(NetworkChangePage, ALiveChangeCountsDownAndOffersConfirmAndRevert) {
   const auto eng = ConsoleEngine();
   const auto html =

@@ -949,6 +949,9 @@ def theme_and_shots(b, c, url, shots):
         b.pump(1.2)
         slug = path.strip("/").replace("/", "-") or "overview"
         b.shot(shots / f"{slug}-{theme}-{name}.png")
+        # A column heading is small text like any other: 4.5 to 1.
+        _legible(b, c, f"{title}, column headings ({theme}, {w}px)",
+                 "th", 0)
         # Nothing may be wider than a phone's screen.
         if w < 600:
           c.that(b.js("document.documentElement.scrollWidth <= "
@@ -3059,9 +3062,8 @@ def dhcp_viewer_checks(c, args, url, password):
 # own, its colour against the ground it is drawn on, by WCAG's formula
 # (4.5, or 3 for large text). A ground is what the element and those
 # around it paint, one over the other; an opacity dims the text. A
-# column's heading is held to 3: the console draws every table's in its
-# dimmest text colour (--c-dim, 3.6 in dark and 4.1 in light), which is
-# the shared stylesheet's choice and not this page's.
+# column's heading is held to 4.5 like any other small text: the shared
+# stylesheet draws it in --c-head, which was chosen to meet that.
 LEGIBLE_JS = r"""
 (() => {
   const parse = (s) => {
@@ -3120,7 +3122,7 @@ LEGIBLE_JS = r"""
       const px = parseFloat(cs.fontSize);
       const large = px >= 24 || (px >= 18.66 && Number(cs.fontWeight) >= 700);
       out.read += 1;
-      if (ratio >= (large || el.tagName === 'TH' ? 3 : 4.5)) continue;
+      if (ratio >= (large ? 3 : 4.5)) continue;
       const key = cs.color + bg.map(Math.round).join();
       if (told.has(key)) continue;
       told.add(key);
@@ -3230,9 +3232,10 @@ def _dhcp_served(box):
   return sorted({line.rsplit(",", 1)[-1] for line in conf.splitlines()
                  if line.startswith("dhcp-range=")})
 
-# The refusal of an apply on the network review: the page's error box,
-# which the console scrolls into view.
-NET_ERROR = "document.querySelector('.c-content > [data-error]')"
+# The refusal of an apply on the network review: the form's own error
+# box, beside the button that was pressed, as on the policy review.
+NET_ERROR = "document.querySelector('#net-apply-form [data-error]')"
+NET_PAGE_ERROR = "document.querySelector('.c-content > [data-error]')"
 
 def _net_refusal(b, c, rule):
   """Press Apply on the network review and wait to be refused by
@@ -3246,6 +3249,16 @@ def _net_refusal(b, c, rule):
   c.that(box[0] >= 0 and box[1] <= box[2] and box[1] > box[0],
          f"the refusal by {rule} is in view, not above or below the "
          f"window ({box})")
+  c.that(b.js(f"{NET_PAGE_ERROR}.hidden"),
+         f"the refusal by {rule} is beside Apply and nowhere else: the "
+         "box at the top of the page stays empty")
+  near = b.js(
+      f"(function () {{ var e = {NET_ERROR}.getBoundingClientRect();"
+      " var a = document.querySelector('#net-apply')"
+      ".getBoundingClientRect(); return a.top - e.bottom; })()")
+  c.that(0 <= near <= 40,
+         f"the refusal by {rule} stands directly above the Apply button "
+         f"({near} px)")
   return b.js(f"{NET_ERROR}.textContent")
 
 def dhcp_rules_checks(b, c, url, shots, box):
@@ -4506,6 +4519,20 @@ def rules_checks(b, c, args, url, shots):
   c.that(rc != 0 and "change rule `review: on`" in flat and
          "show diff system" in flat,
          f"and so is `apply system confirmed` at the CLI ({flat[:90]!r})")
+  # In the browser that refusal stands where the policy review puts
+  # its own: in the apply form, beside the button that was pressed.
+  got = _post(b, "/network/edit", {"op": "address", "iface": "lan0",
+                                   "address": "10.9.0.5/24"})
+  c.that('"ok":true' in got[1],
+         f"a network candidate to be refused is made ({got[1][:90]!r})")
+  b.goto(url + "/network/review")
+  said = _net_refusal(b, c, "review: on")
+  c.that("set change-rule review" in said and
+         "/etc/f/change-rules.yaml" in said,
+         f"the network review's refusal names the rule and where it is "
+         f"set ({said!r})")
+  b.shot(shots / "network-review-refused-by-rule.png")
+  _post(b, "/network/discard", {})
 
   # ---- the same rule refuses the same thing at the CLI
   rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "5")

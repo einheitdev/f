@@ -43,7 +43,7 @@
       <section class="c-panel" aria-label="Apply">
         <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Apply, confirmed</span></div>
         <div class="c-panel-body">
-          <form class="c-form" id="apply-form">
+          <form class="c-form" id="apply-form" data-post-scope>
 {% if can_apply %}
             <p class="c-hint">If nobody confirms within the window, the previous policy comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="apply-about" aria-expanded="false">more</button><span class="c-pop" id="apply-about" popover>The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</span></p>
             <label class="c-fld"><span>Revert unless confirmed within</span>
