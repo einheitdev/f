@@ -6363,7 +6363,7 @@ def _diag_run(b, tool, target, count="", wait=""):
   # A refusal is the server's (#diag-error) or, where a typed field
   # held the run back, the field's.
   b.wait("!document.querySelector('#diag-error').hidden || "
-         "document.querySelector('#diag-form [aria-invalid=true]') || "
+         "!!document.querySelector('#diag-form [aria-invalid=true]') || "
          "!document.querySelector('#diag-stop').hidden || "
          "document.querySelector('#diag-state').textContent !== ''",
          f"an answer to {tool} {target}")
