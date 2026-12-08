@@ -11,6 +11,9 @@ Wants=network-pre.target
 # The configuration's history (deploy/f_history.py): watched wherever
 # f-confd runs, and recorded once when it starts.
 Wants=f-history.path f-history.service
+# Watches the console's users for the SSH accounts while this runs
+# (f-ssh-sync.path); nothing else enables it.
+Wants=f-ssh-sync.path
 
 [Service]
 Type=simple
@@ -43,7 +46,9 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 SystemCallArchitectures=native
 
-ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f
+# sshd's drop-in (f/sysconfig/ssh.h): an apply writes it and checks it
+# with `sshd -t`. The leading "-" keeps a box without sshd starting.
+ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f -/etc/ssh/sshd_config.d
 StateDirectory=f
 RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes

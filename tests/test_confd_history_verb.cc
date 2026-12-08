@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <optional>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -129,6 +130,32 @@ TEST(HistoryNote, AppendedPrivately) {
   EXPECT_EQ(perms & std::filesystem::perms::all,
             std::filesystem::perms::owner_read |
                 std::filesystem::perms::owner_write);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(HistoryNotingGuard, ARefusedCommitLeavesNoNote) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("hist-guard-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  const auto path = (dir / "notes.jsonl").string();
+  auto req = Req({});
+  req.flags["comment"] = "for the lab";
+  auto refuse = f::confd::HistoryNotingGuard(
+      [](const proto::Request&, const einheit::cli::confd::CommitAsk&)
+          -> std::optional<proto::ResponseError> {
+        return proto::ResponseError{"change_rule", "a comment is too short",
+                                    ""};
+      },
+      path, [] { return std::int64_t{7}; });
+  EXPECT_TRUE(refuse(req, {}));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  auto pass = f::confd::HistoryNotingGuard(nullptr, path,
+                                           [] { return std::int64_t{7}; });
+  EXPECT_FALSE(pass(req, {}));
+  std::ifstream in(path);
+  std::string line;
+  std::getline(in, line);
+  EXPECT_EQ(nlohmann::json::parse(line)["comment"], "for the lab");
   std::filesystem::remove_all(dir);
 }
 

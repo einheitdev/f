@@ -121,7 +121,8 @@ users:
       - {public_key}
 """
 
-def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net=""):
+def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net="",
+              extra_fwd=()):
   """The QEMU command line: KVM, two NICs, no display.
 
   The first NIC is always QEMU's user-mode network (`wan_net` names
@@ -130,8 +131,12 @@ def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net=""):
   `connect=127.0.0.1:PORT` in the other) a wire between two guests:
   a TCP connection between two QEMU processes over this machine's
   loopback, and nothing this machine's network stack routes.
+  `extra_fwd` is more (loopback port, guest port) pairs on the uplink,
+  for a service the walk moves to another port.
   """
   wan = f"user,id=wan,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
+  for host_port, guest_port in extra_fwd:
+    wan += f",hostfwd=tcp:127.0.0.1:{host_port}-:{guest_port}"
   if wan_net:
     wan += f",net={wan_net}"
   lan = (f"socket,id=lan,{lan_socket}" if lan_socket else
@@ -246,8 +251,8 @@ def down(state):
 def boot(state, ssh_port, console_port, image=None, lifetime=LIFETIME_S,
          **network):
   """Boot a new guest from the cloud image and wait for its SSH.
-  `network` is `qemu_argv`'s `lan_socket` and `wan_net`; `lifetime` is
-  scope_argv's."""
+  `network` is `qemu_argv`'s `lan_socket`, `wan_net` and `extra_fwd`;
+  `lifetime` is scope_argv's."""
   image = image or state / IMAGE
   if not image.exists():
     sys.exit(f"no image at {image}: run `console_vm.py fetch` first")

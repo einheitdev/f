@@ -90,6 +90,32 @@ TEST(BackupTest, AFileWithNoTrailingNewlineStillVerifies) {
   EXPECT_EQ(parsed->rules_fw, "@xdp(wan0)\nallow\n");
 }
 
+// A policy directory's backup carries its files beside their text, and
+// a file renamed or edited by hand is caught by the digest.
+TEST(BackupTest, APolicyDirectoryComesBackAsItsFiles) {
+  auto b = MakeBackup();
+  b.rules_fw = "zone wan = [wan0]\n\n@xdp(wan)\nallow\n";
+  b.policy_files = {{"main.fw", "zone wan = [wan0]\n\n"},
+                    {"zones/wan.fw", "@xdp(wan)\nallow\n"}};
+  const auto text = RenderBackup(b);
+  EXPECT_NE(text.find("policy_files:\n  - name: main.fw\n    text: |\n"
+                      "      zone wan = [wan0]\n"),
+            std::string::npos)
+      << text;
+  auto parsed = ParseBackup(text);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  ASSERT_EQ(parsed->policy_files.size(), 2u);
+  EXPECT_EQ(parsed->policy_files[1].first, "zones/wan.fw");
+  EXPECT_EQ(parsed->policy_files[1].second, "@xdp(wan)\nallow\n");
+  auto renamed = text;
+  renamed.replace(renamed.find("zones/wan.fw"), 12, "zones/lan.fw");
+  EXPECT_FALSE(ParseBackup(renamed).has_value());
+  // A backup without files keeps the digest it always had.
+  auto plain = MakeBackup();
+  EXPECT_TRUE(ParseBackup(RenderBackup(plain)).has_value());
+  EXPECT_EQ(RenderBackup(plain).find("policy_files"), std::string::npos);
+}
+
 TEST(BackupTest, ABoxWithNoPolicyBacksUpAnyway) {
   auto b = MakeBackup();
   b.rules_fw.clear();

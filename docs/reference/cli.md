@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-147 commands, and 26 of the shell's own.
+156 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -41,6 +41,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 ```
 
 ## Commands
+
+### add
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `add ssh key <user> <key>...` | operator | ssh | immediate, not through the pipeline | Let a console account in over SSH with a public key: the line of its .pub file, or `-` to read lines from stdin. |
 
 ### apply
 
@@ -114,7 +120,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file) |
+| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file). |
 
 ### endpoint
 
@@ -134,6 +140,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `history push` | admin | history | immediate, not through the pipeline | Push the history to its remote now, without waiting for the next try. |
+
+### insert
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `insert rule <zone> [<fwl>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Put FWL as it is written into a zone's block: one or more statements, whatever FWL takes there (a conntrack match, `remember`, `redirect`, `or`, `log`, a port range), comments and continuation lines included. |
 
 ### load
 
@@ -174,11 +186,20 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no reservation <mac>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
 | `no route <prefix>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
 | `no rule <zone> <position>` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no ssh [<setting>]` | admin | ssh | system: staged in `configure`; outside it, applied with a confirm window | `no ssh password` puts passwords back to their default (off once anybody has a key); `no ssh` alone gives sshd back to the system: f's drop-in and accounts go. |
+| `no ssh key <user> <fingerprint>` | operator | ssh | immediate, not through the pipeline | Take a key away, by its fingerprint (`show ssh keys`). |
 | `no table <name>` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | console-users | immediate, not through the pipeline | Remove a web UI account. |
 | `no vlan <name>` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
 | `no zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
+
+### policy
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `policy join` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write a policy directory as one file beside it, rules.fw: main.fw and the zone files one after the other, the same text. |
+| `policy split` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write the policy as a policy directory beside it: main.fw with the zone declarations, the tables and the helpers, and zones/<zone>.fw with each zone's blocks. |
 
 ### reload
 
@@ -248,6 +269,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set reservation <mac> <address> [<hostname>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
 | `set route <prefix> <spec>...` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
 | `set rule <zone> <action> [<match>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
+| `set ssh <setting> <value>` | admin | ssh | system: staged in `configure`; outside it, applied with a confirm window | One of sshd's settings, applied with a confirm window: `enabled on\|off`, `port <n>` (the policy must admit it), `password on\|off`, `root-login keys\|off`. |
 | `set table <name> [<attributes>...]` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui certificate <certificate> <key>` | admin | console-users + console-lan | immediate, not through the pipeline | Replace the web console's self-signed certificate with your own: a PEM certificate (with its chain) and its PEM key, without a passphrase. |
@@ -288,6 +310,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
 | `show services` | any | dhcp / dns / ntp | reads | DHCP/DNS health, and what they are bound to |
 | `show setup-code` | admin | console-users | reads | The one-time code that creates the web console's first account from its setup page, and the SHA-256 fingerprint of the certificate the console serves, to compare with what the browser shows. |
+| `show ssh` | any | ssh | reads | SSH on this box: whether f runs sshd, its port, passwords and root's login, which zones the policy admits it on, the host keys' fingerprints to compare on a first connection, and who has SSH. |
+| `show ssh keys [<user>]` | operator | ssh | reads | The SSH keys this box admits: yours, or (an admin) everybody's and root's break-glass list, each with its fingerprint, comment, and when and by whom it was added. |
 | `show status` | any | - | reads | Daemon status, uptime, attach state |
 | `show storage` | any | - | reads | Disk, compiled bundles, and whether log events are being dropped |
 | `show system` | any | any system | reads | Interfaces, zones and where services will answer |
@@ -375,7 +399,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 | Document | What it is | Applied by | The window is held by |
 |---|---|---|---|
-| `/etc/f/*.fw` | The firewall policy. What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
+| `/etc/f/rules.fw`, or `/etc/f/policy/` | The firewall policy, one file or a policy directory (`main.fw`, `zones/<zone>.fw`). What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
 | `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system confirmed [minutes]`, or a single `set` verb outside a session | `f-confd` |
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
@@ -394,7 +418,7 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--color always\|never\|auto` | |
 | `--ascii` | Force ASCII table borders. |
 | `--width N` | Override the detected terminal width. |
-| `--locked` | Restricted mode: no shell escapes. |
+| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no editor (`edit`, `set editor`), no pager, no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name), no macro or alias file, history in memory only. See [security.md](../security.md#the-terminal). |
 | `--socket <endpoint>` | `fd` control socket. |
 | `--confd-socket <endpoint>` | `f-confd` control socket, the daemon that owns the commit-confirm revert timer. |
 | `--system-config <path>` | The system configuration. Default `/etc/f/system.yaml`. |
@@ -490,6 +514,8 @@ The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the 
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
+**A policy in several files.** With the policy as a directory (`/etc/f/policy`: `main.fw` and `zones/<zone>.fw`), every verb reads the files in the order the compiler puts them together and writes into the one an edit belongs in: `set rule`, `insert rule`, `move rule`, `no rule` and `set forward` into the zone's file, `set table` and `set zone ... drop-events` into `main.fw`, and `set zone <z> interfaces` for a new zone (or `no zone <z> policy`) into both, the zone's file made (or taken away) with it. An edit is compiled with the other files, as `fd` compiles them, and a problem is named by its file and line. `edit` opens `main.fw`, `edit <zone>` the zone's file (made with its block when it is new). `show files` and `show policy` list the files in that order, `check` and `test` run once on the whole, and the drift verdict digests the files together, which is what the bundle records. `policy split` writes the one file as the directory (`fwl split`: the same text, comments and order kept) and `policy join` the directory as `rules.fw`; each is one change with a confirm window that switches `fd`'s `watch.source` with the files, and a revert or the deadline puts back the files and the source together. Neither runs inside `configure`. `save config` keeps a directory's files beside their text and `load config` puts them back as files.
+
 ### Tracked flows and their idle timeouts
 
 A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps one entry per flow, and `fd` removes an entry that has been idle for longer than the timeout of its kind. `show conntrack settings` lists the kinds with what is set and what applies now; `show conntrack` lists the flows, each with its kind, how long it has been idle and its timeout.
@@ -546,7 +572,7 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
 - **An IPv6 default gateway is a route, not `set gateway`.** `set gateway <interface> <address>` writes a static interface's IPv4 default route (`gateway:`), and refuses an address that is not a neighbour on the interface's own subnet. A static IPv6 address exists only on a zone this box advertises on (`ipv6: ra`), which is never an uplink, so there is no `gateway6:`; `set route ::/0 via <address> interface <name>` is the IPv6 default route.
-- **`set rule` says what the console's rule form says.** Every term is `and`-ed together: an action (`allow`, `drop` or `reject`) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
+- **`set rule` says what the console's rule form says.** Every term is `and`-ed together: an action (`allow`, `drop` or `reject`) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a chain, a `log` or a conntrack state are written in FWL itself: `insert rule <zone> [at <n> | replace <n>] <fwl>` puts the statements given (as words, or on stdin, comments and continuation lines kept) where it is told, after the compiler has taken the policy with them in it, and says a problem on the line and column of the FWL given. A helper or a new block needs the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
 - **A name this box answers itself is `set dns host`.** `set dns host nas.lab.example 10.9.0.7` adds a host record (`services.dns_hosts`), answered on every zone the box forwards DNS for and never asked upstream; the name is matched exactly and the address resolves back to it. A name has one IPv4 and one IPv6 address at most, and naming it again replaces the one of that family. `no dns host <name>` removes every record of the name. Nothing answers until a zone forwards DNS, and the verb says so. `show dns` lists the forwarder of each zone (where it answers, whom it asks) and the host records, and `show services` says how many records there are and whether anything answers with them.

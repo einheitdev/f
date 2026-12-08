@@ -386,3 +386,21 @@ def test_save_config_renders_what_f_backup_reads(tmp_path):
   r = fb.System().run([binary, "-c", str(tmp_path / "none.yaml"),
                        "save-config"])
   assert r[0] == 1 and "nothing to back up" in r[2]
+
+def test_save_config_carries_a_policy_directory_by_name(tmp_path):
+  binary = _f_sysconf()
+  if not binary:
+    pytest.skip("f-sysconf is not built; set F_BUILD_DIR")
+  system = tmp_path / "system.yaml"
+  system.write_text("hostname: gw-test\n")
+  pol = tmp_path / "policy"
+  (pol / "zones").mkdir(parents=True)
+  (pol / "main.fw").write_text("zone lan { interfaces = [lan0] }\n")
+  (pol / "zones" / "lan.fw").write_text("@xdp(lan)\nallow if true\n")
+  r = fb.System().run([binary, "-c", str(system), "save-config",
+                       "--policy", str(pol), "--fd-config", ""])
+  assert r[0] == 0, r[2]
+  assert "policy_files:" in r[1]
+  assert "zones/lan.fw" in r[1] and "main.fw" in r[1]
+  # The assembled text is there too, for a reader without directories.
+  assert "rules_fw: |" in r[1]

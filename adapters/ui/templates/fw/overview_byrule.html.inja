@@ -13,7 +13,7 @@
   <div class="c-bar" data-series="{{ b.series }}">
     <span class="c-bar-label" title="{{ b.label }}">{{ b.label }}</span>
     <div class="c-bar-track"><div class="c-bar-fill" style="width: {{ b.pct }}%"></div></div>
-    <span class="c-bar-value">{{ b.value }}</span>
+    <span class="c-bar-value">{% if default(b.n, "") != "" %}<span class="c-num" data-n="{{ b.n }}" data-nk="{{ b.nk }}">{{ b.value }}</span>{% else %}{{ b.value }}{% endif %}</span>
     <span class="c-bar-note">{{ b.note }}</span>
   </div>
 {% endfor %}

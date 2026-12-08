@@ -22,8 +22,8 @@
       <td><span class="badge badge-{{ z.mode_semantic }}">{{ z.xdp_mode }}</span></td>
       <td>{{ z.redirects_str }}</td>
       <td><span class="badge badge-{{ z.masq_semantic }}">{{ z.masq_str }}</span></td>
-      <td class="mono"{% if not z.counts %} title="zone {{ z.zone }} = [...] { stats = on } turns counting on"{% endif %}>{{ z.allowed_str }}</td>
-      <td class="mono">{{ z.dropped_str }}</td>
+      <td class="mono"{% if not z.counts %} title="zone {{ z.zone }} = [...] { stats = on } turns counting on"{% endif %}>{% if default(z.allowed_n, "") != "" %}<span class="c-num" data-n="{{ z.allowed_n }}">{{ z.allowed_str }}</span>{% else %}{{ z.allowed_str }}{% endif %}</td>
+      <td class="mono">{% if default(z.dropped_n, "") != "" %}<span class="c-num" data-n="{{ z.dropped_n }}">{{ z.dropped_str }}</span>{% else %}{{ z.dropped_str }}{% endif %}</td>
       <td><span class="badge badge-{{ z.events_semantic }}">{{ z.events_str }}</span></td>
     </tr>
 {% endfor %}

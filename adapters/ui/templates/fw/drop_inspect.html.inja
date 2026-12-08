@@ -28,6 +28,12 @@
     <button type="button" class="c-btn" data-add-chip="{{ c.chip }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>only {{ c.label }}</button>
 {% endfor %}
   </div>
+{% if exists("may_run") and exists("src") %}{% if may_run and src != "" %}
+  <div class="c-form-actions" id="drop-diagnose">
+    <a class="c-btn" href="/network/diagnostics?tool=ping&amp;target={{ src }}" data-tool-link="ping"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Ping {{ src }}</a>
+    <a class="c-btn" href="/network/diagnostics?tool=trace&amp;target={{ src }}" data-tool-link="trace"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Trace</a>
+  </div>
+{% endif %}{% endif %}
 {% if can_act %}
   <div class="c-form-actions" data-post-scope>
 {% if allow_href != "" %}

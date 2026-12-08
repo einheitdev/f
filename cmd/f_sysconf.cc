@@ -34,7 +34,9 @@
 
 #include <CLI/CLI.hpp>
 
+#include "f/policy/files.h"
 #include "f/sysconfig/backup.h"
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/features.h"
@@ -338,7 +340,20 @@ auto SaveConfig(const std::string& config_path,
         config_path);
     return 1;
   }
-  b.rules_fw = WholeFile(policy_path);
+  // A policy directory is its files, assembled as the compiler reads
+  // them, and each by name, so it is restored as a directory.
+  if (f::policy::IsPolicyDir(policy_path)) {
+    auto files = f::policy::ReadPolicyDir(policy_path);
+    if (!files) {
+      std::cerr << std::format("{} cannot be read as a policy: {}\n",
+                               policy_path, files.error());
+      return 1;
+    }
+    b.rules_fw = f::policy::PolicyText(*files);
+    for (const auto& f : *files) b.policy_files.emplace_back(f.name, f.text);
+  } else {
+    b.rules_fw = WholeFile(policy_path);
+  }
   b.fd_yaml = WholeFile(fd_path);
   b.source_version = f::kVersion;
   b.source_git_sha = f::kGitSha;
@@ -403,9 +418,11 @@ auto main(int argc, char** argv) -> int {
                  "Path to the chronyd binary");
   app.add_option("--rtc-dir", time_src.rtc_dir,
                  "Where RTC devices are enumerated");
-  app.add_option("--chronyc-cmd", time_src.chronyc_cmd,
-                 "Command that reports the time reference "
-                 "(empty to skip)");
+  std::string chronyc_line = "chronyc -n tracking";
+  app.add_option("--chronyc-cmd", chronyc_line,
+                 "Command that reports the time reference, its words "
+                 "separated by blanks, run without a shell (empty to "
+                 "skip)");
   app.add_option("--ipv6-sysctl", ipv6_opts.sysctl_path,
                  "Where the generated IPv6 sysctl file is installed");
   app.add_option("--proc-sys", ipv6_opts.proc_sys_root,
@@ -460,11 +477,13 @@ auto main(int argc, char** argv) -> int {
                      "on disk (what `einheit-f save config` writes)");
   std::string save_policy = "/etc/f/rules.fw";
   std::string save_fd = "/etc/f/fd.yaml";
-  save->add_option("--policy", save_policy, "The policy source");
+  save->add_option("--policy", save_policy,
+                   "The policy source: a file, or a policy directory");
   save->add_option("--fd-config", save_fd,
                    "The daemon's configuration (empty: none)");
 
   CLI11_PARSE(app, argc, argv);
+  time_src.chronyc_cmd = f::sysconfig::SplitWords(chronyc_line);
 
   if (*save) return SaveConfig(config_path, save_policy, save_fd);
 

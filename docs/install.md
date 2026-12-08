@@ -89,6 +89,8 @@ policy:
 
 It is run through `fwl check` before anything is compiled. A policy that does not compile stops the first boot rather than leaving the box running something else.
 
+On the appliance image the policy firstboot generates is written as a directory, `/etc/f/policy`: `main.fw` with the zone declarations, and `zones/<zone>.fw` with each zone's rules (`fwl split` of the generated text, so the same policy), and `fd.yaml`'s `watch.source` names it. A host the package was installed on, and a policy you supply, stay one file, `/etc/f/rules.fw`. `policy: {form: directory}` or `{form: file}` chooses either way; `einheit-f policy split` and `policy join` convert later, as a change you confirm ([FWL_V04_SPEC.md § Policy directories](FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files)).
+
 > **The v0.1 provisioning format is refused, not ignored.** If your file has `management:`, a top-level `interfaces:`, or `dns:`, firstboot stops and names each key with what replaced it. Those keys described a box that no longer exists; honouring them silently would produce a box that is not the one the file describes.
 
 ### 2. Turn it on, with a console attached
@@ -190,6 +192,16 @@ The web console is on the LAN, over HTTPS, as soon as the box is up. It has no d
 **Where the console listens** is decided by the policy: on the address of the first zone that admits TCP 443 and that no other zone leaves through, which is the LAN of the policy firstboot generated, and never on the uplink. On the factory gateway that is `192.168.0.1`. If the policy names no uplink (a box with one port, a host firewall) or the `console-lan` feature is off, it is on loopback only: `ssh -L 8443:127.0.0.1:443 <box>` and `https://127.0.0.1:8443/`. `journalctl -u einheit-f-ui -g bind` says which address it chose and why. [security.md § The web console](security.md#the-web-console) has the whole of it.
 
 `sudo einheit-f set ui user <name> role admin` still makes an account at the shell, with no code.
+
+### 6. SSH with your own key
+
+Out of the box sshd is the image's: root signs in with the keys the provisioning file named (`ssh_keys:`), and f writes nothing for sshd. To let each person in with their own key and their own console role:
+
+1. **Add your key** in the console under Settings › My account › SSH keys: paste the line of your `.pub` file (`~/.ssh/id_ed25519.pub`), or choose the file. Each admin and operator adds their own; an admin can add one for anybody with `einheit-f add ssh key <user> <key>`.
+2. **Hand sshd to f**: Settings › SSH, *Run SSH with f*, then Network › Change to apply it. It comes with a confirm window: confirm once you have signed in. `einheit-f set ssh enabled on` does the same at the CLI. f refuses it while nobody could sign in (no key on any admin's or operator's list, none on root's).
+3. **Sign in** as `ssh <your console name>@<box>`. The first time, compare the fingerprint ssh shows with the one under Settings › SSH, Host keys, or on the box's local console beside the setup code (`einheit-f show ssh` has them too). You arrive in `einheit-f` with your console role; `ssh <name>@<box> show status` runs one command.
+
+Passwords are off once anybody has a key (`set ssh password on|off` decides it yourself), root signs in only with a key, and a viewer has no SSH. The port is `set ssh port <n>`, which the policy has to admit first (`set rule <zone> allow tcp <n>`): f never opens a port for it. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has who may sign in as what, where the keys live and what f writes.
 
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 
@@ -413,7 +425,7 @@ The package starts nothing. `fd` refuses to start without a compiled bundle, and
 | `/usr/lib/systemd/system` | the units |
 | `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
 | `/usr/share/einheit-ui` | the dashboard's pages and assets |
-| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, `rules.fw` |
+| `/etc/f` | configuration: `fd.yaml` (copied from the template if there is none), `system.yaml`, and the policy: `policy/` (`main.fw` and one file per zone) on the appliance image, `rules.fw` elsewhere (`policy.form` chooses) |
 | `/var/lib/f` | state: compiled bundles under `compiled/`, revisions, leases. Bundles were under `/usr/share/f/compiled` before 0.6.0. 0.6.0 was the last release that still booted from there; from 0.7.0 `fd` only says how to move them. |
 
 A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin`, which is ahead of `/usr/bin` on PATH. `f-install verify` lists each one as must-not-be-present; delete them.

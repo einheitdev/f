@@ -20,7 +20,9 @@ What it produces:
   * the derived artifacts — networkd `.link`/`.network` units, the
     forwarding sysctl, the IPv6 stance, and the dnsmasq/chrony configs
     for whatever services the model binds — via `f-sysconf apply`.
-  * `/etc/f/rules.fw` and a compiled bundle under
+  * the policy, on the appliance image as the directory `/etc/f/policy`
+    (main.fw and one file per zone, `policy.form`), elsewhere as
+    `/etc/f/rules.fw`, and a compiled bundle under
     `/var/lib/f/compiled`, with `current` pointing at it, so `fd`
     cold-boots into a policy rather than into the built-in fallback.
   * the services that model needs, enabled and started.
@@ -58,6 +60,7 @@ import enum
 import gzip
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -187,6 +190,9 @@ class Firstboot:
     self.fd_yaml_template = self._at(
       "/usr/share/f/fd.yaml")
     self.rules = self.etc_f / "rules.fw"
+    # The policy as a directory (main.fw and one file per zone): what
+    # the appliance image starts with.
+    self.policy_dir = self.etc_f / "policy"
     self.compiled = self._at("/var/lib/f/compiled")
     self.marker = self.etc_f / ".provisioned"
     self.report_path = self._at("/var/lib/f/firstboot.json")
@@ -768,12 +774,33 @@ class Firstboot:
                          "them.")
     return self.record("network", Outcome.DONE, "networkd reloaded")
 
+  @property
+  def policy_source(self):
+    """Where the policy is: the directory when there is one, else the
+    one file."""
+    return self.policy_dir if self.policy_dir.is_dir() else self.rules
+
+  def policy_form(self, supplied=False):
+    """`directory` or `file`: what `policy.form` says, else for the
+    policy firstboot writes a directory on the appliance image (each
+    zone's rules a file of its own, which the console's editor and
+    `edit <zone>` open) and one file elsewhere, as a host has always
+    had it. A policy the provisioning supplies stays the file it is
+    unless the form is named."""
+    form = (self.provision.get("policy") or {}).get("form")
+    if form in ("directory", "file"):
+      return form
+    if supplied:
+      return "file"
+    return "directory" if self.appliance_marker.exists() else "file"
+
   def write_policy(self):
     """Write the starting firewall policy."""
     supplied = (self.provision.get("policy") or {}).get("source")
-    if self.rules.exists():
-      return self.record("policy", Outcome.SKIPPED,
-                         f"{self.rules} already exists")
+    for existing in (self.rules, self.policy_dir):
+      if existing.exists():
+        return self.record("policy", Outcome.SKIPPED,
+                           f"{existing} already exists")
     if supplied:
       source = Path(supplied)
       if not source.is_absolute():
@@ -821,14 +848,63 @@ class Firstboot:
         f"The source is at {self.rules}. The box is reachable and is "
         f"NOT filtering: no bundle was compiled and fd was not "
         f"started.")
+    if self.policy_form(supplied=bool(supplied)) == "directory":
+      failed = self.split_policy()
+      if failed is not None:
+        return failed
+      note += f", as {self.policy_dir}: main.fw and one file per zone"
     return self.record("policy", Outcome.DONE, note)
+
+  def split_policy(self):
+    """The policy as a directory: `fwl split`, the same text in
+    main.fw and one file per zone, and fd's `watch.source` pointed at
+    it. On a failure the one file stays, and fd reads it."""
+    proc = self._exec([self.fwl, "split", str(self.rules),
+                       str(self.policy_dir)])
+    if proc.returncode != 0 or not (self.policy_dir / "main.fw").exists():
+      shutil.rmtree(self.policy_dir, ignore_errors=True)
+      return self.record(
+        "policy", Outcome.FAILED,
+        f"fwl split: {self._tail(proc)}",
+        f"The policy is at {self.rules} as one file instead.")
+    proc = self._exec([self.fwl, "check", str(self.policy_dir)])
+    if proc.returncode != 0:
+      shutil.rmtree(self.policy_dir, ignore_errors=True)
+      return self.record(
+        "policy", Outcome.FAILED,
+        f"fwl refused the split policy: {self._tail(proc)}",
+        f"The policy is at {self.rules} as one file instead.")
+    self.rules.unlink()
+    self.point_fd_at(self.policy_dir)
+    return None
+
+  def point_fd_at(self, source):
+    """Make `source` fd's `watch.source` in fd.yaml."""
+    if not self.fd_yaml.exists():
+      return
+    text = self.fd_yaml.read_text(encoding="utf-8")
+    line = re.compile(r"^(\s+source:\s*)\S+\s*$", re.M)
+    block = re.search(r"^watch:\s*$", text, re.M)
+    if block:
+      # The `source:` of the watch block, not another block's.
+      end = re.search(r"^\S", text[block.end():], re.M)
+      stop = block.end() + (end.start() if end else len(text) - block.end())
+      body = text[block.end():stop]
+      if line.search(body):
+        body = line.sub(lambda m: m.group(1) + str(source), body, count=1)
+      else:
+        body = f"\n  source: {source}" + body
+      text = text[:block.end()] + body + text[stop:]
+    else:
+      text = text.rstrip("\n") + f"\nwatch:\n  source: {source}\n"
+    self.fd_yaml.write_text(text, encoding="utf-8")
 
   def compile_policy(self):
     """Compile the policy into a bundle and point `current` at it."""
     stamp = self.now().strftime("v-%Y%m%dT%H%M%SZ")
     bundle = self.compiled / stamp
     bundle.mkdir(parents=True, exist_ok=True)
-    proc = self._exec([self.fwl, "compile", str(self.rules),
+    proc = self._exec([self.fwl, "compile", str(self.policy_source),
                        "--bundle", str(bundle)])
     if proc.returncode != 0:
       return self.record(
@@ -868,7 +944,8 @@ class Firstboot:
     policy is in the packet path, and `apply` runs several steps
     earlier.
     """
-    units = ["fd.service", "f-confd.service", "einheit-f-ui.service"]
+    units = ["fd.service", "f-confd.service", "einheit-f-ui.service",
+             "f-terminal.socket"]
     proc = self._exec([self.f_sysconf, "-c", str(self.system_yaml),
                        "render", "units"])
     if proc.returncode != 0:

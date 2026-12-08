@@ -73,7 +73,7 @@
             <label class="c-fld"><span>Port</span>
               <select name="interface"><option value="">work it out</option>{% for p in ports %}<option value="{{ p }}">{{ p }}</option>{% endfor %}</select></label>
             <label class="c-fld"><span>Metric<small class="c-fld-q">optional</small></span>
-              <input name="metric" data-w="int" data-w-max="999999" data-w-msg="metric '{}' is not a number" placeholder="the kernel's"></label>
+              <input name="metric" data-w="int" data-w-units="group" data-w-max="999999" data-w-msg="metric '{}' is not a number" placeholder="the kernel's"></label>
           </div>
           <div class="c-form-error" data-error hidden></div>
         </div>

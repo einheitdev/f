@@ -32,12 +32,19 @@
         <button type="button" class="c-ibtn" id="ed-check" data-tip aria-label="Check now: compile the text and show its problems"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg></button>
 {% if may_change %}
         <button type="button" class="c-ibtn" id="ed-revert" data-tip aria-label="Revert to saved" disabled><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg></button>
+        <span class="c-edbar-sep" aria-hidden="true"></span>
+{% if exists("directory") and directory %}
+        <button type="button" class="c-ibtn" id="ed-new-zone" data-tip aria-label="New zone file"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg></button>
+        <button type="button" class="c-btn" id="ed-join" data-post="/policy/join" data-confirm="Join the files into one?" data-confirm-effect="Your candidate becomes rules.fw: main.fw and the zone files one after the other, the same text. Applying it switches fd's policy source to the one file, through review and confirm." data-confirm-ok="Join" data-tip="The policy as one file again"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>One file</button>
+{% else %}
+        <button type="button" class="c-btn" id="ed-split" data-post="/policy/split" data-confirm="Split the policy into files?" data-confirm-effect="Your candidate becomes a policy directory: main.fw with the declarations, tables and helpers, and one file per zone with its blocks. The text, its comments and its order stay exactly as they are. Applying it switches fd's policy source to the directory, through review and confirm." data-confirm-ok="Split" data-tip="main.fw and one file per zone"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>Split by zone</button>
+{% endif %}
 {% endif %}
         <button type="button" class="c-info" popovertarget="editor-keys" aria-label="Keys of the editor" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="editor-keys" popover>Ctrl+S saves into your candidate, Ctrl+F finds and replaces, Ctrl+Space completes from FWL's own words and the policy's names, Ctrl+Z and Ctrl+Y undo and redo. The text is checked as it is typed. Vim keys, the editor's colours, its font size, line wrap and tab width are yours to choose under Settings.</div>
+        <div class="c-pop" id="editor-keys" popover>Ctrl+S saves into your candidate, Ctrl+F finds and replaces, Ctrl+Space completes from FWL's own words and the policy's names, Ctrl+Z and Ctrl+Y undo and redo. The text is checked as it is typed. Vim keys, the editor's colours, its font size, line wrap and tab width are yours to choose under Settings. A policy in several files has a tab per file: main.fw with the declarations, tables and helpers, and one per zone with its blocks; they are checked together, as fd compiles them. A zone file saved empty is taken away.</div>
       </div>
       <div class="c-panel-body c-stack">
-        <div class="c-editor" id="fwl-editor" data-may-change="{{ may_change }}" data-file="{{ file }}" data-line="{{ line }}" data-tests="{{ tests_json }}"></div>
+        <div class="c-editor" id="fwl-editor" data-may-change="{{ may_change }}" data-file="{{ file }}" data-line="{{ line }}" data-tests="{{ tests_json }}"{% if exists("files_json") %} data-files="{{ files_json }}" data-open-file="{{ open_file }}"{% endif %}></div>
         <textarea id="fwl-source" hidden>{{ text }}</textarea>
       </div>
       <div class="c-panel-foot c-edfoot" id="editor-foot">

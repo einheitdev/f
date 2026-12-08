@@ -59,6 +59,15 @@ auto HistoryNote(const std::string& user, const std::string& comment,
 /// 0600. False when it could not be written.
 auto AppendNote(const std::string& path, const std::string& line) -> bool;
 
+/// `inner` (the change rules), and for a commit it lets through, the
+/// note of who asked and what they said it is for, appended to
+/// `notes_path` for f-history: the comment a client sends with a commit
+/// (`kCommentFlag`) becomes the message of the history's commit.
+auto HistoryNotingGuard(einheit::cli::confd::CommitGuard inner,
+                        std::string notes_path,
+                        std::function<std::int64_t()> now_s)
+    -> einheit::cli::confd::CommitGuard;
+
 }  // namespace f::confd
 
 #endif  // INCLUDE_F_CONFD_HISTORY_VERB_H_

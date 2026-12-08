@@ -88,6 +88,7 @@ On an appliance (the `.deb`, or an image built from the same set) the console is
 | `/etc/f/system.yaml` and what is generated from it | `f-confd` | `stage_system` takes the text; the commit names its digest |
 | `/etc/f/ui-users`, the first account only | `f-confd` | `ui_setup`, with the box's one-time setup code |
 | `/etc/f/tls/console.crt`, `console.key` | `f-confd` | `ui_tls_install` |
+| `/etc/f/ssh/keys.json` (SSH keys) | `f-confd` | `ssh_key_add`, `ssh_key_delete` with the key's text or its fingerprint |
 
 Through 0.18 the console wrote `rules.fw`, the tests and `system.yaml` itself, and took `einheit-f`'s configure lock in `/var/lib/f/policy`. The packaged unit never let it: it had no state directory and no write access to `/etc/f`, so on every installed box every page that changes something was read-only, while every test ran the console as root and passed. The tests now run it as the unit does ([dashboard.md § Testing it](dashboard.md#testing-it)).
 
@@ -112,6 +113,81 @@ What it does **not** fix: `fd` and `f-confd` still check no role. The roles (vie
 **The first account.** While `/etc/f/ui-users` holds no account the console serves one page, a form, on every path. The form creates the first administrator for whoever names the box's **setup code**: twenty characters from 100 random bits, made by `f-confd` when it starts on a box with no account, kept in `/var/lib/f/confd/ui-setup-code` (`0600 root`). It is printed on the box's local console at every start of the console (by `einheit-f-ui-notice.service`, to the tty and not to the journal) and shown to root by `einheit-f show setup-code`. It is compared in constant time, works once (the file is removed with the account's creation), and wrong tries are limited twice: five per address in the console (then fifteen minutes), five in all in `f-confd` (then fifteen minutes, for everybody). The password is hashed (argon2id) in the console; `f-confd` is handed the hash. `einheit-f set ui user <name> role admin`, as root, still makes an account without any code.
 
 What this protects and what it does not: a stranger on the LAN who reaches the page first cannot claim the box, and neither can a process on the box that is not root. Somebody who can read the box's screen or serial console can: that is who the code is for.
+
+### Network tools (Network › Diagnostics)
+
+The console runs programs for its users: ping, a path trace, DNS queries, a TCP port scan and an HTTP check, each from the box. A browser is untrusted input to a process that holds the firewall's control socket, so this is held to the narrowest form that still answers the question.
+
+**What an attacker would want, and why they do not get it:**
+
+| They want | What stands in the way |
+|---|---|
+| A shell, or any program of their choosing | No shell anywhere: a form becomes an argument vector in the console (`adapters/fw/tool_plans.h`), and the program is a fixed name looked up in `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` only and started with `posix_spawn` (not `posix_spawnp`). The environment is three fixed variables (`PATH`, `LC_ALL=C`, `HOME=/nonexistent`, so no tool reads a file of options), standard input is `/dev/null`. |
+| An option smuggled in as a target (`-oN /etc/x`, `--script`, `@server`, `+short`) | Every target is an address as `inet_pton` reads one, a host name of letters, digits, `-` and dots (a DNS name may add `_` and a final dot), a prefix where a scan takes one, or a URL of a strict plain form; none can begin with `-`, and each program is given `--` before it where it reads one. Every number has a range, every choice is one of a fixed list, a name beyond ASCII is asked for in its `xn--` form. The unit tests try option-shaped, quoted, substituted, multi-line, IDN and over-long input against every tool (`tests/test_ui_tool_plans.cc`). |
+| curl to read a local file or talk another protocol | `--proto =http,https`, no redirect followed, `-g` (no URL patterns), `-q` (no curlrc), the body written to `/dev/null`, a URL with a user or a password refused. |
+| nmap to do more than look | Connect scans only (`-sT`, no raw packets), `-T3`, two retries, 300 packets a second at most, a host timeout, a /24 (or /120) at most; never `-O`, never `--script`. A service scan (`-sV --version-light`) runs nmap's `version` category of scripts, which nmap runs with every `-sV` and which only refine a version; nothing else. UDP is refused: it needs raw sockets. A scan is an admin's. |
+| To scan somebody else's network from the firewall | A scan's target must be the box's own address or lie within one of its own networks (read from the kernel); anything else is refused unless the user confirms it in a dialog, and the run is then logged as outside the box's networks, in the journal and the change log. A host name is resolved by the console and the address is what nmap is given, so the check and the scan see the same thing. |
+| To flood a network or the box | Two runs at a time on the box, one per user, three seconds between two runs of one user; a deadline for every run; 1 MiB of output at most (then the run is ended), 2000 bytes a line, 5000 lines kept. Stop ends the run's whole process group. |
+| Privilege for the programs | None. They run as the console's own user, under its unit's `NoNewPrivileges` and empty capability bounding set: ping and f-probe over the kernel's unprivileged ICMP sockets (`net.ipv4.ping_group_range`), tracepath over UDP, nmap with connect(), dig and curl as any program. The kernel refuses to execute a file carrying a capability there (mtr's `mtr-packet`, `arping`), which is why f ships `f-probe` for the trace and why there is no arping. |
+| Another user's runs, or a viewer's | A run is read, followed and stopped by the user who started it only. Running anything is an operator's or an admin's (a scan an admin's), checked by the server on every request and every socket message. |
+| The stream as a way in | `/network/diagnostics/stream` needs a live session, a same-origin upgrade and an operator's or an admin's role, and acts for nobody until the page sends the session's CSRF token over it; before each message it asks again whether the session is alive and what its role is now. |
+| Markup into the page | What a program printed goes on the page as text (control characters and invalid UTF-8 become `?`), and every value of a live view is set as text. |
+
+**What is kept and who sees it:** each finished run, with what it printed (its last 3000 lines), is a file in `/var/lib/f/ui/tools` (`0640`, the console's), the last 40 per user for 30 days. Every run is in the journal with who, from which address, and its argument vector, and on the console's change log.
+
+**What it does not stop:** an operator can make the box send pings, traces and DNS queries anywhere the box can reach, and an admin can make it connect to the TCP ports of any address after confirming it. That is what the tools are for; the rate limits bound how much, and the logs say who.
+
+### The terminal
+
+The console offers its operators and admins `einheit-f` in the browser ([dashboard.md](dashboard.md#terminal)). The console itself cannot run it: it is `www-data` under a read-only root, and the CLI makes its changes by writing `/etc/f` and `/var/lib/f/policy` and takes its role from the OS. So a small root program does it for the console, and the question this section answers is why that is not a way for anybody to be root, or somebody else.
+
+**How a terminal is made** (`include/f/terminal.h`):
+
+1. The console asks on `/run/f/terminal.sock` (`f-terminal.socket`: `0660 root:f-control`, `Accept=yes`, eight connections at most), one line: the user, the role, the size, the address the user came from. The user and the role are the console's own reading of the session cookie on the server; nothing the page sends goes into them.
+2. `f-terminal` (one per connection, root, `f-terminal@.service`) believes that line only from the console: the peer's uid, as the kernel reports it (`SO_PEERCRED`), must be the console's account (`www-data`) or root. The socket's group is not enough on its own: a person added to `f-control` is not the console.
+3. The user must be an account of the console (`/etc/f/ui-users`) whose role is at least the one asked for, and that role must be `operator` or `admin`. The `web-terminal` feature must be on.
+4. It opens a pseudo-terminal with suspend and quit turned off, and starts `/usr/bin/einheit-f --locked` on it in a session of its own, with an environment it writes itself: `EINHEIT_USER=<user>`, which the CLI honours only for root, so this is the one place it can be set; `EINHEIT_ROLE=<role>`, which can only lower a role, so root's admin becomes the user's; `HOME=/nonexistent`; a fixed `PATH`. Nothing of the request reaches the argument vector.
+5. It hands the terminal's master side to the console (`SCM_RIGHTS`) and keeps the connection: when the console closes it, after 8 hours, or when the CLI ends, the CLI's whole session is ended. A CLI that stops itself (its line editor raises `SIGSTOP` on Ctrl-Z, which nothing can ignore) is continued at once.
+
+**Why it cannot be abused:**
+
+| Somebody tries to | What stands in the way |
+|---|---|
+| Ask for a terminal from another process on the box | The peer's uid must be www-data or root (the kernel's word, not the request's); the socket is `f-control`'s alone besides. A www-data process without the console's group cannot connect; with it, it is the console's own unit. |
+| Ask for a role the account does not have, or for a viewer | The role is checked against `/etc/f/ui-users` by root, and a viewer's account is refused. A console that asked for more than the account has would be refused too. |
+| Be somebody else | The name is the console's session's, and must be an account; it reaches the CLI as `EINHEIT_USER`, honoured only because `einheit-f` runs as root, and set only by `f-terminal`. A local user cannot set `EINHEIT_USER` for themselves (not root) or raise their role with `EINHEIT_ROLE` (it only lowers). |
+| Raise their role inside the CLI | The CLI's role gate is its own (`RoleGate`), from `EINHEIT_ROLE`; an operator's terminal refuses an admin's verb. |
+| Reach a shell | `--locked`: see the audit below. |
+| Outlive their session | The console asks the session again before every message (a logout, a removed account, a lost role or the feature turned off ends what the socket may do); a terminal ends after 15 minutes without a key and after 8 hours. |
+| Another user's terminal | A session is attached to, typed into, resized and closed by the user who opened it only. |
+| Many terminals | Two per user, eight on the box (in the console), eight connections (in systemd). |
+| Cross-site | The socket needs a same-origin upgrade with a live session, and the page's CSRF token sent over it before it does anything. |
+
+**The unit's restrictions** (`f-terminal@.service`): `NoNewPrivileges`, `ProtectSystem=yes` (`/usr` and `/boot` read-only), `ProtectHome`, `PrivateTmp`, `ProtectKernelModules`, `ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `RestrictSUIDSGID`, `RestrictRealtime`, `LockPersonality`, `KillMode=control-group`. It stays root with `/etc` writable, because the CLI's own changes need that.
+
+**The shell-escape audit.** Every way `einheit-f` (and the einheit-cli framework under it) could start a program or reach a file named by its user, and what `--locked` does with it:
+
+| Way out | Where | In the terminal |
+|---|---|---|
+| `shell` builtin | framework `globals.cc` | refused (`locked_policy.h`) |
+| `!!`, `!<id>`, `!<prefix>` | framework `shell.cc` | re-run a CLI line from history; no program; history is in memory only |
+| Pager (`less` for long output) | framework `render/pager.cc` | never started when locked; `PAGER` is unset |
+| `edit`, `set editor` | f `transport.cc` (`RunInteractive`, an `execvp` of the editor) | refused (`adapters/fw/locked.h`); `EDITOR`, `VISUAL` unset |
+| `load config <file>`, `set ui certificate <cert> <key>` | f `transport.cc` | refused: they read a file named on the command line, as root |
+| `new`/`rename`/`delete file` | f `transport.cc` (`ResolveFwPath` takes absolute paths) | a plain name in the policy's directory only |
+| `macro record/run/list/show/delete` | framework `shell.cc` (files under `~/.einheit/macros`, the name in the path) | refused |
+| `alias <name> ...`, `alias delete`, `~/.einheit/aliases.yaml` | framework `shell.cc`, `aliases.cc` | refused, and the file is not read |
+| `theme use`, `statusbar` | framework `shell.cc` (`workstation::Save`) | the session only, nothing written |
+| `daemon start/status` | framework `shell.cc` (`std::system`) | refused |
+| `--record`, `--replay` | framework main | `einheit-f` has neither flag |
+| Ctrl-Z | replxx raises `SIGSTOP` | `f-terminal` continues the CLI at once; the terminal's `VSUSP` is off |
+| Ctrl-\ | the terminal's `VQUIT` | off |
+| `fwl check/test`, `fwl interpret` (`show verdict`) | f `transport.cc` `RunSubprocess` | stay: a fixed program, arguments the CLI builds, output to a pipe |
+| `ip`, `journalctl` (`show log`), `f-install verify` (`show install`), `systemctl` | f `transport.cc`, `src/sysconfig` | stay: fixed programs, output to a pipe (so `journalctl` starts no pager) |
+| `popen` of `systemctl` and `journalctl -u` (a service's state), `dnsmasq --test`, `chronyc`, `journalctl --disk-usage` | f `src/sysconfig/service_status.cc`, `dnsmasq.cc`, `chrony.cc`, `storage.cc` | stay: a command line built from the CLI's own words (unit names from its own table, its own paths), through `/bin/sh -c`, output to a pipe; no text the user types reaches them. Moving them to argument vectors is a follow-up. |
+| The framework's seccomp filter (`--locked` in the reference `einheit` main denies every `execve`) | framework `locked_sandbox.cc` | not installed by `einheit-f`: it would refuse `fwl check`, so every policy change. The table above is what holds instead. |
+
+**What it does not stop:** an operator or an admin can do in the terminal what they can do in the CLI at the box, as root's process: that is what it is for. The console's own trust is unchanged: a stolen `www-data` with the group was root on the firewall before (the control socket), and is now also able to ask for a terminal in the name of any account.
 
 ## Through the Kubernetes API
 
@@ -183,6 +259,36 @@ The box keeps its configuration in git and can push it ([howto/keep-the-configur
 - **What the remote gets.** The whole configuration and its history: the network's layout, the zones and their addresses, the rules, the DHCP reservations with their MAC addresses, who changed what and when. Treat the remote repository as you treat the box's configuration: private, write access for the box's deploy key alone. Only SSH: the box makes an ed25519 key without a passphrase (it has to push unattended) and shows only its public half; the server's host key is pinned on the first push (trust on first use: compare the fingerprint the page shows with the server's), and a changed host key is refused. Removing the remote forgets the pinned key.
 - **What the box takes from the remote.** Nothing. It pushes, and never fetches a branch to apply it.
 - **Logged.** Every commit and every push, with its outcome, in `journalctl -t f-history`; the console's remote changes, pushes and restores are also on its change log.
+## SSH on an appliance
+
+With the `ssh` feature on (the `appliance` profile) f can run the box's SSH server. It does not until `system.yaml` says `ssh:` (`einheit-f set ssh enabled on`, or *Run SSH with f* under Settings › SSH): until then sshd is the image's or the distribution's, and f writes nothing for it. In the `host` and `kubernetes` profiles the feature is off, because sshd and the accounts of a host belong to the host's own administrator.
+
+**Who may sign in, and as what.** sshd admits the groups `root`, `f-admin` and `f-operator` and nobody else (`AllowGroups`), so an account f did not make for SSH, the image's `operator` included, is refused. SSH access follows the console account:
+
+| console role | over SSH |
+|---|---|
+| admin | an OS account of the same name in `f-admin` (and `f-control`), shell `einheit-f` with the admin role; the CLI's own `shell` command, which is admin-only and audited, gives a shell as that user; local port forwarding (to reach a console kept on loopback) |
+| operator | an OS account in `f-operator` (and `f-control`), shell `einheit-f` with the operator role, `--locked` (no pager, no shell escape); nothing forwarded (`DisableForwarding` for the group, and `restrict,pty` on each of its keys) |
+| viewer | none |
+| root | with a key from root's break-glass list (`/etc/f/ssh/authorized_keys/root`, an admin's to change) or root's own `.ssh/authorized_keys`, never with a password (`PermitRootLogin prohibit-password`, or `no`) |
+
+An account exists only while its console user is an admin or an operator **and has a key**. It has no password (`*`), its home is `/home/<name>`, and its GECOS says `f console account`. Removing the user's last key, making them a viewer, or removing the console account removes the OS account and ends its sessions; demoting an admin to operator changes the group and ends its sessions, so no session keeps a role its user no longer has. `f-ssh-sync.path` sees `einheit-f set ui user` and `no ui user` change `/etc/f/ui-users` and brings the accounts up to date within a second. f touches only accounts it made (`/var/lib/f/ssh/accounts.json`): a console user whose name is already an account of the system (`root`, a daemon's, the image's `operator`) gets no SSH, and the console and `show ssh` say why.
+
+The role of an SSH session is the CLI's own judgement from those groups, as for any local user (einheit-cli `auth.cc`): `fd` and `f-confd` still check no role, and `f-control` reaches both sockets. That is why an operator's session is `einheit-f` and nothing else.
+
+**Where keys live.** One store, `/etc/f/ssh/keys.json` (`0600 root`), written only by `f-confd`: the console runs as `www-data` and an admin over SSH is not root, so both hand a key to `f-confd`, which checks it with the same function the console's field runs (einheit-ui's `ssh-pubkey`), refuses a private key as one and keeps neither it nor its text in the log, and records who added each key and when. One key is one person's: a key already on another account is refused, so the log can say who signed in. From the store, `f-ssh-sync` (run as `f-ssh-sync.service`, root, because it writes `/etc/passwd`, `/etc/shadow` and `/home`, which `f-confd`'s sandbox does not allow) writes one file per account in `/etc/f/ssh/authorized_keys/` (`0644 root`, the directory `0755 root`), each key under a comment line with its fingerprint, size, type, when it was added and by whom. sshd reads an account's keys from there and from nowhere else (`Match Group`), so nothing in a home directory adds one.
+
+**What f writes for sshd** is one drop-in, `/etc/ssh/sshd_config.d/10-f.conf` (`0644 root`), generated by `f-confd` in an `apply system` from `ssh:` ([system-yaml.md § ssh](reference/system-yaml.md#ssh)): the port, `PubkeyAuthentication yes`, `PasswordAuthentication` and `KbdInteractiveAuthentication` (off once any account has a key, unless the document says otherwise), `PermitRootLogin`, `AllowGroups`, `AuthorizedKeysFile`, and no X11, agent, tunnel or socket forwarding for anybody. Debian's `sshd_config` includes the directory first and sshd keeps the first value it reads, so the drop-in wins over the file and over later drop-ins. It is checked with `sshd -t` where it lies and taken back if sshd refuses it; then the accounts are brought up to date, and `ssh.service` is reloaded (sessions stay), started, or stopped and disabled.
+
+**How lockout is prevented.**
+
+- **The confirm window.** A change of `ssh:` is an `apply system` and has its window: a port, a password setting or SSH turned off that cuts the session that made it goes back by itself unless confirmed, and the revert puts the previous drop-in back and reloads sshd.
+- **Nobody locked out by a change somebody asked for.** `f-confd` refuses to apply `ssh:` when no admin or operator would have a key, root's lists are empty (or root may not sign in) and passwords would let nobody in, and refuses `password: off` while no account has a key, saying what to do. The way back from a change (a revert, a rollback to what ran before) is never refused for it.
+- **The last key.** Removing a key is refused when it is the last way anybody could sign in over SSH.
+- **The port.** The CLI and the console refuse a port no zone of the policy admits, and never open one: the policy does, through its own candidate and window.
+- **The console stays.** SSH off, or left to the system, is never refused: the console on the LAN is the way in then, and the box's local console with root's password is the last one.
+
+What it does not do: f does not take sshd over on a box that did not ask, does not touch the image's `operator` account (it is refused by `AllowGroups` once f runs sshd), and does not manage root's own `.ssh/authorized_keys`, which provisioning writes.
 
 ## Supply chain
 

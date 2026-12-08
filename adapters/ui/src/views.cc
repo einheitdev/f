@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "adapters/fw/feature_gate.h"
+#include "einheit/ui/numbers.h"
 #include "f/counters.h"
 #include "f/rules.h"
 
@@ -17,6 +18,15 @@ namespace einheit::adapters::fw {
 namespace {
 
 using json = nlohmann::json;
+namespace numbers = ::einheit::ui::numbers;
+
+// A count as the reader of the page reads numbers. A fragment pushed
+// to everyone is rendered in the default format, and its page writes
+// the number again from data-n (numbers.js).
+auto Count(std::uint64_t n) -> std::string {
+  return numbers::Format(numbers::Text(n), numbers::Kind::kCount,
+                         numbers::Current());
+}
 
 /// The badge classes the stylesheet actually defines. A semantic
 /// outside this set renders as an unstyled badge, which is the same
@@ -99,15 +109,23 @@ auto DecorateZones(json zones) -> json {
     // zone that does not count says so: zero would be a measurement.
     const auto stats = z.value("stats", json::object());
     const bool counts = stats.is_object() && stats.value("enabled", false);
-    auto packets = [&](const char* key) {
+    auto raw = [&](const char* key) {
       const auto row = stats.value(key, json::object());
       return counts && row.is_object()
-                 ? std::to_string(row.value("packets", uint64_t{0}))
-                 : std::string("not counting");
+                 ? numbers::Text(row.value("packets", uint64_t{0}))
+                 : std::string();
+    };
+    auto packets = [&](const char* key) {
+      const auto n = raw(key);
+      return n.empty() ? std::string("not counting")
+                       : numbers::Format(n, numbers::Kind::kCount,
+                                         numbers::Current());
     };
     z["counts"] = counts;
     z["allowed_str"] = packets("allowed");
     z["dropped_str"] = packets("dropped");
+    z["allowed_n"] = raw("allowed");
+    z["dropped_n"] = raw("dropped");
     const auto rate = z.value("drop_events", uint64_t{0});
     z["events_str"] = rate == 0 ? std::string("off")
                                 : std::to_string(rate) + "/s at most";
@@ -166,7 +184,8 @@ auto CountersView(const FdAnswer& answer) -> json {
           // a zero. "Nothing hit this rule" and "nobody could ask"
           // are the two answers an operator must never see spelled
           // the same way.
-          {"value", read ? std::to_string(packets) : "unreadable"},
+          {"value", read ? Count(packets) : "unreadable"},
+          {"value_n", read ? numbers::Text(packets) : ""},
           {"value_semantic",
            read ? (packets > 0 ? kGood : "dim") : kBad},
       });
@@ -404,6 +423,9 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
           {"rate_limit", r.rate_limit},
           {"terminal", r.terminal},
           {"line", r.line},
+          // A policy directory's rule: its file, and `line` in it.
+          {"where", r.file.empty() ? std::to_string(r.line)
+                                   : std::format("{}:{}", r.file, r.line)},
       });
     }
     total += rows.size();
@@ -562,7 +584,8 @@ auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features) -> json {
           {"address", on("detail-address")},
           {"syszone", on("detail-syszone")},
           {"vlan", on("detail-vlan")},
-          {"mtu_hint", on("cli:set-mtu-link")}};
+          {"mtu_hint", on("cli:set-mtu-link")},
+          {"terminal", on("terminal-drawer")}};
 }
 
 auto RuleCells(const json& row) -> json {

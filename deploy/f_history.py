@@ -349,35 +349,31 @@ class History:
         with open(src, "rb") as f:
           files[name] = f.read()
     policy = self.at(fd.get("autoreload_source") or DEFAULT_POLICY)
+    policy = policy.rstrip("/")
     if os.path.isdir(policy):
-      base = policy
-      for dirpath, dirnames, filenames in os.walk(base):
-        dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, base)
-        top = rel_dir.split(os.sep)[0]
-        for name in sorted(filenames):
-          if (top == "tests" and name.endswith(".pkt")) or \
-              (top != "tests" and name.endswith(".fw")):
-            self._take(files, base, os.path.join(dirpath, name))
-    else:
-      base = os.path.dirname(policy)
-      if os.path.isfile(policy):
-        self._take(files, base, policy)
-    tests = os.path.join(base, "tests")
-    if not os.path.isdir(policy) and os.path.isdir(tests):
-      for dirpath, dirnames, filenames in os.walk(tests):
+      # main.fw and zones/<zone>.fw, at their paths under policy/.
+      for dirpath, dirnames, filenames in os.walk(policy):
         dirnames.sort()
         for name in sorted(filenames):
-          if name.endswith(".pkt"):
-            self._take(files, base, os.path.join(dirpath, name))
+          if name.endswith(".fw"):
+            self._take(files, policy, os.path.join(dirpath, name), "")
+    elif os.path.isfile(policy):
+      self._take(files, os.path.dirname(policy), policy, "")
+    # The tests are beside the policy, file or directory: /etc/f/tests.
+    tests = os.path.join(os.path.dirname(policy), "tests")
+    for dirpath, dirnames, filenames in os.walk(tests):
+      dirnames.sort()
+      for name in sorted(filenames):
+        if name.endswith(".pkt"):
+          self._take(files, tests, os.path.join(dirpath, name), "tests/")
     return files
 
   @staticmethod
-  def _take(files, base, full):
-    """One policy file, at its path relative to the policy's root."""
+  def _take(files, base, full, prefix):
+    """One policy file, at policy/<prefix><its path under `base`>."""
     with open(full, "rb") as f:
       rel = os.path.relpath(full, base).replace(os.sep, "/")
-      files["policy/" + rel] = f.read()
+      files["policy/" + prefix + rel] = f.read()
 
   def window(self, fd=None):
     """What waits to be confirmed: {"policy": {...}, "system": bool}."""
@@ -823,14 +819,17 @@ class History:
       return self.git("show", f"{sha}:{path}") if path in paths else ""
     policy = [p for p in paths if p.startswith("policy/") and
               p.endswith(".fw") and not p.startswith("policy/tests/")]
-    main = "policy/main.fw" if "policy/main.fw" in policy else (
-      "policy/rules.fw" if "policy/rules.fw" in policy else
-      (policy[0] if len(policy) == 1 else ""))
+    # A policy directory is main.fw and zones/<zone>.fw: its files go
+    # back by name (the reader assembles them as the compiler does); a
+    # one-file policy is its text.
+    is_dir = "policy/main.fw" in policy
+    single = "" if is_dir else (policy[0] if len(policy) == 1 else "")
     self.log(f"{sha[:12]} read for a restore")
     return {"ok": True, "sha": sha, "system_yaml": text("system.yaml"),
-            "rules_fw": text(main) if main else "",
+            "rules_fw": text(single) if single else "",
             "fd_yaml": text("fd.yaml"),
-            "policy_files": policy, "policy_main": main,
+            "policy_files": [{"name": p[len("policy/"):], "text": text(p)}
+                             for p in policy] if is_dir else [],
             "at_s": self.log_entries_of(sha)["at_s"]}
 
 def main(argv=None):

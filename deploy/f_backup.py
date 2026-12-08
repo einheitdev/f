@@ -419,7 +419,7 @@ class Backups:
     fd = self.fd_status()
     argv = ["f-sysconf", "save-config"]
     policy = fd.get("autoreload_source") or ""
-    if policy and os.path.isfile(policy):
+    if policy and os.path.exists(policy):
       argv += ["--policy", policy]
     daemon = fd.get("log_level_persisted_to") or ""
     if daemon:

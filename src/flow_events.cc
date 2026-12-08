@@ -133,12 +133,14 @@ auto NameFlowRecord(const FlowRecord& rec, const ZoneBundleHandles& bundle,
     if (is_default) {
       ev.rule = "default allow";
       ev.line = p.rules.default_action.line;
+      ev.file = p.rules.default_action.file;
       continue;
     }
     for (const auto& r : p.rules.rules) {
       if (r.log_rule_index == static_cast<int>(rec.rule_index)) {
         ev.rule = r.text;
         ev.line = r.line;
+        ev.file = r.file;
       }
     }
   }
@@ -173,6 +175,7 @@ auto FlowEventToJson(const FlowEvent& ev) -> nlohmann::json {
       {"rule_index", ev.rule_index},
       {"rule", ev.rule},
       {"line", ev.line},
+      {"file", ev.file},
       {"policy_id", ev.policy_id},
       {"policy_match", ev.policy_match},
       {"ifindex", ev.ifindex},

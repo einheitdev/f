@@ -116,7 +116,7 @@ def test_a_policy_directory_keeps_its_paths(box):
   h, sysm, root = box
   _write(root, "/etc/f/policy/main.fw", "default drop\n")
   _write(root, "/etc/f/policy/zones/lan.fw", "zone lan\n")
-  _write(root, "/etc/f/policy/tests/lan.pkt", "case\n")
+  _write(root, "/etc/f/tests/lan.pkt", "case\n")
   _write(root, "/etc/f/policy/README", "not policy\n")
   sysm.fd["autoreload_source"] = "/etc/f/policy"
   h.record()
@@ -125,8 +125,9 @@ def test_a_policy_directory_keeps_its_paths(box):
   assert "policy/tests/lan.pkt" in files
   assert "policy/README" not in files and "policy/rules.fw" not in files
   got = h.get(git(h, "rev-parse", "HEAD").strip())
-  assert got["policy_main"] == "policy/main.fw"
-  assert got["rules_fw"] == "default drop\n"
+  assert got["rules_fw"] == ""
+  assert {f["name"]: f["text"] for f in got["policy_files"]} == {
+    "main.fw": "default drop\n", "zones/lan.fw": "zone lan\n"}
 
 # -- One commit per confirmed change -------------------------------------
 
@@ -169,6 +170,31 @@ def test_a_window_closed_before_it_looked_is_fd_s_last_change(box):
   _write(root, "/etc/f/rules.fw", "default drop\n")
   h.record()
   assert git(h, "log", "-1", "--format=%an").strip() == "the box"
+
+def test_a_split_and_a_join_are_one_commit_each(box):
+  h, sysm, root = box
+  h.record()
+  # Split: the policy is a directory now, and fd watches it.
+  _write(root, "/etc/f/policy/main.fw", "zone lan\n")
+  _write(root, "/etc/f/policy/zones/lan.fw", "@xdp(lan)\n")
+  os.unlink(os.path.join(root, "etc/f/rules.fw"))
+  sysm.fd["autoreload_source"] = "/etc/f/policy"
+  h.record()
+  st = git(h, "show", "--name-status", "--no-renames", "--format=",
+           "HEAD").split("\n")
+  assert sorted(line for line in st if line) == [
+    "A\tpolicy/main.fw", "A\tpolicy/zones/lan.fw", "D\tpolicy/rules.fw"]
+  # The tests are beside the policy either way: they did not move.
+  assert "policy/tests/ssh.pkt" not in "".join(st)
+  # Join: one file again.
+  _write(root, "/etc/f/rules.fw", "zone lan\n@xdp(lan)\n")
+  sysm.fd["autoreload_source"] = "/etc/f/rules.fw"
+  h.record()
+  st = git(h, "show", "--name-status", "--no-renames", "--format=",
+           "HEAD").split("\n")
+  assert sorted(line for line in st if line) == [
+    "A\tpolicy/rules.fw", "D\tpolicy/main.fw", "D\tpolicy/zones/lan.fw"]
+  assert git(h, "rev-list", "--count", "HEAD").strip() == "3"
 
 def test_a_rolled_back_change_commits_nothing(box):
   h, sysm, root = box

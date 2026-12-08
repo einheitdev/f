@@ -673,7 +673,8 @@ TEST(DecorateZones, AZoneThatDoesNotCountSaysSoAndNeverZero) {
      "stats": {"enabled": false}},
     {"zone": "old", "interfaces": [], "attached": []}
   ])"));
-  EXPECT_EQ(zones[0]["allowed_str"], "1200");
+  EXPECT_EQ(zones[0]["allowed_str"], "1,200");
+  EXPECT_EQ(zones[0]["allowed_n"], "1200");
   // Counting and none dropped is a zero that was measured.
   EXPECT_EQ(zones[0]["dropped_str"], "0");
   EXPECT_EQ(zones[0]["events_str"], "100/s at most");
@@ -759,6 +760,10 @@ TEST(ConsoleAllowJson, SaysWhatATemplateMayShow) {
   EXPECT_FALSE(host["address"].get<bool>());
   EXPECT_FALSE(host["vlan"].get<bool>());
   EXPECT_FALSE(host["mtu_hint"].get<bool>());
+  // The terminal is the appliance's; a host firewall's console has none.
+  EXPECT_FALSE(host["terminal"].get<bool>());
+  EXPECT_FALSE(ConsoleAllowJson(Box("features:\n  web-terminal: off\n"))
+                   ["terminal"].get<bool>());
   const auto ro = ConsoleAllowJson(Box("features:\n  policy-edit: off\n"));
   EXPECT_FALSE(ro["policy_edit"].get<bool>());
   // Declaring a table is a policy edit; its entries are not.

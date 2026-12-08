@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <optional>
 #include <cctype>
 #include <filesystem>
 #include <format>
@@ -185,6 +186,27 @@ auto AppendNote(const std::string& path, const std::string& line) -> bool {
   const auto n = ::write(fd, line.data(), line.size());
   ::close(fd);
   return n == static_cast<ssize_t>(line.size());
+}
+
+auto HistoryNotingGuard(einheit::cli::confd::CommitGuard inner,
+                        std::string notes_path,
+                        std::function<std::int64_t()> now_s)
+    -> einheit::cli::confd::CommitGuard {
+  return [inner = std::move(inner), notes_path = std::move(notes_path),
+          now_s = std::move(now_s)](
+             const proto::Request& req,
+             const einheit::cli::confd::CommitAsk& ask)
+             -> std::optional<proto::ResponseError> {
+    auto refused = inner ? inner(req, ask) : std::nullopt;
+    if (refused) return refused;
+    // The comment flag's name, as the system verbs define it.
+    const auto it = req.flags.find("comment");
+    const auto note = HistoryNote(
+        req.user, it == req.flags.end() ? std::string() : it->second,
+        now_s());
+    (void)AppendNote(notes_path, note);
+    return refused;
+  };
 }
 
 }  // namespace f::confd

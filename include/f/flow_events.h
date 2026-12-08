@@ -85,6 +85,8 @@ struct FlowEvent {
   /// or empty when the loaded rule table does not have it.
   std::string rule;
   int line = 0;
+  /// The file of a policy directory `line` is in; empty for one file.
+  std::string file;
   /// As a drop event's: `match`, `differs` or `unknown`.
   uint32_t policy_id = 0;
   std::string policy_match = "unknown";

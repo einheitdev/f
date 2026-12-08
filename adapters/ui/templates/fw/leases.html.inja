@@ -7,7 +7,7 @@
    configuration of the servers is Network, DHCP. #}
 <div class="c-toolbar">
   <span class="c-title">Leases</span>
-  <span class="c-note" id="leases-count">{{ active }} held{% if total != active %} &#183; {{ total - active }} gone{% endif %}</span>
+  <span class="c-note" id="leases-count"><span class="c-num" data-n="{{ numtext(active) }}">{{ num(active) }}</span> held{% if total != active %} &#183; <span class="c-num" data-n="{{ numtext(total - active) }}">{{ num(total - active) }}</span> gone{% endif %}</span>
 {% if length(zones) > 1 %}
   <div class="c-picker" id="leases-zone" data-picker data-picker-key="leases-zone" data-label="Only the leases of one zone" data-placeholder="any" data-search-placeholder="zone" data-options="{{ zones_json }}">
     <input type="hidden" name="zone" value="">

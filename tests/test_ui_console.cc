@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/console.h"
+#include "einheit/ui/numbers.h"
 #include "support/ui_console_fixture.h"
 
 namespace einheit::adapters::fw {
@@ -67,8 +68,8 @@ TEST(Format, NumbersAsAnOperatorReadsThem) {
   EXPECT_EQ(FormatCount(0), "0");
   EXPECT_EQ(FormatCount(1842), "1,842");
   EXPECT_EQ(FormatCount(1000000), "1,000,000");
-  EXPECT_EQ(FormatRate(48200), "48k/s");
-  EXPECT_EQ(FormatRate(4820), "4.8k/s");
+  EXPECT_EQ(FormatRate(48200), "48,200/s");
+  EXPECT_EQ(FormatRate(4820), "4,820/s");
   EXPECT_EQ(FormatRate(312), "312/s");
   EXPECT_EQ(FormatRate(0.44), "0.4/s");
   EXPECT_EQ(FormatRate(0), "0/s");
@@ -85,6 +86,24 @@ TEST(Format, NumbersAsAnOperatorReadsThem) {
   EXPECT_EQ(FormatDuration(12 * 86400 + 4 * 3600 + 5), "12d 4h");
   // No rate is a dash, never a zero.
   EXPECT_EQ(FormatRate(std::nan("")), "–");
+  EXPECT_EQ(FormatBytes(12902400), "12.3 MiB");
+}
+
+TEST(Format, NumbersAsTheReaderOfThePageChose) {
+  // A request's format (einheit-ui's numbers::Current) is what every
+  // formatter of the console writes with.
+  ui::numbers::ScopedFormat compact(
+      {.style = "compact", .group = ".", .bytes = "decimal"});
+  EXPECT_EQ(FormatCount(1842), "1,8k");
+  EXPECT_EQ(FormatCount(999950), "1,0M");
+  EXPECT_EQ(FormatCount(999), "999");
+  EXPECT_EQ(FormatRate(48200), "48,2k/s");
+  EXPECT_EQ(FormatRate(7.083), "7,1/s");
+  EXPECT_EQ(FormatBits(412e6), "412 Mb/s");
+  EXPECT_EQ(FormatBytes(12902400), "12,9 MB");
+  ui::numbers::ScopedFormat grouped({.style = "grouped", .group = "."});
+  EXPECT_EQ(FormatCount(1842), "1.842");
+  EXPECT_EQ(FormatRate(48200), "48.200/s");
 }
 
 TEST(Format, ASparklineSkipsWhatWasNotMeasured) {
@@ -153,6 +172,10 @@ TEST(Shell, TheStatusBarOfAHealthyBox) {
   EXPECT_EQ(LiveText(c, "n_rules"), "1 zone");
   EXPECT_EQ(LiveText(c, "n_counters"), "2");
   EXPECT_EQ(LiveText(c, "n_ifaces"), "3");
+  // The counts as numbers too, for the page to write the reader's way.
+  EXPECT_EQ(c.Live()["n"]["n_counters"], "2");
+  EXPECT_EQ(c.Live()["n"]["n_ifaces"], "3");
+  EXPECT_EQ(c.Live()["nk"]["n_drops"], "rate");
   EXPECT_EQ(c.Live()["state"]["fd"], "good");
   // The history says how much of it there is, and that it is memory.
   EXPECT_NE(LiveText(c, "history").find("in memory"), std::string::npos);
@@ -174,6 +197,8 @@ TEST(Shell, FdNotAnsweringSaysWhyAndClaimsNothingElse) {
   // Not "armed 0/0", not "0 connections": unknown is not zero.
   EXPECT_EQ(LiveText(c, "armed"), "armed unknown");
   EXPECT_EQ(LiveText(c, "n_conns"), "");
+  // ...and no number stands in for it either.
+  EXPECT_FALSE(live["n"].contains("n_conns"));
   EXPECT_EQ(LiveText(c, "policy"), "policy unknown");
   EXPECT_EQ(c.Shell("", NavRole::kViewer)["node"]["title"],
             LiveText(c, "fd"));
@@ -374,7 +399,10 @@ TEST(Overview, RatesComeFromCounterDeltas) {
   c.Ingest(Tick(kT0 + 1));
   const auto o = c.Overview("1h");
   // Three ports at 1000 packets and 1 Mb a second each.
-  EXPECT_EQ(Cell(o, "Received")["value"], "3.0k/s");
+  EXPECT_EQ(Cell(o, "Received")["value"], "3,000/s");
+  // The page writes it again the reader's way from these.
+  EXPECT_EQ(Cell(o, "Received")["n"], "3000");
+  EXPECT_EQ(Cell(o, "Received")["nk"], "rate");
   EXPECT_EQ(Cell(o, "Received")["note"], "3.0 Mb/s in");
   EXPECT_NE(Cell(o, "Received")["detail"].get<std::string>().find(
                 "0 b/s out, on the filtered ports"),
@@ -383,7 +411,8 @@ TEST(Overview, RatesComeFromCounterDeltas) {
   EXPECT_EQ(o["ports"][0]["name"], "eth0");
   EXPECT_EQ(o["ports"][0]["zone"], "wan");
   EXPECT_EQ(o["ports"][0]["link"], "10G");
-  EXPECT_EQ(o["ports"][0]["rx_pps"], "1.0k");
+  EXPECT_EQ(o["ports"][0]["rx_pps"], "1,000");
+  EXPECT_EQ(o["ports"][0]["rx_pps_n"], "1000");
   EXPECT_EQ(o["ports"][0]["mode"], "native");
   EXPECT_EQ(o["ports"][2]["name"], "g1");
   EXPECT_EQ(o["ports"][2]["zone"], "guests");
@@ -497,7 +526,7 @@ TEST(Overview, ThePortsOutliveAnFdThatWentAway) {
   const auto o = c.Overview("1h");
   // The interfaces still count, and the page still says fd is gone.
   ASSERT_EQ(o["ports"].size(), 3U);
-  EXPECT_EQ(o["ports"][0]["rx_pps"], "1.0k");
+  EXPECT_EQ(o["ports"][0]["rx_pps"], "1,000");
   EXPECT_EQ(Cell(o, "Datapath")["value"], "Unknown");
 }
 
@@ -672,7 +701,7 @@ TEST(Verdicts, AllowedAndDroppedAreShownWhereAZoneCountsThem) {
   in.zones = Ok(CountingZones(3000, 510));
   c.Ingest(std::move(in));
   o = c.Overview("1h");
-  EXPECT_EQ(Cell(o, "Allowed")["value"], "2.0k/s");
+  EXPECT_EQ(Cell(o, "Allowed")["value"], "2,000/s");
   EXPECT_EQ(Cell(o, "Allowed")["note"], "2.0 Mb/s");
   EXPECT_EQ(Cell(o, "Dropped")["value"], "500/s");
   EXPECT_EQ(Cell(o, "Dropped")["note"], "20.0% of packets");
@@ -681,7 +710,8 @@ TEST(Verdicts, AllowedAndDroppedAreShownWhereAZoneCountsThem) {
   EXPECT_EQ(plot["series"][0]["label"], "allowed pkt/s");
   // The port of the zone that counts has its rates; lan's has a dash.
   const auto ports = o["ports"];
-  EXPECT_EQ(ports[0]["zone_allowed"], "2.0k");
+  EXPECT_EQ(ports[0]["zone_allowed"], "2,000");
+  EXPECT_EQ(ports[0]["zone_allowed_n"], "2000");
   EXPECT_EQ(ports[0]["zone_dropped"], "500");
   EXPECT_TRUE(ports[0]["zone_counts"].get<bool>());
   EXPECT_EQ(ports[1]["zone_allowed"], "\u2013");
@@ -693,7 +723,7 @@ TEST(Verdicts, AllowedAndDroppedAreShownWhereAZoneCountsThem) {
   c.Ingest(std::move(in));
   // The card keeps the mean of what was measured; nothing went below
   // zero and nothing jumped.
-  EXPECT_EQ(Cell(c.Overview("1h"), "Allowed")["value"], "2.0k/s");
+  EXPECT_EQ(Cell(c.Overview("1h"), "Allowed")["value"], "2,000/s");
   for (const auto& v : c.Plot("traffic", "1h")["series"][0]["values"]) {
     if (v.is_number()) EXPECT_GE(v.get<double>(), 0.0);
   }

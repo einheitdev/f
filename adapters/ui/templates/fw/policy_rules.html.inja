@@ -26,7 +26,7 @@
         <td class="mono c-act">{{ r.action }}</td>
         <td class="mono cell-{{ r.match_semantic }}">{{ r.match }}</td>
         <td class="mono cell-dim">{{ r.rate_limit }}</td>
-        <td class="cell-dim">{{ r.line }}</td>
+        <td class="cell-dim">{% if existsIn(r, "where") %}{{ r.where }}{% else %}{{ r.line }}{% endif %}</td>
       </tr>
 {% endfor %}
     </tbody>

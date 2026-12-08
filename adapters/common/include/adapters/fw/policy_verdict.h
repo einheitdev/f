@@ -19,6 +19,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "f/policy/files.h"
+
 namespace einheit::adapters::fw {
 
 /// A packet, as a person describes one.
@@ -54,8 +56,12 @@ auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables)
 /// the interpreter's word for anything else), datapath (its own word,
 /// `XDP_DROP`), decided_by: rule |
 /// default | fallthrough | other, line, statement, text}`. `ok` false
-/// when the output is not a verdict, with the output as `text`.
-auto ParseVerdict(std::string_view output, std::string_view source)
+/// when the output is not a verdict, with the output as `text`. A
+/// policy directory's verdict names the file (`at line 2 of
+/// zones/wan.fw`): `file` is it, `line` the line in it, and `segments`
+/// say where it is in `source`, the files assembled.
+auto ParseVerdict(std::string_view output, std::string_view source,
+                  const std::vector<::f::policy::Segment>& segments = {})
     -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw

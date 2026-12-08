@@ -27,8 +27,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <CLI/CLI.hpp>
 #include <spdlog/spdlog.h>
@@ -43,9 +45,12 @@
 #include "f/confd/backup_verb.h"
 #include "f/confd/console_setup.h"
 #include "f/confd/history_verb.h"
+#include "f/confd/ssh_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
 #include "f/confd/update_verb.h"
+#include "f/ssh/files.h"
+#include "f/ssh/keystore.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
@@ -84,6 +89,9 @@ auto main(int argc, char** argv) -> int {
   std::string backup_tool = "/usr/bin/f-backup";
   std::string history_tool = "/usr/bin/f-history";
   std::string history_notes = f::confd::kHistoryNotes;
+  f::confd::SshVerbDeps ssh_deps;
+  std::string sshd_path = "/usr/sbin/sshd";
+  std::string ssh_sync_cmd = "systemctl start f-ssh-sync.service";
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
 
@@ -143,6 +151,21 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--history-notes", history_notes,
                  "Where a system commit's author and comment are noted "
                  "for f-history");
+  app.add_option("--ssh-keys", ssh_deps.store_path,
+                 "The SSH key store (f/ssh/keystore.h)");
+  app.add_option("--sshd-conf", opts.sshd_conf,
+                 "Where sshd's generated drop-in is installed");
+  app.add_option("--ssh-authorized-dir", opts.ssh_authorized_dir,
+                 "Where the generated authorized_keys files are");
+  app.add_option("--sshd", sshd_path,
+                 "sshd, for `sshd -t` on the drop-in");
+  app.add_option("--ssh-sync", ssh_sync_cmd,
+                 "How the account sync is run and waited for "
+                 "(f-ssh-sync.service), split on spaces");
+  app.add_option("--ssh-sync-report", ssh_deps.sync_report,
+                 "The account sync's report");
+  app.add_option("--root-authorized-keys", ssh_deps.root_authorized,
+                 "root's own authorized_keys, counted as a way in");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -194,6 +217,71 @@ auto main(int argc, char** argv) -> int {
   };
   einheit::cli::signals::ControlListener listener(
       std::move(handlers));
+
+  // SSH (f/sysconfig/ssh.h, f/confd/ssh_verbs.h). The key store is
+  // this daemon's to write; the accounts are f-ssh-sync's, run and
+  // waited for.
+  ssh_deps.users_file = console.users_file;
+  ssh_deps.system_config = opts.config_path;
+  ssh_deps.features = opts.features;
+  ssh_deps.password_accounts = [] {
+    return f::ssh::CountPasswordAccounts();
+  };
+  ssh_deps.log = [](const std::string& line) {
+    spdlog::info("f-confd ssh: {}", line);
+  };
+  ssh_deps.sync = [ssh_sync_cmd, no_activate,
+                   report = ssh_deps.sync_report]()
+      -> std::optional<std::string> {
+    if (no_activate) return std::nullopt;
+    std::vector<std::string> argv;
+    std::istringstream words(ssh_sync_cmd);
+    for (std::string w; words >> w;) argv.push_back(w);
+    if (argv.empty()) return std::nullopt;
+    const auto [rc, out] = f::ssh::RunCommand(argv);
+    if (rc == 0) return std::nullopt;
+    std::string why = out;
+    const auto j = nlohmann::json::parse(f::ssh::ReadText(report), nullptr,
+                                         false);
+    if (j.is_object()) {
+      for (const auto& e : j.value("errors", nlohmann::json::array())) {
+        why += (why.empty() ? "" : "; ") + e.get<std::string>();
+      }
+    }
+    return std::format("f-ssh-sync failed ({}): {}", rc, why);
+  };
+  auto access_now = [ssh_deps] {
+    auto store = f::ssh::LoadKeyStore(ssh_deps.store_path);
+    return f::confd::AccessOf(
+        store ? *store : f::ssh::KeyStore{},
+        f::ssh::LoadConsoleUsers(ssh_deps.users_file),
+        f::confd::CountKeyLines(ssh_deps.root_authorized),
+        ssh_deps.password_accounts());
+  };
+  opts.ssh_any_key = [access_now] {
+    const auto a = access_now();
+    return a.account_keys + a.root_keys > 0;
+  };
+  opts.ssh_lockout = [access_now](const f::sysconfig::SshService& ssh) {
+    return f::sysconfig::SshLockout(ssh, access_now());
+  };
+  opts.sshd_check = [sshd_path]() -> std::pair<int, std::string> {
+    if (::access(sshd_path.c_str(), X_OK) != 0) {
+      return {127, sshd_path + " is not installed"};
+    }
+    // `sshd -t` wants its privilege separation directory, which exists
+    // only while ssh.service runs, and this daemon may not make it: with
+    // sshd stopped (SSH was off) the check runs in a unit of its own that
+    // has the directory.
+    if (::access("/run/sshd", F_OK) != 0) {
+      return f::ssh::RunCommand({"systemd-run", "--wait", "--pipe",
+                                 "--quiet", "--collect", "-p",
+                                 "RuntimeDirectory=sshd", sshd_path, "-t"});
+    }
+    return f::ssh::RunCommand({sshd_path, "-t"});
+  };
+  opts.ssh_sync = ssh_deps.sync;
+  f::confd::SshVerbs ssh_verbs(ssh_deps);
 
   f::confd::SystemBackend backend(opts);
 
@@ -264,25 +352,9 @@ auto main(int argc, char** argv) -> int {
   // A commit the guard lets through leaves its author and comment for
   // f-history, which writes the configuration's history commit once
   // the change is confirmed (f/confd/history_verb.h).
-  rt_opts.commit_guard =
-      [guard = std::move(guard), history_notes](
-          const einheit::cli::protocol::Request& req,
-          const einheit::cli::confd::CommitAsk& ask)
-      -> std::optional<einheit::cli::protocol::ResponseError> {
-    auto refused = guard(req, ask);
-    if (!refused) {
-      const auto it = req.flags.find(f::confd::kCommentFlag);
-      const auto note = f::confd::HistoryNote(
-          req.user, it == req.flags.end() ? std::string() : it->second,
-          static_cast<std::int64_t>(std::time(nullptr)));
-      if (!f::confd::AppendNote(history_notes, note)) {
-        spdlog::warn("the history note of {}'s commit was not written to "
-                     "{}",
-                     req.user, history_notes);
-      }
-    }
-    return refused;
-  };
+  rt_opts.commit_guard = f::confd::HistoryNotingGuard(
+      std::move(guard), history_notes,
+      [] { return static_cast<std::int64_t>(std::time(nullptr)); });
 
   // The console's first account and its certificate
   // (f/confd/console_setup.h). Prepared before the socket exists, so
@@ -328,6 +400,18 @@ auto main(int argc, char** argv) -> int {
   rt_opts.verbs[f::confd::kBackupVerb] = f::confd::BackupVerb(
       backup_tool, f::confd::RealUpdateRunner(std::chrono::seconds(120),
                                               4 * 1024 * 1024));
+
+  rt_opts.verbs[f::confd::kSshKeysVerb] = ssh_verbs.KeysVerb();
+  rt_opts.verbs[f::confd::kSshKeyAddVerb] = ssh_verbs.AddVerb();
+  rt_opts.verbs[f::confd::kSshKeyDeleteVerb] = ssh_verbs.DeleteVerb();
+  // The accounts as the files say, once at the start: a change made
+  // while this daemon was down (a user removed by hand from ui-users)
+  // takes effect now. Not waited for.
+  std::thread([&ssh_verbs] {
+    if (auto failed = ssh_verbs.Sync()) {
+      spdlog::warn("f-confd ssh: {}", *failed);
+    }
+  }).detach();
 
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 

@@ -6,9 +6,10 @@
    /brand/settings.js posts the one value and writes "saved", or why
    not, beside it. A preference is `data-pref`, a rule `data-rule`.
 
-   Two sections are still to come and have their place here: "Users"
-   (an admin's, beside "Change rules") and "My account" (everybody's,
-   beside "My preferences"). #}
+   "My account" (beside "My preferences") and "SSH" (after the
+   console's certificate) are their own templates, fw/settings_account
+   and fw/settings_ssh. "Users" (an admin's, beside "Change rules") is
+   still to come. #}
 <div class="c-toolbar"><span class="c-title">Settings</span><span class="c-note">{{ host }}</span>{% if exists("features") %}<span class="c-note" id="features-profile" title="{{ features.summary }}">profile {{ features.profile }}</span>{% endif %}</div>
 <div class="c-content" id="settings">
   <h2 class="c-section" id="my-preferences"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My preferences<button type="button" class="c-info" popovertarget="about-prefs" aria-label="About my preferences" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-prefs" popover>Yours alone, kept on this box with your account ({{ user }}), so they are the same in every browser you sign in from. Each is saved when you change it.</span></h2>
@@ -38,6 +39,7 @@
     </section>
 {% endfor %}
   </div>
+{% include "fw/settings_account" %}
 {% if rules.shown %}
   <h2 class="c-section" id="change-rules"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Change rules<span class="c-word" data-state="{% if rules.may_set %}info{% else %}muted{% endif %}">{% if rules.may_set %}admin{% else %}read only{% endif %}</span><button type="button" class="c-info" popovertarget="about-rules" aria-label="About the change rules" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-rules" popover><p>What a change must have gone through before this box applies it. They bind everybody, an admin included, in this console and at the CLI alike: the daemon and both clients ask the same rules, and a refusal names the rule.</p><p>An admin sets them here or with <code>einheit-f set change-rule &lt;rule&gt; &lt;value&gt;</code>; each is in force for the next apply. They are kept in <code>{{ rules.source }}</code>{% if not rules.from_file %}, which does not exist yet: every rule has its default{% endif %}.</p></span></h2>
 {% if not rules.ok %}
@@ -95,6 +97,7 @@
     </section>
   </div>
 {% endif %}{% endif %}
+{% include "fw/settings_ssh" %}
   <h2 class="c-section" id="this-box"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#system"/></svg>This box</h2>
   <div class="c-row">
     <section class="c-panel c-f5" aria-label="fd">

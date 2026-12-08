@@ -56,6 +56,10 @@ struct FakeBox {
   std::vector<std::string> reverted_to;
   /// The box's change rules, as the file's text.
   std::string rules;
+  /// The policy source, and every switch of it, in order.
+  std::string source = "/etc/f/rules.fw";
+  std::vector<std::string> switched;
+  bool switch_fails = false;
 
   auto Deps() -> ConfirmDeps {
     ConfirmDeps d;
@@ -93,6 +97,14 @@ struct FakeBox {
       return std::string();
     };
     d.source_changed = [this] { ++rebaselined; };
+    d.source = source;
+    d.policy_dir = "policy";
+    d.set_source = [this](const std::string& p) {
+      if (switch_fails) return std::string("fd.yaml is read-only");
+      source = p;
+      switched.push_back(p);
+      return std::string();
+    };
     d.autoreload = [this] { return autoreload; };
     d.rules = [this] {
       return f::sysconfig::ParseChangeRules(rules,
@@ -197,6 +209,161 @@ TEST(PolicySourcePath, OnlyThePolicysOwnFiles) {
     EXPECT_FALSE(IsPolicySourcePath("/etc/f", no)) << no;
   }
   EXPECT_FALSE(IsPolicySourcePath("", "/etc/f/rules.fw"));
+}
+
+// A policy directory's files are its files, by their names in it, and
+// nothing else in it is: not another directory, not a name the grammar
+// does not have, not a way out of it.
+TEST(PolicySourcePath, APolicyDirectorysFilesAndNothingElse) {
+  for (const char* yes :
+       {"/etc/f/policy/main.fw", "/etc/f/policy/zones/wan.fw",
+        "/etc/f/policy/zones/guest_net2.fw", "/etc/f/tests/ssh.pkt",
+        "/etc/f/rules.fw"}) {
+    EXPECT_TRUE(IsPolicySourcePath("/etc/f", yes)) << yes;
+  }
+  for (const char* no :
+       {"/etc/f/policy/rules.fw", "/etc/f/policy/zones/Wan.fw",
+        "/etc/f/policy/zones/wan.pkt", "/etc/f/policy/zones/a/b.fw",
+        "/etc/f/policy/zones/../main.fw", "/etc/f/policy/../fd.fw",
+        "/etc/f/policy/zones/.wan.fw", "/etc/f/policy/tests/x.pkt",
+        "/etc/f/other/main.fw", "/etc/f/policy/main.fw/x.fw",
+        "/etc/f/policyx/main.fw", "/etc/f/policy/zones/1x.fw",
+        "/etc/f/policy//main.fw", "/etc/f/policy/zones/x.fw.bak"}) {
+    EXPECT_FALSE(IsPolicySourcePath("/etc/f", no)) << no;
+  }
+  // Another name for the directory is its own.
+  EXPECT_TRUE(IsPolicySourcePath("/srv/fw", "/srv/fw/net/main.fw", "net"));
+  EXPECT_FALSE(IsPolicySourcePath("/srv/fw", "/srv/fw/policy/main.fw",
+                                  "net"));
+}
+
+TEST(PolicySourcePath, TheSourceIsAFileOrThePolicyDirectory) {
+  EXPECT_TRUE(f::IsPolicySourceRoot("/etc/f", "/etc/f/policy"));
+  EXPECT_TRUE(f::IsPolicySourceRoot("/etc/f", "/etc/f/rules.fw"));
+  for (const char* no :
+       {"/etc/f/policy/", "/etc/f/other", "/etc/f/policy/main.fw",
+        "/etc/passwd", "/etc/f/../f/policy", "/etc/f/.fw", "policy",
+        "/etc/f/tests"}) {
+    EXPECT_FALSE(f::IsPolicySourceRoot("/etc/f", no)) << no;
+  }
+}
+
+// What one request may carry: a policy file of more than 4 MiB is
+// refused before anything is written, whatever the sum.
+TEST(ConfirmRequestParse, AFileOverItsSizeIsRefused) {
+  const json big = {{"minutes", 5},
+                    {"files",
+                     {{"/etc/f/policy/zones/wan.fw",
+                       std::string(4 * 1024 * 1024 + 1, '#')}}}};
+  const auto parsed = ParseConfirmRequest(big.dump());
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_NE(parsed.error().find("at most"), std::string::npos);
+  const json with_source = {{"minutes", 5}, {"source", "/etc/f/policy"}};
+  EXPECT_EQ(ParseConfirmRequest(with_source.dump())->source,
+            "/etc/f/policy");
+}
+
+// A split: the directory written, the one file removed, the source
+// switched, and on a revert all three put back.
+TEST(ConfirmWindow, ASplitSwitchesTheSourceAndARevertSwitchesItBack) {
+  FakeBox box;
+  PolicyConfirm state;
+  ConfirmOutcome last;
+  auto req = Request(5);
+  req.files = {{"/etc/f/policy/main.fw", "zone wan = [eth0]\n"},
+               {"/etc/f/policy/zones/wan.fw", "@xdp(wan)\ndefault drop\n"}};
+  req.remove = {"/etc/f/rules.fw"};
+  req.source = "/etc/f/policy";
+  const auto reply = ApplyConfirmed(&state, &last, box.Deps(), req);
+  ASSERT_FALSE(reply.contains("error")) << reply.dump();
+  EXPECT_EQ(reply["source"], "/etc/f/policy");
+  EXPECT_EQ(box.source, "/etc/f/policy");
+  EXPECT_EQ(box.files.count("/etc/f/rules.fw"), 0u);
+  EXPECT_EQ(state.restore_source, "/etc/f/rules.fw");
+  json status;
+  ConfirmStatus(state, last, 1000, &status);
+  EXPECT_EQ(status["policy_restore_source"], "/etc/f/rules.fw");
+  const auto back = RevertNow(&state, &last, box.Deps(), "bob");
+  ASSERT_FALSE(back.contains("error")) << back.dump();
+  EXPECT_EQ(box.source, "/etc/f/rules.fw");
+  EXPECT_EQ(box.files["/etc/f/rules.fw"], "default drop\n");
+  EXPECT_EQ(box.files.count("/etc/f/policy/main.fw"), 0u);
+  EXPECT_EQ(box.files.count("/etc/f/policy/zones/wan.fw"), 0u);
+}
+
+// The deadline does what revert now does, the source included; a split
+// that does not compile switches nothing and leaves nothing.
+TEST(ConfirmWindow, TheDeadlineSwitchesBackAndAFailedSplitLeavesNothing) {
+  {
+    FakeBox box;
+    PolicyConfirm state;
+    ConfirmOutcome last;
+    auto req = Request(1);
+    req.files = {{"/etc/f/policy/main.fw", "zone wan = [eth0]\n"}};
+    req.remove = {"/etc/f/rules.fw"};
+    req.source = "/etc/f/policy";
+    ASSERT_FALSE(ApplyConfirmed(&state, &last, box.Deps(), req)
+                     .contains("error"));
+    box.now = 1060;
+    ASSERT_TRUE(ConfirmTick(&state, &last, box.Deps()).has_value());
+    EXPECT_EQ(box.source, "/etc/f/rules.fw");
+    EXPECT_EQ(box.files["/etc/f/rules.fw"], "default drop\n");
+  }
+  {
+    FakeBox box;
+    box.compile_fails = true;
+    PolicyConfirm state;
+    ConfirmOutcome last;
+    auto req = Request(5);
+    req.files = {{"/etc/f/policy/main.fw", "zone wan = [eth0]\n"}};
+    req.remove = {"/etc/f/rules.fw"};
+    req.source = "/etc/f/policy";
+    const auto reply = ApplyConfirmed(&state, &last, box.Deps(), req);
+    ASSERT_TRUE(reply.contains("error"));
+    EXPECT_EQ(box.source, "/etc/f/rules.fw");
+    EXPECT_EQ(box.switched,
+              (std::vector<std::string>{"/etc/f/policy", "/etc/f/rules.fw"}));
+    EXPECT_EQ(box.files["/etc/f/rules.fw"], "default drop\n");
+    EXPECT_EQ(box.files.count("/etc/f/policy/main.fw"), 0u);
+    EXPECT_FALSE(state.armed);
+  }
+}
+
+// Refused before anything is touched: a source that is not this box's
+// file or policy directory, a file outside the directory's names, and a
+// switch fd cannot make.
+TEST(ConfirmWindow, ASwitchElsewhereIsRefusedBeforeAnything) {
+  for (const auto& [source, file] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"/etc/f/elsewhere", "/etc/f/policy/main.fw"},
+           {"/etc/f/policy", "/etc/f/policy/zones/../../shadow.fw"},
+           {"/etc/f/policy", "/etc/f/policy/notes.fw"}}) {
+    FakeBox box;
+    PolicyConfirm state;
+    ConfirmOutcome last;
+    auto req = Request(5);
+    req.files = {{file, "x\n"}};
+    req.source = source;
+    const auto reply = ApplyConfirmed(&state, &last, box.Deps(), req);
+    EXPECT_TRUE(reply.contains("error")) << source << " " << file;
+    EXPECT_EQ(box.source, "/etc/f/rules.fw");
+    EXPECT_EQ(box.files.size(), 1u);
+  }
+  FakeBox box;
+  box.switch_fails = true;
+  PolicyConfirm state;
+  ConfirmOutcome last;
+  auto req = Request(5);
+  req.files = {{"/etc/f/policy/main.fw", "zone wan = [eth0]\n"}};
+  req.remove = {"/etc/f/rules.fw"};
+  req.source = "/etc/f/policy";
+  const auto reply = ApplyConfirmed(&state, &last, box.Deps(), req);
+  ASSERT_TRUE(reply.contains("error"));
+  EXPECT_NE(reply["error"].get<std::string>().find("read-only"),
+            std::string::npos);
+  EXPECT_EQ(box.files["/etc/f/rules.fw"], "default drop\n");
+  EXPECT_EQ(box.files.count("/etc/f/policy/main.fw"), 0u);
+  EXPECT_EQ(box.compiles, 0);
 }
 
 // -- apply -------------------------------------------------------------
@@ -612,7 +779,7 @@ TEST(ControlProtocol, TheNewOpcodesHaveTheirNumbers) {
   EXPECT_EQ(static_cast<int>(f::Cmd::kConfirmProg), 18);
   EXPECT_EQ(static_cast<int>(f::Cmd::kRevertProg), 32);
   EXPECT_EQ(static_cast<int>(f::Cmd::kExtendConfirm), 33);
-  EXPECT_EQ(f::kControlProtocol, 3);
+  EXPECT_EQ(f::kControlProtocol, 4);
   EXPECT_EQ(static_cast<int>(f::Cmd::kChangeRules), 34);
   EXPECT_EQ(static_cast<int>(f::Cmd::kConntrackDelete), 35);
 }

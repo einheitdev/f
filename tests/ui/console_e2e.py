@@ -2353,6 +2353,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-row=\"10\"] "
        "[data-move=\"up\"]').click()")
   b.wait("location.search.includes('moved=')", "the move by button")
+  # The new page's rows, not the moment between two documents.
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)}", "the rules after the move")
   after = b.js(RULE_TEXTS)
   c.that(after[8] == before[9] and after[9] == before[8],
          "a rule moves up on a phone by its button, with no drag")
@@ -2366,6 +2369,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-moved] "
        "[data-move=\"down\"]').click()")
   b.wait("location.search.includes('moved=10')", "the move back")
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)} && document.readyState === 'complete'",
+         "the rules after the move back")
   c.that(b.js(RULE_TEXTS) == before, "and moves down again the same way")
   _discard(b, c)
   b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
@@ -4560,7 +4566,8 @@ PREF_DEFAULTS = {
     "theme": "dark", "density": "comfortable", "time_style": "absolute",
     "time_zone": "browser", "start": "/", "editor_theme": "console",
     "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
-    "editor_tab": "2",
+    "editor_tab": "2", "num_style": "grouped", "num_group": "browser",
+    "num_bytes": "binary", "terminal_height": "320", "terminal_open": "off",
 }
 
 # The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
@@ -6076,9 +6083,11 @@ FEATURE_BOXES = {
         # addressing a port, VLANs, and the hints for both.
         "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
                 "Interfaces", "Zones", "Change"],
-        # A host serves no DHCP: the page goes with the feature.
+        # A host serves no DHCP: the page goes with the feature, and it
+        # has no terminal (web-terminal is the appliance's).
         "no_nav": ["DHCP"],
-        "gone": ["/network/dhcp"],
+        "gone": ["/network/dhcp", "/terminal", "/terminal/sessions"],
+        "no_stream": ["/terminal/stream"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
                    "/network/review"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
@@ -6398,6 +6407,303 @@ def reject_checks(b, c, url, shots):
     b.size(*DESKTOP)
     _set_pref(b, url, "theme", "dark")
     _post(b, "/policy/discard", {})
+
+# ---- FWL pasted into the Rules builder -----------------------------------
+
+PASTE_VALID = ("# e2e: X11 from the office only\n"
+               "drop if pkt.proto == tcp and pkt.dst_port in 6000..6010\n"
+               "       and not pkt.src_ip in 10.9.0.0/24\n"
+               "log(sample=50) if pkt.proto == udp and pkt.dst_port == 69")
+PASTE_FIRST = ("drop if pkt.proto == tcp and pkt.dst_port in 6000..6010 "
+               "and not pkt.src_ip in 10.9.0.0/24")
+
+def _rows_text(b):
+  return b.js("Array.from(document.querySelectorAll('#rules-table "
+              "tr[data-row]')).map(r => r.dataset.text)")
+
+def _open_raw(b, opener_js):
+  """Open the rule sheet with `opener_js` and wait for its FWL editor."""
+  b.js(opener_js)
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.js("var m = document.querySelector('#rule-mode [data-mode=fwl]');"
+       "if (m.getAttribute('aria-pressed') !== 'true') m.click()")
+  b.wait("!!document.querySelector('#rule-raw .cm-content') && "
+         "!document.querySelector('#rule-raw-pane').hidden",
+         "the FWL editor in the sheet")
+
+def _raw_submit(b):
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+
+def paste_checks(b, c, url, shots):
+  """FWL typed or pasted in the Rules builder: checked by the compiler
+  first, put exactly where asked, read back as a row, edited in place.
+  Leaves no candidate."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    before = _rows_text(b)
+    # ---- a valid statement over several lines, above rule 2
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("document.querySelector('#rule-form').elements.raw_position"
+         ".value = '2'")
+    b.js(f"window.rulesRaw.set({PASTE_VALID!r})")
+    b.pump(0.3)
+    c.that(b.js("!!document.querySelector('#rule-raw .e-tok-drop')"),
+           "the pasted FWL is highlighted as the editor highlights it")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      box = b.js("(function () { var s = document.querySelector("
+                 "'#rule-sheet').getBoundingClientRect(), e = document"
+                 ".querySelector('#rule-raw .cm-editor')"
+                 ".getBoundingClientRect(); return {right: s.right, "
+                 "left: s.left, ed: e.height, edw: e.width, "
+                 "vw: innerWidth}; })()")
+      c.that(box["left"] >= 0 and box["right"] <= box["vw"] + 1 and
+             box["ed"] >= 120 and box["edw"] >= 200,
+             f"at {w}px the FWL sheet is in the window and its editor is "
+             f"a few lines high ({box})")
+      b.shot(shots / f"paste-mode-{w}.png")
+    b.size(*DESKTOP)
+    b.js("document.querySelector('#raw-check').click()")
+    b.wait("document.querySelector('#rule-form').dataset.rawState === 'ok'",
+           "the check of the pasted FWL")
+    c.that(_rows_text(b) == before, "a check alone changes nothing")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 2}", "the two pasted statements as rows")
+    rows = _rows_text(b)
+    c.that(rows[0] == before[0] and rows[1] == PASTE_FIRST and
+           rows[2].startswith("log(sample=50)") and rows[3] == before[1],
+           f"the position was respected: above rule 2 ({rows[:4]})")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.editable") == "false" and
+           b.js("!!document.querySelector('#rules-table tr[data-row=\"2\"] "
+                "code[data-fwl]')"),
+           "a pasted statement the form does not hold is a read-only, "
+           "highlighted row")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.comment") == "e2e: X11 from the office only",
+           "its comment came with it")
+    # ---- an invalid one: the error on the line it is on, nothing saved
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("window.rulesRaw.set('allow if pkt.proto == udp\\n"
+         "allow if pkt.proto == tcp and pkt.dst_prot == 7')")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rule-form').dataset.rawState === "
+           "'bad'", "the compiler's refusal")
+    where = b.js("Array.from(document.querySelectorAll('#rule-raw-diags "
+                 "span')).map(s => [s.dataset.where, s.textContent])")
+    c.that(any(w == "paste" and t.startswith("line 2:") for w, t in where),
+           f"the problem is placed on line 2 of what was pasted ({where})")
+    c.that(b.js("!!document.querySelector('#rule-raw .cm-lintRange-error, "
+                "#rule-raw .cm-lint-marker-error')"),
+           "and marked in the FWL editor")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      b.shot(shots / f"paste-error-{w}.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "a refused paste is not in the candidate")
+    # ---- edit a pasted row in place
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"2\"] "
+                 "[data-edit]').click()")
+    text = b.js("window.rulesRaw.text()")
+    c.that(text.startswith("# e2e: X11 from the office only\ndrop if") and
+           "       and not pkt.src_ip" in text,
+           f"the row opens with its FWL as written ({text!r})")
+    b.js("window.rulesRaw.set(window.rulesRaw.text()"
+         ".replace('6000..6010', '6000..6020'))")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+           ".dataset.text.includes('6000..6020')", "the edited row")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "editing in place changes that statement and adds none")
+    # ---- "insert FWL here" above rule 4
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"4\"] "
+                 "[data-insert]').click()")
+    c.that(b.js("document.querySelector('#rule-form').elements.raw_position"
+                ".value") == "4", "insert here asks for that place")
+    b.js("window.rulesRaw.set('count e2e_here')")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 3}", "the inserted statement")
+    c.that(_rows_text(b)[3] == "count e2e_here",
+           f"it is rule 4 ({_rows_text(b)[2:5]})")
+    # The candidate compiles and the review shows the pasted text.
+    b.goto(url + "/policy/review")
+    c.that(b.js("document.querySelector('#review-diff').textContent"
+                ".includes('6000..6020')"),
+           "the review's diff holds the pasted text")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "and the candidate may be applied")
+    c.no_errors(b, "paste")
+  finally:
+    b.size(*DESKTOP)
+    _post(b, "/policy/discard", {})
+
+def paste_viewer_checks(c, args, url, password):
+  """A viewer has no FWL mode and no "insert here", and the server
+  refuses a paste from one."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, args.viewer_user, password)
+    v.goto(url + "/policy/rules?zone=lan")
+    for sel in ("#rule-mode", "#rule-raw", "[data-insert]"):
+      c.that(not v.js(f"!!document.querySelector({sel!r})"),
+             f"a viewer has no {sel}")
+    got = _post(v, "/policy/rules/edit",
+                {"op": "paste", "zone": "lan", "text": "count v"})
+    c.that(got[0] == 403, f"and a paste of theirs is refused ({got})")
+  finally:
+    v.close()
+
+# ---- a policy in several files ---------------------------------------------
+
+def _tabs(b):
+  return b.js("Array.from(document.querySelectorAll('#file-tabs .c-tab"
+              "[data-kind=policy]')).map(t => t.dataset.file)")
+
+def _confirm_change(b, c, url, what):
+  """Review the candidate, apply it for 5 minutes and confirm it."""
+  change = _apply(b, c, url, 5)
+  got = _post(b, "/policy/confirm", {})
+  c.that(got[0] == 200, f"{what}: confirmed ({got[1][:120]})")
+  return change
+
+def policy_dir_checks(b, c, url, shots, box):
+  """The policy split into main.fw and a file per zone through review
+  and confirm; the Editor's tabs; a builder rule in its zone's file;
+  the review's diff file by file; the drop inspector's file and line;
+  and joined back at the end, so the box is as it was."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    # ---- split, through review and confirm
+    b.goto(url + "/policy/editor")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor")
+    c.that(_tabs(b) == ["rules.fw"], f"one file to start with ({_tabs(b)})")
+    b.js("document.querySelector('#ed-split').click()")
+    _dialog(b, c, "split the policy")
+    _dialog_press(b)
+    b.wait("document.querySelectorAll('#file-tabs .c-tab[data-kind=policy]')"
+           ".length > 1", "the editor with a tab per file", seconds=20)
+    tabs = _tabs(b)
+    c.that(tabs == ["main.fw", "zones/wan.fw", "zones/lan.fw",
+                    "zones/guests.fw"],
+           f"a tab for main.fw and one per zone, in their order ({tabs})")
+    b.goto(url + "/policy/review")
+    c.has(b, "#diff-reshaped", "the review says the form changes and "
+                               "the text does not")
+    c.that(b.js("document.querySelector('#diff-reshaped').textContent")
+           .find("zones/lan.fw") >= 0, "and names the files")
+    _confirm_change(b, c, url, "the split")
+    rc, ls = _box(box, "sh", "-c", "ls /etc/f/policy /etc/f/policy/zones; "
+                  "test -e /etc/f/rules.fw && echo RULES || echo NORULES")
+    c.that(rc == 0 and "main.fw" in ls and "lan.fw" in ls and
+           "NORULES" in ls, f"fd wrote the directory and took the file "
+           f"away ({ls.split()})")
+    rc, st = _box(box, "fctl", "status")
+    c.that('"policy_form":"directory"' in st.replace(" ", ""),
+           "fd's source is the directory")
+    # ---- the editor, file by file
+    b.goto(url + "/policy/editor?file=zones/lan.fw")
+    b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+           "the editor on a zone's file")
+    c.that(b.js("window.fwlEditor.current()") == "zones/lan.fw",
+           "?file= opens that file's tab")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.5)
+      b.shot(shots / f"editor-tabs-{w}.png")
+    b.size(*DESKTOP)
+    # A problem in one file is said in that file.
+    b.js("window.fwlEditor.open('zones/wan.fw')")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('count wan_total', 'count wan_total\\n"
+         "drop if pkt.dst_prot == 9'))")
+    b.js("document.querySelector('#ed-check').click()")
+    b.wait("Array.from(document.querySelectorAll('#diagnostics li'))"
+           ".some(l => l.dataset.file === 'zones/wan.fw')",
+           "the problem, in its file", seconds=20)
+    first = b.js("document.querySelector('#diagnostics li span')"
+                 ".textContent")
+    c.that(first.startswith("zones/wan.fw:3:"),
+           f"named by its file and the line in it ({first!r})")
+    c.has(b, "#fwl-editor .cm-lintRange-error",
+          "and marked on the open file")
+    b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
+         ".toString().replace('\\ndrop if pkt.dst_prot == 9', ''))")
+    # ---- the builder writes into the zone's file
+    b.goto(url + "/policy/rules?zone=lan")
+    href = b.js("document.querySelector('.c-seg a[href*=\"editor\"]')"
+                ".getAttribute('href')")
+    c.that(href == "/policy/editor?file=zones/lan.fw",
+           f"the Rules page's Editor opens zone lan's file ({href})")
+    rule = _add_rule(b, c, url, "lan", 9481, "e2e: a zone file")
+    b.goto(url + "/policy/review")
+    states = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
+                  "'#diff-files .c-diff-file')).map(d => [d.dataset.file, "
+                  "d.dataset.state]))")
+    c.that(states == {"zones/lan.fw": "changed"},
+           f"the review's diff is one file: zones/lan.fw ({states})")
+    c.that(b.js("document.querySelector('#diff-unchanged').textContent")
+           .find("main.fw") >= 0, "the others are named unchanged")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.goto(url + "/policy/review")
+      b.pump(0.4)
+      b.shot(shots / f"diff-per-file-{w}.png")
+    b.size(*DESKTOP)
+    rc, wan_before = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    _confirm_change(b, c, url, "the builder's rule")
+    rc, lan = _box(box, "cat", "/etc/f/policy/zones/lan.fw")
+    rc, wan = _box(box, "cat", "/etc/f/policy/zones/wan.fw")
+    c.that(rule in lan and wan == wan_before,
+           "fd wrote zones/lan.fw, and zones/wan.fw is as it was")
+    # ---- the drop inspector names the file and the line
+    seen = None
+    for _ in range(30):
+      b.goto(url + "/traffic/drops")
+      rows = b.js("Array.from(document.querySelectorAll('[data-row]'))"
+                  ".map(r => r.dataset.row)")
+      for seq in rows[:20]:
+        page = b.js("fetch('/traffic/drops/inspect?id=" + str(seq) + "', "
+                    "{credentials: 'same-origin'}).then(r => r.text())")
+        if "zones/" in page:
+          seen = page
+          break
+      if seen:
+        break
+      b.pump(2)
+    c.that(seen is not None and re.search(r"line \d+ of zones/\w+\.fw",
+                                          seen or "") is not None,
+           "the drop inspector names the deciding rule's file and line")
+    if seen:
+      b.goto(url + "/traffic/drops")
+      b.js("document.querySelector('[data-row]').click()")
+      b.pump(1.0)
+      b.shot(shots / "drop-inspector-file-line-1440.png")
+    c.no_errors(b, "policy directory")
+  finally:
+    b.size(*DESKTOP)
+    # Back to one file, as the box was.
+    _post(b, "/policy/discard", {})
+    rc, st = _box(box, "fctl", "status")
+    if '"policy_form":"directory"' in st.replace(" ", ""):
+      got = _post(b, "/policy/join", {})
+      c.that(got[0] == 200, f"joined into one file again ({got[1][:100]})")
+      _confirm_change(b, c, url, "the join")
+      rc, ls = _box(box, "sh", "-c", "test -e /etc/f/rules.fw && echo "
+                    "RULES; test -e /etc/f/policy/main.fw && echo DIR")
+      c.that("RULES" in ls and "DIR" not in ls,
+             f"fd put rules.fw back and the directory away ({ls})")
 
 def _iface_form(b, url, iface):
   """Open a port's panel on Network, Interfaces."""
@@ -7333,205 +7639,6 @@ def services_lesser_checks(c, args, url, user, password):
 
 # ---- Network: Diagnostics ---------------------------------------------
 
-def _diag_run(b, tool, target, count="", wait=""):
-  """Fill the diagnostics form and press Run; the form's refusal, or ''
-  when a run started."""
-  b.js("var f = document.querySelector('#diag-form');"
-       f"f.elements.tool.value = {tool!r};"
-       "f.elements.tool.dispatchEvent(new Event('change', {bubbles: true}));"
-       f"f.elements.target.value = {target!r};"
-       f"f.elements.count.value = {count!r};"
-       f"f.elements.wait.value = {wait!r};"
-       "document.querySelector('#diag-error').hidden = true;"
-       "document.querySelector('#diag-run').click()")
-  # A refusal is the server's (#diag-error) or, where a typed field
-  # held the run back, the field's.
-  b.wait("!document.querySelector('#diag-error').hidden || "
-         "!!document.querySelector('#diag-form [aria-invalid=true]') || "
-         "!document.querySelector('#diag-stop').hidden || "
-         "document.querySelector('#diag-state').textContent !== ''",
-         f"an answer to {tool} {target}")
-  b.pump(0.2)
-  said = b.js(REFUSAL % "#diag-form")
-  if said:
-    _forget(b, "/network/diagnostics/run")
-  return said
-
-def _diag_done(b, what, seconds=40):
-  """Wait for the run to end; (its state line, what it printed)."""
-  b.wait("document.querySelector('#diag-stop').hidden && "
-         "!document.querySelector('#diag-run').disabled && "
-         "document.querySelector('#diag-state').textContent !== 'running'",
-         f"{what} to end", seconds)
-  return (b.js("document.querySelector('#diag-state').textContent"),
-          b.js("document.querySelector('#diag-output').textContent"))
-
-def diagnostics_checks(b, c, url, shots, box):
-  """Network, Diagnostics: a ping and a lookup run from the box with
-  what they print arriving on the page, everything that is not a target
-  or a number refused, one run at a time, and the neighbour table."""
-  path = "/network/diagnostics"
-  b.goto(url + path)
-  b.wait("document.documentElement.dataset.diagnosticsReady === 'true'",
-         "the Diagnostics page to wire itself up")
-  rows = _rows(b, "neighbour")
-  c.that("10.9.0.2" in rows and "lan0" in rows["10.9.0.2"] and
-         "lan" in rows["10.9.0.2"] and re.search(
-             r"([0-9a-f]{2}:){5}[0-9a-f]{2}", rows["10.9.0.2"]),
-         f"the neighbour table has the LAN's host with its MAC, port and "
-         f"zone ({rows.get('10.9.0.2')!r})")
-  if box:
-    _, cli = _box(box, "ip", "neigh", "show", "dev", "lan0")
-    c.that("10.9.0.2" in cli, "and it is what ip neigh says on the box")
-  c.that(b.js("!document.querySelector('#diag-neighbours [data-post]') && "
-              "!document.querySelector('#diag-neighbours button')"),
-         "the neighbour table is read and has no control")
-
-  # ---- what is not a target or a number is refused, and nothing runs
-  for target, why in (("-c 100000 10.9.0.2", "is not a target"),
-                      ("10.9.0.2; id", "is not a target"),
-                      ("$(reboot)", "is not a target"),
-                      ("10.9.0.2 -f", "is not a target"),
-                      ("--help", "is not a target"),
-                      ("", "which target")):
-    said = _diag_run(b, "ping", target)
-    c.that(why in said,
-           f"the target {target!r} is refused in the form ({said[:70]!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "500", "2")
-  c.that("count: 500 is not from 1 to 10" in said,
-         f"a count past the cap is refused ({said!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "60")
-  c.that("wait: 60 is not from 1 to 5" in said,
-         f"a wait past the cap is refused ({said!r})")
-  b.shot(shots / "diagnostics-refused.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "sh", "target": "10.9.0.2"})
-  c.that(got[0] == 400 and "is not something this page runs" in got[1],
-         f"a tool that is not one of the three is refused by the server "
-         f"({got[1][:80]})")
-  c.that(b.js("document.querySelector('#diag-output').hidden"),
-         "nothing ran for any of them")
-
-  # ---- a ping, run on the box, printed as it arrives
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "1")
-  c.that(said == "", f"a ping of the LAN's host is taken ({said!r})")
-  words = b.js("document.querySelector('#diag-words').textContent")
-  c.that(words == "$ ping -n -c 2 -W 1 -w 3 -- 10.9.0.2",
-         f"the page says what is run, as an argument list ({words!r})")
-  # While it runs: another run is refused, for the box and for the user.
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2"})
-  c.that(got[0] == 429 and '"ok":false' in got[1],
-         f"a second run while one is going is refused ({got[1][:90]})")
-  state, out = _diag_done(b, "the ping")
-  c.that(state == "finished" and "2 packets transmitted, 2 received" in out
-         and "bytes from 10.9.0.2" in out,
-         f"the ping's own output is on the page ({state!r}, "
-         f"{out[-120:]!r})")
-  c.that(b.js("document.querySelector('#diag-output').children.length") ==
-         0, "what it printed is text, with no markup in it")
-  b.shot(shots / "diagnostics-ping-1440.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2", "count": "1"})
-  c.that(got[0] == 429 and "one run every 3 seconds" in got[1],
-         f"and so is one straight after it ({got[1][:90]})")
-  b.pump(3.2)
-  # ---- an address nobody answers: the run ends by itself, and says so
-  said = _diag_run(b, "ping", "10.9.0.199", "1", "1")
-  c.that(said == "", f"a ping of a silent address is taken ({said!r})")
-  state, out = _diag_done(b, "the unanswered ping")
-  c.that(state.startswith("failed") and "0 received" in out,
-         f"a ping nobody answers ends by itself and is a failure, in "
-         f"ping's words ({state!r})")
-  b.pump(3.2)
-  # ---- a lookup, by the box's own resolver
-  said = _diag_run(b, "lookup", "localhost")
-  c.that(said == "", f"a lookup is taken ({said!r})")
-  c.that(b.js("Array.from(document.querySelectorAll('#diag-form "
-              "[data-diag-numbers]')).every(e => e.hidden)"),
-         "a lookup has no probes and no wait to set")
-  state, out = _diag_done(b, "the lookup")
-  c.that(state == "finished" and ("127.0.0.1" in out or "::1" in out),
-         f"the lookup answers with the box's own resolver ({out[:80]!r})")
-  b.pump(3.2)
-  if b.js("document.querySelector('#diag-form [name=tool] "
-          "option[value=traceroute]').disabled"):
-    c.has(b, "#diag-no-trace",
-          "a box with no traceroute says so, and offers none")
-    got = _post(b, "/network/diagnostics/run",
-                {"tool": "traceroute", "target": "10.9.0.2"})
-    c.that(got[0] == 400 and "neither traceroute nor tracepath" in got[1],
-           f"and the server says the same ({got[1][:90]})")
-  else:
-    said = _diag_run(b, "traceroute", "10.9.0.2", "", "1")
-    c.that(said == "", f"a traceroute is taken ({said!r})")
-    state, out = _diag_done(b, "the traceroute", 60)
-    c.that("10.9.0.2" in out, f"it reaches the LAN's host ({state!r})")
-    b.pump(3.2)
-  b.goto(url + "/policy/changes")
-  c.that(b.js("document.body.textContent.includes("
-              "'ping -n -c 2 -W 1 -w 3 -- 10.9.0.2')"),
-         "the change log says who ran what")
-  for theme in ("dark", "light"):
-    _set_pref(b, url, "theme", theme)
-    for w, h in (DESKTOP, PHONE):
-      b.size(w, h)
-      b.goto(url + path)
-      b.wait("document.documentElement.dataset.diagnosticsReady === "
-             "'true'", "the page")
-      said = _diag_run(b, "lookup", "localhost")
-      _diag_done(b, "a lookup")
-      b.pump(0.3)
-      where = f"diagnostics, {theme} at {w}px"
-      c.that(said == "", f"{where}: a run starts ({said!r})")
-      for problem in b.js(LAYOUT_AUDIT):
-        c.that(False, f"{where}: {problem}")
-      c.that(b.js("document.documentElement.scrollWidth <= "
-                  "window.innerWidth + 1"),
-             f"{where}: the page does not scroll sideways")
-      _legible(b, c, where, ".c-toolbar, .c-content", 10)
-      b.shot(shots / f"diagnostics-{theme}-{w}.png")
-      c.no_errors(b, where)
-      b.pump(3.0)
-  b.size(*DESKTOP)
-  _set_pref(b, url, "theme", "dark")
-  _set_pref(b, url, "density", "compact")
-  b.goto(url + path)
-  b.pump(0.4)
-  for problem in b.js(LAYOUT_AUDIT):
-    c.that(False, f"diagnostics, compact: {problem}")
-  b.shot(shots / "diagnostics-dark-compact-1440.png")
-  _set_pref(b, url, "density", "comfortable")
-  c.no_errors(b, "diagnostics")
-
-def diagnostics_viewer_checks(c, args, url, user, password):
-  """A viewer reads the neighbour table and runs nothing."""
-  v = Browser(args.chromium)
-  try:
-    v.size(*DESKTOP)
-    _login_as(v, url, user, password)
-    v.goto(url + "/network/diagnostics")
-    v.wait("!!document.querySelector('#diag-neighbours')", "the page")
-    c.that(v.js("!document.querySelector('#diag-form') && "
-                "!document.querySelector('#diag-run') && "
-                "!!document.querySelector('#diag-not-yours') && "
-                "!!document.querySelector('tr[data-neighbour]')"),
-           "a viewer sees the neighbours, no form, and why")
-    got = _post(v, "/network/diagnostics/run",
-                {"tool": "ping", "target": "10.9.0.2"})
-    c.that(got[0] == 403 and '"ok":false' in got[1],
-           f"the server refuses a viewer's run ({got[1][:80]})")
-    job = v.js("fetch('/network/diagnostics/job?id=x&from=0', "
-               "{credentials: 'same-origin'}).then(r => r.status)")
-    c.that(job == 403, f"and a viewer reads no run ({job})")
-    got = _post(v, "/network/diagnostics/stop", {"id": "x"})
-    c.that(got[0] == 403, "and stops none")
-    v.shot(args.shots / "diagnostics-viewer-1440.png")
-    v.pump(0.3)
-    v.errors.clear()
-  finally:
-    v.close()
-
 def _forward_sheet(b, opener):
   """Open the forward sheet from `opener` (a selector)."""
   b.js(f"document.querySelector({opener!r}).click()")
@@ -7887,16 +7994,8 @@ def run_catchup(c, args, url, password, only):
       logging_checks(b, c, url, args.shots)
       print("routes and backup: applied, backed up, put back")
       routes_and_backup_checks(b, c, url, args.shots, args.box)
-    if "diagnostics" in only:
-      print("diagnostics: ping, lookup, neighbours")
-      diagnostics_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
-  if "diagnostics" in only and args.viewer_user:
-    print("diagnostics: a viewer")
-    diagnostics_viewer_checks(
-        c, args, url, args.viewer_user,
-        pathlib.Path(args.viewer_password_file).read_text().strip())
   if "services" in only:
     for user, secret in ((args.policy_user, args.policy_password_file),
                          (args.viewer_user, args.viewer_password_file)):
@@ -7911,6 +8010,27 @@ def run_catchup(c, args, url, password, only):
         print(f"conntrack and the rest: as {user}")
         catchup_lesser_checks(c, args, url, user, pathlib.Path(
             secret).read_text().strip())
+
+def run_policy_files(c, args, url, password, only):
+  """`--only paste,policydir`: FWL pasted in the builder, and a policy in
+  several files, as the policy account."""
+  user, secret = _policy_account(args, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, user, secret)
+    if "paste" in only:
+      print("paste: FWL typed and pasted into the builder")
+      paste_checks(b, c, url, args.shots)
+    if "policydir" in only:
+      print("policydir: split, file tabs, a zone file, review per file")
+      policy_dir_checks(b, c, url, args.shots, args.box)
+  finally:
+    b.close()
+  if "paste" in only and args.viewer_user:
+    print("paste: a viewer")
+    paste_viewer_checks(c, args, url, pathlib.Path(
+        args.viewer_password_file).read_text().strip())
 
 # What `--only polish` opens on a page before it measures: a path, and
 # the control that opens a sheet or a dialog there ("" for the page as
@@ -8189,6 +8309,425 @@ def widgets_checks(b, c, url, shots, vectors, tag):
     _set_pref(b, url, "theme", "dark")
     _set_pref(b, url, "density", "comfortable")
 
+# ---- Numbers: how the console writes them, and reads them typed ----------
+
+# The pages whose numbers follow the reader's choice, with a word for
+# their screenshots.
+NUMBER_PAGES = [
+    ("/", "overview"), ("/policy/rules", "rules"),
+    ("/counters", "counters"), ("/traffic/connections", "connections"),
+    ("/traffic/drops", "drops"), ("/traffic/leases", "leases"),
+    ("/policy/tables", "tables"), ("/zones", "zones"),
+]
+
+# (style, separator, bytes, the browser's languages, the separator that
+# makes, what is said of it)
+NUMBER_CHOICES = [
+    ("grouped", "browser", "binary", "en-US,en;q=0.9", ",",
+     "grouped, an English browser's commas (the default)"),
+    ("grouped", "browser", "binary", "de-DE,de;q=0.9", ".",
+     "grouped, a German browser's dots"),
+    ("compact", "browser", "binary", "en-US,en;q=0.9", ",", "compact"),
+    ("grouped", "space", "decimal", "de-DE,de;q=0.9", " ",
+     "grouped with a narrow space, whatever the browser says"),
+    ("compact", "dot", "decimal", "en-US,en;q=0.9", ".",
+     "compact with dots chosen, so a decimal comma"),
+]
+
+# Every number of this page: as the page shows it now, and as the server
+# sent it (the page fetched again, its HTML read before any script ran).
+NUMBERS_JS = r"""
+(async () => {
+  const N = window.ConsoleNumbers;
+  const of = (root) => Array.from(root.querySelectorAll('[data-n]'))
+      .filter(e => N.isNumber(e.dataset.n))
+      .map(e => [e.dataset.n, e.dataset.nk || 'count',
+                 e.textContent.trim()]);
+  const html = await fetch(location.href, {credentials: 'same-origin'})
+      .then(r => r.text());
+  const sent = new DOMParser().parseFromString(html, 'text/html');
+  return {fmt: N.current(), live: of(document), sent: of(sent)};
+})()
+"""
+
+def _languages(b, accept):
+  """Make the browser ask pages in these languages (Accept-Language)."""
+  ua = b.js("navigator.userAgent")
+  b.call("Network.setUserAgentOverride", userAgent=ua,
+         acceptLanguage=accept)
+
+def _numbers_of(b):
+  return b.js(NUMBERS_JS)
+
+def _expect_numbers(b, c, where, want):
+  """Every number of the page is written as `want` says, live and as
+  the server sent it. Returns how many of them are 1000 or more."""
+  got = _numbers_of(b)
+  wrong_live = b.js(
+      "(function (rows, f) { var N = window.ConsoleNumbers;"
+      " return rows.filter(r => N.format(r[0], r[1], f) !== r[2]); })(" +
+      json.dumps(got["live"]) + ", " + json.dumps(want) + ")")
+  wrong_sent = b.js(
+      "(function (rows, f) { var N = window.ConsoleNumbers;"
+      " return rows.filter(r => N.format(r[0], r[1], f) !== r[2]); })(" +
+      json.dumps(got["sent"]) + ", " + json.dumps(want) + ")")
+  c.that(got["live"] and not wrong_live,
+         f"{where}: its {len(got['live'])} numbers are written as chosen "
+         f"({wrong_live[:3]})")
+  c.that(not wrong_sent,
+         f"{where}: the server wrote its {len(got['sent'])} numbers as "
+         f"the script does ({wrong_sent[:3]})")
+  return sum(1 for r in got["live"]
+             if abs(float(r[0])) >= 1000 and r[1] != "bytes")
+
+def _number_tip(b, c, where):
+  """A number written short shows its exact value in a tip: on hover,
+  and on a long press."""
+  el = ("Array.from(document.querySelectorAll('.c-content [data-n]'))"
+        ".find(e => { var N = window.ConsoleNumbers;"
+        " var r = e.getBoundingClientRect();"
+        " return N.isNumber(e.dataset.n) && r.width > 0 && r.top > 0 &&"
+        " r.bottom < innerHeight &&"
+        " N.exact(e.dataset.n, e.dataset.nk || 'count', N.current())"
+        " !== e.textContent; })")
+  facts = b.js(f"(function () {{ var e = {el}; if (!e) return null;"
+               " var r = e.getBoundingClientRect(); var N ="
+               " window.ConsoleNumbers; return {x: r.left + r.width / 2,"
+               " y: r.top + r.height / 2, text: e.textContent,"
+               " exact: N.exact(e.dataset.n, e.dataset.nk || 'count',"
+               " N.current())}; })()")
+  if not facts:
+    c.that(False, f"{where}: a number written short to hover over")
+    return
+  b.mouse("move", facts["x"], facts["y"])
+  b.pump(0.3)
+  tip = b.js("(function () { var t = document.getElementById('c-tip');"
+             " return t && !t.hidden ? t.textContent : ''; })()")
+  c.that(tip == facts["exact"],
+         f"{where}: hovering {facts['text']!r} shows {facts['exact']!r} "
+         f"({tip!r})")
+  b.mouse("move", 2, 2)
+  b.js(f"(function () {{ var e = {el}; document.getElementById('c-tip')"
+       ".hidden = true; e.dispatchEvent(new PointerEvent('pointerdown',"
+       " {pointerType: 'touch', bubbles: true})); })()")
+  b.pump(0.7)
+  tip = b.js("(function () { var t = document.getElementById('c-tip');"
+             " return t && !t.hidden ? t.textContent : ''; })()")
+  b.js(f"(function () {{ var e = {el}; if (e) e.dispatchEvent("
+       "new PointerEvent('pointerup', {pointerType: 'touch',"
+       " bubbles: true})); })()")
+  c.that(tip == facts["exact"],
+         f"{where}: a long press on {facts['text']!r} shows "
+         f"{facts['exact']!r} ({tip!r})")
+  # A copy of the number, and of a stretch with numbers in it, gives
+  # the exact values.
+  copied = b.js(
+      f"(function () {{ var e = {el}; var s = getSelection();"
+      " s.removeAllRanges(); var r = document.createRange();"
+      " r.selectNodeContents(e); s.addRange(r);"
+      " var dt = new DataTransfer(); e.dispatchEvent(new ClipboardEvent("
+      "'copy', {clipboardData: dt, bubbles: true, cancelable: true}));"
+      " s.removeAllRanges(); return dt.getData('text/plain'); })()")
+  c.that(copied == facts["exact"],
+         f"{where}: copying {facts['text']!r} gives {facts['exact']!r} "
+         f"({copied!r})")
+  row = b.js(
+      f"(function () {{ var e = {el}; var row = e.closest('tr') ||"
+      " e.parentElement; var s = getSelection(); s.removeAllRanges();"
+      " var r = document.createRange(); r.selectNodeContents(row);"
+      " s.addRange(r); var dt = new DataTransfer();"
+      " row.dispatchEvent(new ClipboardEvent('copy', {clipboardData: dt,"
+      " bubbles: true, cancelable: true})); var t = s.toString();"
+      " s.removeAllRanges(); return [t, dt.getData('text/plain')]; })()")
+  c.that(facts["exact"] in row[1] and facts["text"] in row[0],
+         f"{where}: copying the row around it gives the exact value in "
+         f"its place ({row[1][:120]!r})")
+
+def _number_sort(b, c, where):
+  """A column of numbers sorts by their values, not by their text."""
+  th = ("Array.from(document.querySelectorAll('[data-rows] "
+        "th[data-sort=\"num\"]')).find(t => t.textContent.trim() === "
+        "'Packets')")
+  if not b.js(f"!!({th})"):
+    c.that(False, f"{where}: a Packets column to sort")
+    return
+  b.js("var p = document.querySelector('[data-pause]');"
+       " if (p && p.getAttribute('aria-pressed') !== 'true') p.click();")
+  values = ("(function () { var th = " + th + "; var i = th.cellIndex;"
+            " return Array.from(th.closest('table').tBodies[0].rows)"
+            ".filter(r => !r.hidden).map(r => { var n = r.cells[i]"
+            ".querySelector('[data-n]'); return n ? Number(n.dataset.n)"
+            " : null; }); })()")
+  for direction, ok in (("ascending", lambda a, b2: a <= b2),
+                        ("descending", lambda a, b2: a >= b2)):
+    b.js(f"{th}.querySelector('button').click()")
+    b.pump(0.3)
+    got = [v for v in b.js(values) if v is not None]
+    c.that(len(got) >= 2 and all(ok(x, y) for x, y in zip(got, got[1:])),
+           f"{where}: Packets sorts {direction} by the number "
+           f"({got[:8]})")
+  b.js(f"{th}.querySelector('button').click()")
+  b.js("var p = document.querySelector('[data-pause]');"
+       " if (p && p.getAttribute('aria-pressed') === 'true') p.click();")
+
+# Type into a field `e` as a person does, and leave it.
+TYPE_JS = ("(function (e, text) { e.focus(); e.value = text;"
+           " e.dispatchEvent(new Event('input', {bubbles: true}));" + LEAVE +
+           " var raw = Object.getOwnPropertyDescriptor("
+           "HTMLInputElement.prototype, 'value').get.call(e);"
+           " return {value: e.value, shown: raw,"
+           " invalid: e.getAttribute('aria-invalid') === 'true'}; })")
+
+def _typed(b, field, text):
+  return b.js(f"{TYPE_JS}({field}, {text!r})")
+
+# What a [data-post] or a page's script would send, caught before it
+# leaves: fetch answers itself for one request.
+CATCH_POST = ("window.__sent = null; window.__fetch = window.fetch;"
+              " window.fetch = function (u, o) { window.__sent ="
+              " {url: String(u), body: o && o.body}; window.fetch ="
+              " window.__fetch; return Promise.resolve(new Response("
+              "JSON.stringify({ok: false, error: 'held by the test'}),"
+              " {status: 200, headers: {'Content-Type':"
+              " 'application/json'}})); };")
+
+def _number_fields(b, c, url, shots, fmt):
+  """The number fields: what they take, show and send, and the fields
+  that take digits alone."""
+  where = f"fields, {fmt['style']} with {fmt['group']!r}"
+  shown = lambda n, kind="count": b.js(  # noqa: E731
+      f"window.ConsoleNumbers.format({n!r}, {kind!r}, "
+      f"{json.dumps(fmt)})")
+  # ---- the rate limit of a rule: SI letters
+  b.goto(url + "/policy/rules")
+  b.js("document.querySelector('[data-rule-add]').click()")
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.js("var f = document.querySelector('#rule-form');"
+       " f.querySelector('[name=action]').value = 'drop';"
+       " f.querySelector('[name=action]').dispatchEvent(new Event("
+       "'change', {bubbles: true}));")
+  limit = "document.querySelector('#rule-form [name=limit]')"
+  other = "." if fmt["group"] != "." else ","
+  for text, want in (("1.5k" if fmt["group"] != "." else "1,5k", "1500"),
+                     ("100" + other + "000", "100000"),
+                     ("2M", "2000000"), (" 12345 ", "12345")):
+    got = _typed(b, limit, text)
+    c.that(got["value"] == want and not got["invalid"] and
+           got["shown"] == shown(want),
+           f"{where}: Rate limit takes {text!r} as {want}, shows "
+           f"{shown(want)!r} ({got})")
+  got = _typed(b, limit, "1.5k" if fmt["group"] != "." else "1,5k")
+  b.js(f"{limit}.focus()")
+  c.that(b.js(f"Object.getOwnPropertyDescriptor(HTMLInputElement"
+              f".prototype, 'value').get.call({limit})") == "1500",
+         f"{where}: Rate limit shows the plain 1500 while it is edited")
+  b.js(f"{limit}.blur()")
+  c.that(b.js("new FormData(document.querySelector('#rule-form'))"
+              ".get('limit')") == "1500",
+         f"{where}: the rule form's data holds 1500")
+  for text in ("1.5x", "1.2345k", "64KiB"):
+    got = _typed(b, limit, text)
+    c.that(got["invalid"],
+           f"{where}: Rate limit refuses {text!r} ({got})")
+  _typed(b, limit, "1.5k" if fmt["group"] != "." else "1,5k")
+  b.js("var f = document.querySelector('#rule-form');"
+       " f.querySelector('[name=proto]').value = 'tcp';"
+       " f.querySelector('[name=ports]').value = '2222';")
+  b.js(CATCH_POST)
+  b.js("document.querySelector('#rule-form [data-when=add]').click()")
+  b.wait("window.__sent !== null", "the rule's request")
+  sent = b.js("window.__sent")
+  body = json.loads(sent["body"]) if sent and sent["body"] else {}
+  c.that(body.get("limit") == "1500",
+         f"{where}: the rule is sent with limit 1500 "
+         f"({sent and sent['url']}, {body.get('limit')!r})")
+  b.shot(shots / f"numbers-field-limit-{fmt['style']}.png")
+  b.key("Escape")
+  _forget(b, "/policy/rules")
+  # ---- the idle timeouts: the thousands apart, no letter
+  b.goto(url + "/traffic/connections")
+  b.js("document.querySelector('[data-sheet-open=\"ct-settings-sheet\"]')"
+       ".click()")
+  b.wait("document.querySelector('#ct-settings-sheet').open",
+         "the timeouts sheet")
+  field = ("document.querySelector('#ct-settings-form "
+           "input[data-w-units]')")
+  name = b.js(f"{field}.name")
+  sep = fmt["group"] or ","
+  got = _typed(b, field, f"86{sep}400" if sep in ",." else "86 400")
+  c.that(got["value"] == "86400" and not got["invalid"] and
+         got["shown"] == b.js(
+             "window.ConsoleNumbers.format('86400', 'count', "
+             + json.dumps(dict(fmt, style="grouped")) + ")"),
+         f"{where}: a timeout takes 86{sep}400 and shows it grouped, "
+         f"whatever the style ({got})")
+  got = _typed(b, field, "30k")
+  c.that(got["invalid"], f"{where}: a timeout refuses 30k ({got})")
+  _typed(b, field, "86,400")
+  b.js(CATCH_POST)
+  b.js("document.querySelector('#ct-settings-save').click()")
+  b.wait("window.__sent !== null", "the timeouts' request")
+  sent = b.js("window.__sent")
+  body = json.loads(sent["body"]) if sent and sent["body"] else {}
+  c.that(body.get(name) == "86400",
+         f"{where}: the timeouts are sent with {name} 86400 "
+         f"({body.get(name)!r})")
+  b.key("Escape")
+  _forget(b, "/traffic/conntrack/set")
+  # ---- digits alone: a VLAN id, a count of probes, a port
+  _open_iface(b, url, "lan0")
+  vlan = "document.querySelector('#detail-vlan [name=id]')"
+  if b.js(f"!!{vlan}"):
+    for text in ("1k", "1,000", "1.000", "4 000"):
+      got = _typed(b, vlan, text)
+      c.that(got["invalid"], f"{where}: a VLAN ID refuses {text!r} "
+                             f"({got})")
+    got = _typed(b, vlan, "120")
+    c.that(not got["invalid"] and got["shown"] == "120",
+           f"{where}: a VLAN ID takes 120 and shows it as typed")
+  else:
+    c.that(False, f"{where}: lan0 has the New VLAN form")
+  b.goto(url + "/network/diagnostics")
+  count = "document.querySelector('input[name=count]')"
+  for text in ("1k", "1,0"):
+    got = _typed(b, count, text)
+    c.that(got["invalid"], f"{where}: a count of probes refuses {text!r}")
+  b.goto(url + "/policy/forwards")
+  b.js("var o = document.querySelector('[data-sheet-open]');"
+       " if (o) o.click();")
+  port = "document.querySelector('input[name=port][data-w=port]')"
+  if b.js(f"!!{port} && {port}.checkVisibility()"):
+    for text in ("8k", "8,080"):
+      got = _typed(b, port, text)
+      c.that(got["invalid"], f"{where}: a port refuses {text!r}")
+    b.key("Escape")
+  # ---- the gallery's byte field (a development build)
+  b.goto(url + "/dev/widgets")
+  if b.js("!!document.querySelector('#widget-gallery')"):
+    size = ("document.querySelector('[data-w-units=\"bytes\"]"
+            ":not([disabled]):not([readonly])')")
+    for text, want in (("64KiB", "65536"), ("64kB", "64000"),
+                       ("1.5 MiB" if fmt["group"] != "." else "1,5 MiB",
+                        "1572864")):
+      got = _typed(b, size, text)
+      c.that(got["value"] == want and not got["invalid"] and
+             got["shown"] == shown(want, "bytes"),
+             f"{where}: a byte field takes {text!r} as {want}, shows "
+             f"{shown(want, 'bytes')!r} ({got})")
+    got = _typed(b, size, "64k")
+    c.that(got["value"] == ("65536" if fmt["bytes"] == "binary"
+                            else "64000"),
+           f"{where}: a bare 64k is {fmt['bytes']} ({got})")
+
+def numbers_checks(b, c, url, shots, args):
+  """`--only numbers`: every listed page writes its numbers the way the
+  reader chose, the server and the script alike, in both themes at 1440
+  and 390 px; live values keep it; a short number has its exact value
+  in a tip and in a copy; a column of them sorts by value; the number
+  fields take and send what they should."""
+  user_shots = shots / "numbers"
+  user_shots.mkdir(parents=True, exist_ok=True)
+  for key, value in PREF_DEFAULTS.items():
+    _set_pref(b, url, key, value)
+  try:
+    for style, sep, nbytes, accept, group, said in NUMBER_CHOICES:
+      _languages(b, accept)
+      _set_pref(b, url, "num_style", style)
+      _set_pref(b, url, "num_group", sep)
+      _set_pref(b, url, "num_bytes", nbytes)
+      want = {"style": style, "group": group, "bytes": nbytes}
+      print(f"numbers: {said}")
+      big = 0
+      for theme in ("dark", "light"):
+        _set_pref(b, url, "theme", theme)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          for path, word in NUMBER_PAGES:
+            b.goto(url + path)
+            # The rail's counts come with the first live answer.
+            b.wait("Array.from(document.querySelectorAll("
+                   "'.c-rail [data-live]')).some(e => e.dataset.n)",
+                   f"the rail's numbers on {path}")
+            where = f"{word}, {said}, {theme}, {w}px"
+            c.that(b.js("JSON.stringify(window.ConsoleNumbers.current())")
+                   == json.dumps(want, separators=(",", ":"),
+                                 ensure_ascii=False),
+                   f"{where}: the page reads numbers as chosen "
+                   f"({b.js('window.ConsoleNumbers.current()')})")
+            big += _expect_numbers(b, c, where, want)
+            if theme == "dark" and w == DESKTOP[0] and \
+                sep == "browser" and accept.startswith("en"):
+              b.shot(user_shots / f"{word}-{style}-1440.png")
+            c.no_errors(b, where)
+      c.that(big > 0, f"numbers, {said}: the pages had numbers of 1000 "
+                      f"or more to write ({big})")
+      # Live values keep the format: polled rows and pushed fragments.
+      b.size(*DESKTOP)
+      _set_pref(b, url, "theme", "dark")
+      for path, word in (("/traffic/connections", "connections"),
+                         ("/counters", "counters"), ("/", "overview")):
+        b.goto(url + path)
+        b.pump(6.5)
+        _expect_numbers(b, c, f"{word}, {said}, after 6 s of updates",
+                        want)
+      if style == "compact":
+        # On numbers that hold still while they are looked at: a table's
+        # maximum, and a paused list of connections.
+        b.goto(url + "/policy/tables")
+        _number_tip(b, c, f"tables, {said}")
+        b.goto(url + "/traffic/connections")
+        b.js("var p = document.querySelector('[data-pause]');"
+             " if (p) p.click();")
+        b.pump(0.5)
+        _number_tip(b, c, f"connections, paused, {said}")
+      b.goto(url + "/traffic/connections")
+      _number_sort(b, c, f"connections, {said}")
+      _number_fields(b, c, url, user_shots, want)
+      c.no_errors(b, f"numbers, {said}")
+    # A choice made on Settings is seen at once and kept.
+    _languages(b, "en-US,en;q=0.9")
+    for key, value in PREF_DEFAULTS.items():
+      _set_pref(b, url, key, value)
+    for w, h, tag in ((1440, 900, "1440"), (390, 844, "390")):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      c.has(b, "#prefs-time [data-setting=num_style]",
+            f"Settings, {tag}px: Numbers beside Times")
+      b.js("document.querySelector('#prefs-time').scrollIntoView()")
+      b.pump(0.3)
+      b.shot(user_shots / f"settings-{tag}.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/settings")
+    _choose(b, "pref", "num_style", "compact")
+    _saved(b, "num_style", "the Numbers style to be saved")
+    b.js("var s = document.querySelector('select[data-pref=num_group]');"
+         " s.value = 'dot'; s.dispatchEvent(new Event('change',"
+         " {bubbles: true}));")
+    _saved(b, "num_group", "the separator to be saved")
+    c.that(b.js("window.ConsoleNumbers.current().style") == "compact" and
+           b.js("window.ConsoleNumbers.current().group") == ".",
+           "Settings: the choice is in force on the page at once")
+    b.shot(user_shots / "settings-chosen-1440.png")
+    b.goto(url + "/counters")
+    _expect_numbers(b, c, "counters, after a choice on Settings",
+                    {"style": "compact", "group": ".", "bytes": "binary"})
+  finally:
+    _languages(b, "en-US,en;q=0.9")
+    b.size(*DESKTOP)
+    for key, value in PREF_DEFAULTS.items():
+      _set_pref(b, url, key, value)
+
+def run_numbers(c, args, url, password):
+  """`--only numbers`, as --user, in Chromium."""
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    b.own_focus()
+    _login_as(b, url, args.user, password)
+    numbers_checks(b, c, url, args.shots, args)
+  finally:
+    b.close()
+
 def run_widgets(c, args, url, password):
   """`--only widgets`: the typed fields, in Chromium and in Firefox,
   against a development build (the gallery is not in a release)."""
@@ -8209,6 +8748,238 @@ def run_widgets(c, args, url, password):
       widgets_checks(b, c, url, args.shots, vectors, tag)
     finally:
       b.close()
+
+# ---- SSH: My account, SSH keys and Settings, SSH ---------------------------
+
+SSH_OPERATOR = "ssh-op"
+SSH_VIEWER = "ssh-view"
+
+def _ssh_keys(where):
+  """Public and private test keys, made with ssh-keygen in `where`."""
+  where.mkdir(parents=True, exist_ok=True)
+  out = {}
+  for name, kind in (("ed", ["-t", "ed25519"]),
+                     ("ec", ["-t", "ecdsa", "-b", "256"]),
+                     ("rsa", ["-t", "rsa", "-b", "3072"]),
+                     ("weak", ["-t", "rsa", "-b", "2048"])):
+    path = where / f"e2e_{name}"
+    if not path.exists():
+      subprocess.run(["ssh-keygen", "-q", "-N", "", "-C", f"e2e-{name}@test",
+                      "-f", str(path)] + kind, check=True)
+    out[name] = path.with_suffix(".pub").read_text().strip()
+    out[name + "_path"] = str(path.with_suffix(".pub"))
+    out[name + "_private"] = str(path)
+  return out
+
+def _ssh_store(box):
+  """The box's key store, as f-confd keeps it."""
+  rc, out = _box(box, "cat", "/etc/f/ssh/keys.json")
+  return json.loads(out) if rc == 0 else {"users": {}, "root": []}
+
+def _ssh_fill(b, selector, text):
+  b.js(f"var t = document.querySelector({selector!r}); t.value = "
+       f"{text!r}; t.dispatchEvent(new Event('input', {{bubbles: true}}));"
+       "t.dispatchEvent(new Event('blur'));")
+
+def _ssh_prepare(box, keys, password):
+  """An operator and a viewer beside --user, no key kept, and host keys
+  for the box to show (public halves only)."""
+  for user, role in ((SSH_OPERATOR, "operator"), (SSH_VIEWER, "viewer")):
+    subprocess.run(["docker", "exec", "-i", box, "einheit-f", "set", "ui",
+                    "user", user, "role", role], input=password + "\n",
+                   capture_output=True, text=True, check=True, timeout=120)
+  _box(box, "rm", "-f", "/etc/f/ssh/keys.json")
+  _box(box, "mkdir", "-p", "/etc/ssh")
+  for name, kind in (("ed", "ed25519"), ("ec", "ecdsa")):
+    subprocess.run(["docker", "cp", keys[name + "_path"],
+                    f"{box}:/etc/ssh/ssh_host_{kind}_key.pub"], check=True)
+
+def _ssh_look(b, c, url, shots, who, anchor):
+  """Settings at #anchor, both themes, 1440 and 390 px."""
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      b.wait("document.readyState === 'complete'", "the page")
+      b.js(f"document.getElementById({anchor!r}).scrollIntoView()")
+      b.pump(0.3)
+      problems = b.js(LAYOUT_AUDIT)
+      c.that(not problems, f"ssh {who} {anchor} {size} {theme}: the layout "
+             f"holds ({problems[:3]})")
+      b.shot(shots / f"ssh-{who}-{anchor}-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def run_ssh(c, args, url, password):
+  """`--only ssh`: My account, SSH keys for an admin, an operator and a
+  viewer; Settings, SSH; everybody's keys and root's list; a private
+  key, options and a short RSA key refused where they are pasted and
+  never sent; screenshots in both themes at 1440 and 390 px."""
+  if not args.box:
+    c.that(False, "--only ssh needs --box, the dev box's container")
+    return
+  shots = args.shots
+  keys = _ssh_keys(pathlib.Path(args.ssh_keys or shots / "ssh-keys"))
+  _ssh_prepare(args.box, keys, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    print(f"ssh: {args.user}, an admin")
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh", "#ssh-service",
+                "#ssh-form", "#ssh-zones", "#ssh-host-keys", "#ssh-everyone",
+                "#ssh-root"):
+      c.has(b, sel, f"admin: {sel} is on Settings")
+    c.that("SHA256:" in b.js(
+        "document.querySelector('#ssh-host-key-list').textContent"),
+        "the host keys' fingerprints are shown")
+    c.that(b.js("document.querySelector('#ssh-key-text').dataset.w")
+           == "ssh-pubkey", "the key is a typed field, ssh-pubkey")
+
+    # Refused where it is pasted, and nothing is sent.
+    for what, text, words in (
+        ("a private key",
+         pathlib.Path(keys["ed_private"]).read_text(), "private key"),
+        ("options", 'command="/bin/sh" ' + keys["ed"], "Options before"),
+        ("a 2048-bit RSA key", keys["weak"], "2048 bits")):
+      _ssh_fill(b, "#ssh-key-text", text)
+      b.js("document.querySelector('#ssh-key-add').click()")
+      time.sleep(0.4)
+      c.that(b.js("document.querySelector('#ssh-key-text')"
+                  ".getAttribute('aria-invalid')") == "true",
+             f"{what} is refused where it is pasted")
+      said = b.js("(function () { var t = document.querySelector("
+                  "'#ssh-key-text'); var id = t.getAttribute("
+                  "'aria-describedby'); var e = id && document."
+                  "getElementById(id); return e ? e.textContent : ''; })()")
+      c.that(words in said, f"{what}: it says why ({said!r})")
+      c.that(not _ssh_store(args.box)["users"], f"{what}: nothing was kept")
+    _ssh_fill(b, "#ssh-key-text", "")
+
+    # A private key chosen as a file is never read into the page.
+    b.set_files("#ssh-key-file", [keys["ed_private"]])
+    b.wait("!document.querySelector('#ssh-key-said').hidden",
+           "the page to say what the file was")
+    c.that("private key" in b.js(
+        "document.querySelector('#ssh-key-said').textContent"),
+        "a private key file is named as one")
+    c.that(b.js("document.querySelector('#ssh-key-text').value") == "",
+           "and its text is not in the field")
+
+    # The admin's own key, from its .pub file.
+    b.set_files("#ssh-key-file", [keys["ed_path"]])
+    b.wait("document.querySelector('#ssh-key-text').value !== ''",
+           "the key file to be read into the field")
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("location.hash === '#ssh-keys' && "
+           "location.search.startsWith('?ssh=') && "
+           "document.readyState === 'complete' && "
+           "!!document.querySelector('#ssh-my-keys')", "the key to be listed")
+    store = _ssh_store(args.box)
+    mine = store["users"].get(args.user, [])
+    c.that(len(mine) == 1 and mine[0]["added_by"] == args.user and
+           mine[0]["comment"] == "e2e-ed@test",
+           f"the key is kept, with who added it ({mine})")
+    fp = mine[0]["fingerprint"] if mine else ""
+    c.that(b.js(f"!!document.querySelector('[data-ssh-key=\"{fp}\"]')"),
+           "and listed under My account with its fingerprint")
+
+    # root's break-glass list.
+    _ssh_fill(b, "#ssh-root-text", keys["ec"])
+    b.js("document.querySelector('#ssh-root-add').click()")
+    b.wait("!!document.querySelector('#ssh-root-keys')",
+           "root's key to be listed")
+    c.that(len(_ssh_store(args.box)["root"]) == 1,
+           "root's break-glass key is kept apart")
+    c.no_errors(b, "ssh as an admin")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_OPERATOR}, an operator")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_OPERATOR, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh-service",
+                "#ssh-host-keys"):
+      c.has(b, sel, f"operator: {sel} is on Settings")
+    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"operator: no {sel}")
+    _ssh_fill(b, "#ssh-key-text", keys["rsa"])
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("!!document.querySelector('#ssh-my-keys')", "the key listed")
+    op = _ssh_store(args.box)["users"].get(SSH_OPERATOR, [])
+    c.that(len(op) == 1 and op[0]["bits"] == 3072,
+           f"an operator adds their own key ({op})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "who": args.user, "keys": keys["rsa"]})
+    c.that(got[0] == 403, f"but not an admin's ({got})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "delete", "who": args.user, "fingerprint": fp})
+    c.that(got[0] == 403, f"nor takes an admin's away ({got})")
+    got = _post(b, "/settings/ssh", {"port": "2222"})
+    c.that(got[0] == 403, f"nor changes the server ({got})")
+    _ssh_look(b, c, url, shots, "operator", "my-account")
+    c.no_errors(b, "ssh as an operator")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_VIEWER}, a viewer")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_VIEWER, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh", "#ssh-key-form"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"viewer: no {sel}")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "keys": keys["ec"]})
+    c.that(got[0] == 403, f"a viewer adds no key ({got})")
+    c.no_errors(b, "ssh as a viewer")
+  finally:
+    b.close()
+
+  print("ssh: an admin takes a key away, and stages the server")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    b.goto(url + "/settings")
+    c.has(b, f"#ssh-everyone [data-ssh-user=\"{SSH_OPERATOR}\"]",
+          "the operator's key is under everybody's")
+    b.js(f"document.querySelector('#ssh-everyone [data-ssh-user="
+         f"\"{SSH_OPERATOR}\"] button[data-post]').click()")
+    _dialog(b, c, "take the operator's key away",
+            shots / "ssh-remove-ask")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete'", "the page")
+    b.pump(1.0)
+    c.that(not _ssh_store(args.box)["users"].get(SSH_OPERATOR),
+           "the operator's key is gone")
+    _ssh_look(b, c, url, shots, "admin", "my-account")
+    _ssh_look(b, c, url, shots, "admin", "ssh")
+    # Handing sshd to f is a change of the admin's network candidate,
+    # reviewed and applied from Network, Change: here only staged.
+    b.goto(url + "/settings")
+    b.js("document.querySelector('#ssh-stage').click()")
+    b.wait("location.pathname === '/network/review' && "
+           "document.readyState === 'complete'", "the network review")
+    c.that("ssh:" in b.js("document.body.textContent"),
+           "the review shows the ssh: section")
+    b.shot(shots / "ssh-staged-review.png")
+    got = _post(b, "/network/discard", {})
+    c.that(got[0] == 200, f"the candidate is discarded again ({got})")
+    c.no_errors(b, "ssh as an admin, again")
+  finally:
+    b.close()
+  for user in (SSH_OPERATOR, SSH_VIEWER):
+    _box(args.box, "einheit-f", "no", "ui", "user", user)
+  _box(args.box, "rm", "-f", "/etc/f/ssh/keys.json")
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
@@ -8255,7 +9026,8 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, updates, backups, history, "
+                       "services, tools (or diagnostics), terminal, numbers, "
+                       "updates, ssh, paste, policydir, backups, history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
@@ -8273,6 +9045,9 @@ def main():
                   help="for --only widgets: einheit-ui's "
                        "tests/widget_vectors.json (default: the tree this "
                        "build used)")
+  ap.add_argument("--ssh-keys", default="",
+                  help="for --only ssh: where the run makes its test keys "
+                       "(default: <shots>/ssh-keys)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -8331,9 +9106,15 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
-    if only & {"reject", "gateway", "conntrack", "forwards", "services",
-               "diagnostics"}:
+    if only & {"reject", "gateway", "conntrack", "forwards", "services"}:
       run_catchup(c, args, url, password, only)
+    if "terminal" in only:
+      import e2e_terminal  # pylint: disable=import-outside-toplevel
+      e2e_terminal.run_all(c, args, url, password, sys.modules[__name__])
+    # Diagnostics' checks are the tools' (tests/ui/e2e_tools.py).
+    if only & {"tools", "diagnostics"}:
+      import e2e_tools  # pylint: disable=import-outside-toplevel
+      e2e_tools.run(c, args, url, password, sys.modules[__name__])
     if "scale" in only:
       run_scale(c, args, password)
     if "polish" in only:
@@ -8348,6 +9129,12 @@ def main():
       run_settings_look(c, args, url, password)
     if "history" in only:
       run_history(c, args, url, password)
+    if "numbers" in only:
+      run_numbers(c, args, url, password)
+    if only & {"paste", "policydir"}:
+      run_policy_files(c, args, url, password, only)
+    if "ssh" in only:
+      run_ssh(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

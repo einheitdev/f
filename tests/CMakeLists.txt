@@ -44,6 +44,25 @@ foreach(test_source ${test_sources})
       cppzmq
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_terminal")
+    target_link_libraries(${test_name} PRIVATE
+      libf-terminal
+      GTest::gtest_main
+    )
+  elseif(test_name MATCHES "^test_probe")
+    target_link_libraries(${test_name} PRIVATE
+      libf-probe
+      GTest::gtest_main
+    )
+  elseif(test_name MATCHES "^test_ssh")
+    target_link_libraries(${test_name} PRIVATE
+      libf-ssh
+      GTest::gtest_main
+    )
+    # The typed field's vectors, which the keys are held to.
+    target_compile_definitions(${test_name} PRIVATE
+      F_UI_WIDGET_VECTORS="${F_UI_SOURCE_DIR}/tests/widget_vectors.json"
+    )
   elseif(test_name MATCHES "^test_confd")
     target_link_libraries(${test_name} PRIVATE
       libf-confd
@@ -71,6 +90,13 @@ foreach(test_source ${test_sources})
     )
   endif()
 endforeach()
+
+# A policy directory is assembled by fwl and by f::policy alike; both
+# are held to the same vectors.
+target_link_libraries(test_policy_files PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(test_policy_files PRIVATE
+  F_POLICYDIR_VECTORS="${PROJECT_SOURCE_DIR}/fwl/tests/unit/data/policydir_vectors.json"
+)
 
 # The editor's FWL vocabulary is generated from fwl itself; this checks
 # the generator against the compiler's own lists.
@@ -138,6 +164,14 @@ if(TARGET test_ui_backups)
 endif()
 
 # Settings, Updates: its view and its two templates, rendered.
+if(TARGET test_ui_ssh)
+  target_link_libraries(test_ui_ssh PRIVATE ui_render)
+  target_compile_definitions(test_ui_ssh PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 if(TARGET test_ui_updates)
   target_link_libraries(test_ui_updates PRIVATE ui_render)
   target_compile_definitions(test_ui_updates PRIVATE
