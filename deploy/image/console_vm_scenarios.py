@@ -198,7 +198,7 @@ def factory(state, deb, ssh_port, console_port):
   box = state
   laptop = state.with_name(state.name + "-laptop")
   laptop.mkdir(parents=True, exist_ok=True)
-  wire = console_port + 3
+  wire = console_port + 5
   c = walk.Checks()
 
   def on_box(script, check=True):
