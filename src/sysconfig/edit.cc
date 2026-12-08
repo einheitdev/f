@@ -2074,7 +2074,7 @@ auto SetDnsHost(std::string_view document, const std::string& name,
       return out;
     }
   }
-  return std::unexpected("the edit did not take — nothing was changed");
+  return std::unexpected("the edit did not take: nothing was changed");
 }
 
 auto ClearDnsHost(std::string_view document, const std::string& name)
@@ -2106,7 +2106,7 @@ auto ClearDnsHost(std::string_view document, const std::string& name)
   for (const auto& h : parsed->dns_hosts) {
     if (LowerName(h.name) == LowerName(name)) {
       return std::unexpected(
-          "the host record is still there — nothing was changed");
+          "the host record is still there: nothing was changed");
     }
   }
   return out;

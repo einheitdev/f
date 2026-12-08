@@ -6,7 +6,7 @@
    mean here before anything is staged. #}
 <div class="c-toolbar">
   <span class="c-title">Backup</span>
-  <span class="c-note">the configuration of this box, as one file</span>
+  <span class="c-note">one file</span>
   <span class="c-toolbar-right">
 {% if sys_candidate.dirty and allow.sysdoc %}
     <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network change</a>
