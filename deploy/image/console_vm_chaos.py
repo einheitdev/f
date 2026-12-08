@@ -320,6 +320,10 @@ def set_up(box, deb):
     sys.exit(f"firstboot: {done.stdout[-600:]}{done.stderr[-600:]}")
   box.sh(f"einheit-f set ui user {ADMIN} role admin",
          stdin=box.password + "\n" + box.password + "\n")
+  # A key on an account sshd admits, so that handing sshd to f locks
+  # nobody out (ssh's lockout check refuses it otherwise).
+  key = (box.state / "id_ed25519.pub").read_text().strip()
+  box.sh(f"einheit-f add ssh key {ADMIN} {shlex.quote(key)}", check=True)
   box.sh(TOPOLOGY, check=True)
   for name, text in (("probe.py", PROBE), ("collector.py", COLLECTOR),
                      ("squat.py", SQUAT), ("hog.py", HOG),
@@ -459,10 +463,11 @@ def step(box, c, n, name, how, results):
     # down. The hand edit is replaced by the change below.
     print("  rsyslog runs on with a corrupted fragment: "
           + box.sh(f"systemctl is-active {unit}").stdout.strip())
-  elif how == "port" and name == "console":
-    # The console's own listener: whether it starts beside a squatter
-    # is the console's business; it is reported as observed.
-    print("  console with its port taken: "
+  elif how == "port" and name in ("console", "ssh"):
+    # The console's own listener, and sshd's: each runs on beside a
+    # squatter on one of its addresses (sshd keeps its other listening
+    # socket), so this is reported as observed.
+    print(f"  {name} with its port taken: "
           + box.sh(f"systemctl is-active {unit}").stdout.strip())
   else:
     listed = said = False
