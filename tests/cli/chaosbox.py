@@ -336,7 +336,7 @@ class Fault:
       sh(f"""
 setsid nohup sh -c 'while :; do
   kill -9 $(cat /run/dhcpbox/{self.unit}.pid) 2>/dev/null
-  sleep 0.5; systemctl start {self.unit} >/dev/null 2>&1; sleep 0.5
+  sleep 1.5; systemctl start {self.unit} >/dev/null 2>&1; sleep 0.3
 done' > /dev/null 2>&1 &
 echo $! > /run/chaos/loop.pid
 """)
@@ -367,26 +367,38 @@ echo $! > /run/chaos/loop.pid
        "{ kill $(cat /run/chaos/$f.pid) 2>/dev/null || true; }; "
        "rm -f /run/chaos/$f.pid; done; true")
 
-  def repair(self, step):
+  # What each service is configured with now, so that every repair is
+  # a change: one that sets what is already set touches nothing.
+  current = {"dnsmasq": 150, "rsyslog": 5140}
+
+  def repair(self):
     """A normal change to the service, which is what fixes it."""
     if self.service == "dnsmasq":
-      end = 150 + step % 2
+      end = Fault.current["dnsmasq"] = 301 - Fault.current["dnsmasq"]
       return show(f"set dhcp lan 10.9.0.100-10.9.0.{end} 12h")
-    return show(f"set log remote 192.0.2.1 port {5140 + step % 2}")
+    port = Fault.current["rsyslog"] = 10281 - Fault.current["rsyslog"]
+    return show(f"set log remote 192.0.2.1 port {port}")
 
 
 def expect_down(w, fault):
-  """The fault is named where an operator looks."""
-  rc, services = cli("show services")
+  """The fault is named where an operator looks. A crash loop is up
+  between crashes, so it is asked a few times."""
+  listed, said, row, status = False, False, [], ""
+  for attempt in range(6):
+    _, services = cli("show services")
+    row = [line for line in services.splitlines() if fault.unit in line]
+    state = row[0].split("\u2502")[1] if row and "\u2502" in row[0] else ""
+    listed = listed or (bool(state) and "running" not in state)
+    _, status = cli("show status")
+    said = said or ("SERVICE DOWN" in status and fault.unit in status)
+    if listed and said:
+      break
+    time.sleep(0.5)
   print(f"$ einheit-f show services\n{services.rstrip()}\n")
-  row = [line for line in services.splitlines() if fault.unit in line]
-  state = row[0].split("\u2502")[1] if row and "\u2502" in row[0] else ""
-  w.check(f"show services names {fault.unit} and not as running",
-          bool(state) and "running" not in state,
-          "\n".join(row) or services)
-  rc, status = cli("show status")
-  w.check(f"show status says {fault.unit} is down, and nothing else is",
-          "SERVICE DOWN" in status and fault.unit in status, status)
+  asked = f" (asked {attempt + 1} times)" if attempt else ""
+  w.check(f"show services names {fault.unit} and not as running{asked}",
+          listed, "\n".join(row) or services)
+  w.check(f"show status says {fault.unit} is down{asked}", said, status)
 
 
 def claims(w, step, fault, t0):
@@ -424,7 +436,14 @@ def walk_fault(w, step, fault, results):
   t0 = time.time()
   fault.inflict()
   time.sleep(1.5)
-  if fault.how != "memory":
+  if fault.how == "corrupt" and fault.service == "rsyslog":
+    # rsyslogd skips a line it cannot parse and goes on forwarding:
+    # nothing to be down. The hand edit is still said, and replaced by
+    # the change below.
+    _, out = cli("show services")
+    running = sh("systemctl is-active rsyslog.service || true").strip()
+    print(f"  rsyslog with a corrupted fragment: {running}")
+  elif fault.how != "memory":
     expect_down(w, fault)
   else:
     said = sh("cat /run/chaos/hog.log; dmesg 2>/dev/null | tail -3 || true")
@@ -444,11 +463,16 @@ def walk_fault(w, step, fault, results):
             f"10.77.{100 + step}." not in live, live)
   t = claims(w, step, fault, t0)
   fault.heal_cause()
-  rc, out = fault.repair(step)
+  rc, out = fault.repair()
   w.check(f"a normal change to {fault.service} fixes it", rc == 0, out)
   show("confirm")
   state = sh(f"systemctl is-active {fault.unit} || true").strip()
   w.check(f"{fault.unit} runs again", state == "active", state)
+  if fault.how == "corrupt":
+    left = sh("grep -l this-is-not-an-option /etc/f/generated/dnsmasq.conf "
+              "/etc/rsyslog.d/10-f-remote.conf 2>/dev/null || true").strip()
+    w.check("the hand edit is replaced by the generated file", not left,
+            left)
   w.check("fd was never restarted", sh("pgrep -x fd").strip() == fd_pid)
   results.append((fault.service, fault.how, t))
 
