@@ -31,7 +31,9 @@ UNIT_DIR = pathlib.Path(os.environ.get("DHCPBOX_UNITS", "/opt/dhcpbox/units"))
 STATE = pathlib.Path(os.environ.get("DHCPBOX_STATE", "/run/dhcpbox"))
 LOGS = pathlib.Path("/var/log/f")
 # Units whose processes are really started.
-REAL = ("f-dnsmasq.service",)
+# rsyslog.service only where the box has the unit: log forwarding is
+# then applied as on an appliance, by a restart of the real daemon.
+REAL = ("f-dnsmasq.service", "rsyslog.service")
 # Units that exist as a table entry only.
 TABLE = ("f-chrony.service",)
 
