@@ -78,6 +78,10 @@ struct ToolPlan {
   nlohmann::json params = nlohmann::json::object();
   /// Every step's argument vector, joined: what the page shows.
   std::string words;
+  /// The longest line kept whole, or 0 for the runner's own cap: a
+  /// tool that prints one long document per line (curl's JSON) says
+  /// so here.
+  std::size_t most_line = 0;
 };
 
 /// Turns what one run printed into events for the page.

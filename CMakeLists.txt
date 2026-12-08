@@ -550,6 +550,14 @@ target_link_libraries(f-sysconf PRIVATE
   libf-sysconfig CLI11::CLI11)
 
 # ============================================================================
+# f-probe — the console's unprivileged path probe (include/f/probe.h)
+# ============================================================================
+add_library(libf-probe STATIC src/probe.cc)
+target_include_directories(libf-probe PUBLIC ${PROJECT_SOURCE_DIR}/include)
+add_executable(f-probe cmd/f_probe.cc)
+target_link_libraries(f-probe PRIVATE libf-probe)
+
+# ============================================================================
 # fctl — engine control CLI
 # ============================================================================
 add_executable(fctl cmd/fctl.cc)
@@ -636,6 +644,11 @@ set(F_LOG /var/log/f)
 set(F_UNIT_DIR lib/systemd/system)
 
 install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui f-cni
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
+)
+# Diagnostics' path probe, run by the console (include/f/probe.h).
+install(TARGETS f-probe
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT f
 )

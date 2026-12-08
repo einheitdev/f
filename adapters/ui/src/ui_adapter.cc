@@ -40,6 +40,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -47,6 +48,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -83,6 +86,8 @@
 #include "adapters/fw/lease_watch.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
+#include "adapters/fw/tool_parsers.h"
+#include "adapters/fw/tool_plans.h"
 #include "adapters/fw/tool_runs.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
@@ -939,6 +944,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       auto data = console_.DropInspect(
           std::strtoull(id.c_str(), nullptr, 10));
       DropActions(req, &data);
+      // Diagnostics about the source, for whoever may run them.
+      data["may_run"] = MayChange(WhoOf(req).role);
       // The highlighted rule is HTML this process built from escaped
       // text; it goes in after the template has escaped the rest.
       const auto code = data.value("code_html", "");
@@ -2238,6 +2245,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // The timeouts are set and flows forgotten by an admin, as at the
     // CLI; everybody else reads them.
     data["may_admin"] = WhoOf(req).role == "admin";
+    // Each end of a flow has Diagnostics' ping and trace.
+    data["may_run"] = MayChange(WhoOf(req).role);
     return data;
   }
 
@@ -2547,6 +2556,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         user, ParseNavRole(role), [&features](std::string_view slug) {
           return ConsoleAllows(slug, features);
         });
+    // The network tools' views (and the terminal's drawer, which is on
+    // every page).
+    shell["styles"] = json::array({"/brand/tools.css"});
     const auto pending = changes_.Pending();
     if (pending.is_object()) {
       const auto left = PendingLeft(pending);
@@ -3610,6 +3622,88 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       const std::string& /*data*/, bool /*binary*/) {});
   }
 
+  /// The box as a plan is decided against: its programs, its own
+  /// addresses with their networks and zones (read from the kernel,
+  /// so an address f does not manage counts too), its DNS forwarder
+  /// and the forwarder's upstreams.
+  auto ToolEnvNow() -> ToolEnv {
+    ToolEnv env;
+    env.program = [](const std::string& name) {
+      return FindToolProgram(name);
+    };
+    const auto cfg =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    const auto zone_of = [&cfg](const std::string& iface) -> std::string {
+      if (!cfg) return {};
+      const auto* i = cfg->FindInterface(iface);
+      return i ? i->zone : std::string();
+    };
+    ifaddrs* all = nullptr;
+    if (getifaddrs(&all) == 0) {
+      for (auto* a = all; a != nullptr; a = a->ifa_next) {
+        if (a->ifa_addr == nullptr || a->ifa_netmask == nullptr) continue;
+        const int fam = a->ifa_addr->sa_family;
+        if (fam != AF_INET && fam != AF_INET6) continue;
+        char buf[INET6_ADDRSTRLEN] = {};
+        int prefix = 0;
+        if (fam == AF_INET) {
+          const auto* sa = reinterpret_cast<sockaddr_in*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in*>(a->ifa_netmask);
+          inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf));
+          prefix = __builtin_popcount(nm->sin_addr.s_addr);
+        } else {
+          const auto* sa = reinterpret_cast<sockaddr_in6*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in6*>(a->ifa_netmask);
+          inet_ntop(AF_INET6, &sa->sin6_addr, buf, sizeof(buf));
+          for (const auto byte : nm->sin6_addr.s6_addr) {
+            prefix += __builtin_popcount(byte);
+          }
+        }
+        env.nets.push_back({buf, prefix, a->ifa_name, zone_of(a->ifa_name)});
+      }
+      freeifaddrs(all);
+    }
+    if (cfg && !cfg->dns.empty()) {
+      for (const auto& d : cfg->dns) {
+        for (const auto& u : d.upstreams) {
+          if (std::find(env.upstreams.begin(), env.upstreams.end(), u) ==
+              env.upstreams.end()) {
+            env.upstreams.push_back(u);
+          }
+        }
+        for (const auto& n : env.nets) {
+          if (env.forwarder.empty() && n.zone == d.bind.zone &&
+              n.address.find(':') == std::string::npos) {
+            env.forwarder = n.address;
+          }
+        }
+      }
+    }
+    env.resolve = [](const std::string& name) {
+      std::vector<std::string> out;
+      addrinfo hints{};
+      hints.ai_socktype = SOCK_STREAM;
+      addrinfo* res = nullptr;
+      if (getaddrinfo(name.c_str(), nullptr, &hints, &res) != 0) return out;
+      for (auto* r = res; r != nullptr && out.size() < 4; r = r->ai_next) {
+        char buf[INET6_ADDRSTRLEN] = {};
+        const void* at =
+            r->ai_family == AF_INET
+                ? static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in*>(r->ai_addr)->sin_addr)
+                : static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in6*>(r->ai_addr)
+                           ->sin6_addr);
+        if (inet_ntop(r->ai_family, at, buf, sizeof(buf)) != nullptr) {
+          out.emplace_back(buf);
+        }
+      }
+      freeaddrinfo(res);
+      return out;
+    };
+    return env;
+  }
+
   /// Start a run of a tool for `who` from what a form said: the run's
   /// id, or why not with the status to answer.
   auto StartTool(const Who& who, const json& form) -> json {
@@ -3619,24 +3713,29 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"error", "running a program on the box is an operator's "
                         "or an admin's; your role may look"}};
     }
-    const auto plan = PlanDiagnostic(form, [](const std::string& name) {
-      return !FindToolProgram(name).empty();
-    });
-    if (!plan) return {{"ok", false}, {"status", 400}, {"error", plan.error()}};
-    ToolPlan run;
-    run.tool = plan->tool;
-    run.target = Field(form, "target");
-    run.deadline_s = plan->deadline_s;
-    run.words = plan->words;
-    run.params = {{"tool", plan->tool}, {"target", run.target}};
-    run.steps.push_back(
-        {plan->argv, FindToolProgram(plan->argv.front()), run.target});
-    const auto id = tools_->Start(run, {who.user, who.role, who.from});
+    if (Field(form, "tool") == "scan" && who.role != "admin") {
+      return {{"ok", false},
+              {"status", 403},
+              {"error", "a port scan is an admin's"}};
+    }
+    auto plan = PlanTool(form, ToolEnvNow());
+    if (!plan) {
+      return {{"ok", false}, {"status", 400}, {"error", plan.error()}};
+    }
+    const auto id = tools_->Start(*plan, {who.user, who.role, who.from});
     if (!id) return {{"ok", false}, {"status", 429}, {"error", id.error()}};
-    changes_.Record(who, "diagnostic", run.words);
-    spdlog::info("tool run {} by {} ({}) from {}: {}", *id, who.user,
-                 who.role, who.from, run.words);
-    return {{"ok", true}, {"id", *id}, {"words", run.words}};
+    // Every run is on the change log and in the journal; a scan of
+    // what is not the box's own says so in both.
+    const auto what = plan->outside
+                          ? "diagnostic, outside my networks"
+                          : "diagnostic";
+    changes_.Record(who, what, plan->words);
+    spdlog::info("tool run {} by {} ({}) from {}{}: {}", *id, who.user,
+                 who.role, who.from,
+                 plan->outside ? ", outside the box's networks" : "",
+                 plan->words);
+    return {{"ok", true}, {"id", *id}, {"words", plan->words},
+            {"tool", plan->tool}, {"params", plan->params}};
   }
 
   /// One page's socket to its runs: who opened it, whether it has
@@ -3668,7 +3767,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     tools_ = std::make_unique<ToolRuns>(
         ToolLimits{},
         (std::filesystem::path(cfg_.state_dir) / "tools").string(),
-        ToolParserFactory{});
+        [](const ToolPlan& plan) { return MakeToolParser(plan); });
     tools_->Load();
     CROW_WEBSOCKET_ROUTE(app, "/network/diagnostics/stream")
         .onaccept([&app](const crow::request& req, void** data) {
@@ -3747,7 +3846,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         say({{"type", "error"}, {"error", got.value("error", "")}});
         return;
       }
-      say({{"type", "started"}, {"id", got["id"]}, {"words", got["words"]}});
+      say({{"type", "started"},
+           {"id", got["id"]},
+           {"words", got["words"]},
+           {"tool", got["tool"]},
+           {"params", got["params"]}});
       return;
     }
     if (op == "attach") {
@@ -3855,30 +3958,75 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
-  /// Network, Diagnostics: who may run something, which programs the
-  /// box has, and its neighbour table.
+  /// Network, Diagnostics: who may run what, which programs the box
+  /// has, the zones a probe may be sent from, the DNS forwarder and
+  /// its upstreams, the neighbour table, and what the address bar
+  /// asked to fill in (a row action elsewhere: `?tool=ping&target=`).
   auto DiagnosticsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     json rows;
     std::string source;
     const bool read = Neighbours(&rows, &source);
     auto data = NeighboursView(rows, read, source, system_.LiveText());
-    data["may_run"] = MayChange(who.role);
+    const bool may_run = MayChange(who.role);
+    const bool may_scan = who.role == "admin";
+    data["may_run"] = may_run;
+    data["may_scan"] = may_scan;
     data["role"] = who.role;
-    data["has_ping"] = !FindDiagProgram("ping").empty();
-    data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
-                        !FindDiagProgram("tracepath").empty();
-    data["has_lookup"] = !FindDiagProgram("getent").empty();
-    // ?target= fills the form (a lease's Ping, on Traffic, Leases); it
-    // is only a value in a field, run when somebody presses Run.
-    const char* asked = req.url_params.get("target");
-    data["target"] = asked && std::string_view(asked).size() <= 253
-                         ? std::string(asked)
-                         : std::string();
-    data["most_count"] = kDiagMostCount;
-    data["probe_count"] = kDiagCount;
-    data["most_wait"] = kDiagMostWaitS;
-    data["probe_wait"] = kDiagWaitS;
+    const auto env = ToolEnvNow();
+    const auto programs = ToolPrograms(env);
+    // What the address bar asked for is only a value in a field, run
+    // when somebody presses Run.
+    const auto asked = [&req](const char* key) {
+      const char* v = req.url_params.get(key);
+      return v != nullptr && std::string_view(v).size() <= 253
+                 ? std::string(v)
+                 : std::string();
+    };
+    auto tool = asked("tool");
+    if (tool == "lookup") tool = "dns";
+    if (std::find(ToolNames().begin(), ToolNames().end(), tool) ==
+            ToolNames().end() ||
+        (tool == "scan" && !may_scan)) {
+      tool = "ping";
+    }
+    data["tool"] = tool;
+    data["target"] = asked("target");
+    const char* url = req.url_params.get("url");
+    data["url"] = url != nullptr && std::string_view(url).size() <= 2000
+                      ? std::string(url)
+                      : std::string();
+    static const std::map<std::string, std::array<const char*, 3>> kTabs = {
+        {"ping", {"Ping", "bolt", "Is it there, and how fast"}},
+        {"trace", {"Trace", "network", "Each hop on the way, live"}},
+        {"dns", {"DNS", "search", "Ask a name, at any resolver"}},
+        {"scan", {"Scan", "policy", "Open TCP ports (admin)"}},
+        {"http", {"HTTP", "open", "A URL's answer, timing, certificate"}}};
+    data["tools"] = json::array();
+    for (const auto& name : ToolNames()) {
+      const auto& tab = kTabs.at(name);
+      const auto& pr = programs[name];
+      data["tools"].push_back({{"name", name},
+                               {"label", tab[0]},
+                               {"icon", tab[1]},
+                               {"title", tab[2]},
+                               {"allowed", name != "scan" || may_scan},
+                               {"installed", pr["installed"]},
+                               {"program", pr["program"]},
+                               {"package", pr["package"]}});
+    }
+    std::vector<std::string> zones;
+    for (const auto& n : env.nets) {
+      if (!n.zone.empty() &&
+          std::find(zones.begin(), zones.end(), n.zone) == zones.end()) {
+        zones.push_back(n.zone);
+      }
+    }
+    std::sort(zones.begin(), zones.end());
+    data["zones"] = zones;
+    data["forwarder"] = env.forwarder;
+    data["upstreams"] = env.upstreams;
+    data["dns_types"] = DnsTypes();
     return data;
   }
 

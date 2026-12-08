@@ -392,8 +392,10 @@ auto ToolRuns::Reader(std::shared_ptr<Run> run) -> void {
     Clock::time_point kill_at{};
     const auto flush_line = [&](int which, std::string line) {
       if (!line.empty() && line.back() == '\r') line.pop_back();
-      if (line.size() > limits_.most_line) {
-        line.resize(limits_.most_line);
+      const auto most = run->plan.most_line > 0 ? run->plan.most_line
+                                                : limits_.most_line;
+      if (line.size() > most) {
+        line.resize(most);
         line += " [cut]";
       }
       auto text = ToolText(line);
@@ -477,7 +479,9 @@ auto ToolRuns::Reader(std::shared_ptr<Run> run) -> void {
         }
         partial[w].erase(0, start);
         // A line that never ends is cut where the cap is.
-        if (partial[w].size() > limits_.most_line * 2) {
+        if (partial[w].size() > std::max(limits_.most_line,
+                                          run->plan.most_line) *
+                                    2) {
           flush_line(w, std::move(partial[w]));
           partial[w].clear();
         }

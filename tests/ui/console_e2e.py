@@ -6618,213 +6618,6 @@ def services_lesser_checks(c, args, url, user, password):
 
 # ---- Network: Diagnostics ---------------------------------------------
 
-def _diag_run(b, tool, target, count="", wait=""):
-  """Fill the diagnostics form and press Run; the form's refusal, or ''
-  when a run started."""
-  b.js("var f = document.querySelector('#diag-form');"
-       f"f.elements.tool.value = {tool!r};"
-       "f.elements.tool.dispatchEvent(new Event('change', {bubbles: true}));"
-       f"f.elements.target.value = {target!r};"
-       f"f.elements.count.value = {count!r};"
-       f"f.elements.wait.value = {wait!r};"
-       "document.querySelector('#diag-error').hidden = true;"
-       "document.querySelector('#diag-run').click()")
-  # A refusal is the server's (#diag-error) or, where a typed field
-  # held the run back, the field's.
-  b.wait("!document.querySelector('#diag-error').hidden || "
-         "!!document.querySelector('#diag-form [aria-invalid=true]') || "
-         "!document.querySelector('#diag-stop').hidden || "
-         "document.querySelector('#diag-state').textContent !== ''",
-         f"an answer to {tool} {target}")
-  b.pump(0.2)
-  said = b.js(REFUSAL % "#diag-form")
-  if said:
-    _forget(b, "/network/diagnostics/run")
-  return said
-
-def _diag_done(b, what, seconds=40):
-  """Wait for the run to end; (its state line, what it printed)."""
-  b.wait("document.querySelector('#diag-stop').hidden && "
-         "!document.querySelector('#diag-run').disabled && "
-         "document.querySelector('#diag-state').textContent !== 'running'",
-         f"{what} to end", seconds)
-  return (b.js("document.querySelector('#diag-state').textContent"),
-          b.js("document.querySelector('#diag-output').textContent"))
-
-def diagnostics_checks(b, c, url, shots, box):
-  """Network, Diagnostics: a ping and a lookup run from the box with
-  what they print arriving on the page, everything that is not a target
-  or a number refused, one run at a time, and the neighbour table."""
-  path = "/network/diagnostics"
-  b.goto(url + path)
-  b.wait("document.documentElement.dataset.diagnosticsReady === 'true'",
-         "the Diagnostics page to wire itself up")
-  rows = _rows(b, "neighbour")
-  c.that("10.9.0.2" in rows and "lan0" in rows["10.9.0.2"] and
-         "lan" in rows["10.9.0.2"] and re.search(
-             r"([0-9a-f]{2}:){5}[0-9a-f]{2}", rows["10.9.0.2"]),
-         f"the neighbour table has the LAN's host with its MAC, port and "
-         f"zone ({rows.get('10.9.0.2')!r})")
-  if box:
-    _, cli = _box(box, "ip", "neigh", "show", "dev", "lan0")
-    c.that("10.9.0.2" in cli, "and it is what ip neigh says on the box")
-  c.that(b.js("!document.querySelector('#diag-neighbours [data-post]') && "
-              "!document.querySelector('#diag-neighbours button')"),
-         "the neighbour table is read and has no control")
-
-  # ---- what is not a target or a number is refused, and nothing runs
-  for target, why in (("-c 100000 10.9.0.2", "is not a target"),
-                      ("10.9.0.2; id", "is not a target"),
-                      ("$(reboot)", "is not a target"),
-                      ("10.9.0.2 -f", "is not a target"),
-                      ("--help", "is not a target"),
-                      ("", "which target")):
-    said = _diag_run(b, "ping", target)
-    c.that(why in said,
-           f"the target {target!r} is refused in the form ({said[:70]!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "500", "2")
-  c.that("count: 500 is not from 1 to 10" in said,
-         f"a count past the cap is refused ({said!r})")
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "60")
-  c.that("wait: 60 is not from 1 to 5" in said,
-         f"a wait past the cap is refused ({said!r})")
-  b.shot(shots / "diagnostics-refused.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "sh", "target": "10.9.0.2"})
-  c.that(got[0] == 400 and "is not something this page runs" in got[1],
-         f"a tool that is not one of the three is refused by the server "
-         f"({got[1][:80]})")
-  c.that(b.js("document.querySelector('#diag-output').hidden"),
-         "nothing ran for any of them")
-
-  # ---- a ping, run on the box, printed as it arrives
-  said = _diag_run(b, "ping", "10.9.0.2", "2", "1")
-  c.that(said == "", f"a ping of the LAN's host is taken ({said!r})")
-  words = b.js("document.querySelector('#diag-words').textContent")
-  c.that(words == "$ ping -n -c 2 -W 1 -w 3 -- 10.9.0.2",
-         f"the page says what is run, as an argument list ({words!r})")
-  # While it runs: another run is refused, for the box and for the user.
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2"})
-  c.that(got[0] == 429 and '"ok":false' in got[1],
-         f"a second run while one is going is refused ({got[1][:90]})")
-  state, out = _diag_done(b, "the ping")
-  c.that(state == "finished" and "2 packets transmitted, 2 received" in out
-         and "bytes from 10.9.0.2" in out,
-         f"the ping's own output is on the page ({state!r}, "
-         f"{out[-120:]!r})")
-  c.that(b.js("[...document.querySelectorAll('#diag-output > *')].every("
-              "l => l.matches('span.c-line') && l.children.length === 0)"),
-         "what it printed is text, a line each, with no markup in it")
-  b.shot(shots / "diagnostics-ping-1440.png")
-  got = _post(b, "/network/diagnostics/run",
-              {"tool": "ping", "target": "10.9.0.2", "count": "1"})
-  c.that(got[0] == 429 and "one run every 3 seconds" in got[1],
-         f"and so is one straight after it ({got[1][:90]})")
-  b.pump(3.2)
-  # ---- an address nobody answers: the run ends by itself, and says so
-  said = _diag_run(b, "ping", "10.9.0.199", "1", "1")
-  c.that(said == "", f"a ping of a silent address is taken ({said!r})")
-  state, out = _diag_done(b, "the unanswered ping")
-  c.that(state.startswith("failed") and "0 received" in out,
-         f"a ping nobody answers ends by itself and is a failure, in "
-         f"ping's words ({state!r})")
-  b.pump(3.2)
-  # ---- a lookup, by the box's own resolver
-  said = _diag_run(b, "lookup", "localhost")
-  c.that(said == "", f"a lookup is taken ({said!r})")
-  c.that(b.js("Array.from(document.querySelectorAll('#diag-form "
-              "[data-diag-numbers]')).every(e => e.hidden)"),
-         "a lookup has no probes and no wait to set")
-  state, out = _diag_done(b, "the lookup")
-  c.that(state == "finished" and ("127.0.0.1" in out or "::1" in out),
-         f"the lookup answers with the box's own resolver ({out[:80]!r})")
-  b.pump(3.2)
-  if b.js("document.querySelector('#diag-form [name=tool] "
-          "option[value=traceroute]').disabled"):
-    c.has(b, "#diag-no-trace",
-          "a box with no traceroute says so, and offers none")
-    got = _post(b, "/network/diagnostics/run",
-                {"tool": "traceroute", "target": "10.9.0.2"})
-    c.that(got[0] == 400 and "neither traceroute nor tracepath" in got[1],
-           f"and the server says the same ({got[1][:90]})")
-  else:
-    said = _diag_run(b, "traceroute", "10.9.0.2", "", "1")
-    c.that(said == "", f"a traceroute is taken ({said!r})")
-    state, out = _diag_done(b, "the traceroute", 60)
-    c.that("10.9.0.2" in out, f"it reaches the LAN's host ({state!r})")
-    b.pump(3.2)
-  b.goto(url + "/policy/changes")
-  c.that(b.js("document.body.textContent.includes("
-              "'ping -n -c 2 -W 1 -w 3 -- 10.9.0.2')"),
-         "the change log says who ran what")
-  for theme in ("dark", "light"):
-    _set_pref(b, url, "theme", theme)
-    for w, h in (DESKTOP, PHONE):
-      b.size(w, h)
-      b.goto(url + path)
-      b.wait("document.documentElement.dataset.diagnosticsReady === "
-             "'true'", "the page")
-      said = _diag_run(b, "lookup", "localhost")
-      _diag_done(b, "a lookup")
-      b.pump(0.3)
-      where = f"diagnostics, {theme} at {w}px"
-      c.that(said == "", f"{where}: a run starts ({said!r})")
-      for problem in b.js(LAYOUT_AUDIT):
-        c.that(False, f"{where}: {problem}")
-      c.that(b.js("document.documentElement.scrollWidth <= "
-                  "window.innerWidth + 1"),
-             f"{where}: the page does not scroll sideways")
-      _legible(b, c, where, ".c-toolbar, .c-content", 10)
-      b.shot(shots / f"diagnostics-{theme}-{w}.png")
-      c.no_errors(b, where)
-      b.pump(3.0)
-  b.size(*DESKTOP)
-  _set_pref(b, url, "theme", "dark")
-  _set_pref(b, url, "density", "compact")
-  b.goto(url + path)
-  b.pump(0.4)
-  for problem in b.js(LAYOUT_AUDIT):
-    c.that(False, f"diagnostics, compact: {problem}")
-  b.shot(shots / "diagnostics-dark-compact-1440.png")
-  _set_pref(b, url, "density", "comfortable")
-  c.no_errors(b, "diagnostics")
-
-def diagnostics_viewer_checks(c, args, url, user, password):
-  """A viewer reads the neighbour table and runs nothing."""
-  v = Browser(args.chromium)
-  try:
-    v.size(*DESKTOP)
-    _login_as(v, url, user, password)
-    v.goto(url + "/network/diagnostics")
-    v.wait("!!document.querySelector('#diag-neighbours')", "the page")
-    c.that(v.js("!document.querySelector('#diag-form') && "
-                "!document.querySelector('#diag-run') && "
-                "!!document.querySelector('#diag-not-yours') && "
-                "!!document.querySelector('tr[data-neighbour]')"),
-           "a viewer sees the neighbours, no form, and why")
-    got = _post(v, "/network/diagnostics/run",
-                {"tool": "ping", "target": "10.9.0.2"})
-    c.that(got[0] == 403 and '"ok":false' in got[1],
-           f"the server refuses a viewer's run ({got[1][:80]})")
-    job = v.js("fetch('/network/diagnostics/runs?id=x&from=1', "
-               "{credentials: 'same-origin'}).then(r => r.status)")
-    c.that(job == 403, f"and a viewer reads no run ({job})")
-    # The stream refuses a viewer's socket outright.
-    sock = v.js("new Promise(ok => { const w = new WebSocket("
-                "location.origin.replace('http', 'ws') + "
-                "'/network/diagnostics/stream'); "
-                "w.onopen = () => { w.close(); ok('open'); }; "
-                "w.onerror = () => ok('refused'); })")
-    c.that(sock == "refused", f"and opens no stream ({sock})")
-    got = _post(v, "/network/diagnostics/stop", {"id": "x"})
-    c.that(got[0] == 403, "and stops none")
-    v.shot(args.shots / "diagnostics-viewer-1440.png")
-    v.pump(0.3)
-    v.errors.clear()
-  finally:
-    v.close()
-
 def _forward_sheet(b, opener):
   """Open the forward sheet from `opener` (a selector)."""
   b.js(f"document.querySelector({opener!r}).click()")
@@ -7180,16 +6973,8 @@ def run_catchup(c, args, url, password, only):
       logging_checks(b, c, url, args.shots)
       print("routes and backup: applied, backed up, put back")
       routes_and_backup_checks(b, c, url, args.shots, args.box)
-    if "diagnostics" in only:
-      print("diagnostics: ping, lookup, neighbours")
-      diagnostics_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
-  if "diagnostics" in only and args.viewer_user:
-    print("diagnostics: a viewer")
-    diagnostics_viewer_checks(
-        c, args, url, args.viewer_user,
-        pathlib.Path(args.viewer_password_file).read_text().strip())
   if "services" in only:
     for user, secret in ((args.policy_user, args.policy_password_file),
                          (args.viewer_user, args.viewer_password_file)):
@@ -7548,7 +7333,8 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, as --user, who is an admin")
+                       "services, tools (or diagnostics), as --user, who "
+                       "is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -7623,10 +7409,10 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
-    if only & {"reject", "gateway", "conntrack", "forwards", "services",
-               "diagnostics"}:
+    if only & {"reject", "gateway", "conntrack", "forwards", "services"}:
       run_catchup(c, args, url, password, only)
-    if "tools" in only:
+    # Diagnostics' checks are the tools' (tests/ui/e2e_tools.py).
+    if only & {"tools", "diagnostics"}:
       import e2e_tools  # pylint: disable=import-outside-toplevel
       e2e_tools.run(c, args, url, password, sys.modules[__name__])
     if "scale" in only:

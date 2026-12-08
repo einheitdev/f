@@ -50,52 +50,12 @@
 
 namespace einheit::adapters::fw {
 
-/// The most probes a ping sends, and the default.
-inline constexpr int kDiagMostCount = 10;
-inline constexpr int kDiagCount = 4;
-/// The longest one probe may wait for its answer, seconds.
-inline constexpr int kDiagMostWaitS = 5;
-inline constexpr int kDiagWaitS = 2;
-/// The most hops a traceroute follows.
-inline constexpr int kDiagMostHops = 20;
-/// The most a run may print before it is cut, bytes.
-inline constexpr std::size_t kDiagMostOutput = 64 * 1024;
-
 /// True when `s` is an IPv4 or IPv6 address as `inet_pton` reads one.
 auto IsDiagAddress(const std::string& s) -> bool;
 
 /// True when `s` is a host name: labels of letters, digits and `-`
 /// (not first, not last), joined by single dots, at most 253 long.
 auto IsDiagHostName(std::string_view s) -> bool;
-
-/// One run, decided.
-struct DiagnosticPlan {
-  /// `ping`, `traceroute` or `lookup`.
-  std::string tool;
-  /// The program and its arguments. `argv[0]` is a bare name, looked
-  /// up in the runner's own directory list.
-  std::vector<std::string> argv;
-  /// The same as a person would type it, for the page and the log.
-  std::string words;
-  /// After this long the run is killed, seconds.
-  int deadline_s = 0;
-};
-
-/// Which of the programs a plan may need are on this box: the answer
-/// of `access(X_OK)` over the runner's directory list.
-using HasProgram = std::function<bool(const std::string& name)>;
-
-/// Decide a run from a form: `{"tool": "ping|traceroute|lookup",
-/// "target": "...", "count": "4", "wait": "2"}`.
-///
-/// Refused in plain words, with no plan, when the tool is not one of
-/// the three, the target is neither an address nor a host name, or a
-/// number is not one or is out of its range. `traceroute` is the
-/// program of that name where the box has it and `tracepath` where it
-/// has only that; with neither the refusal says which package holds
-/// one. A lookup of an address is a reverse lookup.
-auto PlanDiagnostic(const nlohmann::json& form, const HasProgram& has)
-    -> std::expected<DiagnosticPlan, std::string>;
 
 /// The directories a diagnostic program is looked for in, in order.
 auto DiagProgramDirs() -> const std::vector<std::string>&;

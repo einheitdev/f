@@ -85,6 +85,22 @@ components:
       layer, which is what you have left when einheit-f is the thing
       that is broken. docs/recovery.md is written around it.
 
+  - id: f-probe
+    group: binaries
+    kind: binary
+    source: f-probe
+    dest: "{prefix}/bin/f-probe"
+    mode: "0755"
+    requirement: optional
+    required_when: the console traces a path with its loss and jitter
+    needed_by: the console's Diagnostics, trace
+    why: >-
+      The path probe the console's Diagnostics runs for a trace: mtr's
+      question asked over unprivileged ICMP sockets, because mtr's own
+      prober carries a file capability the console's unit may not
+      execute. Without it the trace falls back to tracepath, one
+      answer per hop and no loss or jitter.
+
   - id: f-sysconf
     group: binaries
     kind: binary

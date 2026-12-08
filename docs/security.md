@@ -113,6 +113,29 @@ What it does **not** fix: `fd` and `f-confd` still check no role. The roles (vie
 
 What this protects and what it does not: a stranger on the LAN who reaches the page first cannot claim the box, and neither can a process on the box that is not root. Somebody who can read the box's screen or serial console can: that is who the code is for.
 
+### Network tools (Network › Diagnostics)
+
+The console runs programs for its users: ping, a path trace, DNS queries, a TCP port scan and an HTTP check, each from the box. A browser is untrusted input to a process that holds the firewall's control socket, so this is held to the narrowest form that still answers the question.
+
+**What an attacker would want, and why they do not get it:**
+
+| They want | What stands in the way |
+|---|---|
+| A shell, or any program of their choosing | No shell anywhere: a form becomes an argument vector in the console (`adapters/fw/tool_plans.h`), and the program is a fixed name looked up in `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` only and started with `posix_spawn` (not `posix_spawnp`). The environment is three fixed variables (`PATH`, `LC_ALL=C`, `HOME=/nonexistent`, so no tool reads a file of options), standard input is `/dev/null`. |
+| An option smuggled in as a target (`-oN /etc/x`, `--script`, `@server`, `+short`) | Every target is an address as `inet_pton` reads one, a host name of letters, digits, `-` and dots (a DNS name may add `_` and a final dot), a prefix where a scan takes one, or a URL of a strict plain form; none can begin with `-`, and each program is given `--` before it where it reads one. Every number has a range, every choice is one of a fixed list, a name beyond ASCII is asked for in its `xn--` form. The unit tests try option-shaped, quoted, substituted, multi-line, IDN and over-long input against every tool (`tests/test_ui_tool_plans.cc`). |
+| curl to read a local file or talk another protocol | `--proto =http,https`, no redirect followed, `-g` (no URL patterns), `-q` (no curlrc), the body written to `/dev/null`, a URL with a user or a password refused. |
+| nmap to do more than look | Connect scans only (`-sT`, no raw packets), `-T3`, two retries, 300 packets a second at most, a host timeout, a /24 (or /120) at most; never `-O`, never `--script`. A service scan (`-sV --version-light`) runs nmap's `version` category of scripts, which nmap runs with every `-sV` and which only refine a version; nothing else. UDP is refused: it needs raw sockets. A scan is an admin's. |
+| To scan somebody else's network from the firewall | A scan's target must be the box's own address or lie within one of its own networks (read from the kernel); anything else is refused unless the user confirms it in a dialog, and the run is then logged as outside the box's networks, in the journal and the change log. A host name is resolved by the console and the address is what nmap is given, so the check and the scan see the same thing. |
+| To flood a network or the box | Two runs at a time on the box, one per user, three seconds between two runs of one user; a deadline for every run; 1 MiB of output at most (then the run is ended), 2000 bytes a line, 5000 lines kept. Stop ends the run's whole process group. |
+| Privilege for the programs | None. They run as the console's own user, under its unit's `NoNewPrivileges` and empty capability bounding set: ping and f-probe over the kernel's unprivileged ICMP sockets (`net.ipv4.ping_group_range`), tracepath over UDP, nmap with connect(), dig and curl as any program. The kernel refuses to execute a file carrying a capability there (mtr's `mtr-packet`, `arping`), which is why f ships `f-probe` for the trace and why there is no arping. |
+| Another user's runs, or a viewer's | A run is read, followed and stopped by the user who started it only. Running anything is an operator's or an admin's (a scan an admin's), checked by the server on every request and every socket message. |
+| The stream as a way in | `/network/diagnostics/stream` needs a live session, a same-origin upgrade and an operator's or an admin's role, and acts for nobody until the page sends the session's CSRF token over it; before each message it asks again whether the session is alive and what its role is now. |
+| Markup into the page | What a program printed goes on the page as text (control characters and invalid UTF-8 become `?`), and every value of a live view is set as text. |
+
+**What is kept and who sees it:** each finished run, with what it printed (its last 3000 lines), is a file in `/var/lib/f/ui/tools` (`0640`, the console's), the last 40 per user for 30 days. Every run is in the journal with who, from which address, and its argument vector, and on the console's change log.
+
+**What it does not stop:** an operator can make the box send pings, traces and DNS queries anywhere the box can reach, and an admin can make it connect to the TCP ports of any address after confirming it. That is what the tools are for; the rate limits bound how much, and the logs say who.
+
 ## Through the Kubernetes API
 
 The ServiceAccount `kube-system/f-agent` has one ClusterRole and two Roles (`deploy/k8s/f-cni.yaml` says why each rule is there):

@@ -382,6 +382,24 @@ ip link show g1 >/dev/null 2>&1 || {
 ip netns exec lanhost ethtool -K eth0 tx off >/dev/null 2>&1 || true
 ip -n lanhost addr show dev eth0 | grep -q 10.9.0.66 ||
   ip -n lanhost addr add 10.9.0.66/24 dev eth0
+# A network behind the LAN host, which routes to it: a trace from the
+# box has two hops, and 10.99.0.1 is an address outside every network
+# of the box's own, for Diagnostics' scan to be asked about. All of it
+# in namespaces of this container.
+ip netns list | grep -q '^remote' || {
+  ip netns add remote
+  ip -n lanhost link add r0 type veth peer name eth0 netns remote
+  ip -n lanhost addr add 10.98.0.1/30 dev r0
+  ip -n lanhost link set r0 up
+  ip -n remote addr add 10.98.0.2/30 dev eth0
+  ip -n remote addr add 10.99.0.1/32 dev lo
+  ip -n remote link set eth0 up; ip -n remote link set lo up
+  ip -n remote route add default via 10.98.0.1
+  ip -n lanhost route add 10.99.0.0/24 via 10.98.0.2
+  ip netns exec lanhost sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+}
+ip route replace 10.98.0.0/30 via 10.9.0.2 dev lan0
+ip route replace 10.99.0.0/24 via 10.9.0.2 dev lan0
 """)
   print(f"{DEV}: lan0 and g1 with their namespaces")
 
@@ -458,12 +476,38 @@ done
 """
 
 # The LAN host's services, for a scan: what is open is known, and the
-# rest of the ports are closed (they answer with a reset).
-LAN_PORTS = (22, 80, 5432)
+# rest of the ports are closed (they answer with a reset). 443 is HTTPS
+# with a certificate the box made for it (LAN_TLS), for an HTTP check.
+LAN_PORTS = (22, 80, 443, 5432)
+LAN_TLS = r"""
+[ -f /root/lan-tls.key ] ||
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout /root/lan-tls.key -out /root/lan-tls.crt -days 30 \
+    -subj /CN=www.lab.test -addext subjectAltName=DNS:www.lab.test,IP:10.9.0.2 \
+    >/dev/null 2>&1
+"""
 LAN_LISTEN = r"""#!/usr/bin/env python3
-# Accepts on the LAN host's known ports and closes at once; port 80
-# answers one line of HTTP, so a service scan has something to read.
-import selectors, socket
+# Accepts on the LAN host's known ports. 22 says an SSH banner, 80 and
+# 443 answer one HTTP response, the rest close at once.
+import selectors, socket, ssl, threading
+TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+TLS.load_cert_chain("/root/lan-tls.crt", "/root/lan-tls.key")
+PAGE = (b"HTTP/1.1 200 OK\r\nServer: lanhost\r\nContent-Length: 3\r\n"
+        b"Connection: close\r\n\r\nok\n")
+def serve(c, port):
+  try:
+    c.settimeout(3)
+    if port == 443:
+      c = TLS.wrap_socket(c, server_side=True)
+    if port in (80, 443):
+      c.recv(4096)
+      c.sendall(PAGE)
+    elif port == 22:
+      c.sendall(b"SSH-2.0-lanhost\r\n")
+  except (OSError, ssl.SSLError):
+    pass
+  finally:
+    c.close()
 sel = selectors.DefaultSelector()
 for port in (%s):
   s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -475,14 +519,33 @@ while True:
   for key, _ in sel.select():
     try:
       c, _ = key.fileobj.accept()
-      if key.data == 80:
-        c.sendall(b"HTTP/1.0 200 OK\r\nServer: lanhost\r\n\r\n")
-      elif key.data == 22:
-        c.sendall(b"SSH-2.0-lanhost\r\n")
-      c.close()
     except OSError:
-      pass
+      continue
+    threading.Thread(target=serve, args=(c, key.data), daemon=True).start()
 """ % ", ".join(str(p) for p in LAN_PORTS)
+
+# The LAN host's own name server, with records Diagnostics can ask for
+# and compare: the box's forwarder may be pointed at it. Nothing it is
+# asked leaves the box: it knows its records and nothing else.
+LAN_DNS_RECORDS = {
+    "www.lab.test": "10.9.0.80",
+    "mail.lab.test": "10.9.0.25",
+}
+LAN_DNS = r"""
+if ! { [ -f /run/lan-dns.pid ] && kill -0 $(cat /run/lan-dns.pid) 2>/dev/null; }
+then
+  ip netns exec lanhost dnsmasq --no-resolv --no-hosts --no-poll \
+    --port=53 --listen-address=10.9.0.2 --bind-interfaces \
+    --pid-file=/run/lan-dns.pid --user=root \
+    %s \
+    --mx-host=lab.test,mail.lab.test,10 \
+    --txt-record=lab.test,"v=spf1 -all" \
+    --srv-host=_sip._tcp.lab.test,www.lab.test,5060,10,60 \
+    --caa-record=lab.test,0,issue,letsencrypt.org \
+    --ptr-record=80.0.9.10.in-addr.arpa,www.lab.test \
+    --local=/lab.test/ --local=/0.9.10.in-addr.arpa/
+fi
+""" % " ".join(f"--host-record={n},{a}" for n, a in LAN_DNS_RECORDS.items())
 
 GEN_LOOP = r"""#!/bin/sh
 # The other machine on the uplink: pings, a page that is served, a port
@@ -554,16 +617,21 @@ if ! { [ -f /run/http8080.pid ] &&
   echo $! > /run/http8080.pid
 fi
 """)
+  sh(DEV, LAN_TLS)
   put(DEV, LAN_LISTEN, "/root/lan-listen.py", "755")
   sh(DEV, """
-# The LAN host answers on known ports, for a scan from Diagnostics.
-if ! { [ -f /run/lan-listen.pid ] &&
-       kill -0 $(cat /run/lan-listen.pid) 2>/dev/null; }; then
-  setsid nohup ip netns exec lanhost python3 /root/lan-listen.py \
-    >/dev/null 2>&1 &
-  echo $! > /run/lan-listen.pid
-fi
+# The LAN host answers on known ports, for a scan from Diagnostics, and
+# so does the remote network behind it.
+for ns in lanhost remote; do
+  if ! { [ -f /run/listen-$ns.pid ] &&
+         kill -0 $(cat /run/listen-$ns.pid) 2>/dev/null; }; then
+    setsid nohup ip netns exec $ns python3 /root/lan-listen.py \
+      >/dev/null 2>&1 &
+    echo $! > /run/listen-$ns.pid
+  fi
+done
 """)
+  sh(DEV, LAN_DNS)
   put(DEV, TRAFFIC, "/root/traffic.sh", "755")
   sh(DEV, """
 # By name, exactly: every earlier copy of the loop, and only that.
@@ -651,6 +719,8 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   run("cp", "-r", F_TREE / "adapters" / "ui" / "assets", stage / "brand")
   run("cp", build / "fwl-vocab.json", stage / "brand")
   run("cp", build / "einheit-f-ui", stage / "einheit-f-ui")
+  # The console's own tools, where the package puts them.
+  run("cp", build / "f-probe", stage / "f-probe")
   stop_by_pidfile(container, "console-ui")
   if FEATURES == "none":
     sh(container, "rm -f /etc/f/features.yaml")
@@ -663,6 +733,7 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   stop_by_pidfile(container, "console-lan")
   sh(container, "rm -rf /opt/console")
   run("docker", "cp", stage, f"{container}:/opt/console")
+  sh(container, "install -m 755 /opt/console/f-probe /usr/bin/f-probe")
   common = ("--socket ipc:///run/f/control.sock "
             "--confd-socket ipc:///run/f/confd.sock "
             "--system-config /etc/f/system.yaml "

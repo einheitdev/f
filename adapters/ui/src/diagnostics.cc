@@ -14,48 +14,7 @@
 #include "f/sysconfig/parse.h"
 
 namespace einheit::adapters::fw {
-namespace {
-
 using nlohmann::json;
-
-auto Word(const json& j, const char* key) -> std::string {
-  const auto it = j.find(key);
-  if (it == j.end()) return {};
-  if (it->is_string()) {
-    auto s = it->get<std::string>();
-    const auto a = s.find_first_not_of(" \t");
-    if (a == std::string::npos) return {};
-    return s.substr(a, s.find_last_not_of(" \t") - a + 1);
-  }
-  if (it->is_number_integer()) return std::to_string(it->get<long long>());
-  return {};
-}
-
-// A whole number from `low` to `most`, or `fallback` for an empty
-// field; why not otherwise.
-auto Capped(const std::string& text, const char* what, int low, int most,
-            int fallback) -> std::expected<int, std::string> {
-  if (text.empty()) return fallback;
-  if (text.size() > 3 ||
-      text.find_first_not_of("0123456789") != std::string::npos) {
-    return std::unexpected(
-        std::format("{}: '{}' is not a whole number", what, text));
-  }
-  const int v = std::stoi(text);
-  if (v < low || v > most) {
-    return std::unexpected(std::format("{}: {} is not from {} to {}", what,
-                                       v, low, most));
-  }
-  return v;
-}
-
-auto Joined(const std::vector<std::string>& words) -> std::string {
-  std::string out;
-  for (const auto& w : words) out += (out.empty() ? "" : " ") + w;
-  return out;
-}
-
-}  // namespace
 
 auto IsDiagAddress(const std::string& s) -> bool {
   unsigned char buf[sizeof(in6_addr)];
@@ -87,76 +46,6 @@ auto IsDiagHostName(std::string_view s) -> bool {
     prev = c;
   }
   return prev != '.' && prev != '-';
-}
-
-auto PlanDiagnostic(const json& form, const HasProgram& has)
-    -> std::expected<DiagnosticPlan, std::string> {
-  DiagnosticPlan plan;
-  plan.tool = Word(form, "tool");
-  if (plan.tool != "ping" && plan.tool != "traceroute" &&
-      plan.tool != "lookup") {
-    return std::unexpected(std::format(
-        "'{}' is not something this page runs: ping, traceroute or "
-        "lookup",
-        plan.tool));
-  }
-  const auto target = Word(form, "target");
-  if (target.empty()) {
-    return std::unexpected(
-        std::string("which target? An address or a host name"));
-  }
-  const bool address = IsDiagAddress(target);
-  if (!address && !IsDiagHostName(target)) {
-    return std::unexpected(std::format(
-        "'{}' is not a target: an IPv4 or IPv6 address, or a host name "
-        "of letters, digits, hyphens and dots",
-        target.size() > 80 ? target.substr(0, 80) + "..." : target));
-  }
-  const auto count = Capped(Word(form, "count"), "count", 1,
-                            kDiagMostCount, kDiagCount);
-  if (!count) return std::unexpected(count.error());
-  const auto wait = Capped(Word(form, "wait"), "wait", 1, kDiagMostWaitS,
-                           kDiagWaitS);
-  if (!wait) return std::unexpected(wait.error());
-
-  if (plan.tool == "ping") {
-    if (!has("ping")) {
-      return std::unexpected(std::string(
-          "ping is not installed on this box (the package iputils-ping "
-          "holds it)"));
-    }
-    // -n: no name is looked up for an answer. -w: the run ends by
-    // itself, whatever comes back.
-    plan.deadline_s = *count * *wait + 2;
-    plan.argv = {"ping", "-n", "-c", std::to_string(*count), "-W",
-                 std::to_string(*wait), "-w",
-                 std::to_string(*count * *wait + 1), "--", target};
-  } else if (plan.tool == "traceroute") {
-    if (has("traceroute")) {
-      plan.argv = {"traceroute", "-n", "-q", "1", "-w",
-                   std::to_string(*wait), "-m",
-                   std::to_string(kDiagMostHops), "--", target};
-    } else if (has("tracepath")) {
-      plan.argv = {"tracepath", "-n", "-m", std::to_string(kDiagMostHops),
-                   "--", target};
-    } else {
-      return std::unexpected(std::string(
-          "neither traceroute nor tracepath is installed on this box "
-          "(the packages traceroute and iputils-tracepath hold them)"));
-    }
-    plan.deadline_s = kDiagMostHops * *wait + 5;
-  } else {
-    if (!has("getent")) {
-      return std::unexpected(
-          std::string("getent is not installed on this box"));
-    }
-    // The box's own resolver, as its own programs use it. An address
-    // is looked up backwards.
-    plan.argv = {"getent", address ? "hosts" : "ahosts", "--", target};
-    plan.deadline_s = 15;
-  }
-  plan.words = Joined(plan.argv);
-  return plan;
 }
 
 auto DiagProgramDirs() -> const std::vector<std::string>& {

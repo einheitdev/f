@@ -1,0 +1,98 @@
+/* tools.css: Network, Diagnostics' live views (diagnostics.js), drawn
+ * from the console's own palette (assets/console/console.css), so both
+ * themes and both densities hold. Loaded on every page: the terminal
+ * drawer (part of the same family) is on every page too. */
+
+.t-tools { margin-left: auto; flex-wrap: wrap; }
+.t-tools button { display: inline-flex; align-items: center; gap: 5px; }
+.t-runbar { min-height: 0; }
+.t-runbar:has(#diag-stop[hidden]) #diag-state:empty { display: none; }
+.t-summary { margin-left: 6px; overflow: hidden; text-overflow: ellipsis;
+             white-space: nowrap; min-width: 0; }
+.t-words { margin-bottom: var(--c-gap); overflow-wrap: anywhere; }
+.t-view { display: flex; flex-direction: column; gap: var(--c-gap);
+          min-width: 0; }
+.t-raw { max-height: 60vh; overflow: auto; margin: 0; }
+.t-scroll { overflow-x: auto; min-width: 0; }
+.t-raw .c-line-err { color: var(--c-amber); }
+.t-raw .c-line-note { color: var(--c-muted); font-style: italic; }
+.t-missing { display: flex; align-items: center; gap: 6px;
+             color: var(--c-amber); }
+
+/* Ping: the figures, then the round trips. */
+.t-cells { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.t-chart { width: 100%; min-height: 140px; }
+.t-chart-svg { display: block; }
+.t-chart .t-grid { stroke: var(--c-grid, var(--c-border)); stroke-width: 1; }
+.t-chart .t-axis { fill: var(--c-muted); font-family: var(--c-mono);
+                   font-size: 10px; }
+.t-chart .t-line { fill: none; stroke: var(--c-blue); stroke-width: 1.5;
+                   stroke-linejoin: round; }
+.t-chart .t-dot { fill: var(--c-blue); }
+.t-chart .t-lost { stroke: var(--c-red); stroke-width: 2;
+                   stroke-dasharray: 3 3; }
+.t-errors { margin: 0; padding-left: 18px; color: var(--c-amber);
+            font-family: var(--c-mono); font-size: var(--c-fs-xs); }
+.t-errors:empty { display: none; }
+
+/* DNS: one card per server, side by side when compared. */
+.t-dns { display: grid; gap: var(--c-gap);
+         grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.t-dns-card .c-panel-head { gap: 8px; flex-wrap: wrap; }
+.t-dns-card .c-panel-body { display: flex; flex-direction: column;
+                            gap: var(--c-gap); overflow-x: auto; }
+.t-dns-card[data-same="false"] { border-color: var(--c-pending-border); }
+.t-same { margin-left: auto; }
+.t-flags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.t-records:empty { display: none; }
+.t-records .c-table { min-width: 0; }
+.t-data { overflow-wrap: anywhere; white-space: normal; }
+
+/* Scan: the progress, then the hosts. */
+.t-progress { margin-bottom: var(--c-gap); }
+.t-progress { border: 1px solid var(--c-border); border-radius: var(--c-r); }
+.t-progress .c-bar-fill { display: block; width: 0; background: var(--c-blue);
+                          transition: width 0.4s ease; }
+.t-hops, .t-hosts, .t-runs { table-layout: auto; }
+.t-hops td, .t-runs td:first-child { white-space: nowrap; }
+.t-hops { min-width: 760px; }
+.t-hosts { min-width: 560px; }
+.t-runs { min-width: 640px; }
+.t-hosts td, .t-hops td, .t-runs td { white-space: normal; height: auto;
+                                      padding-top: 6px; padding-bottom: 6px; }
+.t-ports { display: flex; flex-wrap: wrap; gap: 4px; }
+.t-port[data-state="filtered"] { opacity: 0.7; border-style: dashed; }
+
+/* HTTP: the answer, a waterfall, the chain. */
+.t-http { display: flex; flex-direction: column; gap: var(--c-gap); }
+.t-http-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.t-wf { display: grid; gap: 4px; }
+.t-wf-row { display: grid; grid-template-columns: 70px 1fr 80px;
+            gap: 8px; align-items: center; font-size: var(--c-fs-xs); }
+.t-wf-label { color: var(--c-muted); }
+.t-wf-track { position: relative; height: 10px;
+              background: var(--c-panel2); border-radius: 3px;
+              overflow: hidden; }
+.t-wf-seg { display: block; height: 100%; background: var(--c-blue);
+            border-radius: 3px; }
+.t-wf-row[data-part="tls"] .t-wf-seg { background: var(--c-violet); }
+.t-wf-row[data-part="wait"] .t-wf-seg { background: var(--c-amber); }
+.t-wf-row[data-part="transfer"] .t-wf-seg { background: var(--c-green); }
+.t-wf-total .t-wf-track { background: transparent; }
+.t-wf-ms { text-align: right; font-family: var(--c-mono); }
+.t-cert { display: grid; grid-template-columns: max-content minmax(0, 1fr);
+          gap: 4px 12px; padding: var(--c-pad-y) var(--c-pad);
+          border: 1px solid var(--c-border); border-radius: var(--c-r);
+          font-size: var(--c-fs-sm); }
+.t-cert .c-mono { overflow-wrap: anywhere; }
+
+/* A phone: the figures two abreast, tables scroll. */
+@media (max-width: 640px) {
+  .t-cells { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .t-dns { grid-template-columns: 1fr; }
+  .t-tools { margin-left: 0; width: 100%; }
+  .t-wf-row { grid-template-columns: 60px 1fr 64px; }
+}
+
+/* A row's Diagnostics actions stay whole. */
+#diag-neighbours td.c-act { white-space: nowrap; overflow: visible; }

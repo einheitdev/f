@@ -77,8 +77,13 @@ python3-yaml, clang, llvm, libbpf-dev, systemd")
 # verify` says so. An editor because `edit` has nothing to run without one.
 # ieee-data for the maker of a network card on Traffic, Leases, read from
 # disk (the console fetches nothing); without it the column is empty.
+# The programs Network, Diagnostics runs (adapters/fw/tool_plans.h): a
+# box without one says which package holds it and offers the rest.
+# Not mtr-tiny: its prober needs a capability the console's unit may
+# not use, so f ships f-probe instead.
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "dnsmasq, chrony, nano | editor, ieee-data")
+  "dnsmasq, chrony, nano | editor, ieee-data, \
+iputils-ping, iputils-tracepath, bind9-dnsutils, nmap, curl")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst
