@@ -248,6 +248,7 @@ target_link_libraries(libf-sysconfig PUBLIC
 # ============================================================================
 add_library(libf-policy STATIC
   src/policy/edit.cc
+  src/policy/files.cc
 )
 
 target_include_directories(libf-policy PUBLIC
@@ -376,6 +377,7 @@ target_include_directories(libf-policy-confirm PUBLIC
 
 target_link_libraries(libf-policy-confirm PUBLIC
   libf-sysconfig
+  libf-policy
   nlohmann_json::nlohmann_json
 )
 

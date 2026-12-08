@@ -60,6 +60,44 @@ auto FingerprintFile(std::string_view path) -> int64_t {
   return combined ? combined : 1;
 }
 
+/// A directory's mtime and inode: it changes when an entry is added,
+/// removed or renamed.
+auto FingerprintDir(const std::string& path) -> int64_t {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return (static_cast<int64_t>(st.st_mtim.tv_sec) * 1'000'000'000 +
+          static_cast<int64_t>(st.st_mtim.tv_nsec)) ^
+         (static_cast<int64_t>(st.st_ino) << 3);
+}
+
+/// A fingerprint of the policy source: the file's, or for a policy
+/// directory every `.fw` file in it by name, and the directories
+/// themselves, so a zone file added or removed is a change too.
+/// Returns 0 when there is nothing to read.
+auto FingerprintSource(std::string_view path) -> int64_t {
+  std::error_code ec;
+  const std::filesystem::path root{std::string(path)};
+  if (!std::filesystem::is_directory(root, ec)) {
+    return FingerprintFile(path);
+  }
+  int64_t fp = 0;
+  std::size_t seen = 0;
+  for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator();
+       it.increment(ec)) {
+    const auto& p = it->path();
+    if (!it->is_directory(ec) && p.extension() != ".fw") continue;
+    const auto name = p.lexically_relative(root).generic_string();
+    const auto one = it->is_directory(ec) ? FingerprintDir(p.string())
+                                          : FingerprintFile(p.string());
+    fp ^= one * 31 + static_cast<int64_t>(std::hash<std::string>{}(name));
+    ++seen;
+  }
+  if (seen == 0) return 0;
+  fp ^= FingerprintDir(root.string());
+  return fp ? fp : 1;
+}
+
 }  // namespace
 
 auto WatcherInit(Watcher& w,
@@ -82,7 +120,7 @@ auto WatcherInit(Watcher& w,
 
   // Pre-record the current fingerprint so the first tick doesn't
   // fire a spurious reload against unchanged content.
-  w.last_fingerprint = FingerprintFile(w.source_path);
+  w.last_fingerprint = FingerprintSource(w.source_path);
   if (w.last_fingerprint == 0) {
     return MakeError(
         WatcherError::kSourceNotFound,
@@ -102,7 +140,7 @@ auto WatcherInit(Watcher& w,
 }
 
 auto WatcherCheckOnce(Watcher& w) -> bool {
-  int64_t now = FingerprintFile(w.source_path);
+  int64_t now = FingerprintSource(w.source_path);
   if (now == 0) {
     // File may have been removed; wait for it to come back.
     return false;
@@ -120,7 +158,7 @@ auto WatcherRebaseline(Watcher& w) -> void {
   if (w.source_path.empty()) return;
   const bool running = w.running.load();
   if (running) WatcherStop(w);
-  w.last_fingerprint = FingerprintFile(w.source_path);
+  w.last_fingerprint = FingerprintSource(w.source_path);
   w.reload_requested.store(false, std::memory_order_release);
   if (running) WatcherStart(w);
 }

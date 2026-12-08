@@ -50,8 +50,14 @@ struct Backup {
   std::string taken_at;
   /// The system configuration document, verbatim.
   std::string system_yaml;
-  /// The policy source, verbatim. Empty when the box has none.
+  /// The policy source, verbatim. Empty when the box has none. A
+  /// policy directory's files assembled, as the compiler reads them.
   std::string rules_fw;
+  /// A policy directory's files (`main.fw`, `zones/<zone>.fw`) in their
+  /// order, so it comes back as files; empty for a one-file policy.
+  /// `rules_fw` is their text either way, for a reader that knows no
+  /// directories.
+  std::vector<std::pair<std::string, std::string>> policy_files;
   /// The daemon configuration, verbatim. Empty when there is none.
   std::string fd_yaml;
   /// sha256 over the three documents, so a truncated or edited

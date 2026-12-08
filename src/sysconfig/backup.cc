@@ -44,8 +44,14 @@ auto Normalise(const std::string& text) -> std::string {
 /// make the digest an obstacle rather than a check. What must not
 /// change unnoticed is what gets written to the box.
 auto DigestBody(const Backup& b) -> std::string {
-  return Normalise(b.system_yaml) + "\x1e" + Normalise(b.rules_fw) +
-         "\x1e" + Normalise(b.fd_yaml);
+  std::string body = Normalise(b.system_yaml) + "\x1e" +
+                     Normalise(b.rules_fw) + "\x1e" + Normalise(b.fd_yaml);
+  // A policy directory's files, when there are any: a backup without
+  // them has the digest it always had.
+  for (const auto& [name, text] : b.policy_files) {
+    body += "\x1e" + name + "\x1f" + Normalise(text);
+  }
+  return body;
 }
 
 /// Emit `text` as a YAML block scalar under `key`.
@@ -110,6 +116,21 @@ auto RenderBackup(const Backup& b) -> std::string {
   EmitBlock(o, "rules_fw", b.rules_fw);
   o << "\n";
   EmitBlock(o, "fd_yaml", b.fd_yaml);
+  if (!b.policy_files.empty()) {
+    // The same policy as rules_fw, as the files of its directory.
+    o << "\n";
+    o << "policy_files:\n";
+    for (const auto& [name, text] : b.policy_files) {
+      o << "  - name: " << name << "\n";
+      std::ostringstream one;
+      EmitBlock(one, "text", text);
+      std::istringstream in(one.str());
+      std::string line;
+      while (std::getline(in, line)) {
+        o << (line.empty() ? "" : "    ") << line << "\n";
+      }
+    }
+  }
   return o.str();
 }
 
@@ -137,6 +158,12 @@ auto ParseBackup(const std::string& text)
     b.system_yaml = doc["system_yaml"].as<std::string>("");
     b.rules_fw = doc["rules_fw"].as<std::string>("");
     b.fd_yaml = doc["fd_yaml"].as<std::string>("");
+    if (const auto files = doc["policy_files"]; files && files.IsSequence()) {
+      for (const auto& f : files) {
+        b.policy_files.emplace_back(f["name"].as<std::string>(""),
+                                    f["text"].as<std::string>(""));
+      }
+    }
   } catch (const YAML::Exception& ex) {
     return std::unexpected(
         std::format("backup is malformed: {}", ex.what()));
@@ -164,6 +191,7 @@ auto ParseBackup(const std::string& text)
   b.system_yaml = Normalise(b.system_yaml);
   b.rules_fw = Normalise(b.rules_fw);
   b.fd_yaml = Normalise(b.fd_yaml);
+  for (auto& [name, text] : b.policy_files) text = Normalise(text);
   const auto actual = Sha256Hex(DigestBody(b));
   if (actual != b.digest) {
     return std::unexpected(std::format(

@@ -1013,23 +1013,33 @@ def interpret(source: Path, pkt_file: Path) -> None:
   except ValueError as exc:
     click.echo(f"error: {pkt_file}: {exc}", err=True)
     sys.exit(1)
-  click.echo(f"{result.action.value} ({decided_label(block, result)})")
+  click.echo(f"{result.action.value} "
+             f"({decided_label(block, result, assembled)})")
 
 
-def decided_label(program: ast.Program, result) -> str:
+def decided_label(program: ast.Program, result, assembled=None) -> str:
   """What decided an interpreter verdict, in the words of the source:
-  the rule (its index in its block and its line) or the default."""
+  the rule (its index in its block and its line) or the default. In a
+  policy directory the line is its file's: `at line 2 of
+  zones/wan.fw`."""
   zp = program.programs[0] if program.programs else None
   where = f"zone {zp.zone_name}, " if zp and zp.zone_name else ""
+
+  def at(line: int) -> str:
+    if assembled is None:
+      return f"at line {line}"
+    name, in_file = assembled.locate(line)
+    return f"at line {in_file} of {name}"
+
   if result.decided_by == "rule" and result.rule is not None:
     rules = zp.rules if zp else program.rules
     rule = rules[result.rule]
-    return (f"{where}rule {result.rule} at line {rule.span.line}: "
+    return (f"{where}rule {result.rule} {at(rule.span.line)}: "
             f"{rule.action.value}")
   if result.decided_by == "default":
     default = zp.default if zp else program.default
-    return (f"{where}default {default.action.value} at line "
-            f"{default.span.line}")
+    return (f"{where}default {default.action.value} "
+            f"{at(default.span.line)}")
   if result.decided_by == "fallthrough":
     return f"{where}no rule matched and there is no default"
   if result.decided_by == "prelude":
