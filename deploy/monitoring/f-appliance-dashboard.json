@@ -1214,6 +1214,192 @@
           "mode": "multi"
         }
       }
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "Newest backup",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 49
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "time() - f_backup_last_timestamp_seconds{instance=~\"$instance\"}",
+          "legendFormat": "age"
+        }
+      ],
+      "description": "How long ago the newest backup was taken (f_backup_last_timestamp_seconds). FBoxBackupStale fires past eight days."
+    },
+    {
+      "id": 26,
+      "type": "stat",
+      "title": "Backups",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 49
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "f_backups{instance=~\"$instance\"}",
+          "legendFormat": "kept"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "f_backup_bytes{instance=~\"$instance\"}",
+          "legendFormat": "bytes"
+        }
+      ],
+      "description": "Backups the box keeps in /var/lib/f/backups and the bytes they take."
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Backup runs",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 49
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bool_yes_no"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "f_backup_last_run_ok{instance=~\"$instance\"}",
+          "legendFormat": "{{trigger}}"
+        }
+      ],
+      "description": "Whether the last scheduled and after-a-change backup run succeeded, by trigger. FBoxBackupFailed fires on a no."
+    },
+    {
+      "id": 28,
+      "type": "stat",
+      "title": "History",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 49
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "f_history_commits{instance=~\"$instance\"}",
+          "legendFormat": "commits"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "f_history_last_push_ok{instance=~\"$instance\"}",
+          "legendFormat": "last push ok"
+        }
+      ],
+      "description": "Commits in the configuration's git history, and whether the last push to its remote worked (absent before the first). FBoxHistoryPushFailing fires on a failing push."
     }
   ]
 }

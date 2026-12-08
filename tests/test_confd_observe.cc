@@ -147,5 +147,38 @@ TEST(MetricsPassword, APasswordOrAStrangeUserIsRefused) {
   EXPECT_FALSE(wrote);
 }
 
+TEST(ObserveFacts, BackupsAreCountedAndTheirRunsJudged) {
+  const auto status = nlohmann::json::parse(R"({
+    "ok": true, "feature": true, "on_calendar": "daily", "total_bytes": 300,
+    "backups": [{"at_s": 100, "trigger": "manual"},
+                {"at_s": 200, "trigger": "schedule"}]})");
+  const auto f = BackupFacts(
+      status, {{"schedule", "success"}, {"change", "exit-code"},
+               {"never", ""}});
+  EXPECT_EQ(f["count"], 2);
+  EXPECT_EQ(f["bytes"], 300);
+  EXPECT_EQ(f["last_s"], 200);
+  EXPECT_EQ(f["last_trigger"], "schedule");
+  EXPECT_EQ(f["runs_ok"]["schedule"], true);
+  EXPECT_EQ(f["runs_ok"]["change"], false);
+  EXPECT_FALSE(f["runs_ok"].contains("never"));
+  EXPECT_TRUE(BackupFacts(nullptr, {}).is_null());
+  EXPECT_TRUE(BackupFacts({{"ok", false}}, {}).is_null());
+}
+
+TEST(ObserveFacts, HistorySaysItsPushOnlyOnceThereIsOne) {
+  auto f = HistoryFacts(nlohmann::json::parse(R"({
+    "ok": true, "commits": 7, "remote": "git@x:y", "behind": true,
+    "push": {"ok": false, "at_s": 50, "pushed_s": 40}})"));
+  EXPECT_EQ(f["commits"], 7);
+  EXPECT_EQ(f["remote"], true);
+  EXPECT_EQ(f["behind"], true);
+  EXPECT_EQ(f["push_s"], 40);
+  EXPECT_EQ(f["push_ok"], false);
+  f = HistoryFacts({{"ok", true}, {"commits", 1}, {"remote", ""}});
+  EXPECT_TRUE(f["push_ok"].is_null());
+  EXPECT_EQ(f["remote"], false);
+}
+
 }  // namespace
 }  // namespace f::confd

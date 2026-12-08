@@ -520,6 +520,30 @@ auto main(int argc, char** argv) -> int {
                 {"history_mb", limits.history_mb},
                 {"snapshots", limits.snapshots}}}};
     };
+    auto status_of = [](const std::string& tool) -> nlohmann::json {
+      const auto [rc, out] = f::confd::RealUpdateRunner(
+          std::chrono::seconds(20))({tool, "--json", "status"});
+      auto j = nlohmann::json::parse(out, nullptr, false);
+      return rc == 0 && j.is_object() ? j : nlohmann::json(nullptr);
+    };
+    src.backups = [backup_tool, status_of]() -> nlohmann::json {
+      nlohmann::json results = nlohmann::json::object();
+      for (const char* trigger : {"schedule", "change"}) {
+        const auto [rc, out] = f::confd::RealUpdateRunner(
+            std::chrono::seconds(10))(
+            {"/usr/bin/systemctl", "show", "-p", "Result", "--value",
+             std::string("f-backup@") + trigger + ".service"});
+        auto word = out;
+        while (!word.empty() && (word.back() == '\n' || word.back() == ' ')) {
+          word.pop_back();
+        }
+        if (rc == 0) results[trigger] = word;
+      }
+      return f::confd::BackupFacts(status_of(backup_tool), results);
+    };
+    src.history = [history_tool, status_of]() -> nlohmann::json {
+      return f::confd::HistoryFacts(status_of(history_tool));
+    };
     rt_opts.verbs[f::confd::kObserveVerb] =
         f::confd::ObserveVerb(std::move(src));
   }

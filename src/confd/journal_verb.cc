@@ -3,6 +3,8 @@
 
 #include "f/confd/journal_verb.h"
 
+#include <fnmatch.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -43,8 +45,10 @@ auto IsCursor(std::string_view c) -> bool {
 }
 
 auto WordOf(std::string_view unit) -> std::string {
+  const std::string name(unit);
   for (const auto& u : JournalUnits()) {
-    if (unit == u.unit) return u.word;
+    // f-backup@schedule.service is f-backup*.service's.
+    if (::fnmatch(u.unit, name.c_str(), 0) == 0) return u.word;
   }
   return std::string(unit);
 }

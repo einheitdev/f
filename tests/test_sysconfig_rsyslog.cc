@@ -155,6 +155,12 @@ TEST(RsyslogPlanTest, StreamsAreSelectedByIdentifier) {
   EXPECT_EQ(f.find("f-leases"), std::string::npos);
   t.streams = {"system"};
   EXPECT_NE(LogFilter(t).find("\"fd\""), std::string::npos);
+  EXPECT_NE(LogFilter(t).find("\"f-backup\""), std::string::npos);
+  EXPECT_NE(LogFilter(t).find("\"f-ssh-sync\""), std::string::npos);
+  t.streams = {"updates"};
+  EXPECT_NE(LogFilter(t).find("\"f-backup\""), std::string::npos);
+  t.streams = {"changes"};
+  EXPECT_NE(LogFilter(t).find("\"f-history\""), std::string::npos);
   t.streams = {"audit"};
   EXPECT_NE(LogFilter(t).find("audit user="), std::string::npos);
   t.streams = {"drops", "all"};

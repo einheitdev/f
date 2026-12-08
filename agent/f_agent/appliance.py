@@ -161,6 +161,25 @@ OWN = {
   "f_update_phase": (GAUGE, "Always 1; the label says what f-update is "
                      "doing: idle, checking, downloading, applying, "
                      "confirming, ..."),
+  "f_backups": (GAUGE, "Backups the box keeps of its configuration "
+                "(/var/lib/f/backups)."),
+  "f_backup_bytes": (GAUGE, "Bytes the box's backups take."),
+  "f_backup_last_timestamp_seconds": (GAUGE, "Unix time of the newest "
+                                      "backup; 0 for none."),
+  "f_backup_last_run_ok": (GAUGE, "1 when the last scheduled or "
+                           "after-a-change backup run succeeded (systemd's "
+                           "Result of f-backup@<trigger>), else 0, by "
+                           "trigger."),
+  "f_history_commits": (GAUGE, "Commits in the configuration's git "
+                        "history."),
+  "f_history_behind": (GAUGE, "1 while a remote is set and the newest "
+                       "commit is not pushed to it, else 0."),
+  "f_history_last_push_timestamp_seconds": (GAUGE, "Unix time of the last "
+                                            "push that reached the "
+                                            "remote; 0 for none."),
+  "f_history_last_push_ok": (GAUGE, "1 when the last push to the remote "
+                             "worked, 0 when it did not; absent before "
+                             "the first."),
   "f_log_disk_bytes": (GAUGE, "Bytes the box's logs and records take, by "
                        "category: journal, history, changes, leases, "
                        "updates, snapshots, syslog, f-logs."),
@@ -380,6 +399,32 @@ def confd_samples(observed, now):
   if isinstance(up, dict):
     out += update_samples(up)
   out += disk_samples(observed.get("disk"))
+  out += backup_samples(observed.get("backups"))
+  out += history_samples(observed.get("history"))
+  return out
+
+def backup_samples(b):
+  """The f_backup* families from f-confd's `backups`."""
+  if not isinstance(b, dict):
+    return []
+  out = [Sample("f_backups", expo.num(b.get("count"))),
+         Sample("f_backup_bytes", expo.num(b.get("bytes"))),
+         Sample("f_backup_last_timestamp_seconds", expo.num(b.get("last_s")))]
+  for trigger, ok in sorted((b.get("runs_ok") or {}).items()):
+    out.append(Sample("f_backup_last_run_ok", 1 if ok else 0,
+                      trigger=trigger))
+  return out
+
+def history_samples(h):
+  """The f_history_* families from f-confd's `history`."""
+  if not isinstance(h, dict):
+    return []
+  out = [Sample("f_history_commits", expo.num(h.get("commits"))),
+         Sample("f_history_behind", 1 if h.get("behind") else 0),
+         Sample("f_history_last_push_timestamp_seconds",
+                expo.num(h.get("push_s")))]
+  if h.get("push_ok") is not None:
+    out.append(Sample("f_history_last_push_ok", 1 if h["push_ok"] else 0))
   return out
 
 def disk_samples(disk):

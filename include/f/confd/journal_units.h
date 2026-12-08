@@ -12,8 +12,8 @@ namespace f::confd {
 /// also held to a mebibyte (f-confd's runner's cap), whichever is less.
 inline constexpr int kJournalMost = 5000;
 
-/// One unit a client may ask for: the word it uses, the unit, and how a
-/// page names it.
+/// One unit a client may ask for: the word it uses, the unit (a pattern
+/// journalctl matches for a templated one), and how a page names it.
 struct JournalUnit {
   const char* word;
   const char* unit;
@@ -21,7 +21,8 @@ struct JournalUnit {
 };
 
 /// The allow-list: f's daemons, the services f runs for the box, the
-/// console, the metrics endpoint, sshd and rsyslog.
+/// console, the metrics endpoint, backups, the configuration's history,
+/// the SSH account sync, the console's terminal, sshd and rsyslog.
 inline auto JournalUnits() -> const std::vector<JournalUnit>& {
   static const std::vector<JournalUnit> kUnits = {
       {"fd", "fd.service", "fd"},
@@ -32,6 +33,10 @@ inline auto JournalUnits() -> const std::vector<JournalUnit>& {
       {"console", "einheit-f-ui.service", "console"},
       {"f-metrics", "f-metrics.service", "f-metrics"},
       {"firstboot", "f-firstboot.service", "firstboot"},
+      {"f-backup", "f-backup*.service", "f-backup"},
+      {"f-history", "f-history*.service", "f-history"},
+      {"f-ssh-sync", "f-ssh-sync.service", "f-ssh-sync"},
+      {"f-terminal", "f-terminal@*.service", "f-terminal"},
       {"sshd", "ssh.service", "sshd"},
       {"rsyslog", "rsyslog.service", "rsyslog"},
   };

@@ -525,7 +525,18 @@ The names it shares with f-agent mean what the tables above say: `f_fd_up`, `f_f
 | `f_process_start_time_seconds` | gauge | `process` | when each started; a change is a restart |
 | `f_metrics_scrape_errors_total` | counter | `what` (`fd`, `confd`, `interfaces`, `dns`, `ntp`, `leases`) | scrapes that could not read a part |
 
-Backups and their push to a remote have no metrics yet: they are other work, and get them with it.
+Backups and the configuration's history (*since 0.17*, from f-backup's and f-history's own status, asked through f-confd at most once a minute):
+
+| metric | type | labels | meaning |
+|---|---|---|---|
+| `f_backups` | gauge | | backups the box keeps (`/var/lib/f/backups`) |
+| `f_backup_bytes` | gauge | | what they take |
+| `f_backup_last_timestamp_seconds` | gauge | | when the newest was taken; 0 for none |
+| `f_backup_last_run_ok` | gauge | `trigger` (`schedule`, `change`) | 1 when that trigger's last run of `f-backup@` succeeded, by systemd's Result |
+| `f_history_commits` | gauge | | commits in the configuration's git history |
+| `f_history_behind` | gauge | | 1 while a remote is set and the newest commit is not pushed |
+| `f_history_last_push_timestamp_seconds` | gauge | | when a push last reached the remote; 0 for none |
+| `f_history_last_push_ok` | gauge | | whether the last push worked; absent before the first |
 
 ### Log shipping
 
@@ -544,12 +555,12 @@ einheit-f set log remote logs.example.net port 6514 protocol tls \
 
 | stream | what | by identifier |
 |---|---|---|
-| `system` | the journal of f's own services: fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, f-events, firstboot, sshd, rsyslog | their `SyslogIdentifier` |
+| `system` | the journal of f's own services: fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, f-events, firstboot, f-backup, f-history, f-ssh-sync, f-terminal, sshd, rsyslog | their `SyslogIdentifier` |
 | `drops` | each drop event the policy records (`drop_events = on`), one line: zone, port, protocol, addresses and ports, TCP flags, the rule and its line | `f-drops`, written by f-events |
 | `flows` | each flow record fd keeps (where the policy records flows) | `f-flows`, by f-events |
 | `leases` | each lease taken, renewed, released or run out | `f-leases`, by f-events |
-| `changes` | each change made in the console (`ui change: ...`) | the console's |
-| `updates` | the box's update (and backup) runs | `f-update`, `f-backup` |
+| `changes` | each change made in the console (`ui change: ...`), and each confirmed change as the configuration's history commits it | the console's, `f-history` |
+| `updates` | the box's update runs and its backups | `f-update`, `f-backup` |
 | `audit` | who did what: every command f-confd ran for a client (`audit user=...`) and every change in the console | f-confd's, the console's |
 
 Drops, flows and leases are records, not log lines: `f-events` (`f-events.service`, started only when a collector asks for one of them) asks fd for them once a second and writes each as one syslog line.
@@ -570,7 +581,7 @@ Drops, flows and leases are records, not log lines: `f-events` (`f-events.servic
 | lease events (`/var/lib/f/ui/leases/events.jsonl`) | the console | its own: 30 days and 20,000 events, the file rewritten past a tenth more | |
 | f-update's state and history (`/var/lib/f/update`) | f-update | its own: 200 entries | |
 | configuration snapshots (`/var/lib/f/confd/snapshots`) | f-confd | removed after every apply and at f-confd's start when neither the commit history nor an open confirm window names them, beyond the newest | 100 kept |
-| rsyslog's local files (`/var/log/syslog`, ...) | rsyslog | not written while a collector is configured (the drop-in stops every line after forwarding); otherwise rsyslog's own logrotate rules | |
+| rsyslog's local files (`/var/log/syslog`, ...) | rsyslog | not written while a collector is configured: the drop-in ends with `stop` after forwarding, so the box does not keep every line twice; the journal still holds all of it locally, under its caps; otherwise rsyslog's own logrotate rules | |
 | `/var/log/f` | fd's to write; on a box only what is run by hand writes there | logrotate, `/etc/logrotate.d/f`: 10 MiB, 5 kept, 90 days, gzip, copytruncate | |
 
 Drop events and flow records stay in fd's memory; the drops stream puts them in the journal, rate-limited. The image's disk is 6 GiB, so the defaults hold the logs to about 300 MiB.
@@ -640,6 +651,18 @@ A change waits to be confirmed and reverts in under two minutes (`plane` says wh
 #### FBoxLogsNearLimit
 
 A category of the box's logs has been past nine tenths of its limit for half an hour, or the disk has less free than the journal leaves (`f_log_disk_bytes`, Settings › Monitoring, `show status`). The oldest lines go first, so nothing stops; what is lost is history. Raise the limit (`set log retention`) or copy the logs off the box (Log shipping) and keep less on it.
+
+#### FBoxBackupFailed
+
+The last run of `f-backup@schedule` or `f-backup@change` (`trigger`) failed: the box has no backup of a change it was meant to keep. Look: Settings › Backup, `journalctl -u 'f-backup@*'` (or the Logs page, unit f-backup); a full disk is the usual cause.
+
+#### FBoxBackupStale
+
+The newest backup is more than eight days old although the box keeps backups: the schedule is off, or every run since has been skipped or failed. Look: Settings › Backup for the schedule, `einheit-f show backups`.
+
+#### FBoxHistoryPushFailing
+
+The configuration's history has not reached its remote for an hour (`f_history_last_push_ok` 0): the remote refuses the box's key, or cannot be reached. Look: Settings › History for the error and the box's public key; `journalctl -u f-history-push`.
 
 #### FBoxUpdateAvailable
 

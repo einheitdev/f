@@ -121,6 +121,27 @@ TEST(JournalOutput, EntriesWithTheirUnitWordAndTheLastCursor) {
   EXPECT_EQ(j["cursor"], "s=1;i=2");
 }
 
+TEST(JournalOutput, ATemplatedUnitIsItsTemplatesWord) {
+  const std::string out =
+      R"({"__CURSOR":"c1","__REALTIME_TIMESTAMP":"1",)"
+      R"("_SYSTEMD_UNIT":"f-backup@schedule.service",)"
+      R"("PRIORITY":"6","MESSAGE":"took one"})"
+      "\n"
+      R"({"__CURSOR":"c2","__REALTIME_TIMESTAMP":"1",)"
+      R"("_SYSTEMD_UNIT":"f-history-push.service",)"
+      R"("PRIORITY":"6","MESSAGE":"pushed"})"
+      "\n"
+      R"({"__CURSOR":"c3","__REALTIME_TIMESTAMP":"1",)"
+      R"("_SYSTEMD_UNIT":"f-terminal@3.service",)"
+      R"("PRIORITY":"6","MESSAGE":"opened"})"
+      "\n";
+  const auto j = ParseJournalOutput(out);
+  ASSERT_EQ(j["entries"].size(), 3U);
+  EXPECT_EQ(j["entries"][0]["unit"], "f-backup");
+  EXPECT_EQ(j["entries"][1]["unit"], "f-history");
+  EXPECT_EQ(j["entries"][2]["unit"], "f-terminal");
+}
+
 TEST(JournalOutput, ALongMessageIsCut) {
   const std::string out =
       R"({"__CURSOR":"c","__REALTIME_TIMESTAMP":"1","MESSAGE":")" +

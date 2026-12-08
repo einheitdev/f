@@ -197,6 +197,28 @@ def test_disk_families():
   assert value(p, "f_log_disk_limit_bytes", category="journal") == 200
   assert value(p, "f_log_disk_limit_bytes", category="leases") is None
 
+def test_backup_and_history_families():
+  observed = dict(OBSERVED)
+  observed["backups"] = {"count": 3, "bytes": 9000, "last_s": 500,
+                         "runs_ok": {"schedule": True, "change": False}}
+  observed["history"] = {"commits": 12, "behind": True, "push_s": 400,
+                         "push_ok": False}
+  p = parse(expo.render(appliance.confd_samples(observed, 0),
+                        appliance.APPLIANCE_CATALOGUE))
+  assert value(p, "f_backups") == 3
+  assert value(p, "f_backup_bytes") == 9000
+  assert value(p, "f_backup_last_timestamp_seconds") == 500
+  assert value(p, "f_backup_last_run_ok", trigger="schedule") == 1
+  assert value(p, "f_backup_last_run_ok", trigger="change") == 0
+  assert value(p, "f_history_commits") == 12
+  assert value(p, "f_history_behind") == 1
+  assert value(p, "f_history_last_push_ok") == 0
+  # Before the first push there is no result to say.
+  observed["history"] = {"commits": 1, "push_ok": None}
+  p = parse(expo.render(appliance.confd_samples(observed, 0),
+                        appliance.APPLIANCE_CATALOGUE))
+  assert value(p, "f_history_last_push_ok") is None
+
 def test_no_window_is_zero_and_no_remaining():
   p = parse(expo.render(appliance.confd_samples({"confirm": {"open": False}},
                                                 0),

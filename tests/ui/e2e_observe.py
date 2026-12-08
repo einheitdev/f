@@ -238,7 +238,7 @@ def history(c, args, url, password, _viewer):
 FAKE_JOURNALCTL = pathlib.Path(__file__).resolve().parent / "devbox" / \
     "journalctl"
 
-def logs(c, args, url, password, _viewer):
+def logs(c, args, url, password, viewer_password):
   """Settings, Logs: filters, a line arriving live, an export. The dev
   box has no journald: a stand-in journalctl reads its daemons' log
   files for the time of the check (the KVM walk reads the real one)."""
@@ -326,6 +326,30 @@ def logs(c, args, url, password, _viewer):
     box(args.box, "[ -e /usr/bin/journalctl.real ] && "
                   "mv /usr/bin/journalctl.real /usr/bin/journalctl || true",
         check=False)
+  if not args.viewer_user:
+    return
+  # Logs carry addresses and user names: a viewer is not offered the
+  # page and the box refuses it.
+  b = e2e.Browser(args.chromium)
+  try:
+    b.size(*e2e.DESKTOP)
+    e2e._login_as(b, url, args.viewer_user,  # pylint: disable=W0212
+                  viewer_password)
+    b.goto(url + "/settings/monitoring")
+    c.that(not b.js("!!document.querySelector('a.c-rail-sub[href=\"/"
+                    "settings/logs\"]')"), "a viewer has no Logs")
+    c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/"
+                "settings/monitoring\"]')"), "but has Monitoring")
+    codes = [b.js(f"fetch({u!r}).then(r => r.status)")
+             for u in ("/settings/logs", "/settings/logs/rows",
+                       "/settings/logs/export")]
+    c.that(all(x in (401, 403) for x in codes),
+           f"and the box refuses a viewer the logs ({codes})")
+    b.pump(0.5)
+    b.errors[:] = [e for e in b.errors if "/settings/logs" not in e]
+    c.no_errors(b, "monitoring as a viewer, without logs")
+  finally:
+    b.close()
 
 def a_ca(shots):
   """A self-signed CA's PEM, made for the check."""

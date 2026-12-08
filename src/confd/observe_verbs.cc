@@ -115,6 +115,8 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
     std::int64_t asked_s = -1;
     json update = nullptr;
     json disk = nullptr;
+    json backups = nullptr;
+    json history = nullptr;
   };
   auto cache = std::make_shared<Cache>();
   return [src = std::move(src), cache](const proto::Request& req) {
@@ -123,6 +125,8 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
     }
     json update;
     json disk;
+    json backups;
+    json history;
     {
       std::lock_guard<std::mutex> lk(cache->mu);
       const auto now = src.now ? src.now() : 0;
@@ -133,15 +137,66 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
         cache->update = src.update ? src.update() : json(nullptr);
         // Walking the journal's files is the other slow part.
         cache->disk = src.disk ? src.disk() : json(nullptr);
+        cache->backups = src.backups ? src.backups() : json(nullptr);
+        cache->history = src.history ? src.history() : json(nullptr);
         cache->asked_s = now;
       }
       update = cache->update;
       disk = cache->disk;
+      backups = cache->backups;
+      history = cache->history;
     }
     auto out = ObserveJson(src, update);
     out["disk"] = disk;
+    out["backups"] = backups;
+    out["history"] = history;
     return Reply(out.dump());
   };
+}
+
+auto BackupFacts(const json& status, const json& results) -> json {
+  if (!status.is_object() || !status.value("ok", false)) return nullptr;
+  const auto list = status.value("backups", json::array());
+  int64_t newest = 0;
+  std::string trigger;
+  for (const auto& b : list) {
+    const auto at = b.value("at_s", int64_t{0});
+    if (at > newest) {
+      newest = at;
+      trigger = b.value("trigger", "");
+    }
+  }
+  json out = {{"count", list.size()},
+              {"bytes", status.value("total_bytes", uint64_t{0})},
+              {"last_s", newest},
+              {"last_trigger", trigger},
+              {"schedule", status.value("on_calendar", "")},
+              {"feature", status.value("feature", false)}};
+  json runs = json::object();
+  if (results.is_object()) {
+    for (const auto& [t, r] : results.items()) {
+      // systemd's Result of the unit's last run: `success`, or how it
+      // failed; a unit that never ran says success too.
+      if (r.is_string() && !r.get<std::string>().empty()) {
+        runs[t] = r.get<std::string>() == "success";
+      }
+    }
+  }
+  out["runs_ok"] = runs;
+  return out;
+}
+
+auto HistoryFacts(const json& status) -> json {
+  if (!status.is_object() || !status.value("ok", false)) return nullptr;
+  const auto push = status.value("push", json::object());
+  return {{"commits", status.value("commits", 0)},
+          {"feature", status.value("feature", false)},
+          {"remote", !status.value("remote", std::string()).empty()},
+          {"behind", status.value("behind", false)},
+          {"push_s", push.value("pushed_s", int64_t{0})},
+          {"push_at_s", push.value("at_s", int64_t{0})},
+          {"push_ok", push.contains("ok") ? json(push.value("ok", false))
+                                          : json(nullptr)}};
 }
 
 auto IsPbkdf2Hash(const std::string& hash) -> bool {

@@ -22,7 +22,8 @@ constexpr const char* kSystemIdents =
     R"(["fd", "f-confd", "f-update", "f-dnsmasq", "dnsmasq", )"
     R"("dnsmasq-dhcp", "f-chrony", "chronyd", "einheit-f-ui", )"
     R"("f-metrics", "f-events", "f-firstboot", "f-datapath-tune", )"
-    R"("sshd", "rsyslogd"])";
+    R"("f-backup", "f-history", "f-ssh-sync", "f-terminal", "sshd", )"
+    R"("rsyslogd"])";
 
 auto StreamTest(const std::string& stream) -> std::string {
   if (stream == "system") return std::string("$programname == ") +
@@ -31,8 +32,10 @@ auto StreamTest(const std::string& stream) -> std::string {
   if (stream == "flows") return R"($programname == "f-flows")";
   if (stream == "leases") return R"($programname == "f-leases")";
   if (stream == "changes") {
-    return R"(($programname == "einheit-f-ui" and )"
-           R"($msg contains "change:"))";
+    // The console's own changes, and every confirmed change as
+    // f-history commits it.
+    return R"((($programname == "einheit-f-ui" and )"
+           R"($msg contains "change:") or $programname == "f-history"))";
   }
   if (stream == "updates") {
     return R"(($programname == "f-update" or $programname == "f-backup"))";

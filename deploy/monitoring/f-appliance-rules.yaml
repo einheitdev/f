@@ -137,6 +137,30 @@ groups:
         annotations:
           summary: "the logs of {{ $labels.instance }} are near their limits, or its disk is near full"
           runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxlogsnearlimit"
+      - alert: FBoxBackupFailed
+        expr: f_backup_last_run_ok == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the last {{ $labels.trigger }} backup of {{ $labels.instance }} failed"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxbackupfailed"
+      - alert: FBoxBackupStale
+        expr: f_backups > 0 and time() - f_backup_last_timestamp_seconds > 8 * 86400
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "the newest backup of {{ $labels.instance }} is more than eight days old"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxbackupstale"
+      - alert: FBoxHistoryPushFailing
+        expr: f_history_last_push_ok == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} cannot push its configuration's history"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxhistorypushfailing"
       - alert: FBoxUpdateAvailable
         expr: f_update_available == 1
         for: 1d

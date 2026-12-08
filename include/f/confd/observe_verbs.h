@@ -46,6 +46,11 @@ struct ObserveSources {
   /// What the logs and records take on disk, and the limits
   /// (f/sysconfig/retention.h). Called at most once a minute.
   std::function<nlohmann::json()> disk;
+  /// The box's own backups and the configuration's history, as
+  /// `BackupFacts` and `HistoryFacts` make them. Called at most once a
+  /// minute.
+  std::function<nlohmann::json()> backups;
+  std::function<nlohmann::json()> history;
 };
 
 /// The answer of `observe`, built from `src`. Pure but for `src`.
@@ -61,6 +66,18 @@ struct ObserveSources {
 ///                  "auth": false, "bind": ""}}
 auto ObserveJson(const ObserveSources& src, const nlohmann::json& update)
     -> nlohmann::json;
+
+/// What an observer is told of f-backup's `status`: how many backups,
+/// their bytes, the newest one's time and trigger, the schedule, and
+/// (from `results`, trigger -> systemd's Result of its last run) whether
+/// each trigger's last run succeeded. Null for a status that is not one.
+auto BackupFacts(const nlohmann::json& status,
+                 const nlohmann::json& results) -> nlohmann::json;
+
+/// What an observer is told of f-history's `status`: commits, whether a
+/// remote is set, whether the head is pushed, the last push's time and
+/// whether it worked. Null for a status that is not one.
+auto HistoryFacts(const nlohmann::json& status) -> nlohmann::json;
 
 /// How many IPv4 addresses `start`..`end` holds; 0 when either is not
 /// an IPv4 address or the range runs backwards.
