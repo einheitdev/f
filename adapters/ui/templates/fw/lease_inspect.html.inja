@@ -1,0 +1,31 @@
+{# Traffic, Leases: one device in the dock, what the page knows of it
+   and its lease events, newest first. #}
+{% if not found %}
+<div class="c-empty" data-title="{{ mac }}">
+  <strong>{{ mac }}</strong>
+  <p>This device holds no lease now and the lease file has no record of it.</p>
+</div>
+{% else %}
+<div data-title="{% if row.hostname != "" %}{{ row.hostname }}{% else %}{{ row.address }}{% endif %}" id="lease-device" data-mac="{{ mac }}">
+  <dl class="c-kvs">
+    <div class="c-kv"><dt>Address</dt><dd>{{ row.address }}</dd></div>
+    <div class="c-kv"><dt>MAC</dt><dd>{{ row.mac }}</dd></div>
+{% if row.vendor != "" %}
+    <div class="c-kv"><dt>Maker</dt><dd>{{ row.vendor }}</dd></div>
+{% endif %}
+    <div class="c-kv"><dt>Zone</dt><dd>{{ row.zone }}{% if row.port != "" %} on {{ row.port }}{% endif %}</dd></div>
+    <div class="c-kv"><dt>Lease</dt><dd>{% if row.active %}runs {{ row.expires }} more{% else %}gone{% endif %}{% if row.reserved %}, reserved{% endif %}</dd></div>
+    <div class="c-kv"><dt>Online</dt><dd>{% if row.online == "" %}not known{% else %}{{ row.online }}{% endif %}</dd></div>
+  </dl>
+  <div class="c-form-label">Events</div>
+{% if length(events) == 0 %}
+  <p class="c-hint">None since the console started keeping them.</p>
+{% else %}
+  <ul class="c-list" id="lease-device-events">
+{% for e in events %}
+    <li data-event="{{ e.kind }}"><time data-ts="{{ e.at }}" data-ts-form="datetime"></time> {{ e.words }}</li>
+{% endfor %}
+  </ul>
+{% endif %}
+</div>
+{% endif %}

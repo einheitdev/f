@@ -1,18 +1,17 @@
-{# Network, DHCP. Three things live here and the page keeps them
-   apart: the SERVERS the system configuration binds to zones and the
-   RESERVATIONS it holds (your candidate of it: every change goes
-   through review, apply and confirm, by f-confd), and the LEASES, which
-   are what dnsmasq has handed out and are only read. Where this box is
-   itself a DHCP client on a port, what it was leased is at the bottom.
+{# Network, DHCP: the configuration of the box's DHCP servers. The
+   SERVERS the system configuration binds to zones and the RESERVATIONS
+   it holds (your candidate of it: every change goes through review,
+   apply and confirm, by f-confd). Who holds a lease now is Traffic,
+   Leases, a page of its own; where this box is itself a DHCP client on
+   a port, what it was leased is at the bottom here.
 
-   Each list is the width of the page, one under the other: a MAC, an
-   address and a name do not fit side by side with a second list at
-   any window this console is used in. A server and a reservation are
-   edited in a sheet; dhcp.js fills it from the row and posts to
-   /network/edit. #}
+   Each list is the width of the page, one under the other. A server
+   and a reservation are edited in a sheet; dhcp.js fills it from the
+   row and posts to /network/edit. A lease made static on Leases opens
+   the reservation sheet here (?reserve=<mac>&address=&hostname=). #}
 <div class="c-toolbar">
   <span class="c-title">DHCP</span>
-  <span class="c-note" id="dhcp-counts">{{ counts.servers }} server{% if counts.servers != 1 %}s{% endif %} &#183; {{ counts.reservations }} reservation{% if counts.reservations != 1 %}s{% endif %} &#183; {{ counts.leases }} lease{% if counts.leases != 1 %}s{% endif %}</span>
+  <span class="c-note" id="dhcp-counts">{{ counts.servers }} server{% if counts.servers != 1 %}s{% endif %} &#183; {{ counts.reservations }} reservation{% if counts.reservations != 1 %}s{% endif %} &#183; <a href="/traffic/leases" id="dhcp-to-leases">{{ counts.leases }} lease{% if counts.leases != 1 %}s{% endif %}</a></span>
   <span class="c-toolbar-right">
 {% if sys_candidate.dirty and allow.sysdoc %}
     <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review</a>
@@ -89,7 +88,7 @@
       </div>
       <div class="c-panel-body" id="dhcp-reservations">
 {% if length(reservations) == 0 %}
-          <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><strong>No reservation</strong><p>{% if length(servers) > 0 %}Add one, or make a lease static from the list of leases.{% else %}A reservation needs a server to belong to.{% endif %}</p></div>
+          <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><strong>No reservation</strong><p>{% if length(servers) > 0 %}Add one, or make a lease static on <a href="/traffic/leases">Leases</a>.{% else %}A reservation needs a server to belong to.{% endif %}</p></div>
 {% else %}
           <table class="c-table" data-sortable style="min-width: 960px">
             <colgroup><col style="width: 190px"><col style="width: 170px"><col><col style="width: 110px"><col style="width: 270px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
@@ -101,21 +100,6 @@
             </tbody>
           </table>
 {% endif %}
-      </div>
-    </section>
-  </div>
-  <div class="c-row c-row-fill">
-    <section class="c-panel c-f13" aria-label="Leases">
-      <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Leases</span>
-        <button type="button" class="c-info" popovertarget="dhcp-leases-about" aria-label="About leases" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="dhcp-leases-about" popover><p>What the server has handed out, read from its lease file every few seconds. Make static turns a lease into a reservation in your candidate.</p><p>A lease is not released from here: the server has no clean way to take one back, and the device would go on using the address. Remove its reservation or shorten the lease time instead. From the CLI: <span class="c-inline-code">einheit-f show leases</span>, and <span class="c-inline-code">einheit-f show device &lt;address&gt;</span> for one device.</p></div>
-        <span class="c-live"><span class="c-dot" data-state="live"></span>live</span>
-      </div>
-      <div class="c-panel-body c-stack">
-        <div class="c-scroll" id="dhcp-leases" data-poll="/network/dhcp/leases" data-poll-ms="5000">
-{% include "fw/dhcp_leases" %}
-        </div>
       </div>
     </section>
   </div>

@@ -197,7 +197,7 @@ Moving a port between policy zones changes which rules its packets meet, so it i
 
 ## DHCP
 
-Network › DHCP is three lists, one under the other, and each has its own source. The **servers** and the **reservations** are your candidate of `/etc/f/system.yaml`: what the page shows is what the file would say if your candidate were applied, and a row your candidate adds or changes is marked `candidate`. The **leases** are dnsmasq's lease file, read again every five seconds and never written. A lease list that is empty says which kind of empty it is: no server is live, the server has not written a file yet, the file cannot be read, or nobody holds a lease.
+Network › DHCP is the configuration of the box's DHCP servers: the **servers** and the **reservations**, both your candidate of `/etc/f/system.yaml`. What the page shows is what the file would say if your candidate were applied, and a row your candidate adds or changes is marked `candidate`. Who holds a lease now is [Traffic › Leases](#leases), a page of its own; the toolbar's count of leases leads there.
 
 A server's row says what a client is handed, with the defaults filled in and named: `gateway 10.9.0.1 (this box), no DNS server, NTP 10.9.0.7, domain lab.example, 1 option`. "No DNS server" is the case to notice: the box is handed out as resolver only on a zone where it forwards DNS.
 
@@ -205,7 +205,7 @@ A server's row says what a client is handed, with the defaults filled in and nam
 |---|---|---|
 | A server for a zone, or other settings for one | **Add server**, or **Change** on its row: ranges (several separated by commas), lease time, any device or reserved devices only, gateway, DNS servers, NTP servers, domain, search list, and further options by number | `set dhcp`, `set dhcp gateway`, `dns`, `ntp`, `domain`, `search`, `static-only`, `option` |
 | No server on a zone any more | **Remove server** in its sheet; it asks first and says its reservations go with it | `no dhcp <zone>` |
-| An address kept for a device | **Add reservation**, the pencil on a row, or **make static** on a lease, which opens the sheet with the lease's MAC, address and name | `set reservation <mac> <address> [<hostname>]` |
+| An address kept for a device | **Add reservation**, the pencil on a row, or **make static** on a lease on Traffic › Leases, which opens this page's sheet with the lease's MAC, address and name | `set reservation <mac> <address> [<hostname>]` |
 | A reservation removed | the bin on its row; it asks first | `no reservation <mac>` |
 
 An empty field in a server's sheet is its default, and the sheet opens with what the file says, so a field left alone changes nothing: only what differs becomes an edit, each one listed on the review with its CLI command. A sheet refuses what it can judge on the spot (a range that is not two addresses, an address no server here serves, a MAC that is not one); what needs the whole document (a gateway off the segment, overlapping pools, an option the model has a key for) is the validator's, on the review, with its SC code, and a candidate it refuses cannot be applied.
@@ -216,7 +216,25 @@ Nothing on this page writes to the box. A save is an edit of your candidate thro
 
 **What is not offered, and why.** A lease cannot be released from here: dnsmasq has no command that takes one back, and the device would go on using the address. There is no renew button for the uplink: networkd renews by itself, and asking it to takes privileges the dashboard does not have (`networkctl renew <port>` on the box does it). DHCPv6 has no page because the box serves none.
 
-A viewer sees all three lists and is offered no button and no sheet. With the `dhcp` feature off ([reference/features.md](reference/features.md)) the page is not in the navigation, its address is the console's own 404, and its edits are refused by the server.
+A viewer sees both lists and is offered no button and no sheet. With the `dhcp` feature off ([reference/features.md](reference/features.md)) DHCP and Leases are not in the navigation, their addresses (the lease stream's included) are the console's own 404, and their edits are refused by the server.
+
+## Leases
+
+Traffic › Leases is who holds an address from this box's DHCP server, as it happens. It sits under Traffic beside Drops and Connections because it is looked at the same way, every day, to find a device; the servers it comes from are configured on Network › DHCP. The uplink's own lease stays on DHCP, with the configuration it belongs to.
+
+**As it happens.** dnsmasq keeps its lease file open and writes it in place. The console, which already reads that file as itself, watches its directory with inotify (`LeaseWatch`, `adapters/ui/src/lease_watch.cc`), reads the file again the moment it is written, and tells every open Leases page over a WebSocket of its own (`/traffic/leases/events`, the framework's `EventStream` on its own route). What the socket carries is only a version: each page then fetches its rows with its own session, role and filter. Measured on `dhcpbox.py`, the page is told within tens of milliseconds of dnsmasq writing the file (`console_e2e.py --only dhcp` prints it). The page also fetches its rows every five seconds, and once a second the console looks at the clock for leases that ran out, which dnsmasq only takes out of its file when it next writes it. Nothing here needed a privilege the console did not have: no hook script, no change to how dnsmasq runs. Where the kernel gives no inotify, the console reads the file every second instead, and the page's *live* says which.
+
+| Column | From |
+|---|---|
+| Address, MAC, Hostname, Expires in | dnsmasq's lease file; *Expires in* counts down every second |
+| Maker | the first half of the MAC in the IEEE's list, where the box has it (Debian's `ieee-data`, `/usr/share/ieee-data/oui.txt`); nothing is fetched, and without the list the column is empty and the page says why |
+| Zone | the statically addressed interface whose subnet holds the address |
+| Port, Online | the neighbour table (`ip -j neigh show`, at most every three seconds): *yes* when the address answered a moment ago, *idle* when it is known and has not been asked lately, *no* otherwise |
+| First seen, Renewed | the console's lease history, and the device journal `einheit-f show leases` keeps |
+
+One search box (`/` goes there) matches address, MAC, host name, maker and zone as it is typed. The zone picker, *all, held, offline, static, gone* and *new, 1h* narrow the list; they are in the address bar, so a filtered list can be sent to somebody. Columns sort. A row whose content changed lights up for a moment. j and k move through the rows and Enter shows the device in the dock with its events. A row's actions: **make static** (the reservation sheet on DHCP, with the lease's values), **copy** (address, MAC and name), **ping** (Diagnostics with the address in its form), and the address's **connections** and **drops**. On a phone each lease is a card rather than a table to scroll sideways. A viewer sees every lease and no action.
+
+**History.** Every lease event the console sees is kept, one JSON line each, in `/var/lib/f/ui/leases/events.jsonl` (the console's state directory): a device took an address, renewed it, let it go, let it run out, or took one another device held a moment ago (*conflict*). Thirty days and at most 20,000 events are kept. The Events panel lists the box's newest; the dock lists one device's. A device that let its address go stays on the page as *gone* for as long as the history remembers it. What happens while the console is not running is not in the history.
 
 ## DNS, NTP, Routes and Logging
 

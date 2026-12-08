@@ -3119,6 +3119,134 @@ def _confirm_network(b, c, url):
   b.wait("!document.querySelector('#net-confirm')", "the confirm",
          seconds=30)
 
+# How long after dnsmasq wrote its lease file an open Leases page was
+# told, each time it was measured (seconds).
+LEASE_DELAY = []
+
+def _leases_page(b, url, query=""):
+  b.goto(url + "/traffic/leases" + query)
+  b.wait("document.documentElement.dataset.leasesReady === 'true'",
+         "leases.js")
+
+def _lease_macs(b):
+  """The MACs the Leases page lists, in order."""
+  return b.js("Array.from(document.querySelectorAll('#leases-rows "
+              "tr[data-lease]')).map(r => r.dataset.lease)")
+
+def _lease_filter_checks(b, c, url, mac):
+  """One held lease on the page: the search, as it is typed and from
+  the address bar, and each filter narrow the list to what they say."""
+  _leases_page(b, url)
+  b.js("var f = document.querySelector('[data-filter]'); f.focus();"
+       "f.value = 'alph'; f.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.wait("location.search.includes('q=alph')", "the search in the query")
+  b.wait("document.querySelectorAll('#leases-rows tr[data-lease]')"
+         ".length === 1", "the search to narrow the list")
+  b.js("var f = document.querySelector('[data-filter]');"
+       "f.value = 'nothing-like-it'; f.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.wait("!!document.querySelector('#leases-none')", "no match")
+  c.that("No device matches" in b.js(
+      "document.querySelector('#leases-none').textContent"),
+         "a search that matches nothing says so")
+  for query, want, what in (
+      (f"?q={mac[:8]}", [mac], "a MAC's first half"),
+      ("?q=10.9.0", [mac], "part of an address"),
+      ("?q=LAN", [mac], "a zone, in capitals"),
+      ("?zone=lan", [mac], "the zone"),
+      ("?zone=wan", [], "another zone"),
+      ("?state=active", [mac], "held"),
+      ("?state=expired", [], "gone"),
+      ("?state=static", [], "static, before it is"),
+      ("?new=1h", [mac], "new in the last hour")):
+    _leases_page(b, url, query)
+    got = _lease_macs(b)
+    c.that(got == want, f"Leases{query}: {what} ({got})")
+  _leases_page(b, url, "?state=offline")
+  offline = _lease_macs(b)
+  _leases_page(b, url)
+  says_no = b.js("Array.from(document.querySelectorAll('#leases-rows "
+                 "tr[data-state=offline]')).map(r => r.dataset.lease)")
+  c.that(offline == says_no,
+         f"Leases?state=offline: the leases whose device does not answer "
+         f"({offline})")
+  # / is the search.
+  b.js("document.activeElement.blur()")
+  b.key("/")
+  c.that(b.js("document.activeElement === "
+              "document.querySelector('[data-filter]')"),
+         "/ puts the cursor in the search")
+  b.key("Escape")
+
+def _leases_has_rows(b, url):
+  """Whether Leases lists a lease; the DHCP page is open again after."""
+  _leases_page(b, url)
+  has = b.js("!!document.querySelector('#leases-rows tr[data-lease]')")
+  _dhcp_page(b, url)
+  return has
+
+def _leases_shots(b, c, url, shots, name):
+  """Leases and the slimmer DHCP page at 1440 and 390, in both themes,
+  measured."""
+  try:
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        for page, path, ready in (
+            ("leases", "/traffic/leases", "leasesReady"),
+            ("dhcp", "/network/dhcp", "dhcpReady")):
+          b.goto(url + path)
+          b.wait(f"document.documentElement.dataset.{ready} === 'true'",
+                 path)
+          b.pump(0.5)
+          where = f"{page}, {theme}, {w}px"
+          for problem in b.js(LAYOUT_AUDIT):
+            c.that(False, f"{where}: {problem}")
+          _legible(b, c, where, ".c-toolbar, .c-content", 10)
+          b.shot(shots / f"{page}-{theme}-{w}.png")
+          if page == "leases" and w == PHONE[0]:
+            # A lease is a card on a phone, not a table to scroll.
+            wide = b.js("(function () { var t = document.querySelector("
+                        "'#leases-table'); return t ? t.scrollWidth - "
+                        "t.parentElement.clientWidth : 0; })()")
+            cards = b.js("getComputedStyle(document.querySelector("
+                         "'#leases-table tbody tr')).display")
+            c.that(wide <= 1 and cards == "block",
+                   f"{where}: each lease is a card, and nothing scrolls "
+                   f"sideways ({wide}px, {cards})")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+
+def _lease_release_checks(b, c, url, box):
+  """A device that lets its address go: its row says so on the open
+  page, and the events say it was let go."""
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
+  # busybox's udhcpc lets its lease go on SIGUSR2 (-R does not when -q
+  # makes it quit).
+  subprocess.run(
+      ["docker", "exec", box, "sh", "-c",
+       "ip netns exec lanhost busybox udhcpc -i eth0 -f -n -t 4 -T 2 "
+       "-x hostname:alpha -s /opt/dhcpbox/udhcpc_script & p=$!; "
+       "sleep 4; kill -USR2 $p; sleep 1; kill $p"],
+      capture_output=True, text=True, timeout=90, check=False)
+  b.wait("document.querySelector('#leases-rows tr[data-lease]') && "
+         "document.querySelector('#leases-rows tr[data-lease]')"
+         ".dataset.state === 'expired'", "the release on the open page",
+         seconds=6)
+  c.that(True, "a lease let go is gone from the open page's held leases")
+  b.wait("document.querySelector('#lease-events').textContent"
+         ".includes('go')", "the release among the events", seconds=6)
+  c.that("let 10.9.0.50 go" in b.js(
+      "document.querySelector('#lease-events').textContent"),
+         "and the events say it was let go")
+  _leases_page(b, url, "?state=expired")
+  c.that(len(_lease_macs(b)) == 1, "Leases?state=expired: the one let go")
+
 def dhcp_checks(b, c, url, shots, box):
   """Network, DHCP against a box that really serves (dhcpbox.py
   console): a server added in the sheet and applied, a client that
@@ -3137,9 +3265,15 @@ def dhcp_checks(b, c, url, shots, box):
          "No server" in b.js(
              "document.querySelector('#dhcp-servers').textContent"),
          "a box with no server says so and offers to add one")
+  _leases_page(b, url)
   c.that("No DHCP server is live" in b.js(
-      "document.querySelector('#dhcp-leases').textContent"),
-         "and the lease list says why it is empty, not just that it is")
+      "document.querySelector('#leases-rows').textContent"),
+         "and Leases says why it is empty, not just that it is")
+  c.that(b.js("!!document.querySelector('.c-rail [aria-current=page]') && "
+              "document.querySelector('.c-rail [aria-current=page]')"
+              ".textContent.includes('Leases')"),
+         "Leases is an entry of Traffic in the navigation")
+  _dhcp_page(b, url)
   uplink = _dhcp_row(b, 'tr[data-uplink="wan0"]')
   c.that(uplink is not None and "192.0.2.110/24" in uplink and
          "192.0.2.1" in uplink and "192.0.2.53" in uplink and
@@ -3201,22 +3335,63 @@ def dhcp_checks(b, c, url, shots, box):
          f"and each edit with the CLI verb that makes it ({edits})")
   _confirm_network(b, c, url)
 
-  # ---- a real client, and its lease on the page
+  # ---- a real client, and its lease on Traffic, Leases, pushed: the
+  # page is open before the client asks and is never reloaded.
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
+  b.js("window.__notReloaded = true")
   c.that(_dhcp_client(box), "a client on the LAN is given a lease by the "
                             "server the page configured")
-  _dhcp_page(b, url)
-  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
+  b.wait("!!document.querySelector('#leases-rows tr[data-lease]')",
+         "the lease, without a reload", seconds=6)
+  told = b.js("Number(document.documentElement.dataset.leasesTold || 0)")
+  _, wrote = _box(box, "stat", "-c", "%.3Y", "/var/lib/f/dnsmasq.leases")
+  delay = told / 1000 - float(wrote.strip() or 0)
+  LEASE_DELAY.append(delay)
+  c.that(b.js("window.__notReloaded === true") and 0 <= delay < 2,
+         f"the lease is on the open page without a reload, the page told "
+         f"{delay * 1000:.0f} ms after dnsmasq wrote its file")
+  lease = _dhcp_row(b, "#leases-rows tr[data-lease]")
   c.that(lease is not None and "10.9.0.1" in lease and "alpha" in lease
          and "lan" in lease,
          f"the lease is listed: address, MAC, name, zone, time ({lease})")
-  row = _dhcp_row(b, 'tr[data-server="lan"]')
-  c.that("candidate" not in row, "the applied server is no candidate")
-  mac = b.js("document.querySelector('#dhcp-leases tr[data-lease]')"
+  c.that(b.js("document.querySelector('#leases-rows tr[data-lease]')"
+              ".dataset.state") in ("active", "offline"),
+         "and it is held")
+  mac = b.js("document.querySelector('#leases-rows tr[data-lease]')"
              ".dataset.lease")
-  # The list is fetched again by itself, and its button still works.
-  b.pump(5.5)
-  b.js("document.querySelector('#dhcp-leases [data-dhcp-reserve]').click()")
-  b.wait("document.querySelector('#dhcp-reservation-sheet').open",
+  # Expires in counts down between two fetches.
+  first = b.js("document.querySelector('#leases-rows [data-expires]')"
+               ".textContent")
+  b.pump(2.2)
+  then = b.js("document.querySelector('#leases-rows [data-expires]')"
+              ".textContent")
+  c.that(first != then and re.match(r"^\d+m \d\ds$", then),
+         f"expires in counts down ({first!r}, then {then!r})")
+  _lease_filter_checks(b, c, url, mac)
+  # Enter on a row shows the device and its history in the dock.
+  _leases_page(b, url)
+  b.js("document.querySelector('#leases-rows').focus()")
+  b.key("j")
+  b.key("Enter")
+  b.wait("!document.querySelector('[data-inspector]').hidden && "
+         "!!document.querySelector('#lease-device')", "the device")
+  c.that("took 10.9.0.1" in b.js(
+      "document.querySelector('#lease-device').textContent"),
+         "j and Enter show the device and its events")
+  c.that("took 10.9.0.1" in b.js(
+      "document.querySelector('#lease-events').textContent"),
+         "and the box's events list the new lease")
+  _, kept = _box(box, "cat", "/var/lib/f/ui-dhcp/leases/events.jsonl")
+  c.that(f'"mac":"{mac}"' in kept,
+         "the event is kept in the console's state directory")
+  # Make static: the DHCP page's reservation sheet, with its values.
+  b.js("document.querySelector('#leases-rows [data-lease-act=reserve]')"
+       ".click()")
+  b.wait("location.pathname === '/network/dhcp' && "
+         "document.documentElement.dataset.dhcpReady === 'true' && "
+         "document.querySelector('#dhcp-reservation-sheet').open",
          "the reservation sheet, from a lease")
   got = b.js("(function () { var f = document.querySelector("
              "'#dhcp-reservation-form'); return [f.elements.mac.value, "
@@ -3224,6 +3399,8 @@ def dhcp_checks(b, c, url, shots, box):
   c.that(got[0] == mac and got[1].startswith("10.9.0.1") and
          got[2] == "alpha",
          f"make static opens the sheet with the lease's own values ({got})")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that("candidate" not in row, "the applied server is no candidate")
   _dhcp_fill(b, "#dhcp-reservation-form", {"address": "10.99.0.50"})
   b.js("document.querySelector('#dhcp-reservation-save').click()")
   b.wait(REFUSAL % "#dhcp-reservation-sheet", "the refusal")
@@ -3240,15 +3417,31 @@ def dhcp_checks(b, c, url, shots, box):
          f"the reservation is in the candidate, and its row says the "
          f"device still holds another address ({res})")
   _confirm_network(b, c, url)
+  _leases_page(b, url)
+  b.wait("document.documentElement.dataset.leasesStream === 'open'",
+         "the lease stream", seconds=10)
   c.that(_dhcp_client(box), "the client asks again")
-  _dhcp_page(b, url)
-  res = _dhcp_row(b, f'tr[data-reservation="{mac}"]')
-  lease = _dhcp_row(b, "#dhcp-leases tr[data-lease]")
-  c.that("holds it" in res and "10.9.0.50" in lease and "static" in lease,
+  b.wait("(document.querySelector('#leases-rows tr[data-lease]') || {})"
+         ".textContent.includes('10.9.0.50')",
+         "the reserved address on the open page", seconds=6)
+  lease = _dhcp_row(b, "#leases-rows tr[data-lease]")
+  c.that("10.9.0.50" in lease and "static" in lease,
          f"applied, the device holds the reserved address and its lease "
-         f"is marked static ({res} / {lease})")
-  c.that(b.js("!document.querySelector('#dhcp-leases [data-dhcp-reserve]')"),
+         f"is marked static ({lease})")
+  c.that(b.js("!document.querySelector('#leases-rows "
+              "[data-lease-act=reserve]')"),
          "a lease that is static already offers no make static")
+  c.that(b.js("Array.from(document.querySelectorAll('#leases-rows "
+              "[data-lease-act]')).map(e => e.dataset.leaseAct).join()")
+         == "copy,ping,connections,drops",
+         "and copy, ping, its connections and its drops")
+  ping = b.js("document.querySelector('#leases-rows [data-lease-act=ping]')"
+              ".getAttribute('href')")
+  b.goto(url + ping)
+  c.that(b.js("document.querySelector('#diag-form').elements.target.value")
+         == "10.9.0.50", "ping opens Diagnostics with the address in it")
+  _leases_shots(b, c, url, shots, "leases")
+  _dhcp_page(b, url)
   b.shot(shots / "dhcp-1440.png")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"DHCP at 1440: {problem}")
@@ -3334,11 +3527,15 @@ def dhcp_checks(b, c, url, shots, box):
          "removes the DHCP server on lan" in b.js(
              "(document.querySelector('#dhcp-removed') || {}).textContent"
              " || ''") and
-         _dhcp_row(b, "#dhcp-leases tr[data-lease]") is not None,
+         _leases_has_rows(b, url),
          "the server is gone from the candidate, the page says it still "
          "answers, and the leases it gave are still listed")
   b.js("window.Console.postJson('/network/discard', {})")
   b.pump(0.5)
+
+  # ---- a device lets its address go
+  _lease_release_checks(b, c, url, box)
+  _dhcp_page(b, url)
 
   # ---- a phone
   b.size(*PHONE)
@@ -3369,10 +3566,13 @@ def dhcp_viewer_checks(c, args, url, password):
   try:
     v.size(*DESKTOP)
     _login_as(v, url, args.viewer_user, password)
+    _leases_page(v, url)
+    c.that(v.js("!!document.querySelector('#leases-rows tr[data-lease]')")
+           and v.js("!document.querySelector('[data-lease-act]')"),
+           "a viewer sees every lease and is offered no action on it")
     _dhcp_page(v, url)
-    c.that(v.js("!!document.querySelector('tr[data-server]') && "
-                "!!document.querySelector('#dhcp-leases tr[data-lease]')"),
-           "a viewer sees the servers and the leases")
+    c.that(v.js("!!document.querySelector('tr[data-server]')"),
+           "a viewer sees the servers")
     c.that(v.js("!document.querySelector('[data-dhcp-server]') && "
                 "!document.querySelector('[data-dhcp-reservation]') && "
                 "!document.querySelector('[data-dhcp-reserve]') && "
@@ -3511,9 +3711,8 @@ def dhcp_look_checks(b, c, url, shots):
                       "32px" if density == "compact" else "40px"],
              f"{look}: the page is drawn that way ({root})")
       c.that(b.js("!!document.querySelector('tr[data-server]') && "
-                  "!!document.querySelector('tr[data-reservation]') && "
-                  "!!document.querySelector('#dhcp-leases tr[data-lease]')"),
-             f"{look}: a server, a reservation and a lease are on it")
+                  "!!document.querySelector('tr[data-reservation]')"),
+             f"{look}: a server and a reservation are on it")
       _legible(b, c, look, page, 30)
       for problem in b.js(LAYOUT_AUDIT):
         c.that(False, f"{look}: {problem}")
@@ -5121,8 +5320,10 @@ FEATURE_BOXES = {
         # DHCP alone turned off: the page, its routes and its edits go,
         # and nothing else does.
         "nav": ["Rules", "Tables", "Interfaces", "Zones", "Change"],
-        "no_nav": ["DHCP"],
-        "gone": ["/network/dhcp", "/network/dhcp/leases"],
+        "no_nav": ["DHCP", "Leases"],
+        "gone": ["/network/dhcp", "/traffic/leases", "/traffic/leases/rows",
+                 "/traffic/leases/inspect", "/traffic/leases/history",
+                 "/traffic/leases/events"],
         "served": ["/network/interfaces", "/network/review"],
         "refused": [("/network/edit", {"op": "dhcp", "zone": "lan",
                                        "ranges": "10.9.0.100-10.9.0.200"}),
@@ -7355,6 +7556,10 @@ def main():
       run_polish(c, args, url, password)
     if "widgets" in only:
       run_widgets(c, args, url, password)
+    if LEASE_DELAY:
+      print("leases: the open page was told "
+            + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)
+            + " after dnsmasq wrote its lease file")
     c.that(not NATIVE_DIALOGS,
            f"no native browser dialog opened: {NATIVE_DIALOGS}")
     print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "

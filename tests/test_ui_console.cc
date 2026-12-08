@@ -123,9 +123,12 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
                                               "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
-  ASSERT_EQ(traffic.size(), 3U);
+  ASSERT_EQ(traffic.size(), 4U);
   EXPECT_EQ(traffic[1]["label"], "Connections");
   EXPECT_EQ(traffic[1]["count"], "5");
+  // Leases is looked at every day, as Drops and Connections are.
+  EXPECT_EQ(traffic[3]["label"], "Leases");
+  EXPECT_EQ(traffic[3]["href"], "/traffic/leases");
   EXPECT_EQ(shell["node"]["name"], "fw-edge-01");
   EXPECT_EQ(shell["node"]["state"], "good");
   EXPECT_EQ(shell["user"]["initials"], "KA");

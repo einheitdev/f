@@ -21,7 +21,7 @@
           <label class="c-fld"><span>Tool</span>
             <select name="tool"><option value="ping"{% if not has_ping %} disabled{% endif %}>ping</option><option value="traceroute"{% if not has_trace %} disabled{% endif %}>traceroute</option><option value="lookup"{% if not has_lookup %} disabled{% endif %}>DNS lookup</option></select></label>
           <label class="c-fld"><span>Target</span>
-            <input name="target" data-w="host" data-w-msg="'{}' is not a target: an IPv4 or IPv6 address, or a host name of letters, digits, hyphens and dots" placeholder="192.0.2.1, or example.net" maxlength="253"></label>
+            <input name="target" data-w="host" data-w-msg="'{}' is not a target: an IPv4 or IPv6 address, or a host name of letters, digits, hyphens and dots" placeholder="192.0.2.1, or example.net" maxlength="253"{% if exists("target") %} value="{{ target }}"{% endif %}></label>
           <label class="c-fld" data-diag-numbers><span>Count<small class="c-fld-q">1 to {{ most_count }}</small></span>
             <input name="count" data-w="int" data-w-min="1" data-w-max="{{ most_count }}" data-w-msg="count: {} is not from 1 to {{ most_count }}" value="{{ probe_count }}"></label>
           <label class="c-fld" data-diag-numbers><span>Timeout<small class="c-fld-q">1 to {{ most_wait }} s</small></span>

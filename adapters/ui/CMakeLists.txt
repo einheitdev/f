@@ -13,6 +13,8 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/interfaces_view.cc
   src/prefs.cc
   src/dhcp_page.cc
+  src/lease_watch.cc
+  src/leases_page.cc
   src/conntrack_page.cc
   src/services_page.cc
   src/diagnostics.cc

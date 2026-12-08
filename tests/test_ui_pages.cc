@@ -18,6 +18,7 @@
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
@@ -2487,17 +2488,16 @@ auto DhcpPage(bool may_change, bool with_leases) -> json {
   return data;
 }
 
-TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
+TEST(DhcpPageHtml, ServersReservationsAndTheUplinksOwnLease) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
   for (const char* want :
        {"data-server=\"lan\"", ">reserved only<",
         "gateway 10.9.0.1 (this box), no DNS server",
         "data-reservation=\"aa:bb:cc:dd:ee:01\"", ">holds it<",
-        // The lease list refreshes itself and is only read.
-        "id=\"dhcp-leases\" data-poll=\"/network/dhcp/leases\"",
-        "data-lease=\"aa:bb:cc:dd:ee:09\"", "data-dhcp-reserve",
-        ">static<",
+        // Who holds a lease is a page of its own, and the count leads
+        // there.
+        "<a href=\"/traffic/leases\" id=\"dhcp-to-leases\">",
         // Every change is an edit of the candidate, by the same route.
         "data-post=\"/network/edit\"", "op&quot;: &quot;dhcp&quot;",
         "op&quot;: &quot;reservation_off&quot;",
@@ -2507,26 +2507,20 @@ TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
         // What this box was leased where it is the client.
         "data-uplink=\"wan0\"", "192.0.2.110/24", "in 1m", "in 40s",
         // The CLI that does the same is said.
-        "einheit-f set dhcp lan", "einheit-f show leases"}) {
+        "einheit-f set dhcp lan"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
-  // A device that has a reservation is not offered a second one.
-  EXPECT_EQ(html.find("data-dhcp-reserve"),
-            html.rfind("data-dhcp-reserve"));
+  EXPECT_FALSE(Has(html, "data-lease="));
+  EXPECT_FALSE(Has(html, "data-poll=\"/network/dhcp/leases\""));
   EXPECT_FALSE(Has(html, "data-readonly"));
   // No em dash (U+2014) in what the console says.
   EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
-  // A device names itself, and the page shows that name as text: in
-  // the cell and in the attribute the sheet is filled from.
-  EXPECT_FALSE(Has(html, "<b>x"));
-  EXPECT_TRUE(Has(html, "&lt;b&gt;x"));
 }
 
 TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(false, true));
   EXPECT_TRUE(Has(html, "data-server=\"lan\""));
-  EXPECT_TRUE(Has(html, "data-lease=\"aa:bb:cc:dd:ee:09\""));
   EXPECT_TRUE(Has(html, "data-readonly"));
   for (const char* gone :
        {"data-post=", "data-dhcp-server", "data-dhcp-reservation",
@@ -2535,21 +2529,141 @@ TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
   }
 }
 
-TEST(DhcpPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
+// Traffic, Leases, as it is drawn: a lease that is held, one that is
+// gone, the actions an operator has and a viewer has not, the cards a
+// phone gets, and a lease file that cannot be read.
+auto LeasesData(const std::string& role) -> json {
+  LeasesPageInput in;
+  in.now_s = 10000;
+  ::f::lease::Device a;
+  a.mac = "52:54:00:00:00:01";
+  a.address = "10.9.0.50";
+  a.hostname = "<b>alpha";
+  a.zone = "lan";
+  a.active = true;
+  a.expiry = 12000;
+  a.first_seen = 9000;
+  ::f::lease::Device g = a;
+  g.mac = "52:54:00:00:00:02";
+  g.address = "10.9.0.51";
+  g.hostname = "bravo";
+  g.active = false;
+  in.report.devices = {a, g};
+  in.system_text = kDhcpYaml;
+  in.may_system = role != "viewer";
+  in.neighbours = json::parse(
+      R"([{"address": "10.9.0.50", "mac": "52:54:00:00:00:01",
+           "dev": "lan0", "state": "reachable"}])");
+  in.neighbours_read = true;
+  in.source = "inotify";
+  auto data = LeasesPageView(in);
+  data["role"] = role;
+  data["zones_json"] = "[]";
+  data["history"] = {{"events", json::array()}, {"error", ""}};
+  return data;
+}
+
+TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
   const auto eng = ConsoleEngine();
-  const auto unreadable =
-      RenderWith(eng, "fw/dhcp_leases", DhcpPage(true, false));
+  const auto html = RenderWith(eng, "fw/leases", LeasesData("operator"));
+  for (const char* want :
+       {"<span class=\"c-title\">Leases</span>",
+        "<span class=\"c-note\" id=\"leases-count\">1 held &#183; 1 gone",
+        "data-seg=\"state\"", "data-value=\"offline\">offline</button>",
+        "data-seg=\"new\"", "data-value=\"1h\">new, 1h</button>",
+        "type=\"search\" data-filter",
+        // Live: fetched when told, every few seconds besides, rows lit
+        // up when they change, j, k and Enter.
+        "id=\"leases-rows\" data-poll=\"/traffic/leases/rows\" "
+        "data-poll-ms=\"5000\" data-flash",
+        "data-keys data-inspect-url=\"/traffic/leases/inspect\"",
+        "<i id=\"leases-tick\" hidden></i>",
+        "id=\"lease-events\" data-poll=\"/traffic/leases/history\"",
+        // A phone gets cards.
+        "class=\"c-table c-table-cards\" id=\"leases-table\"",
+        "<td data-label=\"MAC\">52:54:00:00:00:01</td>",
+        "data-sig=\"10.9.0.50|", "data-state=\"active\"",
+        "data-state=\"expired\"",
+        "<span data-expires=\"12000\">33m 20s</span>",
+        "<span class=\"c-word\" data-state=\"good\">yes</span>",
+        // A held lease's actions, a gone one has no Make static.
+        "href=\"/network/dhcp?reserve=52:54:00:00:00:01&amp;address="
+        "10.9.0.50&amp;hostname=\" data-lease-act=\"reserve\"",
+        "data-lease-act=\"copy\"",
+        "href=\"/network/diagnostics?target=10.9.0.50\" "
+        "data-lease-act=\"ping\"",
+        "href=\"/traffic/connections?q=10.9.0.50\"",
+        "href=\"/traffic/drops?src=10.9.0.50\"",
+        // No maker list on this box is said, not hidden.
+        "Debian's ieee-data package", "the moment the server writes it",
+        "einheit-f show leases", "href=\"/network/dhcp\">DHCP</a>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_EQ(html.find("data-lease-act=\"reserve\""),
+            html.rfind("data-lease-act=\"reserve\""));
+  // A device's name is text.
+  EXPECT_FALSE(Has(html, "<b>alpha"));
+  EXPECT_TRUE(Has(html, "&lt;b&gt;alpha"));
+  EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
+}
+
+TEST(LeasesPageHtml, AViewerSeesEveryLeaseAndNoAction) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/leases_rows", LeasesData("viewer"));
+  EXPECT_TRUE(Has(html, "data-lease=\"52:54:00:00:00:01\""));
+  EXPECT_TRUE(Has(html, "data-lease=\"52:54:00:00:00:02\""));
+  EXPECT_FALSE(Has(html, "data-lease-act"));
+  EXPECT_FALSE(Has(html, "Actions"));
+}
+
+TEST(LeasesPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
+  const auto eng = ConsoleEngine();
+  LeasesPageInput in;
+  in.report.leases = ::f::lease::LeaseAvailability::kUnreadable;
+  in.report.lease_path = "/var/lib/f/dnsmasq.leases";
+  in.report.detail = "Permission denied";
+  auto data = LeasesPageView(in);
+  data["role"] = "operator";
+  const auto unreadable = RenderWith(eng, "fw/leases_rows", data);
   EXPECT_TRUE(Has(unreadable, "The lease file cannot be read"));
   EXPECT_TRUE(Has(unreadable, "Permission denied"));
   EXPECT_TRUE(Has(unreadable, "data-state=\"warn\""));
-  auto empty = DhcpPage(true, true);
-  empty["leases"] = json::array();
-  empty["leases_state"] = {{"ok", true},
-                           {"headline", "No device holds a lease"},
-                           {"detail", "x"}};
-  const auto none = RenderWith(eng, "fw/dhcp_leases", empty);
+  LeasesPageInput empty;
+  auto none_data = LeasesPageView(empty);
+  none_data["role"] = "operator";
+  const auto none = RenderWith(eng, "fw/leases_rows", none_data);
   EXPECT_TRUE(Has(none, "No device holds a lease"));
-  EXPECT_NE(none, unreadable);
+}
+
+TEST(LeasesPageHtml, ADeviceInTheDockAndTheBoxsEvents) {
+  const auto eng = ConsoleEngine();
+  LeaseHistory h("");
+  h.Append({{9000, "new", "52:54:00:00:00:01", "10.9.0.50", "", ""},
+            {9500, "conflict", "52:54:00:00:00:01", "10.9.0.50", "",
+             "52:54:00:00:00:07"}},
+           10000);
+  LeasesPageInput in;
+  in.now_s = 10000;
+  ::f::lease::Device a;
+  a.mac = "52:54:00:00:00:01";
+  a.address = "10.9.0.50";
+  a.zone = "lan";
+  a.active = true;
+  a.expiry = 12000;
+  in.report.devices = {a};
+  in.history = &h;
+  const auto dock =
+      RenderWith(eng, "fw/lease_inspect",
+                 LeaseDeviceView(in, "52:54:00:00:00:01"));
+  EXPECT_TRUE(Has(dock, "data-title=\"10.9.0.50\""));
+  EXPECT_TRUE(Has(dock, "10.9.0.50 was held by 52:54:00:00:00:07"));
+  EXPECT_TRUE(Has(dock, "took 10.9.0.50"));
+  const auto events = RenderWith(
+      eng, "fw/lease_events", {{"history", LeaseEventsView(h, 10, 10000)}});
+  EXPECT_TRUE(Has(events, "<tr data-event=\"conflict\">"));
+  EXPECT_TRUE(Has(events, "data-state=\"bad\">conflict</span>"));
+  const auto tick = RenderWith(eng, "fw/leases_tick", {{"v", 7}});
+  EXPECT_TRUE(Has(tick, "<i id=\"leases-tick\" data-v=\"7\" hidden></i>"));
 }
 
 // Typed fields (einheit-ui's widgets.js): each says what it takes, and

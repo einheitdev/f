@@ -530,7 +530,10 @@ TEST(GateDhcp, WithDhcpOffThePageIsNotFoundAndItsEditsAreRefused) {
   EXPECT_TRUE(ConsoleAllows("network.dhcp", all));
 
   const auto box = Box("features:\n  dhcp: off\n");
-  for (const char* path : {"/network/dhcp", "/network/dhcp/leases"}) {
+  for (const char* path :
+       {"/network/dhcp", "/traffic/leases", "/traffic/leases/rows",
+        "/traffic/leases/inspect", "/traffic/leases/history",
+        "/traffic/leases/events"}) {
     const auto no = GateRoute(path, true, "", box);
     ASSERT_TRUE(no.has_value()) << path;
     EXPECT_EQ(no->status, 404) << path;
@@ -544,6 +547,8 @@ TEST(GateDhcp, WithDhcpOffThePageIsNotFoundAndItsEditsAreRefused) {
     EXPECT_NE(no->why.find("features.yaml"), std::string::npos) << no->why;
   }
   EXPECT_FALSE(ConsoleAllows("network.dhcp", box));
+  EXPECT_FALSE(ConsoleAllows("traffic.leases", box));
+  EXPECT_TRUE(ConsoleAllows("traffic.leases", all));
   // Nothing else goes with it.
   EXPECT_FALSE(GateRoute("/network/edit", false, "address", box));
   EXPECT_FALSE(GateRoute("/network/interfaces", true, "", box));

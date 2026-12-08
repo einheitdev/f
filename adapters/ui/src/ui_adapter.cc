@@ -73,12 +73,15 @@
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
+#include "einheit/ui/auth/routes.h"
 #include "einheit/ui/widgets/gallery.h"
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/lease_watch.h"
+#include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
@@ -767,6 +770,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/traffic/connections", "Connections", "traffic.connections",
          "activity"},
         {"/traffic/nat", "NAT", "traffic.nat", "shuffle"},
+        {"/traffic/leases", "Leases", "traffic.leases", "activity"},
         {"/policy/rules", "Rules", "policy.rules", "shield"},
         {"/policy/forwards", "Forwards", "policy.forwards", "shield"},
         {"/policy/tables", "Tables", "policy.tables", "shield"},
@@ -843,6 +847,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     events_ = events;
     SampleOnce(events);
     StartSampler(events);
+    StartLeases(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -1537,10 +1542,46 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "network.dhcp", "network", {"box", "network", "dhcp"},
                   {"/brand/dhcp.js"});
     });
-    CROW_ROUTE(app, "/network/dhcp/leases")
+    // -- Traffic: Leases --
+    //
+    // Who holds an address from this box's DHCP server, live: the lease
+    // file read as on DHCP, with the neighbour table, the IEEE's list of
+    // makers and the console's own lease history. An open page is told
+    // a lease changed over /traffic/leases/events (StartLeases) and
+    // fetches its rows again; it also fetches them every few seconds.
+    CROW_ROUTE(app, "/traffic/leases")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      return Fragment(*eng, req, "fw/dhcp_leases", DhcpData(req, false));
+      auto data = LeasesData(req);
+      json zones = json::array();
+      for (const auto& z : data["zones"]) {
+        zones.push_back({{"value", z}, {"label", z}});
+      }
+      data["zones_json"] = zones.dump();
+      data["history"] = LeaseEventsView(*lease_history_, 40, NowS());
+      return Page(*eng, req, "fw/leases", std::move(data), "Leases",
+                  "traffic.leases", "traffic", {"box", "traffic", "leases"},
+                  {"/brand/leases.js"});
+    });
+    CROW_ROUTE(app, "/traffic/leases/rows")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/leases_rows", LeasesData(req));
+    });
+    CROW_ROUTE(app, "/traffic/leases/history")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/lease_events",
+                      {{"history", LeaseEventsView(*lease_history_, 40,
+                                                   NowS())}});
+    });
+    CROW_ROUTE(app, "/traffic/leases/inspect")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      auto in = LeasesInputOf(req, who);
+      auto data = LeaseDeviceView(in, Param(req, "id"));
+      return Fragment(*eng, req, "fw/lease_inspect", std::move(data));
     });
     // -- Network: DNS, NTP, Routes, Logging --
     //
@@ -2062,6 +2103,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   bool neigh_read_ = false;
   std::string neigh_source_;
   std::chrono::steady_clock::time_point neigh_at_{};
+  // Traffic, Leases. Declared so that the watch, whose thread uses the
+  // other three, is destroyed first.
+  std::unique_ptr<ui::EventStream> lease_stream_;
+  std::unique_ptr<LeaseHistory> lease_history_;
+  OuiTable oui_;
+  std::unique_ptr<LeaseWatch> lease_watch_;
   // When the next log forwarding test may be written.
   std::mutex log_test_mu_;
   std::chrono::steady_clock::time_point log_test_next_{};
@@ -2566,13 +2613,28 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         if (item.value("live", "") == "n_netchange") {
           item["count"] = net.is_object() ? "1 pending" : "";
         }
+        if (item.value("live", "") == "n_leases") {
+          item["count"] = LeasesCount();
+        }
       }
     }
     return shell;
   }
 
+  /// Leases held now, for the navigation; "" before the watch looked.
+  auto LeasesCount() const -> std::string {
+    if (!lease_watch_ || lease_watch_->Source().empty()) return "";
+    const auto now = NowS();
+    std::size_t n = 0;
+    for (const auto& l : lease_watch_->Held()) {
+      if (l.expiry == 0 || l.expiry > now) ++n;
+    }
+    return FormatCount(n);
+  }
+
   auto LiveJson() -> json {
     auto live = console_.Live();
+    live["text"]["n_leases"] = LeasesCount();
     const auto pending = changes_.Pending();
     live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
     if (pending.is_object()) {
@@ -3496,15 +3558,75 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
-  /// Network, Diagnostics: who may run something, which programs the
-  /// box has, and its neighbour table, read at most every three
-  /// seconds with `ip -j neigh show` (a fixed argument vector) or, on a
-  /// box without `ip`, from /proc/net/arp.
-  auto DiagnosticsData(const crow::request& req) -> json {
-    const auto who = WhoOf(req);
-    json rows;
+  /// Traffic, Leases: the history, the watch on the lease file that
+  /// fills it, the makers' list, and the stream that tells an open
+  /// page a lease changed. The stream is an EventStream of its own on
+  /// its own route: what it carries is only a version, so every page
+  /// fetches its rows with its own session, its own role and its own
+  /// filter, and no other page is sent a fragment it has no place for.
+  auto StartLeases(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    lease_stream_ = std::make_unique<ui::EventStream>(eng);
+    lease_stream_->Bind(ui::TopicBinding{.topic = "fw.leases",
+                                         .fragment = "fw/leases_tick",
+                                         .swap_target = "leases-tick"});
+    const auto dir = std::filesystem::path(cfg_.state_dir) / "leases";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    lease_history_ =
+        std::make_unique<LeaseHistory>((dir / "events.jsonl").string());
+    lease_history_->Load(NowS());
+    oui_ = OuiTable::LoadFirst(OuiPaths());
+    const std::string path = ::f::lease::kLeaseFilePath;
+    lease_watch_ = std::make_unique<LeaseWatch>(
+        path,
+        [path]() -> std::optional<std::vector<::f::lease::Lease>> {
+          auto got = ::f::lease::ReadLeases(path);
+          if (!got) {
+            // No file is no lease; a file that cannot be read is not.
+            if (got.error().code == ::f::lease::LeaseError::kAbsent) {
+              return std::vector<::f::lease::Lease>{};
+            }
+            return std::nullopt;
+          }
+          return std::move(got->leases);
+        },
+        [] { return static_cast<std::int64_t>(std::time(nullptr)); },
+        lease_history_.get());
+    // Whatever the features say now: features.yaml is read again when
+    // it changes, and the gate decides what is served. Without a lease
+    // file the watch only learns that there is none.
+    lease_watch_->Start([this](std::uint64_t v) {
+      (void)lease_stream_->Publish("fw.leases", json{{"v", v}});
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/traffic/leases/events")
+        .onaccept([&app](const crow::request& req, void** /*data*/) {
+          return ui::auth::UpgradeAllowed(ui::auth::GateOf(app), req) &&
+                 ConsoleAllows("/traffic/leases/events", CurrentFeatures());
+        })
+        .onopen([this](crow::websocket::connection& conn) {
+          try {
+            lease_stream_->OnOpen(conn);
+          } catch (...) {
+          }
+        })
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          try {
+            lease_stream_->OnClose(conn);
+          } catch (...) {
+          }
+        })
+        .onmessage([](crow::websocket::connection& /*conn*/,
+                      const std::string& /*data*/, bool /*binary*/) {});
+  }
+
+  /// The neighbour table, read at most every three seconds with
+  /// `ip -j neigh show` (a fixed argument vector) or, on a box without
+  /// `ip`, from /proc/net/arp. Diagnostics shows it; Leases says from
+  /// it which device answers.
+  auto Neighbours(json* rows, std::string* source) -> bool {
     bool read = false;
-    std::string source;
     {
       std::lock_guard<std::mutex> lk(neigh_mu_);
       const auto now = std::chrono::steady_clock::now();
@@ -3531,10 +3653,58 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         neigh_at_ = now;
         neigh_read_ = true;
       }
-      rows = neigh_rows_;
+      *rows = neigh_rows_;
       read = neigh_ok_;
-      source = neigh_source_;
+      *source = neigh_source_;
     }
+    return read;
+  }
+
+  /// What the Leases page and its rows are made from, for this caller
+  /// and the filter of its query.
+  auto LeasesInputOf(const crow::request& req, const Who& who)
+      -> LeasesPageInput {
+    LeasesPageInput in;
+    in.now_s = NowS();
+    in.system_text = system_.Text(who.user);
+    in.system_live = system_.LiveText();
+    if (const auto live =
+            ::f::sysconfig::ParseSystemConfigString(in.system_live)) {
+      ::f::lease::ViewOptions opts;
+      // Looking is not an observation of the network: the device
+      // journal is `einheit-f show leases`'s to write.
+      opts.record = false;
+      in.report = ::f::lease::CollectDevices(*live, opts, in.now_s);
+    }
+    std::string source;
+    in.neighbours_read = Neighbours(&in.neighbours, &source);
+    in.oui = &oui_;
+    in.history = lease_history_.get();
+    in.may_system = MayChange(who.role) &&
+                    system_.Unwritable().empty() &&
+                    ConsoleAllows("/network/review", CurrentFeatures());
+    in.q = Param(req, "q");
+    in.zone = Param(req, "zone");
+    in.state = Param(req, "state");
+    in.new_only = Param(req, "new") == "1h";
+    in.source = lease_watch_ ? lease_watch_->Source() : std::string();
+    return in;
+  }
+
+  auto LeasesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = LeasesPageView(LeasesInputOf(req, who));
+    data["role"] = who.role;
+    return data;
+  }
+
+  /// Network, Diagnostics: who may run something, which programs the
+  /// box has, and its neighbour table.
+  auto DiagnosticsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    json rows;
+    std::string source;
+    const bool read = Neighbours(&rows, &source);
     auto data = NeighboursView(rows, read, source, system_.LiveText());
     data["may_run"] = MayChange(who.role);
     data["role"] = who.role;
@@ -3542,6 +3712,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
                         !FindDiagProgram("tracepath").empty();
     data["has_lookup"] = !FindDiagProgram("getent").empty();
+    // ?target= fills the form (a lease's Ping, on Traffic, Leases); it
+    // is only a value in a field, run when somebody presses Run.
+    const char* asked = req.url_params.get("target");
+    data["target"] = asked && std::string_view(asked).size() <= 253
+                         ? std::string(asked)
+                         : std::string();
     data["most_count"] = kDiagMostCount;
     data["probe_count"] = kDiagCount;
     data["most_wait"] = kDiagMostWaitS;
