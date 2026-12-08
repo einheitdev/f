@@ -18,6 +18,7 @@
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_forwards.h"
@@ -1631,6 +1632,86 @@ TEST(BackupPageHtml, AnOperatorTakesOneAndAViewerNeither) {
   EXPECT_FALSE(Has(viewer, "<input"));
   EXPECT_FALSE(Has(viewer, "id=\"restore-stage\""));
   EXPECT_TRUE(Has(viewer, "id=\"backup-no-download\""));
+}
+
+// Network, Diagnostics as the route assembles it (DiagnosticsData).
+auto DiagnosticsPage(const std::string& role, bool has_trace) -> json {
+  auto data = NeighboursView(
+      ParseIpNeighbours(R"([
+        {"dst":"10.9.0.2","dev":"lan0","lladdr":"de:17:b1:98:4c:4c",
+         "state":["REACHABLE"]},
+        {"dst":"10.9.0.9","dev":"lan0","state":["FAILED"]}])"),
+      true, "ip neigh",
+      "zones:\n  lan:\ninterfaces:\n  lan0:\n"
+      "    mac: \"02:00:00:00:00:11\"\n    address: 10.9.0.1/24\n"
+      "    zone: lan\n");
+  data["may_run"] = role != "viewer";
+  data["role"] = role;
+  data["has_ping"] = true;
+  data["has_trace"] = has_trace;
+  data["has_lookup"] = true;
+  data["most_count"] = kDiagMostCount;
+  data["probe_count"] = kDiagCount;
+  data["most_wait"] = kDiagMostWaitS;
+  data["probe_wait"] = kDiagWaitS;
+  return data;
+}
+
+TEST(DiagnosticsPageHtml, AFormOfFourWordsAndTheNeighbourTable) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("operator", true));
+  for (const char* want :
+       {"<form class=\"c-fields\" id=\"diag-form\"",
+        "<option value=\"ping\">ping</option><option "
+        "value=\"traceroute\">traceroute</option><option "
+        "value=\"lookup\">DNS lookup</option>",
+        "name=\"target\"", "maxlength=\"253\"",
+        "name=\"count\" spellcheck=\"false\" inputmode=\"numeric\" "
+        "value=\"4\"",
+        "name=\"wait\" spellcheck=\"false\" inputmode=\"numeric\" "
+        "value=\"2\"",
+        "id=\"diag-run\"", "id=\"diag-stop\" hidden",
+        "<pre class=\"c-pre\" id=\"diag-output\"",
+        // The neighbours: read again by themselves, never a form.
+        "id=\"diag-neighbours\" data-poll="
+        "\"/network/diagnostics/neighbours\"",
+        "<tr data-neighbour=\"10.9.0.2\">", "de:17:b1:98:4c:4c",
+        "<td>lan</td>", "data-state=\"good\">reachable</span>",
+        "<span class=\"c-muted\">no answer</span>",
+        "data-state=\"bad\">failed</span>",
+        "2 neighbours, from ip neigh"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The page holds no command line: what runs is decided on the box.
+  EXPECT_FALSE(Has(html, "data-post="));
+  EXPECT_FALSE(Has(html, "id=\"diag-no-trace\""));
+  // A box without a traceroute says so and does not offer one.
+  const auto bare = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("admin", false));
+  EXPECT_TRUE(Has(bare, "<option value=\"traceroute\" disabled>"));
+  EXPECT_TRUE(Has(bare, "id=\"diag-no-trace\""));
+}
+
+TEST(DiagnosticsPageHtml, AViewerReadsTheNeighboursAndRunsNothing) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("viewer", true));
+  EXPECT_TRUE(Has(html, "id=\"diag-not-yours\""));
+  EXPECT_TRUE(Has(html, "You are signed in as viewer"));
+  EXPECT_TRUE(Has(html, "<tr data-neighbour=\"10.9.0.2\">"));
+  for (const char* gone :
+       {"<form", "<input", "<select", "id=\"diag-run\"",
+        "id=\"diag-output\""}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+  // A table that could not be read is not an empty one.
+  auto unread = DiagnosticsPage("viewer", true);
+  unread.update(NeighboursView(json::array(), false, "", ""));
+  const auto part =
+      RenderWith(eng, "fw/diagnostics_neighbours", unread);
+  EXPECT_TRUE(Has(part, "id=\"neigh-unread\""));
+  EXPECT_FALSE(Has(part, "No neighbour is known"));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {

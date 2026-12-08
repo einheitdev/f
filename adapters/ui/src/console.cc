@@ -217,6 +217,8 @@ auto NavTree() -> const std::vector<NavSection>& {
          NavRole::kViewer},
         {"Logging", "network.logging", "/network/logging", "n_logging",
          NavRole::kViewer},
+        {"Diagnostics", "network.diagnostics", "/network/diagnostics",
+         "n_diagnostics", NavRole::kViewer},
         {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
       // Settings is a page of its own, with one more under it.

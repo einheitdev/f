@@ -77,6 +77,7 @@
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/diagnostics.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
@@ -777,6 +778,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/network/ntp", "NTP", "network.ntp", "network"},
         {"/network/routes", "Routes", "network.routes", "network"},
         {"/network/logging", "Logging", "network.logging", "network"},
+        {"/network/diagnostics", "Diagnostics", "network.diagnostics",
+         "network"},
         {"/network/review", "Network change", "network.review", "network"},
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
@@ -1574,6 +1577,87 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                    {"to", to}, {"at", TimeOfDay(NowS())}});
             });
 
+    // -- Network: Diagnostics --
+    //
+    // ping, traceroute and a DNS lookup run from the box, and its
+    // neighbour table. A run is an argument vector decided from the
+    // form (adapters/fw/diagnostics.h): no shell, a target that is an
+    // address or a host name, every number capped, a deadline, one run
+    // at a time and a pause between a user's runs. The programs run as
+    // the console's own user, with no privilege of their own. An
+    // operator's or an admin's; a viewer reads the neighbour table.
+    CROW_ROUTE(app, "/network/diagnostics")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/diagnostics", DiagnosticsData(req),
+                  "Diagnostics", "network.diagnostics", "network",
+                  {"box", "network", "diagnostics"},
+                  {"/brand/diagnostics.js"});
+    });
+    CROW_ROUTE(app, "/network/diagnostics/neighbours")
+    ([eng, this](const crow::request& req) {
+      return Fragment(*eng, req, "fw/diagnostics_neighbours",
+                      DiagnosticsData(req));
+    });
+    CROW_ROUTE(app, "/network/diagnostics/run")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("running a program on the box is an "
+                              "operator's or an admin's; your role may "
+                              "look",
+                              403);
+              }
+              const auto plan = PlanDiagnostic(
+                  BodyJson(req), [](const std::string& name) {
+                    return !FindDiagProgram(name).empty();
+                  });
+              if (!plan) return Failed(plan.error());
+              if (diag_.Busy()) {
+                return Failed("another diagnostic is still running on "
+                              "this box: one at a time. It ends by "
+                              "itself within a minute",
+                              429);
+              }
+              if (const auto wait = diag_limit_.Admit(
+                      who.user, std::chrono::steady_clock::now());
+                  !wait.empty()) {
+                return Failed(wait, 429);
+              }
+              const auto id = diag_.Start(
+                  *plan, FindDiagProgram(plan->argv.front()), who.user);
+              if (!id) return Failed(id.error());
+              changes_.Record(who, "diagnostic", plan->words);
+              return JsonReply(
+                  {{"ok", true}, {"id", *id}, {"words", plan->words}});
+            });
+    CROW_ROUTE(app, "/network/diagnostics/job")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("your role may look and may not run anything", 403);
+      }
+      const auto from = Param(req, "from");
+      const std::size_t at =
+          from.empty() || from.size() > 7 ||
+                  from.find_first_not_of("0123456789") != std::string::npos
+              ? 0
+              : static_cast<std::size_t>(std::stoul(from));
+      return JsonReply(diag_.Read(Param(req, "id"), who.user, at));
+    });
+    CROW_ROUTE(app, "/network/diagnostics/stop")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not run "
+                              "anything",
+                              403);
+              }
+              diag_.Stop(Field(BodyJson(req), "id"), who.user);
+              return JsonReply({{"ok", true}});
+            });
+
     // -- Settings: Backup --
     //
     // The box's configuration as the one document `einheit-f save
@@ -1892,6 +1976,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   ::f::sysconfig::TimeStatus clock_;
   std::chrono::steady_clock::time_point clock_at_{};
   bool clock_read_ = false;
+  // The diagnostics page: the one run at a time, how often a user may
+  // start one, and the neighbour table as last read.
+  DiagRunner diag_;
+  DiagLimiter diag_limit_{std::chrono::milliseconds(3000)};
+  std::mutex neigh_mu_;
+  json neigh_rows_;
+  bool neigh_ok_ = false;
+  bool neigh_read_ = false;
+  std::string neigh_source_;
+  std::chrono::steady_clock::time_point neigh_at_{};
   // When the next log forwarding test may be written.
   std::mutex log_test_mu_;
   std::chrono::steady_clock::time_point log_test_next_{};
@@ -3290,6 +3384,59 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto data = RoutesPageView(system_.Text(who.user), system_.LiveText(),
                                kernel, !v4.empty());
     SystemPageCommon(who, &data);
+    return data;
+  }
+
+  /// Network, Diagnostics: who may run something, which programs the
+  /// box has, and its neighbour table, read at most every three
+  /// seconds with `ip -j neigh show` (a fixed argument vector) or, on a
+  /// box without `ip`, from /proc/net/arp.
+  auto DiagnosticsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    json rows;
+    bool read = false;
+    std::string source;
+    {
+      std::lock_guard<std::mutex> lk(neigh_mu_);
+      const auto now = std::chrono::steady_clock::now();
+      if (!neigh_read_ || now - neigh_at_ > std::chrono::seconds(3)) {
+        neigh_rows_ = json::array();
+        neigh_ok_ = false;
+        neigh_source_.clear();
+        if (const auto ip = FindDiagProgram("ip"); !ip.empty()) {
+          const auto got = RunTool({ip, "-j", "neigh", "show"});
+          if (got.rc == 0) {
+            neigh_rows_ = ParseIpNeighbours(got.out);
+            neigh_ok_ = true;
+            neigh_source_ = "ip neigh";
+          }
+        }
+        if (!neigh_ok_) {
+          const auto arp = ReadWhole("/proc/net/arp");
+          if (!arp.empty()) {
+            neigh_rows_ = ParseProcArp(arp);
+            neigh_ok_ = true;
+            neigh_source_ = "/proc/net/arp";
+          }
+        }
+        neigh_at_ = now;
+        neigh_read_ = true;
+      }
+      rows = neigh_rows_;
+      read = neigh_ok_;
+      source = neigh_source_;
+    }
+    auto data = NeighboursView(rows, read, source, system_.LiveText());
+    data["may_run"] = MayChange(who.role);
+    data["role"] = who.role;
+    data["has_ping"] = !FindDiagProgram("ping").empty();
+    data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
+                        !FindDiagProgram("tracepath").empty();
+    data["has_lookup"] = !FindDiagProgram("getent").empty();
+    data["most_count"] = kDiagMostCount;
+    data["probe_count"] = kDiagCount;
+    data["most_wait"] = kDiagMostWaitS;
+    data["probe_wait"] = kDiagWaitS;
     return data;
   }
 

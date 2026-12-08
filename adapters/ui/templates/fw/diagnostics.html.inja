@@ -1,0 +1,59 @@
+{# Network, Diagnostics: a ping, a traceroute or a DNS lookup run from
+   the box, with what it printed arriving as it runs, and the box's
+   neighbour table. The form names a target and two numbers; what is
+   run is decided on the server (diagnostics.h): an argument vector,
+   no shell. diagnostics.js posts the form and polls the run. #}
+<div class="c-toolbar">
+  <span class="c-title">Diagnostics</span>
+  <span class="c-note">from this box</span>
+</div>
+<div class="c-content" id="diagnostics-page" data-may-run="{{ may_run }}">
+  <div class="c-row">
+    <section class="c-panel" aria-label="Run a diagnostic" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Ask the network</span>
+        <button type="button" class="c-info" popovertarget="diag-about" aria-label="About these diagnostics" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="diag-about" popover><p>Each runs on the box and from the box: what it reaches is what the box reaches, through the box's own routes and resolver, not what your browser reaches.</p><p>The target is an IPv4 or IPv6 address or a host name. A ping sends at most {{ most_count }} probes, each waits at most {{ most_wait }} seconds, a traceroute follows at most 20 hops, and a run that has not ended by then is ended. One run at a time for the box. The lookup asks the box's own resolver; an address is looked up backwards.</p></div>
+      </div>
+      <div class="c-panel-body c-pad">
+{% if may_run %}
+        <form class="c-fields" id="diag-form" autocomplete="off">
+          <label class="c-fld"><span>What</span>
+            <select name="tool"><option value="ping"{% if not has_ping %} disabled{% endif %}>ping</option><option value="traceroute"{% if not has_trace %} disabled{% endif %}>traceroute</option><option value="lookup"{% if not has_lookup %} disabled{% endif %}>DNS lookup</option></select></label>
+          <label class="c-fld"><span>Target, an address or a host name</span>
+            <input name="target" spellcheck="false" placeholder="192.0.2.1, or example.net" maxlength="253"></label>
+          <label class="c-fld" data-diag-numbers><span>Probes (1 to {{ most_count }})</span>
+            <input name="count" spellcheck="false" inputmode="numeric" value="{{ probe_count }}"></label>
+          <label class="c-fld" data-diag-numbers><span>Wait for each, seconds (1 to {{ most_wait }})</span>
+            <input name="wait" spellcheck="false" inputmode="numeric" value="{{ probe_wait }}"></label>
+          <div class="c-form-actions c-fld-wide">
+            <button type="submit" class="c-btn c-btn-solid" id="diag-run"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run</button>
+            <button type="button" class="c-btn" id="diag-stop" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Stop</button>
+            <span class="c-note" id="diag-state" role="status"></span>
+          </div>
+          <div class="c-form-error c-fld-wide" id="diag-error" data-error hidden></div>
+        </form>
+{% if not has_trace %}
+        <p class="c-hint" id="diag-no-trace">This box has neither traceroute nor tracepath installed, so there is no traceroute to run.</p>
+{% endif %}
+        <div class="c-cli-label" id="diag-words" hidden></div>
+        <pre class="c-pre" id="diag-output" tabindex="0" aria-label="What the run printed" aria-live="polite" hidden></pre>
+{% else %}
+        <p class="c-hint" id="diag-not-yours">Running a program on the box is an operator's or an admin's. You are signed in as {{ role }}: the neighbour table below is yours to read.</p>
+{% endif %}
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Neighbours">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><span>Neighbours</span>
+        <button type="button" class="c-info" popovertarget="neigh-about" aria-label="About the neighbour table" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="neigh-about" popover>The kernel's ARP and IPv6 neighbour table: every address this box has talked to directly, with the MAC that answered, the port and its zone. Read every few seconds, never written. An entry with no MAC was asked for and did not answer. The same on the box: <span class="c-inline-code">ip neigh show</span></div>
+      </div>
+      <div class="c-panel-body" id="diag-neighbours" data-poll="/network/diagnostics/neighbours" data-poll-ms="5000">
+{% include "fw/diagnostics_neighbours" %}
+      </div>
+    </section>
+  </div>
+</div>
