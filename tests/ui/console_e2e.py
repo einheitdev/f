@@ -853,7 +853,9 @@ def drops_checks(b, c, url, expect_drops, expect_stats=False):
   b.wait("!document.querySelector('[data-inspector]').hidden && "
          "!!document.querySelector('[data-inspector] .c-verdict')",
          "Enter to open the inspector")
-  c.text(b, "DROP")
+  c.that(b.js("/drop/i.test(document.querySelector("
+              "'[data-inspector] .c-verdict').textContent)"),
+         "the inspector says the packet was dropped")
   c.has(b, "[data-inspector] .c-code .c-code-line[data-mark='drop']",
         "the deciding rule is marked in its place")
   c.has(b, "[data-inspector] .c-code .e-tok-keyword",
