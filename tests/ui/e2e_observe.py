@@ -232,7 +232,99 @@ def history(c, args, url, password, _viewer):
   finally:
     b.close()
 
-CHECKS = {"monitoring": monitoring, "history": history}
+FAKE_JOURNALCTL = pathlib.Path(__file__).resolve().parent / "devbox" / \
+    "journalctl"
+
+def logs(c, args, url, password, _viewer):
+  """Settings, Logs: filters, a line arriving live, an export. The dev
+  box has no journald: a stand-in journalctl reads its daemons' log
+  files for the time of the check (the KVM walk reads the real one)."""
+  box(args.box, "[ -e /usr/bin/journalctl.real ] || "
+                "mv /usr/bin/journalctl /usr/bin/journalctl.real || true")
+  subprocess.run(["docker", "cp", str(FAKE_JOURNALCTL),
+                  f"{args.box}:/usr/bin/journalctl"], check=True)
+  box(args.box, "chmod 755 /usr/bin/journalctl; rm -f /run/fake-journal.json;"
+                "echo 'warn: a warning for the check' >> /var/log/f/fd.log")
+  b = e2e.Browser(args.chromium)
+  try:
+    b.size(*e2e.DESKTOP)
+    e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
+    b.goto(url + "/settings/logs?range=1h")
+    c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
+                "logs\"]')"), "Logs is under Settings")
+    n = b.js("document.querySelectorAll('#logs-rows tr').length")
+    c.that(n > 5, f"the units' lines are listed ({n})")
+    units = set(b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
+                     "child(2)')].map(t => t.textContent.split('[')[0])"))
+    c.that({"fd", "f-confd"} <= units, f"of several units ({units})")
+    # A unit.
+    b.js("document.querySelector('#logs-unit').value = 'fd';"
+         "document.querySelector('#logs-apply').click()")
+    b.wait("location.search.indexOf('unit=fd') >= 0 && "
+           "document.readyState === 'complete'", "the filtered page")
+    units = set(b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
+                     "child(2)')].map(t => t.textContent.split('[')[0])"))
+    c.that(units == {"fd"}, f"unit: only fd's lines ({units})")
+    # A priority.
+    b.js("document.querySelector('#logs-prio').value = '4';"
+         "document.querySelector('#logs-apply').click()")
+    b.wait("location.search.indexOf('prio=4') >= 0 && "
+           "document.readyState === 'complete'", "the filtered page")
+    words = set(b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
+                     "child(3)')].map(t => t.textContent)"))
+    c.that(words and words <= {"warning", "err", "crit", "alert", "emerg"},
+           f"priority: warning or worse only ({words})")
+    # Text, literally.
+    b.goto(url + "/settings/logs?range=1h&q=a+warning+for+the")
+    msgs = b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
+                "child(4)')].map(t => t.textContent)")
+    c.that(msgs and all("a warning for the" in m for m in msgs),
+           f"text: only lines with it ({len(msgs)})")
+    b.goto(url + "/settings/logs?range=1h&q=.*")
+    c.that(b.js("document.querySelectorAll('#logs-rows tr').length") == 0,
+           "a pattern is text, not a regular expression")
+    b.shot(args.shots / "logs-filter-1440-dark.png")
+    # Live: a line fd writes arrives without a reload.
+    b.goto(url + "/settings/logs?range=15m&unit=fd")
+    b.wait("document.documentElement.dataset.logsStream === 'open'",
+           "the stream", 20)
+    token = f"tail-check-{int(time.time())}"
+    box(args.box, f"echo 'reload: {token}' >> /var/log/f/fd.log")
+    b.wait(f"document.querySelector('#logs-rows').textContent.indexOf("
+           f"{token!r}) >= 0", "the new line", 20)
+    c.that(b.js("document.querySelector('#logs-rows tr td:nth-child(4)')"
+                ".textContent").endswith(token),
+           "a new line arrives live, on top")
+    # Export, the same filter.
+    href = b.js("document.querySelector('#logs-export-text').href")
+    c.that("unit=fd" in href, "the export carries the filter")
+    text = b.js(f"fetch({href!r}).then(r => r.text())")
+    c.that(token in text and text.count("\n") >= 2,
+           "the export is the lines, as text")
+    href = b.js("document.querySelector('#logs-export-json').href")
+    time.sleep(2.2)
+    lines = b.js(f"fetch({href!r}).then(r => r.text())").splitlines()
+    c.that(lines and json.loads(lines[-1])["unit"] == "fd",
+           "and as JSON lines")
+    for theme in ("dark", "light"):
+      e2e._set_pref(b, url, "theme", theme)  # pylint: disable=W0212
+      for (w, h), size in ((e2e.DESKTOP, "1440"), (e2e.PHONE, "390")):
+        b.size(w, h)
+        b.goto(url + "/settings/logs?range=1h")
+        problems = b.js(e2e.LAYOUT_AUDIT)
+        c.that(not problems, f"logs {size} {theme}: the layout holds "
+               f"({problems[:3]})")
+        b.shot(args.shots / f"logs-{size}-{theme}.png")
+    b.size(*e2e.DESKTOP)
+    e2e._set_pref(b, url, "theme", "dark")  # pylint: disable=W0212
+    c.no_errors(b, "logs")
+  finally:
+    b.close()
+    box(args.box, "[ -e /usr/bin/journalctl.real ] && "
+                  "mv /usr/bin/journalctl.real /usr/bin/journalctl || true",
+        check=False)
+
+CHECKS = {"monitoring": monitoring, "history": history, "logs": logs}
 
 def main():
   """Run the named checks."""

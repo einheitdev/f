@@ -1,0 +1,2 @@
+{% for r in rows %}<tr data-log-row data-us="{{ r.us }}"{% if r.state != "" %} data-state="{{ r.state }}"{% endif %}><td class="c-mono c-nowrap"><time data-ts="{{ r.ts }}" data-ts-form="datetime">{{ r.ts }}</time></td><td class="c-nowrap">{{ r.unit }}{% if r.pid != "" %}<span class="c-muted">[{{ r.pid }}]</span>{% endif %}</td><td class="c-nowrap">{% if r.state != "" %}<span class="c-word" data-state="{{ r.state }}">{{ r.word }}</span>{% else %}<span class="c-muted">{{ r.word }}</span>{% endif %}</td><td class="c-mono c-wrap">{{ r.message }}</td></tr>
+{% endfor %}

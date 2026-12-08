@@ -36,6 +36,8 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 | **Network › Change** | The network candidate against the system configuration that runs, the validator's verdict, the confirmed apply, and the change that is waiting for its confirmation. |
 | **Settings › Backup** | The box's whole configuration as one file to download, and a backup restored into your candidates ([Backup](#backup)). |
 | **Settings** | What you chose for yourself (theme, rows, times, numbers, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
+| **Settings › Monitoring** | The box's Prometheus endpoint: on or off, its port, HTTPS and its account, where it listens and why, a scrape configuration to copy, and one scrape to look at. See [observability.md § On an appliance](observability.md#on-an-appliance). |
+| **Settings › Logs** | The journal of the box's own services (fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, firstboot, sshd, rsyslog), filtered by unit, priority, range and text, new lines arriving while it is open, and an export of what is filtered. See [Logs](#logs). |
 
 ## What is measured, and what is not
 
@@ -355,6 +357,12 @@ A box with dozens of ports, tens of zones and hundreds of VLAN sub-interfaces is
 | `Ctrl S`, `Ctrl F`, `Ctrl Space` | In the editor: save into the candidate, search, complete. |
 
 A filter is free text (every word must appear in the row), or `key=value` followed by `Enter`, which becomes a chip: `zone=`, `src=`, `dst=`, `port=`, `rule=` (a line number or text of the rule), `proto=`, and on Connections and NAT `state=`. Filters and the time range are in the address, so a filtered view can be bookmarked or sent to someone.
+
+## Logs
+
+Settings › Logs shows the journal of the box's own services, newest first, up to 500 lines of the range (15m, 1h, 24h, 7d). **Unit** chooses one of them, **Priority** the least urgent shown (*info or worse* by default; *debug* shows everything), **Text** what a line must contain, in any case and as written: it is never read as a pattern. The filter is in the address. While **Live** is on, a line a service writes is on top of the page within two seconds; *Live* off keeps the page still. **Text** and **JSON** export what the filter selects, up to 5,000 lines (and a mebibyte), as one line each or one JSON object each.
+
+The console reads no journal file and is in no group that may (`systemd-journal` would let it read every unit's log, sshd's failed logins with the names tried among them). It asks `f-confd`, whose socket it already reaches, and `f-confd` runs `journalctl` for the units of one list in its code with an argument vector it builds: no unit, pattern or path the browser sends is ever passed on. While a page is open the console asks for new lines every two seconds and tells the page on its own WebSocket, `/settings/logs/events`, as Traffic › Leases is told; nobody watching, nothing is asked.
 
 ## History, and its limits
 

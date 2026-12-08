@@ -84,6 +84,8 @@
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/history_store.h"
 #include "adapters/fw/lease_watch.h"
+#include "adapters/fw/logs_page.h"
+#include "f/confd/journal_units.h"
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/metrics_view.h"
 #include "adapters/fw/leases_page.h"
@@ -792,6 +794,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   ~FwUiAdapter() override {
     sampler_stop_.store(true);
     if (sampler_.joinable()) sampler_.join();
+    logs_stop_.store(true);
+    if (logs_watch_.joinable()) logs_watch_.join();
     ui::SetLayoutMetaProvider({});
     ui::numbers::SetProvider({});
   }
@@ -838,6 +842,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/settings/updates", "Updates", "system.updates", "monitor"},
         {"/settings/monitoring", "Monitoring", "system.monitoring",
          "monitor"},
+        {"/settings/logs", "Logs", "system.logs", "monitor"},
     };
   }
 
@@ -906,6 +911,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     SampleOnce(events);
     StartSampler(events);
     StartLeases(*eng, app);
+    StartLogs(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -2309,6 +2315,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   std::chrono::steady_clock::time_point sample_next_{};
   OuiTable oui_;
   std::unique_ptr<LeaseWatch> lease_watch_;
+  // Settings, Logs: the stream that says new lines are there, and the
+  // watcher that asks f-confd for them while a page listens.
+  std::unique_ptr<ui::EventStream> logs_stream_;
+  std::thread logs_watch_;
+  std::atomic<bool> logs_stop_{false};
+  std::chrono::steady_clock::time_point export_next_{};
   // When the next log forwarding test may be written.
   std::mutex log_test_mu_;
   std::chrono::steady_clock::time_point log_test_next_{};
@@ -3911,6 +3923,142 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         })
         .onmessage([](crow::websocket::connection& /*conn*/,
                       const std::string& /*data*/, bool /*binary*/) {});
+  }
+
+  /// The journal of f's units through f-confd's `journal` verb: the
+  /// answer, or why there is none.
+  auto AskJournal(const Who& who,
+                  std::map<std::string, std::string> flags)
+      -> std::pair<json, std::string> {
+    const auto got = confd_.Ask(who, "journal", {}, "", std::move(flags));
+    if (!got.reached) {
+      return {json::object(),
+              "f-confd, which reads the journal for the console, is not "
+              "answering"};
+    }
+    if (!got.ok) return {json::object(), got.error};
+    auto j = json::parse(got.data, nullptr, false);
+    if (!j.is_object()) return {json::object(), "f-confd's answer is not "
+                                                "the journal"};
+    return {j, ""};
+  }
+
+  static auto LogFilterOf(const crow::request& req) -> LogFilter {
+    return ParseLogFilter(ParamList(req, "unit"), Param(req, "prio"),
+                          Param(req, "range"), Param(req, "q"));
+  }
+
+  /// Settings, Logs. The page, its rows after a cursor, an export, and
+  /// the stream on which an open page is told new lines are there.
+  auto StartLogs(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    logs_stream_ = std::make_unique<ui::EventStream>(eng);
+    logs_stream_->Bind(ui::TopicBinding{.topic = "fw.logs",
+                                        .fragment = "fw/leases_tick",
+                                        .swap_target = "logs-tick"});
+    CROW_ROUTE(app, "/settings/logs")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto f = LogFilterOf(req);
+      const auto [answer, error] =
+          AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, ""));
+      return Page(eng, req, "fw/logs", LogsView(f, answer, error), "Logs",
+                  "system.logs", "system", {"box", "settings", "logs"},
+                  {"/brand/logs.js"});
+    });
+    CROW_ROUTE(app, "/settings/logs/rows")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto f = LogFilterOf(req);
+      const auto after = Param(req, "after");
+      const auto [answer, error] =
+          AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, after));
+      if (!error.empty()) return Failed(error, 502);
+      const auto rows = LogRows(answer);
+      std::string html;
+      if (!rows.empty()) {
+        auto r = eng.Render("fw/logs_rows", json{{"rows", rows}});
+        if (r) html = *r;
+      }
+      return JsonReply({{"ok", true},
+                        {"html", html},
+                        {"count", rows.size()},
+                        {"cursor", answer.value("cursor", after)}});
+    });
+    CROW_ROUTE(app, "/settings/logs/export")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      {
+        std::lock_guard<std::mutex> lk(log_test_mu_);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < export_next_) {
+          return Failed("an export was made a moment ago", 429);
+        }
+        export_next_ = now + std::chrono::seconds(2);
+      }
+      const auto f = LogFilterOf(req);
+      const auto format = Param(req, "format") == "json" ? "json" : "text";
+      const auto [answer, error] = AskJournal(
+          WhoOf(req), LogFlags(f, NowS(), ::f::confd::kJournalMost, ""));
+      if (!error.empty()) return Failed(error, 502);
+      crow::response r{200, LogExport(answer, format)};
+      r.set_header("Content-Type", std::string(format) == "json"
+                                       ? "application/x-ndjson"
+                                       : "text/plain; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   std::format("attachment; filename=\"f-logs-{}.{}\"",
+                               NowS(), std::string(format) == "json"
+                                           ? "jsonl"
+                                           : "log"));
+      return r;
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/settings/logs/events")
+        .onaccept([&app](const crow::request& req, void** /*data*/) {
+          return ui::auth::UpgradeAllowed(ui::auth::GateOf(app), req) &&
+                 ConsoleAllows("/settings/logs/events", CurrentFeatures());
+        })
+        .onopen([this](crow::websocket::connection& conn) {
+          try {
+            logs_stream_->OnOpen(conn);
+          } catch (...) {
+          }
+        })
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          try {
+            logs_stream_->OnClose(conn);
+          } catch (...) {
+          }
+        })
+        .onmessage([](crow::websocket::connection& /*conn*/,
+                      const std::string& /*data*/, bool /*binary*/) {});
+    // Asks f-confd for what is newer than the last line it saw, every
+    // two seconds, and only while a page listens: a box nobody watches
+    // runs no journalctl for the console.
+    logs_watch_ = std::thread([this] {
+      const Who self{.user = "console", .role = "viewer", .from = ""};
+      std::string cursor;
+      std::uint64_t v = 0;
+      for (int tick = 0; !logs_stop_.load(); ++tick) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (tick % 8 != 0) continue;
+        if (logs_stream_->SubscriberCount() == 0) {
+          cursor.clear();
+          continue;
+        }
+        std::map<std::string, std::string> flags = {
+            {"priority", "7"}, {"limit", cursor.empty() ? "1" : "100"}};
+        if (!cursor.empty()) flags["after"] = cursor;
+        const auto [answer, error] = AskJournal(self, flags);
+        if (!error.empty()) continue;
+        const auto next = answer.value("cursor", std::string());
+        const bool fresh = !cursor.empty() && !next.empty();
+        if (!next.empty()) cursor = next;
+        if (fresh) {
+          (void)logs_stream_->Publish("fw.logs", json{{"v", ++v}});
+        }
+      }
+    });
   }
 
   /// The neighbour table, read at most every three seconds with

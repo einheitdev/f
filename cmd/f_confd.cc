@@ -39,6 +39,7 @@
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
 #include "f/confd/console_setup.h"
+#include "f/confd/journal_verb.h"
 #include "f/confd/observe_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
@@ -283,6 +284,14 @@ auto main(int argc, char** argv) -> int {
   // package it would be installing.
   rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
       update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
+
+  // The journal of f's own units, for the console's Logs page: a client
+  // in the control group reads it here, and is never given the
+  // systemd-journal group, which reads every unit's
+  // (f/confd/journal_verb.h).
+  rt_opts.verbs[f::confd::kJournalVerb] = f::confd::JournalVerb(
+      "/usr/bin/journalctl",
+      f::confd::RealUpdateRunner(std::chrono::seconds(15)));
 
   // What f-metrics exports of the configuration plane, and the metrics
   // endpoint's account (f/confd/observe_verbs.h). The runtime is made

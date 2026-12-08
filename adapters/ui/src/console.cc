@@ -232,7 +232,9 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Updates", "system.updates", "/settings/updates", "n_updates",
          NavRole::kViewer},
         {"Monitoring", "system.monitoring", "/settings/monitoring",
-         "n_monitoring", NavRole::kViewer}}},
+         "n_monitoring", NavRole::kViewer},
+        {"Logs", "system.logs", "/settings/logs", "n_logs",
+         NavRole::kViewer}}},
   };
   return kTree;
 }

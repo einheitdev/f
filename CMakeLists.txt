@@ -504,6 +504,7 @@ add_library(libf-confd STATIC
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
   src/confd/observe_verbs.cc
+  src/confd/journal_verb.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a

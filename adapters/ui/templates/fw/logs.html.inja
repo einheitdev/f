@@ -1,0 +1,55 @@
+{# Settings, Logs: the journal of f's own units, as f-confd reads it
+   for the console (the console reads no journal itself). Filters are in
+   the address; new lines arrive while the page is open (logs.js, over
+   /settings/logs/events); a filtered range can be exported. #}
+<div class="c-toolbar">
+  <span class="c-title">Logs</span>
+  <div class="c-seg" data-seg="range" data-default="1h" role="group" aria-label="Time range">
+    <button type="button" data-value="15m">15m</button>
+    <button type="button" data-value="1h">1h</button>
+    <button type="button" data-value="24h">24h</button>
+    <button type="button" data-value="7d">7d</button>
+  </div>
+  <span class="c-note" id="logs-count">{{ count }} line{% if count != 1 %}s{% endif %}</span>
+  <button type="button" class="c-btn c-btn-sm" id="logs-live" aria-pressed="true"><span class="c-dot" data-state="live" id="logs-dot"></span><span id="logs-live-word">live</span></button>
+  <a class="c-btn c-btn-sm" id="logs-export-text" href="/settings/logs/export?format=text" data-export><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>Text</a>
+  <a class="c-btn c-btn-sm" id="logs-export-json" href="/settings/logs/export?format=json" data-export><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>JSON</a>
+  <button type="button" class="c-info" popovertarget="logs-about" aria-label="About the logs" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+  <div class="c-pop" id="logs-about" popover><p>The journal of this box's own services: fd, f-confd, f-update, dnsmasq, chrony, this console, f-metrics, firstboot, sshd and rsyslog. The console asks f-confd for it and reads nothing else of the journal.</p><p>Up to 500 lines of the range, newest first; new lines arrive while Live is on. An export is up to 5,000 lines of the same filter. From the box: <span class="c-inline-code">journalctl -u fd -u f-confd</span></p></div>
+</div>
+<div class="c-content" id="logs-page" data-cursor="{{ cursor }}">
+  <div class="c-row">
+  <section class="c-panel" aria-label="Filter">
+    <div class="c-panel-body c-pad">
+      <form class="c-form" id="logs-filter" autocomplete="off">
+        <div class="c-fields">
+          <label class="c-fld"><span>Unit</span>
+            <select name="unit" id="logs-unit"><option value=""{% if not unit_chosen %} selected{% endif %}>every unit</option>{% for u in units %}<option value="{{ u.word }}"{% if u.on %} selected{% endif %}>{{ u.label }}</option>{% endfor %}</select></label>
+          <label class="c-fld"><span>Priority</span>
+            <select name="prio" id="logs-prio">{% for p in priorities %}<option value="{{ p.value }}"{% if p.on %} selected{% endif %}>{{ p.word }}{% if p.value > 0 %} or worse{% endif %}</option>{% endfor %}</select></label>
+          <label class="c-fld c-fld-wide"><span>Text</span>
+            <input name="q" id="logs-q" value="{{ q }}" maxlength="200" placeholder="any case, as written"></label>
+        </div>
+        <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="logs-apply"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg>Filter</button></div>
+      </form>
+    </div>
+  </section>
+  </div>
+{% if error != "" %}
+  <div class="c-banner c-banner-box" data-state="bad" id="logs-error">{{ error }}</div>
+{% endif %}
+  <section class="c-panel" aria-label="Log lines">
+    <div class="c-panel-body">
+{% if count == 0 and error == "" %}
+      <div class="c-empty" id="logs-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><strong>No line</strong><p>Nothing of these units at this priority in this range.</p></div>
+{% endif %}
+      <table class="c-table" id="logs-table" style="min-width: 760px">
+        <colgroup><col style="width: 190px"><col style="width: 150px"><col style="width: 90px"><col></colgroup>
+        <thead><tr><th>Time</th><th>Unit</th><th>Priority</th><th>Message</th></tr></thead>
+        <tbody id="logs-rows">
+{% include "fw/logs_rows" %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
