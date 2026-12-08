@@ -785,4 +785,43 @@ TEST(ReconcileSharedUnit, UntouchedRunsNothingAndReportsAFault) {
   EXPECT_TRUE(box.Commands().empty());
 }
 
+// Up between two crashes is not a clean history: systemd counts every
+// restart against the start limit, and refuses the restart of the
+// change that fixes it unless the count is cleared first.
+TEST(ReconcileServices, AFlappingUnitIsClearedBeforeTheRestart) {
+  FakeSystemd box;
+  FakeSystemd::Unit u;
+  u.active = "active";
+  u.sub = "running";
+  u.enabled = "enabled";
+  u.restarts = 4;
+  u.start_limit_hit = true;
+  box.Install("f-chrony.service", u);
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{"f-chrony.service"};
+  opts.config_changed = {"f-chrony.service"};
+  const auto cfg = Parse(R"(
+zones:
+  lan:
+interfaces:
+  lan0:
+    mac: "52:54:00:aa:bb:01"
+    address: 10.10.0.1/24
+    zone: lan
+services:
+  ntp:
+    - zone: lan
+      upstream: [pool.ntp.org]
+)");
+  auto report = sc::ReconcileServices(cfg, opts);
+  const auto* ch = FindUnit(report, "f-chrony.service");
+  ASSERT_NE(ch, nullptr);
+  EXPECT_TRUE(ch->Ok()) << ch->Summary();
+  ASSERT_GE(box.Commands().size(), 2u);
+  EXPECT_EQ(box.Commands()[0], "reset-failed f-chrony.service");
+  EXPECT_EQ(box.Commands()[1], "restart f-chrony.service");
+}
+
 }  // namespace

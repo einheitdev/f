@@ -158,6 +158,18 @@ auto Classify(const UnitObservation& obs, bool wanted) -> ServiceState {
                        obs.load_state);
 }
 
+/// Whether systemd may refuse to start the unit for its history: it
+/// failed, or it has been restarting, which counts against its
+/// StartLimitBurst even while it is up between two crashes. Found on
+/// the KVM chaos walk: an OOM-looping chrony was `active` at the moment
+/// it was looked at, and the restart of the change that fixed it was
+/// refused as "attempted too often".
+auto NeedsReset(ServiceState now, const UnitObservation& obs) -> bool {
+  return now == ServiceState::kFailed ||
+         now == ServiceState::kRestarting || obs.restarts > 0 ||
+         (!obs.result.empty() && obs.result != "success");
+}
+
 }  // namespace
 
 auto UnitObservation::Installed() const -> bool {
@@ -548,8 +560,7 @@ auto ReconcileServices(const SystemConfig& cfg,
         // A unit systemd has given up on (StartLimitBurst) refuses a
         // start until its failure is cleared. This change is about it,
         // so it gets its chance.
-        if (want.wanted && (now == ServiceState::kFailed ||
-                            now == ServiceState::kRestarting)) {
+        if (want.wanted && NeedsReset(now, before)) {
           (void)opts.ops.act({"reset-failed"}, want.unit);
         }
         auto [rc, out] = opts.ops.act(verb, want.unit);
@@ -636,8 +647,7 @@ auto ReconcileSharedUnit(const std::string& unit,
     return o;
   }
   const auto now = Classify(before, wanted);
-  if (wanted && (now == ServiceState::kFailed ||
-                 now == ServiceState::kRestarting)) {
+  if (wanted && NeedsReset(now, before)) {
     (void)opts.ops.act({"reset-failed"}, unit);
   }
   auto [rc, out] = opts.ops.act(verb, unit);
