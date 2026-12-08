@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <format>
 #include <string>
 #include <vector>
@@ -171,6 +172,283 @@ TEST(DhcpValidate, EveryPoolMustBeOnTheSegment) {
   doc.replace(doc.find(one), one.size(),
               "range: 10.9.0.100-10.9.0.120, 10.9.7.1-10.9.7.9");
   EXPECT_TRUE(Has(sc::Validate(Parse(doc)), "SC026"));
+}
+
+// -- a pool written as a network -----------------------------------------
+
+/// A box at `box` (a CIDR) on lan0, serving `range` on the lan.
+auto PrefixDoc(const std::string& box, const std::string& range)
+    -> std::string {
+  return std::format(R"(zones:
+  lan:
+interfaces:
+  lan0:
+    mac: "52:54:00:aa:bb:02"
+    address: {}
+    zone: lan
+services:
+  dhcp:
+    - zone: lan
+      range: {}
+)",
+                     box, range);
+}
+
+auto Pools(const std::vector<sc::DhcpRange>& pools) -> std::string {
+  std::string out;
+  for (const auto& p : pools) {
+    out += (out.empty() ? "" : ",") + p.start + "-" + p.end;
+  }
+  return out;
+}
+
+auto Address(const char* a) -> std::uint32_t {
+  return *sc::ParseIpv4(a);
+}
+
+TEST(DhcpPrefix, ANetworkIsItsHostAddresses) {
+  struct Case {
+    const char* text;
+    const char* start;
+    const char* end;
+  };
+  for (const auto& c : std::vector<Case>{
+           {"192.168.0.0/24", "192.168.0.1", "192.168.0.254"},
+           {"192.168.0.0/23", "192.168.0.1", "192.168.1.254"},
+           {"10.20.4.0/22", "10.20.4.1", "10.20.7.254"},
+           {"10.0.0.4/30", "10.0.0.5", "10.0.0.6"},
+           {" 192.168.0.0/23 ", "192.168.0.1", "192.168.1.254"},
+       }) {
+    auto r = sc::ParseDhcpRange(c.text);
+    ASSERT_TRUE(r.has_value()) << c.text << ": " << r.error();
+    EXPECT_EQ(r->start, c.start) << c.text;
+    EXPECT_EQ(r->end, c.end) << c.text;
+    // What the document keeps is the network, not its two ends.
+    std::string text = c.text;
+    text.erase(0, text.find_first_not_of(' '));
+    text.erase(text.find_last_not_of(' ') + 1);
+    EXPECT_EQ(r->prefix, text);
+    EXPECT_EQ(r->Written(), text);
+  }
+  auto pair = sc::ParseDhcpRange("10.9.0.100-10.9.0.150");
+  ASSERT_TRUE(pair.has_value());
+  EXPECT_TRUE(pair->prefix.empty());
+  EXPECT_EQ(pair->Written(), "10.9.0.100-10.9.0.150");
+}
+
+// The sentences are einheit-ui's ip4-range ones, word for word
+// (tests/widget_vectors.json there): the browser says what this says.
+TEST(DhcpPrefix, WhatIsNotAPoolIsSaidWhy) {
+  struct Case {
+    const char* text;
+    const char* why;
+  };
+  for (const auto& c : std::vector<Case>{
+           {"192.168.0.4/31",
+            "192.168.0.4/31 is too small to hand addresses out of: a "
+            "prefix needs to be /30 or wider"},
+           {"192.168.0.7/32",
+            "192.168.0.7/32 is too small to hand addresses out of: a "
+            "prefix needs to be /30 or wider"},
+           {"192.168.0.5/23",
+            "192.168.0.5/23 has host bits set: the network is "
+            "192.168.0.0/23"},
+           {"192.168.1.0/23",
+            "192.168.1.0/23 has host bits set: the network is "
+            "192.168.0.0/23"},
+           {"192.168.0.0/33",
+            "192.168.0.0/33 is not a range of two IPv4 addresses or a "
+            "prefix, like 192.0.2.100-192.0.2.200 or 192.0.2.0/24"},
+           {"10.9.0.100",
+            "10.9.0.100 is not a range of two IPv4 addresses or a "
+            "prefix, like 192.0.2.100-192.0.2.200 or 192.0.2.0/24"},
+           {"10.9.0.100-10.9.0.300",
+            "10.9.0.100-10.9.0.300 is not a range of two IPv4 "
+            "addresses or a prefix, like 192.0.2.100-192.0.2.200 or "
+            "192.0.2.0/24"},
+       }) {
+    auto r = sc::ParseDhcpRange(c.text);
+    ASSERT_FALSE(r.has_value()) << c.text;
+    EXPECT_EQ(r.error(), c.why);
+  }
+}
+
+TEST(DhcpPrefix, TheBoxsOwnAddressIsLeftOut) {
+  struct Case {
+    const char* range;
+    std::vector<const char*> own;
+    const char* pools;
+  };
+  for (const auto& c : std::vector<Case>{
+           // At the start, the usual place for a router.
+           {"192.168.0.0/24", {"192.168.0.1"},
+            "192.168.0.2-192.168.0.254"},
+           {"192.168.0.0/23", {"192.168.0.1"},
+            "192.168.0.2-192.168.1.254"},
+           // In the middle: 192.168.1.0 is a host address of a /23.
+           {"192.168.0.0/23", {"192.168.1.0"},
+            "192.168.0.1-192.168.0.255,192.168.1.1-192.168.1.254"},
+           // At the end.
+           {"192.168.0.0/23", {"192.168.1.254"},
+            "192.168.0.1-192.168.1.253"},
+           {"10.20.4.0/22", {"10.20.5.17"},
+            "10.20.4.1-10.20.5.16,10.20.5.18-10.20.7.254"},
+           {"10.0.0.4/30", {"10.0.0.5"}, "10.0.0.6-10.0.0.6"},
+           // Two ports of the zone, both inside, one of them twice.
+           {"10.0.0.0/24", {"10.0.0.9", "10.0.0.1", "10.0.0.9"},
+            "10.0.0.2-10.0.0.8,10.0.0.10-10.0.0.254"},
+           // An address elsewhere takes nothing.
+           {"10.0.0.0/24", {"10.0.1.1"}, "10.0.0.1-10.0.0.254"},
+           // Every address of it is the box's: nothing is left.
+           {"10.0.0.4/30", {"10.0.0.5", "10.0.0.6"}, ""},
+       }) {
+    std::vector<std::uint32_t> own;
+    for (const auto* a : c.own) own.push_back(Address(a));
+    EXPECT_EQ(Pools(sc::ExpandDhcpPools({*sc::ParseDhcpRange(c.range)},
+                                        own)),
+              c.pools)
+        << c.range;
+  }
+  // A pool written as two ends is what it says, box or no box: the
+  // operator chose its ends.
+  EXPECT_EQ(Pools(sc::ExpandDhcpPools(
+                {*sc::ParseDhcpRange("10.0.0.1-10.0.0.20")},
+                {Address("10.0.0.1")})),
+            "10.0.0.1-10.0.0.20");
+}
+
+TEST(DhcpPrefix, TheDocumentKeepsTheNetworkAndDnsmasqGetsThePieces) {
+  const auto doc = PrefixDoc("192.168.0.1/23", "192.168.0.0/23");
+  const auto cfg = Parse(doc);
+  ASSERT_EQ(cfg.dhcp.size(), 1u);
+  const auto ranges = cfg.dhcp[0].Ranges();
+  ASSERT_EQ(ranges.size(), 1u);
+  EXPECT_EQ(ranges[0].Written(), "192.168.0.0/23");
+  const auto r = sc::Validate(cfg);
+  EXPECT_FALSE(r.HasErrors()) << ::testing::PrintToString(Codes(r));
+  EXPECT_EQ(Pools(cfg.Handout(cfg.dhcp[0]).pools),
+            "192.168.0.2-192.168.1.254");
+  const auto conf = Conf(doc);
+  EXPECT_TRUE(Contains(
+      conf, "dhcp-range=set:zone_lan,192.168.0.2,192.168.1.254,"
+            "255.255.254.0,43200\n"))
+      << conf;
+  EXPECT_TRUE(Contains(conf, "# range 192.168.0.0/23: every host "
+                             "address but this box's own\n"))
+      << conf;
+  // Nothing hands out the network, the broadcast or the box.
+  EXPECT_FALSE(Contains(conf, ",192.168.0.0,")) << conf;
+  EXPECT_FALSE(Contains(conf, ",192.168.0.1,")) << conf;
+}
+
+TEST(DhcpPrefix, ANetworkAndAPairMayShareALine) {
+  const auto doc = PrefixDoc(
+      "192.168.0.1/22", "192.168.0.0/24, 192.168.2.100-192.168.2.150");
+  const auto cfg = Parse(doc);
+  EXPECT_FALSE(sc::Validate(cfg).HasErrors());
+  const auto conf = Conf(doc);
+  EXPECT_TRUE(Contains(conf, "dhcp-range=set:zone_lan,192.168.0.2,"
+                             "192.168.0.254,255.255.252.0,43200\n"))
+      << conf;
+  EXPECT_TRUE(Contains(conf, "dhcp-range=set:zone_lan,192.168.2.100,"
+                             "192.168.2.150,255.255.252.0,43200\n"))
+      << conf;
+}
+
+TEST(DhcpPrefix, ANetworkWiderThanTheZonesSegmentIsRefused) {
+  const auto r = sc::Validate(
+      Parse(PrefixDoc("192.168.0.1/24", "192.168.0.0/23")));
+  ASSERT_TRUE(Has(r, "SC026")) << ::testing::PrintToString(Codes(r));
+  for (const auto& d : r.diagnostics) {
+    if (d.code != "SC026") continue;
+    EXPECT_EQ(d.message,
+              "dhcp range 192.168.0.0/23 is outside zone 'lan' subnet "
+              "192.168.0.0/24");
+  }
+  EXPECT_TRUE(Has(sc::Validate(Parse(PrefixDoc("192.168.0.1/24",
+                                               "10.1.0.0/24"))),
+                  "SC026"));
+}
+
+TEST(DhcpPrefix, ANetworkOverlappingAnotherPoolIsRefused) {
+  const auto r = sc::Validate(Parse(PrefixDoc(
+      "192.168.0.1/23", "192.168.0.0/24, 192.168.0.100-192.168.0.150")));
+  ASSERT_TRUE(Has(r, "SC036")) << ::testing::PrintToString(Codes(r));
+  for (const auto& d : r.diagnostics) {
+    if (d.code != "SC036") continue;
+    EXPECT_EQ(d.message,
+              "dhcp ranges on zone 'lan' overlap: 192.168.0.0/24 and "
+              "192.168.0.100-192.168.0.150");
+  }
+  EXPECT_TRUE(Has(sc::Validate(Parse(PrefixDoc(
+                      "192.168.0.1/23",
+                      "192.168.0.0/23, 192.168.1.0/24"))),
+                  "SC036"));
+  // Side by side is not overlapping.
+  EXPECT_FALSE(sc::Validate(Parse(PrefixDoc(
+                                "192.168.0.1/23",
+                                "192.168.0.0/24, 192.168.1.0/24")))
+                   .HasErrors());
+}
+
+TEST(DhcpPrefix, ADocumentWithABadNetworkDoesNotParse) {
+  for (const auto* range : {"192.168.0.4/31", "192.168.0.1/32",
+                            "192.168.0.5/23", "192.168.0.0/x"}) {
+    auto parsed = sc::ParseSystemConfigString(
+        PrefixDoc("192.168.0.1/23", range));
+    ASSERT_FALSE(parsed.has_value()) << range;
+    const auto& d = parsed.error().diagnostics.front();
+    EXPECT_EQ(d.code, "SC105") << range;
+    EXPECT_EQ(d.message,
+              "dhcp range " + sc::ParseDhcpRange(range).error())
+        << range;
+  }
+}
+
+TEST(DhcpPrefix, ANetworkTheBoxUsesUpIsRefused) {
+  // Two ports of one zone on the two host addresses of a /30.
+  const std::string doc = R"(zones:
+  lan:
+interfaces:
+  lan0:
+    mac: "52:54:00:aa:bb:02"
+    address: 10.0.0.5/30
+    zone: lan
+  lan1:
+    mac: "52:54:00:aa:bb:03"
+    address: 10.0.0.6/30
+    zone: lan
+services:
+  dhcp:
+    - zone: lan
+      range: 10.0.0.4/30
+)";
+  const auto r = sc::Validate(Parse(doc));
+  ASSERT_TRUE(Has(r, "SC025")) << ::testing::PrintToString(Codes(r));
+}
+
+TEST(DhcpPrefix, TheEditWritesTheNetworkAsWritten) {
+  const auto doc =
+      PrefixDoc("192.168.0.1/23", "192.168.0.100-192.168.0.200");
+  auto out = sc::SetDhcpRanges(doc, "lan", {"192.168.0.0/23"}, "12h");
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_TRUE(Contains(*out, "      range: 192.168.0.0/23\n")) << *out;
+  out = sc::SetDhcpRanges(doc, "lan",
+                          {"192.168.0.0/24", "192.168.1.10-192.168.1.20"});
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_TRUE(Contains(
+      *out, "      range: 192.168.0.0/24, 192.168.1.10-192.168.1.20\n"))
+      << *out;
+  auto refused = sc::SetDhcpRanges(doc, "lan", {"192.168.0.5/23"});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error(),
+            "192.168.0.5/23 has host bits set: the network is "
+            "192.168.0.0/23");
+  refused = sc::SetDhcpRanges(doc, "lan", {"192.168.0.0/31"});
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error(),
+            "192.168.0.0/31 is too small to hand addresses out of: a "
+            "prefix needs to be /30 or wider");
 }
 
 // Said, and not refused: a document that has held `60s` for years

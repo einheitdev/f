@@ -5854,19 +5854,20 @@ class FLocalTransport final
   auto HandleDhcpSet(const proto::Request& req) -> proto::Response {
     if (req.args.size() < 2) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set dhcp <zone> <first>-<last>[,<first>-<last>...] "
-          "[lease]");
+          "Usage: set dhcp <zone> <pool>[,<pool>...] [lease], a pool "
+          "being <first>-<last> or a prefix");
     }
     const auto& zone = req.args[0];
     // Pools are separated by commas, with or without a space after
     // them: `a-b,c-d` and `a-b, c-d` are both two pools, and what
-    // follows the last pool is the lease time.
+    // follows the last pool is the lease time. A lease has neither a
+    // dash, a dot nor a slash; every pool has one of them.
     std::vector<std::string> ranges;
     std::string lease;
     for (std::size_t i = 1; i < req.args.size(); ++i) {
       const auto& arg = req.args[i];
-      if (arg.find('-') == std::string::npos && !ranges.empty() &&
-          i + 1 == req.args.size()) {
+      if (arg.find_first_of("-./") == std::string::npos &&
+          !ranges.empty() && i + 1 == req.args.size()) {
         lease = arg;
         break;
       }
@@ -5878,10 +5879,9 @@ class FLocalTransport final
                                        : comma - pos);
         pos = comma == std::string::npos ? arg.size() + 1 : comma + 1;
         if (one.empty()) continue;
-        if (one.find('-') == std::string::npos) {
-          return MakeErr(req.id, "bad_argument",
-              std::format("'{}' is not <first>-<last>", one),
-              "e.g. 10.10.0.100-10.10.0.200");
+        if (auto parsed = sc::ParseDhcpRange(one); !parsed) {
+          return MakeErr(req.id, "bad_argument", parsed.error(),
+              "e.g. 10.10.0.100-10.10.0.200 or 10.10.0.0/24");
         }
         ranges.push_back(one);
       }

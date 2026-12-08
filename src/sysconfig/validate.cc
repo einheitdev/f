@@ -910,7 +910,15 @@ class Validator {
   auto CheckDhcpRanges(const DhcpServer& d, const Prefix4& subnet)
       -> void {
     const auto& zone = d.bind.zone;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> seen;
+    const auto own = cfg_.OwnAddressesInZone(zone);
+    // A pool written as a network spans its host addresses here, so
+    // the segment and the overlap are judged on what it covers.
+    struct Seen {
+      std::uint32_t start;
+      std::uint32_t end;
+      std::string written;
+    };
+    std::vector<Seen> seen;
     for (const auto& r : d.Ranges()) {
       auto start = ParseIpv4(r.start);
       auto end = ParseIpv4(r.end);
@@ -930,25 +938,32 @@ class Validator {
       }
       if (!subnet.Contains(*start) || !subnet.Contains(*end)) {
         Err("SC026", d.bind.span,
-            std::format("dhcp range {}-{} is outside zone '{}' "
+            std::format("dhcp range {} is outside zone '{}' "
                         "subnet {}/{}",
-                        r.start, r.end, zone,
+                        r.Written(), zone,
                         FormatIpv4(subnet.Network()), subnet.bits),
             "the pool has to be on the segment the server answers "
             "on");
+      } else if (!r.prefix.empty() &&
+                 ExpandDhcpPools({r}, own).empty()) {
+        Err("SC025", d.bind.span,
+            std::format("dhcp range {} on zone '{}' has no address "
+                        "left to hand out: this box's own addresses "
+                        "take all of it",
+                        r.Written(), zone),
+            "a wider prefix, or <first>-<last>");
       }
-      for (const auto& [s0, e0] : seen) {
-        if (*start <= e0 && s0 <= *end) {
+      for (const auto& s : seen) {
+        if (*start <= s.end && s.start <= *end) {
           Err("SC036", d.bind.span,
-              std::format("dhcp ranges on zone '{}' overlap: {}-{} "
-                          "and {}-{}",
-                          zone, FormatIpv4(s0), FormatIpv4(e0),
-                          r.start, r.end),
+              std::format("dhcp ranges on zone '{}' overlap: {} "
+                          "and {}",
+                          zone, s.written, r.Written()),
               "two pools that share an address are one pool: write "
               "it as one range");
         }
       }
-      seen.emplace_back(*start, *end);
+      seen.push_back({*start, *end, r.Written()});
     }
     // dnsmasq raises anything shorter to two minutes without a word,
     // so the document would say one lease time and the clients get

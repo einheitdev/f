@@ -139,8 +139,8 @@
           <div class="c-fields">
             <label class="c-fld c-fld-wide" id="dhcp-zone-pick"><span>Zone</span>
               <select data-zone-pick aria-label="Zone to serve">{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
-            <label class="c-fld c-fld-wide"><span>Ranges<small class="c-fld-q">comma-separated</small></span>
-              <input name="ranges" data-w="ip4-range" data-w-list="comma" data-w-msg="'{}' is not a pair of IPv4 addresses, &lt;first&gt;-&lt;last&gt;" placeholder="10.9.0.100-10.9.0.200" data-sheet-focus></label>
+            <label class="c-fld c-fld-wide"><span>Ranges<small class="c-fld-q">first-last or a prefix, comma-separated</small></span>
+              <input name="ranges" data-w="ip4-range" data-w-list="comma" placeholder="10.9.0.100-10.9.0.200 or 10.9.0.0/24" data-sheet-focus></label>
             <label class="c-fld"><span>Lease time</span>
               <input name="lease" data-w="duration" data-w-msg="'{}' is not a lease time: 600s, 30m, 12h or 2d" placeholder="12h"></label>
             <label class="c-fld"><span>Clients</span>

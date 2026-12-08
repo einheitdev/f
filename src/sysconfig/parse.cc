@@ -381,7 +381,8 @@ class Parser {
         Err("SC105", d.bind.span,
             std::format("dhcp on zone '{}' has no range",
                         d.bind.zone),
-            "range: <first>-<last>, e.g. 10.10.0.100-10.10.0.200");
+            "range: <first>-<last> or a prefix, e.g. "
+            "10.10.0.100-10.10.0.200 or 10.10.0.0/24");
       }
       bool first = true;
       std::size_t pos = 0;
@@ -393,19 +394,29 @@ class Parser {
         pos = comma == std::string::npos ? range.size() + 1
                                          : comma + 1;
         auto dash = one.find('-');
-        if (dash == std::string::npos) {
-          Err("SC105", SpanOf(item["range"]),
-              std::format("dhcp range '{}' is not <first>-<last>",
-                          one),
-              "several pools are separated by commas: "
-              "10.10.0.50-10.10.0.99, 10.10.0.150-10.10.0.199");
-          continue;
+        DhcpRange r;
+        if (one.find('/') != std::string::npos ||
+            dash == std::string::npos) {
+          // A network is read here in full: the expansion needs its
+          // ends. Two ends that are not addresses are left to SC025,
+          // which says which zone they are on.
+          auto parsed = ParseDhcpRange(one);
+          if (!parsed) {
+            Err("SC105", SpanOf(item["range"]),
+                std::format("dhcp range {}", parsed.error()),
+                "several pools are separated by commas: "
+                "10.10.0.50-10.10.0.99, 10.10.0.150-10.10.0.199");
+            continue;
+          }
+          r = std::move(*parsed);
+        } else {
+          r = DhcpRange{Trimmed(one.substr(0, dash)),
+                        Trimmed(one.substr(dash + 1)), ""};
         }
-        DhcpRange r{Trimmed(one.substr(0, dash)),
-                    Trimmed(one.substr(dash + 1))};
         if (first) {
           d.range_start = r.start;
           d.range_end = r.end;
+          d.range_prefix = r.prefix;
           first = false;
         } else {
           d.more_ranges.push_back(std::move(r));

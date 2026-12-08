@@ -177,8 +177,10 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
 /// other pools.
 ///
 /// @param zone The zone to serve.
-/// @param ranges The pools, each `<first>-<last>`; at least one. They
-///     are written on the one `range:` line, separated by commas.
+/// @param ranges The pools, each `<first>-<last>` or a network such as
+///     `192.168.0.0/23` (`ParseDhcpRange`); at least one. They are
+///     written on the one `range:` line as given, separated by commas:
+///     a network stays a network in the document.
 /// @param lease Lease duration as written in the document; empty
 ///     leaves an existing one alone and omits the key on a new entry.
 auto SetDhcpRanges(std::string_view document, const std::string& zone,

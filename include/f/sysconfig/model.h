@@ -20,6 +20,7 @@
 #define INCLUDE_F_SYSCONFIG_MODEL_H_
 
 #include <cstdint>
+#include <expected>
 #include <optional>
 #include <string>
 #include <vector>
@@ -196,7 +197,40 @@ struct ServiceBinding {
 struct DhcpRange {
   std::string start;
   std::string end;
+  /// Set when the pool was written as a network, `192.168.0.0/23`:
+  /// every host address of it but this box's own (`ExpandDhcpPools`).
+  /// `start` and `end` are then its first and last host address.
+  std::string prefix;
+
+  /// The pool as it is written in the document: the network, or
+  /// `<first>-<last>`.
+  auto Written() const -> std::string;
 };
+
+/// One pool as the operator writes it, `<first>-<last>` or a network
+/// such as `192.168.0.0/23`, read strictly: both ends IPv4 addresses,
+/// a network /30 or wider with its host bits clear.
+///
+/// The sentences are the ones the console's `ip4-range` field says
+/// (einheit-ui `src/widgets/validate.cc`), so a slip reads the same in
+/// the browser, in the CLI and in a validation of `system.yaml`.
+///
+/// @param text One pool, without a comma; surrounding spaces are
+///     ignored.
+/// @returns The pool, or why it is not one.
+auto ParseDhcpRange(const std::string& text)
+    -> std::expected<DhcpRange, std::string>;
+
+/// The addresses a list of pools hands out: a pool written as a
+/// network loses each of `own` inside it and is split around it; a
+/// `<first>-<last>` pool is kept as written. A network the box's
+/// addresses use up entirely contributes nothing.
+///
+/// @param ranges The pools as written, each already parsed.
+/// @param own This box's addresses on the zone's ports, host order.
+auto ExpandDhcpPools(const std::vector<DhcpRange>& ranges,
+                     const std::vector<std::uint32_t>& own)
+    -> std::vector<DhcpRange>;
 
 /// One DHCP option by its number, for what the model has no key for:
 /// 66 and 67 for network boot, 121 for classless routes, a vendor's
@@ -213,9 +247,11 @@ struct DhcpOption {
 /// DHCP server, bound to a zone.
 struct DhcpServer {
   ServiceBinding bind;
-  /// The first pool. `range:` is written `<first>-<last>`.
+  /// The first pool. `range:` is written `<first>-<last>` or as a
+  /// network, `192.168.0.0/23`; `range_prefix` holds the network then.
   std::string range_start;
   std::string range_end;
+  std::string range_prefix;
   /// Further pools on the same segment, for a range with a hole in
   /// it: `range: 10.0.0.50-10.0.0.99, 10.0.0.150-10.0.0.199`.
   std::vector<DhcpRange> more_ranges;
@@ -272,6 +308,10 @@ struct DhcpHandout {
   /// The NTP servers handed out; empty means no option 42.
   std::vector<std::string> ntp;
   bool ntp_is_box = false;
+  /// The addresses clients are given, as dnsmasq is told them: the
+  /// pools with a network expanded to its host addresses, this box's
+  /// own addresses left out (`ExpandDhcpPools`).
+  std::vector<DhcpRange> pools;
 };
 
 /// DNS forwarder/cache, bound to a zone.
@@ -464,6 +504,11 @@ struct SystemConfig {
 
   /// What the DHCP server `d` hands its clients.
   auto Handout(const DhcpServer& d) const -> DhcpHandout;
+
+  /// This box's IPv4 addresses on the statically addressed ports of
+  /// `zone`, host order: what a pool written as a network leaves out.
+  auto OwnAddressesInZone(const std::string& zone) const
+      -> std::vector<std::uint32_t>;
 
   /// True when `zone` carries a service dnsmasq provides. This is
   /// the predicate the dnsmasq interface list derives from, and it

@@ -62,10 +62,12 @@ auto DhcpOptionName(int code) -> std::string {
 auto DhcpServerJson(const sc::SystemConfig& cfg, const sc::DhcpServer& d)
     -> json {
   const auto hand = cfg.Handout(d);
+  // As written, and what that hands out: they differ when a pool is
+  // written as a network.
   json ranges = json::array();
-  for (const auto& r : d.Ranges()) {
-    ranges.push_back(r.start + "-" + r.end);
-  }
+  for (const auto& r : d.Ranges()) ranges.push_back(r.Written());
+  json pools = json::array();
+  for (const auto& r : hand.pools) pools.push_back(r.start + "-" + r.end);
   json options = json::array();
   for (const auto& o : d.options) {
     options.push_back({{"code", o.code},
@@ -85,6 +87,7 @@ auto DhcpServerJson(const sc::SystemConfig& cfg, const sc::DhcpServer& d)
       {"address", hand.address},
       {"subnet", hand.subnet},
       {"ranges", ranges},
+      {"pools", pools},
       {"lease", FormatLeaseTime(d.lease_seconds)},
       {"lease_seconds", d.lease_seconds},
       {"static_only", d.static_only},

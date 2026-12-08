@@ -1843,7 +1843,8 @@ auto RenderShowDhcp(const Response& resp, Renderer& renderer) -> void {
   const auto servers = j.value("servers", json::array());
   if (servers.empty()) {
     RenderNote("DHCP", "no DHCP server is configured",
-               "`set dhcp <zone> <first>-<last>` serves a zone. The "
+               "`set dhcp <zone> <first>-<last>` or `set dhcp <zone> "
+               "<prefix>` serves a zone. The "
                "zone needs a port with a static address first.",
                Semantic::Dim, renderer);
     return;
@@ -1874,6 +1875,11 @@ auto RenderShowDhcp(const Response& resp, Renderer& renderer) -> void {
                            "no port"));
     row("subnet", s.value("subnet", ""));
     row("ranges", list(s.value("ranges", json::array()), "none"));
+    // A pool written as a network: the addresses it stands for.
+    const auto pools = s.value("pools", json::array());
+    if (pools != s.value("ranges", json::array())) {
+      row("hands out", list(pools, "nothing"));
+    }
     row("lease", s.value("lease", ""));
     row("clients", s.value("static_only", false)
                        ? "reserved devices only"
@@ -6366,7 +6372,9 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {
         {.name = "zone", .help = "Zone to serve", .required = true},
         {.name = "range",
-         .help = "<first>-<last>, e.g. 10.10.0.100-10.10.0.200, or "
+         .help = "<first>-<last>, e.g. 10.10.0.100-10.10.0.200, or a "
+                 "prefix, 192.168.0.0/23 (every address of it but the "
+                 "network, the broadcast and this box's own), or "
                  "several: 10.10.0.50-10.10.0.99,10.10.0.150-10.10.0.199",
          .required = true},
         {.name = "lease", .help = "Lease duration, e.g. 12h",

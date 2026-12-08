@@ -225,7 +225,7 @@ services:
 | Key | Default | |
 |---|---|---|
 | `zone` | required | The zone must have a statically addressed interface (`SC024`) and must not also hold a DHCP client (`SC022`). |
-| `range` | required | `start-end`, inside the zone's subnet (`SC026`). Several pools on that one subnet are written on the one line, separated by commas; they may not overlap (`SC036`). |
+| `range` | required | `start-end`, or a prefix such as `192.168.0.0/23`, inside the zone's subnet (`SC026`). Several pools on that one subnet are written on the one line, separated by commas, and may mix the two (`192.168.0.0/24, 192.168.2.100-192.168.2.150`); they may not overlap (`SC036`). A prefix is every host address of that network: not the network address, not the broadcast, and not the box's own address on the zone's ports, around which the pool is split (`192.168.0.0/23` on a port at `192.168.0.1/23` hands out `192.168.0.2-192.168.1.254`). The file keeps the prefix; the generated dnsmasq file has the pieces. A /31 or /32 has no address to hand out and a prefix with host bits set (`192.168.0.5/23`) is not a network; both are refused, the second naming the network meant (`SC105`). |
 | `lease` | `12h` | Duration (`30m`, `12h`, `2d`). Under two minutes, clients still get two: dnsmasq gives nothing shorter, and `SC039` warns. |
 | `gateway` | the zone's own address | The router handed out (option 3). An IPv4 address on the zone's subnet (`SC033`). |
 | `dns_servers` | the zone's own address **when a DNS forwarder is bound to the zone**, otherwise none | IPv4 addresses handed out (option 6). With neither a list nor a forwarder, clients are handed no resolver, and `SC037` warns. |

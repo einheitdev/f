@@ -10,6 +10,10 @@ their own, a dnsmasq that f-confd really starts, and real clients.
                      can hand out read back from the client, lease
                      names in the DNS forwarder, static-only, and the
                      server stopped again
+  dhcpbox.py prefix  a pool written as a network: the LAN a /23 served
+                     as `192.168.0.0/23`, what dnsmasq is told, a lease
+                     from each half of it and a reservation in the
+                     second, and what is refused in which words
   dhcpbox.py uplink  the uplink side: an upstream DHCP server in a
                      third namespace, the box as its client through
                      systemd-networkd, and traffic from the LAN leaving
@@ -327,6 +331,130 @@ def lan(_args):
           running)
 
   print(f"\nlan: passed {w.passed}, failed {w.failed}")
+  devbox.host_unchanged()
+  return 1 if w.failed else 0
+
+
+def prefix_yaml():
+  """The base, with the LAN a /23 and the box at its first address."""
+  return clibox.system_yaml().replace("address: 10.9.0.1/24",
+                                      "address: 192.168.0.1/23")
+
+
+def set_mac(mac):
+  """Give the LAN client's interface `mac`, and no address."""
+  sh(f"ip -n lanhost link set eth0 down; "
+     f"ip -n lanhost link set eth0 address {mac}; "
+     f"ip -n lanhost link set eth0 up; "
+     f"ip -n lanhost addr flush dev eth0 scope global")
+
+
+def prefix(_args):
+  """A pool written as a network: `set dhcp lan 192.168.0.0/23` on a
+  LAN that is a /23, what dnsmasq is told, a client that takes a lease
+  from each half of it, and what is refused."""
+  devbox.host_unchanged()
+  w = clibox.Walk()
+  mac = lan_mac()
+  sh("ip addr flush dev lan0 scope global; "
+     "ip addr add 192.168.0.1/23 dev lan0; "
+     "ip -n lanhost addr flush dev eth0 scope global")
+  start_confd(prefix_yaml())
+  try:
+    print("==== the whole /23, as a prefix")
+    rc, out = show("set dhcp lan 192.168.0.0/23 12h")
+    w.check("set dhcp takes a prefix", rc == 0, out)
+    show("confirm")
+    yaml = sh("cat /etc/f/system.yaml")
+    w.check("system.yaml keeps the prefix as written",
+            "range: 192.168.0.0/23\n" in yaml, yaml)
+    conf = sh("cat /etc/f/generated/dnsmasq.conf")
+    print(sh("sed -n '/^# zone lan/,/^dhcp-option=tag:zone_lan,option:"
+             "router/p' /etc/f/generated/dnsmasq.conf"))
+    w.check("dnsmasq is told every host address but the box's",
+            "dhcp-range=set:zone_lan,192.168.0.2,192.168.1.254,"
+            "255.255.254.0,43200\n" in conf, conf)
+    rc, out = show("show dhcp lan")
+    w.has("show dhcp says it as written and what it hands out", out,
+          "192.168.0.0/23", "hands out", "192.168.0.2-192.168.1.254")
+
+    print("==== clients: one lease in each half of the /23")
+    halves = {}
+    for i in range(12):
+      want = f"52:54:00:dc:{i:02x}:{(i * 37) % 256:02x}"
+      set_mac(want)
+      got, env = client(hostname=f"p{i}")
+      address = env.get("ip", "")
+      print(f"  client {want}: {address or 'no lease'} "
+            f"(mask {env.get('subnet', '?')}, router "
+            f"{env.get('router', '?')})")
+      w.check(f"client {want} has a lease from the pool",
+              got and address.startswith("192.168."), str(env))
+      if not got:
+        break
+      w.check(f"client {want} is told the /23's mask",
+              env.get("subnet") == "255.255.254.0", str(env))
+      halves.setdefault(".".join(address.split(".")[:3]), address)
+      if len(halves) == 2:
+        break
+    print(f"  leases by half: {halves}")
+    w.check("an address of the first /24 is handed out",
+            "192.168.0" in halves, str(halves))
+    w.check("an address of the second /24 is handed out",
+            "192.168.1" in halves, str(halves))
+    w.check("the box's own address is never handed out",
+            "192.168.0.1" not in halves.values(), str(halves))
+    rc, out = show("show leases")
+    for address in halves.values():
+      w.has(f"show leases lists {address}", out, address)
+
+    print("==== a reservation in the second half")
+    set_mac(mac)
+    rc, out = show(f"set reservation {mac} 192.168.1.200 beta")
+    w.check("set reservation is applied", rc == 0, out)
+    show("confirm")
+    got, env = client(hostname="beta")
+    w.check("the client has the reserved address in the second /24",
+            got and env.get("ip") == "192.168.1.200", str(env))
+
+    print("==== a prefix and a pair on one line")
+    rc, out = show("set dhcp lan 192.168.0.0/24,192.168.1.100-192.168.1.150")
+    w.check("a mixed list is applied", rc == 0, out)
+    show("confirm")
+    conf = sh("cat /etc/f/generated/dnsmasq.conf")
+    w.check("both pools are in dnsmasq's file",
+            "192.168.0.2,192.168.0.254,255.255.254.0" in conf and
+            "192.168.1.100,192.168.1.150,255.255.254.0" in conf, conf)
+
+    print("==== what is refused, and the words for it")
+    before = sh("cat /etc/f/system.yaml")
+    for range_, says in (
+        ("192.168.0.4/31", "192.168.0.4/31 is too small to hand addresses "
+                           "out of: a prefix needs to be /30 or wider"),
+        ("192.168.0.7/32", "192.168.0.7/32 is too small to hand addresses "
+                           "out of: a prefix needs to be /30 or wider"),
+        ("192.168.0.5/23", "192.168.0.5/23 has host bits set: the network "
+                           "is 192.168.0.0/23"),
+        ("192.168.0.0/24,192.168.0.100-192.168.0.150",
+         "dhcp ranges on zone 'lan' overlap: 192.168.0.0/24 and "
+         "192.168.0.100-192.168.0.150"),
+        ("192.168.0.0/22", "dhcp range 192.168.0.0/22 is outside zone "
+                           "'lan' subnet 192.168.0.0/23"),
+    ):
+      rc, out = show(f"set dhcp lan {range_}")
+      # The sentence as one line: an error box wraps it inside borders.
+      said = " ".join(out.replace("│", " ").split())
+      w.check(f"{range_} is refused, saying why", rc != 0 and says in said,
+              out)
+    w.check("nothing refused reached system.yaml",
+            sh("cat /etc/f/system.yaml") == before)
+  finally:
+    sh("ip addr flush dev lan0 scope global; "
+       "ip addr add 10.9.0.1/24 dev lan0; "
+       "ip -n lanhost addr flush dev eth0 scope global", check=False)
+    set_mac(mac)
+
+  print(f"\nprefix: passed {w.passed}, failed {w.failed}")
   devbox.host_unchanged()
   return 1 if w.failed else 0
 
@@ -733,8 +861,8 @@ def main():
   """Parse the command line and run one command."""
   global BOX
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["up", "lan", "uplink", "console",
-                                     "howto", "down"])
+  p.add_argument("command", choices=["up", "lan", "prefix", "uplink",
+                                     "console", "howto", "down"])
   p.add_argument("--name", default=BOX,
                  help=f"the container to make and use (default {BOX})")
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
@@ -759,8 +887,9 @@ def main():
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
-  sys.exit({"up": up, "lan": lan, "uplink": uplink, "console": console,
-            "howto": howto, "down": down}[args.command](args) or 0)
+  sys.exit({"up": up, "lan": lan, "prefix": prefix, "uplink": uplink,
+            "console": console, "howto": howto,
+            "down": down}[args.command](args) or 0)
 
 
 if __name__ == "__main__":

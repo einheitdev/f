@@ -3250,6 +3250,59 @@ def _lease_release_checks(b, c, url, box):
   _leases_page(b, url, "?state=expired")
   c.that(len(_lease_macs(b)) == 1, "Leases?state=expired: the one let go")
 
+def _dhcp_prefix_checks(b, c, url, shots):
+  """A range written as a network, in the server's sheet of the lan
+  (10.9.0.1/24): what is not a pool refused at the field in the words
+  the server says, and a prefix kept as written, its row saying the
+  addresses it hands out. Left in no candidate."""
+  _dhcp_page(b, url)
+  for typed, says in (
+      ("10.9.0.0/31", "10.9.0.0/31 is too small to hand addresses out "
+                      "of: a prefix needs to be /30 or wider"),
+      ("10.9.0.5/24", "10.9.0.5/24 has host bits set: the network is "
+                      "10.9.0.0/24")):
+    b.js("document.querySelector('tr[data-server=\"lan\"] "
+         "[data-dhcp-server]').click()")
+    b.wait("document.querySelector('#dhcp-server-sheet').open",
+           "the server sheet")
+    _dhcp_fill(b, "#dhcp-server-form", {"ranges": typed})
+    b.js("document.querySelector('#dhcp-server-save').click()")
+    b.wait(REFUSAL % "#dhcp-server-sheet", "the refusal")
+    said = b.js(REFUSAL % "#dhcp-server-sheet")
+    status, server = _post(b, "/network/edit",
+                           {"op": "dhcp", "zone": "lan", "ranges": typed})
+    c.that(said == says and status != 200 and says in server,
+           f"{typed} is refused at its field in the words the server "
+           f"says for it ({said!r}; the server: {status} {server!r})")
+    b.js("document.querySelector('#dhcp-server-sheet [data-sheet-close]')"
+         ".click()")
+    b.pump(0.3)
+    b.errors.clear()
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet")
+  hint = b.js("document.querySelector('#dhcp-server-form [name=ranges]')"
+              ".closest('.c-fld').textContent")
+  c.that("first-last or a prefix" in hint,
+         f"the field says it takes a prefix ({hint.strip()!r})")
+  _dhcp_fill(b, "#dhcp-server-form", {"ranges": "10.9.0.0/24"})
+  _dhcp_save(b, "#dhcp-server-save")
+  row = _dhcp_row(b, 'tr[data-server="lan"]')
+  c.that(row is not None and "candidate" in row and "10.9.0.0/24" in row
+         and "addresses 10.9.0.2-10.9.0.254, gateway 10.9.0.1" in row,
+         f"a prefix is taken: the row says it as written and the "
+         f"addresses it hands out, not the box's own ({row})")
+  b.shot(shots / "dhcp-prefix-1440.png")
+  b.goto(url + "/network/review")
+  diff = b.js("document.querySelector('#net-diff').textContent")
+  edits = b.js("document.querySelector('#net-edits').textContent")
+  c.that("range: 10.9.0.0/24" in diff and
+         "einheit-f set dhcp lan 10.9.0.0/24" in edits,
+         f"system.yaml is given the prefix, by the CLI's verb ({edits})")
+  b.js("window.Console.postJson('/network/discard', {})")
+  b.pump(0.5)
+
 def dhcp_checks(b, c, url, shots, box):
   """Network, DHCP against a box that really serves (dhcpbox.py
   console): a server added in the sheet and applied, a client that
@@ -3301,7 +3354,8 @@ def dhcp_checks(b, c, url, shots, box):
   b.js("document.querySelector('#dhcp-server-save').click()")
   b.wait(REFUSAL % "#dhcp-server-sheet", "the refusal")
   said = b.js(REFUSAL % "#dhcp-server-sheet")
-  c.that("'10.9.0.100' is not a pair of IPv4 addresses" in said and
+  c.that("10.9.0.100 is not a range of two IPv4 addresses or a prefix"
+         in said and
          b.js("document.querySelector('#dhcp-server-form [name=ranges]')"
               ".getAttribute('aria-invalid')") == "true",
          f"a range that is not one is refused at its field, in the "
@@ -3509,6 +3563,7 @@ def dhcp_checks(b, c, url, shots, box):
          "review, and cannot be applied")
   b.js("window.Console.postJson('/network/discard', {})")
   b.pump(0.5)
+  _dhcp_prefix_checks(b, c, url, shots)
 
   # ---- removing a server asks first
   _dhcp_page(b, url)

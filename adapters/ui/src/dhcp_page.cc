@@ -53,7 +53,14 @@ auto SecondsTo(const json& j, const char* key, std::int64_t now_usec)
 
 // What a client of this server is handed, in one line.
 auto HandoutLine(const json& s) -> std::string {
-  std::string out = "gateway " + s.value("gateway", std::string());
+  std::string out;
+  // A pool written as a network: the addresses it stands for, which
+  // the Ranges column does not show.
+  const auto pools = s.value("pools", json::array());
+  if (pools != s.value("ranges", json::array())) {
+    out = "addresses " + Joined(pools, ", ") + ", ";
+  }
+  out += "gateway " + s.value("gateway", std::string());
   if (s.value("gateway_is_box", false)) out += " (this box)";
   const auto dns = Joined(s.value("dns", json::array()), ", ");
   out += dns.empty() ? ", no DNS server"

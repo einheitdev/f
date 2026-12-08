@@ -325,7 +325,51 @@ TEST(UplinkLease, NoLeaseAndNoAnswerAreTwoThings) {
   EXPECT_NE(rows[1].value("words", ""), rows[2].value("words", ""));
 }
 
+TEST(DhcpPage, ARangeWrittenAsANetworkSaysTheAddressesItHandsOut) {
+  std::string doc = kServing;
+  const std::string one = "address: 10.9.0.1/24";
+  doc.replace(doc.find(one), one.size(), "address: 192.168.0.1/23");
+  const std::string range = "range: 10.9.0.100-10.9.0.150";
+  doc.replace(doc.find(range), range.size(), "range: 192.168.0.0/23");
+  // The reservations of the base document are on 10.9.0.0/24.
+  doc.erase(doc.find("      reservations:"));
+  const auto s = Server(Page(doc, doc), "lan");
+  ASSERT_TRUE(s.is_object());
+  // As written, in the Ranges column and in the sheet.
+  EXPECT_EQ(s.value("ranges_text", ""), "192.168.0.0/23");
+  EXPECT_EQ(json::parse(s.value("form", "{}")).value("ranges", ""),
+            "192.168.0.0/23");
+  // What it stands for, where the row says what a client is handed.
+  EXPECT_EQ(s["pools"], json::array({"192.168.0.2-192.168.1.254"}));
+  EXPECT_EQ(s.value("handout", ""),
+            "addresses 192.168.0.2-192.168.1.254, gateway 192.168.0.1 "
+            "(this box), no DNS server, 1 option");
+}
+
 // -- the sheets' edits -----------------------------------------------------
+
+TEST(EditDhcp, TheSheetTakesANetworkAndTheCliLineSaysIt) {
+  const auto edit = EditSystem(
+      kBare,
+      {{"op", "dhcp"}, {"zone", "lan"}, {"ranges", "10.9.0.0/24"},
+       {"lease", ""}, {"domain", ""}, {"search", ""}, {"ntp", ""},
+       {"static_only", ""}, {"gateway", ""}, {"dns", ""},
+       {"options", ""}},
+      NoMac);
+  ASSERT_TRUE(edit.has_value()) << edit.error();
+  EXPECT_EQ(edit->cli,
+            std::vector<std::string>{"einheit-f set dhcp lan 10.9.0.0/24"});
+  EXPECT_TRUE(Has(edit->document, "range: 10.9.0.0/24\n"))
+      << edit->document;
+  const auto refused = EditSystem(
+      kBare,
+      {{"op", "dhcp"}, {"zone", "lan"}, {"ranges", "10.9.0.0/31"}},
+      NoMac);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error(),
+            "10.9.0.0/31 is too small to hand addresses out of: a prefix "
+            "needs to be /30 or wider");
+}
 
 TEST(EditDhcp, ANewServerIsTheLinesTheCliWouldWrite) {
   const auto edit = EditSystem(

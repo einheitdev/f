@@ -1563,21 +1563,14 @@ auto FlowList(const std::vector<std::string>& values) -> std::string {
   return "[" + list + "]";
 }
 
-/// One `<first>-<last>` as its two addresses, or nullopt.
-auto SplitRange(const std::string& range)
-    -> std::optional<DhcpRange> {
-  auto dash = range.find('-');
-  if (dash == std::string::npos) return std::nullopt;
-  DhcpRange r{range.substr(0, dash), range.substr(dash + 1)};
-  if (!ParseIpv4(r.start) || !ParseIpv4(r.end)) return std::nullopt;
-  return r;
-}
-
 auto SameRanges(const std::vector<DhcpRange>& a,
                 const std::vector<DhcpRange>& b) -> bool {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
-    if (a[i].start != b[i].start || a[i].end != b[i].end) return false;
+    if (a[i].start != b[i].start || a[i].end != b[i].end ||
+        a[i].prefix != b[i].prefix) {
+      return false;
+    }
   }
   return true;
 }
@@ -1596,18 +1589,15 @@ auto SetDhcpRanges(std::string_view document, const std::string& zone,
   if (ranges.empty()) {
     return std::unexpected(std::string(
         "a DHCP server needs a range to hand addresses out of: "
-        "<first>-<last>"));
+        "<first>-<last> or a prefix"));
   }
   std::vector<DhcpRange> want;
   std::string text;
   for (const auto& r : ranges) {
-    auto one = SplitRange(r);
-    if (!one) {
-      return std::unexpected(std::format(
-          "'{}' is not a pair of IPv4 addresses, <first>-<last>", r));
-    }
+    auto one = ParseDhcpRange(r);
+    if (!one) return std::unexpected(one.error());
     if (!text.empty()) text += ", ";
-    text += one->start + "-" + one->end;
+    text += one->Written();
     want.push_back(std::move(*one));
   }
   if (!lease.empty() && !ParseSeconds(lease)) {
