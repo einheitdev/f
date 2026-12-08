@@ -208,8 +208,27 @@ fi
 """, check=False)
 
 
+def service_shim(container):
+  """A systemctl that runs f-dnsmasq.service, so DHCP and DNS apply.
+
+  The box has no systemd. Without this, f-confd asks the image's
+  systemctl, which cannot answer, and refuses every apply that binds
+  dnsmasq ("systemd did not answer ... UNKNOWN"). The shim is
+  tests/cli/dhcpbox/systemctl: it runs the unit's own lines, its
+  ExecCondition included, which is `f-sysconf gate` of this build.
+  """
+  shim = F_TREE / "tests" / "cli" / "dhcpbox"
+  sh(container, "mkdir -p /opt/dhcpbox/units /run/dhcpbox")
+  run("docker", "cp", shim / "systemctl",
+      f"{container}:/opt/dhcpbox/systemctl")
+  run("docker", "cp", F_TREE / "deploy" / "systemd" / "f-dnsmasq.service",
+      f"{container}:/opt/dhcpbox/units/f-dnsmasq.service")
+  sh(container, "chmod 755 /opt/dhcpbox/systemctl; "
+                "ln -sf /opt/dhcpbox/systemctl /usr/local/bin/systemctl")
+
 def deploy_f(container, build, state):
   """Put this tree's daemons, CLI and compiler in place of the package's."""
+  service_shim(container)
   marker = run("git", "-C", F_TREE, "rev-parse", "HEAD").stdout.strip()
   have = run("docker", "exec", container, "cat", "/opt/f-build",
              check=False).stdout.strip()
@@ -221,7 +240,9 @@ def deploy_f(container, build, state):
   stage = state / "stage-f"
   run("rm", "-rf", stage)
   stage.mkdir(parents=True)
-  for name in ("fd", "einheit-f", "fctl", "f-confd"):
+  # f-sysconf too: the units' ExecCondition is `f-sysconf gate`, and an
+  # image's older copy has no such command.
+  for name in ("fd", "einheit-f", "fctl", "f-confd", "f-sysconf"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
   sh(container, "rm -rf /opt/stage-f")
@@ -234,14 +255,15 @@ if [ -n "$pid" ]; then
   for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
 fi
 install -m 755 /opt/stage-f/fd /opt/stage-f/einheit-f /opt/stage-f/fctl \
-  /opt/stage-f/f-confd /usr/bin/
+  /opt/stage-f/f-confd /opt/stage-f/f-sysconf /usr/bin/
 rm -rf /usr/lib/f/python/fwl
 cp -r /opt/stage-f/fwl /usr/lib/f/python/fwl
 find /usr/lib/f/python/fwl -name __pycache__ -prune -exec rm -rf {{}} +
 rm -rf /opt/stage-f
 echo {marker} > /opt/f-build
 """)
-  print(f"{container}: fd, f-confd, einheit-f, fctl and fwl of {marker[:7]}")
+  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf and fwl of "
+        f"{marker[:7]}")
 
 
 def start_fd(container):
