@@ -93,6 +93,11 @@ struct InterfacesInput {
   std::vector<PolicyZone> policy_live;
   /// fd's own zone list (opcode kGetZones' body), for what is attached.
   nlohmann::json fd_zones;
+  /// Why `fd_zones` is not there, in fd's or the console's words;
+  /// empty when fd answered. With it set no port has an attach word,
+  /// and the page says that nobody could ask, not that nothing is
+  /// attached.
+  std::string fd_why;
   std::vector<std::string> default_route;
   SessionPath session;
   /// Rules per policy zone, for the zone picker.

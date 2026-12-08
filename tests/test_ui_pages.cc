@@ -2228,6 +2228,16 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         "id=\"detail-not-here\"", "einheit-f set mtu"}) {
     EXPECT_TRUE(Has(lan, want)) << want;
   }
+  // With fd silent the dock says so where the attach word would be,
+  // and does not leave the line out.
+  auto silent = InterfacesPage(true, "eth1");
+  silent["sel"]["attach"] = "";
+  silent["sel"]["attach_unknown"] = "fd is not answering";
+  const auto quiet = RenderWith(eng, "fw/interface_detail", silent);
+  EXPECT_TRUE(Has(quiet, "id=\"detail-fd-silent\""));
+  EXPECT_TRUE(Has(quiet, "not known: fd is not answering (fd is not "
+                         "answering). That is not the same as no program"));
+  EXPECT_FALSE(Has(lan, "id=\"detail-fd-silent\""));
   // A port the host addresses has no address form, and says why.
   const auto wan = RenderWith(eng, "fw/interface_detail",
                               InterfacesPage(true, "eth0"));

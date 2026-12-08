@@ -27,6 +27,8 @@
 {% endif %}
 {% if sel.attach != "" %}
     <div class="c-kv"><dt>firewall</dt><dd{% if sel.attach == "not attached" %} class="c-bad"{% endif %}>{{ sel.attach }}</dd></div>
+{% else if sel.attach_unknown != "" %}
+    <div class="c-kv" id="detail-fd-silent"><dt>firewall</dt><dd class="c-warn">not known: fd is not answering ({{ sel.attach_unknown }}). That is not the same as no program on this port.</dd></div>
 {% endif %}
     <div class="c-kv"><dt>MTU, state</dt><dd>{{ sel.mtu }}{% if sel.admin != "" %}, administratively {{ sel.admin }}{% endif %}</dd></div>
   </dl>

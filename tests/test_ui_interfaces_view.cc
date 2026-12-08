@@ -248,6 +248,20 @@ TEST(InterfacesView, AStaticPortsGatewayIsSaidWithItsAddress) {
   EXPECT_EQ(Row(view, "eth9")["cfg_text"], "dhcp");
 }
 
+TEST(InterfacesView, AnFdThatDidNotAnswerIsSaidNotDrawnAsNothingAttached) {
+  InterfacesInput in;
+  in.kernel = Box();
+  in.system_text = kSystem;
+  in.system_live = kSystem;
+  in.fd_why = "fd is not answering: it is loading a policy";
+  const auto view = InterfacesView(in);
+  EXPECT_EQ(Row(view, "eth1")["attach"], "");
+  EXPECT_EQ(Row(view, "eth1")["attach_unknown"],
+            "fd is not answering: it is loading a policy");
+  // When fd answered there is no such word.
+  EXPECT_EQ(Row(View(), "eth1")["attach_unknown"], "");
+}
+
 TEST(InterfacesView, AVlanFollowsItsPortAndIsNotWhereThePolicyFilters) {
   const auto view = View();
   std::vector<std::string> order;

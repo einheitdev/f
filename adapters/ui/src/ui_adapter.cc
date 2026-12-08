@@ -3505,7 +3505,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     in.policy_zones = ReadPolicyZones(policy_text);
     in.policy_live = ReadPolicyZones(changes_.Live());
     const auto zones = AskDaemon(cfg_.fd_socket, f::Cmd::kGetZones);
-    if (zones.ok) in.fd_zones = zones.body;
+    if (zones.ok) {
+      in.fd_zones = zones.body;
+    } else {
+      in.fd_why = zones.error.empty() ? std::string("fd did not answer")
+                                      : zones.error;
+    }
     in.default_route = DefaultRouteInterfaces(ReadWhole("/proc/net/route"));
     in.session = SessionInterface(req.remote_ip_address, in.kernel);
     json counts = json::object();

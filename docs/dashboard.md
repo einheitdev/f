@@ -173,7 +173,7 @@ What the System page showed. `/system` still leads here.
 
 ## Interfaces
 
-Network › Interfaces has one row per port, and a VLAN sub-interface under the port it rides on. Three sources answer three different questions and the columns keep them apart: the **kernel** says what exists, whether its link is up and which addresses are on it; the **system configuration** (`/etc/f/system.yaml`) says what address f gives it and which zone's DHCP, DNS and NTP it carries; the **policy** says in which zone its packets are filtered. Where they disagree the row says so: an address that is configured and not on the link, a port that is declared and that the kernel does not have.
+Network › Interfaces has one row per port, and a VLAN sub-interface under the port it rides on. Three sources answer three different questions and the columns keep them apart: the **kernel** says what exists, whether its link is up and which addresses are on it; the **system configuration** (`/etc/f/system.yaml`) says what address f gives it and which zone's DHCP, DNS and NTP it carries; the **policy** says in which zone its packets are filtered. Where they disagree the row says so: an address that is configured and not on the link, a port that is declared and that the kernel does not have. A port's panel says whether `fd` has its program on the port; when `fd` did not answer the page's question (it is not running, or it is busy loading a large policy) the panel says *not known: fd is not answering*, with the reason, and never leaves the line out.
 
 A row opens the port beside the list. What can be changed there is exactly what `einheit-f` and `f-confd` can do, each through a candidate and a confirmed apply, each with the command that does the same:
 

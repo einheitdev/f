@@ -533,6 +533,8 @@ auto InterfacesView(const InterfacesInput& in) -> json {
         {"policy_zone", pz},
         {"policy_zone_live", pz_live},
         {"attach", at != attach.end() ? at->second : std::string()},
+        // Why there is no attach word, when it is that fd was silent.
+        {"attach_unknown", in.fd_why},
         {"can_policy", can_policy},
         {"policy_why", policy_why},
         {"role", role},

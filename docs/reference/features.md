@@ -2,7 +2,7 @@
 
 f runs in three shapes: its own appliance, where it owns the whole network; a firewall on a host that already has a network; and a Kubernetes node. Most of what the appliance needs (addresses, VLANs, the hostname, DHCP, DNS, NTP) belongs to somebody else on the other two. The feature switches say which of it this box does at all.
 
-A feature that is off is not a feature that is unused. It has no commands in `einheit-f`, `f-confd` refuses a `system.yaml` that configures it, and a service that belongs to it is not running. Nothing in the CLI or the console turns one on. (The console is not held to the switches yet; see [Where it is enforced](#where-it-is-enforced).)
+A feature that is off is not a feature that is unused. It has no commands in `einheit-f`, `f-confd` refuses a `system.yaml` that configures it, and a service that belongs to it is not running. Nothing in the CLI or the console turns one on. (Where each of them is enforced, the console included, is under [Where it is enforced](#where-it-is-enforced).)
 
 ```
 $ einheit-f show features
@@ -129,7 +129,7 @@ Do not change `features.yaml` while a confirm window is open on a system change.
 | `f-confd` | Refuses a candidate that configures a feature that is off (`FT010`, `FT011`); stops and disables units that may not run; reads the file on every apply. |
 | The service units | `ExecCondition` asks `f-sysconf gate`, so a unit that may not run does not start. |
 | `einheit-f` | Does not register the commands of a feature that is off: they are absent from `help`, the overview, completion and `help all`. Run as `einheit-f <command>`, a hidden command answers with the feature and the file (`DHCP is turned off on this box (/etc/f/features.yaml)`), and exits 1. `show status` and `show system` carry one line when a features file is in force. |
-| The console | **Not yet.** The table of what hangs on each feature is there for it (`adapters/common`, `ConsoleSurfaces` and `ConsoleAllows`: navigation entries, routes and forms), and the console does not call it yet. Until it does, a console form of a feature that is off is still shown. A change to `system.yaml` staged from one is refused by `f-confd` at apply with `FT010`; the console's policy pages (rules, editor, tables) are not held to `policy-edit`, `forwards` or `tables` by anything yet. |
+| The console | A feature that is off is not in the console: its navigation entry and its entry in *Go to a page* are gone, its forms and CLI lines are not rendered, a GET of one of its pages is the console's own 404 and a POST to one of its routes is refused with 403 and the reason. That is decided on the server before a handler runs (`GateRoute`, from `ConsoleSurfaces` and `ConsoleAllows` in `adapters/common`), and the file is read again whenever it changes. `policy-edit` takes the builder, Forwards, the editor, the review and the change log; `forwards`, `tables`, `dhcp`, `dns`, `ntp` and `log-forwarding` each take their page; `interfaces` takes the address form and Network › Routes. The review of a system change validates as `f-confd` will (`FT010`). See [dashboard.md](../dashboard.md#feature-switches). |
 | `f-install verify` | Does not look for `dnsmasq` or `chronyd` when their features are off. |
 
 `fd` does not read the file. A control-socket client that is not `einheit-f` (`fctl`, `f-agent`) is not held to `policy-edit` or `tables`: on a Kubernetes node the agent writing the policy and the tables is the point.
