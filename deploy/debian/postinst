@@ -38,12 +38,59 @@ if [ "$1" = "configure" ]; then
       fi
     done
   fi
-  if [ -z "$root" ] && [ -d /run/systemd/system ]; then
-    systemctl daemon-reload || true
-    # The one unit this touches, and only if it is already running: a
-    # dashboard started from the old unit does not have the group, and
-    # it is a web page, not the datapath. Nothing is started.
-    systemctl try-restart einheit-f-ui.service || true
+  # What an upgrade restarts, in which order, and what it costs.
+  # Nothing is ever started: only what runs is restarted.
+  #
+  # f-confd first, always. The console needs what the new one makes as
+  # it starts (its certificate, the setup code on a box with no
+  # account) and its new verbs. An open `apply system confirmed`
+  # window survives: it is on disk, and the timer goes on where it
+  # was.
+  #
+  # fd only when it must, and never over an open window. The fd that
+  # runs was started from the old unit, which could not write /etc/f,
+  # so it cannot write the policy the console now hands it, nor
+  # persist a log level or a change rule. Only a restart gives it the
+  # new unit's file system. A restart of fd is not free and this says
+  # what it costs: with `on_stop: detach` (the default) the firewall
+  # is taken off the ports and forwarding is off until the new fd has
+  # loaded the same bundle, a few seconds; the box fails closed, and
+  # tracked flows are kept in the pinned conntrack. And a policy
+  # confirm window lives in fd's memory: restarting fd inside one
+  # would make an unconfirmed policy permanent. So with a window open
+  # fd is left alone and the operator is told what to run afterwards.
+  #
+  # The console last, when both are back.
+  systemctl="${F_SYSTEMCTL:-systemctl}"
+  fctl="${F_FCTL:-fctl}"
+  if { [ -z "$root" ] && [ -d /run/systemd/system ]; } ||
+     [ -n "${F_POSTINST_SYSTEMD:-}" ]; then
+    # Asked before the reload: what the RUNNING fd was started with.
+    fd_paths=$("$systemctl" show -p ReadWritePaths --value fd.service \
+                 2>/dev/null || true)
+    "$systemctl" daemon-reload || true
+    "$systemctl" try-restart f-confd.service || true
+    if "$systemctl" is-active --quiet fd.service; then
+      case " $fd_paths " in
+        *" /etc/f "*) ;;
+        *)
+          if "$fctl" status 2>/dev/null |
+               grep -Eq '"policy_unconfirmed"[[:space:]]*:[[:space:]]*true'
+          then
+            echo "f-firewall: a policy change is waiting to be confirmed," \
+                 "so fd was NOT restarted. Until it is, fd cannot write" \
+                 "/etc/f and the console cannot apply a policy. After" \
+                 "\`einheit-f confirm\` or \`rollback now\`:" \
+                 "systemctl restart fd" >&2
+          else
+            echo "f-firewall: restarting fd so that it may write /etc/f;" \
+                 "the box does not forward for the few seconds this takes" >&2
+            "$systemctl" try-restart fd.service || true
+          fi
+          ;;
+      esac
+    fi
+    "$systemctl" try-restart einheit-f-ui.service || true
   fi
 fi
 exit 0
