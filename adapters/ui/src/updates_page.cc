@@ -4,6 +4,8 @@
 #include "adapters/fw/updates_page.h"
 
 #include <array>
+#include <ctime>
+#include <utility>
 #include <format>
 #include <string_view>
 
@@ -11,6 +13,10 @@ namespace einheit::adapters::fw {
 namespace {
 
 using json = nlohmann::json;
+
+// A history message longer than this is cut to one line in its row,
+// and "more" opens all of it.
+constexpr std::size_t kShortMessage = 60;
 
 auto Str(const json& j, const char* key) -> std::string {
   return j.is_object() && j.contains(key) && j[key].is_string()
@@ -32,6 +38,43 @@ auto OutcomeState(std::string_view outcome) -> std::string {
   if (outcome == "started") return "info";
   if (outcome == "rolled-back" || outcome == "refused") return "warn";
   return "bad";
+}
+
+/// What a verb is called in the history, and the icon in front of it.
+auto VerbLabel(std::string_view verb) -> std::pair<std::string, std::string> {
+  if (verb == "check") return {"Check", "search"};
+  if (verb == "download") return {"Download", "arrow-down"};
+  if (verb == "apply") return {"Install", "bolt"};
+  if (verb == "confirm") return {"Confirm", "check"};
+  if (verb == "rollback") return {"Roll back", "revert"};
+  if (verb == "channel") return {"Channel", "list"};
+  return {std::string(verb), "info"};
+}
+
+/// `2026-12-08T14:05:00Z` at `at` in `text`, in seconds since the
+/// epoch; -1 when there is none.
+auto IsoAt(std::string_view text, std::size_t at) -> std::int64_t {
+  constexpr std::string_view kShape = "dddd-dd-ddTdd:dd:ddZ";
+  if (at + kShape.size() > text.size()) return -1;
+  for (std::size_t i = 0; i < kShape.size(); ++i) {
+    const char c = text[at + i];
+    if (kShape[i] == 'd' ? (c < '0' || c > '9') : c != kShape[i]) return -1;
+  }
+  auto num = [&](std::size_t from, std::size_t n) {
+    int v = 0;
+    for (std::size_t i = from; i < from + n; ++i) {
+      v = v * 10 + (text[at + i] - '0');
+    }
+    return v;
+  };
+  std::tm tm{};
+  tm.tm_year = num(0, 4) - 1900;
+  tm.tm_mon = num(5, 2) - 1;
+  tm.tm_mday = num(8, 2);
+  tm.tm_hour = num(11, 2);
+  tm.tm_min = num(14, 2);
+  tm.tm_sec = num(17, 2);
+  return static_cast<std::int64_t>(timegm(&tm));
 }
 
 auto Clock(std::int64_t s) -> std::string {
@@ -122,6 +165,40 @@ auto PlainChanges(std::string_view text) -> std::string {
   return out;
 }
 
+auto MessageParts(std::string_view text) -> json {
+  json out = json::array();
+  std::string run;
+  auto flush = [&] {
+    if (!run.empty()) out.push_back({{"kind", "text"}, {"t", run}});
+    run.clear();
+  };
+  for (std::size_t i = 0; i < text.size();) {
+    if (const auto ts = IsoAt(text, i); ts >= 0) {
+      flush();
+      out.push_back({{"kind", "time"},
+                     {"t", std::string(text.substr(i, 20))},
+                     {"ts", ts}});
+      i += 20;
+      continue;
+    }
+    if (text[i] == '`') {
+      const auto close = text.find('`', i + 1);
+      if (close != std::string_view::npos && close > i + 1) {
+        flush();
+        out.push_back({{"kind", "code"},
+                       {"t", std::string(text.substr(i + 1, close - i - 1))}});
+        i = close + 1;
+        continue;
+      }
+    }
+    // A line break in a message (apt's output) is a space in a row.
+    run.push_back(text[i] == '\n' ? ' ' : text[i]);
+    ++i;
+  }
+  flush();
+  return out;
+}
+
 auto HumanBytes(std::int64_t n) -> std::string {
   if (n <= 0) return "";
   if (n < 1024) return std::format("{} B", n);
@@ -159,6 +236,17 @@ auto UpdatesView(const json& status, const std::string& role,
          {"on", v["channel"] == c}});
   }
   v["repository"] = Str(status, "repository");
+  {
+    // The host alone in the row; the whole URL in its title.
+    auto host = Str(status, "repository");
+    if (const auto at = host.find("://"); at != std::string::npos) {
+      host.erase(0, at + 3);
+    }
+    if (const auto at = host.find('/'); at != std::string::npos) {
+      host.erase(at);
+    }
+    v["repository_host"] = host;
+  }
   v["key"] = Str(status, "key");
   const auto key = Str(status, "key");
   v["key_name"] = key.substr(key.rfind('/') == std::string::npos
@@ -230,8 +318,10 @@ auto UpdatesView(const json& status, const std::string& role,
   if (last.is_object()) {
     const auto outcome = Str(last, "outcome");
     v["last"] = {{"verb", Str(last, "verb")},
+                 {"label", VerbLabel(Str(last, "verb")).first},
                  {"outcome", outcome},
                  {"message", Str(last, "message")},
+                 {"parts", MessageParts(Str(last, "message"))},
                  {"by", Str(last, "by")},
                  {"at_s", Int(last, "at_s")},
                  {"state", OutcomeState(outcome)}};
@@ -244,11 +334,18 @@ auto UpdatesView(const json& status, const std::string& role,
       status["history"].is_array()) {
     for (const auto& h : status["history"]) {
       const auto outcome = Str(h, "outcome");
+      const auto [label, icon] = VerbLabel(Str(h, "verb"));
+      const auto message = Str(h, "message");
       v["history"].push_back({{"at_s", Int(h, "at_s")},
                               {"verb", Str(h, "verb")},
+                              {"label", label},
+                              {"icon", icon},
                               {"outcome", outcome},
                               {"by", Str(h, "by")},
-                              {"message", Str(h, "message")},
+                              {"version", Str(h, "version")},
+                              {"message", message},
+                              {"parts", MessageParts(message)},
+                              {"long", message.size() > kShortMessage},
                               {"state", OutcomeState(outcome)}});
     }
   }

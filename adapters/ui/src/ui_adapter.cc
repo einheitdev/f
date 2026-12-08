@@ -2586,6 +2586,23 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     out["origin"] = origin;
     out["self_signed"] = origin != "installed";
     out["fingerprint"] = kv.value("tls_fingerprint", std::string());
+    // Four bytes to a group, so a narrow window breaks the fingerprint
+    // between groups and never inside a byte.
+    out["fingerprint_groups"] = json::array();
+    {
+      const auto fp = out["fingerprint"].get<std::string>();
+      for (std::size_t at = 0; at < fp.size(); at += 12) {
+        auto g = fp.substr(at, 12);
+        if (!g.empty() && g.back() == ':') g.pop_back();
+        out["fingerprint_groups"].push_back(g);
+      }
+      // The first and the last three bytes in the row, what fits a
+      // phone's: all of it is one click away, and in the title.
+      out["fingerprint_short"] =
+          fp.size() > 24 ? fp.substr(0, 8) + " \u2026 " +
+                               fp.substr(fp.size() - 8)
+                         : fp;
+    }
     const auto until = kv.value("tls_not_after", std::string());
     if (!until.empty() &&
         until.find_first_not_of("0123456789") == std::string::npos &&

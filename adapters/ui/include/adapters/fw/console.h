@@ -339,6 +339,10 @@ auto FormatBits(double bits_per_s) -> std::string;
 /// not zero: "12d 4h", "3m 20s", "10m", "41s".
 auto FormatDuration(int64_t seconds) -> std::string;
 
+/// A bundle's stamp (`20261207T082737Z`, UTC) in seconds since the
+/// epoch; 0 when it is not one.
+auto StampSeconds(std::string_view stamp) -> int64_t;
+
 /// How long ago, in one unit: "5s", "2m", "3h", "4d".
 auto FormatAge(int64_t seconds) -> std::string;
 

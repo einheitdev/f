@@ -213,8 +213,70 @@ TEST(UpdatesPage, AMissingKeyIsSaidAndTheCheckIsNotOffered) {
   auto s = Idle();
   s["key_present"] = false;
   const auto html = Render(s, "admin");
-  EXPECT_TRUE(Has(html, "this build carries no repository key"));
+  EXPECT_TRUE(Has(html, "This build carries no repository key"));
   EXPECT_TRUE(Has(html, "check\" data-stay disabled"));
+}
+
+TEST(UpdatesView, AMessageIsTextMomentsAndCode) {
+  const auto parts = MessageParts(
+      "goes back at 2026-12-08T12:15:00Z unless confirmed (`einheit-f "
+      "confirm`)\nE: second line");
+  ASSERT_EQ(parts.size(), 5u);
+  EXPECT_EQ(parts[0]["t"], "goes back at ");
+  EXPECT_EQ(parts[1]["kind"], "time");
+  EXPECT_EQ(parts[1]["ts"], 1796732100);
+  EXPECT_EQ(parts[2]["t"], " unless confirmed (");
+  EXPECT_EQ(parts[3]["kind"], "code");
+  EXPECT_EQ(parts[3]["t"], "einheit-f confirm");
+  // A line break is a space in a row.
+  EXPECT_EQ(parts[4]["t"], ") E: second line");
+  // An unpaired backtick and a near-time are text.
+  const auto plain = MessageParts("a ` b 2026-12-08T12:15:00 c");
+  ASSERT_EQ(plain.size(), 1u);
+}
+
+TEST(UpdatesView, HistoryRowsHaveTheirLabelIconAndVersion) {
+  auto s = Available();
+  s["history"].push_back({{"at_s", kNow - 30}, {"verb", "rollback"},
+                          {"outcome", "rolled-back"}, {"by", ""},
+                          {"version", "0.17.0-1"},
+                          {"message", std::string(90, 'x')}});
+  const auto v = UpdatesView(s, "admin", kNow);
+  ASSERT_EQ(v["history"].size(), 2u);
+  EXPECT_EQ(v["history"][0]["label"], "Check");
+  EXPECT_EQ(v["history"][0]["icon"], "search");
+  EXPECT_FALSE(v["history"][0]["long"].get<bool>());
+  EXPECT_EQ(v["history"][1]["label"], "Roll back");
+  EXPECT_EQ(v["history"][1]["version"], "0.17.0-1");
+  EXPECT_TRUE(v["history"][1]["long"].get<bool>());
+}
+
+TEST(UpdatesPage, HistoryIsATableWithFixedColumns) {
+  auto s = Available();
+  s["history"].push_back(
+      {{"at_s", kNow - 30}, {"verb", "apply"}, {"outcome", "installed"},
+       {"by", "alice"}, {"version", "0.17.1-1"},
+       {"message", "0.17.1-1 is installed and the box is healthy; it goes "
+                   "back to 0.17.0-1 at 2026-12-08T12:15:00Z unless "
+                   "confirmed"}});
+  const auto html = Render(s, "viewer");
+  EXPECT_TRUE(Has(html, "<table class=\"c-table\" id=\"upd-history-table\""));
+  EXPECT_TRUE(Has(html, "<colgroup><col style=\"width: 196px\">"));
+  EXPECT_TRUE(Has(html, "<th>When</th><th>What</th><th>Outcome</th>"
+                        "<th>Version</th><th>By</th><th>Details</th>"));
+  // The moment in the message is one the reader's preference writes.
+  EXPECT_TRUE(Has(html, "<time data-ts=\"1796732100\">"
+                        "2026-12-08T12:15:00Z</time>"));
+  // A long message is one line, and "more" opens all of it.
+  EXPECT_TRUE(Has(html, "popovertarget=\"upd-h-1\""));
+  EXPECT_FALSE(Has(html, "popovertarget=\"upd-h-0\""));
+  EXPECT_FALSE(Has(html, "c-list-bleed"));
+  // This box: short values, the repository's host in the row.
+  EXPECT_TRUE(Has(html, "<dd id=\"upd-source\" "
+                        "title=\"https://einheit.dev/repo\">einheit.dev"
+                        "</dd>"));
+  EXPECT_FALSE(Has(html, "c-kvs-wide\">\n        <div class=\"c-kv\">"
+                         "<dt>Installed"));
 }
 
 }  // namespace

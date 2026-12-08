@@ -77,6 +77,11 @@ auto UpdatePendingLine(const nlohmann::json& status, std::int64_t now_s)
 /// bold, code and links as their text).
 auto PlainChanges(std::string_view text) -> std::string;
 
+/// A message from f-update's history in pieces the page draws: text,
+/// a moment (`{"kind": "time", "ts": ...}`, written in the reader's
+/// way) and code (what was in backticks). Line breaks become spaces.
+auto MessageParts(std::string_view text) -> nlohmann::json;
+
 /// A byte count as people read it: "21.3 MB".
 auto HumanBytes(std::int64_t n) -> std::string;
 

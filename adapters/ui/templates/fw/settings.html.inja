@@ -74,10 +74,10 @@
     <section class="c-panel c-panel-form" aria-label="Console certificate">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Certificate</span>{% if not cert.may_set %}<span class="c-panel-tools">an admin replaces it</span>{% endif %}</div>
       <div class="c-panel-body c-pad">
-        <dl class="c-kvs c-kvs-wide">
-          <div class="c-kv"><dt>SHA-256 fingerprint</dt><dd class="c-mono c-wrap" id="cert-fingerprint">{{ cert.fingerprint }}</dd></div>
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>SHA-256</dt><dd id="cert-fingerprint" title="{{ cert.fingerprint }}">{% if existsIn(cert, "fingerprint_short") %}{{ cert.fingerprint_short }}{% else %}{{ cert.fingerprint }}{% endif %}<button type="button" class="c-info c-info-more" popovertarget="cert-fingerprint-all" aria-expanded="false">all</button><span class="c-pop" id="cert-fingerprint-all" popover>{% if existsIn(cert, "fingerprint_groups") %}{% for g in cert.fingerprint_groups %}<span style="white-space: nowrap">{{ g }}</span>{% if not loop.is_last %} {% endif %}{% endfor %}{% else %}{{ cert.fingerprint }}{% endif %}</span></dd></div>
           <div class="c-kv"><dt>Valid until</dt><dd id="cert-until">{{ cert.until }}</dd></div>
-          <div class="c-kv"><dt>From</dt><dd>{% if cert.self_signed %}made by this box at its first start{% else %}installed by an admin{% endif %}</dd></div>
+          <div class="c-kv"><dt>From</dt><dd>{% if cert.self_signed %}<span class="c-word" data-state="warn">self-signed</span> made by this box{% else %}<span class="c-word" data-state="good">installed</span> by an admin{% endif %}</dd></div>
         </dl>
 {% if cert.may_set %}
         <form id="cert-form" class="c-form" autocomplete="off">
@@ -99,25 +99,25 @@
   <div class="c-row">
     <section class="c-panel c-f5" aria-label="fd">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Firewall daemon</span></div>
-      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+      <div class="c-panel-body c-pad"><dl class="c-kvs">
 {% for f in fd %}
-        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{% if existsIn(f, "word") %}<span class="c-word" data-state="{{ f.state }}">{{ f.word }}</span>{% if f.v != "" %} {% endif %}{% endif %}{% if existsIn(f, "ts") %}<time data-ts="{{ f.ts }}" title="{{ f.v }}">{{ f.v }}</time>{% else %}{{ f.v }}{% endif %}{% if existsIn(f, "sub") %} <span class="c-dim">{{ f.sub }}</span>{% endif %}{% if existsIn(f, "more") %}<button type="button" class="c-info c-info-more" popovertarget="fd-more-{{ loop.index }}" aria-expanded="false">more</button><span class="c-pop" id="fd-more-{{ loop.index }}" popover>{{ f.more }}</span>{% endif %}</dd></div>
 {% endfor %}
       </dl></div>
     </section>
     <section class="c-panel c-f4" aria-label="Dashboard">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>This dashboard</span></div>
-      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+      <div class="c-panel-body c-pad"><dl class="c-kvs">
 {% for f in ui %}
-        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{% if existsIn(f, "word") %}<span class="c-word" data-state="{{ f.state }}">{{ f.word }}</span>{% if f.v != "" %} {% endif %}{% endif %}{% if existsIn(f, "ts") %}<time data-ts="{{ f.ts }}" title="{{ f.v }}">{{ f.v }}</time>{% else %}{{ f.v }}{% endif %}{% if existsIn(f, "sub") %} <span class="c-dim">{{ f.sub }}</span>{% endif %}{% if existsIn(f, "more") %}<button type="button" class="c-info c-info-more" popovertarget="ui-more-{{ loop.index }}" aria-expanded="false">more</button><span class="c-pop" id="ui-more-{{ loop.index }}" popover>{{ f.more }}</span>{% endif %}</dd></div>
 {% endfor %}
       </dl></div>
     </section>
     <section class="c-panel c-f4" aria-label="Account">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Signed in</span></div>
-      <div class="c-panel-body c-pad"><dl class="c-kvs c-kvs-wide">
+      <div class="c-panel-body c-pad"><dl class="c-kvs">
 {% for f in account %}
-        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{% if existsIn(f, "word") %}<span class="c-word" data-state="{{ f.state }}">{{ f.word }}</span>{% if f.v != "" %} {% endif %}{% endif %}{% if existsIn(f, "ts") %}<time data-ts="{{ f.ts }}" title="{{ f.v }}">{{ f.v }}</time>{% else %}{{ f.v }}{% endif %}{% if existsIn(f, "sub") %} <span class="c-dim">{{ f.sub }}</span>{% endif %}{% if existsIn(f, "more") %}<button type="button" class="c-info c-info-more" popovertarget="account-more-{{ loop.index }}" aria-expanded="false">more</button><span class="c-pop" id="account-more-{{ loop.index }}" popover>{{ f.more }}</span>{% endif %}</dd></div>
 {% endfor %}
       </dl></div>
     </section>

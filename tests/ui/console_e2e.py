@@ -5525,6 +5525,196 @@ def run_updates(c, args, url, password):
     b.close()
   _update_state(args.box, "idle", now)
 
+# -- Settings: key/value grids and history tables --------------------------
+
+# What a key/value grid and a table of rows may never do, measured on the
+# page: every value of a grid starts on one column; no label wraps; no
+# value runs out of its box; a token (a state word, a moment, a version)
+# is never cut by its cell; and the rows of a history table are one line
+# each, in the columns the header gives. Returns sentences, empty when
+# it holds.
+GRID_AUDIT = r"""
+(() => {
+  const bad = [];
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const name = (el) => (el.closest('[id]') || {}).id || el.className;
+  for (const dl of document.querySelectorAll('dl.c-kvs')) {
+    if (!shown(dl)) continue;
+    const lefts = new Set();
+    for (const kv of dl.querySelectorAll(':scope > .c-kv')) {
+      const dt = kv.querySelector('dt'), dd = kv.querySelector('dd');
+      if (!dt || !dd || !shown(dd)) continue;
+      lefts.add(Math.round(dd.getBoundingClientRect().left));
+      const line = parseFloat(getComputedStyle(dt).lineHeight) || 16;
+      if (dt.getBoundingClientRect().height > line * 1.6) {
+        bad.push(name(dl) + ': the label "' + dt.textContent +
+                 '" wraps');
+      }
+      if (dd.scrollWidth > dd.clientWidth + 1) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" runs out of its box (' + dd.scrollWidth + ' in ' +
+                 dd.clientWidth + ')');
+      }
+      // A value is a value: one or two lines, never a paragraph.
+      const ddLine = parseFloat(getComputedStyle(dd).lineHeight) || 18;
+      if (dd.getBoundingClientRect().height > ddLine * 2.6) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" is ' + Math.round(dd.getBoundingClientRect().height) +
+                 'px tall: a paragraph, not a value');
+      }
+    }
+    if (lefts.size > 1) {
+      bad.push(name(dl) + ': its values start at ' +
+               [...lefts].join(', ') + ', not on one column');
+    }
+  }
+  for (const td of document.querySelectorAll(
+           '.c-table td .c-word, .c-table td time, .c-table td.c-mono')) {
+    const cell = td.closest('td');
+    // A clamped sentence ends in "more" on purpose; what it cuts is
+    // in the popover.
+    if (!shown(cell) || td.closest('.c-clamp1, .c-pop')) continue;
+    const r = td.getBoundingClientRect(), c = cell.getBoundingClientRect();
+    if (td.tagName === 'TD') {
+      if (td.scrollWidth > td.clientWidth + 1) {
+        bad.push(name(cell) + ': "' + td.textContent + '" is cut by its ' +
+                 'cell');
+      }
+    } else if (r.right > c.right + 1) {
+      bad.push(name(cell) + ': "' + td.textContent + '" runs out of its ' +
+               'cell');
+    }
+  }
+  for (const table of document.querySelectorAll(
+           '#upd-history-table')) {
+    if (!shown(table)) continue;
+    const heads = [...table.querySelectorAll('thead th')].map(
+        (th) => Math.round(th.getBoundingClientRect().left));
+    if (!table.querySelector('colgroup')) {
+      bad.push(table.id + ' has no fixed columns');
+    }
+    for (const tr of table.querySelectorAll('tbody tr')) {
+      const cells = [...tr.children];
+      if (cells.length !== heads.length) {
+        bad.push(table.id + ': a row of ' + cells.length + ' cells under ' +
+                 heads.length + ' headings');
+        continue;
+      }
+      cells.forEach((td, i) => {
+        if (Math.abs(td.getBoundingClientRect().left - heads[i]) > 1) {
+          bad.push(table.id + ': a cell out of its column');
+        }
+      });
+      const h = tr.getBoundingClientRect().height;
+      const want = parseFloat(getComputedStyle(document.documentElement)
+                              .getPropertyValue('--c-row-h')) || 40;
+      // Rows of buttons are as tall as a finger needs; a row of text
+      // is one line.
+      if (!tr.querySelector('.c-ibtn') && h > want + 2) {
+        bad.push(table.id + ': a row ' + Math.round(h) + 'px tall, not ' +
+                 'one line of ' + want);
+      }
+    }
+  }
+  return bad;
+})()
+"""
+
+def _settings_history(box, now):
+  """f-update's history as a box that lived through updates has it:
+  long apt errors, a refusal with code in it, a rollback with a moment
+  in it, and a long user name."""
+  rows = [
+      (now - 86400 * 3, "check", "failed", "admin",
+       "apt-get update of f's source failed: E: Failed to fetch "
+       "https://einheit.dev/repo/dists/stable/InRelease  Could not "
+       "resolve 'einheit.dev'\nE: Some index files failed to download.",
+       ""),
+      (now - 86400 * 2, "apply", "installed", "admin",
+       "0.17.1-1 is installed and the box is healthy; it goes back to "
+       "0.17.0-1 at 2026-12-06T14:15:00Z unless confirmed", "0.17.1-1"),
+      (now - 86400 * 2 + 900, "rollback", "rolled-back", "",
+       "0.17.1-1 was rolled back to 0.17.0-1 (nobody confirmed it within "
+       "10 minutes); 3 file(s) of the configuration put back",
+       "0.17.0~rc1+deb13u1-1"),
+      (now - 86400, "apply", "refused", "administrator-with-a-long-name",
+       "not now: a network change (revision 42) is waiting to be "
+       "confirmed: confirm it or roll it back first (`einheit-f confirm "
+       "system` or `einheit-f rollback system`)", ""),
+      (now - 600, "check", "ok", "admin",
+       "0.18.0~rc1-1 is available (0.17.1-1 is installed)", "0.18.0~rc1-1"),
+  ]
+  text = "".join(json.dumps({"at_s": at, "verb": v, "outcome": o, "by": by,
+                             "message": m, "version": ver}) + "\n"
+                 for at, v, o, by, m, ver in rows)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /var/lib/f/update && cat > "
+                  "/var/lib/f/update/history.jsonl"],
+                 input=text, text=True, check=True, capture_output=True)
+
+def settings_look_checks(b, c, url, box, shots):
+  """Settings, Settings, Updates and Settings, Backup at 1440 and 390,
+  dark and light, both densities: the grids align, no value runs out,
+  the history is a table of one-line rows."""
+  now = int(b.js("Math.floor(Date.now() / 1000)"))
+  _prepare_update_box(box)
+  _update_state(box, "available", now)
+  _settings_history(box, now)
+  for theme in ("dark", "light"):
+    for density in ("comfortable", "compact"):
+      _set_pref(b, url, "theme", theme)
+      _set_pref(b, url, "density", density)
+      for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+        b.size(w, h)
+        for path in ("/settings", "/settings/updates", "/settings/backup"):
+          b.goto(url + path)
+          b.wait("document.readyState === 'complete'", path)
+          time.sleep(0.3)
+          where = f"{path} {size} {theme} {density}"
+          bad = b.js(GRID_AUDIT)
+          c.that(not bad, f"{where}: grids and tables hold ({bad[:3]})")
+          layout = b.js(LAYOUT_AUDIT)
+          c.that(not layout, f"{where}: the layout holds ({layout[:3]})")
+          b.shot(shots / (path.strip("/").replace("/", "-") +
+                          f"-{size}-{theme}-{density}.png"))
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+  _set_pref(b, url, "density", "comfortable")
+  b.goto(url + "/settings/updates")
+  c.that(b.js("document.querySelectorAll('#upd-history-table tbody tr')"
+              ".length") == 5, "the history has its five rows")
+  c.that(b.js("!!document.querySelector('#upd-history-table time[data-ts]"
+              "[data-ts=\"' + Date.parse('2026-12-06T14:15:00Z') / 1000 + "
+              "'\"]')"), "a moment inside a message is written as a time")
+  more = b.js("[...document.querySelectorAll('#upd-history-table "
+              "[popovertarget]')].length")
+  c.that(more >= 3, f"long details are behind more ({more})")
+  b.js("[...document.querySelectorAll('#upd-history-table "
+       "[popovertarget]')].pop().click()")
+  c.that(b.js("!!document.querySelector('#upd-history-table .c-pop"
+              ":popover-open')"), "more opens the whole message")
+  c.that("Could not resolve" in b.js(
+      "document.querySelector('#upd-history-table .c-pop:popover-open')"
+      ".textContent"), "with all of it")
+  c.no_errors(b, "Settings look")
+  _update_state(box, "idle", now)
+
+def run_settings_look(c, args, url, password):
+  """`--only settings-look`: the grids and tables of Settings."""
+  if not args.box:
+    c.that(False, "--only settings-look needs --box")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    settings_look_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+
 def run_settings(c, args, url, password):
   """Settings, as the admin account, in a browser of its own."""
   if not args.box:
@@ -7756,7 +7946,8 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, as --user, who is an admin")
+                       "services, diagnostics, updates, "
+                       "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -7842,6 +8033,8 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
+    if "settings-look" in only:
+      run_settings_look(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)
