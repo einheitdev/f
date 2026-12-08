@@ -1551,7 +1551,8 @@ auto DhcpPage(bool may_change, bool with_leases) -> json {
     ::f::lease::Device loose = held;
     loose.mac = "aa:bb:cc:dd:ee:09";
     loose.address = "10.9.0.117";
-    loose.hostname = "";
+    // A name is whatever the device sent.
+    loose.hostname = "<b>x\"y";
     in.report.devices = {held, loose};
   } else {
     in.report.leases = ::f::lease::LeaseAvailability::kUnreadable;
@@ -1609,8 +1610,12 @@ TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
   EXPECT_EQ(html.find("data-dhcp-reserve"),
             html.rfind("data-dhcp-reserve"));
   EXPECT_FALSE(Has(html, "data-readonly"));
-  // No em dash in what the console says.
-  EXPECT_FALSE(Has(html, "—"));
+  // No em dash (U+2014) in what the console says.
+  EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
+  // A device names itself, and the page shows that name as text: in
+  // the cell and in the attribute the sheet is filled from.
+  EXPECT_FALSE(Has(html, "<b>x"));
+  EXPECT_TRUE(Has(html, "&lt;b&gt;x"));
 }
 
 TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
