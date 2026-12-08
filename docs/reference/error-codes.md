@@ -31,7 +31,7 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | Code | Meaning | Usual fix |
 |---|---|---|
 | `SC010` | Malformed static address. | It must be CIDR: `10.10.0.1/24`, not `10.10.0.1`. |
-| `SC011` | Gateway outside the interface's own subnet. | |
+| `SC011` | A gateway that is not a neighbour: outside the interface's own subnet, the interface's own address, or the subnet's network or broadcast address. As a warning: a gateway on a port with no address, or on a `dhcp` port, where the lease names the router and the line is not used. | `set gateway <interface> <address>` with the router's address on that subnet; `no gateway <interface>` removes it. |
 | `SC012` | Overlapping subnets across zones. | Two zones on the same network cannot be separated by a firewall between them. |
 
 ### Services
@@ -65,6 +65,17 @@ Emitted by `check system` and `apply system` against `/etc/f/system.yaml`.
 | `SC030` | Zone asks for `ipv6: full`, which this build refuses. | The datapath cannot classify an ICMPv6 error as `related`, and v6 routers never fragment, so Packet Too Big cannot get through and large transfers hang with nothing logged. Use `off` or `ra`. See [IPV6_STANCE.md](../IPV6_STANCE.md). |
 | `SC031` | Zone asks for RAs but has no prefix to advertise. | Give an interface in the zone an `address6:`. Without it dnsmasq's `enable-ra` generates a config line and sends nothing. |
 | `SC032` | IPv6 address on a port whose zone says v6 is off. | A contradiction, refused rather than silently ignored. |
+
+### Routes
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC050` | Malformed route destination. | A prefix, not a bare address: `10.8.0.0/16`. |
+| `SC051` | A route with a missing or malformed next hop. | `via: <address of the router that reaches it>`. |
+| `SC052` | Route destination and next hop are of different address families. | |
+| `SC053` | The route's interface is unknown, or cannot be worked out: two interfaces hold the next hop, or the route is IPv6. | Name the interface: `set route <prefix> via <address> interface <name>`. |
+| `SC054` | Nothing on this box can reach the route's next hop. | Give an interface a static address in that subnet, or name the interface (a `dhcp` port has no address until it is up). |
+| `SC055` | *(warning)* Two IPv4 default routes of the same metric: two interfaces with a `gateway:`, or a `gateway:` beside a route to `0.0.0.0/0`. | Keep one, or give the routes different metrics. Which one a packet takes is otherwise the kernel's choice. `set gateway` refuses to make the second. |
 
 ### Addressing ownership
 
@@ -164,7 +175,8 @@ Emitted by `fwl check`, `fwl compile` and `einheit-f reload firewall`. They are 
 | Message | Meaning |
 |---|---|
 | `rule after default` | `default` is the last line. Anything below it is unreachable. |
-| `default admits only allow or drop` | `count` and `log` fall through, and "fall through" is not a meaningful final action. `default redirect to <zone>` and `default masquerade` are refused for the same reason. |
+| `reject in @tc_ingress(<zone>)` / `@tc_egress(<zone>)` | A `reject` answers out of the port the packet came in by, which a zone's `@xdp` block does. A tc block of an `endpoints` zone has no such port yet: use `drop` there. |
+| `default admits only allow, drop or reject` | `count` and `log` fall through, and "fall through" is not a meaningful final action. `default redirect to <zone>` and `default masquerade` are refused for the same reason. |
 | `duplicate @xdp for zone` | One block per zone. |
 | `redirect to <unknown zone>` | The destination is not a declared zone. |
 | `Tier 1 and Tier 2 in one block` | A block is a rule list *or* one function. Not both. |

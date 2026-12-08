@@ -1631,6 +1631,10 @@ _OUTPUT_PACKET_KEYS = frozenset({
   # v0.4 § 6.3: a routed frame is re-addressed to its next hop and its
   # TTL decremented. MACs are lower-case colon-separated strings.
   "eth_src", "eth_dst", "ttl",
+  # A `reject`'s answer: the flags of its TCP RST (`rst`, or `rst,ack`
+  # to a segment that carried no ACK), or the ICMP type and code of
+  # its unreachable.
+  "tcp_flags", "icmp_type", "icmp_code",
   # IV-A3: a delivered IPv6 frame's hop limit, decremented.
   "hop_limit",
   # IPv6 Services: the rewritten IPv6 addresses (canonical spelling),
@@ -1663,6 +1667,8 @@ CT_STATE_BITS = {
   "undelivered": 0x08,
   "fin_forward": 0x10,
   "fin_reverse": 0x20,
+  "unreplied": 0x40,
+  "opening": 0x80,
 }
 # An IPv4 seed's proto is one of these three; an IPv6 one's (the
 # `conntrack6` map) one of the next.

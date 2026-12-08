@@ -155,7 +155,7 @@ TEST(FwHelp, HelpSetRuleShowsTheGrammarTheArgumentsAndExamples) {
                                     {"set", "rule"}, layout);
   ASSERT_EQ(answer.kind, help::Kind::Command);
   const auto text = help::PlainText(answer.lines);
-  EXPECT_TRUE(text.starts_with("set rule <zone> allow|drop|count"))
+  EXPECT_TRUE(text.starts_with("set rule <zone> allow|drop|reject|count"))
       << text;
   EXPECT_NE(text.find("Zone whose block to edit"), std::string::npos);
   EXPECT_NE(text.find("set rule lan allow tcp 9443"), std::string::npos);

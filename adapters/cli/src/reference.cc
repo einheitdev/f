@@ -81,7 +81,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "set_rule", "no_rule", "move_rule", "set_forward", "no_forward",
       "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
-      "iface_set_address", "iface_del_address", "zone_set",
+      "iface_set_address", "iface_del_address", "iface_set_gateway",
+      "iface_del_gateway", "zone_set",
       "zone_delete", "iface_set_zone", "iface_del_zone", "dhcp_set",
       "dhcp_delete", "dns_set", "dns_delete", "dhcp_dns_set",
       "dhcp_ntp_set", "dhcp_gateway_set", "dhcp_domain_set",
@@ -108,7 +109,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
       "change_rule_set",
-      "conntrack_set", "iface_set_mtu", "iface_set_state",
+      "conntrack_set", "conntrack_clear", "iface_set_mtu",
+      "iface_set_state",
       "ui_user_set", "ui_user_delete", "set_editor", "save_config",
       "clear_configure_lock"};
   if (w == "zone_set" || w == "zone_delete") {

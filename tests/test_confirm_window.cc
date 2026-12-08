@@ -609,6 +609,7 @@ TEST(ControlProtocol, TheNewOpcodesHaveTheirNumbers) {
   EXPECT_EQ(static_cast<int>(f::Cmd::kExtendConfirm), 33);
   EXPECT_EQ(f::kControlProtocol, 3);
   EXPECT_EQ(static_cast<int>(f::Cmd::kChangeRules), 34);
+  EXPECT_EQ(static_cast<int>(f::Cmd::kConntrackDelete), 35);
 }
 
 // -- the change rules --------------------------------------------------

@@ -106,6 +106,13 @@ TEST(BuilderRender, WhatTheCliCanSayIsWrittenAsTheCliWritesIt) {
   }
 }
 
+TEST(BuilderRender, RejectIsAnAction) {
+  EXPECT_EQ(RuleRefusal(Rule("reject", "tcp", {23})), "");
+  EXPECT_NE(RuleRefusal(Rule("permit", "tcp", {22}))
+                .find("allow, drop, reject or count"),
+            std::string::npos);
+}
+
 TEST(BuilderRender, WhatCannotBeARuleIsRefusedWithAReason) {
   EXPECT_NE(RuleRefusal(Rule("permit", "tcp", {22})).find("not an action"),
             std::string::npos);

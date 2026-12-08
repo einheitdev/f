@@ -105,6 +105,56 @@ auto PrefixesOverlap(const Prefix4& a, const Prefix4& b) -> bool {
          b.Network() <= a.Broadcast();
 }
 
+auto CheckGateway(const std::string& iface, const std::string& address,
+                  const std::string& gateway)
+    -> std::optional<GatewayRefusal> {
+  if (gateway.find(':') != std::string::npos) {
+    return GatewayRefusal{
+        std::format("interface '{}': gateway '{}' is an IPv6 address, "
+                    "and a port's gateway is its IPv4 default route",
+                    iface, gateway),
+        std::format("an IPv6 default route is `set route ::/0 via {} "
+                    "interface {}`",
+                    gateway, iface)};
+  }
+  const auto gw = ParseIpv4(gateway);
+  if (!gw) {
+    return GatewayRefusal{
+        std::format("interface '{}': gateway '{}' is not an IPv4 "
+                    "address",
+                    iface, gateway),
+        ""};
+  }
+  const auto pfx = ParseCidr4(address);
+  // A malformed address is SC010's to say, once.
+  if (!pfx) return std::nullopt;
+  if (!pfx->Contains(*gw)) {
+    return GatewayRefusal{
+        std::format("interface '{}': gateway {} is outside its own "
+                    "subnet {}",
+                    iface, gateway, address),
+        "the next hop has to be reachable on the wire"};
+  }
+  if (*gw == pfx->addr) {
+    return GatewayRefusal{
+        std::format("interface '{}': gateway {} is the interface's "
+                    "own address",
+                    iface, gateway),
+        "the gateway is the router at the other end of the wire"};
+  }
+  if (pfx->bits <= 30 &&
+      (*gw == pfx->Network() || *gw == pfx->Broadcast())) {
+    return GatewayRefusal{
+        std::format("interface '{}': gateway {} is the {} address of "
+                    "{}, which no router holds",
+                    iface, gateway,
+                    *gw == pfx->Network() ? "network" : "broadcast",
+                    address),
+        ""};
+  }
+  return std::nullopt;
+}
+
 auto ParseSeconds(const std::string& s)
     -> std::optional<std::uint32_t> {
   if (s.empty()) return std::nullopt;

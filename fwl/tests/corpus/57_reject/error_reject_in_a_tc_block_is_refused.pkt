@@ -1,0 +1,13 @@
+name: "reject in a tc block is refused: it has no port to answer from"
+source_fw: |
+  endpoints pods
+
+  @tc_ingress(pods)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  allow
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=23)
+
+expected:
+  compiles: false

@@ -29,8 +29,8 @@ _FIELD_TEXT = re.compile(r"(?:pkt|flow)\.[A-Za-z0-9_.]*[A-Za-z0-9_]")
 
 # The actions a rule may start with; when several of them are expected
 # they are said once, as "a rule".
-_ACTIONS = ("ALLOW", "DROP", "COUNT", "LOG", "REDIRECT", "MASQUERADE",
-            "SNAT", "DNAT", "CHAIN", "REMEMBER", "OBSERVE")
+_ACTIONS = ("ALLOW", "DROP", "REJECT", "COUNT", "LOG", "REDIRECT",
+            "MASQUERADE", "SNAT", "DNAT", "CHAIN", "REMEMBER", "OBSERVE")
 
 # Terminals as a reader would name them. Anything not here is named by
 # its literal text when it has one, else by its name in lower case.

@@ -227,6 +227,13 @@ class TestOmission:
       )),
       # The verdict counters exist only in an object of a zone with
       # `stats`.
+      # The window of a `reject`'s answers exists only in an object
+      # that has one.
+      emitter.emit(_analyze(
+        "@xdp(eth0)\n"
+        "reject if pkt.proto == tcp\n"
+        "default allow\n"
+      )),
       emitter.emit(_analyze(
         "zone wan = [wan0] { stats = on }\n"
         "@xdp(wan)\n"

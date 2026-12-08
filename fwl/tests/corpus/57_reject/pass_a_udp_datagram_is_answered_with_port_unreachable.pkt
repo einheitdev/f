@@ -1,0 +1,23 @@
+name: "reject answers UDP with ICMP port unreachable, quoting the datagram"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.proto == udp and pkt.dst_port == 161
+  reject if pkt.proto == icmp
+  default allow
+
+test_packet:
+  builder: udp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40001, dst_port=161)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    icmp_type: 3
+    icmp_code: 3
+    ttl: 64
+    inner_src_ip: "203.0.113.7"
+    inner_dst_ip: "192.0.2.10"
+    inner_src_port: 40001
+    inner_dst_port: 161

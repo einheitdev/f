@@ -1,0 +1,13 @@
+name: "default reject in a tc block is refused too"
+source_fw: |
+  endpoints pods
+
+  @tc_egress(pods)
+  allow if pkt.proto == tcp
+  default reject
+
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_port=23)
+
+expected:
+  compiles: false

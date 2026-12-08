@@ -23,9 +23,11 @@
 #include <cstddef>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 
@@ -199,6 +201,132 @@ auto SourceRoot(const Engine& e) -> std::string {
     return p.lexically_normal().string();
   }
   return p.parent_path().lexically_normal().string();
+}
+
+// `kConntrackDelete`: forget every flow, or the one a 5-tuple names.
+auto ConntrackDelete(Engine& e, const std::string& payload)
+    -> std::string {
+  json j = json::parse(payload, nullptr, false);
+  if (!j.is_object()) {
+    return std::string(
+        R"({"error":"expected {\"all\": true} or a flow's tuple"})");
+  }
+  if (j.value("all", false)) {
+    const uint32_t gone = e.conntrack.Flush();
+    spdlog::warn("conntrack: flushed, {} flow(s) forgotten at an "
+                 "operator's request", gone);
+    return json{{"ok", true}, {"all", true}, {"deleted", gone}}
+        .dump();
+  }
+  const std::string proto_name = j.value("proto", std::string{});
+  const std::map<std::string, uint8_t> protos = {
+      {"tcp", 6}, {"udp", 17}, {"icmp", 1}, {"icmp6", 58}};
+  uint8_t proto = 0;
+  if (const auto it = protos.find(proto_name); it != protos.end()) {
+    proto = it->second;
+  } else if (!proto_name.empty() &&
+             proto_name.find_first_not_of("0123456789") ==
+                 std::string::npos &&
+             proto_name.size() <= 3 && std::stoi(proto_name) <= 255) {
+    proto = static_cast<uint8_t>(std::stoi(proto_name));
+  } else {
+    return json{{"error",
+                 std::format("'{}' is not a protocol: tcp, udp, "
+                             "icmp, icmp6 or a number",
+                             proto_name)}}
+        .dump();
+  }
+  auto gone = e.conntrack.DeleteFlow(
+      proto, j.value("src", std::string{}),
+      j.value("src_port", static_cast<uint16_t>(0)),
+      j.value("dst", std::string{}),
+      j.value("dst_port", static_cast<uint16_t>(0)));
+  if (!gone) return json{{"error", gone.error()}}.dump();
+  if (*gone > 0) {
+    spdlog::info("conntrack: {} {}:{} -> {}:{} forgotten at an "
+                 "operator's request",
+                 proto_name, j.value("src", std::string{}),
+                 j.value("src_port", 0),
+                 j.value("dst", std::string{}),
+                 j.value("dst_port", 0));
+  }
+  return json{{"ok", true}, {"deleted", *gone}}.dump();
+}
+
+// `kSetConntrack`: one idle timeout, the old one for all of them, or
+// the sweep's interval; applied, and written to fd.yaml.
+auto SetConntrack(Engine& e, const std::string& arg) -> std::string {
+  const auto colon = arg.find(':');
+  if (colon == std::string::npos) {
+    return std::string(
+        R"({"error":"expected <kind>:<s> or gc_interval:<s>"})");
+  }
+  const std::string key = arg.substr(0, colon);
+  const std::string raw = arg.substr(colon + 1);
+  // `timeout` is the one timeout there was before 0.18: every
+  // kind of flow but a closed one, as it meant then.
+  const auto kind = ConnKindNamed(key);
+  const bool every = key == "timeout";
+  if (!kind && !every && key != "gc_interval") {
+    return json{{"error",
+                 std::format(
+                     "'{}' is not a kind of flow (tcp_established, "
+                     "tcp_opening, tcp_closing, tcp_closed, udp, "
+                     "udp_stream, icmp, other), timeout (all of "
+                     "them but tcp_closed) or gc_interval",
+                     key)}}
+        .dump();
+  }
+  long v = 0;
+  try {
+    v = std::stol(raw);
+  } catch (...) {
+    v = 0;
+  }
+  // A zero timeout expires every flow the moment it is created,
+  // which reads as "the firewall dropped all my replies"; a zero
+  // sweep never reclaims anything. Neither is a setting, so
+  // neither is reachable. The upper bound is thirty days for a
+  // timeout and a day for the sweep.
+  const long most = key == "gc_interval" ? 86400 : kConnTimeoutMaxS;
+  if (v < 1 || v > most) {
+    return std::format(
+        R"({{"error":"{} must be 1-{} seconds, got '{}'"}})", key,
+        most, raw);
+  }
+  std::vector<std::string> keys;
+  if (kind) {
+    e.conntrack.timeouts.Set(*kind, static_cast<uint32_t>(v));
+    keys.emplace_back(ConnKindName(*kind));
+  } else if (every) {
+    for (const auto k : kConnKinds) {
+      if (k == ConnKind::kTcpClosed) continue;
+      e.conntrack.timeouts.Set(k, static_cast<uint32_t>(v));
+      keys.emplace_back(ConnKindName(k));
+    }
+  } else {
+    e.conntrack.gc_interval_s = static_cast<uint32_t>(v);
+    keys.emplace_back("gc_interval");
+  }
+  spdlog::info("conntrack {} is now {}s", key, v);
+  // Each kind under its own key: the old `timeout:` key is read
+  // (a value other than its shipped 300 s) and never written.
+  std::optional<std::string> err;
+  if (e.config_path.empty()) err = "no config file";
+  for (const auto& k : keys) {
+    if (err) break;
+    err = PersistBlockKey(e.config_path, "conntrack", k,
+                          std::format("{}s", v));
+  }
+  json out = e.conntrack.GetState();
+  out["ok"] = true;
+  out["set"] = key;
+  out["persisted"] = !err.has_value();
+  if (err) {
+    out["note"] = std::format(
+        "applied, but {} — it will revert on restart", *err);
+  }
+  return out.dump();
 }
 
 /// The confirm window's hands on this engine (f/policy_confirm.h).
@@ -386,56 +514,8 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       }
       return out.dump();
     }
-    case Cmd::kSetConntrack: {
-      const std::string arg = req_str.substr(1);
-      const auto colon = arg.find(':');
-      if (colon == std::string::npos) {
-        return std::string(
-            R"({"error":"expected timeout:<s> or gc_interval:<s>"})");
-      }
-      const std::string key = arg.substr(0, colon);
-      const std::string raw = arg.substr(colon + 1);
-      if (key != "timeout" && key != "gc_interval") {
-        return std::format(
-            R"({{"error":"'{}' is not timeout or gc_interval"}})",
-            key);
-      }
-      long v = 0;
-      try {
-        v = std::stol(raw);
-      } catch (...) {
-        v = 0;
-      }
-      // A zero timeout expires every flow the moment it is created,
-      // which reads as "the firewall dropped all my replies"; a zero
-      // sweep never reclaims anything. Neither is a setting, so
-      // neither is reachable. The upper bound is a day.
-      if (v < 1 || v > 86400) {
-        return std::format(
-            R"({{"error":"{} must be 1-86400 seconds, got '{}'"}})",
-            key, raw);
-      }
-      if (key == "timeout") {
-        e.conntrack.timeout_s = static_cast<uint32_t>(v);
-      } else {
-        e.conntrack.gc_interval_s = static_cast<uint32_t>(v);
-      }
-      spdlog::info("conntrack {} is now {}s", key, v);
-      auto err = e.config_path.empty()
-                     ? std::optional<std::string>{"no config file"}
-                     : PersistBlockKey(e.config_path, "conntrack",
-                                       key, std::format("{}s", v));
-      json out{{"ok", true},
-               {"timeout_s", e.conntrack.timeout_s},
-               {"gc_interval_s", e.conntrack.gc_interval_s},
-               {"enabled", e.conntrack.enabled},
-               {"persisted", !err.has_value()}};
-      if (err) {
-        out["note"] = std::format(
-            "applied, but {} — it will revert on restart", *err);
-      }
-      return out.dump();
-    }
+    case Cmd::kSetConntrack:
+      return SetConntrack(e, req_str.substr(1));
     case Cmd::kStop: {
       spdlog::info("Received stop command.");
       e.state.store(EngineState::kStopping,
@@ -662,9 +742,18 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       AddMasqSources(e.zone_bundle, &j);
       return j.dump();
     }
+    case Cmd::kConntrackDelete:
+      return ConntrackDelete(e, req_str.substr(1));
     case Cmd::kGetConntrack: {
       json arr = json::array();
       int fd = e.conntrack.map_fd;
+      // `last_seen_ns` is the datapath's bpf_ktime_get_ns, which is
+      // this clock.
+      struct timespec mono = {};
+      clock_gettime(CLOCK_MONOTONIC, &mono);
+      const uint64_t mono_ns =
+          static_cast<uint64_t>(mono.tv_sec) * 1'000'000'000ULL +
+          static_cast<uint64_t>(mono.tv_nsec);
       if (fd >= 0) {
         ConnKey key{}, next{};
         ConnValue val{};
@@ -682,6 +771,19 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                 // (ConnStateLabel), never a packet's classification:
                 // every entry listed is one a packet reads established.
                 {"state", ConnStateLabel(val.state)},
+                // What its idle timeout is chosen by, how long it has
+                // been idle, and the timeout the sweep applies to it
+                // now (its kind's, shortened while the table is under
+                // pressure).
+                {"kind", ConnKindName(ConnKindOf(next.proto, val.state))},
+                {"idle_s", mono_ns > val.last_seen_ns
+                               ? (mono_ns - val.last_seen_ns) /
+                                     1'000'000'000ULL
+                               : 0},
+                {"timeout_s",
+                 static_cast<uint64_t>(
+                     e.conntrack.TimeoutFor(next.proto, val.state)) *
+                     e.conntrack.last_scale / 1000},
                 {"delivered", (val.state & kConnUndelivered) == 0},
                 {"packets", val.packets},
                 {"last_seen_ns", val.last_seen_ns},
@@ -1377,7 +1479,7 @@ auto EngineInit(Engine& e,
                                   : ReadTablePinOwners(e.table_pins_path);
     auto pins = ReconcilePinnedMaps(
         current_dir, e.pin_path, PinPolicy::kColdBoot,
-        e.conntrack.timeout_s,
+        e.conntrack.timeouts.Longest(),
         e.table_pins_path.empty() ? nullptr : &table_owners);
     for (const auto& name : pins.discarded) {
       spdlog::info("Cold-boot: discarded stale pin '{}' "
@@ -1399,7 +1501,7 @@ auto EngineInit(Engine& e,
       spdlog::info(
           "Cold-boot: swept {} conntrack entries older than {}s from "
           "the adopted table.",
-          pins.conntrack_swept, e.conntrack.timeout_s);
+          pins.conntrack_swept, e.conntrack.timeouts.Longest());
     }
     auto zb = LoadZoneBundle(current_dir, e.pin_path);
     if (!zb) {
@@ -1441,6 +1543,16 @@ auto EngineInit(Engine& e,
     e.zone_bundle = *zb;
     e.conntrack.map_fd = e.zone_bundle.conntrack_fd;
     e.conntrack.map6_fd = e.zone_bundle.conntrack6_fd;
+    e.conntrack.marks = e.zone_bundle.ct_marks;
+    if (!e.conntrack.marks && e.conntrack.map_fd >= 0) {
+      spdlog::warn(
+          "conntrack: this bundle was compiled before 0.18 and does not "
+          "tell an established TCP flow from a SYN nobody answered, so "
+          "an idle TCP flow keeps the old {}s timeout whatever "
+          "tcp_established says. `einheit-f reload firewall` recompiles "
+          "the policy.",
+          kConnLegacyTcpS);
+    }
     // Garbage collection is gated on `enabled`, which was only ever
     // set by ApplyConfig — the single-program rule path. A bundle
     // deployment (i.e. every v0.4 deployment) therefore never
@@ -1459,8 +1571,15 @@ auto EngineInit(Engine& e,
         e.zone_bundle.conntrack6_fd >= 0) {
       e.conntrack.enabled = true;
       spdlog::info(
-          "Conntrack GC enabled (timeout {}s, sweep every {}s).",
-          e.conntrack.timeout_s, e.conntrack.gc_interval_s);
+          "Conntrack GC enabled (idle timeouts: tcp established {}s, "
+          "opening {}s, closing {}s, closed {}s; udp {}s, stream {}s; "
+          "icmp {}s; other {}s; sweep every {}s).",
+          e.conntrack.timeouts.tcp_established,
+          e.conntrack.timeouts.tcp_opening,
+          e.conntrack.timeouts.tcp_closing,
+          e.conntrack.timeouts.tcp_closed, e.conntrack.timeouts.udp,
+          e.conntrack.timeouts.udp_stream, e.conntrack.timeouts.icmp,
+          e.conntrack.timeouts.other, e.conntrack.gc_interval_s);
     }
     AttachNatMgr(e);
     AttachRouteMgr(e);

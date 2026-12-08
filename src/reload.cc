@@ -322,7 +322,8 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     }
     auto pins = ReconcilePinnedMaps(dir.string(), e.pin_path,
                                     PinPolicy::kReload,
-                                    e.conntrack.timeout_s, &table_owners);
+                                    e.conntrack.timeouts.Longest(),
+                                    &table_owners);
     spdlog::info("reload: pins adopted={} discarded={}",
                  pins.adopted.size(), pins.discarded.size());
     const ZoneBundleHandles* old =
@@ -383,6 +384,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     e.zone_bundle = *loaded;
     // An IPv6 map comes and goes with the policy's IPv6 surface.
     e.conntrack.map6_fd = e.zone_bundle.conntrack6_fd;
+    e.conntrack.marks = e.zone_bundle.ct_marks;
     if (e.zone_bundle.conntrack_fd >= 0 ||
         e.zone_bundle.conntrack6_fd >= 0) {
       e.conntrack.map_fd = e.zone_bundle.conntrack_fd;

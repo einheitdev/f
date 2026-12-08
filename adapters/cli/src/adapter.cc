@@ -173,11 +173,15 @@ auto SemanticForState(const std::string& state)
 auto SemanticForAction(const std::string& action)
     -> Semantic {
   if (action == "allow") return Semantic::Good;
-  if (action == "drop") return Semantic::Bad;
+  if (action == "drop" || action == "reject") return Semantic::Bad;
   return Semantic::Warn;
 }
 
 // -- Renderers -------------------------------------------------------
+
+/// Seconds in the largest unit that says them exactly. Defined beside
+/// the conntrack renderers.
+auto IdleSpan(std::int64_t seconds) -> std::string;
 
 auto RenderShowStatus(const Response& resp,
                       Renderer& renderer) -> void {
@@ -286,9 +290,16 @@ auto RenderShowStatus(const Response& resp,
   if (j.contains("conntrack")) {
     auto& ct = j["conntrack"];
     if (ct.value("enabled", false) && ct.contains("entries")) {
-      row("conntrack", std::format("{} flows (timeout {}s)",
-                                   jstr(ct["entries"]),
-                                   jstr(ct["timeout_s"])));
+      // An fd that names its kinds says the open TCP session's
+      // timeout; an older one has the one timeout there was.
+      row("conntrack",
+          ct.contains("timeouts")
+              ? std::format("{} flows (an idle TCP session is kept {}; "
+                            "`show conntrack settings`)",
+                            jstr(ct["entries"]),
+                            IdleSpan(ct.value("timeout_s", 0)))
+              : std::format("{} flows (timeout {}s)", jstr(ct["entries"]),
+                            jstr(ct["timeout_s"])));
     }
   }
   // NAT was the one table with no collector behind it AND no line
@@ -988,6 +999,112 @@ auto RenderShowNat(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
+/// Seconds as the largest unit that says them exactly: `86400s` is
+/// `1d`, `90s` stays `90s`.
+auto IdleSpan(std::int64_t seconds) -> std::string {
+  if (seconds != 0 && seconds % 86400 == 0) {
+    return std::format("{}d", seconds / 86400);
+  }
+  if (seconds != 0 && seconds % 3600 == 0) {
+    return std::format("{}h", seconds / 3600);
+  }
+  if (seconds >= 120 && seconds % 60 == 0) {
+    return std::format("{}m", seconds / 60);
+  }
+  return std::format("{}s", seconds);
+}
+
+/// `show conntrack settings`.
+auto RenderConntrackSettings(const Response& resp, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  static const std::vector<std::pair<const char*, const char*>> kKinds = {
+      {"tcp_established", "TCP past its handshake, neither end closed"},
+      {"tcp_opening", "TCP, a SYN not yet followed up by its sender"},
+      {"tcp_closing", "TCP, one end sent a FIN"},
+      {"tcp_closed", "TCP, a FIN from each end or a RST"},
+      {"udp", "UDP seen one way"},
+      {"udp_stream", "UDP seen both ways, or translated"},
+      {"icmp", "ICMP and ICMPv6"},
+      {"other", "every other protocol"},
+  };
+  const auto timeouts = j.value("timeouts", json::object());
+  const bool marks = j.value("marks", true);
+  const auto scale = j.value("pressure_scale", 1000);
+  Table t;
+  AddColumn(t, "KIND", Align::Left, Priority::High);
+  AddColumn(t, "IDLE TIMEOUT", Align::Right, Priority::High);
+  AddColumn(t, "NOW", Align::Right, Priority::Medium);
+  AddColumn(t, "A FLOW THAT IS", Align::Left, Priority::Medium);
+  for (const auto& [kind, what] : kKinds) {
+    std::string name = kind;
+    std::replace(name.begin(), name.end(), '_', '-');
+    std::int64_t set = timeouts.value(kind, 0);
+    std::int64_t now = set;
+    // What fd applies to a bundle whose datapath cannot tell an
+    // established flow from a SYN: fd's own number, in `timeout_s`.
+    if (!marks && std::string(kind) == "tcp_established") {
+      now = std::min<std::int64_t>(now, j.value("timeout_s", now));
+    }
+    now = now * scale / 1000;
+    AddRow(t, {Cell{name, Semantic::Emphasis}, Cell{IdleSpan(set)},
+               Cell{IdleSpan(now), now == set ? Semantic::Dim
+                                              : Semantic::Warn},
+               Cell{what, Semantic::Dim}});
+  }
+  RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  const auto entries = j.value("entries", 0);
+  const auto capacity = j.value("capacity", 0);
+  out << std::format("swept every {}s; {} of {} IPv4 flows tracked",
+                     j.value("gc_interval_s", 0), entries, capacity);
+  if (j.value("capacity6", 0) != 0) {
+    out << std::format(", {} of {} IPv6", j.value("entries6", 0),
+                       j.value("capacity6", 0));
+  }
+  out << "\n";
+  if (!j.value("enabled", false)) {
+    out << "the loaded policy tracks no connections, so nothing uses "
+           "these yet\n";
+  }
+  if (scale < 1000) {
+    out << std::format(
+        "the table is more than 60% full: the sweep applies {}% of "
+        "every timeout (NOW) until it is not\n",
+        scale / 10);
+  }
+  if (!marks) {
+    out << "the loaded policy was compiled before 0.18 and does not "
+           "tell an established TCP flow from a SYN nobody answered, "
+           "so tcp-established is held to the old timeout: `reload "
+           "firewall` recompiles it\n";
+  }
+}
+
+/// `clear conntrack`.
+auto RenderConntrackClear(const Response& resp, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto& out = renderer.Out();
+  const auto n = j.value("deleted", 0);
+  if (j.value("all", false)) {
+    out << std::format(
+        "{} tracked flow(s) forgotten. Every open connection is now "
+        "one nobody tracked\n",
+        n);
+    return;
+  }
+  const auto asked = j.value("asked", json::object());
+  out << std::format("forgot {} {}:{} {}:{}\n",
+                     asked.value("proto", std::string{}),
+                     asked.value("src", std::string{}),
+                     asked.value("src_port", 0),
+                     asked.value("dst", std::string{}),
+                     asked.value("dst_port", 0));
+}
+
 auto RenderShowConntrack(const Response& resp,
                          Renderer& renderer) -> void {
   auto j = ParseData(resp);
@@ -1004,7 +1121,10 @@ auto RenderShowConntrack(const Response& resp,
   AddColumn(t, "SOURCE", Align::Left, Priority::High);
   AddColumn(t, "DESTINATION", Align::Left, Priority::High);
   AddColumn(t, "STATE", Align::Left, Priority::High);
-  AddColumn(t, "PACKETS", Align::Right, Priority::Medium);
+  AddColumn(t, "KIND", Align::Left, Priority::Medium);
+  AddColumn(t, "IDLE", Align::Right, Priority::Medium);
+  AddColumn(t, "TIMEOUT", Align::Right, Priority::Medium);
+  AddColumn(t, "PACKETS", Align::Right, Priority::Low);
   for (const auto& c : j) {
     // fd's ConnStateLabel: a connection still carrying traffic one way
     // or both, or one that has ended (`closed`, `reset`).
@@ -1016,11 +1136,20 @@ auto RenderShowConntrack(const Response& resp,
         c.value("src", "0.0.0.0"), c.value("src_port", 0));
     auto dst = std::format("{}:{}",
         c.value("dst", "0.0.0.0"), c.value("dst_port", 0));
+    auto kind = c.value("kind", std::string{});
+    std::replace(kind.begin(), kind.end(), '_', '-');
     AddRow(t, {
         Cell{c.value("proto", "any"), Semantic::Info},
         Cell{src},
         Cell{dst},
         Cell{state, sem},
+        // From an fd older than the kinds: no such fields.
+        Cell{kind.empty() ? "-" : kind, Semantic::Dim},
+        Cell{c.contains("idle_s") ? IdleSpan(c.value("idle_s", 0))
+                                  : std::string("-")},
+        Cell{c.contains("timeout_s")
+                 ? IdleSpan(c.value("timeout_s", 0))
+                 : std::string("-")},
         Cell{std::to_string(c.value("packets", 0))},
     });
   }
@@ -2210,11 +2339,28 @@ auto RenderDaemonSetting(const Response& response, Renderer& renderer)
   if (!j.is_object()) return;
   if (RenderDiagnostics(j, renderer)) return;
 
-  if (j.contains("timeout_s") && j.contains("gc_interval_s")) {
-    out << std::format(
-        "conntrack: idle flows expire after {}s, swept every {}s\n",
-        j["timeout_s"].get<int64_t>(),
-        j["gc_interval_s"].get<int64_t>());
+  if (j.contains("timeouts") && j.contains("gc_interval_s")) {
+    const auto set = j.value("set", std::string{});
+    const auto& by_kind = j["timeouts"];
+    if (set == "gc_interval") {
+      out << std::format("conntrack: idle flows are swept every {}s\n",
+                         j["gc_interval_s"].get<int64_t>());
+    } else if (set == "timeout") {
+      out << std::format(
+          "conntrack: every kind of flow but a closed TCP one now "
+          "expires after {}s idle\n",
+          by_kind.value("tcp_established", 0));
+    } else {
+      std::string kind = set;
+      std::replace(kind.begin(), kind.end(), '_', '-');
+      out << std::format("conntrack: an idle {} flow expires after "
+                         "{}s\n",
+                         kind, by_kind.value(set, 0));
+    }
+    if (!j.value("persisted", true)) {
+      out << "  " << j.value("note", std::string{}) << "\n";
+    }
+    out << "  `show conntrack settings` lists every timeout\n";
     // Saying so matters: on a policy that never reads
     // conntrack(pkt).state there is no table, and a timeout set on
     // one that does not exist looks exactly like one that works.
@@ -3009,6 +3155,7 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
   AddColumn(it, "INTERFACE", Align::Left, Priority::High);
   AddColumn(it, "PINNED TO", Align::Left, Priority::High);
   AddColumn(it, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(it, "GATEWAY", Align::Left, Priority::Medium);
   AddColumn(it, "ZONE", Align::Left, Priority::High);
   AddColumn(it, "PRESENT", Align::Left, Priority::Medium);
   for (const auto& i : j.value("interfaces", json::array())) {
@@ -3031,6 +3178,7 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
     // to compare names, and so read `no` for a port that was present,
     // powered and correctly identified one column to the left — wrong
     // at exactly the moment it matters, before the rename.
+    const auto gateway = i.value("gateway", std::string{});
     auto presence = i.value("presence", "?");
     auto current = i.value("current_name", "");
     auto shown = presence == "pending rename" && !current.empty()
@@ -3049,6 +3197,11 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
                                         : Semantic::Dim},
         Cell{addr, mode == "dhcp" ? Semantic::Warn
                                   : Semantic::Default},
+        // A DHCP port's router is the lease's and is not in the
+        // document, so the column says where it comes from.
+        gateway.empty()
+            ? Cell{mode == "dhcp" ? "(lease)" : "-", Semantic::Dim}
+            : Cell{gateway},
         Cell{i.value("zone", "").empty() ? "(none)"
                                          : i.value("zone", "")},
         Cell{shown, sem},
@@ -4239,9 +4392,9 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
                             j.value("zone", std::string())));
   row("verdict",
       std::format("{} ({})", action, j.value("datapath", action)),
-      action == "allow"  ? Semantic::Good
-      : action == "drop" ? Semantic::Bad
-                         : Semantic::Info);
+      action == "allow" ? Semantic::Good
+      : action == "drop" || action == "reject" ? Semantic::Bad
+                                               : Semantic::Info);
   const auto by = j.value("decided_by", std::string());
   const int line = j.value("line", 0);
   if (by == "rule" || by == "default") {
@@ -4263,6 +4416,12 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
   auto say = [&](const std::string& text) {
     for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
   };
+  if (action == "reject") {
+    say("reject drops the packet and answers it out of the port it came "
+        "in by: a TCP reset to a TCP segment, an ICMP unreachable to "
+        "anything else, and nothing once the second's budget of answers "
+        "is spent. `show drops` and the counters list it as a drop.");
+  }
   // What the answer is an answer about, said every time: an
   // explanation trusted further than it reaches is worse than none.
   say("This is the first packet of a new connection. A packet of an "
@@ -4475,7 +4634,12 @@ class FwAdapter final : public cli::ProductAdapter {
         Show("nat", "show_nat",
              "Active NAT translations and masquerade source"),
         Show("conntrack", "show_conntrack",
-             "Connection-tracking table entries"),
+             "The tracked flows: each one's state, the kind its idle "
+             "timeout is chosen by, how long it has been idle and the "
+             "timeout that applies to it now. `show conntrack "
+             "settings` lists the timeouts"),
+        MakeShowConntrackSettings(),
+        MakeClearConntrack(),
         MakeShowCounters(),
         MakeShowLeases(),
         MakeShowDevice(),
@@ -4617,6 +4781,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetMtu(),
         MakeSetLink(),
         MakeNoAddress(),
+        MakeSetGateway(),
+        MakeNoGateway(),
         MakeReload(),
         MakeConfirmFirewall(),
     });
@@ -4681,6 +4847,10 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowVerdict(response, renderer);
     } else if (wc == "show_nat") {
       RenderShowNat(response, renderer);
+    } else if (wc == "show_conntrack_settings") {
+      RenderConntrackSettings(response, renderer);
+    } else if (wc == "conntrack_clear") {
+      RenderConntrackClear(response, renderer);
     } else if (wc == "show_conntrack") {
       RenderShowConntrack(response, renderer);
     } else if (wc == "show_counters") {
@@ -4741,6 +4911,8 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "iface_set_mtu" ||
                wc == "iface_set_state" ||
                wc == "iface_del_address" ||
+               wc == "iface_set_gateway" ||
+               wc == "iface_del_gateway" ||
                wc == "zone_set" || wc == "zone_delete" ||
                wc == "iface_set_zone" ||
                wc == "iface_del_zone" ||
@@ -5660,7 +5832,9 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "set_rule";
     c.help = "Add a rule to a zone's block, or replace one. What the "
              "console's rule form can say, this can: `allow`, `drop` "
-             "or `count <name>`; a protocol; one port or several "
+             "or `count <name>`; and `reject`, a drop that answers the "
+             "sender (a TCP reset, or an ICMP unreachable), which the "
+             "form does not offer yet; a protocol; one port or several "
              "(`80 443` or `80,443`); a source and a destination, each "
              "an address, a CIDR or `table <name>`; `limit <n>` "
              "(packets a second for each source address).\n\n"
@@ -5677,7 +5851,8 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
-        {.name = "action", .help = "allow, drop, or count <name>",
+        {.name = "action",
+         .help = "allow, drop, reject, or count <name>",
          .required = true},
         {.name = "match",
          .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "
@@ -6515,21 +6690,71 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set conntrack";
     c.wire_command = "conntrack_set";
-    c.help = "How long an idle flow stays tracked, and how often the "
-             "daemon sweeps expired ones. Lower the timeout when the "
-             "table is at its cap — that is the state where replies "
-             "to flows this box originated start reading NEW and "
-             "getting dropped, and it is what the `egress:` error "
-             "tells you to do.";
+    c.help = "How long an idle flow of one kind stays tracked, or how "
+             "often the daemon sweeps expired ones (`gc-interval`). "
+             "At once, and written to fd.yaml.\n\n"
+             "The kinds: `tcp-established` (past its handshake, a day "
+             "by default, so a quiet SSH or database session stays "
+             "open), `tcp-opening` (a SYN nobody answered yet), "
+             "`tcp-closing` (one end sent a FIN), `tcp-closed` (both "
+             "did, or a RST), `udp` (seen one way), `udp-stream` "
+             "(seen both ways), `icmp`, `other`. `timeout` sets all "
+             "of them but `tcp-closed`, as the one timeout there was "
+             "before 0.18 did.\n\n"
+             "`show conntrack settings` lists them and how full the "
+             "table is. Above 60% full the sweep shortens every "
+             "timeout until it is not.";
     c.role = RoleGate::AdminOnly;
     c.args = {
         {.name = "field",
-         .help = "timeout or gc-interval",
+         .help = "tcp-established, tcp-opening, tcp-closing, "
+                 "tcp-closed, udp, udp-stream, icmp, other, timeout "
+                 "or gc-interval",
          .required = true},
         {.name = "seconds",
-         .help = "1 to 86400",
+         .help = "1 to 2592000 (thirty days); 1 to 86400 for "
+                 "gc-interval",
          .required = true},
     };
+    return c;
+  }
+
+  static auto MakeShowConntrackSettings() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show conntrack settings";
+    c.wire_command = "show_conntrack_settings";
+    c.help = "The idle timeout of each kind of flow as the daemon "
+             "applies it now, how often it sweeps, and how full the "
+             "table is. `set conntrack <kind> <seconds>` changes one.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeClearConntrack() -> CommandSpec {
+    CommandSpec c;
+    c.path = "clear conntrack";
+    c.wire_command = "conntrack_clear";
+    c.help = "Forget tracked flows now, without waiting for them to "
+             "go idle.\n\n"
+             "`clear conntrack flow tcp 10.9.0.2:40000 "
+             "203.0.113.10:22` forgets one, named as `show conntrack` "
+             "lists it, in either direction. Its next packet is "
+             "judged as one of a flow nobody tracked: a TCP segment "
+             "without SYN reads `invalid`, which a stateful policy "
+             "drops, so the connection is cut.\n\n"
+             "`clear conntrack all` forgets every flow, yours to this "
+             "box included: every open connection through a stateful "
+             "policy stalls until its ends give up or start again. A "
+             "translated flow's NAT mapping goes with it within a "
+             "sweep or two.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "what",
+         .help = "`all`, or `flow <proto> <address[:port]> "
+                 "<address[:port]>`",
+         .required = true},
+    };
+    c.variadic = true;
     return c;
   }
 
@@ -6791,6 +7016,49 @@ class FwAdapter final : public cli::ProductAdapter {
                  "optional when the interface has only one",
          .required = false},
     };
+    return c;
+  }
+
+  static auto MakeSetGateway() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set gateway";
+    c.wire_command = "iface_set_gateway";
+    c.help = "Set the default gateway of a statically addressed "
+             "interface: the router everything without a route of "
+             "its own is sent to. It is the interface's `gateway:` in "
+             "the system configuration.\n\n"
+             "The gateway has to be a neighbour: an IPv4 address in "
+             "the interface's own subnet, and not the interface "
+             "itself. A DHCP interface is refused, because its lease "
+             "names the router. A box has one default route, so a "
+             "second gateway or one beside `set route 0.0.0.0/0` is "
+             "refused, naming the first.\n\n"
+             "IPv6: `set route ::/0 via <address> interface <name>`. "
+             "`show routes` lists both.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "interface",
+         .help = "the interface the gateway is reached on, e.g. wan0",
+         .required = true},
+        {.name = "address",
+         .help = "the gateway, an IPv4 address in the interface's "
+                 "subnet",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeNoGateway() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no gateway";
+    c.wire_command = "iface_del_gateway";
+    c.help = "Remove an interface's default gateway. The box then "
+             "reaches only the networks its interfaces and `show "
+             "routes` name.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "interface",
+               .help = "the interface whose gateway to remove",
+               .required = true}};
     return c;
   }
 

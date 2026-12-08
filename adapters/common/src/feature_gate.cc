@@ -40,6 +40,8 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       // interfaces: f addresses ports.
       {"iface_set_address", All({Feature::kInterfaces})},
       {"iface_del_address", All({Feature::kInterfaces})},
+      {"iface_set_gateway", All({Feature::kInterfaces})},
+      {"iface_del_gateway", All({Feature::kInterfaces})},
       {"iface_set_mtu", All({Feature::kInterfaces})},
       {"iface_set_state", All({Feature::kInterfaces})},
       {"route_set", All({Feature::kInterfaces})},

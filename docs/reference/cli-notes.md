@@ -123,6 +123,29 @@ The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the 
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
+### Tracked flows and their idle timeouts
+
+A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps one entry per flow, and `fd` removes an entry that has been idle for longer than the timeout of its kind. `show conntrack settings` lists the kinds with what is set and what applies now; `show conntrack` lists the flows, each with its kind, how long it has been idle and its timeout.
+
+| Kind | A flow that is | Default |
+|---|---|---|
+| `tcp-established` | TCP past its handshake, neither end closed | 1 day |
+| `tcp-opening` | TCP, a SYN its sender has not followed up | 60 s |
+| `tcp-closing` | TCP, one end sent a FIN | 5 min |
+| `tcp-closed` | TCP, a FIN from each end or a RST | 10 s |
+| `udp` | UDP seen one way | 60 s |
+| `udp-stream` | UDP seen both ways, and every translated UDP flow | 5 min |
+| `icmp` | ICMP and ICMPv6 | 30 s |
+| `other` | every other protocol | 10 min |
+
+`set conntrack <kind> <seconds>` changes one, at once, and writes it to `fd.yaml` (`conntrack.<kind>`, with `_` for `-`). `set conntrack timeout <seconds>` sets every kind but `tcp-closed`: through 0.17 that was the one timeout there was, 300 s, and it ended every SSH and database session through the box that was quiet for five minutes. An `fd.yaml` that still says `timeout: 300s` gets the defaults above; a `timeout:` somebody changed still applies to every kind without a key of its own.
+
+**A day and not longer**, because the table is a fixed 65,536 flows of each address family. When it is full a new flow is not tracked and the answers to it are dropped by any rule that asks for `established`: connections that were open go on, new ones hang, and `show status` reads `65536 flows`. So the sweep gives ground before that: above 60% full it applies a falling share of every timeout, a third of it when the table is full (`show conntrack settings` shows the share under NOW, and `fd` logs when it starts and stops). What a full table then holds is what was most recently used.
+
+**What the kinds cannot tell.** A translated UDP flow counts as a stream from its first packet, and so does a UDP flow this box itself starts: both are recorded where no answer is seen. The datapath checks no TCP sequence numbers, so `tcp-opening` ends when the side that sent the SYN sends anything without one. A policy compiled before 0.18 does not mark `tcp-opening` at all, and until it is recompiled (`reload firewall`) `fd` holds `tcp-established` to the old 300 s, and both `show` commands say so.
+
+`clear conntrack flow <proto> <address[:port]> <address[:port]>` forgets one flow, named as `show conntrack` lists it and in either direction; `clear conntrack all` forgets every flow. The next packet of a forgotten TCP connection reads `invalid`, so under a stateful policy the connection is cut, yours to the box included. A translated flow's NAT mapping is freed by the next sweeps, as for any flow that ended.
+
 ### The policy candidate
 
 `configure` opens a candidate over the `.fw` files: it snapshots them, and holds your edits until the commit. `check` compiles the candidate and `test` runs the box's tests on it. `commit confirmed [minutes]` does both, asks `fd` to load it, and opens a confirm window `fd` holds, with the snapshots as the way back; `commit` does the same with no window. `rollback candidate` puts the snapshots back.
@@ -155,8 +178,8 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
-- **`gateway:` has no verb.** A default route on a static interface is editor-only (`set route` adds a route by destination).
-- **`set rule` says what the console's rule form says, and no more.** Every term is `and`-ed together: an action or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
+- **An IPv6 default gateway is a route, not `set gateway`.** `set gateway <interface> <address>` writes a static interface's IPv4 default route (`gateway:`), and refuses an address that is not a neighbour on the interface's own subnet. A static IPv6 address exists only on a zone this box advertises on (`ipv6: ra`), which is never an uplink, so there is no `gateway6:`; `set route ::/0 via <address> interface <name>` is the IPv6 default route.
+- **`set rule` says what the console's rule form says, and `reject`.** Every term is `and`-ed together: an action (`allow`, `drop`, or `reject`, which the form does not offer yet) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
 - **The UI has no view for `show device`, `show ipv6`, `show time`, `show storage`.** Those exist only on the CLI. The leases have one now (Network › DHCP: who holds an address, with the servers and reservations beside it), without the arrival history `show leases` keeps. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.

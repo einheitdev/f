@@ -3,8 +3,9 @@
 
 The dev container has no systemd, so nothing reads the networkd units
 f-confd writes. This reads them and makes the container's own network
-namespace match: the addresses of every port f owns, and the VLAN
-sub-interfaces it declares. It is what lets a confirmed apply, and its
+namespace match: the addresses of every port f owns, the VLAN
+sub-interfaces it declares, and the routes (a port's `Gateway=` and
+its `[Route]` sections). It is what lets a confirmed apply, and its
 revert, be seen on a real link in the dev box.
 
 It touches only devices that have a `10-f-<name>.network` unit, in the
@@ -23,6 +24,10 @@ import sys
 UNITS = pathlib.Path("/etc/systemd/network")
 # VLAN devices this made, so that a revert can take them away again.
 MADE = pathlib.Path("/run/f-devbox-vlans")
+# Routes this added, one `ip route` argument list a line, for the same
+# reason: a route nobody here added (docker's own default) is not this
+# shim's to remove.
+ROUTES = pathlib.Path("/run/f-devbox-routes")
 
 
 def ip(*argv, check=False):
@@ -35,7 +40,11 @@ def ip(*argv, check=False):
 
 
 def read_unit(path):
-  """A unit file as {section: [(key, value), ...]}."""
+  """A unit file as {section: [(key, value), ...]}.
+
+  A section that is there more than once (`[Route]`) is one list: its
+  sections are told apart by their first key, as `routes_of` does.
+  """
   out, section = {}, ""
   for raw in path.read_text().splitlines():
     line = raw.strip()
@@ -53,6 +62,46 @@ def read_unit(path):
 def values(unit, section, key):
   """Every value of `key` in `section`."""
   return [v for k, v in unit.get(section, []) if k == key]
+
+
+def routes_of(name, unit):
+  """The routes a port's unit asks for, as `ip route` arguments."""
+  out = []
+  for gateway in values(unit, "Network", "Gateway"):
+    out.append(f"default via {gateway} dev {name}")
+  route = {}
+  for key, value in unit.get("Route", []) + [("Destination", None)]:
+    if key == "Destination":
+      if route.get("Destination") and route.get("Gateway"):
+        text = (f"{route['Destination']} via {route['Gateway']} "
+                f"dev {name}")
+        if route.get("Metric"):
+          text += f" metric {route['Metric']}"
+        out.append(text)
+      route = {}
+    route[key] = value
+  return out
+
+
+def reconcile_routes(networks):
+  """Add the routes the units ask for; remove those this added that
+  they no longer do."""
+  want = []
+  for name, unit in networks.items():
+    if exists(name):
+      want += routes_of(name, unit)
+  had = ROUTES.read_text().splitlines() if ROUTES.exists() else []
+  for route in had:
+    if route not in want:
+      ip("route", "del", *route.split())
+  kept = []
+  for route in want:
+    if ip("route", "replace", *route.split())[0] == 0:
+      kept.append(route)
+    else:
+      print(f"route {route}: the kernel refused it")
+  ROUTES.write_text("".join(r + "\n" for r in kept))
+  return len(kept)
 
 
 def exists(name):
@@ -126,7 +175,11 @@ def reload():
       if addr not in have:
         ip("addr", "add", addr, "dev", name)
     ip("link", "set", "dev", name, "up")
-  print(f"dev box: {len(networks)} port(s), {len(vlans)} VLAN(s) reconciled")
+  # After the addresses: a next hop is refused on a port that has no
+  # address in its subnet yet.
+  routes = reconcile_routes(networks)
+  print(f"dev box: {len(networks)} port(s), {len(vlans)} VLAN(s), "
+        f"{routes} route(s) reconciled")
 
 
 def main():

@@ -16,7 +16,7 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40008, dst_port: 53, state: [tracked] }
+        - { proto: udp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 40008, dst_port: 53, state: [tracked, unreplied] }
   - name: "its reply leaves it as it was"
     builder: udp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=53, dst_port=40008)
     expected:

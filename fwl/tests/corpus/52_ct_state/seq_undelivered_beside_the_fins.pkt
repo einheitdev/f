@@ -26,7 +26,7 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, undelivered] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40000, dst_port: 80, state: [tracked, undelivered, opening] }
   - name: "a FIN leaves the client: fin_forward beside undelivered"
     builder: tcp(src_ip="10.244.0.10", dst_ip="10.244.0.20", src_port=40000, dst_port=80, fin=true, ack=true)
     expected:

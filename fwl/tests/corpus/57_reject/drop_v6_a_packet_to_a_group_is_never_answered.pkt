@@ -1,0 +1,14 @@
+name: "IPv6: a rejected packet to a multicast address is dropped"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == udp
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == icmp6
+  reject if pkt.src_ip6 in ::/0
+  default allow
+
+test_packet:
+  builder: udp6(src_ip="2001:db8:1::7", dst_ip="ff02::fb", src_port=5353, dst_port=5353)
+
+expected:
+  bpf_action: drop

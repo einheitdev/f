@@ -563,8 +563,25 @@ The four states:
   | `0x08` | `undelivered` | a `@tc_ingress` block made the entry, until a `@tc_egress` block delivers the flow |
   | `0x10` | `fin_forward` | a TCP FIN from the side that opened the flow hits the entry's own key |
   | `0x20` | `fin_reverse` | a TCP FIN from the other side hits its reverse key |
+  | `0x40` | `unreplied` | a rule's admission makes a UDP entry; cleared by the first hit on its reverse key |
+  | `0x80` | `opening` | a TCP SYN makes the entry (an admission, or the XDP NAT's anchor); cleared by the first segment without SYN that hits its own key |
 
-  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block). The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. `fd`'s GC gives an entry with both FIN bits or `reset` its `closed_timeout_s` (10 s) and every other entry `timeout_s` (a half-closed connection keeps the idle timeout, since its open half may stay quiet as long as any open connection), and `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
+  A fresh entry reads `0x01` (`0x09` from a `@tc_ingress` block), with `0x80` beside it when a TCP SYN made it and `0x40` when a rule admitted a UDP packet. The marks are made by the probe of a program that reads `conntrack(pkt).state`, on every hit, whatever the verdict; a `@tc_egress` block's miss on an undelivered entry's forward key marks nothing. The XDP NAT (`masquerade`, `snat`, `dnat`) marks its own anchor, which is keyed on the translated tuple and so is hit by no rule's probe on the way out: `opening` from a SYN until the opener's next segment, the opener's FIN, a RST. An entry the tc NAT or the egress tracker makes carries `tracked` alone.
+
+  **Idle timeouts.** `fd`'s GC gives each entry the idle timeout of its kind (`ConnKindOf` in `include/f/conntrack_mgr.h`; the keys of `conntrack:` in `fd.yaml` and the fields of `set conntrack`):
+
+  | Kind | An entry that is | Default |
+  |------|------------------|---------|
+  | `tcp_closed` | TCP with both FIN bits, or `reset` | 10 s |
+  | `tcp_opening` | TCP and `opening` | 60 s |
+  | `tcp_closing` | TCP with one FIN bit | 300 s |
+  | `tcp_established` | any other TCP entry | 86400 s |
+  | `udp` | UDP and `unreplied` | 60 s |
+  | `udp_stream` | any other UDP entry | 300 s |
+  | `icmp` | ICMP or ICMPv6 | 30 s |
+  | `other` | any other protocol | 600 s |
+
+  `opening` ends on the opener's segment and not on the other side's answer, because the opener sends a segment without SYN only once its SYN was answered: a SYN to a port nobody answers, a scan, and a flood from addresses nobody is at all stay `opening`, whatever the destination sends back. The datapath checks no sequence numbers, so a sender that forges both a SYN and a later ACK from one address makes an entry read established; the destination's RST for the forged ACK then marks it `reset`. Both marks are set when the entry is made and cleared later, so an entry without them (one a datapath before 0.18 made, in a pinned map that outlived the upgrade) reads as the longer-lived kind, established or a stream: never reaped sooner than it would have been. A translated UDP flow is a stream from its first packet (its anchor is written where no reply is seen), and so is a UDP flow this box originates. A bundle says that its datapath writes the marks (`"ct_marks": 1` in `manifest.json`); for one that does not, `fd` holds `tcp_established` to 300 s, the one timeout every flow had through 0.17, because that datapath cannot tell an established flow from a SYN nobody answered and every SYN let through would hold a slot for a day. A half-closed connection gets `tcp_closing`, as long as every flow got before, since its open half may stay quiet. Above 60% of the table's capacity the GC applies a falling share of every timeout (a third when the table is full; `ConnPressureScale`), because a table at its cap refuses new flows, and a flow that is not tracked is one whose replies a stateful policy drops. `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart, and beside it its kind, how long it has been idle and the timeout that applies to it now. Corpus `fwl/tests/corpus/56_ct_kinds`; `fwl/tests/unit/test_ct_kinds.py` plants each defect in each oracle. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
 - **IPv6: in a program that parses it.** A program whose block has the
   IPv6 parse path (it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
   address or prefix, an ICMPv6 field or `icmp6`) tracks IPv6 flows
@@ -951,6 +968,44 @@ A destination zone may declare at most 64 interfaces, the devmap's size. Past th
 - `redirect to <unknown_zone>`: destination not a declared zone.
 - `redirect to <zone>` in a file that declares no zones.
 - A zone that declares more than 64 interfaces (the devmap's size).
+
+### Reject action
+
+```
+reject if pkt.proto == tcp and pkt.dst_port == 23
+default reject
+```
+
+`reject` is `drop` that tells the sender. It is a terminal action wherever `drop` is one (a rule, `default`, a statement of a `def` body or of a helper), in an `@xdp` block. The packet is discarded, and the frame it came in is rebuilt as the answer and sent back out of the port it arrived on (`XDP_TX`):
+
+| The rejected packet | The answer |
+|---|---|
+| a TCP segment | a TCP RST (RFC 9293 § 3.10.7.1): to a segment with ACK, a bare RST whose sequence number is the acknowledged one; to one without, RST and ACK, acknowledging what the segment held |
+| a UDP datagram | ICMP destination unreachable, port unreachable (type 3 code 3); for IPv6, ICMPv6 type 1 code 4 |
+| an ICMP or ICMPv6 echo request, and every other protocol | ICMP destination unreachable, communication administratively prohibited (type 3 code 13); for IPv6, ICMPv6 type 1 code 1 |
+
+The answer's source is the address the packet was sent to, its TTL or hop limit is 64, and an ICMP error quotes the rejected packet's IP header and the eight bytes behind it (IPv6: the header and eight bytes). A frame with one 802.1Q tag is answered with its tag. The sender's `connect()` then fails at once with "connection refused" where a `drop` leaves it to time out.
+
+**What is never answered.** A firewall that answers can be made to answer somebody else: a packet with a forged source turns the answer on the forged address. So a `reject` answers a packet from one host to one host and nothing else, and is `drop` for:
+
+- a TCP RST, an ICMP message other than an echo request (an error is never answered with an error; RFC 1122 § 3.2.2), an ICMPv6 message other than an echo request (neighbour discovery and multicast listener reports among them);
+- a frame whose Ethernet destination is a group or the broadcast address; an IPv4 source or destination in `0.0.0.0/8` or from `224.0.0.0` up (multicast, the reserved block, the limited broadcast); an IPv6 multicast source or destination, and the unspecified source;
+- a fragment other than the first, an IPv4 header with options, an IPv6 fragment;
+- a packet too short to quote (an IP datagram of less than 28 bytes, an IPv6 payload of less than 8).
+
+**The budget.** A program answers at most 100 packets a second (`reject_abi.RATE`; the window is the program's own map, `fwl_reject_rl_<zone>`). Past that a `reject` is `drop` until the next second. An answer is 54 or 70 bytes on the wire (74 or 110 for IPv6) whatever the size of the packet it answers, so the most a flood with forged sources can aim at anybody through one zone is 100 such packets a second: 11 kB.
+
+**As a drop.** A reject is recorded and counted as the drop it is, as the packet that arrived: a zone with `drop_events` records it with its rule (`show drops` reads `reject if ...`, or `default reject`), and a zone with `stats = on` counts it under `drop` with the rejected packet's bytes. Neither says whether an answer was sent. Conntrack: a `reject` on a `new` packet creates nothing, as a `drop` does.
+
+**tc blocks refuse it.** `reject` in a `@tc_ingress` or `@tc_egress` block of an `endpoints` zone is a compile error. The answer leaves by the port the packet came in on, which is right for a zone's port and has no counterpart at a pod's veth for a packet on its way to the pod (`@tc_egress`), whose sender may be a pod on this node, another node or the uplink. A Service with no backend is still refused with an ICMP error there (§ Services).
+
+**Where the answer goes.** `XDP_TX` returns the frame to the station it came from, with the Ethernet addresses turned round. That is the sender itself or the router it came through, so no route is looked up and the answer does not depend on this box having a route to the sender. It does not pass this box's own stack, the egress conntrack tracker or any other zone's program.
+
+**A veth port.** Across a veth pair the kernel hands an `XDP_TX` frame to the other end only when that end runs an XDP program of its own; with none, the frame is counted as sent and never arrives, and the sender waits as it would for a `drop`. A physical port has no such rule, and neither has a program attached in generic mode. `fd` logs a warning when it loads a rejecting zone onto a veth (`RejectOnVethNote`). It matters for a box whose zone port is a veth (f in a container, a test rig in namespaces): give the other end any XDP program, one that returns `XDP_PASS` will do.
+
+**Emission.** A rule's `reject` returns `FWL_REJECT`, which is no XDP action; every entry program of an object that has one (each stage of a split pipeline) is wrapped: the body runs, the verdict counter and the drop record see the packet as it arrived, and then `fwl_reject` builds the answer (`fwl/fwl/reject_abi.py`, the one statement of the rules above; `answer` there is the interpreter's model). An object without a `reject` carries none of it.
+
+**`.pkt`.** `expected.bpf_action: reject` is a reject that answered (the BPF oracle's program returned `XDP_TX`); one that did not is `drop`. `expected.output_packet` asserts the answer, with three keys beside the ones it had: `tcp_flags` (`rst` or `rst,ack`), `icmp_type` and `icmp_code`; for IPv6 `icmp6_type`, `icmp6_code` and `inner_src_ip6` / `inner_dst_ip6` as before. Every checksum of an asserted frame is checked. Corpus `fwl/tests/corpus/57_reject`; `fwl/tests/unit/test_reject.py` plants each defect in each oracle and spends the budget with the rate made small.
 
 ### 6.4 `pkt.zone` field
 
@@ -3461,7 +3516,8 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
   IPv6 NAT, and the egress tracker of § 6.9 tracks IPv4 only.
 - **Conntrack on fragments** in an `@xdp` block: no special handling; only the first fragment carries the L4 header that the 5-tuple needs. A tc block reads a later fragment with its first fragment's ports when its rules admitted that one (§ IP fragments, "The rules").
 - **Configurable UDP/TCP conntrack timeouts in the language**: timeouts
-  live in the daemon (`fd.yaml`) and its GC, not the `.fw` surface.
+  live in the daemon (`fd.yaml`, one per kind of flow: § Conntrack,
+  "Idle timeouts") and its GC, not the `.fw` surface.
 - **ICMP-error translation for IPv6 / ICMPv6**: RFC 5508 covers IPv4
   only here, as all of v0.4's NAT and conntrack do.
 - **Rewriting the embedded transport checksum.** An ICMP error carries

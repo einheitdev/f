@@ -21,6 +21,7 @@ from . import analyzer
 from . import ast
 from . import drop_abi
 from . import verdict_abi
+from . import reject_abi
 from . import flow_abi
 from . import log_abi
 from . import splitter
@@ -608,6 +609,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "again, as it starts the zone counters"
     ),
     private_name=r"fwl_verdicts_{zone}",
+  ),
+  _MapKind(
+    r"fwl_reject_rl", MapScope.PRIVATE,
+    "reject: the one-second window of answers (a TCP RST, an ICMP "
+    "unreachable) THIS program has sent, which holds it to "
+    "`reject_abi.RATE` a second. A program's own: the answers leave by "
+    "the port its zone's packets came in by",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a second's budget; the next policy starts its own"
+    ),
+    private_name=r"fwl_reject_rl_{zone}",
   ),
   _MapKind(
     r"fwl_flow_events", MapScope.SHARED,
@@ -1326,6 +1339,10 @@ class MapNames:
     """The per-program verdict counters."""
     return self.qualified(verdict_abi.MAP)
 
+  def reject_rl(self) -> str:
+    """The per-program window of a `reject`'s answers."""
+    return self.qualified("fwl_reject_rl")
+
   def log_sample(self) -> str:
     """The per-zone log-sampling accumulator."""
     return self.qualified("fwl_log_sample")
@@ -1490,6 +1507,12 @@ struct fwl_vlanhdr {
 // -1 never collides with a real XDP_* code (XDP_ABORTED..XDP_REDIRECT
 // are 0..4).
 #define FWL_CONTINUE (-1)
+
+// What a `reject` returns from a rule, a block or a helper: no XDP
+// action either. The object's entry program turns it into the answer
+// (`fwl_reject`, fwl/fwl/reject_abi.py) once the verdict counter and
+// the drop record have seen the packet as it arrived.
+#define FWL_REJECT 100
 
 // bpf_fib_lookup wants an address family and <linux/bpf.h> does not
 // carry one; <sys/socket.h> does not compile under `clang -target bpf`.
@@ -2104,9 +2127,14 @@ def _record_drops(text: str, rule: int | None) -> str:
   `_records_drops`. The Services, masquerade, routing and source-check
   refusals are in helpers, not in a rule's text.
   """
-  ret = DROP_EVENT_RETURN.format(
-    rule="FWL_DROP_DEFAULT" if rule is None else rule)
-  return text.replace("return XDP_DROP;", ret)
+  name = "FWL_DROP_DEFAULT" if rule is None else rule
+  ret = DROP_EVENT_RETURN.format(rule=name)
+  # A `reject` is a drop that answers: recorded as the packet arrived,
+  # and then returned for the entry program to answer.
+  rejected = f"return {reject_abi.RETURN};"
+  recorded = (f"return (fwl_drop_event(ctx, {name}), "
+              f"{reject_abi.RETURN});")
+  return text.replace("return XDP_DROP;", ret).replace(rejected, recorded)
 
 
 # Flow records: the conntrack inserts every admission of a NEW flow
@@ -2168,6 +2196,43 @@ def _count_verdicts(programs: str) -> str:
     programs)
   return bodies + "\n" + "\n".join(
     verdict_abi.wrapper(e) for e in entries)
+
+
+def _unit_rejects(unit) -> bool:
+  """Whether `unit` (a block, or a helper as a unit) has a `reject`:
+  a rule's, its default, or a statement of its function."""
+  def walk(stmts) -> bool:
+    for s in stmts:
+      if isinstance(s, ast.ActionStmt) and s.action == ast.Action.REJECT:
+        return True
+      if isinstance(s, ast.IfStmt):
+        if walk(s.body) or any(walk(b) for _, b in s.elif_branches):
+          return True
+        if s.else_body is not None and walk(s.else_body):
+          return True
+    return False
+
+  if any(r.action == ast.Action.REJECT for r in unit.rules):
+    return True
+  if unit.default is not None and unit.default.action == ast.Action.REJECT:
+    return True
+  return unit.function is not None and walk(unit.function.body)
+
+
+def _answer_rejects(programs: str) -> str:
+  """`programs` (an object's entry program, or the stages of its
+  pipeline) with every program answering what its body rejected: the
+  body becomes an inlined function, and the program runs it and turns
+  `FWL_REJECT` into the answer (`reject_abi.WRAPPER_TEMPLATE`). Applied
+  after `_count_verdicts`, so that the count is of the packet that
+  arrived and not of the answer."""
+  entries = _PROGRAM_HEAD_RE.findall(programs)
+  bodies = _PROGRAM_HEAD_RE.sub(
+    rf"static __always_inline int \1{reject_abi.BODY_SUFFIX}"
+    r"(struct xdp_md *ctx) {",
+    programs)
+  return bodies + "\n" + "\n".join(
+    reject_abi.wrapper(e) for e in entries)
 
 
 def _record_events(text: str, rule: int | None, drops: bool,
@@ -7361,6 +7426,8 @@ _RL_FIELD_TO_AST = {
 _TERMINAL_ACTION_TO_RETURN = {
   ast.Action.ALLOW: "XDP_PASS",
   ast.Action.DROP: "XDP_DROP",
+  # No XDP action: the entry program answers (`_answer_rejects`).
+  ast.Action.REJECT: reject_abi.RETURN,
 }
 
 
@@ -7872,6 +7939,33 @@ static __always_inline int fwl_nat_claim(
   return -1;
 }
 
+// The `state` byte of a NAT anchor, which no rule's conntrack probe
+// may ever see a forward packet of (a zone that only translates and
+// redirects reads no state). A TCP anchor a SYN makes is `opening`
+// (0x80) until the opener sends a segment without SYN, which it does
+// only once the other side has answered; its FIN (0x10) and a RST
+// (0x04) are marked as a probe marks them. Without these an anchor
+// read `established` from its SYN, and a connection closed from both
+// ends read half closed for the whole idle timeout.
+static __always_inline __u8 fwl_ct_anchor_marks(__u8 state, __u8 proto,
+                                                __u8 tcp_fl) {
+  if (proto != IPPROTO_TCP) return state;
+  if (!(tcp_fl & 0x02)) state &= ~0x80;
+  if (tcp_fl & 0x01) state |= 0x10;
+  if (tcp_fl & 0x04) state |= 0x04;
+  return state;
+}
+
+// A new anchor: `opening` when a SYN makes it, and the packet's own
+// FIN or RST marked on it at once. The last matters for a segment of
+// a connection nobody tracks any more (its entry timed out, or was
+// flushed): a stray FIN must not make an entry that reads established
+// and holds its slot, and its NAT mapping, for a day.
+static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
+  __u8 state = 1 | ((proto == IPPROTO_TCP && (tcp_fl & 0x02)) ? 0x80 : 0);
+  return fwl_ct_anchor_marks(state, proto, tcp_fl);
+}
+
 // SNAT/masquerade egress: rewrite source -> new_saddr, fix L3 + L4
 // checksums, install the reply mapping so return traffic de-NATs the
 // destination back to the original source.
@@ -7895,10 +7989,12 @@ static __always_inline int fwl_snat_egress(
   __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, dport = 0;
   int has_ports = 0;
+  __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
     struct tcphdr *t = (void *)((__u8 *)data + l4_off);
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; dport = t->dest; has_ports = 1;
+    tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
     struct udphdr *u = (void *)((__u8 *)data + l4_off);
     if ((void *)(u + 1) > data_end) return 0;
@@ -7937,9 +8033,13 @@ static __always_inline int fwl_snat_egress(
   if (_ct_ev) {
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
+    // Every packet here is the opener's, on the anchor's own key, so
+    // this is where its marks are made (fwl_ct_anchor_marks).
+    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
-      .last_seen_ns = now, .packets = 1, .state = 1,
+      .last_seen_ns = now, .packets = 1,
+      .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
@@ -7992,10 +8092,12 @@ static __always_inline int fwl_dnat_ingress(
   void *data_end = (void *)(long)ctx->data_end;
   __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, old_dport = 0;
+  __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
     struct tcphdr *t = (void *)((__u8 *)data + l4_off);
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; old_dport = t->dest;
+    tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
     struct udphdr *u = (void *)((__u8 *)data + l4_off);
     if ((void *)(u + 1) > data_end) return 0;
@@ -8031,9 +8133,13 @@ static __always_inline int fwl_dnat_ingress(
   if (_ct_ev) {
     _ct_ev->last_seen_ns = now;
     _ct_ev->packets += 1;
+    // Every packet here is the opener's, on the anchor's own key, so
+    // this is where its marks are made (fwl_ct_anchor_marks).
+    _ct_ev->state = fwl_ct_anchor_marks(_ct_ev->state, proto, tcp_fl);
   } else {
     struct fwl_conn_value _ct_nv = {
-      .last_seen_ns = now, .packets = 1, .state = 1,
+      .last_seen_ns = now, .packets = 1,
+      .state = fwl_ct_anchor_new(proto, tcp_fl),
     };
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
@@ -9402,6 +9508,15 @@ def _emit_parse_prelude(
           ct_state = 1;
           _ct_v->last_seen_ns = bpf_ktime_get_ns();
           _ct_v->packets += 1;
+          // What the idle timeout is chosen by (fd's GC): a reply ends
+          // `unreplied` (0x40, a UDP flow seen one way), and a segment
+          // without SYN from the side that opened a TCP flow ends
+          // `opening` (0x80) -- it sends one only once the other side
+          // has answered its SYN.
+          if (_ct_rev)
+            _ct_v->state &= ~0x40;
+          else if (proto == IPPROTO_TCP && !tcp_syn)
+            _ct_v->state &= ~0x80;
           // Teardown. `ct_state` is set to ESTABLISHED first and on
           // purpose: a RST and a FIN belong to the conversation they
           // end, so a rule admitting established traffic must admit
@@ -9576,6 +9691,11 @@ def _emit_ct6_block(delivers: bool = False) -> str:
           ct_state = 1;
           _ct6_v->last_seen_ns = bpf_ktime_get_ns();
           _ct6_v->packets += 1;
+          // `unreplied` and `opening`, as for IPv4.
+          if (_ct6_rev)
+            _ct6_v->state &= ~0x40;
+          else if (proto == IPPROTO_TCP && !tcp_syn)
+            _ct6_v->state &= ~0x80;
           // Teardown marks, as for IPv4 (see the IPv4 branch).
           if (proto == IPPROTO_TCP) {
             if (tcp_fin)
@@ -10334,6 +10454,19 @@ CT_UNDELIVERED = 0x08
 # a closed connection, which fd's GC reaps after `closed_timeout_s`.
 CT_FIN_FORWARD = 0x10
 CT_FIN_REVERSE = 0x20
+# What fd's GC chooses an entry's idle timeout by, each set when the
+# entry is made and cleared by the packet that ends it, so that an
+# entry of a datapath older than the bits (which has neither) reads as
+# the longer-lived kind, never the shorter.
+#
+# `unreplied`: a UDP flow a rule admitted that nothing has answered.
+# Cleared by a hit on the entry's reverse key.
+CT_UNREPLIED = 0x40
+# `opening`: a TCP flow whose SYN was seen and nothing more from the
+# side that sent it. Cleared by a segment without SYN on the entry's
+# own key: the opener sends one only once its SYN was answered, so a
+# flood of SYNs from addresses nobody is at never clears it.
+CT_OPENING = 0x80
 
 # A @tc_egress block's forward probe: an undelivered entry is a miss
 # here, remembered in `ct_pend` for the admission that delivers it. Its
@@ -10377,6 +10510,11 @@ def _emit_ct_create(indent: str = "    ", ct6: bool = False,
   state = f"{CT_TRACKED}"
   if hook == ast.HOOK_TC_INGRESS:
     state = f"{CT_TRACKED} | 0x{CT_UNDELIVERED:02x}"
+  # What fd's GC chooses the idle timeout by. A new TCP flow is always
+  # a SYN here (without one the probe read `invalid`, not `new`), so it
+  # is `opening`; a new UDP flow has been seen one way, `unreplied`.
+  state += (f" | (ct_k_proto == IPPROTO_TCP ? 0x{CT_OPENING:02x} : "
+            f"ct_k_proto == IPPROTO_UDP ? 0x{CT_UNREPLIED:02x} : 0)")
 
   def make(table, key, value):
     insert = (f"bpf_map_update_elem("
@@ -12365,6 +12503,11 @@ def _emit_zone_source(
   # from this text (`accel`), which has its own tally.
   counted = (not accel
              and counts_verdicts(zp, endpoints or [], zones or []))
+  # `reject`: the window of its answers, and the helper that builds
+  # them. Only in an object that has one (the analyzer keeps it to
+  # @xdp blocks).
+  rejects = any(_unit_rejects(u) for u in units)
+  reject_decl = reject_abi.c_decl(names.reject_rl()) if rejects else ""
   verdict_decl = ""
   if counted:
     verdict_decl = _maybe_pin(
@@ -12549,6 +12692,8 @@ def _emit_zone_source(
       zone_name, drop_abi.HOOKS[zp.hook.kind], policy_id)
   if counted:
     route_helpers += verdict_abi.helper(names.verdicts(), target.is_tc)
+  if rejects:
+    route_helpers += reject_abi.helpers(names.reject_rl())
   if flow_rate:
     route_helpers += flow_abi.helper(
       zone_name, flow_abi.HOOK_TC_INGRESS
@@ -12672,6 +12817,7 @@ def _emit_zone_source(
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{frag_decl}"
     f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}{verdict_decl}"
+    f"{reject_decl}"
   )
 
   if plan.split and accel:
@@ -12689,6 +12835,8 @@ def _emit_zone_source(
       programs = route_out(programs)
     if counted:
       programs = _count_verdicts(programs)
+    if rejects:
+      programs = _answer_rejects(programs)
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
     # per-CPU metadata; this zone's own stage table). They must NOT pin
@@ -12743,6 +12891,8 @@ int fwl_prog(struct xdp_md *ctx) {{
 """
   if counted:
     program_text = _count_verdicts(program_text)
+  if rejects:
+    program_text = _answer_rejects(program_text)
   src = f"""{_HEADER}{tc_decl}
 {maps_block}
 {nat_helpers}{route_helpers}
@@ -13328,7 +13478,13 @@ int fwl_egress_ct(struct __sk_buff *skb) {
   };
   __u64 now = bpf_ktime_get_ns();
   struct fwl_conn_value *v = bpf_map_lookup_elem(&conntrack, &fwd);
-  if (!v) v = bpf_map_lookup_elem(&conntrack, &rev);
+  if (!v) {
+    v = bpf_map_lookup_elem(&conntrack, &rev);
+    // This box answering a flow a rule admitted is that flow's reply:
+    // it is no longer `unreplied` (0x40), as after a reverse hit in a
+    // rule's own probe.
+    if (v) v->state &= ~0x40;
+  }
   if (v) {
     // Refresh, never re-create. The GC ages on last_seen_ns, so an
     // entry whose traffic is mostly OUTBOUND (a long upload, a held DNS
@@ -13823,6 +13979,8 @@ def _emit_tier2_stmt(stmt, ctx: _Tier2EmitCtx, indent: str) -> str:
       return f"{indent}{ctx.ct_create}return XDP_PASS;\n"
     if stmt.action == ast.Action.DROP:
       return f"{indent}return XDP_DROP;\n"
+    if stmt.action == ast.Action.REJECT:
+      return f"{indent}return {reject_abi.RETURN};\n"
     if stmt.action == ast.Action.REDIRECT:
       return (f"{indent}{ctx.redirect_create}"
               f"return {_redirect_return(stmt.redirect_zone)};\n")

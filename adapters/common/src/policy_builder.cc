@@ -107,7 +107,8 @@ auto CliSpec(const BuilderRule& r) -> policy::RuleSpec {
 
 // True when `set rule` could have been given this rule.
 auto CliCanSay(const BuilderRule& r) -> bool {
-  return (r.action == "allow" || r.action == "drop") &&
+  return (r.action == "allow" || r.action == "drop" ||
+          r.action == "reject") &&
          r.src_table.empty() && r.dst_table.empty() &&
          r.ports.size() <= 1 && r.limit == 0;
 }
@@ -316,9 +317,10 @@ auto NoSuch(const std::string& zone, size_t n, int index) -> std::string {
 }  // namespace
 
 auto RuleRefusal(const BuilderRule& r) -> std::string {
-  if (r.action != "allow" && r.action != "drop" && r.action != "count") {
-    return std::format("'{}' is not an action: allow, drop or count",
-                       r.action);
+  if (r.action != "allow" && r.action != "drop" && r.action != "reject" &&
+      r.action != "count") {
+    return std::format(
+        "'{}' is not an action: allow, drop, reject or count", r.action);
   }
   if (r.action == "count") {
     if (!IsName(r.counter)) {
@@ -399,7 +401,8 @@ auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
     r.counter = std::string(rest.substr(0, end));
     rest = end == std::string_view::npos ? std::string_view{}
                                          : rest.substr(end + 1);
-  } else if (r.action != "allow" && r.action != "drop") {
+  } else if (r.action != "allow" && r.action != "drop" &&
+             r.action != "reject") {
     return std::nullopt;
   }
   constexpr std::string_view kLimit = "limited by rate_limit(";
@@ -550,6 +553,7 @@ auto AddRule(std::string_view document, const std::string& zone,
                           (s->verb == policy::Verb::kDefault ||
                            s->text.starts_with("allow") ||
                            s->text.starts_with("drop") ||
+                           s->text.starts_with("reject") ||
                            s->text.starts_with("masquerade") ||
                            s->text.starts_with("redirect"));
         if (acts) {

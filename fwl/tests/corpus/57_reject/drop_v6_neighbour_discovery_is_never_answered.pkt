@@ -1,0 +1,16 @@
+name: "IPv6: a rejected neighbour solicitation is dropped, also one sent to a single host"
+# A policy that rejects everything must not answer the questions the
+# link itself asks with errors.
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == udp
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == icmp6
+  reject if pkt.src_ip6 in ::/0
+  default allow
+
+test_packet:
+  builder: icmp6(src_ip="2001:db8:1::7", dst_ip="2001:db8:2::10", type=135, code=0)
+
+expected:
+  bpf_action: drop

@@ -1,0 +1,10 @@
+name: "a rejected packet from 0.0.0.0 is dropped: there is nobody to answer"
+source_fw: |
+  @xdp(eth0)
+  default reject
+
+test_packet:
+  builder: udp(src_ip="0.0.0.0", dst_ip="192.0.2.10", src_port=68, dst_port=67)
+
+expected:
+  bpf_action: drop

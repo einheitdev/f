@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "f/bundle_guard.h"
+#include "f/conntrack_mgr.h"
 #include "f/error.h"
 
 namespace f {
@@ -82,7 +83,16 @@ struct DaemonConfig {
   // daemon sweeps for expired ones. These were struct defaults with
   // no way to reach them, which made `egress:` advice to "lower
   // conntrack.timeout_s" name a knob that did not exist.
+  //
+  // `conntrack_timeout_s` is the `timeout:` key of a file from before
+  // 0.18, when one timeout covered every kind of flow; 300 s, the
+  // value every such file shipped with, when the key is absent.
+  // `conntrack_timeouts` is what the sweep uses: each kind's own key
+  // (`tcp_established:`, `udp:` ...), else a `timeout:` somebody
+  // changed from the shipped 300 s (which still means every kind, as
+  // it did), else the default.
   uint32_t conntrack_timeout_s = 300;
+  ConnTimeouts conntrack_timeouts;
   uint32_t conntrack_gc_interval_s = 30;
 
   // ---- Endpoints (IV-A4), from the `endpoints:` block ----

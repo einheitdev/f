@@ -1582,6 +1582,9 @@ def _bpf_prog_test_run_out(
     return XdpAction.DROP, out
   if retval == 2:
     return XdpAction.PASS, out
+  if retval == 3:
+    # XDP_TX: a `reject`'s answer, in `out`.
+    return XdpAction.TX, out
   if retval == 4:
     return XdpAction.REDIRECT, out
   raise RuntimeError(f"unexpected XDP retval {retval}")

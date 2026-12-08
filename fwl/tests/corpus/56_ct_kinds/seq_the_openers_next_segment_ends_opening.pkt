@@ -1,0 +1,35 @@
+name: "the opener's first segment without SYN ends opening: an established session"
+# It sends one only once its SYN was answered, so this is the end of
+# the handshake as far as a datapath without sequence numbers can
+# tell. From here the entry gets `tcp_established`, a day.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 22
+  allow if pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: "the SYN opens the flow"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41001, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41001, dst_port: 22, state: [tracked, opening] }
+  - name: "the SYN-ACK"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=22, dst_port=41001, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41001, dst_port: 22, state: [tracked, opening] }
+  - name: "the opener's ACK: established"
+    builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", src_port=41001, dst_port=22, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41001, dst_port: 22, state: [tracked] }
+  - name: "and it stays so"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="10.0.0.1", src_port=22, dst_port=41001, ack=true, psh=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: 10.0.0.1, dst_ip: 10.0.0.2, src_port: 41001, dst_port: 22, state: [tracked] }

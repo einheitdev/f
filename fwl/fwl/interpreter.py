@@ -20,6 +20,7 @@ from . import ast
 from . import dns_model
 from . import drop_abi
 from . import flow_abi
+from . import reject_abi
 from . import service_lb
 from . import table_entries
 from . import topology as topo
@@ -32,6 +33,10 @@ class XdpAction(Enum):
   # v0.4 § 6.3: `redirect to <zone>` returns XDP_REDIRECT. The
   # destination zone is reported separately on EvalResult.redirect_zone.
   REDIRECT = "XDP_REDIRECT"
+  # `reject`: the frame, rebuilt as the answer, sent back out of the
+  # port it came in by. A rejected packet that is not answered (not
+  # from one host to one host, or past the second's budget) is DROP.
+  TX = "XDP_TX"
 
 
 @dataclass
@@ -149,6 +154,35 @@ class DropEvent:
   tcp_flags: str = ""
 
 
+class RejectLimiter:
+  """A program's budget of answers: `reject_abi.RATE` a second.
+
+  The model of `fwl_reject_rl`, as `DropLimiter` is of `fwl_drop_rl`: a
+  window opens at the first answer after the last one closed, a second
+  long, and past its budget a `reject` is a `drop`.
+  """
+
+  def __init__(self, rate: int | None = None):
+    self.rate = reject_abi.RATE if rate is None else rate
+    self.now = 0.0
+    self.start: float | None = None
+    self.count = 0
+
+  def advance(self, seconds: float) -> None:
+    """Let `seconds` pass."""
+    self.now += seconds
+
+  def offer(self) -> bool:
+    """Whether one more answer is sent now (and count it)."""
+    if self.start is None or self.now - self.start >= 1.0:
+      self.start = self.now
+      self.count = 0
+    if self.count < self.rate:
+      self.count += 1
+      return True
+    return False
+
+
 class DropLimiter:
   """The node's drop-event budget: `rate` records a second.
 
@@ -203,6 +237,8 @@ def counts_verdicts(program) -> bool:
 _VERDICT_OF = {
   XdpAction.PASS: "pass", XdpAction.DROP: "drop",
   XdpAction.REDIRECT: "redirect",
+  # A reject is a drop that answers.
+  XdpAction.TX: "drop",
 }
 
 
@@ -375,6 +411,8 @@ def build_flow_record(program, packet: dict[str, Any], rule: int,
 _TERMINAL_ACTION_TO_XDP = {
   ast.Action.ALLOW: XdpAction.PASS,
   ast.Action.DROP: XdpAction.DROP,
+  # Until `evaluate_full` finds there is no answer to give.
+  ast.Action.REJECT: XdpAction.TX,
   ast.Action.REDIRECT: XdpAction.REDIRECT,
 }
 
@@ -529,6 +567,12 @@ CT_RESET = 0x04
 CT_UNDELIVERED = 0x08
 CT_FIN_FORWARD = 0x10
 CT_FIN_REVERSE = 0x20
+# What the daemon's GC chooses an entry's idle timeout by. `unreplied`:
+# a UDP flow a rule admitted, until something answers it. `opening`: a
+# TCP flow a SYN opened, until the side that sent the SYN sends a
+# segment without one.
+CT_UNREPLIED = 0x40
+CT_OPENING = 0x80
 
 
 class ConntrackTable:
@@ -588,7 +632,11 @@ class ConntrackTable:
       hook == ast.HOOK_TC_EGRESS and self._fwd[key] & CT_UNDELIVERED)
     hit = key if fwd else rev if rev in self._fwd else None
     if hit is not None:
+      if mark and not fwd:
+        self._fwd[hit] &= ~CT_UNREPLIED
       if mark and proto == "tcp":
+        if fwd and not packet.get("syn", False):
+          self._fwd[hit] &= ~CT_OPENING
         if packet.get("fin", False):
           self._fwd[hit] |= CT_FIN_FORWARD if fwd else CT_FIN_REVERSE
         if packet.get("rst", False):
@@ -610,9 +658,13 @@ class ConntrackTable:
     return ast.CtState.NEW
 
   def create(self, packet: dict[str, Any], v6: bool = False,
-             hook: str | None = None) -> bool:
+             hook: str | None = None, marks: bool = True) -> bool:
     """Insert `packet`'s forward key (no-op for untracked frames);
     whether that made an entry -- the flow opened.
+
+    `marks`: the entry is an admission's, which starts `opening` (TCP)
+    or `unreplied` (UDP). The tc NAT's anchor (`marks=False`) starts
+    with neither, as the helper that writes it leaves it.
 
     In a `@tc_ingress` block the entry is undelivered; in a
     `@tc_egress` block an undelivered one is delivered instead, which
@@ -628,7 +680,42 @@ class ConntrackTable:
     self._fwd[key] = CT_TRACKED
     if hook == ast.HOOK_TC_INGRESS:
       self._fwd[key] |= CT_UNDELIVERED
+    # An admission makes an entry only for a packet that read `new`,
+    # which a TCP segment without SYN never does: a TCP entry made here
+    # was made by a SYN.
+    if marks and key[0] == "tcp":
+      self._fwd[key] |= CT_OPENING
+    elif marks and key[0] == "udp":
+      self._fwd[key] |= CT_UNREPLIED
     return True
+
+  def anchor(self, packet: dict[str, Any]) -> None:
+    """Track a flow the XDP NAT translated (`fwl_snat_egress`,
+    `fwl_dnat_ingress`): `packet` is the translated packet, always one
+    from the side that opened the flow.
+
+    The first makes the entry, `opening` when it is a TCP SYN. Every
+    packet, the first included, leaves the marks a probe would on a
+    hit on the entry's own key: the end of `opening`, the opener's
+    FIN, a RST. A NAT anchor is never `unreplied`: no reply is seen
+    where it is written.
+    """
+    key = _ct_key(packet)
+    if key is None:
+      return
+    tcp = key[0] == "tcp"
+    if key not in self._fwd:
+      self._fwd[key] = CT_TRACKED
+      if tcp and packet.get("syn", False):
+        self._fwd[key] |= CT_OPENING
+    if not tcp:
+      return
+    if not packet.get("syn", False):
+      self._fwd[key] &= ~CT_OPENING
+    if packet.get("fin", False):
+      self._fwd[key] |= CT_FIN_FORWARD
+    if packet.get("rst", False):
+      self._fwd[key] |= CT_RESET
 
 
 class NatState:
@@ -946,8 +1033,12 @@ def evaluate_full(
   trace: list | None = None,
   cpu: int = 0,
   flows: FlowLimiter | None = None,
+  rejects: RejectLimiter | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  `rejects` is the program's budget of `reject` answers, carried
+  across a sequence's steps as `drops` is; a fresh one when None.
 
   `cpu` is the CPU the packet is handled on (a sequence step's `cpu`).
   Only a `precision=per_cpu` rate_limit reads it: its count is kept
@@ -1005,6 +1096,20 @@ def evaluate_full(
   finally:
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
+  if result.action is XdpAction.TX:
+    # What the entry program does with a block's `reject`
+    # (`fwl_reject`): the answer, in the frame that was refused, when
+    # there is one to give and the second has one left. The record and
+    # the count below are of the packet that arrived, either way.
+    refused = result.drop_packet if result.drop_packet is not None \
+        else packet
+    reply = reject_abi.answer(refused)
+    rejects = rejects if rejects is not None else RejectLimiter()
+    if reply is not None and rejects.offer():
+      result.output_packet = reply
+    else:
+      result.action = XdpAction.DROP
+      result.output_packet = None
   rate = drop_events_rate(program)
   if rate and result.drop_rule is not None:
     drops = drops if drops is not None else DropLimiter(rate)
@@ -1299,6 +1404,10 @@ def _evaluate_policy(
   # program rewrites the destination of a reply before the rule body
   # runs, so the oracle does too.
   ctx.work = _nat_work_init(packet)
+  # The TCP flags, which no rewrite touches and the NAT's anchor is
+  # marked by (`ConntrackTable.anchor`).
+  ctx.tcp_flags = {k: bool(packet.get(k, False))
+                   for k in ("syn", "fin", "rst")}
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
   log_events: list[LogEvent] = []
@@ -1348,7 +1457,7 @@ def _evaluate_policy(
         opened = ct.create(packet, track6, hook)
       if admits:
         admitted()
-      dropped = rule.action == ast.Action.DROP
+      dropped = rule.action in (ast.Action.DROP, ast.Action.REJECT)
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
         counter_changes=counters,
@@ -1408,7 +1517,8 @@ def _evaluate_policy(
   else:
     action = XdpAction.PASS
   dropped = (program.default is not None
-             and program.default.action == ast.Action.DROP)
+             and program.default.action in (ast.Action.DROP,
+                                            ast.Action.REJECT))
   return EvalResult(
     action=action,
     counter_changes=counters,
@@ -1462,6 +1572,8 @@ def _exec_stmts(
         return XdpAction.PASS
       if stmt.action == ast.Action.DROP:
         return XdpAction.DROP
+      if stmt.action == ast.Action.REJECT:
+        return XdpAction.TX
       if stmt.action == ast.Action.REDIRECT:
         ctx.redirect_zone = stmt.redirect_zone
         return XdpAction.REDIRECT
@@ -2700,7 +2812,7 @@ def _track_source_nat(action: ast.Action, ctx: "_Ctx",
   # such case (SNAT to self, DNAT of a frame with no L4 ports).
   if (ctx.work.get("src_ip"), ctx.work.get("dst_ip")) == before_src:
     return
-  ctx.ct.create(ctx.work)
+  ctx.ct.anchor({**ctx.work, **ctx.tcp_flags})
 
 
 def _apply_nat(action: ast.Action, nat_addr: int | None,
@@ -4740,7 +4852,7 @@ def _masq_snat(work: dict[str, Any], me: int, nat: "NatState",
   rewrite = {"src_ip": _int_to_ipv4(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite})
+  ct.create({**work, **rewrite}, marks=False)
   return rewrite
 
 
@@ -4981,7 +5093,7 @@ def _masq6_snat(work: dict[str, Any], me, nat: "NatState",
   rewrite = {"src_ip6": str(me)}
   if has_ports:
     rewrite["src_port"] = got
-  ct.create({**work, **rewrite}, v6=True)
+  ct.create({**work, **rewrite}, v6=True, marks=False)
   return rewrite
 
 

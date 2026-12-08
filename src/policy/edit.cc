@@ -87,7 +87,7 @@ auto FirstWord(const std::string& text) -> std::string {
 
 auto ClassifyVerb(const std::string& text) -> Verb {
   auto w = FirstWord(text);
-  if (w == "allow" || w == "drop") return Verb::kFilter;
+  if (w == "allow" || w == "drop" || w == "reject") return Verb::kFilter;
   if (w == "dnat" || w == "snat" || w == "masquerade") {
     return Verb::kTranslate;
   }
@@ -427,9 +427,9 @@ auto InsertAt(Lines* lines, const Slot& slot, Lines block) -> void {
 auto AddRule(std::string_view document, const std::string& zone,
              const std::string& action, const RuleSpec& spec)
     -> std::expected<EditResult, std::string> {
-  if (action != "allow" && action != "drop") {
+  if (action != "allow" && action != "drop" && action != "reject") {
     return std::unexpected(std::format(
-        "'{}' is not an action — a rule is `allow` or `drop`",
+        "'{}' is not an action: a rule is `allow`, `drop` or `reject`",
         action));
   }
   if (auto why = spec.Refusal(); !why.empty()) {

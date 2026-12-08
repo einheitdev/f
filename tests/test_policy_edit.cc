@@ -138,6 +138,26 @@ TEST(PolicyRead, FoldsContinuationLines) {
 
 // -- adding a rule ---------------------------------------------------
 
+TEST(PolicyAdd, RejectIsARuleLikeDrop) {
+  RuleSpec spec;
+  spec.proto = "tcp";
+  spec.port = 23;
+  auto out = AddRule(kPolicy, "lan", "reject", spec);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  bool found = false;
+  for (const auto* s : ReadPolicy(out->document).InZone("lan")) {
+    if (s->text == "reject if pkt.proto == tcp and pkt.dst_port == 23") {
+      found = true;
+      EXPECT_EQ(s->verb, Verb::kFilter);
+    }
+  }
+  EXPECT_TRUE(found) << out->document;
+  auto no = AddRule(kPolicy, "lan", "refuse", spec);
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("`allow`, `drop` or `reject`"),
+            std::string::npos);
+}
+
 // The whole reason this module exists rather than a string append.
 TEST(PolicyAdd, LandsBeforeTheFirstUnconditionalAction) {
   RuleSpec spec;

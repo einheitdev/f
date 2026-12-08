@@ -871,6 +871,9 @@ def _block_actions(zp: ast.ZoneProgram, helpers) -> list:
     out.append((rule.action, rule.span, rule.redirect_zone))
   if zp.function is not None:
     walk(zp.function.body)
+  # `default reject` is a reject as much as a rule's is.
+  if zp.default is not None:
+    out.append((zp.default.action, zp.default.span, None))
   return out
 
 
@@ -929,6 +932,17 @@ def _check_hook_constructs(
       ))
     return
   for action, span, target in _block_actions(zp, helpers):
+    if action == ast.Action.REJECT:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"reject in @{zp.hook.kind}({zp.zone_name}): a reject answers "
+          f"out of the port the packet came in by, which a zone's @xdp "
+          f"block does. A tc block of an `endpoints` zone has no such "
+          f"port to answer from yet; use `drop` here"
+        ),
+        span=span,
+      ))
     if action == ast.Action.REDIRECT:
       if target in endpoint_zones:
         # Delivery: allowed from @tc_ingress, refused with its reason

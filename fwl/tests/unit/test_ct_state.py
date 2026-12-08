@@ -68,6 +68,8 @@ class TestOneLayout:
       "kConnUndelivered": emitter.CT_UNDELIVERED,
       "kConnFinForward": emitter.CT_FIN_FORWARD,
       "kConnFinReverse": emitter.CT_FIN_REVERSE,
+      "kConnUnreplied": emitter.CT_UNREPLIED,
+      "kConnOpening": emitter.CT_OPENING,
     }
 
   def test_the_interpreter_and_the_cases_say_it_too(self):
@@ -76,31 +78,47 @@ class TestOneLayout:
     assert interpreter.CT_UNDELIVERED == emitter.CT_UNDELIVERED
     assert interpreter.CT_FIN_FORWARD == emitter.CT_FIN_FORWARD
     assert interpreter.CT_FIN_REVERSE == emitter.CT_FIN_REVERSE
+    assert interpreter.CT_UNREPLIED == emitter.CT_UNREPLIED
+    assert interpreter.CT_OPENING == emitter.CT_OPENING
     assert pkt.CT_STATE_BITS == {
       "tracked": emitter.CT_TRACKED, "reset": emitter.CT_RESET,
       "undelivered": emitter.CT_UNDELIVERED,
       "fin_forward": emitter.CT_FIN_FORWARD,
       "fin_reverse": emitter.CT_FIN_REVERSE,
+      "unreplied": emitter.CT_UNREPLIED,
+      "opening": emitter.CT_OPENING,
     }
 
   def test_no_two_bits_share_and_no_fin_is_the_tracked_bit(self):
     bits = [emitter.CT_TRACKED, emitter.CT_RETIRED_FIN_REVERSE,
             emitter.CT_RESET, emitter.CT_UNDELIVERED,
-            emitter.CT_FIN_FORWARD, emitter.CT_FIN_REVERSE]
+            emitter.CT_FIN_FORWARD, emitter.CT_FIN_REVERSE,
+            emitter.CT_UNREPLIED, emitter.CT_OPENING]
     assert len(set(bits)) == len(bits)
     assert all(b & (b - 1) == 0 for b in bits)
-    assert sum(bits) == 0x3F
+    # The byte is full: a ninth mark needs a second byte of the pad.
+    assert sum(bits) == 0xFF
 
-  def test_every_writer_makes_an_entry_tracked_and_nothing_else(self):
+  def test_every_writer_makes_an_entry_tracked_and_no_fin(self):
     # Every `struct fwl_conn_value` the emitter can write: an
     # admission, a NAT, the egress tracker. A FIN bit here is the bug.
+    # Beside `tracked` an entry starts with what fd's GC chooses its
+    # timeout by, where the writer knows it: `opening` or `unreplied`
+    # from an admission, `opening` from the XDP NAT's anchor.
     src = Path(emitter.__file__).read_text()
-    made = re.findall(r"\.packets = 1, \.state = ([^,]+),", src)
+    made = re.findall(r"\.packets = 1,\s+\.state = ([^,\n]+),", src)
     assert made, "no writer found"
-    assert set(made) == {"1", "{state}"}
-    assert emitter._emit_ct_create().count(".state = 1,") == 1
-    assert ".state = 1 | 0x08," in emitter._emit_ct_create(
+    assert set(made) == {"1", "{state}",
+                         "fwl_ct_anchor_new(proto"}
+    kinds = ("(ct_k_proto == IPPROTO_TCP ? 0x80 : "
+             "ct_k_proto == IPPROTO_UDP ? 0x40 : 0)")
+    assert emitter._emit_ct_create().count(
+      f".state = 1 | {kinds},") == 1
+    assert f".state = 1 | 0x08 | {kinds}," in emitter._emit_ct_create(
       hook="tc_ingress")
+    opening = ("__u8 state = 1 | ((proto == IPPROTO_TCP && "
+               "(tcp_fl & 0x02)) ? 0x80 : 0);")
+    assert opening in src
 
   def test_the_fin_marks_are_their_own_bits(self):
     src = Path(emitter.__file__).read_text()

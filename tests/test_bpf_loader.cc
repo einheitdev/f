@@ -1060,6 +1060,28 @@ TEST(MasqueradeRefreshTest, ABundleWithOneSharedSlotIsLeftAlone) {
 // so the daemon's job is to convert that into the one sentence an
 // operator can act on: which map, which zones, which numbers.
 
+// A zone that rejects on a veth is told what the kernel does there.
+TEST(RejectOnVethTest, SaysSoOnlyForARejectingZoneOnAVeth) {
+  ZoneRules drops;
+  drops.rules.push_back({});
+  drops.rules.back().action = "drop";
+  drops.default_action.action = "drop";
+  ZoneRules by_rule = drops;
+  by_rule.rules.push_back({});
+  by_rule.rules.back().action = "reject";
+  ZoneRules by_default = drops;
+  by_default.default_action.action = "reject";
+
+  EXPECT_EQ(RejectOnVethNote("lan", drops, {"lan0"}), "");
+  EXPECT_EQ(RejectOnVethNote("lan", by_rule, {}), "");
+  for (const auto& rules : {by_rule, by_default}) {
+    const auto note = RejectOnVethNote("lan", rules, {"lan0", "lan1"});
+    EXPECT_NE(note.find("zone 'lan' rejects"), std::string::npos) << note;
+    EXPECT_NE(note.find("lan0, lan1 is a veth"), std::string::npos);
+    EXPECT_NE(note.find("XDP program of its own"), std::string::npos);
+  }
+}
+
 TEST(DescribePinConflictTest, NamesTheMapZonesAndValues) {
   PinnedMapShape want;
   want.type = 6;

@@ -190,6 +190,11 @@ auto ParseVerdict(std::string_view output, std::string_view source)
   } else if (raw.ends_with("DROP") || raw.ends_with("SHOT") ||
              raw == "drop") {
     action = "drop";
+  } else if (raw == "XDP_TX" || raw == "reject") {
+    // The one thing the policy sends back out of the port a packet
+    // came in by: the answer of a `reject` (a TCP RST, an ICMP
+    // unreachable).
+    action = "reject";
   }
   json out = {{"ok", true},
               {"action", action},

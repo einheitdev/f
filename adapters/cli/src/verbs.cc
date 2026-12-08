@@ -72,7 +72,7 @@ auto ParseTableWords(const std::string& name,
 }
 
 auto RuleUsage() -> std::string {
-  return "set rule <zone> allow|drop|count <name> [tcp|udp|icmp] "
+  return "set rule <zone> allow|drop|reject|count <name> [tcp|udp|icmp] "
          "[<port>...] [from <cidr>|from table <t>] [to <cidr>|to table "
          "<t>] [limit <packets/s>] [at <position>|replace <position>]";
 }
@@ -92,10 +92,11 @@ auto ParseRuleWords(const std::vector<std::string>& words)
     }
     out.rule.counter = words[i++];
     out.plain = false;
-  } else if (out.rule.action != "allow" && out.rule.action != "drop") {
+  } else if (out.rule.action != "allow" && out.rule.action != "drop" &&
+             out.rule.action != "reject") {
     return std::unexpected(std::format(
-        "'{}' is not an action this verb writes: allow, drop or count "
-        "<name>",
+        "'{}' is not an action this verb writes: allow, drop, reject or "
+        "count <name>",
         out.rule.action));
   }
   auto need = [&](const std::string& after) -> std::optional<std::string> {

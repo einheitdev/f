@@ -1,0 +1,38 @@
+name: "IPv6: opening until the opener goes on, unreplied until an answer"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state == established
+  allow if pkt.src_ip6 in 2001:db8:1::/64 and pkt.proto == tcp and pkt.tcp.syn and pkt.dst_port == 22
+  allow if pkt.src_ip6 in 2001:db8:1::/64 and pkt.proto == udp and pkt.dst_port == 53
+  default drop
+sequence:
+  - name: "the SYN: opening"
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=41004, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 41004, dst_port: 22, state: [tracked, opening] }
+  - name: "the SYN-ACK: still opening"
+    builder: tcp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=22, dst_port=41004, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 41004, dst_port: 22, state: [tracked, opening] }
+  - name: "the opener's ACK: established"
+    builder: tcp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=41004, dst_port=22, ack=true)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: tcp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 41004, dst_port: 22, state: [tracked] }
+  - name: "a query: unreplied"
+    builder: udp6(src_ip="2001:db8:1::10", dst_ip="2001:db8:2::20", src_port=41005, dst_port=53)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 41005, dst_port: 53, state: [tracked, unreplied] }
+  - name: "its answer: a stream"
+    builder: udp6(src_ip="2001:db8:2::20", dst_ip="2001:db8:1::10", src_port=53, dst_port=41005)
+    expected:
+      bpf_action: allow
+      conntrack:
+        - { proto: udp, src_ip: "2001:db8:1::10", dst_ip: "2001:db8:2::20", src_port: 41005, dst_port: 53, state: [tracked] }

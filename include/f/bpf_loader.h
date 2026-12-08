@@ -416,6 +416,11 @@ struct ZoneBundleHandles {
   /// on the wire. Recompiling the policy is the fix; nothing here can
   /// be.
   bool legacy_nat_cfg = false;
+  /// The manifest's `ct_marks`: this bundle's datapath marks a
+  /// conntrack entry `opening` and `unreplied` (f/conntrack_mgr.h),
+  /// which is what lets the GC give an established TCP flow its long
+  /// idle timeout. False for a bundle compiled before 0.18.
+  bool ct_marks = false;
   /// The loaded bpf_object per zone; owned by this bundle and closed
   /// by CloseZoneBundle once the bundle is replaced or shut down.
   std::vector<::bpf_object*> objs;
@@ -899,6 +904,24 @@ using GeoipTries =
 /// zone, from that zone's own `redirects_to`, because two of them need
 /// not name the same uplink.
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces) -> uint32_t;
+
+/// What to say of a zone whose policy rejects and whose port is a
+/// veth, or empty when there is nothing to say.
+///
+/// A `reject` answers with `XDP_TX`. On a veth pair the kernel hands
+/// such a frame to the other end only when that end runs an XDP
+/// program of its own; otherwise it is counted as sent and never
+/// arrives. A physical port has no such rule, and neither has a
+/// program attached in generic mode. So a rejecting zone on a veth
+/// drops as it should and its answers may go nowhere, which nothing
+/// else would say.
+///
+/// @param zone The zone's name.
+/// @param rules Its rules, as the manifest gave them.
+/// @param veth_ports The veth interfaces it is attached to.
+auto RejectOnVethNote(const std::string& zone, const ZoneRules& rules,
+                      const std::vector<std::string>& veth_ports)
+    -> std::string;
 
 /// What `RefreshMasqueradeAddresses` asks of the kernel. Unset members
 /// are the kernel itself; a test sets both.

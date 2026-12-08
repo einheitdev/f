@@ -377,4 +377,141 @@ TEST(SetAddress, RemovingAnAddressThatIsNotConfiguredIsRefused) {
   EXPECT_EQ(ReadFileText(box.config()), before);
 }
 
+// `set gateway` / `no gateway`: the same pipeline as the address the
+// gateway is reached from.
+class SetGateway : public ::testing::Test {
+ protected:
+  auto Addressed() -> void {
+    ASSERT_EQ(
+        tx_->SendRequest(Req("iface_set_address", {kIface, "10.99.0.2/24"}),
+                         10s)
+            ->status,
+        proto::ResponseStatus::Ok);
+    ASSERT_EQ(tx_->SendRequest(Req("confirm"), 10s)->status,
+              proto::ResponseStatus::Ok);
+  }
+
+  Box box_;
+  Confd confd_{box_};
+  std::unique_ptr<cli::transport::Transport> tx_ = MakeTransport(box_);
+};
+
+TEST_F(SetGateway, WritesTheDocumentAndTheUnitThroughConfd) {
+  Addressed();
+  auto resp = tx_->SendRequest(
+      Req("iface_set_gateway", {kIface, "10.99.0.254"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Ok)
+      << (resp->error ? resp->error->message : "");
+  const auto body = Body(*resp);
+  EXPECT_EQ(body.value("via", ""), "f-confd");
+  EXPECT_FALSE(body.value("commit_id", "").empty()) << body.dump();
+  EXPECT_EQ(body.value("action", ""), "set gateway");
+  EXPECT_EQ(body.value("value", ""), "10.99.0.254");
+  const auto doc = ReadFileText(box_.config());
+  EXPECT_NE(doc.find("gateway: 10.99.0.254"), std::string::npos) << doc;
+  EXPECT_NE(doc.find("the operator wrote this"), std::string::npos);
+  const auto unit = ReadFileText(box_.unit());
+  EXPECT_NE(unit.find("Gateway=10.99.0.254\n"), std::string::npos)
+      << unit;
+
+  // A window is open: `rollback now` takes the gateway away again,
+  // from the document and from the unit.
+  ASSERT_EQ(tx_->SendRequest(Req("rollback_now"), 10s)->status,
+            proto::ResponseStatus::Ok);
+  EXPECT_EQ(ReadFileText(box_.config()).find("gateway"),
+            std::string::npos);
+  EXPECT_EQ(ReadFileText(box_.unit()).find("Gateway="),
+            std::string::npos);
+}
+
+TEST_F(SetGateway, ShowRoutesListsIt) {
+  Addressed();
+  ASSERT_EQ(tx_->SendRequest(
+                   Req("iface_set_gateway", {kIface, "10.99.0.254"}), 10s)
+                ->status,
+            proto::ResponseStatus::Ok);
+  auto routes = tx_->SendRequest(Req("show_routes"), 10s);
+  ASSERT_TRUE(routes.has_value());
+  const auto gws = Body(*routes).value("gateways", json::array());
+  ASSERT_EQ(gws.size(), 1u);
+  EXPECT_EQ(gws[0].value("interface", ""), kIface);
+  EXPECT_EQ(gws[0].value("via", ""), "10.99.0.254");
+}
+
+TEST_F(SetGateway, OffLinkIsRefusedAndNothingIsWritten) {
+  Addressed();
+  const auto before = ReadFileText(box_.config());
+  const auto unit = ReadFileText(box_.unit());
+  auto resp = tx_->SendRequest(
+      Req("iface_set_gateway", {kIface, "10.98.0.1"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Error);
+  ASSERT_TRUE(resp->error.has_value());
+  EXPECT_NE(resp->error->message.find(
+                "gateway 10.98.0.1 is outside its own subnet "
+                "10.99.0.2/24"),
+            std::string::npos)
+      << resp->error->message;
+  EXPECT_EQ(ReadFileText(box_.config()), before);
+  EXPECT_EQ(ReadFileText(box_.unit()), unit);
+}
+
+TEST_F(SetGateway, WithoutAnAddressItIsRefused) {
+  const auto before = ReadFileText(box_.config());
+  auto resp = tx_->SendRequest(
+      Req("iface_set_gateway", {kIface, "10.99.0.254"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Error);
+  EXPECT_NE(resp->error->message.find("has no address"),
+            std::string::npos)
+      << resp->error->message;
+  EXPECT_EQ(ReadFileText(box_.config()), before);
+}
+
+TEST_F(SetGateway, AnAddressThatLeavesTheGatewayOffLinkIsRefused) {
+  Addressed();
+  ASSERT_EQ(tx_->SendRequest(
+                   Req("iface_set_gateway", {kIface, "10.99.0.254"}), 10s)
+                ->status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(tx_->SendRequest(Req("confirm"), 10s)->status,
+            proto::ResponseStatus::Ok);
+  const auto before = ReadFileText(box_.config());
+  // The reply is Ok with the validator's finding: SC011, by name.
+  auto resp = tx_->SendRequest(
+      Req("iface_set_address", {kIface, "10.77.0.2/24"}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  const auto body = Body(*resp);
+  EXPECT_FALSE(body.value("applied", true)) << body.dump();
+  EXPECT_NE(body.dump().find("SC011"), std::string::npos) << body.dump();
+  EXPECT_EQ(ReadFileText(box_.config()), before);
+}
+
+TEST_F(SetGateway, NoGatewayRemovesItAndSaysWhatItWas) {
+  Addressed();
+  ASSERT_EQ(tx_->SendRequest(
+                   Req("iface_set_gateway", {kIface, "10.99.0.254"}), 10s)
+                ->status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(tx_->SendRequest(Req("confirm"), 10s)->status,
+            proto::ResponseStatus::Ok);
+  auto resp = tx_->SendRequest(Req("iface_del_gateway", {kIface}), 10s);
+  ASSERT_TRUE(resp.has_value());
+  ASSERT_EQ(resp->status, proto::ResponseStatus::Ok)
+      << (resp->error ? resp->error->message : "");
+  EXPECT_EQ(Body(*resp).value("value", ""), "10.99.0.254");
+  EXPECT_EQ(ReadFileText(box_.config()).find("gateway"),
+            std::string::npos);
+  EXPECT_EQ(ReadFileText(box_.unit()).find("Gateway="),
+            std::string::npos);
+  ASSERT_EQ(tx_->SendRequest(Req("confirm"), 10s)->status,
+            proto::ResponseStatus::Ok);
+  auto again = tx_->SendRequest(Req("iface_del_gateway", {kIface}), 10s);
+  ASSERT_TRUE(again.has_value());
+  ASSERT_EQ(again->status, proto::ResponseStatus::Error);
+  EXPECT_NE(again->error->message.find("has no gateway"),
+            std::string::npos);
+}
+
 }  // namespace

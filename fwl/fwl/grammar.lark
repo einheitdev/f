@@ -136,6 +136,7 @@ call_stmt     : IDENTIFIER "(" "pkt" ")" _NL+
 
 action_stmt   : ALLOW                  _NL+  -> action_allow
               | DROP                   _NL+  -> action_drop
+              | REJECT                 _NL+  -> action_reject
               | LOG                    _NL+  -> action_log
               | COUNT IDENTIFIER       _NL+  -> action_count
               | REDIRECT TO IDENTIFIER _NL+  -> action_redirect
@@ -178,7 +179,7 @@ default_rule  : "default" terminal_action
 
 action        : terminal_action | nonterminal_action | redirect_action | nat_action
 
-terminal_action    : ALLOW | DROP
+terminal_action    : ALLOW | DROP | REJECT
 nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
                    | observe_action
 
@@ -408,6 +409,7 @@ TC_HOOK.10         : "@tc_ingress" | "@tc_egress"
 PROTO_KEYWORD.10 : /(icmp6|tcp|udp|icmp)(?![a-z0-9_])/
 ALLOW.10         : /allow(?![a-z0-9_])/
 DROP.10          : /drop(?![a-z0-9_])/
+REJECT.10        : /reject(?![a-z0-9_])/
 LOG.10           : /log(?![a-z0-9_])/
 COUNT.10         : /count(?![a-z0-9_])/
 REMEMBER.10      : /remember(?![a-z0-9_])/

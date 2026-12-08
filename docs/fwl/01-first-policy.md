@@ -31,10 +31,13 @@ The action comes first. It is the thing you are doing; the condition is the thin
 |---|---|---|
 | `allow` | yes | hand the packet to this box's network stack |
 | `drop` | yes | discard it |
+| `reject` | yes | discard it and tell the sender: a TCP reset, or an ICMP unreachable |
 | `count <name>` | no | increment a named counter, keep evaluating |
 | `log` | no | write an event to the ring buffer, keep evaluating |
 
-`default` takes only `allow` or `drop`. `default count x` is a syntax error, and deliberately: "fall through to the next rule" is not a meaningful thing for the last rule to do.
+**`drop` or `reject`.** A dropped packet is gone and its sender is told nothing: a connection attempt waits out its timeout. A rejected packet is gone too, and the sender is told at once, with a TCP reset or an ICMP "unreachable", so `connect()` fails with "connection refused" straight away. Reject what your own users may try by mistake (a service that moved, a port that is closed on purpose); drop what strangers send, since an answer tells a scanner that something is there. `reject` answers at most 100 packets a second per zone and never a broadcast or a multicast, so it cannot be turned on a third party; past the budget it drops. It is for `@xdp` blocks; a tc block refuses it. [The specification](../FWL_V04_SPEC.md#reject-action) has every case.
+
+`default` takes only `allow`, `drop` or `reject`. `default count x` is a syntax error, and deliberately: "fall through to the next rule" is not a meaningful thing for the last rule to do.
 
 ## Order is the policy
 

@@ -191,7 +191,10 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   const bool other = ev.policy_match == "differs";
   auto name_rule = [&](const ZoneRules& rules) {
     if (is_default) {
-      ev.rule = "default drop";
+      // `default reject` drops too, and answers; the record is of the
+      // drop either way.
+      ev.rule = rules.default_action.action == "reject" ? "default reject"
+                                                        : "default drop";
       ev.line = rules.default_action.line;
       return;
     }

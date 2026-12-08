@@ -23,11 +23,11 @@ sequence:
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered, opening] }
   - name: "a FIN back to the client is established, and marks fin_reverse"
     hook: tc_egress
     builder: tcp(src_ip="10.244.0.20", dst_ip="10.244.0.10", src_port=80, dst_port=40001, fin=true, ack=true)
     expected:
       bpf_action: allow
       conntrack:
-        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered, fin_reverse] }
+        - { proto: tcp, src_ip: 10.244.0.10, dst_ip: 10.244.0.20, src_port: 40001, dst_port: 80, state: [tracked, undelivered, fin_reverse, opening] }

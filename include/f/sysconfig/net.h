@@ -44,6 +44,31 @@ auto FormatIpv4(std::uint32_t a) -> std::string;
 /// True when the two prefixes share any address.
 auto PrefixesOverlap(const Prefix4& a, const Prefix4& b) -> bool;
 
+/// Why an address cannot be a port's default gateway.
+struct GatewayRefusal {
+  /// What is wrong, naming the gateway and the port's address.
+  std::string message;
+  /// What to do about it. May be empty.
+  std::string hint;
+};
+
+/// Whether `gateway` can be the default gateway of a port whose own
+/// address is `address` (a CIDR, as `interfaces.<name>.address`).
+///
+/// A next hop has to be a neighbour: an IPv4 address inside the
+/// port's own subnet that is not the port itself, and on a subnet
+/// with a network and a broadcast address (a /30 or wider) neither of
+/// those. The kernel refuses the first case (`Nexthop has invalid
+/// gateway`) and accepts the others as a route that carries nothing.
+///
+/// @param iface The port's name, for the message.
+/// @param address The port's static IPv4 address with its prefix.
+/// @param gateway The proposed next hop.
+/// @returns nullopt when it can, else why not.
+auto CheckGateway(const std::string& iface, const std::string& address,
+                  const std::string& gateway)
+    -> std::optional<GatewayRefusal>;
+
 /// An IPv6 prefix: the 16 address bytes plus a length.
 struct Prefix6 {
   std::array<std::uint8_t, 16> addr{};

@@ -79,7 +79,7 @@ You can also write that file by hand (start from `deploy/system.yaml.example`, w
 
 Read the `services` block again and notice what is not in it: no interface name, anywhere. `set dhcp` takes a zone and has no argument for a port either. Services bind to a zone, so "DHCP answers on the uplink" is not a configuration mistake you can make, at the prompt or in the file. See [concepts.md](concepts.md#zone-to-service-why-the-rogue-dhcp-leak-is-inexpressible).
 
-**Two keys still need the editor**: `gateway:` on a static interface, and `address6:` on a zone that advertises IPv6. There is no verb for either yet, and [reference/cli.md](reference/cli.md#gaps-in-the-command-surface) says so.
+**A static uplink is two commands.** Where the office hands out no lease, `set address wan0 198.51.100.10/29` and then `set gateway wan0 198.51.100.9` are the uplink's address and its default route (`address:` and `gateway:` in the file). The gateway has to be a neighbour on that subnet, and one that is not is refused with both named. `show routes` lists the result. `address6:` on a zone that advertises IPv6 is `set address` too: it takes either family.
 
 ## 3. Check it before you apply it
 
