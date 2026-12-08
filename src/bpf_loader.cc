@@ -282,6 +282,35 @@ auto FillDevmap(const std::vector<int>& ifindexes, const DevmapWrite& write)
   return std::nullopt;
 }
 
+auto RefreshMasqueradeAddresses(ZoneBundleHandles* handles,
+                                const MasqueradeOps& ops)
+    -> std::vector<MasqueradeChange> {
+  std::vector<MasqueradeChange> changes;
+  if (handles == nullptr || handles->legacy_nat_cfg) return changes;
+  for (auto& zp : handles->programs) {
+    if (zp.nat_cfg_fd < 0 || zp.masq_interfaces.empty()) continue;
+    const uint32_t addr = ops.first_ipv4
+                              ? ops.first_ipv4(zp.masq_interfaces)
+                              : FirstZoneIpv4(zp.masq_interfaces);
+    if (addr == 0 || addr == zp.masq_addr) continue;
+    bool written = false;
+    if (ops.write) {
+      written = ops.write(zp.nat_cfg_fd, addr);
+    } else {
+      uint32_t key = 0;
+      FwlNatCfg cfg{addr};
+      written = bpf_map_update_elem(zp.nat_cfg_fd, &key, &cfg,
+                                    BPF_ANY) == 0;
+    }
+    // A write that failed is tried again on the next pass: the
+    // remembered address stays the one the map really holds.
+    if (!written) continue;
+    changes.push_back({zp.zone, zp.masq_addr, addr});
+    zp.masq_addr = addr;
+  }
+  return changes;
+}
+
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces)
     -> uint32_t {
   struct ifaddrs* addrs = nullptr;
@@ -2615,11 +2644,14 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         if (dest_it == zone_ifnames.end()) {
           continue;
         }
+        // Remembered whether or not one of them has an address now:
+        // the refresh asks them again, in this order.
+        zh.masq_interfaces.insert(zh.masq_interfaces.end(),
+                                  dest_it->second.begin(),
+                                  dest_it->second.end());
+        if (masq_addr != 0) continue;
         masq_addr = FirstZoneIpv4(dest_it->second);
-        if (masq_addr != 0) {
-          masq_zone = dest;
-          break;
-        }
+        if (masq_addr != 0) masq_zone = dest;
       }
       if (masq_addr != 0) {
         uint32_t key = 0;
@@ -2654,8 +2686,9 @@ auto LoadZoneBundle(std::string_view bundle_dir,
       } else {
         spdlog::warn(
             "zone '{}' uses masquerade but no redirect-destination "
-            "zone interface carries an IPv4 address; masquerade "
-            "rules will not translate",
+            "zone interface carries an IPv4 address yet; masquerade "
+            "rules will not translate until one does (an uplink "
+            "waiting for its DHCP lease is read again every second)",
             zone);
       }
     }

@@ -37,6 +37,7 @@ the container and reads the units f-confd wrote.
 import argparse
 import pathlib
 import sys
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ui"))
@@ -109,12 +110,64 @@ def lookup(name, server="10.9.0.1"):
   return r.stdout + r.stderr
 
 
+def services():
+  """A system bus and systemd-networkd, started by hand.
+
+  networkd reads the units f-confd writes, as on an appliance, and
+  `networkctl reload` reaches it over the bus. It runs in a mount
+  namespace of its own with /sys read-only: with /sys writable it
+  waits for a udev that a container does not have.
+  """
+  sh("""
+mkdir -p /run/dbus /run/dhcpbox /run/systemd/netif/links \
+  /run/systemd/netif/leases
+[ -S /run/dbus/system_bus_socket ] ||
+  dbus-daemon --system --fork --nopidfile
+if [ -f /run/dhcpbox/networkd.pid ]; then
+  kill $(cat /run/dhcpbox/networkd.pid) 2>/dev/null || true
+  sleep 0.5
+fi
+rm -f /run/systemd/netif/leases/*
+setsid nohup unshare -m sh -c 'mount --bind /sys /sys &&
+  mount -o remount,ro,bind /sys && exec /lib/systemd/systemd-networkd' \
+  > /var/log/f/networkd.log 2>&1 &
+echo $! > /run/dhcpbox/networkd.pid
+for i in $(seq 1 40); do
+  networkctl list >/dev/null 2>&1 && exit 0
+  sleep 0.25
+done
+tail -5 /var/log/f/networkd.log; exit 1
+""")
+
+
 def start_confd(system_yaml):
-  """f-confd from `system_yaml`, over the systemctl that runs units."""
+  """f-confd from `system_yaml`, with the box's own networkctl (the
+  real one, talking to the networkd `services` started) and the
+  systemctl that runs units."""
   sh("systemctl stop f-dnsmasq.service; rm -rf /run/dhcpbox/units.json "
      "/var/lib/f/dnsmasq.leases /var/lib/f/devices.json "
      "/etc/f/generated/dnsmasq.conf")
-  devbox.start_confd(BOX, system_yaml)
+  devbox.stop_by_pidfile(BOX, "confd")
+  devbox.put(BOX, system_yaml, "/etc/f/system.yaml")
+  sh("""
+rm -rf /var/lib/f/confd /run/f/confd.sock /run/f/confd.pub
+rm -f /etc/systemd/network/10-f-*
+setsid nohup /usr/bin/f-confd \
+  --config /etc/f/system.yaml --state-dir /var/lib/f/confd \
+  --control ipc:///run/f/confd.sock --events ipc:///run/f/confd.pub \
+  --fd-socket ipc:///run/f/control.sock > /var/log/f/confd.log 2>&1 &
+echo $! > /run/confd.pid
+for i in $(seq 1 40); do
+  [ -S /run/f/confd.sock ] && exit 0
+  sleep 0.25
+done
+tail -20 /var/log/f/confd.log; exit 1
+""")
+  # The units of this configuration, and networkd told to read them.
+  rc, out = cli("apply system")
+  if rc != 0:
+    sys.exit(f"{BOX}: the base configuration did not apply\n{out}")
+  print(f"{BOX}: f-confd is listening, system.yaml at its base")
 
 
 def up(args):
@@ -134,7 +187,9 @@ def up(args):
      "2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq busybox "
      ">/dev/null 2>&1; }; busybox udhcpc --help >/dev/null 2>&1 || true; "
      "ip netns exec lanhost ethtool -K eth0 tx off >/dev/null 2>&1 || true")
-  print(f"{BOX}: a systemctl that runs f-dnsmasq.service, and udhcpc")
+  services()
+  print(f"{BOX}: a systemctl that runs f-dnsmasq.service, a system bus, "
+        "systemd-networkd, and udhcpc")
   devbox.host_unchanged()
 
 
@@ -273,6 +328,200 @@ def lan(_args):
   return 1 if w.failed else 0
 
 
+UPLINK_POLICY = """zone wan = [wan0]
+zone lan = [lan0]
+
+@xdp(lan)
+allow if pkt.proto == udp and pkt.dst_port in [53, 67]
+allow if pkt.dst_ip == 10.9.0.1
+drop if pkt.dst_ip in 224.0.0.0/4
+drop if pkt.dst_ip == 255.255.255.255
+drop if pkt.dst_ip == 10.9.0.255
+masquerade
+redirect to wan
+
+@xdp(wan)
+allow if conntrack(pkt).state in [established, related]
+allow if pkt.proto == udp and pkt.src_port == 67 and pkt.dst_port == 68
+default drop
+"""
+
+
+def uplink_yaml():
+  """The box with an uplink port f owns and has not addressed yet."""
+  return f"""# f-dhcp-box: written by tests/cli/dhcpbox.py for `uplink`.
+addressing: external
+
+zones:
+  wan:
+  lan:
+  mgmt:
+
+interfaces:
+  eth0:
+    mac: "{devbox.mac_of(BOX, 'eth0')}"
+    zone: mgmt
+  wan0:
+    mac: "{devbox.mac_of(BOX, 'wan0')}"
+    addressing: f
+    zone: wan
+  lan0:
+    mac: "{devbox.mac_of(BOX, 'lan0')}"
+    addressing: f
+    address: 10.9.0.1/24
+    zone: lan
+
+services: {{}}
+"""
+
+
+def uplink_network():
+  """A third namespace on the other end of wan0: the provider's side,
+  with a web server that logs who it is talked to by."""
+  sh("""
+ip link show wan0 >/dev/null 2>&1 || {
+  ip netns del uplink 2>/dev/null || true
+  rm -f /run/netns/uplink
+  ip netns add uplink
+  ip link add wan0 type veth peer name eth0 netns uplink
+  ip link set wan0 up
+  ip -n uplink addr add 192.0.2.1/24 dev eth0
+  ip -n uplink link set eth0 up; ip -n uplink link set lo up
+}
+ip addr flush dev wan0 scope global
+# A frame XDP redirects into a veth is delivered only where the other
+# end has NAPI: GRO gives it one. And no checksum is left to an
+# offload that never happens.
+ip netns exec uplink ethtool -K eth0 gro on tx off >/dev/null 2>&1
+ip netns exec lanhost ethtool -K eth0 gro on tx off >/dev/null 2>&1
+if [ -f /run/dhcpbox/http.pid ]; then
+  kill $(cat /run/dhcpbox/http.pid) 2>/dev/null || true
+fi
+: > /run/dhcpbox/http.log
+cd /usr/share/doc
+ip netns exec uplink setsid nohup python3 -m http.server 8000 \
+  --bind 192.0.2.1 > /run/dhcpbox/http.log 2>&1 &
+echo $! > /run/dhcpbox/http.pid
+""")
+
+
+def upstream(address):
+  """The provider's DHCP server (dnsmasq, in the uplink namespace),
+  started again so that the box's port is given `address`."""
+  mac = devbox.mac_of(BOX, "wan0")
+  devbox.put(BOX, f"""interface=eth0
+bind-interfaces
+port=0
+dhcp-authoritative
+dhcp-range=192.0.2.100,192.0.2.150,255.255.255.0,2m
+dhcp-option=option:router,192.0.2.1
+dhcp-option=option:dns-server,192.0.2.53,192.0.2.54
+dhcp-leasefile=/run/dhcpbox/upstream.leases
+dhcp-host={mac},{address}
+""", "/run/dhcpbox/upstream.conf")
+  sh("""
+if [ -f /run/dhcpbox/upstream.pid ]; then
+  kill $(cat /run/dhcpbox/upstream.pid) 2>/dev/null || true
+  sleep 0.5
+fi
+rm -f /run/dhcpbox/upstream.leases
+ip netns exec uplink dnsmasq --conf-file=/run/dhcpbox/upstream.conf \
+  --pid-file=/run/dhcpbox/upstream.pid \
+  --log-facility=/run/dhcpbox/upstream.log
+""")
+
+
+def wait_for(what, script, seconds):
+  """Run `script` in the box until it exits 0; how long it took, or -1."""
+  start = time.monotonic()
+  while time.monotonic() - start < seconds:
+    if devbox.sh(BOX, script, check=False).returncode == 0:
+      took = time.monotonic() - start
+      print(f"  ({what}: after {took:.0f}s)")
+      return took
+    time.sleep(2)
+  return -1
+
+
+def fetch():
+  """One request from the LAN host to the provider's web server; the
+  source address that server logged for it."""
+  sh("ip netns exec lanhost curl -s -m 4 -o /dev/null "
+     "http://192.0.2.1:8000/ || true")
+  line = sh("tail -1 /run/dhcpbox/http.log").strip()
+  return line.split()[0] if "GET" in line else f"no request seen ({line})"
+
+
+def uplink(_args):
+  """The uplink side, walked and checked."""
+  devbox.host_unchanged()
+  w = clibox.Walk()
+  uplink_network()
+  upstream("192.0.2.110")
+  services()
+  start_confd(uplink_yaml())
+  sh("ip -n lanhost addr flush dev eth0 scope global; "
+     "ip -n lanhost addr add 10.9.0.2/24 dev eth0; "
+     "ip -n lanhost route replace default via 10.9.0.1")
+
+  print("==== the policy is loaded before the uplink has an address")
+  devbox.put(BOX, UPLINK_POLICY, "/etc/f/rules.fw")
+  sh("rm -rf /etc/f/tests; : > /var/log/f/fd.mark; "
+     "wc -l < /var/log/f/fd.log > /run/dhcpbox/fd.lines")
+  show("reload firewall")
+  said = sh("tail -n +$(($(cat /run/dhcpbox/fd.lines) + 1)) "
+            "/var/log/f/fd.log | grep -i masquerade || true")
+  print(said)
+  w.has("fd says nothing is translated yet", said, "will not translate")
+
+  print("==== the uplink becomes a DHCP client")
+  rc, out = show("set address wan0 dhcp")
+  w.check("set address dhcp is applied", rc == 0, out)
+  show("confirm")
+  took = wait_for("wan0 has its lease",
+                  "ip -4 -br addr show wan0 | grep -q 192.0.2.110", 30)
+  w.check("networkd took a lease from the provider", took >= 0,
+          sh("tail -5 /var/log/f/networkd.log"))
+  print(sh("ip -4 -br addr show wan0; ip route show default dev wan0"))
+  took = wait_for("fd follows",
+                  "grep -q 'masquerade address none -> 192.0.2.110' "
+                  "/var/log/f/fd.log", 10)
+  w.check("fd takes the leased address as the masquerade source",
+          took >= 0, sh("grep -i masquerade /var/log/f/fd.log | tail -3"))
+  rc, out = show("show nat")
+  w.has("show nat names it", out, "masquerade source: 192.0.2.110")
+  source = fetch()
+  print(f"the provider's web server saw the LAN host as: {source}\n")
+  w.check("the LAN leaves as the leased address", source == "192.0.2.110",
+          source)
+
+  print("==== the lease comes back with another address")
+  upstream("192.0.2.120")
+  # No shortcut: the client finds out when its lease runs out, as it
+  # would behind a provider (two minutes is dnsmasq's shortest lease).
+  took = wait_for("wan0 has the new lease",
+                  "ip -4 -br addr show wan0 | grep -q 192.0.2.120", 200)
+  w.check("networkd took the new address", took >= 0,
+          sh("tail -5 /var/log/f/networkd.log"))
+  took = wait_for("fd follows",
+                  "grep -q 'masquerade address 192.0.2.110 -> 192.0.2.120' "
+                  "/var/log/f/fd.log", 10)
+  w.check("fd follows the lease", took >= 0,
+          sh("grep -i masquerade /var/log/f/fd.log | tail -3"))
+  print(sh("grep -i 'masquerade address' /var/log/f/fd.log | tail -2"))
+  source = fetch()
+  print(f"the provider's web server saw the LAN host as: {source}\n")
+  w.check("the LAN leaves as the new address", source == "192.0.2.120",
+          source)
+  rc, out = show("show nat")
+  w.has("show nat names the new one", out,
+        "masquerade source: 192.0.2.120")
+
+  print(f"\nuplink: passed {w.passed}, failed {w.failed}")
+  devbox.host_unchanged()
+  return 1 if w.failed else 0
+
+
 def down(_args):
   """Remove the box."""
   if devbox.exists(BOX):
@@ -285,7 +534,7 @@ def main():
   """Parse the command line and run one command."""
   global BOX
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["up", "lan", "down"])
+  p.add_argument("command", choices=["up", "lan", "uplink", "down"])
   p.add_argument("--name", default=BOX,
                  help=f"the container to make and use (default {BOX})")
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
@@ -300,7 +549,8 @@ def main():
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
-  sys.exit({"up": up, "lan": lan, "down": down}[args.command](args) or 0)
+  sys.exit({"up": up, "lan": lan, "uplink": uplink,
+            "down": down}[args.command](args) or 0)
 
 
 if __name__ == "__main__":
