@@ -323,6 +323,24 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kVlans})},
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
+      // -- dhcp ------------------------------------------------------
+      {"nav", "network.dhcp", "DHCP: servers, reservations, leases",
+       All({Feature::kDhcp})},
+      {"route", "/network/dhcp", "DHCP page", All({Feature::kDhcp})},
+      {"route", "/network/dhcp/leases", "the lease list's refresh",
+       All({Feature::kDhcp})},
+      {"route", "/network/edit#dhcp", "a zone's DHCP server",
+       All({Feature::kDhcp})},
+      {"route", "/network/edit#dhcp_off", "remove a DHCP server",
+       All({Feature::kDhcp})},
+      {"route", "/network/edit#reservation", "add or change a reservation",
+       All({Feature::kDhcp})},
+      {"route", "/network/edit#reservation_off", "remove a reservation",
+       All({Feature::kDhcp})},
+      {"form", "dhcp-server-sheet", "DHCP: a server's settings",
+       All({Feature::kDhcp})},
+      {"form", "dhcp-reservation-sheet", "DHCP: a reservation",
+       All({Feature::kDhcp})},
   };
   return kSurfaces;
 }

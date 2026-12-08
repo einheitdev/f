@@ -106,6 +106,15 @@ struct SystemEdit {
 ///   them out of their zone)
 /// - `{"op": "vlan", "name": ..., "parent": ..., "id": <1-4094>}`
 /// - `{"op": "new_zone", "name": ...}`
+/// - `{"op": "dhcp", "zone": ..., "ranges": "a-b, c-d", "lease": "12h",
+///   "gateway", "dns", "ntp", "domain", "search", "static_only",
+///   "options": "66 10.9.0.5\n67 pxelinux.0"}`: a zone's DHCP server
+///   as it should be. Lists are separated by spaces or commas; an
+///   empty field is the default. Only what differs is edited.
+/// - `{"op": "dhcp_off", "zone": ...}`
+/// - `{"op": "reservation", "mac", "address", "hostname", "was"}`
+///   (`was`: the MAC the entry had before, when it is being changed)
+/// - `{"op": "reservation_off", "mac": ...}`
 ///
 /// `mac_of` names the hardware of a port the document does not declare
 /// yet. Refusals are the edit functions' own words.

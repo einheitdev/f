@@ -50,6 +50,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -74,6 +75,7 @@
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
@@ -82,7 +84,10 @@
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
 #include "f/control_socket.h"
+#include "f/lease/view.h"
 #include "f/protocol.h"
+#include "f/sysconfig/model.h"
+#include "f/sysconfig/parse.h"
 #include "f/types.h"
 
 namespace einheit::adapters::fw {
@@ -748,6 +753,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/network/interfaces", "Interfaces", "network.interfaces",
          "network"},
         {"/zones", "Zones", "network.zones", "layers"},
+        {"/network/dhcp", "DHCP", "network.dhcp", "network"},
         {"/network/review", "Network change", "network.review", "network"},
         {"/system", "System", "system", "monitor"},
     };
@@ -1231,11 +1237,35 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               const auto body = BodyJson(req);
               const auto edit = system_.Edit(who, body);
               if (!edit) return Failed(edit.error());
+              // An edit made on the DHCP page comes back to it.
+              const auto op = Field(body, "op");
+              if (op.starts_with("dhcp") || op.starts_with("reservation")) {
+                return Done("/network/dhcp");
+              }
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
                               : "/network/interfaces?iface=" +
                                     edit->ifaces.front());
             });
+    // -- Network: DHCP --
+    //
+    // The servers system.yaml binds to zones, the addresses it
+    // reserves and who holds a lease now. Every change here is an
+    // edit of the system candidate (POST /network/edit), applied by
+    // f-confd from Network, Change like an address is. The leases are
+    // read from dnsmasq's file and never written.
+    CROW_ROUTE(app, "/network/dhcp")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/dhcp", DhcpData(req, true), "DHCP",
+                  "network.dhcp", "network", {"box", "network", "dhcp"},
+                  {"/brand/dhcp.js"});
+    });
+    CROW_ROUTE(app, "/network/dhcp/leases")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Fragment(*eng, req, "fw/dhcp_leases", DhcpData(req, false));
+    });
     CROW_ROUTE(app, "/network/review")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
@@ -1362,6 +1392,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   SystemChanges system_;
   // What f-confd last said is waiting, kept for a second: the shell of
   // every open page asks.
+  // What networkd last said of each DHCP-client port, and when.
+  std::mutex uplink_mu_;
+  std::map<std::string,
+           std::pair<std::chrono::steady_clock::time_point, UplinkLease>>
+      uplinks_;
   std::mutex system_mu_;
   json system_pending_;
   std::chrono::steady_clock::time_point system_pending_at_{};
@@ -2467,6 +2502,79 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 
   /// Everything the Interfaces page shows; with `selected`, also what
   /// the panel for that one interface needs.
+  /// What networkd holds for one port that is a DHCP client, asked
+  /// with `networkctl status <iface> --json=short` and kept for a few
+  /// seconds: every open DHCP page asks.
+  auto UplinkOf(const std::string& iface, const std::string& zone)
+      -> UplinkLease {
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lk(uplink_mu_);
+      const auto it = uplinks_.find(iface);
+      if (it != uplinks_.end() &&
+          now - it->second.first < std::chrono::seconds(5)) {
+        return it->second.second;
+      }
+    }
+    struct timespec ts {};
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    const auto boot_usec = static_cast<int64_t>(ts.tv_sec) * 1000000 +
+                           ts.tv_nsec / 1000;
+    // Without a networkd to ask (or a bus to ask it over) the tool
+    // says so on stderr and exits non-zero: no lease is claimed.
+    const auto asked =
+        RunTool({"networkctl", "status", iface, "--json=short"});
+    auto lease = ParseUplinkLease(
+        asked.rc == 0 ? asked.out : std::string(), boot_usec);
+    lease.iface = iface;
+    lease.zone = zone;
+    std::lock_guard<std::mutex> lk(uplink_mu_);
+    uplinks_[iface] = {now, lease};
+    return lease;
+  }
+
+  /// Network, DHCP. `whole` is false for the lease list's own
+  /// refresh, which asks networkd nothing.
+  auto DhcpData(const crow::request& req, bool whole) -> json {
+    const auto who = WhoOf(req);
+    DhcpPageInput in;
+    in.system_text = system_.Text(who.user);
+    in.system_live = system_.LiveText();
+    in.now_s = static_cast<int64_t>(std::time(nullptr));
+    if (const auto live =
+            ::f::sysconfig::ParseSystemConfigString(in.system_live)) {
+      ::f::lease::ViewOptions opts;
+      // Looking is not an observation of the network: the device
+      // journal is `einheit-f show leases`'s to write.
+      opts.record = false;
+      in.report = ::f::lease::CollectDevices(*live, opts, in.now_s);
+      if (whole) {
+        for (const auto& i : live->interfaces) {
+          if (i.mode != ::f::sysconfig::AddressMode::kDhcpClient) continue;
+          in.uplinks.push_back(UplinkOf(i.name, i.zone));
+        }
+      }
+    }
+    auto data = DhcpPageView(in);
+    const auto unwritable = system_.Unwritable();
+    const bool role_may = MayChange(who.role);
+    data["may_system"] = role_may && unwritable.empty() &&
+                         ConsoleAllows("/network/review", CurrentFeatures());
+    data["system_why"] =
+        !role_may ? std::string("Your role (") +
+                        (who.role.empty() ? "none" : who.role) +
+                        ") may look and may not change anything."
+                  : unwritable;
+    data["sys_candidate"] = system_.Candidate(who.user);
+    data["net_pending"] = SystemPending().is_object();
+    const auto status = system_.Status();
+    data["confd_up"] = status.value("up", false);
+    data["confd_error"] = status.value("error", std::string());
+    data["system_file"] =
+        std::filesystem::path(cfg_.system_config).filename().string();
+    return data;
+  }
+
   auto InterfacesData(const crow::request& req, const std::string& selected)
       -> json {
     const auto who = WhoOf(req);

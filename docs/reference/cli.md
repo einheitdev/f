@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-109 commands, and 26 of the shell's own.
+118 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -147,6 +147,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no address <interface> [<address>]` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
 | `no autoreload` | admin | - | immediate, not through the pipeline | Turn off source-file autoreload. |
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
+| `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
@@ -197,6 +198,13 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
 | `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
+| `set dhcp domain <zone> [<domain>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The domain DHCP clients are given, and the one their hostnames are known under in this box's DNS forwarder. |
+| `set dhcp gateway <zone> [<address>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The router the DHCP server advertises to clients. |
+| `set dhcp lease <zone> [<time>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | How long the DHCP server lends an address. |
+| `set dhcp ntp <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Time servers the DHCP server advertises to clients (option 42). |
+| `set dhcp option <zone> <number> <value>...` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Send a DHCP option by its number, for what has no verb of its own: 66 and 67 for network boot, 121 for classless routes. |
+| `set dhcp search <zone> [<domain>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | The DNS search list DHCP clients are given (option 119). |
+| `set dhcp static-only <zone> <state>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Answer only devices that have a reservation. |
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
@@ -227,6 +235,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show conntrack` | any | - | reads | Connection-tracking table entries |
 | `show counters [<counter>]` | any | - | reads | What the policy's own `count <name>` statements have counted, per zone, the map the datapath writes, read back under the names the policy gave the counters |
 | `show device <device>` | any | dhcp | reads | Everything known about one device: its lease, its zone, and the connections it currently has open |
+| `show dhcp [<zone>]` | any | dhcp | reads | The DHCP server of each zone: its ranges, its lease time and everything it hands a client, defaults applied, with its reservations. |
 | `show diff` | any | policy-edit | reads | What the open candidate changed in the policy files, against the snapshot `configure` took |
 | `show diff system` | any | any system | reads | The system edits this session has staged, against the system configuration on the box |
 | `show drops [<filter>...]` | any | - | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |

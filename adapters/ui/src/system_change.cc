@@ -124,6 +124,276 @@ auto AddressRefusal(const std::string& address) -> std::string {
   return {};
 }
 
+// The words of a field that holds several values, however they are
+// separated: spaces, commas or lines.
+auto Words(const std::string& text) -> std::vector<std::string> {
+  std::vector<std::string> out;
+  std::string word;
+  for (char c : text) {
+    if (c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t') {
+      if (!word.empty()) out.push_back(std::move(word));
+      word.clear();
+    } else {
+      word.push_back(c);
+    }
+  }
+  if (!word.empty()) out.push_back(std::move(word));
+  return out;
+}
+
+auto Joined(const std::vector<std::string>& words, const char* sep)
+    -> std::string {
+  std::string out;
+  for (const auto& w : words) out += (out.empty() ? "" : sep) + w;
+  return out;
+}
+
+// The options a form names, one per line as `<number> <value>`: the
+// number and everything after it. A line that is not that is said.
+auto OptionLines(const std::string& text)
+    -> std::expected<std::vector<std::pair<int, std::string>>,
+                     std::string> {
+  std::vector<std::pair<int, std::string>> out;
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+      line.pop_back();
+    }
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) continue;
+    line = line.substr(first);
+    const auto gap = line.find_first_of(" \t");
+    const auto code = line.substr(0, gap);
+    auto value = gap == std::string::npos
+                     ? std::string()
+                     : line.substr(line.find_first_not_of(" \t", gap));
+    if (code.empty() || code.size() > 3 ||
+        code.find_first_not_of("0123456789") != std::string::npos ||
+        value.empty()) {
+      return std::unexpected(std::format(
+          "'{}' is not an option: a number and its value, like "
+          "66 10.9.0.5", line));
+    }
+    out.emplace_back(std::stoi(code), std::move(value));
+  }
+  return out;
+}
+
+// One edit of a DHCP server made, with the CLI command that makes it.
+struct DhcpStep {
+  std::expected<std::string, std::string> edited;
+  std::string cli;
+};
+
+// `{"op": "dhcp", "zone": ...}` with every field of the form: the
+// server as it should be. Only what differs from the document is
+// edited, each with the verb the CLI has for it, so the candidate's
+// change list reads as the commands that make the same change.
+auto EditDhcpServer(const json& op, SystemEdit out)
+    -> std::expected<SystemEdit, std::string> {
+  const auto zone = Str(op, "zone");
+  if (zone.empty()) return std::unexpected(std::string("which zone?"));
+  const auto ranges = Words(Str(op, "ranges"));
+  if (ranges.empty()) {
+    return std::unexpected(std::string(
+        "a DHCP server needs a range to hand addresses out of, like "
+        "10.9.0.100-10.9.0.200"));
+  }
+  const auto lease = Str(op, "lease");
+  const auto was = sc::ParseSystemConfigString(out.document);
+  const sc::DhcpServer* old = was ? was->FindDhcp(zone) : nullptr;
+  const sc::DhcpServer blank;
+  const auto& now = old != nullptr ? *old : blank;
+  std::vector<std::string> said;
+
+  auto apply = [&out](std::expected<std::string, std::string> edited,
+                      std::string cli)
+      -> std::expected<void, std::string> {
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(*edited);
+    out.cli.push_back(std::move(cli));
+    return {};
+  };
+
+  std::vector<std::string> have;
+  for (const auto& r : now.Ranges()) have.push_back(r.start + "-" + r.end);
+  const bool lease_differs =
+      !lease.empty() && (old == nullptr ||
+                         sc::ParseSeconds(lease) != now.lease_seconds);
+  if (old == nullptr || have != ranges || lease_differs) {
+    const auto text = Joined(ranges, ",");
+    if (auto r = apply(
+            sc::SetDhcpRanges(out.document, zone, ranges,
+                              lease_differs ? lease : std::string()),
+            std::format("einheit-f set dhcp {} {}{}", zone, text,
+                        lease_differs ? " " + lease : std::string()));
+        !r) {
+      return std::unexpected(r.error());
+    }
+    said.push_back(std::format("range {}{}", Joined(ranges, ", "),
+                               lease_differs ? ", lease " + lease
+                                             : std::string()));
+  }
+
+  struct Field {
+    sc::DhcpKey key;
+    const char* verb;
+    const char* what;
+    std::vector<std::string> want;
+    std::vector<std::string> have;
+  };
+  const auto one = [](const std::string& v) {
+    return v.empty() ? std::vector<std::string>{}
+                     : std::vector<std::string>{v};
+  };
+  const bool want_static = Str(op, "static_only") == "true" ||
+                           Str(op, "static_only") == "on";
+  const std::vector<Field> fields = {
+      {sc::DhcpKey::kGateway, "gateway", "gateway",
+       Words(Str(op, "gateway")), one(now.gateway)},
+      {sc::DhcpKey::kDnsServers, "dns", "DNS servers",
+       Words(Str(op, "dns")), now.dns_servers},
+      {sc::DhcpKey::kNtpServers, "ntp", "NTP servers",
+       Words(Str(op, "ntp")), now.ntp_servers},
+      {sc::DhcpKey::kDomain, "domain", "domain",
+       Words(Str(op, "domain")), one(now.domain)},
+      {sc::DhcpKey::kSearch, "search", "search list",
+       Words(Str(op, "search")), now.search},
+      {sc::DhcpKey::kStaticOnly, "static-only", "reserved devices only",
+       want_static ? std::vector<std::string>{"on"}
+                   : std::vector<std::string>{},
+       now.static_only ? std::vector<std::string>{"on"}
+                       : std::vector<std::string>{}},
+  };
+  for (const auto& f : fields) {
+    if (f.want == f.have) continue;
+    const bool is_static = f.key == sc::DhcpKey::kStaticOnly;
+    const auto words = is_static && f.want.empty()
+                           ? std::string("off") : Joined(f.want, " ");
+    if (auto r = apply(
+            sc::SetDhcpKey(out.document, zone, f.key, f.want),
+            std::format("einheit-f set dhcp {} {}{}", f.verb, zone,
+                        words.empty() ? std::string() : " " + words));
+        !r) {
+      return std::unexpected(r.error());
+    }
+    said.push_back(f.want.empty() && !is_static
+                       ? std::format("{} back to the default", f.what)
+                       : std::format("{} {}", f.what,
+                                     is_static ? words
+                                               : Joined(f.want, ", ")));
+  }
+
+  const auto wanted = OptionLines(Str(op, "options"));
+  if (!wanted) return std::unexpected(wanted.error());
+  for (const auto& [code, value] : *wanted) {
+    bool same = false;
+    for (const auto& o : now.options) {
+      same = same || (o.code == code && o.value == value);
+    }
+    if (same) continue;
+    if (auto r = apply(
+            sc::SetDhcpOption(out.document, zone, code, value),
+            std::format("einheit-f set dhcp option {} {} {}", zone, code,
+                        value));
+        !r) {
+      return std::unexpected(r.error());
+    }
+    said.push_back(std::format("option {} {}", code, value));
+  }
+  for (const auto& o : now.options) {
+    bool kept = false;
+    for (const auto& [code, value] : *wanted) kept = kept || code == o.code;
+    if (kept) continue;
+    if (auto r = apply(
+            sc::ClearDhcpOption(out.document, zone, o.code),
+            std::format("einheit-f no dhcp option {} {}", zone, o.code));
+        !r) {
+      return std::unexpected(r.error());
+    }
+    said.push_back(std::format("no option {}", o.code));
+  }
+
+  if (said.empty()) {
+    return std::unexpected(std::string(
+        "nothing differs from what the configuration already says"));
+  }
+  out.summary = std::format("DHCP on {}: {}", zone, Joined(said, "; "));
+  return out;
+}
+
+// `{"op": "reservation", "mac", "address", "hostname", "was"}`: a
+// device's address, new or changed. `was` is the MAC the entry had
+// when its form was opened: an entry whose MAC changed, or whose
+// name was taken away, is removed and written again, because the
+// edit in place keeps a name it is not given.
+auto EditReservation(const json& op, SystemEdit out)
+    -> std::expected<SystemEdit, std::string> {
+  const auto mac = sc::NormalizeMac(Str(op, "mac"));
+  const auto address = Str(op, "address");
+  const auto hostname = Str(op, "hostname");
+  const auto previous = sc::NormalizeMac(Str(op, "was"));
+  if (!sc::IsMacAddress(mac)) {
+    return std::unexpected(std::format(
+        "'{}' is not a MAC address, like 52:54:00:f1:00:aa",
+        Str(op, "mac")));
+  }
+  const auto ip = sc::ParseIpv4(address);
+  if (!ip) {
+    return std::unexpected(
+        std::format("'{}' is not an IPv4 address", address));
+  }
+  if (!hostname.empty() && !sc::IsHostLabel(hostname)) {
+    return std::unexpected(std::format(
+        "'{}' is not a hostname: letters, digits and -", hostname));
+  }
+  const auto was = sc::ParseSystemConfigString(out.document);
+  if (!was) {
+    return std::unexpected(
+        std::string("the configuration does not parse"));
+  }
+  // The server whose segment holds the address: a reservation is in
+  // the server it comes out of, and nobody has to say which.
+  std::string zone;
+  for (const auto& d : was->dhcp) {
+    const auto hand = was->Handout(d);
+    const auto net = sc::ParseCidr4(hand.subnet);
+    if (hand.served && net && net->Contains(*ip)) zone = d.bind.zone;
+  }
+  if (zone.empty()) {
+    return std::unexpected(std::format(
+        "{} is on no segment a DHCP server here serves", address));
+  }
+  bool rewrite = !previous.empty() && previous != mac;
+  for (const auto& d : was->dhcp) {
+    for (const auto& r : d.reservations) {
+      if (r.mac != (previous.empty() ? mac : previous)) continue;
+      // Taken out of another zone's server, or its name taken away.
+      rewrite = rewrite || d.bind.zone != zone ||
+                (hostname.empty() && !r.hostname.empty());
+    }
+  }
+  if (rewrite) {
+    const auto gone = previous.empty() ? mac : previous;
+    auto cleared = sc::ClearDhcpReservation(out.document, gone);
+    if (cleared) {
+      out.document = std::move(*cleared);
+      out.cli.push_back("einheit-f no reservation " + gone);
+    }
+  }
+  auto edited =
+      sc::SetDhcpReservation(out.document, zone, mac, address, hostname);
+  if (!edited) return std::unexpected(edited.error());
+  out.document = std::move(*edited);
+  out.cli.push_back(std::format(
+      "einheit-f set reservation {} {}{}", mac, address,
+      hostname.empty() ? std::string() : " " + hostname));
+  out.summary = std::format(
+      "reservation: {} keeps {}{}", mac, address,
+      hostname.empty() ? std::string() : " (" + hostname + ")");
+  return out;
+}
+
 }  // namespace
 
 auto ParseConfdReply(std::string_view body) -> json {
@@ -273,8 +543,34 @@ auto EditSystem(std::string_view document, const json& op,
     out.summary = "new service zone " + name;
     return out;
   }
-  return std::unexpected(
-      std::string("what should be changed: an address, a zone or a VLAN?"));
+  if (what == "dhcp") return EditDhcpServer(op, std::move(out));
+  if (what == "dhcp_off") {
+    const auto zone = Str(op, "zone");
+    if (zone.empty()) return std::unexpected(std::string("which zone?"));
+    auto edited = sc::ClearDhcpServer(out.document, zone);
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(*edited);
+    out.cli.push_back("einheit-f no dhcp " + zone);
+    out.summary = std::format(
+        "no DHCP server on {} (its reservations go with it)", zone);
+    return out;
+  }
+  if (what == "reservation") return EditReservation(op, std::move(out));
+  if (what == "reservation_off") {
+    const auto mac = sc::NormalizeMac(Str(op, "mac"));
+    if (!sc::IsMacAddress(mac)) {
+      return std::unexpected(std::string("which device?"));
+    }
+    auto edited = sc::ClearDhcpReservation(out.document, mac);
+    if (!edited) return std::unexpected(edited.error());
+    out.document = std::move(*edited);
+    out.cli.push_back("einheit-f no reservation " + mac);
+    out.summary = std::format("no reservation for {}", mac);
+    return out;
+  }
+  return std::unexpected(std::string(
+      "what should be changed: an address, a zone, a VLAN, a DHCP "
+      "server or a reservation?"));
 }
 
 auto CheckSystem(std::string_view document,

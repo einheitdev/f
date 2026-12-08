@@ -15,8 +15,9 @@ their own, a dnsmasq that f-confd really starts, and real clients.
                      systemd-networkd, and traffic from the LAN leaving
                      with the leased address, before and after the
                      lease changes
-  dhcpbox.py howto   the command sequences the documents quote, printed
-                     as the box said them
+  dhcpbox.py console this tree's web console in the box, on this
+                     machine's loopback, for tests/ui/console_e2e.py
+                     --only dhcp: real leases to list and make static
   dhcpbox.py down    remove the box
 
 What tests/cli/clibox.py keeps, this keeps, by using its functions: a
@@ -522,6 +523,96 @@ def uplink(_args):
   return 1 if w.failed else 0
 
 
+CONSOLE_ACCOUNTS = (("dhcp-op", "operator"), ("dhcp-view", "viewer"))
+
+
+def console_yaml():
+  """The box for the console's DHCP page: a LAN to serve, and an
+  uplink on which the box is itself a DHCP client."""
+  return uplink_yaml().replace(
+      "    addressing: f\n    zone: wan\n",
+      "    addressing: f\n    address: dhcp\n    zone: wan\n")
+
+
+def console(args):
+  """This tree's console in the box, reachable from this machine's
+  loopback, at the base the browser test starts from: no DHCP server,
+  a LAN with a client that has no address yet, and an uplink that is
+  leased 192.0.2.110 by the provider's server.
+
+  Two accounts are made, an operator and a viewer. Their passwords
+  are made here, kept in --state (mode 600) and in the box, and never
+  printed.
+  """
+  devbox.host_unchanged()
+  uplink_network()
+  upstream("192.0.2.110")
+  services()
+  sh("ip -n lanhost addr flush dev eth0 scope global")
+  start_confd(console_yaml())
+  devbox.put(BOX, UPLINK_POLICY, "/etc/f/rules.fw")
+  sh("rm -rf /etc/f/tests")
+  cli("reload firewall")
+  if wait_for("wan0 has its lease",
+              "ip -4 -br addr show wan0 | grep -q 192.0.2.110", 30) < 0:
+    sys.exit(f"{BOX}: the uplink took no lease\n" +
+             sh("tail -5 /var/log/f/networkd.log"))
+
+  ui = devbox.ui_tree(args.build)
+  stage = args.state / "stage-console"
+  devbox.run("rm", "-rf", stage)
+  (stage / "templates").mkdir(parents=True)
+  devbox.run("cp", "-r", f"{ui}/templates/.", stage / "templates")
+  devbox.run("cp", "-r", f"{F_TREE}/adapters/ui/templates/.",
+             stage / "templates")
+  devbox.run("cp", "-r", ui / "assets", stage / "assets")
+  devbox.run("cp", "-r", F_TREE / "adapters" / "ui" / "assets",
+             stage / "brand")
+  devbox.run("cp", args.build / "fwl-vocab.json", stage / "brand")
+  devbox.run("cp", args.build / "einheit-f-ui", stage / "einheit-f-ui")
+  devbox.stop_by_pidfile(BOX, "console-dhcp")
+  sh("rm -rf /opt/console /var/lib/f/ui-dhcp /etc/f/ui-users-dhcp")
+  devbox.run("docker", "cp", stage, f"{BOX}:/opt/console")
+  for user, role in CONSOLE_ACCOUNTS:
+    secret = args.state / f"{user}.pw"
+    if not secret.exists():
+      secret.touch(mode=0o600)
+      secret.write_text(devbox.run(
+          "python3", "-c",
+          "import secrets; print(secrets.token_urlsafe(18))").stdout)
+    devbox.run("docker", "exec", "-i", BOX, "sh", "-c",
+               f"einheit-f --ui-users /etc/f/ui-users-dhcp set ui user "
+               f"{user} role {role} >/dev/null",
+               input=secret.read_text())
+  if args.features != "keep":
+    if args.features == "none":
+      sh("rm -f /etc/f/features.yaml")
+    else:
+      devbox.put(BOX, pathlib.Path(args.features).read_text(),
+                 "/etc/f/features.yaml")
+  port = args.port
+  sh(f"""
+setsid nohup /opt/console/einheit-f-ui --bind 127.0.0.1 --port {port} \
+  --users-file /etc/f/ui-users-dhcp --state-dir /var/lib/f/ui-dhcp \
+  --socket ipc:///run/f/control.sock \
+  --confd-socket ipc:///run/f/confd.sock \
+  --system-config /etc/f/system.yaml \
+  --templates /opt/console/templates --assets /opt/console/assets \
+  --brand-assets /opt/console/brand > /var/log/f/console-dhcp.log 2>&1 &
+echo $! > /run/console-dhcp.pid
+for i in $(seq 1 40); do
+  curl -s -o /dev/null http://127.0.0.1:{port}/login && exit 0
+  sleep 0.3
+done
+tail -20 /var/log/f/console-dhcp.log; exit 1
+""")
+  devbox.forwarder(BOX, port, port, args.state)
+  print(f"{BOX}: the console on http://127.0.0.1:{port}; accounts "
+        f"{', '.join(u for u, _ in CONSOLE_ACCOUNTS)}, passwords in "
+        f"{args.state}/<account>.pw")
+  devbox.host_unchanged()
+
+
 def down(_args):
   """Remove the box."""
   if devbox.exists(BOX):
@@ -534,13 +625,19 @@ def main():
   """Parse the command line and run one command."""
   global BOX
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["up", "lan", "uplink", "down"])
+  p.add_argument("command", choices=["up", "lan", "uplink", "console", "down"])
   p.add_argument("--name", default=BOX,
                  help=f"the container to make and use (default {BOX})")
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
   p.add_argument("--state", type=pathlib.Path, default=None,
                  help="scratch directory on the host (default "
                       "/tmp/<name>)")
+  p.add_argument("--port", type=int, default=8464,
+                 help="for `console`: the port it listens on, in the box "
+                      "and on this machine's loopback")
+  p.add_argument("--features", default="keep",
+                 help="for `console`: a features.yaml to put in the box "
+                      "first, or `none` to take the box's away")
   args = p.parse_args()
   BOX = args.name
   clibox.BOX = BOX
@@ -549,7 +646,7 @@ def main():
   args.state.mkdir(parents=True, exist_ok=True)
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
-  sys.exit({"up": up, "lan": lan, "uplink": uplink,
+  sys.exit({"up": up, "lan": lan, "uplink": uplink, "console": console,
             "down": down}[args.command](args) or 0)
 
 
