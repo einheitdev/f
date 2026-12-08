@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-136 commands, and 26 of the shell's own.
+139 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -108,7 +108,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file) |
+| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file). |
 
 ### endpoint
 
@@ -122,6 +122,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `extend [<minutes>]` | operator | policy-edit | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
+
+### insert
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `insert rule <zone> [<fwl>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Put FWL as it is written into a zone's block: one or more statements, whatever FWL takes there (a conntrack match, `remember`, `redirect`, `or`, `log`, a port range), comments and continuation lines included. |
 
 ### load
 
@@ -165,6 +171,13 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no ui user <name>` | admin | console-users | immediate, not through the pipeline | Remove a web UI account. |
 | `no vlan <name>` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
 | `no zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
+
+### policy
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `policy join` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write a policy directory as one file beside it, rules.fw: main.fw and the zone files one after the other, the same text. |
+| `policy split` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write the policy as a policy directory beside it: main.fw with the zone declarations, the tables and the helpers, and zones/<zone>.fw with each zone's blocks. |
 
 ### reload
 
@@ -349,7 +362,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 | Document | What it is | Applied by | The window is held by |
 |---|---|---|---|
-| `/etc/f/*.fw` | The firewall policy. What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
+| `/etc/f/rules.fw`, or `/etc/f/policy/` | The firewall policy, one file or a policy directory (`main.fw`, `zones/<zone>.fw`). What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
 | `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system confirmed [minutes]`, or a single `set` verb outside a session | `f-confd` |
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
@@ -464,6 +477,8 @@ The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the 
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
+**A policy in several files.** With the policy as a directory (`/etc/f/policy`: `main.fw` and `zones/<zone>.fw`), every verb reads the files in the order the compiler puts them together and writes into the one an edit belongs in: `set rule`, `insert rule`, `move rule`, `no rule` and `set forward` into the zone's file, `set table` and `set zone ... drop-events` into `main.fw`, and `set zone <z> interfaces` for a new zone (or `no zone <z> policy`) into both, the zone's file made (or taken away) with it. An edit is compiled with the other files, as `fd` compiles them, and a problem is named by its file and line. `edit` opens `main.fw`, `edit <zone>` the zone's file (made with its block when it is new). `show files` and `show policy` list the files in that order, `check` and `test` run once on the whole, and the drift verdict digests the files together, which is what the bundle records. `policy split` writes the one file as the directory (`fwl split`: the same text, comments and order kept) and `policy join` the directory as `rules.fw`; each is one change with a confirm window that switches `fd`'s `watch.source` with the files, and a revert or the deadline puts back the files and the source together. Neither runs inside `configure`. `save config` keeps a directory's files beside their text and `load config` puts them back as files.
+
 ### Tracked flows and their idle timeouts
 
 A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps one entry per flow, and `fd` removes an entry that has been idle for longer than the timeout of its kind. `show conntrack settings` lists the kinds with what is set and what applies now; `show conntrack` lists the flows, each with its kind, how long it has been idle and its timeout.
@@ -520,7 +535,7 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
 - **An IPv6 default gateway is a route, not `set gateway`.** `set gateway <interface> <address>` writes a static interface's IPv4 default route (`gateway:`), and refuses an address that is not a neighbour on the interface's own subnet. A static IPv6 address exists only on a zone this box advertises on (`ipv6: ra`), which is never an uplink, so there is no `gateway6:`; `set route ::/0 via <address> interface <name>` is the IPv6 default route.
-- **`set rule` says what the console's rule form says.** Every term is `and`-ed together: an action (`allow`, `drop` or `reject`) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
+- **`set rule` says what the console's rule form says.** Every term is `and`-ed together: an action (`allow`, `drop` or `reject`) or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a chain, a `log` or a conntrack state are written in FWL itself: `insert rule <zone> [at <n> | replace <n>] <fwl>` puts the statements given (as words, or on stdin, comments and continuation lines kept) where it is told, after the compiler has taken the policy with them in it, and says a problem on the line and column of the FWL given. A helper or a new block needs the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
 - **A name this box answers itself is `set dns host`.** `set dns host nas.lab.example 10.9.0.7` adds a host record (`services.dns_hosts`), answered on every zone the box forwards DNS for and never asked upstream; the name is matched exactly and the address resolves back to it. A name has one IPv4 and one IPv6 address at most, and naming it again replaces the one of that family. `no dns host <name>` removes every record of the name. Nothing answers until a zone forwards DNS, and the verb says so. `show dns` lists the forwarder of each zone (where it answers, whom it asks) and the host records, and `show services` says how many records there are and whether anything answers with them.

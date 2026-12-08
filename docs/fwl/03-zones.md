@@ -100,6 +100,19 @@ default drop
 
 This policy has a real hole in it, and it is the one the next step closes: the `wan` block admits *anything* to the DMZ on 80 and 443, including a packet that is not an answer to anything, and the `lan` block has no way to get replies back. Zones move packets; they do not remember conversations.
 
+## One file per zone
+
+A policy with several zones can be kept as a directory instead of one file: `main.fw` with the declarations, tables and helpers, and `zones/<zone>.fw` with each zone's blocks. The three-zone shape above becomes:
+
+```
+policy/main.fw           zone wan = [...]  zone lan = [...]  zone dmz = [...]
+policy/zones/wan.fw      @xdp(wan) ...
+policy/zones/lan.fw      @xdp(lan) ...
+policy/zones/dmz.fw      @xdp(dmz) ...
+```
+
+It is the same policy: `fwl` reads the files one after the other, `main.fw` first and then the zones in the order `main.fw` declares them, and compiles that. An error says which file and which line. `fwl split rules.fw policy` makes the directory from a file, keeping every comment where it was, and `fwl join policy` gives the file back. On a box, `einheit-f policy split` and the Editor's *Split by zone* do it as a change you confirm; then `einheit-f edit lan` and the Editor's tab for `zones/lan.fw` open one zone's rules. [The spec](../FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files) has the rules.
+
 ## Hairpins
 
 `redirect to <the zone the packet arrived on>` is allowed. It forwards the frame back out of the ingress zone, which is what a switch does and occasionally what you want. It will not loop inside the program.

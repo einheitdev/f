@@ -121,6 +121,60 @@ auto MoveRuleTo(std::string_view document, const std::string& zone,
                 int index, int to)
     -> std::expected<BuilderEdit, std::string>;
 
+/// An edit made of FWL a person pasted or typed, and where that text
+/// stands in the new document, so the compiler's line and column can
+/// be put back on what was pasted.
+struct RawEdit {
+  std::string document;
+  /// One line for the change log: "paste into wan at 3: drop if ...".
+  std::string summary;
+  /// 1-based line of the document holding the text's first line.
+  int first_line = 0;
+  /// Lines of the text as it was inserted.
+  int lines = 0;
+  /// Columns taken off the front of every line: the indentation a
+  /// pasted block had in common.
+  int dedent = 0;
+  /// Empty lines dropped from the front of the text.
+  int skipped = 0;
+};
+
+/// Why `text` cannot go into a zone's block as statements, or empty: it
+/// is empty, or a line of it opens a block (`@xdp(...)`) or declares
+/// something (`zone`, `endpoints`, `table`, `def`) that lives outside
+/// one. Whether the statements are FWL is the compiler's to say.
+auto RawRefusal(std::string_view text) -> std::string;
+
+/// Put `text`, one or more FWL statements as written (comments,
+/// continuation lines and empty lines kept; a common indentation and
+/// empty lines at either end taken off), into `zone`'s block.
+/// @param position 1-based position the first statement should take,
+///   or 0 for where `set rule` would put a rule.
+auto InsertStatements(std::string_view document, const std::string& zone,
+                      int position, std::string_view text)
+    -> std::expected<RawEdit, std::string>;
+
+/// Replace statement `index` of `zone`, with the comment directly above
+/// it, by `text` as `InsertStatements` takes it.
+auto ReplaceStatement(std::string_view document, const std::string& zone,
+                      int index, std::string_view text)
+    -> std::expected<RawEdit, std::string>;
+
+/// Statement `index` of `zone` as written: the comment directly above
+/// it and its lines, continuation lines included, with no newline at
+/// the end. What the raw editor of a row opens with.
+auto StatementSource(std::string_view document, const std::string& zone,
+                     int index) -> std::expected<std::string, std::string>;
+
+/// The compiler's diagnostics on a document `edit` made, put back on
+/// the text that was given: each gets `where`, `paste` with `line` and
+/// `col` counted in that text, or `elsewhere` with the document's own
+/// `line` (the text broke something it did not contain). For a check
+/// of a policy directory, `file` is the file `edit` is of: only its
+/// diagnostics can be on the text.
+auto MapPasted(const RawEdit& edit, const nlohmann::json& diagnostics,
+               std::string_view file = {}) -> nlohmann::json;
+
 /// What a zone's declaration says about observing it.
 struct ZoneObserving {
   /// The zone is declared in this document.
@@ -156,9 +210,9 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.
-/// @returns `{zones: [{zone, rows: [{index, line, text, verb,
+/// @returns `{zones: [{zone, rows: [{index, line, text, source, verb,
 ///   editable, rule, comment, counter, can_up, can_down}]}],
-///   other_blocks: [...]}`.
+///   other_blocks: [...]}`, `source` being `StatementSource`'s text.
 auto BuilderView(std::string_view document) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw

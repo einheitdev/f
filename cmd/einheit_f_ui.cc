@@ -27,6 +27,7 @@
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/ui_adapter.h"
 #include "einheit/ui/redirect.h"
+#include "f/policy/files.h"
 #include "f/sysconfig/features.h"
 #include "einheit/ui/app.h"
 #include "einheit/ui/auth/authenticator.h"
@@ -192,9 +193,19 @@ auto main(int argc, char** argv) -> int {
     f::sysconfig::FeaturePaths paths;
     paths.etc = features;
     const auto switches = f::sysconfig::LoadFeatures(paths);
-    std::ifstream in(policy_file, std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)),
-                           std::istreambuf_iterator<char>());
+    // The policy as the compiler reads it: the file, or a policy
+    // directory beside it (`/etc/f/policy`, after a split or on an
+    // appliance) when the file is not there.
+    std::string source = policy_file;
+    std::error_code missing;
+    if (!std::filesystem::exists(source, missing)) {
+      const auto dir =
+          std::filesystem::path(source).parent_path() / "policy";
+      if (std::filesystem::is_directory(dir, missing)) source = dir.string();
+    }
+    const auto files = f::policy::ReadPolicySource(source);
+    const std::string text = files ? f::policy::PolicyText(*files)
+                                   : std::string();
     return einheit::adapters::fw::ChooseListen(
         text, port,
         switches.Enabled(f::sysconfig::Feature::kConsoleLan),

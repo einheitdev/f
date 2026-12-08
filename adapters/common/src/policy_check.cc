@@ -197,6 +197,18 @@ auto ParseDiagnostics(std::string_view output) -> json {
       d["severity"] = sev;
       auto rest = line.substr(prefix.size());
       d["message"] = std::string(rest);
+      // A policy directory's: `zones/wan.fw:L:C: ...`, or
+      // `zones/wan.fw: ...` for a file as a whole.
+      if (const auto fw = rest.find(".fw:"); fw != std::string_view::npos &&
+          rest.substr(0, fw + 3).find(' ') == std::string_view::npos) {
+        d["file"] = std::string(rest.substr(0, fw + 3));
+        rest = rest.substr(fw + 4);
+        if (!rest.empty() && rest.front() == ' ') {
+          d["message"] = std::string(Trim(rest));
+          break;
+        }
+        d["message"] = std::string(rest);
+      }
       // `L:C: message`
       const auto c1 = rest.find(':');
       const auto c2 = c1 == std::string_view::npos
@@ -408,6 +420,93 @@ auto TestPolicyText(const PolicyTools& tools, const std::string& text,
   }
   std::error_code ec;
   fs::remove_all(dir, ec);
+  return out;
+}
+
+namespace {
+
+// A copy of a policy directory under the scratch directory.
+auto WriteCopy(const fs::path& dir, const ::f::policy::PolicyFiles& files)
+    -> bool {
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  for (const auto& f : files) {
+    if (!::f::policy::IsPolicyFileName(f.name)) return false;
+    if (!WriteFile(dir / f.name, f.text)) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+auto CheckPolicyFiles(const PolicyTools& tools,
+                      const ::f::policy::PolicyFiles& files) -> json {
+  const auto scratch = ScratchFor(tools, "checkdir",
+                                  ::f::policy::PolicyText(files));
+  const auto dir = scratch / "policy";
+  if (!WriteCopy(dir, files)) {
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    return {{"ok", false},
+            {"ran", false},
+            {"diagnostics",
+             json::array({{{"line", 0}, {"col", 0}, {"severity", "error"},
+                           {"message", "the check copy of the policy "
+                                       "directory could not be written "
+                                       "under " + tools.scratch_dir},
+                           {"suggestions", json::array()}}})},
+            {"raw", ""}};
+  }
+  const auto r = tools.run({tools.fwl, "check", dir.string()});
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+  json diags = r.rc == 0 ? json::array() : ParseDiagnostics(r.out);
+  if (r.rc == 0) {
+    // Warnings name their file too.
+    diags = json::array();
+    for (auto& d : ParseDiagnostics(r.out)) {
+      if (d.value("severity", "") == "warning") diags.push_back(d);
+    }
+  }
+  if (r.rc != 0 && diags.empty()) {
+    diags.push_back({{"line", 0}, {"col", 0}, {"severity", "error"},
+                     {"message", std::format("`{} check` failed (exit {}) "
+                                             "and said nothing",
+                                             tools.fwl, r.rc)},
+                     {"suggestions", json::array()}});
+  }
+  return {{"ok", r.rc == 0},
+          {"ran", true},
+          {"diagnostics", std::move(diags)},
+          {"raw", r.out}};
+}
+
+auto TestPolicyFiles(const PolicyTools& tools,
+                     const ::f::policy::PolicyFiles& files,
+                     const PolicyTests& tests) -> json {
+  if (tests.empty()) {
+    return {{"state", "none"}, {"passed", 0}, {"total", 0},
+            {"cases", json::array()}, {"raw", ""}};
+  }
+  const auto scratch = ScratchFor(tools, "testdir",
+                                  ::f::policy::PolicyText(files));
+  bool ok = WriteCopy(scratch / "policy", files);
+  for (const auto& [file, body] : tests) {
+    ok = ok && WriteFile(scratch / "tests" / file, body);
+  }
+  json out;
+  if (!ok) {
+    out = {{"state", "error"}, {"passed", 0}, {"total", 0},
+           {"cases", json::array()},
+           {"raw", "the test copy could not be written"}};
+  } else {
+    const auto r = tools.run({tools.fwl, "test", "--source",
+                              (scratch / "policy").string(),
+                              (scratch / "tests").string()});
+    out = ParseTestOutput(r.rc, r.out);
+  }
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
   return out;
 }
 

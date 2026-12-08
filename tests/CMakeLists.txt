@@ -82,6 +82,13 @@ foreach(test_source ${test_sources})
   endif()
 endforeach()
 
+# A policy directory is assembled by fwl and by f::policy alike; both
+# are held to the same vectors.
+target_link_libraries(test_policy_files PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(test_policy_files PRIVATE
+  F_POLICYDIR_VECTORS="${PROJECT_SOURCE_DIR}/fwl/tests/unit/data/policydir_vectors.json"
+)
+
 # The editor's FWL vocabulary is generated from fwl itself; this checks
 # the generator against the compiler's own lists.
 find_package(Python3 COMPONENTS Interpreter)

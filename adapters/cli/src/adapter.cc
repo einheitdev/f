@@ -4951,6 +4951,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowFiles(),
         MakeShowPolicy(),
         MakeSetRule(),
+        MakeInsertRule(),
+        MakePolicyForm(true),
+        MakePolicyForm(false),
         MakeMoveRule(),
         MakeNoRule(),
         MakeSetTable(),
@@ -5162,6 +5165,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
+               wc == "insert_rule" || wc == "policy_split" ||
+               wc == "policy_join" ||
                wc == "move_rule" || wc == "set_table" ||
                wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
@@ -6239,6 +6244,60 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeInsertRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "insert rule";
+    c.wire_command = "insert_rule";
+    c.help = "Put FWL as it is written into a zone's block: one or more "
+             "statements, whatever FWL takes there (a conntrack match, "
+             "`remember`, `redirect`, `or`, `log`, a port range), "
+             "comments and continuation lines included. Where `set "
+             "rule` would put a rule, or `at <position>` above that "
+             "statement; `replace <position>` puts it in place of that "
+             "statement and the comment above it.\n\n"
+             "The words after the place are the FWL. With none, or "
+             "`-`, it is read from stdin, so a statement over several "
+             "lines is piped in: `einheit-f insert rule wan at 3 < "
+             "ssh.fw`. The policy is compiled with it first, and a "
+             "problem is said on the line and column of the FWL given; "
+             "then it is tested and applied as `set rule` is.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose block to edit",
+         .required = true},
+        {.name = "fwl",
+         .help = "`at <position>` or `replace <position>`, then the "
+                 "FWL; none or `-` reads it from stdin",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakePolicyForm(bool split) -> CommandSpec {
+    CommandSpec c;
+    c.path = split ? "policy split" : "policy join";
+    c.wire_command = split ? "policy_split" : "policy_join";
+    c.help = split
+                 ? "Write the policy as a policy directory beside it: "
+                   "main.fw with the zone declarations, the tables and "
+                   "the helpers, and zones/<zone>.fw with each zone's "
+                   "blocks. The text, its comments and its order stay "
+                   "exactly as they are (`fwl split`), so the policy "
+                   "compiles to the same program. Applied as one change "
+                   "with a confirm window: fd writes the files, takes "
+                   "the one file away and makes the directory its "
+                   "policy source; a revert or the deadline puts all of "
+                   "it back. Then `edit <zone>` opens a zone's file."
+                 : "Write a policy directory as one file beside it, "
+                   "rules.fw: main.fw and the zone files one after the "
+                   "other, the same text. Applied as one change with a "
+                   "confirm window, which switches fd's policy source "
+                   "back to the file.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
   static auto MakeMoveRule() -> CommandSpec {
     CommandSpec c;
     c.path = "move rule";
@@ -6437,13 +6496,17 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "edit";
     c.wire_command = "edit";
     c.help = "Open a firewall rules file in the "
-             "editor (default: main source file)";
+             "editor (default: main source file). A policy in several "
+             "files (`policy split`): `edit` or `edit main` opens "
+             "main.fw, `edit <zone>` that zone's file, made with its "
+             "block when it is new; a save is checked with the other "
+             "files, as fd compiles them";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "file",
-        .help = "Filename to edit (relative to "
-                "/etc/f/ or absolute path)",
+        .help = "Filename to edit (relative to /etc/f/ or absolute "
+                "path); in a policy directory `main` or a zone's name",
         .required = false,
     }};
     return c;

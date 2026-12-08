@@ -37,6 +37,13 @@ these may never do to this machine: they keep to it).
       loaded. The firewall's time off the ports is measured as the
       upgrade walk measures it.
 
+  console_vm_scenarios.py policydir --deb NEW
+      A box from the package provisioned as an appliance, whose policy
+      firstboot writes as the directory /etc/f/policy (main.fw and one
+      file per zone): two zone files changed from the console and one
+      from the CLI (`insert rule`), each confirmed, and a change to a
+      zone file left to its deadline, which fd puts back by itself.
+
   console_vm_scenarios.py owner --deb OLD --repo-url URL
                           --password-file FILE [--admin NAME]
       The same box, left running for somebody to try the update on:
@@ -670,11 +677,153 @@ def owner(state, args, ssh_port, console_port):
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   return 0 if not c.failed else 1
 
+POLICY_DIR = "/etc/f/policy"
+
+def policydir(state, deb, ssh_port, console_port):
+  """A box from the package whose policy is a directory: two zone files
+  changed from the console and one from the CLI, each confirmed, and
+  one change left to revert by itself. 0 when every check held."""
+  c = walk.Checks()
+
+  def sh(script, check=True, stdin=None):
+    return console_vm.guest(state, ssh_port, script, check=check,
+                            stdin=stdin)
+
+  console_vm.boot(state, ssh_port, console_port)
+  print("\n".join(console_vm.install(state, ssh_port, deb)
+                  .strip().splitlines()[-2:]))
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  # An appliance image: the policy firstboot writes is a directory.
+  sh("touch /usr/share/f/appliance-image")
+  provisioned = sh("/usr/share/f/firstboot.py --non-interactive "
+                   "--provision -", check=False,
+                   stdin=console_vm.provision_document(wan, lan))
+  print("\n".join(line for line in provisioned.stdout.splitlines()
+                  if "policy" in line or "compile" in line))
+  c.that(provisioned.returncode == 0, "firstboot provisioned the box",
+         provisioned.stdout[-400:])
+
+  print("the policy as firstboot wrote it")
+  files = sh(f"cd {POLICY_DIR} && find . -name '*.fw' | sort").stdout.split()
+  c.that(files == ["./main.fw", "./zones/lan.fw", "./zones/wan.fw"],
+         "main.fw and one file per zone", " ".join(files))
+  c.that(sh("test -e /etc/f/rules.fw && echo yes || echo no").stdout.strip()
+         == "no", "and no rules.fw beside it")
+  c.that(f"source: {POLICY_DIR}" in sh("cat /etc/f/fd.yaml").stdout,
+         "fd.yaml's watch.source is the directory")
+  status = sh("fctl status").stdout.replace(" ", "")
+  c.that('"policy_form":"directory"' in status and
+         f'"autoreload_source":"{POLICY_DIR}"' in status,
+         "fd runs the directory", status[:200])
+  shown = sh("einheit-f show files 2>&1").stdout
+  c.that(shown.find("main.fw") < shown.find("zones/wan.fw") <
+         shown.find("zones/lan.fw") and shown.find("main.fw") >= 0,
+         "einheit-f lists the files in the order they are compiled",
+         shown[-300:])
+  loaded = sh("einheit-f show policy 2>&1").stdout
+  c.that("is the policy that is loaded" in loaded,
+         "and says the directory on disk is the policy that is loaded",
+         loaded[-300:])
+
+  print("first run, then two zone files from the console")
+  walk.listening(c, sh, state, console_port)
+  password = secrets.token_urlsafe(18)
+  web = walk.Console(f"https://127.0.0.1:{console_port}", walk._unverified())
+  if not walk.first_run(c, web, sh, state, password):
+    return 1
+  status, cand, _ = web.get("/policy/editor")
+  c.that(status == 200 and 'data-file' in cand, "the editor opens")
+  main_before = sh(f"cat {POLICY_DIR}/main.fw").stdout
+  wan_text = sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout
+  lan_text = sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout
+  rule_wan = "allow if pkt.proto == tcp and pkt.dst_port == 18081"
+  anchor = "@xdp(lan)\n"
+  for name, text in (("zones/lan.fw",
+                      lan_text.replace(anchor, anchor + walk.RULE + "\n",
+                                       1)),
+                     ("zones/wan.fw",
+                      wan_text.replace("@xdp(wan)\n",
+                                       "@xdp(wan)\n" + rule_wan + "\n",
+                                       1))):
+    status, saved = web.post("/policy/editor/save",
+                             {"file": name, "text": text})
+    c.that(status == 200 and saved.get("ok") and
+           saved.get("check", {}).get("ok"),
+           f"{name} saved into the candidate, and it compiles",
+           str(saved)[:300])
+  status, page, _ = web.get("/policy/review")
+  c.that('data-file="zones/lan.fw"' in page and
+         'data-file="zones/wan.fw"' in page and
+         'data-file="main.fw"' not in page,
+         "the review's diff is the two zone files")
+  status, applied = web.post("/policy/apply", {"minutes": 5})
+  c.that(status == 200 and "error" not in applied,
+         "applied with a window", str(applied)[:200])
+  c.that(walk.RULE in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout and
+         rule_wan in sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout and
+         sh(f"cat {POLICY_DIR}/main.fw").stdout == main_before,
+         "fd wrote the two zone files and left main.fw as it was")
+  status, confirmed = web.post("/policy/confirm", {})
+  c.that(status == 200 and "error" not in confirmed, "confirmed",
+         str(confirmed)[:200])
+
+  print("one zone file from the CLI")
+  cli_rule = "drop if pkt.proto == udp and pkt.dst_port in 6000..6010"
+  out = sh(f"einheit-f insert rule wan at 1 '{cli_rule}' 2>&1",
+           check=False)
+  c.that(out.returncode == 0 and "NOT CONFIRMED" in out.stdout.upper(),
+         "einheit-f insert rule applies it with a window",
+         out.stdout[-300:])
+  c.that(cli_rule in sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout and
+         walk.RULE in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout,
+         "into zones/wan.fw, the console's rules still where they were")
+  out = sh("einheit-f confirm 2>&1", check=False)
+  c.that(out.returncode == 0, "confirmed from the CLI", out.stdout[-200:])
+  shown = sh("einheit-f show policy wan 2>&1").stdout
+  c.that("zones/wan.fw" in shown and "6000..6010" in shown,
+         "show policy shows the rule in its file", shown[-300:])
+
+  print("a change left to revert by itself")
+  # The console learns of the CLI's confirm from fd's status, on its
+  # next sample.
+  for _ in range(30):
+    _, page, _ = web.get("/policy/review")
+    if "another change is live" not in page:
+      break
+    time.sleep(1)
+  lan_kept = sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout
+  status, saved = web.post(
+      "/policy/editor/save",
+      {"file": "zones/lan.fw",
+       "text": lan_kept.replace(walk.RULE + "\n", "", 1)})
+  web.get("/policy/review")
+  status, applied = web.post("/policy/apply", {"minutes": 1})
+  c.that(status == 200 and "error" not in applied,
+         "a change to zones/lan.fw applied for one minute",
+         str(applied)[:200])
+  c.that(walk.RULE not in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout,
+         "it is live")
+  print("       (waiting 70 s for fd's deadline)")
+  time.sleep(70)
+  c.that(sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout == lan_kept,
+         "not confirmed: fd put zones/lan.fw back by itself")
+  status = sh("fctl status").stdout.replace(" ", "")
+  c.that('"policy_unconfirmed":false' in status and
+         '"policy_form":"directory"' in status,
+         "nothing waits, and the policy is still the directory")
+  last = sh("journalctl -u fd --no-pager -n 40 2>&1").stdout
+  c.that("never confirmed" in last, "fd's journal says it reverted",
+         last[-300:])
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  for what in c.failed:
+    print(f"  failed: {what}")
+  return 0 if not c.failed else 1
+
 def main():
   """Parse the command line and run one walk."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
-                                   "owner"])
+                                   "owner", "policydir"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -707,6 +856,9 @@ def main():
       return update(args.state, args, args.ssh_port, args.console_port)
     if args.what == "factory":
       return factory(args.state, args.deb, args.ssh_port, args.console_port)
+    if args.what == "policydir":
+      return policydir(args.state, args.deb, args.ssh_port,
+                       args.console_port)
     return clash(args.state, args.deb, args.ssh_port, args.console_port)
   finally:
     if not args.keep:

@@ -17,7 +17,7 @@
       <section class="c-panel" aria-label="Diff">
         <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Diff &#183; {{ file }}</span><span class="c-panel-tools">loaded &#8594; candidate &#183; +{{ diff.added }} &#8722;{{ diff.removed }}</span></div>
         <div class="c-panel-body" id="review-diff">
-{% include "fw/diff" %}
+{% include "fw/diff_files" %}
         </div>
       </section>
 {% if not check.ok %}
@@ -26,7 +26,11 @@
         <div class="c-panel-body">
           <ul class="c-list" id="review-diagnostics">
 {% for d in check.diagnostics %}
+{% if existsIn(d, "file") %}
+            <li><span class="c-bad">{{ d.file }}{% if d.line > 0 %}:{{ d.line }}:{{ d.col }}{% endif %}: {{ d.message }}</span><a class="c-sub" href="/policy/editor?file={{ d.file }}{% if d.line > 0 %}&amp;line={{ d.line }}{% endif %}">open</a></li>
+{% else %}
             <li><span class="c-bad">{% if d.line > 0 %}{{ file }}:{{ d.line }}:{{ d.col }}: {% endif %}{{ d.message }}</span>{% if d.line > 0 %}<a class="c-sub" href="/policy/editor?line={{ d.line }}">open</a>{% endif %}</li>
+{% endif %}
 {% endfor %}
           </ul>
         </div>

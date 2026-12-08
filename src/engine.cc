@@ -191,16 +191,64 @@ auto XdpMode(int ifindex) -> std::string {
   }
 }
 
-/// The directory the policy source is in: the watch source itself
-/// when it is a directory, its parent when it is a file.
+/// The directory the policy source is in: the parent of the file, or
+/// of the policy directory (`/etc/f` for `/etc/f/rules.fw` and for
+/// `/etc/f/policy`). The tests are in its `tests/` either way.
 auto SourceRoot(const Engine& e) -> std::string {
   if (e.watcher.source_path.empty()) return {};
+  std::string path = e.watcher.source_path;
+  while (path.size() > 1 && path.back() == '/') path.pop_back();
+  return std::filesystem::path(path).parent_path().lexically_normal()
+      .string();
+}
+
+/// The name of the policy directory in the root: the source's own
+/// when it is one, `policy` when the source is a file (what a split
+/// makes).
+auto PolicyDirName(const Engine& e) -> std::string {
+  std::string path = e.watcher.source_path;
+  while (path.size() > 1 && path.back() == '/') path.pop_back();
   std::error_code ec;
-  const std::filesystem::path p(e.watcher.source_path);
-  if (std::filesystem::is_directory(p, ec)) {
-    return p.lexically_normal().string();
+  if (!path.empty() && std::filesystem::is_directory(path, ec)) {
+    return std::filesystem::path(path).filename().string();
   }
-  return p.parent_path().lexically_normal().string();
+  return "policy";
+}
+
+/// Make `path` the policy source: the watcher looks at it (stopped and
+/// started again around the change, since its thread reads the path),
+/// the reload compiles it, and fd.yaml says it, so a restart does too.
+/// Empty on success, or why not, and then nothing changed.
+auto SwitchSource(Engine& e, const std::string& path) -> std::string {
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    return std::format("{} does not exist", path);
+  }
+  const std::string old = e.watcher.source_path;
+  const bool running = e.watcher.running.load();
+  if (running) WatcherStop(e.watcher);
+  auto init = WatcherInit(e.watcher, path, e.watcher.compiled_dir,
+                          e.watcher.interval);
+  if (!init) {
+    e.watcher.source_path = old;
+    if (running) WatcherStart(e.watcher);
+    return init.error().message;
+  }
+  if (running) WatcherStart(e.watcher);
+  if (!e.config_path.empty()) {
+    if (auto err = PersistBlockKey(e.config_path, "watch", "source", path)) {
+      // In force but not written: a restart would compile the other
+      // source. That is not a switch; take it back.
+      if (running) WatcherStop(e.watcher);
+      (void)WatcherInit(e.watcher, old, e.watcher.compiled_dir,
+                        e.watcher.interval);
+      if (running) WatcherStart(e.watcher);
+      return std::format("{} could not be recorded in {}: {}", path,
+                         e.config_path, *err);
+    }
+  }
+  spdlog::warn("the policy source is now {} (was {})", path, old);
+  return {};
 }
 
 // `kConntrackDelete`: forget every flow, or the one a 5-tuple names.
@@ -346,6 +394,11 @@ auto ConfirmDepsFor(Engine& e) -> ConfirmDeps {
   };
   d.now_s = [] { return static_cast<std::int64_t>(CurrentTimeS()); };
   d.source_root = SourceRoot(e);
+  d.policy_dir = PolicyDirName(e);
+  d.source = e.watcher.source_path;
+  d.set_source = [&e](const std::string& path) {
+    return SwitchSource(e, path);
+  };
   d.read_file = ReadSourceFile;
   d.write_file = WriteSourceFile;
   d.remove_file = RemoveSourceFile;
@@ -545,16 +598,42 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                      no->value("error", std::string()));
         return no->dump();
       }
+      // The source may be switched with it (a policy directory made
+      // from the one file, or the file from it), and is switched back
+      // when what it names does not load.
+      const auto asked = json::parse(plain, nullptr, false);
+      const std::string switch_to =
+          asked.is_object() ? asked.value("source", std::string())
+                            : std::string();
+      std::string old_source;
+      if (!switch_to.empty() && switch_to != e.watcher.source_path) {
+        if (!IsPolicySourceRoot(SourceRoot(e), switch_to,
+                                PolicyDirName(e))) {
+          return json({{"error",
+                        std::format("{} cannot be this box's policy: it is "
+                                    "a .fw file in {} or its policy "
+                                    "directory",
+                                    switch_to, SourceRoot(e))}})
+              .dump();
+        }
+        old_source = e.watcher.source_path;
+        if (const auto why = SwitchSource(e, switch_to); !why.empty()) {
+          return json({{"error", why}}).dump();
+        }
+      }
       auto r = ReloadFromSource(e);
       if (!r) {
+        if (!old_source.empty()) (void)SwitchSource(e, old_source);
         return ReloadErrorReply(r.error());
       }
-      return json({
+      json done = {
           {"status", "reloaded"},
           {"version", r->version},
           {"language", r->language},
           {"program_updated", r->program_updated},
-      }).dump();
+      };
+      if (!old_source.empty()) done["source"] = switch_to;
+      return done.dump();
     }
     case Cmd::kLoadBundle: {
       // A bundle compiled by someone else -- the CNI agent -- loaded
@@ -2133,6 +2212,16 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   j["autoreload_interval_s"] =
       static_cast<int64_t>(e.watcher.interval.count());
   j["autoreload_source"] = e.watcher.source_path;
+  // One file or a policy directory (f/policy/files.h): what a client
+  // reads and writes, and where a rule's line is.
+  {
+    std::error_code ec;
+    j["policy_form"] =
+        !e.watcher.source_path.empty() &&
+                std::filesystem::is_directory(e.watcher.source_path, ec)
+            ? "directory"
+            : "file";
+  }
 
   // Each component reports its own state.
   //

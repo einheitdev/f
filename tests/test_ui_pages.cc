@@ -1117,6 +1117,16 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
               Has(html, "\"what\": \"drop_events\""));
   EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
+  // FWL as written: the sheet's second mode, its own editor and
+  // position, and on every row "insert FWL above".
+  for (const char* want :
+       {"id=\"rule-mode\"", "data-mode=\"fwl\"", "id=\"rule-raw\"",
+        "name=\"raw_position\"", "data-when=\"raw-add\"",
+        "data-when=\"raw-edit\"", "id=\"raw-check\"",
+        "data-insert aria-label=\"Insert FWL above rule 1\"",
+        "data-source=\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
 }
 
 TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
@@ -1128,7 +1138,8 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
   for (const char* gone :
        {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
-        "Add rule", "data-move="}) {
+        "Add rule", "data-move=", "id=\"rule-mode\"", "id=\"rule-raw\"",
+        "data-insert", "raw_position"}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));

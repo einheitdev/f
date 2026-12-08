@@ -1,7 +1,7 @@
 {# What every policy page says about the candidate, and its way on. #}
   <div class="c-seg" role="group" aria-label="View of the policy">
     <a href="/policy/rules"{% if view == "rules" %} aria-current="page"{% endif %}>Builder</a>
-    <a href="/policy/editor"{% if view == "editor" %} aria-current="page"{% endif %}>Editor</a>
+    <a href="{% if exists("editor_href") %}{{ editor_href }}{% else %}/policy/editor{% endif %}"{% if view == "editor" %} aria-current="page"{% endif %}>Editor</a>
   </div>
   <span class="c-note" id="candidate-note">{% if candidate.dirty %}candidate: {{ candidate.edit_count }} edit{% if candidate.edit_count != 1 %}s{% endif %}, not applied{% else %}{{ file }} as it is loaded{% endif %}{% if candidate.stale %} &#183; the policy changed underneath{% endif %}</span>
   <span class="c-toolbar-right">
