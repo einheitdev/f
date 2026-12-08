@@ -288,8 +288,13 @@ class Paths:
 
   @property
   def rules(self):
-    """The policy fd runs."""
-    return self.at("/etc/f/rules.fw")
+    """The policy fd runs: the file, or the policy directory (main.fw
+    and one file per zone) when that is what the box has."""
+    one = self.at("/etc/f/rules.fw")
+    directory = self.at("/etc/f/policy")
+    if not os.path.exists(one) and os.path.isdir(directory):
+      return directory
+    return one
 
   # What a backup holds: the configuration, and the state the console
   # and f-confd need to make sense of it.
@@ -356,6 +361,20 @@ def sha256_file(path):
   with open(path, "rb") as f:
     for block in iter(lambda: f.read(1 << 20), b""):
       h.update(block)
+  return h.hexdigest()
+
+def sha256_policy(path):
+  """The SHA-256 of the policy: a file's, or for a policy directory of
+  every .fw file in it with its name, so a changed or a new zone file
+  is a different policy."""
+  if not os.path.isdir(path):
+    return sha256_file(path)
+  h = hashlib.sha256()
+  for root, _, names in sorted(os.walk(path)):
+    for name in sorted(n for n in names if n.endswith(".fw")):
+      full = os.path.join(root, name)
+      h.update(os.path.relpath(full, path).encode() + b"\0")
+      h.update(sha256_file(full).encode())
   return h.hexdigest()
 
 def write_atomic(path, text, mode=0o644):
@@ -710,7 +729,7 @@ class Updater:
     fd = self.fd_status() or {}
     bundle = (fd.get("bundle") or {}).get("running", "")
     try:
-      rules = sha256_file(self.paths.rules)
+      rules = sha256_policy(self.paths.rules)
     except OSError:
       rules = ""
     return {
@@ -749,7 +768,7 @@ class Updater:
         problems.append(f"the policy is on {ports} port(s), not "
                         f"{before['xdp_ports']}")
     try:
-      rules = sha256_file(self.paths.rules)
+      rules = sha256_policy(self.paths.rules)
     except OSError:
       rules = ""
     if before.get("rules") and rules != before["rules"]:

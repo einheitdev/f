@@ -2353,6 +2353,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-row=\"10\"] "
        "[data-move=\"up\"]').click()")
   b.wait("location.search.includes('moved=')", "the move by button")
+  # The new page's rows, not the moment between two documents.
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)}", "the rules after the move")
   after = b.js(RULE_TEXTS)
   c.that(after[8] == before[9] and after[9] == before[8],
          "a rule moves up on a phone by its button, with no drag")
@@ -2366,6 +2369,9 @@ def sheet_and_card_checks(b, c, url, shots):
   b.js("document.querySelector('#rules-table tr[data-moved] "
        "[data-move=\"down\"]').click()")
   b.wait("location.search.includes('moved=10')", "the move back")
+  b.wait(f"document.querySelectorAll('#rules-table tr[data-row]').length "
+         f"=== {len(before)} && document.readyState === 'complete'",
+         "the rules after the move back")
   c.that(b.js(RULE_TEXTS) == before, "and moves down again the same way")
   _discard(b, c)
   b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",

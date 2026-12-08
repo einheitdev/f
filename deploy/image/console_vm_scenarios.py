@@ -726,6 +726,7 @@ def policydir(state, deb, ssh_port, console_port):
          loaded[-300:])
 
   print("first run, then two zone files from the console")
+  walk.listening(c, sh, state, console_port)
   password = secrets.token_urlsafe(18)
   web = walk.Console(f"https://127.0.0.1:{console_port}", walk._unverified())
   if not walk.first_run(c, web, sh, state, password):

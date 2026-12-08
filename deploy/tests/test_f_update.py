@@ -631,3 +631,19 @@ def test_status_has_what_the_page_shows(box):
               "security", "phase", "key_present", "feature"):
     assert key in st
   assert st["key_present"] and st["installed"] == "0.17.0-1"
+
+
+def test_a_policy_directory_is_digested_whole(tmp_path):
+  """A changed or a new zone file is another policy; the same files are
+  the same one."""
+  d = tmp_path / "policy"
+  (d / "zones").mkdir(parents=True)
+  (d / "main.fw").write_text("zone wan = [eth0]\n")
+  (d / "zones" / "wan.fw").write_text("@xdp(wan)\ndefault drop\n")
+  first = fu.sha256_policy(str(d))
+  assert first == fu.sha256_policy(str(d))
+  (d / "zones" / "wan.fw").write_text("@xdp(wan)\ndefault allow\n")
+  second = fu.sha256_policy(str(d))
+  assert second != first
+  (d / "zones" / "lan.fw").write_text("@xdp(lan)\ndefault drop\n")
+  assert fu.sha256_policy(str(d)) != second
