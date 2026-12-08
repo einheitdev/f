@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-136 commands, and 26 of the shell's own.
+142 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -49,6 +49,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `apply system [force] [comment <text>...]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | any system | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
 | `apply system confirmed [<minutes>] [force] [comment <text>...]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+
+### backup
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `backup now` | operator | backups | immediate, not through the pipeline | Take a backup now and keep it on this box: the document `save config` writes (system, policy, daemon settings; no accounts, no keys), root's alone. |
 
 ### ban
 
@@ -147,6 +153,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `no address <interface> [<address>]` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an address from an interface. |
 | `no autoreload` | admin | - | immediate, not through the pipeline | Turn off source-file autoreload. |
+| `no backup <id>` | admin | backups | immediate, not through the pipeline | Remove a backup this box keeps. |
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
 | `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
@@ -178,6 +185,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file |
 
+### restore
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `restore backup <id> [force]` | admin | backups | works on the candidate | Stage a backup this box keeps into the candidate, in `configure`: its system configuration as the staged system edit, its policy as the candidate policy. |
+
 ### rollback
 
 | Command | Role | Feature | Goes through | What it does |
@@ -198,6 +211,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
 | `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set backup keep [last <n>] [days <n>...]` | admin | backups | immediate, not through the pipeline | How many backups the box keeps: `last <n>` backups, `days <n>` days, or both (a backup goes when either says so; the newest stays). |
+| `set backup schedule <mode> [at <HH:MM>] [on <day>...]` | admin | backups | immediate, not through the pipeline | When the box backs itself up: `off`, `daily at 03:00`, `weekly on sun at 03:00`, or `change` (after every applied change, once its confirm window is closed, when the configuration differs from the newest backup). |
 | `set change-rule <rule> <value>` | admin | - | immediate, not through the pipeline | Set one of the box's change rules: `review` on\|off, `tests` must-pass\|override-reason\|override\|off, `comment` on\|off, `confirm-default`, `confirm-min` and `confirm-max` in minutes, `confirm-required` on\|off. |
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow of one kind stays tracked, or how often the daemon sweeps expired ones (`gc-interval`). |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
@@ -235,6 +250,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
+| `show backups` | any | backups | reads | The backups this box keeps in /var/lib/f/backups: the schedule, how many are kept, and each with when it was taken, what took it, its size, the version that took it and its digest. |
 | `show boot` | any | - | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
 | `show change-rules` | any | - | reads | What a change must have gone through before this box applies it: whether the diff must have been looked at, what failing tests mean, the confirm window anybody may ask for, whether an apply may go without one, and whether it must say what it is for. |
 | `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |

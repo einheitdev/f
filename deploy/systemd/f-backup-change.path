@@ -1,0 +1,18 @@
+[Unit]
+Description=f: a backup after every applied change
+Documentation=https://github.com/einheitdev/f
+
+# Enabled by `f-backup reschedule` when the schedule is `change`, and
+# disabled otherwise. The live configuration, and f-confd's state,
+# which changes when a network change's window opens and closes.
+
+[Path]
+PathChanged=/etc/f/system.yaml
+PathChanged=/etc/f/rules.fw
+PathChanged=/etc/f/policy
+PathChanged=/etc/f/fd.yaml
+PathChanged=/var/lib/f/confd/confd.state
+Unit=f-backup@change.service
+
+[Install]
+WantedBy=paths.target

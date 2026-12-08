@@ -93,6 +93,7 @@
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
+#include "adapters/fw/backup_page.h"
 #include "adapters/fw/updates_page.h"
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
@@ -683,7 +684,8 @@ class ConfdClient {
     // An apply writes units and reloads services before it answers;
     // f-confd runs f-update for `update`, which asks fd and systemd.
     const bool slow = command.starts_with("commit") ||
-                      command.starts_with("rollback") || command == "update";
+                      command.starts_with("rollback") || command == "update" ||
+                      command == "backup";
     auto resp = tx_->SendRequest(
         req, std::chrono::milliseconds(slow ? 30000 : 1500));
     if (!resp) {
@@ -1927,68 +1929,87 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               auto plan = UploadedBackup(req);
               if (!plan) return std::move(plan.error());
-              const auto view = RestorePlanView(*plan);
-              if (!plan->Clean()) {
-                return Failed("this backup is not put into your "
-                              "candidates: " +
-                              view.value("why_not", std::string()));
-              }
-              const auto who = WhoOf(req);
-              const auto from = std::format(
-                  "of {}, taken {}",
-                  view.value("from", std::string()).empty()
-                      ? std::string("a box with no name")
-                      : view.value("from", std::string()),
-                  plan->backup.taken_at);
-              json staged = {{"system", false}, {"policy", false},
-                             {"notes", json::array()}};
-              // The system configuration, when it is another one.
-              if (plan->backup.system_yaml == system_.Text(who.user)) {
-                staged["notes"].push_back(
-                    "the system configuration is the one your candidate "
-                    "has already");
-              } else if (!ConsoleAllows("/network/review",
-                                        CurrentFeatures())) {
-                staged["notes"].push_back(
-                    "the system configuration is not changed from this "
-                    "box (features.yaml)");
-              } else {
-                const auto edit = system_.Edit(
-                    who, {{"op", "restore"},
-                          {"document", plan->backup.system_yaml},
-                          {"from", from}});
-                if (!edit) return Failed(edit.error());
-                staged["system"] = true;
-              }
-              // The policy, when the backup carries one.
-              if (plan->backup.rules_fw.empty()) {
-                staged["notes"].push_back("the backup carries no policy");
-              } else if (plan->backup.rules_fw ==
-                         changes_.Text(who.user)) {
-                staged["notes"].push_back(
-                    "the policy is the one your candidate has already");
-              } else if (!ConsoleAllows("/policy/rules/edit",
-                                        CurrentFeatures())) {
-                staged["notes"].push_back(
-                    "the policy is not changed from this box "
-                    "(features.yaml)");
-              } else {
-                const auto saved = changes_.Save(
-                    who, plan->backup.rules_fw,
-                    "the policy of the backup " + from);
-                if (!saved) return Failed(saved.error());
-                staged["policy"] = true;
-              }
-              changes_.Record(
-                  who, "backup restored into candidates",
-                  std::format("{}: system {}, policy {}", from,
-                              staged["system"].get<bool>() ? "staged"
-                                                           : "unchanged",
-                              staged["policy"].get<bool>() ? "staged"
-                                                           : "unchanged"));
-              return JsonReply({{"ok", true},
-                                {"next", "/settings/backup"},
-                                {"staged", staged}});
+              return StageRestore(WhoOf(req), *plan);
+            });
+
+    // -- Settings, Backup: the backups the box keeps by itself --
+    //
+    // f-backup (deploy/f_backup.py) through f-confd's `backup` verb:
+    // the files are root's and this process never opens them. Taking
+    // one and downloading one are an operator's or an admin's, like the
+    // download above; the schedule, a restore and a delete an admin's.
+    CROW_ROUTE(app, "/settings/backup/now")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (!MayChange(who.role)) {
+            return Failed("a backup is taken by an operator or an admin",
+                          403);
+          }
+          const auto got = confd_.Ask(who, "backup", {"now"}, "");
+          if (!got.reached) {
+            return Failed("f-confd, which keeps the backups, is not "
+                          "answering",
+                          503);
+          }
+          if (!got.ok) return Failed(got.error);
+          const auto j = json::parse(got.data, nullptr, false);
+          const auto id =
+              j.is_object() ? j.value("id", std::string()) : std::string();
+          changes_.Record(who, "backup stored", id);
+          return JsonReply({{"ok", true}, {"id", id}});
+        });
+    CROW_ROUTE(app, "/settings/backup/schedule")
+        .methods(crow::HTTPMethod::Post)([this](const crow::request& req) {
+          if (auto no = Refused(*eng_, req)) return std::move(*no);
+          const auto who = WhoOf(req);
+          if (who.role != "admin") {
+            return Failed("the backup schedule is an admin's to set", 403);
+          }
+          const auto body = BodyJson(req);
+          const auto mode = Field(body, "mode");
+          std::map<std::string, std::string> when;
+          if (const auto at = Field(body, "at"); !at.empty()) when["at"] = at;
+          if (const auto day = Field(body, "day"); !day.empty()) {
+            when["day"] = day;
+          }
+          std::map<std::string, std::string> keep;
+          for (const auto* k : {"last", "days"}) {
+            const auto v = Field(body, (std::string("keep_") + k).c_str());
+            if (!v.empty()) keep[k] = v;
+          }
+          // The retention first: a schedule is in force once it is
+          // written, and its first backup is pruned by these numbers.
+          if (!keep.empty()) {
+            const auto got = confd_.Ask(who, "backup", {"keep"}, "", keep);
+            if (!got.reached) {
+              return Failed("f-confd is not answering; nothing was changed",
+                            503);
+            }
+            if (!got.ok) return Failed(got.error);
+          }
+          const auto got =
+              confd_.Ask(who, "backup", {"schedule", mode}, "", when);
+          if (!got.reached) {
+            return Failed("f-confd is not answering; the schedule was not "
+                          "changed",
+                          503);
+          }
+          if (!got.ok) return Failed(got.error);
+          const auto j = json::parse(got.data, nullptr, false);
+          changes_.Record(
+              who, "backup schedule",
+              j.is_object() ? j.value("message", mode) : mode);
+          return JsonReply(
+              {{"ok", true},
+               {"warning", j.is_object() ? j.value("warning", std::string())
+                                         : std::string()}});
+        });
+    CROW_ROUTE(app, "/settings/backup/stored/<string>/<string>")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [this](const crow::request& req, const std::string& id,
+                   const std::string& what) {
+              return StoredBackup(req, id, what);
             });
 
     CROW_ROUTE(app, "/network/review")
@@ -3914,6 +3935,18 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         status.ok ? status.body.value("log_level_persisted_to",
                                       std::string())
                   : std::string();
+    // The backups the box keeps by itself, as f-backup says.
+    const auto got = confd_.Ask(who, "backup", {"status"}, "");
+    json stored = json(nullptr);
+    if (got.reached && got.ok) {
+      stored = json::parse(got.data, nullptr, false);
+      if (stored.is_discarded()) stored = json(nullptr);
+    }
+    data["stored"] = BackupsView(stored, who.role);
+    data["stored"]["error"] =
+        got.reached && got.ok ? std::string()
+        : got.error.empty()   ? std::string("f-confd did not answer")
+                              : got.error;
     return data;
   }
 
@@ -3948,6 +3981,131 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                                  ::f::sysconfig::ObservePorts());
     if (!plan) return std::unexpected(Failed(plan.error()));
     return std::move(*plan);
+  }
+
+  /// A backup put into the caller's candidates: its system
+  /// configuration into the network candidate and its policy into the
+  /// policy candidate, each to be reviewed and applied with its confirm
+  /// window. What an upload and a stored backup both come to.
+  auto StageRestore(const Who& who, const ::f::sysconfig::LoadPlan& plan)
+      -> crow::response {
+    const auto view = RestorePlanView(plan);
+    if (!plan.Clean()) {
+      return Failed("this backup is not put into your candidates: " +
+                    view.value("why_not", std::string()));
+    }
+    const auto from = std::format(
+        "of {}, taken {}",
+        view.value("from", std::string()).empty()
+            ? std::string("a box with no name")
+            : view.value("from", std::string()),
+        plan.backup.taken_at);
+    json staged = {{"system", false}, {"policy", false},
+                   {"notes", json::array()}};
+    // The system configuration, when it is another one.
+    if (plan.backup.system_yaml == system_.Text(who.user)) {
+      staged["notes"].push_back(
+          "the system configuration is the one your candidate has "
+          "already");
+    } else if (!ConsoleAllows("/network/review", CurrentFeatures())) {
+      staged["notes"].push_back(
+          "the system configuration is not changed from this box "
+          "(features.yaml)");
+    } else {
+      const auto edit =
+          system_.Edit(who, {{"op", "restore"},
+                             {"document", plan.backup.system_yaml},
+                             {"from", from}});
+      if (!edit) return Failed(edit.error());
+      staged["system"] = true;
+    }
+    // The policy, when the backup carries one.
+    if (plan.backup.rules_fw.empty()) {
+      staged["notes"].push_back("the backup carries no policy");
+    } else if (plan.backup.rules_fw == changes_.Text(who.user)) {
+      staged["notes"].push_back(
+          "the policy is the one your candidate has already");
+    } else if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+      staged["notes"].push_back(
+          "the policy is not changed from this box (features.yaml)");
+    } else {
+      const auto saved = changes_.Save(who, plan.backup.rules_fw,
+                                       "the policy of the backup " + from);
+      if (!saved) return Failed(saved.error());
+      staged["policy"] = true;
+    }
+    changes_.Record(
+        who, "backup restored into candidates",
+        std::format("{}: system {}, policy {}", from,
+                    staged["system"].get<bool>() ? "staged" : "unchanged",
+                    staged["policy"].get<bool>() ? "staged" : "unchanged"));
+    return JsonReply(
+        {{"ok", true}, {"next", "/settings/backup"}, {"staged", staged}});
+  }
+
+  /// One stored backup: `download` (GET, an operator's or an admin's),
+  /// `check`, `restore` and `delete` (POST, an admin's). The document
+  /// is f-confd's answer to `backup get`; this process never opens
+  /// /var/lib/f/backups. A download is on the change record.
+  auto StoredBackup(const crow::request& req, const std::string& id,
+                    const std::string& what) -> crow::response {
+    if (auto no = Refused(*eng_, req)) return std::move(*no);
+    const auto who = WhoOf(req);
+    const bool post = req.method == crow::HTTPMethod::Post;
+    if (what == "download" ? post : !post) {
+      return Failed("not this way", 405);
+    }
+    if (what == "download") {
+      if (!MayChange(who.role)) {
+        return Failed("a backup holds the whole configuration of the box: "
+                      "an operator or an admin downloads one",
+                      403);
+      }
+    } else if (what == "check" || what == "restore" || what == "delete") {
+      if (who.role != "admin") {
+        return Failed(std::format("to {} a stored backup is an admin's; you "
+                                  "are signed in as {}",
+                                  what, who.role.empty()
+                                            ? std::string("nobody")
+                                            : who.role),
+                      403);
+      }
+    } else {
+      return Failed("there is no such thing to do with a backup", 404);
+    }
+    if (what == "delete") {
+      const auto got = confd_.Ask(who, "backup", {"delete", id}, "");
+      if (!got.reached) return Failed("f-confd is not answering", 503);
+      if (!got.ok) return Failed(got.error);
+      changes_.Record(who, "backup deleted", id);
+      return JsonReply({{"ok", true}});
+    }
+    const auto got = confd_.Ask(who, "backup", {"get", id}, "");
+    if (!got.reached) return Failed("f-confd is not answering", 503);
+    if (!got.ok) return Failed(got.error, 404);
+    const auto j = json::parse(got.data, nullptr, false);
+    if (!j.is_object() || !j.contains("document") ||
+        !j["document"].is_string()) {
+      return Failed("f-confd's answer holds no backup", 502);
+    }
+    const auto& text = j["document"].get_ref<const std::string&>();
+    if (what == "download") {
+      const auto name = j.value("name", id + ".f-backup");
+      changes_.Record(who, "backup downloaded", name);
+      crow::response r{200, text};
+      r.set_header("Content-Type", "application/yaml; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   "attachment; filename=\"" + name + "\"");
+      r.set_header("Cache-Control", "no-store");
+      r.set_header("X-Content-Type-Options", "nosniff");
+      return r;
+    }
+    auto plan = ReadBackupUpload(text, ::f::sysconfig::ObservePorts());
+    if (!plan) return Failed(plan.error());
+    if (what == "check") {
+      return JsonReply({{"ok", true}, {"plan", RestorePlanView(*plan)}});
+    }
+    return StageRestore(who, *plan);
   }
 
   auto InterfacesData(const crow::request& req, const std::string& selected)

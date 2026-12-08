@@ -5589,7 +5589,7 @@ GRID_AUDIT = r"""
     }
   }
   for (const table of document.querySelectorAll(
-           '#upd-history-table')) {
+           '#upd-history-table, #backup-table')) {
     if (!shown(table)) continue;
     const heads = [...table.querySelectorAll('thead th')].map(
         (th) => Math.round(th.getBoundingClientRect().left));
@@ -5702,11 +5702,177 @@ def settings_look_checks(b, c, url, box, shots):
   c.no_errors(b, "Settings look")
   _update_state(box, "idle", now)
 
+# -- Settings, Backup: the backups the box keeps -------------------------
+
+BACKUP_SYSTEMCTL = """#!/bin/sh
+# devbox: f-update's and f-backup's units are not started here; anything
+# else goes to the real systemctl.
+for a in "$@"; do
+  case "$a" in f-update.service|f-backup*) exit 0 ;; esac
+done
+exec /usr/bin/systemctl "$@"
+"""
+
+def _prepare_backup_box(box):
+  """This tree's f-backup in the box with an empty store."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_backup.py"),
+                  f"{box}:/usr/bin/f-backup"], check=True,
+                 capture_output=True)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /opt/devbox/bin && cat > /opt/devbox/bin/"
+                  "systemctl && chmod 755 /opt/devbox/bin/systemctl "
+                  "/usr/bin/f-backup && rm -rf /var/lib/f/backups "
+                  "/etc/f/backup.yaml"],
+                 input=BACKUP_SYSTEMCTL, text=True, check=True,
+                 capture_output=True)
+
+def _stored(box):
+  """What the box's store holds: f-backup's status."""
+  r = subprocess.run(["docker", "exec", box, "f-backup", "status"],
+                     capture_output=True, text=True, timeout=60,
+                     check=False)
+  return json.loads(r.stdout) if r.returncode == 0 else {}
+
+def backups_checks(b, c, url, box, shots):
+  """As the admin: back up now, the list, the schedule form and its
+  refusals, a download, a restore into the candidates, a delete."""
+  _prepare_backup_box(box)
+  b.goto(url + "/settings/backup")
+  c.that(b.js("!!document.querySelector('#backup-stored .c-empty')"),
+         "an empty store says so")
+  b.js("document.querySelector('#backup-now').click()")
+  b.wait("document.querySelectorAll('#backup-table tbody tr').length === 1",
+         "the backup to be listed", seconds=20)
+  st = _stored(box)
+  c.that(len(st.get("backups", [])) == 1 and
+         st["backups"][0]["trigger"] == "manual" and
+         st["backups"][0]["by"], f"Back up now took one, in the admin's "
+         f"name ({st.get('backups')})")
+  _, mode = _box(box, "stat", "-c", "%a %U", "/var/lib/f/backups")
+  c.that(mode.strip() == "700 root", f"the store is root's alone ({mode})")
+  ident = st["backups"][0]["id"]
+  got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+             "{credentials: 'same-origin'}).then(r => r.text().then(t => "
+             "[r.status, r.headers.get('Content-Disposition') || '', t]))")
+  c.that(got[0] == 200 and got[1].endswith(f'-{ident}.f-backup"') and
+         got[2].startswith("# f appliance configuration backup."),
+         f"Download gives the document ({got[0]}, {got[1]})")
+  b.goto(url + "/policy/changes")
+  c.that("backup downloaded" in b.js("document.body.textContent"),
+         "the download is on the change record")
+  # The schedule: a refusal where it is typed, then saved.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('#backup-mode [data-value=\"weekly\"]')"
+       ".click()")
+  c.that(not b.js("document.querySelector('[data-when=\"weekly\"]')"
+                  ".hidden"), "weekly asks for a day")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'5000'; k.dispatchEvent(new Event('input', {bubbles: true}));")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  time.sleep(0.5)
+  c.that(b.js("document.querySelector('#backup-keep-last')"
+              ".getAttribute('aria-invalid')") == "true",
+         "5000 backups is refused where it is typed")
+  c.that(_stored(box)["config"]["schedule"] == "off",
+         "and nothing is sent")
+  b.js("var k = document.querySelector('#backup-keep-last'); k.value = "
+       "'7'; k.dispatchEvent(new Event('input', {bubbles: true}));"
+       "document.querySelector('#backup-at').value = '04:45';"
+       "document.querySelector('#backup-day').value = 'tue';")
+  b.js("document.querySelector('#backup-schedule-save').click()")
+  b.wait("document.querySelector('#backup-schedule-words') && "
+         "document.querySelector('#backup-schedule-words').textContent"
+         ".includes('Tuesday')", "the schedule to be saved", seconds=15)
+  cfg = _stored(box)["config"]
+  c.that((cfg["schedule"], cfg["at"], cfg["day"], cfg["keep_last"]) ==
+         ("weekly", "04:45", "tue", 7), f"the schedule is kept ({cfg})")
+  # A restore from the store: checked, staged into the candidates.
+  b.js("document.querySelector('[data-restore=\"" + ident + "\"]').click()")
+  b.wait("!document.querySelector('#restore-plan').hidden",
+         "the stored backup to be checked", seconds=15)
+  c.that(b.js("!document.querySelector('#restore-stage').disabled"),
+         "it fits this box")
+  b.shot(shots / "backup-restore-plan.png")
+  b.js("document.querySelector('#restore-stage').click()")
+  _dialog(b, c, "Stage this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('#restore-staged').hidden",
+         "the stage to be said", seconds=15)
+  said = b.js("document.querySelector('#restore-staged').textContent")
+  c.that("Nothing was applied" in said, f"staged, nothing applied ({said})")
+  # A delete asks first.
+  b.goto(url + "/settings/backup")
+  b.js("document.querySelector('[data-post$=\"" + ident + "/delete\"]')"
+       ".click()")
+  _dialog(b, c, "Delete this backup?")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.wait("!document.querySelector('[data-backup=\"" + ident + "\"]')",
+         "the backup to go", seconds=15)
+  c.that(not _stored(box)["backups"], "the delete removed it")
+  c.no_errors(b, "Settings, Backup")
+
+def backups_role_checks(c, args, url, box):
+  """An operator takes and downloads and nothing more; a viewer only
+  reads the list. The server refuses what the page does not offer."""
+  _box(box, "f-backup", "take")
+  ident = _stored(box)["backups"][0]["id"]
+  for user, pwfile, role in ((args.policy_user, args.policy_password_file,
+                              "operator"),
+                             (args.viewer_user, args.viewer_password_file,
+                              "viewer")):
+    if not user:
+      continue
+    b = Browser(args.chromium)
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, user, pathlib.Path(pwfile).read_text().strip())
+      b.goto(url + "/settings/backup")
+      offered = b.js("[!!document.querySelector('#backup-now'), "
+                     "!!document.querySelector('[data-restore]'), "
+                     "!!document.querySelector('#backup-schedule'), "
+                     "!!document.querySelector('a[href$=\"/download\"]')]")
+      want = [role == "operator", False, False, role == "operator"]
+      c.that(offered == want, f"{role}: offered {offered}, want {want}")
+      for path, body, code in (
+          ("/settings/backup/schedule", {"mode": "off"}, 403),
+          (f"/settings/backup/stored/{ident}/restore", {}, 403),
+          (f"/settings/backup/stored/{ident}/delete", {}, 403),
+          ("/settings/backup/now", {}, 200 if role == "operator" else 403)):
+        got = _post(b, path, body)
+        c.that(got[0] == code, f"{role}: {path} answers {got[0]}, want "
+               f"{code}")
+      got = b.js("fetch('/settings/backup/stored/" + ident + "/download', "
+                 "{credentials: 'same-origin'}).then(r => r.status)")
+      _forget(b, f"/settings/backup/stored/{ident}/download")
+      c.that(got == (200 if role == "operator" else 403),
+             f"{role}: a download answers {got}")
+      c.no_errors(b, f"Settings, Backup as {role}")
+    finally:
+      b.close()
+
+def run_backups(c, args, url, password):
+  """`--only backups`: the stored backups as the admin, then the roles."""
+  if not args.box:
+    c.that(False, "--only backups needs --box, the dev box's container")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    backups_checks(b, c, url, args.box, args.shots)
+  finally:
+    b.close()
+  backups_role_checks(c, args, url, args.box)
+
 def run_settings_look(c, args, url, password):
   """`--only settings-look`: the grids and tables of Settings."""
   if not args.box:
     c.that(False, "--only settings-look needs --box")
     return
+  _prepare_backup_box(args.box)
+  _box(args.box, "f-backup", "take")
+  _box(args.box, "f-backup", "take", "--trigger", "schedule")
   b = Browser(args.chromium)
   try:
     b.size(*DESKTOP)
@@ -7946,7 +8112,7 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, updates, "
+                       "services, diagnostics, updates, backups, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
@@ -8033,6 +8199,8 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
+    if "backups" in only:
+      run_backups(c, args, url, password)
     if "settings-look" in only:
       run_settings_look(c, args, url, password)
     if LEASE_DELAY:

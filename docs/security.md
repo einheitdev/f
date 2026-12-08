@@ -160,6 +160,18 @@ An appliance updates f when an admin asks ([install.md § Updating](install.md#u
 - **Held, not automatic.** f's packages are held and blacklisted for unattended-upgrades, so nothing installs f behind the admin's back, and an update cannot start while a policy or network change waits to be confirmed.
 - **Not yet:** the repository's metadata has no `Valid-Until`, so a stale but correctly signed index (a mirror replaying an old one) is accepted and reads as "nothing newer". Debian's own packages come from Debian's archive and its keys, and the console only reports whether they are installed automatically.
 
+## Backups on the box
+
+A box keeps backups of its configuration when an admin schedules them ([install.md § Backups](install.md#backups)). What they hold, where, and who reads them:
+
+- **What is in one.** The system configuration, the policy and `fd.yaml`, verbatim: the network's layout, the zones, the rules, the DHCP reservations with their MAC addresses. **Not** the console's accounts or their argon2id hashes (`/etc/f/ui-users`), not the console's private key (`/etc/f/tls`), not the setup code. `save config`, the console's download and a stored backup are the same document. None of the three files holds a secret f knows of; a DHCP option or a comment typed into one is kept as typed.
+- **Where.** `/var/lib/f/backups`, `0700 root`, each backup `0600 root` with its facts beside it (`<id>.json`: when, what took it, who, size, the document's digest, the SHA-256 of the file, the version). The schedule is `/etc/f/backup.yaml` (`0644`, it says when, not what). Not encrypted.
+- **Who reads them.** Root. The console (`www-data`) never opens the directory and the CLI does not either: both ask `f-confd`, whose socket is the group `f-control`'s, and `f-confd` runs `f-backup`. Nothing a client sends is a path: an id is held to `20261208T030000Z-1a2b`'s shape, a time to `HH:MM`, a day and a mode to their words, the retention to numbers, and the arguments are an argument vector, never a shell. `f-backup get` checks the file against the SHA-256 it wrote.
+- **Roles.** The console and the CLI allow the list to everybody, taking and downloading a backup to an operator or an admin (as `save config` and the download always were), and the schedule, a restore and a delete to an admin. `f-confd` refuses the same to a request that names its role; as for every verb of that socket, a process with the group and no role is not held by it ([The web console](#what-its-user-can-make-the-daemons-do)).
+- **Logged.** Every backup taken, read (a download or a restore) and deleted is a line in the journal (`journalctl -t f-backup`), with who asked; the console's downloads, restores and deletes are also on its change log. No backup's content is logged.
+- **Restoring** never applies anything: a stored backup goes into candidates, checked against this box's ports, and from there through the review and the confirm window of every change.
+- **Not yet:** an encrypted backup, and a copy off the box. A stolen disk has the configuration in clear, as `/etc/f` itself is.
+
 ## Supply chain
 
 What is there, and what is not yet:

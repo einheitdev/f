@@ -502,6 +502,8 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  # The door to the box's stored backups (f/confd/backup_verb.h).
+  src/confd/backup_verb.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -551,6 +553,8 @@ target_link_options(f-cni PRIVATE -static)
 add_executable(f-sysconf cmd/f_sysconf.cc)
 target_link_libraries(f-sysconf PRIVATE
   libf-sysconfig CLI11::CLI11)
+# `save-config` stamps the backup with this build's version.
+add_dependencies(f-sysconf f-version)
 
 # ============================================================================
 # fctl — engine control CLI
@@ -649,6 +653,8 @@ install(PROGRAMS deploy/f_datapath_tune.py
   COMPONENT f)
 install(PROGRAMS deploy/f_update.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-update COMPONENT f)
+install(PROGRAMS deploy/f_backup.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-backup COMPONENT f)
 # The key f's APT repository is signed with, when this tree has it
 # (deploy/apt/einheit-archive-keyring.asc, the public half of the
 # site's repository key). f-update pins the source to it. A build
@@ -746,6 +752,10 @@ install(FILES
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-update.service
+  deploy/systemd/f-backup@.service
+  deploy/systemd/f-backup.timer
+  deploy/systemd/f-backup-change.path
+  deploy/systemd/f-backup-schedule.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

@@ -72,6 +72,11 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "confirm window and the way back; f-update.service. Off, the "
      "system's own apt updates f",
      true, false, false},
+    {Feature::kBackups, "backups", "scheduled backups",
+     "the box backs its configuration up by itself, on a schedule or "
+     "after every applied change, into /var/lib/f/backups (`backup now`, "
+     "Settings, Backup); f-backup.timer. Off, a backup is a download",
+     true, true, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -476,6 +481,7 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   }
   if (unit == "f-chrony.service") return {Feature::kNtp};
   if (unit == "f-update.service") return {Feature::kUpdates};
+  if (unit.starts_with("f-backup")) return {Feature::kBackups};
   return {};
 }
 

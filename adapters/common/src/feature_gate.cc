@@ -157,6 +157,13 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"update_confirm", All({Feature::kUpdates})},
       {"update_rollback", All({Feature::kUpdates})},
       {"update_channel", All({Feature::kUpdates})},
+      // The backups the box keeps by itself (f-backup).
+      {"show_backups", All({Feature::kBackups})},
+      {"backup_now", All({Feature::kBackups})},
+      {"backup_schedule_set", All({Feature::kBackups})},
+      {"backup_keep_set", All({Feature::kBackups})},
+      {"backup_restore", All({Feature::kBackups})},
+      {"backup_delete", All({Feature::kBackups})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -400,6 +407,17 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"route", "/settings/updates/<verb>",
        "check, download, apply, confirm, rollback, channel (POST)",
        All({Feature::kUpdates})},
+      // -- backups ---------------------------------------------------
+      {"route", "/settings/backup/now", "take a backup now (POST)",
+       All({Feature::kBackups})},
+      {"route", "/settings/backup/schedule",
+       "the backup schedule and retention (POST)",
+       All({Feature::kBackups})},
+      {"route", "/settings/backup/stored/<id>/<what>",
+       "a stored backup: download, check, restore, delete",
+       All({Feature::kBackups})},
+      {"panel", "backup-stored", "Backup: the backups the box keeps",
+       All({Feature::kBackups})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},

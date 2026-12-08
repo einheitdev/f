@@ -8,6 +8,10 @@
   var doc = document;
   function $(sel, el) { return (el || doc).querySelector(sel); }
   var text = '';
+  // Where the backup being restored comes from: the chosen file, or
+  // one the box keeps (its id). The check and the stage go to the
+  // same place either way, and stage the same way.
+  var stored = '';
 
   function make(tag, cls, words) {
     var e = doc.createElement(tag);
@@ -40,6 +44,7 @@
 
   function forget() {
     text = '';
+    stored = '';
     var input = $('#restore-file');
     input.value = '';
     // The file control writes the name: tell it the file is gone.
@@ -97,9 +102,19 @@
     $('#restore-plan').scrollIntoView({ block: 'nearest' });
   }
 
+  function checkUrl() {
+    return stored ? '/settings/backup/stored/' + stored + '/check'
+                  : '/settings/backup/check';
+  }
+
+  function stageUrl() {
+    return stored ? '/settings/backup/stored/' + stored + '/restore'
+                  : '/settings/backup/restore';
+  }
+
   function check() {
     $('#restore-error').hidden = true;
-    window.Console.postJson('/settings/backup/check', { document: text })
+    window.Console.postJson(checkUrl(), stored ? {} : { document: text })
         .then(function (j) {
           if (!j.ok) { refuse(j.error || 'The box did not say why.'); return; }
           show(j.plan);
@@ -119,6 +134,7 @@
     }
     var reader = new FileReader();
     reader.onload = function () {
+      stored = '';
       text = String(reader.result);
       check();
     };
@@ -139,8 +155,9 @@
     }).then(function (yes) {
       if (!yes) return;
       button.disabled = true;
-      window.Console.postJson('/settings/backup/restore',
-                              { document: text }).then(function (j) {
+      window.Console.postJson(stageUrl(),
+                              stored ? {} : { document: text })
+          .then(function (j) {
         if (!j.ok) {
           button.disabled = false;
           refuse(j.error || 'The box did not say why.');
@@ -185,8 +202,77 @@
     out.hidden = false;
   }
 
+  // A backup the box keeps, to be restored: checked like a file.
+  function restoreStored(id) {
+    if (!$('#restore-plan')) return;
+    text = '';
+    stored = id;
+    var name = $('#restore-name');
+    if (name) {
+      name.textContent = 'Backup ' + id + ', kept on this box';
+      name.dataset.empty = 'false';
+    }
+    $('#restore-staged').hidden = true;
+    check();
+  }
+
+  // The schedule: the mode decides which fields count.
+  function modeShown(mode) {
+    doc.querySelectorAll('[data-when]').forEach(function (el) {
+      var w = el.dataset.when;
+      el.hidden = !(w === 'timed' ? (mode === 'daily' || mode === 'weekly')
+                                  : w === mode);
+    });
+  }
+
+  function saveSchedule(button) {
+    var form = $('#backup-schedule');
+    if (window.ConsoleWidgets && !window.ConsoleWidgets.check(form)) return;
+    var err = $('[data-error]', form);
+    err.hidden = true;
+    var mode = $('#backup-mode').dataset.chosen;
+    var body = {
+      mode: mode,
+      keep_last: $('#backup-keep-last').value.trim(),
+      keep_days: $('#backup-keep-days').value.trim(),
+    };
+    if (mode === 'daily' || mode === 'weekly') body.at = $('#backup-at').value;
+    if (mode === 'weekly') body.day = $('#backup-day').value;
+    button.disabled = true;
+    window.Console.postJson('/settings/backup/schedule', body)
+        .then(function (j) {
+          button.disabled = false;
+          if (!j.ok) {
+            err.textContent = j.error || 'The box did not say why.';
+            err.hidden = false;
+            return;
+          }
+          location.reload();
+        }).catch(function () {
+          button.disabled = false;
+          err.textContent = 'The dashboard did not answer.';
+          err.hidden = false;
+        });
+  }
+
   function init() {
     if (!$('#backup-page')) return;
+    doc.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-restore]') : null;
+      if (b) restoreStored(b.dataset.restore);
+    });
+    var mode = $('#backup-mode');
+    if (mode) {
+      modeShown(mode.dataset.chosen);
+      doc.addEventListener('console:choice', function (e) {
+        if (!e.detail || e.detail.name !== 'backup-mode') return;
+        mode.dataset.chosen = e.detail.value;
+        modeShown(e.detail.value);
+      });
+      $('#backup-schedule-save').addEventListener('click', function (e) {
+        saveSchedule(e.currentTarget);
+      });
+    }
     var input = $('#restore-file');
     if (input) {
       input.addEventListener('change', function () { chosen(input); });

@@ -38,6 +38,7 @@
 #include "einheit/cli/confd/runtime.h"
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
+#include "f/confd/backup_verb.h"
 #include "f/confd/console_setup.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
@@ -77,6 +78,7 @@ auto main(int argc, char** argv) -> int {
   bool no_console = false;
   bool no_activate = false;
   std::string update_tool = "/usr/bin/f-update";
+  std::string backup_tool = "/usr/bin/f-backup";
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
 
@@ -127,6 +129,9 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--update-tool", update_tool,
                  "The updater f-confd runs for `update ...` (the box's "
                  "own update; f/confd/update_verb.h)");
+  app.add_option("--backup-tool", backup_tool,
+                 "The tool f-confd runs for `backup ...` (the box's "
+                 "stored backups; f/confd/backup_verb.h)");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -280,6 +285,11 @@ auto main(int argc, char** argv) -> int {
   // package it would be installing.
   rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
       update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
+  // The stored backups, root's alone: f-backup reads and writes them,
+  // and a reply carries at most one backup document (1 MiB, escaped).
+  rt_opts.verbs[f::confd::kBackupVerb] = f::confd::BackupVerb(
+      backup_tool, f::confd::RealUpdateRunner(std::chrono::seconds(120),
+                                              4 * 1024 * 1024));
 
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 

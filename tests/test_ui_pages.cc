@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/backup_page.h"
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/leases_page.h"
@@ -1602,6 +1603,10 @@ auto BackupPage(const std::string& role) -> json {
                {"most_words", "1 MiB"},
                {"policy_file", "rules.fw"},
                {"fd_file", "/etc/f/fd.yaml"}};
+  // f-confd did not answer for the stored backups: the page is the
+  // download and the restore it always was.
+  data["stored"] = BackupsView(json(nullptr), role);
+  data["stored"]["error"] = "";
   data = SystemPage(std::move(data), role != "viewer");
   data["candidate"] = {{"exists", false}, {"dirty", false}};
   data["sys_candidate"] = {{"exists", false}, {"dirty", false}};

@@ -2104,6 +2104,90 @@ auto RenderUpdate(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// `show backups` and what the `backup` verbs answer: the backups the
+/// box keeps by itself (deploy/f_backup.py), as f-confd reports them.
+auto RenderBackups(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto str = [](const json& o, const char* k) {
+    return o.contains(k) && o[k].is_string() ? o[k].get<std::string>()
+                                             : std::string();
+  };
+  if (!j.contains("backups")) {
+    // A verb's answer: what was done.
+    std::string words = str(j, "message");
+    if (words.empty() && !str(j, "id").empty()) {
+      words = str(j, "skipped").empty()
+                  ? "backup " + str(j, "id") + " taken"
+                  : str(j, "skipped");
+    }
+    // A warning is said by the shell itself, under the note.
+    RenderNote("BACKUP", words.empty() ? std::string("done") : words,
+               str(j, "warning").empty() ? "`show backups` lists them" : "",
+               str(j, "warning").empty() ? Semantic::Good : Semantic::Warn,
+               renderer);
+    return;
+  }
+  const auto& cfg = j.contains("config") ? j["config"] : json::object();
+  const auto mode = str(cfg, "schedule");
+  std::string when = "off";
+  if (mode == "daily") when = "daily at " + str(cfg, "at");
+  if (mode == "weekly") {
+    when = "weekly on " + str(cfg, "day") + " at " + str(cfg, "at");
+  }
+  if (mode == "change") when = "after every applied change";
+  const auto keep_last = cfg.value("keep_last", 0);
+  const auto keep_days = cfg.value("keep_days", 0);
+  std::string keep;
+  if (keep_last > 0) keep = std::format("the last {}", keep_last);
+  if (keep_days > 0) {
+    keep += std::format("{}{} days", keep.empty() ? "" : ", and ",
+                        keep_days);
+  }
+  Table head;
+  AddColumn(head, "BACKUPS");
+  AddColumn(head, "");
+  AddRow(head, {Cell{"schedule"}, Cell{when}});
+  if (j.value("next_s", std::int64_t{0}) > 0) {
+    AddRow(head, {Cell{"next"},
+                  Cell{UtcMinute(j.value("next_s", std::int64_t{0}))}});
+  }
+  AddRow(head, {Cell{"keep"}, Cell{keep.empty() ? "-" : keep}});
+  AddRow(head, {Cell{"stored in"}, Cell{str(j, "store")}});
+  if (!str(j, "feature_off").empty()) {
+    AddRow(head, {Cell{"off"}, Cell{str(j, "feature_off"), Semantic::Dim}});
+  }
+  if (!str(j, "config_error").empty()) {
+    AddRow(head, {Cell{"error"}, Cell{str(j, "config_error"), Semantic::Bad}});
+  }
+  RenderFormatted(head, renderer);
+  if (j["backups"].empty()) {
+    Prose(renderer) << "\nNo backup on this box yet: `backup now`.\n";
+    return;
+  }
+  Prose(renderer) << "\n";
+  Table t;
+  AddColumn(t, "ID");
+  AddColumn(t, "WHEN");
+  AddColumn(t, "TRIGGER");
+  AddColumn(t, "SIZE");
+  AddColumn(t, "VERSION");
+  AddColumn(t, "DIGEST");
+  for (const auto& b : j["backups"]) {
+    auto trigger = str(b, "trigger");
+    if (trigger == "manual" && !str(b, "by").empty()) {
+      trigger += " (" + str(b, "by") + ")";
+    }
+    AddRow(t, {Cell{str(b, "id")},
+               Cell{UtcMinute(b.value("at_s", std::int64_t{0}))},
+               Cell{trigger},
+               Cell{std::format("{} B", b.value("size", std::int64_t{0}))},
+               Cell{str(b, "version")},
+               Cell{str(b, "digest").substr(0, 12)}});
+  }
+  RenderFormatted(t, renderer);
+}
+
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   if (!j.is_object()) return;
@@ -3225,6 +3309,25 @@ auto RenderLoadConfig(const Response& response, Renderer& renderer)
 
   RenderDiagnostics(j, renderer);
 
+  if (j.contains("staged")) {
+    // `restore backup`: into the candidate, never onto the box.
+    if (j.value("staged", false)) {
+      out << "\nstaged in this session's candidate"
+          << (j.value("forced", false) ? " (forced: fix the interface pins "
+                                         "before `apply system`)"
+                                       : "")
+          << ". Nothing is applied:\n  `show diff` and `show diff "
+             "system`, then `commit` and `apply system`, each with its "
+             "window\n";
+    } else {
+      out << "\nnothing was staged. Re-pin the interfaces to this box's "
+             "hardware, or `restore backup <id> force`\n";
+    }
+    for (const auto& n : j.value("notes", json::array())) {
+      out << "  note: " << n.get<std::string>() << "\n";
+    }
+    return;
+  }
   if (j.value("written", false)) {
     if (j.value("forced", false)) {
       out << "\nwritten anyway (forced). Fix the interface pins "
@@ -4904,6 +5007,12 @@ class FwAdapter final : public cli::ProductAdapter {
                    "that is waiting to be confirmed, and /etc/f as it "
                    "was, now."),
         MakeUpdateChannel(),
+        MakeShowBackups(),
+        MakeBackupNow(),
+        MakeSetBackupSchedule(),
+        MakeSetBackupKeep(),
+        MakeRestoreBackup(),
+        MakeNoBackup(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -5131,6 +5240,12 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderUiUsers(response, renderer);
     } else if (wc == "show_update" || wc.starts_with("update_")) {
       RenderUpdate(response, renderer);
+    } else if (wc == "show_backups" || wc == "backup_now" ||
+               wc == "backup_schedule_set" || wc == "backup_keep_set" ||
+               wc == "backup_delete") {
+      RenderBackups(response, renderer);
+    } else if (wc == "backup_restore") {
+      RenderLoadConfig(response, renderer);
     } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
       RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
@@ -5612,6 +5727,101 @@ class FwAdapter final : public cli::ProductAdapter {
              "Then checks it.";
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "channel", .help = "stable or testing",
+               .required = true}};
+    return c;
+  }
+
+  // The backups the box keeps by itself (f/confd/backup_verb.h,
+  // deploy/f_backup.py). Reading the list is everybody's; taking one is
+  // an operator's, like `save config`; the schedule, a restore and a
+  // delete are an admin's, like `load config`.
+  static auto MakeShowBackups() -> CommandSpec {
+    return Show("backups", "show_backups",
+                "The backups this box keeps in /var/lib/f/backups: the "
+                "schedule, how many are kept, and each with when it was "
+                "taken, what took it, its size, the version that took "
+                "it and its digest.");
+  }
+
+  static auto MakeBackupNow() -> CommandSpec {
+    CommandSpec c;
+    c.path = "backup now";
+    c.wire_command = "backup_now";
+    c.help = "Take a backup now and keep it on this box: the document "
+             "`save config` writes (system, policy, daemon settings; no "
+             "accounts, no keys), root's alone. The retention applies.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakeSetBackupSchedule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup schedule";
+    c.wire_command = "backup_schedule_set";
+    c.help = "When the box backs itself up: `off`, `daily at 03:00`, "
+             "`weekly on sun at 03:00`, or `change` (after every applied "
+             "change, once its confirm window is closed, when the "
+             "configuration differs from the newest backup). The time is "
+             "the box's.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "mode", .help = "off, daily, weekly or change",
+         .required = true},
+        {.name = "at <HH:MM>", .help = "at <HH:MM>: the time of day",
+         .required = false},
+        {.name = "on <day>", .help = "on <day>: mon to sun, for weekly",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetBackupKeep() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set backup keep";
+    c.wire_command = "backup_keep_set";
+    c.help = "How many backups the box keeps: `last <n>` backups, "
+             "`days <n>` days, or both (a backup goes when either says "
+             "so; the newest stays). 0 is no limit; never both 0.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "last <n>", .help = "last <n>: the newest n, 0 to 1000",
+         .required = false},
+        {.name = "days <n>", .help = "days <n>: n days, 0 to 3650",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeRestoreBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restore backup";
+    c.wire_command = "backup_restore";
+    c.help = "Stage a backup this box keeps into the candidate, in "
+             "`configure`: its system configuration as the staged "
+             "system edit, its policy as the candidate policy. It is "
+             "checked against this box's ports first, as `load config` "
+             "does. Nothing is applied: `show diff`, then `commit` and "
+             "`apply system`, each with its window.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "id", .help = "a backup's id, from `show backups`",
+         .required = true},
+        {.name = "force",
+         .help = "stage it even though the hardware does not match",
+         .required = false},
+    };
+    return c;
+  }
+
+  static auto MakeNoBackup() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no backup";
+    c.wire_command = "backup_delete";
+    c.help = "Remove a backup this box keeps.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "id", .help = "a backup's id, from `show backups`",
                .required = true}};
     return c;
   }

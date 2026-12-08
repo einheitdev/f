@@ -282,6 +282,54 @@ components:
       health check and the confirm window. Without it `update check`
       and `update apply` are accepted and nothing ever runs them.
 
+  - id: unit-f-backup
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup@.service
+    dest: /usr/lib/systemd/system/f-backup@.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Takes one backup when the timer or the change path starts it: `f-backup run schedule|change`. Without it a schedule is accepted and no backup is ever taken.
+
+  - id: unit-f-backup-timer
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup.timer
+    dest: /usr/lib/systemd/system/f-backup.timer
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Starts f-backup@schedule.service at the time /etc/f/backup.yaml names (its drop-in is written by f-backup-schedule.service). Without it `daily` and `weekly` take nothing.
+
+  - id: unit-f-backup-change-path
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup-change.path
+    dest: /usr/lib/systemd/system/f-backup-change.path
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Starts f-backup@change.service when the live configuration or f-confd's confirm state changes. Without it `after every applied change` takes nothing.
+
+  - id: unit-f-backup-schedule
+    group: units
+    kind: file
+    source: deploy/systemd/f-backup-schedule.service
+    dest: /usr/lib/systemd/system/f-backup-schedule.service
+    mode: "0644"
+    requirement: required
+    needed_by: einheit-f backup verbs, the console's Settings, Backup
+    features: [backups]
+    why: >-
+      Writes the timer's drop-in and enables the timer or the path as root, which f-confd may not. Without it a changed schedule is written down and never takes effect.
+
   - id: unit-einheit-f-ui
     group: units
     kind: file
@@ -429,6 +477,20 @@ components:
       of /etc/f, a health check and a confirm window, and the way back
       to the version the box had. f-confd runs it for the CLI and the
       console.
+
+  - id: f-backup
+    group: data
+    kind: file
+    source: deploy/f_backup.py
+    dest: "{prefix}/bin/f-backup"
+    mode: "0755"
+    requirement: required
+    needed_by: f-backup@.service, f-confd's backup verbs
+    features: [backups]
+    why: >-
+      The box's own backups: takes the `save config` document into
+      /var/lib/f/backups (root only), applies the retention, and writes
+      the schedule. f-confd runs it for the CLI and the console.
 
   - id: f-datapath-tune
     group: data

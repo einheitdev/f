@@ -6,8 +6,11 @@
    mean here before anything is staged. #}
 <div class="c-toolbar">
   <span class="c-title">Backup</span>
-  <span class="c-note">one file</span>
+  <span class="c-note" id="backup-count">{% if stored.answered and stored.feature %}{{ stored.count }} on this box{% if stored.count > 0 %} &#183; {{ stored.total }}{% endif %}{% else %}one file{% endif %}</span>
   <span class="c-toolbar-right">
+{% if stored.may_take and stored.feature %}
+    <button type="button" class="c-btn" id="backup-now" data-post="/settings/backup/now" data-w-skip><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Back up now</button>
+{% endif %}
 {% if sys_candidate.dirty and allow.sysdoc %}
     <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
 {% endif %}
@@ -17,16 +20,96 @@
   </span>
 </div>
 <div class="c-content" id="backup-page" data-most-bytes="{{ most_bytes }}">
+{% if stored.error != "" %}
+  <div class="c-banner c-banner-box" id="backup-confd" data-state="warn">The backups this box keeps cannot be read now: {{ stored.error }}</div>
+{% else if not stored.feature %}
+  <div class="c-banner c-banner-box" id="backup-off" data-readonly>{{ stored.feature_off }}</div>
+{% endif %}
+{% if stored.config_error != "" %}
+  <div class="c-banner c-banner-box" data-state="bad">{{ stored.config_error }}</div>
+{% endif %}
+<div class="c-form-error c-banner-box" id="backup-error" data-error hidden></div>
+{% if stored.answered and stored.feature %}
   <div class="c-row">
-    <section class="c-panel" aria-label="Download">
+    <section class="c-panel" aria-label="On this box" id="backup-stored">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>On this box</span>
+        <button type="button" class="c-info" popovertarget="stored-about" aria-label="About the stored backups" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="stored-about" popover><p>Each is the same document as a download: the system configuration, the policy and the daemon's settings, with a digest over them. None holds the console's accounts, their password hashes or the certificate's private key. They are not encrypted.</p><p>They are kept in /var/lib/f/backups, which only root reads; this console asks f-confd for them and every download is on the change record. A disk that fails takes them with it: download one, or keep the configuration's history on another machine.</p></div>
+        <span class="c-panel-tools" id="backup-schedule-words">{{ stored.schedule.words }}</span>
+      </div>
+      <div class="c-panel-body">
+{% if stored.count == 0 %}
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No backup on this box yet</strong><p>{% if stored.may_take %}Back up now takes one; a schedule takes them by itself.{% else %}An operator or an admin takes one.{% endif %}</p></div>
+{% else %}
+        <div class="c-scroll">
+        <table class="c-table" id="backup-table" style="min-width: 744px">
+          <colgroup><col style="width: 184px"><col style="width: 190px"><col style="width: 84px"><col style="width: 120px"><col style="width: 100px"><col></colgroup>
+          <thead><tr><th>When</th><th>Trigger</th><th>Size</th><th>Version</th><th>Digest</th><th><span class="c-visually-hidden">Actions</span></th></tr></thead>
+          <tbody>
+{% for r in stored.rows %}
+            <tr data-backup="{{ r.id }}"><td><time data-ts="{{ r.at_s }}">{{ r.id }}</time></td><td><span class="c-word-ic"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ r.icon }}"/></svg>{{ r.trigger_label }}</span>{% if r.by != "" %} <span class="c-dim">{{ r.by }}</span>{% endif %}</td><td>{{ r.size }}</td><td class="c-mono" title="{{ r.version }}">{{ r.version }}</td><td class="c-mono" title="{{ r.digest }}">{{ r.digest_short }}</td><td class="c-actions">{% if stored.may_take %}<a class="c-ibtn" data-tip href="/settings/backup/stored/{{ r.id }}/download" download aria-label="Download"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg></a>{% endif %}{% if stored.may_restore %}<button type="button" class="c-ibtn" data-tip data-restore="{{ r.id }}" aria-label="Restore into candidates"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg></button><button type="button" class="c-ibtn" data-tip data-post="/settings/backup/stored/{{ r.id }}/delete" data-confirm="Delete this backup?" data-confirm-effect="The backup taken {{ r.id }} is removed from this box. Backups already downloaded are not touched." data-confirm-ok="Delete" data-confirm-kind="danger" aria-label="Delete"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>{% endif %}</td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+        </div>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% endif %}
+  <div class="c-row">
+{% if stored.answered and stored.feature %}
+    <section class="c-panel c-f5" aria-label="Schedule" id="backup-schedule-panel" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Schedule</span>
+        <button type="button" class="c-info" popovertarget="schedule-about" aria-label="About the schedule" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="schedule-about" popover><p>Daily or weekly at a time of the box's clock, or after every applied change once its confirm window is closed (a change that is rolled back is not kept twice: a backup is only taken when the configuration differs from the newest one).</p><p>Keep the last N backups, or those of the last N days, or both: a backup goes when either says so, and the newest is never removed. The same from the CLI: <span class="c-inline-code">einheit-f set backup schedule daily at 03:00</span>, <span class="c-inline-code">set backup keep last 14</span>.</p></div>
+      </div>
+      <div class="c-panel-body c-pad">
+{% if stored.may_admin %}
+        <form class="c-form" id="backup-schedule" autocomplete="off" onsubmit="return false">
+          <div class="c-fields">
+            <div class="c-fld c-fld-wide"><span>When</span>
+              <span class="c-seg" data-choice="backup-mode" id="backup-mode" data-chosen="{{ stored.schedule.mode }}" role="group" aria-label="When" style="white-space: nowrap">{% for m in stored.modes %}<button type="button" data-value="{{ m.value }}" aria-pressed="{% if m.on %}true{% else %}false{% endif %}">{{ m.label }}</button>{% endfor %}</span></div>
+            <label class="c-fld" for="backup-at" data-when="timed" style="flex: 0 1 9rem"><span>At<small class="c-fld-q">box time</small></span>
+              <input id="backup-at" name="at" type="time" step="60" value="{{ stored.schedule.at }}" required></label>
+            <label class="c-fld" for="backup-day" data-when="weekly" style="flex: 0 1 10rem"><span>On</span>
+              <select id="backup-day" name="day">{% for d in stored.days %}<option value="{{ d.value }}"{% if d.on %} selected{% endif %}>{{ d.label }}</option>{% endfor %}</select></label>
+          </div>
+          <div class="c-fields">
+            <label class="c-fld" for="backup-keep-last" style="flex: 0 1 9rem"><span>Keep last<small class="c-fld-q">0: no limit</small></span>
+              <input id="backup-keep-last" name="keep_last" data-w="int" data-w-min="0" data-w-max="1000" value="{{ stored.schedule.keep_last }}" required></label>
+            <label class="c-fld" for="backup-keep-days" style="flex: 0 1 9rem"><span>Keep days<small class="c-fld-q">0: no limit</small></span>
+              <input id="backup-keep-days" name="keep_days" data-w="int" data-w-min="0" data-w-max="3650" value="{{ stored.schedule.keep_days }}" required></label>
+          </div>
+          <div class="c-form-actions">
+            <button type="button" class="c-btn c-btn-solid" id="backup-schedule-save"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save</button>
+            <span class="c-hint" id="backup-next">{% if stored.schedule.next_s > 0 %}next <time data-ts="{{ stored.schedule.next_s }}">{{ stored.schedule.next_s }}</time>{% endif %}</span>
+          </div>
+          <div class="c-form-error" data-error hidden></div>
+        </form>
+{% else %}
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>When</dt><dd id="backup-when">{{ stored.schedule.words }}</dd></div>
+          <div class="c-kv"><dt>Next</dt><dd>{% if stored.schedule.next_s > 0 %}<time data-ts="{{ stored.schedule.next_s }}">{{ stored.schedule.next_s }}</time>{% else %}&#8211;{% endif %}</dd></div>
+          <div class="c-kv"><dt>Keep last</dt><dd>{% if stored.schedule.keep_last > 0 %}{{ stored.schedule.keep_last }}{% else %}no limit{% endif %}</dd></div>
+          <div class="c-kv"><dt>Keep days</dt><dd>{% if stored.schedule.keep_days > 0 %}{{ stored.schedule.keep_days }}{% else %}no limit{% endif %}</dd></div>
+        </dl>
+        <p class="c-hint">An admin sets the schedule.</p>
+{% endif %}
+      </div>
+    </section>
+{% endif %}
+    <section class="c-panel c-f7" aria-label="Download">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg><span>Download</span>
         <button type="button" class="c-info" popovertarget="backup-about" aria-label="About a backup" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="backup-about" popover><p>One document with the system configuration ({{ system_file }}), the policy ({{ policy_file }}) and the daemon's own settings{% if fd_file != "" %} ({{ fd_file }}){% endif %}, each as it is on the box now, with a digest over them: an edited or cut-off backup is refused when it is put back. Candidates that are not applied are not in it, and neither are the console's accounts.</p><p>A backup has to leave the box to be worth anything. The same from the CLI: <span class="c-inline-code">ssh &lt;box&gt; einheit-f save config &gt; box.f-backup</span></p></div>
+        <div class="c-pop" id="backup-about" popover><p>One document with the system configuration ({{ system_file }}), the policy ({{ policy_file }}) and the daemon's own settings{% if fd_file != "" %} ({{ fd_file }}){% endif %}, each as it is on the box now, with a digest over them: an edited or cut-off backup is refused when it is put back. Candidates that are not applied are not in it, and neither are the console's accounts, their password hashes or the certificate's private key. It is not encrypted.</p><p>A backup has to leave the box to be worth anything. The same from the CLI: <span class="c-inline-code">ssh &lt;box&gt; einheit-f save config &gt; box.f-backup</span></p></div>
       </div>
       <div class="c-panel-body c-pad">
 {% if may_download %}
-        <p class="c-hint">The configuration that is applied now: system, policy and daemon settings, in one file. Keep it somewhere that is not this box.</p>
+        <p class="c-hint">What is applied now: system, policy and daemon settings, in one file. No accounts, no keys. Keep it somewhere that is not this box.</p>
         <div class="c-form-actions"><a class="c-btn c-btn-solid" id="backup-download" href="/settings/backup/download" download><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Download</a></div>
 {% else %}
         <p class="c-hint" id="backup-no-download">A backup holds the whole configuration of the box. An operator or an admin takes one; you are signed in as {{ role }}.</p>

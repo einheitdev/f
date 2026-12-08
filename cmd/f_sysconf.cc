@@ -17,8 +17,15 @@
 ///                                   system.yaml configures that is off
 ///   f-sysconf gate <unit>           exit 0 when the unit may run on
 ///                                   this box (a unit's ExecCondition)
+///   f-sysconf save-config           the `save config` backup document
+///                                   of what is on disk (f-backup)
 
+#include <unistd.h>
+
+#include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <format>
 #include <iostream>
 #include <optional>
@@ -27,6 +34,7 @@
 
 #include <CLI/CLI.hpp>
 
+#include "f/sysconfig/backup.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/features.h"
@@ -39,6 +47,7 @@
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/storage.h"
 #include "f/sysconfig/validate.h"
+#include "f/version.h"
 
 namespace {
 
@@ -304,6 +313,52 @@ auto ReportTime(const SystemConfig& cfg, const TimeSource& src)
   if (!banner.empty()) std::cerr << banner;
 }
 
+/// A whole file, or empty when it cannot be read.
+auto WholeFile(const std::string& path) -> std::string {
+  if (path.empty()) return {};
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::ostringstream o;
+  o << in.rdbuf();
+  return o.str();
+}
+
+/// `save-config`: the document `einheit-f save config` writes, made
+/// from the files on disk. f-backup runs it, so a scheduled backup and
+/// a downloaded one are the same format from the same code.
+auto SaveConfig(const std::string& config_path,
+                const std::string& policy_path,
+                const std::string& fd_path) -> int {
+  f::sysconfig::Backup b;
+  b.format = 1;
+  b.system_yaml = WholeFile(config_path);
+  if (b.system_yaml.empty()) {
+    std::cerr << std::format(
+        "{} is empty or cannot be read: there is nothing to back up\n",
+        config_path);
+    return 1;
+  }
+  b.rules_fw = WholeFile(policy_path);
+  b.fd_yaml = WholeFile(fd_path);
+  b.source_version = f::kVersion;
+  b.source_git_sha = f::kGitSha;
+  const auto now = std::time(nullptr);
+  std::tm tm{};
+  gmtime_r(&now, &tm);
+  char stamp[32] = {};
+  std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &tm);
+  b.taken_at = stamp;
+  if (auto parsed = f::sysconfig::ParseSystemConfigString(b.system_yaml);
+      parsed && !parsed->hostname.empty()) {
+    b.source_hostname = parsed->hostname;
+  } else {
+    char host[256] = {};
+    if (::gethostname(host, sizeof(host) - 1) == 0) b.source_hostname = host;
+  }
+  std::cout << f::sysconfig::RenderBackup(b);
+  return 0;
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
@@ -400,7 +455,18 @@ auto main(int argc, char** argv) -> int {
   gate->add_option("unit", gate_unit, "e.g. f-dnsmasq.service")
       ->required();
 
+  auto* save = app.add_subcommand(
+      "save-config", "Print the backup document of the configuration "
+                     "on disk (what `einheit-f save config` writes)");
+  std::string save_policy = "/etc/f/rules.fw";
+  std::string save_fd = "/etc/f/fd.yaml";
+  save->add_option("--policy", save_policy, "The policy source");
+  save->add_option("--fd-config", save_fd,
+                   "The daemon's configuration (empty: none)");
+
   CLI11_PARSE(app, argc, argv);
+
+  if (*save) return SaveConfig(config_path, save_policy, save_fd);
 
   if (*features_cmd) {
     const auto set = f::sysconfig::LoadFeatures(g_feature_paths);
