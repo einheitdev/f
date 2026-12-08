@@ -14,7 +14,9 @@
 
   // The preference a control sets, as Console.setPref names it.
   var LIVE = { theme: 'theme', density: 'density',
-               time_style: 'time_style', time_zone: 'time_zone' };
+               time_style: 'time_style', time_zone: 'time_zone',
+               num_style: 'num_style', num_group: 'num_group',
+               num_bytes: 'num_bytes' };
 
   function stateOf(control) {
     var row = control.closest('li');
@@ -119,6 +121,10 @@
       show(control, was);
       say(control, control.min + ' to ' + control.max + '.', 'bad');
       return;
+    }
+    // A choice that changes how the page looks is seen at once.
+    if (control.dataset.pref && LIVE[key]) {
+      window.Console.setPref(LIVE[key], value);
     }
     save(control, key, value, was);
   });

@@ -28,6 +28,7 @@
 #include "adapters/fw/services_page.h"
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
+#include "einheit/ui/numbers.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
 
@@ -112,6 +113,37 @@ TEST(CountersPage, EachStateWordSurvivesIntoTheHtml) {
             std::string::npos);
   EXPECT_NE(PageFor("map_missing").find("no counter map"),
             std::string::npos);
+}
+
+TEST(NumbersOnPages, EachIsWrittenTheReadersWayAndMarkedWithItsValue) {
+  // Grouped by default, as the console always wrote a count.
+  auto html = PageFor("read", json::array({Counter("ssh", true, 18691)}));
+  EXPECT_NE(html.find("<span class=\"c-num\" data-n=\"18691\">18,691<"),
+            std::string::npos)
+      << html;
+  {
+    // The reader of the page chose compact, with dots between thousands.
+    ui::numbers::ScopedFormat compact({.style = "compact", .group = "."});
+    html = PageFor("read", json::array({Counter("ssh", true, 18691)}));
+    EXPECT_NE(html.find("data-n=\"18691\">18,7k<"), std::string::npos)
+        << html;
+    const auto zones = RenderFragment(
+        "fw/zones_table",
+        {{"zones", DecorateZones(json::parse(R"([
+            {"zone": "wan", "interfaces": ["eth0"], "attached": ["eth0"],
+             "attached_count": 1, "xdp_mode": "native",
+             "stats": {"enabled": true,
+                       "allowed": {"packets": 1234567},
+                       "dropped": {"packets": 999950}}}])"))},
+         {"zones_empty", ""}});
+    EXPECT_NE(zones.find("data-n=\"1234567\">1,2M<"), std::string::npos)
+        << zones;
+    EXPECT_NE(zones.find("data-n=\"999950\">1,0M<"), std::string::npos)
+        << zones;
+  }
+  // Out of the scope, the default again.
+  html = PageFor("read", json::array({Counter("ssh", true, 18691)}));
+  EXPECT_NE(html.find(">18,691<"), std::string::npos);
 }
 
 TEST(CountersPage, AZoneThatCouldNotBeReadIsStillOnThePage) {
@@ -492,7 +524,8 @@ TEST(OverviewPage, EveryPanelRendersWhatWasMeasured) {
   const auto html = RenderWith(eng, "fw/overview", c.Overview("1h"));
   for (const char* want :
        {"data-cell=\"Datapath\"", ">Armed<", "data-cell=\"Received\"",
-        "3.0k/s", "<polyline points=", "data-plot-url=\"/api/plot?which="
+        "data-n=\"3000\" data-nk=\"rate\">3,000/s<", "<polyline points=",
+        "data-plot-url=\"/api/plot?which="
         "throughput\"", "Drops by rule", "guests \u00b7 default drop :15",
         "Top dropped sources", "href=\"/traffic/drops?src=10.9.1.2\"",
         ">eth0<", ">native<", ">tcx<", "Recent changes", ">reloaded<",
@@ -1152,6 +1185,20 @@ auto TablesPage(bool may_change, bool learned) -> json {
   sel["focus_add"] = false;
   data["sel"] = sel;
   return data;
+}
+
+TEST(NumbersOnPages, ATablesEntriesAndItsMaximumAreNumbers) {
+  const auto eng = ConsoleEngine();
+  auto data = TablesPage(true, false);
+  data["tables"][1]["entries"] = "120,000";
+  data["tables"][1]["entries_n"] = "120000";
+  data["tables"][1]["max"] = "131072";
+  auto html = RenderWith(eng, "fw/tables", data);
+  EXPECT_TRUE(Has(html, "data-n=\"120000\">120,000<"));
+  EXPECT_TRUE(Has(html, "data-n=\"131072\">131,072<"));
+  ui::numbers::ScopedFormat compact({.style = "compact", .group = ","});
+  html = RenderWith(eng, "fw/tables", data);
+  EXPECT_TRUE(Has(html, "data-n=\"131072\">131.1k<"));
 }
 
 TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
@@ -2568,7 +2615,9 @@ TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
   const auto html = RenderWith(eng, "fw/leases", LeasesData("operator"));
   for (const char* want :
        {"<span class=\"c-title\">Leases</span>",
-        "<span class=\"c-note\" id=\"leases-count\">1 held &#183; 1 gone",
+        "<span class=\"c-note\" id=\"leases-count\"><span class=\"c-num\" "
+        "data-n=\"1\">1</span> held &#183; <span class=\"c-num\" "
+        "data-n=\"1\">1</span> gone",
         "data-seg=\"state\"", "data-value=\"offline\">offline</button>",
         "data-seg=\"new\"", "data-value=\"1h\">new, 1h</button>",
         "type=\"search\" data-filter",
@@ -2721,7 +2770,8 @@ TEST(TypedFields, TheServicesSheetsSayWhatTheirFieldsTake) {
        {"name=\"to\" data-w=\"cidr\" data-w-msg=\"'{}' is not a "
         "destination: a prefix with its length",
         "name=\"via\" data-w=\"ip\" data-w-msg=\"'{}' is not a next hop",
-        "name=\"metric\" data-w=\"int\" data-w-max=\"999999\" "
+        "name=\"metric\" data-w=\"int\" data-w-units=\"group\" "
+        "data-w-max=\"999999\" "
         "data-w-msg=\"metric '{}' is not a number\""}) {
     EXPECT_TRUE(Has(routes, want)) << want;
   }
@@ -2800,8 +2850,9 @@ TEST(TypedFields, AFlowTimeoutIsSecondsUpToThirtyDays) {
   auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
   data["may_admin"] = true;
   const auto page = RenderWith(eng, "fw/connections", data);
-  EXPECT_TRUE(Has(page, "data-w=\"int\" data-w-min=\"1\" "
-                        "data-w-max=\"2592000\""));
+  // 86,400 or 86.400 is taken; a letter is not: seconds are not 30k.
+  EXPECT_TRUE(Has(page, "data-w=\"int\" data-w-units=\"group\" "
+                        "data-w-min=\"1\" data-w-max=\"2592000\""));
   EXPECT_TRUE(Has(page, "'{}' is not a whole number of seconds from 1 to "
                         "2592000 (thirty days)"));
 }

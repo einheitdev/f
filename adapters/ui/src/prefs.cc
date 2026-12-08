@@ -59,6 +59,9 @@ auto Field(UserPrefs* p, std::string_view key) -> std::string* {
   if (key == "density") return &p->density;
   if (key == "time_style") return &p->time_style;
   if (key == "time_zone") return &p->time_zone;
+  if (key == "num_style") return &p->num_style;
+  if (key == "num_group") return &p->num_group;
+  if (key == "num_bytes") return &p->num_bytes;
   if (key == "start") return &p->start;
   if (key == "editor_theme") return &p->editor_theme;
   return nullptr;
@@ -236,6 +239,37 @@ auto PrefTable(const std::vector<StartPage>& starts) -> std::vector<PrefInfo> {
                 "marked as such.",
        .icon = "clock",
        .options = {{"browser", "Browser"}, {"utc", "UTC"}}},
+      {.key = "num_style",
+       .kind = "choice",
+       .group = "time",
+       .label = "Numbers",
+       .about = "Grouped writes the whole number, its thousands apart: "
+                "100,000. Compact writes it short: 100.0k, 1.2M, 3.4G. "
+                "The exact number is always in the tip of a short one, "
+                "and a copy gives it.",
+       .icon = "hash",
+       .options = {{"grouped", "Grouped"}, {"compact", "Compact"}}},
+      {.key = "num_group",
+       .kind = "select",
+       .group = "time",
+       .label = "Separator",
+       .about = "What stands between the thousands. Browser is what "
+                "this browser's language writes. Where it is a dot, "
+                "the decimal mark is a comma: 1.234,5.",
+       .icon = "hash",
+       .options = {{"browser", "Browser"},
+                   {"dot", "1.000"},
+                   {"comma", "1,000"},
+                   {"space", "1\u202f000"},
+                   {"none", "1000"}}},
+      {.key = "num_bytes",
+       .kind = "choice",
+       .group = "time",
+       .label = "Bytes",
+       .about = "Binary counts in 1024s (KiB, MiB), decimal in 1000s "
+                "(kB, MB).",
+       .icon = "hash",
+       .options = {{"binary", "KiB"}, {"decimal", "kB"}}},
       {.key = "editor_theme",
        .kind = "choice",
        .group = "editor",
@@ -369,6 +403,9 @@ auto PrefsToJson(const UserPrefs& prefs) -> json {
           {"density", prefs.density},
           {"time_style", prefs.time_style},
           {"time_zone", prefs.time_zone},
+          {"num_style", prefs.num_style},
+          {"num_group", prefs.num_group},
+          {"num_bytes", prefs.num_bytes},
           {"start", prefs.start},
           {"editor_theme", prefs.editor_theme},
           {"editor_vim", prefs.editor_vim},
@@ -387,13 +424,27 @@ auto Reachable(UserPrefs prefs, const std::vector<StartPage>& starts)
   return prefs;
 }
 
+auto NumberFormatOf(const UserPrefs& prefs, std::string_view browser_group)
+    -> ui::numbers::NumberFormat {
+  return {.style = prefs.num_style,
+          .group = ui::numbers::GroupOf(prefs.num_group, browser_group),
+          .bytes = prefs.num_bytes};
+}
+
 auto LayoutPrefs(const UserPrefs& prefs, std::string_view save_url,
-                 bool fresh) -> json {
+                 bool fresh, std::string_view browser_group) -> json {
+  const auto numbers = NumberFormatOf(prefs, browser_group);
   const json all = {{"theme", prefs.theme},
                     {"density", prefs.density},
                     {"time",
                      {{"style", prefs.time_style},
                       {"zone", prefs.time_zone}}},
+                    {"numbers",
+                     {{"style", numbers.style},
+                      {"group", numbers.group},
+                      {"group_pref", prefs.num_group},
+                      {"browser_group", std::string(browser_group)},
+                      {"bytes", numbers.bytes}}},
                     {"start", prefs.start},
                     {"editor",
                      {{"theme", prefs.editor_theme},
@@ -480,7 +531,7 @@ auto SettingsView(const SettingsInput& in) -> json {
   const std::vector<std::pair<std::string, std::pair<std::string,
                                                        std::string>>>
       groups = {{"look", {"Look", "sun"}},
-                {"time", {"Time", "clock"}},
+                {"time", {"Formats", "clock"}},
                 {"editor", {"Editor", "code"}}};
   json out_groups = json::array();
   const auto table = PrefTable(in.starts);

@@ -34,6 +34,9 @@ target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   libf-sysconfig
   libf-lease
   nlohmann_json::nlohmann_json
+  # einheit-ui's render library, no Crow: the number formatter every
+  # count, rate and size of a page is written with.
+  ui_render
 )
 
 add_library(einheit_ui_adapter_fw STATIC

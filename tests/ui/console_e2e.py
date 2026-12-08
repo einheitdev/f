@@ -4560,7 +4560,8 @@ PREF_DEFAULTS = {
     "theme": "dark", "density": "comfortable", "time_style": "absolute",
     "time_zone": "browser", "start": "/", "editor_theme": "console",
     "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
-    "editor_tab": "2",
+    "editor_tab": "2", "num_style": "grouped", "num_group": "browser",
+    "num_bytes": "binary",
 }
 
 # The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
@@ -7474,6 +7475,425 @@ def widgets_checks(b, c, url, shots, vectors, tag):
     _set_pref(b, url, "theme", "dark")
     _set_pref(b, url, "density", "comfortable")
 
+# ---- Numbers: how the console writes them, and reads them typed ----------
+
+# The pages whose numbers follow the reader's choice, with a word for
+# their screenshots.
+NUMBER_PAGES = [
+    ("/", "overview"), ("/policy/rules", "rules"),
+    ("/counters", "counters"), ("/traffic/connections", "connections"),
+    ("/traffic/drops", "drops"), ("/traffic/leases", "leases"),
+    ("/policy/tables", "tables"), ("/zones", "zones"),
+]
+
+# (style, separator, bytes, the browser's languages, the separator that
+# makes, what is said of it)
+NUMBER_CHOICES = [
+    ("grouped", "browser", "binary", "en-US,en;q=0.9", ",",
+     "grouped, an English browser's commas (the default)"),
+    ("grouped", "browser", "binary", "de-DE,de;q=0.9", ".",
+     "grouped, a German browser's dots"),
+    ("compact", "browser", "binary", "en-US,en;q=0.9", ",", "compact"),
+    ("grouped", "space", "decimal", "de-DE,de;q=0.9", " ",
+     "grouped with a narrow space, whatever the browser says"),
+    ("compact", "dot", "decimal", "en-US,en;q=0.9", ".",
+     "compact with dots chosen, so a decimal comma"),
+]
+
+# Every number of this page: as the page shows it now, and as the server
+# sent it (the page fetched again, its HTML read before any script ran).
+NUMBERS_JS = r"""
+(async () => {
+  const N = window.ConsoleNumbers;
+  const of = (root) => Array.from(root.querySelectorAll('[data-n]'))
+      .filter(e => N.isNumber(e.dataset.n))
+      .map(e => [e.dataset.n, e.dataset.nk || 'count',
+                 e.textContent.trim()]);
+  const html = await fetch(location.href, {credentials: 'same-origin'})
+      .then(r => r.text());
+  const sent = new DOMParser().parseFromString(html, 'text/html');
+  return {fmt: N.current(), live: of(document), sent: of(sent)};
+})()
+"""
+
+def _languages(b, accept):
+  """Make the browser ask pages in these languages (Accept-Language)."""
+  ua = b.js("navigator.userAgent")
+  b.call("Network.setUserAgentOverride", userAgent=ua,
+         acceptLanguage=accept)
+
+def _numbers_of(b):
+  return b.js(NUMBERS_JS)
+
+def _expect_numbers(b, c, where, want):
+  """Every number of the page is written as `want` says, live and as
+  the server sent it. Returns how many of them are 1000 or more."""
+  got = _numbers_of(b)
+  wrong_live = b.js(
+      "(function (rows, f) { var N = window.ConsoleNumbers;"
+      " return rows.filter(r => N.format(r[0], r[1], f) !== r[2]); })(" +
+      json.dumps(got["live"]) + ", " + json.dumps(want) + ")")
+  wrong_sent = b.js(
+      "(function (rows, f) { var N = window.ConsoleNumbers;"
+      " return rows.filter(r => N.format(r[0], r[1], f) !== r[2]); })(" +
+      json.dumps(got["sent"]) + ", " + json.dumps(want) + ")")
+  c.that(got["live"] and not wrong_live,
+         f"{where}: its {len(got['live'])} numbers are written as chosen "
+         f"({wrong_live[:3]})")
+  c.that(not wrong_sent,
+         f"{where}: the server wrote its {len(got['sent'])} numbers as "
+         f"the script does ({wrong_sent[:3]})")
+  return sum(1 for r in got["live"]
+             if abs(float(r[0])) >= 1000 and r[1] != "bytes")
+
+def _number_tip(b, c, where):
+  """A number written short shows its exact value in a tip: on hover,
+  and on a long press."""
+  el = ("Array.from(document.querySelectorAll('.c-content [data-n]'))"
+        ".find(e => { var N = window.ConsoleNumbers;"
+        " var r = e.getBoundingClientRect();"
+        " return N.isNumber(e.dataset.n) && r.width > 0 && r.top > 0 &&"
+        " r.bottom < innerHeight &&"
+        " N.exact(e.dataset.n, e.dataset.nk || 'count', N.current())"
+        " !== e.textContent; })")
+  facts = b.js(f"(function () {{ var e = {el}; if (!e) return null;"
+               " var r = e.getBoundingClientRect(); var N ="
+               " window.ConsoleNumbers; return {x: r.left + r.width / 2,"
+               " y: r.top + r.height / 2, text: e.textContent,"
+               " exact: N.exact(e.dataset.n, e.dataset.nk || 'count',"
+               " N.current())}; })()")
+  if not facts:
+    c.that(False, f"{where}: a number written short to hover over")
+    return
+  b.mouse("move", facts["x"], facts["y"])
+  b.pump(0.3)
+  tip = b.js("(function () { var t = document.getElementById('c-tip');"
+             " return t && !t.hidden ? t.textContent : ''; })()")
+  c.that(tip == facts["exact"],
+         f"{where}: hovering {facts['text']!r} shows {facts['exact']!r} "
+         f"({tip!r})")
+  b.mouse("move", 2, 2)
+  b.js(f"(function () {{ var e = {el}; document.getElementById('c-tip')"
+       ".hidden = true; e.dispatchEvent(new PointerEvent('pointerdown',"
+       " {pointerType: 'touch', bubbles: true})); })()")
+  b.pump(0.7)
+  tip = b.js("(function () { var t = document.getElementById('c-tip');"
+             " return t && !t.hidden ? t.textContent : ''; })()")
+  b.js(f"(function () {{ var e = {el}; if (e) e.dispatchEvent("
+       "new PointerEvent('pointerup', {pointerType: 'touch',"
+       " bubbles: true})); })()")
+  c.that(tip == facts["exact"],
+         f"{where}: a long press on {facts['text']!r} shows "
+         f"{facts['exact']!r} ({tip!r})")
+  # A copy of the number, and of a stretch with numbers in it, gives
+  # the exact values.
+  copied = b.js(
+      f"(function () {{ var e = {el}; var s = getSelection();"
+      " s.removeAllRanges(); var r = document.createRange();"
+      " r.selectNodeContents(e); s.addRange(r);"
+      " var dt = new DataTransfer(); e.dispatchEvent(new ClipboardEvent("
+      "'copy', {clipboardData: dt, bubbles: true, cancelable: true}));"
+      " s.removeAllRanges(); return dt.getData('text/plain'); })()")
+  c.that(copied == facts["exact"],
+         f"{where}: copying {facts['text']!r} gives {facts['exact']!r} "
+         f"({copied!r})")
+  row = b.js(
+      f"(function () {{ var e = {el}; var row = e.closest('tr') ||"
+      " e.parentElement; var s = getSelection(); s.removeAllRanges();"
+      " var r = document.createRange(); r.selectNodeContents(row);"
+      " s.addRange(r); var dt = new DataTransfer();"
+      " row.dispatchEvent(new ClipboardEvent('copy', {clipboardData: dt,"
+      " bubbles: true, cancelable: true})); var t = s.toString();"
+      " s.removeAllRanges(); return [t, dt.getData('text/plain')]; })()")
+  c.that(facts["exact"] in row[1] and facts["text"] in row[0],
+         f"{where}: copying the row around it gives the exact value in "
+         f"its place ({row[1][:120]!r})")
+
+def _number_sort(b, c, where):
+  """A column of numbers sorts by their values, not by their text."""
+  th = ("Array.from(document.querySelectorAll('[data-rows] "
+        "th[data-sort=\"num\"]')).find(t => t.textContent.trim() === "
+        "'Packets')")
+  if not b.js(f"!!({th})"):
+    c.that(False, f"{where}: a Packets column to sort")
+    return
+  b.js("var p = document.querySelector('[data-pause]');"
+       " if (p && p.getAttribute('aria-pressed') !== 'true') p.click();")
+  values = ("(function () { var th = " + th + "; var i = th.cellIndex;"
+            " return Array.from(th.closest('table').tBodies[0].rows)"
+            ".filter(r => !r.hidden).map(r => { var n = r.cells[i]"
+            ".querySelector('[data-n]'); return n ? Number(n.dataset.n)"
+            " : null; }); })()")
+  for direction, ok in (("ascending", lambda a, b2: a <= b2),
+                        ("descending", lambda a, b2: a >= b2)):
+    b.js(f"{th}.querySelector('button').click()")
+    b.pump(0.3)
+    got = [v for v in b.js(values) if v is not None]
+    c.that(len(got) >= 2 and all(ok(x, y) for x, y in zip(got, got[1:])),
+           f"{where}: Packets sorts {direction} by the number "
+           f"({got[:8]})")
+  b.js(f"{th}.querySelector('button').click()")
+  b.js("var p = document.querySelector('[data-pause]');"
+       " if (p && p.getAttribute('aria-pressed') === 'true') p.click();")
+
+# Type into a field `e` as a person does, and leave it.
+TYPE_JS = ("(function (e, text) { e.focus(); e.value = text;"
+           " e.dispatchEvent(new Event('input', {bubbles: true}));" + LEAVE +
+           " var raw = Object.getOwnPropertyDescriptor("
+           "HTMLInputElement.prototype, 'value').get.call(e);"
+           " return {value: e.value, shown: raw,"
+           " invalid: e.getAttribute('aria-invalid') === 'true'}; })")
+
+def _typed(b, field, text):
+  return b.js(f"{TYPE_JS}({field}, {text!r})")
+
+# What a [data-post] or a page's script would send, caught before it
+# leaves: fetch answers itself for one request.
+CATCH_POST = ("window.__sent = null; window.__fetch = window.fetch;"
+              " window.fetch = function (u, o) { window.__sent ="
+              " {url: String(u), body: o && o.body}; window.fetch ="
+              " window.__fetch; return Promise.resolve(new Response("
+              "JSON.stringify({ok: false, error: 'held by the test'}),"
+              " {status: 200, headers: {'Content-Type':"
+              " 'application/json'}})); };")
+
+def _number_fields(b, c, url, shots, fmt):
+  """The number fields: what they take, show and send, and the fields
+  that take digits alone."""
+  where = f"fields, {fmt['style']} with {fmt['group']!r}"
+  shown = lambda n, kind="count": b.js(  # noqa: E731
+      f"window.ConsoleNumbers.format({n!r}, {kind!r}, "
+      f"{json.dumps(fmt)})")
+  # ---- the rate limit of a rule: SI letters
+  b.goto(url + "/policy/rules")
+  b.js("document.querySelector('[data-rule-add]').click()")
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.js("var f = document.querySelector('#rule-form');"
+       " f.querySelector('[name=action]').value = 'drop';"
+       " f.querySelector('[name=action]').dispatchEvent(new Event("
+       "'change', {bubbles: true}));")
+  limit = "document.querySelector('#rule-form [name=limit]')"
+  other = "." if fmt["group"] != "." else ","
+  for text, want in (("1.5k" if fmt["group"] != "." else "1,5k", "1500"),
+                     ("100" + other + "000", "100000"),
+                     ("2M", "2000000"), (" 12345 ", "12345")):
+    got = _typed(b, limit, text)
+    c.that(got["value"] == want and not got["invalid"] and
+           got["shown"] == shown(want),
+           f"{where}: Rate limit takes {text!r} as {want}, shows "
+           f"{shown(want)!r} ({got})")
+  got = _typed(b, limit, "1.5k" if fmt["group"] != "." else "1,5k")
+  b.js(f"{limit}.focus()")
+  c.that(b.js(f"Object.getOwnPropertyDescriptor(HTMLInputElement"
+              f".prototype, 'value').get.call({limit})") == "1500",
+         f"{where}: Rate limit shows the plain 1500 while it is edited")
+  b.js(f"{limit}.blur()")
+  c.that(b.js("new FormData(document.querySelector('#rule-form'))"
+              ".get('limit')") == "1500",
+         f"{where}: the rule form's data holds 1500")
+  for text in ("1.5x", "1.2345k", "64KiB"):
+    got = _typed(b, limit, text)
+    c.that(got["invalid"],
+           f"{where}: Rate limit refuses {text!r} ({got})")
+  _typed(b, limit, "1.5k" if fmt["group"] != "." else "1,5k")
+  b.js("var f = document.querySelector('#rule-form');"
+       " f.querySelector('[name=proto]').value = 'tcp';"
+       " f.querySelector('[name=ports]').value = '2222';")
+  b.js(CATCH_POST)
+  b.js("document.querySelector('#rule-form [data-when=add]').click()")
+  b.wait("window.__sent !== null", "the rule's request")
+  sent = b.js("window.__sent")
+  body = json.loads(sent["body"]) if sent and sent["body"] else {}
+  c.that(body.get("limit") == "1500",
+         f"{where}: the rule is sent with limit 1500 "
+         f"({sent and sent['url']}, {body.get('limit')!r})")
+  b.shot(shots / f"numbers-field-limit-{fmt['style']}.png")
+  b.key("Escape")
+  _forget(b, "/policy/rules")
+  # ---- the idle timeouts: the thousands apart, no letter
+  b.goto(url + "/traffic/connections")
+  b.js("document.querySelector('[data-sheet-open=\"ct-settings-sheet\"]')"
+       ".click()")
+  b.wait("document.querySelector('#ct-settings-sheet').open",
+         "the timeouts sheet")
+  field = ("document.querySelector('#ct-settings-form "
+           "input[data-w-units]')")
+  name = b.js(f"{field}.name")
+  sep = fmt["group"] or ","
+  got = _typed(b, field, f"86{sep}400" if sep in ",." else "86 400")
+  c.that(got["value"] == "86400" and not got["invalid"] and
+         got["shown"] == b.js(
+             "window.ConsoleNumbers.format('86400', 'count', "
+             + json.dumps(dict(fmt, style="grouped")) + ")"),
+         f"{where}: a timeout takes 86{sep}400 and shows it grouped, "
+         f"whatever the style ({got})")
+  got = _typed(b, field, "30k")
+  c.that(got["invalid"], f"{where}: a timeout refuses 30k ({got})")
+  _typed(b, field, "86,400")
+  b.js(CATCH_POST)
+  b.js("document.querySelector('#ct-settings-save').click()")
+  b.wait("window.__sent !== null", "the timeouts' request")
+  sent = b.js("window.__sent")
+  body = json.loads(sent["body"]) if sent and sent["body"] else {}
+  c.that(body.get(name) == "86400",
+         f"{where}: the timeouts are sent with {name} 86400 "
+         f"({body.get(name)!r})")
+  b.key("Escape")
+  _forget(b, "/traffic/conntrack/set")
+  # ---- digits alone: a VLAN id, a count of probes, a port
+  _open_iface(b, url, "lan0")
+  vlan = "document.querySelector('#detail-vlan [name=id]')"
+  if b.js(f"!!{vlan}"):
+    for text in ("1k", "1,000", "1.000", "4 000"):
+      got = _typed(b, vlan, text)
+      c.that(got["invalid"], f"{where}: a VLAN ID refuses {text!r} "
+                             f"({got})")
+    got = _typed(b, vlan, "120")
+    c.that(not got["invalid"] and got["shown"] == "120",
+           f"{where}: a VLAN ID takes 120 and shows it as typed")
+  else:
+    c.that(False, f"{where}: lan0 has the New VLAN form")
+  b.goto(url + "/network/diagnostics")
+  count = "document.querySelector('input[name=count]')"
+  for text in ("1k", "1,0"):
+    got = _typed(b, count, text)
+    c.that(got["invalid"], f"{where}: a count of probes refuses {text!r}")
+  b.goto(url + "/policy/forwards")
+  b.js("var o = document.querySelector('[data-sheet-open]');"
+       " if (o) o.click();")
+  port = "document.querySelector('input[name=port][data-w=port]')"
+  if b.js(f"!!{port} && {port}.checkVisibility()"):
+    for text in ("8k", "8,080"):
+      got = _typed(b, port, text)
+      c.that(got["invalid"], f"{where}: a port refuses {text!r}")
+    b.key("Escape")
+  # ---- the gallery's byte field (a development build)
+  b.goto(url + "/dev/widgets")
+  if b.js("!!document.querySelector('#widget-gallery')"):
+    size = ("document.querySelector('[data-w-units=\"bytes\"]"
+            ":not([disabled]):not([readonly])')")
+    for text, want in (("64KiB", "65536"), ("64kB", "64000"),
+                       ("1.5 MiB" if fmt["group"] != "." else "1,5 MiB",
+                        "1572864")):
+      got = _typed(b, size, text)
+      c.that(got["value"] == want and not got["invalid"] and
+             got["shown"] == shown(want, "bytes"),
+             f"{where}: a byte field takes {text!r} as {want}, shows "
+             f"{shown(want, 'bytes')!r} ({got})")
+    got = _typed(b, size, "64k")
+    c.that(got["value"] == ("65536" if fmt["bytes"] == "binary"
+                            else "64000"),
+           f"{where}: a bare 64k is {fmt['bytes']} ({got})")
+
+def numbers_checks(b, c, url, shots, args):
+  """`--only numbers`: every listed page writes its numbers the way the
+  reader chose, the server and the script alike, in both themes at 1440
+  and 390 px; live values keep it; a short number has its exact value
+  in a tip and in a copy; a column of them sorts by value; the number
+  fields take and send what they should."""
+  user_shots = shots / "numbers"
+  user_shots.mkdir(parents=True, exist_ok=True)
+  for key, value in PREF_DEFAULTS.items():
+    _set_pref(b, url, key, value)
+  try:
+    for style, sep, nbytes, accept, group, said in NUMBER_CHOICES:
+      _languages(b, accept)
+      _set_pref(b, url, "num_style", style)
+      _set_pref(b, url, "num_group", sep)
+      _set_pref(b, url, "num_bytes", nbytes)
+      want = {"style": style, "group": group, "bytes": nbytes}
+      print(f"numbers: {said}")
+      big = 0
+      for theme in ("dark", "light"):
+        _set_pref(b, url, "theme", theme)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          for path, word in NUMBER_PAGES:
+            b.goto(url + path)
+            # The rail's counts come with the first live answer.
+            b.wait("Array.from(document.querySelectorAll("
+                   "'.c-rail [data-live]')).some(e => e.dataset.n)",
+                   f"the rail's numbers on {path}")
+            where = f"{word}, {said}, {theme}, {w}px"
+            c.that(b.js("JSON.stringify(window.ConsoleNumbers.current())")
+                   == json.dumps(want, separators=(",", ":"),
+                                 ensure_ascii=False),
+                   f"{where}: the page reads numbers as chosen "
+                   f"({b.js('window.ConsoleNumbers.current()')})")
+            big += _expect_numbers(b, c, where, want)
+            if theme == "dark" and w == DESKTOP[0] and \
+                sep == "browser" and accept.startswith("en"):
+              b.shot(user_shots / f"{word}-{style}-1440.png")
+            c.no_errors(b, where)
+      c.that(big > 0, f"numbers, {said}: the pages had numbers of 1000 "
+                      f"or more to write ({big})")
+      # Live values keep the format: polled rows and pushed fragments.
+      b.size(*DESKTOP)
+      _set_pref(b, url, "theme", "dark")
+      for path, word in (("/traffic/connections", "connections"),
+                         ("/counters", "counters"), ("/", "overview")):
+        b.goto(url + path)
+        b.pump(6.5)
+        _expect_numbers(b, c, f"{word}, {said}, after 6 s of updates",
+                        want)
+      if style == "compact":
+        # On numbers that hold still while they are looked at: a table's
+        # maximum, and a paused list of connections.
+        b.goto(url + "/policy/tables")
+        _number_tip(b, c, f"tables, {said}")
+        b.goto(url + "/traffic/connections")
+        b.js("var p = document.querySelector('[data-pause]');"
+             " if (p) p.click();")
+        b.pump(0.5)
+        _number_tip(b, c, f"connections, paused, {said}")
+      b.goto(url + "/traffic/connections")
+      _number_sort(b, c, f"connections, {said}")
+      _number_fields(b, c, url, user_shots, want)
+      c.no_errors(b, f"numbers, {said}")
+    # A choice made on Settings is seen at once and kept.
+    _languages(b, "en-US,en;q=0.9")
+    for key, value in PREF_DEFAULTS.items():
+      _set_pref(b, url, key, value)
+    for w, h, tag in ((1440, 900, "1440"), (390, 844, "390")):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      c.has(b, "#prefs-time [data-setting=num_style]",
+            f"Settings, {tag}px: Numbers beside Times")
+      b.js("document.querySelector('#prefs-time').scrollIntoView()")
+      b.pump(0.3)
+      b.shot(user_shots / f"settings-{tag}.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/settings")
+    _choose(b, "pref", "num_style", "compact")
+    _saved(b, "num_style", "the Numbers style to be saved")
+    b.js("var s = document.querySelector('select[data-pref=num_group]');"
+         " s.value = 'dot'; s.dispatchEvent(new Event('change',"
+         " {bubbles: true}));")
+    _saved(b, "num_group", "the separator to be saved")
+    c.that(b.js("window.ConsoleNumbers.current().style") == "compact" and
+           b.js("window.ConsoleNumbers.current().group") == ".",
+           "Settings: the choice is in force on the page at once")
+    b.shot(user_shots / "settings-chosen-1440.png")
+    b.goto(url + "/counters")
+    _expect_numbers(b, c, "counters, after a choice on Settings",
+                    {"style": "compact", "group": ".", "bytes": "binary"})
+  finally:
+    _languages(b, "en-US,en;q=0.9")
+    b.size(*DESKTOP)
+    for key, value in PREF_DEFAULTS.items():
+      _set_pref(b, url, key, value)
+
+def run_numbers(c, args, url, password):
+  """`--only numbers`, as --user, in Chromium."""
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    b.own_focus()
+    _login_as(b, url, args.user, password)
+    numbers_checks(b, c, url, args.shots, args)
+  finally:
+    b.close()
+
 def run_widgets(c, args, url, password):
   """`--only widgets`: the typed fields, in Chromium and in Firefox,
   against a development build (the gallery is not in a release)."""
@@ -7540,7 +7960,8 @@ def main():
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
-                       "services, diagnostics, as --user, who is an admin")
+                       "services, diagnostics, numbers, as --user, who is "
+                       "an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -7624,6 +8045,8 @@ def main():
       run_polish(c, args, url, password)
     if "widgets" in only:
       run_widgets(c, args, url, password)
+    if "numbers" in only:
+      run_numbers(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

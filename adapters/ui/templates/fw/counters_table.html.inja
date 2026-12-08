@@ -27,7 +27,7 @@
     <tr>
       <td class="mono">{{ z.zone }}</td>
       <td class="mono cell-info">{{ r.name }}</td>
-      <td class="right cell-{{ r.value_semantic }}">{{ r.value }}</td>
+      <td class="right cell-{{ r.value_semantic }}">{% if default(r.value_n, "") != "" %}<span class="c-num" data-n="{{ r.value_n }}">{{ r.value }}</span>{% else %}{{ r.value }}{% endif %}</td>
     </tr>
 {% endfor %}
 {% else %}

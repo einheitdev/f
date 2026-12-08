@@ -93,8 +93,9 @@ TEST(Prefs, EveryPreferenceOfTheTableCanBeSetToEachOfItsOptions) {
   }
   EXPECT_EQ(keys, (std::set<std::string>{
                       "theme", "density", "start", "time_style",
-                      "time_zone", "editor_theme", "editor_vim",
-                      "editor_font", "editor_wrap", "editor_tab"}));
+                      "time_zone", "num_style", "num_group", "num_bytes",
+                      "editor_theme", "editor_vim", "editor_font",
+                      "editor_wrap", "editor_tab"}));
 }
 
 TEST(Prefs, AWordAPreferenceDoesNotTakeIsRefusedAndSaysWhatItTakes) {
@@ -191,6 +192,39 @@ TEST(Prefs, TheLayoutGetsThemeAndDensityAndTheRestAsText) {
       fw::LayoutPrefs(p, "/settings/prefs", true)["json"]
           .get<std::string>());
   EXPECT_TRUE(fresh["fresh"].get<bool>());
+}
+
+TEST(Prefs, NumbersAreGroupedTheBrowsersWayUntilChosenOtherwise) {
+  fw::UserPrefs p;
+  // As the console wrote them before there was a choice, with the
+  // separator of the browser's language.
+  auto f = fw::NumberFormatOf(p, ".");
+  EXPECT_EQ(f.style, "grouped");
+  EXPECT_EQ(f.group, ".");
+  EXPECT_EQ(f.bytes, "binary");
+  ASSERT_TRUE(fw::SetPref(&p, "num_style", "compact", kStarts));
+  ASSERT_TRUE(fw::SetPref(&p, "num_group", "space", kStarts));
+  ASSERT_TRUE(fw::SetPref(&p, "num_bytes", "decimal", kStarts));
+  EXPECT_FALSE(fw::SetPref(&p, "num_group", "semicolon", kStarts));
+  f = fw::NumberFormatOf(p, ".");
+  EXPECT_EQ(f.style, "compact");
+  EXPECT_EQ(f.group, "\u202f");
+  EXPECT_EQ(f.bytes, "decimal");
+  // The page's scripts get the separator itself, and what the browser
+  // would give, for a choice made on the page.
+  const auto all = json::parse(
+      fw::LayoutPrefs(p, "/settings/prefs", false, "'")["json"]
+          .get<std::string>());
+  EXPECT_EQ(all["numbers"]["style"], "compact");
+  EXPECT_EQ(all["numbers"]["group"], "\u202f");
+  EXPECT_EQ(all["numbers"]["group_pref"], "space");
+  EXPECT_EQ(all["numbers"]["browser_group"], "'");
+  EXPECT_EQ(all["numbers"]["bytes"], "decimal");
+  // A file holds them, and an old file without them is the defaults.
+  EXPECT_EQ(fw::PrefsFromJson(fw::PrefsToJson(p)), p);
+  EXPECT_EQ(fw::PrefsFromJson(json::parse(R"({"theme": "light"})"))
+                .num_group,
+            "browser");
 }
 
 // -- the store ---------------------------------------------------------
@@ -292,6 +326,20 @@ TEST(SettingsView, GroupsThePreferencesAndMarksWhatIsChosen) {
   std::vector<std::string> groups;
   for (const auto& g : view["groups"]) groups.push_back(g["key"]);
   EXPECT_EQ(groups, (std::vector<std::string>{"look", "time", "editor"}));
+  // How numbers are written is chosen beside how times are.
+  EXPECT_EQ(view["groups"][1]["title"], "Formats");
+  std::vector<std::string> formats;
+  for (const auto& i : view["groups"][1]["items"]) {
+    formats.push_back(i["key"]);
+  }
+  EXPECT_EQ(formats, (std::vector<std::string>{"time_style", "time_zone",
+                                               "num_style", "num_group",
+                                               "num_bytes"}));
+  const auto style = Item(view, "num_style");
+  ASSERT_TRUE(style.is_object());
+  EXPECT_EQ(style["value"], "grouped");
+  EXPECT_EQ(Item(view, "num_group")["kind"], "select");
+  EXPECT_EQ(Item(view, "num_bytes")["value"], "binary");
   const auto theme = Item(view, "theme");
   ASSERT_TRUE(theme.is_object());
   for (const auto& o : theme["options"]) {

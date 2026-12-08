@@ -673,7 +673,8 @@ TEST(DecorateZones, AZoneThatDoesNotCountSaysSoAndNeverZero) {
      "stats": {"enabled": false}},
     {"zone": "old", "interfaces": [], "attached": []}
   ])"));
-  EXPECT_EQ(zones[0]["allowed_str"], "1200");
+  EXPECT_EQ(zones[0]["allowed_str"], "1,200");
+  EXPECT_EQ(zones[0]["allowed_n"], "1200");
   // Counting and none dropped is a zero that was measured.
   EXPECT_EQ(zones[0]["dropped_str"], "0");
   EXPECT_EQ(zones[0]["events_str"], "100/s at most");

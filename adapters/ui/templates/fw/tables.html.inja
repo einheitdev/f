@@ -43,8 +43,8 @@
               <tr data-table="{{ t.name }}"{% if t.selected %} aria-selected="true"{% endif %}>
                 <td><a href="/policy/tables?table={{ t.name }}">{{ t.name }}</a></td>
                 <td>{{ t.kind }}</td>
-                <td class="c-right">{{ t.entries }}</td>
-                <td class="c-right">{{ t.max }}</td>
+                <td class="c-right">{% if default(t.entries_n, "") != "" %}<span class="c-num" data-n="{{ t.entries_n }}">{{ t.entries }}</span>{% else %}{{ t.entries }}{% endif %}</td>
+                <td class="c-right"><span class="c-num" data-n="{{ t.max }}">{{ num(t.max) }}</span></td>
                 <td>{{ t.reads }} / {{ t.writes }}</td>
                 <td class="c-muted c-wrap" data-table-feed>{{ t.feed }}</td>
                 <td class="c-wrap"><span class="c-word" data-state="{% if t.state == "loaded" %}good{% else if t.state == "deleted" %}bad{% else %}warn{% endif %}">{{ t.state_text }}</span></td>
