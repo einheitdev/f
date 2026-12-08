@@ -30,6 +30,7 @@
 
 #include <expected>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "f/sysconfig/model.h"

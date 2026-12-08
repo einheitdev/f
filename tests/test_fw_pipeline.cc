@@ -1715,7 +1715,8 @@ TEST_F(Pipeline, ASplitAndAZonesRuleThroughTheWindow) {
   ASSERT_TRUE(Ok(split)) << Why(split);
   const auto dir = root_ / "etc" / "policy";
   EXPECT_FALSE(fs::exists(Source()));
-  EXPECT_EQ(ReadText(dir / "main.fw"), "zone wan = [eth0]\nzone lan = [lan0]\n\n");
+  EXPECT_EQ(ReadText(dir / "main.fw"),
+            "zone wan = [eth0]\nzone lan = [lan0]\n\n");
   EXPECT_EQ(ReadText(dir / "zones" / "lan.fw"),
             "# the inside\n@xdp(lan)\nallow if pkt.proto == icmp\n"
             "default drop\n");

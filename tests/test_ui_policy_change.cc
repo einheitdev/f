@@ -1343,7 +1343,7 @@ TEST_F(DirBox, ABuilderEditLandsInItsZonesFileAndOnlyThatIsApplied) {
   // The check is fwl's on a copy of the directory.
   const auto check = p.Check("ada");
   EXPECT_TRUE(check["ok"].get<bool>());
-  EXPECT_TRUE(fs::path(ran_.back()[2]).filename() == "policy");
+  EXPECT_EQ(fs::path(ran_.back()[2]).filename(), "policy");
   const auto applied = p.Apply(kAda, 5, {});
   ASSERT_TRUE(applied) << applied.error();
   const auto ask = json::parse(asked_.back().second);
