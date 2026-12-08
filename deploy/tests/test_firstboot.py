@@ -18,11 +18,23 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent
                        / "firstboot"))
+# fwl's own split, which `fwl split` on a box is.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fwl"))
+from fwl import policydir  # noqa: E402
 from conftest import render_units_stdout  # noqa: E402
 import firstboot  # noqa: E402
 from firstboot import Firstboot, Outcome  # noqa: E402
 
 WHEN = datetime.datetime(2026, 8, 15, 9, 30, 0)
+
+
+def policy_text(root):
+  """The policy firstboot wrote, as the compiler reads it: the one
+  file, or the policy directory's files put together."""
+  directory = root / "etc/f/policy"
+  if directory.is_dir():
+    return policydir.assemble_dir(directory).text
+  return (root / "etc/f/rules.fw").read_text()
 class FakeRunner:
   """Records every command and answers from a scripted table.
 
@@ -48,6 +60,15 @@ class FakeRunner:
   def __call__(self, argv, **kwargs):
     """Run one command."""
     self.calls.append(list(argv))
+    if Path(argv[0]).name == "fwl" and argv[1:2] == ["split"]:
+      # The split is fwl's own, so the files are the ones a box gets.
+      key = " ".join(["fwl"] + list(argv[1:3]))
+      if key in self.failures:
+        rc, err = self.failures[key]
+        return subprocess.CompletedProcess(argv, rc, "", err)
+      files = policydir.split(Path(argv[2]).read_text(encoding="utf-8"))
+      policydir.write_dir(Path(argv[3]), files)
+      return subprocess.CompletedProcess(argv, 0, "", "")
     if (Path(argv[0]).name == "f-sysconf" and
         argv[-2:] == ["render", "units"]):
       # firstboot asks f-sysconf which service units the model
@@ -259,7 +280,7 @@ def test_virtual_interfaces_are_not_ports(tmp_path):
 def test_the_default_policy_drops_by_default(tmp_path):
   """The one thing the v0.1 provisioner got wrong."""
   root, _, _, _ = full_run(tmp_path)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   assert "default drop" in policy
   assert "default allow" not in policy
 def test_the_default_policy_keeps_the_box_reachable(tmp_path):
@@ -269,7 +290,7 @@ def test_the_default_policy_keeps_the_box_reachable(tmp_path):
   once and then drive to the site to recover.
   """
   root, _, _, _ = full_run(tmp_path)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   for rule in (
       "allow if conntrack(pkt).state in [established, related]",
       "allow if pkt.proto == tcp and pkt.dst_port == 22",
@@ -289,20 +310,20 @@ def test_the_default_policy_has_no_dns_or_ntp_holes(tmp_path):
   established.
   """
   root, _, _, _ = full_run(tmp_path)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   assert "pkt.src_port == 53" not in policy
   assert "pkt.src_port == 123" not in policy
   assert "egress tracker" in policy
 def test_the_default_policy_says_how_to_change_it(tmp_path):
   """`reload firewall` and `set rule` are how a policy is changed."""
   root, _, _, _ = full_run(tmp_path)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   assert "einheit-f reload firewall" in policy
   assert "then `commit`" not in policy
 def test_a_box_with_one_port_does_not_route(tmp_path):
   """Nothing was said about which port faces the world."""
   root, _, _, _ = full_run(tmp_path, ports=ONE_PORT)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   assert "\nmasquerade\n" not in policy
   assert "\nredirect to " not in policy
   system = (root / "etc/f/system.yaml").read_text()
@@ -396,7 +417,7 @@ def test_a_provisioned_gateway_gets_the_model_it_was_given(tmp_path):
 def test_a_provisioned_gateway_masquerades_out_of_the_uplink(tmp_path):
   """`uplink_zone` is what turns a filtering box into a gateway."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   assert "zone wan = [wan0]" in policy
   assert "zone lan = [lan0]" in policy
   assert "\nmasquerade\n" in policy
@@ -414,7 +435,7 @@ def test_the_inside_zone_delivers_to_the_box_before_it_forwards(
   shield.
   """
   root, _, _, _ = full_run(tmp_path, GATEWAY)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   lan = policy.split("@xdp(lan)")[1]
   dhcp_in = lan.index("pkt.dst_port == 67")
   gateway_in = lan.index("allow if pkt.dst_ip == 10.10.0.1")
@@ -423,7 +444,7 @@ def test_the_inside_zone_delivers_to_the_box_before_it_forwards(
 def test_the_inside_zone_keeps_its_broadcast_to_itself(tmp_path):
   """The other half of not being the storm."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)
-  lan = (root / "etc/f/rules.fw").read_text().split("@xdp(lan)")[1]
+  lan = policy_text(root).split("@xdp(lan)")[1]
   assert "drop if pkt.dst_ip in 224.0.0.0/4" in lan
   assert "drop if pkt.dst_ip == 255.255.255.255" in lan
   assert lan.index("255.255.255.255") < lan.index("\nmasquerade\n")
@@ -457,6 +478,85 @@ def test_a_v01_provisioning_file_is_refused_by_name(tmp_path):
   assert "`interfaces`" in step.detail
   assert "system.interfaces" in step.detail
   assert not (root / "etc/f/system.yaml").exists()
+# -- the form of the policy ---------------------------------------------
+def test_an_appliance_starts_with_a_policy_directory(tmp_path):
+  """main.fw and one file per zone, the one file's text exactly, and
+  fd told where it is."""
+  root, boot, runner, code = full_run(tmp_path)
+  assert code == 0, [str(s) for s in boot.steps]
+  directory = root / "etc/f/policy"
+  assert (directory / "main.fw").exists()
+  zones = sorted(p.name for p in (directory / "zones").glob("*.fw"))
+  assert zones == ["lan.fw", "wan.fw"], zones
+  assert not (root / "etc/f/rules.fw").exists()
+  # The declarations are main.fw's, each zone's block its own file's.
+  assert "@xdp" not in (directory / "main.fw").read_text()
+  assert "zone wan" in (directory / "main.fw").read_text()
+  assert (directory / "zones/lan.fw").read_text().count("@xdp(lan)") == 1
+  # fd compiles the directory and reads it from fd.yaml.
+  assert runner.ran("fwl", "compile", str(directory))
+  assert runner.ran("fwl", "check", str(directory))
+  fd_yaml = (root / "etc/f/fd.yaml").read_text()
+  assert yaml.safe_load(fd_yaml)["watch"]["source"] == str(directory)
+  step = next(s for s in boot.steps if s.name == "policy")
+  assert "one file per zone" in step.detail
+
+
+def test_fd_yaml_says_the_directory_in_its_own_watch_block(tmp_path):
+  """The shipped fd.yaml's `watch.source` is the one changed, and no
+  other block's `source`."""
+  root = make_box(tmp_path)
+  (root / "usr/share/f/fd.yaml").write_text(
+    "socket: ipc:///run/f/control.sock\n"
+    "tables:\n  source: /var/lib/f/tables\n"
+    "watch:\n  enabled: true\n  source: /etc/f/rules.fw\n"
+    "  fwl: /usr/bin/fwl\n"
+    "log_level: info\n")
+  runner = _Runner(_bundle_writer(root))
+  runner.inner.outputs["f-install verify --format"] = make_box.report
+  boot = provisioner(root, runner)
+  boot.f_install = root / "usr/bin/f-install"
+  assert boot.run_all() == 0
+  doc = yaml.safe_load((root / "etc/f/fd.yaml").read_text())
+  assert doc["watch"]["source"] == str(root / "etc/f/policy")
+  assert doc["watch"]["fwl"] == "/usr/bin/fwl"
+  assert doc["tables"]["source"] == "/var/lib/f/tables"
+
+
+def test_a_host_and_a_named_form_keep_the_one_file(tmp_path):
+  """A host the package was installed on keeps rules.fw, and so does
+  an appliance whose provisioning says `form: file`."""
+  host = make_box(tmp_path / "host", appliance=False)
+  runner = _Runner(_bundle_writer(host))
+  runner.inner.outputs["f-install verify --format"] = make_box.report
+  boot = provisioner(host, runner)
+  boot.f_install = host / "usr/bin/f-install"
+  boot.run_all()
+  assert not (host / "etc/f/policy").exists()
+  root, boot, _, code = full_run(tmp_path / "appliance",
+                                 {"policy": {"form": "file"}})
+  assert code == 0
+  assert (root / "etc/f/rules.fw").exists()
+  assert not (root / "etc/f/policy").exists()
+
+
+def test_a_split_that_fails_leaves_the_one_file(tmp_path):
+  """Said, and the box still gets its policy."""
+  root = make_box(tmp_path)
+  runner = _Runner(_bundle_writer(root))
+  runner.inner.outputs["f-install verify --format"] = make_box.report
+  runner.inner.failures[
+    f"fwl split {root / 'etc/f/rules.fw'}"] = (1, "error: no")
+  boot = provisioner(root, runner)
+  boot.f_install = root / "usr/bin/f-install"
+  boot.run_all()
+  step = next(s for s in boot.steps if s.name == "policy")
+  assert step.outcome is Outcome.FAILED
+  assert "as one file instead" in step.hint
+  assert (root / "etc/f/rules.fw").exists()
+  assert not (root / "etc/f/policy").exists()
+
+
 def test_a_supplied_policy_is_installed_verbatim(tmp_path):
   """An operator who brought their own policy gets theirs."""
   root = make_box(tmp_path)
@@ -470,7 +570,7 @@ def test_a_supplied_policy_is_installed_verbatim(tmp_path):
   boot = provisioner(root, runner, provision)
   boot.f_install = root / "usr/bin/f-install"
   assert boot.run_all() == 0
-  assert (root / "etc/f/rules.fw").read_text().startswith(
+  assert policy_text(root).startswith(
     "zone mgmt = [enp1s0]")
 def test_a_supplied_policy_that_is_not_there_is_a_failure(tmp_path):
   """Named, rather than quietly replaced with the default."""
@@ -589,7 +689,7 @@ def test_the_default_policy_is_accepted_by_the_compiler(tmp_path):
   a file that looks like a policy, that nothing ever compiled.
   """
   root, _, _, _ = full_run(tmp_path)
-  program = _analyze((root / "etc/f/rules.fw").read_text())
+  program = _analyze(policy_text(root))
   assert [z.name for z in program.zones] == ["wan", "lan"]
   assert len(program.programs) == 2
 def test_the_generated_policies_draw_no_warning(tmp_path):
@@ -601,13 +701,13 @@ def test_the_generated_policies_draw_no_warning(tmp_path):
   """
   for shape in (None, GATEWAY):
     root, _, _, _ = full_run(tmp_path / str(bool(shape)), shape)
-    program = _analyze((root / "etc/f/rules.fw").read_text())
+    program = _analyze(policy_text(root))
     assert [w.format() for w in program.warnings] == []
 def test_the_default_policy_drops_ipv6_first(tmp_path):
   """Said, not implied: the same verdict a block that does not parse
   IPv6 gave every v6 frame, before any rule could admit one."""
   root, _, _, _ = full_run(tmp_path)
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   # The uplink's block, where the world arrives. (An inside zone's
   # block parses no IPv6 at all, and every v6 frame meets its default
   # drop.)
@@ -619,7 +719,7 @@ def test_the_default_policy_drops_ipv6_first(tmp_path):
 def test_the_gateway_policy_is_accepted_by_the_compiler(tmp_path):
   """Two zones, NAT and a redirect, through the real front end."""
   root, _, _, _ = full_run(tmp_path, GATEWAY)
-  program = _analyze((root / "etc/f/rules.fw").read_text())
+  program = _analyze(policy_text(root))
   assert {z.name for z in program.zones} == {"wan", "lan"}
   assert len(program.programs) == 2
 def test_the_generated_policy_attaches_to_every_port(tmp_path):
@@ -633,7 +733,7 @@ def test_the_generated_policy_attaches_to_every_port(tmp_path):
     ("enp1s0", "aa:bb:cc:dd:ee:01", True),
     ("enp2s0", "aa:bb:cc:dd:ee:02", False),
     ("enp3s0", "aa:bb:cc:dd:ee:03", False)))
-  program = _analyze((root / "etc/f/rules.fw").read_text())
+  program = _analyze(policy_text(root))
   covered = set()
   for zone in program.zones:
     covered.update(zone.interfaces)
@@ -872,7 +972,7 @@ def test_an_unprovisioned_appliance_is_a_gateway_on_192_168_0_1(tmp_path):
       {"zone": "lan", "range": "192.168.0.100-192.168.0.199",
        "lease": "12h"}]
   assert model["services"]["dns"] == [{"zone": "lan"}]
-  policy = (root / "etc/f/rules.fw").read_text()
+  policy = policy_text(root)
   lan = policy.split("@xdp(lan)", 1)[1]
   wan = policy.split("@xdp(wan)", 1)[1].split("@xdp(lan)", 1)[0]
   # The LAN reaches the box and leaves through the uplink; the uplink
