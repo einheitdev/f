@@ -80,7 +80,7 @@ class Box {
     // so the refusal path runs a real process with a real exit code.
     MakeExecutable(root_ / "fwl",
                    "#!/bin/sh\n"
-                   "if grep -q BROKEN \"$2\"; then\n"
+                   "if grep -rq BROKEN \"$2\"; then\n"
                    "  echo \"$2:1: syntax error near BROKEN\"\n"
                    "  exit 1\n"
                    "fi\n"
@@ -125,9 +125,18 @@ class Box {
     return root_;
   }
 
+  /// The policy as a directory: main.fw and zone lan's file.
+  auto MakeDirectory() -> fs::path {
+    const auto dir = root_ / "policy";
+    Write(dir / "main.fw", "zone lan = [lo]\n");
+    Write(dir / "zones" / "lan.fw", "@xdp(lan)\ndefault drop\n");
+    source_ = dir;
+    return dir;
+  }
+
   auto Transport() -> std::unique_ptr<cli::transport::Transport> {
     fw::FLocalConfig cfg;
-    cfg.fw_source = policy().string();
+    cfg.fw_source = source_.empty() ? policy().string() : source_.string();
     cfg.fd_socket = "ipc://" + (root_ / "fd.sock").string();
     cfg.fwl_path = (root_ / "fwl").string();
     cfg.pin_path = (root_ / "pin").string();
@@ -144,6 +153,7 @@ class Box {
 
  private:
   fs::path root_;
+  fs::path source_;
   static inline int counter_ = 0;
 };
 
@@ -566,6 +576,58 @@ TEST(FwEditLock, SetEditorStoresBesideTheOtherOperatorPreferences) {
   ASSERT_TRUE(Ok(reported));
   EXPECT_EQ(Body(reported).value("editor", ""), editor);
   EXPECT_EQ(Body(reported).value("state", ""), "resolved");
+}
+
+// ── A policy in several files ───────────────────────────────────
+
+// `edit <zone>` opens that zone's file, `edit main` main.fw; a save is
+// checked with the other files and lands in its own file alone.
+TEST(FwEditLock, EditOpensAZonesFileOrMainInAPolicyDirectory) {
+  Box box;
+  const auto dir = box.MakeDirectory();
+  box.UseEditor(box.ScriptEditor(
+      "lan-editor",
+      "@xdp(lan)\nallow if pkt.proto == tcp and pkt.dst_port == 22\n"
+      "default drop\n"));
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {"lan"}, "alice"));
+  ASSERT_TRUE(Ok(edited)) << Explain(edited);
+  EXPECT_EQ(Body(edited).value("file", ""),
+            (dir / "zones" / "lan.fw").string());
+  EXPECT_NE(Read(dir / "zones" / "lan.fw").find("dst_port == 22"),
+            std::string::npos);
+  EXPECT_EQ(Read(dir / "main.fw"), "zone lan = [lo]\n");
+  // A new zone's file is made with its block.
+  box.UseEditor(box.ScriptEditor("keep-editor", "@xdp(dmz)\ndefault drop\n"));
+  ASSERT_TRUE(Ok(Send(*alice, Req("edit", {"dmz"}, "alice"))));
+  EXPECT_EQ(Read(dir / "zones" / "dmz.fw"), "@xdp(dmz)\ndefault drop\n");
+  // `edit` alone, and `edit main`, are main.fw.
+  box.UseEditor(box.ScriptEditor(
+      "main-editor", "zone lan = [lo]\nzone dmz = [lo2]\n"));
+  auto main = Send(*alice, Req("edit", {"main"}, "alice"));
+  ASSERT_TRUE(Ok(main)) << Explain(main);
+  EXPECT_EQ(Read(dir / "main.fw"), "zone lan = [lo]\nzone dmz = [lo2]\n");
+  // Nothing else of the directory can be named.
+  for (const char* bad : {"Lan", "../x", "zones/../main.fw", "rules.fw"}) {
+    auto refused = Send(*alice, Req("edit", {bad}, "alice"));
+    ASSERT_FALSE(Ok(refused)) << bad;
+    EXPECT_EQ(Err(refused), "bad_argument") << bad;
+  }
+}
+
+TEST(FwEditLock, ABrokenZoneFileIsRefusedAndTheFileIsUntouched) {
+  Box box;
+  const auto dir = box.MakeDirectory();
+  const auto before = Read(dir / "zones" / "lan.fw");
+  box.UseEditor(box.ScriptEditor("bad-zone-editor",
+                                 "@xdp(lan)\nBROKEN nonsense\n"));
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {"lan"}, "alice"));
+  ASSERT_FALSE(Ok(edited)) << Text(edited);
+  EXPECT_EQ(Err(edited), "validation_failed");
+  EXPECT_EQ(Read(dir / "zones" / "lan.fw"), before);
 }
 
 }  // namespace
