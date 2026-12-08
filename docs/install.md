@@ -152,6 +152,32 @@ Either way the starting policy is `default drop`. The provisioner this replaces 
 
 > **One hole in the default policy is deliberate and is named in the file: the box's DHCP client, udp 67→68.** A DISCOVER goes from 0.0.0.0 to the broadcast address, so the server's answer matches no tracked flow. Everything else the box itself starts (DNS, NTP, `apt`) is tracked on egress, so its answers are `established` ([FWL_V04_SPEC.md § 6.9](FWL_V04_SPEC.md#69-egress-conntrack-tracking-flows-the-box-originates)). Before 0.14 the generated policy also admitted udp 53 and udp 123 by source port, from before that tracker existed. It also drops IPv6 first, explicitly, which is what a policy naming no IPv6 field did anyway; `fwl check` on it prints `ok` and no warning.
 
+### 5. Reaching the console
+
+The web console is on the LAN, over HTTPS, as soon as the box is up. It has no default account and no default password. The first administrator is made from its setup page, and the page asks for something only a person at the box has.
+
+1. **Read the box's screen or serial console.** When the console starts, the box prints two things there and nowhere else:
+
+   ```
+    CONSOLE     │ SETUP
+    setup code  │ K7QFM-92XWT-HHP4B-C3VDN
+    use it      │ once, on the console's setup page
+    certificate │ self-signed
+    SHA-256     │ A7:A0:5D:57:7E:49:1E:FE:72:71:BA:C5:EA:89:38:5D
+                │ 6D:5E:5B:B5:7D:53:FE:50:8E:C9:2B:B2:8D:A1:BA:2C
+   ```
+
+   The fingerprint is one value of 32 bytes, written over two rows.
+
+   Over SSH, `sudo einheit-f show setup-code` prints the same.
+2. **Browse to `https://<the box's LAN address>/`** from a machine on the LAN. `http://` works too and is redirected. The browser warns about the certificate, because the box made it for itself and no authority vouches for it. Open the certificate's details in the browser and compare its SHA-256 fingerprint with the one the box printed. If they are the same, you are talking to your box; accept it.
+3. **Type the setup code, a name and a password** (10 characters or more). The code works once. A wrong one is refused, and after five wrong tries from an address nothing is accepted from it for fifteen minutes.
+4. **Log in.** Under Settings, Console certificate, an administrator can replace the certificate with one a browser accepts (`einheit-f set ui certificate <certificate.pem> <key.pem>` does the same); the console starts again with it.
+
+**Where the console listens** is decided by the policy: on the address of the first zone that admits TCP 443 and that no other zone leaves through, which is the LAN of the policy firstboot generated, and never on the uplink. If the box was started without a provisioning file (every port in one zone, no uplink named) or the `console-lan` feature is off, it is on loopback only: `ssh -L 8443:127.0.0.1:443 <box>` and `https://127.0.0.1:8443/`. `journalctl -u einheit-f-ui -g bind` says which address it chose and why. [security.md § The web console](security.md#the-web-console) has the whole of it.
+
+`sudo einheit-f set ui user <name> role admin` still makes an account at the shell, with no code.
+
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 
 ---

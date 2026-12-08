@@ -495,6 +495,10 @@ add_library(libf-confd STATIC
   # The verb that takes the system configuration as text, and the
   # change rules held against every apply.
   src/confd/system_verbs.cc
+  # The console's first account, behind a one-time setup code, and
+  # its certificate: written by this daemon because the console may
+  # write nothing under /etc/f.
+  src/confd/console_setup.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -512,6 +516,8 @@ target_link_libraries(libf-confd PUBLIC
   libf-sysconfig
   libf-counters
   einheit_cli
+  einheit_ui_auth
+  OpenSSL::Crypto
   cppzmq
 )
 
@@ -715,6 +721,7 @@ install(FILES
 install(FILES
   deploy/systemd/fd.service
   deploy/systemd/einheit-f-ui.service
+  deploy/systemd/einheit-f-ui-notice.service
   deploy/systemd/f-firstboot.service
   deploy/systemd/f-dnsmasq.service
   deploy/systemd/f-chrony.service

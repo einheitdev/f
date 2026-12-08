@@ -36,7 +36,9 @@
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "f/confd/system_backend.h"
+#include "f/confd/system_verbs.h"
 #include "f/policy_confirm.h"
+#include "f/sysconfig/artifact.h"
 #include "f/protocol.h"
 
 namespace {
@@ -400,8 +402,28 @@ class Pipeline : public ::testing::Test {
 
   /// f-confd, for the tests that change the system configuration.
   struct Confd {
+    // As f-confd's own main builds it: the change rules are held here
+    // too, from what a client says over the socket. A fixture without
+    // the guard is how a codec that dropped every request's flags went
+    // unseen: the CLI's own judgement passed, and nothing asked again.
     explicit Confd(const Pipeline& t)
-        : backend(Options(t)), runtime(backend), server(runtime, Cfg(t)) {}
+        : backend(Options(t)),
+          runtime(backend, Guarded(t)),
+          server(runtime, Cfg(t)) {}
+    static auto Guarded(const Pipeline& t) -> cc::RuntimeOptions {
+      cc::RuntimeOptions o;
+      const auto rules = t.RulesPath().string();
+      const auto config = t.System().string();
+      o.commit_guard = f::confd::SystemCommitGuard(
+          [rules] { return f::sysconfig::LoadChangeRules(rules); },
+          [config]() -> std::string {
+            std::ifstream in(config, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            return f::sysconfig::BodyDigest(text);
+          });
+      return o;
+    }
     static auto Options(const Pipeline& t)
         -> f::confd::SystemBackendOptions {
       f::confd::SystemBackendOptions o;

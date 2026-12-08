@@ -13,7 +13,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
 
-Two limits are `f-confd`'s: a system window cannot be extended, and on a box nothing was ever applied to, the first revision cannot be reverted by hand (its window still reverts by itself). Both commands say so when they meet it.
+One limit is `f-confd`'s: a system window cannot be extended, and the command says so when it meets it. (Until 0.19 the first revision a box ever recorded could also not be reverted by hand, only by its deadline.)
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
 

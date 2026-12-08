@@ -15,6 +15,9 @@
 /// supplies the product half: what "apply" means for the f appliance
 /// (f::confd::SystemBackend) and a socket to reach it on.
 
+#include <grp.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +38,7 @@
 #include "einheit/cli/confd/runtime.h"
 #include "einheit/cli/confd/zmq_server.h"
 #include "einheit/cli/signals.h"
+#include "f/confd/console_setup.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
 #include "f/sysconfig/artifact.h"
@@ -67,6 +71,9 @@ auto main(int argc, char** argv) -> int {
   std::string control_group;
   std::string fd_config = "/etc/f/fd.yaml";
   std::string change_rules = f::sysconfig::kChangeRulesPath;
+  f::confd::ConsolePaths console;
+  std::string console_group = "www-data";
+  bool no_console = false;
   bool no_activate = false;
   double health_timeout_s = 60.0;
   double health_interval_s = 5.0;
@@ -102,6 +109,19 @@ auto main(int argc, char** argv) -> int {
                  "read when --features does not exist");
   app.add_option("--change-rules", change_rules,
                  "The box's change rules, held against every apply");
+  app.add_option("--ui-users", console.users_file,
+                 "The web console's accounts");
+  app.add_option("--ui-setup-code", console.code_file,
+                 "Where the console's one-time setup code is kept "
+                 "(defaults to <state-dir>/ui-setup-code)");
+  app.add_option("--ui-tls-dir", console.tls_dir,
+                 "Where the console's certificate and key are kept");
+  app.add_option("--ui-group", console_group,
+                 "The group that may read the console's key and "
+                 "accounts: the one its unit runs as");
+  app.add_flag("--no-console-setup", no_console,
+               "Make no certificate and no setup code for the web "
+               "console, and offer neither verb");
   app.add_flag("--force", opts.force,
                "Overwrite artifacts that were edited by hand");
   app.add_flag("--no-activate", no_activate,
@@ -220,6 +240,34 @@ auto main(int argc, char** argv) -> int {
                                std::istreambuf_iterator<char>());
         return f::sysconfig::BodyDigest(text);
       });
+
+  // The console's first account and its certificate
+  // (f/confd/console_setup.h). Prepared before the socket exists, so
+  // the console, which is ordered after this daemon, finds both.
+  if (console.code_file == f::confd::ConsolePaths{}.code_file) {
+    console.code_file = state_dir + "/ui-setup-code";
+  }
+  f::confd::ConsoleDeps console_deps;
+  if (const auto* gr = ::getgrnam(console_group.c_str())) {
+    console_deps.group = gr->gr_gid;
+  }
+  {
+    char host[256] = {};
+    if (::gethostname(host, sizeof(host) - 1) == 0 && host[0] != '\0') {
+      console_deps.hostname = host;
+    }
+  }
+  f::confd::ConsoleSetup console_setup(console, console_deps);
+  if (!no_console) {
+    for (const auto& line : console_setup.Prepare()) {
+      spdlog::info("f-confd {}", line);
+    }
+    rt_opts.verbs[f::confd::kUiSetupVerb] = console_setup.SetupVerb();
+    rt_opts.verbs[f::confd::kUiTlsInstallVerb] =
+        console_setup.TlsInstallVerb();
+    rt_opts.verbs[f::confd::kUiConsoleStatusVerb] =
+        console_setup.StatusVerb();
+  }
 
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
 

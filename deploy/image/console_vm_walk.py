@@ -3,21 +3,26 @@
 checked in the guest `console_vm.py up` made.
 
 Everything is asked of the guest itself or of its console over HTTP as
-a browser would ask it: the units systemd started, the process systemd
-made of the console's unit (its user, its groups, its capabilities,
-its system call filter, the file system it sees), then a login, a
-policy change and a system change applied through fd and f-confd, each
-confirmed once and left to run out once, a backup, and a diagnostic.
+a browser on the LAN would ask it: the units systemd started, the
+process systemd made of the console's unit (its user, its groups, its
+capabilities, its system call filter, the file system it sees), where
+it listens and with which certificate, the first-run setup with the
+code the box printed on its serial console, then a policy change and
+a system change applied through fd and f-confd, each confirmed once
+and left to run out once, a backup, a diagnostic, and the user's own
+certificate installed through f-confd.
 
 `walk()` prints one line per check and returns 0 when every one held.
 """
 
+import hashlib
 import http.cookiejar
 import json
 import re
 import secrets
 import ssl
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -87,6 +92,17 @@ class Console:
       return status, json.loads(text)
     except ValueError:
       return status, {"raw": text[:300]}
+
+  def post_form(self, path, fields):
+    """POST a form as a browser does; (status, text, headers)."""
+    req = urllib.request.Request(
+        self.url + path, data=urllib.parse.urlencode(fields).encode(),
+        headers={"Origin": self.url})
+    try:
+      with self.opener.open(req, timeout=60) as r:
+        return r.status, r.read().decode("utf-8", "replace"), r.headers
+    except urllib.error.HTTPError as e:
+      return e.code, e.read().decode("utf-8", "replace"), e.headers
 
   def login(self, user, password):
     """Log in through the form; True when the console let us in."""
@@ -307,6 +323,178 @@ def backup_and_diagnostics(c, web, sh):
   c.that(journal.strip() == "0", "no secret is in the three journals",
          journal.strip())
 
+def _unverified():
+  """A TLS context that checks nothing: the walk compares the
+  certificate's fingerprint itself, as the documentation tells a
+  person to."""
+  context = ssl.create_default_context()
+  context.check_hostname = False
+  context.verify_mode = ssl.CERT_NONE
+  return context
+
+def served_fingerprint(port):
+  """SHA-256 of the certificate served on this machine's `port`, as
+  `AB:CD:...`."""
+  pem = ssl.get_server_certificate(("127.0.0.1", port), timeout=20)
+  digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+  return ":".join(digest[i:i + 2] for i in range(0, 64, 2)).upper()
+
+def listening(c, sh, state, console_port):
+  """The console is on the LAN's address over HTTPS, and nowhere
+  else; the certificate is the one the box says it has."""
+  lan = console_vm.LAN_ADDRESS
+  for _ in range(30):
+    if f"{lan}:443" in sh("ss -Hltn", check=False).stdout:
+      break
+    time.sleep(1)
+  socks = sh("ss -Hltnp | grep einheit-f-ui", check=False).stdout
+  where = sorted({line.split()[3] for line in socks.splitlines()})
+  c.that(where == [f"{lan}:443", f"{lan}:80"],
+         "the console listens on the LAN zone's address, 443 and 80, and "
+         "on no other", " ".join(where))
+  wan = sh("ip -4 -br addr show | awk '$1 != \"lo\" {print $3}' | "
+           "cut -d/ -f1 | grep -v '^10\\.9\\.8\\.'").stdout.split()[0]
+  refused = sh(f"curl -sk -m 5 -o /dev/null -w '%{{http_code}}' "
+               f"https://{wan}/; echo \" rc=$?\"", check=False).stdout
+  c.that("rc=7" in refused,
+         f"nothing answers on the uplink's address {wan}", refused.strip())
+  key = sh("stat -c '%U:%G %a' /etc/f/tls/console.key").stdout.strip()
+  c.that(key == "root:www-data 640", "the key is root:www-data 0640", key)
+  shown = sh("einheit-f show setup-code").stdout
+  # 32 bytes, printed as two rows of 16.
+  halves = re.findall(r"\b((?:[0-9A-F]{2}:){15}[0-9A-F]{2})\b", shown)
+  served = served_fingerprint(console_port)
+  c.that(":".join(halves) == served,
+         "the certificate served on the LAN has the fingerprint `einheit-f "
+         "show setup-code` prints", f"served {served}")
+  redirect = sh(f"curl -s -m 5 -D - -o /dev/null http://{lan}/policy/rules",
+                check=False).stdout
+  c.that("308" in redirect.split("\n", 1)[0] and
+         f"Location: https://{lan}/policy/rules" in redirect,
+         "plain HTTP answers with a redirect to HTTPS and nothing else",
+         redirect.strip()[:200])
+  serial = (state / "serial.log").read_text(errors="replace")
+  code = re.search(r"\b([A-Z2-9]{5}(?:-[A-Z2-9]{5}){3})\b", shown)
+  c.that(code is not None and code.group(1) in serial,
+         "the setup code is on the box's serial console")
+  c.that(len(halves) == 2 and all(h in serial for h in halves),
+         "and the certificate's fingerprint with it")
+  journal = sh("journalctl --no-pager -b | grep -c -- "
+               f"'{code.group(1) if code else 'no-code'}' || true").stdout
+  c.that(journal.strip() == "0", "the setup code is not in the journal",
+         journal.strip())
+  return served
+
+def first_run(c, web, sh, state, password):
+  """While no account exists the console is the setup form and
+  nothing else; the code makes the first administrator, once."""
+  del state
+  status, page, headers = web.get("/policy/rules")
+  c.that(status == 503 and 'id="setup-form"' in page and
+         "@xdp" not in page,
+         "with no account every page is the setup form, and shows "
+         "nothing of the firewall", f"status {status}")
+  c.that(not headers.get("Strict-Transport-Security"),
+         "no HSTS with the self-signed certificate")
+  token = re.search(r'name="csrf" value="([^"]*)"', page)
+  if not c.that(token is not None, "the form carries its token"):
+    return False
+  fields = {"csrf": token.group(1), "user": ADMIN, "password": password,
+            "password2": password}
+  status, page, _ = web.post_form("/setup", dict(
+      fields, code="AAAAA-AAAAA-AAAAA-AAAAA"))
+  c.that(status == 403 and "not this box" in page,
+         "a wrong code is refused", f"status {status}")
+  c.that(sh("test -e /etc/f/ui-users && echo yes || echo no").stdout.strip()
+         == "no", "and made no account")
+  shown = sh("einheit-f show setup-code").stdout
+  code = re.search(r"\b([A-Z2-9]{5}(?:-[A-Z2-9]{5}){3})\b", shown).group(1)
+  status, page, _ = web.post_form("/setup", dict(fields, code=code))
+  # urllib follows the 303 to /login.
+  c.that(status == 200 and 'name="password"' in page,
+         "the box's code makes the administrator and lands on the login",
+         f"status {status}")
+  users = sh("stat -c '%U:%G %a' /etc/f/ui-users; cut -d: -f1,2 "
+             "/etc/f/ui-users | grep -v '^#'").stdout
+  c.that("root:www-data 640" in users and f"{ADMIN}:admin" in users,
+         "f-confd wrote the account file, root:www-data 0640",
+         users.strip())
+  c.that(sh("test -e /var/lib/f/confd/ui-setup-code && echo yes || echo no")
+         .stdout.strip() == "no", "the code is gone: it worked once")
+  status, page, _ = web.post_form("/setup", dict(fields, code=code,
+                                                 user="second"))
+  c.that("second:" not in sh("cat /etc/f/ui-users").stdout,
+         "a second use of the code makes nothing", f"status {status}")
+  ok = c.that(web.login(ADMIN, password), "the administrator logs in")
+  # Its name carries a prefix when it is Secure.
+  session = next((k for k in web.jar
+                  if k.name.endswith("einheit_session")), None)
+  c.that(session is not None and session.secure and
+         session.has_nonstandard_attr("HttpOnly") and
+         session.get_nonstandard_attr("SameSite") == "Strict",
+         "the session cookie is Secure, HttpOnly and SameSite=Strict")
+  return ok
+
+def own_certificate(c, web, sh, console_port, before, password):
+  """An admin installs a certificate of their own through the console:
+  f-confd checks and writes it, the console starts again with it, and
+  only then is HSTS sent."""
+  with tempfile.TemporaryDirectory(prefix="f-walk-") as tmp:
+    made = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+         "ec_paramgen_curve:P-256", "-nodes", "-days", "30",
+         "-subj", "/CN=fw.walk.example", "-keyout", f"{tmp}/key.pem",
+         "-out", f"{tmp}/cert.pem"],
+        capture_output=True, text=True, check=False)
+    if not c.that(made.returncode == 0, "a certificate of our own is made "
+                  "(openssl, on this machine)", made.stderr[-200:]):
+      return
+    with open(f"{tmp}/cert.pem", encoding="ascii") as f:
+      cert = f.read()
+    with open(f"{tmp}/key.pem", encoding="ascii") as f:
+      key = f.read()
+    other = subprocess.run(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+        capture_output=True, text=True, check=False).stdout
+  web.get("/settings")
+  status, no = web.post("/settings/certificate",
+                        {"certificate": cert, "key": other})
+  c.that(status == 400 and "not the key of this certificate" in
+         no.get("error", ""),
+         "a key that is not the certificate's is refused by f-confd",
+         str(no)[:200])
+  c.that(served_fingerprint(console_port) == before,
+         "and the certificate is still the box's own")
+  status, done = web.post("/settings/certificate",
+                          {"certificate": cert, "key": key})
+  if not c.that(status == 200 and done.get("ok"),
+                "our own pair is accepted", str(done)[:200]):
+    return
+  want = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest().upper()
+  want = ":".join(want[i:i + 2] for i in range(0, 64, 2))
+  served = ""
+  for _ in range(30):
+    time.sleep(1)
+    try:
+      served = served_fingerprint(console_port)
+    except OSError:
+      continue
+    if served == want:
+      break
+  c.that(served == want,
+         "the console started again and serves the new certificate",
+         served)
+  c.that(sh("stat -c '%U:%G %a' /etc/f/tls/console.key").stdout.strip()
+         == "root:www-data 640", "its key is root:www-data 0640")
+  c.that(sh("systemctl is-active einheit-f-ui").stdout.strip() == "active",
+         "einheit-f-ui.service is active again")
+  again = Console(web.url, _unverified())
+  c.that(again.login(ADMIN, password), "the administrator logs in again")
+  _, _, headers = again.get("/settings")
+  c.that(headers.get("Strict-Transport-Security") == "max-age=15552000",
+         "HSTS is sent now that the certificate is the user's own",
+         str(headers.get("Strict-Transport-Security")))
+
 def walk(state, ssh_port, console_port):
   """Run every check; 0 when all held."""
   def sh(script, check=True, stdin=None):
@@ -319,35 +507,21 @@ def walk(state, ssh_port, console_port):
       "dpkg-query -W f-firewall").stdout.replace("\n", "; "))
   print("units, and the console's process")
   units_and_process(c, sh)
-  # An account, as the documentation says, with the password on
-  # standard input and nowhere else.
+  url = f"https://127.0.0.1:{console_port}"
+  print("where the console listens, and with what")
+  fingerprint = listening(c, sh, state, console_port)
+  print("first run: the setup code")
   password = secrets.token_urlsafe(18)
-  made = sh(f"einheit-f set ui user {ADMIN} role admin", check=False,
-            stdin=password + "\n" + password + "\n")
-  c.that(made.returncode == 0, "an admin account is made with einheit-f",
-         (made.stdout + made.stderr)[-200:])
-  # As shipped the console is on the guest's loopback: a tunnel, as
-  # the unit's own comment says to reach it.
-  tunnel = subprocess.Popen(  # pylint: disable=consider-using-with
-      console_vm.ssh_argv(state, ssh_port, [],
-                          forward=f"127.0.0.1:{console_port + 1}:"
-                                  "127.0.0.1:443"),
-      stdin=subprocess.DEVNULL)
-  try:
-    time.sleep(2)
-    web = Console(f"http://127.0.0.1:{console_port + 1}",
-                  ssl.create_default_context())
-    print("login")
-    if c.that(web.login(ADMIN, password), "the admin logs in"):
-      print("a policy change, through fd")
-      policy_change(c, web, sh)
-      print("a system change, through f-confd")
-      system_change(c, web, sh)
-      print("backup and diagnostics")
-      backup_and_diagnostics(c, web, sh)
-  finally:
-    tunnel.terminate()
-    tunnel.wait(timeout=10)
+  web = Console(url, _unverified())
+  if first_run(c, web, sh, state, password):
+    print("a policy change, through fd")
+    policy_change(c, web, sh)
+    print("a system change, through f-confd")
+    system_change(c, web, sh)
+    print("backup and diagnostics")
+    backup_and_diagnostics(c, web, sh)
+    print("the user's own certificate")
+    own_certificate(c, web, sh, console_port, fingerprint, password)
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   for what in c.failed:
     print(f"  failed: {what}")

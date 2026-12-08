@@ -1,40 +1,59 @@
 [Unit]
 Description=f firewall web dashboard
 Documentation=man:einheit-f-ui(8)
-After=fd.service network.target
-Wants=fd.service
+# After f-confd: it makes this console's certificate and, on a box
+# with no account, the setup code, as it starts. The notice unit puts
+# both on the local console.
+After=fd.service f-confd.service network.target
+Wants=fd.service f-confd.service einheit-f-ui-notice.service
 
 [Service]
 Type=simple
-# Loopback by default. What this process renders is the entire
-# firewall state. It bound 0.0.0.0 with no login until 2026-08-16, and
-# firstboot's generated policy admitted 443 on the uplink zone, so a
-# stock box served its ruleset, zone topology, NAT table and live
-# conntrack to the internet.
+# Where it listens, and why not everywhere.
 #
-# Every page now needs a login, against /etc/f/ui-users. There is no
-# default account: until one is created the dashboard serves only a
-# page saying how to create one.
+# What this process renders is the entire firewall state. It bound
+# 0.0.0.0 with no login until 2026-08-16, and firstboot's generated
+# policy admitted 443 on the uplink zone, so a stock box served its
+# ruleset, zone topology, NAT table and live conntrack to the
+# internet. Then it bound loopback and spoke plain HTTP, and the only
+# way to it was an SSH tunnel, which is not how an appliance is used.
 #
-#   sudo einheit-f set ui user <name> role admin
+# `--bind management` is the firewall's own rule: the console listens
+# on the address of the first zone whose policy admits this port and
+# that no other zone leaves through. That is the LAN of a generated
+# policy and never the uplink, whatever the uplink admits. With no
+# such zone, or with the `console-lan` feature off
+# (/etc/f/features.yaml), it is loopback, as before. It looks again
+# while it runs and starts over when the answer changes. To name an
+# address yourself, replace `management` with it in a drop-in.
 #
-# As shipped this is plain HTTP, on loopback, on port 443: the port is
-# the one the dashboard will have once it is given a certificate, and
-# no TLS is spoken on it until then. Reach it over an SSH tunnel:
-#   ssh -L 8443:127.0.0.1:443 <box>   then http://127.0.0.1:8443/
+# Always HTTPS. f-confd makes a self-signed certificate at its first
+# start (/etc/f/tls, the key 0640 root:www-data); its SHA-256
+# fingerprint is on the local console and in `einheit-f show
+# setup-code`, to compare with what the browser shows. An admin
+# replaces it under Settings or with `einheit-f set ui certificate`.
+# Port 80 on the same address only redirects to HTTPS.
 #
-# To serve it on a management address instead, add --tls-cert and
-# --tls-key (it is HTTPS from then on) and change --bind. Plain HTTP
-# on anything but loopback is refused at startup unless
-# --insecure-http is given, because the password and the session
-# cookie would cross the network in clear.
+# Every page needs a login, against /etc/f/ui-users. There is no
+# default account. While none exists the console serves one page: a
+# form that makes the first administrator for whoever names the box's
+# one-time setup code (`--setup-code`). f-confd holds the code, checks
+# it and writes the account; this process could not.
 ExecStart=/usr/bin/einheit-f-ui \
-    --bind 127.0.0.1 \
+    --bind management \
     --port 443 \
+    --http-redirect-port 80 \
+    --tls-cert /etc/f/tls/console.crt \
+    --tls-key /etc/f/tls/console.key \
+    --setup-code \
     --socket ipc:///run/f/control.sock \
     --users-file /etc/f/ui-users \
     --templates /usr/share/einheit-ui/templates \
     --assets /usr/share/einheit-ui/assets
+# on-failure covers the two times it ends itself on purpose, with a
+# failure status: when the management address changed, and after its
+# certificate was replaced. A server binds and reads its certificate
+# once.
 Restart=on-failure
 RestartSec=3s
 
@@ -49,7 +68,8 @@ Group=www-data
 #
 # That socket is full control of the firewall, not read access: fd
 # checks no role behind it. This unit is therefore as trusted as root
-# is on the firewall, which is one more reason it stays on loopback.
+# is on the firewall, which is why it is never on an uplink and never
+# without TLS.
 #
 # The line was `SupplementaryGroups=f` once, for a group nothing ever
 # created, so systemd failed at step GROUP with status 216 before exec

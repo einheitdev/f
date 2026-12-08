@@ -112,7 +112,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "change_rule_set",
       "conntrack_set", "conntrack_clear", "iface_set_mtu",
       "iface_set_state",
-      "ui_user_set", "ui_user_delete", "set_editor", "save_config",
+      "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
+      "save_config",
       "clear_configure_lock"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "

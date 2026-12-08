@@ -819,5 +819,31 @@ def test_the_shipped_unit_does_not_bind_the_dashboard_to_the_world():
   """
   unit = (Path(__file__).resolve().parents[1]
           / "systemd" / "einheit-f-ui.service").read_text()
-  assert "--bind 127.0.0.1" in unit
-  assert "--bind 0.0.0.0" not in unit
+  start = " ".join(
+    line.strip().rstrip("\\").strip() for line in unit.splitlines()
+    if not line.lstrip().startswith("#"))
+  # One address, chosen from the policy and never the uplink's
+  # (adapters/ui/src/console_listen.cc), and nothing without TLS.
+  assert "--bind management" in start
+  assert "0.0.0.0" not in start
+  assert "--insecure-http" not in start
+  assert "--tls-cert /etc/f/tls/console.crt" in start
+  assert "--tls-key /etc/f/tls/console.key" in start
+  # A box with no account is set up with the one-time code, not by
+  # whoever reaches the page first.
+  assert "--setup-code" in start
+
+
+def test_the_setup_code_is_printed_on_the_console_and_not_in_the_journal():
+  notice = (Path(__file__).resolve().parents[1]
+            / "systemd" / "einheit-f-ui-notice.service").read_text()
+  lines = [line.strip() for line in notice.splitlines()
+           if line.strip() and not line.lstrip().startswith("#")]
+  assert "StandardOutput=tty" in lines
+  assert "TTYPath=/dev/console" in lines
+  assert not any(line.startswith("StandardOutput=journal")
+                 for line in lines)
+  assert "ExecStart=/usr/bin/einheit-f --width 80 show setup-code" in lines
+  unit = (Path(__file__).resolve().parents[1]
+          / "systemd" / "einheit-f-ui.service").read_text()
+  assert "einheit-f-ui-notice.service" in unit

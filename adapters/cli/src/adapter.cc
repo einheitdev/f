@@ -1924,6 +1924,51 @@ auto RenderShowDhcp(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto fingerprint = j.value("fingerprint", std::string());
+  if (j.value("action", std::string()) == "installed") {
+    RenderNote("CONSOLE CERTIFICATE",
+               "installed, SHA-256 " + fingerprint,
+               j.value("restarted", false)
+                   ? "the console was started again with it"
+                   : "the console uses it from its next start",
+               Semantic::Good, renderer);
+    return;
+  }
+  // Every row fits an 80 column screen: this is printed on the box's
+  // own console, where a table that has to drop a column drops the
+  // code. The fingerprint is 95 characters, so it is two rows.
+  Table t;
+  AddColumn(t, "CONSOLE");
+  AddColumn(t, "SETUP");
+  if (j.value("pending", false)) {
+    AddRow(t, {Cell{"setup code"},
+               Cell{j.value("code", std::string()), Semantic::Warn}});
+    AddRow(t, {Cell{"use it"},
+               Cell{"once, on the console's setup page"}});
+  } else {
+    AddRow(t, {Cell{"setup code"},
+               Cell{j.value("accounts", 0) > 0
+                        ? "none: the box has an account (`show ui users`)"
+                        : "none yet: f-confd makes one as it starts"}});
+  }
+  AddRow(t, {Cell{"certificate"},
+             Cell{j.value("certificate", std::string()).empty()
+                      ? std::string("none yet")
+                      : j.value("certificate", std::string())}});
+  // 16 bytes are 47 characters, and one more for the colon between.
+  if (fingerprint.size() == 95) {
+    AddRow(t, {Cell{"SHA-256"}, Cell{fingerprint.substr(0, 47)}});
+    AddRow(t, {Cell{""}, Cell{fingerprint.substr(48)}});
+  } else {
+    AddRow(t, {Cell{"SHA-256"},
+               Cell{fingerprint.empty() ? std::string("-") : fingerprint}});
+  }
+  RenderFormatted(t, renderer);
+}
+
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   if (!j.is_object()) return;
@@ -4702,6 +4747,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetUiUser(),
         MakeNoUiUser(),
         MakeShowUiUsers(),
+        MakeShowSetupCode(),
+        MakeSetUiCertificate(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -4927,6 +4974,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
                wc == "show_ui_users") {
       RenderUiUsers(response, renderer);
+    } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
+      RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
       RenderShowLog(response, renderer);
     } else if (wc == "show_system") {
@@ -5304,6 +5353,39 @@ class FwAdapter final : public cli::ProductAdapter {
              "next request.";
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "name", .help = "Login name", .required = true}};
+    return c;
+  }
+
+  static auto MakeShowSetupCode() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show setup-code";
+    c.wire_command = "show_setup_code";
+    c.help = "The one-time code that creates the web console's first "
+             "account from its setup page, and the SHA-256 fingerprint "
+             "of the certificate the console serves, to compare with "
+             "what the browser shows. Root reads the code; it works "
+             "once, and there is none once an account exists.";
+    c.role = RoleGate::AdminOnly;
+    return c;
+  }
+
+  static auto MakeSetUiCertificate() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set ui certificate";
+    c.wire_command = "ui_certificate_set";
+    c.help = "Replace the web console's self-signed certificate with "
+             "your own: a PEM certificate (with its chain) and its PEM "
+             "key, without a passphrase. f-confd checks that they belong "
+             "together before anything is replaced, and the console "
+             "starts again with them.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "certificate", .help = "PEM file: the certificate, "
+                                        "then its chain",
+         .required = true},
+        {.name = "key", .help = "PEM file: its private key",
+         .required = true},
+    };
     return c;
   }
 

@@ -608,8 +608,10 @@ def deploy_ui(container, port, build, state, setup=False, lan=False):
   forwarder(container, port, port, state)
   if setup:
     # A second instance with no account, for the setup page's test.
+    # With the form, as the unit starts it: f-confd holds the code.
     start_console(container, "console-setup",
-                  console + ["--bind", "127.0.0.1", "--port", str(port + 1)],
+                  console + ["--bind", "127.0.0.1", "--port", str(port + 1),
+                             "--setup-code"],
                   "/var/lib/f/ui-setup", "/nonexistent/ui-users")
     forwarder(container, port + 1, port + 1, state)
   if lan:

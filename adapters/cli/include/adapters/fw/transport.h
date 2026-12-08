@@ -116,6 +116,10 @@ struct FLocalConfig {
   /// Group the account file is given: the group einheit-f-ui runs as
   /// (`deploy/systemd/einheit-f-ui.service`). Applied only as root.
   std::string ui_users_group = "www-data";
+  /// The console's one-time setup code, kept by f-confd, root's alone
+  /// (`show setup-code`), and where its certificate's fingerprint is.
+  std::string ui_setup_code_path = "/var/lib/f/confd/ui-setup-code";
+  std::string ui_tls_dir = "/etc/f/tls";
   /// argon2id cost for new UI passwords. Tests lower it; nothing else
   /// should.
   einheit::ui::auth::HashCost ui_hash_cost;

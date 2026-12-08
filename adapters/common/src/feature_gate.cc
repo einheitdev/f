@@ -148,6 +148,11 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"ui_user_set", All({Feature::kConsoleUsers})},
       {"ui_user_delete", All({Feature::kConsoleUsers})},
       {"show_ui_users", All({Feature::kConsoleUsers})},
+      {"show_setup_code", All({Feature::kConsoleUsers})},
+      // console-lan: a certificate is for a console reached over a
+      // network; one kept on loopback is reached through SSH.
+      {"ui_certificate_set",
+       All({Feature::kConsoleUsers, Feature::kConsoleLan})},
   };
   return kTable;
 }

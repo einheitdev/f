@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-127 commands, and 26 of the shell's own.
+129 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -226,6 +226,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set rule <zone> <action> [<match>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
 | `set table <name> [<attributes>...]` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
+| `set ui certificate <certificate> <key>` | admin | console-users + console-lan | immediate, not through the pipeline | Replace the web console's self-signed certificate with your own: a PEM certificate (with its chain) and its PEM key, without a passphrase. |
 | `set ui user <name> <role>...` | admin | console-users | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
 | `set vlan <name> <spec>...` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
 | `set zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
@@ -260,6 +261,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show policy [<zone>]` | any | - | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
 | `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
 | `show services` | any | dhcp / dns / ntp | reads | DHCP/DNS health, and what they are bound to |
+| `show setup-code` | admin | console-users | reads | The one-time code that creates the web console's first account from its setup page, and the SHA-256 fingerprint of the certificate the console serves, to compare with what the browser shows. |
 | `show status` | any | - | reads | Daemon status, uptime, attach state |
 | `show storage` | any | - | reads | Disk, compiled bundles, and whether log events are being dropped |
 | `show system` | any | any system | reads | Interfaces, zones and where services will answer |
@@ -340,7 +342,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
 
-Two limits are `f-confd`'s: a system window cannot be extended, and on a box nothing was ever applied to, the first revision cannot be reverted by hand (its window still reverts by itself). Both commands say so when they meet it.
+One limit is `f-confd`'s: a system window cannot be extended, and the command says so when it meets it. (Until 0.19 the first revision a box ever recorded could also not be reverted by hand, only by its deadline.)
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
 

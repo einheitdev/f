@@ -71,10 +71,13 @@ enum class Feature {
   kEndpoints,
   /// The web console's own accounts.
   kConsoleUsers,
+  /// The web console listens on a management zone's address. Off, it
+  /// is on loopback only and reached through an SSH tunnel.
+  kConsoleLan,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 13;
+inline constexpr std::size_t kFeatureCount = 14;
 
 /// A preset: one answer for every feature.
 enum class Profile {

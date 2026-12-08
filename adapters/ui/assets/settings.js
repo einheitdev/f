@@ -129,6 +129,45 @@
         c.dataset.was = c.matches('[data-choice]') ? c.dataset.chosen
                                                    : c.value;
       });
+  // The console's certificate: the two PEM texts go to the box, which
+  // checks them and answers with the new fingerprint or with why not.
+  var certForm = document.getElementById('cert-form');
+  if (certForm) {
+    certForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var said = document.getElementById('cert-said');
+      var button = document.getElementById('cert-install');
+      var key = document.getElementById('cert-key');
+      said.dataset.state = 'muted';
+      said.textContent = 'The box is checking it.';
+      button.disabled = true;
+      window.Console.postJson('/settings/certificate', {
+        certificate: document.getElementById('cert-pem').value,
+        key: key.value
+      }).then(function (j) {
+        button.disabled = false;
+        if (!j.ok) {
+          said.dataset.state = 'bad';
+          said.textContent = j.error || 'It was not installed.';
+          return;
+        }
+        // The key has done its work here.
+        key.value = '';
+        said.dataset.state = 'good';
+        said.textContent = 'Installed, SHA-256 ' + j.fingerprint + '. ' +
+            (j.restarting
+                ? 'The console is starting again with it: reload this ' +
+                  'page in a few seconds.'
+                : 'It is used from the console\'s next start.');
+      }).catch(function () {
+        button.disabled = false;
+        said.dataset.state = 'bad';
+        said.textContent = 'The console did not answer; nothing was ' +
+            'installed.';
+      });
+    });
+  }
+
   // For the end-to-end test: the page is wired.
   page.dataset.ready = 'true';
 })();

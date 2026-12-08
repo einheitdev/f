@@ -1055,6 +1055,51 @@ def auth_page_checks(b, c, url, setup_url, shots, tag=""):
   b.shot(shots / f"layout-login-wrong-password{tag}.png")
   b.js("localStorage.setItem('einheit:theme', 'dark')")
   b.errors.clear()
+  if setup_url:
+    setup_form_checks(b, c, setup_url.rstrip("/"), shots, tag)
+
+def setup_form_checks(b, c, setup_url, shots, tag=""):
+  """A console with no account: every path is the setup form, which
+  asks for the box's setup code and makes nothing without it."""
+  shots.mkdir(parents=True, exist_ok=True)
+  b.size(*DESKTOP)
+  b.goto(setup_url + "/policy/rules", ready=False)
+  c.has(b, '#setup-form input[name="code"]',
+        "with no account every path is the setup form")
+  c.has(b, '#setup-form input[name="csrf"]',
+        "the setup form carries a CSRF token")
+  c.that(b.js("Array.from(document.querySelectorAll('#setup-form "
+              "input[type=password]')).length") == 2,
+         "the password is asked for twice, unshown")
+  c.that(not b.js("!!document.querySelector('.c-side, .c-main')"),
+         "nothing of the console is behind the form")
+  c.that(b.js("performance.getEntriesByType('resource').every(e => "
+              "new URL(e.name).origin === location.origin)"),
+         "the setup page asks nothing of any other host")
+  guess = "ZZZZZ-ZZZZZ-ZZZZZ-ZZZZZ"
+  b.js(f"document.querySelector('#setup-code').value = {guess!r};"
+       "document.querySelector('#setup-user').value = 'e2e-setup';"
+       "document.querySelector('#setup-password').value = "
+       "'a long password';"
+       "document.querySelector('#setup-password2').value = "
+       "'a long password';"
+       "document.querySelector('#setup-form').submit()")
+  b.wait("!!document.querySelector('#setup-error')", "the setup refusal")
+  c.that(guess not in b.js("document.body.innerText") and
+         guess not in b.js("document.querySelector('#setup-code').value"),
+         "a refused code is not repeated on the page")
+  c.has(b, '#setup-form input[name="code"]',
+        "after a refusal the form is still the only thing served")
+  b.shot(shots / f"layout-setup-refused{tag}.png")
+  b.js("document.querySelector('#setup-password').value = 'a long "
+       "password'; document.querySelector('#setup-password2').value = "
+       "'another long one'; document.querySelector('#setup-code').value = "
+       f"{guess!r}; document.querySelector('#setup-user').value = 'e2e';"
+       "document.querySelector('#setup-form').submit()")
+  b.wait("(document.querySelector('#setup-error') || {}).innerText && "
+         "document.querySelector('#setup-error').innerText.includes("
+         "'not the same')", "two passwords that differ are refused")
+  b.errors.clear()
 
 def layout_checks(b, c, url, shots, tag=""):
   """Every page at every window size: measured, then photographed."""

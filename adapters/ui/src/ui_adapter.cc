@@ -69,6 +69,7 @@
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/transport/zmq_local.h"
 #include "einheit/ui/auth/gate.h"
+#include "einheit/ui/auth/password.h"
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
@@ -790,6 +791,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 
   auto LoginInfo() const -> json { return console_.LoginInfo(); }
 
+  /// The box's first account, made through f-confd
+  /// (FwSetupFirstAccount).
+  auto FirstAccount(const std::string& code, const std::string& user,
+                    const std::string& password, const std::string& from)
+      -> FwSetupOutcome {
+    return SetupFirstAccount(code, user, password, from);
+  }
+
   /// Where `user`'s console starts. Asked at login, before there is a
   /// session, so the role is not known here: a page the user turns out
   /// not to reach answers for itself.
@@ -1344,6 +1353,59 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "system", "system", {"box", "settings"},
                   {"/brand/settings.js"});
     });
+    // The console's own certificate, replaced by an admin's: the PEM
+    // texts go to f-confd, which checks that they belong together and
+    // writes them; this process may not write /etc/f. Then it ends,
+    // and systemd starts it again with the new certificate: a server
+    // reads its certificate once.
+    CROW_ROUTE(app, "/settings/certificate")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the console's certificate is an admin's "
+                              "to replace",
+                              403);
+              }
+              // Twice what a chain and a key may be, and the JSON
+              // around them: nothing larger is even parsed.
+              if (req.body.size() > 2 * 64 * 1024 + 4096) {
+                return Failed("a certificate and key of that size are "
+                              "not taken",
+                              413);
+              }
+              const auto body = BodyJson(req);
+              const auto cert = Field(body, "certificate");
+              const auto key = Field(body, "key");
+              if (cert.empty() || key.empty()) {
+                return Failed("paste the certificate and its key, both "
+                              "as PEM");
+              }
+              const auto got =
+                  confd_.Ask(who, "ui_tls_install", {cert, key}, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the certificate, is "
+                              "not answering; nothing was replaced",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              const auto kv = ParseConfdReply(got.data);
+              changes_.Record(
+                  who, "console certificate",
+                  "replaced, SHA-256 " +
+                      kv.value("fingerprint", std::string("?")));
+              if (cfg_.restart) {
+                // After the answer has left.
+                std::thread([restart = cfg_.restart] {
+                  std::this_thread::sleep_for(std::chrono::seconds(1));
+                  restart();
+                }).detach();
+              }
+              return JsonReply(
+                  {{"ok", true},
+                   {"fingerprint", kv.value("fingerprint", std::string())},
+                   {"restarting", static_cast<bool>(cfg_.restart)}});
+            });
     // One preference of whoever is signed in: `{key: value}`. Every
     // role may; it is their own.
     CROW_ROUTE(app, "/settings/prefs")
@@ -2354,6 +2416,64 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         doc.Ok() ? std::string() : doc.errors.front();
   }
 
+  /// The first account, through f-confd (FwSetupFirstAccount).
+  auto SetupFirstAccount(const std::string& code, const std::string& user,
+                         const std::string& password,
+                         const std::string& from) -> FwSetupOutcome {
+    FwSetupOutcome out;
+    const auto hash = ui::auth::HashPassword(password);
+    if (!hash) {
+      out.error = "The password could not be hashed on this box.";
+      return out;
+    }
+    const Who who{user, "admin", from};
+    const auto got = confd_.Ask(who, "ui_setup", {code, user, *hash}, "");
+    if (!got.reached) {
+      out.error = "f-confd, which makes the account, is not answering. "
+                  "Nothing was made.";
+      return out;
+    }
+    if (got.ok) {
+      spdlog::info("ui setup: f-confd made the first account '{}' for {}",
+                   user, from.empty() ? "?" : from);
+      out.ok = true;
+      return out;
+    }
+    // f-confd's own words, but for a wrong code: the page says only
+    // that it was wrong, and the gate counts it against the address.
+    out.wrong_code = got.error.find("not this box's setup code") !=
+                     std::string::npos;
+    out.error = out.wrong_code ? "That is not this box's setup code."
+                               : got.error;
+    return out;
+  }
+
+  /// The console's certificate as f-confd describes it, for Settings:
+  /// `{shown, may_set, origin, self_signed, fingerprint, until}`.
+  auto CertificateData(const Who& who) -> json {
+    json out = {{"shown", false}, {"may_set", who.role == "admin"}};
+    const auto got = confd_.Ask(who, "ui_console_status", {}, "");
+    if (!got.reached || !got.ok) return out;
+    const auto kv = ParseConfdReply(got.data);
+    const auto origin = kv.value("tls_origin", std::string());
+    if (origin.empty()) return out;
+    out["shown"] = true;
+    out["origin"] = origin;
+    out["self_signed"] = origin != "installed";
+    out["fingerprint"] = kv.value("tls_fingerprint", std::string());
+    const auto until = kv.value("tls_not_after", std::string());
+    if (!until.empty() &&
+        until.find_first_not_of("0123456789") == std::string::npos &&
+        until.size() < 12) {
+      const auto at = std::chrono::sys_seconds(
+          std::chrono::seconds(std::stoll(until)));
+      out["until"] = std::format("{:%Y-%m-%d}", at);
+    } else {
+      out["until"] = "";
+    }
+    return out;
+  }
+
   auto SettingsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     auto data = console_.System(who.user, who.role);
@@ -2370,6 +2490,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["rules"] = view["rules"];
     data["user"] = who.user;
     data["role"] = who.role;
+    data["cert"] = CertificateData(who);
     return data;
   }
 
@@ -4082,6 +4203,15 @@ auto FwStartPage(const ui::ProductUiAdapter& adapter,
                  const std::string& user) -> std::string {
   const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);
   return fw != nullptr ? fw->StartOf(user) : std::string("/");
+}
+
+auto FwSetupFirstAccount(ui::ProductUiAdapter& adapter,
+                         const std::string& code, const std::string& user,
+                         const std::string& password,
+                         const std::string& from) -> FwSetupOutcome {
+  auto* fw = dynamic_cast<FwUiAdapter*>(&adapter);
+  if (fw == nullptr) return {.ok = false, .wrong_code = false, .error = ""};
+  return fw->FirstAccount(code, user, password, from);
 }
 
 auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> json {

@@ -18,6 +18,7 @@
 #include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -831,6 +832,12 @@ class FLocalTransport final
     }
     if (req.command == "show_ui_users") {
       return HandleShowUiUsers(req);
+    }
+    if (req.command == "show_setup_code") {
+      return HandleShowSetupCode(req);
+    }
+    if (req.command == "ui_certificate_set") {
+      return HandleUiCertificateSet(req);
     }
     if (req.command == "show_interfaces") {
       return HandleShowInterfaces(req);
@@ -6322,6 +6329,125 @@ class FLocalTransport final
                     ? "that was the last account: the UI now serves only "
                       "the page saying how to create one"
                     : "its open sessions end at their next request";
+    return MakeOk(req.id, j);
+  }
+
+  /// `show setup-code`: what somebody at the box needs to set its
+  /// console up from a browser: the one-time code f-confd made (only
+  /// root can read the file), and the fingerprint of the certificate
+  /// the console serves, to hold against what the browser shows.
+  auto HandleShowSetupCode(const proto::Request& req) -> proto::Response {
+    auto first_line = [](const std::string& path)
+        -> std::optional<std::string> {
+      std::ifstream in(path);
+      std::string line;
+      if (!in || !std::getline(in, line)) return std::nullopt;
+      return line;
+    };
+    json j = {{"code_file", cfg_.ui_setup_code_path}};
+    const auto dir = std::filesystem::path(cfg_.ui_tls_dir);
+    j["fingerprint"] =
+        first_line((dir / "console.fingerprint").string()).value_or("");
+    j["certificate"] =
+        first_line((dir / "console.origin").string()).value_or("");
+    // f-confd makes the code as it starts, and this may be asked a
+    // moment after: wait for it briefly rather than say there is none.
+    std::optional<std::string> code;
+    std::error_code ec;
+    for (int i = 0; i < 50; ++i) {
+      code = first_line(cfg_.ui_setup_code_path);
+      if (code || std::filesystem::exists(cfg_.ui_users_path, ec)) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (code) {
+      j["pending"] = true;
+      j["code"] = *code;
+      return MakeOk(req.id, j);
+    }
+    j["pending"] = false;
+    if (::access(cfg_.ui_setup_code_path.c_str(), F_OK) == 0) {
+      return MakeErr(req.id, "permission",
+                     std::format("{} is root's to read",
+                                 cfg_.ui_setup_code_path),
+                     "sudo einheit-f show setup-code");
+    }
+    const auto users = ui::auth::LoadUsersFile(cfg_.ui_users_path);
+    j["accounts"] = users ? users->size() : 0;
+    return MakeOk(req.id, j);
+  }
+
+  /// `set ui certificate <certificate file> <key file>`: read the two
+  /// files here and hand f-confd their text. f-confd checks that they
+  /// belong together and writes them; the console is started again by
+  /// its unit's own restart when it is running.
+  auto HandleUiCertificateSet(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set ui certificate <certificate.pem> "
+                     "<key.pem>");
+    }
+    std::array<std::string, 2> text;
+    for (std::size_t i = 0; i < 2; ++i) {
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(req.args[i], ec);
+      if (ec) {
+        return MakeErr(req.id, "not_found",
+                       std::format("{} cannot be read", req.args[i]));
+      }
+      if (size > 64 * 1024) {
+        return MakeErr(req.id, "too_large",
+                       std::format("{} is {} bytes; a certificate chain "
+                                   "or a key is at most 65536",
+                                   req.args[i], size));
+      }
+      std::ifstream in(req.args[i], std::ios::binary);
+      std::ostringstream all;
+      all << in.rdbuf();
+      text[i] = all.str();
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "ui_tls_install", {text[0], text[1]});
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd keeps the console's certificate; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"),
+                     resp->error ? resp->error->hint : std::string());
+    }
+    const std::string body(resp->data.begin(), resp->data.end());
+    json j = {{"action", "installed"}};
+    std::istringstream lines(body);
+    for (std::string line; std::getline(lines, line);) {
+      const auto eq = line.find('=');
+      if (eq != std::string::npos) {
+        j[line.substr(0, eq)] = line.substr(eq + 1);
+      }
+    }
+    // The console reads its certificate once: start it again if it
+    // runs. Not an error when it does not, or on a box with no
+    // systemd.
+    bool restarted = false;
+    if (const pid_t pid = ::fork(); pid == 0) {
+      const int null = ::open("/dev/null", O_RDWR);
+      if (null >= 0) {
+        ::dup2(null, STDOUT_FILENO);
+        ::dup2(null, STDERR_FILENO);
+      }
+      ::execlp(cfg_.systemctl_path.c_str(), cfg_.systemctl_path.c_str(),
+               "try-restart", "einheit-f-ui.service",
+               static_cast<char*>(nullptr));
+      ::_exit(127);
+    } else if (pid > 0) {
+      int status = 0;
+      restarted = ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0;
+    }
+    j["restarted"] = restarted;
     return MakeOk(req.id, j);
   }
 

@@ -269,6 +269,8 @@ $ einheit-f show device 10.10.0.132
 
 `show device` is the one to remember. It joins the lease, the device journal and the connection table, and it answers "what is this thing talking to" for a device *behind* the masquerade, which is exactly the question a tool that filters conntrack by the device's address gets wrong, because behind NAT that address is not on the wire.
 
+**The same, in a browser.** The box has a web console on its LAN address, over HTTPS: `https://10.10.0.1/` from a machine on the bench network. The first visit asks for the box's one-time setup code and makes the first administrator; the code and the fingerprint of the console's certificate are on the box's screen or serial console, and `sudo einheit-f show setup-code` prints both. [install.md § Reaching the console](install.md#5-reaching-the-console) walks it in four steps. Everything in this hour that changed the box (a rule, a zone, an address, DHCP) can be done there with the same candidate, check, confirm window and revert, because the console hands `fd` and `f-confd` the same text `einheit-f` does.
+
 ---
 
 ## The same hour on a host that keeps its network
