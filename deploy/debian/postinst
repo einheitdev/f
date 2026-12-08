@@ -102,6 +102,21 @@ if [ "$1" = "configure" ]; then
       esac
     fi
     "$systemctl" try-restart einheit-f-ui.service || true
+    # Units a newer version brings that f-firstboot enables on a new
+    # box (deploy/firstboot/firstboot.py, `units`). A box provisioned
+    # by an older version never ran that step for them, so after an
+    # upgrade the console showed a terminal button whose socket was
+    # disabled and absent. Only on a provisioned box (fd enabled), and
+    # never fd itself: the rule at the top still holds. A unit gated by
+    # a feature that is off refuses on its own (f-terminal checks
+    # `web-terminal`), so enabling it is harmless there.
+    if "$systemctl" is-enabled --quiet fd.service; then
+      for unit in f-terminal.socket; do
+        if ! "$systemctl" is-enabled --quiet "$unit"; then
+          "$systemctl" enable --now "$unit" || true
+        fi
+      done
+    fi
   fi
 fi
 exit 0

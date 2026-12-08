@@ -194,6 +194,8 @@ echo "$(basename "$0") $*" >> "$F_STUB_LOG"
 case "$(basename "$0") $*" in
   "systemctl show -p MainPID --value fd.service") echo 4242;;
   "systemctl is-active --quiet fd.service") exit ${F_FD_ACTIVE:-0};;
+  "systemctl is-enabled --quiet fd.service") exit ${F_FD_ENABLED:-0};;
+  "systemctl is-enabled --quiet f-terminal.socket") exit ${F_TERM_ENABLED:-1};;
   "fctl status") echo "{\\"policy_unconfirmed\\": ${F_WINDOW:-false}}";;
 esac
 exit 0
@@ -233,6 +235,28 @@ def _upgrade(tmp_path, **env):
   ran = [line for line in log.read_text().splitlines()
          if line.startswith("systemctl") and "restart" in line]
   return ran, proc.stderr
+
+
+def _enabled_by_upgrade(tmp_path, **env):
+  """The `systemctl enable` lines an upgrade ran."""
+  _upgrade(tmp_path, F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f",
+           **env)
+  log = (tmp_path / "ran.log").read_text().splitlines()
+  return [line for line in log if line.startswith("systemctl enable")]
+
+
+def test_an_upgrade_enables_the_terminal_socket_a_new_box_would_have(
+    tmp_path):
+  assert _enabled_by_upgrade(tmp_path) == [
+      "systemctl enable --now f-terminal.socket"]
+
+
+def test_an_upgrade_leaves_an_enabled_terminal_socket_alone(tmp_path):
+  assert _enabled_by_upgrade(tmp_path, F_TERM_ENABLED="0") == []
+
+
+def test_an_unprovisioned_box_gets_nothing_enabled(tmp_path):
+  assert _enabled_by_upgrade(tmp_path, F_FD_ENABLED="1") == []
 
 
 def test_an_upgrade_restarts_confd_then_fd_then_the_console(tmp_path):
