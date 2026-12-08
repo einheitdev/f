@@ -27,7 +27,7 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--color always\|never\|auto` | |
 | `--ascii` | Force ASCII table borders. |
 | `--width N` | Override the detected terminal width. |
-| `--locked` | Restricted mode: no shell escapes. |
+| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no editor (`edit`, `set editor`), no pager, no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name), no macro or alias file, history in memory only. See [security.md](../security.md#the-terminal). |
 | `--socket <endpoint>` | `fd` control socket. |
 | `--confd-socket <endpoint>` | `f-confd` control socket, the daemon that owns the commit-confirm revert timer. |
 | `--system-config <path>` | The system configuration. Default `/etc/f/system.yaml`. |

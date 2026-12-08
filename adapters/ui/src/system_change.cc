@@ -1104,6 +1104,9 @@ auto SystemChanges::StatusLocked() const -> json {
   out["rollback_to"] = kv.value("confirm_rollback_to", std::string());
   out["commits"] = number("commits");
   out["lock_holder"] = kv.value("lock_holder", std::string());
+  // Whose the pending change is, as f-confd's commit records it (an
+  // f-confd that does not say leaves it empty).
+  out["author"] = kv.value("confirm_author", std::string());
   return out;
 }
 
@@ -1127,9 +1130,14 @@ auto SystemChanges::Pending() const -> json {
   if (status.value("up", false)) {
     if (!status.value("pending", false)) return nullptr;
     if (!record.is_object()) {
-      // Armed elsewhere: `einheit-f apply system confirmed`.
+      // Armed elsewhere: `einheit-f apply system confirmed`, by the
+      // person f-confd's commit names (at the box's prompt, or in the
+      // console's terminal), or by somebody it does not.
+      const auto author = status.value("author", std::string());
       record = {{"foreign", true},
-                {"user", "somebody (with einheit-f)"},
+                {"user", author.empty() ? std::string("somebody")
+                                        : author},
+                {"from", "einheit-f"},
                 {"summary",
                  "a system configuration applied with einheit-f apply "
                  "system confirmed"},

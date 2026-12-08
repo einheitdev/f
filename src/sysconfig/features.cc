@@ -72,6 +72,10 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "confirm window and the way back; f-update.service. Off, the "
      "system's own apt updates f",
      true, false, false},
+    {Feature::kWebTerminal, "web-terminal", "the console's terminal",
+     "einheit-f in the web console, for an operator or an admin "
+     "(f-terminal.socket); off, the console has no terminal",
+     true, false, false},
 }};
 
 auto Index(Feature f) -> std::size_t {

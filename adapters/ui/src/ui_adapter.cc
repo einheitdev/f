@@ -40,6 +40,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -47,6 +48,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -85,6 +88,10 @@
 #include "adapters/fw/lease_watch.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
+#include "adapters/fw/terminal_sessions.h"
+#include "adapters/fw/tool_parsers.h"
+#include "adapters/fw/tool_plans.h"
+#include "adapters/fw/tool_runs.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
@@ -98,6 +105,7 @@
 #include "adapters/fw/views.h"
 #include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
+#include "f/terminal.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
 #include "f/sysconfig/backup.h"
@@ -866,6 +874,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     SampleOnce(events);
     StartSampler(events);
     StartLeases(*eng, app);
+    StartTools(app);
+    StartTerminal(*eng, app);
 
     // innerHTML, not outerHTML: these three fragments are the CONTENT
     // of the element the page gives the id to. Swapped as outerHTML
@@ -955,6 +965,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       auto data = console_.DropInspect(
           std::strtoull(id.c_str(), nullptr, 10));
       DropActions(req, &data);
+      // Diagnostics about the source, for whoever may run them.
+      data["may_run"] = MayChange(WhoOf(req).role);
       // The highlighted rule is HTML this process built from escaped
       // text; it goes in after the template has escaped the rest.
       const auto code = data.value("code_html", "");
@@ -1715,60 +1727,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return Page(*eng, req, "fw/diagnostics", DiagnosticsData(req),
                   "Diagnostics", "network.diagnostics", "network",
                   {"box", "network", "diagnostics"},
-                  {"/brand/diagnostics.js"});
+                  {"/brand/toolstream.js", "/brand/diagnostics.js"});
     });
     CROW_ROUTE(app, "/network/diagnostics/neighbours")
     ([eng, this](const crow::request& req) {
       return Fragment(*eng, req, "fw/diagnostics_neighbours",
                       DiagnosticsData(req));
     });
+    // A run is started over the page's socket or with a POST, and
+    // what it prints reaches the page over the socket as it comes
+    // (StartTools). Both are an operator's or an admin's, and both
+    // carry the session's CSRF token.
     CROW_ROUTE(app, "/network/diagnostics/run")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
-              const auto who = WhoOf(req);
-              if (!MayChange(who.role)) {
-                return Failed("running a program on the box is an "
-                              "operator's or an admin's; your role may "
-                              "look",
-                              403);
+              const auto got = StartTool(WhoOf(req), BodyJson(req));
+              if (!got.value("ok", false)) {
+                return Failed(got.value("error", std::string()),
+                              got.value("status", 400));
               }
-              const auto plan = PlanDiagnostic(
-                  BodyJson(req), [](const std::string& name) {
-                    return !FindDiagProgram(name).empty();
-                  });
-              if (!plan) return Failed(plan.error());
-              if (diag_.Busy()) {
-                return Failed("another diagnostic is still running on "
-                              "this box: one at a time. It ends by "
-                              "itself within a minute",
-                              429);
-              }
-              if (const auto wait = diag_limit_.Admit(
-                      who.user, std::chrono::steady_clock::now());
-                  !wait.empty()) {
-                return Failed(wait, 429);
-              }
-              const auto id = diag_.Start(
-                  *plan, FindDiagProgram(plan->argv.front()), who.user);
-              if (!id) return Failed(id.error());
-              changes_.Record(who, "diagnostic", plan->words);
-              return JsonReply(
-                  {{"ok", true}, {"id", *id}, {"words", plan->words}});
+              return JsonReply(got);
             });
-    CROW_ROUTE(app, "/network/diagnostics/job")
-    ([this](const crow::request& req) {
-      const auto who = WhoOf(req);
-      if (!MayChange(who.role)) {
-        return Failed("your role may look and may not run anything", 403);
-      }
-      const auto from = Param(req, "from");
-      const std::size_t at =
-          from.empty() || from.size() > 7 ||
-                  from.find_first_not_of("0123456789") != std::string::npos
-              ? 0
-              : static_cast<std::size_t>(std::stoul(from));
-      return JsonReply(diag_.Read(Param(req, "id"), who.user, at));
-    });
     CROW_ROUTE(app, "/network/diagnostics/stop")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
@@ -1778,9 +1757,31 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                               "anything",
                               403);
               }
-              diag_.Stop(Field(BodyJson(req), "id"), who.user);
-              return JsonReply({{"ok", true}});
+              const auto id = Field(BodyJson(req), "id");
+              const bool stopped = tools_->Stop(id, who.user);
+              if (stopped) changes_.Record(who, "diagnostic stopped", id);
+              return JsonReply({{"ok", true}, {"stopped", stopped}});
             });
+    // A run as one document, for a page without its socket, and the
+    // caller's own runs, going and kept.
+    CROW_ROUTE(app, "/network/diagnostics/runs")
+    ([this](const crow::request& req) {
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("your role may look and may not run anything", 403);
+      }
+      const auto id = Param(req, "id");
+      if (id.empty()) {
+        return JsonReply({{"ok", true}, {"runs", tools_->History(who.user)}});
+      }
+      const auto from = Param(req, "from");
+      const std::uint64_t at =
+          from.empty() || from.size() > 9 ||
+                  from.find_first_not_of("0123456789") != std::string::npos
+              ? 1
+              : std::stoull(from);
+      return JsonReply(tools_->Snapshot(id, who.user, at));
+    });
 
     // -- Settings: Updates --
     //
@@ -2169,10 +2170,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   ::f::sysconfig::TimeStatus clock_;
   std::chrono::steady_clock::time_point clock_at_{};
   bool clock_read_ = false;
-  // The diagnostics page: the one run at a time, how often a user may
-  // start one, and the neighbour table as last read.
-  DiagRunner diag_;
-  DiagLimiter diag_limit_{std::chrono::milliseconds(3000)};
+  // Network, Diagnostics: the runs of a tool and their history.
+  std::unique_ptr<ToolRuns> tools_;
+  // The terminal's sessions, kept while their pages come and go.
+  std::unique_ptr<TerminalSessions> terminals_;
   std::mutex neigh_mu_;
   json neigh_rows_;
   bool neigh_ok_ = false;
@@ -2329,6 +2330,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // The timeouts are set and flows forgotten by an admin, as at the
     // CLI; everybody else reads them.
     data["may_admin"] = WhoOf(req).role == "admin";
+    // Each end of a flow has Diagnostics' ping and trace.
+    data["may_run"] = MayChange(WhoOf(req).role);
     return data;
   }
 
@@ -2638,6 +2641,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         user, ParseNavRole(role), [&features](std::string_view slug) {
           return ConsoleAllows(slug, features);
         });
+    // The network tools' views (and the terminal's drawer, which is on
+    // every page).
+    shell["styles"] = json::array({"/brand/tools.css"});
+    // The terminal: a button in the top bar on every page, for whoever
+    // may have one, and the drawer behind it.
+    if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
+      shell["tools"] = json::array(
+          {{{"id", "c-term-button"},
+            {"icon", "code"},
+            {"label", "Terminal"},
+            {"key", "Ctrl `"},
+            {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});
+      shell["scripts"] = json::array({"/brand/terminal.js"});
+    }
     const auto pending = changes_.Pending();
     if (pending.is_object()) {
       const auto left = PendingLeft(pending);
@@ -3746,6 +3763,483 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       const std::string& /*data*/, bool /*binary*/) {});
   }
 
+  /// The box as a plan is decided against: its programs, its own
+  /// addresses with their networks and zones (read from the kernel,
+  /// so an address f does not manage counts too), its DNS forwarder
+  /// and the forwarder's upstreams.
+  auto ToolEnvNow() -> ToolEnv {
+    ToolEnv env;
+    env.program = [](const std::string& name) {
+      return FindToolProgram(name);
+    };
+    const auto cfg =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    const auto zone_of = [&cfg](const std::string& iface) -> std::string {
+      if (!cfg) return {};
+      const auto* i = cfg->FindInterface(iface);
+      return i ? i->zone : std::string();
+    };
+    ifaddrs* all = nullptr;
+    if (getifaddrs(&all) == 0) {
+      for (auto* a = all; a != nullptr; a = a->ifa_next) {
+        if (a->ifa_addr == nullptr || a->ifa_netmask == nullptr) continue;
+        const int fam = a->ifa_addr->sa_family;
+        if (fam != AF_INET && fam != AF_INET6) continue;
+        char buf[INET6_ADDRSTRLEN] = {};
+        int prefix = 0;
+        if (fam == AF_INET) {
+          const auto* sa = reinterpret_cast<sockaddr_in*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in*>(a->ifa_netmask);
+          inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf));
+          prefix = __builtin_popcount(nm->sin_addr.s_addr);
+        } else {
+          const auto* sa = reinterpret_cast<sockaddr_in6*>(a->ifa_addr);
+          const auto* nm = reinterpret_cast<sockaddr_in6*>(a->ifa_netmask);
+          inet_ntop(AF_INET6, &sa->sin6_addr, buf, sizeof(buf));
+          for (const auto byte : nm->sin6_addr.s6_addr) {
+            prefix += __builtin_popcount(byte);
+          }
+        }
+        env.nets.push_back({buf, prefix, a->ifa_name, zone_of(a->ifa_name)});
+      }
+      freeifaddrs(all);
+    }
+    if (cfg && !cfg->dns.empty()) {
+      for (const auto& d : cfg->dns) {
+        for (const auto& u : d.upstreams) {
+          if (std::find(env.upstreams.begin(), env.upstreams.end(), u) ==
+              env.upstreams.end()) {
+            env.upstreams.push_back(u);
+          }
+        }
+        for (const auto& n : env.nets) {
+          if (env.forwarder.empty() && n.zone == d.bind.zone &&
+              n.address.find(':') == std::string::npos) {
+            env.forwarder = n.address;
+          }
+        }
+      }
+    }
+    env.resolve = [](const std::string& name) {
+      std::vector<std::string> out;
+      addrinfo hints{};
+      hints.ai_socktype = SOCK_STREAM;
+      addrinfo* res = nullptr;
+      if (getaddrinfo(name.c_str(), nullptr, &hints, &res) != 0) return out;
+      for (auto* r = res; r != nullptr && out.size() < 4; r = r->ai_next) {
+        char buf[INET6_ADDRSTRLEN] = {};
+        const void* at =
+            r->ai_family == AF_INET
+                ? static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in*>(r->ai_addr)->sin_addr)
+                : static_cast<const void*>(
+                      &reinterpret_cast<sockaddr_in6*>(r->ai_addr)
+                           ->sin6_addr);
+        if (inet_ntop(r->ai_family, at, buf, sizeof(buf)) != nullptr) {
+          out.emplace_back(buf);
+        }
+      }
+      freeaddrinfo(res);
+      return out;
+    };
+    return env;
+  }
+
+  /// Start a run of a tool for `who` from what a form said: the run's
+  /// id, or why not with the status to answer.
+  auto StartTool(const Who& who, const json& form) -> json {
+    if (!MayChange(who.role)) {
+      return {{"ok", false},
+              {"status", 403},
+              {"error", "running a program on the box is an operator's "
+                        "or an admin's; your role may look"}};
+    }
+    if (Field(form, "tool") == "scan" && who.role != "admin") {
+      return {{"ok", false},
+              {"status", 403},
+              {"error", "a port scan is an admin's"}};
+    }
+    auto plan = PlanTool(form, ToolEnvNow());
+    if (!plan) {
+      return {{"ok", false}, {"status", 400}, {"error", plan.error()}};
+    }
+    const auto id = tools_->Start(*plan, {who.user, who.role, who.from});
+    if (!id) return {{"ok", false}, {"status", 429}, {"error", id.error()}};
+    // Every run is on the change log and in the journal; a scan of
+    // what is not the box's own says so in both.
+    const auto what = plan->outside
+                          ? "diagnostic, outside my networks"
+                          : "diagnostic";
+    changes_.Record(who, what, plan->words);
+    spdlog::info("tool run {} by {} ({}) from {}{}: {}", *id, who.user,
+                 who.role, who.from,
+                 plan->outside ? ", outside the box's networks" : "",
+                 plan->words);
+    return {{"ok", true}, {"id", *id}, {"words", plan->words},
+            {"tool", plan->tool}, {"params", plan->params}};
+  }
+
+  /// One page's socket to its runs: who opened it, whether it has
+  /// shown its token, and the run it is attached to.
+  struct ToolSocket {
+    ui::auth::UpgradeCaller caller;
+    std::string from;
+    bool shown = false;
+    std::mutex mu;
+    std::uint64_t handle = 0;
+  };
+
+  /// Network, Diagnostics: the runner, its history under the state
+  /// directory, and the socket a page follows a run on.
+  ///
+  /// The socket is opened with the session (same origin, a live
+  /// session, an operator or an admin: `UpgradeCallerOf`), and acts
+  /// for nobody until the page has sent the session's CSRF token over
+  /// it (`hello`). Every message after that asks the session again,
+  /// so a logout or a removed account ends what the socket may do.
+  ///
+  ///   page -> box   {op: hello, csrf}
+  ///                 {op: start, form: {...}}      a run, as /run
+  ///                 {op: attach, id, from}        follow a run
+  ///                 {op: stop, id}
+  ///   box -> page   {type: line|note|event|gap|state, id, seq, ...}
+  ///                 {type: started, id, words} {type: error, error}
+  auto StartTools(ui::App& app) -> void {
+    tools_ = std::make_unique<ToolRuns>(
+        ToolLimits{},
+        (std::filesystem::path(cfg_.state_dir) / "tools").string(),
+        [](const ToolPlan& plan) { return MakeToolParser(plan); });
+    tools_->Load();
+    CROW_WEBSOCKET_ROUTE(app, "/network/diagnostics/stream")
+        .onaccept([&app](const crow::request& req, void** data) {
+          auto caller =
+              ui::auth::UpgradeCallerOf(ui::auth::GateOf(app), req);
+          if (!caller ||
+              !MayChange(
+                  std::string(ui::auth::RoleName(caller->principal.role))) ||
+              !ConsoleAllows("/network/diagnostics/stream",
+                             CurrentFeatures())) {
+            return false;
+          }
+          auto* sock = new ToolSocket;
+          sock->caller = std::move(*caller);
+          sock->from = req.remote_ip_address;
+          *data = sock;
+          return true;
+        })
+        .onopen([](crow::websocket::connection& /*conn*/) {})
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          auto* sock = static_cast<ToolSocket*>(conn.userdata());
+          if (sock == nullptr) return;
+          {
+            std::lock_guard<std::mutex> lk(sock->mu);
+            tools_->Detach(sock->handle);
+            sock->handle = 0;
+          }
+          conn.userdata(nullptr);
+          delete sock;
+        })
+        .onmessage([this, &app](crow::websocket::connection& conn,
+                                const std::string& data, bool binary) {
+          auto* sock = static_cast<ToolSocket*>(conn.userdata());
+          if (sock == nullptr || binary || data.size() > 16 * 1024) return;
+          try {
+            OnToolMessage(app, conn, *sock, data);
+          } catch (...) {
+            conn.send_text(json{{"type", "error"},
+                                {"error", "the box could not read that"}}
+                               .dump());
+          }
+        });
+  }
+
+  auto OnToolMessage(ui::App& app, crow::websocket::connection& conn,
+                     ToolSocket& sock, const std::string& data) -> void {
+    const auto say = [&conn](const json& m) { conn.send_text(m.dump()); };
+    const auto msg = json::parse(data, nullptr, false);
+    if (!msg.is_object()) return;
+    const auto op = msg.value("op", std::string());
+    // The session as it is now: a logout or a changed role ends what
+    // this socket may do.
+    const auto now =
+        ui::auth::SessionPrincipal(ui::auth::GateOf(app), sock.caller.session);
+    if (!now || !MayChange(std::string(ui::auth::RoleName(now->role)))) {
+      say({{"type", "error"}, {"error", "your session ended"}});
+      conn.close("session ended");
+      return;
+    }
+    Who who{now->user, std::string(ui::auth::RoleName(now->role)), sock.from};
+    if (op == "hello") {
+      sock.shown = ui::auth::TokensEqual(msg.value("csrf", std::string()),
+                                         sock.caller.csrf);
+      if (!sock.shown) {
+        say({{"type", "error"}, {"error", "this page's token is not "
+                                          "this session's: reload it"}});
+        conn.close("token");
+      }
+      return;
+    }
+    if (!sock.shown) return;
+    if (op == "start") {
+      const auto got = StartTool(who, msg.value("form", json::object()));
+      if (!got.value("ok", false)) {
+        say({{"type", "error"}, {"error", got.value("error", "")}});
+        return;
+      }
+      say({{"type", "started"},
+           {"id", got["id"]},
+           {"words", got["words"]},
+           {"tool", got["tool"]},
+           {"params", got["params"]}});
+      return;
+    }
+    if (op == "attach") {
+      const auto id = msg.value("id", std::string());
+      std::uint64_t from = 1;
+      if (const auto it = msg.find("from");
+          it != msg.end() && it->is_number_unsigned()) {
+        from = it->get<std::uint64_t>();
+      }
+      std::lock_guard<std::mutex> lk(sock.mu);
+      tools_->Detach(sock.handle);
+      sock.handle = 0;
+      const auto h = tools_->Attach(
+          id, who.user, from,
+          [&conn](const json& m) { conn.send_text(m.dump()); });
+      if (!h) {
+        say({{"type", "error"}, {"id", id}, {"error", h.error()}});
+        return;
+      }
+      sock.handle = *h;
+      return;
+    }
+    if (op == "stop") {
+      const auto id = msg.value("id", std::string());
+      if (tools_->Stop(id, who.user)) {
+        changes_.Record(who, "diagnostic stopped", id);
+      }
+    }
+  }
+
+  /// One page's socket to its terminal.
+  struct TermSocket {
+    ui::auth::UpgradeCaller caller;
+    std::string from;
+    bool shown = false;
+    std::mutex mu;
+    std::string session;
+    std::uint64_t handle = 0;
+  };
+
+  /// The terminal: the page, the caller's sessions, and the socket a
+  /// page (the drawer on every page, or /terminal) types into and
+  /// reads from. The session is f-terminal's (include/f/terminal.h),
+  /// asked for with the caller's name and role as the session cookie
+  /// says them, never as the page does.
+  ///
+  ///   page -> box   {op: hello, csrf}  {op: open, cols, rows}
+  ///                 {op: attach, id, from}  {op: input, d}
+  ///                 {op: resize, cols, rows}  {op: close}
+  ///   box -> page   binary: 8 bytes of offset, then what the terminal
+  ///                 printed; {type: opened|attached|ended|error, ...}
+  auto StartTerminal(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    const auto socket = cfg_.terminal_socket;
+    terminals_ = std::make_unique<TerminalSessions>(
+        TerminalLimits{},
+        [socket](const ::f::terminal::TerminalAsk& ask) {
+          return ::f::terminal::Open(socket, ask);
+        },
+        [this](const json& e) {
+          const Who who{e.value("user", ""), e.value("role", ""),
+                        e.value("from", "")};
+          if (e.value("event", "") == "opened") {
+            changes_.Record(who, "terminal opened",
+                            std::format("session {}, einheit-f pid {}",
+                                        e.value("id", ""),
+                                        e.value("pid", 0LL)));
+            spdlog::info("terminal {} opened by {} ({}) from {}",
+                         e.value("id", ""), who.user, who.role, who.from);
+          } else {
+            changes_.Record(who, "terminal ended",
+                            std::format("session {} after {}s: {}",
+                                        e.value("id", ""),
+                                        e.value("seconds", 0LL),
+                                        e.value("why", "")));
+            spdlog::info("terminal {} of {} ended after {}s: {}",
+                         e.value("id", ""), who.user,
+                         e.value("seconds", 0LL), e.value("why", ""));
+          }
+        });
+    CROW_ROUTE(app, "/terminal")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      json data = {{"may_run", MayChange(who.role)},
+                   {"role", who.role},
+                   {"user", who.user}};
+      return Page(eng, req, "fw/terminal", std::move(data), "Terminal",
+                  "system.terminal", "system", {"box", "terminal"});
+    });
+    CROW_ROUTE(app, "/terminal/sessions")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(eng, req)) return std::move(*no);
+      const auto who = WhoOf(req);
+      if (!MayChange(who.role)) {
+        return Failed("the terminal is an operator's or an admin's", 403);
+      }
+      return JsonReply(
+          {{"ok", true}, {"sessions", terminals_->List(who.user)}});
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/terminal/stream")
+        .onaccept([&app](const crow::request& req, void** data) {
+          auto caller =
+              ui::auth::UpgradeCallerOf(ui::auth::GateOf(app), req);
+          if (!caller ||
+              !MayChange(
+                  std::string(ui::auth::RoleName(caller->principal.role))) ||
+              !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+            return false;
+          }
+          auto* sock = new TermSocket;
+          sock->caller = std::move(*caller);
+          sock->from = req.remote_ip_address;
+          *data = sock;
+          return true;
+        })
+        .onopen([](crow::websocket::connection& /*conn*/) {})
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr) return;
+          {
+            std::lock_guard<std::mutex> lk(sock->mu);
+            terminals_->Detach(sock->handle);
+            sock->handle = 0;
+          }
+          conn.userdata(nullptr);
+          delete sock;
+        })
+        .onmessage([this, &app](crow::websocket::connection& conn,
+                                const std::string& data, bool binary) {
+          auto* sock = static_cast<TermSocket*>(conn.userdata());
+          if (sock == nullptr || binary || data.size() > 80 * 1024) return;
+          try {
+            OnTermMessage(app, conn, *sock, data);
+          } catch (...) {
+            conn.send_text(json{{"type", "error"},
+                                {"error", "the box could not read that"}}
+                               .dump());
+          }
+        });
+  }
+
+  auto OnTermMessage(ui::App& app, crow::websocket::connection& conn,
+                     TermSocket& sock, const std::string& data) -> void {
+    const auto say = [&conn](const json& m) { conn.send_text(m.dump()); };
+    const auto msg = json::parse(data, nullptr, false);
+    if (!msg.is_object()) return;
+    const auto op = msg.value("op", std::string());
+    // The session as it is now: a logout, a removed account, a lost
+    // role or the feature turned off end what this socket may do.
+    const auto now =
+        ui::auth::SessionPrincipal(ui::auth::GateOf(app), sock.caller.session);
+    const auto role =
+        now ? std::string(ui::auth::RoleName(now->role)) : std::string();
+    if (!now || !MayChange(role) ||
+        !ConsoleAllows("/terminal/stream", CurrentFeatures())) {
+      say({{"type", "error"}, {"error", "your session ended"}});
+      conn.close("session ended");
+      return;
+    }
+    const TerminalCaller who{now->user, role, sock.from};
+    if (op == "hello") {
+      sock.shown = ui::auth::TokensEqual(msg.value("csrf", std::string()),
+                                         sock.caller.csrf);
+      if (!sock.shown) {
+        say({{"type", "error"}, {"error", "this page's token is not "
+                                          "this session's: reload it"}});
+        conn.close("token");
+      }
+      return;
+    }
+    if (!sock.shown) return;
+    const auto number = [&msg](const char* key, int fallback) {
+      const auto it = msg.find(key);
+      return it != msg.end() && it->is_number_integer()
+                 ? static_cast<int>(std::clamp<long long>(
+                       it->get<long long>(), 1, 1000))
+                 : fallback;
+    };
+    std::lock_guard<std::mutex> lk(sock.mu);
+    const auto attach = [&](const std::string& id, std::uint64_t from) {
+      terminals_->Detach(sock.handle);
+      sock.handle = 0;
+      const auto h = terminals_->Attach(
+          id, who.user, from, [&conn](const TerminalOut& o) {
+            if (o.ended) {
+              conn.send_text(
+                  json{{"type", "ended"}, {"why", o.why}}.dump());
+              return;
+            }
+            std::string frame(8, '\0');
+            for (int i = 0; i < 8; ++i) {
+              frame[static_cast<std::size_t>(i)] =
+                  static_cast<char>((o.offset >> (56 - 8 * i)) & 0xff);
+            }
+            frame += o.bytes;
+            conn.send_binary(std::move(frame));
+          });
+      if (!h) {
+        say({{"type", "error"}, {"id", id}, {"error", h.error()}});
+        return;
+      }
+      sock.session = id;
+      sock.handle = *h;
+    };
+    if (op == "open") {
+      const auto id =
+          terminals_->Open(who, number("cols", 80), number("rows", 24));
+      if (!id) {
+        say({{"type", "error"}, {"error", id.error()}});
+        return;
+      }
+      say({{"type", "opened"},
+           {"id", *id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(*id, 0);
+      return;
+    }
+    if (op == "attach") {
+      std::uint64_t from = 0;
+      if (const auto it = msg.find("from");
+          it != msg.end() && it->is_number_unsigned()) {
+        from = it->get<std::uint64_t>();
+      }
+      const auto id = msg.value("id", std::string());
+      say({{"type", "attached"},
+           {"id", id},
+           {"user", who.user},
+           {"role", who.role}});
+      attach(id, from);
+      return;
+    }
+    if (sock.session.empty()) return;
+    if (op == "input") {
+      const auto it = msg.find("d");
+      if (it != msg.end() && it->is_string()) {
+        terminals_->Input(sock.session, who.user, it->get<std::string>());
+      }
+    } else if (op == "resize") {
+      terminals_->Resize(sock.session, who.user, number("cols", 80),
+                         number("rows", 24));
+    } else if (op == "close") {
+      terminals_->Close(sock.session, who.user);
+    }
+  }
+
   /// The neighbour table, read at most every three seconds with
   /// `ip -j neigh show` (a fixed argument vector) or, on a box without
   /// `ip`, from /proc/net/arp. Diagnostics shows it; Leases says from
@@ -3823,30 +4317,75 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
-  /// Network, Diagnostics: who may run something, which programs the
-  /// box has, and its neighbour table.
+  /// Network, Diagnostics: who may run what, which programs the box
+  /// has, the zones a probe may be sent from, the DNS forwarder and
+  /// its upstreams, the neighbour table, and what the address bar
+  /// asked to fill in (a row action elsewhere: `?tool=ping&target=`).
   auto DiagnosticsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     json rows;
     std::string source;
     const bool read = Neighbours(&rows, &source);
     auto data = NeighboursView(rows, read, source, system_.LiveText());
-    data["may_run"] = MayChange(who.role);
+    const bool may_run = MayChange(who.role);
+    const bool may_scan = who.role == "admin";
+    data["may_run"] = may_run;
+    data["may_scan"] = may_scan;
     data["role"] = who.role;
-    data["has_ping"] = !FindDiagProgram("ping").empty();
-    data["has_trace"] = !FindDiagProgram("traceroute").empty() ||
-                        !FindDiagProgram("tracepath").empty();
-    data["has_lookup"] = !FindDiagProgram("getent").empty();
-    // ?target= fills the form (a lease's Ping, on Traffic, Leases); it
-    // is only a value in a field, run when somebody presses Run.
-    const char* asked = req.url_params.get("target");
-    data["target"] = asked && std::string_view(asked).size() <= 253
-                         ? std::string(asked)
-                         : std::string();
-    data["most_count"] = kDiagMostCount;
-    data["probe_count"] = kDiagCount;
-    data["most_wait"] = kDiagMostWaitS;
-    data["probe_wait"] = kDiagWaitS;
+    const auto env = ToolEnvNow();
+    const auto programs = ToolPrograms(env);
+    // What the address bar asked for is only a value in a field, run
+    // when somebody presses Run.
+    const auto asked = [&req](const char* key) {
+      const char* v = req.url_params.get(key);
+      return v != nullptr && std::string_view(v).size() <= 253
+                 ? std::string(v)
+                 : std::string();
+    };
+    auto tool = asked("tool");
+    if (tool == "lookup") tool = "dns";
+    if (std::find(ToolNames().begin(), ToolNames().end(), tool) ==
+            ToolNames().end() ||
+        (tool == "scan" && !may_scan)) {
+      tool = "ping";
+    }
+    data["tool"] = tool;
+    data["target"] = asked("target");
+    const char* url = req.url_params.get("url");
+    data["url"] = url != nullptr && std::string_view(url).size() <= 2000
+                      ? std::string(url)
+                      : std::string();
+    static const std::map<std::string, std::array<const char*, 3>> kTabs = {
+        {"ping", {"Ping", "bolt", "Is it there, and how fast"}},
+        {"trace", {"Trace", "network", "Each hop on the way, live"}},
+        {"dns", {"DNS", "search", "Ask a name, at any resolver"}},
+        {"scan", {"Scan", "policy", "Open TCP ports (admin)"}},
+        {"http", {"HTTP", "open", "A URL's answer, timing, certificate"}}};
+    data["tools"] = json::array();
+    for (const auto& name : ToolNames()) {
+      const auto& tab = kTabs.at(name);
+      const auto& pr = programs[name];
+      data["tools"].push_back({{"name", name},
+                               {"label", tab[0]},
+                               {"icon", tab[1]},
+                               {"title", tab[2]},
+                               {"allowed", name != "scan" || may_scan},
+                               {"installed", pr["installed"]},
+                               {"program", pr["program"]},
+                               {"package", pr["package"]}});
+    }
+    std::vector<std::string> zones;
+    for (const auto& n : env.nets) {
+      if (!n.zone.empty() &&
+          std::find(zones.begin(), zones.end(), n.zone) == zones.end()) {
+        zones.push_back(n.zone);
+      }
+    }
+    std::sort(zones.begin(), zones.end());
+    data["zones"] = zones;
+    data["forwarder"] = env.forwarder;
+    data["upstreams"] = env.upstreams;
+    data["dns_types"] = DnsTypes();
     return data;
   }
 

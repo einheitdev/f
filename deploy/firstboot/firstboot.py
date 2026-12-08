@@ -868,7 +868,8 @@ class Firstboot:
     policy is in the packet path, and `apply` runs several steps
     earlier.
     """
-    units = ["fd.service", "f-confd.service", "einheit-f-ui.service"]
+    units = ["fd.service", "f-confd.service", "einheit-f-ui.service",
+             "f-terminal.socket"]
     proc = self._exec([self.f_sysconf, "-c", str(self.system_yaml),
                        "render", "units"])
     if proc.returncode != 0:

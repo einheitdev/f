@@ -16,6 +16,7 @@ certificate installed through f-confd.
 """
 
 import hashlib
+import html
 import http.cookiejar
 import json
 import re
@@ -306,13 +307,7 @@ def backup_and_diagnostics(c, web, sh):
   if not c.that(status == 200 and run.get("ok"), "a ping is started",
                 str(run)[:300]):
     return
-  out = {}
-  for _ in range(20):
-    time.sleep(1)
-    _, text, _ = web.get("/network/diagnostics/job?id=" + run["id"])
-    out = json.loads(text)
-    if out.get("done") or out.get("state") in ("done", "ended"):
-      break
+  out = finished_run(web, run["id"])
   said = json.dumps(out)
   c.that("2 received" in said or "bytes from 127.0.0.1" in said,
          "it ran and was answered (no capability, no setuid)", said[:300])
@@ -322,6 +317,161 @@ def backup_and_diagnostics(c, web, sh):
                "| grep -ciE 'password|argon2|\\$2[aby]\\$' || true").stdout
   c.that(journal.strip() == "0", "no secret is in the three journals",
          journal.strip())
+
+def finished_run(web, run_id, seconds=120):
+  """A run of a network tool once it ended, as the console keeps it:
+  {run, state, entries}."""
+  out = {}
+  for _ in range(seconds):
+    time.sleep(1)
+    _, text, _ = web.get(f"/network/diagnostics/runs?id={run_id}&from=1")
+    out = json.loads(text)
+    if out.get("state", {}).get("done"):
+      break
+  return out
+
+def events(run, kind):
+  """The events of one kind in a run."""
+  return [e["e"] for e in run.get("entries", [])
+          if e.get("type") == "event" and e["e"].get("type") == kind]
+
+def tools(c, web, sh):
+  """Network, Diagnostics as shipped: a ping, a DNS query at the box's
+  forwarder, an nmap connect scan of the LAN, all as www-data under the
+  unit. The LAN is QEMU's own and isolated (restrict=on): nothing here
+  leaves the guest, and the DNS name is one the box answers itself."""
+  for line in ("set dns lan 10.9.8.3", "confirm",
+               f"set dns host router.lab.test {console_vm.LAN_ADDRESS}",
+               "confirm"):
+    sh(f"einheit-f {line} >/dev/null 2>&1 || true", check=False)
+  web.get("/network/diagnostics")
+  lan = console_vm.LAN_ADDRESS
+  forms = (
+      ("ping", {"tool": "ping", "target": lan, "count": "3",
+                "interval": "0.2"}),
+      ("dns", {"tool": "dns", "name": "router.lab.test",
+               "server": "forwarder"}),
+      ("scan", {"tool": "scan", "target": "10.9.8.0/28",
+                "profile": "ports", "ports": "22,53,443,8081"}))
+  got = {}
+  for name, form in forms:
+    time.sleep(3.2)
+    status, run = web.post("/network/diagnostics/run", form)
+    if not c.that(status == 200 and run.get("ok"), f"a {name} is started",
+                  str(run)[:300]):
+      continue
+    got[name] = finished_run(web, run["id"])
+  ping = got.get("ping", {})
+  stats = [e for e in events(ping, "stats") if e.get("final")]
+  c.that(stats and stats[-1].get("received") == 3,
+         "the ping's view counts three replies, as ping said",
+         json.dumps(stats[-1:])[:300])
+  dns = events(got.get("dns", {}), "dns")
+  c.that(dns and dns[0]["rcode"] == "NOERROR" and
+         [r["data"] for r in dns[0]["answer"]] == [lan],
+         "dig at the box's forwarder answers its own record",
+         json.dumps(dns)[:300])
+  hosts = events(got.get("scan", {}), "host")
+  box = [h for h in hosts if h.get("addr") == lan]
+  ports = sorted(p["port"] for p in (box[0]["ports"] if box else [])
+                 if p["state"] == "open")
+  c.that(ports == [22, 53, 443],
+         "nmap's connect scan finds the box's ssh, DNS and console, and "
+         "8081 closed", json.dumps(hosts)[:400])
+  raw = " ".join(e.get("t", "") for e in got.get("scan", {})
+                 .get("entries", []))
+  c.that("-sT" in raw and "443/tcp" in raw,
+         "it was a connect scan, unprivileged", raw[:200])
+
+def plain(text):
+  """What a terminal shows of `text`: its colour and cursor sequences
+  taken out."""
+  return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+def terminal(c, web, sh, url, user=ADMIN):
+  """The terminal as shipped: f-terminal.socket starts f-terminal as
+  root, which runs einheit-f --locked as the console's user; a change
+  made in it is that user's."""
+  # pylint: disable-next=import-outside-toplevel
+  from websockets.sync.client import connect
+  web.get("/")
+  cookie = "; ".join(f"{k.name}={k.value}" for k in web.jar)
+  ws_url = url.replace("https", "wss", 1) + "/terminal/stream"
+  screen = []
+
+  def read_until(sock, needle, seconds=30):
+    end = time.time() + seconds
+    while time.time() < end:
+      try:
+        m = sock.recv(timeout=1)
+      except TimeoutError:
+        continue
+      if isinstance(m, bytes):
+        screen.append(m[8:].decode("utf-8", "replace"))
+      if needle in plain("".join(screen)[-4000:]):
+        return True
+    return False
+
+  def typed(sock, line, needle):
+    mark = len("".join(screen))
+    sock.send(json.dumps({"op": "input", "d": line + "\r"}))
+    end = time.time() + 40
+    while time.time() < end:
+      read_until(sock, needle, 2)
+      if needle in plain("".join(screen)[mark:]):
+        return plain("".join(screen)[mark:])
+    return plain("".join(screen)[mark:])
+
+  # A name of this run's own: a record already there would be no change.
+  name = f"vmterm-{secrets.token_hex(3)}.lab.test"
+  with connect(ws_url, ssl=_unverified(),
+               additional_headers={"Cookie": cookie, "Origin": url}) as ws:
+    ws.send(json.dumps({"op": "hello", "csrf": web.csrf}))
+    ws.send(json.dumps({"op": "open", "cols": 120, "rows": 40}))
+    c.that(read_until(ws, f"{user}@f >"),
+           "the terminal opens with the console user's prompt",
+           "".join(screen)[-300:])
+    out = typed(ws, "shell", "@f >")
+    c.that("shell escape disabled by --locked" in out,
+           "a shell is refused", out[-200:])
+    out = typed(ws, f"set dns host {name} 10.9.8.77", "@f >")
+    # The console asks f-confd every few seconds, not on every page.
+    said = ""
+    for _ in range(15):
+      _, page, _ = web.get("/")
+      line = re.search(r'class="c-pending-text"[^>]*>([^<]*)<', page)
+      said = html.unescape(line.group(1)) if line else ""
+      if said:
+        break
+      time.sleep(1)
+    c.that(said.startswith(f"{user}'s network change"),
+           "the console says the pending change is the console user's",
+           said[:120])
+    out = typed(ws, "confirm", "@f >")
+    c.that(f"system change by {user}" in out,
+           "f-confd records it as the console user's", out[-300:])
+    pid = sh("pgrep -f '^/usr/bin/einheit-f --locked' | head -1",
+             check=False).stdout.strip()
+    proc = sh(f"ps -o user= -p {pid}; tr '\\0' '\\n' < /proc/{pid}/environ"
+              " | grep -E '^EINHEIT_(USER|ROLE)='", check=False).stdout
+    c.that(proc.split()[:1] == ["root"] and
+           f"EINHEIT_USER={user}" in proc and "EINHEIT_ROLE=admin" in proc,
+           "einheit-f runs as root, told the user and the role by "
+           "f-terminal", proc.strip())
+    units = sh("systemctl list-units --no-legend 'f-terminal@*' "
+               "f-terminal.socket", check=False).stdout
+    c.that("f-terminal.socket" in units and "f-terminal@" in units,
+           "systemd's socket started one f-terminal for the session",
+           units.strip())
+    typed(ws, f"no dns host {name}", "@f >")
+    typed(ws, "confirm", "@f >")
+    ws.send(json.dumps({"op": "close"}))
+    time.sleep(2)
+  journal = sh("journalctl -t f-terminal --no-pager | tail -5",
+               check=False).stdout
+  c.that(f"session for {user} (admin)" in journal and "ended after" in
+         journal, "f-terminal's journal has the session, with its end",
+         journal.strip()[-300:])
 
 def _unverified():
   """A TLS context that checks nothing: the walk compares the
@@ -520,6 +670,10 @@ def walk(state, ssh_port, console_port):
     system_change(c, web, sh)
     print("backup and diagnostics")
     backup_and_diagnostics(c, web, sh)
+    print("network tools: ping, dig, an nmap connect scan")
+    tools(c, web, sh)
+    print("the terminal")
+    terminal(c, web, sh, url)
     print("the user's own certificate")
     own_certificate(c, web, sh, console_port, fingerprint, password)
   print(f"{c.passed} checks passed, {len(c.failed)} failed")

@@ -1,0 +1,167 @@
+/* tools.css: Network, Diagnostics' live views (diagnostics.js), drawn
+ * from the console's own palette (assets/console/console.css), so both
+ * themes and both densities hold. Loaded on every page: the terminal
+ * drawer (part of the same family) is on every page too. */
+
+.t-tools { margin-left: auto; flex-wrap: wrap; }
+.t-tools button { display: inline-flex; align-items: center; gap: 5px; }
+.t-runbar { min-height: 0; }
+.t-runbar:has(#diag-stop[hidden]) #diag-state:empty { display: none; }
+.t-summary { margin-left: 6px; overflow: hidden; text-overflow: ellipsis;
+             white-space: nowrap; min-width: 0; }
+.t-words { margin-bottom: var(--c-gap); overflow-wrap: anywhere; }
+.t-view { display: flex; flex-direction: column; gap: var(--c-gap);
+          min-width: 0; }
+.t-raw { max-height: 60vh; overflow: auto; margin: 0; }
+.t-scroll { overflow-x: auto; min-width: 0; }
+.t-raw .c-line-err { color: var(--c-amber); }
+.t-raw .c-line-note { color: var(--c-muted); font-style: italic; }
+.t-missing { display: flex; align-items: center; gap: 6px;
+             color: var(--c-amber); }
+
+/* Ping: the figures, then the round trips. */
+.t-cells { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.t-chart { width: 100%; min-height: 140px; }
+.t-chart-svg { display: block; }
+.t-chart .t-grid { stroke: var(--c-grid, var(--c-border)); stroke-width: 1; }
+.t-chart .t-axis { fill: var(--c-muted); font-family: var(--c-mono);
+                   font-size: 10px; }
+.t-chart .t-line { fill: none; stroke: var(--c-blue); stroke-width: 1.5;
+                   stroke-linejoin: round; }
+.t-chart .t-dot { fill: var(--c-blue); }
+.t-chart .t-lost { stroke: var(--c-red); stroke-width: 2;
+                   stroke-dasharray: 3 3; }
+.t-errors { margin: 0; padding-left: 18px; color: var(--c-amber);
+            font-family: var(--c-mono); font-size: var(--c-fs-xs); }
+.t-errors:empty { display: none; }
+
+/* DNS: one card per server, side by side when compared. */
+.t-dns { display: grid; gap: var(--c-gap);
+         grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.t-dns-card .c-panel-head { gap: 8px; flex-wrap: wrap; }
+.t-dns-card .c-panel-body { display: flex; flex-direction: column;
+                            gap: var(--c-gap); overflow-x: auto; }
+.t-dns-card[data-same="false"] { border-color: var(--c-pending-border); }
+.t-same { margin-left: auto; }
+.t-flags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.t-records:empty { display: none; }
+.t-records .c-table { min-width: 0; }
+.t-data { overflow-wrap: anywhere; white-space: normal; }
+
+/* Scan: the progress, then the hosts. */
+.t-progress { margin-bottom: var(--c-gap); }
+.t-progress { border: 1px solid var(--c-border); border-radius: var(--c-r); }
+.t-progress .c-bar-fill { display: block; width: 0; background: var(--c-blue);
+                          transition: width 0.4s ease; }
+.t-hops, .t-hosts, .t-runs { table-layout: auto; }
+.t-hops td, .t-runs td:first-child { white-space: nowrap; }
+.t-hops { min-width: 760px; }
+.t-hosts { min-width: 560px; }
+.t-runs { min-width: 640px; }
+.t-hosts td, .t-hops td, .t-runs td { white-space: normal; height: auto;
+                                      padding-top: 6px; padding-bottom: 6px; }
+.t-ports { display: flex; flex-wrap: wrap; gap: 4px; }
+.t-port[data-state="filtered"] { opacity: 0.7; border-style: dashed; }
+
+/* HTTP: the answer, a waterfall, the chain. */
+.t-http { display: flex; flex-direction: column; gap: var(--c-gap); }
+.t-http-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.t-wf { display: grid; gap: 4px; }
+.t-wf-row { display: grid; grid-template-columns: 70px 1fr 80px;
+            gap: 8px; align-items: center; font-size: var(--c-fs-xs); }
+.t-wf-label { color: var(--c-muted); }
+.t-wf-track { position: relative; height: 10px;
+              background: var(--c-panel2); border-radius: 3px;
+              overflow: hidden; }
+.t-wf-seg { display: block; height: 100%; background: var(--c-blue);
+            border-radius: 3px; }
+.t-wf-row[data-part="tls"] .t-wf-seg { background: var(--c-violet); }
+.t-wf-row[data-part="wait"] .t-wf-seg { background: var(--c-amber); }
+.t-wf-row[data-part="transfer"] .t-wf-seg { background: var(--c-green); }
+.t-wf-total .t-wf-track { background: transparent; }
+.t-wf-ms { text-align: right; font-family: var(--c-mono); }
+.t-cert { display: grid; grid-template-columns: max-content minmax(0, 1fr);
+          gap: 4px 12px; padding: var(--c-pad-y) var(--c-pad);
+          border: 1px solid var(--c-border); border-radius: var(--c-r);
+          font-size: var(--c-fs-sm); }
+.t-cert .c-mono { overflow-wrap: anywhere; }
+
+/* A phone: the figures two abreast, tables scroll. */
+@media (max-width: 640px) {
+  .t-cells { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .t-dns { grid-template-columns: 1fr; }
+  .t-tools { margin-left: 0; width: 100%; }
+  .t-wf-row { grid-template-columns: 60px 1fr 64px; }
+}
+
+/* A row's Diagnostics actions stay whole. */
+#diag-neighbours td.c-act { white-space: nowrap; overflow: visible; }
+
+/* ---- the terminal drawer (terminal.js) -------------------------------- */
+
+/* The last of the shell's rows: it takes its height from the page,
+ * which stays usable above it. */
+.t-drawer {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--c-bg);
+  border-top: 1px solid var(--c-border-strong);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.18);
+  position: relative;
+}
+.t-drawer-grip {
+  position: absolute; left: 0; right: 0; top: -4px; height: 8px;
+  cursor: ns-resize; z-index: 2;
+}
+.t-drawer-grip:focus-visible { outline: 2px solid var(--c-blue); }
+.t-drawer-head {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  min-height: 36px; padding: 0 6px 0 var(--c-pad);
+  background: var(--c-panel); border-bottom: 1px solid var(--c-border);
+  font-size: var(--c-fs-sm); white-space: nowrap; min-width: 0;
+}
+.t-drawer-title { font-weight: 600; }
+.t-drawer-state { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.t-hint { display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+          overflow: hidden; }
+.t-hint-cmd { font-family: var(--c-mono); cursor: pointer;
+              overflow: hidden; text-overflow: ellipsis; }
+.t-drawer-acts { margin-left: auto; display: inline-flex; gap: 2px;
+                 flex: none; }
+.t-drawer-acts .c-btn { min-width: 30px; height: 28px; }
+.t-term { flex: 1 1 0; min-height: 0; padding: 4px 0 0 6px;
+          background: var(--c-bg); overflow: hidden; }
+.t-keys { display: none; flex: none; gap: 4px; padding: 6px;
+          overflow-x: auto; background: var(--c-panel);
+          border-top: 1px solid var(--c-border); }
+.t-key { flex: none; min-width: 44px; font-family: var(--c-mono); }
+.t-drawer[data-size="min"] .t-term,
+.t-drawer[data-size="min"] .t-keys,
+.t-drawer[data-size="min"] .t-drawer-grip { display: none; }
+/* Maximised: the whole height under the top bar. */
+body[data-terminal="max"] > .c-body,
+body[data-terminal="max"] > .c-pending,
+body[data-terminal="max"] > .c-status { display: none; }
+body[data-terminal="max"] > .t-drawer { flex: 1 1 0; }
+/* A touch screen gets the keys its keyboard lacks. */
+@media (pointer: coarse) { .t-keys { display: flex; } }
+/* A phone: a sheet over the whole screen. */
+@media (max-width: 640px) {
+  .t-drawer:not([hidden]) { position: fixed; inset: 0; z-index: 50;
+                            height: auto !important; }
+  .t-drawer[data-size="min"]:not([hidden]) { top: auto; }
+  .t-drawer-grip { display: none; }
+  .t-keys { display: flex; }
+  .t-hint, .t-drawer-head .c-note:not(.t-drawer-state) { display: none; }
+  /* A sheet over the whole screen has no height to choose and nowhere
+   * to pop out to. */
+  .t-drawer-acts [data-term-act="min"],
+  .t-drawer-acts [data-term-act="max"],
+  .t-drawer-acts [data-term-act="popout"] { display: none; }
+}
+/* The pop-out page: the terminal is the page. */
+.t-term-page { display: flex; flex-direction: column; min-height: 0;
+               flex: 1 1 0; padding: 0; }
+.t-term-full { flex: 1 1 0; min-height: 300px; }

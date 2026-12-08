@@ -1870,6 +1870,8 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
         {"proto", proto},
         {"src", src_ep},
         {"dst", dst_ep},
+        {"src_addr", src},
+        {"dst_addr", dst},
         {"state", state},
         {"state_class", state == "established" ? "good"
                         : (state == "closed" ? "" : "warn")},

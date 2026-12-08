@@ -93,6 +93,7 @@ auto main(int argc, char** argv) -> int {
   std::string policy_state_dir = "/var/lib/f/policy";
   std::string fwl_path = "/usr/bin/fwl";
   std::string confd_socket = "ipc:///run/f/confd.sock";
+  std::string terminal_socket = "/run/f/terminal.sock";
   std::string system_config = "/etc/f/system.yaml";
   std::string features = "/etc/f/features.yaml";
   std::string change_rules = "/etc/f/change-rules.yaml";
@@ -145,6 +146,8 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--policy-state-dir", policy_state_dir,
                  "Where einheit-f keeps its configure lock");
   app.add_option("--fwl", fwl_path, "The FWL compiler");
+  app.add_option("--terminal-socket", terminal_socket,
+                 "f-terminal's socket, for the console's terminal");
   app.add_option("--confd-socket", confd_socket,
                  "f-confd's control socket: a system configuration "
                  "change is applied, counted down and reverted there");
@@ -239,6 +242,7 @@ auto main(int argc, char** argv) -> int {
   ucfg.policy_state_dir = policy_state_dir;
   ucfg.fwl_path = fwl_path;
   ucfg.confd_socket = confd_socket;
+  ucfg.terminal_socket = terminal_socket;
   ucfg.system_config = system_config;
   ucfg.features_path = features;
   ucfg.change_rules_path = change_rules;

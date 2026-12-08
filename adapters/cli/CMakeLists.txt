@@ -5,6 +5,7 @@ add_library(einheit_adapter_fw STATIC
   src/pipeline.cc
   src/reference.cc
   src/verbs.cc
+  src/locked.cc
   src/transport.cc
 )
 

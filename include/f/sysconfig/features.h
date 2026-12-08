@@ -78,6 +78,9 @@ enum class Feature {
   /// (`update check|apply`, Settings, Updates), with a confirm window.
   /// Off, the system's own apt updates f.
   kUpdates,
+  /// The web console's terminal: einheit-f in the browser, for an
+  /// operator or an admin (include/f/terminal.h).
+  kWebTerminal,
 };
 
 /// How many features there are.

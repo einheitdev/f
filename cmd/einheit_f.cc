@@ -181,7 +181,9 @@ auto main(int argc, char** argv) -> int {
                  "The feature switches the image or package ships, "
                  "read when --features does not exist");
   app.add_flag("--locked", locked,
-               "Restricted mode — no shell escapes");
+               "Restricted mode, as the web console's terminal runs it: "
+               "no shell, editor, pager, or file named on the command "
+               "line");
 
   try {
     app.parse(argc, argv);
@@ -218,6 +220,15 @@ auto main(int argc, char** argv) -> int {
   tcfg.ui_users_group = ui_users_group;
   tcfg.features = feature_paths;
   tcfg.change_rules = change_rules;
+  tcfg.locked = locked;
+  if (locked) {
+    // Nothing this process starts may be one the caller chose: no
+    // pager, no editor, no shell from the environment. The framework's
+    // own main does the same; einheit-f has its own main.
+    for (const char* name : {"PAGER", "EDITOR", "VISUAL", "SHELL"}) {
+      unsetenv(name);
+    }
+  }
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",
