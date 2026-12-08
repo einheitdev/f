@@ -4853,10 +4853,14 @@ def features_checks(b, c, url, box, shots):
   c.that("theme" in shown and "confirm-required" in shown,
          f"{box}: what the box still does is still set here ({shown})")
   if not policy:
+    # For an admin there is no such rule here; anybody else sets no
+    # rule on any box, and is told that first.
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
     got = _post(b, "/settings/rules", {"key": "tests", "value": "off"})
-    c.that(got[0] == 404,
+    c.that(got[0] == (404 if role == "admin" else 403),
            f"{box}: the tests rule is not set from a console that edits "
-           f"no policy ({got})")
+           f"no policy ({role}: {got})")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"{box}, Settings: {problem}")
   c.no_errors(b, f"features: {box}")
