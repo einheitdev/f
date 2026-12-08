@@ -1,0 +1,106 @@
+{# Policy, Forwards: the port forwards of the caller's candidate, by
+   the zone they arrive on. A forward is the pair `einheit-f set
+   forward` writes (a dnat and a redirect with one guard,
+   policy_forwards.h); the sheet adds, changes and removes one as one
+   edit of the policy candidate. Applying is the pipeline's: Review
+   change. A dnat that is not such a pair is listed as the FWL it is
+   and edited in the editor, never rewritten here. #}
+<div class="c-toolbar">
+  <span class="c-title">Forwards</span>
+{% include "fw/policy_bar" %}
+</div>
+<div class="c-content" id="forwards-page" data-may-change="{{ may_change }}">
+{% include "fw/policy_readonly" %}
+{% if length(removed) > 0 %}
+  <div class="c-banner c-banner-box" id="forwards-removed" data-state="warn">Your candidate removes{% for r in removed %}{% if not loop.is_first %},{% endif %} {{ r.what }} on {{ r.zone }}{% endfor %}. It forwards until the candidate is applied.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Port forwards" data-post-scope>
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><span>Port forwards</span>
+        <span class="c-zone-facts" id="forwards-count"><span>{{ count }} in your candidate</span></span>
+        <button type="button" class="c-info" popovertarget="forwards-about" aria-label="About port forwards" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="forwards-about" popover><p>A forward sends what arrives on a zone for one port to a machine in another zone. It is two rules with one guard, written together at the top of the zone's rules: a <span class="c-inline-code">dnat</span> that rewrites the destination, and a <span class="c-inline-code">redirect</span> that emits the frame into the zone the target is in.</p><p>It is a hole through the stateful rules below it: anything on that port reaches the target whether or not the inside asked for it. Name a source where you can.</p><p>One port to one port, IPv4 only. FWL cannot forward a range port for port: add a forward for each port. The same from the CLI: <span class="c-inline-code">einheit-f set forward wan tcp 80 10.10.0.20:8080</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_change and length(zones) > 1 %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="forward-new" data-forward data-form="{&quot;new&quot;: true}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add forward</button></span>
+{% endif %}
+      </div>
+      <div class="c-panel-body" id="forwards-list">
+{% if count == 0 %}
+        <div class="c-empty" id="forwards-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#traffic"/></svg><strong>No port forward</strong><p>{% if length(zones) > 1 %}Nothing that arrives on a zone is sent on to a machine in another.{% else %}A forward needs two zones with rules: the one the traffic arrives on and the one the target is in. This policy has {{ length(zones) }}.{% endif %}</p></div>
+{% else %}
+        <table class="c-table c-table-wrap" style="min-width: 860px">
+          <colgroup><col style="width: 150px"><col style="width: 120px"><col style="width: 200px"><col style="width: 120px"><col>{% if may_change %}<col style="width: 96px">{% endif %}</colgroup>
+          <thead><tr><th>Arrives on</th><th>Port</th><th>Goes to</th><th>In zone</th><th>From</th>{% if may_change %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
+{% for z in zones %}
+{% if z.count > 0 %}
+          <tbody data-zone="{{ z.zone }}">
+{% for f in z.forwards %}
+{% if f.whole %}
+            <tr data-forward-row="{{ z.zone }} {{ f.what }}">
+              <td class="c-nowrap">{{ z.zone }}{% if f.state != "" %} <span class="c-word" data-state="info" title="Your candidate {% if f.state == "new" %}adds{% else %}changes{% endif %} this forward">candidate</span>{% endif %}</td>
+              <td class="c-nowrap">{{ f.what }}</td>
+              <td class="c-nowrap">{{ f.target }}</td>
+              <td>{{ f.inside }}</td>
+              <td>{% if f.from != "" %}{{ f.from }}{% else %}<span class="c-muted">anyone</span>{% endif %}</td>
+{% if may_change %}
+              <td class="c-right c-nowrap"><button type="button" class="c-ibtn" data-tip data-forward data-form="{{ f.form }}" aria-label="Change the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button><button type="button" class="c-ibtn" data-tip data-forward-remove data-post="/policy/forwards/edit" data-body="{&quot;op&quot;: &quot;remove&quot;, &quot;zone&quot;: &quot;{{ z.zone }}&quot;, &quot;proto&quot;: &quot;{{ f.proto }}&quot;, &quot;port&quot;: {{ f.port }}}" data-confirm="Remove the forward of {{ f.what }} on {{ z.zone }}?" data-confirm-effect="Both of its rules leave your candidate together. Once the candidate is applied, {{ f.what }} arriving on {{ z.zone }} no longer reaches {{ f.target }}. Nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Remove, in the candidate" data-confirm-kind="danger" aria-label="Remove the forward of {{ f.what }} on {{ z.zone }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td>
+{% endif %}
+            </tr>
+{% else %}
+            <tr data-forward-raw="{{ f.line }}">
+              <td class="c-nowrap">{{ z.zone }}</td>
+              <td colspan="4"><code data-fwl>{{ f.text }}</code><span class="c-sub c-forward-why"> Not a forward this page changes: {{ f.problem }}.</span></td>
+{% if may_change %}
+              <td class="c-right"><a class="c-ibtn" data-tip href="/policy/editor?line={{ f.line }}" aria-label="Open line {{ f.line }} in the editor"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></a></td>
+{% endif %}
+            </tr>
+{% endif %}
+{% endfor %}
+          </tbody>
+{% endif %}
+{% endfor %}
+        </table>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% if may_change %}
+  <dialog class="c-sheet" id="forward-sheet" aria-labelledby="forward-title" data-post-scope>
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="forward-title">Port forward</h2>
+      <button type="button" class="c-info" popovertarget="forward-about" aria-label="About this form" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="forward-about" popover>The target is one machine, by its IPv4 address; which zone it is in is read from the system configuration, so a forward cannot point at the wrong one. An empty target port is the port it arrived on, an empty source is anyone. One port, not a range: FWL's dnat names a single target port. Edits go into your candidate; nothing changes on the box until it is reviewed, applied and confirmed.</span>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" id="forward-form" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
+          <input type="hidden" name="was_proto" value="">
+          <input type="hidden" name="was_port" value="">
+          <div class="c-fields">
+            <label class="c-fld"><span>Arrives on zone</span>
+              <select name="zone">{% for z in zones %}<option value="{{ z.zone }}">{{ z.zone }}</option>{% endfor %}</select></label>
+            <label class="c-fld"><span>Protocol</span>
+              <select name="proto"><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
+            <label class="c-fld"><span>Port</span>
+              <input name="port" spellcheck="false" inputmode="numeric" placeholder="443" data-sheet-focus></label>
+            <label class="c-fld"><span>Source (optional)</span>
+              <input name="from" spellcheck="false" placeholder="anyone"></label>
+            <label class="c-fld"><span>Target address</span>
+              <input name="target" spellcheck="false" placeholder="10.10.0.20"></label>
+            <label class="c-fld"><span>Target port</span>
+              <input name="target_port" spellcheck="false" inputmode="numeric" placeholder="the same port"></label>
+          </div>
+          <p class="c-hint" id="forward-inside">{% if length(inside) == 0 %}This box has a static address in no zone, so no target can be placed: a forward needs one.{% else %}A target is in{% for i in inside %}{% if not loop.is_first %},{% endif %} {{ i.zone }} ({{ i.address }}){% endfor %}.{% endif %}</p>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
+      </div>
+      <div class="c-sheet-foot">
+        <button type="button" class="c-btn c-btn-solid" id="forward-save" data-post="/policy/forwards/edit" data-body="{&quot;op&quot;: &quot;set&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
+  </dialog>
+{% endif %}
+</div>

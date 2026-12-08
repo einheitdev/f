@@ -80,11 +80,13 @@
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/policy_forwards.h"
 #include "adapters/fw/prefs.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/views.h"
+#include "adapters/fw/zone_holding.h"
 #include "f/control_socket.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
@@ -756,6 +758,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
          "activity"},
         {"/traffic/nat", "NAT", "traffic.nat", "shuffle"},
         {"/policy/rules", "Rules", "policy.rules", "shield"},
+        {"/policy/forwards", "Forwards", "policy.forwards", "shield"},
         {"/policy/tables", "Tables", "policy.tables", "shield"},
         {"/policy/editor", "Editor", "policy.editor", "shield"},
         {"/policy/changes", "Changes", "policy.changes", "shield"},
@@ -1049,6 +1052,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               return EditRules(req);
+            });
+
+    // -- Policy: port forwards --
+    //
+    // The `dnat` and `redirect` pairs of the caller's candidate, by
+    // the zone they arrive on. A forward is added, changed and removed
+    // as `einheit-f set forward` and `no forward` do it, as one edit of
+    // the policy candidate; applying is the pipeline's.
+    CROW_ROUTE(app, "/policy/forwards")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/forwards", ForwardsData(req), "Forwards",
+                  "policy.forwards", "policy",
+                  {"box", "policy", "forwards"},
+                  {"/brand/fwl.js", "/brand/forwards.js"});
+    });
+    CROW_ROUTE(app, "/policy/forwards/edit")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              return EditForwards(req);
             });
 
     // -- Policy: tables --
@@ -2338,6 +2362,73 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto saved = changes_.Save(who, edit->document, edit->summary);
     if (!saved) return Failed(saved.error());
     return Done("/policy/rules?zone=" + zone);
+  }
+
+  /// Policy, Forwards: the candidate's forwards against what is
+  /// loaded, and where a target may live.
+  auto ForwardsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = PolicyCommon(req);
+    const auto text = changes_.Text(who.user);
+    data.update(ForwardsView(text, changes_.Live()));
+    // The zones a target can be in: those the box has a static IPv4
+    // address in, with it. The form's hint, and why a target is
+    // refused when it is in none.
+    json inside = json::array();
+    if (const auto cfg = ::f::sysconfig::ParseSystemConfigString(
+            system_.LiveText())) {
+      for (const auto& i : cfg->interfaces) {
+        if (i.mode != ::f::sysconfig::AddressMode::kStatic ||
+            i.zone.empty() || i.address.empty()) {
+          continue;
+        }
+        inside.push_back({{"zone", i.zone}, {"address", i.address}});
+      }
+    }
+    data["inside"] = std::move(inside);
+    data["view"] = "forwards";
+    return data;
+  }
+
+  /// One edit of the candidate's forwards: `{"op": "set", ...}` with
+  /// the form's fields, or `{"op": "remove", "zone", "proto", "port"}`.
+  auto EditForwards(const crow::request& req) -> crow::response {
+    const auto who = WhoOf(req);
+    if (!MayChange(who.role)) {
+      return Failed("your role may look and may not change anything", 403);
+    }
+    const auto body = BodyJson(req);
+    const auto op = Field(body, "op");
+    const auto text = changes_.Text(who.user);
+    std::expected<BuilderEdit, std::string> edit =
+        std::unexpected(std::string("what should be done to the forward?"));
+    if (op == "set") {
+      auto ask = ForwardFromForm(body);
+      if (!ask) return Failed(ask.error());
+      // Which zone the target is in is the system configuration's to
+      // say, as for `set forward`: nobody types it.
+      const auto cfg =
+          ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+      if (!cfg) {
+        return Failed("the system configuration cannot be read, so "
+                      "nothing says which zone the target is in");
+      }
+      const auto inside = ZoneHolding(*cfg, ask->spec.target_ip);
+      if (!inside) return Failed(inside.error());
+      ask->spec.inside_zone = *inside;
+      edit = SetForward(text, *ask);
+    } else if (op == "remove") {
+      const auto proto = Field(body, "proto");
+      const int port = IntField(body, "port");
+      if ((proto != "tcp" && proto != "udp") || port < 1 || port > 65535) {
+        return Failed("which forward? A zone, tcp or udp, and a port");
+      }
+      edit = DropForward(text, Field(body, "zone"), proto, port);
+    }
+    if (!edit) return Failed(edit.error());
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    return Done("/policy/forwards");
   }
 
   /// The table kinds the compiler has, as the vocabulary generated

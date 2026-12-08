@@ -192,6 +192,8 @@ auto NavTree() -> const std::vector<NavSection>& {
       {"Policy", "policy", "/policy/rules", "policy", "p", NavRole::kViewer,
        {{"Rules", "policy.rules", "/policy/rules", "n_rules",
          NavRole::kViewer},
+        {"Forwards", "policy.forwards", "/policy/forwards", "n_forwards",
+         NavRole::kViewer},
         {"Tables", "policy.tables", "/policy/tables", "n_tables",
          NavRole::kViewer},
         {"Editor", "policy.editor", "/policy/editor", "n_editor",

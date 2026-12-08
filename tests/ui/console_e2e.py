@@ -688,6 +688,7 @@ PAGES = [
     ("/traffic/connections", "Connections", "#rows"),
     ("/traffic/nat", "NAT", "#rows"),
     ("/policy/rules", "Rules", "#rules-table"),
+    ("/policy/forwards", "Forwards", "#forwards-list"),
     ("/policy/tables", "Tables", "#tables-list"),
     ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
     ("/policy/review", "Review change", ".c-steps"),
@@ -4788,12 +4789,15 @@ FEATURE_BOXES = {
     },
     "policy-edit-off": {
         "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
-        "no_nav": ["Rules", "Editor", "Changes"],
-        "gone": ["/policy/rules", "/policy/editor", "/policy/review",
-                 "/policy/changes", "/policy/vocab.json"],
+        "no_nav": ["Rules", "Forwards", "Editor", "Changes"],
+        "gone": ["/policy/rules", "/policy/forwards", "/policy/editor",
+                 "/policy/review", "/policy/changes", "/policy/vocab.json"],
         "served": ["/policy", "/counters", "/policy/tables"],
         "refused": [("/policy/rules/edit", {"op": "add", "zone": "wan",
                                             "action": "allow"}),
+                    ("/policy/forwards/edit",
+                     {"op": "set", "zone": "wan", "proto": "tcp",
+                      "port": "80", "target": "10.9.0.20"}),
                     ("/policy/apply", {"minutes": "1"}),
                     ("/policy/editor/save", {"text": "x"}),
                     ("/network/edit", {"op": "vlan", "parent": "lan0",
@@ -5347,6 +5351,258 @@ def conntrack_checks(b, c, url, shots, box):
          f"({said[:120]!r}, {before} before)")
   c.no_errors(b, "connections")
 
+def _forward_sheet(b, opener):
+  """Open the forward sheet from `opener` (a selector)."""
+  b.js(f"document.querySelector({opener!r}).click()")
+  b.wait("document.querySelector('#forward-sheet').open",
+         "the forward sheet")
+
+def _forward_save(b, fields):
+  """Fill the forward sheet and press Save; the sheet's refusal, or ''
+  when the page went on."""
+  for name, value in fields.items():
+    b.js(f"document.querySelector('#forward-form [name={name}]').value = "
+         f"{value!r}")
+  b.js("document.querySelector('#forward-save').click()")
+  b.pump(0.8)
+  if not b.js("!!document.querySelector('#forward-sheet') && "
+              "document.querySelector('#forward-sheet').open"):
+    return ""
+  said = b.js("(function () { var e = document.querySelector("
+              "'#forward-sheet [data-error]');"
+              " return e && !e.hidden ? e.textContent : ''; })()")
+  if said:
+    _forget(b, "/policy/forwards/edit")
+  return said
+
+def _forward_rows(b):
+  """The forwards the page lists, as {"zone proto/port": cells}."""
+  return b.js(
+      "Object.fromEntries(Array.from(document.querySelectorAll("
+      "'[data-forward-row]')).map(r => [r.dataset.forwardRow, "
+      "Array.from(r.cells).map(e => e.textContent.trim())]))")
+
+def forwards_checks(b, c, url, shots, box):
+  """Policy, Forwards: a forward added, changed and removed in the
+  sheet, as edits of the policy candidate that write what `set forward`
+  writes; what is not a forward refused where it is typed. With `box`,
+  one is applied with a window, seen in the policy file and by the CLI,
+  and removed again. Leaves no candidate and no forward."""
+  path = "/policy/forwards"
+  pair = ("dnat to 10.9.0.20:8080 if pkt.proto == tcp and pkt.dst_port "
+          "== 9480")
+  _post(b, "/policy/discard", {})
+  try:
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the Forwards page to wire itself up")
+    c.that(b.js("!!document.querySelector('.c-rail [aria-current=page]') "
+                "&& document.querySelector('.c-rail [aria-current=page]')"
+                ".textContent.includes('Forwards')"),
+           "Forwards is an entry of Policy in the navigation")
+    c.has(b, "#forwards-empty", "a policy with no forward says so")
+    b.shot(shots / "forwards-empty-1440.png")
+
+    # ---- what is not a forward is refused in the sheet
+    _forward_sheet(b, "#forward-new")
+    zones = b.js("Array.from(document.querySelectorAll('#forward-form "
+                 "[name=zone] option')).map(o => o.value)")
+    c.that("wan" in zones and "lan" in zones,
+           f"the sheet offers the zones that have rules ({zones})")
+    said = _forward_save(b, {"zone": "wan", "proto": "tcp",
+                             "port": "9480-9490", "target": "10.9.0.20"})
+    c.that("is not one port" in said and "single target port" in said,
+           f"a range of ports is refused, with why FWL cannot forward "
+           f"one ({said!r})")
+    b.shot(shots / "forwards-range-refused.png")
+    said = _forward_save(b, {"port": "9480", "target": "rig.example"})
+    c.that("is not an IPv4 address" in said,
+           f"a name is not a target ({said!r})")
+    said = _forward_save(b, {"target": "192.0.2.77"})
+    c.that("not in the subnet of any zone" in said,
+           f"a target in no zone of the box is refused, saying so "
+           f"({said!r})")
+    said = _forward_save(b, {"target": "10.9.0.20", "from": "the office"})
+    c.that("is not an IPv4 address or prefix" in said,
+           f"a source that is not one is refused ({said!r})")
+    # ---- a forward, as one edit of the candidate
+    said = _forward_save(b, {"from": "", "target_port": "8080"})
+    c.that(said == "", f"a forward is taken ({said!r})")
+    b.wait("!!document.querySelector('[data-forward-row]')",
+           "the forward to be a row")
+    rows = _forward_rows(b)
+    row = rows.get("wan tcp/9480", [])
+    c.that(len(row) >= 5 and row[1] == "tcp/9480" and
+           row[2] == "10.9.0.20:8080" and row[3] == "lan" and
+           row[4] == "anyone" and "candidate" in row[0],
+           f"its row says the port, the target, the zone the target is "
+           f"in, and that it is the candidate's ({rows})")
+    c.that("candidate: 1 edit" in b.js(
+        "document.querySelector('#candidate-note').textContent"),
+           "it is one edit of the policy candidate")
+    b.goto(url + "/policy/review")
+    diff = b.js("document.querySelector('#review-diff').textContent")
+    c.that(pair in diff and "redirect to lan if pkt.proto == tcp and "
+           "pkt.dst_port == 9480" in diff,
+           "the review's diff is the dnat and the redirect with one guard")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "the candidate compiles and may be applied")
+    if box:
+      # What the CLI would have written for the same words.
+      _, text = _box(box, "cat", "/etc/f/rules.fw")
+      c.that("9480" not in text,
+             "nothing is in the policy file before the apply")
+    # ---- changed in the sheet: another target, a source
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the page")
+    _forward_sheet(b, "[data-forward-row] [data-forward]")
+    opened = b.js("(function () { var f = document.querySelector("
+                  "'#forward-form'); return [f.elements.zone.value, "
+                  "f.elements.zone.disabled, f.elements.proto.value, "
+                  "f.elements.port.value, f.elements.target.value, "
+                  "f.elements.target_port.value]; })()")
+    c.that(opened == ["wan", True, "tcp", "9480", "10.9.0.20", "8080"],
+           f"the sheet opens with what the policy says ({opened})")
+    said = _forward_save(b, {})
+    c.that("nothing to change" in said,
+           f"a save that changes nothing says so ({said!r})")
+    said = _forward_save(b, {"target": "10.9.0.21",
+                             "from": "203.0.113.0/24"})
+    c.that(said == "", f"a change is taken ({said!r})")
+    b.wait("document.readyState === 'complete' && "
+           "!!document.querySelector('[data-forward-row]')", "the page")
+    rows = _forward_rows(b)
+    row = rows.get("wan tcp/9480", [])
+    c.that(len(rows) == 1 and len(row) >= 5 and
+           row[2] == "10.9.0.21:8080" and row[4] == "203.0.113.0/24",
+           f"the row is the changed forward, and there is one ({rows})")
+    # A second one, so the list has two zones' worth to draw.
+    got = _post(b, "/policy/forwards/edit",
+                {"op": "set", "zone": "wan", "proto": "udp",
+                 "port": "9481", "target": "10.9.0.22"})
+    c.that('"ok":true' in got[1], f"a second forward ({got[1][:80]})")
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        b.goto(url + path)
+        b.pump(0.5)
+        where = f"forwards, {theme} at {w}px"
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{where}: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{where}: the page does not scroll sideways")
+        _legible(b, c, where, ".c-toolbar, #forwards-page", 12)
+        b.shot(shots / f"forwards-{theme}-{w}.png")
+        _forward_sheet(b, "#forward-new")
+        b.pump(0.3)
+        _legible(b, c, f"{where}, the sheet", "#forward-sheet", 8)
+        lost = b.js(
+            "Array.from(document.querySelectorAll('#forward-sheet input, "
+            "#forward-sheet select, #forward-sheet button:not(.c-info)'))"
+            ".filter(e => e.checkVisibility()).filter(e => { const r = "
+            "e.getBoundingClientRect(); return r.left < -1 || "
+            "r.right > innerWidth + 1 || r.height < 20; })"
+            ".map(e => e.name || e.id || e.textContent.trim())")
+        c.that(not lost, f"{where}: every field and button of the sheet "
+                         f"is inside the window ({lost})")
+        b.shot(shots / f"forwards-sheet-{theme}-{w}.png")
+        b.js("document.querySelector('#forward-sheet [data-sheet-close]')"
+             ".click()")
+        c.no_errors(b, where)
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "compact")
+    b.goto(url + path)
+    b.pump(0.4)
+    for problem in b.js(LAYOUT_AUDIT):
+      c.that(False, f"forwards, compact: {problem}")
+    b.shot(shots / "forwards-dark-compact-1440.png")
+    _set_pref(b, url, "density", "comfortable")
+
+    # ---- removed from its row, after being told what goes
+    b.goto(url + path)
+    b.wait("document.documentElement.dataset.forwardsReady === 'true'",
+           "the page")
+    b.js("document.querySelector('[data-forward-row=\"wan udp/9481\"] "
+         "[data-forward-remove]').click()")
+    facts = _dialog(b, c, "remove a forward", shots / "forwards-remove")
+    c.that("Both of its rules" in facts["effect"] and
+           "candidate" in facts["effect"] and
+           facts["ok"].strip() == "Remove, in the candidate",
+           f"removing says that both rules go, in the candidate "
+           f"({facts['effect'][:80]!r})")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete' && "
+           "document.querySelectorAll('[data-forward-row]').length === 1",
+           "the forward to be gone from the list")
+
+    # ---- a change rule refuses the apply, the page says which
+    if box:
+      _box(box, "einheit-f", "set", "change-rule", "comment", "on",
+           check=True)
+      try:
+        b.goto(url + "/policy/review")
+        b.js("document.querySelector('#apply-button').click()")
+        b.wait("!document.querySelector('#apply-form [data-error]').hidden",
+               "the apply to be refused by the comment rule")
+        said = b.js("document.querySelector('#apply-form [data-error]')"
+                    ".textContent")
+        c.that("change rule `comment: on`" in said,
+               f"a forward is held by the box's change rules like any "
+               f"policy change ({said[:90]!r})")
+        _forget(b, "/policy/apply")
+        b.shot(shots / "forwards-refused-by-rule.png")
+      finally:
+        _box(box, "sh", "-c", "rm -f /etc/f/change-rules.yaml")
+        _box(box, "einheit-f", "show", "change-rules")
+      # ---- applied with a window: the file, the CLI and fd agree
+      b.goto(url + "/policy/review")
+      b.pump(0.5)
+      b.js("document.querySelector('#apply-form select').value = '1'")
+      b.js("document.querySelector('#apply-button').click()")
+      b.wait("location.pathname.startsWith('/policy/changes/')",
+             "the apply to land on its change", 40)
+      _, text = _box(box, "cat", "/etc/f/rules.fw")
+      c.that("dnat to 10.9.0.21:8080 if pkt.proto == tcp and pkt.dst_port "
+             "== 9480 and pkt.src_ip in 203.0.113.0/24" in text and
+             "redirect to lan if pkt.proto == tcp and pkt.dst_port == 9480 "
+             "and pkt.src_ip in 203.0.113.0/24" in text,
+             "the applied policy file holds the pair, with one guard")
+      _, shown = _box(box, "einheit-f", "show", "policy")
+      c.that("dnat to 10.9.0.21:8080" in shown,
+             "einheit-f show policy lists it")
+      b.js("document.querySelector('[data-post=\"/policy/confirm\"]')"
+           ".click()")
+      b.wait("document.readyState === 'complete' && "
+             "!document.querySelector('[data-post=\"/policy/confirm\"]')",
+             "the confirm", 40)
+      b.goto(url + path)
+      rows = _forward_rows(b)
+      row = rows.get("wan tcp/9480", [])
+      c.that(len(row) >= 1 and "candidate" not in row[0],
+             f"once applied the row is the loaded policy's, not a "
+             f"candidate's ({rows})")
+      # The CLI takes it away again: what the console wrote is what
+      # `no forward` looks for.
+      rc, out = _box(box, "einheit-f", "no", "forward", "wan", "tcp",
+                     "9480")
+      flat = " ".join(out.replace("│", " ").split())
+      c.that(rc == 0 and "remove forward" in flat,
+             f"einheit-f no forward removes what the console wrote "
+             f"({flat[:120]!r})")
+      _box(box, "einheit-f", "confirm")
+      b.goto(url + path)
+      c.has(b, "#forwards-empty",
+            "and the page has no forward once the CLI removed it")
+    c.no_errors(b, "forwards")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _post(b, "/policy/discard", {})
+
 def catchup_lesser_checks(c, args, url, user, password):
   """What somebody who is not an admin gets of the above: the lists,
   the timeouts to read, and no control; the server refuses the rest."""
@@ -5398,13 +5654,28 @@ def catchup_lesser_checks(c, args, url, user, password):
       v.goto(url + "/policy/rules?zone=lan")
       c.that(v.js("!document.querySelector('#rule-form')"),
              "a viewer has no rule form to choose reject in")
+      v.goto(url + "/policy/forwards")
+      v.wait("!!document.querySelector('#forwards-list')",
+             "the Forwards page, for a viewer")
+      c.that(v.js("!document.querySelector('#forward-sheet') && "
+                  "!document.querySelector('#forward-new') && "
+                  "!document.querySelector('#forwards-page [data-post]')"),
+             "a viewer sees the forwards and no sheet and no button")
+      c.has(v, "[data-readonly]", "and is told why")
+      got = _post(v, "/policy/forwards/edit",
+                  {"op": "set", "zone": "wan", "proto": "tcp",
+                   "port": "9480", "target": "10.9.0.20"})
+      c.that(got[0] == 403 and '"ok":false' in got[1],
+             f"the server refuses a viewer's forward ({got[1][:80]})")
+      v.shot(args.shots / "forwards-viewer-1440.png")
     v.pump(0.3)
     v.errors.clear()
   finally:
     v.close()
 
 def run_catchup(c, args, url, password, only):
-  """`--only reject,gateway,conntrack`: as --user, who is an admin."""
+  """`--only reject,gateway,conntrack,forwards`: as --user, who is an
+  admin."""
   b = Browser(args.chromium)
   try:
     b.size(*DESKTOP)
@@ -5424,9 +5695,12 @@ def run_catchup(c, args, url, password, only):
     if "conntrack" in only:
       print("conntrack: kinds, timeouts, fill level, forget")
       conntrack_checks(b, c, url, args.shots, args.box)
+    if "forwards" in only:
+      print("forwards: add, change, remove, apply")
+      forwards_checks(b, c, url, args.shots, args.box)
   finally:
     b.close()
-  if "conntrack" in only:
+  if only & {"conntrack", "forwards"}:
     for user, secret in ((args.policy_user, args.policy_password_file),
                          (args.viewer_user, args.viewer_password_file)):
       if user:
@@ -5478,8 +5752,8 @@ def main():
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
                        "account: fill, network, scale, features, dhcp; and "
-                       "settings, reject, gateway, conntrack, as --user, "
-                       "who is an admin")
+                       "settings, reject, gateway, conntrack, forwards, as "
+                       "--user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -5550,7 +5824,7 @@ def main():
         b.close()
     if "settings" in only:
       run_settings(c, args, url, password)
-    if only & {"reject", "gateway", "conntrack"}:
+    if only & {"reject", "gateway", "conntrack", "forwards"}:
       run_catchup(c, args, url, password, only)
     if "scale" in only:
       run_scale(c, args, password)

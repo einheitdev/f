@@ -60,7 +60,7 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `ntp` | Time sources and the NTP server (`services.ntp`), and `show time`. | on | off | off |
 | `log-forwarding` | Copying the log to a collector (`logging.remote`). | on | off | off |
 | `policy-edit` | Changing the policy from this box: the candidate, the editor, rules, commit. For a box whose policy is delivered from elsewhere. | on | on | off |
-| `forwards` | Port forwards written from this box. | on | on | off |
+| `forwards` | Port forwards written from this box: `set forward`, `no forward` and the console's Policy › Forwards page. | on | on | off |
 | `tables` | Bans and table entries written from this box. | on | on | on |
 | `endpoints` | Attaching and listing endpoints (containers, pods). | on | on | on |
 | `console-users` | The web console's own accounts. | on | on | off |

@@ -20,6 +20,7 @@
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
+#include "adapters/fw/policy_forwards.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/prefs.h"
 #include "adapters/fw/views.h"
@@ -1233,6 +1234,123 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   EXPECT_TRUE(Has(fed, "data-confirm=\"Make blocked writable?\""));
   // It can still be re-read from its file.
   EXPECT_TRUE(Has(fed, "data-entries=\"reload\""));
+}
+
+// Policy, Forwards as the route assembles it (ForwardsData): a loaded
+// policy with one forward, and a candidate that adds one and holds a
+// dnat the form cannot.
+auto ForwardsPage(bool may_change) -> json {
+  const std::string base =
+      "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\n"
+      "allow if conntrack(pkt).state in [established, related]\n"
+      "default drop\n\n@xdp(lan)\nmasquerade\nredirect to wan\n";
+  f::policy::ForwardSpec web;
+  web.proto = "tcp";
+  web.port = 80;
+  web.target_ip = "10.10.0.20";
+  web.target_port = 8080;
+  web.inside_zone = "lan";
+  const auto loaded = f::policy::AddForward(base, "wan", web)->document;
+  f::policy::ForwardSpec sip = web;
+  sip.proto = "udp";
+  sip.port = 5060;
+  sip.target_port = 5060;
+  sip.from = "203.0.113.0/24";
+  auto cand = f::policy::AddForward(loaded, "wan", sip)->document;
+  cand.insert(cand.find("allow if conntrack"),
+              "dnat to 10.10.0.30:25 if pkt.proto == tcp and "
+              "pkt.dst_port in [25, 587]\n");
+  auto data = PolicyCommon(may_change, true);
+  data.update(ForwardsView(cand, loaded));
+  data["inside"] = json::array(
+      {{{"zone", "lan"}, {"address", "10.10.0.1/24"}}});
+  data["view"] = "forwards";
+  return data;
+}
+
+TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(true));
+  for (const char* want :
+       {"<span class=\"c-title\">Forwards</span>",
+        "<span>3 in your candidate</span>",
+        // The candidate, and the way on, as on every policy page.
+        "candidate: 2 edits, not applied", "href=\"/policy/review\"",
+        // One body of rows per zone the forwards arrive on.
+        "<tbody data-zone=\"wan\">",
+        "data-forward-row=\"wan udp/5060\"",
+        "data-forward-row=\"wan tcp/80\"",
+        ">10.10.0.20:8080</td>", ">203.0.113.0/24</td>",
+        "<span class=\"c-muted\">anyone</span>",
+        // What the candidate adds is marked on its row.
+        "title=\"Your candidate adds this forward\">candidate</span>",
+        // A row is changed in the sheet and removed with a dialog that
+        // says it is the candidate that changes.
+        "data-forward data-form=\"{&quot;from&quot;:&quot;&quot;,"
+        "&quot;port&quot;:80,",
+        "data-post=\"/policy/forwards/edit\" data-body=\"{&quot;op&quot;: "
+        "&quot;remove&quot;, &quot;zone&quot;: &quot;wan&quot;, "
+        "&quot;proto&quot;: &quot;tcp&quot;, &quot;port&quot;: 80}\"",
+        "data-confirm-ok=\"Remove, in the candidate\"",
+        "id=\"forward-new\" data-forward data-form=\"{&quot;new&quot;: "
+        "true}\"",
+        "<dialog class=\"c-sheet\" id=\"forward-sheet\"",
+        "name=\"zone\"><option value=\"wan\">wan</option>"
+        "<option value=\"lan\">lan</option>",
+        "name=\"proto\"><option value=\"tcp\">tcp</option>"
+        "<option value=\"udp\">udp</option>",
+        "name=\"port\"", "name=\"target\"", "name=\"target_port\"",
+        "name=\"from\"",
+        "id=\"forward-save\" data-post=\"/policy/forwards/edit\"",
+        // Where a target can live is said, not asked.
+        "A target is in lan (10.10.0.1/24).",
+        // A dnat the form cannot hold is shown as what it is, with why
+        // and the way to the editor, and no button that rewrites it.
+        "<code data-fwl>dnat to 10.10.0.30:25 if pkt.proto == tcp and "
+        "pkt.dst_port in [25, 587]</code>",
+        "Not a forward this page changes: its guard is more than a "
+        "protocol, a port and a source.",
+        "href=\"/policy/editor?line=", "FWL cannot forward a range",
+        "einheit-f set forward wan tcp 80 10.10.0.20:8080"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  EXPECT_FALSE(Has(html, "id=\"forwards-empty\""));
+  EXPECT_FALSE(Has(html, "\u2014"));
+}
+
+TEST(ForwardsPage, AViewerReadsTheListAndIsOfferedNoChange) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(false));
+  EXPECT_TRUE(Has(html, "data-forward-row=\"wan tcp/80\""));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  for (const char* gone :
+       {"id=\"forward-sheet\"", "id=\"forward-new\"", "data-post=",
+        "data-forward-remove", "data-form=", "Change or remove"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+}
+
+TEST(ForwardsPage, APolicyWithNoneSaysSoAndOneZoneSaysWhyNoneCanBe) {
+  const auto eng = ConsoleEngine();
+  auto data = PolicyCommon(true, false);
+  data.update(ForwardsView(
+      "zone wan = [wan0]\nzone lan = [lan0]\n\n@xdp(wan)\ndefault drop\n"
+      "\n@xdp(lan)\ndefault drop\n",
+      ""));
+  data["inside"] = json::array();
+  data["view"] = "forwards";
+  const auto none = RenderWith(eng, "fw/forwards", data);
+  EXPECT_TRUE(Has(none, "id=\"forwards-empty\""));
+  EXPECT_TRUE(Has(none, "No port forward"));
+  EXPECT_TRUE(Has(none, "id=\"forward-new\""));
+  EXPECT_TRUE(Has(none, "has a static address in no zone"));
+  auto one = PolicyCommon(true, false);
+  one.update(ForwardsView("@xdp(eth0)\ndefault drop\n", ""));
+  one["inside"] = json::array();
+  one["view"] = "forwards";
+  const auto single = RenderWith(eng, "fw/forwards", one);
+  EXPECT_TRUE(Has(single, "A forward needs two zones with rules"));
+  EXPECT_FALSE(Has(single, "id=\"forward-new\""));
 }
 
 TEST(TablesPage, AViewerReadsAndIsOfferedNothing) {

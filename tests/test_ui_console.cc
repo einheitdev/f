@@ -117,9 +117,10 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   for (const auto& i : shell["sections"][2]["items"]) {
     policy.push_back(i["label"]);
   }
-  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Tables", "Editor",
-                                              "Changes",
-                                              "Loaded", "Counters"}));
+  EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Forwards",
+                                              "Tables", "Editor",
+                                              "Changes", "Loaded",
+                                              "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
   ASSERT_EQ(traffic.size(), 3U);
@@ -266,14 +267,16 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   const auto has = [](const std::vector<std::string>& v, const char* s) {
     return std::find(v.begin(), v.end(), s) != v.end();
   };
-  // policy-edit off: Rules, Editor and Changes are gone, what is read
-  // stays, and the section leads to the first entry that is there.
+  // policy-edit off: Rules, Forwards, Editor and Changes are gone,
+  // what is read stays, and the section leads to the first entry that
+  // is there.
   const auto shell = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
-    return slug != "policy.rules" && slug != "policy.editor" &&
-           slug != "policy.changes";
+    return slug != "policy.rules" && slug != "policy.forwards" &&
+           slug != "policy.editor" && slug != "policy.changes";
   });
   const auto nav = slugs(shell);
   EXPECT_FALSE(has(nav, "policy.rules"));
+  EXPECT_FALSE(has(nav, "policy.forwards"));
   EXPECT_FALSE(has(nav, "policy.editor"));
   EXPECT_FALSE(has(nav, "policy.changes"));
   EXPECT_TRUE(has(nav, "policy.loaded"));

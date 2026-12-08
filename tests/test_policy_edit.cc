@@ -466,6 +466,89 @@ TEST(PolicyForward, RemovesBothHalves) {
   EXPECT_EQ(CountIn(out->document, "wan"), CountIn(kPolicy, "wan"));
 }
 
+// Port 80 is not the start of port 8080. `no forward wan tcp 80` took
+// the forward of 8080 with it while the guard was looked for as a run
+// of characters.
+TEST(PolicyForward, RemovingOnePortLeavesAPortThatBeginsWithIt) {
+  ForwardSpec spec;
+  spec.proto = "tcp";
+  spec.port = 8080;
+  spec.target_ip = "10.10.0.21";
+  spec.target_port = 8080;
+  spec.inside_zone = "lan";
+  auto first = AddForward(kPolicy, "wan", spec);
+  ASSERT_TRUE(first.has_value()) << first.error();
+  spec.port = 80;
+  spec.target_ip = "10.10.0.20";
+  spec.from = "10.1.0.0/16";
+  auto both = AddForward(first->document, "wan", spec);
+  ASSERT_TRUE(both.has_value()) << both.error();
+  auto out = RemoveForward(both->document, "wan", "tcp", 80);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  // The pair of port 80, with its source, and nothing of 8080.
+  ASSERT_EQ(out->removed.size(), 2u);
+  for (const auto& gone : out->removed) {
+    EXPECT_NE(gone.find("pkt.dst_port == 80 and pkt.src_ip in "
+                        "10.1.0.0/16"),
+              std::string::npos)
+        << gone;
+  }
+  EXPECT_NE(out->document.find(
+                "dnat to 10.10.0.21:8080 if pkt.proto == tcp and "
+                "pkt.dst_port == 8080\n"
+                "redirect to lan if pkt.proto == tcp and pkt.dst_port == "
+                "8080\n"),
+            std::string::npos);
+  // The comment `set forward` wrote for port 80 went with its pair;
+  // the one for 8080 is still above its own.
+  EXPECT_EQ(out->document.find("# tcp/80 on this zone"), std::string::npos);
+  EXPECT_NE(out->document.find(
+                "# tcp/8080 on this zone -> 10.10.0.21:8080 in lan\n"
+                "dnat to 10.10.0.21:8080"),
+            std::string::npos);
+  // Removing what was added leaves no stack of empty lines, and doing
+  // it twice leaves the same text.
+  auto bare = RemoveForward(out->document, "wan", "tcp", 8080);
+  ASSERT_TRUE(bare.has_value()) << bare.error();
+  EXPECT_EQ(bare->document.find("on this zone"), std::string::npos);
+  EXPECT_EQ(bare->document.find("\n\n\n"), std::string::npos);
+  auto again = AddForward(bare->document, "wan", spec);
+  ASSERT_TRUE(again.has_value());
+  auto twice = RemoveForward(again->document, "wan", "tcp", 80);
+  ASSERT_TRUE(twice.has_value());
+  EXPECT_EQ(twice->document, bare->document);
+  // A comment that is somebody's own prose is not the pair's.
+  std::string noted = both->document;
+  const std::string own =
+      "# tcp/80 on this zone -> 10.10.0.20:8080 in lan";
+  ASSERT_NE(noted.find(own), std::string::npos);
+  noted.replace(noted.find(own), own.size(), "# The rig, for the office.");
+  auto kept = RemoveForward(noted, "wan", "tcp", 80);
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_NE(kept->document.find("# The rig, for the office."),
+            std::string::npos);
+  // And with only 8080 there, 80 forwards nothing.
+  auto none = RemoveForward(first->document, "wan", "tcp", 80);
+  ASSERT_FALSE(none.has_value());
+  EXPECT_NE(none.error().find("forwards nothing on tcp/80"),
+            std::string::npos);
+}
+
+TEST(PolicyForward, AGuardIsMatchedWholeOrUpToItsNextTerm) {
+  using f::policy::GuardStartsWith;
+  const std::string guard = "pkt.proto == tcp and pkt.dst_port == 80";
+  EXPECT_TRUE(GuardStartsWith("redirect to lan if " + guard, guard));
+  EXPECT_TRUE(GuardStartsWith(
+      "dnat to 10.0.0.2:80 if " + guard + " and pkt.src_ip in 10.0.0.0/8",
+      guard));
+  EXPECT_FALSE(GuardStartsWith("redirect to lan if " + guard + "80", guard));
+  EXPECT_FALSE(GuardStartsWith("redirect to lan if " + guard + " or true",
+                               guard));
+  EXPECT_FALSE(GuardStartsWith("redirect to lan", guard));
+  EXPECT_FALSE(GuardStartsWith(
+      "redirect to lan if pkt.vlan_id == 7 and " + guard, guard));
+}
+
 // Half a forward is the dangerous state, so removing it says which
 // half was already missing rather than reporting a clean removal.
 TEST(PolicyForward, NamesTheMissingHalf) {

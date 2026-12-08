@@ -275,6 +275,16 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"form", "if-range",
        "interfaces: select rows and move them to a zone",
        All({Feature::kPolicyEdit})},
+      // -- forwards ---------------------------------------------------
+      {"nav", "policy.forwards", "Forwards: port forwards, by zone",
+       All({Feature::kPolicyEdit, Feature::kForwards})},
+      {"route", "/policy/forwards", "port forwards page",
+       All({Feature::kPolicyEdit, Feature::kForwards})},
+      {"route", "/policy/forwards/edit",
+       "add, change or remove a forward (POST)",
+       All({Feature::kPolicyEdit, Feature::kForwards})},
+      {"form", "forward-sheet", "forwards: a port forward",
+       All({Feature::kPolicyEdit, Feature::kForwards})},
       // -- tables -----------------------------------------------------
       {"nav", "policy.tables", "Tables", All({Feature::kTables})},
       {"route", "/policy/tables", "tables page",

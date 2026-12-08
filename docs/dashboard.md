@@ -20,6 +20,7 @@ How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](ins
 | **Traffic › Connections** | What is `fd` tracking now, and for how long? Protocol, both ends, state, the kind of flow, packets, how long idle and the idle time after which it is forgotten; how full the table is. An admin sets the idle timeouts and forgets flows from here ([Connections](#connections)). |
 | **Traffic › NAT** | What is being translated now, and to what. |
 | **Policy › Rules** | The builder: each zone's rules in policy order as rows, a form that adds, changes, moves and removes them, and the FWL each row is. |
+| **Policy › Forwards** | Which ports are sent on to a machine inside, from which zone, to where and for whom. A forward is added, changed and removed here ([Port forwards](#port-forwards)). |
 | **Policy › Editor** | The same policy as FWL source, with the compiler's diagnostics in place, completion, the tests and an outline. |
 | **Policy › Changes** | Who changed what, from where, and how it ended. One page per change: its diff, its tests, and what the box has measured since. |
 | **Policy › Loaded** | What `fd` has in the packet path: zones, their rules in order, the policy-wide settings. Not the file on disk. |
@@ -74,7 +75,26 @@ The builder is one column: the rules of one zone, in policy order, the first rul
 - **After a move the row says what the tests make of it.** The first rule that matches decides, so an order is a meaning. The policy's `.pkt` tests are run on the new order at once and the result is under the list: "3 of 3 pass", or which tests fail now. A candidate with a failing test cannot be applied.
 - **Observing a zone.** Under the list, each zone says whether it records drop events and whether it counts allowed and dropped, with a button for whichever is off. The button writes `drop_events` or `stats = on` into the zone's declaration in your candidate.
 - The **Hits** column has a number only for `count` statements: `fd` reports the policy's counters and no hit count per rule.
-- Blocks of an `endpoints` zone (`@tc_ingress`, `@tc_egress`) and zone declarations are edited in the editor; tables have a page of their own (below), and the form's "in a table" list ends with *new table…*, which declares one in the same candidate and comes back to the rule with it chosen. So is a port forward: `einheit-f set forward` writes its two statements as one edit, and the builder has no form for that yet.
+- Blocks of an `endpoints` zone (`@tc_ingress`, `@tc_egress`) and zone declarations are edited in the editor; tables have a page of their own (below), and the form's "in a table" list ends with *new table…*, which declares one in the same candidate and comes back to the rule with it chosen. A port forward has a page of its own, Policy › Forwards (below): in the builder its two statements are rows that can be moved or removed whole and are not rewritten.
+
+### Port forwards
+
+Policy › Forwards lists the port forwards of your candidate, by the zone they arrive on: the port, the machine and port it goes to, the zone that machine is in, and the source it is restricted to or *anyone*. A row your candidate adds or changes is marked `candidate`, and a forward the loaded policy has and your candidate does not is named in a line over the list.
+
+A forward is two rules with one guard, a `dnat` that rewrites the destination and a `redirect` that emits the frame into the target's zone ([howto/forward-a-port.md](howto/forward-a-port.md)). The page writes the pair as one edit of the policy candidate with the function `einheit-f set forward` uses, at the place that verb puts it, so both halves always carry the same guard and what the console wrote is what `einheit-f no forward` finds. Nothing changes on the box until the candidate is reviewed, applied and confirmed, as for a rule.
+
+| Change | In the sheet | The same from the CLI |
+|---|---|---|
+| A new forward | **Add forward**: the zone it arrives on, `tcp` or `udp`, the port, the target's address, the target's port (empty: the same port), a source (empty: anyone) | `set forward <zone> <proto> <port> <address>:<port> [from <prefix>]` |
+| Another target, port or source for one | the pencil on its row; the pair is replaced in one edit, so no candidate holds neither or both | `no forward` and `set forward` |
+| A forward removed | the bin on its row; it asks first and says that both rules go | `no forward <zone> <proto> <port>` |
+
+- **The zone of the target is not asked.** It is read from the system configuration: the zone of the port whose static network holds the address. A target that is in no zone of the box, or in two, is refused in the sheet with that said, and the sheet names the zones a target can be in.
+- **One port to one port.** FWL's `dnat to <address>:<port>` names a single target port, so a range cannot be forwarded port for port: `8000-8010` is refused in the sheet with that reason. Add a forward for each port. IPv4 only.
+- **What is refused where it is typed**: a port outside 1 to 65535, a target that is not an IPv4 address, a source that is not an address or prefix, a second forward of the same protocol and port on a zone, a target in the zone the traffic arrives on.
+- **A `dnat` the form cannot hold is shown, not rewritten.** One whose guard is more than a protocol, a port and a source, one with no `redirect` after it, and one whose `redirect` carries another guard are listed as the FWL they are with what is wrong, and a link to that line in the editor. The last two are the half forwards the how-to warns about.
+
+A viewer sees the list and no button. With `forwards` or `policy-edit` off ([reference/features.md](reference/features.md)) the page is not in the navigation, its address is the console's own 404 and its edits are refused by the server.
 
 ### Tables
 
