@@ -343,9 +343,9 @@ auto EditReservation(const json& op, SystemEdit out)
     return std::unexpected(
         std::format("'{}' is not an IPv4 address", address));
   }
-  if (!hostname.empty() && !sc::IsHostLabel(hostname)) {
+  if (!hostname.empty() && !sc::IsDhcpHostname(hostname)) {
     return std::unexpected(std::format(
-        "'{}' is not a hostname: letters, digits and -", hostname));
+        "'{}' is not a hostname: letters, digits, - and _", hostname));
   }
   const auto was = sc::ParseSystemConfigString(out.document);
   if (!was) {

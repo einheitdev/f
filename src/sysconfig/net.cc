@@ -145,6 +145,20 @@ auto IsHostLabel(const std::string& s) -> bool {
   return true;
 }
 
+auto IsDhcpHostname(const std::string& s) -> bool {
+  if (s.empty() || s.size() > 63) return false;
+  if (std::isalnum(static_cast<unsigned char>(s.front())) == 0) {
+    return false;
+  }
+  for (char c : s) {
+    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '-' &&
+        c != '_') {
+      return false;
+    }
+  }
+  return true;
+}
+
 auto IsDomainName(const std::string& s) -> bool {
   if (s.empty() || s.size() > 253) return false;
   std::size_t pos = 0;

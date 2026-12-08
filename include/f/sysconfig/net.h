@@ -71,6 +71,12 @@ auto IsMacAddress(const std::string& s) -> bool;
 /// digits and `-`, not starting or ending with `-`, at most 63 long.
 auto IsHostLabel(const std::string& s) -> bool;
 
+/// True when `s` can be a DHCP client's name: what dnsmasq itself
+/// takes for one, which is a host label that may also hold `_`
+/// (devices in the field are called `my_printer`), starting with a
+/// letter or a digit, at most 63 long.
+auto IsDhcpHostname(const std::string& s) -> bool;
+
 /// True when `s` is a domain name: host labels joined by dots, at
 /// most 253 long. A trailing dot is not accepted.
 auto IsDomainName(const std::string& s) -> bool;

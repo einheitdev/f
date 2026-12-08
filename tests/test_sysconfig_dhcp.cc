@@ -173,10 +173,14 @@ TEST(DhcpValidate, EveryPoolMustBeOnTheSegment) {
   EXPECT_TRUE(Has(sc::Validate(Parse(doc)), "SC026"));
 }
 
-TEST(DhcpValidate, ALeaseUnderTwoMinutesIsRefused) {
+// Said, and not refused: a document that has held `60s` for years
+// must still serve after an upgrade.
+TEST(DhcpValidate, ALeaseUnderTwoMinutesIsAWarning) {
   std::string doc = kBase;
   doc.replace(doc.find("lease: 12h"), 10, "lease: 60s");
-  EXPECT_TRUE(Has(sc::Validate(Parse(doc)), "SC036"));
+  const auto r = sc::Validate(Parse(doc));
+  EXPECT_TRUE(Has(r, "SC039"));
+  EXPECT_FALSE(r.HasErrors());
 }
 
 TEST(DhcpValidate, HandoutValuesAreWhatTheirKeysSay) {
@@ -500,6 +504,12 @@ TEST(DhcpNames, HostLabelsAndDomains) {
   EXPECT_FALSE(sc::IsHostLabel("bench_3"));
   EXPECT_FALSE(sc::IsHostLabel(""));
   EXPECT_FALSE(sc::IsHostLabel(std::string(64, 'a')));
+  // A device's name is what dnsmasq takes for one.
+  EXPECT_TRUE(sc::IsDhcpHostname("my_printer"));
+  EXPECT_TRUE(sc::IsDhcpHostname("bench-3"));
+  EXPECT_FALSE(sc::IsDhcpHostname("_printer"));
+  EXPECT_FALSE(sc::IsDhcpHostname("my printer"));
+  EXPECT_FALSE(sc::IsDhcpHostname("a.b"));
   EXPECT_TRUE(sc::IsDomainName("lab.example.com"));
   EXPECT_TRUE(sc::IsDomainName("lan"));
   EXPECT_FALSE(sc::IsDomainName("lab..example"));

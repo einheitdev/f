@@ -62,7 +62,7 @@ $ einheit-f show dhcp
 | What | Default | To change it |
 |---|---|---|
 | Address ranges | none: a server needs one | `set dhcp <zone> <first>-<last>[,<first>-<last>...] [<lease>]` |
-| Lease time | 12h | `set dhcp lease <zone> <time>`, or the third word of `set dhcp`. Two minutes at least. |
+| Lease time | 12h | `set dhcp lease <zone> <time>`, or the third word of `set dhcp`. Two minutes is the shortest a client gets. |
 | Gateway (router) | this box's address on the zone | `set dhcp gateway <zone> <address>` |
 | DNS servers | this box, **if** it forwards DNS on the zone (`set dns <zone>`); otherwise none | `set dhcp dns <zone> <server>...` |
 | NTP servers | this box, **if** it serves time on the zone (`set ntp <zone> serve`); otherwise none | `set dhcp ntp <zone> <server>...` |

@@ -824,11 +824,11 @@ class Validator {
         }
         // The name goes into the generated dnsmasq file and into
         // DNS, so it is a host label or it is refused.
-        if (!r.hostname.empty() && !IsHostLabel(r.hostname)) {
+        if (!r.hostname.empty() && !IsDhcpHostname(r.hostname)) {
           Err("SC027", r.span,
               std::format("reservation {}: '{}' is not a hostname",
                           r.mac, r.hostname),
-              "letters, digits and '-', at most 63, e.g. bench-3");
+              "letters, digits, '-' and '_', at most 63, e.g. bench-3");
         }
         auto a = ParseIpv4(r.address);
         if (!a) {
@@ -915,12 +915,15 @@ class Validator {
     // dnsmasq raises anything shorter to two minutes without a word,
     // so the document would say one lease time and the clients get
     // another.
+    // A warning, not a refusal: a document that has said `60s` for
+    // years still serves, with the two minutes it always really had.
     if (d.lease_seconds < 120) {
-      Err("SC036", d.bind.span,
-          std::format("dhcp lease on zone '{}' is {}s: the shortest "
-                      "the server gives is two minutes",
-                      zone, d.lease_seconds),
-          "lease: 2m or longer");
+      Warn("SC039", d.bind.span,
+           std::format("dhcp lease on zone '{}' is {}s, and clients "
+                       "get two minutes: the server gives nothing "
+                       "shorter",
+                       zone, d.lease_seconds),
+           "lease: 2m or longer");
     }
   }
 

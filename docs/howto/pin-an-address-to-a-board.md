@@ -87,7 +87,7 @@ $ einheit-f show leases
 
 `show device` also lists the connections the device has open; they are left out here.
 
-The address may be inside the server's range or outside it, as long as it is on the zone's network. Two devices cannot reserve one address, and a hostname is letters, digits and `-` (`SC027`).
+The address may be inside the server's range or outside it, as long as it is on the zone's network. Two devices cannot reserve one address, and a hostname is letters, digits, `-` and `_` (`SC027`).
 
 ## From the console
 

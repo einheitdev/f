@@ -296,7 +296,7 @@ auto DhcpPageView(const DhcpPageInput& in) -> json {
     json form = {{"mac", d.mac},
                  {"was", ""},
                  {"address", d.address},
-                 {"hostname", sc::IsHostLabel(d.hostname) ? d.hostname
+                 {"hostname", sc::IsDhcpHostname(d.hostname) ? d.hostname
                                                           : ""}};
     out["leases"].push_back(
         {{"address", d.address},

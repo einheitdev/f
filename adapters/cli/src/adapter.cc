@@ -4515,7 +4515,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDhcpKey("lease", "dhcp_lease_set",
             "How long the DHCP server lends an address. With none "
             "named it is 12h.",
-            "time", "e.g. 30m, 12h, 2d; two minutes at least", false),
+            "time", "e.g. 30m, 12h, 2d; a client gets two minutes at least",
+            false),
         MakeSetDhcpStaticOnly(),
         MakeSetDhcpOption(),
         MakeNoDhcpOption(),

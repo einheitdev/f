@@ -183,7 +183,7 @@ services:
 |---|---|---|
 | `zone` | required | The zone must have a statically addressed interface (`SC024`) and must not also hold a DHCP client (`SC022`). |
 | `range` | required | `start-end`, inside the zone's subnet (`SC026`). Several pools on that one subnet are written on the one line, separated by commas; they may not overlap (`SC036`). |
-| `lease` | `12h` | Duration (`30m`, `12h`, `2d`). Two minutes at least (`SC036`): dnsmasq raises anything shorter without saying so. |
+| `lease` | `12h` | Duration (`30m`, `12h`, `2d`). Under two minutes, clients still get two: dnsmasq gives nothing shorter, and `SC039` warns. |
 | `gateway` | the zone's own address | The router handed out (option 3). An IPv4 address on the zone's subnet (`SC033`). |
 | `dns_servers` | the zone's own address **when a DNS forwarder is bound to the zone**, otherwise none | IPv4 addresses handed out (option 6). With neither a list nor a forwarder, clients are handed no resolver, and `SC037` warns. |
 | `ntp_servers` | the zone's own address **when the time service serves the zone**, otherwise none | IPv4 addresses handed out (option 42). |
@@ -191,7 +191,7 @@ services:
 | `search` | none | The DNS search list (option 119). |
 | `static_only` | `false` | `true`: a device with no reservation is not answered. `SC038` warns when there is no reservation at all. |
 | `options` | none | A map of option number (1 to 254) to value, for what has no key: 66/67 for network boot, 121 for classless routes. The value is what dnsmasq reads after `dhcp-option=<number>,`: an address, a text, or several separated by commas, in printable ASCII without `"`, `\` and `#`. The numbers a key above stands for (1, 3, 6, 15, 42, 51, 119) and those the protocol fills in itself are refused (`SC035`). |
-| `reservations` | | `mac`, `address`, optional `hostname` (letters, digits, `-`). The address must be in the zone's subnet, inside a pool or outside it; one address, one device (`SC027`). |
+| `reservations` | | `mac`, `address`, optional `hostname` (letters, digits, `-`, `_`). The address must be in the zone's subnet, inside a pool or outside it; one address, one device (`SC027`). |
 
 Every value here ends up in the generated dnsmasq file, so every one is checked for being what its key holds before that file is written.
 
