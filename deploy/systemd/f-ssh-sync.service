@@ -8,6 +8,10 @@ Documentation=https://github.com/einheitdev/f
 # and /home, which f-confd, sandboxed to /etc/f, may not
 # (cmd/f_ssh_sync.cc).
 After=f-confd.service
+# Every key change and every write of the users file starts it, and a
+# burst of them (a script adding accounts) must not leave it refused:
+# it is idempotent and takes a moment.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -19,7 +23,9 @@ ExecStart=/usr/bin/f-ssh-sync
 # its role, which is what CAP_KILL is for.
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE
 NoNewPrivileges=true
-ProtectSystem=full
+# /etc stays writable (passwd, shadow, group and their locks);
+# /usr and /boot are read-only.
+ProtectSystem=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true

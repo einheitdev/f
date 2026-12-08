@@ -253,6 +253,15 @@ auto main(int argc, char** argv) -> int {
     if (::access(sshd_path.c_str(), X_OK) != 0) {
       return {127, sshd_path + " is not installed"};
     }
+    // `sshd -t` wants its privilege separation directory, which exists
+    // only while ssh.service runs, and this daemon may not make it: with
+    // sshd stopped (SSH was off) the check runs in a unit of its own that
+    // has the directory.
+    if (::access("/run/sshd", F_OK) != 0) {
+      return f::ssh::RunCommand({"systemd-run", "--wait", "--pipe",
+                                 "--quiet", "--collect", "-p",
+                                 "RuntimeDirectory=sshd", sshd_path, "-t"});
+    }
     return f::ssh::RunCommand({sshd_path, "-t"});
   };
   opts.ssh_sync = ssh_deps.sync;

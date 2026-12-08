@@ -7,7 +7,7 @@
 {% if exists("ssh") %}{% if ssh.shown %}
   <h2 class="c-section" id="my-account"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My account<button type="button" class="c-info" popovertarget="about-account" aria-label="About my account" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-account" popover><p>Yours alone, kept with your console account ({{ ssh.user }}, {{ ssh.account.role }}).</p><p>With an SSH key here you sign in to the box as <code>{{ ssh.user }}</code>, into <code>einheit-f</code> with your console role. The box keeps an account of that name for you while you have a key: it has no password, and it goes when your last key does, when your role becomes viewer, or when your console account is removed.</p></span></h2>
   <div class="c-row" data-settings="account">
-    <section class="c-panel" aria-label="SSH keys" id="ssh-keys">
+    <section class="c-panel c-panel-form" aria-label="SSH keys" id="ssh-keys" style="display: block">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>SSH keys</span><span class="c-word" data-state="{{ ssh.account.status.tone }}" id="ssh-my-state" title="{{ ssh.account.status.text }}">{{ ssh.account.status.word }}</span><span class="c-panel-tools">{{ length(ssh.account.keys) }} of 32</span></div>
       <div class="c-panel-body">
 {% if ssh.error != "" %}

@@ -691,7 +691,9 @@ def _user_ssh(state, port, key, user, command, extra=(), timeout=60):
   argv = ["ssh", "-i", str(key), "-p", str(port),
           "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
           "-o", "StrictHostKeyChecking=no",
-          "-o", f"UserKnownHostsFile={state / 'known_hosts_users'}",
+          # A new guest each run, with new host keys: the host keys
+          # are checked by their own step (_fingerprints_seen).
+          "-o", "UserKnownHostsFile=/dev/null",
           "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
           "-o", "LogLevel=ERROR", *extra, f"{user}@127.0.0.1"]
   try:
@@ -751,7 +753,7 @@ def ssh(state, args, ssh_port, console_port):
   # A short window, so that the walk can let one run out.
   sh("einheit-f set change-rule confirm-default 2")
   before = sh("einheit-f --format json show ssh").stdout
-  c.that('"managed": false' in before.replace('":false', '": false'),
+  c.that("f writes nothing for sshd" in before,
          "before: f does not run sshd", before[:300])
 
   print("ssh: keys added in the console")
@@ -806,7 +808,7 @@ def ssh(state, args, ssh_port, console_port):
   print("ssh: each signs in with their own role")
   r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
                 ["einheit-f", "show", "status"])
-  c.that(r.returncode == 0 and "fd" in r.stdout,
+  c.that(r.returncode == 0 and "forwarding" in r.stdout,
          "the admin runs `einheit-f show status` over SSH",
          r.stdout[-200:] + r.stderr[-200:])
   r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
@@ -815,21 +817,21 @@ def ssh(state, args, ssh_port, console_port):
          r.stdout[-200:] + r.stderr[-200:])
   r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
                 ["set", "ssh", "port", "2200"])
-  c.that(r.returncode != 0 and "higher role" in r.stdout + r.stderr,
+  c.that(r.returncode != 0 and "requires admin role" in r.stdout + r.stderr,
          "the operator's `set ssh` is refused for his role",
          r.stdout[-200:] + r.stderr[-200:])
   r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
                 ["show", "ui", "users"])
-  c.that(r.returncode != 0 and "higher role" in r.stdout + r.stderr,
+  c.that(r.returncode != 0 and "requires admin role" in r.stdout + r.stderr,
          "and so is `show ui users`", r.stdout[-200:] + r.stderr[-200:])
   r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
                 ["show", "ui", "users"])
-  c.that("higher role" not in r.stdout + r.stderr,
+  c.that("requires admin role" not in r.stdout + r.stderr,
          "which the admin's role passes", r.stdout[-200:] + r.stderr[-200:])
   # -W opens the forwarded channel at once: refused, or a TLS byte.
   r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR, [],
                 extra=["-W", "127.0.0.1:443"], timeout=10)
-  c.that(r.returncode == 255 and "prohibited" in r.stderr,
+  c.that(r.returncode == 255 and "forwarding failed" in r.stderr,
          "the operator forwards nothing", r.stderr[-200:])
 
   print("ssh: the host keys")
@@ -878,6 +880,22 @@ def ssh(state, args, ssh_port, console_port):
   c.that("Port 22\n" in sh("cat /etc/ssh/sshd_config.d/10-f.conf").stdout,
          "the drop-in says 22")
 
+  print("ssh: turned off, and back by itself")
+  # Nobody confirms, and the way back starts an sshd that was stopped:
+  # its drop-in is checked with the privilege separation directory
+  # sshd's own unit would have made.
+  r = sh("einheit-f set ssh enabled off", check=False)
+  c.that(r.returncode == 0, "SSH is turned off, with a window",
+         r.stdout + r.stderr)
+  off = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                SSH_ADMIN, ["true"]).returncode != 0, 60, 2)
+  c.that(off, "nobody signs in while it is off")
+  started = time.time()
+  back = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                 SSH_ADMIN,
+                                 ["show", "status"]).returncode == 0, 300, 5)
+  c.that(back, f"unconfirmed, SSH is on again by itself, after "
+               f"{time.time() - started:.0f} s")
   print("ssh: a demoted operator")
   sh(f"einheit-f set ui user {SSH_OPERATOR} role viewer",
      stdin=password + "\n" + password + "\n")

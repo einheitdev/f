@@ -48,11 +48,11 @@
 {% if length(ssh.zones) == 0 %}
         <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><strong>No zone</strong><p>The policy declares none.</p></div>
 {% else %}
-        <ul class="c-set" id="ssh-zone-list">
+        <dl class="c-kvs c-kvs-wide c-pad" id="ssh-zone-list">
 {% for z in ssh.zones %}
-          <li data-ssh-zone="{{ z.zone }}"><span class="c-set-label"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>{{ z.zone }}</span>{% if z.uplink %}<span class="c-word" data-state="warn">uplink</span>{% endif %}</span><span class="c-set-control">{% if z.admits %}<span class="c-word" data-state="{% if z.uplink %}bad{% else %}good{% endif %}">admitted</span>{% else %}<span class="c-word" data-state="muted">not admitted</span>{% if ssh.may_set and not z.uplink %}<form style="display: inline" data-post="/policy/rules/edit"><input type="hidden" name="op" value="add"><input type="hidden" name="zone" value="{{ z.zone }}"><input type="hidden" name="action" value="allow"><input type="hidden" name="proto" value="tcp"><input type="hidden" name="src_kind" value="any"><input type="hidden" name="dst_kind" value="any"><input type="hidden" name="ports" value="{{ z.port }}"><input type="hidden" name="comment" value="SSH to this box"><button type="submit" class="c-btn" data-w-skip aria-label="Admit TCP {{ z.port }} on {{ z.zone }} in the policy candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Admit</button></form>{% endif %}{% endif %}</span></li>
+          <div class="c-kv" data-ssh-zone="{{ z.zone }}"><dt><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>{{ z.zone }}</span>{% if z.uplink %}<span class="c-word" data-state="warn">uplink</span>{% endif %}</dt><dd>{% if z.admits %}<span class="c-word" data-state="{% if z.uplink %}bad{% else %}good{% endif %}">admitted</span>{% else %}<span class="c-word" data-state="muted">not admitted</span>{% if ssh.may_set and not z.uplink %}<form style="display: inline" data-post="/policy/rules/edit"><input type="hidden" name="op" value="add"><input type="hidden" name="zone" value="{{ z.zone }}"><input type="hidden" name="action" value="allow"><input type="hidden" name="proto" value="tcp"><input type="hidden" name="src_kind" value="any"><input type="hidden" name="dst_kind" value="any"><input type="hidden" name="ports" value="{{ z.port }}"><input type="hidden" name="comment" value="SSH to this box"><button type="submit" class="c-btn" data-w-skip aria-label="Admit TCP {{ z.port }} on {{ z.zone }} in the policy candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Admit</button></form>{% endif %}{% endif %}</dd></div>
 {% endfor %}
-        </ul>
+        </dl>
 {% endif %}
         <p class="c-hint c-pad">{% if ssh.admitted %}The rules that admit TCP {{ ssh.service.form.port }} are in Policy, Rules.{% else %}No zone admits TCP {{ ssh.service.form.port }}: SSH on it is reached from nowhere.{% endif %} Admit makes the rule in your policy candidate; it is applied from Policy, Changes.</p>
       </div>
@@ -98,7 +98,7 @@
     </section>
   </div>
   <div class="c-row" data-settings="ssh-root">
-    <section class="c-panel" aria-label="root, break-glass" id="ssh-root">
+    <section class="c-panel c-panel-form" aria-label="root, break-glass" id="ssh-root" style="display: block">
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>root, break-glass</span><span class="c-word" data-state="warn">a full shell</span><button type="button" class="c-info" popovertarget="about-root-keys" aria-label="About root's keys" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-root-keys" popover><p>The way in when the console and everybody's accounts are of no help. A key here signs in as root, into a shell, and is meant to be kept offline. Use your own key, under My account, for every day.</p><p>root also reads {{ ssh.root_file }} ({{ ssh.root_file_keys }} key{% if ssh.root_file_keys != 1 %}s{% endif %} now), which provisioning writes; it is shown here and changed on the box.</p></span></div>
       <div class="c-panel-body">
 {% if length(ssh.root) == 0 %}

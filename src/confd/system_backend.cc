@@ -120,6 +120,16 @@ auto Trimmed(std::string s) -> std::string {
 auto ActivateSsh(const Activation& act, const std::string& systemctl)
     -> std::expected<std::string, std::string> {
   const std::string unit = sysconfig::kSshUnit;
+  // Debian's ssh has a SysV script too, and `systemctl enable|disable`
+  // runs update-rc.d for it in the caller: here, a file system where
+  // /etc is read-only. systemd's own symlinks are made by PID 1 and
+  // need none of that.
+  auto ctl = [&](std::vector<std::string> args) {
+    args.insert(args.begin(), systemctl);
+    args.insert(args.begin(), "SYSTEMCTL_SKIP_SYSV=1");
+    args.insert(args.begin(), "env");
+    return RunCommand(args);
+  };
   auto state = [&] {
     return Trimmed(RunCommand({systemctl, "is-active", unit}).second);
   };
@@ -137,7 +147,7 @@ auto ActivateSsh(const Activation& act, const std::string& systemctl)
     return std::string();
   }
   if (!act.ssh_enabled) {
-    auto [rc, out] = RunCommand({systemctl, "disable", "--now", unit});
+    auto [rc, out] = ctl({"disable", "--now", unit});
     if (rc != 0) {
       return std::unexpected(
           std::format("stopping {} failed ({}): {}", unit, rc, out));
@@ -150,7 +160,7 @@ auto ActivateSsh(const Activation& act, const std::string& systemctl)
                        "sessions keep going until they end)");
   }
   const bool was = state() == "active";
-  (void)RunCommand({systemctl, "enable", unit});
+  (void)ctl({"enable", unit});
   std::string did;
   if (!was) {
     auto [rc, out] = RunCommand({systemctl, "start", unit});
