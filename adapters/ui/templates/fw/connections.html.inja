@@ -4,7 +4,7 @@
   <span class="c-title">Connections</span>
   <span class="c-chips" data-chips></span>
   <input class="c-input" type="text" data-filter spellcheck="false" autocomplete="off"
-         aria-label="Filter" style="width: 230px"
+         aria-label="Filter" style="width: 290px; max-width: 100%"
          title="Free text, or key=value and Enter for a chip: proto, state, src, dst, port"
          placeholder="filter: text, or proto=, port=">
   <span class="c-live"><span class="c-dot" data-state="live" data-live-dot></span><span data-live-word>live</span></span>
@@ -17,7 +17,7 @@
     <section class="c-panel c-f13" aria-label="Tracked connections">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Tracked connections</span>
-        <span class="c-panel-tools">j/k move &#183; enter inspect &#183; space pause</span>
+        <button type="button" class="c-info" popovertarget="rows-keys" aria-label="Keys of this list" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="rows-keys" popover>j and k move through the rows, Enter inspects the selected one, Space pauses the list, / goes to the filter. The filter takes free text, or key=value and Enter for a chip: proto, state, src, dst, port.</span>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-scroll" id="rows" data-poll="/traffic/connections/rows" data-poll-ms="2000" data-pausable data-keys>

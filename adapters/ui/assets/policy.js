@@ -2,6 +2,13 @@
 // review and change pages. The rows and every decision come from the
 // server; this fills a form from a row, asks the server what FWL the
 // form writes, and sends edits to /policy/rules/edit.
+//
+// The form is a sheet over the list (console.js, openSheet): "Add
+// rule" opens it empty, a click on a rule or Enter on the selected one
+// opens it on that rule. A rule is moved by its grip (pointer or
+// keyboard), by Alt+Up and Alt+Down when it is selected, by the
+// sheet's buttons, and where there is neither a mouse nor an Alt key
+// by the two arrows on the rule itself.
 (function () {
   'use strict';
   var doc = document;
@@ -12,6 +19,7 @@
 
   var form = $('#rule-form');
   var table = $('#rules-table');
+  var sheet = $('#rule-sheet');
   var selected = null;
 
   function field(name) { return form ? form.elements[name] : null; }
@@ -62,6 +70,9 @@
   function showReadOnly(row) {
     var box = $('#rule-readonly');
     if (!box || !row) return;
+    $('#rule-title').textContent =
+        (row.dataset.editable === 'true' ? 'Rule ' : 'Statement ') +
+        row.dataset.row;
     var code = $('#rule-readonly-code');
     code.textContent = row.dataset.text;
     delete code.dataset.fwlDone;
@@ -165,16 +176,38 @@
     }, 150);
   }
 
+  // Where a refusal is said: in the sheet while it is open, above the
+  // list when the edit came from the list itself.
+  function errorBox() {
+    return sheet && sheet.open ? $('[data-error]', form) : $('#rules-error');
+  }
+
   function send(op) {
     var body = values();
     body.op = op;
-    var err = $('[data-error]', form);
+    var err = errorBox();
     err.hidden = true;
     window.Console.postJson('/policy/rules/edit', body).then(function (j) {
       if (j.ok) { location.href = j.next || location.href; return; }
       err.textContent = j.error;
       err.hidden = false;
+      err.scrollIntoView({ block: 'nearest' });
     });
+  }
+
+  // The sheet on one rule, or empty for a new one. Closing it gives
+  // the focus back to `opener`: the button that opened it, or the row.
+  function openSheet(row, opener) {
+    setMode(row);
+    if (!sheet || (!form && !row)) return;
+    window.Console.openSheet(
+        sheet, opener || (row && ($('[data-edit]', row) || row)));
+  }
+
+  function markSelected(row) {
+    clearSelection();
+    row.setAttribute('aria-selected', 'true');
+    table.dataset.selected = row.dataset.row;
   }
 
   // "new table..." in the rule's table list: declare one in the same
@@ -221,8 +254,44 @@
 
   function initBuilder() {
     if (!table) return;
+    // A rule that is passed over (j, k) is selected; one that is
+    // asked for (a click, Enter) opens in the sheet.
     doc.addEventListener('console:row', function (e) {
-      if (e.target.closest('#rules-table')) setMode(e.target);
+      if (!e.target.closest('#rules-table')) return;
+      if (e.detail && e.detail.open) {
+        openSheet(e.target);
+      } else {
+        setMode(e.target);
+      }
+    });
+    table.addEventListener('click', function (e) {
+      var edit = e.target.closest('[data-edit]');
+      var move = e.target.closest('[data-move]');
+      var row = (edit || move) ? (edit || move).closest('tr') : null;
+      if (!row) return;
+      markSelected(row);
+      if (edit) { openSheet(row, edit); return; }
+      // One place up or down, as a move to that place: the page comes
+      // back with the rule marked and in view, and with what the
+      // policy's tests make of the new order.
+      var from = parseInt(row.dataset.row, 10);
+      var err = errorBox();
+      err.hidden = true;
+      window.Console.postJson('/policy/rules/edit', {
+        op: 'move', zone: form.dataset.zone, index: from,
+        to: from + (move.dataset.move === 'up' ? -1 : 1),
+      }).then(function (j) {
+        if (j.ok) { location.href = j.next || location.href; return; }
+        err.textContent = j.error;
+        err.hidden = false;
+        err.scrollIntoView({ block: 'nearest' });
+      });
+    });
+    doc.addEventListener('click', function (e) {
+      var add = e.target.closest('[data-rule-add]');
+      if (!add || !form) return;
+      clearSelection();
+      openSheet(null, add);
     });
     if (form) {
       form.addEventListener('input', function () { sync(); preview(); });
@@ -357,7 +426,8 @@
         return;
       }
       say('Rule ' + from + ' dropped at position ' + to + '.');
-      var err = $('[data-error]', form);
+      var err = errorBox();
+      if (err) err.hidden = true;
       window.Console.postJson('/policy/rules/edit', {
         op: 'move', zone: form.dataset.zone, index: from, to: to,
       }).then(function (j) {
@@ -499,25 +569,36 @@
     initBuilder();
     initNewTable();
     initDrag();
-    // A link from elsewhere to one rule (Tables, "used by") selects it.
+    // A link from elsewhere to one rule (Tables, "used by") selects
+    // it and brings it into view; the rule that was just moved is in
+    // view too, so that it can be moved again.
     if (table && table.dataset.select) {
       var wanted = $('tr[data-row="' +
                      parseInt(table.dataset.select, 10) + '"]', table);
-      if (wanted) wanted.click();
+      if (wanted) {
+        markSelected(wanted);
+        setMode(wanted);
+        wanted.scrollIntoView({ block: 'center' });
+      }
     }
-    // The zone that is shown is in view in the side list, and `z`
-    // opens the zone picker.
-    var current = $('#zones-list [aria-current="page"]');
-    if (current) current.scrollIntoView({ block: 'nearest' });
+    var moved = table ? $('tr[data-moved="true"]', table) : null;
+    if (moved) moved.scrollIntoView({ block: 'center' });
+    // What arrives as a filled-in form ("Allow this" from a drop, a
+    // table just made for a rule) arrives with the form open.
+    if (form && sheet && form.dataset.hasPrefill === 'true') {
+      openSheet(null, $('#rule-add'));
+    }
+    // `z` opens the zone picker, `n` a new rule.
     doc.addEventListener('keydown', function (e) {
       var t = e.target;
-      if (e.key !== 'z' || e.ctrlKey || e.metaKey || e.altKey ||
-          doc.querySelector('dialog[open]') ||
+      if ((e.key !== 'z' && e.key !== 'n') || e.ctrlKey || e.metaKey ||
+          e.altKey || doc.querySelector('dialog[open]') ||
           (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' ||
                  t.tagName === 'SELECT' || t.isContentEditable))) {
         return;
       }
-      var open = $('#zone-picker .c-picker-btn');
+      var open = e.key === 'z' ? $('#zone-picker .c-picker-btn')
+                               : $('#rule-add');
       if (open) { e.preventDefault(); open.click(); }
     });
     initCountdown();

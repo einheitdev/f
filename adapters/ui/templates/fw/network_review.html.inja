@@ -6,7 +6,7 @@
 <div class="c-toolbar" data-post-scope>
   <span class="c-title">Network change</span>
 {% if live %}
-  <span class="c-pill" data-state="warn" id="net-state">unconfirmed</span>
+  <span class="c-word" data-state="warn" id="net-state">unconfirmed</span>
   <span class="c-note" title="{{ summary }}">{{ summary }}</span>
 {% else %}
   <span class="c-note">{{ system_file }}: +{{ diff.added }} &#8722;{{ diff.removed }}</span>
@@ -16,7 +16,7 @@
     <button type="button" class="c-btn" id="net-revert" data-post="/network/revert" data-confirm="Put the previous network configuration back now?" data-confirm-effect="f-confd applies the system configuration that was running before this change, at once, and {{ system_file }} is put back to match. The change is recorded as reverted." data-confirm-ok="Revert now" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>Revert now</button>
     <button type="button" class="c-btn c-btn-solid c-btn-amber" id="net-confirm" data-post="/network/confirm"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
 {% endif %}
-    <a class="c-btn" href="/network/interfaces">Interfaces</a>
+    <a class="c-btn" href="/network/interfaces"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Interfaces</a>
   </span>
 </div>
 <div class="c-content" data-post-scope>

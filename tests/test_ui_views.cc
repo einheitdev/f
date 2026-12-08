@@ -530,7 +530,7 @@ TEST(PolicyRulesViewTest, RulesArriveInOrderWithTheirMatches) {
   EXPECT_EQ(rows[0]["match"], "pkt.dst_port == 22");
   // An unguarded action runs on every packet that reaches it. That is
   // a word, not a blank cell.
-  EXPECT_EQ(rows[1]["match"], "every packet — stops here");
+  EXPECT_EQ(rows[1]["match"], "every packet, stops here");
   EXPECT_EQ(v["rule_count"], 2u);
 }
 
@@ -683,6 +683,158 @@ TEST(DecorateZones, AZoneThatDoesNotCountSaysSoAndNeverZero) {
   // An fd from before the counters: the same words, no zero.
   EXPECT_EQ(zones[2]["dropped_str"], "not counting");
   EXPECT_EQ(zones[2]["events_str"], "off");
+}
+
+auto Box(const std::string& yaml) -> ::f::sysconfig::FeatureSet {
+  return ::f::sysconfig::ParseFeatures(yaml, "/etc/f/features.yaml");
+}
+
+TEST(GateRoute, AnApplianceServesEverything) {
+  const ::f::sysconfig::FeatureSet all;
+  for (const char* path :
+       {"/policy/rules", "/policy/editor", "/policy/changes/7",
+        "/policy/tables", "/network/review", "/", "/system"}) {
+    EXPECT_FALSE(GateRoute(path, true, "", all).has_value()) << path;
+  }
+  EXPECT_FALSE(GateRoute("/network/edit", false, "vlan", all).has_value());
+}
+
+TEST(GateRoute, WithPolicyEditOffItsPagesAreNotFoundAndItsPostsRefused) {
+  const auto box = Box("features:\n  policy-edit: off\n");
+  for (const char* path :
+       {"/policy/rules", "/policy/editor", "/policy/review",
+        "/policy/changes", "/policy/changes/6b1725a2-533a06",
+        "/policy/vocab.json", "/policy/rules/"}) {
+    const auto no = GateRoute(path, true, "", box);
+    ASSERT_TRUE(no.has_value()) << path;
+    // A page that is off does not exist: the console's own 404.
+    EXPECT_EQ(no->status, 404) << path;
+    EXPECT_TRUE(no->page) << path;
+  }
+  for (const char* path :
+       {"/policy/rules/edit", "/policy/apply", "/policy/confirm",
+        "/policy/discard", "/policy/editor/save", "/network/zone",
+        "/policy/tables/declare"}) {
+    const auto no = GateRoute(path, false, "", box);
+    ASSERT_TRUE(no.has_value()) << path;
+    EXPECT_EQ(no->status, 403) << path;
+    EXPECT_FALSE(no->page) << path;
+    EXPECT_NE(no->why.find("features.yaml"), std::string::npos) << no->why;
+  }
+  // What is read stays, and so do a table's entries.
+  for (const char* path : {"/policy", "/counters", "/policy/tables", "/"}) {
+    EXPECT_FALSE(GateRoute(path, true, "", box).has_value()) << path;
+  }
+  EXPECT_FALSE(GateRoute("/policy/tables/entries", false, "", box));
+}
+
+TEST(GateRoute, AnOpOfARouteIsGatedByItsOwnFeature) {
+  const auto box = Box("features:\n  vlans: off\n");
+  EXPECT_TRUE(GateRoute("/network/edit", false, "vlan", box).has_value());
+  EXPECT_FALSE(GateRoute("/network/edit", false, "address", box));
+  EXPECT_FALSE(GateRoute("/network/edit", false, "zone", box));
+  // A host firewall addresses no port and has no system candidate.
+  const auto host = Box("profile: host\n");
+  EXPECT_TRUE(GateRoute("/network/edit", false, "address", host));
+  EXPECT_TRUE(GateRoute("/network/edit", false, "vlan", host));
+  EXPECT_FALSE(GateRoute("/policy/rules", true, "", host));
+  EXPECT_FALSE(GateRoute("/policy/tables", true, "", host));
+}
+
+TEST(GateRoute, AFeaturesFileThatIsWrongTurnsEverythingOff) {
+  const auto broken = Box("profile: nonsense\n");
+  EXPECT_TRUE(GateRoute("/policy/rules", true, "", broken).has_value());
+  EXPECT_TRUE(GateRoute("/policy/tables", true, "", broken).has_value());
+  // What only reads fd is not a feature and is still there.
+  EXPECT_FALSE(GateRoute("/", true, "", broken).has_value());
+  EXPECT_FALSE(GateRoute("/policy", true, "", broken).has_value());
+}
+
+TEST(ConsoleAllowJson, SaysWhatATemplateMayShow) {
+  const auto all = ConsoleAllowJson(::f::sysconfig::FeatureSet());
+  for (const auto& [k, v] : all.items()) EXPECT_TRUE(v.get<bool>()) << k;
+  const auto host = ConsoleAllowJson(Box("profile: host\n"));
+  EXPECT_TRUE(host["policy_edit"].get<bool>());
+  EXPECT_TRUE(host["tables"].get<bool>());
+  EXPECT_FALSE(host["address"].get<bool>());
+  EXPECT_FALSE(host["vlan"].get<bool>());
+  EXPECT_FALSE(host["mtu_hint"].get<bool>());
+  const auto ro = ConsoleAllowJson(Box("features:\n  policy-edit: off\n"));
+  EXPECT_FALSE(ro["policy_edit"].get<bool>());
+  // Declaring a table is a policy edit; its entries are not.
+  EXPECT_FALSE(ro["declare"].get<bool>());
+  EXPECT_TRUE(ro["tables"].get<bool>());
+}
+
+TEST(RuleCells, ARuleTheFormHoldsIsItsPartsAndOneLine) {
+  const auto cells = RuleCells(json::parse(R"({
+    "editable": true,
+    "rule": {"action": "allow", "proto": "tcp", "src_kind": "any",
+             "src": "", "dst_kind": "any", "dst": "", "ports": "443",
+             "limit": ""}})"));
+  EXPECT_EQ(cells["c_proto"], "tcp");
+  EXPECT_EQ(cells["c_src"], "any");
+  EXPECT_EQ(cells["c_dst"], "any");
+  EXPECT_EQ(cells["c_port"], ":443");
+  EXPECT_EQ(cells["c_limit"], "");
+  EXPECT_EQ(cells["summary"], "tcp  any \u2192 any :443");
+}
+
+TEST(RuleCells, ATableALimitAndALongNameAreSaidInFull) {
+  const std::string name = "banned_for_touching_the_telemetry_ports_twice";
+  const auto cells = RuleCells(
+      {{"editable", true},
+       {"rule",
+        {{"proto", "any"}, {"src_kind", "table"}, {"src", name},
+         {"dst_kind", "address"}, {"dst", "2001:db8:aaaa:bbbb::/64"},
+         {"ports", ""}, {"limit", "200"}}}});
+  EXPECT_EQ(cells["c_src"], "table " + name);
+  EXPECT_EQ(cells["c_dst"], "2001:db8:aaaa:bbbb::/64");
+  EXPECT_EQ(cells["c_port"], "any");
+  EXPECT_EQ(cells["c_limit"], "200/s per source");
+  // Nothing is cut and no port is invented.
+  EXPECT_EQ(cells["summary"],
+            "any  table " + name +
+                " \u2192 2001:db8:aaaa:bbbb::/64, above 200/s per source");
+}
+
+TEST(RuleCells, AStatementTheFormDoesNotHoldHasNoParts) {
+  const auto cells = RuleCells(
+      {{"editable", false}, {"text", "remember pkt.src_ip in banned"},
+       {"rule", json::object()}});
+  for (const auto* k : {"c_proto", "c_src", "c_dst", "c_port", "c_limit",
+                        "summary"}) {
+    EXPECT_EQ(cells[k], "") << k;
+  }
+  // A row with no rule at all does not throw.
+  EXPECT_EQ(RuleCells(json::object())["summary"], "");
+}
+
+TEST(ZoneOption, SaysPortsRulesAndWhatTheZoneDropsNow) {
+  const auto o = ZoneOption(
+      "wan", {"eth0", "eth1", "eth2", "eth3"}, 7,
+      {{"dropped", "12"}, {"allowed", "340"}, {"dropping", true}});
+  EXPECT_EQ(o["value"], "wan");
+  EXPECT_EQ(o["sub"], "eth0, eth1 +2");
+  // Every port finds its zone, not only the two that are shown.
+  EXPECT_EQ(o["keys"], "eth0 eth1 eth2 eth3");
+  EXPECT_EQ(o["count"], "7 rules");
+  EXPECT_EQ(o["state"], "bad");
+  EXPECT_EQ(o["note"], "\u221212/s");
+  EXPECT_EQ(o["note_state"], "bad");
+}
+
+TEST(ZoneOption, AZoneThatDoesNotCountHasNoRateAndNeverAZero) {
+  const auto o = ZoneOption("lan", {"lan0"}, 1, nullptr);
+  EXPECT_EQ(o["count"], "1 rule");
+  EXPECT_EQ(o["state"], "");
+  EXPECT_FALSE(o.contains("note"));
+  // Counting and dropping nothing is a zero that was measured.
+  const auto quiet = ZoneOption(
+      "dmz", {}, 0, {{"dropped", "0"}, {"dropping", false}});
+  EXPECT_EQ(quiet["note"], "\u22120/s");
+  EXPECT_EQ(quiet["note_state"], "");
+  EXPECT_EQ(quiet["sub"], "");
 }
 
 }  // namespace einheit::adapters::fw

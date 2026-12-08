@@ -329,7 +329,12 @@ auto ConsoleEngine() -> ui::render::TemplateEngine {
 }
 
 auto RenderWith(const ui::render::TemplateEngine& eng,
-                const std::string& name, const json& ctx) -> std::string {
+                const std::string& name, json ctx) -> std::string {
+  // What the adapter adds to every render: a box with every feature
+  // on, unless the test says otherwise.
+  if (ctx.is_object() && !ctx.contains("allow")) {
+    ctx["allow"] = ConsoleAllowJson(::f::sysconfig::FeatureSet());
+  }
   auto r = eng.Render(name, ctx);
   EXPECT_TRUE(r.has_value())
       << name << ": "
@@ -546,7 +551,8 @@ TEST(DropsPage, TheInspectorExplainsAndTheRuleIsHighlightedNotEscaped) {
   ASSERT_TRUE(Has(bare, "<!--FWL_CODE-->"));
   const auto html = SpliceRaw(bare, "<!--FWL_CODE-->", code);
   for (const char* want :
-       {"data-tab=\"explain\"", "data-tab=\"raw\"", ">DROP<",
+       {"data-tab=\"explain\"", "data-tab=\"raw\"",
+        "<span class=\"c-act\" data-act=\"drop\">drop</span>",
         "Dropped by a rule", "<dt>packet</dt>",
         "<span class=\"e-tok-drop\">drop</span>", "data-mark=\"drop\"",
         "rules.fw, as loaded (f6bab8f)",
@@ -681,18 +687,12 @@ auto RulesPage(bool may_change, bool dirty) -> json {
     z["ports"] = "eth0";
     z["ports_all"] = "eth0";
     z["counts"] = true;
-    z["dropped"] = "12";
+    z["dropped"] = "\u221212/s";
     z["dropping"] = true;
     for (auto& row : z["rows"]) {
-      const auto& r = row["rule"];
-      const bool editable = row.value("editable", false);
       row["hits"] = row.value("counter", "").empty() ? "" : "62,630";
-      row["c_proto"] = editable ? r.value("proto", "any") : "";
-      row["c_src"] = editable ? r.value("src", "any") : "";
-      row["c_dst"] = editable ? r.value("dst", "any") : "";
-      row["c_port"] = editable ? ":" + r.value("ports", "") : "";
-      row["c_limit"] = "";
-      row["rule_json"] = r.dump();
+      row.update(RuleCells(row));
+      row["rule_json"] = row["rule"].dump();
     }
   }
   data["zones"] = view["zones"];
@@ -719,9 +719,17 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
         "name=\"src_kind\"", "name=\"dst_kind\"", "name=\"dst_table\"",
         // The zone is chosen from a picker and a side list that says
         // what each zone holds and drops, not from a row of tabs.
-        "id=\"zone-picker\" data-picker", "id=\"zones-filter\"",
-        "data-go=\"/policy/rules?zone={value}\"", ">&#8722;12/s<",
-        "<th>Destination</th>",
+        "id=\"zone-picker\" data-picker",
+        "data-go=\"/policy/rules?zone={value}\"", ">\u221212/s<",
+        // One column: the list, and the form in a sheet over it.
+        "<dialog class=\"c-sheet\" id=\"rule-sheet\"", "data-rule-add",
+        "class=\"c-rule-dst\">Destination</th>",
+        // A rule the form holds: its parts, and its one line for a card.
+        "class=\"c-rule-port\">:22</td>",
+        "aria-hidden=\"true\">tcp  any \u2192 any :22</td>",
+        // The action is a word with the row's edge, never a pill.
+        "data-act=\"allow\"", "<span class=\"c-act\">allow</span>",
+        "data-act=\"default\"", "data-move=\"up\"", "data-edit",
         "id=\"rule-preview\"", "candidate: 2 edits, not applied",
         "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
         // A row the form holds carries its values; one it does not is
@@ -739,8 +747,11 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   // Every rule but the default has a grip to drag it by, the default
   // says why it has none, and the row that moved says what the tests
   // made of it.
-  EXPECT_TRUE(Has(html, "data-grip aria-pressed=\"false\" aria-label=\""
-                        "Move rule 1: "));
+  EXPECT_TRUE(Has(html, "data-grip data-own-click aria-pressed=\"false\" "
+                        "aria-label=\"Move rule 1: "));
+  // The zone list beside the rules is gone, and so is every pill.
+  EXPECT_FALSE(Has(html, "zones-list"));
+  EXPECT_FALSE(Has(html, "c-pill"));
   EXPECT_TRUE(Has(html, "aria-disabled=\"true\" title=\"The zone&#39;s "
                         "default stays last") ||
               Has(html, "aria-disabled=\"true\" title=\"The zone's "
@@ -765,7 +776,7 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
   for (const char* gone :
        {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
-        "Add rule"}) {
+        "Add rule", "data-move="}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));
@@ -810,6 +821,7 @@ auto TablesPage(bool may_change, bool learned) -> json {
   sel["fwl"] = "table x {\n  kind = ipv4\n}";
   sel["refs"] = json::array(
       {{{"href", "/policy/rules?zone=wan&select=3"}, {"where", "wan rule 3"},
+        {"zone", "wan"}, {"rule", "rule 3"},
         {"line", 16}, {"text", "drop if pkt.src_ip in x"},
         {"writes", false}}});
   sel["rows"] = json::array(
@@ -845,7 +857,8 @@ TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
   for (const char* want :
        {"id=\"table-new\"", "id=\"table-edit\"", "id=\"table-delete\"",
         "is a policy change: it goes into your candidate",
-        "Policy change: candidate, review, apply, confirm.",
+        // What was a sentence beside the buttons is behind the "i".
+        "popovertarget=\"tables-about\"", "popovertarget=\"entries-about\"",
         "data-entries=\"add\"", "data-entries=\"replace\"",
         "data-entries=\"reload\"", "data-entries=\"remove\"",
         // One entry is typed and added; a list is pasted or picked.
@@ -858,9 +871,17 @@ TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
         "data-table-action href=\"/policy/tables?table=banned#entries\"",
         ">Add entries</a>", ">Entries</a>",
         ">immediate<", "href=\"/policy/rules?zone=wan&amp;select=3\"",
-        "wan rule 3", "name=\"q\""}) {
+        "name=\"q\"",
+        // Used by is a table: zone, rule, access, statement.
+        "<th>Zone</th><th>Rule</th><th>Access</th><th>Statement</th>",
+        "<td class=\"c-nowrap\">wan</td>", ">rule 3</a>",
+        "data-state=\"info\">reads</span>",
+        "<code data-fwl>drop if pkt.src_ip in x</code>"}) {
     EXPECT_TRUE(Has(fed, want)) << want;
   }
+  // No pill anywhere, and a row's button is in a column of its own.
+  EXPECT_FALSE(Has(fed, "c-pill"));
+  EXPECT_TRUE(Has(fed, "<td class=\"c-right\"><a class=\"c-btn c-btn-sm"));
   EXPECT_FALSE(Has(fed, "data-entries=\"forget\""));
   // An entry is data from the network's side: never markup.
   EXPECT_FALSE(Has(fed, "<b>10.9.0.66</b>"));
@@ -877,7 +898,8 @@ TEST(TablesPage, SaysWhichChangesArePolicyAndWhichAreImmediate) {
   // It says why nothing can be added, and offers the step there is.
   EXPECT_TRUE(Has(learned, "id=\"entries-why\" data-step=\"new\""));
   EXPECT_TRUE(Has(learned, "Rules fill this table (remember)."));
-  EXPECT_TRUE(Has(learned, "data-new-table>New table</button>"));
+  EXPECT_TRUE(Has(learned, "id=\"entries-step\" data-new-table>"));
+  EXPECT_TRUE(Has(learned, "</svg>New table</button>"));
 }
 
 TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
@@ -1310,6 +1332,40 @@ TEST(InterfacesPage, AViewerSeesThePortsAndNoWayToChangeThem) {
                                  InterfacesPage(false, "eth1"));
   EXPECT_TRUE(Has(detail, "data-iface=\"eth1\""));
   EXPECT_FALSE(Has(detail, "data-post="));
+}
+
+TEST(InterfacesPage, AFeatureThatIsOffHasNoFormNoHintAndNoCliLine) {
+  const auto eng = ConsoleEngine();
+  auto data = InterfacesPage(true, "eth1");
+  const auto all = RenderWith(eng, "fw/interface_detail", data);
+  for (const char* there :
+       {"id=\"detail-address\"", "id=\"detail-syszone\"",
+        "id=\"detail-not-here\"", "einheit-f set address"}) {
+    EXPECT_TRUE(Has(all, there)) << there;
+  }
+  // A host firewall: f addresses no port and has no VLANs.
+  data["allow"] = ConsoleAllowJson(
+      ::f::sysconfig::ParseFeatures("profile: host\n", "test"));
+  const auto host = RenderWith(eng, "fw/interface_detail", data);
+  for (const char* gone :
+       {"id=\"detail-address\"", "id=\"detail-vlan\"",
+        "id=\"detail-not-here\"", "einheit-f set address",
+        "einheit-f set mtu", "einheit-f set vlan"}) {
+    EXPECT_FALSE(Has(host, gone)) << gone;
+  }
+  // The port itself is still shown.
+  EXPECT_TRUE(Has(host, "data-iface=\"eth1\""));
+  // policy-edit off: Tables has no way to the builder or the editor.
+  auto tables = TablesPage(true, false);
+  tables["allow"] = ConsoleAllowJson(::f::sysconfig::ParseFeatures(
+      "features:\n  policy-edit: off\n", "test"));
+  const auto ro = RenderWith(eng, "fw/tables", tables);
+  for (const char* gone :
+       {"href=\"/policy/rules", "href=\"/policy/editor\"",
+        "href=\"/policy/review\""}) {
+    EXPECT_FALSE(Has(ro, gone)) << gone;
+  }
+  EXPECT_TRUE(Has(ro, ">rule 3<"));
 }
 
 TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {

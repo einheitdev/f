@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "adapters/fw/feature_gate.h"
 #include "f/counters.h"
 #include "f/rules.h"
 
@@ -50,7 +51,7 @@ auto HasZonesArray(const json& body) -> bool {
 }
 
 constexpr const char* kSkewText =
-    "fd answered the counter query with a payload carrying no zones — "
+    "fd answered the counter query with a payload carrying no zones: "
     "this box's fd is not the one this UI expects. Check that fd and "
     "einheit-f-ui are from the same build.";
 
@@ -241,7 +242,7 @@ auto CountersSummary(const FdAnswer& answer) -> json {
       if (!names.empty()) names += ", ";
       names += b;
     }
-    text += std::format(" — {} unreadable: {}", blind.size(), names);
+    text += std::format("; {} unreadable: {}", blind.size(), names);
     out["semantic"] = kBad;
   } else {
     out["semantic"] = named > 0 ? kGood : kInfo;
@@ -265,7 +266,7 @@ auto PolicyView(const FdAnswer& zones, const FdAnswer& counters)
     out["answered"] = false;
     out["unavailable"] =
         "fd answered the zone query with something that is not a list "
-        "of zones — this box's fd is not the one this UI expects.";
+        "of zones: this box's fd is not the one this UI expects.";
     return out;
   }
   out["answered"] = true;
@@ -329,7 +330,7 @@ auto PolicyView(const FdAnswer& zones, const FdAnswer& counters)
   out["zone_count"] = decorated.size();
   out["zones"] = std::move(decorated);
   out["empty_text"] =
-      "fd has no zone programs loaded — nothing of the policy is in "
+      "fd has no zone programs loaded: nothing of the policy is in "
       "the packet path";
   return out;
 }
@@ -351,7 +352,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
     out["answered"] = false;
     out["unavailable"] =
         "fd answered the rule query with a payload carrying no "
-        "zones — this box's fd is not the one this UI expects. Check "
+        "zones: this box's fd is not the one this UI expects. Check "
         "that fd and einheit-f-ui are from the same build.";
     return out;
   }
@@ -377,7 +378,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
            : std::string(
                  "the loaded bundle records no policy source, so "
                  "nothing here can say which file it was compiled "
-                 "from — recompile the policy to record one")}};
+                 "from: recompile the policy to record one")}};
 
   std::size_t total = 0;
   json zones = json::array();
@@ -414,7 +415,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
               z.default_action.stated
                   ? std::format("default {}", z.default_action.action)
                   : std::format(
-                        "default {} — no `default` line; the block "
+                        "default {}: no `default` line; the block "
                         "falls through to ALLOW",
                         z.default_action.action)},
              {"semantic",
@@ -448,7 +449,7 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
   out["rule_count"] = total;
   out["zones"] = std::move(zones);
   out["empty_text"] =
-      "fd has no zone programs loaded — nothing of the policy is in "
+      "fd has no zone programs loaded: nothing of the policy is in "
       "the packet path";
   return out;
 }
@@ -471,13 +472,13 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
   auto ct = status.body.value("conntrack", json::object());
   if (ct.value("enabled", false)) {
     row("connection tracking",
-        std::format("on — {} flow(s), {}s timeout",
+        std::format("on: {} flow(s), {}s timeout",
                     ct.value("entries", 0U),
                     ct.value("timeout_s", 0U)),
         kGood);
   } else {
     row("connection tracking",
-        "off — this policy asks no conntrack question", kInfo);
+        "off: this policy asks no conntrack question", kInfo);
   }
   auto eg = status.body.value("egress", json::object());
   // `interfaces` is what the daemon attached the tracker to;
@@ -499,23 +500,23 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
       // has no hook to fill it, so the box's own replies answer NEW
       // and a `default drop` policy eats them.
       row("host-originated flows",
-          "NOT tracked — this bundle was compiled before the egress "
+          "NOT tracked: this bundle was compiled before the egress "
           "tracker existed. The box's own DNS/NTP replies read as NEW.",
           kBad);
     } else {
       row("host-originated flows",
-          "not tracked — this policy needs no tracker", kInfo);
+          "not tracked: this policy needs no tracker", kInfo);
     }
   } else if (have == 0) {
     row("host-originated flows",
-        "DECLARED AND NOT ATTACHED — the hook this policy needs is "
+        "DECLARED AND NOT ATTACHED: the hook this policy needs is "
         "not on any interface",
         kBad);
   } else if (have < want) {
     // The state the daemon reports two numbers for: somebody removed
     // the filter from some of the interfaces behind its back.
     row("host-originated flows",
-        std::format("tracked on only {} of {} ({}) — the hook is gone "
+        std::format("tracked on only {} of {} ({}): the hook is gone "
                     "from the rest",
                     have, want, names),
         kBad);
@@ -527,6 +528,91 @@ auto PolicyFeatures(const FdAnswer& status) -> json {
         kGood);
   }
   return rows;
+}
+
+auto GateRoute(std::string_view path, bool get, std::string_view op,
+               const ::f::sysconfig::FeatureSet& features)
+    -> std::optional<RouteRefusal> {
+  std::string id(path);
+  while (id.size() > 1 && id.back() == '/') id.pop_back();
+  constexpr std::string_view kChange = "/policy/changes/";
+  if (id.starts_with(kChange)) id = "/policy/changes/<id>";
+  auto why = ConsoleRefusal(id, features);
+  if (!why && !op.empty()) {
+    why = ConsoleRefusal(id + "#" + std::string(op), features);
+  }
+  if (!why) return std::nullopt;
+  return RouteRefusal{get ? 404 : 403, get, *why};
+}
+
+auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features) -> json {
+  const auto on = [&features](std::string_view id) {
+    return ConsoleAllows(id, features);
+  };
+  return {{"policy_edit", on("/policy/rules")},
+          {"tables", on("/policy/tables")},
+          {"declare", on("/policy/tables/declare")},
+          {"sysdoc", on("/network/review")},
+          {"address", on("detail-address")},
+          {"syszone", on("detail-syszone")},
+          {"vlan", on("detail-vlan")},
+          {"mtu_hint", on("cli:set-mtu-link")}};
+}
+
+auto RuleCells(const json& row) -> json {
+  json out = {{"c_proto", ""}, {"c_src", ""},   {"c_dst", ""},
+              {"c_port", ""},  {"c_limit", ""}, {"summary", ""}};
+  if (!row.value("editable", false) || !row.contains("rule")) return out;
+  const auto& r = row["rule"];
+  const auto side = [&r](const char* kind, const char* key) {
+    const auto k = r.value(kind, std::string("any"));
+    if (k == "any" || k.empty()) return std::string("any");
+    return (k == "table" ? std::string("table ") : std::string()) +
+           r.value(key, std::string());
+  };
+  const auto ports = r.value("ports", std::string());
+  const auto limit = r.value("limit", std::string());
+  out["c_proto"] = r.value("proto", std::string("any"));
+  out["c_src"] = side("src_kind", "src");
+  out["c_dst"] = side("dst_kind", "dst");
+  out["c_port"] = ports.empty() ? std::string("any") : ":" + ports;
+  out["c_limit"] = limit.empty() ? std::string()
+                                 : limit + "/s per source";
+  out["summary"] = std::format(
+      "{}  {} \u2192 {}{}{}", out["c_proto"].get<std::string>(),
+      out["c_src"].get<std::string>(), out["c_dst"].get<std::string>(),
+      ports.empty() ? std::string() : " :" + ports,
+      limit.empty() ? std::string()
+                    : ", above " + limit + "/s per source");
+  return out;
+}
+
+auto ZoneOption(const std::string& zone,
+                const std::vector<std::string>& ports, size_t rules,
+                const json& rate) -> json {
+  std::string shown, all;
+  for (size_t i = 0; i < ports.size(); ++i) {
+    all += (i > 0 ? " " : "") + ports[i];
+    if (i < 2) shown += (i > 0 ? ", " : "") + ports[i];
+  }
+  if (ports.size() > 2) shown += std::format(" +{}", ports.size() - 2);
+  const bool counts = rate.is_object();
+  const bool dropping = counts && rate.value("dropping", false);
+  json out = {{"value", zone},
+              {"label", zone},
+              {"sub", shown},
+              {"keys", all},
+              {"count", std::format("{} rule{}", rules,
+                                    rules == 1 ? "" : "s")},
+              {"state", dropping ? "bad" : ""},
+              {"state_title", "dropping now"}};
+  if (counts) {
+    out["note"] = "\u2212" + rate.value("dropped", std::string()) + "/s";
+    out["note_state"] = dropping ? "bad" : "";
+    out["note_title"] = "Dropped per second, as the zone's own program "
+                        "counts it (stats = on)";
+  }
+  return out;
 }
 
 }  // namespace einheit::adapters::fw

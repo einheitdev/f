@@ -39,7 +39,7 @@
           <div class="c-kv"><dt>{{ m.k }}</dt><dd>{{ m.v }}</dd></div>
 {% endfor %}
         </dl>
-        <ul class="c-list" style="margin: 8px -12px 0">
+        <ul class="c-list c-list-bleed">
 {% for e in events %}
           <li><span>{{ e.what }}</span><span class="c-sub">{{ e.who }} &#183; {{ e.when }}</span></li>
 {% endfor %}

@@ -247,6 +247,49 @@ TEST(Shell, TheLoginPageIsToldStateAndNothingElse) {
   }
 }
 
+TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  const auto slugs = [](const json& shell) {
+    std::vector<std::string> out;
+    for (const auto& s : shell["sections"]) {
+      out.push_back(s["slug"].get<std::string>());
+      for (const auto& i : s["items"]) {
+        out.push_back(i["slug"].get<std::string>());
+      }
+    }
+    return out;
+  };
+  const auto has = [](const std::vector<std::string>& v, const char* s) {
+    return std::find(v.begin(), v.end(), s) != v.end();
+  };
+  // policy-edit off: Rules, Editor and Changes are gone, what is read
+  // stays, and the section leads to the first entry that is there.
+  const auto shell = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return slug != "policy.rules" && slug != "policy.editor" &&
+           slug != "policy.changes";
+  });
+  const auto nav = slugs(shell);
+  EXPECT_FALSE(has(nav, "policy.rules"));
+  EXPECT_FALSE(has(nav, "policy.editor"));
+  EXPECT_FALSE(has(nav, "policy.changes"));
+  EXPECT_TRUE(has(nav, "policy.loaded"));
+  EXPECT_TRUE(has(nav, "policy.counters"));
+  for (const auto& s : shell["sections"]) {
+    if (s["slug"] == "policy") EXPECT_EQ(s["href"], "/policy/tables");
+  }
+  // A section with nothing left in it is gone; one that is a page of
+  // its own (System, Overview) never is.
+  const auto none = slugs(c.Shell("karl", NavRole::kAdmin, [](auto slug) {
+    return !std::string_view(slug).starts_with("network.");
+  }));
+  EXPECT_FALSE(has(none, "network"));
+  EXPECT_TRUE(has(none, "system"));
+  EXPECT_TRUE(has(none, "overview"));
+  // With no predicate nothing is filtered.
+  EXPECT_TRUE(has(slugs(c.Shell("karl", NavRole::kAdmin)), "policy.rules"));
+}
+
 TEST(Sampler, RulesAreAskedAtStartAndAfterEveryReload) {
   auto c = Healthy();
   EXPECT_TRUE(c.WantsRules(fixture::Status()));
@@ -257,6 +300,26 @@ TEST(Sampler, RulesAreAskedAtStartAndAfterEveryReload) {
   auto reloaded = fixture::Status();
   reloaded["reloads"]["last_ok_s"] = 2000;
   EXPECT_TRUE(c.WantsRules(reloaded));
+  // A window that ran out: fd went back to the bundle before it and
+  // put the source back. That is no reload in fd's counters, and the
+  // rules and the digest it has loaded are another policy's all the
+  // same: without asking again the console says "the file differs" of
+  // a file that is exactly what is loaded.
+  auto expired = fixture::Status();
+  expired["policy_last_change"] = {{"id", "c-1"}, {"state", "expired"}};
+  EXPECT_TRUE(c.WantsRules(expired));
+  auto reverted = fixture::Status();
+  reverted["bundle"]["current"] = "20260101T000000Z";
+  EXPECT_TRUE(c.WantsRules(reverted));
+  auto opened = fixture::Status();
+  opened["policy_unconfirmed"] = true;
+  EXPECT_TRUE(c.WantsRules(opened));
+  // Asked once after it, and then not again while nothing changes.
+  auto in2 = Tick(kT0 + 1);
+  in2.status = expired;
+  in2.rules = FirstTick(kT0).rules;
+  c.Ingest(std::move(in2));
+  EXPECT_FALSE(c.WantsRules(expired));
   // An ask that failed is asked again.
   auto d = Healthy();
   auto in = Tick(kT0);

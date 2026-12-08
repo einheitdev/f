@@ -10,7 +10,7 @@
 <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). {% if live %}The countdown shown is the one recorded at the apply; the revert is f-confd's own and happens when it runs.{% else %}Nothing can be applied without it: the countdown and the revert are its.{% endif %}</div>
 {% endif %}
 {% if has_last and not live %}
-<div class="c-banner c-banner-box" id="net-last" data-state="{{ last.state }}" data-good="{{ last.good }}">The last network change <span class="c-pill" data-state="{% if last.good %}good{% else %}warn{% endif %}">{{ last.state }}</span> at {{ last.when }}{% if last.by != "" %}, by {{ last.by }}{% endif %}: {{ last.summary }}{% if last.note != "" %} ({{ last.note }}){% endif %}.</div>
+<div class="c-banner c-banner-box" id="net-last" data-state="{{ last.state }}" data-good="{{ last.good }}">The last network change <span class="c-word" data-state="{% if last.good %}good{% else %}warn{% endif %}">{{ last.state }}</span> at {{ last.when }}{% if last.by != "" %}, by {{ last.by }}{% endif %}: {{ last.summary }}{% if last.note != "" %} ({{ last.note }}){% endif %}.</div>
 {% endif %}
 <div class="c-row c-row-fill">
   <div class="c-col c-f7">
@@ -26,7 +26,7 @@
     </section>
 {% if not live and length(check.diagnostics) > 0 %}
     <section class="c-panel" aria-label="Check">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>Check</span><span class="c-panel-tools">the validator's own words (einheit-f check system)</span></div>
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>Check</span><span class="c-panel-tools">einheit-f check system</span></div>
       <div class="c-panel-body">
         <ul class="c-list" id="net-diagnostics">
 {% for d in check.diagnostics %}
@@ -47,7 +47,7 @@
           <div class="c-kv"><dt>applied by</dt><dd>{{ by }}</dd></div>
           <div class="c-kv"><dt>your session</dt><dd>alive: {{ alive }}</dd></div>
         </dl>
-        <p class="c-hint">If this change cut you off you would not be reading this. Confirm keeps it; with no confirm f-confd puts the previous configuration back when the window ends, whether or not anybody is logged in. f-confd has no verb that lengthens a window.</p>
+        <p class="c-hint">Confirm keeps it. With no confirm the previous configuration comes back when the window ends. <button type="button" class="c-info c-info-more" popovertarget="net-confirm-about" aria-expanded="false">more</button><span class="c-pop" id="net-confirm-about" popover>If this change cut you off you would not be reading this. Confirm keeps it; with no confirm f-confd puts the previous configuration back when the window ends, whether or not anybody is logged in. f-confd has no verb that lengthens a window.</span></p>
         <div class="c-cli-label">The same from the CLI</div>
         <div class="c-cli">$ einheit-f confirm system<br>$ einheit-f rollback system</div>
       </div>
@@ -58,7 +58,7 @@
       <div class="c-panel-body">
         <form class="c-form" id="net-apply-form">
 {% if can_apply %}
-          <p class="c-hint">The candidate becomes {{ system_file }} and f-confd applies it now. If nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</p>
+          <p class="c-hint">If nobody confirms within the window, the previous configuration comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="net-apply-about" aria-expanded="false">more</button><span class="c-pop" id="net-apply-about" popover>The candidate becomes {{ system_file }} and f-confd applies it now. If nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</span></p>
           <label class="c-fld"><span>Revert unless confirmed within</span>
             <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
 {% else %}
@@ -68,7 +68,7 @@
           <div class="c-form-actions">
             <button type="button" class="c-btn c-btn-solid" id="net-apply" data-post="/network/apply"{% if not can_apply %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
 {% if may_change and candidate.exists %}
-            <button type="button" class="c-btn c-btn-danger" id="net-discard" data-post="/network/discard" data-confirm="Discard your network candidate?" data-confirm-effect="Your candidate of the system configuration and its edits are deleted. The configuration that runs and its file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger">Discard candidate</button>
+            <button type="button" class="c-btn c-btn-danger" id="net-discard" data-post="/network/discard" data-confirm="Discard your network candidate?" data-confirm-effect="Your candidate of the system configuration and its edits are deleted. The configuration that runs and its file are not touched." data-confirm-ok="Discard" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Discard candidate</button>
 {% endif %}
           </div>
           <div class="c-cli-label">The same from the CLI, after editing {{ system_file }}</div>
@@ -88,7 +88,7 @@
           <li><span>{{ e.what }}</span><span class="c-sub">{% for c in e.cli %}{{ c }}{% if not loop.is_last %}; {% endif %}{% endfor %}</span></li>
 {% endfor %}
         </ul>
-        <p class="c-hint" style="padding: 8px 12px">Beside each edit is the CLI verb that writes the same line. The verb applies it at once, with no confirm window; from here it waits in the candidate and is applied with one.</p>
+        <p class="c-hint c-pad">Each edit, and the CLI verb that writes the same line. <button type="button" class="c-info c-info-more" popovertarget="net-edits-about" aria-expanded="false">more</button><span class="c-pop" id="net-edits-about" popover>Beside each edit is the CLI verb that writes the same line. The verb applies it at once, with no confirm window; from here it waits in the candidate and is applied with one.</span></p>
 {% endif %}
       </div>
     </section>

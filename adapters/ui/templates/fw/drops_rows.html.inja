@@ -11,12 +11,14 @@
   <p>{{ empty_text }}</p>
 {% if empty_code != "" %}
   <pre class="c-pre">{{ empty_code }}</pre>
-  <p><a class="c-btn" href="/policy/rules">Turn them on in Policy, Rules</a></p>
+{% if allow.policy_edit %}
+  <p><a class="c-btn" href="/policy/rules"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Turn them on in Policy, Rules</a></p>
+{% endif %}
 {% endif %}
 </div>
 {% else %}
-<table class="c-table" style="min-width: {% if has_flags %}760{% else %}690{% endif %}px">
-  <colgroup><col style="width: 104px"><col style="width: 62px"><col style="width: 21%"><col style="width: 21%"><col style="width: 52px">{% if has_flags %}<col style="width: 68px">{% endif %}<col></colgroup>
+<table class="c-table" style="min-width: {% if has_flags %}1060{% else %}960{% endif %}px">
+  <colgroup><col style="width: 133px"><col style="width: 82px"><col style="width: 21%"><col style="width: 21%"><col style="width: 70px">{% if has_flags %}<col style="width: 90px">{% endif %}<col></colgroup>
   <thead><tr><th>Time ({{ tz }})</th><th>Zone</th><th>Source</th><th>Destination</th><th>Proto</th>{% if has_flags %}<th>Flags</th>{% endif %}<th>Decided by</th></tr></thead>
   <tbody>
 {% for r in rows %}

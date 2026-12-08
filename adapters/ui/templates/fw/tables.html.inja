@@ -5,61 +5,67 @@
    console's own dialog and posts to /policy/tables/declare and
    /policy/tables/entries. Every row says what can be done with its
    entries, and a table that cannot be written says why and offers
-   the step that makes it possible. #}
+   the step that makes it possible.
+
+   The list is the width of the page, with a row's next step in a
+   column of its own; the table that is open is under it: its
+   declaration and what uses it beside its entries where there is
+   room, one under the other where there is not. #}
 <div class="c-toolbar">
   <span class="c-title">Tables</span>
 {% set view = "tables" %}
+{% if allow.policy_edit %}
 {% include "fw/policy_bar" %}
+{% endif %}
 </div>
 <div class="c-content" id="tables-page" data-kinds="{{ kinds_json }}" data-names="{{ names_json }}" data-may-change="{{ may_change }}">
 {% include "fw/policy_readonly" %}
-  <div class="c-row c-row-fill">
-    <section class="c-panel c-f9" aria-label="Tables">
+  <div class="c-row">
+    <section class="c-panel c-panel-cap" aria-label="Tables" data-post-scope>
       <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Tables</span>
-        <span class="c-panel-tools">declared by the policy and your candidate</span>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><span>Tables</span>
+        <button type="button" class="c-info" popovertarget="tables-about" aria-label="About tables" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="tables-about" popover><p>The tables the policy declares, and those your candidate adds.</p><p>Declaring, changing or deleting a table is a policy change: it goes into your candidate and through review. A table's entries are data: adding or removing one is written at once.</p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+{% if may_change %}
+        <span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm c-btn-solid" id="table-new"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New table</button></span>
+{% endif %}
       </div>
-      <div class="c-panel-body c-stack">
-        <div class="c-scroll" id="tables-list">
+      <div class="c-panel-body" id="tables-list">
 {% if length(tables) == 0 %}
-          <div class="c-empty"><strong>No table yet</strong><p>A table is a set of addresses, prefixes or ports that rules read with <code>in &lt;table&gt;</code>: a blocklist you paste, a feed from a file, or sources a <code>remember</code> rule bans for a while.</p></div>
+          <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#table"/></svg><strong>No table yet</strong><p>A set of addresses, prefixes or ports that rules read with <code>in &lt;table&gt;</code>.</p></div>
 {% else %}
-          <table class="c-table" data-sortable style="min-width: 760px">
-            <colgroup><col><col style="width: 124px"><col style="width: 58px"><col style="width: 76px"><col style="width: 62px"><col style="width: 112px"><col style="width: 150px"></colgroup>
-            <thead><tr><th data-sort="text">Table</th><th><span class="c-visually-hidden">Its entries</span></th><th data-sort="text">Kind</th><th class="c-right" data-sort="num">Entries</th><th class="c-right" data-sort="num">Max</th><th title="Rules that read the table, and rules that write it with remember">Read / written</th><th data-sort="text">State</th></tr></thead>
+          <table class="c-table" data-sortable style="min-width: 980px">
+            <colgroup><col style="width: 15%"><col style="width: 80px"><col style="width: 92px"><col style="width: 92px"><col style="width: 140px"><col><col style="width: 17%"><col style="width: 164px"></colgroup>
+            <thead><tr><th data-sort="text">Table</th><th data-sort="text">Kind</th><th class="c-right" data-sort="num">Entries</th><th class="c-right" data-sort="num">Max</th><th>Read / written</th><th data-sort="text">Filled</th><th data-sort="text">State</th><th><span class="c-visually-hidden">Next step</span></th></tr></thead>
             <tbody>
 {% for t in tables %}
               <tr data-table="{{ t.name }}"{% if t.selected %} aria-selected="true"{% endif %}>
-                <td><a href="/policy/tables?table={{ t.name }}">{{ t.name }}</a><div class="c-muted" title="{{ t.feed }}">{{ t.feed }}</div></td>
-                <td><a class="c-btn c-btn-sm{% if t.action != "Entries" %} c-btn-solid{% endif %}" data-table-action href="{{ t.action_href }}">{% if t.action == "Add entries" %}<svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>{% endif %}{{ t.action }}</a></td>
+                <td><a href="/policy/tables?table={{ t.name }}">{{ t.name }}</a></td>
                 <td>{{ t.kind }}</td>
                 <td class="c-right">{{ t.entries }}</td>
                 <td class="c-right">{{ t.max }}</td>
                 <td>{{ t.reads }} / {{ t.writes }}</td>
-                <td><span class="c-pill" data-state="{% if t.state == "loaded" %}good{% else if t.state == "deleted" %}bad{% else %}warn{% endif %}">{{ t.state_text }}</span></td>
+                <td class="c-muted c-wrap" data-table-feed>{{ t.feed }}</td>
+                <td class="c-wrap"><span class="c-word" data-state="{% if t.state == "loaded" %}good{% else if t.state == "deleted" %}bad{% else %}warn{% endif %}">{{ t.state_text }}</span></td>
+                <td class="c-right"><a class="c-btn c-btn-sm{% if t.action != "Entries" %} c-btn-solid{% endif %}" data-table-action href="{{ t.action_href }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{% if t.action == "Add entries" %}plus{% else if t.action == "Entries" %}list{% else %}check{% endif %}"/></svg>{{ t.action }}</a></td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
 {% endif %}
-        </div>
-        <div class="c-panel-foot c-panel-foot-wrap" data-post-scope>
-{% if may_change %}
-          <button type="button" class="c-btn c-btn-solid" id="table-new"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New table</button>
-{% endif %}
-          <span>Declaring, changing or deleting a table is a policy change: it goes into your candidate and through review.</span>
-          <span class="c-form-error" data-error hidden></span>
-        </div>
       </div>
     </section>
+  </div>
 {% if has_selected %}
-    <div class="c-col c-f13">
-      <section class="c-panel c-panel-fit" aria-label="Table {{ sel.name }}" data-post-scope>
+  <div class="c-row c-row-fill c-row-two">
+      <section class="c-panel c-f7" aria-label="Table {{ sel.name }}" data-post-scope>
         <div class="c-panel-head">
           <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>{{ sel.name }}</span>
           <span class="c-panel-tools">{{ sel.kind }} &#183; max {{ sel.max }}{% if sel.learned %} &#183; ttl {{ sel.ttl }}{% endif %} &#183; {{ sel.last }}</span>
         </div>
-        <div class="c-panel-body c-pad" id="table-decl" data-decl="{{ sel.decl_json }}" data-name="{{ sel.name }}">
+        <div class="c-panel-body">
+        <div class="c-detail" id="table-decl" data-decl="{{ sel.decl_json }}" data-name="{{ sel.name }}">
 {% if sel.declared %}
           <pre class="c-pre"><code data-fwl>{{ sel.fwl }}</code></pre>
 {% else %}
@@ -68,27 +74,30 @@
           <div class="c-form-actions">
 {% if sel.can_declare and sel.editable %}
 {% if sel.simple %}
-            <button type="button" class="c-btn" id="table-edit">Change</button>
+            <button type="button" class="c-btn" id="table-edit"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Change</button>
 {% endif %}
-            <a class="c-btn" href="/policy/editor?line={{ sel.line }}">Open in Editor</a>
-            <button type="button" class="c-btn c-btn-danger" id="table-delete">Delete table</button>
+            <a class="c-btn" href="/policy/editor?line={{ sel.line }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a>
+            <button type="button" class="c-btn c-btn-danger" id="table-delete"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Delete table</button>
 {% endif %}
-            <span class="c-hint">Policy change: candidate, review, apply, confirm.</span>
           </div>
           <div class="c-form-error" data-error hidden></div>
-          <div class="c-form-label">Used by</div>
+        </div>
+        <div class="c-panel-sub"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Used by</div>
 {% if length(sel.refs) == 0 %}
-          <p class="c-hint" id="table-refs-none">Nothing reads or writes this table.</p>
+        <p class="c-hint c-pad" id="table-refs-none">Nothing reads or writes this table.</p>
 {% else %}
-          <ul class="c-list" id="table-refs">
+        <table class="c-table c-table-wrap" id="table-refs">
+          <thead><tr><th>Zone</th><th>Rule</th><th>Access</th><th>Statement</th></tr></thead>
+          <tbody>
 {% for r in sel.refs %}
-            <li><a href="{{ r.href }}">{{ r.where }}</a> <span class="c-pill" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span> <code data-fwl>{{ r.text }}</code></li>
+            <tr><td class="c-nowrap">{{ r.zone }}</td><td class="c-nowrap">{% if allow.policy_edit %}<a href="{{ r.href }}" title="{{ r.where }}">{{ r.rule }}</a>{% else %}{{ r.rule }}{% endif %}</td><td class="c-nowrap"><span class="c-word" data-state="{% if r.writes %}warn{% else %}info{% endif %}">{% if r.writes %}writes{% else %}reads{% endif %}</span></td><td><code data-fwl>{{ r.text }}</code></td></tr>
 {% endfor %}
-          </ul>
+          </tbody>
+        </table>
 {% endif %}
         </div>
       </section>
-      <section class="c-panel c-grow-col" id="entries" aria-label="Entries of {{ sel.name }}" data-post-scope>
+      <section class="c-panel c-f9" id="entries" aria-label="Entries of {{ sel.name }}" data-post-scope>
         <div class="c-panel-head">
           <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Entries</span>
           <span class="c-panel-tools">{% if sel.loaded %}{{ sel.matched }}{% if sel.q != "" %} of {{ sel.total }} match{% endif %} in the running policy{% if sel.truncated %} &#183; fd lists only the first of them{% endif %}{% else %}not loaded{% endif %}</span>
@@ -98,23 +107,26 @@
           <form class="c-panel-foot c-panel-foot-wrap c-entry-add" id="entry-add" autocomplete="off" data-focus="{{ sel.focus_add }}">
             <label class="c-visually-hidden" for="entry-one">One entry to add to {{ sel.name }}</label>
             <input class="c-input c-input-grow" id="entry-one" name="entry" placeholder="{{ sel.example }}" spellcheck="false" aria-describedby="entry-one-note">
-            <button type="submit" class="c-btn c-btn-sm c-btn-solid" id="entry-one-add"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button>
-            <button type="button" class="c-btn c-btn-sm" data-entries="add">Paste a list</button>
-            <button type="button" class="c-btn c-btn-sm" data-entries="file"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>From a file</button>
+            <button type="submit" class="c-btn c-btn-solid" id="entry-one-add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button>
+            <button type="button" class="c-ibtn c-ibtn-line" data-tip data-entries="add" aria-label="Paste a list"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg></button>
+            <button type="button" class="c-ibtn c-ibtn-line" data-tip data-entries="file" aria-label="Add from a file"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg></button>
             <input type="file" id="entries-file" class="c-visually-hidden" tabindex="-1" aria-label="A file of entries, one per line">
-            <span class="c-pill" data-state="warn" title="A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
-            <span class="c-entry-note" id="entry-one-note" data-words="{{ sel.entry_words }}">Type {{ sel.entry_words }}. Enter adds it at once. The same from the CLI: <span class="c-inline-code">einheit-f table add {{ sel.name }} {{ sel.example }}</span></span>
+            <span class="c-word c-word-ic" data-state="warn"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>immediate</span>
+            <button type="button" class="c-info" popovertarget="entries-about" aria-label="About adding entries" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+            <div class="c-pop" id="entries-about" popover><p>A change to the entries is a table write on the running policy, as with einheit-f table add: nothing is recompiled, and confirm-or-revert does not cover it.</p><p>The same from the CLI: <span class="c-inline-code">einheit-f table add {{ sel.name }} {{ sel.example }}</span></p></div>
+            <span class="c-entry-note" id="entry-one-note" data-words="{{ sel.entry_words }}">Type {{ sel.entry_words }}. Enter adds it at once.</span>
           </form>
 {% else %}
           <div class="c-panel-foot c-panel-foot-wrap c-entry-why" id="entries-why" data-step="{{ sel.step }}">
             <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>
-            <span id="entries-why-text">{{ sel.why_no_write }}</span>
-{% if sel.step == "review" %}
+            <span id="entries-why-text" class="c-clamp1">{{ sel.why_no_write }}</span><button type="button" class="c-info c-info-more" popovertarget="entries-why-more" aria-expanded="false">more</button><span class="c-pop" id="entries-why-more" popover>{{ sel.why_no_write }}</span>
+{% if not allow.declare %}
+{% else if sel.step == "review" %}
             <a class="c-btn c-btn-sm c-btn-solid" id="entries-step" href="/policy/review"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review and apply</a>
 {% else if sel.step == "writable" %}
-            <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate">Make it writable</button>
+            <button type="button" class="c-btn c-btn-sm c-btn-solid" id="entries-step" data-post="/policy/tables/declare" data-body="{{ sel.writable_body }}" data-confirm="Make {{ sel.name }} writable?" data-confirm-effect="writable = true goes into the table's declaration in your candidate. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed. After that entries can be added here and with einheit-f table add, and fd rewrites {{ sel.source }} when they change." data-confirm-ok="Add to candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Make it writable</button>
 {% else if sel.step == "new" %}
-            <button type="button" class="c-btn c-btn-sm" id="entries-step" data-new-table>New table</button>
+            <button type="button" class="c-btn c-btn-sm" id="entries-step" data-new-table><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New table</button>
 {% endif %}
           </div>
 {% endif %}
@@ -124,27 +136,29 @@
               <input class="c-input" name="q" value="{{ sel.q }}" placeholder="search entries" aria-label="Search the entries" spellcheck="false">
             </form>
 {% if sel.can_write %}
-            <button type="button" class="c-btn c-btn-sm" data-entries="replace">Replace all</button>
+            <button type="button" class="c-btn c-btn-sm" data-entries="replace"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg>Replace all</button>
 {% endif %}
 {% if sel.can_reload %}
-            <button type="button" class="c-btn c-btn-sm" data-entries="reload">Reload from source</button>
+            <button type="button" class="c-btn c-btn-sm" data-entries="reload"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Reload from source</button>
 {% endif %}
 {% if sel.can_forget %}
-            <span class="c-pill" data-state="warn" title="Forgetting an entry is a table write on the running policy: nothing is recompiled, and confirm-or-revert does not cover it">immediate</span>
+            <span class="c-word c-word-ic" data-state="warn"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>immediate</span>
+            <button type="button" class="c-info" popovertarget="forget-about" aria-label="About forgetting an entry" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+            <div class="c-pop" id="forget-about" popover>Forgetting an entry is a table write on the running policy: nothing is recompiled, and confirm-or-revert does not cover it.</div>
 {% endif %}
           </div>
           <div class="c-panel-foot c-panel-foot-wrap" id="entries-result" hidden></div>
           <div class="c-form-error" data-error hidden></div>
           <div class="c-scroll" id="entries-rows">
 {% if not sel.loaded or length(sel.rows) == 0 %}
-            <div class="c-empty"><strong>{% if not sel.loaded %}Not in the running policy{% else if sel.q != "" %}No entry matches{% else %}No entries yet{% endif %}</strong>{% if sel.can_write and sel.q == "" %}<p>Type one above and press Enter, paste a list, or pick a file.</p>{% endif %}</div>
+            <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>{% if not sel.loaded %}Not in the running policy{% else if sel.q != "" %}No entry matches{% else %}No entries yet{% endif %}</strong>{% if sel.can_write and sel.q == "" %}<p>Type one above and press Enter, paste a list, or pick a file.</p>{% endif %}</div>
 {% else %}
-            <table class="c-table">
-              <colgroup><col>{% if sel.learned %}<col style="width: 90px"><col style="width: 90px">{% endif %}<col style="width: 96px"></colgroup>
-              <thead><tr><th>Entry</th>{% if sel.learned %}<th class="c-right">Age</th><th class="c-right">Time left</th>{% endif %}<th></th></tr></thead>
+            <table class="c-table" style="min-width: {% if sel.learned %}460{% else %}300{% endif %}px">
+              <colgroup><col>{% if sel.learned %}<col style="width: 104px"><col style="width: 112px">{% endif %}<col style="width: 64px"></colgroup>
+              <thead><tr><th>Entry</th>{% if sel.learned %}<th class="c-right">Age</th><th class="c-right">Time left</th>{% endif %}<th><span class="c-visually-hidden">Take out</span></th></tr></thead>
               <tbody>
 {% for e in sel.rows %}
-                <tr data-entry="{{ e.entry }}"><td>{{ e.entry }}</td>{% if sel.learned %}<td class="c-right">{{ e.age }}</td><td class="c-right">{{ e.left }}</td>{% endif %}<td class="c-right">{% if sel.can_write %}<button type="button" class="c-btn c-btn-sm" data-entries="remove" data-entry="{{ e.entry }}">Remove</button>{% endif %}{% if sel.can_forget %}<button type="button" class="c-btn c-btn-sm" data-entries="forget" data-entry="{{ e.entry }}">Forget</button>{% endif %}</td></tr>
+                <tr data-entry="{{ e.entry }}"><td>{{ e.entry }}</td>{% if sel.learned %}<td class="c-right">{{ e.age }}</td><td class="c-right">{{ e.left }}</td>{% endif %}<td class="c-right">{% if sel.can_write %}<button type="button" class="c-ibtn c-ibtn-danger" data-tip data-entries="remove" data-entry="{{ e.entry }}" aria-label="Remove {{ e.entry }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>{% endif %}{% if sel.can_forget %}<button type="button" class="c-ibtn c-ibtn-danger" data-tip data-entries="forget" data-entry="{{ e.entry }}" aria-label="Forget {{ e.entry }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>{% endif %}</td></tr>
 {% endfor %}
               </tbody>
             </table>
@@ -159,7 +173,6 @@
 {% endif %}
         </div>
       </section>
-    </div>
-{% endif %}
   </div>
+{% endif %}
 </div>

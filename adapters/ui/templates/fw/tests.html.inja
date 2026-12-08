@@ -1,16 +1,16 @@
 {% if test.state == "none" %}
-<div class="c-empty"><strong>The policy has no tests</strong><p>A test is a <code>.pkt</code> file in <code>tests/</code> beside the policy: one packet and the verdict it must get. Write one in the editor; it then runs before every apply.</p></div>
+<div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>The policy has no tests</strong><p>A test is a <code>.pkt</code> file in <code>tests/</code> beside the policy: one packet and the verdict it must get. Write one in the editor; it then runs before every apply.</p></div>
 {% else if test.state == "skipped" %}
 <div class="c-empty"><p>Not run: the candidate does not compile.</p></div>
 {% else if test.state == "error" %}
-<div class="c-empty" data-state="bad"><strong>The tests could not be run</strong><p>{{ test.raw }}</p></div>
+<div class="c-empty" data-state="bad"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>The tests could not be run</strong><p>{{ test.raw }}</p></div>
 {% else %}
 <table class="c-table">
-  <colgroup><col style="width: 34%"><col><col style="width: 70px"></colgroup>
+  <colgroup><col style="width: 34%"><col><col style="width: 92px"></colgroup>
   <thead><tr><th>Case</th><th>Says</th><th>Result</th></tr></thead>
   <tbody>
 {% for c in test.cases %}
-    <tr><td title="{{ c.file }}">{{ c.file }}</td><td title="{{ c.name }}{% if c.detail != "" %}: {{ c.detail }}{% endif %}">{% if c.detail != "" %}<span class="c-bad">{{ c.detail }}</span>{% else %}{{ c.name }}{% endif %}</td><td><span class="c-pill" data-state="{% if c.pass %}good{% else %}bad{% endif %}">{% if c.pass %}pass{% else %}fail{% endif %}</span></td></tr>
+    <tr><td title="{{ c.file }}">{{ c.file }}</td><td title="{{ c.name }}{% if c.detail != "" %}: {{ c.detail }}{% endif %}">{% if c.detail != "" %}<span class="c-bad">{{ c.detail }}</span>{% else %}{{ c.name }}{% endif %}</td><td><span class="c-word" data-state="{% if c.pass %}good{% else %}bad{% endif %}">{% if c.pass %}pass{% else %}fail{% endif %}</span></td></tr>
 {% endfor %}
   </tbody>
 </table>

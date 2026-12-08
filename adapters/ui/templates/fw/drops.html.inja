@@ -7,12 +7,12 @@
 {% if exists("zones_json") %}
   <div class="c-picker" id="drops-zone" data-picker data-picker-key="drops-zone" data-label="Only the drops of one zone" data-placeholder="any" data-search-placeholder="zone, or a port in it" data-options="{{ zones_json }}">
     <input type="hidden" name="zone" value="">
-    <button type="button" class="c-picker-btn" title="Only the drops of one zone"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
+    <button type="button" class="c-picker-btn" data-tip="Only the drops of one zone"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
   </div>
 {% endif %}
   <span class="c-chips" data-chips></span>
   <input class="c-input" type="text" data-filter spellcheck="false" autocomplete="off"
-         aria-label="Filter" style="width: 230px"
+         aria-label="Filter" style="width: 290px; max-width: 100%"
          title="Free text, or key=value and Enter for a chip: zone, src, dst, port, rule (a line or text), proto"
          placeholder="filter: text, or src=, port=, rule=">
   <div class="c-seg" data-seg="range" data-default="15m" role="group" aria-label="Time range of the plot">
@@ -31,7 +31,7 @@
     <section class="c-panel c-f13" aria-label="Drop events">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Drop events</span>
-        <span class="c-panel-tools">newest first &#183; j/k move &#183; enter explain &#183; space pause</span>
+        <button type="button" class="c-info" popovertarget="drops-keys" aria-label="Keys of this list" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="drops-keys" popover>Newest first. j and k move through the rows, Enter explains the selected drop, Space pauses the list, / goes to the filter. The filter takes free text, or key=value and Enter for a chip: zone, src, dst, port, rule (a line or text), proto.</span>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-plot c-plot-strip" id="drops-plot" data-plot-url="/api/plot?which=drops" data-plot-ms="2000" data-height="70" data-pausable>

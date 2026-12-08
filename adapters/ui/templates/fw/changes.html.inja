@@ -12,20 +12,20 @@
       <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><span>Change log</span><span class="c-panel-tools">kept by this dashboard &#183; newest first</span></div>
       <div class="c-panel-body c-stack">
 {% if length(rows) == 0 %}
-        <div class="c-empty"><strong>No change yet</strong><p>Nothing was changed through this dashboard. What einheit-f does on the CLI is not on this record.</p></div>
+        <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No change yet</strong><p>Nothing was changed through this dashboard. What einheit-f does on the CLI is not on this record.</p></div>
 {% else %}
         <div class="c-listbar">
           <input class="c-input" type="text" id="changes-filter" spellcheck="false" autocomplete="off" aria-label="Filter the changes" placeholder="filter: who, what, a zone, a table">
           <span id="changes-count"></span>
-          <span class="c-pager" id="changes-pager" hidden><button type="button" class="c-btn c-btn-sm" data-page="prev">Previous</button><span data-page-label></span><button type="button" class="c-btn c-btn-sm" data-page="next">Next</button></span>
+          <span class="c-pager" id="changes-pager" hidden><button type="button" class="c-btn c-btn-sm" data-page="prev"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-left"/></svg>Previous</button><span data-page-label></span><button type="button" class="c-btn c-btn-sm" data-page="next"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-right"/></svg>Next</button></span>
         </div>
         <div class="c-scroll">
-        <table class="c-table" id="changes-table" data-rows data-rows-filter="#changes-filter" data-rows-count="#changes-count" data-rows-pager="#changes-pager" data-page-size="100" style="min-width: 760px">
-          <colgroup><col style="width: 64px"><col style="width: 110px"><col style="width: 128px"><col style="width: 140px"><col><col style="width: 70px"></colgroup>
-          <thead><tr><th>When</th><th data-sort="text">Who</th><th data-sort="text">From</th><th data-sort="text">What</th><th>Change</th><th></th></tr></thead>
+        <table class="c-table" id="changes-table" data-rows data-rows-filter="#changes-filter" data-rows-count="#changes-count" data-rows-pager="#changes-pager" data-page-size="100" style="min-width: 950px">
+          <colgroup><col style="width: 85px"><col style="width: 140px"><col style="width: 162px"><col style="width: 176px"><col><col style="width: 92px"></colgroup>
+          <thead><tr><th>When</th><th data-sort="text">Who</th><th data-sort="text">From</th><th data-sort="text">What</th><th>Change</th><th><span class="c-visually-hidden">Open</span></th></tr></thead>
           <tbody>
 {% for r in rows %}
-            <tr data-item><td>{{ r.when }}</td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-pill" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a href="/policy/changes/{{ r.id }}">open</a>{% endif %}</td></tr>
+            <tr data-item><td>{{ r.when }}</td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-word" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a class="c-ibtn" data-tip href="/policy/changes/{{ r.id }}" aria-label="Open this change"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a>{% endif %}</td></tr>
 {% endfor %}
           </tbody>
         </table>

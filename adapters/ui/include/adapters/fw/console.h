@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -150,7 +151,13 @@ class Console {
   /// `meta.console` for the layout: navigation, node, status bar.
   /// @param user Login name ("" when the gate is not armed).
   /// @param role The caller's role.
-  auto Shell(std::string_view user, NavRole role) const -> nlohmann::json;
+  /// @param allows Says whether the entry with a slug exists on this
+  ///     box (the feature switches). An entry it refuses is not in the
+  ///     navigation at all, a section left with no entry and no page
+  ///     of its own is gone, and a section leads to its first entry.
+  auto Shell(std::string_view user, NavRole role,
+             const std::function<bool(std::string_view)>& allows = {})
+      const -> nlohmann::json;
 
   /// The shell's live values, as `console.js` applies them.
   auto Live() const -> nlohmann::json;
@@ -274,7 +281,9 @@ class Console {
   FdAnswer endpoints_;
   FdAnswer rules_;
   bool rules_asked_ = false;
-  int64_t rules_reload_s_ = -1;
+  // What fd had loaded when its rule table was last read: see
+  // LoadedStamp in console.cc.
+  std::string rules_stamp_;
   PolicySource source_;
   std::vector<IfaceSample> ifaces_;
 

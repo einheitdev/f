@@ -31,7 +31,8 @@
     <div class="c-kv"><dt>MTU, state</dt><dd>{{ sel.mtu }}{% if sel.admin != "" %}, administratively {{ sel.admin }}{% endif %}</dd></div>
   </dl>
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Filtered in zone <span class="c-pill" data-state="info">policy</span></div>
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Filtered in zone <span class="c-word" data-state="info">policy</span></div>
+{% if allow.policy_edit %}
 {% if not sel.can_policy %}
   <p class="c-hint" id="detail-policy-why">{{ sel.policy_why }}</p>
 {% else %}
@@ -46,20 +47,22 @@
       </div>
     </div>
     <div class="c-form-actions c-fld-wide">
-      <button type="button" class="c-btn c-btn-solid" id="detail-zone-save" data-post="/network/zone" data-body="{&quot;op&quot;: &quot;assign&quot;, &quot;ifaces&quot;: [&quot;{{ sel.name }}&quot;]}">Move to this zone</button>
+      <button type="button" class="c-btn c-btn-solid" id="detail-zone-save" data-post="/network/zone" data-body="{&quot;op&quot;: &quot;assign&quot;, &quot;ifaces&quot;: [&quot;{{ sel.name }}&quot;]}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Move to this zone</button>
 {% if sel.policy_zone != "" %}
-      <button type="button" class="c-btn" id="detail-zone-none" data-post="/network/zone" data-body="{&quot;op&quot;: &quot;unassign&quot;, &quot;ifaces&quot;: [&quot;{{ sel.name }}&quot;]}" data-confirm="Take {{ sel.name }} out of zone {{ sel.policy_zone }}?" data-confirm-effect="No zone of the policy lists {{ sel.name }} any more, so once your candidate is applied the firewall filters nothing on it. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Take out, in the candidate" data-confirm-kind="danger">Take out</button>
+      <button type="button" class="c-btn" id="detail-zone-none" data-post="/network/zone" data-body="{&quot;op&quot;: &quot;unassign&quot;, &quot;ifaces&quot;: [&quot;{{ sel.name }}&quot;]}" data-confirm="Take {{ sel.name }} out of zone {{ sel.policy_zone }}?" data-confirm-effect="No zone of the policy lists {{ sel.name }} any more, so once your candidate is applied the firewall filters nothing on it. It is a policy change: nothing changes on the box until the candidate is reviewed, applied and confirmed." data-confirm-ok="Take out, in the candidate" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Take out</button>
 {% endif %}
     </div>
     <div class="c-form-error c-fld-wide" data-error hidden></div>
-    <p class="c-hint c-fld-wide">Moving a port to another zone changes which rules its packets meet: it goes into your policy candidate and through review, apply and confirm. The CLI has no verb for it: edit the <span class="c-inline-code">zone</span> line in {{ file }}, then <span class="c-inline-code">einheit-f reload firewall confirmed 5</span>.</p>
+    <p class="c-hint c-fld-wide">A policy change: it goes through review. <button type="button" class="c-info c-info-more" popovertarget="d-zone-about" aria-expanded="false">more</button><span class="c-pop" id="d-zone-about" popover>Moving a port to another zone changes which rules its packets meet: it goes into your policy candidate and through review, apply and confirm. The CLI has no verb for it: edit the <span class="c-inline-code">zone</span> line in {{ file }}, then <span class="c-inline-code">einheit-f reload firewall confirmed 5</span>.</span></p>
 {% endif %}
   </form>
 {% endif %}
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Address <span class="c-pill">{{ system_file }}</span></div>
+{% endif %}
+{% if allow.address %}
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg>Address <span class="c-word">{{ system_file }}</span></div>
 {% if sel.external %}
-  <p class="c-hint" id="detail-external">This port's addresses are the host's, not f's (<span class="c-inline-code">addressing: external</span>): whatever configured the host's network (netplan, cloud-init, NetworkManager) still does, and f writes no address, MTU or route for it. An address set here would be refused (SC081). To hand the port to f, give it <span class="c-inline-code">addressing: f</span> in {{ system_file }}; neither the CLI nor this page has a verb for that.</p>
+  <p class="c-hint" id="detail-external">This port's addresses are the host's, not f's. <button type="button" class="c-info c-info-more" popovertarget="d-external-about" aria-expanded="false">more</button><span class="c-pop" id="d-external-about" popover>This port's addresses are the host's, not f's (<span class="c-inline-code">addressing: external</span>): whatever configured the host's network (netplan, cloud-init, NetworkManager) still does, and f writes no address, MTU or route for it. An address set here would be refused (SC081). To hand the port to f, give it <span class="c-inline-code">addressing: f</span> in {{ system_file }}; neither the CLI nor this page has a verb for that.</span></p>
 {% else if not may_system %}
   <p class="c-hint">{{ sel.cfg_text }}</p>
 {% else %}
@@ -72,14 +75,16 @@
     <p class="c-hint c-fld-wide">IPv6: {{ sel.address6 }}. An IPv6 address typed above replaces it; the configuration has no verb that removes one.</p>
 {% endif %}
     <div class="c-form-actions c-fld-wide">
-      <button type="button" class="c-btn c-btn-solid" id="detail-address-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;address&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;}">Save to candidate</button>
+      <button type="button" class="c-btn c-btn-solid" id="detail-address-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;address&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
     </div>
     <div class="c-form-error c-fld-wide" data-error hidden></div>
-    <p class="c-hint c-fld-wide">It goes into your candidate of {{ system_file }} and is applied by f-confd with a confirm window. From the CLI, which applies it at once and without one: <span class="c-inline-code">einheit-f set address {{ sel.name }} 10.0.0.1/24</span></p>
+    <p class="c-hint c-fld-wide">Applied by f-confd, with a confirm window. <button type="button" class="c-info c-info-more" popovertarget="d-address-about" aria-expanded="false">more</button><span class="c-pop" id="d-address-about" popover>It goes into your candidate of {{ system_file }} and is applied by f-confd with a confirm window. From the CLI, which applies it at once and without one: <span class="c-inline-code">einheit-f set address {{ sel.name }} 10.0.0.1/24</span></span></p>
   </form>
 {% endif %}
 
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Services zone <span class="c-pill">{{ system_file }}</span></div>
+{% endif %}
+{% if allow.syszone %}
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Services zone <span class="c-word">{{ system_file }}</span></div>
 {% if not may_system %}
   <p class="c-hint">{% if sel.sys_zone != "" %}{{ sel.sys_zone }}{% else %}none{% endif %}</p>
 {% else %}
@@ -94,35 +99,38 @@
       </div>
     </div>
     <div class="c-form-actions c-fld-wide">
-      <button type="button" class="c-btn c-btn-solid" id="detail-syszone-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;zone&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;}">Save to candidate</button>
+      <button type="button" class="c-btn c-btn-solid" id="detail-syszone-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;zone&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>
 {% if sel.sys_zone != "" %}
-      <button type="button" class="c-btn" id="detail-syszone-none" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;zone&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;, &quot;zone&quot;: &quot;&quot;}" data-clear-zone>Take out</button>
+      <button type="button" class="c-btn" id="detail-syszone-none" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;zone&quot;, &quot;iface&quot;: &quot;{{ sel.name }}&quot;, &quot;zone&quot;: &quot;&quot;}" data-clear-zone><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Take out</button>
 {% endif %}
     </div>
 {% else %}
     <p class="c-hint c-fld-wide">The system configuration declares no zone yet: <span class="c-inline-code">einheit-f set zone lan</span> declares one.</p>
 {% endif %}
     <div class="c-form-error c-fld-wide" data-error hidden></div>
-    <p class="c-hint c-fld-wide">From the CLI: <span class="c-inline-code">einheit-f set interface zone {{ sel.name }} &lt;zone&gt;</span></p>
+    <p class="c-hint c-fld-wide"><button type="button" class="c-info c-info-more" popovertarget="d-syszone-about" aria-expanded="false">from the CLI</button><span class="c-pop" id="d-syszone-about" popover>From the CLI: <span class="c-inline-code">einheit-f set interface zone {{ sel.name }} &lt;zone&gt;</span></span></p>
   </form>
 {% endif %}
 
-{% if sel.vlan == 0 and may_system %}
-  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN sub-interface on {{ sel.name }} <span class="c-pill">{{ system_file }}</span></div>
+{% endif %}
+{% if sel.vlan == 0 and may_system and allow.vlan %}
+  <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN sub-interface on {{ sel.name }} <span class="c-word">{{ system_file }}</span></div>
   <form class="c-fields" id="detail-vlan" data-post-scope autocomplete="off">
     <label class="c-fld"><span>Name</span>
       <input name="name" spellcheck="false" placeholder="{{ sel.name }}v120" maxlength="15"></label>
     <label class="c-fld"><span>VLAN id (1 to 4094)</span>
       <input name="id" spellcheck="false" inputmode="numeric" placeholder="120"></label>
     <div class="c-form-actions c-fld-wide">
-      <button type="button" class="c-btn" id="detail-vlan-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: &quot;{{ sel.name }}&quot;}">Add to candidate</button>
+      <button type="button" class="c-btn" id="detail-vlan-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: &quot;{{ sel.name }}&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add to candidate</button>
     </div>
     <div class="c-form-error c-fld-wide" data-error hidden></div>
-    <p class="c-hint c-fld-wide">A sub-interface is where a VLAN gets its address and its services. The firewall still filters on {{ sel.name }}: match <span class="c-inline-code">pkt.vlan_id</span> in its zone's rules. From the CLI: <span class="c-inline-code">einheit-f set vlan &lt;name&gt; parent {{ sel.name }} id &lt;id&gt;</span>. Nothing, here or there, deletes one again: that is an edit of {{ system_file }}.</p>
+    <p class="c-hint c-fld-wide">A sub-interface is where a VLAN gets its address and its services. <button type="button" class="c-info c-info-more" popovertarget="d-vlan-about" aria-expanded="false">more</button><span class="c-pop" id="d-vlan-about" popover>A sub-interface is where a VLAN gets its address and its services. The firewall still filters on {{ sel.name }}: match <span class="c-inline-code">pkt.vlan_id</span> in its zone's rules. From the CLI: <span class="c-inline-code">einheit-f set vlan &lt;name&gt; parent {{ sel.name }} id &lt;id&gt;</span>. Nothing, here or there, deletes one again: that is an edit of {{ system_file }}.</span></p>
   </form>
 {% endif %}
 
+{% if allow.mtu_hint %}
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>Not changed from here</div>
-  <p class="c-hint" id="detail-not-here">MTU and the administrative state are not in the system configuration, so f-confd can neither apply them with a confirm window nor put them back: <span class="c-inline-code">einheit-f set mtu</span> and <span class="c-inline-code">einheit-f set link</span> change the live link at once and are gone after a reboot. A port switched off from a browser with nothing to switch it on again is not offered. The configuration has no description for an interface either.</p>
+  <p class="c-hint" id="detail-not-here">MTU and link state are not set here. <button type="button" class="c-info c-info-more" popovertarget="d-nothere-about" aria-expanded="false">more</button><span class="c-pop" id="d-nothere-about" popover>MTU and the administrative state are not in the system configuration, so f-confd can neither apply them with a confirm window nor put them back: <span class="c-inline-code">einheit-f set mtu</span> and <span class="c-inline-code">einheit-f set link</span> change the live link at once and are gone after a reboot. A port switched off from a browser with nothing to switch it on again is not offered. The configuration has no description for an interface either.</span></p>
+{% endif %}
 </div>
 {% endif %}

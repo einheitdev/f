@@ -1,7 +1,12 @@
 {# Policy, Editor: the candidate's FWL in CodeMirror, with the
    compiler's diagnostics in place, completion from fwl's own
    vocabulary, the tests and an outline. Saving writes the candidate.
-   The editor's behaviour is /brand/fwl-editor.js. #}
+   The editor's behaviour is /brand/fwl-editor.js.
+
+   Over the text a bar of what the editor can do (save, undo, redo,
+   find and replace, check now, back to what is saved), each a button
+   with its shortcut in its tip; under it where the cursor is, how
+   many problems the compiler has, and whether the text is saved. #}
 <div class="c-toolbar">
   <span class="c-title">Editor</span>
 {% set view = "editor" %}
@@ -14,24 +19,43 @@
     <section class="c-panel c-f13" aria-label="Source">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>
-        <div class="c-tabs c-file-tabs" id="file-tabs" role="tablist"></div>
-        <span class="c-panel-tools"><span id="editor-state">loaded</span> &#183; ctrl+s save &#183; ctrl+f search &#183; ctrl+space complete</span>
+        <div class="c-tabs c-file-tabs" id="file-tabs" role="tablist" aria-label="Files of the policy"></div>
+      </div>
+      <div class="c-edbar" id="editor-bar" role="toolbar" aria-label="Editor">
+{% if may_change %}
+        <button type="button" class="c-btn" id="ed-save" data-tip="Save into your candidate" data-keys="Ctrl+S" data-dirty="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save</button>
+        <span class="c-edbar-sep" aria-hidden="true"></span>
+        <button type="button" class="c-ibtn" id="ed-undo" data-tip aria-label="Undo" data-keys="Ctrl+Z"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg></button>
+        <button type="button" class="c-ibtn" id="ed-redo" data-tip aria-label="Redo" data-keys="Ctrl+Y"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#redo"/></svg></button>
+{% endif %}
+        <button type="button" class="c-ibtn" id="ed-find" data-tip aria-label="Find and replace" data-keys="Ctrl+F"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg></button>
+        <button type="button" class="c-ibtn" id="ed-check" data-tip aria-label="Check now: compile the text and show its problems"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg></button>
+{% if may_change %}
+        <button type="button" class="c-ibtn" id="ed-revert" data-tip aria-label="Revert to saved" disabled><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg></button>
+{% endif %}
+        <button type="button" class="c-info" popovertarget="editor-keys" aria-label="Keys of the editor" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="editor-keys" popover>Ctrl+S saves into your candidate, Ctrl+F finds and replaces, Ctrl+Space completes from FWL's own words and the policy's names, Ctrl+Z and Ctrl+Y undo and redo. The text is checked as it is typed.</div>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-editor" id="fwl-editor" data-may-change="{{ may_change }}" data-file="{{ file }}" data-line="{{ line }}" data-tests="{{ tests_json }}"></div>
         <textarea id="fwl-source" hidden>{{ text }}</textarea>
       </div>
+      <div class="c-panel-foot c-edfoot" id="editor-foot">
+        <span id="editor-cursor">Ln 1, Col 1</span>
+        <a href="#diagnostics" id="editor-problems" data-state="">not checked yet</a>
+        <span class="c-word c-edfoot-state" id="editor-state" data-state="">loaded</span>
+      </div>
     </section>
     <div class="c-col c-f5">
       <section class="c-panel" aria-label="Problems">
-        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>fwl check</span><span class="c-panel-tools" id="check-state">not checked yet</span></div>
+        <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>Problems</span><span class="c-panel-tools" id="check-state">not checked yet</span></div>
         <div class="c-panel-body"><ul class="c-list" id="diagnostics"></ul></div>
       </section>
       <section class="c-panel" aria-label="Tests">
         <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span>Tests</span><span class="c-panel-tools" id="test-state">{{ test_count }} file{% if test_count != 1 %}s{% endif %}</span></div>
         <div class="c-panel-body">
           <ul class="c-list" id="test-list"></ul>
-          <div class="c-form-actions" style="padding: 8px 12px">
+          <div class="c-form-actions c-pad">
             <button type="button" class="c-btn" id="run-tests"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Run tests</button>
 {% if may_change %}
             <button type="button" class="c-btn" id="new-test"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New test</button>

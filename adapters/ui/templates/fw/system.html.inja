@@ -1,5 +1,5 @@
 {# System: what is running, and what this dashboard remembers. #}
-<div class="c-toolbar"><span class="c-title">System</span><span class="c-note">{{ host }}</span></div>
+<div class="c-toolbar"><span class="c-title">System</span><span class="c-note">{{ host }}</span>{% if exists("features") %}<span class="c-note" id="features-profile" title="{{ features.summary }}">profile {{ features.profile }}</span>{% endif %}</div>
 <div class="c-content">
   <div class="c-row">
     <section class="c-panel c-f5" aria-label="fd">

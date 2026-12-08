@@ -36,6 +36,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/policy_change.h"
+#include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
 
@@ -66,6 +67,9 @@ struct SystemDeps {
   std::function<std::string(const std::string& iface)> mac_of;
   /// A line for the service's log.
   std::function<void(const std::string& line)> log;
+  /// This box's feature switches, read when asked. Unset: every
+  /// feature is on, and the check is the document's own.
+  std::function<::f::sysconfig::FeatureSet()> features;
 };
 
 /// Where the pipeline reads and writes.
@@ -112,7 +116,13 @@ auto EditSystem(std::string_view document, const nlohmann::json& op,
 /// The validator's verdict on a system configuration:
 /// `{ok, parses, diagnostics: [{code, severity, message, hint, line}],
 /// errors, warnings}`.
-auto CheckSystem(std::string_view document) -> nlohmann::json;
+///
+/// With `features` it is the check f-confd makes on this box
+/// (`ValidateOnBox`): what the document configures that a feature
+/// switch has turned off is an error here as it is there.
+auto CheckSystem(std::string_view document,
+                 const ::f::sysconfig::FeatureSet* features = nullptr)
+    -> nlohmann::json;
 
 /// The system configuration's candidates, and the one change that can
 /// be waiting for its confirmation.

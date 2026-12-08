@@ -2,13 +2,20 @@
    caller's candidate, in policy order; the form writes FWL through
    the same code einheit-f's `set rule` uses (policy_builder.h) into
    the candidate, never into the policy file. Applying is the
-   pipeline's: Review change. #}
+   pipeline's: Review change.
+
+   One column: the list is the page. The zone is chosen in the header
+   (the picker says each zone's ports, rules and drop rate), and the
+   form is a sheet over the list, so a rule is always read in full:
+   its parts in columns, a statement the form does not hold as FWL
+   across them, wrapped, and its note on a line of its own. Below
+   640 px a rule is a card (console.css, `.c-rules`). #}
 <div class="c-toolbar">
   <span class="c-title">Rules</span>
 {% if length(zones) > 0 %}
   <div class="c-picker" id="zone-picker" data-picker data-picker-key="rules-zone" data-label="Zone whose rules to show" data-placeholder="choose a zone" data-search-placeholder="zone, or a port in it" data-go="/policy/rules?zone={value}" data-options="{{ zones_json }}">
     <input type="hidden" name="zone" value="{{ zone }}">
-    <button type="button" class="c-picker-btn" title="Choose a zone: type its name or one of its ports (z)"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
+    <button type="button" class="c-picker-btn" data-tip="Choose a zone: type its name or one of its ports (z)"><span class="c-picker-label">zone</span><span class="c-picker-value"></span></button>
   </div>
 {% endif %}
 {% set view = "rules" %}
@@ -17,57 +24,45 @@
 <div class="c-content">
 {% include "fw/policy_readonly" %}
 {% if length(zones) == 0 %}
-  <div class="c-panel"><div class="c-empty"><strong>No zone to build rules in</strong><p>The policy has no <code>@xdp(&lt;zone&gt;)</code> block. Write one in the editor.</p></div></div>
+  <div class="c-panel"><div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No zone to build rules in</strong><p>The policy has no <code>@xdp(&lt;zone&gt;)</code> block. Write one in the editor.</p></div></div>
 {% endif %}
 {% for z in zones %}
 {% if z.selected %}
   <div class="c-row c-row-fill">
-    <section class="c-panel c-side" aria-label="Zones">
+    <section class="c-panel" aria-label="Rules of zone {{ z.zone }}">
       <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Zones</span>
-        <span class="c-panel-tools" id="zones-count"></span>
-      </div>
-      <div class="c-panel-body c-stack">
-        <div class="c-listbar"><input class="c-input" type="text" id="zones-filter" spellcheck="false" autocomplete="off" aria-label="Filter the zones" placeholder="zone or port"></div>
-        <div class="c-scroll">
-          <ul class="c-sidelist" id="zones-list" data-rows data-rows-filter="#zones-filter" data-rows-count="#zones-count">
-{% for o in zones %}
-            <li data-item data-search="{{ o.ports_all }}"><a href="/policy/rules?zone={{ o.zone }}" data-zone="{{ o.zone }}" title="{{ o.zone }}: {{ o.ports_all }}"{% if o.selected %} aria-current="page"{% endif %}><span class="c-side-name">{{ o.zone }} <span class="c-sub">{{ o.ports }}</span></span>{% if o.counts %}<span class="c-side-n"{% if o.dropping %} data-state="bad"{% endif %} title="Dropped per second, as the zone's own program counts it (stats = on)">&#8722;{{ o.dropped }}/s</span>{% endif %}<span class="c-side-n" title="Statements in the zone's block">{{ o.count }}</span></a></li>
-{% endfor %}
-          </ul>
-        </div>
-      </div>
-    </section>
-    <section class="c-panel c-f13" aria-label="Rules of zone {{ z.zone }}">
-      <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Zone {{ z.zone }}</span>
-        <span class="c-panel-tools">in policy order: the first rule that decides, decides &#183; drag the grip or alt+&#8593;&#8595; to reorder</span>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg><span>Zone {{ z.zone }}</span>
+        <span class="c-zone-facts" id="zone-facts" title="{{ z.ports_all }}">{% if z.ports != "" %}<span>{{ z.ports }}</span>{% endif %}<span>{{ z.count }} rule{% if z.count != 1 %}s{% endif %}</span>{% if z.counts %}<span{% if z.dropping %} class="c-bad"{% endif %} title="Dropped per second, as the zone's own program counts it (stats = on)">{{ z.dropped }}</span>{% endif %}</span>
+        <button type="button" class="c-info" popovertarget="rules-about" aria-label="About the order of rules" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="rules-about" popover>Rules are in policy order: the first rule that decides, decides.{% if may_change %} To reorder, drag a rule's grip, or select a rule and press Alt+Up or Alt+Down. From the keyboard: focus the grip, Space picks the rule up, the arrows move it, Space drops it, Esc cancels.{% endif %}</span>
       </div>
       <div class="c-panel-body c-stack">
         <div class="c-scroll" id="rules-table" data-keys data-select="{{ select }}">
-          <table class="c-table" style="min-width: 780px">
-            <colgroup>{% if may_change %}<col style="width: 26px">{% endif %}<col style="width: 34px"><col style="width: 86px"><col style="width: 54px"><col><col><col style="width: 86px"><col style="width: 104px"><col><col style="width: 58px"><col style="width: 44px"></colgroup>
-            <thead><tr>{% if may_change %}<th><span class="c-visually-hidden">Move</span></th>{% endif %}<th class="c-right">#</th><th>Action</th><th>Proto</th><th>Source</th><th>Destination</th><th>Dest port</th><th>Limit</th><th>Note</th><th class="c-right" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th class="c-right">Line</th></tr></thead>
-            <tbody>
+          <div class="c-form-error c-rules-error" id="rules-error" role="alert" hidden></div>
+          <table class="c-rules" role="table" aria-label="Rules of zone {{ z.zone }}, in policy order" data-reorder="{{ may_change }}">
+            <thead role="rowgroup"><tr role="row"><th role="columnheader" class="c-rule-grip"><span class="c-visually-hidden">Move</span></th><th role="columnheader" class="c-rule-n">#</th><th role="columnheader" class="c-rule-act">Action</th><th role="columnheader" class="c-rule-proto">Proto</th><th role="columnheader" class="c-rule-src">Source</th><th role="columnheader" class="c-rule-dst">Destination</th><th role="columnheader" class="c-rule-port">Dest port</th><th role="columnheader" class="c-rule-limit">Limit</th><th role="columnheader" class="c-rule-hits" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th role="columnheader" class="c-rule-line">Line</th><th role="columnheader" class="c-rule-tools"><span class="c-visually-hidden">Open</span></th></tr></thead>
+            <tbody role="rowgroup">
 {% for r in z.rows %}
-              <tr data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
-{% if may_change %}
-                <td>{% if r.is_default %}<span class="c-grip" aria-disabled="true" title="The zone's default stays last: nothing after it would ever be reached, so it does not move and nothing moves below it"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></span>{% else %}<button type="button" class="c-grip" data-grip aria-pressed="false" aria-label="Move rule {{ r.index }}: {{ r.text }}" title="Drag to reorder. Or focus, Space to pick up, arrows to move, Space to drop, Esc to cancel"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></button>{% endif %}</td>
-{% endif %}
-                <td class="c-right c-dim">{{ r.index }}</td>
-                <td><span class="c-pill" data-state="{% if r.action == "allow" %}good{% else if r.action == "drop" or r.is_default %}bad{% else %}info{% endif %}">{{ r.action }}</span></td>
+              <tr role="row" class="c-rule" tabindex="-1" data-act="{{ r.action }}" data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
+                <td role="cell" class="c-rule-grip">{% if may_change %}{% if r.is_default %}<span class="c-grip" aria-disabled="true" title="The zone's default stays last: nothing after it would ever be reached, so it does not move and nothing moves below it"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></span>{% else %}<button type="button" class="c-grip" data-grip data-own-click aria-pressed="false" aria-label="Move rule {{ r.index }}: {{ r.text }}" data-tip="Drag to reorder. Or focus, Space to pick up, arrows to move, Space to drop, Esc to cancel"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></button>{% endif %}{% endif %}</td>
+                <td role="cell" class="c-rule-n">{{ r.index }}</td>
+                <td role="cell" class="c-rule-act"><span class="c-act">{{ r.action }}</span></td>
 {% if r.editable %}
-                <td>{{ r.c_proto }}</td><td title="{{ r.c_src }}">{{ r.c_src }}</td><td title="{{ r.c_dst }}">{{ r.c_dst }}</td><td title="{{ r.c_port }}">{{ r.c_port }}</td><td>{{ r.c_limit }}</td>
+                <td role="cell" class="c-rule-proto">{{ r.c_proto }}</td><td role="cell" class="c-rule-src">{{ r.c_src }}</td><td role="cell" class="c-rule-dst">{{ r.c_dst }}</td><td role="cell" class="c-rule-port">{{ r.c_port }}</td><td role="cell" class="c-rule-limit">{{ r.c_limit }}</td>
+                <td class="c-rule-sum" aria-hidden="true">{{ r.summary }}</td>
 {% else %}
-                <td colspan="5" title="{{ r.text }}"><code data-fwl>{{ r.text }}</code></td>
+                <td role="cell" class="c-rule-raw"><code data-fwl>{{ r.text }}</code></td>
 {% endif %}
-                <td class="c-muted" title="{{ r.comment }}">{% if r.counter != "" %}{{ r.counter }}{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
-                <td class="c-right">{{ r.hits }}</td>
-                <td class="c-right c-dim">{{ r.line }}</td>
+                <td role="cell" class="c-rule-hits">{{ r.hits }}</td>
+                <td role="cell" class="c-rule-line">{{ r.line }}</td>
+                <td role="cell" class="c-rule-note">{% if r.counter != "" %}<span class="c-rule-counter">{{ r.counter }}</span>{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
+                <td role="cell" class="c-rule-tools">{% if may_change %}{% if not r.is_default %}<button type="button" class="c-ibtn" data-tip data-own-click data-move="up" aria-label="Move rule {{ r.index }} up" data-keys="Alt+Up"{% if not r.can_up %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg></button><button type="button" class="c-ibtn" data-tip data-own-click data-move="down" aria-label="Move rule {{ r.index }} down" data-keys="Alt+Down"{% if not r.can_down %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg></button>{% endif %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Edit, move or remove rule {{ r.index }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Read rule {{ r.index }} as FWL"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></button>{% endif %}</td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
+{% if may_change %}
+          <div class="c-rules-add"><button type="button" class="c-btn" data-rule-add><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button></div>
+{% endif %}
           <div class="c-visually-hidden" id="rules-live" aria-live="assertive"></div>
 {% if z.move_note != "" %}
           <div class="c-panel-foot c-panel-foot-wrap" id="move-note" data-state="{{ z.move_state }}"><span{% if z.move_state == "bad" %} class="c-bad"{% endif %}>{{ z.move_note }}</span>{% if z.move_state == "bad" %}<a href="/policy/review">See the tests</a>{% endif %}</div>
@@ -75,11 +70,11 @@
           <div class="c-panel-foot c-panel-foot-wrap" id="zone-observing" data-post-scope>
             <span>Drop events: <b data-observing="drop_events">{% if z.drop_events %}recorded{% else %}off{% endif %}</b></span>
 {% if may_change and z.observable and not z.drop_events %}
-            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "drop_events"}' title="Writes drop_events into zone {{ z.zone }}'s declaration in your candidate">Turn on drop events for this zone</button>
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "drop_events"}' data-tip="Writes drop_events into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Turn on drop events for this zone</button>
 {% endif %}
             <span>Allowed and dropped: <b data-observing="stats">{% if z.stats %}counted{% else %}not counting{% endif %}</b></span>
 {% if may_change and z.observable and not z.stats %}
-            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "stats"}' title="Writes stats = on into zone {{ z.zone }}'s declaration in your candidate">Count them for this zone</button>
+            <button type="button" class="c-btn c-btn-sm" data-post="/policy/rules/edit" data-body='{"op": "observe", "zone": "{{ z.zone }}", "what": "stats"}' data-tip="Writes stats = on into zone {{ z.zone }}'s declaration in your candidate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Count them for this zone</button>
 {% endif %}
 {% if not z.observable %}
             <span class="c-muted">the zone's declaration is the editor's</span>
@@ -87,18 +82,22 @@
             <span class="c-error" data-error hidden></span>
           </div>
 {% if length(other_blocks) > 0 %}
-          <div class="c-panel-foot c-foot-sticky">Not edited here:{% for b in other_blocks %} <a href="/policy/editor?line={{ b.line }}">{{ b.header }}</a>{% endfor %} (open in the editor)</div>
+          <div class="c-panel-foot c-panel-foot-wrap c-foot-sticky">Not edited here:{% for b in other_blocks %} <a href="/policy/editor?line={{ b.line }}">{{ b.header }}</a>{% endfor %} (open in the editor)</div>
 {% endif %}
         </div>
       </div>
     </section>
-    <section class="c-panel c-f7" aria-label="Rule" data-post-scope>
+  </div>
+  <dialog class="c-sheet" id="rule-sheet" aria-labelledby="rule-title" data-post-scope>
 {% if may_change %}
-      <div class="c-panel-head">
-        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg><span id="rule-title">Add a rule to {{ z.zone }}</span>
-      </div>
-      <div class="c-panel-body">
-        <form class="c-form" id="rule-form" data-zone="{{ z.zone }}" data-prefill="{{ prefill }}" data-has-prefill="{{ has_prefill }}" autocomplete="off">
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="rule-title">Add a rule to {{ z.zone }}</h2>
+      <button type="button" class="c-info" popovertarget="rule-about" aria-label="About editing rules" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="rule-about" popover>Edits go into your candidate. Nothing changes on the box until the candidate is reviewed, applied and confirmed. The same from the CLI: <span class="c-inline-code">einheit-f set rule {{ z.zone }} allow tcp 443</span></span>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <form class="c-sheet-form" id="rule-form" data-zone="{{ z.zone }}" data-prefill="{{ prefill }}" data-has-prefill="{{ has_prefill }}" autocomplete="off">
+      <div class="c-sheet-body">
+        <div class="c-form">
           <input type="hidden" name="zone" value="{{ z.zone }}">
           <input type="hidden" name="index" value="">
           <div class="c-fields" id="rule-fields">
@@ -129,37 +128,42 @@
             <label class="c-fld c-fld-wide"><span>Comment</span>
               <input name="comment" placeholder="why this rule exists"></label>
           </div>
-          <div id="rule-foreign" hidden>
-            <p class="c-hint">This statement is FWL the builder's form does not hold. It can be moved or removed here, and changed in the editor.</p>
+          <div class="c-col" id="rule-foreign" hidden>
+            <p class="c-hint">FWL the form does not hold: move or remove it here, change it in the editor.</p>
             <pre class="c-pre"><code id="rule-foreign-code" data-fwl></code></pre>
             <p><a class="c-btn" id="rule-foreign-link" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a></p>
           </div>
-          <div class="c-form-label" data-when="add"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
-          <div class="c-form-label" data-when="edit" hidden><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
-          <pre class="c-pre" id="rule-preview" aria-live="polite"></pre>
-          <p class="c-hint" id="rule-preview-note" data-state="bad" hidden></p>
-          <div class="c-form-error" data-error hidden></div>
-          <div class="c-form-actions">
-            <button type="submit" class="c-btn c-btn-solid" data-when="add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button>
-            <button type="submit" class="c-btn c-btn-solid" data-when="edit" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save rule</button>
-            <button type="button" class="c-btn" data-op="up" data-when="row" hidden title="Alt+Up">Move up</button>
-            <button type="button" class="c-btn" data-op="down" data-when="row" hidden title="Alt+Down">Move down</button>
-            <button type="button" class="c-btn c-btn-danger" data-op="remove" data-when="row" hidden>Remove</button>
-            <button type="button" class="c-btn" data-op="new" data-when="any-row" hidden>New rule</button>
+          <div class="c-col c-col-tight">
+            <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>The FWL this rule writes</div>
+            <pre class="c-pre" id="rule-preview" aria-live="polite"></pre>
+            <p class="c-hint" id="rule-preview-note" data-state="bad" hidden></p>
           </div>
-          <p class="c-hint">Edits go into your candidate. Nothing changes on the box until the candidate is reviewed, applied and confirmed. The same from the CLI: <span class="c-inline-code">einheit-f set rule {{ z.zone }} allow tcp 443</span></p>
-        </form>
+          <div class="c-form-error" data-error hidden></div>
+        </div>
       </div>
+      <div class="c-sheet-foot">
+        <button type="submit" class="c-btn c-btn-solid" data-when="add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button>
+        <button type="submit" class="c-btn c-btn-solid" data-when="edit" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save rule</button>
+        <button type="button" class="c-btn" data-op="up" data-when="row" hidden data-tip="Alt+Up"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg>Move up</button>
+        <button type="button" class="c-btn" data-op="down" data-when="row" hidden data-tip="Alt+Down"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg>Move down</button>
+        <button type="button" class="c-btn c-btn-danger" data-op="remove" data-when="row" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove</button>
+        <button type="button" class="c-btn" data-op="new" data-when="any-row" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New rule</button>
+        <button type="button" class="c-btn" data-sheet-close><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Cancel</button>
+      </div>
+    </form>
 {% else %}
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Rule</span></div>
-      <div class="c-panel-body c-pad" id="rule-readonly">
-        <p class="c-hint">Select a rule to read it as FWL.</p>
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="rule-title">Rule</h2>
+      <button type="button" class="c-sheet-close" data-sheet-close data-sheet-focus aria-label="Close"><svg class="c-ic c-ic-15" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <div class="c-sheet-body">
+      <div class="c-form" id="rule-readonly">
         <pre class="c-pre"><code id="rule-readonly-code" data-fwl></code></pre>
         <p class="c-hint" id="rule-readonly-note"></p>
       </div>
+    </div>
 {% endif %}
-    </section>
-  </div>
+  </dialog>
 {% endif %}
 {% endfor %}
 </div>
