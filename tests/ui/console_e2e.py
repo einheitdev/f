@@ -3805,10 +3805,21 @@ def scale_checks(b, c, url, shots, change=False):
            _iface_row(b, "eth9")["Filtered in"] == "storage",
            "two ports selected by a range are filtered in another zone, "
            "applied and confirmed")
-    _open_iface(b, url, "eth10")
-    said = b.js("Array.from(document.querySelectorAll('.c-detail .c-kv'))"
-                ".map(e => e.textContent.trim()).filter(t => "
-                "t.startsWith('firewall')).join(' | ')")
+    # The dock has a firewall line only when fd answered the page's
+    # question about its zones. Straight after a change of a thirty
+    # zone policy fd is still loading and the console does not ask it
+    # again for a few seconds, so a dock drawn then has no such line:
+    # that is fd being busy, not a port without its program. Asked
+    # again until fd has said.
+    said = ""
+    for _ in range(12):
+      _open_iface(b, url, "eth10")
+      said = b.js("Array.from(document.querySelectorAll('.c-detail "
+                  ".c-kv')).map(e => e.textContent.trim()).filter(t => "
+                  "t.startsWith('firewall')).join(' | ')")
+      if said:
+        break
+      b.pump(2.0)
     c.that("native" in said,
            f"and fd has its program on them ({said!r})")
     _bulk_move(b, c, url, "eth10-eth11", "storage")
