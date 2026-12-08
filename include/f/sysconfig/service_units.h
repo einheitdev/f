@@ -39,7 +39,10 @@
 #define INCLUDE_F_SYSCONFIG_SERVICE_UNITS_H_
 
 #include <functional>
+#include <chrono>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -191,6 +194,15 @@ struct UnitOutcome {
   ServiceState after = ServiceState::kUnknown;
   /// systemd's own words when something is wrong.
   std::string detail;
+  /// False when the change being applied does not touch this unit
+  /// (f/sysconfig/service_module.h). Nothing was run on it, and its
+  /// state is reported but does not decide whether the change is good:
+  /// a service that was already failing never blocks a change that is
+  /// not about it.
+  bool in_change = true;
+  /// True for a distribution unit f only adds a fragment to (rsyslog).
+  /// f never stops it, so a running one nobody asked f for is fine.
+  bool shared = false;
 
   /// True when systemd and the model agree now.
   auto Ok() const -> bool;
@@ -236,6 +248,16 @@ struct ReconcileOptions {
   /// was already running") instead of the change the operator asked
   /// for. `ObserveServiceStates` takes the snapshot.
   std::map<std::string, ServiceState> before;
+  /// The units the change touches. Only these are started, restarted,
+  /// enabled or stopped, and only their state decides `Ok()`; every
+  /// other unit is observed and reported, never acted on. Unset: every
+  /// unit is in the change (a caller that cannot tell what changed).
+  std::optional<std::set<std::string>> touched;
+  /// How long a unit that was just started or restarted is given
+  /// before it is read back a second time. A Type=simple daemon is
+  /// `active` the moment it is forked; one that cannot bind its port
+  /// dies a moment later. Zero: read once (tests).
+  std::chrono::milliseconds settle{0};
 };
 
 /// The state of every unit the model implies, right now.
@@ -256,6 +278,18 @@ auto ObserveServiceStates(const SystemConfig& cfg,
 auto ReconcileServices(const SystemConfig& cfg,
                        const ReconcileOptions& opts)
     -> ReconcileReport;
+
+/// The same for a distribution unit f only adds a fragment to
+/// (rsyslog, sshd): restarted when its fragment changed and the
+/// document wants the service, and then judged by whether it runs;
+/// told to re-read its configuration and never stopped when the
+/// document no longer asks anything of it. Untouched (`changed`
+/// false): observed and reported, nothing run.
+/// @param name Display name, e.g. "log forwarding (rsyslog)".
+auto ReconcileSharedUnit(const std::string& unit,
+                         const std::string& name, bool wanted,
+                         bool changed, const ReconcileOptions& opts)
+    -> UnitOutcome;
 
 /// Stop and disable every service unit that may not run on this box
 /// (`GateUnit`), and say so.

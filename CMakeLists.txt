@@ -221,6 +221,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/networkd.cc
   src/sysconfig/observe.cc
   src/sysconfig/parse.cc
+  src/sysconfig/service_module.cc
   src/sysconfig/service_status.cc
   src/sysconfig/service_units.cc
   src/sysconfig/sysctl.cc

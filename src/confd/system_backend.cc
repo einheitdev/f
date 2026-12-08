@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <algorithm>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -21,6 +23,7 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/service_module.h"
 #include "f/sysconfig/service_units.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/validate.h"
@@ -109,27 +112,52 @@ auto FormatDiagnostics(const std::vector<sc::Diagnostic>& diags)
 
 }  // namespace
 
-auto DefaultActivator(std::string systemctl) -> Activator {
-  return [systemctl = std::move(systemctl)](const Activation& act)
+auto DefaultActivator(std::string systemctl,
+                      std::chrono::milliseconds settle) -> Activator {
+  return [systemctl = std::move(systemctl),
+          settle](const Activation& act)
              -> std::expected<std::string, std::string> {
     std::string report;
+    // Every step that went wrong. Outside a revert the first one ends
+    // the activation, and `Apply` puts the prior document back; in a
+    // revert every step is still taken, because there is nowhere
+    // further back to go.
+    std::vector<std::string> failed;
+    auto say = [&report](const std::string& line) {
+      if (line.empty()) return;
+      if (!report.empty()) report += "; ";
+      report += line;
+    };
+    auto fail = [&](std::string why) -> bool {
+      failed.push_back(std::move(why));
+      return !act.best_effort;
+    };
+    auto failure = [&]() -> std::string {
+      std::string out;
+      for (const auto& f : failed) out += (out.empty() ? "" : "; ") + f;
+      return out;
+    };
+
     if (!act.networkd_changed.empty()) {
       auto [rc, out] = RunCommand({"networkctl", "reload"});
       if (rc != 0) {
-        return std::unexpected(std::format(
-            "networkctl reload failed ({}): {}", rc, out));
-      }
-      report += "systemd-networkd reloaded";
-      // A .link rename cannot be applied to an interface that is
-      // already up and carrying the session; say so rather than
-      // renaming the port out from under the operator.
-      bool link_changed = false;
-      for (const auto& p : act.networkd_changed) {
-        if (EndsWith(p, ".link")) link_changed = true;
-      }
-      if (link_changed) {
-        report +=
-            " (interface name pinning takes effect on next boot)";
+        if (fail(std::format("networkctl reload failed ({}): {}", rc,
+                             out))) {
+          return std::unexpected(failure());
+        }
+      } else {
+        std::string line = "systemd-networkd reloaded";
+        // A .link rename cannot be applied to an interface that is
+        // already up and carrying the session; say so rather than
+        // renaming the port out from under the operator.
+        for (const auto& path : act.networkd_changed) {
+          if (EndsWith(path, ".link")) {
+            line += " (interface name pinning takes effect on next "
+                    "boot)";
+            break;
+          }
+        }
+        say(line);
       }
     }
 
@@ -145,14 +173,25 @@ auto DefaultActivator(std::string systemctl) -> Activator {
     // stand here and it exits 0 for a unit it did not touch, which is
     // the whole class of defect: an exit code is a fact about a
     // command, never about a service.
+    //
+    // ONLY THE UNITS THIS CHANGE TOUCHES are acted on and judged
+    // (docs/architecture.md, "System services are islands"). Until
+    // 2026-12 every unit the model implied was, so a dnsmasq that was
+    // already failing refused an interface address or a route as
+    // "configuration written but NOT live": one broken service held
+    // every unrelated change of the box hostage, which is the pfSense
+    // failure this design exists to rule out.
     if (act.model == nullptr) {
-      if (!report.empty()) report += "; ";
-      report +=
-          "the service units were NOT reconciled: this activator was "
-          "given no model to derive them from";
+      say("the service units were NOT reconciled: this activator was "
+          "given no model to derive them from");
     } else {
       sc::ReconcileOptions ropts;
       ropts.ops = sc::RealSystemdOps(systemctl);
+      ropts.settle = settle;
+      if (act.touched) {
+        ropts.touched =
+            std::set<std::string>(act.touched->begin(), act.touched->end());
+      }
       if (act.dnsmasq_changed) {
         ropts.config_changed.push_back("f-dnsmasq.service");
       }
@@ -164,76 +203,64 @@ auto DefaultActivator(std::string systemctl) -> Activator {
         ropts.config_changed.push_back("f-chrony.service");
       }
       auto services = sc::ReconcileServices(*act.model, ropts);
-      auto said = services.Format();
+      // Log forwarding, through the same judgement. rsyslog is the
+      // distribution's unit: f restarts it onto a changed fragment and
+      // never stops it.
+      services.units.push_back(sc::ReconcileSharedUnit(
+          "rsyslog.service", "log forwarding (rsyslog)",
+          act.rsyslog_wanted,
+          act.touched ? std::ranges::find(*act.touched,
+                                          "rsyslog.service") !=
+                                act.touched->end()
+                      : act.rsyslog_changed,
+          ropts));
+      // A configuration whose service will not run is not an apply
+      // that succeeded with a footnote. `Apply` takes the change back
+      // and says which service refused it.
       if (!services.Ok()) {
-        // A configuration whose service will not run is not an apply
-        // that succeeded with a footnote. `Apply` turns this into
-        // "configuration written but NOT live", which is exactly what
-        // has happened.
-        return std::unexpected(services.FailureDetail());
+        if (fail(services.FailureDetail())) {
+          return std::unexpected(failure());
+        }
       }
-      if (!said.empty()) {
-        if (!report.empty()) report += "; ";
-        report += said;
-      }
+      say(services.Format());
     }
     if (!act.hostname.empty()) {
       auto [rc, out] = RunCommand(
           {"hostnamectl", "set-hostname", act.hostname});
       if (rc != 0) {
-        return std::unexpected(std::format(
-            "setting the hostname to '{}' failed ({}): {}",
-            act.hostname, rc, out));
+        if (fail(std::format("setting the hostname to '{}' failed ({}): "
+                             "{}",
+                             act.hostname, rc, out))) {
+          return std::unexpected(failure());
+        }
+      } else {
+        // Sessions already open keep the old name in their prompt, and
+        // an operator who does not know that reads it as the rename
+        // having failed.
+        say(std::format(
+            "hostname is now '{}' (open sessions keep the old one until "
+            "they reconnect)",
+            act.hostname));
       }
-      if (!report.empty()) report += "; ";
-      // Sessions already open keep the old name in their prompt, and
-      // an operator who does not know that reads it as the rename
-      // having failed.
-      report += std::format(
-          "hostname is now '{}' (open sessions keep the old one until "
-          "they reconnect)", act.hostname);
     }
     if (!act.timezone.empty()) {
       auto [rc, out] = RunCommand(
           {"timedatectl", "set-timezone", act.timezone});
       if (rc != 0) {
-        return std::unexpected(std::format(
-            "setting the timezone to '{}' failed ({}): {}",
-            act.timezone, rc, out));
-      }
-      if (!report.empty()) report += "; ";
-      report += std::format(
-          "timezone is now '{}' (timestamps already written keep the "
-          "offset they were written with)", act.timezone);
-    }
-    if (act.rsyslog_changed) {
-      // Same trap as chrony: `try-restart` exits 0 on a unit that is
-      // not running, so a zero here says the command was issued and
-      // nothing about whether anything is forwarding. The state is
-      // read back and reported, because "logs are going off the box"
-      // is a claim, and this is the only place it can be checked.
-      auto [rc, out] =
-          RunCommand({"systemctl", "try-restart", "rsyslog.service"});
-      if (rc != 0) {
-        return std::unexpected(std::format(
-            "restarting rsyslog.service failed ({}): {}", rc, out));
-      }
-      auto [srv_rc, srv_out] =
-          RunCommand({"systemctl", "is-active", "rsyslog.service"});
-      std::string state = srv_out;
-      while (!state.empty() &&
-             (state.back() == '\n' || state.back() == '\r')) {
-        state.pop_back();
-      }
-      if (!report.empty()) report += "; ";
-      if (state == "active") {
-        report += "rsyslog restarted (forwarding live)";
+        if (fail(std::format("setting the timezone to '{}' failed ({}): "
+                             "{}",
+                             act.timezone, rc, out))) {
+          return std::unexpected(failure());
+        }
       } else {
-        report += "log forwarding is configured but rsyslog is " +
-                  state + " — NOTHING is leaving this box";
+        say(std::format(
+            "timezone is now '{}' (timestamps already written keep the "
+            "offset they were written with)",
+            act.timezone));
       }
     }
 
+    if (!failed.empty()) return std::unexpected(failure());
     if (report.empty()) {
       report = "nothing needed reloading and every service unit was "
                "already in the state the model asks for";
@@ -252,7 +279,7 @@ auto NullActivator() -> Activator {
 SystemBackend::SystemBackend(SystemBackendOptions opts)
     : opts_(std::move(opts)) {
   if (!opts_.activate) {
-    opts_.activate = DefaultActivator(opts_.systemctl_path);
+    opts_.activate = DefaultActivator(opts_.systemctl_path, opts_.settle);
   }
 
   // The baseline is the configuration the box was running when confd
@@ -414,15 +441,110 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
         Fail(cc::ApplyError::ValidationFailed, std::move(message)));
   }
 
-  // Derived artifacts first: if one of them refuses, the running
-  // configuration file is still the old one.
+  // The document running now: what this change is measured against,
+  // and where the box goes back to if the change fails part-way.
+  std::optional<sc::SystemConfig> prior;
+  std::string prior_text;
+  if (auto live = ReadWholeFile(opts_.config_path); live) {
+    prior_text = *live;
+    if (auto p = sc::ParseSystemConfigString(*live); p) {
+      prior = std::move(*p);
+    }
+  }
+
+  auto done =
+      Install(*parsed, text, prior ? &*prior : nullptr, force, false);
+  if (done) return ++generation_;
+
+  const auto& failure = done.error();
+  if (!failure.wrote) {
+    return std::unexpected(Fail(failure.code, failure.message));
+  }
+  // It failed after something had changed. What the operator submitted
+  // together is applied together or not at all, so the prior document
+  // is put back the same way this one was put in.
+  if (!prior) {
+    return std::unexpected(Fail(
+        cc::ApplyError::PartialApply,
+        std::format("configuration written but NOT live: {}; there was "
+                    "no running configuration to go back to",
+                    failure.message)));
+  }
+  auto back = Install(*prior, prior_text, &*parsed, true, true);
+  if (!back) {
+    return std::unexpected(Fail(
+        cc::ApplyError::PartialApply,
+        std::format("configuration written but NOT live: {}; and putting "
+                    "the previous configuration back did not complete "
+                    "either: {}",
+                    failure.message, back.error().message)));
+  }
+  return std::unexpected(Fail(
+      cc::ApplyError::HardwareRejected,
+      std::format("the change was NOT applied: {}. It was taken back "
+                  "whole and the configuration that was running still "
+                  "is ({})",
+                  failure.message, *back)));
+}
+
+auto SystemBackend::Install(const sc::SystemConfig& next,
+                            const std::string& text,
+                            const sc::SystemConfig* prior, bool force,
+                            bool revert)
+    -> std::expected<std::string, InstallFailure> {
+  auto stop = [](cc::ApplyError code, std::string message, bool wrote) {
+    return std::unexpected(
+        InstallFailure{code, std::move(message), wrote});
+  };
+  auto code_of = [](sc::BackendError e) {
+    return e == sc::BackendError::kToolMissing
+               ? cc::ApplyError::Unavailable
+               : cc::ApplyError::HardwareRejected;
+  };
+
+  // The services, as modules (f/sysconfig/service_module.h). Which of
+  // them this change touches is decided here, once, and every step
+  // below acts on that answer and on nothing else: an untouched
+  // service's file is not rewritten, its checker is not run (a missing
+  // binary refuses only a change to that service), and its unit is
+  // not started, restarted or judged.
+  sc::ModulePaths paths;
+  paths.dnsmasq_conf = opts_.dnsmasq_conf;
+  paths.dnsmasq_path = opts_.dnsmasq_path;
+  paths.chrony_conf = opts_.chrony_conf;
+  paths.chronyd_path = opts_.chronyd_path;
+  paths.rsyslog_conf = opts_.rsyslog_conf;
+  paths.rsyslogd_path = opts_.rsyslogd_path;
+  const auto modules = sc::StandardModules(paths);
+  // `force` is the repair: every service is checked, its file written
+  // again and its unit brought to what the document says. A revert
+  // overwrites drift but touches only what the failed change touched.
+  const auto changes =
+      sc::PlanModuleChanges(modules, prior, next, force && !revert);
+
+  // Every touched service's own checker, before ANYTHING is written: a
+  // service that refuses its new configuration refuses the change with
+  // nothing on disk different. A revert puts back files that passed
+  // these checks when they were applied, and is not refused by them.
+  std::vector<std::string> notes;
+  if (!revert) {
+    auto checked =
+        sc::CheckModuleChanges(modules, changes, force, &notes);
+    if (!checked) {
+      return stop(code_of(checked.error().code), checked.error().message,
+                  false);
+    }
+  }
+
+  // Derived network artifacts. networkd refuses before it writes; from
+  // the sysctl drop-in on, a failure has written something and the
+  // caller puts the prior document back.
   sc::NetworkdOptions net_opts;
   net_opts.dir = opts_.networkd_dir;
-  net_opts.refuse_on_drift = !force;
-  auto net = sc::ApplyNetworkd(*parsed, net_opts);
+  net_opts.refuse_on_drift = !force && !revert;
+  auto net = sc::ApplyNetworkd(next, net_opts);
   if (!net) {
-    return std::unexpected(
-        Fail(cc::ApplyError::HardwareRejected, net.error()));
+    return stop(cc::ApplyError::HardwareRejected, net.error(), revert);
   }
 
   // Forwarding travels with the interfaces, and since 2026-08-15 only
@@ -439,12 +561,20 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   sc::SysctlOptions sysctl_opts;
   sysctl_opts.dir = opts_.sysctl_dir;
   sysctl_opts.proc_dir = opts_.sysctl_proc_dir;
-  sysctl_opts.refuse_on_drift = !force;
-  auto sysctl = sc::ApplySysctl(*parsed, sysctl_opts);
+  sysctl_opts.refuse_on_drift = !force && !revert;
+  auto sysctl = sc::ApplySysctl(next, sysctl_opts);
   if (!sysctl) {
-    return std::unexpected(
-        Fail(cc::ApplyError::HardwareRejected, sysctl.error()));
+    return stop(cc::ApplyError::HardwareRejected, sysctl.error(), true);
   }
+
+  auto rewritten = sc::WriteModuleChanges(modules, changes);
+  if (!rewritten) {
+    return stop(code_of(rewritten.error().code),
+                rewritten.error().message, true);
+  }
+  auto was_rewritten = [&](const char* unit) {
+    return std::ranges::find(*rewritten, unit) != rewritten->end();
+  };
 
   Activation activation;
   // networkd units only. The forwarding drop-in used to be appended
@@ -453,33 +583,25 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   // externally addressed is a reload of somebody else's network that
   // nothing asked for.
   activation.networkd_changed = net->changed;
-  activation.model = &*parsed;
-
-  auto plan = sc::PlanDnsmasq(*parsed);
+  activation.model = &next;
+  activation.touched = sc::TouchedUnits(changes);
+  activation.best_effort = revert;
+  activation.dnsmasq_changed = was_rewritten("f-dnsmasq.service");
+  activation.chrony_changed = was_rewritten("f-chrony.service");
+  activation.rsyslog_changed = was_rewritten("rsyslog.service");
   std::string dnsmasq_note = "no service is bound to a zone";
-  if (plan.needed) {
-    sc::DnsmasqOptions dm_opts;
-    dm_opts.conf_path = opts_.dnsmasq_conf;
-    dm_opts.dnsmasq_path = opts_.dnsmasq_path;
-    dm_opts.refuse_on_drift = !force;
-    auto dm = sc::ApplyDnsmasq(*parsed, dm_opts);
-    if (!dm) {
-      auto code =
-          dm.error().code == sc::BackendError::kToolMissing
-              ? cc::ApplyError::Unavailable
-              : cc::ApplyError::HardwareRejected;
-      return std::unexpected(Fail(code, dm.error().message));
+  for (const auto& c : changes) {
+    if (c.unit == "f-dnsmasq.service" && c.next.wanted) {
+      dnsmasq_note = activation.dnsmasq_changed
+                         ? "dnsmasq config rewritten"
+                         : "dnsmasq config unchanged";
     }
-    activation.dnsmasq_changed = dm->changed;
-    dnsmasq_note = dm->changed ? "dnsmasq config rewritten"
-                               : "dnsmasq config unchanged";
+    if (c.unit == "f-chrony.service") activation.uses_time = c.next.wanted;
+    if (c.unit == "rsyslog.service") {
+      activation.rsyslog_wanted = c.next.wanted;
+    }
   }
 
-  // The time backend was written, tested and never called. `set ntp`
-  // wrote the model and nothing rendered it, so a box told where to
-  // get the time went on getting it from wherever it already did --
-  // and `show time` reported the truth about a clock nobody had
-  // actually configured.
   // Identity is applied the same way everything else is: the model
   // says what it should be, the activator makes it so, and a config
   // written with nothing acting on it is the failure this apply path
@@ -487,96 +609,68 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   // With `addressing: external` the validator has already refused a
   // hostname or timezone (SC083); this is the same promise kept at the
   // one place that runs the commands.
-  const bool owns_identity =
-      parsed->addressing != sc::Addressing::kExternal;
-  if (owns_identity && !parsed->hostname.empty()) {
+  const bool owns_identity = next.addressing != sc::Addressing::kExternal;
+  if (owns_identity && !next.hostname.empty()) {
     char current[256] = {};
     if (::gethostname(current, sizeof(current) - 1) != 0 ||
-        parsed->hostname != current) {
-      activation.hostname = parsed->hostname;
+        next.hostname != current) {
+      activation.hostname = next.hostname;
     }
   }
-  if (owns_identity && !parsed->timezone.empty()) {
+  if (owns_identity && !next.timezone.empty()) {
     std::error_code tz_ec;
     const auto link =
         std::filesystem::read_symlink("/etc/localtime", tz_ec);
-    const std::string want = "/usr/share/zoneinfo/" + parsed->timezone;
+    const std::string want = "/usr/share/zoneinfo/" + next.timezone;
     if (tz_ec || link.string() != want) {
-      activation.timezone = parsed->timezone;
+      activation.timezone = next.timezone;
     }
-  }
-
-  auto chrony_plan = sc::PlanChrony(*parsed);
-  std::string chrony_note = "no time source or server is configured";
-  activation.uses_time = chrony_plan.needed;
-  if (chrony_plan.needed) {
-    sc::ChronyOptions ch_opts;
-    ch_opts.conf_path = opts_.chrony_conf;
-    ch_opts.refuse_on_drift = !force;
-    auto ch = sc::ApplyChrony(*parsed, ch_opts);
-    if (!ch) {
-      auto code = ch.error().code == sc::BackendError::kToolMissing
-                      ? cc::ApplyError::Unavailable
-                      : cc::ApplyError::HardwareRejected;
-      return std::unexpected(Fail(code, ch.error().message));
-    }
-    activation.chrony_changed = ch->changed;
-    chrony_note = ch->changed ? "chrony config rewritten"
-                              : "chrony config unchanged";
-  }
-
-  // Log forwarding. Applied unconditionally rather than behind a
-  // `needed` gate like chrony, because removing the last collector
-  // has to take the artifact with it — a config still forwarding to
-  // a decommissioned collector is worse than one forwarding nowhere.
-  {
-    sc::RsyslogOptions rs_opts;
-    rs_opts.conf_path = opts_.rsyslog_conf;
-    rs_opts.refuse_on_drift = !force;
-    auto rs = sc::ApplyRsyslog(*parsed, rs_opts);
-    if (!rs) {
-      return std::unexpected(Fail(cc::ApplyError::HardwareRejected,
-                                  rs.error().message));
-    }
-    activation.rsyslog_changed = rs->changed;
   }
 
   // The configuration itself becomes the running one only once
   // everything derived from it is on disk.
   auto installed = sc::InstallArtifact(opts_.config_path, text);
   if (!installed) {
-    return std::unexpected(
-        Fail(cc::ApplyError::PartialApply,
-             std::format("artifacts written but {} not updated: {}",
-                         opts_.config_path, installed.error())));
+    return stop(cc::ApplyError::PartialApply,
+                std::format("artifacts written but {} not updated: {}",
+                            opts_.config_path, installed.error()),
+                true);
   }
 
   // On to off. The document agrees with the switches, so what is left
   // to stop is a unit every one of whose features is off. Stopped
   // here, before the reconcile, so that the line says why: "the model
   // no longer binds it" would be true and would not be the reason.
+  const auto features = sc::LoadFeatures(opts_.features);
   const auto gated =
-      sc::EnforceUnitGates(&*parsed, features, opts_.unit_ops);
+      sc::EnforceUnitGates(&next, features, opts_.unit_ops);
 
   auto activated = opts_.activate(activation);
+  std::string said;
   if (!activated) {
-    // Written but not live. That is a real, distinct state and the
-    // operator has to hear about it, so it is an error rather than a
-    // footnote on a success.
-    return std::unexpected(Fail(
-        cc::ApplyError::PartialApply,
-        std::format("configuration written but NOT live: {}",
-                    activated.error())));
+    if (!revert) {
+      return stop(cc::ApplyError::PartialApply, activated.error(), true);
+    }
+    // The way back reports what it could not put back; it has nowhere
+    // further to go.
+    said = "putting it back left this unresolved: " + activated.error();
+  } else {
+    said = *activated;
   }
 
+  const auto digest = sc::BodyDigest(text);
   std::string report = std::format(
       "revision {}: {} networkd unit(s) written, {}; {}", digest,
-      net->changed.size(), dnsmasq_note, *activated);
+      net->changed.size(), dnsmasq_note, said);
+  for (const auto& line : notes) report += "; " + line;
+  for (const auto& line : sc::UntouchedDrift(changes)) {
+    report += "; " + line;
+  }
   for (const auto& line : gated) report += "; " + line;
   if (!features.source.empty()) {
     report += "; features: " + features.Summary();
   }
-  const auto ownership = sc::DescribeAddressing(*parsed);
+  const auto ownership = sc::DescribeAddressing(next);
   if (!ownership.host_owns.empty()) {
     report += "; " + ownership.host_owns;
     if (!net->removed.empty()) {
@@ -591,11 +685,11 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
           net->removed.size());
     }
   }
-  {
+  if (!revert) {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;
   }
-  return ++generation_;
+  return report;
 }
 
 }  // namespace f::confd
