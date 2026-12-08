@@ -3055,6 +3055,344 @@ def dhcp_viewer_checks(c, args, url, password):
   finally:
     v.close()
 
+# What on a page cannot be read: every element that holds text of its
+# own, its colour against the ground it is drawn on, by WCAG's formula
+# (4.5, or 3 for large text). A ground is what the element and those
+# around it paint, one over the other; an opacity dims the text. A
+# column's heading is held to 3: the console draws every table's in its
+# dimmest text colour (--c-dim, 3.6 in dark and 4.1 in light), which is
+# the shared stylesheet's choice and not this page's.
+LEGIBLE_JS = r"""
+(() => {
+  const parse = (s) => {
+    const n = (s.match(/-?[\d.]+(e-?\d+)?/g) || []).map(Number);
+    const k = s.startsWith('color(') ? 255 : 1;
+    return [n[0] * k, n[1] * k, n[2] * k, n.length > 3 ? n[3] : 1];
+  };
+  const known = (s) => s.startsWith('rgb') || s.startsWith('color(srgb');
+  const over = (top, under) => [0, 1, 2].map(
+      i => top[i] * top[3] + under[i] * (1 - top[3])).concat([1]);
+  const ground = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const c = parse(getComputedStyle(e).backgroundColor);
+      if (c[3] > 0) layers.push(c);
+      if (c[3] >= 1) break;
+    }
+    let bg = [255, 255, 255, 1];
+    for (const c of layers.reverse()) bg = over(c, bg);
+    return bg;
+  };
+  const lum = (c) => {
+    const [r, g, b] = c.slice(0, 3).map(v => v / 255)
+        .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const fields = ['INPUT', 'SELECT', 'TEXTAREA'];
+  const words = (el) => fields.includes(el.tagName)
+      ? (el.type === 'checkbox' ? '' : el.value.trim())
+      : Array.from(el.childNodes).filter(n => n.nodeType === 3)
+            .map(n => n.textContent.trim()).join(' ').trim();
+  const out = {read: 0, bad: []};
+  const told = new Set();
+  for (const root of document.querySelectorAll(ROOTS)) {
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      const text = words(el);
+      if (!text || el.tagName === 'OPTION' || el.closest(':disabled')) {
+        continue;
+      }
+      if (!el.checkVisibility({visibilityProperty: true})) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1) continue;
+      const cs = getComputedStyle(el);
+      if (!known(cs.color)) {
+        out.bad.push(text.slice(0, 30) + ': a colour not measured, ' +
+                     cs.color);
+        continue;
+      }
+      const fg = parse(cs.color);
+      for (let e = el; e; e = e.parentElement) {
+        fg[3] *= Number(getComputedStyle(e).opacity);
+      }
+      const bg = ground(el);
+      const [x, y] = [lum(over(fg, bg)), lum(bg)].sort((p, q) => q - p);
+      const ratio = (x + 0.05) / (y + 0.05);
+      const px = parseFloat(cs.fontSize);
+      const large = px >= 24 || (px >= 18.66 && Number(cs.fontWeight) >= 700);
+      out.read += 1;
+      if (ratio >= (large || el.tagName === 'TH' ? 3 : 4.5)) continue;
+      const key = cs.color + bg.map(Math.round).join();
+      if (told.has(key)) continue;
+      told.add(key);
+      out.bad.push(JSON.stringify(text.slice(0, 30)) + ' in ' +
+                   el.tagName.toLowerCase() + '.' +
+                   el.className.toString().split(' ')[0] + ' is ' +
+                   cs.color + ' on rgb(' +
+                   bg.slice(0, 3).map(Math.round).join(', ') +
+                   '), a contrast of ' + ratio.toFixed(2));
+    }
+  }
+  return out;
+})()
+"""
+
+def _legible(b, c, where, roots, least):
+  """Every text under `roots` can be read where it stands."""
+  got = b.js(LEGIBLE_JS.replace("ROOTS", json.dumps(roots)))
+  c.that(got["read"] >= least and not got["bad"],
+         f"{where}: all {got['read']} texts can be read against their "
+         f"ground ({'; '.join(got['bad'][:6])})")
+
+def dhcp_look_checks(b, c, url, shots):
+  """The DHCP page in the looks Settings offers: light and compact.
+
+  Runs after dhcp_checks, on a page with a server, a reservation and a
+  lease, as the account that made them; it leaves that account's
+  preferences at their defaults.
+  """
+  page = ".c-toolbar, #dhcp-page"
+  try:
+    for theme, density, (w, h) in (
+        ("dark", "comfortable", DESKTOP), ("light", "comfortable", DESKTOP),
+        ("light", "compact", DESKTOP), ("dark", "compact", DESKTOP),
+        ("light", "compact", PHONE)):
+      look = f"DHCP, {theme} and {density} at {w}px"
+      _set_pref(b, url, "theme", theme)
+      _set_pref(b, url, "density", density)
+      b.size(w, h)
+      _dhcp_page(b, url)
+      root = b.js("[document.documentElement.dataset.theme, "
+                  "document.documentElement.dataset.density, "
+                  "getComputedStyle(document.documentElement)"
+                  ".getPropertyValue('--c-row-h').trim()]")
+      c.that(root == [theme, density,
+                      "32px" if density == "compact" else "40px"],
+             f"{look}: the page is drawn that way ({root})")
+      c.that(b.js("!!document.querySelector('tr[data-server]') && "
+                  "!!document.querySelector('tr[data-reservation]') && "
+                  "!!document.querySelector('#dhcp-leases tr[data-lease]')"),
+             f"{look}: a server, a reservation and a lease are on it")
+      _legible(b, c, look, page, 30)
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"{look}: {problem}")
+      # A shorter row still holds what is written in it.
+      cut = b.js("Array.from(document.querySelectorAll('#dhcp-page td'))"
+                 ".filter(td => td.scrollHeight > td.clientHeight + 1 || "
+                 "Array.from(td.children).some(e => "
+                 "e.getBoundingClientRect().bottom > "
+                 "td.getBoundingClientRect().bottom + 1))"
+                 ".map(td => td.textContent.trim().slice(0, 30))")
+      c.that(not cut, f"{look}: no cell cuts off what is in it ({cut})")
+      b.pump(0.3)
+      b.shot(shots / f"dhcp-{theme}-{density}-{w}.png")
+      # The sheet a server is changed in, in the same look.
+      b.js("document.querySelector('tr[data-server=\"lan\"] "
+           "[data-dhcp-server]').click()")
+      b.wait("document.querySelector('#dhcp-server-sheet').open",
+             f"the server sheet ({look})")
+      b.pump(0.4)
+      _legible(b, c, f"{look}, the server sheet", "#dhcp-server-sheet", 10)
+      lost = b.js(
+          "Array.from(document.querySelectorAll('#dhcp-server-sheet input, "
+          "#dhcp-server-sheet select, #dhcp-server-sheet "
+          "button:not(.c-info)')).filter(e => e.checkVisibility())"
+          ".filter(e => { const r = "
+          "e.getBoundingClientRect(); return r.left < -1 || "
+          "r.right > innerWidth + 1 || r.height < 20; })"
+          ".map(e => e.name || e.id || e.textContent.trim())")
+      c.that(not lost,
+             f"{look}: every field and button of the sheet is inside the "
+             f"window and tall enough to hit ({lost})")
+      b.shot(shots / f"dhcp-server-sheet-{theme}-{density}-{w}.png")
+      b.js("document.querySelector('#dhcp-server-sheet [data-sheet-close]')"
+           ".click()")
+      c.no_errors(b, look)
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def _dhcp_lease_time(b, url, lease):
+  """Put another lease time for the server on lan into the candidate,
+  in its sheet; the text of its row afterwards."""
+  _dhcp_page(b, url)
+  b.js("document.querySelector('tr[data-server=\"lan\"] "
+       "[data-dhcp-server]').click()")
+  b.wait("document.querySelector('#dhcp-server-sheet').open",
+         "the server sheet")
+  _dhcp_fill(b, "#dhcp-server-form", {"lease": lease})
+  _dhcp_save(b, "#dhcp-server-save")
+  return _dhcp_row(b, 'tr[data-server="lan"]')
+
+def _dhcp_served(box):
+  """The lease times dnsmasq was last told to hand out, in seconds."""
+  _, conf = _box(box, "cat", "/etc/f/generated/dnsmasq.conf")
+  return sorted({line.rsplit(",", 1)[-1] for line in conf.splitlines()
+                 if line.startswith("dhcp-range=")})
+
+# The refusal of an apply on the network review: the page's error box,
+# which the console scrolls into view.
+NET_ERROR = "document.querySelector('.c-content > [data-error]')"
+
+def _net_refusal(b, c, rule):
+  """Press Apply on the network review and wait to be refused by
+  `rule`; what the page said."""
+  b.js("document.querySelector('#net-apply').click()")
+  b.wait(f"!{NET_ERROR}.hidden && {NET_ERROR}.textContent.includes("
+         f"{rule!r})", f"the apply to be refused by {rule}")
+  _forget(b, "/network/apply")
+  box = b.js(f"(function () {{ var r = {NET_ERROR}.getBoundingClientRect();"
+             " return [r.top, r.bottom, innerHeight]; })()")
+  c.that(box[0] >= 0 and box[1] <= box[2] and box[1] > box[0],
+         f"the refusal by {rule} is in view, not above or below the "
+         f"window ({box})")
+  return b.js(f"{NET_ERROR}.textContent")
+
+def dhcp_rules_checks(b, c, url, shots, box):
+  """A change made on the DHCP page is a network change: the box's
+  change rules hold it exactly as they hold an address.
+
+  Runs after dhcp_checks, against the server on lan that it left live
+  with leases of 30 minutes. Each rule is set with `einheit-f` in the
+  box, as an admin would, and the box is left with no rule set.
+  """
+  def rule(key, value):
+    _box(box, "einheit-f", "set", "change-rule", key, value, check=True)
+
+  def cli(*argv):
+    rc, out = _box(box, "einheit-f", *argv)
+    return rc, " ".join(out.replace("│", " ").split())
+
+  b.size(*DESKTOP)
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  _dhcp_page(b, url)
+  if _net_pending(b) or _dhcp_served(box) != ["1800"]:
+    c.that(False, "DHCP under change rules can be tested: the server on "
+                  f"lan is live with 30 minute leases ({_dhcp_served(box)})")
+    return
+  try:
+    _post(b, "/network/discard", {})
+    # What this account was last shown is the review of no change at
+    # all, whatever an earlier run had on that page.
+    b.goto(url + "/network/review")
+    # ---- review and comment: refused until both are said
+    rule("review", "on")
+    rule("comment", "on")
+    row = _dhcp_lease_time(b, url, "45m")
+    c.that("45m" in row and "candidate" in row,
+           f"with rules set, a DHCP edit still goes into the candidate "
+           f"({row})")
+    # Straight from the DHCP page, claiming a tick: nobody was shown
+    # the diff of this candidate.
+    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+                                      "comment": "claimed"})
+    c.that('"ok":false' in got[1] and "change rule `review: on`" in got[1],
+           "review: on refuses a DHCP change applied from the DHCP page "
+           f"by a request that claims the tick ({got[1][:90]!r})")
+    b.goto(url + "/network/review")
+    c.has(b, "#net-apply-ack input[name=ack]",
+          "the network review asks that the diff was read")
+    c.has(b, "#net-apply-comment input[required]",
+          "and for what the change is for")
+    c.that("einheit-f set dhcp lan" in b.js(
+        "document.querySelector('#net-edits').textContent"),
+           "and it is the DHCP edit that is under review")
+    said = _net_refusal(b, c, "review: on")
+    c.that("change rule `review: on`" in said and
+           "set change-rule review" in said and
+           "/etc/f/change-rules.yaml" in said,
+           f"untouched, the apply of a DHCP change is refused by the "
+           f"review rule, which is named with where it is set ({said!r})")
+    b.js("document.querySelector('#net-apply-ack input').checked = true")
+    said = _net_refusal(b, c, "comment: on")
+    c.that("change rule `comment: on`" in said,
+           f"ticked and with no comment, by the comment rule "
+           f"({said[:70]!r})")
+    b.shot(shots / "dhcp-refused-by-rule.png")
+    c.that(_dhcp_served(box) == ["1800"] and
+           b.js("!document.querySelector('#net-confirm')"),
+           "and dnsmasq still hands out what it did: nothing was applied")
+    # An edit after the diff was read: the tick no longer counts.
+    mac = "52:54:00:f1:00:aa"
+    _post(b, "/network/edit", {"op": "reservation", "mac": mac,
+                               "address": "10.9.0.60"})
+    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+                                      "comment": "e2e: read before"})
+    c.that('"ok":false' in got[1] and "review: on" in got[1],
+           "a reservation added after the diff was read makes it unread "
+           f"again ({got[1][:90]!r})")
+    _post(b, "/network/edit", {"op": "reservation_off", "mac": mac})
+    # The CLI is held by the same two rules, in the same words.
+    rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
+    c.that("change rule `review: on`" in flat and
+           "Nothing was applied" in flat,
+           f"`set dhcp` at the CLI is refused by the same rule "
+           f"({flat[:110]!r})")
+    # ---- both said: applied, and the record keeps what it was for
+    b.goto(url + "/network/review")
+    b.js("document.querySelector('#net-apply-ack input').checked = true;"
+         "document.querySelector('#net-apply-comment input').value = "
+         "'e2e: leases of 45 minutes';"
+         "document.querySelector('#net-apply-form select').value = '1'")
+    b.js("document.querySelector('#net-apply').click()")
+    b.wait("!!document.querySelector('#net-confirm')",
+           "the DHCP change to be applied once both are said", seconds=45)
+    c.that(_dhcp_served(box) == ["2700"],
+           f"read and commented, the DHCP change is applied: dnsmasq "
+           f"hands out 45 minute leases ({_dhcp_served(box)})")
+    b.js("document.querySelector('#net-confirm').click()")
+    b.wait("!document.querySelector('#net-confirm')", "the confirm",
+           seconds=30)
+    b.goto(url + "/policy/changes")
+    c.text(b, "e2e: leases of 45 minutes",
+           "and the record of changes says what it was for")
+    rule("review", "off")
+    rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
+    c.that("change rule `comment: on`" in flat,
+           f"with only comment: on, `set dhcp` is refused by that "
+           f"({flat[:110]!r})")
+    rule("comment", "off")
+
+    # ---- the window: its longest, and no apply without one
+    rule("confirm-max", "20")
+    rule("confirm-required", "on")
+    row = _dhcp_lease_time(b, url, "50m")
+    c.that("50m" in row and "candidate" in row,
+           f"a second DHCP edit is in the candidate ({row})")
+    b.goto(url + "/network/review")
+    offered = b.js("Array.from(document.querySelectorAll('#net-apply-form "
+                   "select option')).map(o => Number(o.value))")
+    c.that(offered and max(offered) == 20 and
+           b.js("!document.querySelector('#net-apply-ack')"),
+           f"the review offers windows up to the rule's 20 minutes, and "
+           f"no tick when review is off ({offered})")
+    got = _post(b, "/network/apply", {"minutes": "45"})
+    c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
+           f"a DHCP change with a longer window is refused "
+           f"({got[1][:90]!r})")
+    rc, flat = cli("apply", "system")
+    c.that("change rule `confirm-required: on`" in flat,
+           f"at the CLI an apply with no window is refused ({flat[:90]!r})")
+    c.that(_dhcp_served(box) == ["2700"], "and neither was applied")
+    # The console's apply always opens a window: the rule lets it by,
+    # and the window does what a window does.
+    _apply_network(b, c, url, 1)
+    c.that(_dhcp_served(box) == ["3000"],
+           "with confirm-required: on the console's apply, which always "
+           f"has a window, goes through ({_dhcp_served(box)})")
+    got = _post(b, "/network/revert", {})
+    c.that('"ok":true' in got[1] and _dhcp_served(box) == ["2700"],
+           f"and reverted, the leases are 45 minutes again "
+           f"({got[1][:60]!r}, {_dhcp_served(box)})")
+    _dhcp_page(b, url)
+    row = _dhcp_row(b, 'tr[data-server="lan"]')
+    c.that("45m" in row and "candidate" not in row,
+           f"which is what the DHCP page shows ({row})")
+    c.no_errors(b, "dhcp under change rules")
+  finally:
+    _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+    _post(b, "/network/discard", {})
+
 def _visible_rows(b, table="#if-table"):
   return b.js("Array.from(document.querySelectorAll('" + table +
               " tr[data-row]')).filter(r => !r.hidden)"
@@ -4497,7 +4835,9 @@ def features_checks(b, c, url, box, shots):
     c.that("einheit-f set address" not in cli and
            "einheit-f set mtu" not in cli,
            f"{box}: and no CLI line for what is off")
-  b.goto(url + "/settings")
+  b.goto(url + "/system")
+  c.that(b.js("location.pathname") == "/settings",
+         f"{box}: the System page's address leads to Settings here too")
   c.that(want["profile"] in b.js(
       "document.querySelector('#features-profile').textContent"),
          f"{box}: Settings says the profile")
@@ -4644,6 +4984,10 @@ def main():
         _login_as(b, url, user, secret)
         print(f"dhcp, as {user}: a server, a real lease, make static")
         dhcp_checks(b, c, url, args.shots, args.dhcp_box)
+        print("dhcp: light and compact")
+        dhcp_look_checks(b, c, url, args.shots)
+        print("dhcp: under the box's change rules")
+        dhcp_rules_checks(b, c, url, args.shots, args.dhcp_box)
       finally:
         b.close()
       if args.viewer_user:
