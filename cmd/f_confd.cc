@@ -51,6 +51,7 @@
 #include "f/confd/ssh_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
+#include "f/confd/service_verb.h"
 #include "f/confd/update_verb.h"
 #include "f/ssh/files.h"
 #include "f/ssh/keystore.h"
@@ -414,6 +415,14 @@ auto main(int argc, char** argv) -> int {
   // the request down and starts f-update.service: apt never runs in
   // this process, which has no network and is restarted by the
   // package it would be installing.
+  // `restart service <name>` (f/confd/service_verb.h): a service whose
+  // configuration is fine, started again. Not with --no-activate.
+  if (!no_activate) {
+    rt_opts.verbs[f::confd::kServiceRestartVerb] =
+        f::confd::ServiceRestartVerb(
+            f::sysconfig::RealSystemdOps(opts.systemctl_path),
+            std::chrono::milliseconds(1500));
+  }
   rt_opts.verbs[f::confd::kUpdateVerb] = f::confd::UpdateVerb(
       update_tool, f::confd::RealUpdateRunner(std::chrono::seconds(60)));
   // The stored backups, root's alone: f-backup reads and writes them,

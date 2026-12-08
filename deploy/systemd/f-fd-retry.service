@@ -1,0 +1,17 @@
+[Unit]
+Description=f — start fd again after systemd gave up on it
+Documentation=https://github.com/einheitdev/f
+# Started by fd.service's OnFailure=, and by nothing else. fd keeps a
+# start limit so that a policy that cannot load releases network.target
+# (and sshd) at boot instead of holding it; this unit is what turns
+# "failed" into "tried again later" on a running box, with a backoff
+# of 10 s up to 60 s (docs/architecture.md, rule 5).
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/f-fd-retry
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-fd-retry

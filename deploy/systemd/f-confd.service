@@ -52,7 +52,21 @@ SystemCallArchitectures=native
 # /etc/systemd/journald.conf.d: the journal's caps (logging.retention);
 # `-` for each, as a box may have neither.
 ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f -/etc/ssh/sshd_config.d
-ReadWritePaths=-/etc/rsyslog.d -/etc/systemd/journald.conf.d
+# The services' generated files that cannot live under /etc/f: chrony's
+# (Debian's AppArmor profile confines chronyd to /etc/chrony), rsyslog's
+# forwarding fragment, and the sysctl drop-in. Optional (`-`), because
+# a box without chrony or rsyslog has no such directory, and a missing
+# path here would stop the unit from starting at all. Until 2026-12
+# they were not listed, so on every packaged box `set ntp` and `set log
+# remote` were refused with "cannot write": nothing had run f-confd
+# under its own unit with either configured (the KVM chaos walk,
+# deploy/image/console_vm_chaos.py, did). A directory that appears
+# later (rsyslog installed after f) is writable from the next start of
+# f-confd: the package's postinst restarts it, apt installing rsyslog
+# does not.
+ReadWritePaths=-/etc/chrony -/etc/rsyslog.d -/etc/sysctl.d
+# journald's caps (logging.retention).
+ReadWritePaths=-/etc/systemd/journald.conf.d
 StateDirectory=f
 RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes
@@ -62,6 +76,21 @@ RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s
+
+# A crash loop backs off instead of churning the box: 2s, then longer,
+# up to a minute between tries. It never gives up, because this process
+# holds the anti-lockout revert timer, so there is no StartLimit here.
+RestartSteps=5
+RestartMaxDelaySec=60s
+
+# Resource isolation (docs/architecture.md). Below fd and above the
+# services it manages: it holds the revert timer, so it is among the
+# last things an OOM picks. Bounded, because the service checkers it
+# runs (dnsmasq --test, chronyd -p, rsyslogd -N1) run in its cgroup.
+OOMScoreAdjust=-500
+MemoryMax=256M
+TasksMax=128
+CPUWeight=100
 
 StandardOutput=journal
 StandardError=journal

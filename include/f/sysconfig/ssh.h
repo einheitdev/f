@@ -39,6 +39,7 @@
 
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
+#include "f/sysconfig/service_module.h"
 
 namespace f::sysconfig {
 
@@ -96,6 +97,16 @@ struct SshdReport {
 auto ApplySshd(const SystemConfig& cfg, bool any_key,
                const SshdOptions& opts)
     -> std::expected<SshdReport, Error<BackendError>>;
+
+/// sshd as a service module (f/sysconfig/service_module.h): section
+/// `ssh:`, the drop-in as its artifact, `sshd -t` with the candidate in
+/// place as its checker, and ssh.service, the distribution's unit, as
+/// its unit. A change that does not touch `ssh:` neither checks nor
+/// reloads sshd, and sshd's state does not decide it.
+/// @param any_key Asked at render time: whether any account sshd would
+///     admit has a key (what an unstated `password` resolves by).
+auto SshModule(const SshdOptions& opts, std::function<bool()> any_key)
+    -> ServiceModule;
 
 /// Who could sign in under a document's settings, as far as f knows.
 struct SshAccess {

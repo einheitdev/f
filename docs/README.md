@@ -34,6 +34,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | putting a box on a bench for the first time | [first-hour.md](first-hour.md): one path, box to a testnet that browses |
 | putting the software on a board | [install.md](install.md): image or bare Debian, to a box passing traffic |
 | wondering *why* it is shaped like this | [concepts.md](concepts.md): ports, interfaces, zones, services, and what the datapath does |
+| asking what may depend on what (why a broken service never stops the firewall or another change) | [architecture.md](architecture.md): the datapath and the services around it |
 | trying to do one specific thing | [howto/](howto/): recipes, in the words you would use to ask for them |
 | holding an error code | [reference/error-codes.md](reference/error-codes.md) |
 | looking for a command | [reference/cli.md](reference/cli.md), and [reference/fctl.md](reference/fctl.md) for the control-socket tool, [reference/kubectl-f.md](reference/kubectl-f.md) for the kubectl plugin |

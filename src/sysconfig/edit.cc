@@ -16,6 +16,7 @@
 #include "f/sysconfig/net.h"
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/validate.h"
+#include "f/sysconfig/yaml_shape.h"
 
 namespace f::sysconfig {
 namespace {
@@ -260,6 +261,10 @@ auto SetInterfaceAddress(std::string_view document,
                          const std::string& address,
                          const InterfaceSeed& seed)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (iface.empty()) {
     return std::unexpected("no interface named");
   }
@@ -338,6 +343,10 @@ auto SetInterfaceAddress(std::string_view document,
 auto ClearInterfaceAddress(std::string_view document,
                            const std::string& iface)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto ifaces = FindTopLevelKey(lines, "interfaces");
   if (ifaces == std::string::npos) {
@@ -384,6 +393,10 @@ auto RemoveInterfaceAddress(std::string_view document,
                             const std::string& iface,
                             const std::string& cidr)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto ifaces = FindTopLevelKey(lines, "interfaces");
   if (ifaces == std::string::npos) {
@@ -683,6 +696,10 @@ auto SetDhcpReservation(std::string_view document,
                         const std::string& address,
                         const std::string& hostname)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (!IsMacAddress(mac)) {
     return std::unexpected(std::format(
         "'{}' is not a MAC address — a reservation is keyed by the "
@@ -808,6 +825,10 @@ auto SetDhcpReservation(std::string_view document,
 auto ClearDhcpReservation(std::string_view document,
                           const std::string& mac)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (!IsMacAddress(mac)) {
     return std::unexpected(
         std::format("'{}' is not a MAC address", mac));
@@ -845,6 +866,10 @@ auto ClearDhcpReservation(std::string_view document,
 auto SetZone(std::string_view document, const std::string& zone,
              const std::string& ipv6)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (zone.empty()) return std::unexpected("no zone named");
   if (!ipv6.empty() && ipv6 != "off" && ipv6 != "ra" &&
       ipv6 != "full") {
@@ -907,6 +932,10 @@ auto SetZone(std::string_view document, const std::string& zone,
 
 auto ClearZone(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto before = Reparse(std::string(document));
   if (!before) return std::unexpected(before.error());
   if (before->FindZone(zone) == nullptr) {
@@ -975,6 +1004,10 @@ auto SetInterfaceZone(std::string_view document,
                       const std::string& zone,
                       const InterfaceSeed& seed)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (iface.empty()) return std::unexpected("no interface named");
   if (zone.empty()) return std::unexpected("no zone named");
   auto before = Reparse(std::string(document));
@@ -1193,6 +1226,15 @@ auto SetMetrics(std::string_view document, const MetricsConfig& m)
 auto SetLogRemote(std::string_view document, const std::string& host,
                   int port, const std::string& protocol)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
+  if (host.empty()) return std::unexpected("no host named");
+  if (port < 1 || port > 65535) {
+    return std::unexpected(
+        std::format("port {} is out of range", port));
+  }
   if (protocol != "udp" && protocol != "tcp") {
     return std::unexpected(std::format(
         "protocol '{}' is not udp or tcp", protocol));
@@ -1278,6 +1320,10 @@ auto SetLogRemote(std::string_view document, const LogTarget& t)
 auto ClearLogRemote(std::string_view document,
                     const std::string& host)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto item = FindLogItem(lines, host);
   if (!item.found) {
@@ -1318,6 +1364,10 @@ auto ClearLogRemote(std::string_view document,
 
 auto ClearVlan(std::string_view document, const std::string& iface)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto before = Reparse(std::string(document));
   if (!before) return std::unexpected(before.error());
   const Interface* found = nullptr;
@@ -1376,6 +1426,10 @@ auto ClearVlan(std::string_view document, const std::string& iface)
 auto SetVlan(std::string_view document, const std::string& iface,
              const std::string& parent, int vid)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (iface.empty()) return std::unexpected("no interface named");
   if (parent.empty()) return std::unexpected("no parent named");
   if (vid < 1 || vid > 4094) {
@@ -1612,6 +1666,10 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
                    const std::string& range_end,
                    const std::string& lease)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   return SetDhcpRanges(document, zone,
                        {std::format("{}-{}", range_start, range_end)},
                        lease);
@@ -1718,6 +1776,10 @@ auto SetDhcpRanges(std::string_view document, const std::string& zone,
                    const std::vector<std::string>& ranges,
                    const std::string& lease)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto model = RequireDeclaredZone(document, zone);
   if (!model) return std::unexpected(model.error());
   if (ranges.empty()) {
@@ -1786,6 +1848,10 @@ auto SetDhcpRanges(std::string_view document, const std::string& zone,
 auto SetDhcpKey(std::string_view document, const std::string& zone,
                 DhcpKey key, const std::vector<std::string>& values)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto item = FindDhcpItem(lines, zone);
   if (!item) return std::unexpected(item.error());
@@ -1919,6 +1985,10 @@ auto SetDhcpKey(std::string_view document, const std::string& zone,
 auto SetDhcpOption(std::string_view document, const std::string& zone,
                    int code, const std::string& value)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (code < 1 || code > 254) {
     return std::unexpected(std::format(
         "{} is not a DHCP option number (1 to 254)", code));
@@ -1988,6 +2058,10 @@ auto SetDhcpOption(std::string_view document, const std::string& zone,
 auto ClearDhcpOption(std::string_view document, const std::string& zone,
                      int code)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto item = FindDhcpItem(lines, zone);
   if (!item) return std::unexpected(item.error());
@@ -2035,6 +2109,10 @@ auto ClearDhcpOption(std::string_view document, const std::string& zone,
 auto ClearDhcpServer(std::string_view document,
                      const std::string& zone)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto seq = FindDhcpSequence(lines);
   if (!seq) return std::unexpected(seq.error());
@@ -2061,6 +2139,10 @@ auto SetDnsForwarder(std::string_view document,
                      const std::string& zone,
                      const std::vector<std::string>& upstreams)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto model = RequireDeclaredZone(document, zone);
   if (!model) return std::unexpected(model.error());
 
@@ -2148,6 +2230,10 @@ auto DnsHostItems(const Lines& lines, const ServiceSequence& seq,
 auto SetDnsHost(std::string_view document, const std::string& name,
                 const std::string& address)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (!IsDomainName(name)) {
     return std::unexpected(std::format(
         "'{}' is not a name: labels of letters, digits and `-`, joined "
@@ -2203,6 +2289,10 @@ auto SetDnsHost(std::string_view document, const std::string& name,
 
 auto ClearDnsHost(std::string_view document, const std::string& name)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   const auto none = std::format("no host record names '{}'", name);
   auto services = FindTopLevelKey(lines, "services");
@@ -2240,11 +2330,19 @@ auto SetDhcpDnsServers(std::string_view document,
                        const std::string& zone,
                        const std::vector<std::string>& servers)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   return SetDhcpKey(document, zone, DhcpKey::kDnsServers, servers);
 }
 
 auto SetHostname(std::string_view document, const std::string& name)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (name.empty()) {
     return std::unexpected("a hostname cannot be empty");
   }
@@ -2293,6 +2391,10 @@ auto DropTopLevelKey(std::string_view document, const char* key,
 
 auto ClearHostname(std::string_view document)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto out = DropTopLevelKey(document, "hostname",
                              "the system configuration does not "
                              "manage the hostname");
@@ -2308,6 +2410,10 @@ auto ClearHostname(std::string_view document)
 
 auto ClearTimezone(std::string_view document)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto out = DropTopLevelKey(document, "timezone",
                              "the system configuration does not "
                              "manage the timezone");
@@ -2323,6 +2429,10 @@ auto ClearTimezone(std::string_view document)
 
 auto SetTimezone(std::string_view document, const std::string& tz)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (tz.empty()) {
     return std::unexpected("a timezone cannot be empty");
   }
@@ -2414,6 +2524,10 @@ auto SetRoute(std::string_view document, const std::string& dest,
               const std::string& via, const std::string& iface,
               int metric)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   // Replace rather than append when the destination is already
   // there. Two entries for one prefix is a real configuration (a
@@ -2455,6 +2569,10 @@ auto SetRoute(std::string_view document, const std::string& dest,
 
 auto ClearRoute(std::string_view document, const std::string& dest)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto item = FindRouteItem(lines, dest);
   if (!item.found) {
@@ -2484,6 +2602,10 @@ auto ClearRoute(std::string_view document, const std::string& dest)
 auto SetNtp(std::string_view document, const std::string& zone,
             const std::vector<std::string>& upstreams, bool serve)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto model = RequireDeclaredZone(document, zone);
   if (!model) return std::unexpected(model.error());
 
@@ -2543,6 +2665,10 @@ auto SetNtp(std::string_view document, const std::string& zone,
 
 auto ClearNtp(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto services = FindTopLevelKey(lines, "services");
   if (services == std::string::npos) {
@@ -2579,6 +2705,10 @@ auto ClearNtp(std::string_view document, const std::string& zone)
 auto ClearDnsForwarder(std::string_view document,
                        const std::string& zone)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto services = FindTopLevelKey(lines, "services");
   if (services == std::string::npos) {
@@ -2643,6 +2773,10 @@ auto SetInterfaceGateway(std::string_view document,
                          const std::string& iface,
                          const std::string& gateway)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto before = Reparse(std::string(document));
   if (!before) return std::unexpected(before.error());
   const auto* port = FindInterface(*before, iface);
@@ -2721,6 +2855,10 @@ auto SetInterfaceGateway(std::string_view document,
 auto ClearInterfaceGateway(std::string_view document,
                            const std::string& iface)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto before = Reparse(std::string(document));
   if (!before) return std::unexpected(before.error());
   const auto* port = FindInterface(*before, iface);
@@ -2772,6 +2910,10 @@ auto ClearInterfaceGateway(std::string_view document,
 auto ClearInterfaceZone(std::string_view document,
                         const std::string& iface)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   auto ifaces = FindTopLevelKey(lines, "interfaces");
   if (ifaces == std::string::npos) {
@@ -2797,6 +2939,10 @@ auto ClearInterfaceZone(std::string_view document,
 auto SetSshSetting(std::string_view document, const std::string& key,
                    const std::string& value)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   if (key != "enabled" && key != "port" && key != "password" &&
       key != "root_login") {
     return std::unexpected(std::format(
@@ -2858,6 +3004,10 @@ auto SetSshSetting(std::string_view document, const std::string& key,
 
 auto ClearSsh(std::string_view document)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   const auto header = FindTopLevelKey(lines, "ssh");
   if (header == std::string::npos) {

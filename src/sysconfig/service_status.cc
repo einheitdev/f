@@ -65,6 +65,13 @@ auto ServiceStatus::MissingInterfaces() const
   return missing;
 }
 
+auto ServiceStatus::Healthy() const -> bool {
+  return (state == ServiceState::kRunning ||
+          state == ServiceState::kNotConfigured ||
+          state == ServiceState::kActivating) &&
+         !Mismatched();
+}
+
 auto ServiceStatus::Mismatched() const -> bool {
   if (!expected) return false;
   if (state != ServiceState::kRunning) return false;
@@ -284,11 +291,78 @@ auto QueryServices(const SystemConfig& cfg,
     out.push_back(std::move(s));
   }
 
+  // Log forwarding, when the document asks for it. rsyslog is the
+  // distribution's unit and f adds a fragment to it, so it is a row
+  // only while there is a fragment; it answers nobody on the box's
+  // ports, so there is no binding to observe.
+  if (!cfg.log_targets.empty()) {
+    ServiceStatus s;
+    s.unit = "rsyslog.service";
+    s.name = "log forwarding (rsyslog)";
+    s.expected = true;
+    s.serves_clients = false;
+    Probe(probe, &s);
+    out.push_back(std::move(s));
+  }
+
+  // sshd, while the document hands it to f and has it on. Its binding
+  // is the port's, not a zone's, so it is not observed against one.
+  if (cfg.ssh.stated && cfg.ssh.enabled) {
+    ServiceStatus s;
+    s.unit = "ssh.service";
+    s.name = "SSH (sshd)";
+    s.expected = true;
+    s.serves_clients = false;
+    Probe(probe, &s);
+    out.push_back(std::move(s));
+  }
+
   // The port table is read once and shared: every service resolves its
   // listening addresses through the same view of the hardware, so they
   // cannot disagree about which port an address is on.
   auto ports = ObservePorts(probe.ports);
-  for (auto& s : out) ObserveBinding(probe, ports, &s);
+  for (auto& s : out) {
+    if (s.serves_clients) ObserveBinding(probe, ports, &s);
+  }
+  return out;
+}
+
+auto QueryApplianceUnits(const ServiceProbe& probe)
+    -> std::vector<ServiceStatus> {
+  std::vector<ServiceStatus> out;
+  for (const auto& [unit, name] :
+       {std::pair<const char*, const char*>{"fd.service", "datapath (fd)"},
+        {"f-confd.service", "configuration (f-confd)"},
+        {"einheit-f-ui.service", "web console"}}) {
+    ServiceStatus s;
+    s.unit = unit;
+    s.name = name;
+    s.expected = true;
+    s.serves_clients = false;
+    Probe(probe, &s);
+    // A box without the console (a host, a node) is not a box with a
+    // console missing.
+    if (s.state == ServiceState::kNotInstalled) continue;
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
+auto ServiceFaults(const std::vector<ServiceStatus>& units)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (const auto& s : units) {
+    if (s.Healthy()) continue;
+    std::string line =
+        std::format("{} ({}): {}", s.name, s.unit, ServiceStateName(s.state));
+    if (s.Mismatched()) {
+      line += " but not answering where the configuration binds it";
+    } else if (!s.detail.empty()) {
+      // The first line is the reason; the rest is in `show services`.
+      line += ": " + s.detail.substr(0, s.detail.find('\n'));
+    }
+    out.push_back(std::move(line));
+  }
   return out;
 }
 

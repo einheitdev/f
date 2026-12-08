@@ -625,6 +625,19 @@ components:
       generated config exists, so it is safe to install unconditionally
       and enable only when the model binds a service.
 
+  - id: unit-f-fd-retry
+    group: units
+    kind: file
+    source: deploy/systemd/f-fd-retry.service
+    dest: /usr/lib/systemd/system/f-fd-retry.service
+    mode: "0644"
+    requirement: required
+    needed_by: fd.service
+    why: >-
+      fd.service's OnFailure=: starts fd again, backing off from 10 s to
+      60 s, after systemd gave up on it. Without it a third crash of fd
+      in five minutes left the box not routing until somebody came.
+
   - id: unit-f-datapath-tune
     group: units
     kind: file
@@ -649,6 +662,21 @@ components:
     why: >-
       Time, on the same terms as f-dnsmasq: installed always, enabled
       only when a zone binds ntp.
+
+  - id: unit-rsyslog-limits
+    group: units
+    kind: file
+    source: deploy/systemd/rsyslog.service.d/50-f-limits.conf
+    dest: /usr/lib/systemd/system/rsyslog.service.d/50-f-limits.conf
+    mode: "0644"
+    requirement: required
+    needed_by: rsyslog.service
+    why: >-
+      Bounds the distribution's rsyslog on an f box (memory, tasks, CPU
+      weight, OOM order, a start limit), so a log collector that stops
+      answering cannot grow rsyslog's queue into the memory fd needs.
+      f only adds a forwarding fragment to rsyslog; the drop-in is
+      harmless where rsyslog is not installed.
 
   # -- Data and tooling that ships with them --------------------------
 
@@ -719,6 +747,18 @@ components:
       The configuration's history in git: a commit per confirmed change
       with its author, the log and the diffs, and the push to a remote
       over SSH with the box's deploy key.
+
+  - id: f-fd-retry
+    group: data
+    kind: file
+    source: deploy/f_fd_retry.py
+    dest: "{prefix}/bin/f-fd-retry"
+    mode: "0755"
+    requirement: required
+    needed_by: f-fd-retry.service
+    why: >-
+      What f-fd-retry.service runs: the backoff, and the start of fd
+      that nothing waits on.
 
   - id: f-datapath-tune
     group: data

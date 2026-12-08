@@ -82,8 +82,35 @@ auto AccelEntries(const nlohmann::json& manifest) -> nlohmann::json;
 struct IncumbentXdp {
   uint32_t id = 0;
   std::string name;
+  /// The program is the one fd pinned when it attached it (below): an
+  /// fd that died left it, and the next one may replace it.
+  bool pinned_by_fd = false;
 };
 auto QueryIncumbentXdp(int ifindex) -> IncumbentXdp;
+
+/// The same, and when the program cannot be opened by its id — which
+/// needs CAP_SYS_ADMIN, and fd.service does not grant it — recognised
+/// by the pin fd made when it attached it (`RecordAttachedXdp`). Found
+/// on a KVM guest: an fd killed with SIGKILL left its programs on the
+/// ports, and the fd systemd started next read the incumbent's name as
+/// '?', refused it as somebody else's and never came back.
+auto QueryIncumbentXdp(int ifindex, std::string_view pin_root)
+    -> IncumbentXdp;
+
+/// Where fd pins the program it attached to a port:
+/// `<pin_root>/attached/xdp-<ifindex>`. A directory of its own, which
+/// the pinned-map reconcile walks past.
+auto AttachedXdpPin(std::string_view pin_root, int ifindex) -> std::string;
+
+/// Pin `prog_fd` as what fd attached to `ifindex`, replacing the pin of
+/// what was there before (so a replaced program is not kept alive by
+/// it). Best effort: a pin that cannot be made is logged, and costs
+/// only the adoption after a crash.
+auto RecordAttachedXdp(std::string_view pin_root, int ifindex, int prog_fd)
+    -> void;
+
+/// Remove the pin of `ifindex`, after fd detached it.
+auto ForgetAttachedXdp(std::string_view pin_root, int ifindex) -> void;
 
 // --- v0.4 § 6.2 multi-zone bundle loading ---------------------------
 
@@ -366,6 +393,9 @@ struct SockProgram {
 /// Result of loading a multi-zone bundle: one entry per @xdp block.
 struct ZoneBundleHandles {
   std::vector<ZoneProgramHandle> programs;
+  /// The bpffs root the bundle was loaded under: where the pins of what
+  /// it attached are (`AttachedXdpPin`).
+  std::string pin_root;
   /// The shared, bpffs-pinned conntrack map fd (cross-zone state), or
   /// -1 when no zone program uses conntrack.
   int conntrack_fd = -1;

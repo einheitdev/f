@@ -144,6 +144,55 @@ auto ApplySshd(const SystemConfig& cfg, bool any_key,
   return report;
 }
 
+auto SshModule(const SshdOptions& opts, std::function<bool()> any_key)
+    -> ServiceModule {
+  ServiceModule m;
+  m.name = "ssh";
+  m.unit = kSshUnit;
+  m.owns_unit = false;
+  m.artifact = opts.conf_path;
+  m.remove_when_unused = true;
+  m.render = [opts, any_key](const SystemConfig& cfg) {
+    const auto plan =
+        PlanSshd(cfg, any_key && any_key(), opts.authorized_dir);
+    return ModuleRender{plan.managed && plan.enabled, plan.managed,
+                        plan.content};
+  };
+  m.check = [opts](const std::string& content)
+      -> std::expected<std::string, Error<BackendError>> {
+    if (!opts.check) return std::string();
+    // `sshd -t` reads the whole configuration, so the candidate is put
+    // where sshd will read it, checked, and the file sshd had is put
+    // back: the write that keeps it comes later, with every other
+    // service's.
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(opts.conf_path, ec);
+    const std::string previous =
+        exists ? ::f::ssh::ReadText(opts.conf_path) : std::string();
+    if (auto w = ::f::ssh::WriteFileAtomic(opts.conf_path, content, 0644,
+                                           0755);
+        !w) {
+      return MakeError(BackendError::kWriteFailed, w.error());
+    }
+    const auto [rc, out] = opts.check();
+    if (exists) {
+      (void)::f::ssh::WriteFileAtomic(opts.conf_path, previous, 0644,
+                                      0755);
+    } else {
+      std::filesystem::remove(opts.conf_path, ec);
+    }
+    if (rc == 127) return MakeError(BackendError::kToolMissing, out);
+    if (rc != 0) {
+      return MakeError(BackendError::kToolRejected,
+                       std::format("sshd -t refused the generated {} ({}): "
+                                   "{}",
+                                   opts.conf_path, rc, out));
+    }
+    return out;
+  };
+  return m;
+}
+
 auto SshLockout(const SshService& ssh, const SshAccess& access)
     -> std::optional<std::string> {
   if (!ssh.stated || !ssh.enabled) return std::nullopt;

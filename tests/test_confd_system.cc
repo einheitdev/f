@@ -380,7 +380,10 @@ TEST(ConfdSystemBackend, InvalidConfigurationIsRefused) {
             std::string::npos);
 }
 
-// Written but not live is its own outcome, and it is not a success.
+// A change that cannot be made live is not a success, and it is not
+// left half-made either: the prior configuration is put back, and the
+// refusal says so (docs/architecture.md, "System services are
+// islands").
 TEST(ConfdSystemBackend, ActivationFailureFailsTheCommit) {
   Box box;
   RecordingActivator act;
@@ -395,8 +398,14 @@ TEST(ConfdSystemBackend, ActivationFailureFailsTheCommit) {
                            "commit");
   ASSERT_EQ(resp.status, proto::ResponseStatus::Error);
   ASSERT_TRUE(resp.error.has_value());
-  EXPECT_NE(resp.error->message.find("NOT live"), std::string::npos)
+  EXPECT_NE(resp.error->message.find("NOT applied"), std::string::npos)
       << resp.error->message;
+  EXPECT_NE(resp.error->message.find("taken back"), std::string::npos)
+      << resp.error->message;
+  // Once for the change, once for the way back.
+  EXPECT_EQ(act.Calls(), 2);
+  EXPECT_NE(ReadFile(box.config()).find("10.10.0.1/24"),
+            std::string::npos);
 }
 
 // The whole reason the timer lives in a daemon: the client that armed

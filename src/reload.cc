@@ -344,7 +344,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     for (const auto& op : e.zone_bundle.programs) {
       for (int idx : op.ifindexes) {
         if (!covered.contains(idx)) {
-          DetachXdp(idx);
+          if (DetachXdp(idx)) ForgetAttachedXdp(e.pin_path, idx);
           // Both attach points come off together. The new tracker was
           // attached to the interfaces the new bundle covers, so this
           // one still carries the OLD bundle's filter — a tracker with

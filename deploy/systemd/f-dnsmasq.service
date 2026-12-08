@@ -46,6 +46,20 @@ ExecReload=/bin/kill -HUP $MAINPID
 # it sits in `failed`, where `f show services` and systemd both say so.
 Restart=on-failure
 RestartSec=5s
+# Backing off between tries (5s, 10s, ... up to 60s), so the five the
+# StartLimit above allows take minutes rather than seconds.
+RestartSteps=4
+RestartMaxDelaySec=60s
+
+# Resource isolation (docs/architecture.md, "System services are
+# islands"): a dnsmasq that leaks, forks or spins is stopped at its own
+# fence and takes nothing else with it. The OOM killer picks it before
+# anything f needs to filter or to be reconfigured. dnsmasq forks up to
+# 20 children for DNS over TCP; 64 tasks is that with room.
+OOMScoreAdjust=300
+MemoryMax=256M
+TasksMax=64
+CPUWeight=50
 
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW \
   CAP_SETGID CAP_SETUID

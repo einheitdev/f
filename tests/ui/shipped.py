@@ -58,9 +58,21 @@ NOT_WITHOUT_SYSTEMD = {
     "LockPersonality": "a seccomp filter on personality(2)",
 }
 
+# The console's fence (docs/architecture.md): cgroup limits and its place
+# in the OOM order. They bound what it may use, not what it may do, and
+# only a cgroup of its own holds them: the KVM chaos walk
+# (deploy/image/console_vm_chaos.py) makes it eat memory against them.
+RESOURCE_FENCE = {
+    "MemoryMax": "a cgroup memory limit",
+    "TasksMax": "a cgroup task limit",
+    "CPUWeight": "a cgroup CPU weight",
+    "OOMScoreAdjust": "its place in the OOM killer's order",
+}
+
 # Directives that say how the service is run, not what it may do.
 NOT_A_RESTRICTION = {
     "Type", "ExecStart", "ExecCondition", "Restart", "RestartSec",
+    "RestartSteps", "RestartMaxDelaySec",
     "StandardOutput", "StandardError", "SyslogIdentifier",
     "RuntimeDirectory", "RuntimeDirectoryPreserve",
 }
@@ -94,7 +106,8 @@ def parse_unit(text):
 def unaccounted(service):
   """The unit's directives this module has no word for: a restriction
   nobody decided how to test."""
-  known = set(REPRODUCED) | set(NOT_WITHOUT_SYSTEMD) | NOT_A_RESTRICTION
+  known = (set(REPRODUCED) | set(NOT_WITHOUT_SYSTEMD) |
+           set(RESOURCE_FENCE) | NOT_A_RESTRICTION)
   return sorted(set(service) - known)
 
 def _one(service, key, default=""):
