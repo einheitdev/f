@@ -805,34 +805,12 @@ class Validator {
         continue;
       }
 
-      auto start = ParseIpv4(d.range_start);
-      auto end = ParseIpv4(d.range_end);
-      if (!start || !end) {
-        Err("SC025", d.bind.span,
-            std::format("dhcp range '{}-{}' on zone '{}' is not "
-                        "two IPv4 addresses",
-                        d.range_start, d.range_end, zone));
-        continue;
-      }
-      if (*start > *end) {
-        Err("SC025", d.bind.span,
-            std::format("dhcp range on zone '{}' runs backwards: "
-                        "{} > {}",
-                        zone, d.range_start, d.range_end));
-        continue;
-      }
-      if (!subnet->Contains(*start) || !subnet->Contains(*end)) {
-        Err("SC026", d.bind.span,
-            std::format("dhcp range {}-{} is outside zone '{}' "
-                        "subnet {}/{}",
-                        d.range_start, d.range_end, zone,
-                        FormatIpv4(subnet->Network()),
-                        subnet->bits),
-            "the pool has to be on the segment the server answers "
-            "on");
-      }
+      CheckDhcpRanges(d, *subnet);
+      CheckDhcpHandout(d, *subnet);
+      CheckDhcpOptions(d);
 
       std::set<std::string> macs;
+      std::set<std::string> addresses;
       for (const auto& r : d.reservations) {
         if (!IsMacAddress(r.mac)) {
           Err("SC027", r.span,
@@ -844,6 +822,14 @@ class Validator {
           Err("SC027", r.span,
               std::format("duplicate reservation for {}", r.mac));
         }
+        // The name goes into the generated dnsmasq file and into
+        // DNS, so it is a host label or it is refused.
+        if (!r.hostname.empty() && !IsHostLabel(r.hostname)) {
+          Err("SC027", r.span,
+              std::format("reservation {}: '{}' is not a hostname",
+                          r.mac, r.hostname),
+              "letters, digits and '-', at most 63, e.g. bench-3");
+        }
         auto a = ParseIpv4(r.address);
         if (!a) {
           Err("SC027", r.span,
@@ -851,6 +837,14 @@ class Validator {
                           "address",
                           r.mac, r.address));
           continue;
+        }
+        if (!addresses.insert(r.address).second) {
+          Err("SC027", r.span,
+              std::format("reservation {}: {} is already reserved "
+                          "for another device",
+                          r.mac, r.address),
+              "one address, one device: two that answer on it take "
+              "each other off the network");
         }
         if (!subnet->Contains(*a)) {
           Err("SC027", r.span,
@@ -860,6 +854,195 @@ class Validator {
                           FormatIpv4(subnet->Network()),
                           subnet->bits));
         }
+      }
+      if (d.static_only && d.reservations.empty()) {
+        Warn("SC038", d.bind.span,
+             std::format("dhcp on zone '{}' answers only reserved "
+                         "devices and has no reservation: nobody "
+                         "gets an address",
+                         zone),
+             "add a reservation (`set reservation <mac> <address>`) "
+             "or turn static_only off");
+      }
+    }
+  }
+
+  /// Every pool: two addresses, in order, on the segment, and no two
+  /// pools sharing an address.
+  auto CheckDhcpRanges(const DhcpServer& d, const Prefix4& subnet)
+      -> void {
+    const auto& zone = d.bind.zone;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> seen;
+    for (const auto& r : d.Ranges()) {
+      auto start = ParseIpv4(r.start);
+      auto end = ParseIpv4(r.end);
+      if (!start || !end) {
+        Err("SC025", d.bind.span,
+            std::format("dhcp range '{}-{}' on zone '{}' is not "
+                        "two IPv4 addresses",
+                        r.start, r.end, zone));
+        continue;
+      }
+      if (*start > *end) {
+        Err("SC025", d.bind.span,
+            std::format("dhcp range on zone '{}' runs backwards: "
+                        "{} > {}",
+                        zone, r.start, r.end));
+        continue;
+      }
+      if (!subnet.Contains(*start) || !subnet.Contains(*end)) {
+        Err("SC026", d.bind.span,
+            std::format("dhcp range {}-{} is outside zone '{}' "
+                        "subnet {}/{}",
+                        r.start, r.end, zone,
+                        FormatIpv4(subnet.Network()), subnet.bits),
+            "the pool has to be on the segment the server answers "
+            "on");
+      }
+      for (const auto& [s0, e0] : seen) {
+        if (*start <= e0 && s0 <= *end) {
+          Err("SC036", d.bind.span,
+              std::format("dhcp ranges on zone '{}' overlap: {}-{} "
+                          "and {}-{}",
+                          zone, FormatIpv4(s0), FormatIpv4(e0),
+                          r.start, r.end),
+              "two pools that share an address are one pool: write "
+              "it as one range");
+        }
+      }
+      seen.emplace_back(*start, *end);
+    }
+    // dnsmasq raises anything shorter to two minutes without a word,
+    // so the document would say one lease time and the clients get
+    // another.
+    if (d.lease_seconds < 120) {
+      Err("SC036", d.bind.span,
+          std::format("dhcp lease on zone '{}' is {}s: the shortest "
+                      "the server gives is two minutes",
+                      zone, d.lease_seconds),
+          "lease: 2m or longer");
+    }
+  }
+
+  /// What the server hands out beside the address: every value is
+  /// written into the generated dnsmasq file, so every value is
+  /// checked for being what its key says.
+  auto CheckDhcpHandout(const DhcpServer& d, const Prefix4& subnet)
+      -> void {
+    const auto& zone = d.bind.zone;
+    auto addresses = [&](const std::vector<std::string>& list,
+                         const char* key) {
+      for (const auto& a : list) {
+        if (ParseIpv4(a)) continue;
+        Err("SC033", d.bind.span,
+            std::format("dhcp on zone '{}': {} entry '{}' is not an "
+                        "IPv4 address",
+                        zone, key, a));
+      }
+    };
+    addresses(d.dns_servers, "dns_servers");
+    addresses(d.ntp_servers, "ntp_servers");
+    if (!d.gateway.empty()) {
+      auto gw = ParseIpv4(d.gateway);
+      if (!gw) {
+        Err("SC033", d.bind.span,
+            std::format("dhcp on zone '{}': gateway '{}' is not an "
+                        "IPv4 address",
+                        zone, d.gateway));
+      } else if (!subnet.Contains(*gw)) {
+        Err("SC033", d.bind.span,
+            std::format("dhcp on zone '{}': gateway {} is outside "
+                        "the zone's subnet {}/{}",
+                        zone, d.gateway,
+                        FormatIpv4(subnet.Network()), subnet.bits),
+            "a client can only reach a router on its own segment");
+      }
+    }
+    if (!d.domain.empty() && !IsDomainName(d.domain)) {
+      Err("SC034", d.bind.span,
+          std::format("dhcp on zone '{}': domain '{}' is not a "
+                      "domain name",
+                      zone, d.domain),
+          "e.g. lan.example.com");
+    }
+    for (const auto& name : d.search) {
+      if (IsDomainName(name)) continue;
+      Err("SC034", d.bind.span,
+          std::format("dhcp on zone '{}': search entry '{}' is not "
+                      "a domain name",
+                      zone, name));
+    }
+    if (d.dns_servers.empty() && !cfg_.ZoneServesDns(zone)) {
+      Warn("SC037", d.bind.span,
+           std::format("dhcp on zone '{}' hands its clients no DNS "
+                       "server: none is named and this box forwards "
+                       "no DNS on the zone",
+                       zone),
+           std::format("`set dns {}` has this box answer and be "
+                       "handed out; `set dhcp dns {} <server>` names "
+                       "another",
+                       zone, zone));
+    }
+  }
+
+  /// Options by number. The ones the model has a key for are refused
+  /// here so that one fact is not written in two places, and the ones
+  /// the protocol itself fills in are refused because a server that
+  /// lies about them hands out leases nobody can use.
+  auto CheckDhcpOptions(const DhcpServer& d) -> void {
+    static const std::map<int, const char*> kOwned = {
+        {1, "the netmask is the zone's own"},
+        {3, "use gateway:"},
+        {6, "use dns_servers:"},
+        {15, "use domain:"},
+        {42, "use ntp_servers:"},
+        {51, "use lease:"},
+        {119, "use search:"},
+        {50, "the protocol fills it in"},
+        {52, "the protocol fills it in"},
+        {53, "the protocol fills it in"},
+        {54, "the protocol fills it in"},
+        {55, "the protocol fills it in"},
+        {56, "the protocol fills it in"},
+        {57, "the protocol fills it in"},
+        {58, "the protocol fills it in"},
+        {59, "the protocol fills it in"},
+        {61, "the protocol fills it in"},
+        {82, "the protocol fills it in"},
+    };
+    const auto& zone = d.bind.zone;
+    std::set<int> codes;
+    for (const auto& o : d.options) {
+      if (o.code < 1 || o.code > 254) {
+        Err("SC035", o.span,
+            std::format("dhcp on zone '{}': {} is not an option "
+                        "number (1 to 254)",
+                        zone, o.code));
+        continue;
+      }
+      if (auto it = kOwned.find(o.code); it != kOwned.end()) {
+        Err("SC035", o.span,
+            std::format("dhcp on zone '{}': option {} is not set by "
+                        "number",
+                        zone, o.code),
+            it->second);
+        continue;
+      }
+      if (!codes.insert(o.code).second) {
+        Err("SC035", o.span,
+            std::format("dhcp on zone '{}': option {} is set twice",
+                        zone, o.code));
+      }
+      if (!IsDhcpOptionValue(o.value)) {
+        Err("SC035", o.span,
+            std::format("dhcp on zone '{}': option {} has {}",
+                        zone, o.code,
+                        o.value.empty()
+                            ? "no value"
+                            : "a value with a character that cannot "
+                              "be written"),
+            "printable ASCII without \", \\ and #; bytes are written "
+            "as hex, 01:02:03");
       }
     }
   }

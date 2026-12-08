@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <format>
 
+#include "f/sysconfig/net.h"
+
 namespace f::sysconfig {
 
 auto SystemConfig::InterfacesInZone(const std::string& zone) const
@@ -67,6 +69,64 @@ auto SystemConfig::ZoneServesDns(const std::string& zone) const
                      [&](const DnsForwarder& d) {
                        return d.bind.zone == zone;
                      });
+}
+
+auto SystemConfig::ZoneServesNtp(const std::string& zone) const
+    -> bool {
+  if (zone.empty()) return false;
+  return std::any_of(ntp.begin(), ntp.end(),
+                     [&](const NtpService& n) {
+                       return n.serve && n.bind.zone == zone;
+                     });
+}
+
+auto SystemConfig::FindDhcp(const std::string& zone) const
+    -> const DhcpServer* {
+  for (const auto& d : dhcp) {
+    if (d.bind.zone == zone) return &d;
+  }
+  return nullptr;
+}
+
+auto DhcpServer::Ranges() const -> std::vector<DhcpRange> {
+  std::vector<DhcpRange> out;
+  if (!range_start.empty() || !range_end.empty()) {
+    out.push_back({range_start, range_end});
+  }
+  out.insert(out.end(), more_ranges.begin(), more_ranges.end());
+  return out;
+}
+
+auto SystemConfig::Handout(const DhcpServer& d) const -> DhcpHandout {
+  DhcpHandout out;
+  const auto& zone = d.bind.zone;
+  for (const auto* i : InterfacesInZone(zone)) {
+    if (i->mode != AddressMode::kStatic) continue;
+    auto p = ParseCidr4(i->address);
+    if (!p) continue;
+    out.served = true;
+    out.address = i->address.substr(0, i->address.find('/'));
+    out.subnet =
+        std::format("{}/{}", FormatIpv4(p->Network()), p->bits);
+    out.netmask = p->Netmask();
+    break;
+  }
+  if (!out.served) return out;
+  out.gateway_is_box = d.gateway.empty();
+  out.gateway = d.gateway.empty() ? out.address : d.gateway;
+  if (!d.dns_servers.empty()) {
+    out.dns = d.dns_servers;
+  } else if (ZoneServesDns(zone)) {
+    out.dns = {out.address};
+    out.dns_is_box = true;
+  }
+  if (!d.ntp_servers.empty()) {
+    out.ntp = d.ntp_servers;
+  } else if (ZoneServesNtp(zone)) {
+    out.ntp = {out.address};
+    out.ntp_is_box = true;
+  }
+  return out;
 }
 
 auto SystemConfig::ZoneHasDnsmasqService(

@@ -183,9 +183,15 @@ auto ShowModel(const SystemConfig& cfg) -> void {
     return s.empty() ? "(none)" : s;
   };
   for (const auto& d : cfg.dhcp) {
+    std::string ranges;
+    for (const auto& r : d.Ranges()) {
+      if (!ranges.empty()) ranges += ",";
+      ranges += r.start + "-" + r.end;
+    }
     std::cout << std::format(
-        "  dhcp   zone={:<10} range={}-{} lease={}s -> {}\n",
-        d.bind.zone, d.range_start, d.range_end, d.lease_seconds,
+        "  dhcp   zone={:<10} range={} lease={}s{} -> {}\n",
+        d.bind.zone, ranges, d.lease_seconds,
+        d.static_only ? " static-only" : "",
         join(cfg.InterfaceNamesInZone(d.bind.zone)));
   }
   for (const auto& d : cfg.dns) {

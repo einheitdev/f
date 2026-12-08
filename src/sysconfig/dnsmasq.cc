@@ -41,20 +41,6 @@ auto RunCapture(const std::string& cmd)
   return {WIFEXITED(rc) ? WEXITSTATUS(rc) : -1, out};
 }
 
-/// The zone's own presence on the segment: prefix plus bare address.
-auto ZoneSubnet(const SystemConfig& cfg, const std::string& zone)
-    -> std::optional<std::pair<Prefix4, std::string>> {
-  for (const auto* i : cfg.InterfacesInZone(zone)) {
-    if (i->mode != AddressMode::kStatic) continue;
-    auto p = ParseCidr4(i->address);
-    if (p) {
-      auto slash = i->address.find('/');
-      return std::make_pair(*p, i->address.substr(0, slash));
-    }
-  }
-  return std::nullopt;
-}
-
 /// The v6 prefix advertised into a zone: the first interface in it
 /// that carries one, in network form.
 auto ZonePrefix6(const SystemConfig& cfg, const std::string& zone)
@@ -248,27 +234,66 @@ auto PlanDnsmasq(const SystemConfig& cfg) -> DnsmasqPlan {
       }
       if (names.empty()) o << "(no interfaces)";
       o << "\n";
-      auto subnet = ZoneSubnet(cfg, zone);
-      if (!subnet) {
+      const auto hand = cfg.Handout(d);
+      if (!hand.served) {
         o << "# refused: zone has no statically addressed "
              "interface\n";
         continue;
       }
       auto tag = ZoneTag(zone);
-      o << std::format("dhcp-range=set:{},{},{},{},{}\n", tag,
-                       d.range_start, d.range_end,
-                       subnet->first.Netmask(), d.lease_seconds);
+      // Every pool carries the zone's tag, so what follows applies
+      // to a client whichever pool its address came from.
+      for (const auto& r : d.Ranges()) {
+        o << std::format("dhcp-range=set:{},{},{},{},{}\n", tag,
+                         r.start, r.end, hand.netmask,
+                         d.lease_seconds);
+      }
+      if (d.static_only) {
+        // dnsmasq tags a request with the name of the port it came in
+        // on and with `known` when a dhcp-host line matches it. A
+        // request on one of this zone's ports without `known` gets no
+        // answer at all, which is what "reserved devices only" means:
+        // not a refusal the client could argue with, silence.
+        o << "# static only: a device with no reservation is not "
+             "answered\n";
+        for (const auto& n : names) {
+          o << std::format("dhcp-ignore=tag:{},tag:!known\n", n);
+        }
+      }
       o << std::format("dhcp-option=tag:{},option:router,{}\n", tag,
-                       subnet->second);
-      if (d.dns_servers.empty()) {
-        o << std::format(
-            "dhcp-option=tag:{},option:dns-server,{}\n", tag,
-            subnet->second);
-      } else {
-        o << std::format("dhcp-option=tag:{},option:dns-server",
-                         tag);
-        for (const auto& s : d.dns_servers) o << "," << s;
+                       hand.gateway);
+      // Always written, with or without a value. Left out, dnsmasq
+      // hands out its own address whenever its DNS port is open for
+      // any zone, including a zone it does not answer DNS on: a
+      // resolver that is there and says nothing. An option with no
+      // value sends none.
+      o << std::format("dhcp-option=tag:{},option:dns-server", tag);
+      for (const auto& a : hand.dns) o << "," << a;
+      o << "\n";
+      if (hand.dns.empty()) {
+        o << "# no dns server is handed out: none is named and no "
+             "forwarder is bound to this zone\n";
+      }
+      if (!hand.ntp.empty()) {
+        o << std::format("dhcp-option=tag:{},option:ntp-server", tag);
+        for (const auto& a : hand.ntp) o << "," << a;
         o << "\n";
+      }
+      if (!d.domain.empty()) {
+        // The domain for this segment: sent as option 15, and the
+        // name a lease's hostname gets in the forwarder beside the
+        // bare one.
+        o << std::format("domain={},{}\n", d.domain, hand.subnet);
+      }
+      if (!d.search.empty()) {
+        o << std::format("dhcp-option=tag:{},option:domain-search",
+                         tag);
+        for (const auto& n : d.search) o << "," << n;
+        o << "\n";
+      }
+      for (const auto& opt : d.options) {
+        o << std::format("dhcp-option=tag:{},{},{}\n", tag, opt.code,
+                         opt.value);
       }
       // The zone's v6 stance, rendered where it takes effect. Note
       // what `enable-ra` on its own does: nothing. dnsmasq only sends

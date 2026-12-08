@@ -26,6 +26,10 @@ target_include_directories(einheit_adapter_fw_policy PUBLIC
 # console's views link it without the CLI.
 add_library(einheit_adapter_fw_features STATIC
   src/feature_gate.cc
+  # The DHCP servers as both clients show them. It rides here because
+  # it needs what this library needs (the system model and JSON) and
+  # both adapters already link it.
+  src/dhcp_view.cc
 )
 
 target_include_directories(einheit_adapter_fw_features PUBLIC

@@ -67,6 +67,19 @@ auto ParseSeconds(const std::string& s) -> std::optional<std::uint32_t>;
 /// octets). Case-insensitive.
 auto IsMacAddress(const std::string& s) -> bool;
 
+/// True when `s` is one DNS label as a host carries it: letters,
+/// digits and `-`, not starting or ending with `-`, at most 63 long.
+auto IsHostLabel(const std::string& s) -> bool;
+
+/// True when `s` is a domain name: host labels joined by dots, at
+/// most 253 long. A trailing dot is not accepted.
+auto IsDomainName(const std::string& s) -> bool;
+
+/// True when `s` can be the value of a DHCP option set by number:
+/// not empty, printable ASCII, and none of `"`, `\` and `#`, which
+/// would end the quoting or the line in a file it is written to.
+auto IsDhcpOptionValue(const std::string& s) -> bool;
+
 /// Lowercase a MAC address so two spellings of the same hardware
 /// identity compare equal.
 auto NormalizeMac(const std::string& s) -> std::string;

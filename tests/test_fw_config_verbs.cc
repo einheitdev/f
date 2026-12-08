@@ -386,6 +386,137 @@ TEST_F(ConfigVerbs, SetDhcpRefusesAZoneThatIsNotDeclared) {
   EXPECT_EQ(ReadText(SystemPath()), before);
 }
 
+// -- what a DHCP server hands out, verb by verb -------------------------
+
+TEST_F(ConfigVerbs, SetDhcpTakesSeveralPools) {
+  ASSERT_EQ(Send("dhcp_set",
+                 {"testnet",
+                  "10.10.0.100-10.10.0.120,10.10.0.140-10.10.0.150",
+                  "30m"})
+                .status,
+            proto::ResponseStatus::Ok);
+  const auto model = Model();
+  ASSERT_EQ(model.dhcp.size(), 1u);
+  EXPECT_EQ(model.dhcp[0].Ranges().size(), 2u);
+  EXPECT_EQ(model.dhcp[0].lease_seconds, 1800u);
+  const auto conf = ReadText(cfg_.dnsmasq_conf);
+  EXPECT_NE(conf.find("10.10.0.140,10.10.0.150"), std::string::npos)
+      << conf;
+}
+
+TEST_F(ConfigVerbs, EveryDhcpKeyHasAVerbAndADefaultToGoBackTo) {
+  ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.100-10.10.0.200"})
+                .status,
+            proto::ResponseStatus::Ok);
+  struct Case {
+    const char* wire;
+    std::vector<std::string> args;
+  };
+  const std::vector<Case> cases = {
+      {"dhcp_dns_set", {"testnet", "10.10.0.1", "9.9.9.9"}},
+      {"dhcp_ntp_set", {"testnet", "10.10.0.7"}},
+      {"dhcp_gateway_set", {"testnet", "10.10.0.254"}},
+      {"dhcp_domain_set", {"testnet", "lab.example"}},
+      {"dhcp_search_set", {"testnet", "lab.example", "example.com"}},
+      {"dhcp_lease_set", {"testnet", "30m"}},
+      {"dhcp_static_set", {"testnet", "on"}},
+      {"dhcp_option_set", {"testnet", "66", "10.10.0.5"}},
+      {"dhcp_option_set",
+       {"testnet", "121", "10.20.0.0/16,", "10.10.0.254"}},
+  };
+  for (const auto& c : cases) {
+    auto r = Send(c.wire, c.args);
+    ASSERT_EQ(r.status, proto::ResponseStatus::Ok)
+        << c.wire << ": " << (r.error ? r.error->message : "");
+  }
+  auto model = Model();
+  const auto& d = model.dhcp[0];
+  EXPECT_EQ(d.dns_servers,
+            (std::vector<std::string>{"10.10.0.1", "9.9.9.9"}));
+  EXPECT_EQ(d.ntp_servers, std::vector<std::string>{"10.10.0.7"});
+  EXPECT_EQ(d.gateway, "10.10.0.254");
+  EXPECT_EQ(d.domain, "lab.example");
+  EXPECT_EQ(d.search.size(), 2u);
+  EXPECT_EQ(d.lease_seconds, 1800u);
+  EXPECT_TRUE(d.static_only);
+  ASSERT_EQ(d.options.size(), 2u);
+  // Words typed with spaces after the commas are still one value.
+  EXPECT_EQ(d.options[1].value, "10.20.0.0/16,10.10.0.254");
+  const auto conf = ReadText(cfg_.dnsmasq_conf);
+  EXPECT_NE(conf.find("option:router,10.10.0.254"), std::string::npos);
+  EXPECT_NE(conf.find(",121,10.20.0.0/16,10.10.0.254"),
+            std::string::npos)
+      << conf;
+  EXPECT_NE(conf.find("dhcp-ignore=tag:lo,tag:!known"),
+            std::string::npos);
+
+  // Naming nothing puts the default back, and says which.
+  auto back = Send("dhcp_gateway_set", {"testnet"});
+  ASSERT_EQ(back.status, proto::ResponseStatus::Ok);
+  EXPECT_EQ(Body(back).value("value", ""), "this box");
+  ASSERT_EQ(Send("dhcp_static_set", {"testnet", "off"}).status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(Send("dhcp_option_delete", {"testnet", "66"}).status,
+            proto::ResponseStatus::Ok);
+  model = Model();
+  EXPECT_TRUE(model.dhcp[0].gateway.empty());
+  EXPECT_FALSE(model.dhcp[0].static_only);
+  EXPECT_EQ(model.dhcp[0].options.size(), 1u);
+}
+
+TEST_F(ConfigVerbs, ADhcpKeyTheValidatorRefusesChangesNothing) {
+  ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.100-10.10.0.200"})
+                .status,
+            proto::ResponseStatus::Ok);
+  const auto before = ReadText(SystemPath());
+  // Off the segment: the edit writes it, the validator refuses it,
+  // and the file is as it was.
+  auto r = Send("dhcp_gateway_set", {"testnet", "10.77.0.1"});
+  EXPECT_EQ(ReadText(SystemPath()), before);
+  const auto said = r.error ? r.error->message
+                            : Body(r).dump();
+  EXPECT_NE(said.find("SC033"), std::string::npos) << said;
+  // An option the model has a key for.
+  r = Send("dhcp_option_set", {"testnet", "6", "9.9.9.9"});
+  EXPECT_EQ(ReadText(SystemPath()), before);
+  // Not an option number at all.
+  r = Send("dhcp_option_set", {"testnet", "boot", "x"});
+  EXPECT_EQ(r.status, proto::ResponseStatus::Error);
+  r = Send("dhcp_static_set", {"testnet"});
+  EXPECT_EQ(r.status, proto::ResponseStatus::Error);
+}
+
+TEST_F(ConfigVerbs, ShowDhcpSaysWhatAClientIsHandedDefaultsApplied) {
+  auto none = Body(Send("show_dhcp"));
+  EXPECT_TRUE(none.value("servers", json::array()).empty());
+  ASSERT_EQ(Send("dhcp_set", {"testnet", "10.10.0.100-10.10.0.200"})
+                .status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(
+      Send("set_reservation", {"aa:bb:cc:dd:ee:01", "10.10.0.50", "b1"})
+          .status,
+      proto::ResponseStatus::Ok);
+  auto j = Body(Send("show_dhcp"));
+  ASSERT_EQ(j["servers"].size(), 1u);
+  const auto& s = j["servers"][0];
+  EXPECT_EQ(s.value("zone", ""), "testnet");
+  EXPECT_EQ(s.value("gateway", ""), "10.10.0.1");
+  EXPECT_TRUE(s.value("gateway_is_box", false));
+  // No forwarder on the zone: no resolver is handed out, and the view
+  // does not pretend one is.
+  EXPECT_TRUE(s["dns"].empty());
+  EXPECT_EQ(s["reservations"].size(), 1u);
+  EXPECT_EQ(s.value("lease", ""), "12h");
+
+  ASSERT_EQ(Send("dns_set", {"testnet", "9.9.9.9"}).status,
+            proto::ResponseStatus::Ok);
+  j = Body(Send("show_dhcp", {"testnet"}));
+  EXPECT_EQ(j["servers"][0]["dns"], json::array({"10.10.0.1"}));
+  EXPECT_TRUE(j["servers"][0].value("dns_is_box", false));
+  EXPECT_EQ(Send("show_dhcp", {"nope"}).status,
+            proto::ResponseStatus::Error);
+}
+
 // -- who starts what the verbs bind -----------------------------------
 //
 // The finding these close: `set dhcp` wrote the model, regenerated
