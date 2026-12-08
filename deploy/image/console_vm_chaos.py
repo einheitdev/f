@@ -29,6 +29,8 @@ its pid, and the time the box did not forward is measured.
 import argparse
 import json
 import pathlib
+import shlex
+import subprocess
 import sys
 import time
 
@@ -90,19 +92,12 @@ s["dns"] = [{"zone": "tlan", "upstream": ["198.51.100.53"]}]
 s["ntp"] = [{"zone": "tlan", "upstream": ["pool.ntp.org"],
              "serve": True}]
 d["logging"] = {"remote": [{"host": "198.51.100.1", "port": 5140}]}
-class Dumper(yaml.SafeDumper):
-  def increase_indent(self, flow=False, indentless=False):
-    return super().increase_indent(flow, False)
-# Block style throughout, but a list of upstreams in flow style: the
-# shape the CLI's text editor edits (it refuses the other two).
-text = yaml.dump(d, Dumper=Dumper, sort_keys=False,
-                 default_flow_style=False)
-import re
-text = re.sub(r"upstream:\n((?:\s+- [^\n]+\n)+)",
-              lambda m: "upstream: [" + ", ".join(
-                  x.strip()[2:] for x in m.group(1).splitlines()) + "]\n",
-              text)
-open("/etc/f/system.yaml", "w").write(text)
+# sshd handed to f: root keeps its key (cloud-init put it there), so
+# passwords default to off and nobody is locked out.
+d["ssh"] = {"enabled": True}
+# PyYAML's default shape (sequences at their key's column), which the
+# CLI's editor used to refuse (f/sysconfig/yaml_shape.h).
+yaml.safe_dump(d, open("/etc/f/system.yaml", "w"), sort_keys=False)
 """
 
 ZONES = """zone tlan = [tl0] { stats = on }
@@ -195,6 +190,13 @@ SERVICES = {
         "changes": ("set log remote 198.51.100.1 port 5141",
                     "set log remote 198.51.100.1 port 5140"),
     },
+    "ssh": {
+        "unit": "ssh.service",
+        "artifact": "/etc/ssh/sshd_config.d/10-f.conf",
+        "port": ("0.0.0.0", 22),
+        "changes": ("set ssh password on", "set ssh password off"),
+        "faults": ("kill", "corrupt", "port"),
+    },
     "console": {
         "unit": "einheit-f-ui.service",
         "artifact": None,
@@ -213,10 +215,31 @@ class Box:
     self.password = "chaos-" + str(int(time.time()))
     self.flip = {}
 
+  def ssh_argv(self, command, shared=True):
+    """ssh into the guest. Shared: over one connection kept open, so the
+    walk still reaches the guest while it takes sshd down."""
+    argv = console_vm.ssh_argv(self.state, self.ssh_port, command)
+    if shared:
+      argv[1:1] = ["-o", "ControlMaster=auto", "-o",
+                   f"ControlPath={self.state}/cm-%p", "-o",
+                   "ControlPersist=1200"]
+    return argv
+
   def sh(self, script, check=False, stdin=None):
     """A script in the guest, as root."""
-    return console_vm.guest(self.state, self.ssh_port, script, check=check,
-                            stdin=stdin)
+    r = subprocess.run(self.ssh_argv(["sh", "-c", shlex.quote(script)]),
+                       text=True, capture_output=True, check=False,
+                       input=stdin)
+    if check and r.returncode != 0:
+      sys.exit(f"in the guest: {script}\nexit {r.returncode}\n"
+               f"{r.stdout}{r.stderr}")
+    return r
+
+  def close(self):
+    """End the shared connection."""
+    argv = self.ssh_argv([])
+    argv[-1:-1] = ["-O", "exit"]
+    subprocess.run(argv, capture_output=True, check=False)
 
   def cli(self, command):
     """One `einheit-f` command: (exit status, output)."""
@@ -341,7 +364,9 @@ def inflict(box, name, how):
   svc = SERVICES[name]
   unit = svc["unit"]
   if how == "kill":
-    box.sh(f"systemctl kill -s KILL {unit}")
+    # The main process only: sshd's sessions, the walk's own among them,
+    # are processes of the same unit.
+    box.sh(f"systemctl kill --kill-whom=main -s KILL {unit}")
   elif how == "crashloop":
     # A runtime drop-in: the daemon dies a second after every start,
     # as a daemon with a fatal bug does. Gone at reboot.
@@ -386,6 +411,10 @@ def repair(box, name, how):
   """A normal change to the service. The console has no configuration
   in system.yaml, so it is started again as an operator would."""
   svc = SERVICES[name]
+  if how == "port" and name != "console":
+    # The cause is gone and the configuration is fine: what an operator
+    # runs then (f/confd/service_verb.h).
+    return box.cli(f"restart service {name}")
   if svc["changes"] is None:
     if how == "corrupt":
       return 0, "nothing of the console's is generated"
@@ -513,36 +542,72 @@ def step(box, c, n, name, how, results):
 
 
 def fd_steps(box, c, results):
-  """fd killed and fd stopped while every service runs."""
+  """fd stopped, then killed five times in a row, while every service
+  runs."""
   units = [s["unit"] for s in SERVICES.values()]
-  # Stopped first: a killed fd does not come back under the shipped
-  # unit (docs/architecture.md, rule 5), and would leave nothing to stop.
-  for how, command in (("stopped", "systemctl stop fd; sleep 2; "
-                                   "systemctl start fd"),
-                       ("killed", "systemctl kill -s KILL fd")):
+  kills = [("stopped", "systemctl stop fd; sleep 2; systemctl start fd")]
+  kills += [(f"killed {i}", "systemctl kill --kill-whom=main -s KILL fd")
+            for i in range(1, 6)]
+  for how, command in kills:
     print(f"==== fd {how} while the services run")
     pids = {u: box.sh(f"systemctl show -p MainPID --value {u}"
                       ).stdout.strip() for u in units}
+    fd_pid = box.sh("systemctl show -p MainPID --value fd").stdout.strip()
     t0 = box.now()
     box.sh(command)
-    for _ in range(30):
-      if box.sh("systemctl is-active fd").stdout.strip() == "active":
+    # Back: a new fd, active, forwarding. f-fd-retry waits up to a
+    # minute once systemd has given up.
+    back = False
+    for _ in range(240):
+      now_pid = box.sh("systemctl show -p MainPID --value fd").stdout.strip()
+      if (box.sh("systemctl is-active fd").stdout.strip() == "active" and
+          now_pid not in ("0", fd_pid) and
+          box.sh("cat /proc/sys/net/ipv4/ip_forward").stdout.strip() == "1"):
+        back = True
         break
       time.sleep(0.5)
     time.sleep(3)
     t = box.traffic(t0, box.now())
     print(f"  traffic across fd {how}: {t}")
+    print("  " + box.sh("journalctl -u fd -u f-fd-retry --since=-90s -o cat "
+                        "--no-pager | grep -E 'adopting|retry|repeated' | "
+                        "tail -3").stdout.strip().replace("\n", "\n  "))
+    c.that(back, f"fd is back after it was {how}")
     for u, pid in pids.items():
       now = box.sh(f"systemctl show -p MainPID --value {u}").stdout.strip()
-      c.that(now == pid and pid != "0", f"{u} kept running", f"{pid} -> {now}")
+      c.that(now == pid, f"{u} kept running", f"{pid} -> {now}")
     c.that(t["blocked_passed"] == 0, "the blocked flow never passed", str(t))
     c.that(t["allowed"] > 0 and t["allowed_failed"] < t["allowed"],
            "the allowed flow is back", str(t))
-    rc, out = box.cli(f"set address dmz0 10.77.{70 if how == 'killed' else 71}"
-                      ".1/24")
-    c.that(rc == 0, "f-confd applies a change afterwards", out[-300:])
-    box.cli("confirm")
     results.append(("fd", how, t))
+  rc, out = box.cli("set address dmz0 10.77.70.1/24")
+  c.that(rc == 0, "f-confd applies a change afterwards", out[-300:])
+  box.cli("confirm")
+
+
+def ssh_sessions(box, c, n):
+  """An SSH session open across an unrelated change, and a new one
+  after it: sshd is neither restarted nor reloaded by a change that
+  does not touch `ssh:`."""
+  print("==== ssh: a session across an unrelated change")
+  pid = box.sh("systemctl show -p MainPID --value ssh").stdout.strip()
+  held = subprocess.Popen(  # pylint: disable=consider-using-with
+      box.ssh_argv(["sh", "-c", "'echo open; sleep 120'"], shared=False),
+      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+  first = held.stdout.readline().strip()
+  c.that(first == "open", "a separate SSH session is open")
+  rc, out = box.cli(f"set address dmz0 10.77.{n}.1/24")
+  c.that(rc == 0, "an unrelated system change applies", out[-300:])
+  rc, out = box.cli("confirm")
+  c.that(rc == 0, "and confirms", out[-300:])
+  c.that(held.poll() is None, "the open SSH session is still there")
+  fresh = subprocess.run(box.ssh_argv(["true"], shared=False),
+                         capture_output=True, check=False)
+  c.that(fresh.returncode == 0, "a new SSH session opens after it",
+         fresh.stderr.decode()[-200:])
+  c.that(box.sh("systemctl show -p MainPID --value ssh").stdout.strip() ==
+         pid, "sshd was not restarted")
+  held.kill()
 
 
 def main():
@@ -567,8 +632,12 @@ def main():
     n = 1
     wanted = args.only.split(",") if args.only else list(SERVICES)
     for name in wanted:
-      for how in ("kill", "crashloop", "corrupt", "port", "memory"):
+      for how in SERVICES[name].get(
+          "faults", ("kill", "crashloop", "corrupt", "port", "memory")):
         step(box, c, n, name, how, results)
+        n += 1
+      if name == "ssh":
+        ssh_sessions(box, c, n)
         n += 1
     box.sh("logger -t chaos 'after the walk'")
     time.sleep(1)
@@ -582,6 +651,7 @@ def main():
             f"{t['longest_gap_s']:9.2f}s  {t['blocked']:7}  "
             f"{t['blocked_passed']:6}")
     print(json.dumps({"passed": c.passed, "failed": c.failed}))
+    box.close()
     if not args.keep:
       console_vm.down(args.state)
   return 0 if not c.failed else 1
