@@ -227,9 +227,9 @@ Traffic › Leases is who holds an address from this box's DHCP server, as it ha
 | Column | From |
 |---|---|
 | Address, MAC, Hostname, Expires in | dnsmasq's lease file; *Expires in* counts down every second |
-| Maker | the first half of the MAC in the IEEE's list, where the box has it (Debian's `ieee-data`, `/usr/share/ieee-data/oui.txt`); nothing is fetched, and without the list the column is empty and the page says why |
-| Zone | the statically addressed interface whose subnet holds the address |
-| Port, Online | the neighbour table (`ip -j neigh show`, at most every three seconds): *yes* when the address answered a moment ago, *idle* when it is known and has not been asked lately, *no* otherwise |
+| Maker | the first half of the MAC in the IEEE's list, where the box has it (Debian's `ieee-data`, which the package recommends, `/usr/share/ieee-data/oui.txt`); nothing is fetched. Without the list every row's maker would be empty, so the column is not drawn and the page's info says why |
+| Zone | the statically addressed interface whose subnet holds the address, and the port the neighbour table last saw it on |
+| Online | the neighbour table (`ip -j neigh show`, at most every three seconds): *yes* when the address answered a moment ago, *idle* when it is known and has not been asked lately, *no* otherwise |
 | First seen, Renewed | the console's lease history, and the device journal `einheit-f show leases` keeps |
 
 One search box (`/` goes there) matches address, MAC, host name, maker and zone as it is typed. The zone picker, *all, held, offline, static, gone* and *new, 1h* narrow the list; they are in the address bar, so a filtered list can be sent to somebody. Columns sort. A row whose content changed lights up for a moment. j and k move through the rows and Enter shows the device in the dock with its events. A row's actions: **make static** (the reservation sheet on DHCP, with the lease's values), **copy** (address, MAC and name), **ping** (Diagnostics with the address in its form), and the address's **connections** and **drops**. On a phone each lease is a card rather than a table to scroll sideways. A viewer sees every lease and no action.

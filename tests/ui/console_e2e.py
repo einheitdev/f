@@ -5325,8 +5325,8 @@ FEATURE_BOXES = {
         "nav": ["Rules", "Tables", "Interfaces", "Zones", "Change"],
         "no_nav": ["DHCP", "Leases"],
         "gone": ["/network/dhcp", "/traffic/leases", "/traffic/leases/rows",
-                 "/traffic/leases/inspect", "/traffic/leases/history",
-                 "/traffic/leases/events"],
+                 "/traffic/leases/inspect", "/traffic/leases/history"],
+        "no_stream": ["/traffic/leases/events"],
         "served": ["/network/interfaces", "/network/review"],
         "refused": [("/network/edit", {"op": "dhcp", "zone": "lan",
                                        "ranges": "10.9.0.100-10.9.0.200"}),
@@ -5424,6 +5424,16 @@ def features_checks(b, c, url, box, shots):
     c.that(facts == 404 and shell,
            f"{box}: {path} is a 404 inside the console ({facts}, "
            f"shell {shell})")
+  # A stream is not a page: what is gone is that it can be opened.
+  for path in want.get("no_stream", []):
+    opened = b.js(
+        "new Promise(done => { var ws = new WebSocket((location.protocol "
+        "=== 'https:' ? 'wss://' : 'ws://') + location.host + "
+        + json.dumps(path) + "); ws.onopen = () => { ws.close(); "
+        "done('open'); }; ws.onerror = () => done('refused'); "
+        "setTimeout(() => done('nothing'), 4000); })")
+    c.that(opened == "refused",
+           f"{box}: the stream {path} cannot be opened ({opened})")
   b.errors.clear()
   for path in want["served"]:
     b.goto(url + path)

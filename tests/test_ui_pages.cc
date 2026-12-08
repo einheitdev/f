@@ -2595,7 +2595,8 @@ TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
         "href=\"/traffic/connections?q=10.9.0.50\"",
         "href=\"/traffic/drops?src=10.9.0.50\"",
         // No maker list on this box is said, not hidden.
-        "Debian's ieee-data package", "the moment the server writes it",
+        "Debian's ieee-data package), so there is no Maker column",
+        "the moment the server writes it",
         "einheit-f show leases", "href=\"/network/dhcp\">DHCP</a>"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
@@ -2605,6 +2606,17 @@ TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
   EXPECT_FALSE(Has(html, "<b>alpha"));
   EXPECT_TRUE(Has(html, "&lt;b&gt;alpha"));
   EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
+}
+
+TEST(LeasesPageHtml, TheMakerColumnIsThereWhereTheBoxHasTheList) {
+  const auto eng = ConsoleEngine();
+  auto without = LeasesData("operator");
+  EXPECT_FALSE(Has(RenderWith(eng, "fw/leases_rows", without), ">Maker<"));
+  without["vendors_known"] = true;
+  without["rows"][0]["vendor"] = "QEMU virtual NIC";
+  const auto with = RenderWith(eng, "fw/leases_rows", without);
+  EXPECT_TRUE(Has(with, ">Maker</th>"));
+  EXPECT_TRUE(Has(with, "<td data-label=\"Maker\">QEMU virtual NIC</td>"));
 }
 
 TEST(LeasesPageHtml, AViewerSeesEveryLeaseAndNoAction) {
