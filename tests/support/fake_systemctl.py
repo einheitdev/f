@@ -28,6 +28,11 @@ imaginary box, not of the code under test:
   missing        the unit file does not exist; `show` says
                 LoadState=not-found, the way systemd does
 
+A unit with `"limit": true` is one systemd has given up on
+(StartLimitBurst): every start fails until `reset-failed`. Every verb
+run on a unit is appended to its `calls`, so a test can prove that
+nothing was run on a unit a change does not touch.
+
 A unit not named in the table is `not-found`, which is the honest
 default: an appliance is not obliged to have every unit installed.
 """
@@ -97,6 +102,9 @@ def do_show(table, name, args):
 
 def start(rec):
   """Move a unit to whatever starting it produces on this box."""
+  if rec.get("limit"):
+    rec.update(active="failed", sub="failed", result="start-limit-hit")
+    return 1
   how = rec.get("on_start", "ok")
   if how == "fail":
     rec.update(active="failed", sub="failed", result="exit-code")
@@ -135,7 +143,13 @@ def main(argv):
     return 5
 
   rc = 0
-  if verb == "enable":
+  if verb != "is-active":
+    rec.setdefault("calls", []).append(" ".join([verb] + flags))
+  if verb == "reset-failed":
+    rec["limit"] = False
+    if rec["active"] == "failed":
+      rec.update(active="inactive", sub="dead", result="success")
+  elif verb == "enable":
     rec["enabled"] = "enabled"
     if "--now" in flags:
       rc = start(rec)

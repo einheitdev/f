@@ -25,6 +25,7 @@
 #ifndef INCLUDE_F_CONFD_SYSTEM_BACKEND_H_
 #define INCLUDE_F_CONFD_SYSTEM_BACKEND_H_
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -103,6 +104,18 @@ struct Activation {
   /// Null only in a test that has nothing to reconcile; the activator
   /// then says it did not look rather than implying it found nothing.
   const sysconfig::SystemConfig* model = nullptr;
+  /// The document asks rsyslog to forward (its fragment exists).
+  bool rsyslog_wanted = false;
+  /// The service units this change touches
+  /// (f/sysconfig/service_module.h). Only these are acted on, and only
+  /// their state can fail the activation; every other unit is reported
+  /// and left as it is. Unset: every unit is in the change, for a
+  /// caller that cannot tell (a test building an Activation by hand).
+  std::optional<std::vector<std::string>> touched;
+  /// Do every step and report every failure instead of stopping at the
+  /// first: the activation of a revert, which has nowhere further back
+  /// to go and must put back as much as it can.
+  bool best_effort = false;
 };
 
 /// Makes written artifacts take effect. Returns a description of what
@@ -116,7 +129,11 @@ using Activator = std::function<
 /// brings the units the model implies into the state it implies —
 /// reporting what systemd says afterwards, never what was asked for.
 /// @param systemctl Path to systemctl. A test points it at a stub.
-auto DefaultActivator(std::string systemctl = "systemctl")
+/// @param settle How long a unit just (re)started is given before it
+///     is read back again; see `ReconcileOptions::settle`.
+auto DefaultActivator(
+    std::string systemctl = "systemctl",
+    std::chrono::milliseconds settle = std::chrono::milliseconds(0))
     -> Activator;
 
 /// An activator that does nothing and says so. For hosts where the
@@ -151,6 +168,9 @@ struct SystemBackendOptions {
   std::function<std::optional<std::string>()> ssh_sync;
   /// dnsmasq binary, used for its own config check.
   std::string dnsmasq_path = "/usr/sbin/dnsmasq";
+  /// chronyd and rsyslogd, for theirs.
+  std::string chronyd_path = "/usr/sbin/chronyd";
+  std::string rsyslogd_path = "/usr/sbin/rsyslogd";
   /// Generated networkd unit directory.
   std::string networkd_dir = "/etc/systemd/network";
   /// Generated sysctl drop-in directory. The forwarding setting lives
@@ -165,8 +185,11 @@ struct SystemBackendOptions {
   /// Path to systemctl, for the default activator. A test bench points
   /// it at a stub; nothing else should.
   std::string systemctl_path = "systemctl";
+  /// What the default activator gives a unit it just (re)started before
+  /// it reads its state a second time.
+  std::chrono::milliseconds settle = std::chrono::milliseconds(1500);
   /// How the written artifacts are made live. Defaults to
-  /// DefaultActivator(systemctl_path).
+  /// DefaultActivator(systemctl_path, settle).
   Activator activate;
   /// Where the feature switches are read from, on every apply: a
   /// switch thrown by root is in force at the next apply without a
@@ -247,6 +270,33 @@ class SystemBackend final
  private:
   auto LoadSnapshot(const std::string& digest) const
       -> std::expected<std::string, std::string>;
+
+  /// Where the digest of the document this daemon last made live is
+  /// kept, and that document. A change is measured against it.
+  auto AppliedMarker() const -> std::string;
+  auto AppliedText() const -> std::expected<std::string, std::string>;
+
+  /// Why `Install` stopped, and whether it had written anything yet.
+  struct InstallFailure {
+    einheit::cli::confd::ApplyError code;
+    std::string message;
+    /// Something on disk or in the running system had already changed,
+    /// so the way out is to put the prior document back.
+    bool wrote = false;
+  };
+
+  /// Make `next` the running document: check the touched services,
+  /// write every artifact, install the document, activate. The steps
+  /// after the checks are the part a revert repeats with the roles of
+  /// the two documents swapped.
+  /// @param prior The document running before; null when none is.
+  /// @param revert This is the way back from a failed change: drift
+  ///     is overwritten and every failure is reported, none refused.
+  auto Install(const sysconfig::SystemConfig& next,
+               const std::string& text,
+               const sysconfig::SystemConfig* prior, bool force,
+               bool revert)
+      -> std::expected<std::string, InstallFailure>;
 
   SystemBackendOptions opts_;
   einheit::cli::schema::Schema schema_;

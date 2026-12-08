@@ -10,6 +10,19 @@ Documentation=man:chronyd(8)
 After=network-online.target fd.service
 Wants=network-online.target
 
+# One chronyd per box. The distribution's chrony.service (pulled in by
+# the package's dependency on chrony, enabled by Debian) holds
+# /run/chrony/chronyd.pid, and an f-chrony started beside it exits at
+# once with "Another chronyd may already be running": on a box where
+# f was installed with apt rather than from the image, `set ntp` could
+# never be served. Starting f-chrony stops chrony.service; the image
+# disables it outright (build_image.py). Ordered after it as well, so
+# that its stop has finished before this starts: both units own
+# RuntimeDirectory=chrony, and a stop that removes /run/chrony while
+# this start makes it fails the start at step RUNTIME_DIRECTORY.
+Conflicts=chrony.service
+After=chrony.service
+
 # The config is a derived artifact. Its absence means the model bound
 # no ntp service, and this unit should not have been enabled — so
 # failing to start is the right answer, never a silent no-op.
@@ -42,6 +55,16 @@ ExecStart=/usr/sbin/chronyd -d -f /etc/chrony/f-generated.conf
 
 Restart=on-failure
 RestartSec=5s
+# Backing off between tries, as f-dnsmasq does.
+RestartSteps=4
+RestartMaxDelaySec=60s
+
+# Resource isolation (docs/architecture.md, "System services are
+# islands"): chronyd is small and single-threaded; these are its fence.
+OOMScoreAdjust=300
+MemoryMax=128M
+TasksMax=16
+CPUWeight=50
 
 # CAP_SYS_TIME is the whole point; the rest are for binding the
 # server port and for hardware timestamping.
@@ -70,7 +93,15 @@ SystemCallArchitectures=native
 # The drift file lives in chrony's own state directory for the same
 # AppArmor reason as the config. A drift file it cannot write is a
 # daemon that relearns the oscillator's error on every boot.
-ReadWritePaths=/var/lib/chrony /var/log/chrony /run/chrony /dev/rtc0
+#
+# Optional (`-`) but for the state directory: /run/chrony is made by
+# RuntimeDirectory= only for the daemon, after the ExecCondition below
+# has already had its namespace set up, and a board may have no RTC. A
+# required path that is missing fails the namespace step, and the unit
+# with it ("Failed at step NAMESPACE"), which is how f-chrony never
+# started on a box where chrony.service was not running to leave
+# /run/chrony behind.
+ReadWritePaths=/var/lib/chrony -/var/log/chrony -/run/chrony -/dev/rtc0
 StateDirectory=chrony
 RuntimeDirectory=chrony
 

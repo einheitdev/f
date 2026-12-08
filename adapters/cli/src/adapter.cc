@@ -237,6 +237,15 @@ auto RenderShowStatus(const Response& resp,
                     p.value("text", std::string("a change"))),
         Semantic::Warn);
   }
+  // A service that is down, named as that service. The firewall is
+  // not it: fd depends on none of them.
+  for (const auto& line : j.value("service_faults", json::array())) {
+    if (!line.is_string()) continue;
+    row("SERVICE DOWN",
+        line.get<std::string>() +
+            " (the datapath does not depend on it; `show services`)",
+        Semantic::Bad);
+  }
   if (j.contains("session") && j["session"].is_object()) {
     const auto& sess = j["session"];
     const auto n = sess.value("system_edits", 0);
@@ -3826,7 +3835,12 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     auto have = JoinStrings(s.value("answers_on", json::array()));
     std::string answers;
     Semantic answers_sem = Semantic::Default;
-    if (!s.value("answers_known", false)) {
+    if (!s.value("serves_clients", true)) {
+      // It answers nobody on the box's ports (rsyslog forwards), so
+      // there is no binding to be right or wrong about.
+      answers = "-";
+      answers_sem = Semantic::Dim;
+    } else if (!s.value("answers_known", false)) {
       // Never a blank and never a zero: an unanswerable question is
       // not the same answer as "nowhere".
       answers = "? (" + s.value("observed", "not observed") + ")";
@@ -3855,6 +3869,25 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     });
   }
   RenderFormatted(t, renderer);
+  // f's own units, apart from the services: what the datapath and the
+  // configuration daemon are doing while a service is up or down.
+  if (const auto appliance = j.value("appliance", json::array());
+      !appliance.empty()) {
+    Table a;
+    AddColumn(a, "F UNIT", Align::Left, Priority::High);
+    AddColumn(a, "STATE", Align::Left, Priority::High);
+    AddColumn(a, "UNIT", Align::Left, Priority::Low);
+    for (const auto& u : appliance) {
+      AddRow(a, {
+          Cell{u.value("name", ""), Semantic::Emphasis},
+          Cell{u.value("state", "unknown"),
+               u.value("healthy", false) ? Semantic::Good : Semantic::Bad},
+          Cell{u.value("unit", ""), Semantic::Dim},
+      });
+    }
+    renderer.Out() << "\n";
+    RenderFormatted(a, renderer);
+  }
   // Zones whose DHCP advertises something other than this box. Shown
   // only when set: a line on every zone saying "this box" would bury
   // the one that differs, and that one is the whole point.
@@ -5256,6 +5289,7 @@ class FwAdapter final : public cli::ProductAdapter {
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
              "DHCP/DNS health, and what they are bound to"),
+        MakeRestartService(),
         Show("dns", "show_dns",
              "The DNS forwarder of each zone, where it answers and whom "
              "it asks, and the names this box answers itself (`set dns "
@@ -5916,6 +5950,23 @@ class FwAdapter final : public cli::ProductAdapter {
   // The box's own update (f/confd/update_verb.h, deploy/f_update.py).
   // Admin only: it installs software as root and restarts the
   // firewall. `show update` is everybody's.
+  static auto MakeRestartService() -> CommandSpec {
+    CommandSpec c;
+    c.path = "restart service";
+    c.wire_command = "service_restart";
+    c.help = "Start one of f's services again when its configuration is "
+             "fine and it has stopped, or systemd has given up on it (a "
+             "port another program held, memory): clears the failure, "
+             "restarts it and says what systemd reports afterwards. A "
+             "change to a service restarts it by itself; this is for "
+             "the rest. Never fd, f-confd or another unit.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name",
+               .help = "dnsmasq, chrony, rsyslog or ssh",
+               .required = true}};
+    return c;
+  }
+
   static auto MakeShowUpdate() -> CommandSpec {
     return Show("update", "show_update",
                 "The box's own update: the version installed, the "

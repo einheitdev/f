@@ -81,6 +81,15 @@ struct ServiceStatus {
   BindingReport observed;
   /// The last thing the service said, when it said something bad.
   std::string detail;
+  /// False for a service that answers no client on the box's ports
+  /// (rsyslog forwards; f's own daemons). Its binding is not observed
+  /// and not a fault.
+  bool serves_clients = true;
+
+  /// True when nothing about this service needs anybody: it runs as the
+  /// document says, or it is not configured. The one definition `show
+  /// services`, `show status` and the console all use.
+  auto Healthy() const -> bool;
 
   /// Interfaces the model expects but the kernel does not show a
   /// socket for. Empty when the observation is unavailable — an
@@ -140,6 +149,18 @@ struct ServiceProbe {
 auto QueryServices(const SystemConfig& cfg,
                    const ServiceProbe& probe = {})
     -> std::vector<ServiceStatus>;
+
+/// f's own units: fd (the datapath's daemon), f-confd and the console.
+/// Status only; no apply acts on them, and one that is not installed
+/// on this box is left out rather than reported missing.
+auto QueryApplianceUnits(const ServiceProbe& probe = {})
+    -> std::vector<ServiceStatus>;
+
+/// One line for every unit in `units` that is not `Healthy()`: what
+/// `show status` and the console put in front of somebody, so that a
+/// failing service is reported against that service and nothing else.
+auto ServiceFaults(const std::vector<ServiceStatus>& units)
+    -> std::vector<std::string>;
 
 /// Classify a raw `systemctl is-active` answer against whether the
 /// model expects the unit to be running, and how many times systemd

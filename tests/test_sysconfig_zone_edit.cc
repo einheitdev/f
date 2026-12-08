@@ -404,7 +404,11 @@ TEST(SysconfigServiceEdit, AnEmptyFlowSequenceIsRefusedByTheModel) {
 /// A NON-empty inline value is a document this editor cannot extend
 /// without guessing, and it must say so rather than produce the same
 /// unparseable file with a different cause.
-TEST(SysconfigServiceEdit, RefusesAServicesMapWrittenInline) {
+// It used to be refused ("one key per line"). The editor now brings a
+// document written in flow style into its own shape first
+// (f/sysconfig/yaml_shape.h), so the edit is made and nothing else in
+// the document changes meaning.
+TEST(SysconfigServiceEdit, EditsAServicesMapWrittenInline) {
   const std::string doc =
       "zones:\n"
       "  lan:\n"
@@ -416,11 +420,11 @@ TEST(SysconfigServiceEdit, RefusesAServicesMapWrittenInline) {
       "services: {dns: [{zone: lan}]}\n";
   auto out =
       SetDhcpServer(doc, "lan", "10.10.0.100", "10.10.0.200", "12h");
-  ASSERT_FALSE(out.has_value());
-  EXPECT_NE(out.error().find("services"), std::string::npos)
-      << out.error();
-  EXPECT_NE(out.error().find("one key per line"), std::string::npos)
-      << out.error();
+  ASSERT_TRUE(out.has_value()) << out.error();
+  auto parsed = ParseSystemConfigString(*out);
+  ASSERT_TRUE(parsed.has_value()) << *out;
+  EXPECT_EQ(parsed->dhcp.size(), 1u);
+  EXPECT_EQ(parsed->dns.size(), 1u);
 }
 
 TEST(SysconfigServiceEdit, ReRangesAnExistingServer) {

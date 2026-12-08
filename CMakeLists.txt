@@ -224,12 +224,14 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/networkd.cc
   src/sysconfig/observe.cc
   src/sysconfig/parse.cc
+  src/sysconfig/service_module.cc
   src/sysconfig/service_status.cc
   src/sysconfig/service_units.cc
   src/sysconfig/run.cc
   src/sysconfig/sysctl.cc
   src/sysconfig/storage.cc
   src/sysconfig/validate.cc
+  src/sysconfig/yaml_shape.cc
 )
 
 target_include_directories(libf-sysconfig PUBLIC
@@ -532,6 +534,7 @@ add_library(libf-confd STATIC
   src/confd/backup_verb.cc
   # The door to the configuration's history (f/confd/history_verb.h).
   src/confd/history_verb.cc
+  src/confd/service_verb.cc
   # SSH keys handed to the one writer of the key store
   # (f/confd/ssh_verbs.h).
   src/confd/ssh_verbs.cc
@@ -718,6 +721,10 @@ install(TARGETS f-terminal
 )
 install(PROGRAMS deploy/f_install.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
+install(PROGRAMS deploy/f_fd_retry.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-fd-retry
+  COMPONENT f
+)
 install(PROGRAMS deploy/f_datapath_tune.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
   COMPONENT f)
@@ -823,6 +830,7 @@ install(FILES
   deploy/systemd/f-chrony.service
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
+  deploy/systemd/f-fd-retry.service
   deploy/systemd/f-update.service
   deploy/systemd/f-backup@.service
   deploy/systemd/f-backup.timer
@@ -842,6 +850,13 @@ install(FILES
   deploy/systemd/f-terminal.socket
   deploy/systemd/f-terminal@.service
   DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
+)
+
+# rsyslog's fence on an f box (docs/architecture.md): a drop-in for the
+# distribution's own unit, which f adds a forwarding fragment to.
+install(FILES deploy/systemd/rsyslog.service.d/50-f-limits.conf
+  DESTINATION ${F_UNIT_DIR}/rsyslog.service.d
   COMPONENT f
 )
 

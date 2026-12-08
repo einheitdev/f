@@ -875,6 +875,7 @@ class FLocalTransport final
       return HandleHistory(req);
     }
     if (req.command == "history_restore") return HandleRestoreHistory(req);
+    if (req.command == "service_restart") return HandleServiceRestart(req);
     if (req.command == "show_ssh") return HandleShowSsh(req);
     if (req.command == "ssh_set" || req.command == "ssh_delete") {
       return HandleSshSet(req);
@@ -2620,6 +2621,18 @@ class FLocalTransport final
       pending.push_back(std::move(p));
     }
     body["pending_changes"] = pending;
+    // Every service and f unit that is not healthy, one line each and
+    // against its own name. The datapath does not depend on any of
+    // them (docs/architecture.md), and these lines are how a failing
+    // service is seen without being mistaken for a failing firewall.
+    {
+      std::vector<sc::ServiceStatus> units;
+      if (auto cfg = sc::ParseSystemConfigFile(SystemConfigPath()); cfg) {
+        units = sc::QueryServices(*cfg);
+      }
+      for (auto& u : sc::QueryApplianceUnits()) units.push_back(std::move(u));
+      body["service_faults"] = sc::ServiceFaults(units);
+    }
     AddFeaturesNote(&body);
     AddLanClashNote(&body);
     if (candidate_.active) {
@@ -4424,6 +4437,26 @@ class FLocalTransport final
     ropts.before = before;
     if (dnsmasq_changed) {
       ropts.config_changed.push_back("f-dnsmasq.service");
+    }
+    if (!act) {
+      // f-confd applied this change and judged the services it touched
+      // (docs/architecture.md, "A change is judged by what it
+      // touches"): it answered Ok, so every one of them runs. A unit
+      // that is in the same bad state it was in before is one the
+      // change was not about. It is reported, and it does not turn a
+      // change that is live into an error: that was the pfSense
+      // failure, made here a second time after f-confd stopped making
+      // it.
+      const auto now = ServiceStatesNow(cfg);
+      std::set<std::string> touched;
+      for (const auto& [unit, state] : now) {
+        const auto was = before.find(unit);
+        if (state == sc::ServiceState::kRunning || was == before.end() ||
+            was->second != state) {
+          touched.insert(unit);
+        }
+      }
+      ropts.touched = std::move(touched);
     }
     auto report = sc::ReconcileServices(cfg, ropts);
     json rows = json::array();
@@ -7142,6 +7175,22 @@ class FLocalTransport final
     return MakeOk(req.id, j.is_object() ? j : json::object());
   }
 
+  /// `restart service <name>`: f-confd clears the unit's failure,
+  /// restarts it and reads it back (f/confd/service_verb.h). Only f's
+  /// own services; f-confd refuses anything else, and refuses a viewer.
+  auto HandleServiceRestart(const proto::Request& req) -> proto::Response {
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "service_restart", req.args, {},
+                             std::chrono::seconds(30));
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd restarts services; start it (systemctl "
+                     "start f-confd)");
+    }
+    resp->id = req.id;
+    return *resp;
+  }
+
   /// `show update` and `update <verb>`: f-confd runs f-update
   /// (f/confd/update_verb.h). A check and a download are followed
   /// until they end, so the answer is what they found; an apply is
@@ -8851,10 +8900,8 @@ class FLocalTransport final
           {"unit", s.unit},
           {"state", sc::ServiceStateName(s.state)},
           {"expected", s.expected},
-          {"healthy", (s.state == sc::ServiceState::kRunning ||
-                       s.state == sc::ServiceState::kNotConfigured ||
-                       s.state == sc::ServiceState::kActivating) &&
-                          !s.Mismatched()},
+          {"healthy", s.Healthy()},
+          {"serves_clients", s.serves_clients},
           {"zones", s.zones},
           // Intent and observation are two keys, never one. A single
           // "interfaces" key is what let this view print identical
@@ -8874,10 +8921,23 @@ class FLocalTransport final
           {"detail", s.detail.empty() ? s.observed.detail : s.detail},
       });
     }
+    // f's own units, beside the services and apart from them: a
+    // service that fails is reported against that service, and these
+    // rows say what the datapath and the configuration daemon are
+    // doing meanwhile.
+    json appliance = json::array();
+    for (const auto& s : sc::QueryApplianceUnits()) {
+      appliance.push_back({{"name", s.name},
+                           {"unit", s.unit},
+                           {"state", sc::ServiceStateName(s.state)},
+                           {"healthy", s.Healthy()},
+                           {"detail", s.detail}});
+    }
     auto plan = sc::PlanDnsmasq(cfg);
     auto drift = sc::CheckDnsmasqDrift(cfg, cfg_.dnsmasq_conf);
     return MakeOk(req.id, {
         {"services", services},
+        {"appliance", appliance},
         {"dhcp_dns", [&] {
            // Only the zones that override it. The default -- point
            // clients at this box -- is the common case and saying so

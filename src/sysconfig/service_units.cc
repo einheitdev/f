@@ -14,6 +14,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -157,6 +158,18 @@ auto Classify(const UnitObservation& obs, bool wanted) -> ServiceState {
                        obs.load_state);
 }
 
+/// Whether systemd may refuse to start the unit for its history: it
+/// failed, or it has been restarting, which counts against its
+/// StartLimitBurst even while it is up between two crashes. Found on
+/// the KVM chaos walk: an OOM-looping chrony was `active` at the moment
+/// it was looked at, and the restart of the change that fixed it was
+/// refused as "attempted too often".
+auto NeedsReset(ServiceState now, const UnitObservation& obs) -> bool {
+  return now == ServiceState::kFailed ||
+         now == ServiceState::kRestarting || obs.restarts > 0 ||
+         (!obs.result.empty() && obs.result != "success");
+}
+
 }  // namespace
 
 auto UnitObservation::Installed() const -> bool {
@@ -268,6 +281,11 @@ auto UnitActionName(UnitAction a) -> std::string {
 }
 
 auto UnitOutcome::Ok() const -> bool {
+  // A unit the change does not touch is reported, and never decides
+  // the change. This is the line that keeps a service that was already
+  // failing from refusing an interface address or a route.
+  if (!in_change) return true;
+  if (shared && !wanted) return true;
   if (wanted) return after == ServiceState::kRunning;
   // Not wanted: the only thing that is wrong is still running.
   // `kUnexpected` is exactly that. A unit nobody wants that is
@@ -278,6 +296,13 @@ auto UnitOutcome::Ok() const -> bool {
 }
 
 auto UnitOutcome::Silent() const -> bool {
+  // Outside the change only a fault is worth a line.
+  if (!in_change) {
+    return after == ServiceState::kRunning ||
+           after == ServiceState::kNotConfigured ||
+           (shared && !wanted);
+  }
+  if (shared && !wanted && command.empty()) return true;
   return command.empty() && !wanted &&
          after == ServiceState::kNotConfigured &&
          (before == after || before == ServiceState::kUnknown);
@@ -285,6 +310,18 @@ auto UnitOutcome::Silent() const -> bool {
 
 auto UnitOutcome::Summary() const -> std::string {
   const auto state = ServiceStateName(after);
+  if (!in_change) {
+    return std::format(
+        "{}: {} — not part of this change, so it was left as it was "
+        "and did not decide it{}{}",
+        unit, state, detail.empty() ? "" : ": ", detail);
+  }
+  if (shared && !wanted) {
+    return std::format(
+        "{}: f's fragment is gone, and a running {} was told to re-read "
+        "what is left (`{}`)",
+        unit, unit, command.empty() ? "nothing run" : command);
+  }
   if (!wanted) {
     if (after == ServiceState::kNotConfigured) {
       if (action == UnitAction::kStopped) {
@@ -459,6 +496,23 @@ auto ReconcileServices(const SystemConfig& cfg,
       continue;
     }
 
+    // Not part of this change: look, say, and do nothing. Starting a
+    // service the change is not about is how one failing service turns
+    // every unrelated apply into a restart of it; refusing the change
+    // over it is how it turns into a box nobody can reconfigure.
+    if (opts.touched && !opts.touched->contains(want.unit)) {
+      o.in_change = false;
+      o.action = UnitAction::kNone;
+      o.after = Classify(before, want.wanted);
+      if (o.after == ServiceState::kFailed ||
+          o.after == ServiceState::kRestarting ||
+          o.after == ServiceState::kStopped) {
+        o.detail = opts.ops.log ? opts.ops.log(want.unit) : "";
+      }
+      report.units.push_back(std::move(o));
+      continue;
+    }
+
     // From the LIVE observation, never the snapshot: what to run is a
     // decision about the box as it is now, while `o.before` may be a
     // record of how it was before somebody else acted.
@@ -503,6 +557,12 @@ auto ReconcileServices(const SystemConfig& cfg,
         o.action = UnitAction::kRefused;
         o.detail = "this process cannot change unit state";
       } else {
+        // A unit systemd has given up on (StartLimitBurst) refuses a
+        // start until its failure is cleared. This change is about it,
+        // so it gets its chance.
+        if (want.wanted && NeedsReset(now, before)) {
+          (void)opts.ops.act({"reset-failed"}, want.unit);
+        }
         auto [rc, out] = opts.ops.act(verb, want.unit);
         // The exit code is not the answer and is not reported as one.
         // It is kept only to explain a unit that did not move.
@@ -511,8 +571,15 @@ auto ReconcileServices(const SystemConfig& cfg,
     }
 
     // Ask again. Everything above this line is intent.
-    const auto after =
-        verb.empty() ? before : opts.ops.observe(want.unit);
+    auto after = verb.empty() ? before : opts.ops.observe(want.unit);
+    if (!verb.empty() && want.wanted && opts.settle.count() > 0 &&
+        opts.ops.act) {
+      // Started is not the same as staying up: a daemon that cannot
+      // bind its port is `active` for the moment between fork and
+      // exit. Look once more after it has had time to fail.
+      std::this_thread::sleep_for(opts.settle);
+      after = opts.ops.observe(want.unit);
+    }
     o.after = Classify(after, want.wanted);
     if (o.after == ServiceState::kUnknown && after.unreachable) {
       if (o.detail.empty()) o.detail = "systemctl could not be asked";
@@ -526,6 +593,75 @@ auto ReconcileServices(const SystemConfig& cfg,
     report.units.push_back(std::move(o));
   }
   return report;
+}
+
+auto ReconcileSharedUnit(const std::string& unit,
+                         const std::string& name, bool wanted,
+                         bool changed, const ReconcileOptions& opts)
+    -> UnitOutcome {
+  UnitOutcome o;
+  o.unit = unit;
+  o.name = name;
+  o.wanted = wanted;
+  o.shared = true;
+  o.in_change = changed;
+  if (!opts.ops.observe) {
+    o.action = UnitAction::kRefused;
+    o.after = ServiceState::kUnknown;
+    o.detail = "no way to ask systemd was configured";
+    return o;
+  }
+  const auto before = opts.ops.observe(unit);
+  o.before = Classify(before, wanted);
+  o.after = o.before;
+  if (!changed) {
+    if (o.after == ServiceState::kFailed ||
+        o.after == ServiceState::kRestarting ||
+        o.after == ServiceState::kStopped) {
+      o.detail = opts.ops.log ? opts.ops.log(unit) : "";
+    }
+    return o;
+  }
+  if (!before.Installed()) {
+    o.action = wanted ? UnitAction::kRefused : UnitAction::kNone;
+    o.detail = before.unreachable
+                   ? "systemctl could not be asked"
+                   : std::format("systemd reports LoadState={}",
+                                 before.load_state.empty()
+                                     ? "(nothing)"
+                                     : before.load_state);
+    return o;
+  }
+  // Wanted: it must run on the new fragment, so a stopped one is
+  // started (restart does both). Not wanted: the fragment is gone, and
+  // a running daemon re-reads what is left; one that is not running is
+  // not f's to start.
+  std::vector<std::string> verb =
+      wanted ? std::vector<std::string>{"restart"}
+             : std::vector<std::string>{"try-restart"};
+  o.command = std::format("systemctl {} {}", Join(verb, " "), unit);
+  o.action = wanted ? UnitAction::kRestarted : UnitAction::kNone;
+  if (!opts.ops.act) {
+    o.action = UnitAction::kRefused;
+    o.detail = "this process cannot change unit state";
+    return o;
+  }
+  const auto now = Classify(before, wanted);
+  if (wanted && NeedsReset(now, before)) {
+    (void)opts.ops.act({"reset-failed"}, unit);
+  }
+  auto [rc, out] = opts.ops.act(verb, unit);
+  if (rc != 0) o.detail = Trim(out);
+  auto after = opts.ops.observe(unit);
+  if (wanted && opts.settle.count() > 0) {
+    std::this_thread::sleep_for(opts.settle);
+    after = opts.ops.observe(unit);
+  }
+  o.after = Classify(after, wanted);
+  if (!o.Ok() && o.detail.empty()) {
+    o.detail = opts.ops.log ? opts.ops.log(unit) : "";
+  }
+  return o;
 }
 
 auto EnforceUnitGates(const SystemConfig* cfg,

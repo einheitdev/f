@@ -14,6 +14,9 @@
   <span class="c-live"><span class="c-dot" data-state="live"></span>live</span>
 </div>
 <div class="c-content">
+  <div id="ov-services" data-poll="/overview/part?part=services" data-poll-ms="10000">
+{% include "fw/overview_services" %}
+  </div>
   <div class="c-cells" id="ov-cells" data-poll="/overview/part?part=cells" data-poll-ms="2000">
 {% include "fw/overview_cells" %}
   </div>

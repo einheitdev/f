@@ -18,7 +18,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -78,6 +80,9 @@ class FakeSystemd {
     /// What starting this unit does on this imaginary box.
     enum class OnStart { kOk, kFail, kCrashLoop } on_start =
         OnStart::kOk;
+    /// systemd gave up on it (StartLimitBurst): a start is refused
+    /// until `reset-failed`.
+    bool start_limit_hit = false;
   };
 
   auto Install(const std::string& unit, Unit u) -> void {
@@ -138,6 +143,18 @@ class FakeSystemd {
         return now ? Start(&u) : std::pair<int, std::string>{0, ""};
       }
       if (v0 == "restart") return Start(&u);
+      if (v0 == "try-restart") {
+        if (u.active != "active") return std::pair<int, std::string>{0, ""};
+        return Start(&u);
+      }
+      if (v0 == "reset-failed") {
+        if (u.active == "failed") {
+          u.active = "inactive";
+          u.sub = "dead";
+        }
+        u.start_limit_hit = false;
+        return std::pair<int, std::string>{0, ""};
+      }
       if (v0 == "disable") {
         u.enabled = "disabled";
         if (now) {
@@ -156,6 +173,9 @@ class FakeSystemd {
 
  private:
   static auto Start(Unit* u) -> std::pair<int, std::string> {
+    if (u->start_limit_hit) {
+      return {1, "Start request repeated too quickly."};
+    }
     switch (u->on_start) {
       case Unit::OnStart::kFail:
         u->active = "failed";
@@ -616,6 +636,192 @@ TEST(ReconcileServices, WithNoSnapshotItClaimsNoTransition) {
       << dm->Summary();
   EXPECT_EQ(dm->Summary().find("now RUNNING"), std::string::npos)
       << dm->Summary();
+}
+
+// -- a change is judged by what it touches -----------------------------
+
+/// A unit that has failed and that systemd has given up on.
+auto GivenUp() -> FakeSystemd::Unit {
+  FakeSystemd::Unit u;
+  u.active = "failed";
+  u.sub = "failed";
+  u.result = "exit-code";
+  u.enabled = "enabled";
+  u.restarts = 5;
+  u.start_limit_hit = true;
+  return u;
+}
+
+// The pfSense failure, ruled out: a service that was already failing,
+// and that the change does not touch, is neither acted on nor the
+// reason the change is refused. It is still reported.
+TEST(ReconcileServices, AFailingUnitTheChangeDoesNotTouchDecidesNothing) {
+  FakeSystemd box;
+  box.Install("f-dnsmasq.service", GivenUp());
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{};
+  auto report = sc::ReconcileServices(Parse(kServing), opts);
+
+  EXPECT_TRUE(report.Ok()) << report.FailureDetail();
+  EXPECT_TRUE(box.Commands().empty());
+  EXPECT_EQ(box.Get("f-dnsmasq.service").active, "failed");
+  const auto* dm = FindUnit(report, "f-dnsmasq.service");
+  ASSERT_NE(dm, nullptr);
+  EXPECT_FALSE(dm->in_change);
+  EXPECT_NE(report.Format().find("not part of this change"),
+            std::string::npos)
+      << report.Format();
+  EXPECT_NE(report.Format().find("FAILED"), std::string::npos)
+      << report.Format();
+}
+
+// Nor is a stopped one started: an untouched unit is left as it is.
+TEST(ReconcileServices, AnUntouchedStoppedUnitIsNotStarted) {
+  FakeSystemd box;
+  box.Install("f-dnsmasq.service", {});
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{"f-chrony.service"};
+  auto report = sc::ReconcileServices(Parse(kServing), opts);
+
+  EXPECT_TRUE(report.Ok());
+  EXPECT_TRUE(box.Commands().empty());
+  EXPECT_EQ(box.Get("f-dnsmasq.service").active, "inactive");
+}
+
+// The change that fixes a broken service is the change that applies:
+// the unit systemd gave up on is cleared and started, and judged on
+// the result.
+TEST(ReconcileServices, AChangeToAUnitSystemdGaveUpOnClearsAndStartsIt) {
+  FakeSystemd box;
+  box.Install("f-dnsmasq.service", GivenUp());
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{"f-dnsmasq.service"};
+  opts.config_changed = {"f-dnsmasq.service"};
+  auto report = sc::ReconcileServices(Parse(kServing), opts);
+
+  EXPECT_TRUE(report.Ok()) << report.FailureDetail();
+  ASSERT_GE(box.Commands().size(), 2u);
+  EXPECT_EQ(box.Commands()[0], "reset-failed f-dnsmasq.service");
+  EXPECT_EQ(box.Get("f-dnsmasq.service").active, "active");
+}
+
+// And a touched unit that still will not run is the change's failure.
+TEST(ReconcileServices, ATouchedUnitThatWillNotRunFailsTheChange) {
+  FakeSystemd box;
+  auto u = GivenUp();
+  u.on_start = FakeSystemd::Unit::OnStart::kFail;
+  box.Install("f-dnsmasq.service", u);
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{"f-dnsmasq.service"};
+  auto report = sc::ReconcileServices(Parse(kServing), opts);
+  EXPECT_FALSE(report.Ok());
+  EXPECT_NE(report.FailureDetail().find("f-dnsmasq.service"),
+            std::string::npos);
+}
+
+// rsyslog is the distribution's: restarted onto a changed fragment and
+// judged, never stopped, and untouched when the change is not about it.
+TEST(ReconcileSharedUnit, AChangedFragmentRestartsAndIsJudged) {
+  FakeSystemd box;
+  FakeSystemd::Unit up;
+  up.active = "active";
+  up.sub = "running";
+  up.enabled = "enabled";
+  box.Install("rsyslog.service", up);
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+
+  auto o = sc::ReconcileSharedUnit("rsyslog.service", "logs", true, true,
+                                   opts);
+  EXPECT_TRUE(o.Ok()) << o.Summary();
+  ASSERT_EQ(box.Commands().size(), 1u);
+  EXPECT_EQ(box.Commands()[0], "restart rsyslog.service");
+
+  auto broken = up;
+  broken.on_start = FakeSystemd::Unit::OnStart::kFail;
+  box.Install("rsyslog.service", broken);
+  o = sc::ReconcileSharedUnit("rsyslog.service", "logs", true, true,
+                              opts);
+  EXPECT_FALSE(o.Ok());
+}
+
+TEST(ReconcileSharedUnit, NoLongerWantedIsNeverStopped) {
+  FakeSystemd box;
+  FakeSystemd::Unit up;
+  up.active = "active";
+  up.sub = "running";
+  up.enabled = "enabled";
+  box.Install("rsyslog.service", up);
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+
+  auto o = sc::ReconcileSharedUnit("rsyslog.service", "logs", false,
+                                   true, opts);
+  EXPECT_TRUE(o.Ok()) << o.Summary();
+  ASSERT_EQ(box.Commands().size(), 1u);
+  EXPECT_EQ(box.Commands()[0], "try-restart rsyslog.service");
+  EXPECT_EQ(box.Get("rsyslog.service").active, "active");
+}
+
+TEST(ReconcileSharedUnit, UntouchedRunsNothingAndReportsAFault) {
+  FakeSystemd box;
+  auto down = GivenUp();
+  box.Install("rsyslog.service", down);
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+
+  auto o = sc::ReconcileSharedUnit("rsyslog.service", "logs", true,
+                                   false, opts);
+  EXPECT_TRUE(o.Ok());
+  EXPECT_FALSE(o.Silent());
+  EXPECT_TRUE(box.Commands().empty());
+}
+
+// Up between two crashes is not a clean history: systemd counts every
+// restart against the start limit, and refuses the restart of the
+// change that fixes it unless the count is cleared first.
+TEST(ReconcileServices, AFlappingUnitIsClearedBeforeTheRestart) {
+  FakeSystemd box;
+  FakeSystemd::Unit u;
+  u.active = "active";
+  u.sub = "running";
+  u.enabled = "enabled";
+  u.restarts = 4;
+  u.start_limit_hit = true;
+  box.Install("f-chrony.service", u);
+
+  sc::ReconcileOptions opts;
+  opts.ops = box.Ops();
+  opts.touched = std::set<std::string>{"f-chrony.service"};
+  opts.config_changed = {"f-chrony.service"};
+  const auto cfg = Parse(R"(
+zones:
+  lan:
+interfaces:
+  lan0:
+    mac: "52:54:00:aa:bb:01"
+    address: 10.10.0.1/24
+    zone: lan
+services:
+  ntp:
+    - zone: lan
+      upstream: [pool.ntp.org]
+)");
+  auto report = sc::ReconcileServices(cfg, opts);
+  const auto* ch = FindUnit(report, "f-chrony.service");
+  ASSERT_NE(ch, nullptr);
+  EXPECT_TRUE(ch->Ok()) << ch->Summary();
+  ASSERT_GE(box.Commands().size(), 2u);
+  EXPECT_EQ(box.Commands()[0], "reset-failed f-chrony.service");
+  EXPECT_EQ(box.Commands()[1], "restart f-chrony.service");
 }
 
 }  // namespace

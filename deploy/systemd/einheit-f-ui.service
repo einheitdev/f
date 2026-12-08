@@ -7,6 +7,14 @@ Documentation=man:einheit-f-ui(8)
 After=fd.service f-confd.service network.target
 Wants=fd.service f-confd.service einheit-f-ui-notice.service
 
+# A console that cannot stay up stops trying rather than churning the
+# box. Ten in five minutes: it also ends itself on purpose, with a
+# failure status, when its management address changes or its
+# certificate is replaced, and those must not count against a real
+# fault. `show services` says when it has given up.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
 [Service]
 Type=simple
 # Where it listens, and why not everywhere.
@@ -56,6 +64,16 @@ ExecStart=/usr/bin/einheit-f-ui \
 # once.
 Restart=on-failure
 RestartSec=3s
+RestartSteps=4
+RestartMaxDelaySec=30s
+
+# Resource isolation (docs/architecture.md, "System services are
+# islands"). The console is a client of fd and f-confd and nothing
+# depends on it: bounded, and the first thing an OOM takes.
+OOMScoreAdjust=500
+MemoryMax=512M
+TasksMax=256
+CPUWeight=50
 
 User=www-data
 Group=www-data
