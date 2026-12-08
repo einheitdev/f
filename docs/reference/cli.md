@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-109 commands, and 26 of the shell's own.
+111 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -149,6 +149,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no dhcp <zone>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop serving DHCP on a zone. |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
+| `no gateway <interface>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an interface's default gateway. |
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
 | `no interface zone <interface>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
 | `no log remote <host>` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
@@ -200,6 +201,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
 | `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
+| `set gateway <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set the default gateway of a statically addressed interface: the router everything without a route of its own is sent to. |
 | `set hostname <name>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
 | `set interface zone <interface> <zone>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
 | `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
@@ -456,7 +458,7 @@ In the explorer: `a` all / `c` configure-only / `K` revisions-only, `/` search, 
 
 Recorded here because a reader looking for one of these should find out it does not exist rather than conclude they are searching badly.
 
-- **`gateway:` has no verb.** A default route on a static interface is editor-only (`set route` adds a route by destination).
+- **An IPv6 default gateway is a route, not `set gateway`.** `set gateway <interface> <address>` writes a static interface's IPv4 default route (`gateway:`), and refuses an address that is not a neighbour on the interface's own subnet. A static IPv6 address exists only on a zone this box advertises on (`ipv6: ra`), which is never an uplink, so there is no `gateway6:`; `set route ::/0 via <address> interface <name>` is the IPv6 default route.
 - **`set rule` says what the console's rule form says, and no more.** Every term is `and`-ed together: an action or `count <name>`, a protocol, ports, a source and destination (an address or a table), a rate limit, and a place (`at`, `replace`; `move rule` reorders). An `or`, a port range, a helper, a chain, a `log` or a conntrack state need the language and the file (`configure`, `edit`). This is a deliberate edge: the verbs and the form write the same statements with the same code.
 - **`show firewall`, `show firewall rules` and `clear counters` do not exist.** All three addressed the v0.1 single-program datapath: a separate `counters` map keyed by match tier rather than by rule, which no v0.4 bundle has. On a real box `show firewall` printed a fixed `default_action drop / active_table 0 / conntrack disabled / rule_count 0` regardless of the policy, and the other two were refused by the daemon. They are removed rather than left answering. `show counters` is back, reading the map the datapath actually writes (`fwl_counters_<zone>`) and naming each slot from the compiler's own `// fwl_counter_table:` block: a different map, a different opcode, and a different answer. There is still no per-rule hit count, and that is now a deliberate omission rather than a missing input: the bundle carries per-zone rule metadata and `show policy` renders it, but a rule and a counter are joined by nothing in that answer. Pairing them by position is exactly what the retired `kGetRules` did: it walked a rule list and a counter array in step while the datapath keyed them by match tier, so `show counters` answers by NAME and `show policy` answers by ORDER, and neither offers an index the other could be indexed with.
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.

@@ -217,6 +217,9 @@ struct ZoneProgramHandle {
   std::vector<int> ifindexes;  ///< interfaces it was attached to
   std::vector<std::string> interfaces;  ///< zone interface names
   std::vector<std::string> redirects_to;  ///< redirect destinations
+  /// The interfaces of each redirect destination, in the order of
+  /// `redirects_to`: where the masquerade source address is read.
+  std::vector<std::vector<std::string>> redirect_interfaces;
   bool masquerades = false;    ///< true if this zone masquerades
   /// This zone's private `fwl_counters_<zone>` per-CPU array, or -1
   /// when the policy declares no `count` statement (the emitter then
@@ -891,6 +894,52 @@ using GeoipTries =
 /// zone, from that zone's own `redirects_to`, because two of them need
 /// not name the same uplink.
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces) -> uint32_t;
+
+/// One masquerading zone whose source address was written anew.
+struct MasqueradeChange {
+  /// The masquerading zone.
+  std::string zone;
+  /// The zone it redirects to, whose address it translates to.
+  std::string to_zone;
+  /// What it translated to until now, 0 for nothing; network order.
+  uint32_t before = 0;
+  /// What it translates to from the next packet; network order.
+  uint32_t now = 0;
+};
+
+/// Bring every masquerading zone's source address up to what its
+/// redirect destination carries now.
+///
+/// The loader writes the address once, when the bundle is loaded, and
+/// an uplink's address is not a property of the bundle: `set address
+/// wan0 <new>` on a running box, a first address on a port that had
+/// none when the policy was loaded, a DHCP lease that came back
+/// different. Until this ran, such a box went on translating to the
+/// old address (or to none) until the next policy reload, with every
+/// status row green.
+///
+/// A destination that carries no address now changes nothing: the
+/// last address stays, since translating to nothing would send the
+/// inside's own addresses out of the uplink.
+///
+/// @param handles The loaded bundle; `masq_addr` of a changed zone is
+///     updated.
+/// @param address_of The first IPv4 address on a list of interfaces,
+///     network order, 0 for none (`FirstZoneIpv4`).
+/// @param write Writes an address into a zone's `fwl_nat_cfg` slot,
+///     given its descriptor; 0 on success.
+/// @returns the zones that changed, for the log.
+auto RefreshMasqueradeAddresses(
+    ZoneBundleHandles* handles,
+    const std::function<uint32_t(const std::vector<std::string>&)>&
+        address_of,
+    const std::function<int(int, uint32_t)>& write)
+    -> std::vector<MasqueradeChange>;
+
+/// `RefreshMasqueradeAddresses` against the kernel: the interfaces'
+/// addresses now, written into the maps the programs read.
+auto RefreshMasqueradeAddresses(ZoneBundleHandles* handles)
+    -> std::vector<MasqueradeChange>;
 
 /// One devmap slot `FillDevmap` could not write.
 struct DevmapWriteFailure {

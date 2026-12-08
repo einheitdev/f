@@ -18,7 +18,7 @@
 /// | SC004 | f-addressed interface has no hardware identity to pin |
 /// | SC005 | interface references an undeclared zone               |
 /// | SC010 | malformed static address                             |
-/// | SC011 | gateway outside the interface's own subnet            |
+/// | SC011 | gateway that is not a neighbour on the port's subnet  |
 /// | SC012 | overlapping subnets across zones                      |
 /// | SC020 | service bound to a zone that does not exist           |
 /// | SC021 | zone has services bound but no interfaces             |
@@ -45,6 +45,7 @@
 /// | SC052 | route destination and next hop are different families |
 /// | SC053 | route interface unknown, ambiguous, or required       |
 /// | SC054 | nothing on this box can reach the route's next hop    |
+/// | SC055 | (warning) two IPv4 default routes of one metric       |
 /// | SC060 | malformed or out-of-range vlan id, or a stray parent  |
 /// | SC061 | VLAN subinterface with a bad, missing or stacked parent|
 /// | SC062 | (warning) VLAN subinterface in a zone: XDP cannot filter|

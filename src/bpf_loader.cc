@@ -308,6 +308,46 @@ auto FirstZoneIpv4(const std::vector<std::string>& ifaces)
   return found;
 }
 
+auto RefreshMasqueradeAddresses(
+    ZoneBundleHandles* handles,
+    const std::function<uint32_t(const std::vector<std::string>&)>&
+        address_of,
+    const std::function<int(int, uint32_t)>& write)
+    -> std::vector<MasqueradeChange> {
+  std::vector<MasqueradeChange> changes;
+  for (auto& zh : handles->programs) {
+    // The zones the loader seeded or would have: the manifest's flag,
+    // or (a bundle older than the flag) an address it did write.
+    if (zh.nat_cfg_fd < 0 || (!zh.masquerades && zh.masq_addr == 0)) {
+      continue;
+    }
+    for (size_t i = 0; i < zh.redirects_to.size() &&
+                       i < zh.redirect_interfaces.size();
+         ++i) {
+      const uint32_t now = address_of(zh.redirect_interfaces[i]);
+      if (now == 0) continue;
+      if (now != zh.masq_addr && write(zh.nat_cfg_fd, now) == 0) {
+        changes.push_back(
+            {zh.zone, zh.redirects_to[i], zh.masq_addr, now});
+        zh.masq_addr = now;
+      }
+      // The first destination with an address decides, as at load.
+      break;
+    }
+  }
+  return changes;
+}
+
+auto RefreshMasqueradeAddresses(ZoneBundleHandles* handles)
+    -> std::vector<MasqueradeChange> {
+  return RefreshMasqueradeAddresses(
+      handles, FirstZoneIpv4, [](int fd, uint32_t addr) {
+        uint32_t key = 0;
+        FwlNatCfg cfg{addr};
+        return bpf_map_update_elem(fd, &key, &cfg, BPF_ANY);
+      });
+}
+
 auto ParseGeoipFile(std::string_view bundle_dir)
     -> std::expected<GeoipTries, Error<BpfError>> {
   using nlohmann::json;
@@ -2468,6 +2508,12 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     zh.masquerades = p.value("masquerades", false);
     for (const auto& d : p.value("redirects_to", json::array())) {
       zh.redirects_to.push_back(d.get<std::string>());
+      // A destination need not have a program of its own, so its
+      // ports are kept here and not looked up among the programs.
+      const auto dest = zone_ifnames.find(zh.redirects_to.back());
+      zh.redirect_interfaces.push_back(
+          dest == zone_ifnames.end() ? std::vector<std::string>{}
+                                     : dest->second);
     }
     // The zone's interface names (for `show zones`); some may not be
     // present on the host yet. From the same plan the attach uses, so

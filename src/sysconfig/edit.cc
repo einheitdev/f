@@ -2033,6 +2033,163 @@ auto ClearDnsForwarder(std::string_view document,
   return out;
 }
 
+namespace {
+
+/// The interface `name` in a parsed document, or null.
+auto FindInterface(const SystemConfig& cfg, const std::string& name)
+    -> const Interface* {
+  for (const auto& i : cfg.interfaces) {
+    if (i.name == name) return &i;
+  }
+  return nullptr;
+}
+
+/// Who holds the default gateway in `cfg`, as a clause for a
+/// sentence: "interface 'wan0' has gateway 10.0.0.1", or "no
+/// interface has a gateway".
+auto GatewayHolders(const SystemConfig& cfg) -> std::string {
+  std::string out;
+  for (const auto& i : cfg.interfaces) {
+    if (i.gateway.empty()) continue;
+    if (!out.empty()) out += ", ";
+    out += std::format("interface '{}' has gateway {}", i.name,
+                       i.gateway);
+  }
+  return out.empty() ? "no interface has a gateway" : out;
+}
+
+}  // namespace
+
+auto SetInterfaceGateway(std::string_view document,
+                         const std::string& iface,
+                         const std::string& gateway)
+    -> std::expected<std::string, std::string> {
+  auto before = Reparse(std::string(document));
+  if (!before) return std::unexpected(before.error());
+  const auto* port = FindInterface(*before, iface);
+  if (port == nullptr) {
+    return std::unexpected(std::format(
+        "interface '{}' is not declared in the system configuration. "
+        "Nothing was changed. `set address {} <addr/prefix>` declares "
+        "it and gives it the address a gateway is reached from",
+        iface, iface));
+  }
+  if (port->mode == AddressMode::kDhcpClient) {
+    return std::unexpected(std::format(
+        "interface '{}' takes its address from DHCP, and the lease "
+        "names its router: a gateway set here would not be used. "
+        "Nothing was changed. Give it a static address first (`set "
+        "address {} <addr/prefix>`) if this box should choose",
+        iface, iface));
+  }
+  if (port->mode != AddressMode::kStatic) {
+    return std::unexpected(std::format(
+        "interface '{}' has no address, so no gateway is reachable "
+        "on it. Nothing was changed. `set address {} <addr/prefix>` "
+        "first",
+        iface, iface));
+  }
+  if (auto no = CheckGateway(iface, port->address, gateway)) {
+    return std::unexpected(std::format(
+        "{}. Nothing was changed.{}", no->message,
+        no->hint.empty() ? std::string() : " (" + no->hint + ")"));
+  }
+  for (const auto& other : before->interfaces) {
+    if (other.name == iface || other.gateway.empty()) continue;
+    return std::unexpected(std::format(
+        "interface '{}' already has the default gateway ({}), and a "
+        "box has one IPv4 default route. Nothing was changed. `no "
+        "gateway {}` first",
+        other.name, other.gateway, other.name));
+  }
+  for (const auto& r : before->routes) {
+    const auto to = ParseCidr4(r.to);
+    if (!to || to->bits != 0) continue;
+    return std::unexpected(std::format(
+        "a default route is already configured (route to {} via {}), "
+        "and a box has one IPv4 default route. Nothing was changed. "
+        "`no route {}` first",
+        r.to, r.via, r.to));
+  }
+
+  auto lines = SplitLines(document);
+  const auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  const auto entry = FindChildKey(lines, begin, end, iface);
+  if (entry == std::string::npos) {
+    return std::unexpected(std::format(
+        "interface '{}' is declared in a form this edit cannot "
+        "rewrite. Nothing was changed; add `gateway: {}` to it in "
+        "the system configuration",
+        iface, gateway));
+  }
+  SetEntryKey(&lines, entry, "gateway", gateway);
+  auto text = Join(lines);
+  auto after = Reparse(text);
+  if (!after) return std::unexpected(after.error());
+  const auto* edited = FindInterface(*after, iface);
+  if (edited == nullptr || edited->gateway != gateway) {
+    return std::unexpected(
+        "the edit did not take. Nothing was changed");
+  }
+  return text;
+}
+
+auto ClearInterfaceGateway(std::string_view document,
+                           const std::string& iface)
+    -> std::expected<std::string, std::string> {
+  auto before = Reparse(std::string(document));
+  if (!before) return std::unexpected(before.error());
+  const auto* port = FindInterface(*before, iface);
+  if (port == nullptr) {
+    return std::unexpected(std::format(
+        "interface '{}' is not declared in the system configuration "
+        "({}). Nothing was changed",
+        iface, GatewayHolders(*before)));
+  }
+  if (port->gateway.empty()) {
+    return std::unexpected(std::format(
+        "interface '{}' has no gateway in the system configuration, "
+        "so there is nothing to remove ({}). Nothing was changed. "
+        "`show routes` lists the routes",
+        iface, GatewayHolders(*before)));
+  }
+  auto lines = SplitLines(document);
+  const auto ifaces = FindTopLevelKey(lines, "interfaces");
+  if (ifaces == std::string::npos) {
+    return std::unexpected(
+        "the system configuration declares no interfaces");
+  }
+  auto [begin, end] = BlockRange(lines, ifaces);
+  const auto entry = FindChildKey(lines, begin, end, iface);
+  std::size_t line = std::string::npos;
+  if (entry != std::string::npos) {
+    auto [body_begin, body_end] = BlockRange(lines, entry);
+    line = FindChildKey(lines, body_begin, body_end, "gateway");
+  }
+  if (line == std::string::npos) {
+    return std::unexpected(std::format(
+        "interface '{}' is declared in a form this edit cannot "
+        "rewrite. Nothing was changed; remove its `gateway:` in the "
+        "system configuration",
+        iface));
+  }
+  lines.erase(lines.begin() + static_cast<long>(line));
+  auto text = Join(lines);
+  auto after = Reparse(text);
+  if (!after) return std::unexpected(after.error());
+  const auto* edited = FindInterface(*after, iface);
+  if (edited == nullptr || !edited->gateway.empty()) {
+    return std::unexpected(
+        "the edit did not take. Nothing was changed");
+  }
+  return text;
+}
+
 auto ClearInterfaceZone(std::string_view document,
                         const std::string& iface)
     -> std::expected<std::string, std::string> {

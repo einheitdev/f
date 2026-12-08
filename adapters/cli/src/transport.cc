@@ -1079,6 +1079,12 @@ class FLocalTransport final
     if (req.command == "iface_del_address") {
       return HandleIfaceDelAddress(req);
     }
+    if (req.command == "iface_set_gateway") {
+      return HandleIfaceSetGateway(req);
+    }
+    if (req.command == "iface_del_gateway") {
+      return HandleIfaceDelGateway(req);
+    }
     if (req.command == "iface_set_mtu") {
       return HandleIfaceSetMtu(req);
     }
@@ -5991,6 +5997,75 @@ class FLocalTransport final
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `set gateway <interface> <address>`: the port's default route.
+  auto HandleIfaceSetGateway(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 2) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set gateway <interface> <address>",
+                     "`show routes` lists the gateway and the routes");
+    }
+    const auto& iface = req.args[0];
+    const auto& gateway = req.args[1];
+    auto edited =
+        sc::SetInterfaceGateway(SystemDocument(), iface, gateway);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error(),
+                     "`show system` lists each interface's address");
+    }
+    json j = {
+        {"interface", iface},
+        {"action", "set gateway"},
+        {"value", gateway},
+        {"config", SystemConfigPath()},
+    };
+    if (auto fail = InstallSystemDocument(req, *edited, &j)) {
+      return *fail;
+    }
+    // Without f-confd the unit is written and networkd not reloaded
+    // (the reply's note says so). Unlike `set address` this does not
+    // go on to change the kernel itself: replacing a default route
+    // by hand, with nothing to put the old one back, is how the
+    // session that typed it is lost.
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `no gateway <interface>`.
+  auto HandleIfaceDelGateway(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args",
+                     "Usage: no gateway <interface>",
+                     "`show routes` lists the gateway and the routes");
+    }
+    const auto& iface = req.args[0];
+    std::string was;
+    if (auto before = sc::ParseSystemConfigString(SystemDocument())) {
+      for (const auto& i : before->interfaces) {
+        if (i.name == iface) was = i.gateway;
+      }
+    }
+    auto edited = sc::ClearInterfaceGateway(SystemDocument(), iface);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error(),
+                     "`show routes` lists the gateway and the routes");
+    }
+    json j = {
+        {"interface", iface},
+        {"action", "remove gateway"},
+        {"value", was},
+        {"config", SystemConfigPath()},
+    };
+    if (auto fail = InstallSystemDocument(req, *edited, &j)) {
+      return *fail;
+    }
     j["applied"] = true;
     j["persisted"] = true;
     return MakeOk(req.id, j);

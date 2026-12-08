@@ -35,6 +35,7 @@ class Validator {
     CheckNtp();
     CheckIpv6();
     CheckRoutes();
+    CheckDefaultRoutes();
     CheckVlans();
     CheckLogging();
     CheckAddressing();
@@ -571,6 +572,16 @@ class Validator {
                            "address",
                            i.name));
         }
+        if (!i.gateway.empty() &&
+            i.mode == AddressMode::kDhcpClient) {
+          Warn("SC011", i.span,
+               std::format("interface '{}' has a gateway but takes "
+                           "its address from DHCP: the lease names "
+                           "the router and gateway {} is not used",
+                           i.name, i.gateway),
+               "remove the `gateway:` line, or give the interface a "
+               "static address");
+        }
         continue;
       }
       auto pfx = ParseCidr4(i.address);
@@ -583,19 +594,46 @@ class Validator {
         continue;
       }
       if (!i.gateway.empty()) {
-        auto gw = ParseIpv4(i.gateway);
-        if (!gw) {
-          Err("SC011", i.span,
-              std::format("interface '{}': gateway '{}' is not an "
-                          "IPv4 address",
-                          i.name, i.gateway));
-        } else if (!pfx->Contains(*gw)) {
-          Err("SC011", i.span,
-              std::format("interface '{}': gateway {} is outside "
-                          "its own subnet {}",
-                          i.name, i.gateway, i.address),
-              "the next hop has to be reachable on the wire");
+        if (auto no = CheckGateway(i.name, i.address, i.gateway)) {
+          Err("SC011", i.span, no->message, no->hint);
         }
+      }
+    }
+  }
+
+  /// Two default routes of one metric are a choice the kernel makes
+  /// per packet. A warning and not a refusal: a document written by
+  /// hand for two uplinks may mean it, and a DHCP port's own default
+  /// route (which nothing here can see) already competes the same way.
+  auto CheckDefaultRoutes() -> void {
+    struct Source {
+      std::string what;
+      int metric;
+      Span span;
+    };
+    std::vector<Source> sources;
+    for (const auto& i : cfg_.interfaces) {
+      if (i.gateway.empty() || i.mode != AddressMode::kStatic) continue;
+      sources.push_back({std::format("gateway {} on interface '{}'",
+                                     i.gateway, i.name),
+                         0, i.span});
+    }
+    for (const auto& r : cfg_.routes) {
+      const auto to = ParseCidr4(r.to);
+      if (!to || to->bits != 0) continue;
+      sources.push_back(
+          {std::format("the route to {} via {}", r.to, r.via), r.metric,
+           r.span});
+    }
+    for (std::size_t a = 0; a < sources.size(); ++a) {
+      for (std::size_t b = a + 1; b < sources.size(); ++b) {
+        if (sources[a].metric != sources[b].metric) continue;
+        Warn("SC055", sources[b].span,
+             std::format("two IPv4 default routes of the same metric: "
+                         "{} and {}",
+                         sources[a].what, sources[b].what),
+             "keep one, or give the routes different metrics; which "
+             "one a packet takes is otherwise the kernel's choice");
       }
     }
   }

@@ -72,6 +72,33 @@ auto RemoveInterfaceAddress(std::string_view document,
                             const std::string& cidr)
     -> std::expected<std::string, std::string>;
 
+/// Set (or replace) `interfaces.<name>.gateway`: the port's IPv4
+/// default route.
+///
+/// Refused, with nothing changed, unless the gateway can be one: the
+/// interface is declared and carries a static IPv4 address (a DHCP
+/// port is told its router by the lease), the gateway is a neighbour
+/// on that address's subnet (`CheckGateway`), and no other default
+/// route is configured (another port's gateway, or a route to
+/// `0.0.0.0/0`), because two default routes of one metric are a
+/// choice nobody made.
+///
+/// @param document The system configuration text.
+/// @param iface The interface the gateway is reached on.
+/// @param gateway The next hop, an IPv4 address.
+/// @returns the edited document, or why the edit was refused.
+auto SetInterfaceGateway(std::string_view document,
+                         const std::string& iface,
+                         const std::string& gateway)
+    -> std::expected<std::string, std::string>;
+
+/// Remove `interfaces.<name>.gateway`. An interface that has none is
+/// refused, naming the port that does, so a mistyped name never reads
+/// as a default route that went away.
+auto ClearInterfaceGateway(std::string_view document,
+                           const std::string& iface)
+    -> std::expected<std::string, std::string>;
+
 /// Declare `zone`, or change the IPv6 stance of one already declared.
 ///
 /// A zone is a name that interfaces join and services bind to, so

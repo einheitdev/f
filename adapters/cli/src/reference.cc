@@ -81,7 +81,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "set_rule", "no_rule", "move_rule", "set_forward", "no_forward",
       "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
-      "iface_set_address", "iface_del_address", "zone_set",
+      "iface_set_address", "iface_del_address", "iface_set_gateway",
+      "iface_del_gateway", "zone_set",
       "zone_delete", "iface_set_zone", "iface_del_zone", "dhcp_set",
       "dhcp_delete", "dns_set", "dns_delete", "dhcp_dns_set",
       "hostname_set", "hostname_clear", "timezone_set",

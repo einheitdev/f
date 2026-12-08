@@ -2914,6 +2914,7 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
   AddColumn(it, "INTERFACE", Align::Left, Priority::High);
   AddColumn(it, "PINNED TO", Align::Left, Priority::High);
   AddColumn(it, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(it, "GATEWAY", Align::Left, Priority::Medium);
   AddColumn(it, "ZONE", Align::Left, Priority::High);
   AddColumn(it, "PRESENT", Align::Left, Priority::Medium);
   for (const auto& i : j.value("interfaces", json::array())) {
@@ -2936,6 +2937,7 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
     // to compare names, and so read `no` for a port that was present,
     // powered and correctly identified one column to the left — wrong
     // at exactly the moment it matters, before the rename.
+    const auto gateway = i.value("gateway", std::string{});
     auto presence = i.value("presence", "?");
     auto current = i.value("current_name", "");
     auto shown = presence == "pending rename" && !current.empty()
@@ -2954,6 +2956,11 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
                                         : Semantic::Dim},
         Cell{addr, mode == "dhcp" ? Semantic::Warn
                                   : Semantic::Default},
+        // A DHCP port's router is the lease's and is not in the
+        // document, so the column says where it comes from.
+        gateway.empty()
+            ? Cell{mode == "dhcp" ? "(lease)" : "-", Semantic::Dim}
+            : Cell{gateway},
         Cell{i.value("zone", "").empty() ? "(none)"
                                          : i.value("zone", "")},
         Cell{shown, sem},
@@ -4430,6 +4437,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetMtu(),
         MakeSetLink(),
         MakeNoAddress(),
+        MakeSetGateway(),
+        MakeNoGateway(),
         MakeReload(),
         MakeConfirmFirewall(),
     });
@@ -4550,6 +4559,8 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "iface_set_mtu" ||
                wc == "iface_set_state" ||
                wc == "iface_del_address" ||
+               wc == "iface_set_gateway" ||
+               wc == "iface_del_gateway" ||
                wc == "zone_set" || wc == "zone_delete" ||
                wc == "iface_set_zone" ||
                wc == "iface_del_zone" ||
@@ -6438,6 +6449,49 @@ class FwAdapter final : public cli::ProductAdapter {
                  "optional when the interface has only one",
          .required = false},
     };
+    return c;
+  }
+
+  static auto MakeSetGateway() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set gateway";
+    c.wire_command = "iface_set_gateway";
+    c.help = "Set the default gateway of a statically addressed "
+             "interface: the router everything without a route of "
+             "its own is sent to. It is the interface's `gateway:` in "
+             "the system configuration.\n\n"
+             "The gateway has to be a neighbour: an IPv4 address in "
+             "the interface's own subnet, and not the interface "
+             "itself. A DHCP interface is refused, because its lease "
+             "names the router. A box has one default route, so a "
+             "second gateway or one beside `set route 0.0.0.0/0` is "
+             "refused, naming the first.\n\n"
+             "IPv6: `set route ::/0 via <address> interface <name>`. "
+             "`show routes` lists both.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "interface",
+         .help = "the interface the gateway is reached on, e.g. wan0",
+         .required = true},
+        {.name = "address",
+         .help = "the gateway, an IPv4 address in the interface's "
+                 "subnet",
+         .required = true},
+    };
+    return c;
+  }
+
+  static auto MakeNoGateway() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no gateway";
+    c.wire_command = "iface_del_gateway";
+    c.help = "Remove an interface's default gateway. The box then "
+             "reaches only the networks its interfaces and `show "
+             "routes` name.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "interface",
+               .help = "the interface whose gateway to remove",
+               .required = true}};
     return c;
   }
 

@@ -4,7 +4,7 @@
 
 On the f appliance f owns the whole network. On a VM or server that already had one, f owns only the zones and the firewall, and the host keeps everything else: see [`addressing`](#addressing).
 
-You can edit it directly, and you can edit it with the CLI: `set zone`, `set interface zone`, `set address`, `set dhcp`, `set dns`, `set reservation` and their `no` counterparts change the one line they are about and leave your comments, your ordering and your formatting exactly as they were. Both are the same document; there is no second copy. See [cli.md](cli.md#the-system-configuration) for which keys have a verb and which do not: `services.ntp`, `gateway:` and `address6:` are the three that still need you to open the file.
+You can edit it directly, and you can edit it with the CLI: `set zone`, `set interface zone`, `set address`, `set dhcp`, `set dns`, `set reservation` and their `no` counterparts change the one line they are about and leave your comments, your ordering and your formatting exactly as they were. Both are the same document; there is no second copy. See [cli.md](cli.md#the-system-configuration) for which keys have a verb: `set gateway` writes `gateway:`, `set address` writes `address6:` as well as `address:`, `set route` writes `routes:`, and `set ntp` writes `services.ntp`.
 
 Validate with `einheit-f check system`; every diagnostic code is in [error-codes.md](error-codes.md).
 
@@ -140,7 +140,7 @@ The key is the durable name: the label on the case and the name in the policy ar
 | `mac` | `"52:54:00:aa:bb:01"` | The permanent MAC. |
 | `address` | CIDR, `dhcp`, or omitted | Omitted means link up with no L3 address, the normal state for a port that only carries filtered traffic. |
 | `address6` | CIDR | Only legal in a zone whose stance is `ra` (`SC032`); it is the prefix we advertise. |
-| `gateway` | address | Must be inside this interface's own subnet (`SC011`). |
+| `gateway` | IPv4 address | The default route out of this port: `set gateway <interface> <address>`, `no gateway <interface>`. Only with a static `address`. Must be a neighbour: inside this interface's own subnet, not the interface's own address, and not the subnet's network or broadcast address (`SC011`). On a `dhcp` port it is not used, because the lease names the router (`SC011`, a warning). |
 | `zone` | zone name | Exactly one. Omitted means the port is in no zone and carries no zone-bound service. |
 
 An f-owned interface is pinned to a hardware identity, never to probe order. That pinning becomes a `.link` unit, which means a newly written name is not in effect on a running box until the rename happens; `show system` reports that as a pending rename rather than as a missing port.
@@ -150,6 +150,49 @@ An f-owned interface is pinned to a hardware identity, never to probe order. Tha
 A port whose addressing is DHCP gets `[DHCPv4] UseMTU=yes`. A cloud network's MTU (1460 on GCP, 9001 on parts of AWS) arrives as DHCP option 26 and nowhere else.
 
 ---
+
+### A static uplink
+
+```yaml
+interfaces:
+  wan0:
+    mac: "52:54:00:aa:bb:01"
+    address: 198.51.100.10/29
+    gateway: 198.51.100.9
+    zone: wan
+```
+
+```
+$ einheit-f set address wan0 198.51.100.10/29
+$ einheit-f confirm
+$ einheit-f set gateway wan0 198.51.100.9
+$ einheit-f confirm
+```
+
+Each is applied with a confirm window, as every system change is: a gateway that cut your own way to the box is gone again when the window runs out. The unit gets `Gateway=198.51.100.9` and networkd installs `default via 198.51.100.9 dev wan0`. A zone that masquerades to this uplink (`masquerade` and `redirect to wan` in the policy) translates to the uplink's address as it is now: `fd` follows a changed address within a few seconds, with no policy reload, and logs the change.
+
+A box has one IPv4 default route. `set gateway` refuses a second one, naming the first, whether that is another interface's `gateway:` or a `routes:` entry to `0.0.0.0/0`; a document written by hand with two of the same metric validates with a warning (`SC055`). There is no `gateway6:`. A static `address6:` exists only where this box is the advertising router, which is never an uplink, so an IPv6 default route is an entry of [`routes`](#routes) that names its interface.
+
+## `routes`
+
+```yaml
+routes:
+  - to: 10.8.0.0/16
+    via: 10.10.0.254
+  - to: "::/0"
+    via: "fe80::1"
+    interface: wan0
+    metric: 100
+```
+
+Static routes, beside the default route an interface's `gateway:` is. `set route <prefix> via <address> [interface <name>] [metric <n>]` and `no route <prefix>` edit them; `show routes` lists them with the gateways.
+
+| Key | Values | |
+|---|---|---|
+| `to` | CIDR | IPv4 or IPv6. `0.0.0.0/0` and `::/0` are default routes (`SC050`). |
+| `via` | address | The next hop, of the same family as `to` (`SC051`, `SC052`). |
+| `interface` | interface name | Optional for IPv4, where it is worked out from the interface whose own subnet holds the next hop (`SC054` when none does, `SC053` when two do). Required for IPv6 and for a next hop on a `dhcp` port (`SC053`). An `addressing: external` port cannot carry one (`SC082`). |
+| `metric` | number | Omitted means the kernel's default. It matters only when two routes reach the same prefix. |
 
 ## `services`
 
