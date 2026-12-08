@@ -670,7 +670,16 @@ auto ListFwFiles(const std::string& source_path)
     files.push_back(source_path);
     return files;
   }
-  // Directory of .fw files.
+  // A policy directory: main.fw and the zone files, in the order the
+  // compiler puts them together (f/policy/files.h), never by name.
+  if (auto dir = ::f::policy::ReadPolicyDir(source_path)) {
+    for (const auto& f : *dir) {
+      files.push_back(
+          (std::filesystem::path(source_path) / f.name).string());
+    }
+    return files;
+  }
+  // Any other directory of .fw files.
   if (std::filesystem::is_directory(source_path)) {
     for (const auto& e :
          std::filesystem::directory_iterator(
@@ -989,6 +998,9 @@ class FLocalTransport final
     }
     if (req.command == "insert_rule") {
       return HandleInsertRule(req);
+    }
+    if (req.command == "policy_split" || req.command == "policy_join") {
+      return HandlePolicyForm(req, req.command == "policy_split");
     }
     if (req.command == "no_rule") {
       return HandleNoRule(req);
@@ -1318,7 +1330,7 @@ class FLocalTransport final
     const bool fd_up = FdSocketPresent() && FdStatus().has_value();
     if (fd_up) {
       tables = LiveTables(&missed);
-      loaded = LoadedPolicy(ListFwFiles(cfg_.fw_source));
+      loaded = LoadedPolicy(ListFwFiles(SourcePath()));
     }
     std::error_code ec;
     const auto dir = fs::temp_directory_path(ec) /
@@ -1330,10 +1342,23 @@ class FLocalTransport final
           std::format("could not write the packet under {}",
                       dir.string()));
     }
-    auto [rc, out] =
-        RunSubprocess({cfg_.fwl_path, "interpret", *file, pkt});
+    // A policy directory is interpreted whole, and its verdict names
+    // the file of the rule that decided.
+    std::vector<::f::policy::Segment> segments;
+    std::string text = source;
+    if (SourceIsDir()) {
+      if (auto files = ::f::policy::ReadPolicyDir(SourcePath())) {
+        if (auto a = ::f::policy::Assemble(*files)) {
+          segments = a->segments;
+          text = a->text;
+        }
+      }
+    }
+    auto [rc, out] = RunSubprocess(
+        {cfg_.fwl_path, "interpret", SourceIsDir() ? SourcePath() : *file,
+         pkt});
     fs::remove_all(dir, ec);
-    auto verdict = ParseVerdict(out, source);
+    auto verdict = ParseVerdict(out, text, segments);
     if (rc != 0 || !verdict.value("ok", false)) {
       return MakeErr(req.id, "interpret_failed",
           std::format("`{} interpret` did not give a verdict: {}",
@@ -1341,7 +1366,11 @@ class FLocalTransport final
           "`check` says whether the policy compiles; " + VerdictUsage());
     }
     verdict["zone"] = query->zone;
-    verdict["file"] = *file;
+    verdict["file"] = verdict.contains("file")
+                          ? (std::filesystem::path(SourcePath()) /
+                             verdict["file"].get<std::string>())
+                                .string()
+                          : *file;
     verdict["packet"] = std::format(
         "{} {}{} -> {}{}", query->proto, query->src,
         query->src_port ? ":" + std::to_string(query->src_port) : "",
@@ -2179,7 +2208,15 @@ class FLocalTransport final
           std::format("{} is empty or unreadable — there is nothing "
                       "to back up", SystemConfigPath()));
     }
-    b.rules_fw = ReadFile(cfg_.fw_source);
+    b.rules_fw = SourceText();
+    // A policy directory comes back as its files.
+    if (SourceIsDir()) {
+      if (auto files = ::f::policy::ReadPolicyDir(SourcePath())) {
+        for (const auto& f : *files) {
+          b.policy_files.emplace_back(f.name, f.text);
+        }
+      }
+    }
     // The daemon's own config, and its path comes from the daemon
     // rather than from a guess here: fd reports where it persists a
     // runtime log-level change, which is by construction the file it
@@ -2263,10 +2300,8 @@ class FLocalTransport final
                                  SystemConfigPath()));
     }
     if (!plan->backup.rules_fw.empty()) {
-      if (!WriteFile(cfg_.fw_source, plan->backup.rules_fw)) {
-        return MakeErr(req.id, "write_failed",
-                       std::format("cannot write {}",
-                                   cfg_.fw_source));
+      if (auto why = WritePolicyBack(plan->backup); !why.empty()) {
+        return MakeErr(req.id, "write_failed", why);
       }
     }
     j["written"] = true;
@@ -2353,7 +2388,7 @@ class FLocalTransport final
   /// and the local console. Nothing is changed for it.
   auto AddLanClashNote(json* body) const -> void {
     const auto clash =
-        fw::FindLanClash(ReadFile(cfg_.fw_source), fw::KernelNetworksOf);
+        fw::FindLanClash(SourceText(), fw::KernelNetworksOf);
     if (clash) (*body)["lan_clash"] = clash->Sentence();
   }
 
@@ -2632,7 +2667,7 @@ class FLocalTransport final
       return MakeErr(id, "policy_error", reply.error,
           std::format("fix {} and run `reload firewall` again; the "
                       "running policy is unchanged",
-                      cfg_.fw_source));
+                      SourcePath()));
     }
     return MakeErr(id, "fd_error", reply.error);
   }
@@ -2778,7 +2813,7 @@ class FLocalTransport final
       // invisible.
       candidate_.snapshots = inherited;
     } else {
-      for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+      for (const auto& path : ListFwFiles(SourcePath())) {
         candidate_.snapshots[path] = ReadFile(path);
       }
     }
@@ -3072,7 +3107,35 @@ class FLocalTransport final
   auto CheckSources() -> json {
     json files = json::array();
     bool ok = true;
-    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+    if (SourceIsDir()) {
+      // One policy in several files: one check, each file with its own
+      // diagnostics.
+      auto [rc, out] = RunSubprocess({cfg_.fwl_path, "check", SourcePath()});
+      const auto diags = rc == 0 ? json::array() : ParseDiagnostics(out);
+      bool placed = false;
+      for (const auto& path : ListFwFiles(SourcePath())) {
+        const auto name = std::filesystem::path(path)
+                              .lexically_relative(SourcePath())
+                              .generic_string();
+        json mine = json::array();
+        for (const auto& d : diags) {
+          if (d.value("file", std::string()) == name) mine.push_back(d);
+        }
+        placed = placed || !mine.empty();
+        files.push_back({{"file", path},
+                         {"ok", mine.empty()},
+                         {"diagnostics", std::move(mine)},
+                         {"raw", mine.empty() ? std::string() : out}});
+      }
+      if (rc != 0 && !placed) {
+        files.push_back({{"file", SourcePath()},
+                         {"ok", false},
+                         {"diagnostics", diags},
+                         {"raw", out}});
+      }
+      return {{"ok", rc == 0 && !files.empty()}, {"files", std::move(files)}};
+    }
+    for (const auto& path : ListFwFiles(SourcePath())) {
       auto [rc, out] = RunSubprocess({cfg_.fwl_path, "check", path});
       json diags = rc == 0 ? json::array() : ParseDiagnostics(out);
       if (rc != 0 && diags.empty()) {
@@ -3095,10 +3158,21 @@ class FLocalTransport final
   auto TestsDir() const -> std::string {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path src(cfg_.fw_source);
-    return ((fs::is_directory(src, ec) ? src : src.parent_path()) /
-            "tests")
-        .string();
+    std::string path = SourcePath();
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    const fs::path src(path);
+    // Beside the policy, whichever form it has: /etc/f/tests for
+    // /etc/f/rules.fw and for /etc/f/policy. Another directory of .fw
+    // files keeps its own.
+    if (fs::is_directory(src, ec) && !SourceIsPolicyDir()) {
+      return (src / "tests").string();
+    }
+    return (src.parent_path() / "tests").string();
+  }
+
+  /// A policy directory, as opposed to any other directory of files.
+  auto SourceIsPolicyDir() const -> bool {
+    return ::f::policy::ReadPolicyDir(SourcePath()).has_value();
   }
 
   /// `fwl test` with the policy on disk and the box's tests, as the
@@ -3112,7 +3186,10 @@ class FLocalTransport final
     if (ListPolicyTests(dir).empty()) return out;
     bool any_fail = false;
     bool any_error = false;
-    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+    const auto sources = SourceIsDir()
+                             ? std::vector<std::string>{SourcePath()}
+                             : ListFwFiles(SourcePath());
+    for (const auto& path : sources) {
       auto [rc, text] = RunSubprocess(
           {cfg_.fwl_path, "test", "--source", path, dir});
       auto one = ParseTestOutput(rc, text);
@@ -3150,11 +3227,11 @@ class FLocalTransport final
     // path that is neither a file nor a directory, so a commit whose
     // sources had gone missing used to report the same "validated" it
     // reports for a clean check.
-    if (ListFwFiles(cfg_.fw_source).empty()) {
+    if (ListFwFiles(SourcePath()).empty()) {
       return MakeErr(req.id, "no_sources",
           std::format("no .fw source found at {}. There is nothing "
                       "to validate and nothing to commit",
-                      cfg_.fw_source),
+                      SourcePath()),
           "check the configured source path exists and holds at "
           "least one .fw file");
     }
@@ -3261,10 +3338,10 @@ class FLocalTransport final
         unknown
             ? std::format("saved to {}, and whether fd loaded it is "
                           "UNKNOWN: {}",
-                          cfg_.fw_source, reload.error)
+                          SourcePath(), reload.error)
             : std::format("saved to {}, but the running policy is "
                           "UNCHANGED: {}",
-                          cfg_.fw_source, reload.error);
+                          SourcePath(), reload.error);
     return MakeErr(req.id,
         unknown ? "outcome_unknown" : "not_applied", what,
         unknown
@@ -3461,9 +3538,9 @@ class FLocalTransport final
   /// `check`: the compiler's verdict on the policy files as they are
   /// on disk, which inside `configure` is the candidate.
   auto HandleCheckPolicy(const proto::Request& req) -> proto::Response {
-    if (ListFwFiles(cfg_.fw_source).empty()) {
+    if (ListFwFiles(SourcePath()).empty()) {
       return MakeErr(req.id, "no_sources",
-          std::format("no .fw source found at {}", cfg_.fw_source),
+          std::format("no .fw source found at {}", SourcePath()),
           "check the configured source path exists and holds at "
           "least one .fw file");
     }
@@ -3733,16 +3810,36 @@ class FLocalTransport final
           "Enter configure mode first");
     }
     std::string target;
-    if (!req.args.empty()) {
+    // A policy directory: `edit` is main.fw, `edit main` too, `edit
+    // <zone>` that zone's file (made with its block when it is new).
+    std::string new_zone;
+    if (SourceIsDir()) {
+      const std::string word = req.args.empty() ? "main" : req.args[0];
+      std::string name = word;
+      if (word == "main" || word == "main.fw") {
+        name = std::string(::f::policy::kMainFile);
+      } else if (::f::policy::IsZoneName(word)) {
+        name = ::f::policy::ZoneFileName(word);
+        new_zone = word;
+      }
+      if (!::f::policy::IsPolicyFileName(name)) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a file of this policy: `edit main` "
+                        "or `edit <zone>`",
+                        word),
+            "`show files` lists them");
+      }
+      target = (std::filesystem::path(SourcePath()) / name).string();
+    } else if (!req.args.empty()) {
       target = req.args[0];
       // Resolve relative to the source directory.
       if (!std::filesystem::path(target).is_absolute()) {
-        auto dir = std::filesystem::path(cfg_.fw_source)
+        auto dir = std::filesystem::path(SourcePath())
                        .parent_path();
         target = (dir / target).string();
       }
     } else {
-      target = cfg_.fw_source;
+      target = SourcePath();
     }
     // Create the file if it doesn't exist.
     if (!std::filesystem::exists(target)) {
@@ -3750,9 +3847,13 @@ class FLocalTransport final
                      .parent_path();
       std::filesystem::create_directories(dir);
       std::ofstream f(target);
-      f << "# f firewall rules\n"
-        << "# See: fwl --help\n\n"
-        << "default allow\n";
+      if (!new_zone.empty()) {
+        f << std::format("@xdp({})\ndefault drop\n", new_zone);
+      } else {
+        f << "# f firewall rules\n"
+          << "# See: fwl --help\n\n"
+          << "default allow\n";
+      }
       // Snapshot the new file too: going back removes it.
       if (!candidate_.snapshots.contains(target)) {
         candidate_.snapshots[target] = "";
@@ -3809,8 +3910,18 @@ class FLocalTransport final
     auto edited = ReadFile(scratch);
     // Validate on save. `fwl check` runs against the SCRATCH file, so
     // a refusal leaves the candidate byte-for-byte what it was rather
-    // than half-applied.
-    auto [crc, cout] = RunSubprocess({cfg_.fwl_path, "check", scratch});
+    // than half-applied. A policy directory's file is checked with the
+    // others, as fd compiles them.
+    int crc = 0;
+    std::string cout;
+    if (SourceIsDir()) {
+      const auto checked = CheckWith(target, edited);
+      crc = checked.value("ok", false) ? 0 : 1;
+      cout = checked.value("raw", std::string());
+    } else {
+      std::tie(crc, cout) =
+          RunSubprocess({cfg_.fwl_path, "check", scratch});
+    }
     if (crc != 0) {
       return MakeErr(req.id, "validation_failed",
           cout.empty()
@@ -3854,6 +3965,8 @@ class FLocalTransport final
                                               : candidate_.session_id);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    // A zone file by its zone: `wan.fw` is zones/wan.fw's buffer, and
+    // main.fw's is its own.
     return (dir / std::filesystem::path(target).filename()).string();
   }
 
@@ -3947,7 +4060,7 @@ class FLocalTransport final
     if (std::filesystem::path(name).is_absolute()) {
       return name;
     }
-    auto dir = std::filesystem::path(cfg_.fw_source)
+    auto dir = std::filesystem::path(SourcePath())
                    .parent_path();
     return (dir / name).string();
   }
@@ -3968,15 +4081,19 @@ class FLocalTransport final
       -> proto::Response {
     json files = json::array();
     for (const auto& path :
-         ListFwFiles(cfg_.fw_source)) {
+         ListFwFiles(SourcePath())) {
       auto content = ReadFile(path);
       int lines = 0;
       for (char c : content) {
         if (c == '\n') lines++;
       }
+      // A policy directory's files by their names in it.
       auto name =
-          std::filesystem::path(path).filename()
-              .string();
+          SourceIsDir()
+              ? std::filesystem::path(path)
+                    .lexically_relative(SourcePath())
+                    .generic_string()
+              : std::filesystem::path(path).filename().string();
       uintmax_t sz = 0;
       try {
         sz = std::filesystem::file_size(path);
@@ -4135,7 +4252,7 @@ class FLocalTransport final
       -> proto::Response {
     json files = json::array();
     for (const auto& path :
-         ListFwFiles(cfg_.fw_source)) {
+         ListFwFiles(SourcePath())) {
       files.push_back({
           {"path", path},
           {"content", ReadFile(path)},
@@ -4743,10 +4860,10 @@ class FLocalTransport final
   /// operator is told about instead of a file picked for them.
   auto FileForZone(const std::string& zone)
       -> std::expected<std::string, std::string> {
-    auto sources = ListFwFiles(cfg_.fw_source);
+    auto sources = ListFwFiles(SourcePath());
     if (sources.empty()) {
       return std::unexpected(std::format(
-          "no .fw source found at {}", cfg_.fw_source));
+          "no .fw source found at {}", SourcePath()));
     }
     std::vector<std::string> hits;
     std::set<std::string> zones_seen;
@@ -4792,21 +4909,131 @@ class FLocalTransport final
                              const std::string& path,
                              const std::string& document, json* out)
       -> std::optional<proto::Response> {
+    return InstallPolicyFiles(req, {{path, document}}, {}, out);
+  }
+
+  /// A policy directory's files after `writes` (path to text) and
+  /// `removes`.
+  auto FilesAfter(const std::map<std::string, std::string>& writes,
+                  const std::vector<std::string>& removes) const
+      -> ::f::policy::PolicyFiles {
+    namespace fs = std::filesystem;
+    auto files = ::f::policy::ReadPolicyDir(SourcePath());
+    ::f::policy::PolicyFiles out =
+        files ? *files : ::f::policy::PolicyFiles{};
+    auto rel = [this](const std::string& p) {
+      return fs::path(p).lexically_relative(SourcePath()).generic_string();
+    };
+    for (const auto& r : removes) {
+      std::erase_if(out, [&](const auto& f) { return f.name == rel(r); });
+    }
+    for (const auto& [path, text] : writes) {
+      bool found = false;
+      for (auto& f : out) {
+        if (f.name == rel(path)) {
+          f.text = text;
+          found = true;
+        }
+      }
+      if (!found) out.push_back({rel(path), text});
+    }
+    auto ordered = ::f::policy::OrderFiles(out);
+    return ordered ? *ordered : out;
+  }
+
+  /// An edit of the whole policy text (a zone added or deleted, which
+  /// is a declaration and a block): one file's edit, or in a policy
+  /// directory each line back into the file it came from, and a zone's
+  /// file made or taken away with it.
+  auto ApplyWholeEdit(const proto::Request& req, const BuilderEdit& edit,
+                      const std::string& zone, const std::string& action)
+      -> proto::Response {
+    namespace fs = std::filesystem;
+    if (!SourceIsDir()) {
+      return ApplyBuilderEdit(req, SourcePath(), edit, zone, action);
+    }
+    auto before = ::f::policy::ReadPolicyDir(SourcePath());
+    if (!before) return MakeErr(req.id, "invalid_edit", before.error());
+    auto after = ::f::policy::MapEdit(*before, edit.document);
+    if (!after) {
+      return MakeErr(req.id, "invalid_edit",
+          "this edit cannot be put into the policy's files: " +
+              after.error());
+    }
+    std::map<std::string, std::string> writes;
+    std::vector<std::string> removes;
+    for (const auto& name : ::f::policy::ChangedFiles(*before, *after)) {
+      const auto path = (fs::path(SourcePath()) / name).string();
+      if (const auto* text = ::f::policy::FileText(*after, name)) {
+        writes[path] = *text;
+      } else {
+        removes.push_back(path);
+      }
+    }
+    json j = {{"action", action}, {"statement", edit.summary}};
+    if (!zone.empty()) j["zone"] = zone;
+    if (auto fail = InstallPolicyFiles(req, writes, removes, &j)) {
+      return *fail;
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// Compile-check the policy with `writes` and `removes` in it,
+  /// install them, and reload: what `InstallPolicyDocument` does for
+  /// one file, for several (a policy directory's).
+  auto InstallPolicyFiles(const proto::Request& req,
+                          const std::map<std::string, std::string>& writes,
+                          const std::vector<std::string>& removes,
+                          json* out, const std::string& switch_to = {})
+      -> std::optional<proto::Response> {
     namespace fs = std::filesystem;
     std::error_code ec;
-    auto scratch = fs::temp_directory_path(ec) /
-                   std::format("f-policy-{}", ::getpid());
-    fs::create_directories(scratch, ec);
-    auto probe =
-        scratch / fs::path(path).filename().replace_extension(".fw");
-    if (!WriteFile(probe.string(), document)) {
-      return MakeErr(req.id, "write_failed",
-          std::format("could not write the check copy at {}",
-                      probe.string()));
+    // What the messages call the change: its one file, or its files.
+    std::string path;
+    for (const auto& [p, _] : writes) path += (path.empty() ? "" : ", ") + p;
+    for (const auto& p : removes) path += (path.empty() ? "" : ", ") + p;
+    const std::string document =
+        writes.size() == 1 && removes.empty() ? writes.begin()->second
+                                              : std::string();
+    // The policy with the edit in it: the one file, or the directory
+    // with these files changed and the others as they are.
+    PolicyTools check_tools{
+        .run =
+            [](const std::vector<std::string>& argv) {
+              auto [code, text] = RunSubprocess(argv);
+              return ToolResult{code, text};
+            },
+        .fwl = cfg_.fwl_path,
+        .scratch_dir = (fs::temp_directory_path(ec) /
+                        std::format("f-policy-check-{}", ::getpid()))
+                           .string(),
+        .file_name = writes.empty()
+                         ? std::string("rules.fw")
+                         : fs::path(writes.begin()->first).filename().string()};
+    // A split or a join is checked in the form it switches to.
+    ::f::policy::PolicyFiles switched;
+    if (!switch_to.empty()) {
+      for (const auto& [p, text] : writes) {
+        switched.push_back(
+            {fs::path(p).lexically_relative(switch_to).generic_string(),
+             text});
+      }
     }
-    auto [rc, checked] =
-        RunSubprocess({cfg_.fwl_path, "check", probe.string()});
-    fs::remove_all(scratch, ec);
+    // The form the policy has after the change.
+    const bool as_dir = switch_to.empty()
+                            ? SourceIsDir()
+                            : fs::path(switch_to).extension() != ".fw";
+    const auto checked_json =
+        !switch_to.empty()
+            ? (as_dir ? CheckPolicyFiles(check_tools, switched)
+                      : CheckPolicyText(check_tools,
+                                        writes.begin()->second))
+        : SourceIsDir() ? CheckPolicyFiles(check_tools,
+                                           FilesAfter(writes, removes))
+                        : CheckPolicyText(check_tools, document);
+    fs::remove_all(check_tools.scratch_dir, ec);
+    const int rc = checked_json.value("ok", false) ? 0 : 1;
+    const auto checked = checked_json.value("raw", std::string());
     if (rc != 0) {
       return MakeErr(req.id, "validation_failed",
           checked.empty()
@@ -4834,14 +5061,28 @@ class FLocalTransport final
       // A configure session is the way back. Snapshot before the
       // write, so `rollback candidate` restores what was there rather
       // than what this command left.
-      if (candidate_.snapshots.find(path) ==
-          candidate_.snapshots.end()) {
-        candidate_.snapshots[path] = ReadFile(path);
+      for (const auto& [file, text] : writes) {
+        if (candidate_.snapshots.find(file) ==
+            candidate_.snapshots.end()) {
+          if (fs::exists(file, ec)) {
+            candidate_.snapshots[file] = ReadFile(file);
+          } else {
+            candidate_.snapshots[file] = "";
+            candidate_.created.insert(file);
+          }
+        }
+        auto installed = sc::InstallArtifact(file, text);
+        if (!installed) {
+          return MakeErr(req.id, "write_failed", installed.error(),
+                         "root is needed to change the policy");
+        }
       }
-      auto installed = sc::InstallArtifact(path, document);
-      if (!installed) {
-        return MakeErr(req.id, "write_failed", installed.error(),
-                       "root is needed to change the policy");
+      for (const auto& file : removes) {
+        if (candidate_.snapshots.find(file) ==
+            candidate_.snapshots.end()) {
+          candidate_.snapshots[file] = ReadFile(file);
+        }
+        fs::remove(file, ec);
       }
       candidate_.edits.push_back(summary);
       (*out)["file"] = path;
@@ -4892,8 +5133,14 @@ class FLocalTransport final
         .scratch_dir = (fs::temp_directory_path(ec) /
                         std::format("f-policy-test-{}", ::getpid()))
                            .string(),
-        .file_name = fs::path(path).filename().string()};
-    const auto test = TestPolicyText(tools, document, tests);
+        .file_name = check_tools.file_name};
+    const auto test =
+        !switch_to.empty()
+            ? (as_dir ? TestPolicyFiles(tools, switched, tests)
+                      : TestPolicyText(tools, writes.begin()->second, tests))
+        : SourceIsDir()
+            ? TestPolicyFiles(tools, FilesAfter(writes, removes), tests)
+            : TestPolicyText(tools, document, tests);
     fs::remove_all(tools.scratch_dir, ec);
     const json compiled = {{"ok", true}};
     if (const auto why = ApplyRefusal(compiled, test); !why.empty()) {
@@ -4926,9 +5173,15 @@ class FLocalTransport final
     // puts the text back with the bundle.
     auto reload = AskFd(
         fd_cmd::kReloadProgConfirmed,
-        AddEvidence(ApplyRequest(facts.minutes, req.user, summary, id,
-                                 {{path, document}}, {}),
-                    facts)
+        [&] {
+          auto ask = AddEvidence(
+              ApplyRequest(facts.minutes, req.user, summary, id,
+                           {writes.begin(), writes.end()}, {}),
+              facts);
+          if (!removes.empty()) ask["remove"] = removes;
+          if (!switch_to.empty()) ask["source"] = switch_to;
+          return ask;
+        }()
             .dump());
     if (!reload.ok) {
       // Same distinction as `commit`, one verb over: a refusal is a
@@ -5059,7 +5312,16 @@ class FLocalTransport final
       }
     }
     std::optional<std::string> disk_sha;
-    if (!disk_path.empty()) disk_sha = ::f::Sha256File(disk_path);
+    if (SourceIsDir()) {
+      // A policy directory: its files as the compiler read them, whose
+      // digest the bundle records.
+      disk_path = SourcePath();
+      if (::f::policy::ReadPolicyDir(disk_path)) {
+        disk_sha = ::f::Sha256Hex(SourceText());
+      }
+    } else if (!disk_path.empty()) {
+      disk_sha = ::f::Sha256File(disk_path);
+    }
     auto cmp = ::f::CompareSource(
         loaded_src, disk_sha,
         disk_path.empty() ? loaded_src.path : disk_path);
@@ -5080,7 +5342,7 @@ class FLocalTransport final
 
   auto HandleShowPolicy(const proto::Request& req)
       -> proto::Response {
-    auto sources = ListFwFiles(cfg_.fw_source);
+    auto sources = ListFwFiles(SourcePath());
     auto loaded = LoadedPolicy(sources);
     if (sources.empty()) {
       // No source on disk is not the same as no policy. A box whose
@@ -5090,17 +5352,17 @@ class FLocalTransport final
       if (loaded["answered"].get<bool>()) {
         json j = {
             {"blocks", json::array()},
-            {"source", cfg_.fw_source},
+            {"source", SourcePath()},
             {"loaded", loaded},
         };
         j["caveat"] = std::format(
             "no .fw source found at {} — the rules above are what fd "
             "has LOADED; there is no file here to compare them with",
-            cfg_.fw_source);
+            SourcePath());
         return MakeOk(req.id, j);
       }
       return MakeErr(req.id, "no_sources",
-          std::format("no .fw source found at {}", cfg_.fw_source));
+          std::format("no .fw source found at {}", SourcePath()));
     }
     const std::string want =
         req.args.empty() ? std::string() : req.args[0];
@@ -5135,7 +5397,7 @@ class FLocalTransport final
     }
     json j = {
         {"blocks", blocks},
-        {"source", cfg_.fw_source},
+        {"source", SourcePath()},
         // What is in the packet path, beside what is in the file. The
         // caveat this used to carry — "the source is not necessarily
         // the running policy, go and look somewhere else" — was the
@@ -5328,25 +5590,18 @@ class FLocalTransport final
   /// that text's lines, or empty when it compiles.
   auto PastedRefusal(const std::string& file, const fw::RawEdit& edit)
       -> std::string {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    PolicyTools tools{
-        .run =
-            [](const std::vector<std::string>& argv) {
-              auto [code, out] = RunSubprocess(argv);
-              return ToolResult{code, out};
-            },
-        .fwl = cfg_.fwl_path,
-        .scratch_dir = (fs::temp_directory_path(ec) /
-                        std::format("f-policy-paste-{}", ::getpid()))
-                           .string(),
-        .file_name = fs::path(file).filename().string()};
-    const auto check = CheckPolicyText(tools, edit.document);
-    fs::remove_all(tools.scratch_dir, ec);
+    const auto check = CheckWith(file, edit.document);
     if (check.value("ok", false)) return {};
     std::string out;
-    for (const auto& d :
-         fw::MapPasted(edit, check.value("diagnostics", json::array()))) {
+    // A policy directory's diagnostics name their file: those of the
+    // zone's file are the ones that can be on the pasted lines.
+    const auto in_file =
+        SourceIsDir() ? std::filesystem::path(file)
+                            .lexically_relative(SourcePath())
+                            .generic_string()
+                      : std::string();
+    for (const auto& d : fw::MapPasted(
+             edit, check.value("diagnostics", json::array()), in_file)) {
       if (d.value("severity", "") == "warning") continue;
       if (!out.empty()) out += "\n";
       const int line = d.value("line", 0);
@@ -5363,6 +5618,101 @@ class FLocalTransport final
       }
     }
     return out.empty() ? check.value("raw", std::string()) : out;
+  }
+
+  /// `policy split`: the one-file policy as a policy directory beside
+  /// it (`main.fw` and one file per zone, `fwl split`), and `policy
+  /// join` the other way. The same text either way, so the same
+  /// program; the change is the files and fd's policy source, applied
+  /// as one change with a confirm window and put back whole by a
+  /// revert or the deadline.
+  auto HandlePolicyForm(const proto::Request& req, bool split)
+      -> proto::Response {
+    namespace fs = std::filesystem;
+    if (candidate_.active) {
+      return MakeErr(req.id, "session_open",
+          std::format("{} is a change of its own: end the configure "
+                      "session first (`commit confirmed` or `rollback "
+                      "candidate`)",
+                      split ? "policy split" : "policy join"));
+    }
+    std::string source = SourcePath();
+    while (source.size() > 1 && source.back() == '/') source.pop_back();
+    const auto root = fs::path(source).parent_path();
+    std::error_code ec;
+    std::map<std::string, std::string> writes;
+    std::vector<std::string> removes;
+    std::string switch_to;
+    if (split) {
+      if (SourceIsDir()) {
+        return MakeErr(req.id, "no_change",
+            std::format("{} is in several files already", source),
+            "`show files` lists them; `policy join` makes them one");
+      }
+      switch_to = (root / "policy").string();
+      if (fs::exists(switch_to, ec)) {
+        return MakeErr(req.id, "invalid_edit",
+            std::format("{} exists already: a split writes the policy "
+                        "directory there, and does not write over one",
+                        switch_to),
+            "move it away first");
+      }
+      auto [rc, out] =
+          RunSubprocess({cfg_.fwl_path, "split", source, "--json"});
+      const auto brace = out.find('{');
+      const auto got = rc == 0 && brace != std::string::npos
+                           ? json::parse(out.substr(brace), nullptr, false)
+                           : json();
+      if (!got.is_object()) {
+        return MakeErr(req.id, "invalid_edit",
+            "it cannot be split as it is: " +
+                std::string(out.empty() ? "fwl split failed" : out),
+            "`fwl split` says what to change first");
+      }
+      ::f::policy::PolicyFiles files;
+      for (const auto& [name, text] : got.items()) {
+        if (text.is_string()) files.push_back({name, text});
+      }
+      if (::f::policy::PolicyText(files) != SourceText()) {
+        return MakeErr(req.id, "invalid_edit",
+            "the files fwl split made are not the policy again; nothing "
+            "was changed");
+      }
+      for (const auto& f : files) {
+        writes[(fs::path(switch_to) / f.name).string()] = f.text;
+      }
+      removes.push_back(source);
+    } else {
+      if (!SourceIsDir()) {
+        return MakeErr(req.id, "no_change",
+            std::format("{} is one file already", source),
+            "`policy split` makes it a policy directory");
+      }
+      switch_to = (root / "rules.fw").string();
+      if (fs::exists(switch_to, ec)) {
+        return MakeErr(req.id, "invalid_edit",
+            std::format("{} exists already: a join writes the policy "
+                        "there, and does not write over a file",
+                        switch_to),
+            "move it away first");
+      }
+      writes[switch_to] = SourceText();
+      for (const auto& p : ListFwFiles(source)) removes.push_back(p);
+    }
+    json j = {{"action", split ? "policy split" : "policy join"},
+              {"statement",
+               split ? std::format("{} as {} files in {}", source,
+                                   writes.size(), switch_to)
+                     : std::format("{} as one file, {}", source,
+                                   switch_to)},
+              {"source", switch_to}};
+    if (auto fail = InstallPolicyFiles(req, writes, removes, &j, switch_to)) {
+      return *fail;
+    }
+    json names = json::array();
+    for (const auto& [p, _] : writes) names.push_back(p);
+    j["files"] = names;
+    return MakeOk(req.id, j);
   }
 
   /// `move rule <zone> <from> <to>`: a statement to another place in
@@ -5654,12 +6004,17 @@ class FLocalTransport final
 
   /// The one policy file a new declaration goes into.
   auto DeclFile() -> std::expected<std::string, std::string> {
-    const auto sources = ListFwFiles(cfg_.fw_source);
+    const auto sources = ListFwFiles(SourcePath());
     if (sources.empty()) {
       return std::unexpected(
-          std::format("no .fw source found at {}", cfg_.fw_source));
+          std::format("no .fw source found at {}", SourcePath()));
     }
     if (sources.size() == 1) return sources.front();
+    // A policy directory has one place for declarations.
+    if (SourceIsPolicyDir()) {
+      return (std::filesystem::path(SourcePath()) / ::f::policy::kMainFile)
+          .string();
+    }
     std::string list;
     for (const auto& p : sources) list += (list.empty() ? "" : ", ") + p;
     return std::unexpected(std::format(
@@ -5672,7 +6027,7 @@ class FLocalTransport final
   /// The policy file that declares `zone`, or nothing.
   auto FileDeclaringZone(const std::string& zone)
       -> std::optional<std::string> {
-    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+    for (const auto& path : ListFwFiles(SourcePath())) {
       for (const auto& z : ReadPolicyZones(ReadFile(path))) {
         if (z.name == zone) return path;
       }
@@ -5683,7 +6038,7 @@ class FLocalTransport final
   /// The policy file that declares table `name`, or nothing.
   auto FileDeclaringTable(const std::string& name)
       -> std::optional<std::string> {
-    for (const auto& path : ListFwFiles(cfg_.fw_source)) {
+    for (const auto& path : ListFwFiles(SourcePath())) {
       for (const auto& t : ReadTables(ReadFile(path))) {
         if (t.name == name) return path;
       }
@@ -5767,6 +6122,13 @@ class FLocalTransport final
         return ApplyBuilderEdit(req, *declared, *edit, zone,
                                 "put in zone");
       }
+      // A declaration and a block: in a policy directory, main.fw and
+      // a file of the zone's own.
+      if (SourceIsDir()) {
+        auto edit = AddPolicyZone(SourceText(), zone, *ifaces);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        return ApplyWholeEdit(req, *edit, zone, "new policy zone");
+      }
       auto file = DeclFile();
       if (!file) return MakeErr(req.id, "invalid_edit", file.error());
       auto edit = AddPolicyZone(ReadFile(*file), zone, *ifaces);
@@ -5783,6 +6145,11 @@ class FLocalTransport final
         return MakeErr(req.id, "no_such_zone",
             std::format("the policy declares no zone {}", zone),
             "`show policy` lists the zones it has");
+      }
+      if (SourceIsDir()) {
+        auto edit = RemovePolicyZone(SourceText(), zone);
+        if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
+        return ApplyWholeEdit(req, *edit, zone, "delete policy zone");
       }
       auto edit = RemovePolicyZone(ReadFile(*declared), zone);
       if (!edit) return MakeErr(req.id, "invalid_edit", edit.error());
@@ -6498,7 +6865,7 @@ class FLocalTransport final
     // Where a browser finds the console: the address it binds, by the
     // rule it binds by (adapters/fw/console_listen.h).
     const auto listen = fw::ChooseListen(
-        ReadFile(cfg_.fw_source), 443,
+        SourceText(), 443,
         Features().Enabled(sc::Feature::kConsoleLan),
         fw::KernelAddressesOf);
     j["url"] = listen.zone.empty()
@@ -7504,6 +7871,126 @@ class FLocalTransport final
 
   auto SystemConfigPath() const -> std::string {
     return cfg_.system_config;
+  }
+
+  /// The policy source: the configured one, or when it is not there
+  /// the other form beside it. A split took `rules.fw` away and made
+  /// `policy/`; a join the other way round (fd's `watch.source` moved
+  /// with it).
+  auto SourcePath() const -> std::string {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(cfg_.fw_source, ec)) return cfg_.fw_source;
+    std::string path = cfg_.fw_source;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    const auto root = fs::path(path).parent_path();
+    for (const auto* other : {"policy", "rules.fw"}) {
+      if (fs::exists(root / other, ec)) return (root / other).string();
+    }
+    return cfg_.fw_source;
+  }
+
+  /// Put a backup's policy into the box's form of it: a one-file box
+  /// gets the text; a policy directory the backup's files (its zone
+  /// files that are not in the backup taken away), or the text put
+  /// back into the files it has (`MapEdit`) when the backup has none.
+  /// Empty on success, or what could not be written.
+  auto WritePolicyBack(const sc::Backup& b) -> std::string {
+    namespace fs = std::filesystem;
+    if (!SourceIsDir()) {
+      return WriteFile(SourcePath(), b.rules_fw)
+                 ? std::string()
+                 : std::format("cannot write {}", SourcePath());
+    }
+    auto current = ::f::policy::ReadPolicyDir(SourcePath());
+    ::f::policy::PolicyFiles files;
+    if (!b.policy_files.empty()) {
+      for (const auto& [name, text] : b.policy_files) {
+        if (!::f::policy::IsPolicyFileName(name)) {
+          return std::format("the backup names {}, which is not a file "
+                             "of a policy directory",
+                             name);
+        }
+        files.push_back({name, text});
+      }
+    } else {
+      auto mapped = ::f::policy::MapEdit(
+          current ? *current : ::f::policy::PolicyFiles{}, b.rules_fw);
+      if (!mapped) {
+        return "the backup's policy cannot be put into this box's "
+               "policy files: " + mapped.error();
+      }
+      files = *mapped;
+    }
+    for (const auto& f : files) {
+      if (!WriteFile((fs::path(SourcePath()) / f.name).string(), f.text)) {
+        return std::format("cannot write {}/{}", SourcePath(), f.name);
+      }
+    }
+    std::error_code ec;
+    for (const auto& f : current ? *current : ::f::policy::PolicyFiles{}) {
+      if (::f::policy::FileText(files, f.name) == nullptr) {
+        fs::remove(fs::path(SourcePath()) / f.name, ec);
+      }
+    }
+    return {};
+  }
+
+  /// Whether the policy is a policy directory.
+  auto SourceIsDir() const -> bool {
+    return ::f::policy::IsPolicyDir(SourcePath());
+  }
+
+  /// The policy's text as the compiler reads it: the file, or the
+  /// directory's files assembled.
+  auto SourceText() const -> std::string {
+    auto files = ::f::policy::ReadPolicySource(SourcePath());
+    return files ? ::f::policy::PolicyText(*files) : std::string();
+  }
+
+  /// The policy's files with `path`'s text replaced by `text` (added
+  /// when it is a new file), as a policy directory's.
+  auto FilesWith(const std::string& path, const std::string& text) const
+      -> ::f::policy::PolicyFiles {
+    namespace fs = std::filesystem;
+    auto files = ::f::policy::ReadPolicyDir(SourcePath());
+    ::f::policy::PolicyFiles out = files ? *files : ::f::policy::PolicyFiles{};
+    const auto name =
+        fs::path(path).lexically_relative(SourcePath()).generic_string();
+    bool found = false;
+    for (auto& f : out) {
+      if (f.name == name) {
+        f.text = text;
+        found = true;
+      }
+    }
+    if (!found) out.push_back({name, text});
+    return out;
+  }
+
+  /// `fwl check` on the policy with `path` holding `text`: a copy of
+  /// the one file, or of the whole directory with that file in it. The
+  /// diagnostics of a directory name their file.
+  auto CheckWith(const std::string& path, const std::string& text)
+      -> json {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    PolicyTools tools{
+        .run =
+            [](const std::vector<std::string>& argv) {
+              auto [code, out] = RunSubprocess(argv);
+              return ToolResult{code, out};
+            },
+        .fwl = cfg_.fwl_path,
+        .scratch_dir = (fs::temp_directory_path(ec) /
+                        std::format("f-policy-check-{}", ::getpid()))
+                           .string(),
+        .file_name = fs::path(path).filename().string()};
+    const auto check = SourceIsDir()
+                           ? CheckPolicyFiles(tools, FilesWith(path, text))
+                           : CheckPolicyText(tools, text);
+    fs::remove_all(tools.scratch_dir, ec);
+    return check;
   }
 
   /// Load the model. On failure, hands back the response the caller

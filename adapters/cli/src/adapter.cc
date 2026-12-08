@@ -4952,6 +4952,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowPolicy(),
         MakeSetRule(),
         MakeInsertRule(),
+        MakePolicyForm(true),
+        MakePolicyForm(false),
         MakeMoveRule(),
         MakeNoRule(),
         MakeSetTable(),
@@ -5163,7 +5165,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
-               wc == "insert_rule" ||
+               wc == "insert_rule" || wc == "policy_split" ||
+               wc == "policy_join" ||
                wc == "move_rule" || wc == "set_table" ||
                wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
@@ -6271,6 +6274,30 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakePolicyForm(bool split) -> CommandSpec {
+    CommandSpec c;
+    c.path = split ? "policy split" : "policy join";
+    c.wire_command = split ? "policy_split" : "policy_join";
+    c.help = split
+                 ? "Write the policy as a policy directory beside it: "
+                   "main.fw with the zone declarations, the tables and "
+                   "the helpers, and zones/<zone>.fw with each zone's "
+                   "blocks. The text, its comments and its order stay "
+                   "exactly as they are (`fwl split`), so the policy "
+                   "compiles to the same program. Applied as one change "
+                   "with a confirm window: fd writes the files, takes "
+                   "the one file away and makes the directory its "
+                   "policy source; a revert or the deadline puts all of "
+                   "it back. Then `edit <zone>` opens a zone's file."
+                 : "Write a policy directory as one file beside it, "
+                   "rules.fw: main.fw and the zone files one after the "
+                   "other, the same text. Applied as one change with a "
+                   "confirm window, which switches fd's policy source "
+                   "back to the file.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
   static auto MakeMoveRule() -> CommandSpec {
     CommandSpec c;
     c.path = "move rule";
@@ -6469,13 +6496,17 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "edit";
     c.wire_command = "edit";
     c.help = "Open a firewall rules file in the "
-             "editor (default: main source file)";
+             "editor (default: main source file). A policy in several "
+             "files (`policy split`): `edit` or `edit main` opens "
+             "main.fw, `edit <zone>` that zone's file, made with its "
+             "block when it is new; a save is checked with the other "
+             "files, as fd compiles them";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "file",
-        .help = "Filename to edit (relative to "
-                "/etc/f/ or absolute path)",
+        .help = "Filename to edit (relative to /etc/f/ or absolute "
+                "path); in a policy directory `main` or a zone's name",
         .required = false,
     }};
     return c;

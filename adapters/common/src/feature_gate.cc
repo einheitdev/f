@@ -125,6 +125,8 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"set_editor", All({Feature::kPolicyEdit})},
       {"set_rule", All({Feature::kPolicyEdit})},
       {"insert_rule", All({Feature::kPolicyEdit})},
+      {"policy_split", All({Feature::kPolicyEdit})},
+      {"policy_join", All({Feature::kPolicyEdit})},
       {"move_rule", All({Feature::kPolicyEdit})},
       {"no_rule", All({Feature::kPolicyEdit})},
       // forwards: a port forward is a policy edit too.

@@ -37,6 +37,7 @@
 #include "einheit/cli/protocol/envelope.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
+#include "f/policy/files.h"
 #include "f/policy_confirm.h"
 #include "f/sysconfig/artifact.h"
 #include "f/protocol.h"
@@ -69,13 +70,24 @@ constexpr const char* kSystem =
 
 /// The stand-in compiler. `check` refuses a file containing BROKEN,
 /// with a line and column; `test` fails every .pkt containing FAIL.
+/// A policy directory is assembled, and `split` is, by fwl's own
+/// policydir (F_SOURCE_DIR is put in at run time).
 constexpr const char* kFwl = R"py(#!/usr/bin/env python3
+import json
 import os
 import sys
 
+sys.path.insert(0, os.path.join("@F_SOURCE_DIR@", "fwl"))
+from fwl import policydir  # noqa: E402
+
 verb = sys.argv[1]
+if verb == "split":
+  print(json.dumps(policydir.split(open(sys.argv[2]).read())))
+  sys.exit(0)
 if verb == "check":
-  text = open(sys.argv[2], encoding="utf-8").read()
+  path = sys.argv[2]
+  text = (policydir.assemble_dir(__import__("pathlib").Path(path)).text
+          if os.path.isdir(path) else open(path, encoding="utf-8").read())
   if "BROKEN" in text:
     print("error: 5:1: unexpected `BROKEN`; expected a rule")
     sys.exit(1)
@@ -196,7 +208,11 @@ class FakeFd {
   auto Deps() -> f::ConfirmDeps {
     f::ConfirmDeps d;
     d.reload = [this]() -> std::expected<f::ConfirmReload, std::string> {
-      const auto text = ReadText(source_);
+      // A policy directory is its files assembled, as fwl reads it.
+      const auto text =
+          fs::is_directory(source_)
+              ? f::policy::PolicyText(*f::policy::ReadPolicyDir(source_))
+              : ReadText(source_);
       if (refuse_.load() || text.find("BROKEN") != std::string::npos) {
         return std::unexpected(std::string(
             R"({"error":"error: 5:1: unexpected `BROKEN`","stage":)"
@@ -217,6 +233,12 @@ class FakeFd {
     d.current_version = [this] { return current_; };
     d.now_s = [this] { return now_; };
     d.source_root = source_.parent_path().string();
+    d.source = source_.string();
+    d.policy_dir = "policy";
+    d.set_source = [this](const std::string& p) {
+      source_ = p;
+      return std::string();
+    };
     d.read_file = f::ReadSourceFile;
     d.write_file = f::WriteSourceFile;
     d.remove_file = f::RemoveSourceFile;
@@ -354,7 +376,12 @@ class Pipeline : public ::testing::Test {
     fs::create_directories(root_ / "etc");
     WriteText(Source(), kPolicy);
     WriteText(System(), kSystem);
-    WriteText(root_ / "fwl", kFwl);
+    {
+      std::string fwl = kFwl;
+      const std::string mark = "@F_SOURCE_DIR@";
+      fwl.replace(fwl.find(mark), mark.size(), F_SOURCE_DIR);
+      WriteText(root_ / "fwl", fwl);
+    }
     ::chmod((root_ / "fwl").c_str(), 0755);
     WriteText(root_ / "units.json",
               "{\n  \"f-dnsmasq.service\": {\"active\": \"inactive\"}\n}\n");
@@ -1661,6 +1688,79 @@ TEST_F(Pipeline, ARulesFileInErrorRefusesAppliesAndNotTheWayOut) {
   ASSERT_FALSE(Ok(r));
   EXPECT_EQ(r.error->code, "change_rule");
   EXPECT_NE(r.error->message.find("cannot be read"), std::string::npos);
+}
+
+// ---- a policy in several files ---------------------------------------------
+
+constexpr const char* kTwoZones =
+    "zone wan = [eth0]\n"
+    "zone lan = [lan0]\n"
+    "\n"
+    "@xdp(wan)\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n"
+    "\n"
+    "# the inside\n"
+    "@xdp(lan)\n"
+    "allow if pkt.proto == icmp\n"
+    "default drop\n";
+
+// `policy split` through fd's real window: the directory written, the
+// one file gone, the source switched; a rule then lands in its zone's
+// file alone; the deadline puts the file and the source back.
+TEST_F(Pipeline, ASplitAndAZonesRuleThroughTheWindow) {
+  WriteText(Source(), kTwoZones);
+  auto& tx = Login();
+  const auto split = Ask(tx, "ada", "policy_split");
+  ASSERT_TRUE(Ok(split)) << Why(split);
+  const auto dir = root_ / "etc" / "policy";
+  EXPECT_FALSE(fs::exists(Source()));
+  EXPECT_EQ(ReadText(dir / "main.fw"), "zone wan = [eth0]\nzone lan = [lan0]\n\n");
+  EXPECT_EQ(ReadText(dir / "zones" / "lan.fw"),
+            "# the inside\n@xdp(lan)\nallow if pkt.proto == icmp\n"
+            "default drop\n");
+  // The same text: the same program.
+  EXPECT_EQ(fd_->Loaded(), kTwoZones);
+  EXPECT_EQ(fd_->State().restore_source, Source().string());
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  // From now on the CLI works on the directory.
+  const auto files = Body(Ask(tx, "ada", "show_files"));
+  ASSERT_TRUE(files.contains("files")) << files.dump();
+  EXPECT_EQ(files["files"][0]["name"], "main.fw");
+  EXPECT_EQ(files["files"][2]["name"], "zones/lan.fw");
+  const auto wan_before = ReadText(dir / "zones" / "wan.fw");
+  const auto rule = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_TRUE(Ok(rule)) << Why(rule);
+  EXPECT_NE(ReadText(dir / "zones" / "lan.fw").find("dst_port == 443"),
+            std::string::npos);
+  EXPECT_EQ(ReadText(dir / "zones" / "wan.fw"), wan_before);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "rollback_now")));
+  EXPECT_EQ(ReadText(dir / "zones" / "lan.fw").find("443"), std::string::npos);
+  // And back to one file, left to its deadline: the directory again.
+  const auto join = Ask(tx, "ada", "policy_join");
+  ASSERT_TRUE(Ok(join)) << Why(join);
+  EXPECT_EQ(ReadText(root_ / "etc" / "rules.fw"), kTwoZones);
+  EXPECT_FALSE(fs::exists(dir / "main.fw"));
+  fd_->Advance(3600);
+  EXPECT_FALSE(fs::exists(root_ / "etc" / "rules.fw"));
+  EXPECT_EQ(ReadText(dir / "main.fw"),
+            "zone wan = [eth0]\nzone lan = [lan0]\n\n");
+}
+
+// A split refuses what it cannot keep, and nothing is changed.
+TEST_F(Pipeline, ASplitThatCannotKeepTheOrderChangesNothing) {
+  const std::string swapped =
+      "zone wan = [eth0]\nzone lan = [lan0]\n@xdp(lan)\ndefault drop\n"
+      "@xdp(wan)\ndefault drop\n";
+  WriteText(Source(), swapped);
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "policy_split");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_NE(r.error->message.find("order"), std::string::npos)
+      << r.error->message;
+  EXPECT_EQ(ReadText(Source()), swapped);
+  EXPECT_FALSE(fs::exists(root_ / "etc" / "policy"));
+  EXPECT_EQ(fd_->Compiles(), 0);
 }
 
 }  // namespace
