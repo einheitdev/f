@@ -7,7 +7,13 @@ Subcommands:
   interpret <file> <pkt>   AST interpreter against a test packet.
   test [--source F] <dir>  Run .pkt cases through the verification
                            loop, against F where a case embeds none.
+  split <file> <dir>       A one-file policy as a policy directory.
+  join <dir>               A policy directory as one file.
   version                  Print version.
+
+Every <file> may be a policy directory (`main.fw` and `zones/<zone>.fw`,
+fwl/policydir.py): its files are assembled into one text, and an error
+names the file and its line.
 """
 from __future__ import annotations
 import dataclasses
@@ -20,9 +26,43 @@ import click
 from . import (
   accel,
   __version__, analyzer, ast, emitter, log_abi, parser,
-  pkt, rulemeta, runner, splitter
+  pkt, policydir, rulemeta, runner, splitter
 )
 from .errors import FwlException
+
+
+def _read_policy(source: Path) -> tuple[str, "policydir.Assembled | None"]:
+  """The text of a policy file, or of a policy directory assembled
+  (with where each of its files is). Exits with the error when the
+  directory is not one."""
+  if not source.is_dir():
+    return source.read_text(encoding="utf-8"), None
+  try:
+    assembled = policydir.assemble_dir(source)
+  except FwlException as exc:
+    click.echo(exc.error.format(), err=True)
+    sys.exit(1)
+  return assembled.text, assembled
+
+
+def _parse(text: str, assembled) -> ast.Program:
+  """Parse `text`; a directory's is held to its layout, and its errors
+  name their file."""
+  if assembled is None:
+    return parser.parse(text)
+  return policydir.parse(assembled)
+
+
+def _analyze(text: str, assembled) -> ast.Program:
+  """Parse and analyze, or print the error (in its file) and exit."""
+  try:
+    return analyzer.analyze(_parse(text, assembled))
+  except FwlException as exc:
+    error = exc.error
+    if assembled is not None:
+      error = policydir.locate_error(error, assembled)
+    click.echo(error.format(), err=True)
+    sys.exit(1)
 
 
 @click.group()
@@ -36,9 +76,9 @@ def main() -> None:
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 def parse(source: Path) -> None:
   """Parse SOURCE and print the AST."""
-  text = source.read_text(encoding="utf-8")
+  text, assembled = _read_policy(source)
   try:
-    program = parser.parse(text)
+    program = _parse(text, assembled)
   except FwlException as exc:
     click.echo(exc.error.format(), err=True)
     sys.exit(1)
@@ -147,23 +187,21 @@ def _ipv4_str(value: int) -> str:
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 def check(source: Path) -> None:
   """Parse + semantic check of SOURCE without code generation."""
-  text = source.read_text(encoding="utf-8")
-  try:
-    program = analyzer.analyze(parser.parse(text))
-  except FwlException as exc:
-    click.echo(exc.error.format(), err=True)
-    sys.exit(1)
-  _echo_warnings(program)
+  text, assembled = _read_policy(source)
+  program = _analyze(text, assembled)
+  _echo_warnings(program, assembled)
   click.echo("ok")
 
 
-def _echo_warnings(program: ast.Program) -> None:
+def _echo_warnings(program: ast.Program, assembled=None) -> None:
   """Print the analyzer's non-fatal diagnostics to stderr.
 
   stderr, not stdout, so a warning never contaminates a compile whose
   output is being piped — `fwl compile` writes C to stdout.
   """
   for warning in program.warnings:
+    if assembled is not None:
+      warning = policydir.locate_warning(warning, assembled)
     click.echo(warning.format(), err=True)
 
 
@@ -194,13 +232,9 @@ def _echo_warnings(program: ast.Program) -> None:
 def compile(source: Path, output: Path | None, bundle_dir: Path | None,
             geoip_file: Path | None) -> None:
   """Compile SOURCE to BPF C (single object) or a multi-zone bundle."""
-  text = source.read_text(encoding="utf-8")
-  try:
-    program = analyzer.analyze(parser.parse(text))
-  except FwlException as exc:
-    click.echo(exc.error.format(), err=True)
-    sys.exit(1)
-  _echo_warnings(program)
+  text, assembled = _read_policy(source)
+  program = _analyze(text, assembled)
+  _echo_warnings(program, assembled)
 
   geoip_data = None
   if geoip_file is not None:
@@ -214,7 +248,8 @@ def compile(source: Path, output: Path | None, bundle_dir: Path | None,
     # operator as a Python stack instead of a sentence.
     try:
       _emit_bundle_dir(program, bundle_dir, geoip_data,
-                       source=source, source_text=text)
+                       source=source, source_text=text,
+                       assembled=assembled)
     except FwlException as exc:
       click.echo(exc.error.format(), err=True)
       sys.exit(1)
@@ -580,6 +615,44 @@ def _manifest_zones(program: ast.Program) -> list[dict]:
 _BRANCH_RANGE_ERROR = "Branch target out of insn range"
 
 
+def _place_in_files(manifest: dict, assembled) -> None:
+  """A policy directory's manifest: each rule and default with the file
+  it is in and its line there (`file`, `line`), and the source with its
+  files. Everything else, the objects included, is what the one file
+  the directory assembles to gives."""
+  def place(entry) -> None:
+    if isinstance(entry, dict) and entry.get("line"):
+      entry["file"], entry["line"] = assembled.locate(entry["line"])
+
+  def zone_entries(programs):
+    for p in programs or []:
+      rules = p.get("rules") if isinstance(p, dict) else None
+      if isinstance(rules, dict):
+        for r in rules.get("rules", []):
+          place(r)
+        place(rules.get("default"))
+
+  zone_entries(manifest.get("programs"))
+  endpoints = manifest.get("endpoints")
+  if isinstance(endpoints, dict):
+    zone_entries(endpoints.get("programs"))
+  src = manifest.get("policy_source")
+  if isinstance(src, dict):
+    import hashlib
+    src["form"] = "directory"
+    text = assembled.text
+    lines = text.split("\n")
+    files = []
+    for seg in assembled.segments:
+      first = seg.first_line - 1
+      body = "\n".join(lines[first:first + seg.lines])
+      files.append({"name": seg.name, "first_line": seg.first_line,
+                    "lines": seg.lines,
+                    "sha256": hashlib.sha256(
+                      body.encode("utf-8")).hexdigest()})
+    src["files"] = files
+
+
 def _compile_one(c_source: str, bundle_dir: Path, obj_name: str,
                  isa: str) -> bool:
   """Compile one generated C file into the bundle. True when it worked.
@@ -644,7 +717,9 @@ def _compile_zone_objects(program: ast.Program, files: dict,
 def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
                      geoip_data: dict | None = None,
                      source: Path | None = None,
-                     source_text: str | None = None) -> None:
+                     source_text: str | None = None,
+                     assembled: "policydir.Assembled | None" = None
+                     ) -> None:
   """Write a multi-zone bundle to `bundle_dir`.
 
   Emits each zone's `<zone>.bpf.c` and the shared header, compiles each
@@ -824,6 +899,8 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
       rulemeta.source_identity(str(source), source_text)
       if source is not None and source_text is not None else None),
   }
+  if assembled is not None:
+    _place_in_files(manifest, assembled)
   (bundle_dir / "manifest.json").write_text(
     json.dumps(manifest, indent=2), encoding="utf-8"
   )
@@ -917,12 +994,8 @@ def interpret(source: Path, pkt_file: Path) -> None:
   Prints the verdict and what decided it. The case's own `source_fw:`,
   if it has one, is ignored: SOURCE is the policy.
   """
-  text = source.read_text(encoding="utf-8")
-  try:
-    analyzer.analyze(parser.parse(text))
-  except FwlException as exc:
-    click.echo(exc.error.format(), err=True)
-    sys.exit(1)
+  text, assembled = _read_policy(source)
+  _analyze(text, assembled)
   try:
     case = pkt.load(pkt_file, source_fw=text)
   except (ValueError, KeyError) as exc:
@@ -969,22 +1042,25 @@ def decided_label(program: ast.Program, result) -> str:
   "directory", type=click.Path(exists=True, path_type=Path)
 )
 @click.option(
-  "--source", "source", type=click.Path(exists=True, dir_okay=False,
-                                        path_type=Path),
+  "--source", "source", type=click.Path(exists=True, path_type=Path),
   default=None,
   help="The policy every case without its own `source_fw:` runs "
-       "against, e.g. /etc/f/rules.fw.",
+       "against, e.g. /etc/f/rules.fw, or a policy directory such as "
+       "/etc/f/policy.",
 )
 def test(directory: Path, source: Path | None) -> None:
   """Run the .pkt cases under DIRECTORY (or one .pkt file) through all
   three oracles."""
   source_fw = None
   if source is not None:
-    source_fw = source.read_text(encoding="utf-8")
+    source_fw, assembled = _read_policy(source)
     try:
-      analyzer.analyze(parser.parse(source_fw))
+      analyzer.analyze(_parse(source_fw, assembled))
     except FwlException as exc:
-      click.echo(f"{source}: {exc.error.format()}", err=True)
+      error = exc.error
+      if assembled is not None:
+        error = policydir.locate_error(error, assembled)
+      click.echo(f"{source}: {error.format()}", err=True)
       sys.exit(1)
   results = runner.run_directory(directory, source_fw=source_fw)
   if not results:
@@ -993,6 +1069,57 @@ def test(directory: Path, source: Path | None) -> None:
   click.echo(runner.format_results(results))
   if not all(r.passed for r in results):
     sys.exit(1)
+
+
+@main.command()
+@click.argument("source", type=click.Path(exists=True, dir_okay=False,
+                                          path_type=Path))
+@click.argument("directory", type=click.Path(path_type=Path),
+                required=False)
+@click.option("--json", "as_json", is_flag=True,
+              help="Print the files as one JSON object of name to text "
+                   "instead of writing them.")
+def split(source: Path, directory: Path | None, as_json: bool) -> None:
+  """Write the one-file policy SOURCE as the policy directory DIRECTORY:
+  main.fw and zones/<zone>.fw. Comments and order are kept exactly, so
+  `fwl join DIRECTORY` is SOURCE byte for byte and both compile to the
+  same program."""
+  import json
+  text = source.read_text(encoding="utf-8")
+  try:
+    files = policydir.split(text)
+  except FwlException as exc:
+    click.echo(exc.error.format(), err=True)
+    sys.exit(1)
+  if as_json:
+    click.echo(json.dumps(files, indent=1))
+    return
+  if directory is None:
+    click.echo("error: name the directory to write, or ask for --json",
+               err=True)
+    sys.exit(1)
+  if directory.exists() and any(directory.iterdir()):
+    click.echo(f"error: {directory} is not empty", err=True)
+    sys.exit(1)
+  policydir.write_dir(directory, files)
+  click.echo(f"wrote {len(files)} file(s) to {directory}: "
+             f"{', '.join(policydir.order(files))}")
+
+
+@main.command()
+@click.argument("directory", type=click.Path(exists=True, file_okay=False,
+                                             path_type=Path))
+@click.option("-o", "--output", type=click.Path(path_type=Path,
+                                                dir_okay=False),
+              default=None, help="Write the file here instead of stdout.")
+def join(directory: Path, output: Path | None) -> None:
+  """The policy directory DIRECTORY as one file: its files in the order
+  they are compiled."""
+  _, assembled = _read_policy(directory)
+  if output is None:
+    click.echo(assembled.text, nl=False)
+  else:
+    output.write_text(assembled.text, encoding="utf-8")
 
 
 @main.command()
