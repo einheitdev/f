@@ -135,6 +135,43 @@ TEST(ConsoleListen, ABoxThatNamesNoUplinkIsNotGuessedAt) {
   EXPECT_NE(c.why.find("no uplink"), std::string::npos);
 }
 
+TEST(LanClash, AnUplinkLeaseInTheLansNetworkIsFound) {
+  using einheit::adapters::fw::FindLanClash;
+  auto nets = [](std::map<std::string, std::vector<std::string>> have) {
+    return [have = std::move(have)](const std::string& ifname) {
+      const auto it = have.find(ifname);
+      return it == have.end() ? std::vector<std::string>{} : it->second;
+    };
+  };
+  // The factory LAN, and a home router upstream that uses the same.
+  const auto clash = FindLanClash(
+      kGenerated, nets({{"eth0", {"192.168.0.57/24"}},
+                        {"lan0", {"192.168.0.1/24"}}}));
+  ASSERT_TRUE(clash.has_value());
+  EXPECT_EQ(clash->uplink_interface, "eth0");
+  EXPECT_EQ(clash->lan_interface, "lan0");
+  const auto said = clash->Sentence();
+  EXPECT_NE(said.find("192.168.0.57/24"), std::string::npos);
+  EXPECT_NE(said.find("set address lan0 192.168.1.1/24"), std::string::npos);
+  // A wider uplink network that holds the LAN is the same trouble.
+  EXPECT_TRUE(FindLanClash(kGenerated,
+                           nets({{"eth0", {"192.168.3.9/16"}},
+                                 {"lan0", {"192.168.0.1/24"}}}))
+                  .has_value());
+  // Two networks are two networks; no lease yet is no clash; a policy
+  // with no uplink has no two sides.
+  EXPECT_FALSE(FindLanClash(kGenerated,
+                            nets({{"eth0", {"192.168.1.57/24"}},
+                                  {"lan0", {"192.168.0.1/24"}}}))
+                   .has_value());
+  EXPECT_FALSE(FindLanClash(kGenerated, nets({{"lan0", {"192.168.0.1/24"}}}))
+                   .has_value());
+  EXPECT_FALSE(FindLanClash("zone mgmt = [a, b]\n@xdp(mgmt)\n",
+                            nets({{"a", {"192.168.0.2/24"}},
+                                  {"b", {"192.168.0.3/24"}}}))
+                   .has_value());
+}
+
 TEST(ConsoleListen, NoPolicyIsLoopback) {
   EXPECT_EQ(ChooseListen("", 443, true, Addresses({})).address, "127.0.0.1");
   EXPECT_TRUE(ListenZones("garbage [ ] zone", 443).empty());

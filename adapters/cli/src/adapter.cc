@@ -619,6 +619,12 @@ auto RenderShowStatus(const Response& resp,
     row("features", features + " (`show features`)",
         j.value("features_ok", true) ? Semantic::Info : Semantic::Bad);
   }
+  // The uplink's lease landed in the LAN's own network.
+  if (const auto clash = j.value("lan_clash", std::string());
+      !clash.empty()) {
+    row("network", "LAN AND UPLINK ARE ONE NETWORK: " + clash,
+        Semantic::Bad);
+  }
   RenderFormatted(t, renderer);
 }
 
@@ -1943,6 +1949,7 @@ auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
   Table t;
   AddColumn(t, "CONSOLE");
   AddColumn(t, "SETUP");
+  AddRow(t, {Cell{"browse to"}, Cell{j.value("url", std::string("-"))}});
   if (j.value("pending", false)) {
     AddRow(t, {Cell{"setup code"},
                Cell{j.value("code", std::string()), Semantic::Warn}});
@@ -1967,6 +1974,11 @@ auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
                Cell{fingerprint.empty() ? std::string("-") : fingerprint}});
   }
   RenderFormatted(t, renderer);
+  if (const auto clash = j.value("lan_clash", std::string());
+      !clash.empty()) {
+    RenderNote("NETWORK", "the LAN and the uplink are one network", clash,
+               Semantic::Bad, renderer);
+  }
 }
 
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {

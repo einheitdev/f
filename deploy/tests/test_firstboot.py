@@ -81,6 +81,9 @@ class FakeRunner:
     """Every unit passed to `systemctl enable --now`."""
     return [c[-1] for c in self.calls
             if c[:3] == ["systemctl", "enable", "--now"]]
+ONE_PORT = (("enp1s0", "52:54:00:aa:bb:01", True),)
+
+
 def make_box(tmp_path, ports=(("enp1s0", "52:54:00:aa:bb:01", True),
                               ("enp2s0", "52:54:00:aa:bb:02", False)),
              install_ok=True, appliance=True):
@@ -243,9 +246,10 @@ def test_the_default_box_pins_every_port_to_its_mac(tmp_path):
   assert set(model["interfaces"]) == {"enp1s0", "enp2s0"}
   assert model["interfaces"]["enp1s0"]["mac"] == "52:54:00:aa:bb:01"
   assert model["interfaces"]["enp2s0"]["mac"] == "52:54:00:aa:bb:02"
-  assert all(i["zone"] == "mgmt"
-             for i in model["interfaces"].values())
-  assert "mgmt" in model["zones"]
+  # The factory gateway: the first port by name is the uplink.
+  assert model["interfaces"]["enp1s0"]["zone"] == "wan"
+  assert model["interfaces"]["enp2s0"]["zone"] == "lan"
+  assert set(model["zones"]) == {"wan", "lan"}
 def test_virtual_interfaces_are_not_ports(tmp_path):
   """`lo` and a veth are not things a zone can be pinned to."""
   root, _, _, _ = full_run(tmp_path)
@@ -295,9 +299,9 @@ def test_the_default_policy_says_how_to_change_it(tmp_path):
   policy = (root / "etc/f/rules.fw").read_text()
   assert "einheit-f reload firewall" in policy
   assert "then `commit`" not in policy
-def test_the_default_box_does_not_route(tmp_path):
+def test_a_box_with_one_port_does_not_route(tmp_path):
   """Nothing was said about which port faces the world."""
-  root, _, _, _ = full_run(tmp_path)
+  root, _, _, _ = full_run(tmp_path, ports=ONE_PORT)
   policy = (root / "etc/f/rules.fw").read_text()
   assert "\nmasquerade\n" not in policy
   assert "\nredirect to " not in policy
@@ -309,7 +313,7 @@ def test_no_service_is_bound_without_being_asked(tmp_path):
   The worst first impression available, and the reason the default
   model binds nothing.
   """
-  root, boot, runner, _ = full_run(tmp_path)
+  root, boot, runner, _ = full_run(tmp_path, ports=ONE_PORT)
   model = yaml.safe_load((root / "etc/f/system.yaml").read_text())
   assert model["services"] == {}
   assert "f-dnsmasq.service" not in runner.systemctl_enabled()
@@ -586,8 +590,8 @@ def test_the_default_policy_is_accepted_by_the_compiler(tmp_path):
   """
   root, _, _, _ = full_run(tmp_path)
   program = _analyze((root / "etc/f/rules.fw").read_text())
-  assert [z.name for z in program.zones] == ["mgmt"]
-  assert len(program.programs) == 1
+  assert [z.name for z in program.zones] == ["wan", "lan"]
+  assert len(program.programs) == 2
 def test_the_generated_policies_draw_no_warning(tmp_path):
   """`fwl check` on what firstboot wrote prints `ok` and nothing else.
 
@@ -604,10 +608,13 @@ def test_the_default_policy_drops_ipv6_first(tmp_path):
   IPv6 gave every v6 frame, before any rule could admit one."""
   root, _, _, _ = full_run(tmp_path)
   policy = (root / "etc/f/rules.fw").read_text()
-  block = policy.split("@xdp(mgmt)", 1)[1]
+  # The uplink's block, where the world arrives. (An inside zone's
+  # block parses no IPv6 at all, and every v6 frame meets its default
+  # drop.)
+  block = policy.split("@xdp(wan)", 1)[1]
   rules = [line for line in block.splitlines()
            if line and not line.startswith("#")]
-  assert rules[:2] == ["count mgmt_total", "drop if pkt.src_ip6 in ::/0"]
+  assert rules[:2] == ["count wan_total", "drop if pkt.src_ip6 in ::/0"]
   assert "stance is `off`" in policy
 def test_the_gateway_policy_is_accepted_by_the_compiler(tmp_path):
   """Two zones, NAT and a redirect, through the real front end."""
@@ -847,3 +854,67 @@ def test_the_setup_code_is_printed_on_the_console_and_not_in_the_journal():
   unit = (Path(__file__).resolve().parents[1]
           / "systemd" / "einheit-f-ui.service").read_text()
   assert "einheit-f-ui-notice.service" in unit
+
+
+# ---- the factory gateway ------------------------------------------------
+
+
+def test_an_unprovisioned_appliance_is_a_gateway_on_192_168_0_1(tmp_path):
+  """Nobody said what the box is: a laptop plugged into its second
+  port gets an address and reaches the console at 192.168.0.1."""
+  root, boot, _, code = full_run(tmp_path)
+  assert code == 0, list(boot.steps)
+  model = yaml.safe_load((root / "etc/f/system.yaml").read_text())
+  assert model["addressing"] == "f"
+  assert model["interfaces"]["enp1s0"]["address"] == "dhcp"
+  assert model["interfaces"]["enp2s0"]["address"] == "192.168.0.1/24"
+  assert model["services"]["dhcp"] == [
+      {"zone": "lan", "range": "192.168.0.100-192.168.0.199",
+       "lease": "12h"}]
+  assert model["services"]["dns"] == [{"zone": "lan"}]
+  policy = (root / "etc/f/rules.fw").read_text()
+  lan = policy.split("@xdp(lan)", 1)[1]
+  wan = policy.split("@xdp(wan)", 1)[1].split("@xdp(lan)", 1)[0]
+  # The LAN reaches the box and leaves through the uplink; the uplink
+  # admits nothing for management.
+  assert "allow if pkt.proto == tcp and pkt.dst_port == 443" in lan
+  assert "allow if pkt.proto == udp and pkt.dst_port == 67" in lan
+  assert "\nmasquerade\n" in lan and "\nredirect to wan\n" in lan
+  assert "dst_port == 443" not in wan and "dst_port == 22" not in wan
+
+
+def test_the_factory_gateway_is_the_appliances_alone():
+  ports = [firstboot.Port("a", "52:54:00:00:00:01", True),
+           firstboot.Port("b", "52:54:00:00:00:02", True)]
+  applies = firstboot.factory_gateway_applies
+  assert applies(ports, "f", "appliance")
+  # A host keeps its network; a profile that is not the appliance's
+  # never gets a LAN address or a DHCP server from a default; one port
+  # has no second side.
+  assert not applies(ports, "external", "appliance")
+  assert not applies(ports, "f", "host")
+  assert not applies(ports, "f", "kubernetes")
+  assert not applies(ports[:1], "f", "appliance")
+
+
+def test_the_profile_is_read_from_the_boxs_features(tmp_path):
+  root = make_box(tmp_path)
+  boot = provisioner(root, _Runner(_bundle_writer(root)), None)
+  assert boot.features_profile() == "appliance"
+  (root / "etc/f").mkdir(parents=True, exist_ok=True)
+  (root / "etc/f/features.yaml").write_text("profile: host\n")
+  assert boot.features_profile() == "host"
+
+
+def test_a_third_port_joins_the_lan_without_an_address():
+  ports = [firstboot.Port(n, f"52:54:00:00:00:0{i}", True)
+           for i, n in enumerate(("p1", "p2", "p3"), 1)]
+  model = firstboot.factory_gateway_model(ports, "mac")
+  assert model["interfaces"]["p3"] == {"mac": "52:54:00:00:00:03",
+                                       "zone": "lan"}
+  text = firstboot.render_factory_gateway(
+      ports, datetime.datetime(2026, 12, 8), "mac")
+  written = yaml.safe_load(text)
+  assert written["interfaces"] == model["interfaces"]
+  assert written["services"] == model["services"]
+  assert set(written["zones"]) == set(model["zones"])

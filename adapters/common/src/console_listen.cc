@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <optional>
+#include <utility>
 
 namespace einheit::adapters::fw {
 namespace {
@@ -226,6 +228,97 @@ auto KernelAddressesOf(const std::string& interface)
   }
   ::freeifaddrs(list);
   return out;
+}
+
+auto KernelNetworksOf(const std::string& interface)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  ifaddrs* list = nullptr;
+  if (::getifaddrs(&list) != 0) return out;
+  for (auto* a = list; a != nullptr; a = a->ifa_next) {
+    if (a->ifa_addr == nullptr || a->ifa_netmask == nullptr ||
+        a->ifa_addr->sa_family != AF_INET || interface != a->ifa_name) {
+      continue;
+    }
+    const auto* in = reinterpret_cast<const sockaddr_in*>(a->ifa_addr);
+    const auto* mask = reinterpret_cast<const sockaddr_in*>(a->ifa_netmask);
+    char text[INET_ADDRSTRLEN] = {};
+    if (::inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text)) == nullptr) {
+      continue;
+    }
+    out.push_back(std::format(
+        "{}/{}", text, __builtin_popcount(ntohl(mask->sin_addr.s_addr))));
+  }
+  ::freeifaddrs(list);
+  return out;
+}
+
+namespace {
+
+// `a.b.c.d/len` as host-order address and prefix length.
+auto ParseNetwork(const std::string& text)
+    -> std::optional<std::pair<std::uint32_t, int>> {
+  const auto slash = text.find('/');
+  if (slash == std::string::npos) return std::nullopt;
+  in_addr addr{};
+  if (::inet_pton(AF_INET, text.substr(0, slash).c_str(), &addr) != 1) {
+    return std::nullopt;
+  }
+  const auto len_text = text.substr(slash + 1);
+  if (len_text.empty() || len_text.size() > 2 ||
+      len_text.find_first_not_of("0123456789") != std::string::npos) {
+    return std::nullopt;
+  }
+  const int len = std::stoi(len_text);
+  if (len < 1 || len > 32) return std::nullopt;
+  return std::pair{ntohl(addr.s_addr), len};
+}
+
+}  // namespace
+
+auto LanClash::Sentence() const -> std::string {
+  return std::format(
+      "the uplink {} got {} and {} has {}: both sides of this box are the "
+      "same network, so the LAN and the way out do not work reliably. "
+      "Move the LAN to a network the uplink does not use, for example "
+      "`einheit-f set address {} 192.168.1.1/24` and a DHCP range in it "
+      "(`set dhcp <zone> 192.168.1.100-192.168.1.199`); the console moves "
+      "to the new address with it",
+      uplink_interface, uplink_network, lan_interface, lan_network,
+      lan_interface);
+}
+
+auto FindLanClash(
+    std::string_view policy,
+    const std::function<std::vector<std::string>(const std::string&)>&
+        networks_of) -> std::optional<LanClash> {
+  if (!networks_of) return std::nullopt;
+  const auto zones = ListenZones(policy, 0);
+  for (const auto& up : zones) {
+    if (!up.uplink) continue;
+    for (const auto& up_if : up.interfaces) {
+      for (const auto& up_net : networks_of(up_if)) {
+        const auto u = ParseNetwork(up_net);
+        if (!u) continue;
+        for (const auto& in : zones) {
+          if (in.uplink) continue;
+          for (const auto& in_if : in.interfaces) {
+            for (const auto& in_net : networks_of(in_if)) {
+              const auto l = ParseNetwork(in_net);
+              if (!l) continue;
+              // One network when they agree under the shorter prefix.
+              const int len = std::min(u->second, l->second);
+              const std::uint32_t mask = ~std::uint32_t{0} << (32 - len);
+              if ((u->first & mask) == (l->first & mask)) {
+                return LanClash{up_if, up_net, in_if, in_net};
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace einheit::adapters::fw
