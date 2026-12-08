@@ -34,14 +34,75 @@
               ['↑', '\x1b[A'], ['↓', '\x1b[B'],
               ['→', '\x1b[C']];
 
-  function load() {
+  // Its height and whether it is open are the user's, kept by the
+  // console with the rest of their preferences so they follow them to
+  // another browser. They arrive with the page (the layout's
+  // einheit-prefs); this browser's own copy is used only until they
+  // have, and its size and session stay here.
+  var MIN_H = 140;
+  var MAX_H = 2000;
+  var server = (function () {
+    var m = doc.querySelector('meta[name="einheit-prefs"]');
+    if (!m) return null;
     try {
-      return JSON.parse(localStorage.getItem(KEY) || '{}') || {};
-    } catch (e) { return {}; }
+      var p = JSON.parse(m.content) || {};
+      return p.terminal && p.save_url ? p : null;
+    } catch (e) { return null; }
+  })();
+  var kept = server ? { open: !!server.terminal.open,
+                        height: server.terminal.height } : null;
+  function load() {
+    var local;
+    try {
+      local = JSON.parse(localStorage.getItem(KEY) || '{}') || {};
+    } catch (e) { local = {}; }
+    // Nothing kept for this user yet: what this browser remembers is
+    // carried over once, at the first save.
+    if (kept && !server.fresh) {
+      local.open = kept.open;
+      local.height = kept.height;
+    }
+    return local;
   }
   var state = load();
+  var pending = null;
+  // Send what differs from what the console keeps. `leaving`: the
+  // page is going away, so the request must outlive it.
+  function keep(leaving) {
+    pending = null;
+    var body = {};
+    var h = Math.round(state.height || 320);
+    h = Math.max(MIN_H, Math.min(h, MAX_H));
+    if (h !== kept.height) body.terminal_height = String(h);
+    if (!!state.open !== kept.open) {
+      body.terminal_open = state.open ? 'on' : 'off';
+    }
+    if (!Object.keys(body).length) return;
+    var token = doc.querySelector('meta[name="csrf-token"]');
+    fetch(server.save_url, {
+      method: 'POST',
+      keepalive: !!leaving,
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json',
+                 'Accept': 'application/json',
+                 'X-CSRF-Token': token ? token.content : '' },
+      body: JSON.stringify(body),
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (j && j.ok && j.prefs) {
+        kept.height = j.prefs.terminal_height;
+        kept.open = !!j.prefs.terminal_open;
+      }
+    }).catch(function () { /* kept here; tried again at the next change */ });
+  }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+    if (!kept) return;
+    if (pending) clearTimeout(pending);
+    // Opening or closing is sent at once, since a link is often the
+    // next click; arrow keys on the edge repeat, so a height is sent
+    // when they stop.
+    if (!!state.open !== kept.open) { keep(false); return; }
+    pending = setTimeout(function () { keep(false); }, 400);
   }
 
   function el(tag, cls, text) {
@@ -387,7 +448,7 @@
       setSize('normal');
       function move(ev) {
         var h = Math.round(window.innerHeight - ev.clientY);
-        h = Math.max(140, Math.min(h, window.innerHeight - 60));
+        h = Math.max(MIN_H, Math.min(h, window.innerHeight - 60, MAX_H));
         drawer.style.height = h + 'px';
         state.height = h;
       }
@@ -404,7 +465,8 @@
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
       e.preventDefault();
       var h = (state.height || 320) + (e.key === 'ArrowUp' ? 40 : -40);
-      state.height = Math.max(140, Math.min(h, window.innerHeight - 60));
+      state.height = Math.max(MIN_H,
+                              Math.min(h, window.innerHeight - 60, MAX_H));
       drawer.style.height = state.height + 'px';
       save();
       refit();
@@ -449,6 +511,11 @@
     host = null;
     if (ws) ws.close(1000);
   }
+
+  // A change made just before leaving the page is not lost.
+  window.addEventListener('pagehide', function () {
+    if (pending) { clearTimeout(pending); keep(true); }
+  });
 
   function toggle() {
     if (pageHost) return;

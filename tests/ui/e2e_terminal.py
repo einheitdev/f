@@ -182,6 +182,42 @@ def drawer_checks(b, c, url, user):
   states = {s["id"]: s["open"] for s in sessions.get("sessions", [])}
   c.that(states.get(sid) is False and states.get(session(b)) is True,
          f"Restart ends the old session and opens a new one ({states})")
+  return h2
+
+
+def kept_checks(b, c, args, url, password, e2e, height):
+  """Height and open state are the user's, not one browser's."""
+  b.pump(0.6)
+  other = e2e.Browser(args.chromium)
+  try:
+    other.size(*e2e.DESKTOP)
+    login(e2e, other, url, args.user, password)
+    other.goto(url + "/")
+    kept = other.js("JSON.parse(document.querySelector("
+                    "'meta[name=\"einheit-prefs\"]').content).terminal")
+    c.that(kept == {"height": height, "open": True},
+           f"the console keeps the drawer's height and that it is open "
+           f"({kept})")
+    ready(other, "the drawer in another browser")
+    c.that(other.js("document.querySelector('#term-drawer').offsetHeight")
+           == height, "another browser opens it, at its height")
+    other.js("document.querySelector('[data-term-act=close]').click()")
+    other.pump(0.6)
+    other.errors.clear()
+  finally:
+    other.close()
+  # Closed there, it is closed here at the next page.
+  b.goto(url + "/")
+  b.pump(0.6)
+  c.that(b.js("!document.querySelector('#term-drawer') || "
+              "document.querySelector('#term-drawer').hidden"),
+         "closed in one browser, it is closed in the other")
+  # A value a page could not have set is refused.
+  got = b.js("window.Console.postJson('/settings/prefs', "
+             "{terminal_height: '99999'}).then(j => j.ok)")
+  c.that(got is False, "a height no screen has is refused")
+  b.js("window.FTerminal.open()")
+  ready(b)
 
 
 def escape_checks(b, c, url):
@@ -367,7 +403,9 @@ def run_all(c, args, url, password, e2e):
     b.size(*e2e.DESKTOP)
     login(e2e, b, url, args.user, password)
     print("terminal: the drawer")
-    drawer_checks(b, c, url, args.user)
+    height = drawer_checks(b, c, url, args.user)
+    print("terminal: kept for its user")
+    kept_checks(b, c, args, url, password, e2e, height)
     print("terminal: escapes")
     escape_checks(b, c, url)
     print("terminal: who a change is")

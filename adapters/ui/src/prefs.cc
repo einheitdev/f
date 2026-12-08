@@ -70,12 +70,14 @@ auto Field(UserPrefs* p, std::string_view key) -> std::string* {
 auto Flag(UserPrefs* p, std::string_view key) -> bool* {
   if (key == "editor_vim") return &p->editor_vim;
   if (key == "editor_wrap") return &p->editor_wrap;
+  if (key == "terminal_open") return &p->terminal_open;
   return nullptr;
 }
 
 auto Number(UserPrefs* p, std::string_view key) -> int* {
   if (key == "editor_font") return &p->editor_font;
   if (key == "editor_tab") return &p->editor_tab;
+  if (key == "terminal_height") return &p->terminal_height;
   return nullptr;
 }
 
@@ -314,6 +316,24 @@ auto PrefTable(const std::vector<StartPage>& starts) -> std::vector<PrefInfo> {
                 "spaces the Tab key indents by.",
        .icon = "code",
        .options = {{"2", "2"}, {"4", "4"}, {"8", "8"}}},
+      // The terminal drawer's own: set by the drawer, not shown on
+      // the Settings page (it lists its groups by name).
+      {.key = "terminal_height",
+       .kind = "number",
+       .group = "terminal",
+       .label = "Drawer height",
+       .about = "The terminal drawer's height, in pixels.",
+       .icon = "code",
+       .min = kTerminalHeightMin,
+       .max = kTerminalHeightMax,
+       .unit = "px"},
+      {.key = "terminal_open",
+       .kind = "switch",
+       .group = "terminal",
+       .label = "Drawer open",
+       .about = "Whether the terminal drawer opens on the next page.",
+       .icon = "code",
+       .options = on_off},
   };
 }
 
@@ -411,7 +431,9 @@ auto PrefsToJson(const UserPrefs& prefs) -> json {
           {"editor_vim", prefs.editor_vim},
           {"editor_font", prefs.editor_font},
           {"editor_wrap", prefs.editor_wrap},
-          {"editor_tab", prefs.editor_tab}};
+          {"editor_tab", prefs.editor_tab},
+          {"terminal_height", prefs.terminal_height},
+          {"terminal_open", prefs.terminal_open}};
 }
 
 auto Reachable(UserPrefs prefs, const std::vector<StartPage>& starts)
@@ -452,6 +474,9 @@ auto LayoutPrefs(const UserPrefs& prefs, std::string_view save_url,
                       {"font", prefs.editor_font},
                       {"wrap", prefs.editor_wrap},
                       {"tab", prefs.editor_tab}}},
+                    {"terminal",
+                     {{"height", prefs.terminal_height},
+                      {"open", prefs.terminal_open}}},
                     {"save_url", std::string(save_url)},
                     {"fresh", fresh}};
   return {{"theme", prefs.theme},
