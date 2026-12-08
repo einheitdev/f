@@ -387,6 +387,24 @@ TEST_F(ConfigVerbs, ADnsHostIsSetReplacedAndRemovedByItsVerbs) {
               proto::ResponseStatus::Ok);
   }
   EXPECT_EQ(Model().dns_hosts.size(), 2u);
+  // `show dns` lists them, and `show services` counts them and says
+  // that nothing answers while no zone forwards DNS.
+  const auto shown = Send("show_dns", {});
+  ASSERT_EQ(shown.status, proto::ResponseStatus::Ok);
+  const auto dns = json::parse(
+      std::string(shown.data.begin(), shown.data.end()));
+  EXPECT_EQ(dns["hosts"],
+            (json::array({{{"name", "nas.lab.example"},
+                           {"address", "10.10.0.8"}},
+                          {{"name", "nas.lab.example"},
+                           {"address", "fd00:10::8"}}})));
+  EXPECT_TRUE(dns["forwarders"].empty());
+  const auto services = Send("show_services", {});
+  ASSERT_EQ(services.status, proto::ResponseStatus::Ok);
+  const auto sv = json::parse(
+      std::string(services.data.begin(), services.data.end()));
+  EXPECT_EQ(sv["dns_hosts"], 2);
+  EXPECT_EQ(sv["dns_forwarders"], 0);
   // `no dns host` takes every record of the name.
   ASSERT_EQ(Send("dns_host_delete", {"nas.lab.example"}).status,
             proto::ResponseStatus::Ok);

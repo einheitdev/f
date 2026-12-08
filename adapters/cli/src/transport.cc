@@ -1176,6 +1176,9 @@ class FLocalTransport final
     if (req.command == "show_install") {
       return HandleShowInstall(req);
     }
+    if (req.command == "show_dns") {
+      return HandleShowDns(req);
+    }
     if (req.command == "show_services") {
       return HandleShowServices(req);
     }
@@ -7385,6 +7388,36 @@ class FLocalTransport final
     return MakeOk(req.id, parsed);
   }
 
+  /// `show dns`: the forwarder of each zone and the names the box
+  /// answers itself, from the system configuration.
+  auto HandleShowDns(const proto::Request& req) -> proto::Response {
+    sc::SystemConfig cfg;
+    std::optional<proto::Response> fail;
+    if (!LoadSystem(req, &cfg, &fail)) return *fail;
+    json forwarders = json::array();
+    for (const auto& d : cfg.dns) {
+      json on = json::array();
+      for (const auto* i : cfg.InterfacesInZone(d.bind.zone)) {
+        if (i->mode != sc::AddressMode::kStatic || i->address.empty()) {
+          continue;
+        }
+        on.push_back(i->address.substr(0, i->address.find('/')));
+      }
+      forwarders.push_back({{"zone", d.bind.zone},
+                            {"upstreams", d.upstreams},
+                            {"answers_on", on},
+                            {"stop_dns_rebind", d.stop_dns_rebind},
+                            {"rebind_ok", d.rebind_ok}});
+    }
+    json hosts = json::array();
+    for (const auto& h : cfg.dns_hosts) {
+      hosts.push_back({{"name", h.name}, {"address", h.address}});
+    }
+    return MakeOk(req.id, {{"forwarders", forwarders},
+                           {"hosts", hosts},
+                           {"config", SystemConfigPath()}});
+  }
+
   auto HandleShowServices(const proto::Request& req)
       -> proto::Response {
     sc::SystemConfig cfg;
@@ -7456,6 +7489,10 @@ class FLocalTransport final
            }
            return out;
          }()},
+        // How many names the box answers itself, and whether anything
+        // answers with them: `show dns` lists them.
+        {"dns_hosts", cfg.dns_hosts.size()},
+        {"dns_forwarders", cfg.dns.size()},
         {"artifact", cfg_.dnsmasq_conf},
         {"drift", sc::DriftKindName(drift)},
         // The one DNS setting whose failure mode is a name that

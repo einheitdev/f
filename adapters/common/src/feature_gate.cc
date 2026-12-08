@@ -79,6 +79,7 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"show_device", All({Feature::kDhcp})},
       // dns
       {"dns_set", All({Feature::kDns})},
+      {"show_dns", All({Feature::kDns})},
       {"dns_host_set", All({Feature::kDns})},
       {"dns_host_delete", All({Feature::kDns})},
       {"dns_delete", All({Feature::kDns})},

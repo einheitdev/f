@@ -3253,6 +3253,47 @@ auto RenderShowSystem(const Response& resp, Renderer& renderer)
 /// model, this table printed byte-identical output whether dnsmasq was
 /// bound to lan0 or to nothing at all. A column that cannot disagree
 /// with the config it reports on is not evidence.
+/// `show dns`: forwarders, then host records.
+auto RenderShowDns(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  const auto forwarders = j.value("forwarders", json::array());
+  const auto hosts = j.value("hosts", json::array());
+  Table t;
+  AddColumn(t, "ZONE", Align::Left, Priority::High);
+  AddColumn(t, "ANSWERS ON", Align::Left, Priority::High);
+  AddColumn(t, "ASKS", Align::Left, Priority::High);
+  for (const auto& f : forwarders) {
+    const auto on = JoinStrings(f.value("answers_on", json::array()));
+    const auto ups = JoinStrings(f.value("upstreams", json::array()));
+    AddRow(t, {Cell{f.value("zone", ""), Semantic::Emphasis},
+               Cell{on.empty() ? "nowhere" : on,
+                    on.empty() ? Semantic::Warn : Semantic::Default},
+               Cell{ups.empty() ? "the system resolver" : ups,
+                    ups.empty() ? Semantic::Dim : Semantic::Default}});
+  }
+  if (forwarders.empty()) {
+    AddRow(t, {Cell{"no zone forwards DNS", Semantic::Dim}, Cell{""},
+               Cell{""}});
+  }
+  RenderFormatted(t, renderer);
+  Table h;
+  AddColumn(h, "HOST", Align::Left, Priority::High);
+  AddColumn(h, "ADDRESS", Align::Left, Priority::High);
+  for (const auto& r : hosts) {
+    AddRow(h, {Cell{r.value("name", ""), Semantic::Emphasis},
+               Cell{r.value("address", "")}});
+  }
+  if (hosts.empty()) {
+    AddRow(h, {Cell{"no host record", Semantic::Dim}, Cell{""}});
+  }
+  RenderFormatted(h, renderer);
+  if (!hosts.empty() && forwarders.empty()) {
+    Prose(renderer) << "no zone forwards DNS, so nothing answers with "
+                       "these names: `set dns <zone>` does\n";
+  }
+}
+
 auto RenderShowServices(const Response& resp, Renderer& renderer)
     -> void {
   auto j = ParseData(resp);
@@ -3315,6 +3356,16 @@ auto RenderShowServices(const Response& resp, Renderer& renderer)
     Prose(renderer) << "  dhcp on " << d.value("zone", "")
                     << " advertises " << list
                     << " as the resolver(s)\n";
+  }
+  // The names the box answers itself: how many, and whether anything
+  // answers with them. `show dns` has the list.
+  if (const auto n = j.value("dns_hosts", 0); n > 0) {
+    Prose(renderer) << std::format(
+        "  {} dns host record{}{} (`show dns` lists them)\n", n,
+        n == 1 ? "" : "s",
+        j.value("dns_forwarders", 0) == 0
+            ? ", and no zone forwards DNS: nothing answers with them"
+            : "");
   }
 
 
@@ -4655,6 +4706,10 @@ class FwAdapter final : public cli::ProductAdapter {
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
              "DHCP/DNS health, and what they are bound to"),
+        Show("dns", "show_dns",
+             "The DNS forwarder of each zone, where it answers and whom "
+             "it asks, and the names this box answers itself (`set dns "
+             "host`)"),
         Show("storage", "show_storage",
              "Disk, compiled bundles, and whether log events are "
              "being dropped"),
@@ -4876,6 +4931,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowLog(response, renderer);
     } else if (wc == "show_system") {
       RenderShowSystem(response, renderer);
+    } else if (wc == "show_dns") {
+      RenderShowDns(response, renderer);
     } else if (wc == "show_services") {
       RenderShowServices(response, renderer);
     } else if (wc == "show_ipv6") {
