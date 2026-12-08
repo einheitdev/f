@@ -84,13 +84,13 @@
             <label class="c-fld"><span>Protocol</span>
               <select name="proto"><option value="tcp">tcp</option><option value="udp">udp</option></select></label>
             <label class="c-fld"><span>Port</span>
-              <input name="port" spellcheck="false" inputmode="numeric" placeholder="443" data-sheet-focus></label>
+              <input name="port" data-w="port" data-w-msg="port: '{}' is not one port number, 1 to 65535. A forward is one port to one port: FWL&#39;s `dnat to &lt;address&gt;:&lt;port&gt;` names a single target port, so a range would land every port of it on that one. Add a forward for each port" placeholder="443" data-sheet-focus></label>
             <label class="c-fld"><span>Source<small class="c-fld-q">optional</small></span>
-              <input name="from" spellcheck="false" placeholder="anyone"></label>
+              <input name="from" data-w="ip4-or-cidr4" data-w-msg="'{}' is not an IPv4 address or prefix (203.0.113.0/24)" placeholder="anyone"></label>
             <label class="c-fld"><span>Target address</span>
               <input name="target" spellcheck="false" placeholder="10.10.0.20"></label>
             <label class="c-fld"><span>Target port</span>
-              <input name="target_port" spellcheck="false" inputmode="numeric" placeholder="the same port"></label>
+              <input name="target_port" data-w="port" data-w-msg="target port: '{}' is not one port number, 1 to 65535. A forward is one port to one port: FWL&#39;s `dnat to &lt;address&gt;:&lt;port&gt;` names a single target port, so a range would land every port of it on that one. Add a forward for each port" placeholder="the same port"></label>
           </div>
           <p class="c-hint" id="forward-inside">{% if length(inside) == 0 %}This box has a static address in no zone, so no target can be placed: a forward needs one.{% else %}A target is in{% for i in inside %}{% if not loop.is_first %},{% endif %} {{ i.zone }} ({{ i.address }}){% endfor %}.{% endif %}</p>
           <div class="c-form-error" data-error hidden></div>

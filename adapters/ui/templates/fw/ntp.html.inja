@@ -72,7 +72,7 @@
             <label class="c-fld c-fld-wide"><span>Zone</span>
               <select name="zone" data-key-field>{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Upstreams</span>
-              <input name="upstreams" spellcheck="false" placeholder="pool.ntp.org" data-sheet-focus></label>
+              <input name="upstreams" data-w="host" data-w-list="space" data-w-msg="'{}' is not a time server: a host name or an address" placeholder="pool.ntp.org" data-sheet-focus></label>
           </div>
           <label class="c-tick"><input type="checkbox" name="serve" value="true"><span>Serve NTP</span></label>
           <div class="c-form-error" data-error hidden></div>

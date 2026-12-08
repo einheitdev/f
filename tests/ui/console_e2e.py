@@ -3162,12 +3162,13 @@ def dhcp_checks(b, c, url, shots, box):
        "'lan'; p.dispatchEvent(new Event('change', {bubbles: true}))")
   _dhcp_fill(b, "#dhcp-server-form", {"ranges": "10.9.0.100"})
   b.js("document.querySelector('#dhcp-server-save').click()")
-  b.wait("!document.querySelector('#dhcp-server-sheet [data-error]').hidden",
-         "the refusal")
-  c.that("is not a pair of IPv4 addresses" in b.js(
-      "document.querySelector('#dhcp-server-sheet [data-error]')"
-      ".textContent"),
-         "a range that is not one is refused in the sheet, in plain words")
+  b.wait(REFUSAL % "#dhcp-server-sheet", "the refusal")
+  said = b.js(REFUSAL % "#dhcp-server-sheet")
+  c.that("'10.9.0.100' is not a pair of IPv4 addresses" in said and
+         b.js("document.querySelector('#dhcp-server-form [name=ranges]')"
+              ".getAttribute('aria-invalid')") == "true",
+         f"a range that is not one is refused at its field, in the "
+         f"server's words ({said!r})")
   b.pump(0.3)
   b.errors.clear()
   _dhcp_fill(b, "#dhcp-server-form", {
@@ -3225,11 +3226,9 @@ def dhcp_checks(b, c, url, shots, box):
          f"make static opens the sheet with the lease's own values ({got})")
   _dhcp_fill(b, "#dhcp-reservation-form", {"address": "10.99.0.50"})
   b.js("document.querySelector('#dhcp-reservation-save').click()")
-  b.wait("!document.querySelector('#dhcp-reservation-sheet [data-error]')"
-         ".hidden", "the refusal")
+  b.wait(REFUSAL % "#dhcp-reservation-sheet", "the refusal")
   c.that("on no segment a DHCP server here serves" in b.js(
-      "document.querySelector('#dhcp-reservation-sheet [data-error]')"
-      ".textContent"),
+      REFUSAL % "#dhcp-reservation-sheet"),
          "an address no server here serves is refused in the sheet")
   b.pump(0.3)
   b.errors.clear()
@@ -5752,9 +5751,8 @@ def _sheet_save(b, sheet, fields):
   if not b.js(f"!!document.querySelector('#{sheet}') && "
               f"document.querySelector('#{sheet}').open"):
     return ""
-  said = b.js("(function () { var e = document.querySelector("
-              f"'#{sheet} [data-error]');"
-              " return e && !e.hidden ? e.textContent : ''; })()")
+  # The server's refusal, or a typed field's that held the save back.
+  said = b.js(REFUSAL % f"#{sheet}")
   if said:
     _forget(b, "/network/edit")
   return said
@@ -6564,9 +6562,8 @@ def _forward_save(b, fields):
   if not b.js("!!document.querySelector('#forward-sheet') && "
               "document.querySelector('#forward-sheet').open"):
     return ""
-  said = b.js("(function () { var e = document.querySelector("
-              "'#forward-sheet [data-error]');"
-              " return e && !e.hidden ? e.textContent : ''; })()")
+  # The server's refusal, or a typed field's that held the save back.
+  said = b.js(REFUSAL % "#forward-sheet")
   if said:
     _forget(b, "/policy/forwards/edit")
   return said

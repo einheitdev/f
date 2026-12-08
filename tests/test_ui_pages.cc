@@ -2547,5 +2547,98 @@ TEST(DhcpPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
   EXPECT_NE(none, unreadable);
 }
 
+// Typed fields (einheit-ui's widgets.js): each says what it takes, and
+// its refusal is the server's own sentence, with {} for the value.
+TEST(TypedFields, TheServicesSheetsSayWhatTheirFieldsTake) {
+  const auto eng = ConsoleEngine();
+  const auto dns = RenderWith(
+      eng, "fw/dns",
+      SystemPage(DnsPageView(ServicesCandidate(), kServicesLive), true));
+  for (const char* want :
+       {"name=\"upstreams\" data-w=\"ip\" data-w-list=\"space\" "
+        "data-w-msg=\"'{}' is not an address: an upstream resolver",
+        "name=\"name\" data-w=\"hostname\" data-w-msg=\"'{}' is not a "
+        "name: labels of letters",
+        "name=\"address\" data-w=\"ip\" data-w-msg=\"'{}' is not an IPv4 "
+        "or IPv6 address: a host record"}) {
+    EXPECT_TRUE(Has(dns, want)) << want;
+  }
+  f::sysconfig::TimeStatus clock;
+  const auto ntp = RenderWith(
+      eng, "fw/ntp",
+      SystemPage(NtpPageView(kServicesLive, kServicesLive, clock), true));
+  EXPECT_TRUE(Has(ntp, "name=\"upstreams\" data-w=\"host\" "
+                       "data-w-list=\"space\" data-w-msg=\"'{}' is not a "
+                       "time server: a host name or an address\""));
+  const auto logging = RenderWith(
+      eng, "fw/logging",
+      SystemPage(LoggingPageView(ServicesCandidate(), kServicesLive),
+                 true));
+  for (const char* want :
+       {"name=\"host\" data-w=\"host\" data-w-msg=\"'{}' is not a "
+        "collector: a host name or an address\"",
+        "name=\"port\" data-w=\"port\" data-w-msg=\"port '{}' is not from "
+        "1 to 65535\""}) {
+    EXPECT_TRUE(Has(logging, want)) << want;
+  }
+  const auto routes = RenderWith(
+      eng, "fw/routes",
+      SystemPage(RoutesPageView(ServicesCandidate(), kServicesLive,
+                                json::array(), true),
+                 true));
+  for (const char* want :
+       {"name=\"to\" data-w=\"cidr\" data-w-msg=\"'{}' is not a "
+        "destination: a prefix with its length",
+        "name=\"via\" data-w=\"ip\" data-w-msg=\"'{}' is not a next hop",
+        "name=\"metric\" data-w=\"int\" data-w-max=\"999999\" "
+        "data-w-msg=\"metric '{}' is not a number\""}) {
+    EXPECT_TRUE(Has(routes, want)) << want;
+  }
+}
+
+TEST(TypedFields, TheDhcpSheetsSayWhatTheirFieldsTake) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
+  for (const char* want :
+       {"name=\"ranges\" data-w=\"ip4-range\" data-w-list=\"comma\" "
+        "data-w-msg=\"'{}' is not a pair of IPv4 addresses, "
+        "&lt;first&gt;-&lt;last&gt;\"",
+        "name=\"lease\" data-w=\"duration\" data-w-msg=\"'{}' is not a "
+        "lease time: 600s, 30m, 12h or 2d\"",
+        "name=\"gateway\" data-w=\"ipv4\"",
+        "name=\"dns\" data-w=\"ipv4\" data-w-list=\"comma\"",
+        "name=\"ntp\" data-w=\"ipv4\" data-w-list=\"comma\"",
+        "name=\"domain\" data-w=\"hostname\" data-w-msg=\"'{}' is not a "
+        "domain name\"",
+        "name=\"search\" data-w=\"hostname\" data-w-list=\"space\"",
+        "data-option-code data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"254\"",
+        "name=\"mac\" data-w=\"mac\" data-w-msg=\"'{}' is not a MAC "
+        "address, like 52:54:00:f1:00:aa\"",
+        "name=\"address\" data-w=\"ipv4\"",
+        "name=\"hostname\" data-w=\"label\" data-w-msg=\"'{}' is not a "
+        "hostname: letters, digits, - and _\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(TypedFields, AForwardsPortIsOnePortAndItsSourceAnIpv4Prefix) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/forwards", ForwardsPage(true));
+  for (const char* want :
+       {"name=\"port\" data-w=\"port\" data-w-msg=\"port: '{}' is not one "
+        "port number, 1 to 65535.",
+        "names a single target port",
+        "name=\"target_port\" data-w=\"port\" data-w-msg=\"target port: "
+        "'{}' is not one port number",
+        "name=\"from\" data-w=\"ip4-or-cidr4\" data-w-msg=\"'{}' is not an "
+        "IPv4 address or prefix (203.0.113.0/24)\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // The target may carry its port (10.10.0.20:8080), which no type of
+  // the kit takes: the server alone judges it.
+  EXPECT_TRUE(Has(html, "name=\"target\" spellcheck=\"false\""));
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw

@@ -52,9 +52,9 @@
         <div class="c-form">
           <div class="c-fields">
             <label class="c-fld c-fld-wide"><span>Host</span>
-              <input name="host" spellcheck="false" placeholder="192.0.2.5, or logs.example.net" data-key-field data-sheet-focus></label>
+              <input name="host" data-w="host" data-w-msg="'{}' is not a collector: a host name or an address" placeholder="192.0.2.5, or logs.example.net" data-key-field data-sheet-focus></label>
             <label class="c-fld"><span>Port</span>
-              <input name="port" spellcheck="false" inputmode="numeric" placeholder="514" data-default="514"></label>
+              <input name="port" data-w="port" data-w-msg="port '{}' is not from 1 to 65535" placeholder="514" data-default="514"></label>
             <label class="c-fld"><span>Transport</span>
               <select name="protocol"><option value="udp">udp</option><option value="tcp">tcp</option></select></label>
           </div>

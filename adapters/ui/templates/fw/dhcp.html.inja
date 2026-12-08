@@ -156,28 +156,28 @@
             <label class="c-fld c-fld-wide" id="dhcp-zone-pick"><span>Zone</span>
               <select data-zone-pick aria-label="Zone to serve">{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Ranges<small class="c-fld-q">comma-separated</small></span>
-              <input name="ranges" spellcheck="false" placeholder="10.9.0.100-10.9.0.200" data-sheet-focus></label>
+              <input name="ranges" data-w="ip4-range" data-w-list="comma" data-w-msg="'{}' is not a pair of IPv4 addresses, &lt;first&gt;-&lt;last&gt;" placeholder="10.9.0.100-10.9.0.200" data-sheet-focus></label>
             <label class="c-fld"><span>Lease time</span>
-              <input name="lease" spellcheck="false" placeholder="12h"></label>
+              <input name="lease" data-w="duration" data-w-msg="'{}' is not a lease time: 600s, 30m, 12h or 2d" placeholder="12h"></label>
             <label class="c-fld"><span>Clients</span>
               <select name="static_only"><option value="">any device</option><option value="true">reserved devices only</option></select></label>
             <label class="c-fld"><span>Gateway</span>
-              <input name="gateway" spellcheck="false" placeholder="this box"></label>
+              <input name="gateway" data-w="ipv4" data-w-msg="'{}' is not an IPv4 address" placeholder="this box"></label>
             <label class="c-fld"><span>DNS servers</span>
-              <input name="dns" spellcheck="false" placeholder="this box, where it forwards DNS"></label>
+              <input name="dns" data-w="ipv4" data-w-list="comma" data-w-msg="'{}' is not an IPv4 address" placeholder="this box, where it forwards DNS"></label>
             <label class="c-fld"><span>NTP servers</span>
-              <input name="ntp" spellcheck="false" placeholder="this box, where it serves time"></label>
+              <input name="ntp" data-w="ipv4" data-w-list="comma" data-w-msg="'{}' is not an IPv4 address" placeholder="this box, where it serves time"></label>
             <label class="c-fld"><span>Domain</span>
-              <input name="domain" spellcheck="false" placeholder="none"></label>
+              <input name="domain" data-w="hostname" data-w-msg="'{}' is not a domain name" placeholder="none"></label>
             <label class="c-fld c-fld-wide"><span>Search domains</span>
-              <input name="search" spellcheck="false" placeholder="none"></label>
+              <input name="search" data-w="hostname" data-w-list="space" data-w-msg="'{}' is not a domain name" placeholder="none"></label>
           </div>
           <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Options</div>
           <div id="dhcp-options"></div>
           <template id="dhcp-option-row">
             <div class="c-fields" data-option>
               <label class="c-fld"><span>Number</span>
-                <input data-option-code spellcheck="false" inputmode="numeric" placeholder="66"></label>
+                <input data-option-code data-w="int" data-w-min="1" data-w-max="254" placeholder="66"></label>
               <label class="c-fld"><span>Value</span>
                 <input data-option-value spellcheck="false" placeholder="10.9.0.5"></label>
             </div>
@@ -205,11 +205,11 @@
           <input type="hidden" name="was" value="">
           <div class="c-fields">
             <label class="c-fld"><span>MAC</span>
-              <input name="mac" spellcheck="false" placeholder="52:54:00:f1:00:aa" data-sheet-focus></label>
+              <input name="mac" data-w="mac" data-w-msg="'{}' is not a MAC address, like 52:54:00:f1:00:aa" placeholder="52:54:00:f1:00:aa" data-sheet-focus></label>
             <label class="c-fld"><span>Address</span>
-              <input name="address" spellcheck="false" placeholder="10.9.0.50"></label>
+              <input name="address" data-w="ipv4" data-w-msg="'{}' is not an IPv4 address" placeholder="10.9.0.50"></label>
             <label class="c-fld c-fld-wide"><span>Hostname<small class="c-fld-q">optional</small></span>
-              <input name="hostname" spellcheck="false" placeholder="bench-3"></label>
+              <input name="hostname" data-w="label" data-w-msg="'{}' is not a hostname: letters, digits, - and _" placeholder="bench-3"></label>
           </div>
           <p class="c-hint">The address decides the server: the one whose segment it is on. It may be inside a range or outside it. The device keeps what it holds until it renews.</p>
           <div class="c-form-error" data-error hidden></div>

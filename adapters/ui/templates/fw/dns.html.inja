@@ -96,7 +96,7 @@
             <label class="c-fld c-fld-wide"><span>Zone</span>
               <select name="zone" data-key-field>{% for z in free_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Upstreams</span>
-              <input name="upstreams" spellcheck="false" placeholder="the system resolver" data-sheet-focus></label>
+              <input name="upstreams" data-w="ip" data-w-list="space" data-w-msg="'{}' is not an address: an upstream resolver is named by its IPv4 or IPv6 address" placeholder="the system resolver" data-sheet-focus></label>
           </div>
           <div class="c-form-error" data-error hidden></div>
         </div>
@@ -120,9 +120,9 @@
           <input type="hidden" name="was" value="">
           <div class="c-fields">
             <label class="c-fld c-fld-wide"><span>Name</span>
-              <input name="name" spellcheck="false" placeholder="nas.lab.example" data-sheet-focus></label>
+              <input name="name" data-w="hostname" data-w-msg="'{}' is not a name: labels of letters, digits and `-`, joined by dots, like nas.lab.example" placeholder="nas.lab.example" data-sheet-focus></label>
             <label class="c-fld c-fld-wide"><span>Address</span>
-              <input name="address" spellcheck="false" placeholder="10.9.0.7"></label>
+              <input name="address" data-w="ip" data-w-msg="'{}' is not an IPv4 or IPv6 address: a host record is a name and the address it resolves to" placeholder="10.9.0.7"></label>
           </div>
           <div class="c-form-error" data-error hidden></div>
         </div>

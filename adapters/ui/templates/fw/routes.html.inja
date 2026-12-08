@@ -67,13 +67,13 @@
         <div class="c-form">
           <div class="c-fields">
             <label class="c-fld c-fld-wide"><span>Destination<small class="c-fld-q">with prefix</small></span>
-              <input name="to" spellcheck="false" placeholder="10.20.0.0/16" data-key-field data-sheet-focus></label>
+              <input name="to" data-w="cidr" data-w-msg="'{}' is not a destination: a prefix with its length, like 10.20.0.0/16 (0.0.0.0/0 is the default route)" placeholder="10.20.0.0/16" data-key-field data-sheet-focus></label>
             <label class="c-fld c-fld-wide"><span>Next hop</span>
-              <input name="via" spellcheck="false" placeholder="10.9.0.254"></label>
+              <input name="via" data-w="ip" data-w-msg="'{}' is not a next hop: the address of the router that reaches the destination" placeholder="10.9.0.254"></label>
             <label class="c-fld"><span>Port</span>
               <select name="interface"><option value="">work it out</option>{% for p in ports %}<option value="{{ p }}">{{ p }}</option>{% endfor %}</select></label>
             <label class="c-fld"><span>Metric<small class="c-fld-q">optional</small></span>
-              <input name="metric" spellcheck="false" inputmode="numeric" placeholder="the kernel's"></label>
+              <input name="metric" data-w="int" data-w-max="999999" data-w-msg="metric '{}' is not a number" placeholder="the kernel's"></label>
           </div>
           <div class="c-form-error" data-error hidden></div>
         </div>
