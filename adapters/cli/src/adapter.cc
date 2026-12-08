@@ -173,7 +173,7 @@ auto SemanticForState(const std::string& state)
 auto SemanticForAction(const std::string& action)
     -> Semantic {
   if (action == "allow") return Semantic::Good;
-  if (action == "drop") return Semantic::Bad;
+  if (action == "drop" || action == "reject") return Semantic::Bad;
   return Semantic::Warn;
 }
 
@@ -4297,9 +4297,9 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
                             j.value("zone", std::string())));
   row("verdict",
       std::format("{} ({})", action, j.value("datapath", action)),
-      action == "allow"  ? Semantic::Good
-      : action == "drop" ? Semantic::Bad
-                         : Semantic::Info);
+      action == "allow" ? Semantic::Good
+      : action == "drop" || action == "reject" ? Semantic::Bad
+                                               : Semantic::Info);
   const auto by = j.value("decided_by", std::string());
   const int line = j.value("line", 0);
   if (by == "rule" || by == "default") {
@@ -4321,6 +4321,12 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
   auto say = [&](const std::string& text) {
     for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
   };
+  if (action == "reject") {
+    say("reject drops the packet and answers it out of the port it came "
+        "in by: a TCP reset to a TCP segment, an ICMP unreachable to "
+        "anything else, and nothing once the second's budget of answers "
+        "is spent. `show drops` and the counters list it as a drop.");
+  }
   // What the answer is an answer about, said every time: an
   // explanation trusted further than it reaches is worse than none.
   say("This is the first packet of a new connection. A packet of an "
@@ -5592,7 +5598,9 @@ class FwAdapter final : public cli::ProductAdapter {
     c.wire_command = "set_rule";
     c.help = "Add a rule to a zone's block, or replace one. What the "
              "console's rule form can say, this can: `allow`, `drop` "
-             "or `count <name>`; a protocol; one port or several "
+             "or `count <name>`; and `reject`, a drop that answers the "
+             "sender (a TCP reset, or an ICMP unreachable), which the "
+             "form does not offer yet; a protocol; one port or several "
              "(`80 443` or `80,443`); a source and a destination, each "
              "an address, a CIDR or `table <name>`; `limit <n>` "
              "(packets a second for each source address).\n\n"
@@ -5609,7 +5617,8 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
-        {.name = "action", .help = "allow, drop, or count <name>",
+        {.name = "action",
+         .help = "allow, drop, reject, or count <name>",
          .required = true},
         {.name = "match",
          .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "

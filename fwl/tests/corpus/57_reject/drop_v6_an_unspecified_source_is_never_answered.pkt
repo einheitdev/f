@@ -1,0 +1,14 @@
+name: "IPv6: a rejected packet from the unspecified address is dropped: there is nobody to answer"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == udp
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == icmp6
+  reject if pkt.src_ip6 in ::/0
+  default allow
+
+test_packet:
+  builder: udp6(src_ip="::", dst_ip="2001:db8:2::10", src_port=68, dst_port=67)
+
+expected:
+  bpf_action: drop

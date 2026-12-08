@@ -21,6 +21,7 @@ from . import analyzer
 from . import ast
 from . import drop_abi
 from . import verdict_abi
+from . import reject_abi
 from . import flow_abi
 from . import log_abi
 from . import splitter
@@ -608,6 +609,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "again, as it starts the zone counters"
     ),
     private_name=r"fwl_verdicts_{zone}",
+  ),
+  _MapKind(
+    r"fwl_reject_rl", MapScope.PRIVATE,
+    "reject: the one-second window of answers (a TCP RST, an ICMP "
+    "unreachable) THIS program has sent, which holds it to "
+    "`reject_abi.RATE` a second. A program's own: the answers leave by "
+    "the port its zone's packets came in by",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a second's budget; the next policy starts its own"
+    ),
+    private_name=r"fwl_reject_rl_{zone}",
   ),
   _MapKind(
     r"fwl_flow_events", MapScope.SHARED,
@@ -1326,6 +1339,10 @@ class MapNames:
     """The per-program verdict counters."""
     return self.qualified(verdict_abi.MAP)
 
+  def reject_rl(self) -> str:
+    """The per-program window of a `reject`'s answers."""
+    return self.qualified("fwl_reject_rl")
+
   def log_sample(self) -> str:
     """The per-zone log-sampling accumulator."""
     return self.qualified("fwl_log_sample")
@@ -1490,6 +1507,12 @@ struct fwl_vlanhdr {
 // -1 never collides with a real XDP_* code (XDP_ABORTED..XDP_REDIRECT
 // are 0..4).
 #define FWL_CONTINUE (-1)
+
+// What a `reject` returns from a rule, a block or a helper: no XDP
+// action either. The object's entry program turns it into the answer
+// (`fwl_reject`, fwl/fwl/reject_abi.py) once the verdict counter and
+// the drop record have seen the packet as it arrived.
+#define FWL_REJECT 100
 
 // bpf_fib_lookup wants an address family and <linux/bpf.h> does not
 // carry one; <sys/socket.h> does not compile under `clang -target bpf`.
@@ -2104,9 +2127,14 @@ def _record_drops(text: str, rule: int | None) -> str:
   `_records_drops`. The Services, masquerade, routing and source-check
   refusals are in helpers, not in a rule's text.
   """
-  ret = DROP_EVENT_RETURN.format(
-    rule="FWL_DROP_DEFAULT" if rule is None else rule)
-  return text.replace("return XDP_DROP;", ret)
+  name = "FWL_DROP_DEFAULT" if rule is None else rule
+  ret = DROP_EVENT_RETURN.format(rule=name)
+  # A `reject` is a drop that answers: recorded as the packet arrived,
+  # and then returned for the entry program to answer.
+  rejected = f"return {reject_abi.RETURN};"
+  recorded = (f"return (fwl_drop_event(ctx, {name}), "
+              f"{reject_abi.RETURN});")
+  return text.replace("return XDP_DROP;", ret).replace(rejected, recorded)
 
 
 # Flow records: the conntrack inserts every admission of a NEW flow
@@ -2168,6 +2196,43 @@ def _count_verdicts(programs: str) -> str:
     programs)
   return bodies + "\n" + "\n".join(
     verdict_abi.wrapper(e) for e in entries)
+
+
+def _unit_rejects(unit) -> bool:
+  """Whether `unit` (a block, or a helper as a unit) has a `reject`:
+  a rule's, its default, or a statement of its function."""
+  def walk(stmts) -> bool:
+    for s in stmts:
+      if isinstance(s, ast.ActionStmt) and s.action == ast.Action.REJECT:
+        return True
+      if isinstance(s, ast.IfStmt):
+        if walk(s.body) or any(walk(b) for _, b in s.elif_branches):
+          return True
+        if s.else_body is not None and walk(s.else_body):
+          return True
+    return False
+
+  if any(r.action == ast.Action.REJECT for r in unit.rules):
+    return True
+  if unit.default is not None and unit.default.action == ast.Action.REJECT:
+    return True
+  return unit.function is not None and walk(unit.function.body)
+
+
+def _answer_rejects(programs: str) -> str:
+  """`programs` (an object's entry program, or the stages of its
+  pipeline) with every program answering what its body rejected: the
+  body becomes an inlined function, and the program runs it and turns
+  `FWL_REJECT` into the answer (`reject_abi.WRAPPER_TEMPLATE`). Applied
+  after `_count_verdicts`, so that the count is of the packet that
+  arrived and not of the answer."""
+  entries = _PROGRAM_HEAD_RE.findall(programs)
+  bodies = _PROGRAM_HEAD_RE.sub(
+    rf"static __always_inline int \1{reject_abi.BODY_SUFFIX}"
+    r"(struct xdp_md *ctx) {",
+    programs)
+  return bodies + "\n" + "\n".join(
+    reject_abi.wrapper(e) for e in entries)
 
 
 def _record_events(text: str, rule: int | None, drops: bool,
@@ -7361,6 +7426,8 @@ _RL_FIELD_TO_AST = {
 _TERMINAL_ACTION_TO_RETURN = {
   ast.Action.ALLOW: "XDP_PASS",
   ast.Action.DROP: "XDP_DROP",
+  # No XDP action: the entry program answers (`_answer_rejects`).
+  ast.Action.REJECT: reject_abi.RETURN,
 }
 
 
@@ -12436,6 +12503,11 @@ def _emit_zone_source(
   # from this text (`accel`), which has its own tally.
   counted = (not accel
              and counts_verdicts(zp, endpoints or [], zones or []))
+  # `reject`: the window of its answers, and the helper that builds
+  # them. Only in an object that has one (the analyzer keeps it to
+  # @xdp blocks).
+  rejects = any(_unit_rejects(u) for u in units)
+  reject_decl = reject_abi.c_decl(names.reject_rl()) if rejects else ""
   verdict_decl = ""
   if counted:
     verdict_decl = _maybe_pin(
@@ -12620,6 +12692,8 @@ def _emit_zone_source(
       zone_name, drop_abi.HOOKS[zp.hook.kind], policy_id)
   if counted:
     route_helpers += verdict_abi.helper(names.verdicts(), target.is_tc)
+  if rejects:
+    route_helpers += reject_abi.helpers(names.reject_rl())
   if flow_rate:
     route_helpers += flow_abi.helper(
       zone_name, flow_abi.HOOK_TC_INGRESS
@@ -12743,6 +12817,7 @@ def _emit_zone_source(
     f"{table_block}{conntrack_decl}{nat_decl}{devmaps}{rl_t2_block}"
     f"{endpoint_decl}{ep_addr_decl}{ep_decl}{guard_decl}{frag_decl}"
     f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}{verdict_decl}"
+    f"{reject_decl}"
   )
 
   if plan.split and accel:
@@ -12760,6 +12835,8 @@ def _emit_zone_source(
       programs = route_out(programs)
     if counted:
       programs = _count_verdicts(programs)
+    if rejects:
+      programs = _answer_rejects(programs)
     scratch_struct = _emit_scratch_struct(zp)
     # The scratch + prog_array are object-private transients (per-packet
     # per-CPU metadata; this zone's own stage table). They must NOT pin
@@ -12814,6 +12891,8 @@ int fwl_prog(struct xdp_md *ctx) {{
 """
   if counted:
     program_text = _count_verdicts(program_text)
+  if rejects:
+    program_text = _answer_rejects(program_text)
   src = f"""{_HEADER}{tc_decl}
 {maps_block}
 {nat_helpers}{route_helpers}
@@ -13900,6 +13979,8 @@ def _emit_tier2_stmt(stmt, ctx: _Tier2EmitCtx, indent: str) -> str:
       return f"{indent}{ctx.ct_create}return XDP_PASS;\n"
     if stmt.action == ast.Action.DROP:
       return f"{indent}return XDP_DROP;\n"
+    if stmt.action == ast.Action.REJECT:
+      return f"{indent}return {reject_abi.RETURN};\n"
     if stmt.action == ast.Action.REDIRECT:
       return (f"{indent}{ctx.redirect_create}"
               f"return {_redirect_return(stmt.redirect_zone)};\n")

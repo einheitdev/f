@@ -75,6 +75,12 @@ static __always_inline void fwl_verdict_count(struct xdp_md *ctx, int r) {{
     k = FWL_VERDICT_DROP;
   else if (r == {redirect})
     k = FWL_VERDICT_REDIRECT;
+#ifdef FWL_REJECT
+  // A `reject` is a drop that answers. Counted here, as the packet
+  // that arrived: the answer is built after.
+  else if (r == FWL_REJECT)
+    k = FWL_VERDICT_DROP;
+#endif
   struct fwl_verdict_row *v = bpf_map_lookup_elem(&{name}, &k);
   if (v) {{
     v->packets += 1;

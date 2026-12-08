@@ -116,6 +116,11 @@ TEST(Verdict, TheAnswerNamesTheStatementThatDecided) {
   EXPECT_EQ(ParseVerdict("XDP_REDIRECT (zone wan, rule 1 at line 4: x)",
                          kSource)["action"],
             "XDP_REDIRECT");
+  // A reject is the one verdict that sends something back.
+  const auto reject = ParseVerdict(
+      "XDP_TX (zone wan, rule 0 at line 3: reject)\n", kSource);
+  EXPECT_EQ(reject["action"], "reject");
+  EXPECT_EQ(reject["datapath"], "XDP_TX");
   EXPECT_EQ(rule["decided_by"], "rule");
   EXPECT_EQ(rule["line"], 3);
   EXPECT_EQ(rule["statement"], "drop if pkt.src_ip in blocked");

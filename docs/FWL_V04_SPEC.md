@@ -969,6 +969,44 @@ A destination zone may declare at most 64 interfaces, the devmap's size. Past th
 - `redirect to <zone>` in a file that declares no zones.
 - A zone that declares more than 64 interfaces (the devmap's size).
 
+### Reject action
+
+```
+reject if pkt.proto == tcp and pkt.dst_port == 23
+default reject
+```
+
+`reject` is `drop` that tells the sender. It is a terminal action wherever `drop` is one (a rule, `default`, a statement of a `def` body or of a helper), in an `@xdp` block. The packet is discarded, and the frame it came in is rebuilt as the answer and sent back out of the port it arrived on (`XDP_TX`):
+
+| The rejected packet | The answer |
+|---|---|
+| a TCP segment | a TCP RST (RFC 9293 § 3.10.7.1): to a segment with ACK, a bare RST whose sequence number is the acknowledged one; to one without, RST and ACK, acknowledging what the segment held |
+| a UDP datagram | ICMP destination unreachable, port unreachable (type 3 code 3); for IPv6, ICMPv6 type 1 code 4 |
+| an ICMP or ICMPv6 echo request, and every other protocol | ICMP destination unreachable, communication administratively prohibited (type 3 code 13); for IPv6, ICMPv6 type 1 code 1 |
+
+The answer's source is the address the packet was sent to, its TTL or hop limit is 64, and an ICMP error quotes the rejected packet's IP header and the eight bytes behind it (IPv6: the header and eight bytes). A frame with one 802.1Q tag is answered with its tag. The sender's `connect()` then fails at once with "connection refused" where a `drop` leaves it to time out.
+
+**What is never answered.** A firewall that answers can be made to answer somebody else: a packet with a forged source turns the answer on the forged address. So a `reject` answers a packet from one host to one host and nothing else, and is `drop` for:
+
+- a TCP RST, an ICMP message other than an echo request (an error is never answered with an error; RFC 1122 § 3.2.2), an ICMPv6 message other than an echo request (neighbour discovery and multicast listener reports among them);
+- a frame whose Ethernet destination is a group or the broadcast address; an IPv4 source or destination in `0.0.0.0/8` or from `224.0.0.0` up (multicast, the reserved block, the limited broadcast); an IPv6 multicast source or destination, and the unspecified source;
+- a fragment other than the first, an IPv4 header with options, an IPv6 fragment;
+- a packet too short to quote (an IP datagram of less than 28 bytes, an IPv6 payload of less than 8).
+
+**The budget.** A program answers at most 100 packets a second (`reject_abi.RATE`; the window is the program's own map, `fwl_reject_rl_<zone>`). Past that a `reject` is `drop` until the next second. An answer is 54 or 70 bytes on the wire (74 or 110 for IPv6) whatever the size of the packet it answers, so the most a flood with forged sources can aim at anybody through one zone is 100 such packets a second: 11 kB.
+
+**As a drop.** A reject is recorded and counted as the drop it is, as the packet that arrived: a zone with `drop_events` records it with its rule (`show drops` reads `reject if ...`, or `default reject`), and a zone with `stats = on` counts it under `drop` with the rejected packet's bytes. Neither says whether an answer was sent. Conntrack: a `reject` on a `new` packet creates nothing, as a `drop` does.
+
+**tc blocks refuse it.** `reject` in a `@tc_ingress` or `@tc_egress` block of an `endpoints` zone is a compile error. The answer leaves by the port the packet came in on, which is right for a zone's port and has no counterpart at a pod's veth for a packet on its way to the pod (`@tc_egress`), whose sender may be a pod on this node, another node or the uplink. A Service with no backend is still refused with an ICMP error there (§ Services).
+
+**Where the answer goes.** `XDP_TX` returns the frame to the station it came from, with the Ethernet addresses turned round. That is the sender itself or the router it came through, so no route is looked up and the answer does not depend on this box having a route to the sender. It does not pass this box's own stack, the egress conntrack tracker or any other zone's program.
+
+**A veth port.** Across a veth pair the kernel hands an `XDP_TX` frame to the other end only when that end runs an XDP program of its own; with none, the frame is counted as sent and never arrives, and the sender waits as it would for a `drop`. A physical port has no such rule, and neither has a program attached in generic mode. `fd` logs a warning when it loads a rejecting zone onto a veth (`RejectOnVethNote`). It matters for a box whose zone port is a veth (f in a container, a test rig in namespaces): give the other end any XDP program, one that returns `XDP_PASS` will do.
+
+**Emission.** A rule's `reject` returns `FWL_REJECT`, which is no XDP action; every entry program of an object that has one (each stage of a split pipeline) is wrapped: the body runs, the verdict counter and the drop record see the packet as it arrived, and then `fwl_reject` builds the answer (`fwl/fwl/reject_abi.py`, the one statement of the rules above; `answer` there is the interpreter's model). An object without a `reject` carries none of it.
+
+**`.pkt`.** `expected.bpf_action: reject` is a reject that answered (the BPF oracle's program returned `XDP_TX`); one that did not is `drop`. `expected.output_packet` asserts the answer, with three keys beside the ones it had: `tcp_flags` (`rst` or `rst,ack`), `icmp_type` and `icmp_code`; for IPv6 `icmp6_type`, `icmp6_code` and `inner_src_ip6` / `inner_dst_ip6` as before. Every checksum of an asserted frame is checked. Corpus `fwl/tests/corpus/57_reject`; `fwl/tests/unit/test_reject.py` plants each defect in each oracle and spends the budget with the rate made small.
+
 ### 6.4 `pkt.zone` field
 
 #### Construct

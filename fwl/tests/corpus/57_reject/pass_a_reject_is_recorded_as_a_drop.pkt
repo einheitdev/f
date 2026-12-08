@@ -1,0 +1,24 @@
+name: "a reject is a drop that answers: the drop event is of the packet that arrived"
+source_fw: |
+  zone wan = [wan0] { drop_events = on  stats = on }
+
+  @xdp(wan)
+  allow if pkt.proto == udp
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=23, syn=true)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    tcp_flags: "rst,ack"
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 1, family: 4, proto: tcp, src: "203.0.113.7", dst: "192.0.2.10", src_port: 40000, dst_port: 23, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}
+  verdict_stats:
+    drop: {packets: 1, bytes: 54}

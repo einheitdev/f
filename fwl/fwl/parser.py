@@ -659,6 +659,7 @@ class _ToAst(Transformer):
   def IDENTIFIER(self, tok): return tok
   def ALLOW(self, tok): return tok
   def DROP(self, tok): return tok
+  def REJECT(self, tok): return tok
   def LOG(self, tok): return tok
   def COUNT(self, tok): return tok
   def GEOIP(self, tok): return tok
@@ -908,6 +909,8 @@ class _ToAst(Transformer):
     (tok,) = children
     if tok.type == "ALLOW":
       return ast.Action.ALLOW, _span(tok), None, None, None, None, None
+    if tok.type == "REJECT":
+      return ast.Action.REJECT, _span(tok), None, None, None, None, None
     return ast.Action.DROP, _span(tok), None, None, None, None, None
 
   def redirect_action(self, children):
@@ -1824,6 +1827,10 @@ class _ToAst(Transformer):
   def action_drop(self, children) -> ast.ActionStmt:
     (tok,) = children
     return ast.ActionStmt(action=ast.Action.DROP, span=_span(tok))
+
+  def action_reject(self, children) -> ast.ActionStmt:
+    (tok,) = children
+    return ast.ActionStmt(action=ast.Action.REJECT, span=_span(tok))
 
   def action_log(self, children) -> ast.ActionStmt:
     (tok,) = children

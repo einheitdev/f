@@ -1,0 +1,13 @@
+name: "a rejected ICMP error is dropped: an error is never answered with an error"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.proto == udp and pkt.dst_port == 161
+  reject if pkt.proto == icmp
+  default allow
+
+test_packet:
+  builder: icmp(src_ip="203.0.113.7", dst_ip="192.0.2.10", type=3, code=1)
+
+expected:
+  bpf_action: drop

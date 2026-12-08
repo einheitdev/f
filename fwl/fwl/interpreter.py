@@ -20,6 +20,7 @@ from . import ast
 from . import dns_model
 from . import drop_abi
 from . import flow_abi
+from . import reject_abi
 from . import service_lb
 from . import table_entries
 from . import topology as topo
@@ -32,6 +33,10 @@ class XdpAction(Enum):
   # v0.4 § 6.3: `redirect to <zone>` returns XDP_REDIRECT. The
   # destination zone is reported separately on EvalResult.redirect_zone.
   REDIRECT = "XDP_REDIRECT"
+  # `reject`: the frame, rebuilt as the answer, sent back out of the
+  # port it came in by. A rejected packet that is not answered (not
+  # from one host to one host, or past the second's budget) is DROP.
+  TX = "XDP_TX"
 
 
 @dataclass
@@ -149,6 +154,35 @@ class DropEvent:
   tcp_flags: str = ""
 
 
+class RejectLimiter:
+  """A program's budget of answers: `reject_abi.RATE` a second.
+
+  The model of `fwl_reject_rl`, as `DropLimiter` is of `fwl_drop_rl`: a
+  window opens at the first answer after the last one closed, a second
+  long, and past its budget a `reject` is a `drop`.
+  """
+
+  def __init__(self, rate: int | None = None):
+    self.rate = reject_abi.RATE if rate is None else rate
+    self.now = 0.0
+    self.start: float | None = None
+    self.count = 0
+
+  def advance(self, seconds: float) -> None:
+    """Let `seconds` pass."""
+    self.now += seconds
+
+  def offer(self) -> bool:
+    """Whether one more answer is sent now (and count it)."""
+    if self.start is None or self.now - self.start >= 1.0:
+      self.start = self.now
+      self.count = 0
+    if self.count < self.rate:
+      self.count += 1
+      return True
+    return False
+
+
 class DropLimiter:
   """The node's drop-event budget: `rate` records a second.
 
@@ -203,6 +237,8 @@ def counts_verdicts(program) -> bool:
 _VERDICT_OF = {
   XdpAction.PASS: "pass", XdpAction.DROP: "drop",
   XdpAction.REDIRECT: "redirect",
+  # A reject is a drop that answers.
+  XdpAction.TX: "drop",
 }
 
 
@@ -375,6 +411,8 @@ def build_flow_record(program, packet: dict[str, Any], rule: int,
 _TERMINAL_ACTION_TO_XDP = {
   ast.Action.ALLOW: XdpAction.PASS,
   ast.Action.DROP: XdpAction.DROP,
+  # Until `evaluate_full` finds there is no answer to give.
+  ast.Action.REJECT: XdpAction.TX,
   ast.Action.REDIRECT: XdpAction.REDIRECT,
 }
 
@@ -995,8 +1033,12 @@ def evaluate_full(
   trace: list | None = None,
   cpu: int = 0,
   flows: FlowLimiter | None = None,
+  rejects: RejectLimiter | None = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  `rejects` is the program's budget of `reject` answers, carried
+  across a sequence's steps as `drops` is; a fresh one when None.
 
   `cpu` is the CPU the packet is handled on (a sequence step's `cpu`).
   Only a `precision=per_cpu` rate_limit reads it: its count is kept
@@ -1054,6 +1096,20 @@ def evaluate_full(
   finally:
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
+  if result.action is XdpAction.TX:
+    # What the entry program does with a block's `reject`
+    # (`fwl_reject`): the answer, in the frame that was refused, when
+    # there is one to give and the second has one left. The record and
+    # the count below are of the packet that arrived, either way.
+    refused = result.drop_packet if result.drop_packet is not None \
+        else packet
+    reply = reject_abi.answer(refused)
+    rejects = rejects if rejects is not None else RejectLimiter()
+    if reply is not None and rejects.offer():
+      result.output_packet = reply
+    else:
+      result.action = XdpAction.DROP
+      result.output_packet = None
   rate = drop_events_rate(program)
   if rate and result.drop_rule is not None:
     drops = drops if drops is not None else DropLimiter(rate)
@@ -1401,7 +1457,7 @@ def _evaluate_policy(
         opened = ct.create(packet, track6, hook)
       if admits:
         admitted()
-      dropped = rule.action == ast.Action.DROP
+      dropped = rule.action in (ast.Action.DROP, ast.Action.REJECT)
       return EvalResult(
         action=_TERMINAL_ACTION_TO_XDP[rule.action],
         counter_changes=counters,
@@ -1461,7 +1517,8 @@ def _evaluate_policy(
   else:
     action = XdpAction.PASS
   dropped = (program.default is not None
-             and program.default.action == ast.Action.DROP)
+             and program.default.action in (ast.Action.DROP,
+                                            ast.Action.REJECT))
   return EvalResult(
     action=action,
     counter_changes=counters,
@@ -1515,6 +1572,8 @@ def _exec_stmts(
         return XdpAction.PASS
       if stmt.action == ast.Action.DROP:
         return XdpAction.DROP
+      if stmt.action == ast.Action.REJECT:
+        return XdpAction.TX
       if stmt.action == ast.Action.REDIRECT:
         ctx.redirect_zone = stmt.redirect_zone
         return XdpAction.REDIRECT

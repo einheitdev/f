@@ -1,0 +1,21 @@
+name: "IPv6: reject answers a TCP SYN with a RST that acknowledges it"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == udp
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == icmp6
+  reject if pkt.src_ip6 in ::/0
+  default allow
+
+test_packet:
+  builder: tcp6(src_ip="2001:db8:1::7", dst_ip="2001:db8:2::10", src_port=40000, dst_port=23, syn=true)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip6: "2001:db8:2::10"
+    dst_ip6: "2001:db8:1::7"
+    src_port: 23
+    dst_port: 40000
+    tcp_flags: "rst,ack"
+    hop_limit: 64

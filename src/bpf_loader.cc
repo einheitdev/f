@@ -39,7 +39,10 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <linux/if_link.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 
 namespace f {
@@ -307,6 +310,70 @@ auto FirstZoneIpv4(const std::vector<std::string>& ifaces)
   freeifaddrs(addrs);
   return found;
 }
+
+auto RejectOnVethNote(const std::string& zone, const ZoneRules& rules,
+                      const std::vector<std::string>& veth_ports)
+    -> std::string {
+  if (veth_ports.empty()) return {};
+  const bool rejects =
+      rules.default_action.action == "reject" ||
+      std::any_of(rules.rules.begin(), rules.rules.end(),
+                  [](const LoadedRule& r) { return r.action == "reject"; });
+  if (!rejects) return {};
+  std::string ports;
+  for (const auto& p : veth_ports) {
+    if (!ports.empty()) ports += ", ";
+    ports += p;
+  }
+  return std::format(
+      "zone '{}' rejects, and {} is a veth: the kernel delivers a "
+      "reject's answer (XDP_TX) across a veth pair only when the other "
+      "end runs an XDP program of its own. Without one the packets are "
+      "dropped as they should be and the answers never arrive, so the "
+      "sender waits as it would for a drop. A physical port needs "
+      "nothing.",
+      zone, ports);
+}
+
+namespace {
+
+/// Whether the interface's driver is veth (ETHTOOL_GDRVINFO).
+auto IsVethPort(int ifindex) -> bool {
+  std::array<char, IF_NAMESIZE> name{};
+  if (if_indextoname(static_cast<unsigned>(ifindex), name.data()) ==
+      nullptr) {
+    return false;
+  }
+  int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return false;
+  struct ethtool_drvinfo info = {};
+  info.cmd = ETHTOOL_GDRVINFO;
+  struct ifreq ifr = {};
+  std::memcpy(ifr.ifr_name, name.data(), IF_NAMESIZE - 1);
+  // The ioctl's argument is untyped by its definition.
+  ifr.ifr_data = reinterpret_cast<char*>(&info);
+  const int rc = ::ioctl(sock, SIOCETHTOOL, &ifr);
+  ::close(sock);
+  return rc == 0 && std::string_view(info.driver) == "veth";
+}
+
+/// Log `RejectOnVethNote` for a zone that was just attached.
+auto WarnRejectOnVeth(const ZoneProgramHandle& zh) -> void {
+  std::vector<std::string> veths;
+  for (const int ifindex : zh.ifindexes) {
+    std::array<char, IF_NAMESIZE> name{};
+    if (IsVethPort(ifindex) &&
+        if_indextoname(static_cast<unsigned>(ifindex), name.data())) {
+      veths.emplace_back(name.data());
+    }
+  }
+  if (const auto note = RejectOnVethNote(zh.zone, zh.rules, veths);
+      !note.empty()) {
+    spdlog::warn("{}", note);
+  }
+}
+
+}  // namespace
 
 auto RefreshMasqueradeAddresses(
     ZoneBundleHandles* handles,
@@ -2870,6 +2937,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     } else {
       spdlog::info("loaded zone '{}' ({}) on {} interface(s)", zone,
                    obj_name, zh.ifindexes.size());
+      WarnRejectOnVeth(zh);
     }
     handles.programs.push_back(std::move(zh));
   }

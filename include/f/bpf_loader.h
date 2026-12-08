@@ -900,6 +900,24 @@ using GeoipTries =
 /// not name the same uplink.
 auto FirstZoneIpv4(const std::vector<std::string>& ifaces) -> uint32_t;
 
+/// What to say of a zone whose policy rejects and whose port is a
+/// veth, or empty when there is nothing to say.
+///
+/// A `reject` answers with `XDP_TX`. On a veth pair the kernel hands
+/// such a frame to the other end only when that end runs an XDP
+/// program of its own; otherwise it is counted as sent and never
+/// arrives. A physical port has no such rule, and neither has a
+/// program attached in generic mode. So a rejecting zone on a veth
+/// drops as it should and its answers may go nowhere, which nothing
+/// else would say.
+///
+/// @param zone The zone's name.
+/// @param rules Its rules, as the manifest gave them.
+/// @param veth_ports The veth interfaces it is attached to.
+auto RejectOnVethNote(const std::string& zone, const ZoneRules& rules,
+                      const std::vector<std::string>& veth_ports)
+    -> std::string;
+
 /// One masquerading zone whose source address was written anew.
 struct MasqueradeChange {
   /// The masquerading zone.

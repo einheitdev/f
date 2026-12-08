@@ -1,0 +1,13 @@
+name: "a rejected RST is dropped: a RST is never answered with a RST"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.proto == udp and pkt.dst_port == 161
+  reject if pkt.proto == icmp
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=23, rst=true)
+
+expected:
+  bpf_action: drop

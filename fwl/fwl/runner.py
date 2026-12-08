@@ -40,6 +40,10 @@ _EXPECTED_TO_XDP = {
   "none": interpreter.XdpAction.PASS,
   # v0.4 § 6.3: `redirect to <zone>` returns XDP_REDIRECT.
   "redirect": interpreter.XdpAction.REDIRECT,
+  # A `reject` that answered: the frame comes back as a TCP RST or an
+  # ICMP unreachable (`expected.output_packet` says which). One that
+  # did not answer is `drop`.
+  "reject": interpreter.XdpAction.TX,
 }
 
 
@@ -49,6 +53,7 @@ _ACTION_WORDS = {
   interpreter.XdpAction.PASS: "allow",
   interpreter.XdpAction.DROP: "drop",
   interpreter.XdpAction.REDIRECT: "redirect",
+  interpreter.XdpAction.TX: "reject",
 }
 
 
@@ -199,7 +204,7 @@ _AFF_MAPS = (emitter.SVC_AFF_MAP, emitter.SVC6_AFF_MAP)
 # drop events' and flow records' windows, whose start is a timestamp
 # too.
 _AGED_MAPS = _AFF_MAPS + (emitter.SVC_LIFE_MAP, emitter.SVC6_LIFE_MAP,
-                          "fwl_drop_rl", "fwl_flow_rl")
+                          "fwl_drop_rl", "fwl_flow_rl", "fwl_reject_rl")
 
 
 def _dns_learned_maps(program: ast.Program) -> tuple[str, ...]:
@@ -1424,6 +1429,8 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   # The node's drop-event budget, carried across the steps as the BPF
   # oracle's window is, and moved by each step's `advance`.
   drops = interpreter.DropLimiter(interpreter.drop_events_rate(program))
+  # A `reject`'s budget of answers likewise.
+  rejects = interpreter.RejectLimiter()
   # And the flow records' sample and budget.
   flows = interpreter.flow_limiter(program)
   # Steps are numbered from 1, as a person counts them (`sequence[i]`
@@ -1433,6 +1440,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     service_lb.age_affinity(svc_state.aff, step.advance)
     service_lb.age_rev(svc_state.rev, step.advance)
     drops.advance(step.advance)
+    rejects.advance(step.advance)
     flows.advance(step.advance)
     interpreter.advance_dns(tables, step.advance)
     _apply_table_ops(full, tables, step)
@@ -1451,6 +1459,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=endpoint_addrs, services=svc_state,
       endpoints=endpoints, drops=drops, cpu=step.cpu, flows=flows,
+      rejects=rejects,
     )
     drop_diff = _check_drops(step.expected, res.drop_events,
                              res.drop_stats, "interpreter")
@@ -2201,6 +2210,13 @@ def _l3_offset(raw: bytes) -> int | None:
   return off if len(raw) >= off + 20 else None
 
 
+def _tcp_flag_names(flags: int) -> str:
+  """A TCP flags byte as a case writes it: the set flags' names in the
+  order fin, syn, rst, psh, ack, urg, joined by commas (`rst,ack`)."""
+  names = ("fin", "syn", "rst", "psh", "ack", "urg")
+  return ",".join(n for i, n in enumerate(names) if flags & (1 << i))
+
+
 def _decode_output_packet(raw: bytes) -> dict[str, Any]:
   """Decode an output frame's NAT-relevant fields (IPv4, plain or one
   802.1Q tag). Returns {eth_dst, eth_src, ttl, src_ip, dst_ip, src_port,
@@ -2236,6 +2252,13 @@ def _decode_output_packet(raw: bytes) -> dict[str, Any]:
   if len(raw) >= l4 + 4 and not later:
     out["src_port"] = (raw[l4] << 8) | raw[l4 + 1]
     out["dst_port"] = (raw[l4 + 2] << 8) | raw[l4 + 3]
+  proto = raw[off + 9]
+  if proto == 6 and len(raw) >= l4 + 14 and not later:
+    out["tcp_flags"] = _tcp_flag_names(raw[l4 + 13])
+  if proto == 1 and len(raw) >= l4 + 2 and not later:
+    # What a `reject` answers with, and which of the two.
+    out["icmp_type"] = raw[l4]
+    out["icmp_code"] = raw[l4 + 1]
   inner = _decode_embedded_datagram(raw, off, ihl)
   if inner:
     # An ICMP error's own "ports" are the first four bytes of its
@@ -2266,6 +2289,8 @@ def _decode_v6(raw: bytes) -> dict[str, Any]:
   if nh in (6, 17) and len(raw) >= l4 + 4:
     out["src_port"] = (raw[l4] << 8) | raw[l4 + 1]
     out["dst_port"] = (raw[l4 + 2] << 8) | raw[l4 + 3]
+    if nh == 6 and len(raw) >= l4 + 14:
+      out["tcp_flags"] = _tcp_flag_names(raw[l4 + 13])
   elif nh == 58 and len(raw) >= l4 + 8 + 40 + 4 and 1 <= raw[l4] <= 4:
     out["icmp6_type"] = raw[l4]
     out["icmp6_code"] = raw[l4 + 1]

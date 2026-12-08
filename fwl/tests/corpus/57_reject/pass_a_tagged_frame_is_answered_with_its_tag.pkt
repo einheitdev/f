@@ -1,0 +1,17 @@
+name: "a rejected frame with an 802.1Q tag is answered in its VLAN"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.vlan_id == 100 and pkt.proto == tcp
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40004, dst_port=23, syn=true, vlan_id=100)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    src_port: 23
+    dst_port: 40004
+    tcp_flags: "rst,ack"

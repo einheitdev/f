@@ -42,6 +42,6 @@ On a running box the loop is `einheit-f reload firewall`, which checks, compiles
 
 ## Two facts that explain most surprises
 
-**Rules are ordered and terminal actions stop evaluation.** `allow`, `drop` and `redirect to <zone>` end it. `count`, `log`, `masquerade`, `snat` and `dnat` fall through. The order of a block is the policy.
+**Rules are ordered and terminal actions stop evaluation.** `allow`, `drop`, `reject` and `redirect to <zone>` end it. `count`, `log`, `masquerade`, `snat` and `dnat` fall through. The order of a block is the policy.
 
 **`allow` means "give it to this box's own network stack".** It does not mean "forward it". Moving a packet between zones is `redirect`. Almost every gateway policy that behaves strangely does so because one of those two sentences was assumed to be the other.

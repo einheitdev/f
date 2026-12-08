@@ -1,0 +1,17 @@
+name: "default reject answers what no rule admitted"
+source_fw: |
+  @xdp(eth0)
+  allow if pkt.proto == tcp and pkt.dst_port == 22
+  default reject
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40002, dst_port=8080, syn=true)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    src_port: 8080
+    dst_port: 40002
+    tcp_flags: "rst,ack"

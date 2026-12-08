@@ -1,0 +1,22 @@
+name: "a def block rejects with the statement, and a helper's reject is the block's"
+source_fw: |
+  def telnet(pkt):
+    if pkt.proto == tcp and pkt.dst_port == 23:
+      reject
+
+  @xdp(eth0)
+  def gate(pkt):
+    telnet(pkt)
+    if pkt.proto == udp:
+      reject
+    allow
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40003, dst_port=23, syn=true)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    tcp_flags: "rst,ack"

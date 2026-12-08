@@ -168,7 +168,8 @@ Emitted by `fwl check`, `fwl compile` and `einheit-f reload firewall`. They are 
 | Message | Meaning |
 |---|---|
 | `rule after default` | `default` is the last line. Anything below it is unreachable. |
-| `default admits only allow or drop` | `count` and `log` fall through, and "fall through" is not a meaningful final action. `default redirect to <zone>` and `default masquerade` are refused for the same reason. |
+| `reject in @tc_ingress(<zone>)` / `@tc_egress(<zone>)` | A `reject` answers out of the port the packet came in by, which a zone's `@xdp` block does. A tc block of an `endpoints` zone has no such port yet: use `drop` there. |
+| `default admits only allow, drop or reject` | `count` and `log` fall through, and "fall through" is not a meaningful final action. `default redirect to <zone>` and `default masquerade` are refused for the same reason. |
 | `duplicate @xdp for zone` | One block per zone. |
 | `redirect to <unknown zone>` | The destination is not a declared zone. |
 | `Tier 1 and Tier 2 in one block` | A block is a rule list *or* one function. Not both. |

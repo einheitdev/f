@@ -24,6 +24,18 @@ auto Has(const std::string& text, const std::string& what) -> bool {
 
 // -- set rule ----------------------------------------------------------
 
+TEST(RuleWords, RejectIsAnActionLikeDrop) {
+  const auto r = fw::ParseRuleWords({"reject", "tcp", "23", "from",
+                                     "203.0.113.0/24"});
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_TRUE(r->plain);
+  EXPECT_EQ(r->rule.action, "reject");
+  EXPECT_EQ(r->rule.proto, "tcp");
+  EXPECT_EQ(r->rule.ports, std::vector<int>{23});
+  EXPECT_NE(fw::RuleUsage().find("allow|drop|reject|count"),
+            std::string::npos);
+}
+
 TEST(RuleWords, TheFirstVocabularyIsStillPlain) {
   const auto r = fw::ParseRuleWords({"allow", "tcp", "443", "from",
                                      "10.0.0.0/8", "to", "10.1.0.1"});
@@ -68,7 +80,7 @@ TEST(RuleWords, ACounterHasANameAndAPlace) {
 TEST(RuleWords, EveryRefusalSaysWhatWasWrong) {
   const std::vector<std::pair<Words, std::string>> cases = {
       {{}, "no action"},
-      {{"reject"}, "allow, drop or count"},
+      {{"refuse"}, "allow, drop, reject or count"},
       {{"count"}, "counter's name"},
       {{"allow", "tcp", "80-90"}, "port range"},
       {{"allow", "tcp", "0"}, "not a port"},

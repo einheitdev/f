@@ -323,7 +323,7 @@ expected:
   additionalProperties: false
   properties:
     compiles: {type: boolean, default: true}
-    bpf_action: {type: string, enum: [allow, drop, pass, none]}
+    bpf_action: {type: string, enum: [allow, drop, reject, pass, none]}
     load_action: {type: string, enum: [attach, refuse], default: attach}
     load_error_pattern: {type: string}
     counter_changes:

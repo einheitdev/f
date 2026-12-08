@@ -1,0 +1,20 @@
+name: "reject answers a segment that carries an ACK with a bare RST"
+# RFC 9293: the RST takes its sequence number from the ACK it answers.
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.proto == udp and pkt.dst_port == 161
+  reject if pkt.proto == icmp
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40000, dst_port=23, ack=true, psh=true)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip: "192.0.2.10"
+    dst_ip: "203.0.113.7"
+    src_port: 23
+    dst_port: 40000
+    tcp_flags: "rst"

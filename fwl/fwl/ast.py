@@ -22,7 +22,9 @@ class Action(Enum):
   """Action verbs (FWL_V01_SPEC.md:78).
 
   ALLOW and DROP are terminal — once a packet matches, evaluation
-  stops and the action takes effect.
+  stops and the action takes effect. REJECT is DROP that tells the
+  sender: a TCP RST or an ICMP unreachable, out of the port the packet
+  came in by (FWL_V04_SPEC.md § Reject; `reject_abi.py`).
 
   LOG and COUNT are non-terminal — they record the event but do not
   affect packet disposition; evaluation continues to the next rule
@@ -30,6 +32,7 @@ class Action(Enum):
   """
   ALLOW = "allow"
   DROP = "drop"
+  REJECT = "reject"
   LOG = "log"
   COUNT = "count"
   # CONVERSATIONAL_RULES.md: `remember <operand> in <table>`.
@@ -60,7 +63,8 @@ class Action(Enum):
   DNAT = "dnat"
 
 
-TERMINAL_ACTIONS = frozenset({Action.ALLOW, Action.DROP, Action.REDIRECT})
+TERMINAL_ACTIONS = frozenset({Action.ALLOW, Action.DROP, Action.REJECT,
+                              Action.REDIRECT})
 
 # NAT rewrite actions — non-terminal: they translate the packet and fall
 # through to the next rule/statement (the terminal action emits it).

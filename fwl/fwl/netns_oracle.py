@@ -394,7 +394,8 @@ def _child(request: dict[str, Any]) -> dict[str, Any]:
       name: row for name, row in bpf_runner.read_verdicts(
         libbpf, obj).items() if any(row.values())
     }
-    action = {1: "XDP_DROP", 2: "XDP_PASS", 4: "XDP_REDIRECT"}.get(retval)
+    action = {1: "XDP_DROP", 2: "XDP_PASS", 3: "XDP_TX",
+              4: "XDP_REDIRECT"}.get(retval)
     if action is None:
       raise RuntimeError(f"unexpected XDP retval {retval}")
 

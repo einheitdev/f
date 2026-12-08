@@ -15,6 +15,16 @@ CLI in a network namespace of its own.
                    when `tcp-established` is as short as the rest; a
                    SYN nobody answers, UDP one way and both ways; one
                    flow forgotten, the table flushed, the table full
+  appliance_walk.py reject  the `reject` action, for IPv4 and IPv6: a
+                   TCP connect to a port that has a listener is refused
+                   at once, a UDP probe gets the ICMP error, and the
+                   same ports under `drop` time out; a flood is
+                   answered no faster than the budget; `set rule ...
+                   reject`, `show verdict`, `show drops`. The box's
+                   ports are veths, and across a veth pair the kernel
+                   delivers a reject's answer only to an end that runs
+                   an XDP program: the walk shows that first, then
+                   gives the client's end one that passes everything
 
 The box is clibox's (`clibox.py --name <box> up` first) and every
 address, route and namespace this makes is inside it:
@@ -286,6 +296,223 @@ ip netns del ndtest
 """, check=False)
   w.has("systemd-networkd, given the unit, makes the address and the "
         "default route", out, WAN, f"default via {GATEWAY} dev wan0")
+
+REJECT_RULES = """# appliance_walk.py: reject beside drop.
+zone wan = [wan0] { drop_events = on }
+zone lan = [lan0] { drop_events = on  stats = on }
+
+@xdp(lan)
+# The words that make this block read IPv6.
+reject if pkt.src_ip6 in fd00::/8 and pkt.proto == tcp and pkt.dst_port == 2323
+reject if pkt.src_ip6 in fd00::/8 and pkt.proto == udp and pkt.dst_port == 2161
+drop if pkt.src_ip6 in fd00::/8 and pkt.proto == tcp and pkt.dst_port == 2424
+reject if pkt.proto == tcp and pkt.dst_port == 2323
+reject if pkt.proto == udp and pkt.dst_port == 2161
+drop if pkt.proto == tcp and pkt.dst_port == 2424
+drop if pkt.proto == udp and pkt.dst_port == 2162
+allow
+
+@xdp(wan)
+default drop
+"""
+
+# What asks: `probe.py tcp|udp <host> <port>` prints how the attempt
+# ended and after how long: `connected`, `refused` (a RST, or an ICMP
+# unreachable for UDP), `timeout`, `answered`.
+PROBE = r'''#!/usr/bin/env python3
+"""appliance_walk.py's probe: how a connect or a datagram ends."""
+import socket
+import sys
+import time
+
+kind, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+family = socket.AF_INET6 if ":" in host else socket.AF_INET
+began = time.monotonic()
+if kind == "tcp":
+  s = socket.socket(family, socket.SOCK_STREAM)
+  s.settimeout(3)
+  try:
+    s.connect((host, port))
+    how = "connected"
+  except ConnectionRefusedError:
+    how = "refused"
+  except OSError as e:
+    how = "timeout" if isinstance(e, TimeoutError) else f"error {e}"
+else:
+  s = socket.socket(family, socket.SOCK_DGRAM)
+  s.settimeout(3)
+  s.connect((host, port))
+  try:
+    s.send(b"probe")
+    s.recv(64)
+    how = "answered"
+  except ConnectionRefusedError:
+    how = "refused"
+  except OSError as e:
+    how = "timeout" if isinstance(e, TimeoutError) else f"error {e}"
+print(how, f"{time.monotonic() - began:.2f}")
+'''
+
+# An XDP program that passes everything, for the client's end of the
+# veth pair (see the walk's first step).
+PASS_C = """#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+SEC("xdp")
+int pass(struct xdp_md *ctx) { return XDP_PASS; }
+char _license[] SEC("license") = "GPL";
+"""
+
+def probe(kind, host, port):
+  """One probe from behind the box: (how it ended, seconds)."""
+  out = sh(f"ip netns exec lanhost python3 /opt/walk/probe.py {kind} "
+           f"{host} {port} 2>&1 || true", check=False).split()
+  return (out[0], float(out[1])) if len(out) == 2 else ("?", 0.0)
+
+def reject(_args):
+  """Walk the reject action on the box."""
+  devbox.host_unchanged()
+  w = clibox.Walk()
+  base_rules = sh("cat /etc/f/rules.fw")
+  topology()
+  devbox.put(clibox.BOX, PEER, "/opt/walk/peer.py", "755")
+  devbox.put(clibox.BOX, PROBE, "/opt/walk/probe.py", "755")
+  # A listener on every port asked, on the box itself: what is refused
+  # below is refused by the policy, not by a kernel with nobody there.
+  sh("""
+[ -f /run/walk-listen.pid ] && kill $(cat /run/walk-listen.pid) 2>/dev/null
+ip -6 addr replace fd00:9::1/64 dev lan0 nodad
+ip -n lanhost -6 addr replace fd00:9::2/64 dev eth0 nodad
+setsid nohup python3 - > /run/walk-listen.log 2>&1 <<'PY' &
+import socket, threading, time
+def tcp(port):
+  s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  s.bind(("::", port)); s.listen(64)
+  while True:
+    s.accept()[0].close()
+def udp(port):
+  s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+  s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  s.bind(("::", port))
+  while True:
+    data, peer = s.recvfrom(64); s.sendto(data, peer)
+for p in (2323, 2424, 2525, 2626):
+  threading.Thread(target=tcp, args=(p,), daemon=True).start()
+for p in (2161, 2162, 2163):
+  threading.Thread(target=udp, args=(p,), daemon=True).start()
+time.sleep(86400)
+PY
+echo $! > /run/walk-listen.pid
+sleep 1
+""")
+  devbox.put(clibox.BOX, PASS_C, "/opt/walk/pass.c")
+  sh("clang -O2 -g -target bpf -I/usr/include/$(uname -m)-linux-gnu "
+     "-c /opt/walk/pass.c -o /opt/walk/pass.o; "
+     "ip netns exec lanhost ip link set dev eth0 xdp off 2>/dev/null; "
+     "true")
+  try:
+    devbox.load_policy(clibox.BOX, REJECT_RULES, None)
+    time.sleep(8)
+
+    print("== a veth pair delivers the answer only to an end with XDP")
+    w.has("fd says so when it loads a rejecting zone on a veth",
+          sh("grep \"zone 'lan' rejects\" /var/log/f/fd.log | tail -1"),
+          "lan0 is a veth", "XDP program of its own")
+    how, took = probe("tcp", "10.9.0.1", 2323)
+    w.check("with no XDP program on the client's end the RST is sent "
+            "and never arrives", how == "timeout", f"{how} {took}")
+    sh("ip netns exec lanhost ip link set dev eth0 xdp obj "
+       "/opt/walk/pass.o sec xdp")
+    how, took = probe("tcp", "10.9.0.1", 2323)
+    w.check("with one that passes everything it arrives",
+            how == "refused", f"{how} {took}")
+
+    for host, family in (("10.9.0.1", "IPv4"), ("fd00:9::1", "IPv6")):
+      print(f"== {family}: with a listener behind every port")
+      how, took = probe("tcp", host, 2626)
+      w.check("a port the policy allows connects", how == "connected",
+              f"{how} {took}")
+      how, took = probe("udp", host, 2163)
+      w.check("and its UDP neighbour answers", how == "answered",
+              f"{how} {took}")
+      how, took = probe("tcp", host, 2323)
+      w.check("a rejected TCP connect is refused at once",
+              how == "refused" and took < 0.5, f"{how} {took}")
+      how, took = probe("udp", host, 2161)
+      w.check("a rejected UDP probe gets the ICMP error at once",
+              how == "refused" and took < 0.5, f"{how} {took}")
+      how, took = probe("tcp", host, 2424)
+      w.check("the same connect under drop waits for its timeout",
+              how == "timeout" and took >= 2.9, f"{how} {took}")
+      if family == "IPv4":
+        how, took = probe("udp", host, 2162)
+        w.check("and the same probe under drop hears nothing",
+                how == "timeout" and took >= 2.9, f"{how} {took}")
+
+    print("== what the box says of it")
+    rc, out = cli("show policy lan")
+    w.has("show policy lists the action", out,
+          "reject if pkt.proto == tcp and pkt.dst_port == 2323")
+    rc, out = cli("show drops zone lan")
+    w.has("show drops records a reject as the drop it is, with its "
+          "rule", out, "2323", "reject if pkt.proto == tcp", "fd00:9::2")
+    rc, out = cli("show verdict lan tcp from 10.9.0.2 to 10.9.0.1:2323")
+    w.has("show verdict says reject, and what a reject does", flat(out),
+          "reject (XDP_TX)", "reject if pkt.proto == tcp",
+          "answers it out of the port it came in by")
+    rc, out = cli("show verdict lan tcp from 10.9.0.2 to 10.9.0.1:2424")
+    w.has("and drop for the port that is dropped", flat(out),
+          "drop (XDP_DROP)")
+
+    print("== a flood is answered no faster than the budget")
+    before = sh("ip netns exec lanhost nstat -az TcpInSegs "
+                "| awk '/TcpInSegs/ {print $2}'").strip()
+    out = sh("ip netns exec lanhost hping3 -q -S -p 2323 -s 20000 -c 600 "
+             "-i u1000 10.9.0.1 2>&1 | grep transmitted || true",
+             check=False)
+    got = re.search(r"(\d+) packets transmitted, (\d+) packets received",
+                    out)
+    sent = int(got.group(1)) if got else 0
+    answered = int(got.group(2)) if got else -1
+    # 600 SYNs in 0.6 s cross at most two of the budget's seconds.
+    w.check("of 600 SYNs in 0.6 s no more than 200 were answered, and "
+            "some were", sent == 600 and 50 <= answered <= 200,
+            f"{out} (TcpInSegs before: {before})")
+    rc, out = cli("show zones rate 1")
+    w.check("show zones still answers", rc == 0, out)
+
+    print("== set rule ... reject")
+    rc, out = cli("set rule lan reject tcp 2525")
+    w.has("the verb writes the rule, applied with a window", out,
+          "NOT CONFIRMED")
+    w.has("the policy file has it", sh("cat /etc/f/rules.fw"),
+          "reject if pkt.proto == tcp and pkt.dst_port == 2525")
+    how, took = probe("tcp", "10.9.0.1", 2525)
+    w.check("and the port is refused at once",
+            how == "refused" and took < 0.5, f"{how} {took}")
+    rc, out = cli("rollback now")
+    w.has("rollback now takes the rule away", out, "reverted")
+    how, took = probe("tcp", "10.9.0.1", 2525)
+    w.check("and the port connects again", how == "connected",
+            f"{how} {took}")
+    rc, out = cli("set rule lan refuse tcp 2525")
+    w.has("a word that is no action is refused with the actions",
+          flat(out), "allow, drop, reject or count")
+  finally:
+    cli("rollback now")
+    sh("[ -f /run/walk-listen.pid ] && kill $(cat /run/walk-listen.pid) "
+       "2>/dev/null; rm -f /run/walk-listen.pid; "
+       "ip netns exec lanhost ip link set dev eth0 xdp off 2>/dev/null; "
+       "ip -6 addr del fd00:9::1/64 dev lan0 2>/dev/null; "
+       "ip -n lanhost -6 addr del fd00:9::2/64 dev eth0 2>/dev/null; "
+       "if [ -f /run/far-http.pid ]; then "
+       "kill $(cat /run/far-http.pid) 2>/dev/null; "
+       "rm -f /run/far-http.pid; fi; true", check=False)
+    devbox.load_policy(clibox.BOX, base_rules, devbox.FILES / "tests")
+  devbox.host_unchanged()
+  print(f"\n{w.passed} passed, {w.failed} failed")
+  return 1 if w.failed else 0
 
 def flows():
   """`show conntrack`, as rows of words."""
@@ -670,7 +897,7 @@ def gateway(_args):
 def main():
   """Parse the command line and run one walk."""
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["gateway", "conntrack"])
+  p.add_argument("command", choices=["gateway", "conntrack", "reject"])
   p.add_argument("--name", default=clibox.BOX,
                  help="the box clibox.py made (default "
                       f"{clibox.BOX})")
@@ -680,8 +907,8 @@ def main():
     sys.exit(f"{clibox.BOX}: no such box. `clibox.py --name "
              f"{clibox.BOX} up` makes it")
   devbox.never_host_network(clibox.BOX)
-  sys.exit({"gateway": gateway,
-            "conntrack": conntrack}[args.command](args) or 0)
+  sys.exit({"gateway": gateway, "conntrack": conntrack,
+            "reject": reject}[args.command](args) or 0)
 
 if __name__ == "__main__":
   main()

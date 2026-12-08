@@ -1,0 +1,21 @@
+name: "IPv6: reject answers an echo request with communication administratively prohibited"
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == udp
+  reject if pkt.src_ip6 in 2001:db8::/32 and pkt.proto == icmp6
+  reject if pkt.src_ip6 in ::/0
+  default allow
+
+test_packet:
+  builder: icmp6(src_ip="2001:db8:1::7", dst_ip="2001:db8:2::10", type=128, code=0)
+
+expected:
+  bpf_action: reject
+  output_packet:
+    src_ip6: "2001:db8:2::10"
+    dst_ip6: "2001:db8:1::7"
+    icmp6_type: 1
+    icmp6_code: 1
+    inner_src_ip6: "2001:db8:1::7"
+    inner_dst_ip6: "2001:db8:2::10"
