@@ -1503,7 +1503,19 @@ auto Console::Drops(const DropFilter& f) const -> json {
           {"tz", ZoneAbbrev(now_s_)}};
 }
 
-auto Console::CodeAround(const std::string& zone, int line) const -> json {
+auto PolicySource::DocLine(const std::string& file, int line) const -> int {
+  if (file.empty()) return line;
+  for (const auto& s : segments) {
+    if (s.name == file && line >= 1 && line <= s.lines) {
+      return s.first_line + line - 1;
+    }
+  }
+  return 0;
+}
+
+auto Console::CodeAround(const std::string& zone, int line,
+                         const std::string& file, int file_line) const
+    -> json {
   json out = {{"lines", json::array()}, {"from", ""}};
   const auto& src = Sub(rules_.body, "source");
   const auto name = Str(src, "name");
@@ -1521,8 +1533,18 @@ auto Console::CodeAround(const std::string& zone, int line) const -> json {
                               {"text", source_.lines[n - 1]},
                               {"mark", n == line}});
     }
-    out["from"] = std::format("{}, as loaded ({})", name,
+    out["from"] = std::format("{}, as loaded ({})",
+                              file.empty() ? name : file,
                               Short(source_.sha256));
+    if (!file.empty()) {
+      // A policy directory's file: its own line numbers.
+      for (auto& l : out["lines"]) {
+        const auto [in_file, n] =
+            ::f::policy::Assembled{"", source_.segments}.Locate(
+                static_cast<int>(l["no"].get<int>()));
+        l["no"] = in_file == file ? n : 0;
+      }
+    }
     return out;
   }
   if (rules_.ok) {
@@ -1530,11 +1552,17 @@ auto Console::CodeAround(const std::string& zone, int line) const -> json {
       if (Str(z, "zone") != zone) continue;
       const auto& rules = Arr(z, "rules");
       size_t at = rules.size();
+      // A policy directory's rules are where they are by their file.
+      const int want = file.empty() ? line : file_line;
       for (size_t i = 0; i < rules.size(); ++i) {
-        if (Num(rules[i], "line") == line) at = i;
+        if (Num(rules[i], "line") == want &&
+            Str(rules[i], "file") == file) {
+          at = i;
+        }
       }
       const auto& def = Sub(z, "default");
-      const bool is_default = Num(def, "line") == line;
+      const bool is_default =
+          Num(def, "line") == want && Str(def, "file") == file;
       if (at == rules.size() && !is_default) break;
       const size_t first = at == rules.size()
                                ? (rules.size() > 3 ? rules.size() - 3 : 0)
@@ -1591,8 +1619,12 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   const auto src_ep = Endpoint(src, sport);
   const auto dst_ep = Endpoint(dst, dport);
   const auto& source = Sub(rules_.body, "source");
-  const auto file = Str(source, "name").empty() ? std::string("the policy")
-                                                : Str(source, "name");
+  // In a policy directory the rule's own file, and its line in it.
+  const auto in_file = Str(ev, "file");
+  const auto file = !in_file.empty() ? in_file
+                    : Str(source, "name").empty()
+                        ? std::string("the policy")
+                        : Str(source, "name");
 
   // A reject is recorded as the drop it is, and its rule says which
   // of the two the packet met.
@@ -1668,7 +1700,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   }
 
   // The deciding rule in its place, highlighted.
-  const auto code = CodeAround(zone, line);
+  const auto code =
+      in_file.empty()
+          ? CodeAround(zone, line)
+          : CodeAround(zone, source_.DocLine(in_file, line), in_file, line);
   std::string code_html;
   json code_lines = code["lines"];
   if (code_lines.empty() && !rule.empty()) {
@@ -1726,8 +1761,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
                      {"chip", std::format("port={}", dport)}});
   }
   if (!rule.empty()) {
-    chips.push_back({{"label", std::format("rule :{}", line)},
-                     {"chip", std::format("rule={}", line)}});
+    chips.push_back(
+        {{"label", in_file.empty() ? std::format("rule :{}", line)
+                                   : std::format("rule {}:{}", in_file, line)},
+         {"chip", std::format("rule={}", line)}});
   }
 
   return {{"found", true},
@@ -1738,6 +1775,7 @@ auto Console::DropInspect(uint64_t seq) const -> json {
           {"proto", proto},
           {"dport", dport},
           {"line", line},
+          {"file", in_file},
           {"forget_table", forget_table},
           {"act", act},
           {"headline", headline},

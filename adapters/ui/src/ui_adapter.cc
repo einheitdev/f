@@ -55,11 +55,13 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -418,11 +420,23 @@ auto PortNames(const FdAnswer& zones, const FdAnswer& endpoints)
 // inspector quotes when the two agree.
 auto ReadPolicySource(const std::string& path) -> PolicySource {
   PolicySource out;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return out;
-  std::ostringstream buf;
-  buf << f.rdbuf();
-  const auto text = buf.str();
+  std::string text;
+  if (::f::policy::IsPolicyDir(path)) {
+    // A policy directory: its files as the compiler reads them, and
+    // where each is, so a rule's file and line can be quoted.
+    const auto files = ::f::policy::ReadPolicyDir(path);
+    if (!files) return out;
+    const auto assembled = ::f::policy::Assemble(*files);
+    if (!assembled) return out;
+    text = assembled->text;
+    out.segments = assembled->segments;
+  } else {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return out;
+    std::ostringstream buf;
+    buf << f.rdbuf();
+    text = buf.str();
+  }
   unsigned char digest[crypto_hash_sha256_BYTES];
   crypto_hash_sha256(digest,
                      reinterpret_cast<const unsigned char*>(text.data()),
@@ -1181,7 +1195,28 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
-              auto r = changes_.CheckText(Field(BodyJson(req), "text"));
+              const auto body = BodyJson(req);
+              // A policy directory's files, as the editor has them.
+              if (const auto it = body.find("files");
+                  it != body.end() && it->is_object()) {
+                ::f::policy::PolicyFiles files;
+                for (const auto& [name, text] : it->items()) {
+                  if (text.is_string()) {
+                    files.push_back({name, text.get<std::string>()});
+                  }
+                }
+                auto r = changes_.CheckFiles(files);
+                r["ok"] = true;
+                r["compiles"] = r.value("ran", false) &&
+                                std::none_of(r["diagnostics"].begin(),
+                                             r["diagnostics"].end(),
+                                             [](const json& d) {
+                                               return d.value("severity",
+                                                              "") == "error";
+                                             });
+                return JsonReply(r);
+              }
+              auto r = changes_.CheckText(Field(body, "text"));
               r["ok"] = true;
               r["compiles"] = r.value("ran", false) &&
                               r["diagnostics"].empty();
@@ -1196,6 +1231,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (body.contains("test_name")) {
                 auto saved = changes_.SaveTest(
                     who, Field(body, "test_name"), Field(body, "text"));
+                if (!saved) return Failed(saved.error());
+              } else if (body.contains("file")) {
+                // One file of a policy directory.
+                const auto name = Field(body, "file");
+                auto text = Field(body, "text");
+                if (!text.empty() && text.back() != '\n') text.push_back('\n');
+                auto saved = changes_.SaveFile(
+                    who, name, text,
+                    text.empty() ? "removed " + name : "edited " + name);
                 if (!saved) return Failed(saved.error());
               } else {
                 auto text = Field(body, "text");
@@ -1286,6 +1330,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               const auto r = changes_.Extend(WhoOf(req), minutes);
               if (!r) return Failed(r.error());
               return Done();
+            });
+    // The policy as one file or as a directory: a change of the
+    // candidate, applied and confirmed like any other.
+    CROW_ROUTE(app, "/policy/split")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+                return Failed("the policy is not changed from this box", 403);
+              }
+              const auto r = changes_.Split(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/policy/editor");
+            });
+    CROW_ROUTE(app, "/policy/join")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+                return Failed("the policy is not changed from this box", 403);
+              }
+              const auto r = changes_.Join(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/policy/editor");
             });
     CROW_ROUTE(app, "/policy/discard")
         .methods(crow::HTTPMethod::Post)(
@@ -1870,6 +1938,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       500);
       }
       b.rules_fw = changes_.Live();
+      // A policy directory comes back as its files.
+      if (::f::policy::IsPolicyDir(changes_.Source())) {
+        for (const auto& f : changes_.LiveFiles()) {
+          b.policy_files.emplace_back(f.name, f.text);
+        }
+      }
       // fd's own configuration, from the path fd says it keeps it at.
       const auto status = AskDaemon(cfg_.fd_socket, f::Cmd::kGetStatus);
       if (status.ok) {
@@ -1975,9 +2049,18 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                     "the policy is not changed from this box "
                     "(features.yaml)");
               } else {
-                const auto saved = changes_.Save(
-                    who, plan->backup.rules_fw,
-                    "the policy of the backup " + from);
+                // A backup's files go into a policy directory's
+                // candidate as they are; its text otherwise.
+                ::f::policy::PolicyFiles files;
+                for (const auto& [name, text] : plan->backup.policy_files) {
+                  files.push_back({name, text});
+                }
+                const auto saved =
+                    !files.empty() && changes_.IsDirectory(who.user)
+                        ? changes_.SaveAll(who, files,
+                                           "the policy of the backup " + from)
+                        : changes_.Save(who, plan->backup.rules_fw,
+                                        "the policy of the backup " + from);
                 if (!saved) return Failed(saved.error());
                 staged["policy"] = true;
               }
@@ -2759,6 +2842,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto c = changes_.Candidate(user);
     c.erase("text");
     c.erase("tests");
+    c.erase("files");
     c["edit_count"] = c["edits"].size();
     return c;
   }
@@ -2784,7 +2868,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         : std::string("Your role (") +
                               (who.role.empty() ? "none" : who.role) +
                               ") may look and may not change anything.")},
-            {"file", std::filesystem::path(source).filename().string()},
+            {"file", std::filesystem::path(source).filename().string() +
+                         (::f::policy::IsPolicyDir(source) ? "/" : "")},
             {"candidate", CandidateBrief(who.user)},
             {"pending", changes_.Pending().is_object()}};
   }
@@ -2839,6 +2924,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     auto data = PolicyCommon(req);
     auto view = BuilderView(text);
     const auto counters = console_.CounterValues();
+    // A policy directory: each row's line in its zone's file.
+    std::optional<::f::policy::Assembled> assembled;
+    if (changes_.IsDirectory(who.user)) {
+      if (auto a = ::f::policy::Assemble(changes_.Files(who.user))) {
+        assembled = std::move(*a);
+      }
+    }
     const auto want_zone = Param(req, "zone");
     const auto policy_zones = ReadPolicyZones(text);
     const auto zone_rates = console_.ZoneRates();
@@ -2861,6 +2953,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         }
         row.update(RuleCells(row));
         row["rule_json"] = row["rule"].dump();
+        if (assembled) {
+          const auto [file, line] = assembled->Locate(row.value("line", 0));
+          row["file"] = file;
+          row["file_line"] = line;
+        }
       }
       z["count"] = z["rows"].size();
       // The zone's ports, and what it drops now if it counts.
@@ -2943,6 +3040,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["zone_count"] = view["zones"].size();
     data["other_blocks"] = view["other_blocks"];
     data["zone"] = selected;
+    // The Editor opens on the zone's own file.
+    if (assembled && !selected.empty()) {
+      data["editor_href"] = "/policy/editor?file=" +
+                            ::f::policy::ZoneFileName(selected);
+    }
     data["tables"] = DeclaredNames(text)["tables"];
     // "Allow this" from a drop arrives as a filled-in form.
     data["kinds_json"] = TableKinds().dump();
@@ -4251,7 +4353,31 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["text"] = cand.value("text", "");
     data["tests_json"] = cand.value("tests", json::array()).dump();
     data["test_count"] = cand.value("tests", json::array()).size();
-    data["line"] = Param(req, "line");
+    // A policy directory is a tab per file: main.fw, then the zones'.
+    const bool directory = cand.value("form", "") == "directory";
+    data["directory"] = directory;
+    json files = json::array();
+    if (directory) {
+      for (const auto& f : cand.value("files", json::array())) {
+        files.push_back({{"name", f.value("name", "")},
+                         {"text", f.value("text", "")}});
+      }
+    }
+    data["files_json"] = files.dump();
+    // Where to open: a file and its line, or a line of the whole text
+    // (a builder row, a table, a forward), which is put in its file.
+    auto file = Param(req, "file");
+    int line = std::atoi(Param(req, "line").c_str());
+    if (directory && file.empty() && line > 0) {
+      ::f::policy::PolicyFiles pf;
+      for (const auto& f : files) pf.push_back({f["name"], f["text"]});
+      if (const auto a = ::f::policy::Assemble(pf)) {
+        std::tie(file, line) = a->Locate(line);
+      }
+    }
+    data["open_file"] = file;
+    data["line"] = line > 0 ? std::to_string(line) : std::string();
+    data["switch_to"] = cand.value("switch_to", "");
     return data;
   }
 

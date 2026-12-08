@@ -169,9 +169,11 @@ auto StatementSource(std::string_view document, const std::string& zone,
 /// The compiler's diagnostics on a document `edit` made, put back on
 /// the text that was given: each gets `where`, `paste` with `line` and
 /// `col` counted in that text, or `elsewhere` with the document's own
-/// `line` (the text broke something it did not contain).
-auto MapPasted(const RawEdit& edit, const nlohmann::json& diagnostics)
-    -> nlohmann::json;
+/// `line` (the text broke something it did not contain). For a check
+/// of a policy directory, `file` is the file `edit` is of: only its
+/// diagnostics can be on the text.
+auto MapPasted(const RawEdit& edit, const nlohmann::json& diagnostics,
+               std::string_view file = {}) -> nlohmann::json;
 
 /// What a zone's declaration says about observing it.
 struct ZoneObserving {

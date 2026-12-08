@@ -941,14 +941,15 @@ auto StatementSource(std::string_view document, const std::string& zone,
   return out;
 }
 
-auto MapPasted(const RawEdit& edit, const json& diagnostics) -> json {
+auto MapPasted(const RawEdit& edit, const json& diagnostics,
+               std::string_view file) -> json {
   json out = json::array();
   if (!diagnostics.is_array()) return out;
   for (auto d : diagnostics) {
     const int line = d.value("line", 0);
     const bool inside = line >= edit.first_line &&
                         line < edit.first_line + edit.lines &&
-                        d.value("file", std::string()).empty();
+                        d.value("file", std::string()) == file;
     if (inside) {
       d["where"] = "paste";
       d["doc_line"] = line;

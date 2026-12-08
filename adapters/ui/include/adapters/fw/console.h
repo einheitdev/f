@@ -40,6 +40,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "f/policy/files.h"
+
 #include "adapters/fw/history.h"
 #include "adapters/fw/views.h"
 
@@ -60,13 +62,21 @@ struct IfaceSample {
   uint64_t tx_bytes = 0;
 };
 
-/// The policy source file as it is on disk now.
+/// The policy source as it is on disk now: the file, or a policy
+/// directory's files assembled as the compiler reads them.
 struct PolicySource {
   /// False when the dashboard may not read it.
   bool readable = false;
   /// Hex SHA-256 of its bytes.
   std::string sha256;
   std::vector<std::string> lines;
+  /// A policy directory's files in `lines` (f/policy/files.h); empty
+  /// for one file.
+  std::vector<::f::policy::Segment> segments;
+
+  /// The line of `lines` that is line `line` of file `file` (`line`
+  /// itself for a one-file policy), or 0.
+  auto DocLine(const std::string& file, int line) const -> int;
 };
 
 /// Everything one sampler tick learned.
@@ -264,7 +274,8 @@ class Console {
   auto PendingText() const -> std::string;
   auto DropsState() const -> std::string;
   auto Ports() const -> nlohmann::json;
-  auto CodeAround(const std::string& zone, int line) const
+  auto CodeAround(const std::string& zone, int line,
+                  const std::string& file = {}, int file_line = 0) const
       -> nlohmann::json;
   auto HistoryText() const -> std::string;
 
