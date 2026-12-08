@@ -85,6 +85,7 @@ auto main(int argc, char** argv) -> int {
   std::string confd_socket = "ipc:///run/f/confd.sock";
   std::string system_config = "/etc/f/system.yaml";
   std::string features = "/etc/f/features.yaml";
+  std::string change_rules = "/etc/f/change-rules.yaml";
   std::string theme_name = "psychotropic";
 
   app.add_option("--bind", bind, "Bind address");
@@ -120,6 +121,8 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--confd-socket", confd_socket,
                  "f-confd's control socket: a system configuration "
                  "change is applied, counted down and reverted there");
+  app.add_option("--change-rules", change_rules,
+                 "The box's change rules, as fd reads them");
   app.add_option("--features", features,
                  "The box's feature switches: what is off has no page, "
                  "no form and no route in the console");
@@ -144,6 +147,7 @@ auto main(int argc, char** argv) -> int {
   ucfg.confd_socket = confd_socket;
   ucfg.system_config = system_config;
   ucfg.features_path = features;
+  ucfg.change_rules_path = change_rules;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));
@@ -209,6 +213,11 @@ auto main(int argc, char** argv) -> int {
   // The host name, the version and one line of state, for the login
   // page: what an operator should see before logging in, and nothing
   // a stranger should learn.
+  // A login going nowhere in particular lands on the user's own
+  // start page (Settings, My preferences).
+  gcfg.landing = [raw = adapter.get()](const std::string& user) {
+    return einheit::adapters::fw::FwStartPage(*raw, user);
+  };
   gcfg.page_extra = [raw = adapter.get()] {
     return einheit::adapters::fw::FwLoginInfo(*raw);
   };

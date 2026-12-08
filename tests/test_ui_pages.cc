@@ -20,6 +20,7 @@
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_zones.h"
+#include "adapters/fw/prefs.h"
 #include "adapters/fw/views.h"
 #include "einheit/ui/render/template_engine.h"
 #include "support/ui_console_fixture.h"
@@ -382,7 +383,7 @@ TEST(ConsoleLayout, TheShellRendersAroundAnyPage) {
   for (const char* want :
        {"data-nav=\"Overview\"", "data-nav=\"Traffic \u203a Drops\"",
         "data-nav=\"Policy \u203a Rules\"", "data-nav=\"Network\"",
-        "data-nav=\"System\"", "fw-edge-01", "fd connected",
+        "data-nav=\"Settings\"", "fw-edge-01", "fd connected",
         "armed 3/3 ports", "policy rules.fw f6bab8f in sync",
         "f 0.15.1", "in memory", "/brand/lockup-dark.svg",
         "/brand/lockup-light.svg", "action=\"/logout\"",
@@ -628,14 +629,156 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
   EXPECT_TRUE(Has(nat, "data-poll=\"/traffic/nat/rows\""));
 }
 
-TEST(SystemPage, Renders) {
-  const auto eng = ConsoleEngine();
+// What the Settings page is given: the System page's three panels, a
+// user's preferences and the box's change rules.
+auto SettingsPage(const std::string& role, const std::string& rules_text,
+                  bool policy = true, bool system = true) -> json {
   Console c(ConsoleConfig{.hostname = "fw-edge-01"});
   Sample(&c);
-  const auto html = RenderWith(eng, "fw/system", c.System("karl", "admin"));
+  auto data = c.System("karl", role);
+  SettingsInput in;
+  in.starts = {{"/", "Overview"}, {"/policy/rules", "Policy, Rules"}};
+  in.prefs.theme = "light";
+  in.prefs.editor_vim = true;
+  in.prefs.start = "/policy/rules";
+  in.rules = f::sysconfig::ParseChangeRules(
+      rules_text, rules_text.empty() ? "" : "/etc/f/change-rules.yaml");
+  if (rules_text.empty()) in.rules.source.clear();
+  in.role = role;
+  in.policy_changes = policy;
+  in.system_changes = system;
+  const auto view = SettingsView(in);
+  data["groups"] = view["groups"];
+  data["rules"] = view["rules"];
+  data["user"] = "karl";
+  data["role"] = role;
+  return data;
+}
+
+TEST(SettingsPage, KeepsWhatTheSystemPageShowed) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/settings", SettingsPage("admin", ""));
   EXPECT_TRUE(Has(html, "0.15.1 (c43eb3f6989d, Release)"));
   EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
   EXPECT_TRUE(Has(html, "<dd>karl</dd>"));
+  // In three sections, each under its own heading.
+  for (const char* want :
+       {"id=\"my-preferences\"", "id=\"change-rules\"",
+        "id=\"this-box\"", ">Settings</span>"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(SettingsPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/settings", SettingsPage("viewer", ""));
+  for (const char* want :
+       {// A choice of one, with the chosen option pressed.
+        "data-choice=\"theme\" data-pref=\"theme\" "
+        "data-chosen=\"light\"",
+        "data-value=\"light\" aria-pressed=\"true\">Light<",
+        "data-value=\"dark\" aria-pressed=\"false\">Dark<",
+        "data-value=\"system\" aria-pressed=\"false\">System<",
+        "data-pref=\"density\"", "data-pref=\"time_style\"",
+        "data-pref=\"time_zone\"", "data-pref=\"editor_theme\"",
+        "data-pref=\"editor_wrap\"", "data-pref=\"editor_tab\"",
+        // Vim keys are on for this user.
+        "data-pref=\"editor_vim\" data-chosen=\"on\"",
+        // The start page is one of the pages this user can open.
+        "<option value=\"/policy/rules\" selected>Policy, Rules</option>",
+        // A number with its range and unit.
+        "data-pref=\"editor_font\" min=\"11\" max=\"22\"",
+        ">px<",
+        // The long of it is behind an i, not on the page.
+        "popovertarget=\"about-theme\"", "id=\"about-editor_vim\"",
+        // Each control has somewhere to say that it was saved.
+        "data-set-state"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+}
+
+TEST(SettingsPage, AnAdminSetsTheChangeRulesAndTheOthersReadThem) {
+  const auto eng = ConsoleEngine();
+  const auto text =
+      "review: on\ntests: must-pass\nconfirm-default: 10\n";
+  const auto admin =
+      RenderWith(eng, "fw/settings", SettingsPage("admin", text));
+  for (const char* want :
+       {"data-rule=\"review\" data-chosen=\"on\"",
+        "data-rule=\"tests\" data-chosen=\"must-pass\"",
+        "data-value=\"must-pass\" aria-pressed=\"true\">Must pass<",
+        "data-value=\"override-reason\" aria-pressed=\"false\"",
+        "data-rule=\"confirm-default\" data-was=\"10\"",
+        "data-rule=\"confirm-min\"", "data-rule=\"confirm-max\"",
+        "data-rule=\"confirm-required\"", "data-rule=\"comment\"",
+        // A rule that is not at its default says so.
+        "data-setting=\"review\" data-default=\"off\" "
+        "data-changed=\"true\"",
+        "data-setting=\"comment\" data-default=\"off\" "
+        "data-changed=\"false\"",
+        "class=\"c-word c-set-changed\"",
+        // Where they are kept and how the CLI sets them, behind the i.
+        "einheit-f set change-rule", "/etc/f/change-rules.yaml",
+        ">admin</span>"}) {
+    EXPECT_TRUE(Has(admin, want)) << want;
+  }
+  EXPECT_FALSE(Has(admin, "data-rule-value"));
+
+  for (const char* role : {"operator", "viewer"}) {
+    const auto html =
+        RenderWith(eng, "fw/settings", SettingsPage(role, text));
+    // Their values, and no control that would be refused.
+    EXPECT_FALSE(Has(html, "data-rule=\"")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"review\">On<")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"tests\">Must pass<")) << role;
+    EXPECT_TRUE(Has(html, "data-rule-value=\"confirm-default\">10 min<"))
+        << role;
+    EXPECT_TRUE(Has(html, "an admin sets these")) << role;
+    EXPECT_TRUE(Has(html, ">read only</span>")) << role;
+    // Their own preferences are still theirs to set.
+    EXPECT_TRUE(Has(html, "data-pref=\"theme\"")) << role;
+  }
+}
+
+TEST(SettingsPage, ARuleAboutWhatThisBoxDoesNotDoIsNotThere) {
+  const auto eng = ConsoleEngine();
+  // The policy is not edited from this box: no tests rule, no editor
+  // preferences; the rules that bind the system configuration stay.
+  const auto no_policy = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "", false, true));
+  EXPECT_FALSE(Has(no_policy, "data-rule=\"tests\""));
+  EXPECT_FALSE(Has(no_policy, "data-pref=\"editor_vim\""));
+  EXPECT_FALSE(Has(no_policy, "id=\"prefs-editor\""));
+  EXPECT_TRUE(Has(no_policy, "data-rule=\"confirm-required\""));
+  EXPECT_TRUE(Has(no_policy, "data-pref=\"theme\""));
+  // Nothing is changed from this box at all: no rules section.
+  const auto nothing = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "", false, false));
+  EXPECT_FALSE(Has(nothing, "id=\"change-rules\""));
+  EXPECT_FALSE(Has(nothing, "data-rule=\""));
+  EXPECT_TRUE(Has(nothing, "id=\"my-preferences\""));
+  EXPECT_TRUE(Has(nothing, "id=\"this-box\""));
+}
+
+TEST(SettingsPage, ARulesFileInErrorIsSaidOnThePage) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(
+      eng, "fw/settings", SettingsPage("admin", "review: maybe\n"));
+  EXPECT_TRUE(Has(html, "id=\"rules-error\""));
+  EXPECT_TRUE(Has(html, "neither on nor off"));
+  EXPECT_TRUE(Has(html, "no change is applied until the file is fixed"));
+}
+
+TEST(SettingsPage, NoCopyCarriesAnEmDash) {
+  const auto eng = ConsoleEngine();
+  for (const char* role : {"admin", "viewer"}) {
+    const auto html = RenderWith(
+        eng, "fw/settings", SettingsPage(role, "review: on\n"));
+    EXPECT_FALSE(Has(html, "\u2014")) << role;
+    EXPECT_FALSE(Has(html, "&mdash;")) << role;
+  }
 }
 
 // -- The policy pages ----------------------------------------------------
@@ -996,7 +1139,59 @@ auto ReviewPage(bool compiles, const std::string& tests) -> json {
   data["stale"] = false;
   data["dirty"] = true;
   data["edits"] = json::array({"add to wan: allow if pkt.proto == icmp"});
+  // A box with no change rules set.
+  const f::sysconfig::ChangeRules rules;
+  data["windows"] = WindowOptions(rules);
+  data["needs"] = {{"ack", false}, {"comment", false}, {"reason", false}};
+  data["tests_off"] = false;
+  data["default_minutes"] = rules.confirm_default;
   return data;
+}
+
+TEST(ReviewPage, TheChangeRulesAskForWhatTheyWantSaid) {
+  const auto eng = ConsoleEngine();
+  auto data = ReviewPage(true, "fail");
+  // `tests: override-reason`, `review: on`, `comment: on`, and windows
+  // of 3 to 20 minutes with 10 the default.
+  auto rules = f::sysconfig::ChangeRules{};
+  rules.confirm_min = 3;
+  rules.confirm_max = 20;
+  rules.confirm_default = 10;
+  data["windows"] = WindowOptions(rules);
+  data["default_minutes"] = 10;
+  data["needs"] = {{"ack", true}, {"comment", true}, {"reason", true}};
+  data["can_apply"] = true;
+  data["why_not"] = "";
+  const auto html = RenderWith(eng, "fw/review", data);
+  for (const char* want :
+       {"<option value=\"3\">3 minutes</option>",
+        "<option value=\"10\" selected>10 minutes</option>",
+        "<option value=\"20\">20 minutes</option>",
+        "name=\"comment\"", "required aria-required=\"true\"",
+        "id=\"apply-override\"", "name=\"override_tests\" value=\"yes\"",
+        "name=\"reason\"", "id=\"apply-ack\"",
+        "name=\"ack\" value=\"yes\"", "I have read the diff",
+        "einheit-f reload firewall confirmed 10"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // Nothing outside the range is offered.
+  EXPECT_FALSE(Has(html, "<option value=\"1\">"));
+  EXPECT_FALSE(Has(html, "<option value=\"30\">"));
+
+  // With no rule set: a window, an optional comment, nothing to tick.
+  const auto plain =
+      RenderWith(eng, "fw/review", ReviewPage(true, "pass"));
+  EXPECT_TRUE(Has(plain, "What it is for (optional)"));
+  EXPECT_FALSE(Has(plain, "id=\"apply-ack\""));
+  EXPECT_FALSE(Has(plain, "id=\"apply-override\""));
+  EXPECT_FALSE(Has(plain, "aria-required"));
+
+  // `tests: off`: the page says why there is no verdict.
+  auto off = ReviewPage(true, "skipped");
+  off["tests_off"] = true;
+  const auto skipped = RenderWith(eng, "fw/review", off);
+  EXPECT_TRUE(Has(skipped, "change rule <code>tests</code> is off"));
+  EXPECT_FALSE(Has(skipped, "does not compile"));
 }
 
 TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
@@ -1046,13 +1241,15 @@ TEST(ChangePage, AnUnconfirmedChangeOffersThreeThingsAndRefreshesItself) {
   data["unconfirmed"] = true;
   data["summary"] = "add to wan: allow tcp 8443";
   data["left"] = "4:12";
+  data["default_minutes"] = 5;
   data["impact"] = json::array(
       {{{"k", "ports armed"}, {"v", "3 of 3"}, {"state", "good"}},
        {{"k", "fd"}, {"v", "not answering"}, {"state", "bad"}}});
   data["session"] = "alive: this page was just served to 192.0.2.7";
   data["meta"] = json::array({{{"k", "by"}, {"v", "ada, from 192.0.2.7"}}});
   data["events"] = json::array(
-      {{{"when", "14:02:11"}, {"who", "ada"}, {"what", "applied"}}});
+      {{{"when", "14:02:11"}, {"when_s", 1700000000}, {"who", "ada"},
+        {"what", "applied"}}});
   data["window_min"] = 5;
   const auto html = RenderWith(eng, "fw/change", data);
   for (const char* want :
@@ -1085,16 +1282,21 @@ TEST(ChangesPage, TheRecordSaysWhoFromWhereAndWhat) {
   auto data = PolicyCommon(true, false);
   data["pending_id"] = "";
   data["rows"] = json::array(
-      {{{"when", "14:07"}, {"who", "fd"}, {"from", ""},
+      {{{"when", "14:07"}, {"when_s", 1700000300}, {"who", "fd"},
+        {"from", ""},
         {"action", "expired"}, {"state", "warn"},
         {"summary", "add to wan: allow tcp 8444"}, {"id", "c2"}},
-       {{"when", "14:02"}, {"who", "ada"}, {"from", "192.0.2.7"},
+       {{"when", "14:02"}, {"when_s", 1700000000}, {"who", "ada"},
+        {"from", "192.0.2.7"},
         {"action", "table forget"}, {"state", "info"},
         {"summary", "banned 203.0.113.9"}, {"id", ""}}});
   const auto html = RenderWith(eng, "fw/changes", data);
   for (const char* want :
        {">ada<", ">192.0.2.7<", ">expired<", ">table forget<",
-        "banned 203.0.113.9", "href=\"/policy/changes/c2\""}) {
+        "banned 203.0.113.9", "href=\"/policy/changes/c2\"",
+        // A moment is epoch seconds for the console to write the
+        // user's way, with the box's clock inside for no script.
+        "<time data-ts=\"1700000300\" data-ts-form=\"time\">14:07</time>"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
   data["rows"] = json::array();
@@ -1441,6 +1643,9 @@ auto NetworkReview(bool live, bool can_apply) -> json {
         {"cli", {"einheit-f set address lan0 10.9.0.5/24"}}}});
   data["confd_up"] = true;
   data["confd_error"] = "";
+  data["windows"] = WindowOptions(f::sysconfig::ChangeRules{});
+  data["needs"] = {{"ack", false}, {"comment", false}, {"reason", false}};
+  data["default_minutes"] = 5;
   data["commits"] = 3;
   data["system_file"] = "/etc/f/system.yaml";
   data["session"] = {{"known", true}, {"iface", "lan0"},
@@ -1478,6 +1683,14 @@ TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
   }
   EXPECT_FALSE(Has(html, "id=\"net-confirm\""));
   EXPECT_FALSE(Has(html, "data-poll="));
+  // No rule set: a comment may be given, nothing has to be ticked.
+  EXPECT_TRUE(Has(html, "id=\"net-apply-comment\""));
+  EXPECT_FALSE(Has(html, "id=\"net-apply-ack\""));
+  auto ruled = NetworkReview(false, true);
+  ruled["needs"] = {{"ack", true}, {"comment", true}, {"reason", false}};
+  const auto asked = RenderWith(eng, "fw/network_review", ruled);
+  EXPECT_TRUE(Has(asked, "id=\"net-apply-ack\""));
+  EXPECT_TRUE(Has(asked, "required aria-required=\"true\""));
 
   const auto refused =
       RenderWith(eng, "fw/network_review", NetworkReview(false, false));

@@ -27,7 +27,7 @@ How to reach it (loopback, a login, TLS or an SSH tunnel) is in [install.md](ins
 | **Network › Interfaces** | Every port: its link and speed, the addresses on it, what the system configuration gives it, the zone its packets are filtered in, the zone whose services it carries, and whether your session arrives on it. A port's zone, address, service zone and VLANs are changed from here (below). |
 | **Network › Zones** | Which ports are in which zone and how the program is attached. |
 | **Network › Change** | The network candidate against the system configuration that runs, the validator's verdict, the confirmed apply, and the change that is waiting for its confirmation. |
-| **System** | `fd`'s version, process and bundle state; the dashboard's sampling and history; who you are logged in as. |
+| **Settings** | What you chose for yourself (theme, rows, times, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
 
 ## What is measured, and what is not
 
@@ -47,7 +47,7 @@ Every change, from one rule in the builder to a rewrite in the editor, takes the
 1. **Candidate.** Your edits go into a working copy of the policy file (and of its tests), one per account, kept in the dashboard's state directory (`--state-dir`, `/var/lib/f/ui`). The policy file is not touched and nothing is locked while you edit. The toolbar says how many edits the candidate holds; Discard throws it away.
 2. **Check.** `fwl check` runs on the candidate. What is shown is the compiler's own message with its line and column.
 3. **Test.** `fwl test` runs the candidate against the policy's tests: the `.pkt` files in `tests/` beside the policy file ([fwl/10-testing.md](fwl/10-testing.md)). A policy with no tests says so; that is not a failure, and it is not a reason for confidence either.
-4. **Apply, confirmed.** *Review change* shows the diff, the check and the tests, and Apply only when the candidate compiles and no test fails; the server refuses anything else whatever a page sends. Applying takes the same lock `einheit-f configure` takes, puts the candidate in place of the policy file and asks `fd` for a confirmed reload with the window you chose (1 to 30 minutes, 5 by default).
+4. **Apply, confirmed.** *Review change* shows the diff, the check and the tests, and Apply only when the candidate compiles and no test fails; the server refuses anything else whatever a page sends. Applying takes the same lock `einheit-f configure` takes, puts the candidate in place of the policy file and asks `fd` for a confirmed reload with the window you chose (5 minutes by default; the box's [change rules](reference/change-rules.md) set the default and the range, and may ask for a comment, a tick that the diff was read, or a reason).
 5. **Confirm, or it reverts.** Until somebody confirms, the bar counts down and the change's page shows what the box has measured since: ports armed, connections tracked, drops recorded, the policy's counters, and that the page you are reading was just served to you. Confirm keeps the change. Revert now, or the window running out, puts the previous bundle back in the packet path and the previous text back in the file; the candidate stays, so its author can see what it was and try again.
 
 **Who may.** Operators and admins change things; a viewer sees every page and no control, and the server refuses a viewer's request whatever it is. Every step is written to the dashboard's change log (`changes.jsonl` in the state directory) and to its journal with the account, its role and the address it came from.
@@ -101,6 +101,47 @@ The candidate's source in CodeMirror 6 (MIT; the bundle is built by einheit-ui's
 - **Tests**: each `.pkt` file is a tab. *Run tests* saves and runs them against the candidate and lists each case with the failing oracle's message. *New test* starts one from a template.
 - **Outline**: tables, zones and blocks; click to go there.
 - Ctrl+S saves into the candidate. *Review change* is the way on.
+
+## Settings
+
+*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has three parts.
+
+Every control saves when it is changed; there is no Save button. The word "saved", or why not, appears beside it. What a setting does is behind the *i* next to its name.
+
+### My preferences
+
+They are yours alone. They are kept on the box with your account (one small file per user under `prefs/` in the dashboard's state directory), not in the browser, so the console looks the same from every machine you sign in from. Every role sets its own; nobody needs to be an admin for it.
+
+| Preference | Choices | Default |
+|---|---|---|
+| **Theme** | Dark, Light, or System: whichever of the two this browser's system is set to, followed live. | Dark |
+| **Rows** | Comfortable, or Compact: smaller rows, text and spacing, for more on one screen. | Comfortable |
+| **Start page** | The page a login lands on. A link to a page still opens that page. | Overview |
+| **Times** | Absolute (a date and a 24 hour clock) or Relative ("5 min ago", with the exact moment in the tip). | Absolute |
+| **Time zone** | This browser's, or UTC, which is marked as UTC. The clock in the status bar follows. | Browser |
+| **Editor theme** | The console's own, or always Dark, always Light, or Contrast. | Console |
+| **Vim keys** | Modal editing in the policy editor: normal, insert and visual mode, motions, `:w` to save into your candidate. The mode is shown under the text. | Off |
+| **Font size** | The editor's text, 11 to 22 pixels. | 14 |
+| **Wrap lines** | A long line continues on the next row instead of scrolling sideways. | Off |
+| **Tab width** | 2, 4 or 8: the columns a tab is drawn as and the spaces the Tab key indents by. | 2 |
+
+The theme and the density are written into the page by the server, so a page is drawn the right way the first time and nothing flashes. The theme button in the account menu sets the same preference.
+
+Times are written your way where the console lists moments (the change log, a change's events, the overview's record). A drop's time stays the box's own clock with milliseconds.
+
+A start page you can no longer open (its feature was turned off, or your role changed) is treated as the Overview.
+
+### Change rules
+
+What a change must have gone through before the box applies it: [reference/change-rules.md](reference/change-rules.md). Every role sees them. An admin has controls; `einheit-f set change-rule` sets the same rules, and a rule set in either place is in force in both at once.
+
+On the review pages the rules show as what they ask for: the windows offered are the ones inside the allowed range with the box's default selected, *What it is for* is marked required when `comment` is on, *I have read the diff* is a box to tick when `review` is on, and with `tests: override-reason` a failing candidate can be applied by ticking *Apply although the tests fail* and giving the reason. A refusal names the rule and where it is set.
+
+A rule about something this box does not do is not shown and cannot be set from the console: with `policy-edit` off there is no `tests` rule and no editor preferences, and with nothing changeable from the box there is no *Change rules* section at all.
+
+### This box
+
+What the System page showed. `/system` still leads here.
 
 ## Interfaces
 
@@ -195,5 +236,7 @@ Logging in and out, and everything under *Changing the policy*. All carry a CSRF
 **A box to test on.** `tests/ui/devbox.py dev` brings up a container with this build's `fd`, `f-confd` and dashboard on `http://127.0.0.1:8444`, a policy with a writable table, traffic, and a port whose address `f-confd` really changes; `devbox.py scale` brings up a second one on `http://127.0.0.1:8446` with 48 ports, 30 zones and 300 VLAN sub-interfaces. Both run `fd` only inside the container's own network namespace, with `/proc/sys` read-only and a private bpffs, and load no kernel module: the ports are veth pairs and the scale box's VLAN sub-interfaces are declared and stood in for by veth devices. The file's first page says what it does and what it may never do. `--features FILE` puts a features file in the box before its console starts (`--features none` removes it), and `console_e2e.py --only features --features-box host` (or `policy-edit-off`) checks the navigation and the routes of such a box; the two files are in `tests/ui/devbox/features/`. With `--prefix NAME --dev-port P --scale-port Q` it makes a second set of boxes (`NAME-dev`, `NAME-scale`, `NAME-gen`) beside the first and leaves the first alone. Its browser reaches the dashboard through a listener on the box's own loopback, so the page can only say that it cannot tell where the session arrives; `devbox.py session --user <account> --password-file <file>` logs in from the host on the dev box's LAN instead and prints what the page says then: that the session arrives on `lan0`, with that row marked and its panel warning.
 
 With `--policy` the run also fills a table (one entry, a pasted list, a file, replace all, reload) and takes an interface's address through `f-confd` three times: left to expire, confirmed, and reverted from the bar, each checked against the address that is on the link. With `--scale-url` it checks grouping, paging, the filter, sorting, range and shift-click selection, the picker and the builder's zone list on the scale box, moves ports between zones through the pipeline, and measures and photographs those pages in large and small windows in both browsers.
+
+With `--box <container>` (the container `devbox.py` runs the console in) it also checks Settings, as `--user`, who has to be an admin; `--only settings --box <container>` runs that alone. It chooses each theme and reads it back from the HTML the server sends and from a second browser, measures contrast in both, turns Vim keys on and edits modally, sets change rules in the browser and with `einheit-f` in the container, and is refused by the console, by the CLI and by `fd` over a raw socket, each naming the rule. It leaves the box with no rule set and no preference stored.
 
 `tests/ui/console_e2e.py` drives a headless Chromium against a running dashboard: it logs in, loads every page in both themes, measures the layout at seven window sizes (and again in Firefox), fails on any JavaScript error or failed request, and exercises the keyboard, the filter and the inspector. With `--policy` it also changes the policy of the box it is pointed at: it adds a rule in the builder, applies it with a one minute window and confirms it, applies a second and lets it expire, and checks that an error typed into the editor is diagnosed and cannot be applied. It needs Python's `websockets`, a Chromium and, for the second browser, a Firefox.

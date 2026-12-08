@@ -38,6 +38,7 @@ Two audiences, and they want opposite things. Somebody commissioning a box wants
 | holding an error code | [reference/error-codes.md](reference/error-codes.md) |
 | looking for a command | [reference/cli.md](reference/cli.md), and [reference/fctl.md](reference/fctl.md) for the control-socket tool, [reference/kubectl-f.md](reference/kubectl-f.md) for the kubectl plugin |
 | looking for a config key | [reference/system-yaml.md](reference/system-yaml.md) |
+| deciding what a change must have gone through before the box applies it (a review, passing tests, a comment, a confirm window) | [reference/change-rules.md](reference/change-rules.md) |
 | deciding what a box does at all (no DHCP, no interface configuration, no policy editing) | [reference/features.md](reference/features.md), and the recipe in [howto/turn-off-what-this-box-should-not-do.md](howto/turn-off-what-this-box-should-not-do.md) |
 | in trouble | [recovery.md](recovery.md): the ways this has actually gone wrong, and what to do |
 | running it in a container | [container.md](container.md) |

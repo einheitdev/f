@@ -208,7 +208,8 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Zones", "network.zones", "/zones", "n_zones", NavRole::kViewer},
         {"Change", "network.review", "/network/review", "n_netchange",
          NavRole::kViewer}}},
-      {"System", "system", "/system", "system", "s", NavRole::kViewer, {}},
+      {"Settings", "system", "/settings", "system", "s", NavRole::kViewer,
+       {}},
   };
   return kTree;
 }
@@ -1253,6 +1254,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
   for (const auto& r : reloads_) {
     if (reload_rows.size() >= 12) break;
     reload_rows.push_back({{"when", When(r.when_s, now_s_)},
+                           {"when_s", r.when_s},
                            {"result", r.result},
                            {"state", r.state},
                            {"detail", r.detail},

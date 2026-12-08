@@ -2,6 +2,7 @@
 /// @brief The change pipeline. See policy_change.h.
 
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/prefs.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -482,11 +483,29 @@ auto PolicyChanges::Review(const Who& who) const -> json {
               {"pending", Pending()},
               {"may_change", MayChange(who.role)},
               {"unwritable", Unwritable()}};
+  namespace sc = ::f::sysconfig;
+  const auto doc = Rules();
+  const auto& rules = doc.rules;
+  // The change rule `tests: off`: they are not run for an apply.
+  const bool run_tests = !doc.Ok() || rules.tests != sc::TestRule::kOff;
   out["check"] = Check(who.user);
-  out["test"] = out["check"].value("ok", false)
+  out["test"] = out["check"].value("ok", false) && run_tests
                     ? Test(who.user)
                     : json{{"state", "skipped"}, {"passed", 0}, {"total", 0},
                            {"cases", json::array()}, {"raw", ""}};
+  out["tests_off"] = !run_tests;
+  out["rules"] = sc::ChangeRulesJson(doc)["rules"];
+  out["windows"] = WindowOptions(rules);
+  const auto test_state = out["test"].value("state", std::string());
+  const bool failing = test_state == "fail" || test_state == "error";
+  // Failing tests may be overridden here only with a reason: under
+  // plain `override` the console applies no failing policy, as it
+  // never did.
+  const bool overridable =
+      failing && doc.Ok() && rules.tests == sc::TestRule::kOverrideReason;
+  out["needs"] = {{"ack", doc.Ok() && rules.review},
+                  {"comment", doc.Ok() && rules.comment},
+                  {"reason", overridable}};
   std::string why;
   if (!MayChange(who.role)) {
     why = Refuse(who);
@@ -503,8 +522,24 @@ auto PolicyChanges::Review(const Who& who) const -> json {
           "started; rebase it and look at the diff again";
   } else {
     // The one rule, shared with `einheit-f commit`.
-    why = ApplyRefusal(out["check"], out["test"]);
+    why = ApplyRefusal(out["check"], out["test"], overridable);
+    if (why.empty() || (failing && rules.tests == sc::TestRule::kMustPass)) {
+      // What the box's change rules refuse whatever is said with the
+      // apply: a rules file in error, tests that must pass. What they
+      // only want said (`needs`) is taken as said here.
+      sc::ChangeFacts facts;
+      facts.confirmed = true;
+      facts.minutes = rules.confirm_default;
+      facts.reviewed = true;
+      facts.tests = run_tests ? test_state : std::string("skipped");
+      facts.override_tests = overridable;
+      facts.reason = "given";
+      facts.comment = "given";
+      if (const auto no = sc::JudgeChange(doc, facts)) why = no->message;
+    }
   }
+  // The sentence is put in "Not applicable: <why>."
+  while (!why.empty() && why.back() == '.') why.pop_back();
   out["can_apply"] = why.empty();
   out["why_not"] = why;
   return out;
@@ -607,10 +642,52 @@ auto PolicyChanges::Finish(json pending, const std::string& state,
   return pending;
 }
 
+auto PolicyChanges::Rules() const -> ::f::sysconfig::ChangeRulesDoc {
+  return ::f::sysconfig::LoadChangeRules(cfg_.change_rules);
+}
+
+auto PolicyChanges::CandidateDigest(const std::string& user) const
+    -> std::string {
+  const auto cand = Candidate(user);
+  return Sha256Hex(cand.value("text", std::string()) + '\0' +
+                   cand.value("tests", json::array()).dump());
+}
+
+auto PolicyChanges::MarkReviewed(const Who& who) -> void {
+  const auto digest = CandidateDigest(who.user);
+  std::lock_guard<std::mutex> lk(mu_);
+  reviewed_[who.user] = digest;
+}
+
+auto PolicyChanges::WasReviewed(const std::string& user) const -> bool {
+  const auto digest = CandidateDigest(user);
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto it = reviewed_.find(user);
+  return it != reviewed_.end() && it->second == digest;
+}
+
 auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
     -> std::expected<json, std::string> {
   if (!MayChange(who.role)) return std::unexpected(Refuse(who));
   if (!owner_) return std::unexpected(NotOwner());
+  // A window that was named: 0 is not the default here.
+  if (minutes < 1 || minutes > 1440) {
+    return std::unexpected("the confirm window is 1 to 1440 minutes");
+  }
+  ApplyAsk ask;
+  ask.minutes = minutes;
+  return Apply(who, ask, baseline);
+}
+
+auto PolicyChanges::Apply(const Who& who, const ApplyAsk& asked,
+                          const json& baseline)
+    -> std::expected<json, std::string> {
+  namespace sc = ::f::sysconfig;
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  const auto doc = Rules();
+  const int minutes =
+      asked.minutes == 0 ? doc.rules.confirm_default : asked.minutes;
   if (minutes < 1 || minutes > 1440) {
     return std::unexpected("the confirm window is 1 to 1440 minutes");
   }
@@ -619,6 +696,25 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   const auto review = Review(who);
   if (!review.value("can_apply", false)) {
     return std::unexpected(review.value("why_not", "not applicable"));
+  }
+  // What the box's change rules ask of this apply. The diff counts as
+  // read when this user was served the review page of the candidate
+  // as it is now AND ticked the box under it: the first is this
+  // server's own knowledge, so a request that only claims the tick
+  // does not pass.
+  sc::ChangeFacts facts;
+  facts.confirmed = true;
+  facts.minutes = minutes;
+  facts.reviewed = asked.ack && WasReviewed(who.user);
+  facts.tests = review.value("tests_off", false)
+                    ? std::string("skipped")
+                    : review["test"].value("state", std::string());
+  facts.override_tests =
+      asked.override_tests && review["needs"].value("reason", false);
+  facts.reason = asked.reason;
+  facts.comment = asked.comment;
+  if (const auto no = sc::JudgeChange(doc, facts)) {
+    return std::unexpected(no->message);
   }
   std::lock_guard<std::mutex> lk(mu_);
   const fs::path dir = UserDir(who.user);
@@ -697,13 +793,16 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
       was[(tests_dir / name).string()] = nullptr;
     }
   }
-  const json ask = {{"minutes", minutes},
-                    {"who", who.user},
-                    {"from", who.from.empty() ? std::string("console")
-                                              : "console " + who.from},
-                    {"summary", summary},
-                    {"id", id},
-                    {"before", std::move(was)}};
+  // fd holds the same rules against what it is told here.
+  json ask = {{"minutes", minutes},
+              {"who", who.user},
+              {"from", who.from.empty() ? std::string("console")
+                                        : "console " + who.from},
+              {"summary", summary},
+              {"id", id},
+              {"before", std::move(was)},
+              {"evidence", sc::FactsJson(facts)}};
+  if (!facts.comment.empty()) ask["comment"] = facts.comment;
   const auto reply = deps_.fd(kOpReloadConfirmed, ask.dump());
   if (!reply.ok) {
     return give_up(std::format(
@@ -719,7 +818,11 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
     deps_.fd(kOpConfirm, WhoJson(who));
     json back = {{"before", before}, {"before_tests", before_tests}};
     RestoreLive(back);
-    deps_.fd(kOpReload, "");
+    // A way out, said as one: fd does not hold it to the change rules
+    // (`confirm-required` would otherwise refuse the reload that puts
+    // the previous policy back).
+    deps_.fd(kOpReload,
+             json{{"restore", true}, {"who", who.user}}.dump());
     if (deps_.unlock) deps_.unlock(id);
     return std::unexpected(
         "fd had already loaded the change by itself (its file watcher) "
@@ -739,6 +842,9 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
       {"version", version},
       {"revert_to", revert_to},
       {"summary", summary},
+      {"comment", facts.comment},
+      {"override_reason",
+       facts.override_tests ? facts.reason : std::string()},
       {"edits", edits},
       {"before", before},
       {"after", after},
@@ -759,7 +865,15 @@ auto PolicyChanges::Apply(const Who& who, int minutes, const json& baseline)
   };
   StorePending(pending);
   SaveChange(pending);
-  Note(who, "applied", summary, id);
+  Note(who, "applied",
+       summary +
+           (facts.comment.empty() ? std::string()
+                                  : " (" + facts.comment + ")") +
+           (facts.override_tests
+                ? " [tests overridden: " + facts.reason + "]"
+                : std::string()),
+       id);
+  reviewed_.erase(who.user);
   pending.erase("before");
   pending.erase("after");
   pending.erase("before_tests");

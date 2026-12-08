@@ -48,11 +48,21 @@ struct FwUiConfig {
   std::string confd_socket = "ipc:///run/f/confd.sock";
   /// The system configuration Network, Interfaces reads and edits.
   std::string system_config = "/etc/f/system.yaml";
+  /// The box's change rules: what an apply must have gone through
+  /// (docs/reference/change-rules.md). Read for every review and
+  /// apply; an admin sets one under Settings, and fd writes the file.
+  std::string change_rules_path = "/etc/f/change-rules.yaml";
 };
 
 /// Create the f firewall UI adapter.
 auto NewFwUiAdapter(FwUiConfig cfg)
     -> std::unique_ptr<ui::ProductUiAdapter>;
+
+/// The page `user`'s console starts on: their own choice, `/` when
+/// they made none.
+/// @param adapter An adapter NewFwUiAdapter made.
+auto FwStartPage(const ui::ProductUiAdapter& adapter,
+                 const std::string& user) -> std::string;
 
 /// What the login and setup pages may show a caller who has not
 /// logged in: `host`, `version` and `state_text`, one line that is

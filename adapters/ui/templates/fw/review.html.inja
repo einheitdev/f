@@ -47,7 +47,17 @@
 {% if can_apply %}
             <p class="c-hint">If nobody confirms within the window, the previous policy comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="apply-about" aria-expanded="false">more</button><span class="c-pop" id="apply-about" popover>The candidate becomes the policy now. If nobody confirms it within the window, the box puts the previous policy back by itself: a change that cuts you off undoes itself.</span></p>
             <label class="c-fld"><span>Revert unless confirmed within</span>
-              <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
+              <select name="minutes">{% for w in windows %}<option value="{{ w.minutes }}"{% if w.selected %} selected{% endif %}>{{ w.label }}</option>{% endfor %}</select></label>
+            <label class="c-fld c-fld-wide" id="apply-comment"><span>What it is for{% if needs.comment %} <span class="c-word" data-state="warn">required</span>{% else %} (optional){% endif %}</span>
+              <input type="text" name="comment" maxlength="200" autocomplete="off" spellcheck="true"{% if needs.comment %} required aria-required="true"{% endif %}></label>
+{% if needs.reason %}
+            <label class="c-tick" id="apply-override"><input type="checkbox" name="override_tests" value="yes"><span>Apply although the tests fail</span></label>
+            <label class="c-fld c-fld-wide" id="apply-reason"><span>Why <span class="c-word" data-state="warn">required</span>, kept with the change</span>
+              <input type="text" name="reason" maxlength="200" autocomplete="off" spellcheck="true"></label>
+{% endif %}
+{% if needs.ack %}
+            <label class="c-tick" id="apply-ack"><input type="checkbox" name="ack" value="yes"><span>I have read the diff</span><button type="button" class="c-info" popovertarget="ack-about" aria-label="About reading the diff" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="ack-about" popover>This box's change rule <code>review</code> is on: a change is applied only by someone who was shown its diff after its last edit and says so here. Edit the candidate again and the diff has to be read again.</span></label>
+{% endif %}
 {% else %}
             <p class="c-hint" data-state="bad" id="why-not">Not applicable: {{ why_not }}.</p>
 {% endif %}
@@ -62,7 +72,7 @@
 {% endif %}
             </div>
             <div class="c-cli-label">The same from the CLI, after editing {{ file }}</div>
-            <div class="c-cli">$ einheit-f reload firewall confirmed 5<br>$ einheit-f confirm firewall</div>
+            <div class="c-cli">$ einheit-f reload firewall confirmed {{ default_minutes }}<br>$ einheit-f confirm firewall</div>
           </form>
         </div>
       </section>

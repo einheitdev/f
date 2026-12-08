@@ -77,6 +77,7 @@
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_change.h"
+#include "adapters/fw/prefs.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/system_change.h"
@@ -702,8 +703,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             .sample_ms = cfg_.sample_interval_ms,
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
-                              .fwl = cfg_.fwl_path},
+                              .fwl = cfg_.fwl_path,
+                              .change_rules = cfg_.change_rules_path},
                  MakeChangeDeps()),
+        prefs_(cfg_.state_dir + "/prefs"),
         confd_(cfg_.confd_socket),
         system_(SystemFiles{.config_path = cfg_.system_config,
                             .state_dir = cfg_.state_dir},
@@ -749,11 +752,18 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
          "network"},
         {"/zones", "Zones", "network.zones", "layers"},
         {"/network/review", "Network change", "network.review", "network"},
-        {"/system", "System", "system", "monitor"},
+        {"/settings", "Settings", "system", "monitor"},
     };
   }
 
   auto LoginInfo() const -> json { return console_.LoginInfo(); }
+
+  /// Where `user`'s console starts. Asked at login, before there is a
+  /// session, so the role is not known here: a page the user turns out
+  /// not to reach answers for itself.
+  auto StartOf(const std::string& user) const -> std::string {
+    return prefs_.Get(user).start;
+  }
 
   auto Mount(ui::AdapterContext ctx) -> void override {
     auto* eng = ctx.templates;
@@ -766,11 +776,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ui::SetDefaultLayout("console");
     ui::SetLayoutMetaProvider([this] {
       const auto who = ui::auth::CurrentPrincipal();
-      return json{{"console",
-                   ShellMeta(who ? who->user : std::string(),
-                             who ? std::string(
-                                       ui::auth::RoleName(who->role))
-                                 : std::string())}};
+      const auto user = who ? who->user : std::string();
+      const auto role = who ? std::string(ui::auth::RoleName(who->role))
+                            : std::string();
+      auto shell = ShellMeta(user, role);
+      // What this user chose, for the layout to draw the page with
+      // from its first byte. Nobody signed in: nothing is kept, and
+      // the layout falls back to the browser's own theme.
+      if (!user.empty()) {
+        shell["prefs"] = LayoutPrefs(
+            Reachable(prefs_.Get(user), StartPagesOf(shell)),
+            "/settings/prefs", !prefs_.Has(user));
+        shell["settings"] = {{"href", "/settings"}, {"label", "Settings"}};
+      }
+      return json{{"console", std::move(shell)}};
     });
     ui::MountStatic(app, "/brand",
                     cfg_.assets_dir.empty()
@@ -1057,6 +1076,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/review")
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // This user is being shown the diff of the candidate as it is.
+      changes_.MarkReviewed(WhoOf(req));
       return Page(*eng, req, "fw/review", ReviewData(req), "Review change",
                   "policy.changes", "policy",
                   {"box", "policy", "changes", "review"},
@@ -1067,8 +1088,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              const auto ask = AskOf(BodyJson(req));
               // One change waits for its confirmation at a time: two
               // windows could not say which of them cut the session.
               if (SystemPending().is_object()) {
@@ -1077,7 +1097,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                               "Change)");
               }
               const auto applied =
-                  changes_.Apply(who, minutes, console_.Baseline());
+                  changes_.Apply(who, ask, console_.Baseline());
               if (!applied) return Failed(applied.error());
               SampleOnce(events_);
               return Done("/policy/changes/" +
@@ -1108,7 +1128,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              if (minutes == 0) {
+                minutes = changes_.Rules().rules.confirm_default;
+              }
               const auto r = changes_.Extend(WhoOf(req), minutes);
               if (!r) return Failed(r.error());
               return Done();
@@ -1183,18 +1205,79 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               return Done();
             });
 
-    // -- System --
-    CROW_ROUTE(app, "/system")
+    // -- Settings: what the user chose, the box's change rules, and
+    //    what the System page showed --
+    CROW_ROUTE(app, "/system")([] { return Moved("/settings"); });
+    CROW_ROUTE(app, "/settings")
     ([eng, this](const crow::request& req) {
-      const auto who = ui::auth::CurrentPrincipal();
-      auto data = console_.System(
-          who ? who->user : std::string(),
-          who ? std::string(ui::auth::RoleName(who->role))
-              : std::string());
-      data["features"] = FeaturesJson(CurrentFeatures());
-      return Page(*eng, req, "fw/system", std::move(data), "System",
-                  "system", "system", {"box", "system"});
+      return Page(*eng, req, "fw/settings", SettingsData(req), "Settings",
+                  "system", "system", {"box", "settings"},
+                  {"/brand/settings.js"});
     });
+    // One preference of whoever is signed in: `{key: value}`. Every
+    // role may; it is their own.
+    CROW_ROUTE(app, "/settings/prefs")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              if (body.empty()) return Failed("no preference was named");
+              const auto starts =
+                  StartPagesOf(ShellMeta(who.user, who.role));
+              json now;
+              for (const auto& [key, value] : body.items()) {
+                const auto word =
+                    value.is_boolean()
+                        ? std::string(value.get<bool>() ? "on" : "off")
+                        : Field(body, key.c_str());
+                const auto set = prefs_.Set(who.user, key, word, starts);
+                if (!set) return Failed(set.error());
+                now = PrefsToJson(*set);
+              }
+              return JsonReply({{"ok", true}, {"prefs", now}});
+            });
+    // One change rule of the box: `{key, value}`. An admin's, and fd
+    // writes the file, as for `einheit-f set change-rule`.
+    CROW_ROUTE(app, "/settings/rules")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the box's change rules are an admin's to "
+                              "set; you are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto body = BodyJson(req);
+              const auto key = Field(body, "key");
+              const auto value = Field(body, "value");
+              if (!RuleShown(key)) {
+                return Failed("there is no such change rule on this box",
+                              404);
+              }
+              const auto reply = AskDaemon(
+                  cfg_.fd_socket, f::Cmd::kChangeRules,
+                  json{{"key", key}, {"value", value}, {"who", who.user}}
+                      .dump(),
+                  5000, Ask::kCommand);
+              if (!reply.ok) {
+                return Failed(reply.error.empty()
+                                  ? std::string("fd did not set the rule")
+                                  : reply.error);
+              }
+              const auto changed =
+                  reply.body.value("changed", json::object());
+              changes_.Record(
+                  who, "change rule",
+                  std::format("{}: {} (was {})", key,
+                              changed.value("to", value),
+                              changed.value("from", std::string())));
+              return JsonReply(
+                  {{"ok", true},
+                   {"value", reply.body.value("rules", json::object())
+                                 .value(key, value)}});
+            });
 
     // -- Network: interfaces --
     //
@@ -1240,6 +1323,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       auto data = NetworkReviewData(req);
+      // This user is being shown the diff of what is staged now.
+      MarkNetworkSeen(WhoOf(req));
       if (Param(req, "part") == "live") {
         return Fragment(*eng, req, "fw/network_review_live", data);
       }
@@ -1252,8 +1337,25 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              int minutes = IntField(BodyJson(req), "minutes");
-              if (minutes == 0) minutes = kDefaultConfirmMinutes;
+              const auto ask = AskOf(BodyJson(req));
+              const auto doc = changes_.Rules();
+              const int minutes = ask.minutes == 0
+                                      ? doc.rules.confirm_default
+                                      : ask.minutes;
+              // The box's change rules, before anything is written:
+              // f-confd applies what it is handed.
+              {
+                ::f::sysconfig::ChangeFacts facts;
+                facts.document = "system";
+                facts.confirmed = true;
+                facts.minutes = minutes;
+                facts.reviewed = ask.ack && NetworkSeen(who);
+                facts.comment = ask.comment;
+                if (const auto no =
+                        ::f::sysconfig::JudgeChange(doc, facts)) {
+                  return Failed(no->message);
+                }
+              }
               const auto applied = system_.Apply(
                   who, minutes,
                   changes_.Pending().is_object()
@@ -1264,8 +1366,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                       : std::string());
               ForgetSystemPending();
               if (!applied) return Failed(applied.error());
-              changes_.Record(who, "network applied",
-                              applied->value("summary", std::string()));
+              changes_.Record(
+                  who, "network applied",
+                  applied->value("summary", std::string()) +
+                      (ask.comment.empty() ? std::string()
+                                           : " (" + ask.comment + ")"));
               return Done("/network/review");
             });
     CROW_ROUTE(app, "/network/confirm")
@@ -1358,6 +1463,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   const ui::render::TemplateEngine* eng_ = nullptr;
   Console console_;
   PolicyChanges changes_;
+  /// What each user chose (adapters/fw/prefs.h).
+  PrefsStore prefs_;
+  /// By user: a digest of the staged system edits whose diff the
+  /// network review page last showed them. The change rule `review`.
+  std::mutex net_seen_mu_;
+  std::map<std::string, std::string> net_seen_;
   ConfdClient confd_;
   SystemChanges system_;
   // What f-confd last said is waiting, kept for a second: the shell of
@@ -1666,6 +1777,105 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return pending.value("deadline_s", int64_t{0}) - NowS();
   }
 
+  /// What an Apply carried: the window, and what the change rules may
+  /// want to hear.
+  static auto AskOf(const json& body) -> ApplyAsk {
+    ApplyAsk ask;
+    ask.minutes = IntField(body, "minutes");
+    ask.ack = Field(body, "ack") == "yes";
+    ask.comment = Field(body, "comment");
+    ask.override_tests = Field(body, "override_tests") == "yes";
+    ask.reason = Field(body, "reason");
+    return ask;
+  }
+
+  /// The pages of a shell's navigation, as places a console may start:
+  /// what this user's role reaches and this box's features have.
+  static auto StartPagesOf(const json& shell) -> std::vector<StartPage> {
+    std::vector<StartPage> out;
+    for (const auto& s : shell.value("sections", json::array())) {
+      const auto label = s.value("label", std::string());
+      const auto items = s.value("items", json::array());
+      if (items.empty()) {
+        out.push_back({s.value("href", std::string("/")), label});
+        continue;
+      }
+      for (const auto& i : items) {
+        out.push_back({i.value("href", std::string("/")),
+                       label + ", " + i.value("label", std::string())});
+      }
+    }
+    return out;
+  }
+
+  /// Whether this box's console changes the policy, and the system
+  /// configuration, at all.
+  static auto ChangesPolicy() -> bool {
+    return ConsoleAllows("/policy/apply", CurrentFeatures());
+  }
+  static auto ChangesSystem() -> bool {
+    return ConsoleAllows("/network/apply", CurrentFeatures());
+  }
+
+  /// Whether the settings page shows the rule `key` on this box: a
+  /// rule that is not shown is not set from here either.
+  static auto RuleShown(const std::string& key) -> bool {
+    if (!ChangesPolicy() && !ChangesSystem()) return false;
+    for (const auto& row : ::f::sysconfig::ChangeRuleTable()) {
+      if (key == row.key) return !row.policy_only || ChangesPolicy();
+    }
+    return false;
+  }
+
+  /// A digest of what `who` has staged for the system configuration.
+  auto NetworkDigest(const Who& who) -> std::string {
+    const auto review = system_.Review(who);
+    return Sha256Hex(review.value("diff", json::object()).dump());
+  }
+  auto MarkNetworkSeen(const Who& who) -> void {
+    const auto digest = NetworkDigest(who);
+    std::lock_guard<std::mutex> lk(net_seen_mu_);
+    net_seen_[who.user] = digest;
+  }
+  auto NetworkSeen(const Who& who) -> bool {
+    const auto digest = NetworkDigest(who);
+    std::lock_guard<std::mutex> lk(net_seen_mu_);
+    const auto it = net_seen_.find(who.user);
+    return it != net_seen_.end() && it->second == digest;
+  }
+
+  /// What a review page needs of the box's change rules: the windows
+  /// it offers and what an apply has to say.
+  auto RulesForReview(json* data) -> void {
+    const auto doc = changes_.Rules();
+    (*data)["windows"] = WindowOptions(doc.rules);
+    (*data)["default_minutes"] = doc.rules.confirm_default;
+    (*data)["needs"] = {{"ack", doc.Ok() && doc.rules.review},
+                        {"comment", doc.Ok() && doc.rules.comment},
+                        {"reason", false}};
+    (*data)["rules_error"] =
+        doc.Ok() ? std::string() : doc.errors.front();
+  }
+
+  auto SettingsData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    auto data = console_.System(who.user, who.role);
+    data["features"] = FeaturesJson(CurrentFeatures());
+    SettingsInput in;
+    in.starts = StartPagesOf(ShellMeta(who.user, who.role));
+    in.prefs = prefs_.Get(who.user);
+    in.rules = changes_.Rules();
+    in.role = who.role;
+    in.policy_changes = ChangesPolicy();
+    in.system_changes = ChangesSystem();
+    const auto view = SettingsView(in);
+    data["groups"] = view["groups"];
+    data["rules"] = view["rules"];
+    data["user"] = who.user;
+    data["role"] = who.role;
+    return data;
+  }
+
   auto ShellMeta(const std::string& user, const std::string& role) -> json {
     const auto features = CurrentFeatures();
     auto shell = console_.Shell(
@@ -1690,8 +1900,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"confirm_effect", kRevertEffect},
               {"confirm_ok", "Revert now"},
               {"confirm_kind", "immediate"}},
-             {{"label", "Extend 5 min"}, {"post", "/policy/extend"},
-              {"body", R"({"minutes": 5})"}, {"solid", false},
+             {{"label",
+               std::format("Extend {} min",
+                           changes_.Rules().rules.confirm_default)},
+              {"post", "/policy/extend"},
+              {"body", "{}"}, {"solid", false},
               {"confirm", ""}}});
       }
     }
@@ -2666,6 +2879,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["confd_error"] = status.value("error", std::string());
     data["commits"] = status.value("commits", int64_t{0});
     data["system_file"] = cfg_.system_config;
+    RulesForReview(&data);
     // Whether the change is about the port the session arrives on.
     bool touches = false;
     const auto& ifaces = live ? pending.value("ifaces", json::array())
@@ -2790,6 +3004,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["stale"] = review["candidate"].value("stale", false);
     data["dirty"] = review["candidate"].value("dirty", false);
     data["edits"] = review["candidate"].value("edits", json::array());
+    // What the box's change rules ask of this apply.
+    data["windows"] = review["windows"];
+    data["needs"] = review["needs"];
+    data["tests_off"] = review["tests_off"];
+    data["default_minutes"] = changes_.Rules().rules.confirm_default;
     return data;
   }
 
@@ -2800,7 +3019,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         : action == "applied" || action == "extended" ? "warn"
                         : action == "reverted" || action == "expired" ? "warn"
                                                                       : "info";
+    // `when` is what a page with no script shows (the box's clock);
+    // `when_s` is what the console writes the user's way.
     return {{"when", TimeOfDay(e.value("when_s", int64_t{0})).substr(0, 5)},
+            {"when_s", e.value("when_s", int64_t{0})},
             {"who", e.value("who", "")},
             {"from", e.value("from", "")},
             {"action", action},
@@ -2830,6 +3052,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["id"] = id;
     data["state"] = state;
     data["unconfirmed"] = state == "unconfirmed";
+    data["default_minutes"] = changes_.Rules().rules.confirm_default;
     data["summary"] = change.value("summary", "");
     data["steps"] = Steps(json(nullptr), change.value("check", json::object()),
                           change.value("test", json::object()), change);
@@ -2851,6 +3074,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       meta.push_back({{"k", k}, {"v", std::move(v)}});
     };
     kv("id", id);
+    // What whoever applied it said it is for, and why it went ahead
+    // although its tests fail: only when something was said.
+    if (const auto c = change.value("comment", std::string()); !c.empty()) {
+      kv("comment", c);
+    }
+    if (const auto r = change.value("override_reason", std::string());
+        !r.empty()) {
+      kv("tests overridden", r);
+    }
     kv("by", std::format("{}, from {}", change.value("user", ""),
                          change.value("from", "")));
     kv("applied", TimeOfDay(applied));
@@ -2867,12 +3099,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     json events = json::array();
     for (const auto& e : change.value("events", json::array())) {
       events.push_back({{"when", TimeOfDay(e.value("when_s", int64_t{0}))},
+                        {"when_s", e.value("when_s", int64_t{0})},
                         {"who", e.value("who", "")},
                         {"what", e.value("what", "")}});
     }
     if (change.contains("ended_s")) {
       events.push_back(
           {{"when", TimeOfDay(change.value("ended_s", int64_t{0}))},
+           {"when_s", change.value("ended_s", int64_t{0})},
            {"who", change.value("ended_by", "")},
            {"what", state}});
     }
@@ -3047,6 +3281,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 };
 
 }  // namespace
+
+auto FwStartPage(const ui::ProductUiAdapter& adapter,
+                 const std::string& user) -> std::string {
+  const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);
+  return fw != nullptr ? fw->StartOf(user) : std::string("/");
+}
 
 auto FwLoginInfo(const ui::ProductUiAdapter& adapter) -> json {
   const auto* fw = dynamic_cast<const FwUiAdapter*>(&adapter);

@@ -66,6 +66,11 @@ class Box : public ::testing::Test {
 
   auto Source() const -> fs::path { return root_ / "etc" / "rules.fw"; }
   auto State() const -> fs::path { return root_ / "state"; }
+  /// The box's change rules, as its admin would have set them.
+  auto RulesPath() const -> fs::path {
+    return root_ / "etc" / "change-rules.yaml";
+  }
+  auto SetRules(const std::string& text) -> void { Write(RulesPath(), text); }
 
   auto Make() -> std::unique_ptr<PolicyChanges> {
     ChangeDeps d;
@@ -181,7 +186,10 @@ class Box : public ::testing::Test {
     };
     d.log = [this](const std::string& line) { journal_.push_back(line); };
     auto p = std::make_unique<PolicyChanges>(
-        ChangeConfig{.state_dir = State().string(), .fwl = "fwl"}, d);
+        ChangeConfig{.state_dir = State().string(),
+                     .fwl = "fwl",
+                     .change_rules = RulesPath().string()},
+        d);
     p->SetSource(Source().string());
     return p;
   }
@@ -956,4 +964,247 @@ TEST(Diff, ALineThatMovedIsMarkedAsAMoveOnBothSides) {
 }
 
 }  // namespace
+// -- the box's change rules ---------------------------------------------
+
+TEST_F(Box, WithNoRulesTheReviewAsksForNothingAndOffersTheUsualWindows) {
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto r = p.Review(kAda);
+  EXPECT_TRUE(r["can_apply"].get<bool>());
+  EXPECT_EQ(r["needs"], (json{{"ack", false},
+                              {"comment", false},
+                              {"reason", false}}));
+  EXPECT_EQ(r["rules"]["tests"], "override");
+  EXPECT_FALSE(r["tests_off"].get<bool>());
+  ASSERT_FALSE(r["windows"].empty());
+  bool five = false;
+  for (const auto& w : r["windows"]) {
+    five = five || (w["minutes"] == 5 && w["selected"].get<bool>());
+  }
+  EXPECT_TRUE(five);
+  // And an apply that says nothing is applied, as it always was. fd is
+  // told what the change went through.
+  ApplyAsk ask;
+  const auto applied = p.Apply(kAda, ask, {});
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_EQ(applied_["minutes"], 5);
+  EXPECT_EQ(applied_["evidence"]["tests"], "none");
+  EXPECT_FALSE(applied_["evidence"]["reviewed"].get<bool>());
+  EXPECT_FALSE(applied_.contains("comment"));
+}
+
+TEST_F(Box, ReviewOnWantsThePageServedAndTheBoxTicked) {
+  SetRules("review: on\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  EXPECT_TRUE(p.Review(kAda)["needs"]["ack"].get<bool>());
+  ApplyAsk ask;
+  // Nothing said.
+  auto no = p.Apply(kAda, ask, {});
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("change rule `review: on`"), std::string::npos)
+      << no.error();
+  EXPECT_NE(no.error().find("set change-rule review"), std::string::npos);
+  // The tick alone, from a request that was never served the page.
+  ask.ack = true;
+  EXPECT_FALSE(p.Apply(kAda, ask, {}).has_value());
+  // The page alone, and no tick.
+  p.MarkReviewed(kAda);
+  EXPECT_TRUE(p.WasReviewed("ada"));
+  ask.ack = false;
+  EXPECT_FALSE(p.Apply(kAda, ask, {}).has_value());
+  // An edit after the page was served: the diff is another diff.
+  ASSERT_TRUE(p.Save(kAda, std::string(kEdited) + "# more\n", "y"));
+  EXPECT_FALSE(p.WasReviewed("ada"));
+  ask.ack = true;
+  EXPECT_FALSE(p.Apply(kAda, ask, {}).has_value());
+  // Somebody else's look is not this user's.
+  p.MarkReviewed(kOle);
+  EXPECT_FALSE(p.Apply(kAda, ask, {}).has_value());
+  EXPECT_TRUE(asked_.empty());
+  EXPECT_EQ(Read(Source()), kLive);
+  // Served and ticked.
+  p.MarkReviewed(kAda);
+  const auto ok = p.Apply(kAda, ask, {});
+  ASSERT_TRUE(ok.has_value()) << ok.error();
+  EXPECT_TRUE(applied_["evidence"]["reviewed"].get<bool>());
+}
+
+TEST_F(Box, ACommentIsRequiredKeptAndSentToFd) {
+  SetRules("comment: on\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  EXPECT_TRUE(p.Review(kAda)["needs"]["comment"].get<bool>());
+  ApplyAsk ask;
+  ask.comment = "   ";
+  const auto no = p.Apply(kAda, ask, {});
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("change rule `comment: on`"), std::string::npos);
+  EXPECT_TRUE(asked_.empty());
+  ask.comment = "open 8443 for the new proxy";
+  const auto applied = p.Apply(kAda, ask, {});
+  ASSERT_TRUE(applied.has_value()) << applied.error();
+  EXPECT_EQ(applied_["comment"], "open 8443 for the new proxy");
+  EXPECT_EQ((*applied)["comment"], "open 8443 for the new proxy");
+  const auto change = p.Change((*applied)["id"]);
+  EXPECT_EQ(change["comment"], "open 8443 for the new proxy");
+  // And the record says it.
+  EXPECT_NE(p.Log(1)[0]["summary"].get<std::string>().find(
+                "(open 8443 for the new proxy)"),
+            std::string::npos);
+}
+
+TEST_F(Box, TheWindowIsHeldToTheBoxsRangeAndDefaultsToItsDefault) {
+  SetRules("confirm-min: 3\nconfirm-default: 12\nconfirm-max: 20\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  std::vector<int> offered;
+  for (const auto& w : p.Review(kAda)["windows"]) {
+    offered.push_back(w["minutes"]);
+  }
+  EXPECT_EQ(offered, (std::vector<int>{3, 5, 10, 12, 20}));
+  ApplyAsk ask;
+  ask.minutes = 2;
+  auto no = p.Apply(kAda, ask, {});
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("change rule `confirm-min: 3`"),
+            std::string::npos)
+      << no.error();
+  ask.minutes = 30;
+  no = p.Apply(kAda, ask, {});
+  ASSERT_FALSE(no.has_value());
+  EXPECT_NE(no.error().find("change rule `confirm-max: 20`"),
+            std::string::npos);
+  EXPECT_TRUE(asked_.empty());
+  // No window named: the box's.
+  ask.minutes = 0;
+  ASSERT_TRUE(p.Apply(kAda, ask, {}).has_value());
+  EXPECT_EQ(applied_["minutes"], 12);
+}
+
+TEST_F(Box, FailingTestsAreOverriddenOnlyWithAReasonAndOnlyWhereTheRuleSays) {
+  Write(Source().parent_path() / "tests" / "ssh.pkt", "name: ssh\nFAIL\n");
+  ApplyAsk with_reason;
+  with_reason.override_tests = true;
+  with_reason.reason = "ssh.pkt pins the old management address";
+  {
+    // No rule set: the console applies no failing policy, whatever a
+    // request says. As before the rules existed.
+    auto owned = Make();
+    auto& p = *owned;
+    ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+    const auto r = p.Review(kAda);
+    EXPECT_FALSE(r["can_apply"].get<bool>());
+    EXPECT_FALSE(r["needs"]["reason"].get<bool>());
+    EXPECT_EQ(p.Apply(kAda, with_reason, {}).error(),
+              "the candidate fails its tests");
+  }
+  fs::remove_all(State());
+  SetRules("tests: must-pass\n");
+  {
+    auto owned = Make();
+    auto& p = *owned;
+    ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+    const auto r = p.Review(kAda);
+    EXPECT_FALSE(r["can_apply"].get<bool>());
+    // The refusal names the rule, and ends where the page's sentence
+    // goes on.
+    const auto why = r["why_not"].get<std::string>();
+    EXPECT_NE(why.find("change rule `tests: must-pass`"), std::string::npos)
+        << why;
+    EXPECT_NE(why.back(), '.');
+    EXPECT_FALSE(p.Apply(kAda, with_reason, {}).has_value());
+  }
+  fs::remove_all(State());
+  SetRules("tests: override-reason\n");
+  {
+    auto owned = Make();
+    auto& p = *owned;
+    ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+    const auto r = p.Review(kAda);
+    EXPECT_TRUE(r["can_apply"].get<bool>());
+    EXPECT_TRUE(r["needs"]["reason"].get<bool>());
+    // Not asked to override: refused.
+    auto no = p.Apply(kAda, ApplyAsk{}, {});
+    ASSERT_FALSE(no.has_value());
+    EXPECT_NE(no.error().find("change rule `tests: override-reason`"),
+              std::string::npos);
+    // Asked to, and no reason.
+    ApplyAsk bare;
+    bare.override_tests = true;
+    no = p.Apply(kAda, bare, {});
+    ASSERT_FALSE(no.has_value());
+    EXPECT_NE(no.error().find("without a reason"), std::string::npos);
+    EXPECT_TRUE(asked_.empty());
+    const auto applied = p.Apply(kAda, with_reason, {});
+    ASSERT_TRUE(applied.has_value()) << applied.error();
+    EXPECT_EQ(applied_["evidence"]["tests"], "fail");
+    EXPECT_TRUE(applied_["evidence"]["override_tests"].get<bool>());
+    EXPECT_EQ(applied_["evidence"]["reason"],
+              "ssh.pkt pins the old management address");
+    EXPECT_EQ(p.Change((*applied)["id"])["override_reason"],
+              "ssh.pkt pins the old management address");
+    EXPECT_NE(p.Log(1)[0]["summary"].get<std::string>().find(
+                  "tests overridden"),
+              std::string::npos);
+  }
+}
+
+TEST_F(Box, WithTestsOffTheyAreNotRunAndFdIsToldSo) {
+  Write(Source().parent_path() / "tests" / "ssh.pkt", "name: ssh\nFAIL\n");
+  SetRules("tests: off\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  ran_.clear();
+  const auto r = p.Review(kAda);
+  EXPECT_TRUE(r["tests_off"].get<bool>());
+  EXPECT_EQ(r["test"]["state"], "skipped");
+  EXPECT_TRUE(r["can_apply"].get<bool>());
+  for (const auto& argv : ran_) EXPECT_NE(argv[1], "test");
+  ASSERT_TRUE(p.Apply(kAda, ApplyAsk{}, {}).has_value());
+  EXPECT_EQ(applied_["evidence"]["tests"], "skipped");
+}
+
+TEST_F(Box, PuttingThePolicyBackAfterAWatcherRaceIsSaidToBeARestore) {
+  // fd's watcher loaded the candidate before the window could open:
+  // the console confirms, writes the previous text back and reloads.
+  // That reload has no window, and must not be refused for it.
+  SetRules("confirm-required: on\n");
+  watcher_raced_ = true;
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto applied = p.Apply(kAda, ApplyAsk{}, {});
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_NE(applied.error().find("file watcher"), std::string::npos);
+  EXPECT_EQ(Read(Source()), kLive);
+  bool restored = false;
+  for (const auto& [op, payload] : asked_) {
+    if (op != 4) continue;
+    const auto said = json::parse(payload, nullptr, false);
+    ASSERT_TRUE(said.is_object()) << payload;
+    restored = said.value("restore", false);
+    EXPECT_EQ(said.value("who", ""), "ada");
+  }
+  EXPECT_TRUE(restored);
+}
+
+TEST_F(Box, ARulesFileInErrorLetsNothingBeAppliedAndSaysWhy) {
+  SetRules("review: maybe\n");
+  auto owned = Make();
+  auto& p = *owned;
+  ASSERT_TRUE(p.Save(kAda, kEdited, "x"));
+  const auto r = p.Review(kAda);
+  EXPECT_FALSE(r["can_apply"].get<bool>());
+  EXPECT_NE(r["why_not"].get<std::string>().find("cannot be read"),
+            std::string::npos);
+  EXPECT_FALSE(p.Apply(kAda, ApplyAsk{}, {}).has_value());
+  EXPECT_TRUE(asked_.empty());
+}
+
 }  // namespace einheit::adapters::fw

@@ -1,0 +1,134 @@
+// settings.js: the Settings page (templates/fw/settings.html.inja).
+//
+// A control saves when it is changed. A preference (`data-pref`) is
+// posted to /settings/prefs as {key: value} and applied to this page
+// at once (Console.setPref); a change rule (`data-rule`) to
+// /settings/rules as {key, value}. What the box answered is written
+// beside the control: "saved", or why not, and then the control goes
+// back to what is in force.
+(function () {
+  'use strict';
+  var doc = document;
+  var page = doc.getElementById('settings');
+  if (!page || !window.Console) return;
+
+  // The preference a control sets, as Console.setPref names it.
+  var LIVE = { theme: 'theme', density: 'density',
+               time_style: 'time_style', time_zone: 'time_zone' };
+
+  function stateOf(control) {
+    var row = control.closest('li');
+    return row ? row.querySelector('[data-set-state]') : null;
+  }
+
+  function say(control, text, state) {
+    var el = stateOf(control);
+    if (!el) return;
+    el.textContent = text;
+    el.dataset.state = state || '';
+    clearTimeout(el.fade);
+    if (state === 'good') {
+      el.fade = setTimeout(function () {
+        el.textContent = '';
+        el.dataset.state = '';
+      }, 2500);
+    }
+  }
+
+  // Put a control back to `value`: what is in force.
+  function show(control, value) {
+    if (control.matches('[data-choice]')) {
+      control.dataset.chosen = value;
+      Array.prototype.forEach.call(
+          control.querySelectorAll('button[data-value]'), function (b) {
+            b.setAttribute('aria-pressed',
+                           b.dataset.value === value ? 'true' : 'false');
+          });
+      return;
+    }
+    control.value = value;
+    control.dataset.was = value;
+  }
+
+  function save(control, key, value, was) {
+    var rule = control.hasAttribute('data-rule');
+    var body = {};
+    if (rule) { body.key = key; body.value = value; } else {
+      body[key] = value;
+    }
+    say(control, 'saving', '');
+    return window.Console.postJson(
+        rule ? '/settings/rules' : '/settings/prefs', body
+    ).then(function (j) {
+      if (!j.ok) {
+        show(control, was);
+        if (!rule && LIVE[key]) window.Console.setPref(LIVE[key], was);
+        say(control, j.error || 'It was not saved.', 'bad');
+        return;
+      }
+      if (rule) {
+        show(control, j.value || value);
+        // A rule that is not at its default says so, and one that is
+        // back at it stops saying so.
+        var row = control.closest('li');
+        if (row) {
+          row.dataset.changed =
+              String((j.value || value) !== row.dataset.default);
+        }
+      } else {
+        control.dataset.was = value;
+      }
+      say(control, 'saved', 'good');
+    }).catch(function () {
+      show(control, was);
+      if (!rule && LIVE[key]) window.Console.setPref(LIVE[key], was);
+      say(control, 'The console did not answer; nothing was saved.', 'bad');
+    });
+  }
+
+  // A segmented choice: console.js has already pressed the button.
+  page.addEventListener('console:choice', function (e) {
+    var control = e.target.closest('[data-pref], [data-rule]');
+    if (!control) return;
+    var key = control.dataset.pref || control.dataset.rule;
+    var was = control.dataset.was || '';
+    var value = e.detail.value;
+    if (value === was) return;
+    // Seen at once, saved after: a theme is judged by looking at it.
+    if (control.dataset.pref && LIVE[key]) {
+      window.Console.setPref(LIVE[key], value);
+    }
+    save(control, key, value, was).then(function () {
+      control.dataset.was = control.dataset.chosen;
+    });
+  });
+
+  // A select or a number: when it is left or Enter is pressed.
+  page.addEventListener('change', function (e) {
+    var control = e.target.closest('select[data-pref], input[data-pref], ' +
+                                   'input[data-rule]');
+    if (!control) return;
+    var key = control.dataset.pref || control.dataset.rule;
+    var was = control.dataset.was;
+    var value = control.value.trim();
+    if (value === was) return;
+    if (control.type === 'number' &&
+        (!/^\d+$/.test(value) ||
+         Number(value) < Number(control.min) ||
+         Number(value) > Number(control.max))) {
+      show(control, was);
+      say(control, control.min + ' to ' + control.max + '.', 'bad');
+      return;
+    }
+    save(control, key, value, was);
+  });
+
+  // What each control holds now is what a refusal goes back to.
+  Array.prototype.forEach.call(
+      page.querySelectorAll('[data-pref], [data-rule]'), function (c) {
+        c.dataset.was = c.matches('[data-choice]') ? c.dataset.chosen
+                                                   : c.value;
+      });
+  // For the end-to-end test: the page is wired.
+  page.dataset.ready = 'true';
+})();

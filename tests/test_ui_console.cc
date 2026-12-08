@@ -108,7 +108,10 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   for (const auto& s : shell["sections"]) labels.push_back(s["label"]);
   EXPECT_EQ(labels, (std::vector<std::string>{"Overview", "Traffic",
                                               "Policy", "Network",
-                                              "System"}));
+                                              "Settings"}));
+  // What was System is Settings, at its own address, on the same key.
+  EXPECT_EQ(shell["sections"][4]["href"], "/settings");
+  EXPECT_EQ(shell["sections"][4]["key"], "s");
   // Policy: the builder first, then the editor and the record.
   std::vector<std::string> policy;
   for (const auto& i : shell["sections"][2]["items"]) {

@@ -11,6 +11,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/policy_change.cc
   src/system_change.cc
   src/interfaces_view.cc
+  src/prefs.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC

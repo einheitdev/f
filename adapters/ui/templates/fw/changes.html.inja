@@ -25,7 +25,7 @@
           <thead><tr><th>When</th><th data-sort="text">Who</th><th data-sort="text">From</th><th data-sort="text">What</th><th>Change</th><th><span class="c-visually-hidden">Open</span></th></tr></thead>
           <tbody>
 {% for r in rows %}
-            <tr data-item><td>{{ r.when }}</td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-word" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a class="c-ibtn" data-tip href="/policy/changes/{{ r.id }}" aria-label="Open this change"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a>{% endif %}</td></tr>
+            <tr data-item><td><time data-ts="{{ r.when_s }}" data-ts-form="time">{{ r.when }}</time></td><td>{{ r.who }}</td><td>{{ r.from }}</td><td><span class="c-word" data-state="{{ r.state }}">{{ r.action }}</span></td><td title="{{ r.summary }}">{{ r.summary }}</td><td>{% if r.id != "" %}<a class="c-ibtn" data-tip href="/policy/changes/{{ r.id }}" aria-label="Open this change"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#open"/></svg></a>{% endif %}</td></tr>
 {% endfor %}
           </tbody>
         </table>

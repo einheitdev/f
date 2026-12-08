@@ -577,6 +577,16 @@ def forwarder(container, host_port, inner_port, state):
         f"pid {p.pid} ({pidfile})")
 
 
+def base_settings(container):
+  """No change rule set and no preference stored: the box as it comes.
+
+  The rules are fd's file and the preferences the console's; a run
+  that set either would otherwise hand the next one a box whose applies
+  are refused, or a console in another theme.
+  """
+  sh(container, "rm -f /etc/f/change-rules.yaml; rm -rf /var/lib/f/ui/prefs")
+  print(f"{container}: no change rule set, no preference stored")
+
 def dev(args):
   """f-ui-dev at its base state."""
   if not exists(DEV):
@@ -592,6 +602,7 @@ def dev(args):
   dev_policy_and_traffic()
   start_confd(DEV, dev_system_yaml())
   gen_container()
+  base_settings(DEV)
   deploy_ui(DEV, DEV_PORT, args.build, args.state, setup=True, lan=True)
   host_unchanged()
 
@@ -843,6 +854,7 @@ pkill -x traffic.sh 2>/dev/null || true
 setsid nohup /root/traffic.sh >/dev/null 2>&1 &
 echo $! > /run/traffic.pid
 """)
+  base_settings(SCALE)
   deploy_ui(SCALE, SCALE_PORT, args.build, args.state)
   host_unchanged()
 

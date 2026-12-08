@@ -60,7 +60,12 @@
 {% if can_apply %}
           <p class="c-hint">If nobody confirms within the window, the previous configuration comes back by itself. <button type="button" class="c-info c-info-more" popovertarget="net-apply-about" aria-expanded="false">more</button><span class="c-pop" id="net-apply-about" popover>The candidate becomes {{ system_file }} and f-confd applies it now. If nobody confirms within the window, f-confd puts the previous configuration back by itself: an address change that cuts you off undoes itself.</span></p>
           <label class="c-fld"><span>Revert unless confirmed within</span>
-            <select name="minutes"><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5" selected>5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option></select></label>
+            <select name="minutes">{% for w in windows %}<option value="{{ w.minutes }}"{% if w.selected %} selected{% endif %}>{{ w.label }}</option>{% endfor %}</select></label>
+          <label class="c-fld c-fld-wide" id="net-apply-comment"><span>What it is for{% if needs.comment %} <span class="c-word" data-state="warn">required</span>{% else %} (optional){% endif %}</span>
+            <input type="text" name="comment" maxlength="200" autocomplete="off" spellcheck="true"{% if needs.comment %} required aria-required="true"{% endif %}></label>
+{% if needs.ack %}
+          <label class="c-tick" id="net-apply-ack"><input type="checkbox" name="ack" value="yes"><span>I have read the diff</span></label>
+{% endif %}
 {% else %}
           <p class="c-hint" data-state="bad" id="net-why-not">Not applicable: {{ why_not }}.</p>
 {% endif %}
@@ -72,7 +77,7 @@
 {% endif %}
           </div>
           <div class="c-cli-label">The same from the CLI, after editing {{ system_file }}</div>
-          <div class="c-cli">$ einheit-f apply system confirmed 5<br>$ einheit-f confirm system</div>
+          <div class="c-cli">$ einheit-f apply system confirmed {{ default_minutes }}<br>$ einheit-f confirm system</div>
         </form>
       </div>
     </section>

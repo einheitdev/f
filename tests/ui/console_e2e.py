@@ -696,7 +696,7 @@ PAGES = [
     ("/zones", "Zones", "#zones-table"),
     ("/network/interfaces", "Interfaces", "#if-table tr[data-row]"),
     ("/network/review", "Network change", ".c-steps"),
-    ("/system", "System", ".c-kvs"),
+    ("/settings", "Settings", "#settings .c-set"),
 ]
 
 def login(b, c, url, user, password):
@@ -852,7 +852,14 @@ def drops_checks(b, c, url, expect_drops, expect_stats=False):
   b.wait("!document.querySelector('[data-inspector]').hidden && "
          "!!document.querySelector('[data-inspector] .c-verdict')",
          "Enter to open the inspector")
-  c.text(b, "DROP")
+  # The verdict is the action's keyword, as a rule writes it. (This
+  # asked for "DROP" anywhere on the page, which the verdict has not
+  # said since it stopped being a pill, and held only while some row
+  # happened to carry the word.)
+  verdict = b.js("(document.querySelector('[data-inspector] .c-verdict "
+                 ".c-act[data-act=\"drop\"]') || {}).textContent || ''")
+  c.that(verdict == "drop",
+         f"the inspector's verdict is the keyword drop ({verdict!r})")
   c.has(b, "[data-inspector] .c-code .c-code-line[data-mark='drop']",
         "the deciding rule is marked in its place")
   c.has(b, "[data-inspector] .c-code .e-tok-keyword",
@@ -929,9 +936,8 @@ def theme_and_shots(b, c, url, shots):
   for theme in ("dark", "light"):
     for name, (w, h) in (("1440", DESKTOP), ("390", PHONE)):
       b.size(w, h)
+      _set_pref(b, url, "theme", theme)
       for path, title, _ in PAGES:
-        b.goto(url + path)
-        b.js(f"localStorage.setItem('einheit:theme', {theme!r})")
         b.goto(url + path)
         c.that(b.js("document.documentElement.dataset.theme") == theme,
                f"{title} is in the {theme} theme")
@@ -958,7 +964,12 @@ def theme_and_shots(b, c, url, shots):
   b.js("document.querySelector('[data-theme-toggle]').click()")
   c.that(b.js("document.documentElement.dataset.theme") != now,
          "the theme switch switches")
-  b.js("localStorage.setItem('einheit:theme', 'dark')")
+  # And the switch is kept with the account, not in this browser.
+  b.pump(0.5)
+  b.goto(url + "/")
+  c.that(b.js("document.documentElement.dataset.theme") != now,
+         "what the theme switch chose is still chosen on the next page")
+  _set_pref(b, url, "theme", "dark")
 
 def auth_page_checks(b, c, url, setup_url, shots, tag=""):
   """The login and setup pages, before anybody is logged in."""
@@ -1202,6 +1213,32 @@ def _add_rule(b, c, url, zone, port, comment):
   b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
          f"=== {before + 1}", "the new rule to be a row")
   return want
+
+def _forget(b, path):
+  """A refusal of `path` that a check asked for is not an error of the
+  page: drop what the browser noted about it."""
+  b.pump(0.2)
+  b.errors[:] = [e for e in b.errors if path not in e]
+
+def _post(b, path, body):
+  """POST JSON as the page would; returns [status, the reply's text].
+  The caller judges the answer, so a refusal is not noted as an error."""
+  got = b.js(
+      "fetch(" + json.dumps(path) + ", {method: 'POST', credentials: "
+      "'same-origin', headers: {'Content-Type': 'application/json', "
+      "'X-CSRF-Token': document.querySelector('meta[name=csrf-token]')"
+      ".content}, body: " + json.dumps(json.dumps(body)) + "})"
+      ".then(r => r.text().then(t => [r.status, t]))")
+  _forget(b, path)
+  return got
+
+def _set_pref(b, url, key, value):
+  """Set one of the signed-in user's preferences, from any page."""
+  if b.js("location.origin") != url:
+    b.goto(url + "/settings")
+  got = _post(b, "/settings/prefs", {key: value})
+  if got[0] != 200 or '"ok":true' not in got[1]:
+    raise AssertionError(f"the preference {key}={value} was not kept: {got}")
 
 def _apply(b, c, url, minutes):
   """Review the candidate and apply it; returns the change's id."""
@@ -3238,6 +3275,789 @@ def logout(b, c, url):
          "after logging out the pages are gone")
   b.errors.clear()
 
+# ---- Settings: my preferences, the box's change rules ---------------------
+
+PREF_DEFAULTS = {
+    "theme": "dark", "density": "comfortable", "time_style": "absolute",
+    "time_zone": "browser", "start": "/", "editor_theme": "console",
+    "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
+    "editor_tab": "2",
+}
+
+# The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
+CONTRAST_JS = r"""
+(() => {
+  const lum = (rgb) => {
+    const [r, g, b] = rgb.match(/[\d.]+/g).slice(0, 3).map(Number)
+        .map(v => v / 255)
+        .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const probe = document.createElement('span');
+  document.body.appendChild(probe);
+  const of = (name) => {
+    probe.style.color = 'var(' + name + ')';
+    return getComputedStyle(probe).color;
+  };
+  const ratio = (a, b) => {
+    const [x, y] = [lum(of(a)), lum(of(b))].sort((p, q) => q - p);
+    return (x + 0.05) / (y + 0.05);
+  };
+  const pairs = PAIRS;
+  const out = {};
+  for (const [fg, bg] of pairs) out[fg + ' on ' + bg] = ratio(fg, bg);
+  probe.remove();
+  return out;
+})()
+"""
+
+# What must be readable in either theme: text, the two action colours a
+# rule is known by, a state's word, and a solid button's label.
+CONTRAST_PAIRS = [
+    ["--c-text", "--c-bg"], ["--c-text", "--c-panel"],
+    ["--c-muted", "--c-panel"],
+    ["--c-act-allow", "--c-panel"], ["--c-act-drop", "--c-panel"],
+    ["--c-act-allow", "--c-hover"], ["--c-act-drop", "--c-hover"],
+    ["--c-green", "--c-panel"], ["--c-red-text", "--c-panel"],
+    ["--c-amber", "--c-panel"], ["--c-solid-fg", "--c-solid-bg"],
+]
+
+def _contrast(b):
+  return b.js(CONTRAST_JS.replace("PAIRS", json.dumps(CONTRAST_PAIRS)))
+
+def _box(box, *argv, check=False):
+  """Run a command in the box's container; (exit code, its output)."""
+  r = subprocess.run(["docker", "exec", box] + list(argv),
+                     capture_output=True, text=True, timeout=120,
+                     check=False)
+  if check and r.returncode != 0:
+    raise AssertionError(f"{' '.join(argv)} failed in {box}: "
+                         f"{r.stdout}{r.stderr}")
+  return r.returncode, r.stdout + r.stderr
+
+FD_RAW = """
+import sys, zmq
+ctx = zmq.Context()
+s = ctx.socket(zmq.REQ)
+s.setsockopt(zmq.LINGER, 0)
+s.setsockopt(zmq.RCVTIMEO, 20000)
+s.connect("ipc:///run/f/control.sock")
+s.send(bytes([int(sys.argv[1])]) + sys.argv[2].encode())
+print(s.recv().decode())
+"""
+
+def _fd_raw(box, opcode, payload):
+  """One request to fd's control socket as no client of ours sends it:
+  an opcode and a payload. Returns fd's answer."""
+  rc, out = _box(box, "python3", "-c", FD_RAW, str(opcode), payload)
+  try:
+    return json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"error": f"no answer from fd (exit {rc}): {out[-200:]}"}
+
+def _choose(b, kind, key, value):
+  """Press an option of a segmented setting, as a click would."""
+  b.js(f"document.querySelector('[data-{kind}=\"{key}\"] "
+       f"button[data-value=\"{value}\"]').click()")
+
+def _saved(b, key, what, seconds=10):
+  """Wait for the control of `key` to say it was saved."""
+  b.wait(f"document.querySelector('[data-setting=\"{key}\"] "
+         "[data-set-state]').dataset.state === 'good'", what, seconds)
+
+def _state_text(b, key):
+  return b.js(f"document.querySelector('[data-setting=\"{key}\"] "
+              "[data-set-state]').textContent")
+
+def _set_number(b, kind, key, value):
+  """Type a number into a setting and leave the field."""
+  b.js(f"var i = document.querySelector('input[data-{kind}=\"{key}\"]');"
+       f"i.value = '{value}';"
+       "i.dispatchEvent(new Event('change', {bubbles: true}))")
+
+def _html_attr(b, url, path, attr):
+  """An attribute of <html> as the server sent it: before any script."""
+  return b.js(
+      f"fetch({url + path!r}, {{credentials: 'same-origin'}})"
+      ".then(r => r.text()).then(t => {"
+      "const m = t.match(/<html[^>]*>/);"
+      f"const a = m && m[0].match(/{attr}=\"([^\"]*)\"/);"
+      "return a ? a[1] : ''; })")
+
+def _reset_settings(b, url, box):
+  """No preference set, no change rule set: where every check starts."""
+  for key, value in PREF_DEFAULTS.items():
+    _set_pref(b, url, key, value)
+  if box:
+    _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+
+def settings_page_checks(b, c, url, shots):
+  """The page itself: its sections, what it kept, and how it holds."""
+  b.size(*DESKTOP)
+  b.goto(url + "/system")
+  c.that(b.js("location.pathname") == "/settings",
+         "the System page's address leads to Settings")
+  for sel, what in (
+      ("#my-preferences", "a section My preferences"),
+      ("#change-rules", "a section Change rules"),
+      ("#this-box", "and what the System page showed, under This box"),
+      ("#prefs-look [data-pref=theme]", "the theme, under Look"),
+      ("#prefs-time [data-pref=time_zone]", "the time zone, under Time"),
+      ("#prefs-editor [data-pref=editor_vim]", "Vim keys, under Editor"),
+      ("#rules-list [data-rule=review]", "the review rule, for an admin"),
+      ("#features-profile", "the box's profile")):
+    c.has(b, sel, f"Settings has {what}")
+  kept = b.js("document.querySelector('#settings').innerText")
+  for word in ("fd, the firewall daemon", "This dashboard", "Signed in",
+               "sampling", "autoreload"):
+    c.that(word in kept, f"Settings still shows {word!r}")
+  c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
+              ".dataset.nav") == "Settings",
+         "Settings is the marked entry of the rail")
+  # Icons first, short labels, and the long of it behind an i.
+  labels = b.js("Array.from(document.querySelectorAll('#settings "
+                ".c-set-label > span:not(.c-pop)')).map(e => "
+                "e.textContent.trim())")
+  c.that(labels and max(len(t) for t in labels) <= 20,
+         f"every setting's label is a few words ({labels})")
+  c.that(b.js("Array.from(document.querySelectorAll('#settings .c-set > li'))"
+              ".every(li => li.querySelector('.c-set-label > svg.c-ic') && "
+              "li.querySelector('.c-info[popovertarget]'))"),
+         "every setting has its icon and an i for what it does")
+  c.that(not b.js("document.querySelector('#about-theme')"
+                  ".matches(':popover-open')"),
+         "the explanation is not on the page until it is asked for")
+  b.js("document.querySelector('[popovertarget=about-theme]').click()")
+  b.wait("document.querySelector('#about-theme').matches(':popover-open')",
+         "the i to open its popover")
+  said = b.js("document.querySelector('#about-theme').textContent")
+  c.that("every browser" in said, f"and it says what the setting does "
+                                  f"({said[:60]!r})")
+  b.key("Escape")
+  b.wait("!document.querySelector('#about-theme').matches(':popover-open')",
+         "Esc to close the popover")
+  # The account menu leads here.
+  b.goto(url + "/")
+  b.js("document.querySelector('.c-avatar').click()")
+  c.that(b.js("document.querySelector('#c-menu-settings')"
+              ".getAttribute('href')") == "/settings",
+         "the account menu has a link to Settings")
+  b.js("document.querySelector('.c-avatar').click()")
+  # Both themes, a desktop and a phone: nothing clipped, nothing wider
+  # than the window, and the screenshots.
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for name, (w, h) in (("1440", DESKTOP), ("390", PHONE)):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      c.that(b.js("document.documentElement.dataset.theme") == theme,
+             f"Settings is in the {theme} theme at {w}px")
+      for problem in b.js(LAYOUT_AUDIT):
+        c.that(False, f"Settings, {theme}, {w}px: {problem}")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"Settings does not scroll sideways at {w}px ({theme})")
+      # Every control can be reached: none is wider than the page area.
+      c.that(b.js(
+          "Array.from(document.querySelectorAll('#settings .c-set-control "
+          "> *')).every(e => { const r = e.getBoundingClientRect(); "
+          "return r.width === 0 || (r.left >= 0 && "
+          "r.right <= window.innerWidth + 1); })"),
+             f"every control is inside the window at {w}px ({theme})")
+      b.pump(0.6)
+      b.shot(shots / f"settings-{theme}-{name}.png")
+      b.js("document.querySelector('#change-rules').scrollIntoView()")
+      b.pump(0.4)
+      b.shot(shots / f"settings-rules-{theme}-{name}.png")
+      c.no_errors(b, f"Settings ({theme}, {w}px)")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def theme_checks(b, c, args, url, password):
+  """Dark, light and the system's, kept with the account, and readable."""
+  b.size(*DESKTOP)
+  b.goto(url + "/settings")
+  dark_bg = b.js("getComputedStyle(document.body).backgroundColor")
+  _choose(b, "pref", "theme", "light")
+  c.that(b.js("document.documentElement.dataset.theme") == "light",
+         "choosing Light makes this page light at once")
+  _saved(b, "theme", "the theme to be saved")
+  c.that(_state_text(b, "theme") == "saved",
+         "and the control says it was saved")
+  light_bg = b.js("getComputedStyle(document.body).backgroundColor")
+  c.that(light_bg != dark_bg,
+         f"light is another ground than dark ({dark_bg} -> {light_bg})")
+  # No flash: the theme is in the HTML the server sends, on <html>,
+  # before any stylesheet or script.
+  for path in ("/", "/settings", "/policy/rules"):
+    c.that(_html_attr(b, url, path, "data-theme") == "light",
+           f"the server writes the light theme into {path} itself")
+  b.goto(url + "/policy/rules")
+  c.that(b.js("document.documentElement.dataset.theme") == "light" and
+         b.js("getComputedStyle(document.body).backgroundColor") == light_bg,
+         "and another page is light")
+  # Readable in both: text, both action colours, the solid button.
+  for theme in ("light", "dark"):
+    _set_pref(b, url, "theme", theme)
+    b.goto(url + "/policy/rules")
+    for pair, ratio in _contrast(b).items():
+      c.that(ratio >= 4.5,
+             f"{theme}: {pair} has a contrast of {ratio:.2f} (4.5 needed)")
+    actions = b.js("Array.from(new Set(Array.from(document.querySelectorAll("
+                   "'#rules-table [data-act]')).map(e => "
+                   "getComputedStyle(e).getPropertyValue('--c-act')"
+                   ".trim()))).length")
+    c.that(actions >= 2,
+           f"{theme}: allow and drop are told apart by colour ({actions})")
+  # Follow the system: the browser's own choice, live.
+  b.goto(url + "/settings")
+  b.call("Emulation.setEmulatedMedia",
+         features=[{"name": "prefers-color-scheme", "value": "light"}])
+  _choose(b, "pref", "theme", "system")
+  _saved(b, "theme", "the system theme to be saved")
+  c.that(b.js("document.documentElement.dataset.theme") == "light",
+         "System is light where the browser's system is light")
+  b.call("Emulation.setEmulatedMedia",
+         features=[{"name": "prefers-color-scheme", "value": "dark"}])
+  b.wait("document.documentElement.dataset.theme === 'dark'",
+         "the page to follow the system to dark, without a reload")
+  c.that(True, "and goes dark with the system, while the page is open")
+  b.goto(url + "/")
+  c.that(b.js("document.documentElement.dataset.theme") == "dark" and
+         b.js("document.documentElement.dataset.themePref") == "system",
+         "a page loaded under System is drawn in the system's theme")
+  b.call("Emulation.setEmulatedMedia", features=[])
+  # With the account, not the browser: a browser that has never been
+  # here gets it at its first page.
+  _set_pref(b, url, "theme", "light")
+  _set_pref(b, url, "density", "compact")
+  other = Browser(args.chromium)
+  try:
+    other.size(*DESKTOP)
+    _login_as(other, url, args.user, password)
+    c.that(other.js("document.documentElement.dataset.theme") == "light",
+           "another browser, signed in as the same user, is light")
+    c.that(other.js("document.documentElement.dataset.density") == "compact",
+           "and compact")
+    c.that(other.js("localStorage.getItem('einheit:theme')") is None,
+           "with nothing kept in that browser's own storage")
+    c.no_errors(other, "theme in another browser")
+  finally:
+    other.close()
+  # Rows: compact is the density tokens, and nothing else.
+  b.goto(url + "/traffic/connections")
+  c.that(b.js("getComputedStyle(document.documentElement)"
+              ".getPropertyValue('--c-row-h').trim()") == "32px",
+         "compact rows are 32px")
+  c.that(_html_attr(b, url, "/", "data-density") == "compact",
+         "and the server writes the density into the page too")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"Connections, compact: {problem}")
+  _set_pref(b, url, "density", "comfortable")
+  b.goto(url + "/traffic/connections")
+  c.that(b.js("getComputedStyle(document.documentElement)"
+              ".getPropertyValue('--c-row-h').trim()") == "40px",
+         "comfortable rows are 40px, as they were")
+  _set_pref(b, url, "theme", "dark")
+  # What is not a theme is refused by the server, whoever asks.
+  got = _post(b, "/settings/prefs", {"theme": "blue"})
+  c.that(got[0] == 400 and "dark, light, system" in got[1],
+         f"a theme that is none is refused and told what there is ({got})")
+  got = _post(b, "/settings/prefs", {"start": "//evil.example"})
+  c.that(got[0] == 400, f"a start page off this site is refused ({got})")
+
+def time_and_start_checks(b, c, args, url, password):
+  """How a moment is written, and where the console starts."""
+  # A change-rule set and unset: two lines in the record, with a time.
+  for value in ("10", "5"):
+    got = _post(b, "/settings/rules",
+                {"key": "confirm-default", "value": value})
+    c.that(got[0] == 200, f"an admin sets a rule by a request ({got})")
+  b.goto(url + "/policy/changes")
+  first = "document.querySelector('.c-table time[data-ts]')"
+  b.wait(f"!!{first}", "a change with its time")
+  absolute = b.js(f"{first}.textContent")
+  c.that(len(absolute) == 8 and absolute[2] == ":" and absolute[5] == ":",
+         f"a time is a 24 hour clock by default ({absolute!r})")
+  _set_pref(b, url, "time_style", "relative")
+  b.goto(url + "/policy/changes")
+  relative = b.js(f"{first}.textContent")
+  c.that(relative == "just now" or relative.endswith(" ago"),
+         f"relative times say how long ago ({relative!r})")
+  c.that(len(b.js(f"{first}.title")) >= 19,
+         "with the exact moment in the tip")
+  _set_pref(b, url, "time_style", "absolute")
+  _set_pref(b, url, "time_zone", "utc")
+  b.goto(url + "/policy/changes")
+  utc = b.js(f"{first}.textContent")
+  c.that(utc.endswith(" UTC"), f"UTC times say they are UTC ({utc!r})")
+  want = b.js(f"new Date(Number({first}.dataset.ts) * 1000)"
+              ".toISOString().slice(11, 19)")
+  c.that(utc.startswith(want), f"and are the UTC clock ({utc!r}, {want})")
+  b.wait("document.querySelector('[data-clock]').textContent"
+         ".endsWith('UTC')", "the status bar's clock to be UTC")
+  c.that(True, "the clock in the status bar is in the same zone")
+  _set_pref(b, url, "time_zone", "browser")
+  # The start page: where a login lands, and only a login going nowhere.
+  b.goto(url + "/settings")
+  options = b.js("Array.from(document.querySelector('select[data-pref="
+                 "start]').options).map(o => o.value)")
+  c.that("/policy/rules" in options and "/" in options,
+         f"the start page is one of the console's pages ({options[:6]})")
+  b.js("var s = document.querySelector('select[data-pref=start]');"
+       "s.value = '/policy/rules';"
+       "s.dispatchEvent(new Event('change', {bubbles: true}))")
+  _saved(b, "start", "the start page to be saved")
+  other = Browser(args.chromium)
+  try:
+    other.size(*DESKTOP)
+    _login_as(other, url, args.user, password)
+    c.that(other.js("location.pathname") == "/policy/rules",
+           "a login lands on the user's start page "
+           f"({other.js('location.pathname')})")
+    other.js("document.querySelector('form[action=\"/logout\"]').submit()")
+    other.wait("location.pathname === '/login'", "the logout")
+    other.goto(url + "/counters", ready=False)
+    other.js(f"document.querySelector('#user').value = {args.user!r};"
+             f"document.querySelector('#password').value = {password!r};"
+             "document.querySelector('form').submit()")
+    other.wait("location.pathname !== '/login' && "
+               "document.readyState === 'complete'", "the second login")
+    c.that(other.js("location.pathname") == "/counters",
+           "a login that was going to a page still goes to that page")
+  finally:
+    other.close()
+  _set_pref(b, url, "start", "/")
+
+def _editor_doc(b):
+  return b.js("window.fwlEditor.view.state.doc.toString()")
+
+def _focus_editor(b):
+  b.js("window.fwlEditor.view.focus()")
+  b.pump(0.2)
+
+def editor_pref_checks(b, c, url, shots):
+  """The editor's theme, Vim keys, font size, wrap and tab width."""
+  b.size(*DESKTOP)
+  b.goto(url + "/policy/editor")
+  facts = b.js("({vim: window.fwlEditor.prefs.vim, size: getComputedStyle("
+               "document.querySelector('.cm-scroller')).fontSize, wrap: "
+               "document.querySelector('.cm-content').classList.contains("
+               "'cm-lineWrapping'), tab: window.fwlEditor.view.state.tabSize,"
+               " palette: document.querySelector('#fwl-editor').dataset"
+               ".palette || '', mode: document.querySelector('#editor-mode')"
+               ".hidden})")
+  c.that(facts == {"vim": False, "size": "14px", "wrap": False, "tab": 2,
+                   "palette": "", "mode": True},
+         f"with nothing chosen the editor is as it was ({facts})")
+  # Without Vim keys a letter is a letter.
+  text = _editor_doc(b)
+  _focus_editor(b)
+  b.js("window.fwlEditor.view.dispatch({selection: {anchor: 0}})")
+  b.key("d")
+  b.key("d")
+  c.that(_editor_doc(b) == "dd" + text,
+         "without Vim keys, typing dd writes dd")
+  b.js("window.fwlEditor.setText(" + json.dumps(text) + ")")
+
+  # Vim keys, on the Settings page, as a click.
+  b.goto(url + "/settings")
+  _choose(b, "pref", "editor_vim", "on")
+  _saved(b, "editor_vim", "Vim keys to be saved")
+  _set_number(b, "pref", "editor_font", 18)
+  _saved(b, "editor_font", "the font size to be saved")
+  _choose(b, "pref", "editor_wrap", "on")
+  _saved(b, "editor_wrap", "line wrap to be saved")
+  _choose(b, "pref", "editor_tab", "4")
+  _saved(b, "editor_tab", "the tab width to be saved")
+  _choose(b, "pref", "editor_theme", "light")
+  _saved(b, "editor_theme", "the editor theme to be saved")
+  b.js("document.querySelector('#prefs-editor').scrollIntoView()")
+  b.shot(shots / "settings-editor-chosen.png")
+  # A font size that is none is put back, and said.
+  _set_number(b, "pref", "editor_font", 99)
+  b.wait("document.querySelector('[data-setting=editor_font] "
+         "[data-set-state]').dataset.state === 'bad'",
+         "a font size of 99 to be refused")
+  c.that(b.js("document.querySelector('input[data-pref=editor_font]')"
+              ".value") == "18",
+         "a font size outside the range is refused and the field goes "
+         "back to what is kept")
+  _forget(b, "/settings/prefs")
+
+  b.goto(url + "/policy/editor")
+  facts = b.js("({vim: window.fwlEditor.prefs.vim, size: getComputedStyle("
+               "document.querySelector('.cm-scroller')).fontSize, wrap: "
+               "document.querySelector('.cm-content').classList.contains("
+               "'cm-lineWrapping'), tab: window.fwlEditor.view.state.tabSize,"
+               " palette: document.querySelector('#fwl-editor').dataset"
+               ".palette || ''})")
+  c.that(facts == {"vim": True, "size": "18px", "wrap": True, "tab": 4,
+                   "palette": "light"},
+         f"the editor is what was chosen ({facts})")
+  # A light editor on a dark console: its own ground, readable.
+  grounds = b.js("[getComputedStyle(document.body).backgroundColor, "
+                 "getComputedStyle(document.querySelector('#fwl-editor "
+                 ".cm-editor')).backgroundColor, getComputedStyle("
+                 "document.querySelector('#fwl-editor .cm-content')).color]")
+  c.that(grounds[0] != grounds[1],
+         f"the editor keeps its own theme on a dark console ({grounds})")
+  # Modal: in normal mode dd removes a line and u brings it back.
+  text = _editor_doc(b)
+  lines = text.split("\n")
+  c.that(b.js("document.querySelector('#editor-mode').textContent") ==
+         "NORMAL" and not b.js("document.querySelector('#editor-mode')"
+                               ".hidden"),
+         "with Vim keys the editor says it is in normal mode")
+  _focus_editor(b)
+  b.js("window.fwlEditor.view.dispatch({selection: {anchor: 0}})")
+  b.key("d")
+  b.key("d")
+  c.that(_editor_doc(b) == "\n".join(lines[1:]),
+         "dd deletes the first line and writes nothing")
+  b.key("u")
+  c.that(_editor_doc(b) == text, "u undoes it")
+  # Insert mode types, Esc leaves it.
+  b.key("i")
+  b.wait("document.querySelector('#editor-mode').textContent === 'INSERT'",
+         "insert mode to be said")
+  b.key("#")
+  b.key("x")
+  c.that(_editor_doc(b) == "#x" + text, "in insert mode a letter is a letter")
+  b.key("Escape", code="Escape")
+  b.wait("document.querySelector('#editor-mode').textContent === 'NORMAL'",
+         "Esc to leave insert mode")
+  c.that(True, "Esc goes back to normal mode")
+  b.key("u")
+  c.that(_editor_doc(b) == text, "and the text is what it was")
+  b.shot(shots / "editor-vim-light-on-dark.png")
+  for problem in b.js(LAYOUT_AUDIT):
+    c.that(False, f"Editor with its own theme: {problem}")
+  c.no_errors(b, "the editor with Vim keys")
+
+  # Off again, and the editor is the plain one.
+  for key, value in PREF_DEFAULTS.items():
+    if key.startswith("editor_"):
+      _set_pref(b, url, key, value)
+  b.goto(url + "/policy/editor")
+  c.that(not b.js("window.fwlEditor.prefs.vim") and
+         b.js("document.querySelector('#editor-mode').hidden"),
+         "Vim keys off: no mode, no modal keys")
+
+def _candidate(b, c, url, port):
+  """A candidate with one new rule, and nothing pending."""
+  _post(b, "/policy/discard", {})
+  b.goto(url + "/")
+  if not b.js("document.querySelector('.c-pending').hidden"):
+    raise Interfered("a change is live and unconfirmed on the box")
+  return _add_rule(b, c, url, "lan", port, "e2e: held by a change rule")
+
+def rules_checks(b, c, args, url, shots):
+  """The box's change rules: set by an admin, binding the console and
+  the CLI, and refused by the server whatever a page sends."""
+  box = args.box
+  b.size(*DESKTOP)
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  b.goto(url + "/settings")
+  c.that(b.js("Array.from(document.querySelectorAll('#rules-list "
+              "li[data-changed=\"true\"]')).length") == 0 and
+         not b.js("Array.from(document.querySelectorAll('#rules-list "
+                  ".c-set-changed')).some(e => e.offsetWidth > 0)"),
+         "with no rules file every rule is at its default")
+  rc, shown = _box(box, "einheit-f", "show", "change-rules")
+  c.that(rc == 0 and "No rules file" in shown,
+         f"and the CLI says the same ({shown[-160:]!r})")
+
+  # ---- a rule set in the console is the CLI's rule too
+  _choose(b, "rule", "comment", "on")
+  _saved(b, "comment", "the comment rule to be saved")
+  rc, text = _box(box, "cat", "/etc/f/change-rules.yaml")
+  c.that(rc == 0 and "comment: on" in text,
+         "fd wrote the rule into /etc/f/change-rules.yaml")
+  c.that(b.js("document.querySelector('[data-setting=comment] "
+              ".c-set-changed').offsetWidth > 0"),
+         "a rule that is not at its default is marked as set, in a word")
+  rc, shown = _box(box, "einheit-f", "show", "change-rules")
+  c.that("comment" in shown and "Read from /etc/f/change-rules.yaml" in shown,
+         "einheit-f show change-rules reads it")
+  # ---- and one set at the CLI is the console's
+  rc, out = _box(box, "einheit-f", "set", "change-rule", "review", "on")
+  c.that(rc == 0 and "review is now on" in out,
+         f"an admin sets a rule at the CLI ({out[:80]!r})")
+  b.goto(url + "/settings")
+  c.that(b.js("document.querySelector('[data-rule=review]').dataset.chosen")
+         == "on" and b.js("document.querySelector('[data-setting=review]')"
+                          ".dataset.changed") == "true",
+         "the console shows the rule the CLI set, as not the default")
+  b.js("document.querySelector('#change-rules').scrollIntoView()")
+  b.shot(shots / "settings-rules-set.png")
+
+  # ---- the console is refused: no comment, and nobody read the diff
+  want = _candidate(b, c, url, 9461)
+  b.goto(url + "/policy/review")
+  c.has(b, "#apply-ack input[name=ack]",
+        "the review page asks that the diff was read")
+  c.has(b, "#apply-comment input[required]",
+        "and for what the change is for")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("!document.querySelector('#apply-form [data-error]').hidden",
+         "the apply to be refused")
+  said = b.js("document.querySelector('#apply-form [data-error]')"
+              ".textContent")
+  c.that("change rule `review: on`" in said and
+         "set change-rule review" in said and
+         "/etc/f/change-rules.yaml" in said,
+         f"the console's refusal names the rule and where it is set "
+         f"({said!r})")
+  c.that(b.js("location.pathname") == "/policy/review" and
+         b.js("document.querySelector('.c-pending').hidden"),
+         "and nothing was applied")
+  _forget(b, "/policy/apply")
+  b.shot(shots / "review-refused-by-rule.png")
+  # Ticked, and still no comment: the other rule.
+  b.js("document.querySelector('#apply-ack input').checked = true")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("document.querySelector('#apply-form [data-error]').textContent"
+         ".includes('comment: on')", "the comment rule to refuse")
+  said = b.js("document.querySelector('#apply-form [data-error]')"
+              ".textContent")
+  c.that("change rule `comment: on`" in said,
+         f"without a comment the comment rule refuses ({said[:70]!r})")
+  _forget(b, "/policy/apply")
+  # A request that only claims the tick, for a candidate edited since
+  # the review page was served: the server knows it was not read.
+  _post(b, "/policy/rules/edit", {"op": "add", "zone": "lan",
+                                  "action": "allow", "proto": "tcp",
+                                  "ports": "9462"})
+  got = _post(b, "/policy/apply", {"minutes": "5", "ack": "yes",
+                                   "comment": "claimed"})
+  c.that('"ok":false' in got[1] and "review: on" in got[1],
+         "a request that claims the tick for a diff nobody was shown is "
+         f"refused by the server ({got[1][:90]!r})")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_unconfirmed":false' in status,
+         "fd has no change waiting after three refusals")
+
+  # The system configuration is held to the same rules, by the server.
+  got = _post(b, "/network/apply", {"minutes": "5"})
+  c.that('"ok":false' in got[1] and "change rule `review: on`" in got[1],
+         f"a network apply is refused by the same rule ({got[1][:90]!r})")
+  rc, out = _box(box, "einheit-f", "apply", "system", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat and
+         "show diff system" in flat,
+         f"and so is `apply system confirmed` at the CLI ({flat[:90]!r})")
+
+  # ---- the same rule refuses the same thing at the CLI
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat and
+         "set change-rule review" in flat,
+         f"the CLI is refused by the same rule, in the same words "
+         f"({flat[:150]!r})")
+  rc, out = _box(box, "einheit-f", "set", "rule", "lan", "allow", "tcp",
+                 "9463")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `review: on`" in flat,
+         f"and so is a single `set rule` outside configure ({flat[:90]!r})")
+  rc, rules = _box(box, "cat", "/etc/f/rules.fw")
+  c.that("9463" not in rules and "9461" not in rules,
+         "the policy file holds none of the refused changes")
+
+  # ---- with both said, it is applied, and fd keeps the comment
+  b.goto(url + "/policy/review")
+  b.js("document.querySelector('#apply-ack input').checked = true;"
+       "document.querySelector('#apply-comment input').value = "
+       "'e2e: the proxy moves to 9461'")
+  b.js("document.querySelector('#apply-button').click()")
+  b.wait("location.pathname.startsWith('/policy/changes/')",
+         "the apply to land on the change's page", seconds=45)
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         "the change page")
+  c.text(b, "e2e: the proxy moves to 9461",
+         "the change's page shows what it is for")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_pending_comment":"e2e: the proxy moves to 9461"' in status,
+         "and fd holds the comment with the window")
+  rc, rules = _box(box, "cat", "/etc/f/rules.fw")
+  c.that(want in rules, "the rule is in the policy file")
+  got = _post(b, "/policy/revert", {})
+  c.that('"ok":true' in got[1], f"the change is reverted ({got[1][:80]!r})")
+  b.pump(1.0)
+
+  # ---- the window: its range, its default, and no way without one
+  for key, value in (("review", "off"), ("comment", "off")):
+    _box(box, "einheit-f", "set", "change-rule", key, value, check=True)
+  b.goto(url + "/settings")
+  _set_number(b, "rule", "confirm-max", 20)
+  _saved(b, "confirm-max", "the longest window to be saved")
+  _set_number(b, "rule", "confirm-default", 10)
+  _saved(b, "confirm-default", "the default window to be saved")
+  # A default outside the range is refused and the field goes back.
+  _set_number(b, "rule", "confirm-min", 15)
+  b.wait("document.querySelector('[data-setting=confirm-min] "
+         "[data-set-state]').dataset.state === 'bad'",
+         "a shortest window above the default to be refused")
+  said = _state_text(b, "confirm-min")
+  c.that("confirm-default (10)" in said and
+         b.js("document.querySelector('input[data-rule=confirm-min]')"
+              ".value") == "1",
+         f"a range that leaves the default outside is refused ({said!r})")
+  _forget(b, "/settings/rules")
+  _choose(b, "rule", "confirm-required", "on")
+  _saved(b, "confirm-required", "the window to be required")
+  _candidate(b, c, url, 9464)
+  b.goto(url + "/policy/review")
+  offered = b.js("Array.from(document.querySelectorAll('#apply-form select "
+                 "option')).map(o => [Number(o.value), o.selected])")
+  c.that(offered and max(m for m, _ in offered) == 20 and
+         [m for m, sel in offered if sel] == [10],
+         f"the review offers windows up to 20 with 10 chosen ({offered})")
+  got = _post(b, "/policy/apply", {"minutes": "45"})
+  c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
+         f"a longer window is refused by the server ({got[1][:90]!r})")
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "45")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `confirm-max: 20`" in flat,
+         f"and by the CLI ({flat[:90]!r})")
+  rc, out = _box(box, "einheit-f", "reload", "firewall")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `confirm-required: on`" in flat and
+         "commit confirmed" in flat,
+         "an apply with no window is refused at the CLI, which says what "
+         f"to use instead ({flat[:120]!r})")
+  # fd itself, asked by a client that is neither: the bare requests
+  # every client before the rules sent.
+  said = _fd_raw(box, 4, "")
+  c.that(said.get("rule") == "confirm-required" and
+         said.get("stage") == "rules",
+         f"fd itself refuses a reload with no window, whoever asks ({said})")
+  said = _fd_raw(box, 17, "45")
+  c.that(said.get("rule") == "confirm-max",
+         f"and a window longer than the rule allows ({said})")
+  rc, status = _box(box, "fctl", "status")
+  c.that('"policy_unconfirmed":false' in status,
+         "and nothing was loaded by either")
+  _post(b, "/policy/discard", {})
+
+  # ---- failing tests: only where the rule says, and with a reason
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+  b.goto(url + "/settings")
+  c.that(b.js("document.querySelector('[data-rule=tests]').dataset.chosen")
+         == "override", "with the file gone the tests rule is its default")
+  _choose(b, "rule", "tests", "must-pass")
+  _saved(b, "tests", "must-pass to be saved")
+  rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "5")
+  flat = " ".join(out.replace("│", " ").split())
+  c.that(rc != 0 and "change rule `tests: must-pass`" in flat and
+         "were not run" in flat,
+         "with tests: must-pass the CLI's reload, which runs none, is "
+         f"refused ({flat[:110]!r})")
+  _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
+
+def roles_checks(c, args, url, shots):
+  """Whoever is no admin reads the rules and sets their own preferences."""
+  accounts = []
+  if args.policy_user:
+    accounts.append((args.policy_user, pathlib.Path(
+        args.policy_password_file).read_text().strip(), "operator"))
+  if args.viewer_user:
+    accounts.append((args.viewer_user, pathlib.Path(
+        args.viewer_password_file).read_text().strip(), "viewer"))
+  for user, secret, role in accounts:
+    v = Browser(args.chromium)
+    try:
+      v.size(*DESKTOP)
+      _login_as(v, url, user, secret)
+      v.goto(url + "/settings")
+      c.that(v.js("document.querySelectorAll('#settings [data-rule]')"
+                  ".length") == 0 and
+             v.js("document.querySelectorAll('#settings [data-rule-value]')"
+                  ".length") >= 6,
+             f"{role}: the change rules are shown, with no control")
+      c.text(v, "an admin sets these", f"{role}: and whose they are is said")
+      got = _post(v, "/settings/rules", {"key": "review", "value": "on"})
+      c.that(got[0] == 403 and "admin" in got[1],
+             f"{role}: a request to set one is refused ({got})")
+      # Their own preferences are theirs.
+      c.that(v.js("document.documentElement.dataset.theme") == "dark",
+             f"{role}: the admin's theme is not this user's")
+      _choose(v, "pref", "theme", "light")
+      _saved(v, "theme", f"{role}: the theme to be saved")
+      v.goto(url + "/")
+      c.that(v.js("document.documentElement.dataset.theme") == "light",
+             f"{role}: a {role} sets their own theme")
+      if role == "viewer":
+        # A theme this browser chose before the console kept any: it
+        # is carried over to the account once, and the browser's own
+        # copy is dropped.
+        _set_pref(v, url, "theme", "dark")
+        _box(args.box, "rm", "-f", f"/var/lib/f/ui/prefs/{user}.json")
+        v.js("localStorage.setItem('einheit:theme', 'light')")
+        v.goto(url + "/")
+        v.wait("document.documentElement.dataset.theme === 'light'",
+               "the browser's old theme to be taken over")
+        v.pump(0.5)
+        rc, kept = _box(args.box, "cat",
+                        f"/var/lib/f/ui/prefs/{user}.json")
+        c.that(rc == 0 and '"theme": "light"' in kept and
+               v.js("localStorage.getItem('einheit:theme')") is None,
+               f"{role}: a theme from before is now the account's "
+               f"({kept[:60]!r})")
+        v.goto(url + "/settings")
+        v.shot(shots / "settings-viewer.png")
+        starts = v.js("Array.from(document.querySelector('select[data-pref="
+                      "start]').options).map(o => o.textContent)")
+        c.that(len(starts) >= 5, f"{role}: and a start page ({starts[:4]})")
+      _set_pref(v, url, "theme", "dark")
+      c.no_errors(v, f"Settings as {role}")
+    finally:
+      v.close()
+  rc, _ = _box(args.box, "test", "-e", "/etc/f/change-rules.yaml")
+  c.that(rc != 0, "and no rule was set by any of it")
+
+def run_settings(c, args, url, password):
+  """Settings, as the admin account, in a browser of its own."""
+  if not args.box:
+    c.that(False, "--only settings needs --box, the container the console "
+                  "runs in: the CLI's half of the checks runs there")
+    return
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    role = b.js("document.querySelector('#c-user-menu .c-muted')"
+                ".textContent")
+    if role != "admin":
+      c.that(False, f"--user is an admin, for the change rules ({role})")
+      return
+    _reset_settings(b, url, args.box)
+    try:
+      steps = [
+          ("settings: the page",
+           lambda: settings_page_checks(b, c, url, args.shots)),
+          ("settings: theme and rows",
+           lambda: theme_checks(b, c, args, url, password)),
+          ("settings: times and the start page",
+           lambda: time_and_start_checks(b, c, args, url, password)),
+          ("settings: the editor, with Vim keys",
+           lambda: editor_pref_checks(b, c, url, args.shots)),
+          ("settings: change rules, in the console and at the CLI",
+           lambda: rules_checks(b, c, args, url, args.shots)),
+      ]
+      for name, step in steps:
+        print(name)
+        step()
+        c.no_errors(b, name)
+      print("settings: an operator and a viewer")
+      roles_checks(c, args, url, args.shots)
+    except Interfered as e:
+      c.that(False, f"STOPPED, not a fault of the dashboard: {e}")
+    finally:
+      _reset_settings(b, url, args.box)
+  finally:
+    b.close()
+
 # What a box's feature switches leave of the console: the navigation
 # entries that are there and those that are not, pages that do not
 # exist, POSTs that are refused, and ids no page may contain.
@@ -3337,12 +4157,28 @@ def features_checks(b, c, url, box, shots):
     c.that("einheit-f set address" not in cli and
            "einheit-f set mtu" not in cli,
            f"{box}: and no CLI line for what is off")
-  b.goto(url + "/system")
+  b.goto(url + "/settings")
   c.that(want["profile"] in b.js(
       "document.querySelector('#features-profile').textContent"),
-         f"{box}: System says the profile")
+         f"{box}: Settings says the profile")
+  # No setting of something this box does not do: not on the page, and
+  # not set by a request either.
+  policy = "/policy/review" not in want["gone"]
+  shown = b.js("Array.from(document.querySelectorAll('#settings "
+               "[data-setting]')).map(e => e.dataset.setting)")
+  for key in ("tests", "editor_vim", "editor_theme"):
+    c.that((key in shown) == policy,
+           f"{box}: the setting {key} is "
+           f"{'there' if policy else 'not there'} ({shown})")
+  c.that("theme" in shown and "confirm-required" in shown,
+         f"{box}: what the box still does is still set here ({shown})")
+  if not policy:
+    got = _post(b, "/settings/rules", {"key": "tests", "value": "off"})
+    c.that(got[0] == 404,
+           f"{box}: the tests rule is not set from a console that edits "
+           f"no policy ({got})")
   for problem in b.js(LAYOUT_AUDIT):
-    c.that(False, f"{box}, System: {problem}")
+    c.that(False, f"{box}, Settings: {problem}")
   c.no_errors(b, f"features: {box}")
 
 def _policy_account(args, password):
@@ -3416,7 +4252,12 @@ def main():
                        "bulk move of ports through the pipeline")
   ap.add_argument("--only", default="",
                   help="run only these, comma separated, as the policy "
-                       "account: fill, network, scale, features")
+                       "account: fill, network, scale, features; and "
+                       "settings, as --user, who is an admin")
+  ap.add_argument("--box", default="",
+                  help="the container the console under --url runs in "
+                       "(devbox.py's): the settings checks run einheit-f "
+                       "there, and change the box's change rules")
   ap.add_argument("--features-box", default="",
                   choices=[""] + sorted(FEATURE_BOXES),
                   help="for --only features: which features.yaml the box "
@@ -3459,6 +4300,8 @@ def main():
         features_checks(b, c, url, args.features_box, args.shots)
       finally:
         b.close()
+    if "settings" in only:
+      run_settings(c, args, url, password)
     if "scale" in only:
       run_scale(c, args, password)
     c.that(not NATIVE_DIALOGS,
@@ -3506,6 +4349,8 @@ def main():
       c.no_errors(b, title)
     if args.policy:
       run_policy(c, args, url, password)
+    if args.policy and args.box:
+      run_settings(c, args, url, password)
     print("layout at every window size")
     layout_checks(b, c, url, args.shots)
     print("themes and screenshots")
