@@ -242,7 +242,9 @@ def deploy_f(container, build, state):
   stage.mkdir(parents=True)
   # f-sysconf too: the units' ExecCondition is `f-sysconf gate`, and an
   # image's older copy has no such command.
-  for name in ("fd", "einheit-f", "fctl", "f-confd", "f-sysconf"):
+  # f-ssh-sync: f-confd runs it for the SSH accounts (no systemd here).
+  for name in ("fd", "einheit-f", "fctl", "f-confd", "f-sysconf",
+               "f-ssh-sync"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
   sh(container, "rm -rf /opt/stage-f")
@@ -255,7 +257,8 @@ if [ -n "$pid" ]; then
   for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
 fi
 install -m 755 /opt/stage-f/fd /opt/stage-f/einheit-f /opt/stage-f/fctl \
-  /opt/stage-f/f-confd /opt/stage-f/f-sysconf /usr/bin/
+  /opt/stage-f/f-confd /opt/stage-f/f-sysconf /opt/stage-f/f-ssh-sync \
+  /usr/bin/
 rm -rf /usr/lib/f/python/fwl
 cp -r /opt/stage-f/fwl /usr/lib/f/python/fwl
 find /usr/lib/f/python/fwl -name __pycache__ -prune -exec rm -rf {{}} +
@@ -315,7 +318,8 @@ rm -f /etc/systemd/network/10-f-*
 PATH=/opt/devbox/bin:$PATH setsid nohup /usr/bin/f-confd \
   --config /etc/f/system.yaml --state-dir /var/lib/f/confd \
   --control ipc:///run/f/confd.sock --events ipc:///run/f/confd.pub \
-  --fd-socket ipc:///run/f/control.sock > /var/log/f/confd.log 2>&1 &
+  --fd-socket ipc:///run/f/control.sock --ssh-sync /usr/bin/f-ssh-sync \
+  > /var/log/f/confd.log 2>&1 &
 echo $! > /run/confd.pid
 for i in $(seq 1 40); do
   [ -S /run/f/confd.sock ] && exit 0

@@ -102,6 +102,7 @@
 #include "adapters/fw/services_page.h"
 #include "adapters/fw/policy_tables.h"
 #include "adapters/fw/policy_zones.h"
+#include "adapters/fw/ssh_page.h"
 #include "adapters/fw/system_change.h"
 #include "adapters/fw/updates_page.h"
 #include "adapters/fw/views.h"
@@ -110,6 +111,9 @@
 #include "f/terminal.h"
 #include "f/lease/view.h"
 #include "f/protocol.h"
+#include "f/ssh/pubkey.h"
+#include "f/sysconfig/service_units.h"
+#include "f/sysconfig/ssh.h"
 #include "f/sysconfig/backup.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/model.h"
@@ -1457,7 +1461,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/settings", SettingsData(req), "Settings",
                   "system", "system", {"box", "settings"},
-                  {"/brand/settings.js"});
+                  {"/brand/settings.js", "/brand/ssh.js"});
     });
     // The console's own certificate, replaced by an admin's: the PEM
     // texts go to f-confd, which checks that they belong together and
@@ -1511,6 +1515,105 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   {{"ok", true},
                    {"fingerprint", kv.value("fingerprint", std::string())},
                    {"restarting", static_cast<bool>(cfg_.restart)}});
+            });
+    // sshd's settings, an admin's: an edit of the system candidate,
+    // applied from Network, Change with the confirm window like any
+    // other (adapters/fw/ssh_page.h). The port must be one the policy
+    // admits somewhere; this page never opens one.
+    CROW_ROUTE(app, "/settings/ssh")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("SSH's settings are an admin's to change",
+                              403);
+              }
+              const auto op = SshEditOf(BodyJson(req),
+                                        system_.Text(who.user),
+                                        changes_.Live());
+              if (!op) return Failed(op.error());
+              const auto edit = system_.Edit(who, *op);
+              if (!edit) return Failed(edit.error());
+              return Done("/network/review");
+            });
+    // One SSH key added or taken away: `{op: add|delete, who, keys |
+    // fingerprint}`. f-confd keeps them and says what it did in its
+    // log; an operator's are their own, an admin's anybody's.
+    CROW_ROUTE(app, "/settings/ssh/keys")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin" && who.role != "operator") {
+                return Failed("a viewer has no SSH access", 403);
+              }
+              // Twenty keys of 16 KiB and the JSON around them.
+              if (req.body.size() > 400 * 1024) {
+                return Failed("that is more than twenty keys", 413);
+              }
+              const auto body = BodyJson(req);
+              const auto op = Field(body, "op");
+              auto target = Field(body, "who");
+              if (target.empty()) target = who.user;
+              if (who.role != "admin" && target != who.user) {
+                return Failed("an operator changes their own SSH keys", 403);
+              }
+              ConfdAnswer got;
+              std::string said;
+              if (op == "add") {
+                const auto text = Field(body, "keys");
+                if (::f::ssh::LooksPrivate(text)) {
+                  return Failed(
+                      "This is a private key: paste the public key "
+                      "instead, the line in the .pub file. A private key "
+                      "is never kept");
+                }
+                got = confd_.Ask(who, "ssh_key_add", {target, text}, "");
+              } else if (op == "delete") {
+                got = confd_.Ask(who, "ssh_key_delete",
+                                 {target, Field(body, "fingerprint")}, "");
+              } else {
+                return Failed("add a key, or remove one?");
+              }
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the SSH keys, is not "
+                              "answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              const auto j = json::parse(got.data, nullptr, false);
+              if (j.is_object() && op == "add") {
+                for (const auto& k : j.value("added", json::array())) {
+                  said += (said.empty() ? "" : ", ") +
+                          k.value("fingerprint", std::string());
+                }
+                changes_.Record(who, "ssh key",
+                                std::format("{} added for {}",
+                                            said.empty() ? "nothing" : said,
+                                            target));
+              } else if (j.is_object()) {
+                changes_.Record(
+                    who, "ssh key",
+                    std::format("{} removed from {}",
+                                j.value("removed", json::object())
+                                    .value("fingerprint", std::string()),
+                                target));
+              }
+              // A query that changes, so that the page is read again
+              // and not only scrolled to the anchor it is already at.
+              const auto again = std::to_string(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
+              json reply = {
+                  {"ok", true},
+                  {"next", "/settings?ssh=" + again +
+                               (target == who.user ? "#ssh-keys" : "#ssh")}};
+              if (j.is_object() && j.contains("sync_error")) {
+                reply["warning"] = j["sync_error"];
+              }
+              return JsonReply(reply);
             });
     // One preference of whoever is signed in: `{key: value}`. Every
     // role may; it is their own.
@@ -2700,6 +2803,41 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return out;
   }
 
+  /// Settings: My account, SSH keys and Settings, SSH
+  /// (adapters/fw/ssh_page.h). The keys are f-confd's to hand out.
+  auto SshData(const Who& who) -> json {
+    SshViewInput in;
+    in.user = who.user;
+    in.role = who.role;
+    in.feature = CurrentFeatures().Enabled(::f::sysconfig::Feature::kSsh);
+    if (!in.feature || (who.role != "admin" && who.role != "operator")) {
+      return SshView(in);
+    }
+    in.running = system_.LiveText();
+    in.candidate = system_.Text(who.user);
+    in.policy = changes_.Live();
+    const auto got = confd_.Ask(who, "ssh_keys", {}, "");
+    if (got.reached && got.ok) {
+      in.keys = json::parse(got.data, nullptr, false);
+      if (!in.keys.is_object()) in.keys = nullptr;
+    } else {
+      in.keys_error = got.reached ? got.error
+                                  : std::string("f-confd, which keeps the "
+                                                "SSH keys, is not answering");
+    }
+    in.host_keys = json::array();
+    for (const auto& h : ::f::ssh::ReadHostKeys(cfg_.ssh_dir)) {
+      in.host_keys.push_back({{"family", h.family},
+                              {"type", h.type},
+                              {"bits", h.bits},
+                              {"fingerprint", h.fingerprint}});
+    }
+    const auto obs = ::f::sysconfig::ReadOnlySystemdOps(cfg_.systemctl)
+                         .observe(::f::sysconfig::kSshUnit);
+    in.service = obs.unreachable ? std::string("unknown") : obs.active_state;
+    return SshView(in);
+  }
+
   auto SettingsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     auto data = console_.System(who.user, who.role);
@@ -2717,6 +2855,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["user"] = who.user;
     data["role"] = who.role;
     data["cert"] = CertificateData(who);
+    data["ssh"] = SshData(who);
     return data;
   }
 

@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-139 commands, and 26 of the shell's own.
+142 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -41,6 +41,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 ```
 
 ## Commands
+
+### add
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `add ssh key <user> <key>...` | operator | ssh | immediate, not through the pipeline | Let a console account in over SSH with a public key: the line of its .pub file, or `-` to read lines from stdin. |
 
 ### apply
 
@@ -166,6 +172,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no reservation <mac>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
 | `no route <prefix>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
 | `no rule <zone> <position>` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove a statement from a zone's block by the position `show policy` gives it |
+| `no ssh [<setting>]` | admin | ssh | system: staged in `configure`; outside it, applied with a confirm window | `no ssh password` puts passwords back to their default (off once anybody has a key); `no ssh` alone gives sshd back to the system: f's drop-in and accounts go. |
+| `no ssh key <user> <fingerprint>` | operator | ssh | immediate, not through the pipeline | Take a key away, by its fingerprint (`show ssh keys`). |
 | `no table <name>` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | console-users | immediate, not through the pipeline | Remove a web UI account. |
@@ -237,6 +245,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set reservation <mac> <address> [<hostname>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
 | `set route <prefix> <spec>...` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | A static route: which next hop reaches a prefix. |
 | `set rule <zone> <action> [<match>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Add a rule to a zone's block, or replace one. |
+| `set ssh <setting> <value>` | admin | ssh | system: staged in `configure`; outside it, applied with a confirm window | One of sshd's settings, applied with a confirm window: `enabled on\|off`, `port <n>` (the policy must admit it), `password on\|off`, `root-login keys\|off`. |
 | `set table <name> [<attributes>...]` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a table in the policy, or change the one that is declared: `kind` (cidr4, ipv4, ...), `max` entries, and either `ttl <seconds>` (rules write it with `remember`) or `source <path>` (it is read from a file; `writable on` lets `table add`, `ban` and the console change it). |
 | `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui certificate <certificate> <key>` | admin | console-users + console-lan | immediate, not through the pipeline | Replace the web console's self-signed certificate with your own: a PEM certificate (with its chain) and its PEM key, without a passphrase. |
@@ -275,6 +284,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |
 | `show services` | any | dhcp / dns / ntp | reads | DHCP/DNS health, and what they are bound to |
 | `show setup-code` | admin | console-users | reads | The one-time code that creates the web console's first account from its setup page, and the SHA-256 fingerprint of the certificate the console serves, to compare with what the browser shows. |
+| `show ssh` | any | ssh | reads | SSH on this box: whether f runs sshd, its port, passwords and root's login, which zones the policy admits it on, the host keys' fingerprints to compare on a first connection, and who has SSH. |
+| `show ssh keys [<user>]` | operator | ssh | reads | The SSH keys this box admits: yours, or (an admin) everybody's and root's break-glass list, each with its fingerprint, comment, and when and by whom it was added. |
 | `show status` | any | - | reads | Daemon status, uptime, attach state |
 | `show storage` | any | - | reads | Disk, compiled bundles, and whether log events are being dropped |
 | `show system` | any | any system | reads | Interfaces, zones and where services will answer |

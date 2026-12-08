@@ -13,6 +13,7 @@
 #include <CLI/CLI.hpp>
 
 #include "adapters/fw/adapter.h"
+#include "adapters/fw/login_shell.h"
 #include "adapters/fw/transport.h"
 #include "einheit/cli/auth.h"
 #include "einheit/cli/command_tree.h"
@@ -58,6 +59,23 @@ auto BuildTree(einheit::cli::CommandTree& tree,
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
+  // As a login shell (the SSH accounts of console users,
+  // adapters/fw/login_shell.h), sshd hands this `-einheit-f` or
+  // `einheit-f -c "<command>"`; from here on it is a command line like
+  // any other.
+  const auto login = einheit::adapters::fw::ReadLoginShellArgs(
+      std::vector<std::string>(argv, argv + argc));
+  if (!login.error.empty()) {
+    std::cerr << "einheit-f: " << login.error << "\n";
+    return 2;
+  }
+  std::vector<std::string> login_args = login.args;
+  std::vector<char*> login_argv;
+  for (auto& a : login_args) login_argv.push_back(a.data());
+  login_argv.push_back(nullptr);
+  argc = static_cast<int>(login_args.size());
+  argv = login_argv.data();
+
   CLI::App app{"einheit-f — f firewall appliance CLI"};
   app.option_defaults()->ignore_case();
   app.allow_extras();
@@ -286,6 +304,12 @@ auto main(int argc, char** argv) -> int {
   } else {
     std::cerr << "warning: could not establish who you are; "
                  "running with the lowest role\n";
+  }
+  // A login session of anybody but an admin has no pager and no escape
+  // to a shell: a pager runs commands, and the role gate is this
+  // process's own.
+  if (login.login && s.caller.role != cli::RoleGate::AdminOnly) {
+    s.locked = true;
   }
 
   s.tree = std::move(tree);

@@ -144,7 +144,7 @@ The candidate's source in CodeMirror 6 (MIT; the bundle is built by einheit-ui's
 
 ## Settings
 
-*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has three parts, and two pages under it: [Backup](#backup) and [Updates](#updates).
+*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has these parts, and two pages under it: [Backup](#backup) and [Updates](#updates).
 
 Every control saves when it is changed; there is no Save button. The word "saved", or why not, appears beside it. What a setting does is behind the *i* next to its name.
 
@@ -183,6 +183,18 @@ What a change must have gone through before the box applies it: [reference/chang
 On the review pages the rules show as what they ask for: the windows offered are the ones inside the allowed range with the box's default selected, *Comment* is marked required when `comment` is on, *I have read the diff* is a box to tick when `review` is on, and with `tests: override-reason` a failing candidate can be applied by ticking *Override failing tests* and giving the *Reason*. A refusal names the rule and where it is set.
 
 A rule about something this box does not do is not shown and cannot be set from the console: with `policy-edit` off there is no `tests` rule and no editor preferences, and with nothing changeable from the box there is no *Change rules* section at all.
+
+### My account
+
+What is yours beyond your preferences: for now, your **SSH keys** (admins and operators; a viewer has no SSH and sees no such part). Paste the line of a `.pub` file, or choose or drop the file, and *Add*. The field judges a key where it is pasted, with the same words the box uses: ed25519, ECDSA (P-256, P-384, P-521), RSA of 3072 bits or more and the two security key types are taken; options before the key (`command=`, `from=`), certificates, DSA and short RSA keys are refused, and a private key is named as one and never sent (a private key file that is chosen is not even read into the page). Each key is listed with its fingerprint, comment, type and size, and when and by whom it was added; the bin takes it away at once.
+
+With a key you sign in as `ssh <you>@<box>`, into `einheit-f` with your console role, once the box runs SSH (Settings › SSH). The word beside *SSH keys* says where you stand: *active*, *kept* (the box does not run SSH yet), *no key*. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has what that account is.
+
+### SSH
+
+The box's SSH server, for admins to change and operators to read. **Server**: whether f runs sshd and whether it is up, the port, passwords (by default off once anybody has a key) and root's login (a break-glass key only, or not at all). A change is staged in your network candidate and applied from Network › Change with a confirm window, as `einheit-f set ssh` does; *Run SSH with f* is the first one, *To the system* gives sshd back. **Reached from**: each zone of the policy and whether it admits the port. The page never opens a port: *Admit* puts `allow if pkt.proto == tcp and pkt.dst_port == <port>` in your policy candidate, which goes through Policy › Changes like any rule, and a port no zone admits is refused. **Host keys**: the fingerprint of each of the box's host keys, to compare with what `ssh` shows on a first connection; the box's local console prints them too.
+
+An admin also sees **everybody's keys**, with each account's state, and may take any away, and **root, break-glass**: keys that sign in as root, into a shell, meant to be kept offline. root also reads its own `.ssh/authorized_keys` (what provisioning wrote); the page counts those and leaves them alone.
 
 ### This box
 

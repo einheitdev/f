@@ -93,7 +93,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "hostname_set", "hostname_clear", "timezone_set",
       "timezone_clear", "ntp_set", "ntp_delete", "route_set",
       "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
-      "log_remote_delete", "set_reservation", "no_reservation"};
+      "log_remote_delete", "set_reservation", "no_reservation",
+      "ssh_set", "ssh_delete"};
   static const std::set<std::string> kOpens = {
       "commit_confirmed", "apply_system_confirmed", "apply_system_auto",
       "update_apply"};
@@ -117,7 +118,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
       "save_config",
       "clear_configure_lock", "update_check", "update_download",
-      "update_channel"};
+      "update_channel", "ssh_key_add", "ssh_key_delete"};
   if (w == "zone_set" || w == "zone_delete") {
     return "system (the zone, its stance) or policy (`interfaces`, "
            "`drop-events`, `stats`, `policy`): each its own candidate "

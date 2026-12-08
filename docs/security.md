@@ -88,6 +88,7 @@ On an appliance (the `.deb`, or an image built from the same set) the console is
 | `/etc/f/system.yaml` and what is generated from it | `f-confd` | `stage_system` takes the text; the commit names its digest |
 | `/etc/f/ui-users`, the first account only | `f-confd` | `ui_setup`, with the box's one-time setup code |
 | `/etc/f/tls/console.crt`, `console.key` | `f-confd` | `ui_tls_install` |
+| `/etc/f/ssh/keys.json` (SSH keys) | `f-confd` | `ssh_key_add`, `ssh_key_delete` with the key's text or its fingerprint |
 
 Through 0.18 the console wrote `rules.fw`, the tests and `system.yaml` itself, and took `einheit-f`'s configure lock in `/var/lib/f/policy`. The packaged unit never let it: it had no state directory and no write access to `/etc/f`, so on every installed box every page that changes something was read-only, while every test ran the console as root and passed. The tests now run it as the unit does ([dashboard.md § Testing it](dashboard.md#testing-it)).
 
@@ -234,6 +235,37 @@ An appliance updates f when an admin asks ([install.md § Updating](install.md#u
 - **Which file decides.** `/etc/f/update.yaml` names the repository, the channel, the key and the window, and is root's. Whoever can write it can point the box at another repository and key, as whoever can write `/etc/apt` always could.
 - **Held, not automatic.** f's packages are held and blacklisted for unattended-upgrades, so nothing installs f behind the admin's back, and an update cannot start while a policy or network change waits to be confirmed.
 - **Not yet:** the repository's metadata has no `Valid-Until`, so a stale but correctly signed index (a mirror replaying an old one) is accepted and reads as "nothing newer". Debian's own packages come from Debian's archive and its keys, and the console only reports whether they are installed automatically.
+
+## SSH on an appliance
+
+With the `ssh` feature on (the `appliance` profile) f can run the box's SSH server. It does not until `system.yaml` says `ssh:` (`einheit-f set ssh enabled on`, or *Run SSH with f* under Settings › SSH): until then sshd is the image's or the distribution's, and f writes nothing for it. In the `host` and `kubernetes` profiles the feature is off, because sshd and the accounts of a host belong to the host's own administrator.
+
+**Who may sign in, and as what.** sshd admits the groups `root`, `f-admin` and `f-operator` and nobody else (`AllowGroups`), so an account f did not make for SSH, the image's `operator` included, is refused. SSH access follows the console account:
+
+| console role | over SSH |
+|---|---|
+| admin | an OS account of the same name in `f-admin` (and `f-control`), shell `einheit-f` with the admin role; the CLI's own `shell` command, which is admin-only and audited, gives a shell as that user; local port forwarding (to reach a console kept on loopback) |
+| operator | an OS account in `f-operator` (and `f-control`), shell `einheit-f` with the operator role, `--locked` (no pager, no shell escape); nothing forwarded (`DisableForwarding` for the group, and `restrict,pty` on each of its keys) |
+| viewer | none |
+| root | with a key from root's break-glass list (`/etc/f/ssh/authorized_keys/root`, an admin's to change) or root's own `.ssh/authorized_keys`, never with a password (`PermitRootLogin prohibit-password`, or `no`) |
+
+An account exists only while its console user is an admin or an operator **and has a key**. It has no password (`*`), its home is `/home/<name>`, and its GECOS says `f console account`. Removing the user's last key, making them a viewer, or removing the console account removes the OS account and ends its sessions; demoting an admin to operator changes the group and ends its sessions, so no session keeps a role its user no longer has. `f-ssh-sync.path` sees `einheit-f set ui user` and `no ui user` change `/etc/f/ui-users` and brings the accounts up to date within a second. f touches only accounts it made (`/var/lib/f/ssh/accounts.json`): a console user whose name is already an account of the system (`root`, a daemon's, the image's `operator`) gets no SSH, and the console and `show ssh` say why.
+
+The role of an SSH session is the CLI's own judgement from those groups, as for any local user (einheit-cli `auth.cc`): `fd` and `f-confd` still check no role, and `f-control` reaches both sockets. That is why an operator's session is `einheit-f` and nothing else.
+
+**Where keys live.** One store, `/etc/f/ssh/keys.json` (`0600 root`), written only by `f-confd`: the console runs as `www-data` and an admin over SSH is not root, so both hand a key to `f-confd`, which checks it with the same function the console's field runs (einheit-ui's `ssh-pubkey`), refuses a private key as one and keeps neither it nor its text in the log, and records who added each key and when. One key is one person's: a key already on another account is refused, so the log can say who signed in. From the store, `f-ssh-sync` (run as `f-ssh-sync.service`, root, because it writes `/etc/passwd`, `/etc/shadow` and `/home`, which `f-confd`'s sandbox does not allow) writes one file per account in `/etc/f/ssh/authorized_keys/` (`0644 root`, the directory `0755 root`), each key under a comment line with its fingerprint, size, type, when it was added and by whom. sshd reads an account's keys from there and from nowhere else (`Match Group`), so nothing in a home directory adds one.
+
+**What f writes for sshd** is one drop-in, `/etc/ssh/sshd_config.d/10-f.conf` (`0644 root`), generated by `f-confd` in an `apply system` from `ssh:` ([system-yaml.md § ssh](reference/system-yaml.md#ssh)): the port, `PubkeyAuthentication yes`, `PasswordAuthentication` and `KbdInteractiveAuthentication` (off once any account has a key, unless the document says otherwise), `PermitRootLogin`, `AllowGroups`, `AuthorizedKeysFile`, and no X11, agent, tunnel or socket forwarding for anybody. Debian's `sshd_config` includes the directory first and sshd keeps the first value it reads, so the drop-in wins over the file and over later drop-ins. It is checked with `sshd -t` where it lies and taken back if sshd refuses it; then the accounts are brought up to date, and `ssh.service` is reloaded (sessions stay), started, or stopped and disabled.
+
+**How lockout is prevented.**
+
+- **The confirm window.** A change of `ssh:` is an `apply system` and has its window: a port, a password setting or SSH turned off that cuts the session that made it goes back by itself unless confirmed, and the revert puts the previous drop-in back and reloads sshd.
+- **Nobody locked out by a change somebody asked for.** `f-confd` refuses to apply `ssh:` when no admin or operator would have a key, root's lists are empty (or root may not sign in) and passwords would let nobody in, and refuses `password: off` while no account has a key, saying what to do. The way back from a change (a revert, a rollback to what ran before) is never refused for it.
+- **The last key.** Removing a key is refused when it is the last way anybody could sign in over SSH.
+- **The port.** The CLI and the console refuse a port no zone of the policy admits, and never open one: the policy does, through its own candidate and window.
+- **The console stays.** SSH off, or left to the system, is never refused: the console on the LAN is the way in then, and the box's local console with root's password is the last one.
+
+What it does not do: f does not take sshd over on a box that did not ask, does not touch the image's `operator` account (it is refused by `AllowGroups` once f runs sshd), and does not manage root's own `.ssh/authorized_keys`, which provisioning writes.
 
 ## Supply chain
 

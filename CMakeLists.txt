@@ -210,6 +210,9 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
+  src/sysconfig/ssh.cc
+  # Atomic writes with modes, used by the sshd drop-in and libf-ssh.
+  src/ssh/files.cc
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
@@ -487,6 +490,26 @@ add_subdirectory(
 )
 
 # ============================================================================
+# SSH: public keys, the key store and the OS accounts of console users
+# (f/ssh/). The keys are judged by einheit-ui's typed field
+# `ssh-pubkey`, the function the browser runs, so it links einheit_ui
+# for that one object; the accounts read the console's users file.
+# ============================================================================
+add_library(libf-ssh STATIC
+  src/ssh/pubkey.cc
+  src/ssh/keystore.cc
+  src/ssh/accounts.cc
+)
+target_include_directories(libf-ssh PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(libf-ssh PUBLIC
+  libf-sysconfig
+  libf-sha256
+  einheit_ui
+  einheit_ui_auth
+  nlohmann_json::nlohmann_json
+)
+
+# ============================================================================
 # System config plane (confd backend)
 #
 # The system configuration as a confd ConfigBackend, so `apply system`
@@ -505,6 +528,9 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  # SSH keys handed to the one writer of the key store
+  # (f/confd/ssh_verbs.h).
+  src/confd/ssh_verbs.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -520,6 +546,7 @@ target_include_directories(libf-confd PUBLIC
 target_link_libraries(libf-confd PUBLIC
   libf-control-socket
   libf-sysconfig
+  libf-ssh
   libf-counters
   einheit_cli
   einheit_ui_auth
@@ -533,6 +560,13 @@ target_link_libraries(libf-confd PUBLIC
 add_executable(f-confd cmd/f_confd.cc)
 target_link_libraries(f-confd PRIVATE
   libf-confd CLI11::CLI11 spdlog::spdlog)
+
+# ============================================================================
+# f-ssh-sync: the OS accounts of console users with SSH keys, run as
+# f-ssh-sync.service (cmd/f_ssh_sync.cc says why it is not f-confd)
+# ============================================================================
+add_executable(f-ssh-sync cmd/f_ssh_sync.cc)
+target_link_libraries(f-ssh-sync PRIVATE libf-ssh CLI11::CLI11)
 
 # ============================================================================
 # fd — BPF engine daemon
@@ -661,6 +695,7 @@ set(F_LOG /var/log/f)
 set(F_UNIT_DIR lib/systemd/system)
 
 install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui f-cni
+  f-ssh-sync
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT f
 )
@@ -779,6 +814,8 @@ install(FILES
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-update.service
+  deploy/systemd/f-ssh-sync.service
+  deploy/systemd/f-ssh-sync.path
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

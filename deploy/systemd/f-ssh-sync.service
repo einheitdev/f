@@ -1,0 +1,44 @@
+[Unit]
+Description=f — OS accounts and key files of console users with SSH keys
+Documentation=https://github.com/einheitdev/f
+
+# Started and waited for by f-confd when a key changes or an apply
+# touches `ssh:`, and by f-ssh-sync.path when the console's users
+# change. A process of its own because it writes /etc/passwd, /etc/shadow
+# and /home, which f-confd, sandboxed to /etc/f, may not
+# (cmd/f_ssh_sync.cc).
+After=f-confd.service
+# Every key change and every write of the users file starts it, and a
+# burst of them (a script adding accounts) must not leave it refused:
+# it is idempotent and takes a moment.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/f-ssh-sync
+
+# What it may touch: the account database and homes (useradd, usermod,
+# userdel), /etc/f/ssh (the key files), /var/lib/f/ssh (its report and
+# the accounts it made). It ends the sessions of an account that lost
+# its role, which is what CAP_KILL is for.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE
+NoNewPrivileges=true
+# /etc stays writable (passwd, shadow, group and their locks);
+# /usr and /boot are read-only.
+ProtectSystem=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+StateDirectory=f/ssh
+StateDirectoryMode=0755
+TimeoutStartSec=60s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-ssh-sync

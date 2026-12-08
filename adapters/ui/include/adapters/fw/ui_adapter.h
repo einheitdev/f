@@ -55,6 +55,10 @@ struct FwUiConfig {
   /// (docs/reference/change-rules.md). Read for every review and
   /// apply; an admin sets one under Settings, and fd writes the file.
   std::string change_rules_path = "/etc/f/change-rules.yaml";
+  /// Where sshd's host keys are (Settings, SSH), and the systemctl
+  /// ssh.service's state is read with.
+  std::string ssh_dir = "/etc/ssh";
+  std::string systemctl = "systemctl";
   /// End this process so that its supervisor starts it again: called
   /// a moment after the console's certificate was replaced, because a
   /// server reads its certificate once. Unset: nothing restarts, and

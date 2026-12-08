@@ -54,6 +54,15 @@ foreach(test_source ${test_sources})
       libf-probe
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_ssh")
+    target_link_libraries(${test_name} PRIVATE
+      libf-ssh
+      GTest::gtest_main
+    )
+    # The typed field's vectors, which the keys are held to.
+    target_compile_definitions(${test_name} PRIVATE
+      F_UI_WIDGET_VECTORS="${F_UI_SOURCE_DIR}/tests/widget_vectors.json"
+    )
   elseif(test_name MATCHES "^test_confd")
     target_link_libraries(${test_name} PRIVATE
       libf-confd
@@ -137,6 +146,14 @@ if(TARGET test_ui_pages)
 endif()
 
 # Settings, Updates: its view and its two templates, rendered.
+if(TARGET test_ui_ssh)
+  target_link_libraries(test_ui_ssh PRIVATE ui_render)
+  target_compile_definitions(test_ui_ssh PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 if(TARGET test_ui_updates)
   target_link_libraries(test_ui_updates PRIVATE ui_render)
   target_compile_definitions(test_ui_updates PRIVATE

@@ -8250,6 +8250,238 @@ def run_widgets(c, args, url, password):
     finally:
       b.close()
 
+# ---- SSH: My account, SSH keys and Settings, SSH ---------------------------
+
+SSH_OPERATOR = "ssh-op"
+SSH_VIEWER = "ssh-view"
+
+def _ssh_keys(where):
+  """Public and private test keys, made with ssh-keygen in `where`."""
+  where.mkdir(parents=True, exist_ok=True)
+  out = {}
+  for name, kind in (("ed", ["-t", "ed25519"]),
+                     ("ec", ["-t", "ecdsa", "-b", "256"]),
+                     ("rsa", ["-t", "rsa", "-b", "3072"]),
+                     ("weak", ["-t", "rsa", "-b", "2048"])):
+    path = where / f"e2e_{name}"
+    if not path.exists():
+      subprocess.run(["ssh-keygen", "-q", "-N", "", "-C", f"e2e-{name}@test",
+                      "-f", str(path)] + kind, check=True)
+    out[name] = path.with_suffix(".pub").read_text().strip()
+    out[name + "_path"] = str(path.with_suffix(".pub"))
+    out[name + "_private"] = str(path)
+  return out
+
+def _ssh_store(box):
+  """The box's key store, as f-confd keeps it."""
+  rc, out = _box(box, "cat", "/etc/f/ssh/keys.json")
+  return json.loads(out) if rc == 0 else {"users": {}, "root": []}
+
+def _ssh_fill(b, selector, text):
+  b.js(f"var t = document.querySelector({selector!r}); t.value = "
+       f"{text!r}; t.dispatchEvent(new Event('input', {{bubbles: true}}));"
+       "t.dispatchEvent(new Event('blur'));")
+
+def _ssh_prepare(box, keys, password):
+  """An operator and a viewer beside --user, no key kept, and host keys
+  for the box to show (public halves only)."""
+  for user, role in ((SSH_OPERATOR, "operator"), (SSH_VIEWER, "viewer")):
+    subprocess.run(["docker", "exec", "-i", box, "einheit-f", "set", "ui",
+                    "user", user, "role", role], input=password + "\n",
+                   capture_output=True, text=True, check=True, timeout=120)
+  _box(box, "rm", "-f", "/etc/f/ssh/keys.json")
+  _box(box, "mkdir", "-p", "/etc/ssh")
+  for name, kind in (("ed", "ed25519"), ("ec", "ecdsa")):
+    subprocess.run(["docker", "cp", keys[name + "_path"],
+                    f"{box}:/etc/ssh/ssh_host_{kind}_key.pub"], check=True)
+
+def _ssh_look(b, c, url, shots, who, anchor):
+  """Settings at #anchor, both themes, 1440 and 390 px."""
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      b.size(w, h)
+      b.goto(url + "/settings")
+      b.wait("document.readyState === 'complete'", "the page")
+      b.js(f"document.getElementById({anchor!r}).scrollIntoView()")
+      b.pump(0.3)
+      problems = b.js(LAYOUT_AUDIT)
+      c.that(not problems, f"ssh {who} {anchor} {size} {theme}: the layout "
+             f"holds ({problems[:3]})")
+      b.shot(shots / f"ssh-{who}-{anchor}-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def run_ssh(c, args, url, password):
+  """`--only ssh`: My account, SSH keys for an admin, an operator and a
+  viewer; Settings, SSH; everybody's keys and root's list; a private
+  key, options and a short RSA key refused where they are pasted and
+  never sent; screenshots in both themes at 1440 and 390 px."""
+  if not args.box:
+    c.that(False, "--only ssh needs --box, the dev box's container")
+    return
+  shots = args.shots
+  keys = _ssh_keys(pathlib.Path(args.ssh_keys or shots / "ssh-keys"))
+  _ssh_prepare(args.box, keys, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    print(f"ssh: {args.user}, an admin")
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh", "#ssh-service",
+                "#ssh-form", "#ssh-zones", "#ssh-host-keys", "#ssh-everyone",
+                "#ssh-root"):
+      c.has(b, sel, f"admin: {sel} is on Settings")
+    c.that("SHA256:" in b.js(
+        "document.querySelector('#ssh-host-key-list').textContent"),
+        "the host keys' fingerprints are shown")
+    c.that(b.js("document.querySelector('#ssh-key-text').dataset.w")
+           == "ssh-pubkey", "the key is a typed field, ssh-pubkey")
+
+    # Refused where it is pasted, and nothing is sent.
+    for what, text, words in (
+        ("a private key",
+         pathlib.Path(keys["ed_private"]).read_text(), "private key"),
+        ("options", 'command="/bin/sh" ' + keys["ed"], "Options before"),
+        ("a 2048-bit RSA key", keys["weak"], "2048 bits")):
+      _ssh_fill(b, "#ssh-key-text", text)
+      b.js("document.querySelector('#ssh-key-add').click()")
+      time.sleep(0.4)
+      c.that(b.js("document.querySelector('#ssh-key-text')"
+                  ".getAttribute('aria-invalid')") == "true",
+             f"{what} is refused where it is pasted")
+      said = b.js("(function () { var t = document.querySelector("
+                  "'#ssh-key-text'); var id = t.getAttribute("
+                  "'aria-describedby'); var e = id && document."
+                  "getElementById(id); return e ? e.textContent : ''; })()")
+      c.that(words in said, f"{what}: it says why ({said!r})")
+      c.that(not _ssh_store(args.box)["users"], f"{what}: nothing was kept")
+    _ssh_fill(b, "#ssh-key-text", "")
+
+    # A private key chosen as a file is never read into the page.
+    b.set_files("#ssh-key-file", [keys["ed_private"]])
+    b.wait("!document.querySelector('#ssh-key-said').hidden",
+           "the page to say what the file was")
+    c.that("private key" in b.js(
+        "document.querySelector('#ssh-key-said').textContent"),
+        "a private key file is named as one")
+    c.that(b.js("document.querySelector('#ssh-key-text').value") == "",
+           "and its text is not in the field")
+
+    # The admin's own key, from its .pub file.
+    b.set_files("#ssh-key-file", [keys["ed_path"]])
+    b.wait("document.querySelector('#ssh-key-text').value !== ''",
+           "the key file to be read into the field")
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("location.hash === '#ssh-keys' && "
+           "location.search.startsWith('?ssh=') && "
+           "document.readyState === 'complete' && "
+           "!!document.querySelector('#ssh-my-keys')", "the key to be listed")
+    store = _ssh_store(args.box)
+    mine = store["users"].get(args.user, [])
+    c.that(len(mine) == 1 and mine[0]["added_by"] == args.user and
+           mine[0]["comment"] == "e2e-ed@test",
+           f"the key is kept, with who added it ({mine})")
+    fp = mine[0]["fingerprint"] if mine else ""
+    c.that(b.js(f"!!document.querySelector('[data-ssh-key=\"{fp}\"]')"),
+           "and listed under My account with its fingerprint")
+
+    # root's break-glass list.
+    _ssh_fill(b, "#ssh-root-text", keys["ec"])
+    b.js("document.querySelector('#ssh-root-add').click()")
+    b.wait("!!document.querySelector('#ssh-root-keys')",
+           "root's key to be listed")
+    c.that(len(_ssh_store(args.box)["root"]) == 1,
+           "root's break-glass key is kept apart")
+    c.no_errors(b, "ssh as an admin")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_OPERATOR}, an operator")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_OPERATOR, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh-key-form", "#ssh-service",
+                "#ssh-host-keys"):
+      c.has(b, sel, f"operator: {sel} is on Settings")
+    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"operator: no {sel}")
+    _ssh_fill(b, "#ssh-key-text", keys["rsa"])
+    b.js("document.querySelector('#ssh-key-add').click()")
+    b.wait("!!document.querySelector('#ssh-my-keys')", "the key listed")
+    op = _ssh_store(args.box)["users"].get(SSH_OPERATOR, [])
+    c.that(len(op) == 1 and op[0]["bits"] == 3072,
+           f"an operator adds their own key ({op})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "who": args.user, "keys": keys["rsa"]})
+    c.that(got[0] == 403, f"but not an admin's ({got})")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "delete", "who": args.user, "fingerprint": fp})
+    c.that(got[0] == 403, f"nor takes an admin's away ({got})")
+    got = _post(b, "/settings/ssh", {"port": "2222"})
+    c.that(got[0] == 403, f"nor changes the server ({got})")
+    _ssh_look(b, c, url, shots, "operator", "my-account")
+    c.no_errors(b, "ssh as an operator")
+  finally:
+    b.close()
+
+  print(f"ssh: {SSH_VIEWER}, a viewer")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, SSH_VIEWER, password)
+    b.goto(url + "/settings")
+    for sel in ("#my-account", "#ssh", "#ssh-key-form"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"viewer: no {sel}")
+    got = _post(b, "/settings/ssh/keys",
+                {"op": "add", "keys": keys["ec"]})
+    c.that(got[0] == 403, f"a viewer adds no key ({got})")
+    c.no_errors(b, "ssh as a viewer")
+  finally:
+    b.close()
+
+  print("ssh: an admin takes a key away, and stages the server")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    b.goto(url + "/settings")
+    c.has(b, f"#ssh-everyone [data-ssh-user=\"{SSH_OPERATOR}\"]",
+          "the operator's key is under everybody's")
+    b.js(f"document.querySelector('#ssh-everyone [data-ssh-user="
+         f"\"{SSH_OPERATOR}\"] button[data-post]').click()")
+    _dialog(b, c, "take the operator's key away",
+            shots / "ssh-remove-ask")
+    _dialog_press(b)
+    b.wait("document.readyState === 'complete'", "the page")
+    b.pump(1.0)
+    c.that(not _ssh_store(args.box)["users"].get(SSH_OPERATOR),
+           "the operator's key is gone")
+    _ssh_look(b, c, url, shots, "admin", "my-account")
+    _ssh_look(b, c, url, shots, "admin", "ssh")
+    # Handing sshd to f is a change of the admin's network candidate,
+    # reviewed and applied from Network, Change: here only staged.
+    b.goto(url + "/settings")
+    b.js("document.querySelector('#ssh-stage').click()")
+    b.wait("location.pathname === '/network/review' && "
+           "document.readyState === 'complete'", "the network review")
+    c.that("ssh:" in b.js("document.body.textContent"),
+           "the review shows the ssh: section")
+    b.shot(shots / "ssh-staged-review.png")
+    got = _post(b, "/network/discard", {})
+    c.that(got[0] == 200, f"the candidate is discarded again ({got})")
+    c.no_errors(b, "ssh as an admin, again")
+  finally:
+    b.close()
+  for user in (SSH_OPERATOR, SSH_VIEWER):
+    _box(args.box, "einheit-f", "no", "ui", "user", user)
+  _box(args.box, "rm", "-f", "/etc/f/ssh/keys.json")
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -8296,7 +8528,8 @@ def main():
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
-                       "as --user, who is an admin")
+                       "updates, ssh, paste, policydir, as --user, who is "
+                       "an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -8313,6 +8546,9 @@ def main():
                   help="for --only widgets: einheit-ui's "
                        "tests/widget_vectors.json (default: the tree this "
                        "build used)")
+  ap.add_argument("--ssh-keys", default="",
+                  help="for --only ssh: where the run makes its test keys "
+                       "(default: <shots>/ssh-keys)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -8392,6 +8628,8 @@ def main():
       run_numbers(c, args, url, password)
     if only & {"paste", "policydir"}:
       run_policy_files(c, args, url, password, only)
+    if "ssh" in only:
+      run_ssh(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

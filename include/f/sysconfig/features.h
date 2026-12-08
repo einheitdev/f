@@ -81,10 +81,14 @@ enum class Feature {
   /// The web console's terminal: einheit-f in the browser, for an
   /// operator or an admin (include/f/terminal.h).
   kWebTerminal,
+  /// f runs sshd (`ssh:`), keeps the OS accounts of console users who
+  /// have SSH keys, and their keys. Off, sshd and the box's accounts
+  /// are the host's own administrator's.
+  kSsh,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 16;
+inline constexpr std::size_t kFeatureCount = 17;
 
 /// A preset: one answer for every feature.
 enum class Profile {

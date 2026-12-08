@@ -39,6 +39,7 @@ class Validator {
     CheckVlans();
     CheckLogging();
     CheckAddressing();
+    CheckSsh();
     return {std::move(diags_)};
   }
 
@@ -272,6 +273,31 @@ class Validator {
             "advertisements those ports take their addresses from. "
             "Use `ipv6: off`, or let f own every port");
       }
+    }
+  }
+
+  // `ssh:` (f/sysconfig/ssh.h). Who may reach the port is the
+  // policy's to say and is not judged here: a document cannot see it.
+  auto CheckSsh() -> void {
+    const auto& ssh = cfg_.ssh;
+    if (!ssh.stated) return;
+    if (ssh.port < 1 || ssh.port > 65535) {
+      Err("SC132", ssh.span,
+          std::format("ssh.port {} is not from 1 to 65535", ssh.port));
+    } else if (ssh.port == 443 || ssh.port == 53) {
+      // The console listens on 443 and dnsmasq on 53; sshd binds every
+      // address, so it would take the port from them, or fail to.
+      Err("SC132", ssh.span,
+          std::format("ssh.port {} is {}'s on this box", ssh.port,
+                      ssh.port == 443 ? "the web console" : "DNS"),
+          "22, or a free port above 1024 such as 2222");
+    }
+    if (ssh.root_login != "keys" && ssh.root_login != "off") {
+      Err("SC133", ssh.span,
+          std::format("ssh.root_login '{}' is neither keys nor off",
+                      ssh.root_login),
+          "keys: root signs in only with a key from its break-glass "
+          "list; off: root does not sign in over SSH");
     }
   }
 

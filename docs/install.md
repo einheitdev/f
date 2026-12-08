@@ -193,6 +193,16 @@ The web console is on the LAN, over HTTPS, as soon as the box is up. It has no d
 
 `sudo einheit-f set ui user <name> role admin` still makes an account at the shell, with no code.
 
+### 6. SSH with your own key
+
+Out of the box sshd is the image's: root signs in with the keys the provisioning file named (`ssh_keys:`), and f writes nothing for sshd. To let each person in with their own key and their own console role:
+
+1. **Add your key** in the console under Settings › My account › SSH keys: paste the line of your `.pub` file (`~/.ssh/id_ed25519.pub`), or choose the file. Each admin and operator adds their own; an admin can add one for anybody with `einheit-f add ssh key <user> <key>`.
+2. **Hand sshd to f**: Settings › SSH, *Run SSH with f*, then Network › Change to apply it. It comes with a confirm window: confirm once you have signed in. `einheit-f set ssh enabled on` does the same at the CLI. f refuses it while nobody could sign in (no key on any admin's or operator's list, none on root's).
+3. **Sign in** as `ssh <your console name>@<box>`. The first time, compare the fingerprint ssh shows with the one under Settings › SSH, Host keys, or on the box's local console beside the setup code (`einheit-f show ssh` has them too). You arrive in `einheit-f` with your console role; `ssh <name>@<box> show status` runs one command.
+
+Passwords are off once anybody has a key (`set ssh password on|off` decides it yourself), root signs in only with a key, and a viewer has no SSH. The port is `set ssh port <n>`, which the policy has to admit first (`set rule <zone> allow tcp <n>`): f never opens a port for it. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has who may sign in as what, where the keys live and what f writes.
+
 Now go to [first-hour.md](first-hour.md) §5 onwards, or start changing things with [howto/change-something-safely.md](howto/change-something-safely.md).
 
 ---
