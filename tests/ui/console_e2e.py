@@ -2866,11 +2866,14 @@ def network_checks(b, c, url, shots):
   b.js("document.querySelector('#detail-address').elements.address.value = "
        "'10.9.0.5'")
   b.js("document.querySelector('#detail-address-save').click()")
-  b.wait("!document.querySelector('#detail-address [data-error]').hidden",
-         "the refusal")
-  c.that("needs its prefix length" in b.js(
-      "document.querySelector('#detail-address [data-error]').textContent"),
-         "an address without its prefix length is refused in plain words")
+  # Refused at the field (a cidr), before anything is sent.
+  b.wait(REFUSAL % "#detail-address", "the refusal")
+  said = b.js(REFUSAL % "#detail-address")
+  c.that("prefix length" in said and b.js(
+      "document.querySelector('#detail-address [name=address]')"
+      ".getAttribute('aria-invalid')") == "true",
+         f"an address without its prefix length is refused at its field, "
+         f"in plain words ({said!r})")
   b.pump(0.3)
   b.errors.clear()
 
