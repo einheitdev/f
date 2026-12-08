@@ -238,7 +238,7 @@ services:
 
 Every value here ends up in the generated dnsmasq file, so every one is checked for being what its key holds before that file is written.
 
-A lease's hostname (sent by the device, or the reservation's) resolves through the forwarder when one is bound to a zone: DHCP and DNS are the same dnsmasq. DHCPv6 is not served; a zone with `ipv6: ra` is advertised into and its devices configure themselves (see [IPv6](#ipv6)).
+A lease's hostname (sent by the device, or the reservation's) resolves through the forwarder when one is bound to a zone: DHCP and DNS are the same dnsmasq. DHCPv6 is not served; a zone with `ipv6: ra` is advertised into and its devices configure themselves (see the zone's `ipv6` in [`zones`](#zones), and [IPV6_STANCE.md](../IPV6_STANCE.md)).
 
 The verbs: `set dhcp`, `set dhcp gateway|dns|ntp|domain|search|lease|static-only|option`, `no dhcp option`, `set reservation`, `no reservation`, `show dhcp`; the recipe is [howto/serve-dhcp-on-a-zone.md](../howto/serve-dhcp-on-a-zone.md).
 
