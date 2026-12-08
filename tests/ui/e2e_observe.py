@@ -159,7 +159,12 @@ def history(c, args, url, password, _viewer):
                  "button')].map(x => x.dataset.value).join(',')")
     c.that(words == "1h,24h,7d,30d,1y", f"the ranges are 1h to 1y "
            f"({words})")
+    # A console just started has not a minute yet: wait for it.
+    deadline = time.time() + 120
     before = known(plot(b, "1h"))
+    while len(before) < 15 and time.time() < deadline:
+      time.sleep(4)
+      before = known(plot(b, "1h"))
     c.that(len(before) >= 15, f"a minute or more of samples before the "
            f"restart ({len(before)} points of four seconds)")
     store = box(args.box, "ls /var/lib/f/ui/history | wc -l; "
@@ -247,7 +252,10 @@ def logs(c, args, url, password, viewer_password):
   subprocess.run(["docker", "cp", str(FAKE_JOURNALCTL),
                   f"{args.box}:/usr/bin/journalctl"], check=True)
   box(args.box, "chmod 755 /usr/bin/journalctl; rm -f /run/fake-journal.json;"
-                "echo 'warn: a warning for the check' >> /var/log/f/fd.log")
+                "echo 'warn: a warning for the check' >> /var/log/f/fd.log;"
+                # A fresh box's console says more than its f-confd:
+                # one of its lines among the newest.
+                "echo 'info: a line for the check' >> /var/log/f/confd.log")
   b = e2e.Browser(args.chromium)
   try:
     b.size(*e2e.DESKTOP)
@@ -259,7 +267,13 @@ def logs(c, args, url, password, viewer_password):
     c.that(n > 5, f"the units' lines are listed ({n})")
     units = set(b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
                      "child(2)')].map(t => t.textContent.split('[')[0])"))
-    c.that({"fd", "f-confd"} <= units, f"of several units ({units})")
+    c.that(len(units) >= 2, f"of several units ({units})")
+    # The fake journal gives a fresh box's lines one time, so the newest
+    # 500 may all be the console's and fd's: f-confd's on its own.
+    b.goto(url + "/settings/logs?range=1h&unit=f-confd")
+    units = set(b.js("[...document.querySelectorAll('#logs-rows tr td:nth-"
+                     "child(2)')].map(t => t.textContent.split('[')[0])"))
+    c.that(units == {"f-confd"}, f"f-confd's lines on their own ({units})")
     # A unit.
     b.js("document.querySelector('#logs-unit').value = 'fd';"
          "document.querySelector('#logs-apply').click()")
@@ -283,7 +297,9 @@ def logs(c, args, url, password, viewer_password):
                 "child(4)')].map(t => t.textContent)")
     c.that(msgs and all("a warning for the" in m for m in msgs),
            f"text: only lines with it ({len(msgs)})")
-    b.goto(url + "/settings/logs?range=1h&q=.*")
+    # `^.` as a pattern is every line; as text, none (the console's
+    # own request log shows it as %5E.).
+    b.goto(url + "/settings/logs?range=1h&q=%5E.")
     c.that(b.js("document.querySelectorAll('#logs-rows tr').length") == 0,
            "a pattern is text, not a regular expression")
     b.shot(args.shots / "logs-filter-1440-dark.png")

@@ -1139,6 +1139,10 @@ auto FindLogItem(const Lines& lines, const std::string& host)
 
 auto SetLogRetention(std::string_view document, const LogRetention& r)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   Lines entry = {"  retention:"};
   const std::pair<const char*, int> values[] = {
@@ -1192,6 +1196,10 @@ auto SetLogRetention(std::string_view document, const LogRetention& r)
 
 auto SetMetrics(std::string_view document, const MetricsConfig& m)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   auto lines = SplitLines(document);
   if (auto top = FindTopLevelKey(lines, "metrics");
       top != std::string::npos) {
@@ -1226,10 +1234,6 @@ auto SetMetrics(std::string_view document, const MetricsConfig& m)
 auto SetLogRemote(std::string_view document, const std::string& host,
                   int port, const std::string& protocol)
     -> std::expected<std::string, std::string> {
-  // Any valid shape of the document, in the one the editor edits
-  // (f/sysconfig/yaml_shape.h).
-  const std::string shaped = EditorShape(document);
-  document = shaped;
   if (host.empty()) return std::unexpected("no host named");
   if (port < 1 || port > 65535) {
     return std::unexpected(
@@ -1248,6 +1252,10 @@ auto SetLogRemote(std::string_view document, const std::string& host,
 
 auto SetLogRemote(std::string_view document, const LogTarget& t)
     -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
   const auto& host = t.host;
   if (host.empty()) return std::unexpected("no host named");
   if (t.port < 1 || t.port > 65535) {

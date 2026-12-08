@@ -360,6 +360,18 @@ command -v nmap >/dev/null && command -v dig >/dev/null &&
     nmap bind9-dnsutils mtr-tiny iputils-tracepath iputils-arping curl \
     >/dev/null 2>&1
 }
+# rsyslog and its TLS driver, which the package recommends: f-confd
+# checks a log collector's fragment with `rsyslogd -N1` before it
+# writes it, and refuses the change without rsyslogd.
+# The service shim (tests/cli/dhcpbox/systemctl) runs its unit.
+command -v rsyslogd >/dev/null &&
+  [ -e /usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_gtls.so ] || {
+  apt-get update -qq >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    --no-install-recommends rsyslog rsyslog-gnutls >/dev/null 2>&1
+}
+mkdir -p /opt/dhcpbox/units
+cp /usr/lib/systemd/system/rsyslog.service /opt/dhcpbox/units/
 ip link show lan0 >/dev/null 2>&1 || {
   ip netns del lanhost 2>/dev/null || true
   rm -f /run/netns/lanhost
