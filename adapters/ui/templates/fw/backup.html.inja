@@ -43,7 +43,7 @@
         <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No backup on this box yet</strong><p>{% if stored.may_take %}Back up now takes one; a schedule takes them by itself.{% else %}An operator or an admin takes one.{% endif %}</p></div>
 {% else %}
         <div class="c-scroll">
-        <table class="c-table" id="backup-table" style="min-width: 744px">
+        <table class="c-table" id="backup-table" style="min-width: 860px">
           <colgroup><col style="width: 184px"><col style="width: 190px"><col style="width: 84px"><col style="width: 120px"><col style="width: 100px"><col></colgroup>
           <thead><tr><th>When</th><th>Trigger</th><th>Size</th><th>Version</th><th>Digest</th><th><span class="c-visually-hidden">Actions</span></th></tr></thead>
           <tbody>

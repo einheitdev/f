@@ -37,6 +37,15 @@ these may never do to this machine: they keep to it).
       loaded. The firewall's time off the ports is measured as the
       upgrade walk measures it.
 
+  console_vm_scenarios.py backups --deb NEW
+      The box's own backups under a real systemd: a daily schedule a
+      minute ahead set from the console, the timer firing and a backup
+      appearing root's alone, downloaded through the console, then a
+      policy change confirmed and the backup restored into the
+      candidates (staged, nothing applied); then `change`, a change
+      confirmed and the backup it takes, and one rolled back that
+      takes none.
+
   console_vm_scenarios.py owner --deb OLD --repo-url URL
                           --password-file FILE [--admin NAME]
       The same box, left running for somebody to try the update on:
@@ -639,6 +648,179 @@ def update(state, args, ssh_port, console_port):
     print(f"  failed: {what}")
   return 0 if not c.failed else 1
 
+BACKUP_ADMIN = "backup-admin"
+
+def _backups(sh):
+  """f-backup's status in the guest."""
+  out = sh("f-backup status", check=False).stdout
+  try:
+    return json.loads(out)
+  except ValueError:
+    return {}
+
+def _wait_backups(sh, n, limit):
+  """Wait for the store to hold `n` backups; the status."""
+  end = time.time() + limit
+  st = {}
+  while time.time() < end:
+    st = _backups(sh)
+    if len(st.get("backups", [])) >= n:
+      return st
+    time.sleep(3)
+  return st
+
+def backups(state, args, ssh_port, console_port):
+  """The backups walk; 0 when every check held."""
+  def sh(script, check=True, stdin=None):
+    return console_vm.guest(state, ssh_port, script, check=check,
+                            stdin=stdin)
+  c = walk.Checks()
+  console_vm.boot(state, ssh_port, console_port)
+  console_vm.install(state, ssh_port, args.deb, "new.deb")
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
+            check=False, stdin=console_vm.provision_document(wan, lan))
+  c.that(done.returncode == 0, "installed and provisioned",
+         done.stdout[-300:])
+  password = secrets.token_urlsafe(18)
+  sh(f"einheit-f set ui user {BACKUP_ADMIN} role admin", check=False,
+     stdin=password + "\n" + password + "\n")
+  web = _console_back(console_port, password, user=BACKUP_ADMIN)
+  if not c.that(web is not None, "the admin logs in to the console"):
+    return 1
+
+  print("a daily schedule, a minute ahead, from the console")
+  # The guest's own clock and zone: the schedule is the box's time.
+  at = sh("date -d '+2 min' +%H:%M").stdout.strip()
+  status, saved = web.post("/settings/backup/schedule",
+                           {"mode": "daily", "at": at, "keep_last": "5",
+                            "keep_days": "0"})
+  c.that(status == 200 and saved.get("ok") and not saved.get("warning"),
+         f"daily at {at} is saved and the timer set", str(saved)[:300])
+  timers = sh("systemctl list-timers --all --no-pager f-backup.timer",
+              check=False).stdout
+  c.that("f-backup.timer" in timers and "f-backup@schedule" in timers,
+         "f-backup.timer is enabled and names its service", timers)
+  dropin = sh("cat /etc/systemd/system/f-backup.timer.d/schedule.conf",
+              check=False).stdout
+  c.that(f"OnCalendar=*-*-* {at}:00" in dropin, "its drop-in has the time",
+         dropin)
+  _, page, _ = web.get("/settings/backup")
+  c.that("daily at " + at in page and 'id="backup-next"' in page,
+         "the page says the schedule and when it fires next", "")
+  print("       (waiting for the timer)")
+  st = _wait_backups(sh, 1, 200)
+  got = st.get("backups", [])
+  if not c.that(len(got) == 1 and got[0]["trigger"] == "schedule",
+                "the timer fired and a scheduled backup is on the box",
+                json.dumps(got)[:300]):
+    print(sh("journalctl -t f-backup --no-pager | tail -20",
+             check=False).stdout)
+    return 1
+  ident = got[0]["id"]
+  c.that(sh("stat -c '%a %U' /var/lib/f/backups").stdout.strip() ==
+         "700 root", "the store is root's alone")
+  modes = sh("stat -c '%a %U %n' /var/lib/f/backups/*").stdout
+  c.that(all(line.startswith("600 root") for line in modes.splitlines()),
+         "every file in it 0600 root", modes)
+  c.that(sh(f"runuser -u www-data -- cat /var/lib/f/backups/{ident}"
+            ".f-backup 2>&1 >/dev/null; echo $?", check=False)
+         .stdout.strip().endswith("1"), "the console's user cannot read one")
+  ran = sh("journalctl -u f-backup@schedule.service --no-pager",
+           check=False).stdout
+  c.that("Finished" in ran or "Deactivated successfully" in ran,
+         "systemd ran f-backup@schedule.service", ran[-300:])
+
+  print("download it through the console")
+  status, text, headers = web.get(f"/settings/backup/stored/{ident}"
+                                  "/download")
+  c.that(status == 200 and text.startswith("# f appliance configuration "
+                                           "backup.") and
+         f"-{ident}.f-backup" in headers.get("Content-Disposition", ""),
+         "the document, as an attachment", f"{status} {text[:80]}")
+  rules = sh("cat /etc/f/rules.fw").stdout
+  c.that("default" in text and rules.splitlines()[0] in text,
+         "it holds the policy as it is on the box")
+  log = sh("journalctl -t f-backup --no-pager", check=False).stdout
+  c.that("f-confd" not in sh(f"journalctl -t f-confd --no-pager | grep "
+                             f"'backup {ident} read' || true",
+                             check=False).stdout,
+         "under its own name, not f-confd's")
+  c.that(f"backup {ident} read by {BACKUP_ADMIN}" in log,
+         "the read is in the journal, with who", log[-300:])
+
+  print("a policy change confirmed, then the backup restored")
+  anchor = "@xdp(lan)\n"
+  web.post("/policy/editor/save",
+           {"text": rules.replace(anchor, anchor + walk.RULE + "\n", 1)})
+  web.get("/policy/review")
+  web.post("/policy/apply", {"minutes": 5})
+  web.post("/policy/confirm", {})
+  c.that(walk.RULE in sh("cat /etc/f/rules.fw").stdout,
+         "the box runs the changed policy")
+  status, plan = web.post(f"/settings/backup/stored/{ident}/check", {})
+  c.that(status == 200 and plan.get("plan", {}).get("clean"),
+         "the stored backup fits this box", str(plan)[:300])
+  status, staged = web.post(f"/settings/backup/stored/{ident}/restore", {})
+  c.that(status == 200 and staged.get("staged", {}).get("policy"),
+         "Restore staged its policy into the admin's candidate",
+         str(staged)[:300])
+  c.that(walk.RULE in sh("cat /etc/f/rules.fw").stdout,
+         "and applied nothing: the box still runs the change")
+  _, review, _ = web.get("/policy/review")
+  c.that("18080" in review, "the review shows the rule going away", "")
+  web.post("/policy/discard", {})
+
+  print("after every change")
+  status, saved = web.post("/settings/backup/schedule",
+                           {"mode": "change", "keep_last": "5"})
+  c.that(status == 200 and saved.get("ok"), "the schedule is `change`",
+         str(saved)[:200])
+  c.that(sh("systemctl is-enabled f-backup-change.path",
+            check=False).stdout.strip() == "enabled" and
+         sh("systemctl is-enabled f-backup.timer",
+            check=False).stdout.strip() != "enabled",
+         "the path is watched and the timer is off")
+  # A policy no backup holds yet: the rule on another port.
+  with_rule = sh("cat /etc/f/rules.fw").stdout
+  web.post("/policy/editor/save",
+           {"text": with_rule.replace("18080", "18082", 1)})
+  web.get("/policy/review")
+  web.post("/policy/apply", {"minutes": 5})
+  time.sleep(12)
+  c.that(len(_backups(sh)["backups"]) == 1,
+         "while the window is open, nothing is taken")
+  web.post("/policy/confirm", {})
+  st = _wait_backups(sh, 2, 90)
+  newest = st.get("backups", [{}])[0]
+  if not c.that(newest.get("trigger") == "change" and
+                len(st["backups"]) == 2,
+                "once confirmed, a backup after the change",
+                json.dumps(newest)):
+    print(sh("systemctl status --no-pager f-backup-change.path "
+             "'f-backup@change.service' 2>&1; journalctl --no-pager -n 40 "
+             "-u f-backup-change.path -u 'f-backup@change.service' -t "
+             "f-backup", check=False).stdout)
+  c.that("18082" in sh(f"cat /var/lib/f/backups/{newest.get('id')}"
+                       ".f-backup", check=False).stdout,
+         "and it holds the confirmed policy")
+  # One that runs out puts the policy back: nothing new is kept.
+  now = sh("cat /etc/f/rules.fw").stdout
+  web.post("/policy/editor/save",
+           {"text": now.replace("18082", "18083", 1)})
+  web.get("/policy/review")
+  web.post("/policy/apply", {"minutes": 1})
+  print("       (waiting 80 s for fd's deadline)")
+  time.sleep(80)
+  st = _wait_backups(sh, 3, 30)
+  c.that(len(st.get("backups", [])) == 2,
+         "a change that was rolled back takes no backup",
+         json.dumps([b["trigger"] for b in st.get("backups", [])]))
+  web.post("/policy/discard", {})
+  print("done")
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  return 0 if not c.failed else 1
+
 def owner(state, args, ssh_port, console_port):
   """A guest left running for somebody to try the update on: OLD
   installed and provisioned as the walk's box, f's source pointing at
@@ -674,7 +856,7 @@ def main():
   """Parse the command line and run one walk."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
-                                   "owner"])
+                                   "owner", "backups"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -703,6 +885,8 @@ def main():
     if args.what == "owner":
       args.keep = True
       return owner(args.state, args, args.ssh_port, args.console_port)
+    if args.what == "backups":
+      return backups(args.state, args, args.ssh_port, args.console_port)
     if args.what == "update":
       return update(args.state, args, args.ssh_port, args.console_port)
     if args.what == "factory":

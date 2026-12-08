@@ -4688,7 +4688,7 @@ def settings_page_checks(b, c, url, shots):
     c.has(b, sel, f"Settings has {what}")
   kept = b.js("document.querySelector('#settings').innerText")
   for word in ("Firewall daemon", "This dashboard", "Signed in",
-               "sampling", "autoreload"):
+               "Sampling", "Autoreload"):
     c.that(word in kept, f"Settings still shows {word!r}")
   c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
               ".dataset.nav") == "Settings",
@@ -5546,7 +5546,16 @@ GRID_AUDIT = r"""
     const lefts = new Set();
     for (const kv of dl.querySelectorAll(':scope > .c-kv')) {
       const dt = kv.querySelector('dt'), dd = kv.querySelector('dd');
-      if (!dt || !dd || !shown(dd)) continue;
+      if (!dt || !dd) continue;
+      // The room a value has: from where it starts to the row's end.
+      const room = kv.getBoundingClientRect().right -
+                   dd.getBoundingClientRect().left;
+      if (shown(dt) && room < 48) {
+        bad.push(name(dl) + ': the value of "' + dt.textContent +
+                 '" has no room (' + Math.round(room) + 'px)');
+        continue;
+      }
+      if (!shown(dd)) continue;
       lefts.add(Math.round(dd.getBoundingClientRect().left));
       const line = parseFloat(getComputedStyle(dt).lineHeight) || 16;
       if (dt.getBoundingClientRect().height > line * 1.6) {
@@ -5572,7 +5581,8 @@ GRID_AUDIT = r"""
     }
   }
   for (const td of document.querySelectorAll(
-           '.c-table td .c-word, .c-table td time, .c-table td.c-mono')) {
+           '.c-table td .c-word, .c-table td time, .c-table td.c-mono, '
+           + '.c-table td .c-ibtn')) {
     const cell = td.closest('td');
     // A clamped sentence ends in "more" on purpose; what it cuts is
     // in the popover.

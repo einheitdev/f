@@ -44,6 +44,7 @@ import re
 import secrets
 import subprocess
 import sys
+import syslog
 import time
 
 MODES = ("off", "daily", "weekly", "change")
@@ -276,8 +277,13 @@ class Backups:
     self._lock = None
 
   def log(self, line):
-    """One line to the journal."""
-    print(f"f-backup: {line}", file=self.out, flush=True)
+    """One line to the journal, as f-backup whoever runs it (f-confd's
+    stderr is f-confd's journal stream); to stderr off a box."""
+    if os.environ.get("JOURNAL_STREAM") and self.out is sys.stderr:
+      syslog.openlog("f-backup", 0, syslog.LOG_DAEMON)
+      syslog.syslog(syslog.LOG_INFO, line)
+    else:
+      print(f"f-backup: {line}", file=self.out, flush=True)
 
   # ---- the lock and the store
 
