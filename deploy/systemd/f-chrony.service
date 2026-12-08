@@ -16,8 +16,12 @@ Wants=network-online.target
 # once with "Another chronyd may already be running": on a box where
 # f was installed with apt rather than from the image, `set ntp` could
 # never be served. Starting f-chrony stops chrony.service; the image
-# disables it outright (build_image.py).
+# disables it outright (build_image.py). Ordered after it as well, so
+# that its stop has finished before this starts: both units own
+# RuntimeDirectory=chrony, and a stop that removes /run/chrony while
+# this start makes it fails the start at step RUNTIME_DIRECTORY.
 Conflicts=chrony.service
+After=chrony.service
 
 # The config is a derived artifact. Its absence means the model bound
 # no ntp service, and this unit should not have been enabled — so
