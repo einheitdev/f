@@ -759,6 +759,15 @@ class Browser:
                 button="left", buttons=1 if kind == "mousePressed" else 0,
                 clickCount=1, modifiers=8 if shift else 0)
 
+  def own_focus(self):
+    """Act as a window that has the system's focus.
+
+    A headless tab does not: focus() then moves activeElement and fires
+    no focus, blur or focusout, and a field that judges itself when it
+    is left is never judged.
+    """
+    self.call("Emulation.setFocusEmulationEnabled", enabled=True)
+
   def set_files(self, selector, paths):
     """Choose files in a file input, as its dialog would."""
     root = self.call("DOM.getDocument")["root"]["nodeId"]
@@ -904,6 +913,14 @@ class Firefox:
     self.call("input.performActions", context=self._ctx, actions=[
         {"type": "pointer", "id": "mouse",
          "parameters": {"pointerType": "mouse"}, "actions": actions}])
+
+  def own_focus(self):
+    """Nothing: a headless Firefox window never gets the focus.
+
+    Neither its focus test mode nor a pointer or key action over BiDi
+    gives it one, so blur() fires no focusout there. A check that needs
+    it sends the event the window would (LEAVE).
+    """
 
   def shot(self, path):
     data = self.call("browsingContext.captureScreenshot",
@@ -2899,9 +2916,11 @@ def network_checks(b, c, url, shots):
        "f.elements.name.value = 'lan0v120'; f.elements.id.value = '4095'")
   b.js("document.querySelector('#detail-vlan-save').click()")
   b.wait(REFUSAL % "#detail-vlan", "the refusal of a VLAN id")
-  c.that("1 to 4094" in b.js(REFUSAL % "#detail-vlan"),
-         "a VLAN id out of range is refused where it is typed, with "
-         "the range")
+  c.that("1 to 4094" in b.js(REFUSAL % "#detail-vlan") and
+         b.js("document.querySelector('#detail-vlan [name=id]')"
+              ".getAttribute('aria-invalid')") == "true",
+         "a VLAN id out of range is refused at the field it is typed "
+         "in, with the range")
   b.pump(0.3)
   b.errors.clear()
   b.js("document.querySelector('#detail-vlan').elements.id.value = '120'")
@@ -6994,6 +7013,219 @@ def run_polish(c, args, url, password):
     finally:
       b.close()
 
+def _widget_vectors(args):
+  """The vectors the framework's validators are tested with: the file
+  of the einheit-ui tree this build used."""
+  if args.widget_vectors:
+    return pathlib.Path(args.widget_vectors)
+  here = pathlib.Path(__file__).resolve().parents[2]
+  for build in ("build", "build-ci"):
+    stamp = here / build / "frameworks.json"
+    if stamp.exists():
+      ui = json.loads(stamp.read_text())["ui_dir"]
+      return pathlib.Path(ui) / "tests" / "widget_vectors.json"
+  return here.parent / "ui" / "tests" / "widget_vectors.json"
+
+# One typed field of the gallery, by its type, its list and its state.
+WIDGET_FIELD = ("document.querySelector('[data-widget=\"%s\"]"
+                "[data-widget-list=\"%s\"] [data-state=\"%s\"] [data-w]')")
+
+# Leave a field `e`, as Tab does. A window that has the focus fires
+# focusout on blur(); a headless Firefox never has it (Firefox.own_focus),
+# and there the event the window would fire is sent instead.
+LEAVE = (" var was = document.activeElement === e && document.hasFocus();"
+         " e.blur(); if (!was) e.dispatchEvent(new FocusEvent('focusout',"
+         " {bubbles: true}));")
+
+def widgets_checks(b, c, url, shots, vectors, tag):
+  """The framework's typed fields, on the gallery of a development
+  build (/dev/widgets): the script's validators against the vectors
+  the C++ ones are tested with, every type in every state, what a
+  refused field says and to whom, the keyboard, and the layout in both
+  themes and densities at 1440 and 390 px."""
+  b.size(*DESKTOP)
+  b.own_focus()
+  b.goto(url + "/dev/widgets")
+  b.wait("document.documentElement.dataset.widgetsReady === 'true'",
+         "widgets.js on the gallery")
+  c.that(b.js("document.hasFocus()") or tag == "firefox",
+         f"{tag}: the page has the focus a person's window has")
+  # ---- the validators, against the shared vectors
+  cases = json.loads(vectors.read_text())
+  got = b.js(
+      "(function (cases) { var w = window.ConsoleWidgets; var bad = [];"
+      " cases.forEach(function (v) { var o = v.opts || {};"
+      " var why = w.validate(v.type, v.value, o);"
+      " if ((why === '') !== v.ok) bad.push([v.type, v.value, why]);"
+      " if (v.why !== undefined && why !== v.why)"
+      " bad.push([v.type, v.value, 'says: ' + why]);"
+      " if (v.tidy !== undefined && w.tidy(v.type, v.value, o) !== v.tidy)"
+      " bad.push([v.type, v.value, 'tidied: ' + w.tidy(v.type, v.value, o)]);"
+      " }); return bad; })(" + json.dumps(cases) + ")")
+  c.that(len(cases) > 100 and not got,
+         f"{tag}: widgets.js takes and refuses what the {len(cases)} "
+         f"vectors say, in the C++ validators' words ({got[:3]})")
+  # ---- every type, in every state
+  widgets = b.js(
+      "Array.from(document.querySelectorAll('[data-widget]'))"
+      ".filter(s => s.querySelector('[data-w]'))"
+      ".map(s => [s.dataset.widget, s.dataset.widgetList])")
+  types = b.js("Object.keys(window.ConsoleWidgets.TYPES)")
+  shown = {w[0] for w in widgets}
+  c.that(set(types) <= shown,
+         f"{tag}: the gallery shows every type of widgets.js "
+         f"({sorted(set(types) - shown)})")
+  for kind, lst in widgets:
+    what = f"{tag}: {kind}{' list' if lst else ''}"
+    field = {s: WIDGET_FIELD % (kind, lst, s)
+             for s in ("empty", "filled", "focused", "invalid", "disabled",
+                       "read-only")}
+    facts = b.js(
+        "(function () { var out = {};"
+        + "".join(
+            f" (function (e) {{ if (!e) return; var d = "
+            f"e.getAttribute('aria-describedby'); var err = d ? "
+            f"document.getElementById(d.split(' ').pop()) : null;"
+            f" var r = e.getBoundingClientRect();"
+            f" out[{s!r}] = {{invalid: e.getAttribute('aria-invalid'),"
+            f" err: err && !err.hidden ? err.textContent : '',"
+            f" mode: e.getAttribute('inputmode'),"
+            f" complete: e.getAttribute('autocomplete'),"
+            f" disabled: e.disabled, readonly: e.readOnly,"
+            f" named: !!(e.labels && e.labels.length && "
+            f"e.labels[0].textContent.trim()),"
+            f" h: Math.round(r.height), value: e.value}}; }})({sel});"
+            for s, sel in field.items())
+        + " return out; })()")
+    c.that(len(facts) == 6, f"{what}: all six states are shown "
+                            f"({sorted(facts)})")
+    if len(facts) != 6:
+      continue
+    c.that(facts["invalid"]["invalid"] == "true" and
+           facts["invalid"]["err"] != "",
+           f"{what}: a refused value is marked aria-invalid and its "
+           f"refusal is named by aria-describedby ({facts['invalid']})")
+    c.that(facts["filled"]["invalid"] is None and
+           facts["filled"]["err"] == "",
+           f"{what}: a value that is taken is not marked")
+    c.that(all(f["mode"] and f["complete"] == "off" and f["named"]
+               for f in facts.values()),
+           f"{what}: every field has an inputmode, no autocomplete and "
+           f"a name")
+    c.that(facts["disabled"]["disabled"] and facts["read-only"]["readonly"],
+           f"{what}: the disabled and the read-only field are that")
+    heights = {f["h"] for s, f in facts.items()}
+    c.that(len(heights) == 1 or kind == "pem",
+           f"{what}: every state has one height ({heights})")
+    # ---- the keyboard: a refusal when the field is left, gone when
+    # the value is taken.
+    bad = facts["invalid"]["value"]
+    good = facts["filled"]["value"]
+    if kind == "secret":
+      continue
+    b.js(f"(function (e) {{ e.focus(); e.value = {bad!r};"
+         " e.dispatchEvent(new Event('input', {bubbles: true}));" +
+         LEAVE + f" }})({field['empty']})")
+    b.pump(0.1)
+    c.that(b.js(f"{field['empty']}.getAttribute('aria-invalid')") == "true",
+           f"{what}: leaving the field with {bad!r} in it refuses it")
+    b.js(f"(function (e) {{ e.focus(); e.value = {good!r};"
+         " e.dispatchEvent(new Event('input', {bubbles: true}));" +
+         LEAVE + f" }})({field['empty']})")
+    b.pump(0.1)
+    c.that(b.js(f"{field['empty']}.getAttribute('aria-invalid')") is None,
+           f"{what}: and with {good!r} the refusal is gone")
+    b.js("(function (e) { e.value = '';" + LEAVE +
+         f" }})({field['empty']})")
+  # ---- what is pasted is tidied, and the arrows step a number
+  mac = WIDGET_FIELD % ("mac", "", "empty")
+  b.js("(function (e) { e.focus(); e.value = ' 52-54-00-F1-00-AA ';" +
+       LEAVE + f" }})({mac})")
+  c.that(b.js(f"{mac}.value") == "52:54:00:f1:00:aa",
+         f"{tag}: a MAC pasted with hyphens and capitals is written in "
+         f"colons ({b.js(mac + '.value')!r})")
+  ports = WIDGET_FIELD % ("port-range", "comma", "empty")
+  # Pasted as a person pastes a column of a table: a paste event with
+  # line breaks in it, which an <input> would otherwise drop. Firefox
+  # gives a paste event a script made an empty clipboard, so this is
+  # driven in Chromium; a real paste runs the same handler in both.
+  if tag == "chromium":
+    b.js("(function (e) { e.focus(); e.value = '';"
+         " var dt = new DataTransfer();"
+         " dt.setData('text/plain', '80;443\\r\\n8000-8010\\n');"
+         " e.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt,"
+         " bubbles: true, cancelable: true}));" +
+         LEAVE + f" }})({ports})")
+    c.that(b.js(f"{ports}.value") == "80, 443, 8000-8010",
+           f"{tag}: a pasted list has its separators made one, line breaks "
+           f"too ({b.js(ports + '.value')!r})")
+  if hasattr(b, "set_files"):
+    b.js(f"(function (e) {{ e.value = '120'; e.focus(); }})"
+         f"({WIDGET_FIELD % ('int', '', 'empty')})")
+    b.key("ArrowUp")
+    b.key("ArrowUp")
+    b.key("ArrowDown")
+    vlan = WIDGET_FIELD % ("int", "", "empty")
+    c.that(b.js(f"{vlan}.value") == "121",
+           f"{tag}: the arrow keys step a number "
+           f"({b.js(vlan + '.value')!r})")
+  shown = WIDGET_FIELD % ("secret", "", "filled")
+  b.js(f"{shown}.parentElement.querySelector('.c-fld-reveal').click()")
+  c.that(b.js(f"{shown}.type") == "text" and
+         b.js(f"{shown}.parentElement.querySelector('.c-fld-reveal')"
+              ".getAttribute('aria-pressed')") == "true",
+         f"{tag}: a secret can be shown while it is typed")
+  # ---- the look
+  try:
+    for theme in ("dark", "light"):
+      for density in ("comfortable", "compact"):
+        _set_pref(b, url, "theme", theme)
+        _set_pref(b, url, "density", density)
+        for w, h in (DESKTOP, PHONE):
+          b.size(w, h)
+          b.goto(url + "/dev/widgets")
+          b.wait("document.documentElement.dataset.widgetsReady === 'true'",
+                 "widgets.js on the gallery")
+          b.pump(0.4)
+          where = f"{tag}: the gallery, {theme}, {density}, {w}px"
+          problems = b.js(LAYOUT_AUDIT)
+          for problem in problems:
+            c.that(False, f"{where}: {problem}")
+          c.that(not problems, f"{where}: nothing is cut, every row "
+                               f"stands on one line")
+          _legible(b, c, where, "#widget-gallery", 20)
+          if density == "comfortable":
+            b.shot(shots / f"widgets-{theme}-{w}-{tag}.png")
+            b.js("document.querySelector('.c-content').scrollTo(0, 1e6)")
+            b.pump(0.3)
+            b.shot(shots / f"widgets-{theme}-{w}-{tag}-end.png")
+    c.no_errors(b, f"{tag}: the gallery")
+  finally:
+    b.size(*DESKTOP)
+    _set_pref(b, url, "theme", "dark")
+    _set_pref(b, url, "density", "comfortable")
+
+def run_widgets(c, args, url, password):
+  """`--only widgets`: the typed fields, in Chromium and in Firefox,
+  against a development build (the gallery is not in a release)."""
+  vectors = _widget_vectors(args)
+  if not vectors.exists():
+    c.that(False, f"widgets: the vectors are at {vectors}")
+    return
+  for tag, make in (("chromium", lambda: Browser(args.chromium)),
+                    ("firefox", lambda: Firefox(args.firefox))):
+    if tag == "firefox" and not args.firefox:
+      c.that(False, "widgets: there is a Firefox to measure in")
+      continue
+    print(f"widgets: every typed field in every state, in {tag}")
+    b = make()
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, args.user, password)
+      widgets_checks(b, c, url, args.shots, vectors, tag)
+    finally:
+      b.close()
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -7052,6 +7284,10 @@ def main():
                   choices=[""] + sorted(FEATURE_BOXES),
                   help="for --only features: which features.yaml the box "
                        "was brought up with (devbox.py --features)")
+  ap.add_argument("--widget-vectors", default="",
+                  help="for --only widgets: einheit-ui's "
+                       "tests/widget_vectors.json (default: the tree this "
+                       "build used)")
   ap.add_argument("--memory-mb", type=int,
                   default=bounded.DEFAULT_MEMORY // 1024 ** 2,
                   help="hard memory cap for this run and its browsers")
@@ -7117,6 +7353,8 @@ def main():
       run_scale(c, args, password)
     if "polish" in only:
       run_polish(c, args, url, password)
+    if "widgets" in only:
+      run_widgets(c, args, url, password)
     c.that(not NATIVE_DIALOGS,
            f"no native browser dialog opened: {NATIVE_DIALOGS}")
     print(f"{c.passed} checks passed, {len(c.failed)} failed; screenshots "

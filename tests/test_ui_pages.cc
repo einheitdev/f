@@ -2227,6 +2227,13 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
         // Names are a word or two; the first of the form is the
         // kind of address, not a sentence about it.
         "<span>Address type</span>",
+        // Typed fields (einheit-ui's widgets.js): what each takes is
+        // said in the markup, and judged where it is typed.
+        "data-w=\"cidr\" placeholder=\"10.0.0.1/24\"",
+        "data-w=\"ipv4\" placeholder=\"none\"",
+        "name=\"name\" data-w=\"ifname\"",
+        "name=\"id\" data-w=\"int\" data-w-min=\"1\" "
+        "data-w-max=\"4094\"",
         "name=\"gateway\" value=\"\"", "einheit-f set gateway eth1",
         "einheit-f set address eth1", "einheit-f set interface zone eth1",
         "&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: "

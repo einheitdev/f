@@ -187,6 +187,13 @@
     body.op = op;
     var err = errorBox();
     err.hidden = true;
+    // A typed field that refuses its value says so where it stands
+    // (widgets.js), and the rule is not sent. Moving or removing a
+    // rule sends none of the form's fields.
+    if ((op === 'add' || op === 'replace') && window.ConsoleWidgets &&
+        !window.ConsoleWidgets.check($('#rule-form'))) {
+      return;
+    }
     window.Console.postJson('/policy/rules/edit', body).then(function (j) {
       if (j.ok) { location.href = j.next || location.href; return; }
       err.textContent = j.error;

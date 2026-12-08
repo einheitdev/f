@@ -72,9 +72,9 @@
     <label class="c-fld"><span>Address type</span>
       <select name="mode" data-address-mode><option value="static"{% if sel.mode == "static" %} selected{% endif %}>static</option><option value="dhcp"{% if sel.mode == "dhcp" %} selected{% endif %}>DHCP client</option><option value="none"{% if sel.mode == "none" or sel.mode == "" %} selected{% endif %}>no address</option></select></label>
     <label class="c-fld" data-address-static{% if sel.mode != "static" %} hidden{% endif %}><span>Address<small class="c-fld-q">with prefix</small></span>
-      <input name="address" value="{{ sel.address }}" spellcheck="false" placeholder="10.0.0.1/24"></label>
+      <input name="address" value="{{ sel.address }}" data-w="cidr" placeholder="10.0.0.1/24"></label>
     <label class="c-fld" data-address-static{% if sel.mode != "static" %} hidden{% endif %}><span>Gateway<small class="c-fld-q">optional</small></span>
-      <input name="gateway" value="{{ sel.gateway }}" spellcheck="false" placeholder="none" inputmode="decimal"></label>
+      <input name="gateway" value="{{ sel.gateway }}" data-w="ipv4" placeholder="none"></label>
 {% if sel.address6 != "" %}
     <p class="c-hint c-fld-wide">IPv6: {{ sel.address6 }}. An IPv6 address typed above replaces it; the configuration has no verb that removes one.</p>
 {% endif %}
@@ -121,9 +121,9 @@
   <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>New VLAN <span class="c-word">{{ system_file }}</span></div>
   <form class="c-fields" id="detail-vlan" data-post-scope autocomplete="off">
     <label class="c-fld"><span>Name</span>
-      <input name="name" spellcheck="false" placeholder="{{ sel.name }}v120" maxlength="15"></label>
+      <input name="name" data-w="ifname" placeholder="{{ sel.name }}v120" maxlength="15"></label>
     <label class="c-fld"><span>VLAN ID<small class="c-fld-q">1 to 4094</small></span>
-      <input name="id" spellcheck="false" inputmode="numeric" placeholder="120"></label>
+      <input name="id" data-w="int" data-w-min="1" data-w-max="4094" data-w-msg="a VLAN id is a number from 1 to 4094" placeholder="120"></label>
     <div class="c-form-actions c-fld-wide">
       <button type="button" class="c-btn" id="detail-vlan-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;vlan&quot;, &quot;parent&quot;: &quot;{{ sel.name }}&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add to candidate</button>
     </div>

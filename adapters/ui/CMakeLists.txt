@@ -60,6 +60,14 @@ target_compile_definitions(einheit_ui_adapter_fw PRIVATE
   EINHEIT_UI_ADAPTER_FW_VOCAB="${F_UI_FW_VOCAB}"
 )
 
+# The framework's widget gallery (/dev/widgets) is a page of a
+# development build: the release and ci presets, which turn
+# F_EMBED_SOURCE_PATHS off, do not route it.
+if(F_EMBED_SOURCE_PATHS)
+  target_compile_definitions(einheit_ui_adapter_fw PRIVATE
+    F_UI_DEV_GALLERY=1)
+endif()
+
 # The words the editor completes from, read out of fwl itself at build
 # time (tools/fwl_vocab.py): its fields, enums and grammar. A field fwl
 # gained with no sentence of documentation there fails this step.

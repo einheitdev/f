@@ -104,29 +104,29 @@
             <label class="c-fld"><span>Action</span>
               <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option></select></label>
             <label class="c-fld" id="f-counter" hidden><span>Counter</span>
-              <input name="counter" spellcheck="false" placeholder="wan_ssh"></label>
+              <input name="counter" data-w="ident" placeholder="wan_ssh"></label>
             <label class="c-fld"><span>Protocol</span>
               <select name="proto"><option value="any">any</option><option value="tcp">tcp</option><option value="udp">udp</option><option value="icmp">icmp</option></select></label>
             <label class="c-fld" id="f-ports"><span>Destination port<small class="c-fld-q">one or several</small></span>
-              <input name="ports" spellcheck="false" placeholder="443, or 80, 443"></label>
+              <input name="ports" data-w="port-range" data-w-list="comma" placeholder="443, or 80, 443"></label>
             <label class="c-fld"><span>Source</span>
               <select name="src_kind"><option value="any">any</option><option value="address">address or prefix</option><option value="table">in a table</option></select></label>
             <label class="c-fld" id="f-src" hidden><span>Source address</span>
-              <input name="src" spellcheck="false" placeholder="203.0.113.0/24"></label>
+              <input name="src" data-w="ip-or-cidr" placeholder="203.0.113.0/24"></label>
             <label class="c-fld" id="f-src-table" hidden><span>Table</span>
               <select name="src_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
             <label class="c-fld"><span>Destination</span>
               <select name="dst_kind"><option value="any">any</option><option value="address">address or prefix</option><option value="table">in a table</option></select></label>
             <label class="c-fld" id="f-dst" hidden><span>Destination address</span>
-              <input name="dst" spellcheck="false" placeholder="10.0.0.5, or 10.0.0.0/24"></label>
+              <input name="dst" data-w="ip-or-cidr" placeholder="10.0.0.5, or 10.0.0.0/24"></label>
             <label class="c-fld" id="f-dst-table" hidden><span>Destination table</span>
               <select name="dst_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
             <label class="c-fld" id="f-limit"><span>Rate limit<small class="c-fld-q">packets/s per source</small></span>
-              <input name="limit" spellcheck="false" inputmode="numeric" placeholder="no limit"></label>
+              <input name="limit" data-w="int" data-w-min="1" placeholder="no limit"></label>
             <label class="c-fld" data-when="add"><span>Position</span>
               <select name="position"><option value="0">default</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Comment</span>
-              <input name="comment" placeholder="why this rule exists"></label>
+              <input name="comment" data-w="comment" placeholder="why this rule exists"></label>
           </div>
           <div class="c-col" id="rule-foreign" hidden>
             <p class="c-hint">FWL the form does not hold: move or remove it here, change it in the editor.</p>

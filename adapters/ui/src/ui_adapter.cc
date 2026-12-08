@@ -73,6 +73,7 @@
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
+#include "einheit/ui/widgets/gallery.h"
 
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
@@ -1730,6 +1731,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // system configuration and of the policy. Nothing is applied from
     // here: each candidate goes through its own review and its own
     // confirm window.
+#ifdef F_UI_DEV_GALLERY
+    // Every typed field of the framework in every state: a page of a
+    // development build, routed nowhere in a release.
+    CROW_ROUTE(app, "/dev/widgets")
+    ([eng](const crow::request& req) {
+      return Page(*eng, req, "partials/widget_gallery",
+                  ui::widgets::GalleryData(), "Widgets", "system.widgets",
+                  "system", {"box", "dev", "widgets"});
+    });
+#endif
     CROW_ROUTE(app, "/settings/backup")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/backup", BackupData(req), "Backup",
