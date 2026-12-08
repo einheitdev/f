@@ -223,7 +223,29 @@ auto ConfirmDepsFor(Engine& e) -> ConfirmDeps {
   d.remove_file = RemoveSourceFile;
   d.source_changed = [&e] { WatcherRebaseline(e.watcher); };
   d.autoreload = [&e] { return e.watcher.running.load(); };
+  d.rules = [&e] { return sysconfig::LoadChangeRules(e.change_rules_path); };
   return d;
+}
+
+// Read the change rules, or set one of them and write the file.
+auto ChangeRulesAnswer(Engine& e, const std::string& payload) -> json {
+  auto out = sysconfig::ChangeRulesRequest(e.change_rules_path, payload);
+  if (out.contains("discarded")) {
+    spdlog::warn("change rules: {} was in error ({}); rewritten from the "
+                 "defaults",
+                 e.change_rules_path,
+                 out.value("discarded", std::string()));
+  }
+  if (out.contains("changed")) {
+    const auto& c = out["changed"];
+    const auto who = c.value("who", std::string());
+    spdlog::warn("change rule {} is now {} (was {}){}",
+                 c.value("key", std::string()),
+                 c.value("to", std::string()),
+                 c.value("from", std::string()),
+                 who.empty() ? std::string() : " by " + who);
+  }
+  return out;
 }
 
 auto HandleRequest(Engine& e, const std::string& req_str)
@@ -425,6 +447,24 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       // failure (compile error, invalid bundle) ReloadFromSource
       // leaves the running program untouched — the reload path never
       // installs a broken program.
+      //
+      // An apply with no confirm window, so the box's change rules are
+      // asked first: whoever sends nothing has reviewed nothing.
+      //
+      // A reload that puts back what ran before is a way out, and is
+      // not asked for leave (IsRestoreRequest); it is said in the log.
+      const auto plain = req_str.substr(1);
+      if (IsRestoreRequest(plain)) {
+        spdlog::warn("reload asked for as a restore{}: not held to the "
+                     "change rules",
+                     ParseWho(plain).empty() ? std::string()
+                                             : " by " + ParseWho(plain));
+      } else if (auto no = RulesRefusal(ConfirmDepsFor(e),
+                                        ParsePlainRequest(plain))) {
+        spdlog::warn("reload refused: {}",
+                     no->value("error", std::string()));
+        return no->dump();
+      }
       auto r = ReloadFromSource(e);
       if (!r) {
         return ReloadErrorReply(r.error());
@@ -522,6 +562,9 @@ auto HandleRequest(Engine& e, const std::string& req_str)
                                             : " by " + parsed->second);
       }
       return reply.dump();
+    }
+    case Cmd::kChangeRules: {
+      return ChangeRulesAnswer(e, req_str.substr(1)).dump();
     }
     case Cmd::kGetZones: {
       return ZonesAnswer(e).dump();

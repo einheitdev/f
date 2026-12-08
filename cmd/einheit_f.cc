@@ -24,6 +24,7 @@
 #include "einheit/cli/shell.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
+#include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
 
 namespace {
@@ -125,6 +126,7 @@ auto main(int argc, char** argv) -> int {
   std::string editor_pref_path;
   std::string fwl_path = "fwl";
   std::string ui_users = "/etc/f/ui-users";
+  std::string change_rules = f::sysconfig::kChangeRulesPath;
   std::string ui_users_group = "www-data";
   bool locked = false;
 
@@ -173,6 +175,8 @@ auto main(int argc, char** argv) -> int {
                  "~/.einheit/editor.yaml)");
   app.add_option("--features", feature_paths.etc,
                  "This box's feature switches (`show features`)");
+  app.add_option("--change-rules", change_rules,
+                 "This box's change rules (`show change-rules`)");
   app.add_option("--packaged-features", feature_paths.packaged,
                  "The feature switches the image or package ships, "
                  "read when --features does not exist");
@@ -213,6 +217,7 @@ auto main(int argc, char** argv) -> int {
   tcfg.ui_users_path = ui_users;
   tcfg.ui_users_group = ui_users_group;
   tcfg.features = feature_paths;
+  tcfg.change_rules = change_rules;
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",

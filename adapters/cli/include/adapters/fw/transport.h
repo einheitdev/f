@@ -23,6 +23,7 @@
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
 #include "f/paths.h"
+#include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
 
 namespace einheit::adapters::fw {
@@ -100,6 +101,9 @@ struct FLocalConfig {
   /// this is the binary it runs and reads state back out of. A test
   /// bench points it at a stub; nothing else should.
   std::string systemctl_path = "systemctl";
+  /// The box's change rules (f/sysconfig/change_rules.h): read before
+  /// every apply; `set change-rule` has fd write it.
+  std::string change_rules = ::f::sysconfig::kChangeRulesPath;
   /// f-confd's control socket. f-confd owns the commit-confirmed
   /// revert timer, which has to outlive the session that armed it —
   /// so applying the system configuration goes through it whenever it

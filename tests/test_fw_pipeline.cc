@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -219,7 +220,15 @@ class FakeFd {
     d.remove_file = f::RemoveSourceFile;
     d.source_changed = [] {};
     d.autoreload = [] { return false; };
+    d.rules = [this] {
+      return f::sysconfig::LoadChangeRules(RulesPath());
+    };
     return d;
+  }
+
+  /// The rules file, beside the policy as on a box.
+  auto RulesPath() const -> std::string {
+    return (source_.parent_path() / "change-rules.yaml").string();
   }
 
   auto Handle(const std::string& body) -> std::string {
@@ -252,7 +261,14 @@ class FakeFd {
       table_writes_.emplace_back(op, json::parse(payload));
       return R"({"ok":true,"changed":1})";
     }
+    if (op == 34 && !old_.load()) {
+      return f::sysconfig::ChangeRulesRequest(RulesPath(), payload).dump();
+    }
     if (op == 4) {
+      if (auto no = f::RulesRefusal(Deps(),
+                                    f::ParsePlainRequest(payload))) {
+        return no->dump();
+      }
       auto r = Deps().reload();
       if (!r) return r.error();
       return json{{"status", "reloaded"}, {"version", r->version}}.dump();
@@ -354,6 +370,15 @@ class Pipeline : public ::testing::Test {
   auto Source() const -> fs::path { return root_ / "etc" / "rules.fw"; }
   auto System() const -> fs::path { return root_ / "etc" / "system.yaml"; }
   auto Tests() const -> fs::path { return root_ / "etc" / "tests"; }
+  auto RulesPath() const -> fs::path {
+    return root_ / "etc" / "change-rules.yaml";
+  }
+  /// An admin sets one change rule, as `set change-rule` does.
+  auto SetRule(const std::string& key, const std::string& value) -> void {
+    auto& tx = Login();
+    const auto r = Ask(tx, "root", "change_rule_set", {key, value});
+    ASSERT_TRUE(Ok(r)) << Why(r);
+  }
 
   auto Config() const -> fw::FLocalConfig {
     fw::FLocalConfig cfg;
@@ -369,6 +394,7 @@ class Pipeline : public ::testing::Test {
     cfg.policy_state_dir = (root_ / "state").string();
     cfg.editor_pref_path = (root_ / "editor.yaml").string();
     cfg.fwl_path = (root_ / "fwl").string();
+    cfg.change_rules = RulesPath().string();
     return cfg;
   }
 
@@ -1353,6 +1379,268 @@ TEST_F(Pipeline, ServingTimeIsAWordThatHasToBeTyped) {
   EXPECT_NE(diff.find("serve: true"), std::string::npos) << diff;
   // The word is not taken for an upstream.
   EXPECT_EQ(diff.find("- serve"), std::string::npos) << diff;
+}
+
+// -- the box's change rules ---------------------------------------------
+
+TEST_F(Pipeline, AnAdminSetsAChangeRuleAndItIsShown) {
+  auto& tx = Login();
+  auto shown = Body(Ask(tx, "ada", "show_change_rules"));
+  EXPECT_TRUE(shown.value("ok", false));
+  EXPECT_EQ(shown["rules"]["confirm-required"], "off");
+  EXPECT_EQ(shown["source"], "");
+  EXPECT_EQ(shown["rows"].size(), 7u);
+
+  const auto set =
+      Ask(tx, "root", "change_rule_set", {"confirm-required", "on"});
+  ASSERT_TRUE(Ok(set)) << Why(set);
+  EXPECT_EQ(Body(set)["changed"]["to"], "on");
+  EXPECT_EQ(fd_->Saw(34), 1);
+  shown = Body(Ask(tx, "ada", "show_change_rules"));
+  EXPECT_EQ(shown["rules"]["confirm-required"], "on");
+  EXPECT_EQ(shown["source"], RulesPath().string());
+
+  // A word the rule does not take never reaches fd.
+  const auto bad = Ask(tx, "root", "change_rule_set", {"tests", "maybe"});
+  ASSERT_FALSE(Ok(bad));
+  EXPECT_EQ(bad.error->code, "bad_argument");
+  const auto none = Ask(tx, "root", "change_rule_set", {"review"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_NE(none.error->message.find("confirm-required"),
+            std::string::npos);
+  EXPECT_EQ(fd_->Saw(34), 1);
+}
+
+TEST_F(Pipeline, APlainCommitIsRefusedWhenAWindowIsRequired) {
+  SetRule("confirm-required", "on");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r = Ask(tx, "ada", "commit");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("change rule `confirm-required: on`"),
+            std::string::npos)
+      << r.error->message;
+  EXPECT_NE(r.error->message.find("set change-rule confirm-required"),
+            std::string::npos);
+  EXPECT_NE(r.error->message.find(RulesPath().string()), std::string::npos);
+  EXPECT_NE(r.error->hint.find("commit confirmed"), std::string::npos);
+  // Nothing was compiled, and fd was not asked to load anything.
+  EXPECT_EQ(fd_->Compiles(), 0);
+  EXPECT_EQ(fd_->Saw(4), 0);
+  EXPECT_EQ(fd_->Loaded(), kPolicy);
+  // `reload firewall` is an apply with no window too.
+  const auto reload = Ask(tx, "ada", "reload_firewall");
+  ASSERT_FALSE(Ok(reload));
+  EXPECT_EQ(reload.error->code, "change_rule");
+  // The session is still open and the confirmed commit goes through.
+  const auto ok = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(ok)) << Why(ok);
+  EXPECT_TRUE(fd_->Armed());
+}
+
+TEST_F(Pipeline, TheWindowIsHeldToTheRangeAndTheDefaultIsTheBoxs) {
+  SetRule("confirm-max", "30");
+  SetRule("confirm-default", "12");
+  SetRule("confirm-min", "3");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  for (const auto& [minutes, rule] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"2", "confirm-min"}, {"45", "confirm-max"}}) {
+    const auto r = Ask(tx, "ada", "commit_confirmed", {minutes});
+    ASSERT_FALSE(Ok(r)) << minutes;
+    EXPECT_EQ(r.error->code, "change_rule");
+    EXPECT_NE(r.error->message.find("change rule `" + rule),
+              std::string::npos)
+        << r.error->message;
+    EXPECT_NE(r.error->hint.find("3 to 30"), std::string::npos);
+  }
+  EXPECT_EQ(fd_->Saw(17), 0);
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["window_s"], 12 * 60);
+  // `extend` is held to it as well, by fd.
+  const auto far = Ask(tx, "ada", "extend_confirm", {"60"});
+  ASSERT_FALSE(Ok(far));
+  EXPECT_EQ(far.error->code, "change_rule");
+  EXPECT_EQ(fd_->State().window_s, 12 * 60);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "extend_confirm")));
+  EXPECT_EQ(fd_->State().window_s, 12 * 60);
+}
+
+TEST_F(Pipeline, ReviewWantsShowDiffAfterTheLastEdit) {
+  SetRule("review", "on");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("change rule `review: on`"),
+            std::string::npos);
+  EXPECT_NE(r.error->hint.find("show diff"), std::string::npos);
+
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "show_diff")));
+  // An edit after the diff was shown: it has to be shown again.
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "udp", "53"})));
+  r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_EQ(fd_->Compiles(), 0);
+
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "show_diff")));
+  r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_TRUE(fd_->Armed());
+}
+
+TEST_F(Pipeline, ReviewRefusesAnEditOutsideASession) {
+  SetRule("review", "on");
+  auto& tx = Login();
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->hint.find("configure"), std::string::npos);
+  EXPECT_EQ(ReadText(Source()), kPolicy);
+  EXPECT_EQ(fd_->Saw(17), 0);
+}
+
+TEST_F(Pipeline, ACommitSaysWhatItIsForWhenTheRuleAsks) {
+  SetRule("comment", "on");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  auto r = Ask(tx, "ada", "commit_confirmed", {"7"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("change rule `comment: on`"),
+            std::string::npos);
+  EXPECT_NE(r.error->hint.find("comment <text>"), std::string::npos);
+  EXPECT_EQ(fd_->Compiles(), 0);
+
+  r = Ask(tx, "ada", "commit_confirmed",
+          {"7", "comment", "443", "for", "the", "proxy"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  const auto state = fd_->State();
+  EXPECT_EQ(state.comment, "443 for the proxy");
+  EXPECT_EQ(state.window_s, 420);
+}
+
+TEST_F(Pipeline, MustPassTakesTheWordAway) {
+  SetRule("tests", "must-pass");
+  WriteText(Tests() / "web.pkt", "case FAIL\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r =
+      Ask(tx, "ada", "commit_confirmed", {"ignore-failing-tests"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("change rule `tests: must-pass`"),
+            std::string::npos);
+  EXPECT_EQ(fd_->Compiles(), 0);
+  // `reload firewall confirmed` runs no tests, so it may not apply.
+  const auto reload = Ask(tx, "ada", "reload_firewall", {"confirmed", "5"});
+  ASSERT_FALSE(Ok(reload));
+  EXPECT_EQ(reload.error->code, "change_rule");
+  EXPECT_NE(reload.error->message.find("were not run"), std::string::npos);
+}
+
+TEST_F(Pipeline, AnOverrideCarriesItsReasonToFd) {
+  SetRule("tests", "override-reason");
+  WriteText(Tests() / "web.pkt", "case FAIL\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  auto r = Ask(tx, "ada", "commit_confirmed", {"ignore-failing-tests"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("without a reason"), std::string::npos);
+  r = Ask(tx, "ada", "commit_confirmed",
+          {"ignore-failing-tests", "reason", "web.pkt", "is", "stale"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(fd_->State().override_reason, "web.pkt is stale");
+}
+
+TEST_F(Pipeline, WithTestsOffTheyAreNotRunAndTheReplySaysSo) {
+  SetRule("tests", "off");
+  WriteText(Tests() / "web.pkt", "case FAIL\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  const auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_EQ(Body(r)["test"]["state"], "skipped");
+  EXPECT_NE(Body(r).value("tests_skipped", "").find("tests: off"),
+            std::string::npos);
+  EXPECT_TRUE(fd_->Armed());
+}
+
+TEST_F(Pipeline, TheRulesBindTheSystemConfigurationToo) {
+  StartConfd();
+  SetRule("confirm-required", "on");
+  SetRule("comment", "on");
+  auto& tx = Login();
+  // The file as it is, with no window.
+  auto r = Ask(tx, "ada", "apply_system");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->hint.find("apply system confirmed"), std::string::npos);
+  // With a window and no comment.
+  r = Ask(tx, "ada", "apply_system_confirmed", {"5"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_NE(r.error->message.find("change rule `comment: on`"),
+            std::string::npos);
+  // One `set` outside a session carries no comment either, and the
+  // file is not touched.
+  r = Ask(tx, "ada", "hostname_set", {"box7"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_EQ(ReadText(System()), kSystem);
+  EXPECT_FALSE(confd_->runtime.PendingConfirmState().armed);
+
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "hostname_set", {"box7"})));
+  r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  r = Ask(tx, "ada", "commit_confirmed", {"comment", "rename", "the", "box"});
+  ASSERT_TRUE(Ok(r)) << Why(r);
+  EXPECT_TRUE(confd_->runtime.PendingConfirmState().armed);
+  EXPECT_NE(ReadText(System()).find("box7"), std::string::npos);
+}
+
+TEST_F(Pipeline, AStagedSystemEditIsReviewedWithShowDiffSystem) {
+  StartConfd();
+  SetRule("review", "on");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "hostname_set", {"box7"})));
+  auto r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_FALSE(Ok(r));
+  EXPECT_NE(r.error->hint.find("show diff system"), std::string::npos);
+  EXPECT_EQ(ReadText(System()), kSystem);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "show_diff_system")));
+  r = Ask(tx, "ada", "commit_confirmed");
+  ASSERT_TRUE(Ok(r)) << Why(r);
+}
+
+TEST_F(Pipeline, ARulesFileInErrorRefusesAppliesAndNotTheWayOut) {
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"})));
+  ASSERT_TRUE(fd_->Armed());
+  WriteText(RulesPath(), "review: maybe\n");
+  const auto shown = Body(Ask(tx, "ada", "show_change_rules"));
+  EXPECT_FALSE(shown.value("ok", true));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "rollback_now")));
+  EXPECT_FALSE(fd_->Armed());
+  const auto r = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_FALSE(Ok(r));
+  EXPECT_EQ(r.error->code, "change_rule");
+  EXPECT_NE(r.error->message.find("cannot be read"), std::string::npos);
 }
 
 }  // namespace

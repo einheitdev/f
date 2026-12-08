@@ -104,6 +104,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "table_reload", "table_list", "ban", "unban", "endpoint_attach",
       "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
+      "change_rule_set",
       "conntrack_set", "iface_set_mtu", "iface_set_state",
       "ui_user_set", "ui_user_delete", "set_editor", "save_config",
       "clear_configure_lock"};
@@ -145,7 +146,9 @@ auto Usage(const CommandSpec& spec) -> std::string {
     const bool last = i + 1 == spec.args.size();
     std::string name = "<" + a.name + ">";
     // A flag that is a literal word is shown as the word.
-    if (a.name.find('-') != std::string::npos || a.name == "force") {
+    // So is a keyword with its text: `comment <text>`.
+    if (a.name.find('-') != std::string::npos || a.name == "force" ||
+        a.name.find(' ') != std::string::npos) {
       name = a.name;
     }
     if (last && spec.variadic) name += "...";

@@ -105,6 +105,19 @@ auto Finish(PolicyConfirm* state, ConfirmOutcome* last,
   *state = PolicyConfirm{};
 }
 
+// What a request says the change went through.
+auto FactsOf(const json& j) -> sysconfig::ChangeFacts {
+  sysconfig::ChangeFacts facts;
+  if (const auto e = j.find("evidence"); e != j.end()) {
+    facts = sysconfig::FactsFromJson(*e, facts);
+  }
+  // The document is the policy whatever a client wrote: this is fd.
+  facts.document = "policy";
+  const auto comment = Str(j, "comment");
+  if (!comment.empty()) facts.comment = comment;
+  return facts;
+}
+
 }  // namespace
 
 auto ParseConfirmRequest(std::string_view payload)
@@ -187,7 +200,32 @@ auto ParseConfirmRequest(std::string_view payload)
     return std::unexpected(
         "the request carries more than 8 MiB of policy source");
   }
+  out.facts = FactsOf(j);
   return out;
+}
+
+auto ParsePlainRequest(std::string_view payload) -> sysconfig::ChangeFacts {
+  const auto j = json::parse(payload, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return {};
+  return FactsOf(j);
+}
+
+auto IsRestoreRequest(std::string_view payload) -> bool {
+  const auto j = json::parse(payload, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return false;
+  const auto it = j.find("restore");
+  return it != j.end() && it->is_boolean() && it->get<bool>();
+}
+
+auto RulesRefusal(const ConfirmDeps& deps, const sysconfig::ChangeFacts& facts)
+    -> std::optional<json> {
+  if (!deps.rules) return std::nullopt;
+  const auto no = sysconfig::JudgeChange(deps.rules(), facts);
+  if (!no) return std::nullopt;
+  return json{{"error", no->message},
+              {"rule", no->rule},
+              {"hint", no->hint},
+              {"stage", "rules"}};
 }
 
 auto ParseExtendRequest(std::string_view payload)
@@ -296,6 +334,13 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
   (void)last;
   if (!InWindowRange(req.minutes)) {
     return Err(WindowError(std::to_string(req.minutes)));
+  }
+  // The box's rules, before a file is touched.
+  {
+    auto facts = req.facts;
+    facts.confirmed = true;
+    facts.minutes = req.minutes;
+    if (auto no = RulesRefusal(deps, facts)) return *no;
   }
   for (const auto& [path, _] : req.files) {
     if (!IsPolicySourcePath(deps.source_root, path)) {
@@ -418,6 +463,9 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
     state->from = req.from;
     state->summary = req.summary;
     state->id = req.id;
+    state->comment = req.facts.comment;
+    state->override_reason =
+        req.facts.override_tests ? req.facts.reason : std::string();
   } else {
     // A second apply inside the window: more files may be on the way
     // back, and none that already is gets a newer "before".
@@ -430,6 +478,10 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
     if (!req.from.empty()) state->from = req.from;
     if (!req.summary.empty()) state->summary = req.summary;
     if (!req.id.empty()) state->id = req.id;
+    if (!req.facts.comment.empty()) state->comment = req.facts.comment;
+    if (req.facts.override_tests && !req.facts.reason.empty()) {
+      state->override_reason = req.facts.reason;
+    }
   }
   json out = {
       {"status", "reloaded"},
@@ -509,6 +561,19 @@ auto ExtendConfirm(PolicyConfirm* state, const ConfirmDeps& deps,
   if (!InWindowRange(minutes)) {
     return Err(WindowError(std::to_string(minutes)));
   }
+  if (deps.rules) {
+    const auto doc = deps.rules();
+    // A rules file in error holds applies back, not the window of one
+    // that is already live: the range is then the built-in one.
+    if (doc.Ok()) {
+      if (const auto no = sysconfig::JudgeWindow(doc, minutes)) {
+        return json{{"error", no->message},
+                    {"rule", no->rule},
+                    {"hint", no->hint},
+                    {"stage", "rules"}};
+      }
+    }
+  }
   state->window_s = static_cast<std::int64_t>(minutes) * 60;
   state->deadline_s = deps.now_s() + state->window_s;
   json out = {{"ok", true},
@@ -579,6 +644,8 @@ auto ConfirmStatus(const PolicyConfirm& state, const ConfirmOutcome& last,
     j["policy_pending_from"] = state.from;
     j["policy_pending_summary"] = state.summary;
     j["policy_pending_id"] = state.id;
+    j["policy_pending_comment"] = state.comment;
+    j["policy_pending_override"] = state.override_reason;
     j["policy_restores_source"] = !state.restore.empty();
   }
   if (!last.state.empty()) {

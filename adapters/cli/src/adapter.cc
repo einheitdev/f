@@ -4199,6 +4199,58 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
 // -- Adapter class ---------------------------------------------------
 
 /// The switches as a table, then what to do about them.
+// `show change-rules`, and what `set change-rule` leaves.
+auto RenderChangeRules(const Response& response, Renderer& renderer)
+    -> void {
+  const auto j = ParseData(response);
+  if (!j.is_object()) return;
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, 78)) out << l << "\n";
+  };
+  if (j.contains("changed")) {
+    const auto& c = j["changed"];
+    say(std::format("change rule {} is now {} (was {}). It is in force "
+                    "for the next apply, here and in the web console.",
+                    c.value("key", ""), c.value("to", ""),
+                    c.value("from", "")));
+  }
+  Table t;
+  AddColumn(t, "RULE", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  AddColumn(t, "DEFAULT", Align::Left, Priority::Medium);
+  AddColumn(t, "WHAT IT DOES", Align::Left, Priority::Low);
+  for (const auto& row : j.value("rows", json::array())) {
+    const auto value = row.value("value", "");
+    AddRow(t, {Cell{row.value("rule", "")},
+               value == row.value("default", "")
+                   ? Cell{value}
+                   : Cell{value, Semantic::Warn},
+               Cell{row.value("default", "")},
+               Cell{row.value("what", "")}});
+  }
+  RenderFormatted(t, renderer);
+  for (const auto& e : j.value("errors", json::array())) {
+    say(e.get<std::string>());
+  }
+  if (!j.value("ok", true)) {
+    say("The change rules are in error, so no change is applied until "
+        "the file is fixed or removed: a rule that exists to hold "
+        "changes back does not stop holding because of a typing "
+        "mistake. `confirm` and `rollback now` still work.");
+  }
+  if (j.contains("changed")) return;
+  const auto source = j.value("source", std::string());
+  say(source.empty()
+          ? "No rules file: every rule has its default, which is what "
+            "this box did before the rules existed. " +
+                j.value("file", std::string()) + " would change that."
+          : "Read from " + source + ", again for every apply.");
+  say("An admin changes one with `set change-rule <rule> <value>`, or "
+      "in the web console under Settings. `tests` is about the policy "
+      "only; the others bind the system configuration too.");
+}
+
 auto RenderShowFeatures(const Response& response, Renderer& renderer)
     -> void {
   const auto j = ParseData(response);
@@ -4310,6 +4362,14 @@ class FwAdapter final : public cli::ProductAdapter {
              "and where that was decided. Features are turned off "
              "in /etc/f/features.yaml by whoever builds or installs "
              "the box; nothing in this shell changes them."),
+        Show("change-rules", "show_change_rules",
+             "What a change must have gone through before this box "
+             "applies it: whether the diff must have been looked at, "
+             "what failing tests mean, the confirm window anybody may "
+             "ask for, whether an apply may go without one, and "
+             "whether it must say what it is for. An admin sets them "
+             "with `set change-rule`; they bind this shell and the web "
+             "console alike."),
         Show("status", "show_status",
              "Daemon status, uptime, attach state"),
         Show("interfaces", "show_interfaces",
@@ -4397,6 +4457,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetDhcpDns(),
         MakeSetLogLevel(),
         MakeSetAutoreload(),
+        MakeSetChangeRule(),
         MakeSetConntrack(),
         MakeShowTables(),
         MakeShowTable(),
@@ -4482,6 +4543,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowStatus(response, renderer);
     } else if (wc == "show_features") {
       RenderShowFeatures(response, renderer);
+    } else if (wc == "show_change_rules" || wc == "change_rule_set") {
+      RenderChangeRules(response, renderer);
     } else if (wc == "show_interfaces") {
       RenderShowInterfaces(response, renderer);
     } else if (wc == "show_zones") {
@@ -4962,12 +5025,20 @@ class FwAdapter final : public cli::ProductAdapter {
     // invocations refuse session commands outright, which made
     // `einheit-f apply system confirmed 5` over SSH impossible. That
     // is the one context the command exists for.
+    // `comment` takes the rest of the line.
+    c.variadic = true;
     c.args = {{
-        .name = "force",
-        .help = "Pass 'force' to overwrite artifacts that were "
-                "edited by hand",
-        .required = false,
-    }};
+                  .name = "force",
+                  .help = "Pass 'force' to overwrite artifacts that "
+                          "were edited by hand",
+                  .required = false,
+              },
+              {
+                  .name = "comment <text>",
+                  .help = "What the change is for; the change rule "
+                          "`comment` can require it",
+                  .required = false,
+              }};
     return c;
   }
 
@@ -4998,7 +5069,15 @@ class FwAdapter final : public cli::ProductAdapter {
                     "were edited by hand",
             .required = false,
         },
+        {
+            .name = "comment <text>",
+            .help = "What the change is for; the change rule "
+                    "`comment` can require it",
+            .required = false,
+        },
     };
+    // `comment` takes the rest of the line.
+    c.variadic = true;
     return c;
   }
 
@@ -5181,9 +5260,19 @@ class FwAdapter final : public cli::ProductAdapter {
              "`ignore-failing-tests` is given.";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
+    // `comment` and `reason` take the rest of the line.
+    c.variadic = true;
     c.args = {{.name = "ignore-failing-tests",
                .help = "The literal word, to apply a candidate whose "
                        "tests fail",
+               .required = false},
+              {.name = "comment <text>",
+               .help = "What the change is for; the change rule "
+                       "`comment` can require it",
+               .required = false},
+              {.name = "reason <text>",
+               .help = "Why failing tests are overridden; the change "
+                       "rule `tests: override-reason` requires it",
                .required = false}};
     return c;
   }
@@ -5204,13 +5293,25 @@ class FwAdapter final : public cli::ProductAdapter {
              "the same way.";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
+    // `comment` and `reason` take the rest of the line.
+    c.variadic = true;
     c.args = {
         {.name = "minutes",
-         .help = "How long you have to confirm; 5 when left out",
+         .help = "How long you have to confirm; the change rule "
+                 "`confirm-default` when left out (5 unless an admin "
+                 "set another)",
          .required = false},
         {.name = "ignore-failing-tests",
          .help = "The literal word, to apply a candidate whose tests "
                  "fail",
+         .required = false},
+        {.name = "comment <text>",
+         .help = "What the change is for; the change rule `comment` "
+                 "can require it",
+         .required = false},
+        {.name = "reason <text>",
+         .help = "Why failing tests are overridden; the change rule "
+                 "`tests: override-reason` requires it",
          .required = false},
     };
     return c;
@@ -5849,6 +5950,31 @@ class FwAdapter final : public cli::ProductAdapter {
     c.args = {{.name = "level",
                .help = "trace, debug, info, warn or error",
                .required = true}};
+    return c;
+  }
+
+  static auto MakeSetChangeRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set change-rule";
+    c.wire_command = "change_rule_set";
+    c.help = "Set one of the box's change rules: `review` on|off, "
+             "`tests` must-pass|override-reason|override|off, "
+             "`comment` on|off, `confirm-default`, `confirm-min` and "
+             "`confirm-max` in minutes, `confirm-required` on|off. In "
+             "force at once, for this shell and the web console, and "
+             "not itself a change that waits for a confirmation. "
+             "`show change-rules` says what each is and does.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "rule",
+         .help = "review, tests, comment, confirm-default, "
+                 "confirm-min, confirm-max or confirm-required",
+         .required = true},
+        {.name = "value",
+         .help = "on or off, a number of minutes, or for `tests` "
+                 "must-pass, override-reason, override or off",
+         .required = true},
+    };
     return c;
   }
 

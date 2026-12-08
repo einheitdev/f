@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -146,6 +147,7 @@ enum : uint8_t {
   // its text back now, and a new deadline for the window that is open.
   kRevertProg = 32,
   kExtendConfirm = 33,
+  kChangeRules = 34,
 };
 }  // namespace fd_cmd
 
@@ -751,6 +753,11 @@ struct CandidateConfig {
   /// that changed since is not overwritten unseen.
   std::string system_base;
   std::vector<std::string> system_edits;
+  /// What `show diff` and `show diff system` last showed, as a digest
+  /// of the candidate text: the diff counts as looked at only while
+  /// the candidate is still that text.
+  std::string reviewed_policy;
+  std::string reviewed_system;
 
   auto Clear() -> void { *this = CandidateConfig{}; }
 };
@@ -803,6 +810,12 @@ class FLocalTransport final
     }
     if (req.command == "show_features") {
       return HandleShowFeatures(req);
+    }
+    if (req.command == "show_change_rules") {
+      return HandleShowChangeRules(req);
+    }
+    if (req.command == "change_rule_set") {
+      return HandleSetChangeRule(req);
     }
     if (req.command == "show_status") {
       return HandleShowStatus(req);
@@ -2150,6 +2163,140 @@ class FLocalTransport final
     (*body)["features_ok"] = features.Ok();
   }
 
+  /// The box's change rules, read now (f/sysconfig/change_rules.h).
+  auto Rules() -> sc::ChangeRulesDoc {
+    return sc::LoadChangeRules(cfg_.change_rules);
+  }
+
+  /// The confirm window when nobody names one.
+  auto DefaultMinutes() -> int { return Rules().rules.confirm_default; }
+
+  /// The refusal when the change rules do not let this apply through.
+  /// fd makes the same judgement for a policy; it is made here first
+  /// so that nothing is written, compiled or staged for a change that
+  /// will be refused, and so that the system configuration, which
+  /// f-confd applies, is held to the same rules.
+  auto RulesGate(const proto::Request& req, const sc::ChangeFacts& facts)
+      -> std::optional<proto::Response> {
+    const auto no = sc::JudgeChange(Rules(), facts);
+    if (!no) return std::nullopt;
+    return MakeErr(req.id, "change_rule", no->message, no->hint);
+  }
+
+  /// The same for a system apply. A window f-confd takes as a
+  /// fraction of a minute counts as the minute it is part of.
+  auto SystemGate(const proto::Request& req, bool confirmed,
+                  const std::string& window, const std::string& comment,
+                  bool reviewed) -> std::optional<proto::Response> {
+    sc::ChangeFacts facts;
+    facts.document = "system";
+    facts.confirmed = confirmed;
+    facts.minutes =
+        static_cast<int>(std::ceil(std::atof(window.c_str())));
+    facts.comment = comment;
+    facts.reviewed = reviewed;
+    return RulesGate(req, facts);
+  }
+
+  /// A digest of the policy candidate as it is on disk now.
+  auto PolicyCandidateDigest() -> std::string {
+    std::string all;
+    for (const auto& [path, snapshot] : candidate_.snapshots) {
+      all += path;
+      all += '\0';
+      all += ReadFile(path);
+      all += '\0';
+    }
+    return Sha256Hex(all);
+  }
+
+  /// Whether `show diff` showed the policy candidate as it is now.
+  auto PolicyReviewed() -> bool {
+    return candidate_.active && !candidate_.reviewed_policy.empty() &&
+           candidate_.reviewed_policy == PolicyCandidateDigest();
+  }
+
+  /// Whether `show diff system` showed the staged edits as they are.
+  auto SystemReviewed() -> bool {
+    return candidate_.active && candidate_.system &&
+           candidate_.reviewed_system == Sha256Hex(*candidate_.system);
+  }
+
+  /// What a commit of this session's policy candidate says for itself.
+  auto CommitFacts(const CommitArgs& args, bool confirmed)
+      -> sc::ChangeFacts {
+    sc::ChangeFacts facts;
+    facts.document = "policy";
+    facts.confirmed = confirmed;
+    facts.minutes = args.minutes;
+    facts.reviewed = PolicyReviewed();
+    facts.override_tests = args.ignore_tests;
+    facts.reason = args.reason;
+    facts.comment = args.comment;
+    return facts;
+  }
+
+  /// `facts` with the tests taken as passed: what is asked before the
+  /// tests are run, so that a commit with no comment is not made to
+  /// wait for them first.
+  static auto BeforeTests(sc::ChangeFacts facts) -> sc::ChangeFacts {
+    facts.tests = "pass";
+    return facts;
+  }
+
+  /// `show change-rules`: what a change must have gone through.
+  auto HandleShowChangeRules(const proto::Request& req)
+      -> proto::Response {
+    auto body = sc::ChangeRulesJson(Rules());
+    body["file"] = cfg_.change_rules;
+    body["rows"] = ChangeRuleRows(body);
+    return MakeOk(req.id, body);
+  }
+
+  /// `set change-rule <rule> <value>`: fd writes the file, so that the
+  /// console's admin and this one go the same way and fd's own copy
+  /// is never behind.
+  auto HandleSetChangeRule(const proto::Request& req)
+      -> proto::Response {
+    if (req.args.size() != 2) {
+      std::string rules;
+      for (const auto& row : sc::ChangeRuleTable()) {
+        rules += std::format("\n  {:<17} {}", row.key, row.values);
+      }
+      return MakeErr(req.id, "missing_args",
+          "Usage: set change-rule <rule> <value>" + rules,
+          "`show change-rules` says what each is now");
+    }
+    // Refuse a word the rule does not take before fd is asked, so the
+    // answer is the same with fd down.
+    {
+      auto probe = Rules();
+      if (!probe.Ok()) probe = sc::ChangeRulesDoc{};
+      if (auto set =
+              sc::SetChangeRule(&probe.rules, req.args[0], req.args[1]);
+          !set) {
+        return MakeErr(req.id, "bad_argument", set.error(),
+                       "`show change-rules` lists the rules and what "
+                       "each may be");
+      }
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kChangeRules,
+                       json{{"key", req.args[0]},
+                            {"value", req.args[1]},
+                            {"who", req.user}}
+                           .dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "fd_error", reply.error,
+          "fd writes the rules file; an fd older than 0.18 has no "
+          "change rules (`show version`)");
+    }
+    auto body = reply.body;
+    body["file"] = body.value("source", cfg_.change_rules);
+    body["rows"] = ChangeRuleRows(body);
+    return MakeOk(req.id, body);
+  }
+
   auto HandleShowFeatures(const proto::Request& req)
       -> proto::Response {
     const auto features = Features();
@@ -2244,6 +2391,14 @@ class FLocalTransport final
       // edited by hand, and what it held before is not known here. fd
       // is still told who, so `show status` names the window.
       if (auto no = RefuseIfPending(req)) return *no;
+      {
+        // Nothing was reviewed or tested here, and the rules are told
+        // so.
+        sc::ChangeFacts facts;
+        facts.confirmed = true;
+        facts.minutes = std::atoi(m.c_str());
+        if (auto no = RulesGate(req, facts)) return *no;
+      }
       auto reply = AskFd(
           fd_cmd::kReloadProgConfirmed,
           json{{"minutes", std::atoi(m.c_str())},
@@ -2255,6 +2410,7 @@ class FLocalTransport final
       return MakeOk(req.id, reply.body);
     }
     if (auto err = RequireFd(req.id)) return *err;
+    if (auto no = RulesGate(req, sc::ChangeFacts{})) return *no;
     auto reply = AskFd(fd_cmd::kReloadProg);
     if (!reply.ok) return ReloadRefused(req.id, reply);
     return MakeOk(req.id, reply.body);
@@ -2266,6 +2422,11 @@ class FLocalTransport final
   /// `compile exit=1`.
   auto ReloadRefused(const std::string& id, const FdReply& reply)
       -> proto::Response {
+    if (reply.body.is_object() &&
+        reply.body.value("stage", "") == "rules") {
+      return MakeErr(id, "change_rule", reply.error,
+                     reply.body.value("hint", std::string()));
+    }
     if (reply.body.is_object() &&
         reply.body.value("stage", "") == "compile") {
       return MakeErr(id, "policy_error", reply.error,
@@ -2783,6 +2944,7 @@ class FLocalTransport final
   /// not be applied; `gate` gets what was found either way.
   auto GateSources(const proto::Request& req, bool ignore_tests,
                    json* gate) -> std::optional<proto::Response> {
+    const bool run_tests = Rules().rules.tests != sc::TestRule::kOff;
     // Nothing to validate is not a validated commit. `ListFwFiles`
     // returns {} for a source directory holding no .fw file and for a
     // path that is neither a file nor a directory, so a commit whose
@@ -2807,6 +2969,14 @@ class FLocalTransport final
       return MakeErr(req.id, "validation_failed",
           words.empty() ? "fwl check failed" : words,
           "Fix errors, then commit again. Nothing was applied");
+    }
+    if (!run_tests) {
+      // The change rule `tests: off`: they are not run for an apply,
+      // and the reply says so.
+      (*gate)["test"] = {{"state", "skipped"}, {"passed", 0}, {"total", 0}};
+      (*gate)["tests_skipped"] =
+          "the tests were not run: change rule `tests: off`";
+      return std::nullopt;
     }
     auto test = TestSources();
     (*gate)["test"] = {{"state", test["state"]},
@@ -2880,6 +3050,11 @@ class FLocalTransport final
     // succeeded. Telling an operator their change did not take,
     // and pointing them at `rollback`, is how a change that worked
     // gets undone.
+    if (reload.body.is_object() &&
+        reload.body.value("stage", "") == "rules") {
+      return MakeErr(req.id, "change_rule", reload.error,
+                     reload.body.value("hint", std::string()));
+    }
     const bool unknown = reload.error.starts_with("no answer in") ||
                          reload.error.starts_with("fd did not answer");
     const std::string what =
@@ -2923,9 +3098,11 @@ class FLocalTransport final
   /// console of the box itself; over the network, `commit confirmed`.
   auto HandleCommit(const proto::Request& req)
       -> proto::Response {
-    auto args = ParseCommitArgs(req.args, false);
+    auto args = ParseCommitArgs(req.args, false, DefaultMinutes());
     if (!args) return MakeErr(req.id, "bad_argument", args.error());
     if (auto no = CommitPreflight(req, "commit")) return *no;
+    auto facts = CommitFacts(*args, false);
+    if (auto no = RulesGate(req, BeforeTests(facts))) return *no;
     if (candidate_.system) {
       return MakeErr(req.id, "system_staged",
           std::format(
@@ -2941,12 +3118,16 @@ class FLocalTransport final
     if (auto no = GateSources(req, args->ignore_tests, &result)) {
       return *no;
     }
+    facts.tests = result["test"].value("state", std::string());
+    if (auto no = RulesGate(req, facts)) return *no;
     // The sources are valid. They are not yet *live*: fd has to
     // recompile and swap them in, and that is a second outcome with
     // its own way of failing. A cold start loads the last compiled
     // bundle rather than the source, so a commit fd did not apply is
     // not applied at all.
-    auto reload = AskFd(fd_cmd::kReloadProg);
+    auto reload = AskFd(
+        fd_cmd::kReloadProg,
+        AddEvidence(json{{"who", req.user}}, facts).dump());
     // Leave the session open on a failure: the snapshots are the only
     // way back to the previous policy, and the operator needs
     // `rollback candidate` to still work after a commit that did not
@@ -2981,7 +3162,7 @@ class FLocalTransport final
   /// revert works after this process is gone.
   auto HandleCommitConfirmed(const proto::Request& req)
       -> proto::Response {
-    auto args = ParseCommitArgs(req.args, true);
+    auto args = ParseCommitArgs(req.args, true, DefaultMinutes());
     if (!args) return MakeErr(req.id, "bad_argument", args.error());
     if (auto no = CommitPreflight(req, "commit confirmed")) return *no;
     const bool policy = PolicyDirty();
@@ -2999,7 +3180,7 @@ class FLocalTransport final
     if (!policy && candidate_.system) {
       // Only the system configuration was edited: this is its apply.
       auto resp = ApplyStagedSystem(
-          req, std::to_string(args->minutes), false);
+          req, std::to_string(args->minutes), false, args->comment);
       if (resp.status == proto::ResponseStatus::Ok && !IsRefusal(resp)) {
         ForgetSessionStart();
         ReleaseLock();
@@ -3025,10 +3206,14 @@ class FLocalTransport final
     if (const auto old = FdTooOld(*status); !old.empty()) {
       return MakeErr(req.id, "fd_too_old", old);
     }
+    auto facts = CommitFacts(*args, true);
+    if (auto no = RulesGate(req, BeforeTests(facts))) return *no;
     json result = json::object();
     if (auto no = GateSources(req, args->ignore_tests, &result)) {
       return *no;
     }
+    facts.tests = result["test"].value("state", std::string());
+    if (auto no = RulesGate(req, facts)) return *no;
     std::map<std::string, std::optional<std::string>> before;
     for (const auto& [path, text] : candidate_.snapshots) {
       if (candidate_.created.contains(path)) {
@@ -3041,7 +3226,9 @@ class FLocalTransport final
     const auto id = ChangeId(NowSeconds(), req.user, summary);
     auto reload = AskFd(
         fd_cmd::kReloadProgConfirmed,
-        ApplyRequest(args->minutes, req.user, summary, id, {}, before)
+        AddEvidence(ApplyRequest(args->minutes, req.user, summary, id,
+                                 {}, before),
+                    facts)
             .dump());
     if (!reload.ok) {
       if (reload.body.is_object() &&
@@ -3231,7 +3418,7 @@ class FLocalTransport final
 
   /// `extend [minutes]`: start the open window again.
   auto HandleExtend(const proto::Request& req) -> proto::Response {
-    auto minutes = ParseWindowMinutes(req.args, 0);
+    auto minutes = ParseWindowMinutes(req.args, 0, DefaultMinutes());
     if (!minutes) {
       return MakeErr(req.id, "bad_argument", minutes.error(),
                      "extend [minutes]");
@@ -3245,6 +3432,11 @@ class FLocalTransport final
             fd_cmd::kExtendConfirm,
             json{{"minutes", *minutes}, {"who", req.user}}.dump());
         if (!reply.ok) {
+          if (reply.body.is_object() &&
+              reply.body.value("stage", "") == "rules") {
+            return MakeErr(req.id, "change_rule", reply.error,
+                           reply.body.value("hint", std::string()));
+          }
           return MakeErr(req.id, "fd_error",
               std::format("fd did not extend the window; the old "
                           "deadline stands: {}",
@@ -3773,6 +3965,8 @@ class FLocalTransport final
       diff += SimpleDiff(snapshot, current, path);
     }
     if (diff.empty()) diff = "no changes";
+    // The diff was shown: what the change rule `review` asks for.
+    candidate_.reviewed_policy = PolicyCandidateDigest();
     return MakeOk(req.id, {{"diff", diff}});
   }
 
@@ -3913,7 +4107,7 @@ class FLocalTransport final
   /// Say in a reply that a system change is live and not confirmed.
   auto AddSystemWindow(const proto::Request& req, const json& confd_body,
                        json* out) -> void {
-    std::int64_t left = kDefaultConfirmMinutes * 60;
+    std::int64_t left = DefaultMinutes() * 60;
     if (confd_body.contains("confirm_within_s")) {
       const auto v = confd_body["confirm_within_s"];
       left = v.is_string() ? std::atoll(v.get<std::string>().c_str())
@@ -3943,11 +4137,16 @@ class FLocalTransport final
   /// Put this session's staged system edits on the box with one
   /// confirm window.
   auto ApplyStagedSystem(const proto::Request& req,
-                         const std::string& minutes, bool force)
+                         const std::string& minutes, bool force,
+                         const std::string& comment = "")
       -> proto::Response {
     if (!candidate_.system) {
       return MakeErr(req.id, "nothing_staged",
           "this session holds no staged system edit");
+    }
+    if (auto no = SystemGate(req, true, minutes, comment,
+                             SystemReviewed())) {
+      return *no;
     }
     const auto live = ReadFile(SystemConfigPath());
     if (live != candidate_.system_base) {
@@ -4010,6 +4209,7 @@ class FLocalTransport final
     }
     const auto live = ReadFile(SystemConfigPath());
     const auto diff = DiffSummary(live, *candidate_.system);
+    candidate_.reviewed_system = Sha256Hex(*candidate_.system);
     return MakeOk(req.id, {
         {"diff", diff.value("same", false) ? std::string("no changes")
                                            : DiffText(diff)},
@@ -4100,8 +4300,14 @@ class FLocalTransport final
       }
       return MakeOk(req.id, staged);
     }
-    // Before the file is written: a caller f-confd does not admit
-    // must not leave a system.yaml nothing has applied.
+    // Before the file is written: the box's change rules. One edit
+    // outside a session shows nobody a diff and carries no comment.
+    const auto window = std::to_string(DefaultMinutes());
+    if (auto no = SystemGate(req, ConfdAvailable(), window, "", false)) {
+      return *no;
+    }
+    // A caller f-confd does not admit must not leave a system.yaml
+    // nothing has applied.
     if (auto denied = ConfdDenied(req.id)) return *denied;
     // One change waits at a time, and this one is about to open a
     // window of its own.
@@ -4131,8 +4337,7 @@ class FLocalTransport final
         return sid.error();
       }
       auto committed = ConfdRequest(
-          req, "commit_confirmed",
-          {std::to_string(kDefaultConfirmMinutes)}, *sid,
+          req, "commit_confirmed", {window}, *sid,
           std::chrono::seconds(30));
       if (!committed) {
         DropConfdSession(req, *sid);
@@ -4467,7 +4672,16 @@ class FLocalTransport final
     if (const auto old = FdTooOld(*status); !old.empty()) {
       return MakeErr(req.id, "fd_too_old", old);
     }
-    const auto tests = ListPolicyTests(TestsDir());
+    // One edit outside a session: nobody was shown a diff and there
+    // is no comment, and the rules are told so before a test is run.
+    const auto rules = Rules();
+    sc::ChangeFacts facts;
+    facts.confirmed = true;
+    facts.minutes = rules.rules.confirm_default;
+    if (auto no = RulesGate(req, BeforeTests(facts))) return *no;
+    const bool run_tests = rules.rules.tests != sc::TestRule::kOff;
+    const auto tests =
+        run_tests ? ListPolicyTests(TestsDir()) : PolicyTests{};
     PolicyTools tools{
         .run =
             [](const std::vector<std::string>& argv) {
@@ -4498,9 +4712,13 @@ class FLocalTransport final
               "confirmed {}`",
               TestsDir(), kIgnoreTestsFlag));
     }
-    (*out)["tests"] = {{"state", test.value("state", std::string())},
+    (*out)["tests"] = {{"state", run_tests ? test.value("state",
+                                                        std::string())
+                                           : std::string("skipped")},
                        {"passed", test.value("passed", 0)},
                        {"total", test.value("total", 0)}};
+    facts.tests = (*out)["tests"].value("state", std::string());
+    if (auto no = RulesGate(req, facts)) return *no;
 
     const auto id = ChangeId(NowSeconds(), req.user, summary);
     // fd writes the file itself, having kept what was there: a policy
@@ -4508,8 +4726,9 @@ class FLocalTransport final
     // puts the text back with the bundle.
     auto reload = AskFd(
         fd_cmd::kReloadProgConfirmed,
-        ApplyRequest(kDefaultConfirmMinutes, req.user, summary, id,
-                     {{path, document}}, {})
+        AddEvidence(ApplyRequest(facts.minutes, req.user, summary, id,
+                                 {{path, document}}, {}),
+                    facts)
             .dump());
     if (!reload.ok) {
       // Same distinction as `commit`, one verb over: a refusal is a
@@ -7299,11 +7518,12 @@ class FLocalTransport final
 
   auto HandleApplySystemConfirmed(const proto::Request& req)
       -> proto::Response {
-    // `apply system confirmed [minutes] [force]`.
+    // `apply system confirmed [minutes] [force] [comment <text>]`.
     proto::Request with_window = req;
     bool force = false;
     std::vector<std::string> rest;
-    for (const auto& a : req.args) {
+    const auto [plain_args, comment] = SplitComment(req.args);
+    for (const auto& a : plain_args) {
       if (a == "force") {
         force = true;
       } else {
@@ -7313,15 +7533,19 @@ class FLocalTransport final
     if (rest.size() > 1) {
       return MakeErr(req.id, "bad_argument",
           std::format("unexpected '{}'", rest[1]),
-          "apply system confirmed [minutes] [force]");
+          "apply system confirmed [minutes] [force] [comment <text>]");
     }
     // The window is f-confd's to judge when one is named (it takes a
     // fraction of a minute, which its own tests use); only its absence
     // is decided here.
     const std::string window =
-        rest.empty() ? std::to_string(kDefaultConfirmMinutes) : rest[0];
+        rest.empty() ? std::to_string(DefaultMinutes()) : rest[0];
     if (candidate_.active && candidate_.system) {
-      return ApplyStagedSystem(req, window, force);
+      return ApplyStagedSystem(req, window, force, comment);
+    }
+    // The file as it is on disk: nobody was shown a diff of it here.
+    if (auto no = SystemGate(req, true, window, comment, false)) {
+      return *no;
     }
     with_window.args = {window};
     if (force) with_window.args.push_back("force");
@@ -7434,6 +7658,9 @@ class FLocalTransport final
           "checks: service <unit> active | link <interface> up | "
           "ping <address> | counter <name> increasing | "
           "script <path>");
+    }
+    if (auto no = SystemGate(req, true, req.args[0], "", false)) {
+      return *no;
     }
     if (auto denied = ConfdDenied(req.id)) return *denied;
     if (!ConfdAvailable()) {
@@ -7756,7 +7983,9 @@ class FLocalTransport final
       });
     }
 
-    bool force = !req.args.empty() && req.args[0] == "force";
+    const auto [plain_args, comment] = SplitComment(req.args);
+    bool force = !plain_args.empty() && plain_args[0] == "force";
+    if (auto no = SystemGate(req, false, "0", comment, false)) return *no;
     auto stale_before = StaleNetworkdUnits(cfg);
 
     // Prefer f-confd: one writer, a recorded revision, and a box that

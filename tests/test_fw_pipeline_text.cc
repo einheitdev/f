@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 
 #include <nlohmann/json.hpp>
 
@@ -231,6 +232,68 @@ TEST(DiffText, MarksWhatWasAddedRemovedAndOnlyMoved) {
   EXPECT_NE(text.find("+    4  d"), std::string::npos) << text;
   EXPECT_NE(text.find("~"), std::string::npos) << text;
   EXPECT_EQ(fw::DiffText(fw::DiffSummary("x\n", "x\n")), "");
+}
+
+TEST(PipelineText, ACommitTakesACommentAndAReasonToTheEndOfTheLine) {
+  auto a = fw::ParseCommitArgs(
+      {"10", "ignore-failing-tests", "comment", "open", "443", "reason",
+       "the", "test", "is", "stale"},
+      true);
+  ASSERT_TRUE(a.has_value()) << a.error();
+  EXPECT_EQ(a->minutes, 10);
+  EXPECT_TRUE(a->ignore_tests);
+  EXPECT_EQ(a->comment, "open 443");
+  EXPECT_EQ(a->reason, "the test is stale");
+  // Either order, and a plain commit takes them too.
+  a = fw::ParseCommitArgs({"reason", "why", "comment", "what", "for"},
+                          false);
+  ASSERT_TRUE(a.has_value()) << a.error();
+  EXPECT_EQ(a->reason, "why");
+  EXPECT_EQ(a->comment, "what for");
+  // A number inside a comment is a word of it, not a window.
+  a = fw::ParseCommitArgs({"comment", "port", "8443"}, true);
+  ASSERT_TRUE(a.has_value());
+  EXPECT_EQ(a->comment, "port 8443");
+  // The box's default window, when none is named.
+  EXPECT_EQ(fw::ParseCommitArgs({}, true, 12)->minutes, 12);
+  EXPECT_EQ(fw::ParseCommitArgs({}, true)->minutes, 5);
+  EXPECT_EQ(*fw::ParseWindowMinutes({}, 0, 9), 9);
+  // What is not one of the words is still refused, and the usage
+  // names the new ones.
+  const auto bad = fw::ParseCommitArgs({"force"}, false);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().find("comment <text>"), std::string::npos);
+}
+
+TEST(PipelineText, ACommentIsSplitOffAnApplysArguments) {
+  auto [rest, comment] =
+      fw::SplitComment({"5", "force", "comment", "new", "uplink"});
+  EXPECT_EQ(rest, (std::vector<std::string>{"5", "force"}));
+  EXPECT_EQ(comment, "new uplink");
+  std::tie(rest, comment) = fw::SplitComment({"force"});
+  EXPECT_EQ(rest, (std::vector<std::string>{"force"}));
+  EXPECT_TRUE(comment.empty());
+  // The word inside a comment is a word of the comment.
+  std::tie(rest, comment) = fw::SplitComment({"comment", "no", "comment"});
+  EXPECT_TRUE(rest.empty());
+  EXPECT_EQ(comment, "no comment");
+}
+
+TEST(PipelineText, TheEvidenceRidesOnTheApplyRequest) {
+  f::sysconfig::ChangeFacts facts;
+  facts.reviewed = true;
+  facts.tests = "pass";
+  facts.comment = "open 443";
+  const auto j = fw::AddEvidence(
+      fw::ApplyRequest(5, "ada", "one rule", "id-1", {}, {}), facts);
+  EXPECT_EQ(j["minutes"], 5);
+  EXPECT_EQ(j["comment"], "open 443");
+  EXPECT_TRUE(j["evidence"]["reviewed"].get<bool>());
+  EXPECT_EQ(j["evidence"]["tests"], "pass");
+  // No comment, no key: an older fd is sent nothing it would trip on.
+  facts.comment.clear();
+  EXPECT_FALSE(
+      fw::AddEvidence(json::object(), facts).contains("comment"));
 }
 
 }  // namespace

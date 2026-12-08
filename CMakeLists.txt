@@ -213,6 +213,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
+  src/sysconfig/change_rules.cc
   src/sysconfig/features.cc
   src/sysconfig/ipv6.cc
   src/sysconfig/model.cc
@@ -233,6 +234,7 @@ target_include_directories(libf-sysconfig PUBLIC
 
 target_link_libraries(libf-sysconfig PUBLIC
   libf-sha256
+  nlohmann_json::nlohmann_json
   yaml-cpp::yaml-cpp
 )
 
@@ -373,6 +375,7 @@ target_include_directories(libf-policy-confirm PUBLIC
 )
 
 target_link_libraries(libf-policy-confirm PUBLIC
+  libf-sysconfig
   nlohmann_json::nlohmann_json
 )
 

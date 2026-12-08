@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-109 commands, and 26 of the shell's own.
+111 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -46,9 +46,9 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `apply system [force]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
+| `apply system [force] [comment <text>...]` | operator | any system | applies with NO window | Generate, validate and install the daemon configs from the system configuration |
 | `apply system auto <minutes> <check>...` | operator | any system | applies and opens a confirm window | Apply the system configuration and let a health check on this box confirm it. |
-| `apply system confirmed [<minutes>] [force]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
+| `apply system confirmed [<minutes>] [force] [comment <text>...]` | operator | any system | applies and opens a confirm window | Apply the system configuration and roll it back automatically unless `confirm` is run within the window (5 minutes unless you name one). |
 
 ### ban
 
@@ -73,8 +73,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `commit [ignore-failing-tests]` | operator | policy-edit | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
-| `commit confirmed [<minutes>] [ignore-failing-tests]` | operator | policy-edit | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
+| `commit [ignore-failing-tests] [comment <text>] [reason <text>...]` | operator | policy-edit | applies with NO window | Compile and test the candidate and make it the policy, with NO confirm window. |
+| `commit confirmed [<minutes>] [ignore-failing-tests] [comment <text>] [reason <text>...]` | operator | policy-edit | applies and opens a confirm window | Compile, test and apply the candidate, and open a confirm window (5 minutes unless you name one, 1 to 1440). |
 
 ### configure
 
@@ -194,6 +194,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 |---|---|---|---|---|
 | `set address <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set an interface's address in the system configuration (accepts a CIDR or 'dhcp') and apply it |
 | `set autoreload <state> [<seconds>]` | admin | - | immediate, not through the pipeline | Whether the box recompiles and hot-swaps the policy when its source file changes on disk. |
+| `set change-rule <rule> <value>` | admin | - | immediate, not through the pipeline | Set one of the box's change rules: `review` on\|off, `tests` must-pass\|override-reason\|override\|off, `comment` on\|off, `confirm-default`, `confirm-min` and `confirm-max` in minutes, `confirm-required` on\|off. |
 | `set conntrack <field> <seconds>` | admin | - | immediate, not through the pipeline | How long an idle flow stays tracked, and how often the daemon sweeps expired ones. |
 | `set dhcp <zone> <range> [<lease>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Serve DHCP on a zone. |
 | `set dhcp dns <zone> [<server>...]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Resolvers the DHCP server advertises to clients. |
@@ -221,6 +222,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `show boot` | any | - | reads | What the last boot did: which revision was applied, whether every step worked, and whether the box disagreed with the configuration once it was on. |
+| `show change-rules` | any | - | reads | What a change must have gone through before this box applies it: whether the diff must have been looked at, what failing tests mean, the confirm window anybody may ask for, whether an apply may go without one, and whether it must say what it is for. |
 | `show commits` | any | - | reads | System-configuration revisions f-confd has recorded, who applied what, and when. |
 | `show config` | any | - | reads | The policy files as text. |
 | `show configure lock` | any | policy-edit | reads | Who holds configure mode, since when, whether their session is still running, and whether an editor is open in it |
@@ -325,6 +327,8 @@ One change waits at a time, whichever document it is and whichever client made i
 Two limits are `f-confd`'s: a system window cannot be extended, and on a box nothing was ever applied to, the first revision cannot be reverted by hand (its window still reverts by itself). Both commands say so when they meet it.
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
+
+**How strict all of this is, is the box's change rules** ([change-rules.md](change-rules.md)): whether `show diff` must have been run before a commit, whether the word above is enough, needs a `reason <why>` or is no use at all, how long a window may be and what it is when none is named, whether `commit`, `apply system` and `reload firewall` may go without one, and whether a change must carry `comment <text>`. `show change-rules` lists them; an admin sets one with `set change-rule <rule> <value>`, here or in the console, and it binds both. With none set, everything above is exactly as written.
 
 ### Global options
 

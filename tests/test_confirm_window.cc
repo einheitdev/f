@@ -54,6 +54,8 @@ struct FakeBox {
   bool autoreload = false;
   int rebaselined = 0;
   std::vector<std::string> reverted_to;
+  /// The box's change rules, as the file's text.
+  std::string rules;
 
   auto Deps() -> ConfirmDeps {
     ConfirmDeps d;
@@ -92,6 +94,10 @@ struct FakeBox {
     };
     d.source_changed = [this] { ++rebaselined; };
     d.autoreload = [this] { return autoreload; };
+    d.rules = [this] {
+      return f::sysconfig::ParseChangeRules(rules,
+                                            "/etc/f/change-rules.yaml");
+    };
     return d;
   }
 };
@@ -601,7 +607,166 @@ TEST(ControlProtocol, TheNewOpcodesHaveTheirNumbers) {
   EXPECT_EQ(static_cast<int>(f::Cmd::kConfirmProg), 18);
   EXPECT_EQ(static_cast<int>(f::Cmd::kRevertProg), 32);
   EXPECT_EQ(static_cast<int>(f::Cmd::kExtendConfirm), 33);
-  EXPECT_EQ(f::kControlProtocol, 2);
+  EXPECT_EQ(f::kControlProtocol, 3);
+  EXPECT_EQ(static_cast<int>(f::Cmd::kChangeRules), 34);
+}
+
+// -- the change rules --------------------------------------------------
+
+TEST(ConfirmRules, APayloadCarriesTheCommentAndTheEvidence) {
+  const json j = {{"minutes", 5},
+                  {"who", "ada"},
+                  {"comment", "open 443"},
+                  {"evidence",
+                   {{"reviewed", true},
+                    {"tests", "fail"},
+                    {"override_tests", true},
+                    {"reason", "test is stale"},
+                    {"document", "system"}}}};
+  auto r = ParseConfirmRequest(j.dump());
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->facts.comment, "open 443");
+  EXPECT_TRUE(r->facts.reviewed);
+  EXPECT_EQ(r->facts.tests, "fail");
+  EXPECT_TRUE(r->facts.override_tests);
+  EXPECT_EQ(r->facts.reason, "test is stale");
+  // fd applies the policy, whatever a client wrote.
+  EXPECT_EQ(r->facts.document, "policy");
+  // A client that says nothing has reviewed and tested nothing.
+  auto bare = ParseConfirmRequest("5");
+  ASSERT_TRUE(bare.has_value());
+  EXPECT_FALSE(bare->facts.reviewed);
+  EXPECT_TRUE(bare->facts.tests.empty());
+  EXPECT_TRUE(f::ParsePlainRequest("").comment.empty());
+  EXPECT_EQ(f::ParsePlainRequest(R"({"comment":"x"})").comment, "x");
+}
+
+TEST(ConfirmRules, WithNoRulesFileAnOldClientIsServedAsBefore) {
+  FakeBox box;
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  auto bare = ParseConfirmRequest("5");
+  ASSERT_TRUE(bare.has_value());
+  const auto reply = ApplyConfirmed(&st, &last, box.Deps(), *bare);
+  EXPECT_FALSE(reply.contains("error")) << reply.dump();
+  EXPECT_TRUE(st.armed);
+  EXPECT_FALSE(f::RulesRefusal(box.Deps(), f::ParsePlainRequest(""))
+                   .has_value());
+}
+
+TEST(ConfirmRules, ARefusedApplyWritesNothingAndOpensNoWindow) {
+  FakeBox box;
+  box.rules = "comment: on\n";
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  auto req = Request(5);
+  req.files = {{"/etc/f/rules.fw", "default allow\n"}};
+  const auto reply = ApplyConfirmed(&st, &last, box.Deps(), req);
+  ASSERT_TRUE(reply.contains("error"));
+  EXPECT_EQ(reply["rule"], "comment");
+  EXPECT_EQ(reply["stage"], "rules");
+  EXPECT_NE(reply["error"].get<std::string>().find(
+                "change rule `comment: on`"),
+            std::string::npos);
+  EXPECT_NE(reply["error"].get<std::string>().find(
+                "set change-rule comment"),
+            std::string::npos);
+  EXPECT_FALSE(reply["hint"].get<std::string>().empty());
+  EXPECT_FALSE(st.armed);
+  EXPECT_EQ(box.compiles, 0);
+  EXPECT_EQ(box.files["/etc/f/rules.fw"], "default drop\n");
+
+  // With the comment it is applied, and the window carries it.
+  req.facts.comment = "allow everything for the bench";
+  const auto ok = ApplyConfirmed(&st, &last, box.Deps(), req);
+  ASSERT_FALSE(ok.contains("error")) << ok.dump();
+  json status;
+  ConfirmStatus(st, last, box.now, &status);
+  EXPECT_EQ(status["policy_pending_comment"],
+            "allow everything for the bench");
+  EXPECT_EQ(status["policy_pending_override"], "");
+}
+
+TEST(ConfirmRules, TheWindowIsHeldToTheBoxsRange) {
+  FakeBox box;
+  box.rules = "confirm-min: 3\nconfirm-max: 30\n";
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  auto no = ApplyConfirmed(&st, &last, box.Deps(), Request(2));
+  ASSERT_TRUE(no.contains("error"));
+  EXPECT_EQ(no["rule"], "confirm-min");
+  no = ApplyConfirmed(&st, &last, box.Deps(), Request(31));
+  EXPECT_EQ(no["rule"], "confirm-max");
+  ASSERT_FALSE(
+      ApplyConfirmed(&st, &last, box.Deps(), Request(10)).contains("error"));
+  // Extending is asking for a window too.
+  const auto long_one = ExtendConfirm(&st, box.Deps(), 60, "ada");
+  ASSERT_TRUE(long_one.contains("error"));
+  EXPECT_EQ(long_one["rule"], "confirm-max");
+  EXPECT_EQ(st.window_s, 600);
+  EXPECT_FALSE(ExtendConfirm(&st, box.Deps(), 30, "ada").contains("error"));
+  EXPECT_EQ(st.window_s, 1800);
+}
+
+TEST(ConfirmRules, AnApplyWithNoWindowIsRefusedWhenOneIsRequired) {
+  FakeBox box;
+  box.rules = "confirm-required: on\n";
+  const auto no = f::RulesRefusal(box.Deps(), f::ParsePlainRequest(""));
+  ASSERT_TRUE(no.has_value());
+  EXPECT_EQ((*no)["rule"], "confirm-required");
+  // The confirmed one goes through.
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  EXPECT_FALSE(
+      ApplyConfirmed(&st, &last, box.Deps(), Request(5)).contains("error"));
+}
+
+TEST(ConfirmRules, AReloadThatPutsThePreviousPolicyBackIsAWayOut) {
+  EXPECT_TRUE(f::IsRestoreRequest(R"({"restore": true, "who": "ada"})"));
+  for (const char* no :
+       {"", "5", "restore", R"({"restore": "yes"})", R"({"restore": false})",
+        R"({"who": "ada"})", R"([true])"}) {
+    EXPECT_FALSE(f::IsRestoreRequest(no)) << no;
+  }
+}
+
+TEST(ConfirmRules, FailingTestsNeedTheReasonTheRuleAsksFor) {
+  FakeBox box;
+  box.rules = "tests: override-reason\n";
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  auto req = Request(5);
+  // Says nothing about its tests: an older client, or `fctl`.
+  auto no = ApplyConfirmed(&st, &last, box.Deps(), req);
+  ASSERT_TRUE(no.contains("error"));
+  EXPECT_EQ(no["rule"], "tests");
+  req.facts.tests = "fail";
+  req.facts.override_tests = true;
+  EXPECT_TRUE(ApplyConfirmed(&st, &last, box.Deps(), req).contains("error"));
+  req.facts.reason = "the test pins an address that moved";
+  const auto ok = ApplyConfirmed(&st, &last, box.Deps(), req);
+  ASSERT_FALSE(ok.contains("error")) << ok.dump();
+  json status;
+  ConfirmStatus(st, last, box.now, &status);
+  EXPECT_EQ(status["policy_pending_override"],
+            "the test pins an address that moved");
+}
+
+TEST(ConfirmRules, ARulesFileInErrorHoldsAppliesBackButNotTheWayOut) {
+  FakeBox box;
+  PolicyConfirm st;
+  ConfirmOutcome last;
+  ASSERT_FALSE(
+      ApplyConfirmed(&st, &last, box.Deps(), Request(5)).contains("error"));
+  box.rules = "review: maybe\n";
+  // A second apply is refused, naming the file.
+  const auto no = ApplyConfirmed(&st, &last, box.Deps(), Request(5));
+  ASSERT_TRUE(no.contains("error"));
+  EXPECT_EQ(no["rule"], "file");
+  // Extend, confirm and revert do not ask the rules for leave.
+  EXPECT_FALSE(ExtendConfirm(&st, box.Deps(), 20, "ada").contains("error"));
+  EXPECT_FALSE(RevertNow(&st, &last, box.Deps(), "ada").contains("error"));
+  EXPECT_FALSE(st.armed);
 }
 
 }  // namespace

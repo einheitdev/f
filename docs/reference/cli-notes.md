@@ -17,6 +17,8 @@ Two limits are `f-confd`'s: a system window cannot be extended, and on a box not
 
 A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candidate that fails one, unless the word `ignore-failing-tests` is given. Nothing overrides the compiler.
 
+**How strict all of this is, is the box's change rules** ([change-rules.md](change-rules.md)): whether `show diff` must have been run before a commit, whether the word above is enough, needs a `reason <why>` or is no use at all, how long a window may be and what it is when none is named, whether `commit`, `apply system` and `reload firewall` may go without one, and whether a change must carry `comment <text>`. `show change-rules` lists them; an admin sets one with `set change-rule <rule> <value>`, here or in the console, and it binds both. With none set, everything above is exactly as written.
+
 ### Global options
 
 | Option | Meaning |

@@ -197,6 +197,15 @@ enum class Cmd : uint8_t {
   /// `{"minutes": N, "who": "<caller>"}`. Compiles nothing and loads
   /// nothing; the policy and the way back stay what they were.
   kExtendConfirm = 33,
+
+  /// The box's change rules (f/sysconfig/change_rules.h). An empty
+  /// payload reads them; `{"key": "<rule>", "value": "<word>", "who":
+  /// "<caller>"}` sets one, writes the file and answers with the rules
+  /// as they now are. The reply is `ChangeRulesJson`'s shape, or
+  /// `{"error": ...}` when the value is not one the rule takes or the
+  /// file could not be written. Like `kSetAutoreload` it is in force
+  /// at once and is not a change that waits for a confirmation.
+  kChangeRules = 34,
 };
 
 /// What this daemon's control socket understands, as one number in
@@ -212,7 +221,11 @@ enum class Cmd : uint8_t {
 ///  - 2 (0.17): `kRevertProg`, `kExtendConfirm`; `kReloadProgConfirmed`
 ///    also takes a JSON object naming who applied, and may carry the
 ///    source text; `GetStatus` names the pending change's author.
-inline constexpr int kControlProtocol = 2;
+///  - 3 (0.18): `kChangeRules`; `kReloadProg` and
+///    `kReloadProgConfirmed` take `comment` and `evidence` and are
+///    held to the change rules; `kReloadProg` with `{"restore": true}`
+///    is a client putting back what ran before, and is not.
+inline constexpr int kControlProtocol = 3;
 
 }  // namespace f
 
