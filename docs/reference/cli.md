@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-129 commands, and 26 of the shell's own.
+136 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -269,6 +269,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show tables` | any | tables | reads | Every table the running policy declares: how full it is, whether it can be changed at runtime, and whether it has been since the policy was loaded -- once it has, the policy text alone no longer says what this box enforces. |
 | `show time` | any | ntp | reads | The clock, whether it is synchronised, and whether this board can keep time across a power cut |
 | `show ui users` | admin | console-users | reads | The web UI's accounts and their roles |
+| `show update` | any | updates | reads | The box's own update: the version installed, the channel, the last check and what it found, an update waiting to be confirmed with its countdown, the last outcome, and whether Debian's security updates are installed by themselves. |
 | `show verdict <zone> <protocol> <ends>...` | any | - | reads | What the policy does to a packet, and which statement decides: `show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22`. |
 | `show version` | any | - | reads | What software this box is running, both this CLI and the daemon it is talking to. |
 | `show zones [<rate>] [<seconds>]` | any | - | reads | Zones, interfaces, redirect topology, and what each zone allowed and dropped. |
@@ -295,6 +296,17 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `unban <address> [<table>]` | operator | tables | immediate, not through the pipeline | Take an address out of a table of the running policy, now: a ban made with `ban`, or one a rule made (`remember ... |
+
+### update
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `update apply [<version>] [window <minutes>...]` | admin | updates | applies and opens a confirm window | Install a newer version of f with a confirm window. |
+| `update channel <channel>` | admin | updates | immediate, not through the pipeline | Which of the repository's suites the box follows: stable (releases) or testing (releases and their candidates). |
+| `update check` | admin | updates | immediate, not through the pipeline | Ask f's APT repository what is newer than what is installed: an `apt update` of f's own source alone, and the newest version in the channel with what it changes. |
+| `update confirm` | admin | updates | ends or extends a window | Keep an update that is waiting to be confirmed. |
+| `update download [<version>]` | admin | updates | immediate, not through the pipeline | Fetch a version into apt's cache and hold it to the SHA-256 the signed index names. |
+| `update rollback` | admin | updates | ends or extends a window | Put back the version the box had before an update that is waiting to be confirmed, and /etc/f as it was, now. |
 
 ## The shell's own commands
 

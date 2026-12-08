@@ -537,6 +537,8 @@ auto GateRoute(std::string_view path, bool get, std::string_view op,
   while (id.size() > 1 && id.back() == '/') id.pop_back();
   constexpr std::string_view kChange = "/policy/changes/";
   if (id.starts_with(kChange)) id = "/policy/changes/<id>";
+  constexpr std::string_view kUpdate = "/settings/updates/";
+  if (id.starts_with(kUpdate)) id = "/settings/updates/<verb>";
   auto why = ConsoleRefusal(id, features);
   if (!why && !op.empty()) {
     why = ConsoleRefusal(id + "#" + std::string(op), features);

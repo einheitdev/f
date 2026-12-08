@@ -1,0 +1,12 @@
+{# Settings, Updates: the box's own update (deploy/f_update.py), as
+   f-confd's `update status` reports it. What moves is in
+   fw/updates_live, which updates.js asks for again while something is
+   in hand or waiting to be confirmed, through the restart the update
+   itself makes of this console. #}
+<div class="c-toolbar"><span class="c-title">Updates</span><span class="c-note" id="upd-installed">{% if installed != "" %}f {{ installed }}{% else %}not a package{% endif %}</span>{% if exists("features") %}<span class="c-note" title="{{ features.summary }}">profile {{ features.profile }}</span>{% endif %}</div>
+<div class="c-content" id="updates-page">
+  <div class="c-banner c-banner-box" id="upd-reconnect" data-state="info" role="status" hidden><span data-reconnect-text>The console is restarting with the new version. Waiting for it to answer again.</span> <a href="/login?next=/settings/updates" id="upd-signin" hidden>Sign in again</a></div>
+  <div id="updates-live" class="c-col">
+{% include "fw/updates_live" %}
+  </div>
+</div>

@@ -295,16 +295,17 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
-  // Settings is a page of its own with one more under it: it keeps
+  // Settings is a page of its own with two more under it: it keeps
   // its address, and stays when what is under it is filtered out.
   for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
     if (sec["slug"] != "system") continue;
     EXPECT_EQ(sec["href"], "/settings");
-    ASSERT_EQ(sec["items"].size(), 1U);
+    ASSERT_EQ(sec["items"].size(), 2U);
     EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
+    EXPECT_EQ(sec["items"][1]["href"], "/settings/updates");
   }
   const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
-    return slug != "system.backup";
+    return slug != "system.backup" && slug != "system.updates";
   });
   bool settings = false;
   for (const auto& sec : bare["sections"]) {

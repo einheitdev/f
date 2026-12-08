@@ -837,6 +837,9 @@ class FLocalTransport final
     if (req.command == "show_setup_code") {
       return HandleShowSetupCode(req);
     }
+    if (req.command == "show_update" || req.command.starts_with("update_")) {
+      return HandleUpdate(req);
+    }
     if (req.command == "ui_certificate_set") {
       return HandleUiCertificateSet(req);
     }
@@ -1632,7 +1635,8 @@ class FLocalTransport final
                     std::vector<std::string> args = {},
                     std::optional<std::string> session = {},
                     std::chrono::milliseconds timeout =
-                        std::chrono::seconds(10))
+                        std::chrono::seconds(10),
+                    std::unordered_map<std::string, std::string> flags = {})
       -> std::expected<proto::Response, std::string> {
     if (!confd_) {
       return std::unexpected(
@@ -1654,6 +1658,7 @@ class FLocalTransport final
       req.flags = system_evidence_;
       system_evidence_.clear();
     }
+    for (auto& [k, v] : flags) req.flags[k] = std::move(v);
     auto resp = confd_->SendRequest(req, timeout);
     if (!resp) return std::unexpected(resp.error().message);
     return *resp;
@@ -6396,6 +6401,83 @@ class FLocalTransport final
     const auto users = ui::auth::LoadUsersFile(cfg_.ui_users_path);
     j["accounts"] = users ? users->size() : 0;
     return MakeOk(req.id, j);
+  }
+
+  /// `show update` and `update <verb>`: f-confd runs f-update
+  /// (f/confd/update_verb.h). A check and a download are followed
+  /// until they end, so the answer is what they found; an apply is
+  /// not, because it restarts f-confd and this connection with it.
+  auto HandleUpdate(const proto::Request& req) -> proto::Response {
+    std::vector<std::string> args;
+    std::unordered_map<std::string, std::string> flags;
+    const std::string verb = req.command == "show_update"
+                                 ? std::string("status")
+                                 : req.command.substr(7);
+    args.push_back(verb);
+    for (std::size_t i = 0; i < req.args.size(); ++i) {
+      const auto& a = req.args[i];
+      if (verb == "apply" && a == "window" && i + 1 < req.args.size()) {
+        flags["window"] = req.args[++i];
+      } else if (args.size() < 2) {
+        args.push_back(a);
+      } else {
+        return MakeErr(req.id, "bad_args",
+                       std::format("`update {}` does not take '{}'", verb,
+                                   a));
+      }
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto ask = [&](const std::vector<std::string>& what,
+                   std::unordered_map<std::string, std::string> f)
+        -> std::expected<proto::Response, std::string> {
+      return ConfdRequest(req, "update", what, {}, std::chrono::seconds(70),
+                          std::move(f));
+    };
+    auto resp = ask(args, flags);
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd runs the box's update; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"),
+                     resp->error ? resp->error->hint : std::string());
+    }
+    if (verb != "check" && verb != "download" && verb != "channel") {
+      resp->id = req.id;
+      return *resp;
+    }
+    // Follow it: ask for the status until it is no longer busy.
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    while (std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      auto st = ask({"status"}, {});
+      if (!st || st->status != proto::ResponseStatus::Ok) continue;
+      const auto j = json::parse(st->data.begin(), st->data.end(),
+                                 nullptr, false);
+      if (j.is_discarded() || j.value("busy", false)) continue;
+      const auto& last = j["last"];
+      if (last.is_object() &&
+          (last.value("outcome", std::string()) == "failed" ||
+           last.value("outcome", std::string()) == "refused")) {
+        return MakeErr(req.id, "update_failed",
+                       std::format("{} {}: {}",
+                                   last.value("verb", std::string()),
+                                   last.value("outcome", std::string()),
+                                   last.value("message", std::string())),
+                       "journalctl -u f-update");
+      }
+      st->id = req.id;
+      return *st;
+    }
+    return MakeErr(req.id, "timeout",
+                   std::format("`update {}` has not ended after ten "
+                               "minutes",
+                               verb),
+                   "show update; journalctl -u f-update");
   }
 
   /// `set ui certificate <certificate file> <key file>`: read the two

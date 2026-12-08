@@ -157,11 +157,14 @@ def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net=""):
       "-device", f"virtio-net-pci,netdev=lan,mac={LAN_MAC}",
   ]
 
-def scope_argv(argv):
-  """`argv` in a systemd scope with a memory cap, under a timeout."""
+def scope_argv(argv, lifetime=LIFETIME_S):
+  """`argv` in a systemd scope with a memory cap, under a timeout of
+  `lifetime` seconds (none with 0: a guest left for somebody to use,
+  stopped with `down`)."""
+  timeout = ["timeout", str(lifetime)] if lifetime else []
   return ["systemd-run", "--user", "--scope", "-q",
           "-p", f"MemoryMax={SCOPE_MEMORY}", "-p", "MemorySwapMax=0",
-          "timeout", str(LIFETIME_S)] + argv
+          *timeout] + argv
 
 def ssh_argv(state, ssh_port, command, forward=None):
   """An ssh into the guest as root, with this run's key only."""
@@ -240,9 +243,11 @@ def down(state):
   for name in ("disk.qcow2", "seed.iso", "known_hosts"):
     (state / name).unlink(missing_ok=True)
 
-def boot(state, ssh_port, console_port, image=None, **network):
+def boot(state, ssh_port, console_port, image=None, lifetime=LIFETIME_S,
+         **network):
   """Boot a new guest from the cloud image and wait for its SSH.
-  `network` is `qemu_argv`'s `lan_socket` and `wan_net`."""
+  `network` is `qemu_argv`'s `lan_socket` and `wan_net`; `lifetime` is
+  scope_argv's."""
   image = image or state / IMAGE
   if not image.exists():
     sys.exit(f"no image at {image}: run `console_vm.py fetch` first")
@@ -266,7 +271,8 @@ def boot(state, ssh_port, console_port, image=None, **network):
        "-b", image, state / "disk.qcow2", "12G"])
   with open(state / "qemu.log", "ab") as log:
     subprocess.Popen(  # pylint: disable=consider-using-with
-        scope_argv(qemu_argv(state, ssh_port, console_port, **network)),
+        scope_argv(qemu_argv(state, ssh_port, console_port, **network),
+                   lifetime),
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True)
   (state / "ports").write_text(f"{ssh_port} {console_port}\n")
@@ -293,7 +299,11 @@ def install(state, ssh_port, deb, name="f-firewall.deb"):
   installed = guest(
       state, ssh_port,
       "export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null "
-      f"; apt-get install -y -q --allow-downgrades /root/{name} 2>&1")
+      # A fetch through QEMU's user network can stall for good; apt's
+      # own timeout and retries end it.
+      f"; apt-get install -y -q -o Acquire::https::Timeout=30 "
+      f"-o Acquire::http::Timeout=30 -o Acquire::Retries=5 "
+      f"--allow-downgrades /root/{name} 2>&1")
   return installed.stdout
 
 

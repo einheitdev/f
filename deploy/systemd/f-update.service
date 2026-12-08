@@ -1,0 +1,32 @@
+[Unit]
+Description=f — an update of f, as an admin asked for it
+Documentation=https://github.com/einheitdev/f
+
+# Started by f-confd (`einheit-f update ...`, the console's Settings,
+# Updates) after `f-update request` wrote down what was asked, and never
+# enabled: it does one request and ends.
+#
+# A unit of its own, and not f-confd, for two reasons. f-confd is
+# sandboxed (no network, a read-only /usr), and apt must write
+# everything. And the package's postinst restarts f-confd: an apt
+# running under f-confd would be killed in the middle of the install
+# it is running.
+After=network-online.target f-confd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The `updates` feature (/etc/f/features.yaml): off on a host or a
+# Kubernetes node, whose own apt updates f.
+ExecCondition=/usr/bin/f-sysconf gate f-update.service
+ExecStart=/usr/bin/f-update run
+
+# A package manager: no file system sandbox. Long enough for a slow
+# download, an install, the restarts and the health check.
+TimeoutStartSec=45min
+# Never killed with the units it restarts.
+KillMode=process
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-update

@@ -5309,6 +5309,222 @@ def roles_checks(c, args, url, shots):
   rc, _ = _box(args.box, "test", "-e", "/etc/f/change-rules.yaml")
   c.that(rc != 0, "and no rule was set by any of it")
 
+# Settings, Updates on a dev box. The box has no apt repository and no
+# systemd, so the update itself is the VM's to prove
+# (deploy/image/console_vm_scenarios.py update); here the page is shown
+# each state f-update writes, through this tree's f-update and f-confd,
+# and its buttons are held to what they ask of them. A systemctl shim
+# leaves f-update.service unstarted, so a request stays as written.
+UPDATE_STATES = {
+    "idle": {"phase": "idle", "step": ""},
+    "available": {
+        "phase": "idle", "step": "",
+        "last_check": {"at_s": 0, "ok": True, "error": ""},
+        "available": {"version": "0.17.1-1", "size": 12345678,
+                      "sha256": "",
+                      "changes": "### Added\n\n- **Settings, Updates**: "
+                                 "the box updates itself, with a confirm "
+                                 "window and the way back.\n\n### Fixed"
+                                 "\n\n- a fix worth having"},
+        "security": {"unattended_installed": False, "automatic": False,
+                     "pending": 3, "last_run": "", "f_excluded": True},
+    },
+    "progress": {"phase": "applying", "step": "installing 0.17.1-1"},
+    "confirm": {"phase": "confirming", "step": ""},
+    "rolled-back": {
+        "phase": "idle", "step": "",
+        "last": {"verb": "rollback", "outcome": "rolled-back", "by": "",
+                 "message": "0.17.1-1 was rolled back to 0.17.0-1 (nobody "
+                            "confirmed it within 10 minutes); 0 file(s) "
+                            "of the configuration put back"}},
+}
+
+UPDATE_SYSTEMCTL = """#!/bin/sh
+# devbox: f-update.service is not started here; anything else goes to
+# the real systemctl.
+for a in "$@"; do
+  [ "$a" = f-update.service ] && exit 0
+done
+exec /usr/bin/systemctl "$@"
+"""
+
+def _update_state(box, name, now):
+  """Write one of UPDATE_STATES as f-update's state in the box."""
+  st = json.loads(json.dumps(UPDATE_STATES[name]))
+  if name in ("progress", "confirm", "rolled-back"):
+    st.update({k: v for k, v in UPDATE_STATES["available"].items()
+               if k not in ("phase", "step", "available")})
+  if name in ("progress", "confirm"):
+    st["available"] = UPDATE_STATES["available"]["available"]
+  st = json.loads(json.dumps(st))
+  if "last_check" in st:
+    st["last_check"]["at_s"] = now - 120
+  if "last" in st:
+    st["last"]["at_s"] = now - 30
+  if name == "confirm":
+    st["pending"] = {"from": "0.17.0-1", "to": "0.17.1-1", "by": "demo",
+                     "deadline_s": now + 512, "window_s": 600,
+                     "installed": True, "checked_s": now - 88}
+  text = json.dumps(st)
+  r = subprocess.run(
+      ["docker", "exec", "-i", box, "sh", "-c",
+       "mkdir -p /var/lib/f/update && rm -f /var/lib/f/update/request.json"
+       " && cat > /var/lib/f/update/state.json"],
+      input=text, text=True, capture_output=True, check=False)
+  if r.returncode != 0:
+    raise AssertionError(f"state not written: {r.stderr}")
+
+def _update_request(box):
+  """What the box's f-update was asked for, or {}."""
+  rc, out = _box(box, "cat", "/var/lib/f/update/request.json")
+  return json.loads(out) if rc == 0 else {}
+
+def _prepare_update_box(box):
+  """This tree's f-update in the box, the systemctl shim, and the
+  repository key f-update looks for."""
+  tree = pathlib.Path(__file__).resolve().parents[2]
+  subprocess.run(["docker", "cp", str(tree / "deploy" / "f_update.py"),
+                  f"{box}:/usr/bin/f-update"], check=True,
+                 capture_output=True)
+  subprocess.run(["docker", "exec", "-i", box, "sh", "-c",
+                  "mkdir -p /opt/devbox/bin && cat > /opt/devbox/bin/"
+                  "systemctl && chmod 755 /opt/devbox/bin/systemctl "
+                  "/usr/bin/f-update && mkdir -p /usr/share/keyrings && "
+                  "echo test > /usr/share/keyrings/"
+                  "einheit-archive-keyring.asc"],
+                 input=UPDATE_SYSTEMCTL, text=True, check=True,
+                 capture_output=True)
+
+def run_updates(c, args, url, password):
+  """`--only updates`: Settings, Updates in each state, both themes,
+  1440 and 390 px; its buttons and the bar of every page."""
+  if not args.box:
+    c.that(False, "--only updates needs --box, the dev box's container")
+    return
+  _prepare_update_box(args.box)
+  shots = args.shots
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    now = int(b.js("Math.floor(Date.now() / 1000)"))
+
+    def look(name, theme):
+      for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+        b.size(w, h)
+        b.goto(url + "/settings/updates")
+        b.wait("document.readyState === 'complete'", "the page")
+        problems = b.js(LAYOUT_AUDIT)
+        c.that(not problems, f"updates {name} {size} {theme}: the layout "
+               f"holds ({problems[:3]})")
+        b.shot(shots / f"updates-{name}-{size}-{theme}.png")
+      b.size(*DESKTOP)
+
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for name in UPDATE_STATES:
+        _update_state(args.box, name, now)
+        look(name, theme)
+    _set_pref(b, url, "theme", "dark")
+
+    print("updates: idle")
+    _update_state(args.box, "idle", now)
+    b.goto(url + "/settings/updates")
+    c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
+                "updates\"]')"), "Updates is under Settings")
+    c.that(b.js("document.querySelector('#upd-none').textContent")
+           .startswith("Not checked yet"), "idle: not checked yet")
+    c.that(b.js("document.querySelector('#upd-version').textContent") != "",
+           "the installed version is shown")
+    b.js("document.querySelector('#upd-check').click()")
+    b.wait("document.querySelector('#upd-state').dataset.phase === "
+           "'queued'", "the check to be asked for and shown")
+    req = _update_request(args.box)
+    c.that(req.get("verb") == "check" and req.get("by") == args.user,
+           f"Check asks f-update, in the user's name ({req})")
+    c.that(b.js("!!document.querySelector('#upd-progress')"),
+           "and the page follows it")
+
+    print("updates: available")
+    _update_state(args.box, "available", now)
+    b.goto(url + "/settings/updates")
+    c.that("0.17.1-1" in b.js("document.querySelector('#upd-new')"
+                              ".textContent"), "the new version and its size")
+    c.that("Settings, Updates" in b.js(
+        "document.querySelector('#upd-changes').textContent"),
+        "with what it changes")
+    c.that(b.js("document.querySelector('#upd-window').dataset.w") == "int",
+           "the window is a typed field")
+    b.js("var w = document.querySelector('#upd-window');"
+         "w.value = '999'; w.dispatchEvent(new Event('input', "
+         "{bubbles: true})); w.dispatchEvent(new Event('blur'));")
+    b.js("document.querySelector('#upd-install').click()")
+    time.sleep(0.5)
+    c.that(b.js("document.querySelector('#upd-window')"
+                ".getAttribute('aria-invalid')") == "true",
+           "999 minutes is refused where it is typed")
+    c.that(not b.js("!!" + OPEN_DIALOG), "before anything is asked")
+    c.that(not _update_request(args.box), "and nothing is sent")
+    b.js("var w = document.querySelector('#upd-window'); w.value = '15';"
+         "w.dispatchEvent(new Event('input', {bubbles: true}));")
+    b.js("document.querySelector('#upd-install').click()")
+    _dialog(b, c, "Install 0.17.1-1?", shots / "updates-install-ask")
+    b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+    b.wait("document.querySelector('#upd-state').dataset.phase === "
+           "'queued'", "the install to be asked for")
+    req = _update_request(args.box)
+    c.that(req.get("verb") == "apply" and req.get("version") == "0.17.1-1"
+           and req.get("window") == 15,
+           f"Install asks for that version with a 15 minute window ({req})")
+
+    print("updates: in progress")
+    _update_state(args.box, "progress", now)
+    b.goto(url + "/settings/updates")
+    c.that(b.js("document.querySelector('[data-step=\"Install\"]')"
+                ".dataset.state") == "wait", "the step in hand is Install")
+    c.that(b.js("document.querySelector('[data-step=\"Backup\"]')"
+                ".dataset.state") == "done", "Backup is done")
+    c.that(b.js("document.querySelector('#upd-install').disabled"),
+           "and nothing else can be started")
+
+    print("updates: the confirm window")
+    _update_state(args.box, "confirm", now)
+    time.sleep(1.2)
+    b.goto(url + "/")
+    c.that("goes back to 0.17.0-1" in b.js(
+        "document.querySelector('.c-pending-text').textContent") and
+        not b.js("document.querySelector('.c-pending').hidden"),
+        "every page's bar says an update waits")
+    c.that(b.js("!!document.querySelector('.c-pending [data-post=\"/settings/"
+                "updates/confirm\"]')"), "with its Confirm")
+    b.goto(url + "/settings/updates")
+    left = b.js("document.querySelector('#upd-left').textContent")
+    time.sleep(2.2)
+    c.that(left != b.js("document.querySelector('#upd-left').textContent"),
+           f"the countdown counts ({left})")
+    b.js("document.querySelector('#upd-confirm-btn').click()")
+    time.sleep(1.5)
+    req = _update_request(args.box)
+    c.that(req.get("verb") == "confirm", f"Confirm asks f-update ({req})")
+    _update_state(args.box, "confirm", now)
+    b.goto(url + "/settings/updates")
+    b.js("document.querySelector('#upd-rollback-btn').click()")
+    _dialog(b, c, "Go back to 0.17.0-1 now?")
+    b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+    time.sleep(1.5)
+    c.that(_update_request(args.box).get("verb") == "rollback",
+           "Roll back asks f-update")
+
+    print("updates: rolled back")
+    _update_state(args.box, "rolled-back", now)
+    b.goto(url + "/settings/updates")
+    c.that(b.js("document.querySelector('#upd-last').dataset.outcome") ==
+           "rolled-back", "a rollback is said, with why")
+    c.no_errors(b, "Settings, Updates")
+  finally:
+    b.close()
+  _update_state(args.box, "idle", now)
+
 def run_settings(c, args, url, password):
   """Settings, as the admin account, in a browser of its own."""
   if not args.box:
@@ -7624,6 +7840,8 @@ def main():
       run_polish(c, args, url, password)
     if "widgets" in only:
       run_widgets(c, args, url, password)
+    if "updates" in only:
+      run_updates(c, args, url, password)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

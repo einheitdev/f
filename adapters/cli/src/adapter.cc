@@ -1987,6 +1987,123 @@ auto RenderConsoleSetup(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// A time in seconds since the epoch as `2026-12-08 14:05 UTC`.
+auto UtcMinute(std::int64_t s) -> std::string {
+  if (s <= 0) return "-";
+  const auto t = static_cast<std::time_t>(s);
+  std::tm tm{};
+  ::gmtime_r(&t, &tm);
+  return std::format("{:04}-{:02}-{:02} {:02}:{:02} UTC", tm.tm_year + 1900,
+                     tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+}
+
+/// `show update` and what the `update` verbs answer: the box's own
+/// update, as f-update reports it.
+auto RenderUpdate(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  if (!j.contains("installed")) {
+    // A request's answer: what was started.
+    RenderNote("UPDATE", j.value("message", std::string("started")),
+               "`show update` follows it; the journal has every step "
+               "(journalctl -u f-update)",
+               Semantic::Good, renderer);
+    return;
+  }
+  auto str = [&j](const char* k) {
+    return j.contains(k) && j[k].is_string() ? j[k].get<std::string>()
+                                             : std::string();
+  };
+  Table t;
+  AddColumn(t, "UPDATE");
+  AddColumn(t, "");
+  AddRow(t, {Cell{"installed"},
+             Cell{str("installed").empty() ? std::string("not a package")
+                                           : str("installed")}});
+  AddRow(t, {Cell{"channel"}, Cell{str("channel")}});
+  AddRow(t, {Cell{"repository"}, Cell{str("repository")}});
+  AddRow(t, {Cell{"key"},
+             j.value("key_present", false)
+                 ? Cell{str("key")}
+                 : Cell{"none: this build carries no repository key",
+                        Semantic::Bad}});
+  const auto& check = j["last_check"];
+  if (check.is_object()) {
+    const bool ok = check.value("ok", false);
+    AddRow(t, {Cell{"last check"},
+               Cell{UtcMinute(check.value("at_s", std::int64_t{0})) +
+                        (ok ? std::string()
+                            : " FAILED: " + check.value("error",
+                                                        std::string())),
+                    ok ? Semantic::Default : Semantic::Bad}});
+  } else {
+    AddRow(t, {Cell{"last check"}, Cell{"never: `update check`"}});
+  }
+  const auto& avail = j["available"];
+  AddRow(t, {Cell{"available"},
+             avail.is_object()
+                 ? Cell{avail.value("version", std::string()),
+                        Semantic::Warn}
+                 : Cell{"nothing newer"}});
+  const auto phase = str("phase");
+  const auto& pending = j["pending"];
+  if (pending.is_object() && phase == "confirming") {
+    const auto left = pending.value("left_s", std::int64_t{0});
+    AddRow(t, {Cell{"WAITING"},
+               Cell{std::format("{} from {}: goes back in {}:{:02} unless "
+                                "confirmed",
+                                pending.value("to", std::string()),
+                                pending.value("from", std::string()),
+                                left / 60, left % 60),
+                    Semantic::Warn}});
+  } else if (phase != "idle" && !phase.empty()) {
+    AddRow(t, {Cell{"now"}, Cell{phase + ": " + str("step"),
+                                 Semantic::Warn}});
+  }
+  if (j["last"].is_object()) {
+    const auto& last = j["last"];
+    const auto outcome = last.value("outcome", std::string());
+    const bool bad = outcome == "failed" || outcome == "refused" ||
+                     outcome == "rolled-back" ||
+                     outcome == "rollback-failed";
+    AddRow(t, {Cell{"last"},
+               Cell{std::format("{} {}: {}", last.value("verb", std::string()),
+                                outcome,
+                                last.value("message", std::string())),
+                    bad ? Semantic::Bad : Semantic::Default}});
+  }
+  const auto& sec = j["security"];
+  if (sec.is_object()) {
+    std::string words =
+        sec.value("automatic", false)
+            ? std::string("unattended-upgrades installs them")
+            : std::string("NOT automatic: nothing installs them");
+    if (sec["pending"].is_number()) {
+      words += std::format(", {} waiting", sec["pending"].get<int>());
+    }
+    AddRow(t, {Cell{"Debian security"},
+               Cell{words, sec.value("automatic", false)
+                               ? Semantic::Default
+                               : Semantic::Warn}});
+  }
+  RenderFormatted(t, renderer);
+  if (!str("feature_off").empty()) {
+    RenderNote("UPDATES", "turned off on this box", str("feature_off"),
+               Semantic::Dim, renderer);
+  }
+  if (avail.is_object() &&
+      !avail.value("changes", std::string()).empty()) {
+    Prose(renderer) << "\nWhat " << avail.value("version", std::string())
+                    << " changes:\n";
+    std::istringstream lines(avail.value("changes", std::string()));
+    for (std::string line; std::getline(lines, line);) {
+      for (const auto& l : Wrap(line, renderer.Caps().width)) {
+        Prose(renderer) << l << "\n";
+      }
+    }
+  }
+}
+
 auto RenderUiUsers(const Response& resp, Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   if (!j.is_object()) return;
@@ -4767,6 +4884,26 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowUiUsers(),
         MakeShowSetupCode(),
         MakeSetUiCertificate(),
+        MakeShowUpdate(),
+        MakeUpdate("check", "update_check",
+                   "Ask f's APT repository what is newer than what is "
+                   "installed: an `apt update` of f's own source alone, "
+                   "and the newest version in the channel with what it "
+                   "changes. Nothing is downloaded or installed."),
+        MakeUpdate("download", "update_download",
+                   "Fetch a version into apt's cache and hold it to the "
+                   "SHA-256 the signed index names. Nothing is "
+                   "installed.",
+                   true),
+        MakeUpdateApply(),
+        MakeUpdate("confirm", "update_confirm",
+                   "Keep an update that is waiting to be confirmed. Its "
+                   "package becomes the way back for the next one."),
+        MakeUpdate("rollback", "update_rollback",
+                   "Put back the version the box had before an update "
+                   "that is waiting to be confirmed, and /etc/f as it "
+                   "was, now."),
+        MakeUpdateChannel(),
         Show("system", "show_system",
              "Interfaces, zones and where services will answer"),
         Show("services", "show_services",
@@ -4992,6 +5129,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "ui_user_set" || wc == "ui_user_delete" ||
                wc == "show_ui_users") {
       RenderUiUsers(response, renderer);
+    } else if (wc == "show_update" || wc.starts_with("update_")) {
+      RenderUpdate(response, renderer);
     } else if (wc == "show_setup_code" || wc == "ui_certificate_set") {
       RenderConsoleSetup(response, renderer);
     } else if (wc == "show_log") {
@@ -5404,6 +5543,76 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "key", .help = "PEM file: its private key",
          .required = true},
     };
+    return c;
+  }
+
+  // The box's own update (f/confd/update_verb.h, deploy/f_update.py).
+  // Admin only: it installs software as root and restarts the
+  // firewall. `show update` is everybody's.
+  static auto MakeShowUpdate() -> CommandSpec {
+    return Show("update", "show_update",
+                "The box's own update: the version installed, the "
+                "channel, the last check and what it found, an update "
+                "waiting to be confirmed with its countdown, the last "
+                "outcome, and whether Debian's security updates are "
+                "installed by themselves.");
+  }
+
+  static auto MakeUpdate(std::string verb, std::string wire,
+                         std::string help, bool version = false)
+      -> CommandSpec {
+    CommandSpec c;
+    c.path = "update " + std::move(verb);
+    c.wire_command = std::move(wire);
+    c.help = std::move(help);
+    c.role = RoleGate::AdminOnly;
+    if (version) {
+      c.args = {{.name = "version",
+                 .help = "A version the repository has, e.g. 0.17.1-1; "
+                         "the newest from `update check` without one",
+                 .required = false}};
+    }
+    return c;
+  }
+
+  static auto MakeUpdateApply() -> CommandSpec {
+    CommandSpec c;
+    c.path = "update apply";
+    c.wire_command = "update_apply";
+    c.help = "Install a newer version of f with a confirm window. Refused "
+             "while a policy or network change waits to be confirmed. "
+             "/etc/f is backed up, the version is installed, what runs "
+             "the old one is restarted (fd too: the policy is off the "
+             "ports for a few seconds and the box does not forward), and "
+             "the box is checked: units, the policy fd runs, f-confd, "
+             "the console. A failed check, or no `update confirm` within "
+             "the window (10 minutes, or `window <minutes>`), puts the "
+             "old version and /etc/f back by themselves.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {
+        {.name = "version",
+         .help = "e.g. 0.17.1-1; the newest from `update check` "
+                 "without one",
+         .required = false},
+        {.name = "window <minutes>",
+         .help = "window <minutes>: how long to wait for `update "
+                 "confirm`, 2 to 60",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeUpdateChannel() -> CommandSpec {
+    CommandSpec c;
+    c.path = "update channel";
+    c.wire_command = "update_channel";
+    c.help = "Which of the repository's suites the box follows: stable "
+             "(releases) or testing (releases and their candidates). "
+             "Then checks it.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "channel", .help = "stable or testing",
+               .required = true}};
     return c;
   }
 

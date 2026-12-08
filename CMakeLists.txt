@@ -499,6 +499,9 @@ add_library(libf-confd STATIC
   # its certificate: written by this daemon because the console may
   # write nothing under /etc/f.
   src/confd/console_setup.cc
+  # The door to the box's own update: runs f-update for a client that
+  # may not run apt (f/confd/update_verb.h).
+  src/confd/update_verb.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -644,6 +647,21 @@ install(PROGRAMS deploy/f_install.py
 install(PROGRAMS deploy/f_datapath_tune.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
   COMPONENT f)
+install(PROGRAMS deploy/f_update.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-update COMPONENT f)
+# The key f's APT repository is signed with, when this tree has it
+# (deploy/apt/einheit-archive-keyring.asc, the public half of the
+# site's repository key). f-update pins the source to it. A build
+# without it carries no key, and `update check` says so.
+set(F_APT_KEY "${PROJECT_SOURCE_DIR}/deploy/apt/einheit-archive-keyring.asc"
+  CACHE FILEPATH "Public key of f's APT repository, installed if present")
+if(EXISTS "${F_APT_KEY}")
+  install(FILES "${F_APT_KEY}" DESTINATION share/keyrings
+    RENAME einheit-archive-keyring.asc COMPONENT f)
+else()
+  message(STATUS "No APT repository key at ${F_APT_KEY}: the package "
+    "carries none, and the box cannot verify an update")
+endif()
 
 # The compiler: a private package tree and the launcher that finds it.
 # deploy/fwl_launcher.py says why this is not pip. fwl/fwl/VERSION is a
@@ -727,6 +745,7 @@ install(FILES
   deploy/systemd/f-chrony.service
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
+  deploy/systemd/f-update.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )
