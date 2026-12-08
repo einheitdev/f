@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-156 commands, and 26 of the shell's own.
+157 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -212,6 +212,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file |
+
+### restart
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `restart service <name>` | operator | - | immediate, not through the pipeline | Start one of f's services again when its configuration is fine and it has stopped, or systemd has given up on it (a port another program held, memory): clears the failure, restarts it and says what systemd reports afterwards. |
 
 ### restore
 
