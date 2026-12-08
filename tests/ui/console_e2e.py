@@ -1094,12 +1094,12 @@ def overview_checks(b, c, url, expect_stats=False):
                "Recent changes"):
     c.text(b, word)
   # The time range is in the URL and the plot follows it.
-  b.js("document.querySelector('[data-seg] button[data-value=\"15m\"]')"
+  b.js("document.querySelector('[data-seg] button[data-value=\"24h\"]')"
        ".click()")
-  c.that("range=15m" in b.js("location.search"),
+  c.that("range=24h" in b.js("location.search"),
          "the time range goes into the URL")
   c.that(b.js("document.querySelector('[data-seg] button[data-value="
-              "\"15m\"]').getAttribute('aria-pressed')") == "true",
+              "\"24h\"]').getAttribute('aria-pressed')") == "true",
          "the chosen range is the pressed one")
   # A region re-fetched from the box replaces itself without an error.
   before = b.js("document.querySelector('#ov-cells').innerHTML")

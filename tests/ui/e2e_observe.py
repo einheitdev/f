@@ -176,15 +176,18 @@ def history(c, args, url, password, _viewer):
     e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
     time.sleep(3)
     after = known(plot(b, "1h"))
-    # The last point before the restart was open; the rest are whole.
-    whole = sorted(before)[:-1]
+    # The last point before the restart was open, and the one before it
+    # may still hold the second whose sample had not come yet (a second
+    # closes when the next sample arrives): the rest are whole.
+    whole = sorted(before)[:-2]
     kept = [t for t in whole if t in after]
     c.that(len(kept) >= len(whole) * 9 // 10,
            f"the samples from before the restart are still there "
            f"({len(kept)} of {len(whole)})")
-    same = all(abs(after[t] - before[t]) <= max(1.0, abs(before[t]) * 1e-6)
-               for t in kept)
-    c.that(same, "with the values they had")
+    differ = [(t, before[t], after[t]) for t in kept
+              if abs(after[t] - before[t]) > max(1.0, abs(before[t]) * 1e-6)]
+    c.that(not differ, f"with the values they had ({differ[:3]}, the last "
+           f"kept {max(kept) if kept else None})")
     for rng in ("24h", "7d", "30d", "1y"):
       p = plot(b, rng)
       c.that(len(p["t"]) <= 1000 and p["range"] == rng,

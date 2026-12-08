@@ -28,8 +28,8 @@
 {% if length(targets) == 0 %}
         <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><strong>No collector</strong><p>The log stays on this box: if the box is lost, so is what it logged.</p></div>
 {% else %}
-        <table class="c-table" style="min-width: 640px">
-          <colgroup><col><col style="width: 80px"><col style="width: 110px"><col style="width: 90px"><col><col style="width: 90px"><col style="width: 150px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
+        <table class="c-table" style="min-width: 1000px">
+          <colgroup><col style="width: 200px"><col style="width: 80px"><col style="width: 110px"><col style="width: 90px"><col style="width: 170px"><col style="width: 90px"><col style="width: 150px">{% if may_system %}<col style="width: 96px">{% endif %}</colgroup>
           <thead><tr><th>Collector</th><th class="c-right">Port</th><th>Transport</th><th>Format</th><th>Streams</th><th class="c-right">Lines/s</th><th>Now</th>{% if may_system %}<th><span class="c-visually-hidden">Change or remove</span></th>{% endif %}</tr></thead>
           <tbody>
 {% for t in targets %}
