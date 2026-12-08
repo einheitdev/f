@@ -96,7 +96,10 @@ def test_the_appliance_image_still_owns_its_network(tmp_path):
   assert boot.run_all() == 0
   model = system_yaml(root)
   assert model["addressing"] == "f"
-  assert all(b["address"] == "dhcp" for b in model["interfaces"].values())
+  # Every port has an address of f's: the uplink asks for one and the
+  # LAN has the factory gateway's.
+  assert sorted(b["address"] for b in model["interfaces"].values()) == [
+      "192.168.0.1/24", "dhcp"]
   assert runner.ran("networkctl", "reload")
 def test_the_flag_overrides_the_default(tmp_path):
   """`--addressing f` on a host makes it an appliance on purpose."""
