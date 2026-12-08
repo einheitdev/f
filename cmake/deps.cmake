@@ -67,6 +67,9 @@ FetchContent_Declare(crow
   GIT_REPOSITORY https://github.com/CrowCpp/Crow.git
   GIT_TAG v1.3.0.0
   GIT_SHALLOW TRUE
+  # One WebSocket write at a time: see the script.
+  PATCH_COMMAND ${CMAKE_COMMAND} -P
+    ${CMAKE_CURRENT_LIST_DIR}/patches/crow_ws_write.cmake
 )
 FetchContent_MakeAvailable(crow)
 

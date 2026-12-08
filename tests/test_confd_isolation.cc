@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -116,6 +117,17 @@ class Box : public ::testing::Test {
     o.rsyslog_conf = (root_ / "rsyslog.conf").string();
     o.systemctl_path = F_FAKE_SYSTEMCTL;
     o.settle = std::chrono::milliseconds(0);
+    o.sshd_conf = (root_ / "sshd_config.d" / "10-f.conf").string();
+    o.ssh_authorized_dir = (root_ / "authorized_keys").string();
+    o.sshd_check = [this]() -> std::pair<int, std::string> {
+      ++sshd_checks_;
+      return {0, ""};
+    };
+    o.ssh_any_key = [] { return true; };
+    o.ssh_sync = [this]() -> std::optional<std::string> {
+      ++ssh_syncs_;
+      return std::nullopt;
+    };
     return o;
   }
 
@@ -143,6 +155,8 @@ class Box : public ::testing::Test {
 
   std::filesystem::path root_;
   std::string path_;
+  int sshd_checks_ = 0;
+  int ssh_syncs_ = 0;
 };
 
 constexpr const char* kDnsmasqUp =
@@ -293,6 +307,55 @@ TEST_F(Box, AChangeIsMeasuredAgainstWhatWasAppliedNotTheFile) {
   EXPECT_NE(ReadFile(root_ / "dnsmasq.conf").find("10.10.0.50"),
             std::string::npos);
   EXPECT_NE(UnitsText().find("restart"), std::string::npos) << UnitsText();
+}
+
+// sshd is a module like the others: with `ssh:` in the document and
+// sshd down, an address on another port is applied, sshd is neither
+// checked nor started, and the accounts are not synced.
+TEST_F(Box, AnSshdThatIsDownDoesNotBlockAChangeItIsNotPartOf) {
+  Units(R"({"f-dnsmasq.service": {"active": "active", "sub": "running",
+                                  "enabled": "enabled"},
+            "ssh.service": {"active": "active", "sub": "running",
+                            "enabled": "enabled"}})");
+  f::confd::SystemBackend backend(Options());
+  const auto ssh = std::string("ssh:\n  password: off\n");
+  Running(backend, Doc("10.20.0.1/24", "10.10.0.100-10.10.0.200") + ssh);
+  ASSERT_GT(sshd_checks_, 0);
+  const int checks = sshd_checks_;
+  const int syncs = ssh_syncs_;
+
+  Units(R"({"f-dnsmasq.service": {"active": "active", "sub": "running",
+                                  "enabled": "enabled"},
+            "ssh.service": {"active": "failed", "sub": "failed",
+                            "result": "exit-code", "enabled": "enabled",
+                            "on_start": "fail"}})");
+  auto r = ApplyText(
+      backend, Doc("10.30.0.1/24", "10.10.0.100-10.10.0.200") + ssh);
+  ASSERT_TRUE(r.has_value()) << r.error().message;
+  EXPECT_EQ(sshd_checks_, checks);
+  EXPECT_EQ(ssh_syncs_, syncs);
+  EXPECT_EQ(UnitsText().find("\"calls\""), std::string::npos)
+      << UnitsText();
+}
+
+// And the change that is about sshd gives one systemd gave up on its
+// chance, and is judged on whether it runs.
+TEST_F(Box, AChangeToSshFixesAnSshdThatWasDown) {
+  Units(R"({"ssh.service": {"active": "active", "sub": "running",
+                            "enabled": "enabled"}})");
+  f::confd::SystemBackend backend(Options());
+  Running(backend, Doc("10.20.0.1/24", "") + "ssh:\n  password: off\n");
+
+  Units(R"({"ssh.service": {"active": "failed", "sub": "failed",
+                            "result": "start-limit-hit",
+                            "enabled": "enabled", "limit": true}})");
+  auto r = ApplyText(backend, Doc("10.20.0.1/24", "") +
+                                  "ssh:\n  password: off\n  port: 2222\n");
+  ASSERT_TRUE(r.has_value()) << r.error().message;
+  const auto units = UnitsText();
+  EXPECT_NE(units.find("reset-failed"), std::string::npos) << units;
+  EXPECT_NE(units.find("\"active\": \"active\""), std::string::npos)
+      << units;
 }
 
 }  // namespace

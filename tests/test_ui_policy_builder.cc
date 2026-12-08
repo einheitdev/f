@@ -692,5 +692,134 @@ TEST(Rule, TheFormSaysWhichKindOfDestinationItMeans) {
   EXPECT_EQ(rule["dst"], "servers");
 }
 
+// ---- FWL pasted into a zone's block ---------------------------------------
+
+constexpr const char* kPaste =
+    "# Only the office reaches the box.\n"
+    "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+    "       and pkt.src_ip in 10.1.0.0/16\n"
+    "remember pkt.src_ip in banned if pkt.proto == tcp and "
+    "pkt.dst_port == 23\n";
+
+TEST(InsertStatements, ExactlyWhereItIsAskedWithItsCommentsAndLines) {
+  // Above rule 3 of wan: before the conntrack rule, and the text goes
+  // in as it was written, continuation line and comment included.
+  const auto edit = InsertStatements(kPolicy, "wan", 3, kPaste);
+  ASSERT_TRUE(edit) << edit.error();
+  EXPECT_EQ(edit->first_line, 8);
+  EXPECT_EQ(edit->lines, 4);
+  const auto view = BuilderView(edit->document);
+  const auto& rows = view["zones"][0]["rows"];
+  ASSERT_EQ(rows.size(), 8u);
+  EXPECT_EQ(rows[2]["text"],
+            "allow if pkt.proto == tcp and pkt.dst_port == 22 and "
+            "pkt.src_ip in 10.1.0.0/16");
+  EXPECT_EQ(rows[2]["comment"], "Only the office reaches the box.");
+  // A statement the form does not hold is a read-only row, as written.
+  EXPECT_FALSE(rows[3]["editable"].get<bool>());
+  EXPECT_EQ(rows[4]["text"],
+            "allow if conntrack(pkt).state in [established, related]");
+  EXPECT_NE(edit->document.find(
+                "drop if pkt.src_ip in banned\n# Only the office"),
+            std::string::npos);
+  EXPECT_EQ(edit->summary,
+            "paste into wan at 3: allow if pkt.proto == tcp and "
+            "pkt.dst_port == 22 (+2 line(s))");
+  // Everything else is untouched: taking the lines back out is the
+  // document it was.
+  auto lines = edit->document;
+  const auto at = lines.find("# Only the office");
+  lines.erase(at, std::string(kPaste).size());
+  EXPECT_EQ(lines, kPolicy);
+}
+
+TEST(InsertStatements, IndentationAndEmptyLinesAtTheEndsComeOff) {
+  const auto edit = InsertStatements(
+      kPolicy, "lan", 1,
+      "\r\n\n    drop if pkt.proto == udp and pkt.dst_port == 137\r\n"
+      "      and pkt.src_ip in 10.0.0.0/8\n\n");
+  ASSERT_TRUE(edit) << edit.error();
+  EXPECT_EQ(edit->skipped, 2);
+  EXPECT_EQ(edit->dedent, 4);
+  EXPECT_EQ(edit->lines, 2);
+  EXPECT_NE(edit->document.find(
+                "@xdp(lan)\ndrop if pkt.proto == udp and pkt.dst_port == "
+                "137\n  and pkt.src_ip in 10.0.0.0/8\nallow if"),
+            std::string::npos);
+}
+
+TEST(InsertStatements, TheDefaultPlaceIsWhereSetRulePutsOne) {
+  const auto edit = InsertStatements(kPolicy, "wan", 0, "log(sample=10)\n");
+  ASSERT_TRUE(edit) << edit.error();
+  const auto view = BuilderView(edit->document);
+  const auto& rows = view["zones"][0]["rows"];
+  // After the last guarded rule, before `default drop`.
+  EXPECT_EQ(rows[5]["text"], "log(sample=10)");
+  EXPECT_EQ(rows[6]["text"], "default drop");
+  EXPECT_EQ(edit->summary, "paste into wan: log(sample=10)");
+}
+
+TEST(InsertStatements, RefusesWhatDoesNotBelongInABlock) {
+  EXPECT_FALSE(InsertStatements(kPolicy, "wan", 1, "  \n# only prose\n"));
+  const auto header = InsertStatements(kPolicy, "wan", 1,
+                                       "allow if pkt.proto == icmp\n"
+                                       "@xdp(dmz)\n");
+  ASSERT_FALSE(header);
+  EXPECT_NE(header.error().find("line 2 opens a block (@xdp(dmz))"),
+            std::string::npos);
+  const auto decl =
+      InsertStatements(kPolicy, "wan", 1, "table t { kind = ipv4 }\n");
+  ASSERT_FALSE(decl);
+  EXPECT_NE(decl.error().find("`table`"), std::string::npos);
+  EXPECT_FALSE(InsertStatements(kPolicy, "dmz", 1, "allow"));
+  EXPECT_FALSE(InsertStatements(kPolicy, "wan", 9, "allow"));
+}
+
+TEST(ReplaceStatement, AStatementAndItsCommentBecomeTheText) {
+  const auto source = StatementSource(kPolicy, "wan", 4);
+  ASSERT_TRUE(source);
+  EXPECT_EQ(*source,
+            "# Reaching the box to configure it.\n"
+            "allow if pkt.proto == tcp and pkt.dst_port == 22");
+  // The row carries the same text for the raw editor.
+  EXPECT_EQ(BuilderView(kPolicy)["zones"][0]["rows"][3]["source"], *source);
+  const auto edit = ReplaceStatement(
+      kPolicy, "wan", 4,
+      "# Reaching the box, from the office only.\n"
+      "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+      "       and pkt.src_ip in 10.1.0.0/16\n");
+  ASSERT_TRUE(edit) << edit.error();
+  EXPECT_EQ(edit->first_line, 9);
+  const auto view = BuilderView(edit->document);
+  const auto& rows = view["zones"][0]["rows"];
+  ASSERT_EQ(rows.size(), 6u);
+  EXPECT_EQ(rows[3]["comment"], "Reaching the box, from the office only.");
+  EXPECT_EQ(*StatementSource(edit->document, "wan", 4),
+            "# Reaching the box, from the office only.\n"
+            "allow if pkt.proto == tcp and pkt.dst_port == 22\n"
+            "       and pkt.src_ip in 10.1.0.0/16");
+  EXPECT_EQ(edit->document.find("Reaching the box to configure"),
+            std::string::npos);
+}
+
+TEST(MapPasted, TheCompilersPlaceIsPutBackOnWhatWasPasted) {
+  const auto edit = InsertStatements(
+      kPolicy, "lan", 1, "\n  allow if pkt.proto == tcp\n  drop if pkt.prot\n");
+  ASSERT_TRUE(edit);
+  ASSERT_EQ(edit->first_line, 15);
+  const json diags = json::array(
+      {{{"line", 16}, {"col", 9}, {"message", "unknown field"}},
+       {{"line", 3}, {"col", 1}, {"message", "elsewhere"}}});
+  const auto mapped = MapPasted(*edit, diags);
+  ASSERT_EQ(mapped.size(), 2u);
+  EXPECT_EQ(mapped[0]["where"], "paste");
+  // Line 2 of the text, after its one empty line: line 3 as pasted.
+  EXPECT_EQ(mapped[0]["line"], 3);
+  EXPECT_EQ(mapped[0]["col"], 11);
+  EXPECT_EQ(mapped[0]["doc_line"], 16);
+  EXPECT_EQ(mapped[1]["where"], "elsewhere");
+  EXPECT_EQ(mapped[1]["line"], 3);
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw

@@ -1,0 +1,24 @@
+[Unit]
+Description=f web console terminal: einheit-f for the console's users
+Documentation=https://github.com/einheitdev/f/blob/master/docs/dashboard.md#terminal
+# The web console (einheit-f-ui, www-data with the group f-control)
+# asks here for einheit-f on a terminal, for one of its users. One
+# f-terminal per connection, started by systemd as root: it believes
+# the request only from the console's own account (SO_PEERCRED), only
+# for an account of the console whose role covers the one asked, and
+# only while the web-terminal feature is on. include/f/terminal.h has
+# the whole of it.
+
+[Socket]
+ListenStream=/run/f/terminal.sock
+SocketUser=root
+SocketGroup=f-control
+SocketMode=0660
+Accept=yes
+# The console allows eight sessions on the box; this is the same cap,
+# kept by systemd.
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

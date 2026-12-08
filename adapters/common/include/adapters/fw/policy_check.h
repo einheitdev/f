@@ -20,6 +20,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "f/policy/files.h"
+
 namespace einheit::adapters::fw {
 
 /// The confirm window a client opens when nobody names one, in
@@ -67,8 +69,9 @@ auto DiffSummary(std::string_view a, std::string_view b) -> nlohmann::json;
 auto DiffText(const nlohmann::json& diff) -> std::string;
 
 /// `fwl check`'s output as diagnostics: `{line, col, severity, message,
-/// suggestions: [...]}` per `error: L:C: ...` line. Lines that are not
-/// one are kept as a diagnostic on line 0.
+/// suggestions: [...]}` per `error: L:C: ...` line, with `file` for a
+/// policy directory's (`error: zones/wan.fw:L:C: ...`). Lines that are
+/// not one are kept as a diagnostic on line 0.
 auto ParseDiagnostics(std::string_view output) -> nlohmann::json;
 
 /// `fwl test`'s output: `{state: pass|fail|none|error, passed, total,
@@ -108,6 +111,18 @@ auto CheckPolicyText(const PolicyTools& tools, const std::string& text)
 /// could not be written.
 auto TestPolicyText(const PolicyTools& tools, const std::string& text,
                     const PolicyTests& tests) -> nlohmann::json;
+
+/// `fwl check` on a policy directory's files, written to a copy of the
+/// directory: `CheckPolicyText`'s shape, each diagnostic with its
+/// `file`.
+auto CheckPolicyFiles(const PolicyTools& tools,
+                      const ::f::policy::PolicyFiles& files)
+    -> nlohmann::json;
+
+/// `fwl test --source <copy of the directory>`.
+auto TestPolicyFiles(const PolicyTools& tools,
+                     const ::f::policy::PolicyFiles& files,
+                     const PolicyTests& tests) -> nlohmann::json;
 
 /// Why a text with these results may not be applied, or empty: it does
 /// not compile, or it fails its tests (a failure, or a test run that

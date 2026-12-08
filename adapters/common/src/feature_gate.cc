@@ -124,6 +124,9 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"delete_file", All({Feature::kPolicyEdit})},
       {"set_editor", All({Feature::kPolicyEdit})},
       {"set_rule", All({Feature::kPolicyEdit})},
+      {"insert_rule", All({Feature::kPolicyEdit})},
+      {"policy_split", All({Feature::kPolicyEdit})},
+      {"policy_join", All({Feature::kPolicyEdit})},
       {"move_rule", All({Feature::kPolicyEdit})},
       {"no_rule", All({Feature::kPolicyEdit})},
       // forwards: a port forward is a policy edit too.
@@ -157,6 +160,13 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"update_confirm", All({Feature::kUpdates})},
       {"update_rollback", All({Feature::kUpdates})},
       {"update_channel", All({Feature::kUpdates})},
+      // ssh: f runs sshd and keeps its keys.
+      {"show_ssh", All({Feature::kSsh})},
+      {"ssh_set", All({Feature::kSsh})},
+      {"ssh_delete", All({Feature::kSsh})},
+      {"show_ssh_keys", All({Feature::kSsh})},
+      {"ssh_key_add", All({Feature::kSsh})},
+      {"ssh_key_delete", All({Feature::kSsh})},
       // console-lan: a certificate is for a console reached over a
       // network; one kept on loopback is reached through SSH.
       {"ui_certificate_set",
@@ -392,6 +402,12 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kVlans})},
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
+      // -- ssh -------------------------------------------------------
+      {"route", "/settings/ssh", "Settings, SSH: sshd's settings (POST)",
+       All({Feature::kSsh})},
+      {"route", "/settings/ssh/keys",
+       "My account, SSH keys; everybody's keys (POST)",
+       All({Feature::kSsh})},
       // -- updates ---------------------------------------------------
       {"nav", "system.updates", "Updates: the box's own update",
        All({Feature::kUpdates})},
@@ -415,6 +431,15 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kDhcp})},
       {"route", "/traffic/leases/events", "the stream that says a lease "
        "changed", All({Feature::kDhcp})},
+      // -- web-terminal ----------------------------------------------
+      {"route", "/terminal", "the terminal, a page of its own",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/stream", "the terminal's socket",
+       All({Feature::kWebTerminal})},
+      {"route", "/terminal/sessions", "the caller's terminals",
+       All({Feature::kWebTerminal})},
+      {"form", "terminal-drawer", "the terminal button and its drawer",
+       All({Feature::kWebTerminal})},
       {"route", "/network/edit#dhcp", "a zone's DHCP server",
        All({Feature::kDhcp})},
       {"route", "/network/edit#dhcp_off", "remove a DHCP server",

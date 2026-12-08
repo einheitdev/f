@@ -408,6 +408,19 @@ auto ClearDhcpReservation(std::string_view document,
                           const std::string& mac)
     -> std::expected<std::string, std::string>;
 
+/// Set one of sshd's settings under `ssh:` (`enabled`, `port`,
+/// `password`, `root_login`), adding the section when there is none:
+/// from then on f owns sshd (f/sysconfig/ssh.h). An empty `value`
+/// takes the setting out, so it is its default again.
+auto SetSshSetting(std::string_view document, const std::string& key,
+                   const std::string& value)
+    -> std::expected<std::string, std::string>;
+
+/// Take the whole `ssh:` section out: f no longer manages sshd, and
+/// the next apply removes its drop-in.
+auto ClearSsh(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
 }  // namespace f::sysconfig
 
 #endif  // INCLUDE_F_SYSCONFIG_EDIT_H_

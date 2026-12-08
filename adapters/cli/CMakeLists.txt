@@ -1,10 +1,12 @@
 add_library(einheit_adapter_fw STATIC
   src/adapter.cc
   src/help_topics.cc
+  src/login_shell.cc
   src/password_prompt.cc
   src/pipeline.cc
   src/reference.cc
   src/verbs.cc
+  src/locked.cc
   src/transport.cc
 )
 
@@ -25,6 +27,8 @@ target_link_libraries(einheit_adapter_fw PUBLIC
   libf-counters
   libf-rules
   libf-sysconfig
+  # SSH keys and host keys (`show ssh`, `add ssh key`).
+  libf-ssh
   libf-lease
   libf-policy
   # The candidate-key contract shared with f-confd: the CLI names the

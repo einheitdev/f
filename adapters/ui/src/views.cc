@@ -423,6 +423,9 @@ auto PolicyRulesView(const FdAnswer& answer) -> json {
           {"rate_limit", r.rate_limit},
           {"terminal", r.terminal},
           {"line", r.line},
+          // A policy directory's rule: its file, and `line` in it.
+          {"where", r.file.empty() ? std::to_string(r.line)
+                                   : std::format("{}:{}", r.file, r.line)},
       });
     }
     total += rows.size();
@@ -577,7 +580,8 @@ auto ConsoleAllowJson(const ::f::sysconfig::FeatureSet& features) -> json {
           {"address", on("detail-address")},
           {"syszone", on("detail-syszone")},
           {"vlan", on("detail-vlan")},
-          {"mtu_hint", on("cli:set-mtu-link")}};
+          {"mtu_hint", on("cli:set-mtu-link")},
+          {"terminal", on("terminal-drawer")}};
 }
 
 auto RuleCells(const json& row) -> json {

@@ -23,22 +23,49 @@
   'use strict';
   var doc = document;
   var host = doc.getElementById('fwl-editor');
-  if (!host || !window.CM || !window.Fwl) return;
+  if (!host || !window.CM || !window.Fwl || !window.FwlCode) return;
   var CM = window.CM;
+  var Code = window.FwlCode;
   function $(sel) { return doc.querySelector(sel); }
 
   var mayChange = host.dataset.mayChange === 'true';
   var policyName = host.dataset.file || 'policy.fw';
-  var files = [{ name: policyName, text: $('#fwl-source').value,
-                 saved: $('#fwl-source').value, test: false }];
+  // A policy directory: a tab per file, main.fw first and then the
+  // zones' (`dir`); else the one file.
+  var dirFiles = [];
+  try { dirFiles = JSON.parse(host.dataset.files || '[]'); } catch (e) {
+    dirFiles = [];
+  }
+  var dir = dirFiles.length > 0;
+  var files = dir
+      ? dirFiles.map(function (f) {
+          return { name: f.name, text: f.text, saved: f.text, test: false };
+        })
+      : [{ name: policyName, text: $('#fwl-source').value,
+           saved: $('#fwl-source').value, test: false }];
   try {
     JSON.parse(host.dataset.tests || '[]').forEach(function (t) {
       files.push({ name: t.name, text: t.text, saved: t.text, test: true });
     });
   } catch (e) { /* no tests */ }
   var current = 0;
+  if (dir && host.dataset.openFile) {
+    files.forEach(function (f, i) {
+      if (f.name === host.dataset.openFile) current = i;
+    });
+  }
   var vocab = null;
   var view = null;
+  // The diagnostics of the last check, of every file.
+  var lastDiagnostics = [];
+
+  // The policy's own files (not the tests), as the editor has them now.
+  function policyFiles() {
+    if (view) files[current].text = view.state.doc.toString();
+    var out = {};
+    files.forEach(function (f) { if (!f.test) out[f.name] = f.text; });
+    return out;
+  }
 
   // ---- what the user chose ------------------------------------------------
 
@@ -71,42 +98,11 @@
     return out;
   }
 
-  // ---- highlighting -------------------------------------------------------
+  // ---- highlighting (fwl-code.js), not in a test file ---------------------
 
-  var marks = {};
-  function mark(cls) {
-    if (!marks[cls]) marks[cls] = CM.Decoration.mark({ class: cls });
-    return marks[cls];
-  }
-
-  function decorate(v) {
-    if (files[current].test) return CM.Decoration.none;
-    var ranges = [];
-    v.visibleRanges.forEach(function (r) {
-      var pos = r.from;
-      while (pos <= r.to) {
-        var line = v.state.doc.lineAt(pos);
-        var at = line.from;
-        window.Fwl.tokens(line.text).forEach(function (t) {
-          if (t[0] && t[1].length) {
-            ranges.push(mark(t[0]).range(at, at + t[1].length));
-          }
-          at += t[1].length;
-        });
-        pos = line.to + 1;
-      }
-    });
-    return CM.Decoration.set(ranges, true);
-  }
-
-  var highlighter = CM.ViewPlugin.fromClass(function (v) {
-    this.decorations = decorate(v);
-    this.update = function (u) {
-      if (u.docChanged || u.viewportChanged) {
-        this.decorations = decorate(u.view);
-      }
-    };
-  }, { decorations: function (p) { return p.decorations; } });
+  var highlighter = Code.highlighter(function () {
+    return files[current].test;
+  });
 
   // ---- completion ---------------------------------------------------------
 
@@ -172,35 +168,6 @@
   var checkTimer = null;
   var checkSeq = 0;
 
-  function toCm(d, state) {
-    var n = Math.min(Math.max(d.line || 1, 1), state.doc.lines);
-    var line = state.doc.line(n);
-    var from = Math.min(line.from + Math.max((d.col || 1) - 1, 0), line.to);
-    var to = line.to;
-    if (d.found && line.text.indexOf(d.found, from - line.from) ===
-        from - line.from) {
-      to = from + d.found.length;
-    } else {
-      var rest = line.text.slice(from - line.from);
-      var m = rest.match(/^[\w.]+/);
-      if (m) to = from + m[0].length;
-    }
-    if (to <= from) to = Math.min(from + 1, line.to);
-    var out = { from: from, to: to, severity: d.severity || 'error',
-                message: d.message, source: 'fwl check' };
-    if (d.found && d.suggestions && d.suggestions.length) {
-      out.actions = d.suggestions.map(function (s) {
-        return {
-          name: 'Use ' + s,
-          apply: function (v, f, t) {
-            v.dispatch({ changes: { from: f, to: t, insert: s } });
-          },
-        };
-      });
-    }
-    return out;
-  }
-
   function showDiagnostics(list, compiles) {
     var ul = $('#diagnostics');
     var state = $('#check-state');
@@ -222,19 +189,23 @@
       ok.textContent = 'fwl check: ok';
       ul.appendChild(ok);
     }
+    lastDiagnostics = list;
     list.forEach(function (d) {
       var li = doc.createElement('li');
       li.dataset.go = d.line || 1;
+      if (d.file) li.dataset.file = d.file;
       var text = doc.createElement('span');
       text.className = d.severity === 'warning' ? 'c-warn' : 'c-bad';
-      text.textContent = (d.line ? d.line + ':' + d.col + ' ' : '') +
+      text.textContent = (d.file ? d.file + ':' : '') +
+                         (d.line ? d.line + ':' + d.col + ' ' : ' ') +
                          d.message;
       li.appendChild(text);
       ul.appendChild(li);
     });
-    view.dispatch(CM.setDiagnostics(view.state, list.filter(function (d) {
-      return d.line > 0;
-    }).map(function (d) { return toCm(d, view.state); })));
+    // On the text, the problems of the file that is open.
+    Code.showDiagnostics(view, list.filter(function (d) {
+      return !dir || !d.file || d.file === files[current].name;
+    }));
   }
 
   function check() {
@@ -242,7 +213,8 @@
     var seq = ++checkSeq;
     $('#check-state').textContent = 'checking';
     window.Console.postJson('/policy/editor/check',
-                            { text: view.state.doc.toString() })
+                            dir ? { files: policyFiles() }
+                                : { text: view.state.doc.toString() })
       .then(function (j) {
         if (seq !== checkSeq) return;
         showDiagnostics(j.diagnostics || [], Boolean(j.compiles));
@@ -366,6 +338,7 @@
       b.setAttribute('role', 'tab');
       b.setAttribute('aria-selected', i === current ? 'true' : 'false');
       b.dataset.file = f.name;
+      b.dataset.kind = f.test ? 'test' : 'policy';
       b.textContent = f.name + (f.text !== f.saved ? ' •' : '');
       b.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -461,7 +434,8 @@
     changed.forEach(function (f) {
       last = last.then(function () {
         var body = f.test ? { test_name: f.name, text: f.text }
-                          : { text: f.text };
+                          : (dir ? { file: f.name, text: f.text }
+                                 : { text: f.text });
         return window.Console.postJson('/policy/editor/save', body)
           .then(function (j) {
             if (!j.ok) throw new Error(j.error || 'not saved');
@@ -524,10 +498,60 @@
     }).then(function (got) { if (got) addTest(got.name); });
   }
 
+  // A new zone's file in a policy directory: its block, to start with.
+  // Its zone is declared in main.fw, which the check says if it is not.
+  function newZoneFile() {
+    window.Console.ask({
+      title: 'New zone file',
+      text: 'A file of its own for one zone\'s blocks. Declare the zone ' +
+            'in main.fw too: the files are put together in the order ' +
+            'main.fw declares their zones.',
+      ok: 'Create file',
+      fields: [{
+        name: 'zone',
+        label: 'Zone',
+        value: '',
+        hint: 'Lowercase letters, digits and _, as the zone is called.',
+        validate: function (v) {
+          var z = v.trim();
+          if (!/^[a-z_][a-z0-9_]{0,63}$/.test(z)) {
+            return 'Lowercase letters, digits and _, starting with a ' +
+                   'letter or _.';
+          }
+          if (files.some(function (f) {
+            return f.name === 'zones/' + z + '.fw';
+          })) {
+            return 'There is a file for zone ' + z + ' already.';
+          }
+          return '';
+        },
+      }],
+    }).then(function (got) {
+      if (!got) return;
+      var z = got.zone.trim();
+      files.push({ name: 'zones/' + z + '.fw', saved: '', test: false,
+                   text: '@xdp(' + z + ')\ndefault drop\n' });
+      open(files.length - 1);
+      markState();
+    });
+  }
+
+  function goToIn(file, line) {
+    var i = -1;
+    files.forEach(function (f, k) { if (f.name === file) i = k; });
+    if (i >= 0 && i !== current) open(i);
+    goTo(line);
+  }
+
   function addTest(name) {
     // A policy with zones is tested per zone: the case names the zone
     // its packet arrives on, the first block's to start with.
-    var zone = /^\s*@xdp\(([A-Za-z_][A-Za-z0-9_]*)\)/m.exec(files[0].text);
+    var zone = null;
+    files.forEach(function (f) {
+      if (!zone && !f.test) {
+        zone = /^\s*@xdp\(([A-Za-z_][A-Za-z0-9_]*)\)/m.exec(f.text);
+      }
+    });
     files.push({
       name: name, saved: '', test: true,
       text: 'name: "what this packet must get"\n' +
@@ -544,48 +568,7 @@
 
   // ---- the editor itself --------------------------------------------------
 
-  var theme = CM.EditorView.theme({
-    '&': { color: 'var(--c-text)', backgroundColor: 'var(--c-bg)',
-           height: '100%' },
-    '.cm-content': { caretColor: 'var(--c-text)', padding: '8px 0' },
-    '.cm-cursor': { borderLeftColor: 'var(--c-text)' },
-    '.cm-gutters': { backgroundColor: 'var(--c-bg)', color: 'var(--c-dim)',
-                     border: 'none' },
-    '.cm-activeLine': { backgroundColor: 'var(--c-hover)' },
-    '.cm-activeLineGutter': { backgroundColor: 'var(--c-hover)',
-                              color: 'var(--c-text2)' },
-    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
-      backgroundColor: 'color-mix(in srgb, var(--c-blue) 30%, transparent)',
-    },
-    '.cm-selectionMatch': {
-      backgroundColor: 'color-mix(in srgb, var(--c-amber) 25%, transparent)',
-    },
-    '.cm-tooltip': { backgroundColor: 'var(--c-panel)',
-                     border: '1px solid var(--c-border-strong)',
-                     borderRadius: '6px', color: 'var(--c-text)' },
-    '.cm-tooltip-autocomplete ul li[aria-selected]': {
-      backgroundColor: 'var(--c-panel2)', color: 'var(--c-text)',
-    },
-    '.cm-completionDetail': { color: 'var(--c-muted)',
-                              fontStyle: 'normal', marginLeft: '10px' },
-    '.cm-completionInfo': { backgroundColor: 'var(--c-panel)',
-                            border: '1px solid var(--c-border-strong)',
-                            padding: '6px 9px', maxWidth: '320px' },
-    '.cm-panels': { backgroundColor: 'var(--c-panel)',
-                    color: 'var(--c-text)',
-                    borderTop: '1px solid var(--c-border)' },
-    '.cm-textfield': { backgroundColor: 'var(--c-bg)',
-                       color: 'var(--c-text)',
-                       border: '1px solid var(--c-border-strong)' },
-    '.cm-button': { backgroundImage: 'none',
-                    backgroundColor: 'var(--c-panel2)',
-                    color: 'var(--c-text)',
-                    border: '1px solid var(--c-border-strong)' },
-    '.cm-diagnostic': { fontFamily: 'var(--c-sans)', fontSize: '12px' },
-    '.cm-diagnostic-error': { borderLeftColor: 'var(--c-red)' },
-    '.cm-diagnosticAction': { backgroundColor: 'var(--c-solid-bg)',
-                              color: 'var(--c-solid-fg)' },
-  });
+  var theme = Code.theme;
 
   function makeState(text) {
     return CM.EditorState.create({
@@ -648,7 +631,8 @@
     }
   }
 
-  view = new CM.EditorView({ state: makeState(files[0].text), parent: host });
+  view = new CM.EditorView({ state: makeState(files[current].text),
+                             parent: host });
   if (prefs.vim && CM.Vim) {
     CM.Vim.defineEx('write', 'w', function () { save(); });
   }
@@ -658,6 +642,9 @@
     files: files,
     save: save,
     prefs: prefs,
+    open: function (name) { goToIn(name, 1); },
+    current: function () { return files[current].name; },
+    diagnostics: function () { return lastDiagnostics; },
     // For the end-to-end test: put text in as typing would.
     setText: function (text) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length,
@@ -679,9 +666,16 @@
   });
   $('#run-tests').addEventListener('click', runTests);
   if ($('#new-test')) $('#new-test').addEventListener('click', newTest);
+  if ($('#ed-new-zone')) $('#ed-new-zone').addEventListener('click',
+                                                            newZoneFile);
   doc.addEventListener('click', function (e) {
     var li = e.target.closest('li[data-go]');
-    if (li) goTo(li.dataset.go);
+    if (!li) return;
+    if (li.dataset.file) {
+      goToIn(li.dataset.file, li.dataset.go);
+    } else {
+      goTo(li.dataset.go);
+    }
   });
   // Leaving with text that is not in the candidate: asked in the
   // console's own dialog when a link of the page is followed. (The

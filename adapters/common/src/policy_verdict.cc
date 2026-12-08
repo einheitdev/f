@@ -171,11 +171,14 @@ auto VerdictCase(const VerdictQuery& q, const json& tables) -> std::string {
   return doc.dump(2) + "\n";
 }
 
-auto ParseVerdict(std::string_view output, std::string_view source)
+auto ParseVerdict(std::string_view output, std::string_view source,
+                  const std::vector<::f::policy::Segment>& segments)
     -> json {
   static const std::regex kLine(R"(^(\w+) \((.*)\)\s*$)");
-  static const std::regex kRule(R"(rule (\d+) at line (\d+))");
-  static const std::regex kDefault(R"(default \w+ at line (\d+))");
+  static const std::regex kRule(
+      R"(rule (\d+) at line (\d+)(?: of ([A-Za-z0-9_./]+))?)");
+  static const std::regex kDefault(
+      R"(default \w+ at line (\d+)(?: of ([A-Za-z0-9_./]+))?)");
   std::string first(output.substr(0, output.find('\n')));
   std::smatch m;
   if (!std::regex_match(first, m, kLine)) {
@@ -206,18 +209,29 @@ auto ParseVerdict(std::string_view output, std::string_view source)
               {"why", m[2].str()}};
   const std::string why = m[2];
   std::smatch r;
+  std::string file;
   if (std::regex_search(why, r, kRule)) {
     out["decided_by"] = "rule";
     out["line"] = std::stoi(r[2]);
+    file = r[3];
   } else if (std::regex_search(why, r, kDefault)) {
     out["decided_by"] = "default";
     out["line"] = std::stoi(r[1]);
+    file = r[2];
   } else if (why.find("no rule matched") != std::string::npos) {
     out["decided_by"] = "fallthrough";
   }
-  if (out["line"].get<int>() > 0) {
-    out["statement"] = LineOf(source, out["line"].get<int>());
+  int doc_line = out["line"].get<int>();
+  if (!file.empty()) {
+    out["file"] = file;
+    doc_line = 0;
+    for (const auto& s : segments) {
+      if (s.name == file && out["line"].get<int>() <= s.lines) {
+        doc_line = s.first_line + out["line"].get<int>() - 1;
+      }
+    }
   }
+  if (doc_line > 0) out["statement"] = LineOf(source, doc_line);
   return out;
 }
 

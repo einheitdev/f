@@ -1498,6 +1498,54 @@ def from_dmz(pkt):
   drop
 ```
 
+## Policy directories: a unit in several files
+
+A compilation unit may be written as one file or as a **policy directory**. There is no `include` statement and nothing in the language changes: a policy directory is a way of storing one unit, and the compiler reads it as the one text its files make together.
+
+### Layout
+
+```
+<dir>/main.fw            the `zone` and `endpoints` declarations, the
+                         `table` declarations and aliases, the helper
+                         `def`s, and the comments around them
+<dir>/zones/<zone>.fw    the blocks of one zone, with the comments
+                         above and between them
+```
+
+A zone's file holds every block of that zone and nothing else: its `@xdp(<zone>)` block, or the `@tc_ingress(<zone>)` and `@tc_egress(<zone>)` blocks of an endpoints zone, which share the file because they are one zone's policy (a block's hook is in its first line). The file name is the zone's name, so it follows the identifier rule (`[a-z_][a-z0-9_]*`, at most 64 characters). The one unit without declarations, a single `@xdp(<interface>)` block, is a `main.fw` with no declaration and one zone file named for the interface.
+
+Only these names are read. Any other `.fw` file in the directory, at any depth, is an error rather than left out: a file that looks like policy and is not compiled is a rule nobody enforces. Files that are not `.fw` (notes, an editor's swap file) are not policy and are left alone.
+
+### Assembly
+
+The text the compiler reads is `main.fw` followed by the zone files in the order `main.fw` declares their zones: the order of the `zone <name>` and `endpoints <name>` lines, never the order of the names. A file that does not end with a new line is given one, except the last. Nothing else is added, removed or reordered.
+
+Order matters: the order of the blocks is part of what the compiler emits (the zones' numbering in the shared header). Assembling in declaration order makes the order a statement the author wrote, in the one file that has all the declarations.
+
+| Refused | Reported in |
+|---|---|
+| no `main.fw` | `main.fw` |
+| a `.fw` file that is neither `main.fw` nor `zones/<zone>.fw` | that file |
+| a zone file whose zone `main.fw` does not declare (unless it declares none and there is one zone file) | that file |
+| a block in `main.fw`, or in another zone's file | the file it is in, its line |
+| a declaration, table or helper in a zone's file | the file it is in, its line |
+| a zone file with no block of its zone | that file |
+| a file of more than 4 MiB, or more than 8 MiB in all | that file |
+
+### Errors and the manifest
+
+Every error and warning names the file it is in and the line in that file: `error: zones/wan.fw:12:9: ...`. A line named inside a message (`as declared at line 3`) is named in its file too (`line 3 of main.fw`). A one-file policy's messages are unchanged.
+
+A bundle compiled from a directory records it: `policy_source.form` is `directory`, `policy_source.files` lists the files in their order with each one's first line in the assembled text, its line count and its digest, and every rule and default of every zone carries `file` and its `line` in that file. `policy_source.sha256`, the digest the policy id of a drop or flow record is cut from, is the digest of the assembled text, so it is the same as the one file's. `fwl interpret` names a deciding rule as `rule 3 at line 2 of zones/wan.fw`.
+
+### Split and join
+
+`fwl split <file> <dir>` writes a one-file policy as a directory: `main.fw` is everything above the first block, and each zone's file starts with the comment lines directly above its first block and runs to the next zone's (comments, empty lines and continuation lines stay where they are). `fwl join <dir>` prints the one file. Assembling what `split` wrote gives back the file byte for byte, so the two compile to the same objects, and `fwl/tests/unit/test_policydir.py` holds that for every policy in the repository: 761 corpus sources and the examples split and compile to the same C, and four through `fwl compile --bundle` to byte-identical objects. `split` refuses what files could not keep: blocks in another order than their zones' declarations (it says to order them first, rather than reorder them for you) and a zone's blocks with another zone's between them.
+
+### On a box
+
+`fd`'s `watch.source` names the policy: `/etc/f/rules.fw` or `/etc/f/policy`. The tests are in `tests/` beside it either way (`/etc/f/tests`). What a client writes through `fd` is held to the names above (`IsPolicySourcePath`, `include/f/policy_confirm.h`); `einheit-f policy split` / `policy join` and the console's Editor convert, as one change with a confirm window that switches `watch.source` with the files and switches it back on a revert or at the deadline. An appliance starts with the directory form; a host keeps one file (`docs/install.md`).
+
 ## NAT: `masquerade`, `snat to <ip>`, `dnat to <ip>:<port>` (Phase 5)
 
 NAT rewrites packets in flight: the source for outbound traffic

@@ -37,6 +37,23 @@ these may never do to this machine: they keep to it).
       loaded. The firewall's time off the ports is measured as the
       upgrade walk measures it.
 
+  console_vm_scenarios.py policydir --deb NEW
+      A box from the package provisioned as an appliance, whose policy
+      firstboot writes as the directory /etc/f/policy (main.fw and one
+      file per zone): two zone files changed from the console and one
+      from the CLI (`insert rule`), each confirmed, and a change to a
+      zone file left to its deadline, which fd puts back by itself.
+  console_vm_scenarios.py ssh --deb NEW --alt-port PORT
+      SSH as f runs it. Two console users, an admin and an operator,
+      add their keys in the console; sshd is handed to f from the
+      console and applied with a window; each signs in over the
+      guest's SSH port into einheit-f with their own role, and the
+      operator's admin-only commands are refused. Passwords are turned
+      off; the port is moved to 2222 (admitted in the policy first,
+      reached on PORT) and left unconfirmed until it goes back by
+      itself; the host keys the console and the CLI show are the ones
+      the SSH client is shown; a demoted operator's account goes.
+
   console_vm_scenarios.py owner --deb OLD --repo-url URL
                           --password-file FILE [--admin NAME]
       The same box, left running for somebody to try the update on:
@@ -50,6 +67,7 @@ import json
 import pathlib
 import re
 import secrets
+import subprocess
 import sys
 import time
 
@@ -670,11 +688,383 @@ def owner(state, args, ssh_port, console_port):
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   return 0 if not c.failed else 1
 
+POLICY_DIR = "/etc/f/policy"
+
+def policydir(state, deb, ssh_port, console_port):
+  """A box from the package whose policy is a directory: two zone files
+  changed from the console and one from the CLI, each confirmed, and
+  one change left to revert by itself. 0 when every check held."""
+  c = walk.Checks()
+
+  def sh(script, check=True, stdin=None):
+    return console_vm.guest(state, ssh_port, script, check=check,
+                            stdin=stdin)
+
+  console_vm.boot(state, ssh_port, console_port)
+  print("\n".join(console_vm.install(state, ssh_port, deb)
+                  .strip().splitlines()[-2:]))
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  # An appliance image: the policy firstboot writes is a directory.
+  sh("touch /usr/share/f/appliance-image")
+  provisioned = sh("/usr/share/f/firstboot.py --non-interactive "
+                   "--provision -", check=False,
+                   stdin=console_vm.provision_document(wan, lan))
+  print("\n".join(line for line in provisioned.stdout.splitlines()
+                  if "policy" in line or "compile" in line))
+  c.that(provisioned.returncode == 0, "firstboot provisioned the box",
+         provisioned.stdout[-400:])
+
+  print("the policy as firstboot wrote it")
+  files = sh(f"cd {POLICY_DIR} && find . -name '*.fw' | sort").stdout.split()
+  c.that(files == ["./main.fw", "./zones/lan.fw", "./zones/wan.fw"],
+         "main.fw and one file per zone", " ".join(files))
+  c.that(sh("test -e /etc/f/rules.fw && echo yes || echo no").stdout.strip()
+         == "no", "and no rules.fw beside it")
+  c.that(f"source: {POLICY_DIR}" in sh("cat /etc/f/fd.yaml").stdout,
+         "fd.yaml's watch.source is the directory")
+  status = sh("fctl status").stdout.replace(" ", "")
+  c.that('"policy_form":"directory"' in status and
+         f'"autoreload_source":"{POLICY_DIR}"' in status,
+         "fd runs the directory", status[:200])
+  shown = sh("einheit-f show files 2>&1").stdout
+  c.that(shown.find("main.fw") < shown.find("zones/wan.fw") <
+         shown.find("zones/lan.fw") and shown.find("main.fw") >= 0,
+         "einheit-f lists the files in the order they are compiled",
+         shown[-300:])
+  loaded = sh("einheit-f show policy 2>&1").stdout
+  c.that("is the policy that is loaded" in loaded,
+         "and says the directory on disk is the policy that is loaded",
+         loaded[-300:])
+
+  print("first run, then two zone files from the console")
+  walk.listening(c, sh, state, console_port)
+  password = secrets.token_urlsafe(18)
+  web = walk.Console(f"https://127.0.0.1:{console_port}", walk._unverified())
+  if not walk.first_run(c, web, sh, state, password):
+    return 1
+  status, cand, _ = web.get("/policy/editor")
+  c.that(status == 200 and 'data-file' in cand, "the editor opens")
+  main_before = sh(f"cat {POLICY_DIR}/main.fw").stdout
+  wan_text = sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout
+  lan_text = sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout
+  rule_wan = "allow if pkt.proto == tcp and pkt.dst_port == 18081"
+  anchor = "@xdp(lan)\n"
+  for name, text in (("zones/lan.fw",
+                      lan_text.replace(anchor, anchor + walk.RULE + "\n",
+                                       1)),
+                     ("zones/wan.fw",
+                      wan_text.replace("@xdp(wan)\n",
+                                       "@xdp(wan)\n" + rule_wan + "\n",
+                                       1))):
+    status, saved = web.post("/policy/editor/save",
+                             {"file": name, "text": text})
+    c.that(status == 200 and saved.get("ok") and
+           saved.get("check", {}).get("ok"),
+           f"{name} saved into the candidate, and it compiles",
+           str(saved)[:300])
+  status, page, _ = web.get("/policy/review")
+  c.that('data-file="zones/lan.fw"' in page and
+         'data-file="zones/wan.fw"' in page and
+         'data-file="main.fw"' not in page,
+         "the review's diff is the two zone files")
+  status, applied = web.post("/policy/apply", {"minutes": 5})
+  c.that(status == 200 and "error" not in applied,
+         "applied with a window", str(applied)[:200])
+  c.that(walk.RULE in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout and
+         rule_wan in sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout and
+         sh(f"cat {POLICY_DIR}/main.fw").stdout == main_before,
+         "fd wrote the two zone files and left main.fw as it was")
+  status, confirmed = web.post("/policy/confirm", {})
+  c.that(status == 200 and "error" not in confirmed, "confirmed",
+         str(confirmed)[:200])
+
+  print("one zone file from the CLI")
+  cli_rule = "drop if pkt.proto == udp and pkt.dst_port in 6000..6010"
+  out = sh(f"einheit-f insert rule wan at 1 '{cli_rule}' 2>&1",
+           check=False)
+  c.that(out.returncode == 0 and "NOT CONFIRMED" in out.stdout.upper(),
+         "einheit-f insert rule applies it with a window",
+         out.stdout[-300:])
+  c.that(cli_rule in sh(f"cat {POLICY_DIR}/zones/wan.fw").stdout and
+         walk.RULE in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout,
+         "into zones/wan.fw, the console's rules still where they were")
+  out = sh("einheit-f confirm 2>&1", check=False)
+  c.that(out.returncode == 0, "confirmed from the CLI", out.stdout[-200:])
+  shown = sh("einheit-f show policy wan 2>&1").stdout
+  c.that("zones/wan.fw" in shown and "6000..6010" in shown,
+         "show policy shows the rule in its file", shown[-300:])
+
+  print("a change left to revert by itself")
+  # The console learns of the CLI's confirm from fd's status, on its
+  # next sample.
+  for _ in range(30):
+    _, page, _ = web.get("/policy/review")
+    if "another change is live" not in page:
+      break
+    time.sleep(1)
+  lan_kept = sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout
+  status, saved = web.post(
+      "/policy/editor/save",
+      {"file": "zones/lan.fw",
+       "text": lan_kept.replace(walk.RULE + "\n", "", 1)})
+  web.get("/policy/review")
+  status, applied = web.post("/policy/apply", {"minutes": 1})
+  c.that(status == 200 and "error" not in applied,
+         "a change to zones/lan.fw applied for one minute",
+         str(applied)[:200])
+  c.that(walk.RULE not in sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout,
+         "it is live")
+  print("       (waiting 70 s for fd's deadline)")
+  time.sleep(70)
+  c.that(sh(f"cat {POLICY_DIR}/zones/lan.fw").stdout == lan_kept,
+         "not confirmed: fd put zones/lan.fw back by itself")
+  status = sh("fctl status").stdout.replace(" ", "")
+  c.that('"policy_unconfirmed":false' in status and
+         '"policy_form":"directory"' in status,
+         "nothing waits, and the policy is still the directory")
+  last = sh("journalctl -u fd --no-pager -n 40 2>&1").stdout
+  c.that("never confirmed" in last, "fd's journal says it reverted",
+         last[-300:])
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  for what in c.failed:
+    print(f"  failed: {what}")
+
+SSH_ADMIN = "ana"
+SSH_OPERATOR = "bo"
+
+def _user_ssh(state, port, key, user, command, extra=(), timeout=60):
+  """`ssh <user>@guest <command>` with this run's key for `user` only:
+  never an agent, never another identity."""
+  argv = ["ssh", "-i", str(key), "-p", str(port),
+          "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+          "-o", "StrictHostKeyChecking=no",
+          # A new guest each run, with new host keys: the host keys
+          # are checked by their own step (_fingerprints_seen).
+          "-o", "UserKnownHostsFile=/dev/null",
+          "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+          "-o", "LogLevel=ERROR", *extra, f"{user}@127.0.0.1"]
+  try:
+    return subprocess.run(argv + list(command), capture_output=True,
+                          text=True, timeout=timeout, check=False)
+  except subprocess.TimeoutExpired:
+    return subprocess.CompletedProcess(argv, 124, "", "timed out")
+
+def _fingerprints_seen(state, port):
+  """The SHA-256 fingerprints an SSH client is shown on `port`."""
+  scan = subprocess.run(["ssh-keyscan", "-p", str(port), "127.0.0.1"],
+                        capture_output=True, text=True, timeout=30,
+                        check=False).stdout
+  path = state / "keyscan"
+  path.write_text(scan)
+  listed = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f",
+                           str(path)], capture_output=True, text=True,
+                          check=False).stdout
+  return {line.split()[1] for line in listed.splitlines()
+          if len(line.split()) > 1}
+
+def _wait(what, limit=240, step=3):
+  """Call `what` until it is true; whether it became so."""
+  end = time.time() + limit
+  while time.time() < end:
+    if what():
+      return True
+    time.sleep(step)
+  return what()
+
+def ssh(state, args, ssh_port, console_port):
+  """The SSH walk; 0 when every check held."""
+  alt = args.alt_port
+
+  def sh(script, check=True, stdin=None, port=None):
+    return console_vm.guest(state, port or ssh_port, script, check=check,
+                            stdin=stdin)
+  c = walk.Checks()
+  keys = state / "user-keys"
+  keys.mkdir(exist_ok=True)
+  for name, kind in ((SSH_ADMIN, ["-t", "ed25519"]),
+                     (SSH_OPERATOR, ["-t", "ecdsa", "-b", "256"])):
+    if not (keys / name).exists():
+      console_vm.run(["ssh-keygen", "-q", "-N", "", "-C", f"{name}@walk",
+                      "-f", keys / name] + kind)
+  console_vm.boot(state, ssh_port, console_port, extra_fwd=[(alt, 2222)])
+  console_vm.install(state, ssh_port, args.deb)
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
+            check=False, stdin=console_vm.provision_document(wan, lan))
+  c.that(done.returncode == 0, "installed and provisioned",
+         done.stdout[-300:])
+  password = secrets.token_urlsafe(12)
+  for user, role in ((SSH_ADMIN, "admin"), (SSH_OPERATOR, "operator")):
+    sh(f"einheit-f set ui user {user} role {role}",
+       stdin=password + "\n" + password + "\n")
+  # A short window, so that the walk can let one run out.
+  sh("einheit-f set change-rule confirm-default 2")
+  before = sh("einheit-f --format json show ssh").stdout
+  c.that("f writes nothing for sshd" in before,
+         "before: f does not run sshd", before[:300])
+
+  print("ssh: keys added in the console")
+  ana = _console_back(console_port, password, user=SSH_ADMIN)
+  bo = _console_back(console_port, password, user=SSH_OPERATOR)
+  c.that(ana is not None and bo is not None, "both log in over HTTPS")
+  status, got = ana.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / f"{SSH_ADMIN}.pub").read_text()})
+  c.that(status == 200 and got.get("ok"), "the admin adds her key", got)
+  status, got = bo.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / f"{SSH_OPERATOR}.pub").read_text()})
+  c.that(status == 200 and got.get("ok"), "the operator adds his", got)
+  status, got = bo.post("/settings/ssh/keys", {
+      "op": "add", "who": SSH_ADMIN,
+      "keys": (keys / f"{SSH_OPERATOR}.pub").read_text()})
+  c.that(status == 403, "but not to the admin's list", got)
+  status, got = ana.post("/settings/ssh/keys", {
+      "op": "add", "keys": (keys / SSH_ADMIN).read_text()})
+  c.that(status != 200 and "private key" in str(got),
+         "a private key is refused as one", got)
+  c.that("PRIVATE" not in sh("cat /etc/f/ssh/keys.json").stdout,
+         "and is not kept")
+
+  print("ssh: sshd handed to f from the console, with a window")
+  status, got = bo.post("/settings/ssh", {"enabled": "on"})
+  c.that(status == 403, "an operator may not change sshd", got)
+  status, got = ana.post("/settings/ssh", {"enabled": "on", "port": "22"})
+  c.that(status == 200 and got.get("next") == "/network/review",
+         "the admin stages it", got)
+  ana.get("/network/review")
+  status, got = ana.post("/network/apply", {"minutes": 2, "ack": "yes",
+                                            "comment": "ssh by f"})
+  c.that(status == 200 and got.get("ok"), "and applies it", got)
+  status, got = ana.post("/network/confirm", {})
+  c.that(status == 200 and got.get("ok"), "and confirms it", got)
+  dropin = sh("stat -c '%U %a' /etc/ssh/sshd_config.d/10-f.conf; "
+              "sshd -T | grep -E '^(allowgroups|passwordauthentication|"
+              "permitrootlogin|port) '", check=False).stdout
+  c.that("root 644" in dropin and "allowgroups f-admin" in dropin and
+         "permitrootlogin without-password" in dropin,
+         "the drop-in is root's, 0644, and sshd reads it", dropin)
+  accounts = sh(f"getent passwd {SSH_ADMIN} {SSH_OPERATOR}; "
+                f"id {SSH_ADMIN}; id {SSH_OPERATOR}; "
+                f"stat -c '%U %a %n' /etc/f/ssh/authorized_keys/*",
+                check=False).stdout
+  c.that(f"{SSH_ADMIN}:" in accounts and "/usr/bin/einheit-f" in accounts
+         and "(f-admin)" in accounts and "(f-operator)" in accounts and
+         f"root 644 /etc/f/ssh/authorized_keys/{SSH_ADMIN}" in accounts,
+         "each has an account in their role's group, with the CLI as its "
+         "shell, and a key file only root writes", accounts)
+
+  print("ssh: each signs in with their own role")
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                ["einheit-f", "show", "status"])
+  c.that(r.returncode == 0 and "forwarding" in r.stdout,
+         "the admin runs `einheit-f show status` over SSH",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "status"])
+  c.that(r.returncode == 0, "so does the operator",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["set", "ssh", "port", "2200"])
+  c.that(r.returncode != 0 and "requires admin role" in r.stdout + r.stderr,
+         "the operator's `set ssh` is refused for his role",
+         r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "ui", "users"])
+  c.that(r.returncode != 0 and "requires admin role" in r.stdout + r.stderr,
+         "and so is `show ui users`", r.stdout[-200:] + r.stderr[-200:])
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                ["show", "ui", "users"])
+  c.that("requires admin role" not in r.stdout + r.stderr,
+         "which the admin's role passes", r.stdout[-200:] + r.stderr[-200:])
+  # -W opens the forwarded channel at once: refused, or a TLS byte.
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR, [],
+                extra=["-W", "127.0.0.1:443"], timeout=10)
+  c.that(r.returncode == 255 and "forwarding failed" in r.stderr,
+         "the operator forwards nothing", r.stderr[-200:])
+
+  print("ssh: the host keys")
+  seen = _fingerprints_seen(state, ssh_port)
+  shown = sh("einheit-f --format json show ssh").stdout
+  notice = sh("einheit-f --width 80 show setup-code").stdout
+  status, page, _ = ana.get("/settings")
+  c.that(len(seen) >= 2 and all(fp in shown and fp in page and fp in notice
+                                for fp in seen),
+         "every fingerprint the client is shown is in `show ssh`, Settings "
+         "and the local console's notice", sorted(seen))
+
+  print("ssh: passwords off")
+  r = sh("einheit-f set ssh password off && einheit-f confirm system",
+         check=False)
+  c.that(r.returncode == 0, "set and confirmed", r.stdout[-300:])
+  r = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN, ["true"],
+                extra=["-o", "PubkeyAuthentication=no",
+                       "-o", "PreferredAuthentications=password,"
+                       "keyboard-interactive"])
+  c.that(r.returncode != 0 and "Permission denied (publickey)" in r.stderr,
+         "sshd offers keys alone", r.stderr[-200:])
+
+  print("ssh: the port, moved and left to go back by itself")
+  r = sh("einheit-f set rule wan allow tcp 2222 && einheit-f confirm",
+         check=False)
+  c.that(r.returncode == 0, "the policy admits 2222 on the uplink first",
+         r.stdout[-300:])
+  r = sh("einheit-f set ssh port 2222", check=False)
+  c.that(r.returncode == 0, "the port is set, with a two-minute window",
+         r.stdout[-300:])
+  moved = _wait(lambda: _user_ssh(state, alt, keys / SSH_ADMIN, SSH_ADMIN,
+                                  ["show", "status"]).returncode == 0, 60)
+  c.that(moved, "the admin signs in on 2222")
+  old = _user_ssh(state, ssh_port, keys / SSH_ADMIN, SSH_ADMIN,
+                  ["show", "status"])
+  c.that(old.returncode != 0, "and no longer on 22")
+  started = time.time()
+  back = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                 SSH_ADMIN,
+                                 ["show", "status"]).returncode == 0, 300, 5)
+  c.that(back, f"nobody confirmed: SSH is back on 22 by itself, after "
+               f"{time.time() - started:.0f} s")
+  gone = _user_ssh(state, alt, keys / SSH_ADMIN, SSH_ADMIN, ["true"])
+  c.that(gone.returncode != 0, "and 2222 is closed again")
+  c.that("Port 22\n" in sh("cat /etc/ssh/sshd_config.d/10-f.conf").stdout,
+         "the drop-in says 22")
+
+  print("ssh: turned off, and back by itself")
+  # Nobody confirms, and the way back starts an sshd that was stopped:
+  # its drop-in is checked with the privilege separation directory
+  # sshd's own unit would have made.
+  r = sh("einheit-f set ssh enabled off", check=False)
+  c.that(r.returncode == 0, "SSH is turned off, with a window",
+         r.stdout + r.stderr)
+  off = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                SSH_ADMIN, ["true"]).returncode != 0, 60, 2)
+  c.that(off, "nobody signs in while it is off")
+  started = time.time()
+  back = _wait(lambda: _user_ssh(state, ssh_port, keys / SSH_ADMIN,
+                                 SSH_ADMIN,
+                                 ["show", "status"]).returncode == 0, 300, 5)
+  c.that(back, f"unconfirmed, SSH is on again by itself, after "
+               f"{time.time() - started:.0f} s")
+  print("ssh: a demoted operator")
+  sh(f"einheit-f set ui user {SSH_OPERATOR} role viewer",
+     stdin=password + "\n" + password + "\n")
+  removed = _wait(lambda: sh(f"getent passwd {SSH_OPERATOR}",
+                             check=False).returncode != 0, 30, 1)
+  c.that(removed, "a viewer has no account any more")
+  r = _user_ssh(state, ssh_port, keys / SSH_OPERATOR, SSH_OPERATOR,
+                ["show", "status"])
+  c.that(r.returncode != 0, "and signs in no more")
+  log = sh("journalctl -u f-confd -u f-ssh-sync --no-pager",
+           check=False).stdout
+  c.that(f"ssh key added to {SSH_ADMIN} by {SSH_ADMIN}" in log and
+         "BEGIN OPENSSH" not in log and "AAAA" not in log,
+         "the log says who added which key, and no key's text")
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  return 0 if not c.failed else 1
+
 def main():
   """Parse the command line and run one walk."""
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
-                                   "owner"])
+                                   "owner", "policydir", "ssh"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -690,6 +1080,9 @@ def main():
                   help="for `owner`: the admin's password")
   ap.add_argument("--admin", default="admin",
                   help="for `owner`: the admin's name")
+  ap.add_argument("--alt-port", type=int, default=0,
+                  help="for `ssh`: a loopback port forwarded to the "
+                       "guest's 2222")
   ap.add_argument("--keep", action="store_true",
                   help="leave the guest running afterwards")
   args = ap.parse_args()
@@ -705,8 +1098,15 @@ def main():
       return owner(args.state, args, args.ssh_port, args.console_port)
     if args.what == "update":
       return update(args.state, args, args.ssh_port, args.console_port)
+    if args.what == "ssh":
+      if not args.alt_port:
+        sys.exit("--alt-port is required")
+      return ssh(args.state, args, args.ssh_port, args.console_port)
     if args.what == "factory":
       return factory(args.state, args.deb, args.ssh_port, args.console_port)
+    if args.what == "policydir":
+      return policydir(args.state, args.deb, args.ssh_port,
+                       args.console_port)
     return clash(args.state, args.deb, args.ssh_port, args.console_port)
   finally:
     if not args.keep:

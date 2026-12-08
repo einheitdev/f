@@ -72,6 +72,17 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "confirm window and the way back; f-update.service. Off, the "
      "system's own apt updates f",
      true, false, false},
+    {Feature::kWebTerminal, "web-terminal", "the console's terminal",
+     "einheit-f in the web console, for an operator or an admin "
+     "(f-terminal.socket); off, the console has no terminal",
+     true, false, false},
+    {Feature::kSsh, "ssh", "SSH",
+     "f running sshd (`ssh:` in system.yaml: its port, passwords, root's "
+     "login), an OS account for each console admin or operator with an "
+     "SSH key, and the keys (`show ssh`, `set ssh`, `add ssh key`; "
+     "Settings, SSH; My account, SSH keys); f-ssh-sync.service. Off, "
+     "sshd and the box's accounts are the host's own administrator's",
+     true, false, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -448,6 +459,10 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
           features, Feature::kNtp, n.bind.span,
           "system.yaml configures time (`services.ntp`)"));
     }
+  }
+  if (off(Feature::kSsh) && cfg.ssh.stated) {
+    out.push_back(Contradiction(features, Feature::kSsh, cfg.ssh.span,
+                                "system.yaml runs sshd (`ssh:`)"));
   }
   if (off(Feature::kLogForwarding)) {
     for (const auto& t : cfg.log_targets) {

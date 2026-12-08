@@ -34,12 +34,12 @@ logging:
 auto Probe(const std::string& active, const std::string& load)
     -> sc::ServiceProbe {
   sc::ServiceProbe probe;
-  probe.is_active_cmd = "echo " + active + " #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo exit-code #";
-  probe.load_state_cmd = "echo " + load + " #";
-  probe.log_cmd = "printf 'cannot bind port 67\\nsecond line' #";
-  probe.main_pid_cmd = "echo 0 #";
+  probe.is_active_cmd = {"echo", active};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "exit-code"};
+  probe.load_state_cmd = {"echo", load};
+  probe.log_cmd = {"printf", "cannot bind port 67\nsecond line"};
+  probe.main_pid_cmd = {"echo", "0"};
   return probe;
 }
 
@@ -49,9 +49,11 @@ TEST(ServiceFaults, AHealthyBoxSaysNothing) {
   // What this document asks for runs; dnsmasq and chrony, which it
   // does not ask for, do not.
   auto probe = Probe("active", "loaded");
-  probe.is_active_cmd =
-      "sh -c 'case $0 in f-dnsmasq*|f-chrony*) echo inactive;; "
-      "*) echo active;; esac'";
+  probe.is_active_cmd = {
+      "sh", "-c",
+      "case $0 in f-dnsmasq*|f-chrony*) echo inactive;; *) echo active;; "
+      "esac",
+      "{}"};
   auto units = sc::QueryServices(*cfg, probe);
   for (auto& u : sc::QueryApplianceUnits(Probe("active", "loaded"))) {
     units.push_back(u);

@@ -66,6 +66,8 @@ The CLI and the console edit `system.yaml`. A switch living there would be one `
 | `console-users` | The web console's own accounts. | on | on | off |
 | `console-lan` | The web console listens on a management zone's address, over HTTPS. Off, it is on loopback only. | on | off | off |
 | `updates` | f updating itself from its APT repository when an admin asks: `update check`, `update apply`, `update confirm`, `show update`, the console's Settings › Updates, and `f-update.service`. Off, the system's own apt updates f ([install.md § Updating](../install.md#updating)). | on | off | off |
+| `web-terminal` | The web console's terminal: `einheit-f` in the browser for an operator or an admin, run by `f-terminal` as that person ([dashboard.md](../dashboard.md#terminal)). Off, the console has no terminal button, page or socket, and `f-terminal` refuses. | on | off | off |
+| `ssh` | f running sshd (`ssh:` in `system.yaml`: its port, passwords and root's login), an OS account for each console admin or operator with an SSH key, and the keys: `show ssh`, `set ssh`, `add ssh key`, `no ssh key`, the console's Settings › SSH and My account › SSH keys, and `f-ssh-sync`. Off, sshd and the box's accounts are the host's own administrator's: on a host or a Kubernetes node f must not make OS accounts or rewrite sshd's configuration ([security.md § SSH on an appliance](../security.md#ssh-on-an-appliance)). | on | off | off |
 
 `host` gives up the network and keeps the firewall: zones, the policy, port forwards and tables stay. `kubernetes` is a node where `f-agent` delivers the policy and the endpoints: what is left is reading the datapath, the tables (`kubectl f unban` and `einheit-f table forget` write them) and the endpoints.
 

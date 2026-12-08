@@ -25,6 +25,7 @@
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/service_module.h"
 #include "f/sysconfig/service_units.h"
+#include "f/sysconfig/ssh.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/validate.h"
 
@@ -108,6 +109,87 @@ auto FormatDiagnostics(const std::vector<sc::Diagnostic>& diags)
     out += d.Format();
   }
   return out;
+}
+
+auto Trimmed(std::string s) -> std::string {
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+  return s;
+}
+
+/// ssh.service into the state the document asks for, read back from
+/// systemd. sshd re-reads its configuration on a reload and keeps the
+/// sessions it has; so does a stop (Debian's unit kills only the
+/// listener).
+auto ActivateSsh(const Activation& act, const std::string& systemctl)
+    -> std::expected<std::string, std::string> {
+  const std::string unit = sysconfig::kSshUnit;
+  // Debian's ssh has a SysV script too, and `systemctl enable|disable`
+  // runs update-rc.d for it in the caller: here, a file system where
+  // /etc is read-only. systemd's own symlinks are made by PID 1 and
+  // need none of that.
+  auto ctl = [&](std::vector<std::string> args) {
+    args.insert(args.begin(), systemctl);
+    args.insert(args.begin(), "SYSTEMCTL_SKIP_SYSV=1");
+    args.insert(args.begin(), "env");
+    return RunCommand(args);
+  };
+  auto state = [&] {
+    return Trimmed(RunCommand({systemctl, "is-active", unit}).second);
+  };
+  if (!act.ssh_managed) {
+    // f let go: the drop-in is gone, and sshd reads the system's own
+    // configuration again. Whether it runs stays as it was.
+    if (act.ssh_changed && state() == "active") {
+      auto [rc, out] = RunCommand({systemctl, "reload", unit});
+      if (rc != 0) {
+        return std::unexpected(
+            std::format("reloading {} failed ({}): {}", unit, rc, out));
+      }
+      return std::string("sshd reloaded: f no longer manages it");
+    }
+    return std::string();
+  }
+  if (!act.ssh_enabled) {
+    auto [rc, out] = ctl({"disable", "--now", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("stopping {} failed ({}): {}", unit, rc, out));
+    }
+    const auto now = state();
+    if (now == "active") {
+      return std::unexpected(std::format("{} is still running", unit));
+    }
+    return std::string("sshd stopped and disabled (SSH is off; open "
+                       "sessions keep going until they end)");
+  }
+  const bool was = state() == "active";
+  (void)ctl({"enable", unit});
+  std::string did;
+  if (!was) {
+    // This change is about sshd, so one systemd gave up on gets its
+    // chance (the same as every other module's unit).
+    (void)RunCommand({systemctl, "reset-failed", unit});
+    auto [rc, out] = RunCommand({systemctl, "start", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("starting {} failed ({}): {}", unit, rc, out));
+    }
+    did = "sshd started";
+  } else if (act.ssh_changed) {
+    auto [rc, out] = RunCommand({systemctl, "reload", unit});
+    if (rc != 0) {
+      return std::unexpected(
+          std::format("reloading {} failed ({}): {}", unit, rc, out));
+    }
+    did = "sshd reloaded with f's settings";
+  }
+  const auto now = state();
+  if (now != "active") {
+    return std::unexpected(std::format(
+        "{} is {} after the change: `journalctl -u ssh` says why", unit,
+        now.empty() ? std::string("unknown") : now));
+  }
+  return did;
 }
 
 }  // namespace
@@ -258,6 +340,44 @@ auto DefaultActivator(std::string systemctl,
             "offset they were written with)",
             act.timezone));
       }
+    }
+
+    // sshd, when this change is about it. Before, every apply of a
+    // document with `ssh:` synced the accounts, started or reloaded
+    // sshd and failed unless it was active afterwards, so an sshd that
+    // was down (or an account sync that failed) refused a route.
+    const bool ssh_touched =
+        act.touched ? std::ranges::find(*act.touched, sc::kSshUnit) !=
+                          act.touched->end()
+                    : act.ssh_managed || act.ssh_changed;
+    if (ssh_touched && (act.ssh_managed || act.ssh_changed)) {
+      // The accounts first: sshd told to admit a group whose members do
+      // not exist yet would refuse the person who just added a key.
+      std::optional<std::string> sync_failed;
+      if (act.ssh_sync) sync_failed = act.ssh_sync();
+      if (sync_failed) {
+        if (fail(std::format("the SSH accounts could not be brought up "
+                             "to date: {}",
+                             *sync_failed))) {
+          return std::unexpected(failure());
+        }
+      } else {
+        auto said = ActivateSsh(act, systemctl);
+        if (!said) {
+          if (fail(said.error())) return std::unexpected(failure());
+        } else {
+          say(*said);
+        }
+      }
+    } else if (act.ssh_managed && act.model != nullptr) {
+      // Not part of this change: its state is said when it is bad, and
+      // decides nothing.
+      sc::ReconcileOptions look;
+      look.ops = sc::RealSystemdOps(systemctl);
+      look.ops.act = nullptr;
+      const auto o = sc::ReconcileSharedUnit(
+          sc::kSshUnit, "SSH (sshd)", act.ssh_enabled, false, look);
+      if (!o.Silent()) say(o.Summary());
     }
 
     if (!failed.empty()) return std::unexpected(failure());
@@ -455,9 +575,32 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     }
   }
 
+  // Nobody locked out of SSH by a change somebody asked for. The way
+  // back from a change (a revert, or a rollback to what ran before it)
+  // is never refused for it: refusing that would leave the box
+  // running what nobody may confirm. "Running" is the document this
+  // daemon last made live (the CLI writes system.yaml before it hands
+  // the change over, so the file is already the new one).
+  const std::string running_digest =
+      prior_text.empty() ? std::string() : sc::BodyDigest(prior_text);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool way_back = !prior_digest_.empty() && digest == prior_digest_;
+    if (opts_.ssh_lockout && !way_back && digest != running_digest) {
+      if (auto no = opts_.ssh_lockout(parsed->ssh)) {
+        return std::unexpected(
+            Fail(cc::ApplyError::ValidationFailed, "ssh: " + *no));
+      }
+    }
+  }
+
   auto done =
       Install(*parsed, text, prior ? &*prior : nullptr, force, false);
-  if (done) return ++generation_;
+  if (done) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (running_digest != digest) prior_digest_ = running_digest;
+    return ++generation_;
+  }
 
   const auto& failure = done.error();
   if (!failure.wrote) {
@@ -518,7 +661,14 @@ auto SystemBackend::Install(const sc::SystemConfig& next,
   paths.chronyd_path = opts_.chronyd_path;
   paths.rsyslog_conf = opts_.rsyslog_conf;
   paths.rsyslogd_path = opts_.rsyslogd_path;
-  const auto modules = sc::StandardModules(paths);
+  auto modules = sc::StandardModules(paths);
+  {
+    sc::SshdOptions ssh_opts;
+    ssh_opts.conf_path = opts_.sshd_conf;
+    ssh_opts.authorized_dir = opts_.ssh_authorized_dir;
+    ssh_opts.check = opts_.sshd_check;
+    modules.push_back(sc::SshModule(ssh_opts, opts_.ssh_any_key));
+  }
   // `force` is the repair: every service is checked, its file written
   // again and its unit brought to what the document says. A revert
   // overwrites drift but touches only what the failed change touched.
@@ -589,6 +739,7 @@ auto SystemBackend::Install(const sc::SystemConfig& next,
   activation.model = &next;
   activation.touched = sc::TouchedUnits(changes);
   activation.best_effort = revert;
+  activation.ssh_sync = opts_.ssh_sync;
   activation.dnsmasq_changed = was_rewritten("f-dnsmasq.service");
   activation.chrony_changed = was_rewritten("f-chrony.service");
   activation.rsyslog_changed = was_rewritten("rsyslog.service");
@@ -602,6 +753,11 @@ auto SystemBackend::Install(const sc::SystemConfig& next,
     if (c.unit == "f-chrony.service") activation.uses_time = c.next.wanted;
     if (c.unit == "rsyslog.service") {
       activation.rsyslog_wanted = c.next.wanted;
+    }
+    if (c.unit == sc::kSshUnit) {
+      activation.ssh_managed = c.next.has_artifact;
+      activation.ssh_enabled = c.next.wanted;
+      activation.ssh_changed = was_rewritten(sc::kSshUnit);
     }
   }
 

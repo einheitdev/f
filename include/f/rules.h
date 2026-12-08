@@ -104,8 +104,12 @@ struct LoadedRule {
   /// how the retired rule surface came to attribute every count to the
   /// wrong rule.
   int log_rule_index = -1;
-  /// 1-based line in the policy source this rule was compiled from.
+  /// 1-based line in the policy source this rule was compiled from:
+  /// in `file` when the policy is a directory.
   int line = 0;
+  /// The file of a policy directory the rule is in (`zones/wan.fw`),
+  /// empty for a one-file policy.
+  std::string file;
   /// The action with its target: `redirect to wan`, `dnat to
   /// 10.0.0.5:8080`, `count lan_total`. One field, because a redirect
   /// whose zone is in another column is a redirect to the wrong place
@@ -144,6 +148,8 @@ struct DefaultAction {
   bool known = false;
   std::string action;
   int line = 0;
+  /// As LoadedRule::file.
+  std::string file;
   bool stated = false;
 };
 
@@ -172,6 +178,10 @@ struct PolicySource {
   std::string name;
   std::string sha256;
   uint64_t bytes = 0;
+  /// `directory` when the policy was a policy directory (its files in
+  /// `files`, in the order they were compiled), else empty: one file.
+  std::string form;
+  std::vector<std::string> files;
 };
 
 /// Parse one `manifest.json` `programs[]` entry's rule metadata.

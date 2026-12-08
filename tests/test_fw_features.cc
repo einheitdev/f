@@ -99,9 +99,16 @@ TEST(FeatureGate, EveryFeatureGatesSomething) {
     used.insert(need.all.begin(), need.all.end());
     used.insert(need.any.begin(), need.any.end());
   }
+  // A switch may hide only something of the console's (web-terminal:
+  // its button, its page and its socket).
+  for (const auto& surface : fw::ConsoleSurfaces()) {
+    used.insert(surface.need.all.begin(), surface.need.all.end());
+    used.insert(surface.need.any.begin(), surface.need.any.end());
+  }
   for (const auto& row : sc::FeatureTable()) {
     EXPECT_TRUE(used.contains(row.id))
-        << row.key << " is a switch that hides no command";
+        << row.key << " is a switch that hides no command and no part of "
+                      "the console";
   }
 }
 

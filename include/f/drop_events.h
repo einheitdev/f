@@ -106,6 +106,8 @@ struct DropEvent {
   /// or empty when the loaded rule table does not have it.
   std::string rule;
   int line = 0;
+  /// The file of a policy directory `line` is in; empty for one file.
+  std::string file;
   /// The record's policy id, and whether it is the running bundle's:
   /// `match`, `differs` (the rule was not named: the running bundle's
   /// rule table is another compilation's) or `unknown` (either side

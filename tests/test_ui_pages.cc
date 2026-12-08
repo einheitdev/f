@@ -20,6 +20,7 @@
 #include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
+#include "adapters/fw/tool_plans.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_forwards.h"
@@ -673,6 +674,7 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
   // What the route adds: whether the caller is an admin.
   const auto as = [](json data, bool admin) {
     data["may_admin"] = admin;
+    data["may_run"] = admin;
     return data;
   };
   const auto page = RenderWith(
@@ -691,6 +693,16 @@ TEST(TrafficPages, ConnectionsAndNatRenderRowsAndTheirKindsOfEmpty) {
   EXPECT_TRUE(Has(page, "<td>\u2013</td>"));
   EXPECT_FALSE(Has(page, "ct-settings-sheet"));
   EXPECT_FALSE(Has(page, "table:"));
+  // A viewer has no Diagnostics on a flow; whoever may run them pings
+  // its source and traces to its destination, addresses without ports.
+  EXPECT_FALSE(Has(page, "data-tool-link"));
+  const auto mine = RenderWith(
+      eng, "fw/connections",
+      as(c.Connections(fixture::Ok(ct), {}, 6'000'000'000ULL), true));
+  EXPECT_TRUE(Has(mine, "href=\"/network/diagnostics?tool=ping&amp;"
+                        "target=172.17.0.3\""));
+  EXPECT_TRUE(Has(mine, "href=\"/network/diagnostics?tool=trace&amp;"
+                        "target=146.75.122.132\""));
   const auto down = RenderWith(
       eng, "fw/connections_rows",
       as(c.Connections(fixture::Down("fd is not answering"), {}, 0),
@@ -739,6 +751,7 @@ TEST(ConnectionsPage, AFlowSaysItsKindItsIdleTimeAndItsTimeout) {
   KindsConsole(&c, 1000, 2);
   auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
   data["may_admin"] = true;
+  data["may_run"] = true;
   const auto page = RenderWith(eng, "fw/connections", data);
   for (const char* want :
        {">Kind</th>", ">Idle</th>", ">Timeout</th>",
@@ -782,6 +795,7 @@ TEST(ConnectionsPage, AnyoneButAnAdminReadsTheTimeoutsAndChangesNothing) {
   KindsConsole(&c, 1000, 2);
   auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
   data["may_admin"] = false;
+  data["may_run"] = false;
   const auto page = RenderWith(eng, "fw/connections", data);
   // The values are there to read.
   EXPECT_TRUE(Has(page, "<dt>tcp-established</dt><dd>1d"));
@@ -801,6 +815,7 @@ TEST(ConnectionsPage, ATableUnderPressureSaysSoOverTheList) {
   KindsConsole(&c, 500, 52429);
   auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
   data["may_admin"] = true;
+  data["may_run"] = true;
   const auto rows = RenderWith(eng, "fw/connections_rows", data);
   EXPECT_TRUE(Has(rows, "id=\"ct-pressure\" data-state=\"warn\""));
   EXPECT_TRUE(Has(rows, "every idle timeout is at 50%"));
@@ -813,6 +828,7 @@ TEST(ConnectionsPage, ATableUnderPressureSaysSoOverTheList) {
   KindsConsole(&full, 333, 65536);
   auto full_data = full.Connections(fixture::Ok(KindsFlows()), {}, 0);
   full_data["may_admin"] = false;
+  full_data["may_run"] = false;
   const auto full_rows =
       RenderWith(eng, "fw/connections_rows", full_data);
   EXPECT_TRUE(Has(full_rows, "id=\"ct-pressure\" data-state=\"bad\""));
@@ -1101,6 +1117,16 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
   EXPECT_TRUE(Has(html, "&quot;what&quot;: &quot;drop_events&quot;") ||
               Has(html, "\"what\": \"drop_events\""));
   EXPECT_TRUE(Has(html, "<b data-observing=\"stats\">not counting</b>"));
+  // FWL as written: the sheet's second mode, its own editor and
+  // position, and on every row "insert FWL above".
+  for (const char* want :
+       {"id=\"rule-mode\"", "data-mode=\"fwl\"", "id=\"rule-raw\"",
+        "name=\"raw_position\"", "data-when=\"raw-add\"",
+        "data-when=\"raw-edit\"", "id=\"raw-check\"",
+        "data-insert aria-label=\"Insert FWL above rule 1\"",
+        "data-source=\""}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
 }
 
 TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
@@ -1112,7 +1138,8 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
   for (const char* gone :
        {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
-        "Add rule", "data-move="}) {
+        "Add rule", "data-move=", "id=\"rule-mode\"", "id=\"rule-raw\"",
+        "data-insert", "raw_position"}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   EXPECT_TRUE(Has(html, "id=\"rule-readonly\""));
@@ -1686,7 +1713,7 @@ TEST(BackupPageHtml, AnOperatorTakesOneAndAViewerNeither) {
 }
 
 // Network, Diagnostics as the route assembles it (DiagnosticsData).
-auto DiagnosticsPage(const std::string& role, bool has_trace) -> json {
+auto DiagnosticsPage(const std::string& role, bool has_nmap) -> json {
   auto data = NeighboursView(
       ParseIpNeighbours(R"([
         {"dst":"10.9.0.2","dev":"lan0","lladdr":"de:17:b1:98:4c:4c",
@@ -1697,38 +1724,56 @@ auto DiagnosticsPage(const std::string& role, bool has_trace) -> json {
       "    mac: \"02:00:00:00:00:11\"\n    address: 10.9.0.1/24\n"
       "    zone: lan\n");
   data["may_run"] = role != "viewer";
+  data["may_scan"] = role == "admin";
   data["role"] = role;
-  data["has_ping"] = true;
-  data["has_trace"] = has_trace;
-  data["has_lookup"] = true;
-  data["most_count"] = kDiagMostCount;
-  data["probe_count"] = kDiagCount;
-  data["most_wait"] = kDiagMostWaitS;
-  data["probe_wait"] = kDiagWaitS;
+  data["tool"] = "dns";
+  data["target"] = "10.9.0.2";
+  data["url"] = "";
+  data["zones"] = {"guests", "lan"};
+  data["forwarder"] = "10.9.0.1";
+  data["upstreams"] = {"10.9.0.2"};
+  data["dns_types"] = DnsTypes();
+  data["tools"] = json::array();
+  for (const auto& [name, label] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"ping", "Ping"}, {"trace", "Trace"}, {"dns", "DNS"},
+           {"scan", "Scan"}, {"http", "HTTP"}}) {
+    data["tools"].push_back(
+        {{"name", name}, {"label", label}, {"icon", "bolt"},
+         {"title", label}, {"allowed", name != "scan" || role == "admin"},
+         {"installed", name != "scan" || has_nmap},
+         {"program", name == "scan" ? "nmap" : name},
+         {"package", name == "scan" ? "nmap" : name}});
+  }
   return data;
 }
 
-TEST(DiagnosticsPageHtml, AFormOfFourWordsAndTheNeighbourTable) {
+TEST(DiagnosticsPageHtml, EveryToolHasItsFormAndTheNeighbourTable) {
   const auto eng = ConsoleEngine();
   const auto html = RenderWith(eng, "fw/diagnostics",
-                               DiagnosticsPage("operator", true));
+                               DiagnosticsPage("admin", true));
   for (const char* want :
-       {"<form class=\"c-fields\" id=\"diag-form\"",
-        "<option value=\"ping\">ping</option><option "
-        "value=\"traceroute\">traceroute</option><option "
-        "value=\"lookup\">DNS lookup</option>",
-        "name=\"target\"", "maxlength=\"253\"",
+       {"data-tool-tab=\"ping\" aria-pressed=\"false\"",
+        "data-tool-tab=\"dns\" aria-pressed=\"true\"",
+        "data-tool-form=\"ping\" autocomplete=\"off\" hidden",
+        "data-tool-form=\"dns\" autocomplete=\"off\">",
+        "data-tool-form=\"scan\"", "data-tool-form=\"http\"",
+        "data-tool-form=\"trace\"",
+        // The address bar's target is in every target field.
+        "name=\"target\" data-w=\"host\" placeholder=\"10.0.0.1, or "
+        "example.net\" maxlength=\"253\" value=\"10.9.0.2\"",
         "name=\"count\" data-w=\"int\" data-w-min=\"1\" "
-        "data-w-max=\"10\"",
-        "data-w-msg=\"count: {} is not from 1 to 10\" value=\"4\"",
-        "name=\"wait\" data-w=\"int\" data-w-min=\"1\" "
-        "data-w-max=\"5\"",
-        "data-w-msg=\"wait: {} is not from 1 to 5\" value=\"2\"",
-        // A target is judged where it is typed, in the server's words.
-        "name=\"target\" data-w=\"host\" data-w-msg=\"'{}' is not a "
-        "target: an IPv4 or IPv6 address, or a host name",
-        "id=\"diag-run\"", "id=\"diag-stop\" hidden",
-        "<pre class=\"c-pre\" id=\"diag-output\"",
+        "data-w-max=\"100\"",
+        "<option value=\"lan\">lan</option>",
+        "<option value=\"forwarder\">the box's forwarder (10.9.0.1)"
+        "</option>",
+        "<option value=\"10.9.0.2\">upstream 10.9.0.2</option>",
+        "<option>CAA</option>", "name=\"compare\" value=\"on\"><span>Compare resolvers",
+        "name=\"ports\" data-w=\"port-range\" data-w-list=\"comma\"",
+        "name=\"url\"", "id=\"diag-stop\" hidden",
+        "data-view=\"raw\"", "id=\"diag-copy\"",
+        "<pre class=\"c-pre t-raw\" id=\"diag-output\"",
+        "id=\"diag-history\"",
         // The neighbours: read again by themselves, never a form.
         "id=\"diag-neighbours\" data-poll="
         "\"/network/diagnostics/neighbours\"",
@@ -1736,17 +1781,34 @@ TEST(DiagnosticsPageHtml, AFormOfFourWordsAndTheNeighbourTable) {
         "<td>lan</td>", "data-state=\"good\">reachable</span>",
         "<span class=\"c-muted\">no answer</span>",
         "data-state=\"bad\">failed</span>",
+        // Each neighbour's row actions fill in the form; an admin may
+        // scan it.
+        "href=\"/network/diagnostics?tool=ping&amp;target=10.9.0.2\"",
+        "href=\"/network/diagnostics?tool=trace&amp;target=10.9.0.2\"",
+        "href=\"/network/diagnostics?tool=scan&amp;target=10.9.0.2\"",
         "2 neighbours, from ip neigh"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
   // The page holds no command line: what runs is decided on the box.
   EXPECT_FALSE(Has(html, "data-post="));
-  EXPECT_FALSE(Has(html, "id=\"diag-no-trace\""));
-  // A box without a traceroute says so and does not offer one.
+  EXPECT_FALSE(Has(html, "data-missing="));
+  // A box without nmap says which package holds it, and its Run is off.
   const auto bare = RenderWith(eng, "fw/diagnostics",
                                DiagnosticsPage("admin", false));
-  EXPECT_TRUE(Has(bare, "<option value=\"traceroute\" disabled>"));
-  EXPECT_TRUE(Has(bare, "id=\"diag-no-trace\""));
+  EXPECT_TRUE(Has(bare, "data-missing=\"scan\""));
+  EXPECT_TRUE(Has(bare, "nmap is not installed on this box: the package "
+                        "nmap holds it."));
+}
+
+TEST(DiagnosticsPageHtml, AnOperatorDoesNotScan) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/diagnostics",
+                               DiagnosticsPage("operator", true));
+  EXPECT_TRUE(Has(html, "data-tool-tab=\"scan\" aria-pressed=\"false\" "
+                        "hidden"));
+  EXPECT_FALSE(Has(html, "data-tool-form=\"scan\""));
+  EXPECT_FALSE(Has(html, "tool=scan&amp;"));
+  EXPECT_TRUE(Has(html, "tool=ping&amp;target=10.9.0.2"));
 }
 
 TEST(DiagnosticsPageHtml, AViewerReadsTheNeighboursAndRunsNothing) {
@@ -1757,8 +1819,8 @@ TEST(DiagnosticsPageHtml, AViewerReadsTheNeighboursAndRunsNothing) {
   EXPECT_TRUE(Has(html, "You are signed in as viewer"));
   EXPECT_TRUE(Has(html, "<tr data-neighbour=\"10.9.0.2\">"));
   for (const char* gone :
-       {"<form", "<input", "<select", "id=\"diag-run\"",
-        "id=\"diag-output\""}) {
+       {"<form", "<input", "<select", "data-tool-run", "id=\"diag-output\"",
+        "id=\"diag-history\"", "tool=ping&amp;"}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   // A table that could not be read is not an empty one.
@@ -2639,7 +2701,7 @@ TEST(LeasesPageHtml, HeldAndGoneLeasesWithWhatAnOperatorMayDo) {
         "href=\"/network/dhcp?reserve=52:54:00:00:00:01&amp;address="
         "10.9.0.50&amp;hostname=\" data-lease-act=\"reserve\"",
         "data-lease-act=\"copy\"",
-        "href=\"/network/diagnostics?target=10.9.0.50\" "
+        "href=\"/network/diagnostics?tool=ping&amp;target=10.9.0.50\" "
         "data-lease-act=\"ping\"",
         "href=\"/traffic/connections?q=10.9.0.50\"",
         "href=\"/traffic/drops?src=10.9.0.50\"",
@@ -2849,6 +2911,7 @@ TEST(TypedFields, AFlowTimeoutIsSecondsUpToThirtyDays) {
   KindsConsole(&c, 1000, 2);
   auto data = c.Connections(fixture::Ok(KindsFlows()), {}, 0);
   data["may_admin"] = true;
+  data["may_run"] = true;
   const auto page = RenderWith(eng, "fw/connections", data);
   // 86,400 or 86.400 is taken; a letter is not: seconds are not 30k.
   EXPECT_TRUE(Has(page, "data-w=\"int\" data-w-units=\"group\" "

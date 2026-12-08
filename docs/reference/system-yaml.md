@@ -238,7 +238,7 @@ services:
 
 Every value here ends up in the generated dnsmasq file, so every one is checked for being what its key holds before that file is written.
 
-A lease's hostname (sent by the device, or the reservation's) resolves through the forwarder when one is bound to a zone: DHCP and DNS are the same dnsmasq. DHCPv6 is not served; a zone with `ipv6: ra` is advertised into and its devices configure themselves (see [IPv6](#ipv6)).
+A lease's hostname (sent by the device, or the reservation's) resolves through the forwarder when one is bound to a zone: DHCP and DNS are the same dnsmasq. DHCPv6 is not served; a zone with `ipv6: ra` is advertised into and its devices configure themselves (see the zone's `ipv6` in [`zones`](#zones), and [IPV6_STANCE.md](../IPV6_STANCE.md)).
 
 The verbs: `set dhcp`, `set dhcp gateway|dns|ntp|domain|search|lease|static-only|option`, `no dhcp option`, `set reservation`, `no reservation`, `show dhcp`; the recipe is [howto/serve-dhcp-on-a-zone.md](../howto/serve-dhcp-on-a-zone.md).
 
@@ -304,6 +304,27 @@ services:
 
 The client half has no placement, because a client is outbound and needs none. The server answers only on the addresses derived from its zone, so it cannot answer the uplink.
 
+## `ssh`
+
+```yaml
+ssh:
+  enabled: on
+  port: 22
+  password: off
+  root_login: keys
+```
+
+Any `ssh:` at all, even an empty one, hands sshd to f; a document without it leaves sshd as the image or the distribution set it up, and f writes nothing for it. `einheit-f set ssh <setting> <value>` and the console's Settings › SSH edit it; `no ssh` takes it out.
+
+| Key | Default | |
+|---|---|---|
+| `enabled` | `on` | `off` stops and disables `ssh.service`. Sessions already open keep going. |
+| `port` | `22` | 443 and 53 are refused (`SC132`): sshd binds every address and they are the console's and DNS's. Which zones reach the port is the policy's to say; the CLI and the console refuse a port no zone of the policy admits. |
+| `password` | off once any account has a key, on while none has | `on` or `off`. Turning passwords off while nobody has a key is refused at the apply. |
+| `root_login` | `keys` | `keys` is `PermitRootLogin prohibit-password`: root signs in only with a key, from its break-glass list or its own `.ssh/authorized_keys`. `off` is `no` (`SC133` for anything else). |
+
+`SC130` is a switch that is not on or off, `SC131` a port that is not a number.
+
 ---
 
 ## What gets generated from this
@@ -316,6 +337,7 @@ The client half has no placement, because a client is outbound and needs none. T
 | `/etc/chrony/f-generated.conf` | `services.ntp`, **not** under `/etc/f/`, because Debian's AppArmor profile confines chronyd to `/etc/chrony/` |
 | `/etc/sysctl.d/10-f-ipv6.conf` | the per-zone `ipv6` stance, for f-owned ports only; the `default`/`all` autoconfiguration keys only when every port is f's |
 | `/etc/systemd/journald.conf.d/10-f.conf` | fixed policy: journal cap, rate limiter disabled |
+| `/etc/ssh/sshd_config.d/10-f.conf` | `ssh`, and whether any account has a key (for an unstated `password`); checked with `sshd -t` where it lies, and taken back if sshd refuses it. Removed when the document has no `ssh:` |
 
 Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model: a leftover `.link` still competes for a MAC, and udev decides that by filename order.
 

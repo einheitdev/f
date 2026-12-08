@@ -1,0 +1,48 @@
+{# Settings, My account: what is the signed-in user's own beyond their
+   preferences. Its first part is their SSH keys (adapters/fw/ssh_page.h):
+   an admin's and an operator's, never a viewer's, who has no SSH. A key
+   is added by pasting the line of a .pub file or choosing the file, and
+   taken away one by one; f-confd keeps them and makes the account they
+   sign in with. #}
+{% if exists("ssh") %}{% if ssh.shown %}
+  <h2 class="c-section" id="my-account"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My account<button type="button" class="c-info" popovertarget="about-account" aria-label="About my account" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-account" popover><p>Yours alone, kept with your console account ({{ ssh.user }}, {{ ssh.account.role }}).</p><p>With an SSH key here you sign in to the box as <code>{{ ssh.user }}</code>, into <code>einheit-f</code> with your console role. The box keeps an account of that name for you while you have a key: it has no password, and it goes when your last key does, when your role becomes viewer, or when your console account is removed.</p></span></h2>
+  <div class="c-row" data-settings="account">
+    <section class="c-panel c-panel-form" aria-label="SSH keys" id="ssh-keys" style="display: block">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>SSH keys</span><span class="c-word" data-state="{{ ssh.account.status.tone }}" id="ssh-my-state" title="{{ ssh.account.status.text }}">{{ ssh.account.status.word }}</span><span class="c-panel-tools">{{ length(ssh.account.keys) }} of 32</span></div>
+      <div class="c-panel-body">
+{% if ssh.error != "" %}
+        <p class="c-hint c-pad" data-state="bad" id="ssh-keys-error">{{ ssh.error }}</p>
+{% endif %}
+{% if length(ssh.account.keys) == 0 %}
+        <div class="c-empty" id="ssh-my-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><strong>No SSH key</strong><p>{{ ssh.account.status.text }}.</p></div>
+{% else %}
+        <table class="c-table c-table-wrap" id="ssh-my-keys">
+          <colgroup><col><col style="width: 30%"><col style="width: 52px"></colgroup>
+          <thead><tr><th>Key</th><th>Added</th><th><span class="c-visually-hidden">Remove</span></th></tr></thead>
+          <tbody>
+{% for k in ssh.account.keys %}
+            <tr data-ssh-key="{{ k.fingerprint }}"><td><span class="c-mono c-wrap">{{ k.fingerprint }}</span><br><span class="c-wrap">{% if k.comment != "" %}{{ k.comment }}{% else %}<span class="c-sub">no comment</span>{% endif %}</span> <span class="c-sub">{{ k.type }}, {{ k.bits }} bits</span></td><td><span title="{{ k.added_at }}">{{ k.added }}</span><br><span class="c-sub">by {{ k.added_by }}</span></td><td class="c-right"><button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/settings/ssh/keys" data-body="{&quot;op&quot;: &quot;delete&quot;, &quot;fingerprint&quot;: &quot;{{ k.fingerprint }}&quot;}" data-confirm="Remove this SSH key?" data-confirm-effect="{{ k.fingerprint }} no longer lets you in, at once. Sessions you have open keep going; without a key left, your SSH account and its sessions end." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove the key {{ k.fingerprint }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button></td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+        <form class="c-form c-pad" id="ssh-key-form" data-post="/settings/ssh/keys" data-body="{&quot;op&quot;: &quot;add&quot;}" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" for="ssh-key-text"><span>Public key<small class="c-fld-q">the line in the .pub file</small></span>
+              <textarea id="ssh-key-text" name="keys" rows="3" data-w="ssh-pubkey" spellcheck="false" autocapitalize="off" placeholder="ssh-ed25519 AAAA... you@laptop" required></textarea></label>
+          </div>
+          <div class="c-form-actions">
+            <div class="c-file" data-file id="ssh-key-pick">
+              <button type="button" class="c-btn" data-file-choose><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg>From file</button>
+              <input type="file" id="ssh-key-file" tabindex="-1" aria-label="Public key file" accept=".pub,text/plain">
+              <span class="c-file-name" data-file-name data-none="or drop a .pub file here" data-empty="true">or drop a .pub file here</span>
+            </div>
+            <button type="submit" class="c-btn c-btn-solid" id="ssh-key-add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button>
+          </div>
+          <div class="c-form-error" data-error hidden id="ssh-key-said"></div>
+          <p class="c-hint">Only the public key is sent: a private one is refused where it is pasted. ed25519, ECDSA, RSA of 3072 bits or more, or a security key.</p>
+        </form>
+      </div>
+    </section>
+  </div>
+{% endif %}{% endif %}

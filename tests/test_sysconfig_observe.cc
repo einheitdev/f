@@ -383,12 +383,12 @@ TEST(ServiceBindingTest, SameModelTwoRealities) {
   sysfs.AddPort("lan0", "52:54:00:aa:bb:02", "0000:01:00.1");
 
   ServiceProbe probe;
-  probe.is_active_cmd = "echo active #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "true #";
-  probe.main_pid_cmd = "echo 1234 #";
+  probe.is_active_cmd = {"echo", "active"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"true"};
+  probe.main_pid_cmd = {"echo", "1234"};
   probe.ports.sys_class_net = sysfs.NetDir();
   probe.ports.addresses = [] {
     return std::vector<std::pair<std::string, std::string>>{
@@ -451,12 +451,12 @@ TEST(ServiceBindingTest, SameModelTwoRealities) {
 /// would train the operator to ignore the loudest line on the screen.
 TEST(ServiceBindingTest, UnobservableBindingIsNeverAFault) {
   ServiceProbe probe;
-  probe.is_active_cmd = "echo active #";
-  probe.restarts_cmd = "echo 0 #";
-  probe.result_cmd = "echo success #";
-  probe.load_state_cmd = "echo loaded #";
-  probe.log_cmd = "true #";
-  probe.main_pid_cmd = "echo 1234 #";
+  probe.is_active_cmd = {"echo", "active"};
+  probe.restarts_cmd = {"echo", "0"};
+  probe.result_cmd = {"echo", "success"};
+  probe.load_state_cmd = {"echo", "loaded"};
+  probe.log_cmd = {"true"};
+  probe.main_pid_cmd = {"echo", "1234"};
   probe.listeners.proc_root = "/nonexistent/proc";
   auto out = QueryServices(MustParse(kOfficeShape), probe);
   ASSERT_GE(out.size(), 1u);

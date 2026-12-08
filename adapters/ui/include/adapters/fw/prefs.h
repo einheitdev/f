@@ -60,9 +60,18 @@ struct UserPrefs {
   bool editor_wrap = false;
   /// Columns a tab is, and spaces an indent is.
   int editor_tab = 2;
+  /// The terminal drawer's height, pixels, and whether it is open: kept
+  /// here so that it follows its user from browser to browser. Not on
+  /// the Settings page: the drawer itself sets them.
+  int terminal_height = 320;
+  bool terminal_open = false;
 
   auto operator==(const UserPrefs&) const -> bool = default;
 };
+
+/// The terminal drawer's lowest and highest height, in pixels.
+inline constexpr int kTerminalHeightMin = 140;
+inline constexpr int kTerminalHeightMax = 2000;
 
 /// The smallest and largest editor text, in pixels.
 inline constexpr int kEditorFontMin = 11;

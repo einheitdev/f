@@ -16,6 +16,9 @@
   <dl class="c-kvs c-kvs-wide">
     <div class="c-kv"><dt>link</dt><dd{% if sel.link_state == "bad" %} class="c-bad"{% endif %}>{{ sel.link }}{% if sel.speed != "" %} &#183; {{ sel.speed }}{% endif %}{% if not sel.present %} (the kernel has no such device){% endif %}</dd></div>
     <div class="c-kv"><dt>addresses</dt><dd>{% if sel.addrs_all != "" %}{{ sel.addrs_all }}{% else %}no address{% endif %}</dd></div>
+{% if sel.gateway != "" %}
+    <div class="c-kv" id="detail-gateway"><dt>gateway</dt><dd>{{ sel.gateway }}{% if may_change %} <a class="c-ibtn" data-tip href="/network/diagnostics?tool=ping&amp;target={{ sel.gateway }}" aria-label="Ping the gateway, {{ sel.gateway }}" data-tool-link="ping"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg></a><a class="c-ibtn" data-tip href="/network/diagnostics?tool=trace&amp;target={{ sel.gateway }}" aria-label="Trace the path to the gateway" data-tool-link="trace"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg></a>{% endif %}</dd></div>
+{% endif %}
 {% if sel.drift != "" %}
     <div class="c-kv"><dt>differs</dt><dd class="c-warn">{{ sel.drift }}</dd></div>
 {% endif %}

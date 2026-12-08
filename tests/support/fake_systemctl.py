@@ -164,6 +164,12 @@ def main(argv):
       rec.update(active="inactive", sub="dead")
   elif verb == "stop":
     rec.update(active="inactive", sub="dead")
+  elif verb == "reload":
+    # systemd refuses to reload what does not run, and says so.
+    if rec["active"] != "active":
+      sys.stderr.write(f"Unit {name} cannot be reloaded: not active.\n")
+      return 1
+    rec["reloads"] = rec.get("reloads", 0) + 1
   elif verb == "is-active":
     print(rec["active"])
     return 0 if rec["active"] == "active" else 3

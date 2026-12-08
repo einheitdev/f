@@ -1,6 +1,7 @@
 /// @file chrony.cc
 /// @brief Render and install the chrony artifact; report the clock.
 
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/chrony.h"
 
 #include <sys/timex.h>
@@ -26,20 +27,6 @@
 
 namespace f::sysconfig {
 namespace {
-
-auto RunCapture(const std::string& cmd)
-    -> std::pair<int, std::string> {
-  std::string out;
-  FILE* p = popen((cmd + " 2>&1").c_str(), "r");
-  if (p == nullptr) return {-1, "popen failed"};
-  std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), buf.size(), p) != nullptr) {
-    out += buf.data();
-  }
-  int rc = pclose(p);
-  if (rc == -1) return {-1, out};
-  return {WIFEXITED(rc) ? WEXITSTATUS(rc) : -1, out};
-}
 
 auto ReadFile(const std::string& path)
     -> std::optional<std::string> {
@@ -204,8 +191,8 @@ auto CheckWithChrony(const std::string& content,
   }
   // `chronyd -p` parses the configuration, prints it and exits
   // without touching the clock or binding anything.
-  auto [rc, output] = RunCapture(
-      std::format("{} -p -f {}", chronyd_path, tmp.string()));
+  auto [rc, output] = RunArgv({chronyd_path, "-p", "-f", tmp.string()},
+                               Output::kBoth);
   std::filesystem::remove(tmp, ec);
   if (rc != 0) {
     // A permission error on a file that plainly exists and is
@@ -391,7 +378,7 @@ auto QueryTime(const SystemConfig& cfg, const TimeSource& src)
 
   if (!src.chronyc_cmd.empty() &&
       status.trust != TimeTrust::kNoTimeSource) {
-    auto [rc, out] = RunCapture(src.chronyc_cmd);
+    auto [rc, out] = RunArgv(src.chronyc_cmd, Output::kBoth);
     if (rc == 0) {
       std::istringstream lines(out);
       std::string line;

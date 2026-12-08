@@ -91,6 +91,16 @@ struct Activation {
   std::string hostname;
   /// The zone the model wants, when it differs from the current one.
   std::string timezone;
+  /// sshd (f/sysconfig/ssh.h): the document has `ssh:`.
+  bool ssh_managed = false;
+  /// ...and `enabled` is on.
+  bool ssh_enabled = false;
+  /// The drop-in was written or removed by this apply.
+  bool ssh_changed = false;
+  /// Bring the OS accounts of console users with keys up to date
+  /// (`f-ssh-sync.service`), before sshd is told. Returns why it
+  /// failed, or nothing. Empty: not asked.
+  std::function<std::optional<std::string>()> ssh_sync;
   /// Null only in a test that has nothing to reconcile; the activator
   /// then says it did not look rather than implying it found nothing.
   const sysconfig::SystemConfig* model = nullptr;
@@ -140,6 +150,22 @@ struct SystemBackendOptions {
   std::string dnsmasq_conf = "/etc/f/generated/dnsmasq.conf";
   std::string chrony_conf = "/etc/chrony/f-generated.conf";
   std::string rsyslog_conf = "/etc/rsyslog.d/10-f-remote.conf";
+  /// sshd's drop-in (f/sysconfig/ssh.h), and where f's authorized_keys
+  /// files are.
+  std::string sshd_conf = "/etc/ssh/sshd_config.d/10-f.conf";
+  std::string ssh_authorized_dir = "/etc/f/ssh/authorized_keys";
+  /// `sshd -t`, run with the drop-in in place. Empty: no check.
+  std::function<std::pair<int, std::string>()> sshd_check;
+  /// Whether any account sshd would admit has a key: what an unstated
+  /// `password` resolves by. Empty: none has.
+  std::function<bool()> ssh_any_key;
+  /// Why a document's `ssh:` would leave nobody able to sign in, or
+  /// nothing (`SshLockout` over the key store). Asked for an apply a
+  /// client wants, never for the way back from one. Empty: not asked.
+  std::function<std::optional<std::string>(const sysconfig::SshService&)>
+      ssh_lockout;
+  /// The account sync, handed to the activator.
+  std::function<std::optional<std::string>()> ssh_sync;
   /// dnsmasq binary, used for its own config check.
   std::string dnsmasq_path = "/usr/sbin/dnsmasq";
   /// chronyd and rsyslogd, for theirs.
@@ -275,6 +301,9 @@ class SystemBackend final
   SystemBackendOptions opts_;
   einheit::cli::schema::Schema schema_;
   std::string baseline_digest_;
+  /// The configuration that was running before the last apply: an
+  /// apply of it is the way back (a revert or a rollback to it).
+  std::string prior_digest_;
   mutable std::mutex mu_;
   std::string last_report_;
   einheit::cli::confd::CommitId generation_ = 0;

@@ -1,0 +1,15 @@
+{# The terminal on a page of its own: the drawer's pop-out. The same
+   session as the drawer's (terminal.js keeps its id per user), whole
+   height. einheit-f --locked, run by f-terminal as the signed-in user
+   with their role (include/f/terminal.h). #}
+<div class="c-toolbar">
+  <span class="c-title">Terminal</span>
+  <span class="c-note">einheit-f, as {{ user }} ({{ role }})</span>
+  <button type="button" class="c-info" popovertarget="term-about" aria-label="About the terminal" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+  <div class="c-pop" id="term-about" popover><p>The box's CLI, einheit-f, with your name and your role: a change made here is yours in the change log and in the pending change, as at the box's own prompt.</p><p>It runs locked: no shell, no editor, no pager, no file named on its command line. It ends when you close it, after 15 minutes without a key, or after 8 hours. Ctrl ` opens and closes the drawer on every page; Ctrl Shift C and Ctrl Shift V copy and paste.</p></div>
+</div>
+<div class="c-content t-term-page" id="terminal-page" data-user="{{ user }}" data-role="{{ role }}" data-may-run="{{ may_run }}">
+{% if not may_run %}
+  <p class="c-hint" id="term-not-yours">The terminal is an operator's or an admin's. You are signed in as {{ role }}.</p>
+{% endif %}
+</div>

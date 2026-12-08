@@ -27,6 +27,7 @@
 
 #include <CLI/CLI.hpp>
 
+#include "f/sysconfig/run.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/features.h"
@@ -348,9 +349,11 @@ auto main(int argc, char** argv) -> int {
                  "Path to the chronyd binary");
   app.add_option("--rtc-dir", time_src.rtc_dir,
                  "Where RTC devices are enumerated");
-  app.add_option("--chronyc-cmd", time_src.chronyc_cmd,
-                 "Command that reports the time reference "
-                 "(empty to skip)");
+  std::string chronyc_line = "chronyc -n tracking";
+  app.add_option("--chronyc-cmd", chronyc_line,
+                 "Command that reports the time reference, its words "
+                 "separated by blanks, run without a shell (empty to "
+                 "skip)");
   app.add_option("--ipv6-sysctl", ipv6_opts.sysctl_path,
                  "Where the generated IPv6 sysctl file is installed");
   app.add_option("--proc-sys", ipv6_opts.proc_sys_root,
@@ -401,6 +404,7 @@ auto main(int argc, char** argv) -> int {
       ->required();
 
   CLI11_PARSE(app, argc, argv);
+  time_src.chronyc_cmd = f::sysconfig::SplitWords(chronyc_line);
 
   if (*features_cmd) {
     const auto set = f::sysconfig::LoadFeatures(g_feature_paths);

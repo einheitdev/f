@@ -13,6 +13,7 @@
 #include <CLI/CLI.hpp>
 
 #include "adapters/fw/adapter.h"
+#include "adapters/fw/login_shell.h"
 #include "adapters/fw/transport.h"
 #include "einheit/cli/auth.h"
 #include "einheit/cli/command_tree.h"
@@ -58,6 +59,23 @@ auto BuildTree(einheit::cli::CommandTree& tree,
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
+  // As a login shell (the SSH accounts of console users,
+  // adapters/fw/login_shell.h), sshd hands this `-einheit-f` or
+  // `einheit-f -c "<command>"`; from here on it is a command line like
+  // any other.
+  const auto login = einheit::adapters::fw::ReadLoginShellArgs(
+      std::vector<std::string>(argv, argv + argc));
+  if (!login.error.empty()) {
+    std::cerr << "einheit-f: " << login.error << "\n";
+    return 2;
+  }
+  std::vector<std::string> login_args = login.args;
+  std::vector<char*> login_argv;
+  for (auto& a : login_args) login_argv.push_back(a.data());
+  login_argv.push_back(nullptr);
+  argc = static_cast<int>(login_args.size());
+  argv = login_argv.data();
+
   CLI::App app{"einheit-f — f firewall appliance CLI"};
   app.option_defaults()->ignore_case();
   app.allow_extras();
@@ -181,7 +199,9 @@ auto main(int argc, char** argv) -> int {
                  "The feature switches the image or package ships, "
                  "read when --features does not exist");
   app.add_flag("--locked", locked,
-               "Restricted mode — no shell escapes");
+               "Restricted mode, as the web console's terminal runs it: "
+               "no shell, editor, pager, or file named on the command "
+               "line");
 
   try {
     app.parse(argc, argv);
@@ -218,6 +238,15 @@ auto main(int argc, char** argv) -> int {
   tcfg.ui_users_group = ui_users_group;
   tcfg.features = feature_paths;
   tcfg.change_rules = change_rules;
+  tcfg.locked = locked;
+  if (locked) {
+    // Nothing this process starts may be one the caller chose: no
+    // pager, no editor, no shell from the environment. The framework's
+    // own main does the same; einheit-f has its own main.
+    for (const char* name : {"PAGER", "EDITOR", "VISUAL", "SHELL"}) {
+      unsetenv(name);
+    }
+  }
   auto tx_result = adapters::fw::NewFLocalTransport(tcfg);
   if (!tx_result) {
     std::cerr << std::format("transport: {}\n",
@@ -275,6 +304,12 @@ auto main(int argc, char** argv) -> int {
   } else {
     std::cerr << "warning: could not establish who you are; "
                  "running with the lowest role\n";
+  }
+  // A login session of anybody but an admin has no pager and no escape
+  // to a shell: a pager runs commands, and the role gate is this
+  // process's own.
+  if (login.login && s.caller.role != cli::RoleGate::AdminOnly) {
+    s.locked = true;
   }
 
   s.tree = std::move(tree);

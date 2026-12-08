@@ -210,6 +210,9 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
+  src/sysconfig/ssh.cc
+  # Atomic writes with modes, used by the sshd drop-in and libf-ssh.
+  src/ssh/files.cc
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
@@ -224,6 +227,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/service_module.cc
   src/sysconfig/service_status.cc
   src/sysconfig/service_units.cc
+  src/sysconfig/run.cc
   src/sysconfig/sysctl.cc
   src/sysconfig/storage.cc
   src/sysconfig/validate.cc
@@ -249,6 +253,7 @@ target_link_libraries(libf-sysconfig PUBLIC
 # ============================================================================
 add_library(libf-policy STATIC
   src/policy/edit.cc
+  src/policy/files.cc
 )
 
 target_include_directories(libf-policy PUBLIC
@@ -377,6 +382,7 @@ target_include_directories(libf-policy-confirm PUBLIC
 
 target_link_libraries(libf-policy-confirm PUBLIC
   libf-sysconfig
+  libf-policy
   nlohmann_json::nlohmann_json
 )
 
@@ -485,6 +491,26 @@ add_subdirectory(
 )
 
 # ============================================================================
+# SSH: public keys, the key store and the OS accounts of console users
+# (f/ssh/). The keys are judged by einheit-ui's typed field
+# `ssh-pubkey`, the function the browser runs, so it links einheit_ui
+# for that one object; the accounts read the console's users file.
+# ============================================================================
+add_library(libf-ssh STATIC
+  src/ssh/pubkey.cc
+  src/ssh/keystore.cc
+  src/ssh/accounts.cc
+)
+target_include_directories(libf-ssh PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(libf-ssh PUBLIC
+  libf-sysconfig
+  libf-sha256
+  einheit_ui
+  einheit_ui_auth
+  nlohmann_json::nlohmann_json
+)
+
+# ============================================================================
 # System config plane (confd backend)
 #
 # The system configuration as a confd ConfigBackend, so `apply system`
@@ -503,6 +529,9 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  # SSH keys handed to the one writer of the key store
+  # (f/confd/ssh_verbs.h).
+  src/confd/ssh_verbs.cc
   # The four health checks `commit auto` can arm. They live beside the
   # backend because they are what f-confd — the process that owns the
   # revert timer — needs in order to confirm a window itself, and a
@@ -518,6 +547,7 @@ target_include_directories(libf-confd PUBLIC
 target_link_libraries(libf-confd PUBLIC
   libf-control-socket
   libf-sysconfig
+  libf-ssh
   libf-counters
   einheit_cli
   einheit_ui_auth
@@ -531,6 +561,13 @@ target_link_libraries(libf-confd PUBLIC
 add_executable(f-confd cmd/f_confd.cc)
 target_link_libraries(f-confd PRIVATE
   libf-confd CLI11::CLI11 spdlog::spdlog)
+
+# ============================================================================
+# f-ssh-sync: the OS accounts of console users with SSH keys, run as
+# f-ssh-sync.service (cmd/f_ssh_sync.cc says why it is not f-confd)
+# ============================================================================
+add_executable(f-ssh-sync cmd/f_ssh_sync.cc)
+target_link_libraries(f-ssh-sync PRIVATE libf-ssh CLI11::CLI11)
 
 # ============================================================================
 # fd — BPF engine daemon
@@ -552,6 +589,25 @@ target_link_options(f-cni PRIVATE -static)
 add_executable(f-sysconf cmd/f_sysconf.cc)
 target_link_libraries(f-sysconf PRIVATE
   libf-sysconfig CLI11::CLI11)
+
+# ============================================================================
+# f-probe — the console's unprivileged path probe (include/f/probe.h)
+# ============================================================================
+add_library(libf-probe STATIC src/probe.cc)
+target_include_directories(libf-probe PUBLIC ${PROJECT_SOURCE_DIR}/include)
+add_executable(f-probe cmd/f_probe.cc)
+target_link_libraries(f-probe PRIVATE libf-probe)
+
+# ============================================================================
+# f-terminal — einheit-f on a terminal for the web console
+# (include/f/terminal.h)
+# ============================================================================
+add_library(libf-terminal STATIC src/terminal.cc)
+target_include_directories(libf-terminal PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(libf-terminal PUBLIC libf-sysconfig
+  nlohmann_json::nlohmann_json util)
+add_executable(f-terminal cmd/f_terminal.cc)
+target_link_libraries(f-terminal PRIVATE libf-terminal CLI11::CLI11)
 
 # ============================================================================
 # fctl — engine control CLI
@@ -640,6 +696,18 @@ set(F_LOG /var/log/f)
 set(F_UNIT_DIR lib/systemd/system)
 
 install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui f-cni
+  f-ssh-sync
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
+)
+# Diagnostics' path probe, run by the console (include/f/probe.h).
+install(TARGETS f-probe
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT f
+)
+# The web console's terminal (include/f/terminal.h), started by systemd
+# for each connection to f-terminal.socket.
+install(TARGETS f-terminal
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT f
 )
@@ -747,6 +815,15 @@ install(FILES
   deploy/systemd/f-confd.service
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-update.service
+  deploy/systemd/f-ssh-sync.service
+  deploy/systemd/f-ssh-sync.path
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT f
+)
+# The web console's terminal (include/f/terminal.h).
+install(FILES
+  deploy/systemd/f-terminal.socket
+  deploy/systemd/f-terminal@.service
   DESTINATION ${F_UNIT_DIR}
   COMPONENT f
 )

@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iterator>
 
+#include "f/policy/files.h"
+
 namespace f {
 namespace {
 
@@ -79,6 +81,22 @@ auto Restore(const SourceSnapshot& snap, const ConfirmDeps& deps)
   }
   if (!snap.empty() && deps.source_changed) deps.source_changed();
   return {std::move(done), std::move(failed)};
+}
+
+/// What a window that ends unconfirmed puts back: the policy source
+/// when the change switched it, then the files.
+auto RestoreAll(const PolicyConfirm& state, const ConfirmDeps& deps)
+    -> std::pair<std::vector<std::string>, std::vector<std::string>> {
+  std::string source_error;
+  if (!state.restore_source.empty() && deps.set_source) {
+    source_error = deps.set_source(state.restore_source);
+  }
+  auto out = Restore(state.restore, deps);
+  if (!source_error.empty()) {
+    out.second.push_back(std::format("the policy source {}: {}",
+                                     state.restore_source, source_error));
+  }
+  return out;
 }
 
 auto Joined(const std::vector<std::string>& parts) -> std::string {
@@ -166,6 +184,11 @@ auto ParseConfirmRequest(std::string_view payload)
       }
       out.files.emplace_back(path, text.get<std::string>());
       bytes += out.files.back().second.size();
+      if (out.files.back().second.size() > policy::kMaxFileBytes) {
+        return std::unexpected(std::format(
+            "{} is {} bytes: a policy file is at most {}", path,
+            out.files.back().second.size(), policy::kMaxFileBytes));
+      }
     }
   }
   if (const auto r = j.find("remove"); r != j.end()) {
@@ -201,6 +224,7 @@ auto ParseConfirmRequest(std::string_view payload)
         "the request carries more than 8 MiB of policy source");
   }
   out.facts = FactsOf(j);
+  out.source = Str(j, "source");
   return out;
 }
 
@@ -254,8 +278,46 @@ auto ParseWho(std::string_view payload) -> std::string {
   return Str(j, "who");
 }
 
+namespace {
+
+auto NormalRoot(std::string_view source_root) -> std::filesystem::path {
+  std::string root_text(source_root);
+  while (root_text.size() > 1 && root_text.back() == '/') {
+    root_text.pop_back();
+  }
+  return std::filesystem::path{root_text}.lexically_normal();
+}
+
+// An absolute path said exactly: no `.`, no `..`, nothing that
+// normalising would change, no NUL.
+auto ExactPath(std::string_view path) -> bool {
+  if (path.empty() || path.front() != '/') return false;
+  if (path.find('\0') != std::string_view::npos) return false;
+  const std::filesystem::path p{std::string(path)};
+  if (p.lexically_normal().string() != path) return false;
+  for (const auto& part : p) {
+    if (part == "." || part == "..") return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+auto IsPolicySourceRoot(std::string_view source_root,
+                        std::string_view source,
+                        std::string_view policy_dir) -> bool {
+  if (source_root.empty() || !ExactPath(source)) return false;
+  const std::filesystem::path p{std::string(source)};
+  const auto root = NormalRoot(source_root);
+  if (p.parent_path() != root) return false;
+  if (!policy_dir.empty() && p.filename() == policy_dir) return true;
+  const auto stem = p.stem().string();
+  return p.extension() == ".fw" && !stem.empty() && stem.front() != '.';
+}
+
 auto IsPolicySourcePath(std::string_view source_root,
-                        std::string_view path) -> bool {
+                        std::string_view path,
+                        std::string_view policy_dir) -> bool {
   namespace fs = std::filesystem;
   if (source_root.empty() || path.empty() || path.front() != '/') {
     return false;
@@ -279,6 +341,15 @@ auto IsPolicySourcePath(std::string_view source_root,
   if (stem.empty() || stem.front() == '.') return false;
   if (parent == root) return ext == ".fw";
   if (parent == root / "tests") return ext == ".pkt";
+  // A policy directory's own files, by their names in it.
+  if (!policy_dir.empty()) {
+    const auto dir = root / std::string(policy_dir);
+    const auto rel = p.lexically_relative(dir);
+    if (!rel.empty() && *rel.begin() != ".." &&
+        p.string().starts_with(dir.string() + "/")) {
+      return policy::IsPolicyFileName(rel.generic_string());
+    }
+  }
   return false;
 }
 
@@ -324,8 +395,22 @@ auto WriteSourceFile(const std::string& path, const std::string& text)
 }
 
 auto RemoveSourceFile(const std::string& path) -> std::string {
-  if (::unlink(path.c_str()) == 0 || errno == ENOENT) return {};
-  return std::strerror(errno);
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    return std::strerror(errno);
+  }
+  // A policy directory's last file taken away takes the directory: a
+  // revert of a split leaves no empty `policy/zones/` behind. `rmdir`
+  // removes only what is empty.
+  namespace fs = std::filesystem;
+  const fs::path p(path);
+  const auto parent = p.parent_path();
+  if (parent.filename() == policy::kZonesDir) {
+    ::rmdir(parent.c_str());
+    ::rmdir(parent.parent_path().c_str());
+  } else if (p.filename() == policy::kMainFile) {
+    ::rmdir(parent.c_str());
+  }
+  return {};
 }
 
 auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
@@ -343,7 +428,7 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
     if (auto no = RulesRefusal(deps, facts)) return *no;
   }
   for (const auto& [path, _] : req.files) {
-    if (!IsPolicySourcePath(deps.source_root, path)) {
+    if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir)) {
       return Err(std::format(
           "{} is not a file of this box's policy (a .fw file in {}, or "
           "a .pkt file in its tests/); nothing was changed",
@@ -352,17 +437,32 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
     }
   }
   for (const auto& path : req.remove) {
-    if (!IsPolicySourcePath(deps.source_root, path)) {
+    if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir)) {
       return Err(std::format(
           "{} is not a file of this box's policy; nothing was changed",
           path));
     }
   }
   for (const auto& [path, _] : req.before) {
-    if (!IsPolicySourcePath(deps.source_root, path)) {
+    if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir)) {
       return Err(std::format(
           "{} is not a file of this box's policy; nothing was changed",
           path));
+    }
+  }
+  // A change of the source itself: one file to the policy directory or
+  // back, and nothing else.
+  const bool switching = !req.source.empty() && req.source != deps.source;
+  if (switching) {
+    if (!IsPolicySourceRoot(deps.source_root, req.source, deps.policy_dir)) {
+      return Err(std::format(
+          "{} cannot be this box's policy: it is a .fw file in {} or its "
+          "policy directory {}/{}; nothing was changed",
+          req.source, deps.source_root, deps.source_root, deps.policy_dir));
+    }
+    if (!deps.set_source) {
+      return Err("this fd cannot switch its policy source; nothing was "
+                 "changed");
     }
   }
 
@@ -423,9 +523,25 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
     ++n;
   }
   if (!written.empty() && deps.source_changed) deps.source_changed();
+  // The source after the files: the watcher looks at a directory that
+  // is complete.
+  const std::string old_source = deps.source;
+  if (switching) {
+    if (const auto why = deps.set_source(req.source); !why.empty()) {
+      const auto undone = Restore(written, deps);
+      return Err(std::format(
+          "could not make {} the policy source: {}. Nothing was "
+          "applied{}",
+          req.source, why,
+          undone.second.empty()
+              ? std::string()
+              : "; AND could not put back: " + Joined(undone.second)));
+    }
+  }
 
   auto r = deps.reload();
   if (!r) {
+    if (switching) (void)deps.set_source(old_source);
     // Nothing was installed, so nothing is armed. An operator who
     // sees a compile error must not also be left holding a timer, or
     // a file that holds the text that did not compile.
@@ -456,6 +572,9 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
   state->window_s = static_cast<std::int64_t>(req.minutes) * 60;
   const auto now = deps.now_s();
   state->deadline_s = now + state->window_s;
+  if (switching && state->restore_source.empty()) {
+    state->restore_source = old_source;
+  }
   if (!was_armed) {
     state->applied_s = now;
     state->restore = std::move(snapshot);
@@ -492,6 +611,7 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
       {"window_s", state->window_s},
       {"restores_source", !state->restore.empty()},
   };
+  if (switching) out["source"] = req.source;
   if (!state->who.empty()) out["who"] = state->who;
   if (!state->id.empty()) out["id"] = state->id;
   // The client changed the files itself and the watcher is running:
@@ -538,7 +658,7 @@ auto RevertNow(PolicyConfirm* state, ConfirmOutcome* last,
         "policy {}, and its timer is still running",
         rv.error(), abandoned));
   }
-  const auto restored = Restore(state->restore, deps);
+  auto restored = RestoreAll(*state, deps);
   json out = {{"ok", true},
               {"reverted_to", back_to},
               {"abandoned", abandoned},
@@ -593,7 +713,6 @@ auto ConfirmTick(PolicyConfirm* state, ConfirmOutcome* last,
   }
   const std::string back_to = state->revert_to;
   const std::string abandoned = state->pending;
-  const SourceSnapshot restore = state->restore;
   // Disarmed first. A revert that throws or fails must not leave a
   // timer that tries again every tick.
   if (auto rv = deps.revert(back_to); !rv) {
@@ -611,7 +730,7 @@ auto ConfirmTick(PolicyConfirm* state, ConfirmOutcome* last,
             "last-known-good bundle.",
             abandoned, rv.error(), abandoned)};
   }
-  const auto restored = Restore(restore, deps);
+  auto restored = RestoreAll(*state, deps);
   Finish(state, last, "expired", "fd", deps.now_s(),
          Joined(restored.second));
   std::string line = std::format(
@@ -647,6 +766,9 @@ auto ConfirmStatus(const PolicyConfirm& state, const ConfirmOutcome& last,
     j["policy_pending_comment"] = state.comment;
     j["policy_pending_override"] = state.override_reason;
     j["policy_restores_source"] = !state.restore.empty();
+    if (!state.restore_source.empty()) {
+      j["policy_restore_source"] = state.restore_source;
+    }
   }
   if (!last.state.empty()) {
     j["policy_last_change"] = {{"state", last.state},

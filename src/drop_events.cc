@@ -196,12 +196,14 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
       ev.rule = rules.default_action.action == "reject" ? "default reject"
                                                         : "default drop";
       ev.line = rules.default_action.line;
+      ev.file = rules.default_action.file;
       return;
     }
     for (const auto& r : rules.rules) {
       if (r.log_rule_index == static_cast<int>(rec.rule_index)) {
         ev.rule = r.text;
         ev.line = r.line;
+        ev.file = r.file;
       }
     }
   };
@@ -247,6 +249,7 @@ auto DropEventToJson(const DropEvent& ev) -> nlohmann::json {
       {"rule_index", ev.rule_index},
       {"rule", ev.rule},
       {"line", ev.line},
+      {"file", ev.file},
       {"policy_id", ev.policy_id},
       {"policy_match", ev.policy_match},
       {"ifindex", ev.ifindex},
