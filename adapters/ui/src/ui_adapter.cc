@@ -75,6 +75,7 @@
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
 #include "einheit/ui/auth/routes.h"
+#include "einheit/ui/numbers.h"
 #include "einheit/ui/widgets/gallery.h"
 
 #include "adapters/fw/console.h"
@@ -754,6 +755,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     sampler_stop_.store(true);
     if (sampler_.joinable()) sampler_.join();
     ui::SetLayoutMetaProvider({});
+    ui::numbers::SetProvider({});
   }
 
   auto Slug() const -> std::string override {
@@ -837,10 +839,21 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (!user.empty()) {
         shell["prefs"] = LayoutPrefs(
             Reachable(prefs_.Get(user), StartPagesOf(shell)),
-            "/settings/prefs", !prefs_.Has(user));
+            "/settings/prefs", !prefs_.Has(user),
+            ui::numbers::GroupForLanguages(ui::numbers::RequestLanguages()));
         shell["settings"] = {{"href", "/settings"}, {"label", "Settings"}};
       }
       return json{{"console", std::move(shell)}};
+    });
+    // Every number a page shows is written the way its reader chose
+    // (Settings, Numbers), with the separator of the browser's language
+    // where they chose that. Asked once per request.
+    ui::numbers::SetProvider([this] {
+      const auto who = ui::auth::CurrentPrincipal();
+      const auto prefs =
+          who ? prefs_.Get(who->user) : UserPrefs{};
+      return NumberFormatOf(prefs, ui::numbers::GroupForLanguages(
+                                       ui::numbers::RequestLanguages()));
     });
     ui::MountStatic(app, "/brand",
                     cfg_.assets_dir.empty()
@@ -2714,20 +2727,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return shell;
   }
 
-  /// Leases held now, for the navigation; "" before the watch looked.
-  auto LeasesCount() const -> std::string {
+  /// Leases held now, as decimal text; "" before the watch looked.
+  auto LeasesHeld() const -> std::string {
     if (!lease_watch_ || lease_watch_->Source().empty()) return "";
     const auto now = NowS();
     std::size_t n = 0;
     for (const auto& l : lease_watch_->Held()) {
       if (l.expiry == 0 || l.expiry > now) ++n;
     }
-    return FormatCount(n);
+    return std::to_string(n);
+  }
+
+  /// Leases held now, for the navigation; "" before the watch looked.
+  auto LeasesCount() const -> std::string {
+    const auto n = LeasesHeld();
+    return n.empty() ? n : FormatCount(std::stoull(n));
   }
 
   auto LiveJson() -> json {
     auto live = console_.Live();
     live["text"]["n_leases"] = LeasesCount();
+    if (const auto n = LeasesHeld(); !n.empty()) live["n"]["n_leases"] = n;
     const auto pending = changes_.Pending();
     live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
     if (pending.is_object()) {
@@ -2849,6 +2869,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         // Hits exist only where the policy counts: fd reports the
         // policy's `count` statements and nothing per rule.
         row["hits"] = "";
+        row["hits_n"] = "";
         const auto counter = row.value("counter", "");
         if (!counter.empty()) {
           const auto it = counters.find(zone + "/" + counter);
@@ -2856,6 +2877,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                             ? FormatCount(static_cast<uint64_t>(
                                   it->get<int64_t>()))
                             : std::string("new");
+          if (it != counters.end()) {
+            row["hits_n"] = std::to_string(it->get<int64_t>());
+          }
         }
         row.update(RuleCells(row));
         row["rule_json"] = row["rule"].dump();
@@ -3211,6 +3235,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
            {"entries", is_loaded && l.contains("count")
                            ? FormatCount(l.value("count", uint64_t{0}))
                            : std::string("\u2013")},
+           {"entries_n", is_loaded && l.contains("count")
+                             ? std::to_string(l.value("count", uint64_t{0}))
+                             : std::string()},
            {"reads", reads},
            {"writes", writes},
            {"state", state},

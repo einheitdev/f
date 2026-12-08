@@ -15,7 +15,7 @@
       <thead><tr><th>Source</th><th>Zone</th><th>To</th><th>Rule</th><th class="c-right">Drops</th><th class="c-right">Last</th></tr></thead>
       <tbody>
 {% for r in sources.rows %}
-        <tr><td><a href="/traffic/drops?src={{ r.src }}">{{ r.src }}</a></td><td>{{ r.zone }}</td><td>{{ r.to }}</td><td title="{{ r.rule }}">{{ r.rule }}</td><td class="c-right">{{ r.count }}</td><td class="c-right">{{ r.last }}</td></tr>
+        <tr><td><a href="/traffic/drops?src={{ r.src }}">{{ r.src }}</a></td><td>{{ r.zone }}</td><td>{{ r.to }}</td><td title="{{ r.rule }}">{{ r.rule }}</td><td class="c-right">{% if default(r.count_n, "") != "" %}<span class="c-num" data-n="{{ r.count_n }}" data-nk="count">{{ r.count }}</span>{% else %}{{ r.count }}{% endif %}</td><td class="c-right">{{ r.last }}</td></tr>
 {% endfor %}
       </tbody>
     </table>
@@ -36,7 +36,7 @@
       <thead><tr><th data-sort="text">Port</th><th data-sort="text">Zone</th><th data-sort="text">Link</th><th class="c-right" data-sort="num" title="Received, as the kernel counts it">Rx pkt/s</th><th class="c-right" data-sort="num" title="What the port's zone allowed, per second: its program's own count (stats = on)">Allow/s</th><th class="c-right" data-sort="num" title="What the port's zone dropped, per second">Drop/s</th><th>Attach</th></tr></thead>
       <tbody>
 {% for p in ports %}
-        <tr data-item><td>{{ p.name }}</td><td title="{{ p.zone }}">{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}><span class="c-dot c-dot-lead" data-state="{% if p.link_state == "bad" %}bad{% else %}good{% endif %}"></span>{{ p.link }}</td><td class="c-right">{{ p.rx_pps }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting: stats = on turns it on"{% endif %}>{{ p.zone_allowed }}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting"{% endif %}>{{ p.zone_dropped }}</td><td><span class="c-word" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
+        <tr data-item><td>{{ p.name }}</td><td title="{{ p.zone }}">{{ p.zone }}</td><td{% if p.link_state == "bad" %} class="c-bad"{% endif %}><span class="c-dot c-dot-lead" data-state="{% if p.link_state == "bad" %}bad{% else %}good{% endif %}"></span>{{ p.link }}</td><td class="c-right">{% if default(p.rx_pps_n, "") != "" %}<span class="c-num" data-n="{{ p.rx_pps_n }}" data-nk="persec">{{ p.rx_pps }}</span>{% else %}{{ p.rx_pps }}{% endif %}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting: stats = on turns it on"{% endif %}>{% if default(p.zone_allowed_n, "") != "" %}<span class="c-num" data-n="{{ p.zone_allowed_n }}" data-nk="persec">{{ p.zone_allowed }}</span>{% else %}{{ p.zone_allowed }}{% endif %}</td><td class="c-right"{% if not p.zone_counts %} title="zone {{ p.zone }} is not counting"{% endif %}>{% if default(p.zone_dropped_n, "") != "" %}<span class="c-num" data-n="{{ p.zone_dropped_n }}" data-nk="persec">{{ p.zone_dropped }}</span>{% else %}{{ p.zone_dropped }}{% endif %}</td><td><span class="c-word" data-state="{{ p.mode_state }}">{{ p.mode }}</span></td></tr>
 {% endfor %}
       </tbody>
     </table>

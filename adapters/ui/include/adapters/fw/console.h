@@ -319,8 +319,13 @@ class Console {
 auto SpliceRaw(std::string html, std::string_view marker,
                std::string_view raw) -> std::string;
 
-/// 1842 as "1,842".
+/// A count the way the reader of the page reads numbers
+/// (einheit-ui's numbers::Current): "1,842" by default, "1.842" or
+/// "1.8k" by their choice.
 auto FormatCount(uint64_t n) -> std::string;
+
+/// Bytes, in KiB or kB as the reader chose: "12.3 MiB".
+auto FormatBytes(uint64_t bytes) -> std::string;
 
 /// What a drop event's rule did to the packet: `reject` for a rule
 /// that rejects and for `default reject`, `drop` for everything else
@@ -329,10 +334,11 @@ auto FormatCount(uint64_t n) -> std::string;
 /// which of the two it was.
 auto DropActionWord(std::string_view rule) -> std::string;
 
-/// A rate with a unit suffix: "48.2k/s", "312/s", "0.4/s".
+/// A rate the reader's way: "48,213/s" or "48.2k/s", "312/s",
+/// "0.4/s".
 auto FormatRate(double per_s) -> std::string;
 
-/// Bits per second: "412 Mb/s".
+/// Bits per second, scaled whatever the reader chose: "412 Mb/s".
 auto FormatBits(double bits_per_s) -> std::string;
 
 /// A length of time, two units at most and the smaller only when it is

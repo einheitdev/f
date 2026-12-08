@@ -26,6 +26,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "einheit/ui/numbers.h"
 #include "f/sysconfig/change_rules.h"
 
 namespace einheit::adapters::fw {
@@ -41,6 +42,13 @@ struct UserPrefs {
   std::string time_style = "absolute";
   /// `browser` (the zone of whoever is looking) or `utc`.
   std::string time_zone = "browser";
+  /// `grouped` (100,000: the whole value) or `compact` (100.0k).
+  std::string num_style = "grouped";
+  /// The thousands separator: `browser` (what the browser's language
+  /// writes), `dot`, `comma`, `space` or `none`.
+  std::string num_group = "browser";
+  /// `binary` (KiB, MiB) or `decimal` (kB, MB).
+  std::string num_bytes = "binary";
   /// The path a login lands on.
   std::string start = "/";
   /// `console` (the console's own theme), `dark`, `light` or
@@ -78,7 +86,8 @@ struct PrefInfo {
   std::string key;
   /// `choice` (a few options), `select` (many), `switch` or `number`.
   std::string kind;
-  /// "My preferences" groups them: `look`, `time`, `editor`.
+  /// "My preferences" groups them: `look`, `time` (times and
+  /// numbers, under "Formats"), `editor`.
   std::string group;
   /// Two or three words.
   std::string label;
@@ -123,12 +132,21 @@ auto Reachable(UserPrefs prefs, const std::vector<StartPage>& starts)
 /// What the console layout takes as `meta.console.prefs`: `theme` and
 /// `density` for the server to write on `<html>`, and `json`, the
 /// whole set as text for the page's scripts: `{theme, density, time:
-/// {style, zone}, start, editor: {theme, vim, font, wrap, tab},
-/// save_url, fresh}`.
+/// {style, zone}, numbers: {style, group, group_pref, browser_group,
+/// bytes}, start, editor: {theme, vim, font, wrap, tab}, save_url,
+/// fresh}`. `numbers.group` is the separator itself.
 /// @param fresh Nothing is kept for this user yet: the layout then
 ///   carries a theme the browser remembers from before over, once.
+/// @param browser_group The separator the browser's language writes
+///   (einheit-ui's numbers::GroupForLanguages).
 auto LayoutPrefs(const UserPrefs& prefs, std::string_view save_url,
-                 bool fresh = false) -> nlohmann::json;
+                 bool fresh = false, std::string_view browser_group = ",")
+    -> nlohmann::json;
+
+/// How `prefs` reads numbers, for einheit-ui's formatter.
+/// @param browser_group The separator the browser's language writes.
+auto NumberFormatOf(const UserPrefs& prefs, std::string_view browser_group)
+    -> ::einheit::ui::numbers::NumberFormat;
 
 /// The store: one file per user under `dir`. Thread-safe.
 class PrefsStore {

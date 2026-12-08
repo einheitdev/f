@@ -13,11 +13,13 @@
 
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/fwl_highlight.h"
+#include "einheit/ui/numbers.h"
 
 namespace einheit::adapters::fw {
 namespace {
 
 using json = nlohmann::json;
+namespace numbers = ::einheit::ui::numbers;
 
 constexpr double kNone = std::numeric_limits<double>::quiet_NaN();
 constexpr const char* kMiddot = " · ";
@@ -249,45 +251,49 @@ auto SpliceRaw(std::string html, std::string_view marker,
   return html;
 }
 
+// Every number of the console is written by einheit-ui's formatter,
+// in the format of the person the page is for (numbers::Current: the
+// preferences of the request's user). Outside a request (a fragment
+// pushed to everyone) it is the default, and the page writes the
+// marked numbers again (console.js).
 auto FormatCount(uint64_t n) -> std::string {
-  auto digits = std::to_string(n);
-  std::string out;
-  for (size_t i = 0; i < digits.size(); ++i) {
-    if (i > 0 && (digits.size() - i) % 3 == 0) out.push_back(',');
-    out.push_back(digits[i]);
-  }
-  return out;
+  return numbers::Format(numbers::Text(n), numbers::Kind::kCount,
+                         numbers::Current());
 }
-
-namespace {
-
-auto Scaled(double v) -> std::string {
-  const double a = std::fabs(v);
-  if (a >= 1e9) return std::format("{:.{}f}G", v / 1e9, a >= 1e10 ? 0 : 1);
-  if (a >= 1e6) return std::format("{:.{}f}M", v / 1e6, a >= 1e7 ? 0 : 1);
-  if (a >= 1e3) return std::format("{:.{}f}k", v / 1e3, a >= 1e4 ? 0 : 1);
-  if (a >= 100 || a == 0) return std::format("{:.0f}", v);
-  if (a >= 10) return std::format("{:.0f}", v);
-  return std::format("{:.1f}", v);
-}
-
-}  // namespace
 
 auto FormatRate(double per_s) -> std::string {
   if (!std::isfinite(per_s)) return "–";
-  return Scaled(per_s) + "/s";
+  return numbers::Format(numbers::Text(per_s), numbers::Kind::kRate,
+                         numbers::Current());
 }
 
 auto FormatBits(double bits_per_s) -> std::string {
   if (!std::isfinite(bits_per_s)) return "–";
-  const double a = std::fabs(bits_per_s);
-  if (a >= 1e9) return std::format("{:.1f} Gb/s", bits_per_s / 1e9);
-  if (a >= 1e6) return std::format("{:.{}f} Mb/s", bits_per_s / 1e6,
-                                   a >= 1e7 ? 0 : 1);
-  if (a >= 1e3) return std::format("{:.{}f} kb/s", bits_per_s / 1e3,
-                                   a >= 1e4 ? 0 : 1);
-  return std::format("{:.0f} b/s", bits_per_s);
+  return numbers::Format(numbers::Text(bits_per_s), numbers::Kind::kBits,
+                         numbers::Current());
 }
+
+auto FormatBytes(uint64_t bytes) -> std::string {
+  return numbers::Format(numbers::Text(bytes), numbers::Kind::kBytes,
+                         numbers::Current());
+}
+
+namespace {
+
+// A rate under a heading that says "/s" already.
+auto PerSecond(double v) -> std::string {
+  if (!std::isfinite(v)) return "\u2013";
+  return numbers::Format(numbers::Text(v), numbers::Kind::kPerSecond,
+                         numbers::Current());
+}
+
+// The decimal text a page marks a number with (data-n), or "" for
+// one that is not known.
+auto RawOf(double v) -> std::string {
+  return std::isfinite(v) ? numbers::Text(v) : std::string();
+}
+
+}  // namespace
 
 auto FormatDuration(int64_t s) -> std::string {
   if (s < 0) s = 0;
@@ -801,7 +807,34 @@ auto Console::Live() const -> json {
       {"armed", !up ? "" : (armed == total && total > 0 ? "" : "bad")},
       {"policy", policy_state == "good" ? "" : policy_state},
   };
+  // The counts again as numbers, for the page to write the reader's
+  // way and to give their exact value in a tip (console.js applyLive).
+  json n = json::object();
+  const auto put = [&n, &text](const char* key, const std::string& v) {
+    if (!text.value(key, std::string()).empty()) n[key] = v;
+  };
+  if (drops_state == "ok") {
+    put("n_drops", numbers::Text(std::isfinite(drop_rate) ? drop_rate : 0));
+  }
+  if (up) {
+    put("n_conns", numbers::Text(static_cast<int64_t>(
+                       Num(Sub(status_, "conntrack"), "entries") +
+                       Num(Sub(status_, "conntrack"), "entries6"))));
+    put("n_nat", numbers::Text(static_cast<int64_t>(
+                     Num(Sub(status_, "nat"), "entries"))));
+  }
+  if (tables_.ok) {
+    put("n_tables", numbers::Text(static_cast<uint64_t>(
+                        Arr(tables_.body, "tables").size())));
+  }
+  if (counters_.ok) {
+    put("n_counters", numbers::Text(static_cast<uint64_t>(n_counters)));
+  }
+  if (zones_.ok) put("n_zones", numbers::Text(static_cast<uint64_t>(n_zones)));
+  if (total > 0) put("n_ifaces", numbers::Text(static_cast<uint64_t>(total)));
   return {{"text", text},
+          {"n", std::move(n)},
+          {"nk", {{"n_drops", "rate"}}},
           {"state", state},
           {"show", {{"pending", pending}}},
           {"reason", Str(status_, "reason")}};
@@ -913,10 +946,15 @@ auto Console::Ports() const -> json {
     const auto it = zone_rates_.find(key);
     if (it == zone_rates_.end()) return std::string("\u2013");
     if (!it->second.known) return std::string("\u2026");
-    return Scaled(dropped ? it->second.dropped_pps
-                          : it->second.allowed_pps);
+    return PerSecond(dropped ? it->second.dropped_pps
+                             : it->second.allowed_pps);
   };
-  auto row = [this, &zone_rate](const std::string& name,
+  auto zone_raw = [this](const std::string& key, bool dropped) {
+    const auto it = zone_rates_.find(key);
+    if (it == zone_rates_.end() || !it->second.known) return std::string();
+    return RawOf(dropped ? it->second.dropped_pps : it->second.allowed_pps);
+  };
+  auto row = [this, &zone_rate, &zone_raw](const std::string& name,
                                 const std::string& zone, bool attached,
                                 const std::string& mode,
                                 const std::string& rate_key) {
@@ -943,11 +981,14 @@ auto Console::Ports() const -> json {
         {"zone", zone},
         {"link", link},
         {"link_state", link_state},
-        {"rx_pps", known ? Scaled(pr->second.rx_pps) : "–"},
+        {"rx_pps", known ? PerSecond(pr->second.rx_pps) : "–"},
+        {"rx_pps_n", known ? RawOf(pr->second.rx_pps) : ""},
         {"rx_bps", known ? FormatBits(pr->second.rx_bps) : "–"},
         {"tx_bps", known ? FormatBits(pr->second.tx_bps) : "–"},
         {"zone_allowed", zone_rate(rate_key, false)},
         {"zone_dropped", zone_rate(rate_key, true)},
+        {"zone_allowed_n", zone_raw(rate_key, false)},
+        {"zone_dropped_n", zone_raw(rate_key, true)},
         {"zone_counts", zone_rates_.count(rate_key) > 0},
         {"mode", attached ? mode : "not attached"},
         {"mode_state", !attached ? "bad"
@@ -998,6 +1039,12 @@ auto Console::Overview(std::string_view range_word) const -> json {
   // `note` is the line under the value and has room for some twenty
   // characters; what does not fit is said in full in `detail`, the
   // cell's tooltip.
+  // A cell whose value is a number says which, for the page to write
+  // it the reader's way and give its exact value in a tip.
+  auto number = [&cells](const std::string& raw, const char* kind) {
+    cells.back()["n"] = raw;
+    cells.back()["nk"] = kind;
+  };
   auto cell = [&cells](const char* label, const char* icon,
                        std::string value, std::string note,
                        const char* state, std::string spark = "",
@@ -1006,6 +1053,8 @@ auto Console::Overview(std::string_view range_word) const -> json {
     cells.push_back({{"label", label},
                      {"icon", icon},
                      {"value", std::move(value)},
+                     {"n", ""},
+                     {"nk", "count"},
                      {"detail", detail.empty() ? note : std::move(detail)},
                      {"note", std::move(note)},
                      {"state", state},
@@ -1069,6 +1118,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
          std::format("passed or forwarded by the {} zone program{} that "
                      "count (stats = on)",
                      zones_counting_, zones_counting_ == 1 ? "" : "s"));
+    number(RawOf(pps), "rate");
     const double share =
         std::isfinite(pps) && std::isfinite(dps) && pps + dps > 0
             ? 100.0 * dps / (pps + dps)
@@ -1080,6 +1130,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
          Spark("verdict_drop_pps"), "red",
          "dropped by the zone programs that count, whatever dropped "
          "them: a rule, a default, or a refusal no rule made");
+    number(RawOf(dps), "rate");
   } else {
     // Nothing counts verdicts: say what is measured instead, by name.
     const auto pps = LatestOf("rx_pps");
@@ -1093,6 +1144,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
                    "counters). No zone counts its verdicts: stats = on "
                    "on a zone gives allowed and dropped."
              : "");
+    number(RawOf(pps), "rate");
     if (drops_state == "ok") {
       const auto dps = LatestOf("drop_pps");
       const auto n = FormatCount(drop_stats_.Total(now_s_ - range.span_s));
@@ -1103,6 +1155,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
            std::format("{} drop events recorded in the last {}; the rate "
                        "is the policy's drop tally",
                        n, range.word));
+      number(RawOf(std::isfinite(dps) ? dps : 0), "rate");
     } else if (drops_state == "off") {
       cell("Dropped", "minus", "Not measured", "no stats, no events", "",
            "", "",
@@ -1124,6 +1177,9 @@ auto Console::Overview(std::string_view range_word) const -> json {
            std::format("idle timeout {}",
                        FormatDuration(Num(ct, "timeout_s"))),
            "", Spark("conns"), "muted");
+      number(numbers::Text(static_cast<int64_t>(Num(ct, "entries") +
+                                                Num(ct, "entries6"))),
+             "count");
     }
   }
   {
@@ -1148,6 +1204,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
     } else {
       cell("Learned tables", "clock", FormatCount(entries), note,
            entries > 0 ? "warn" : "");
+      number(numbers::Text(entries), "count");
     }
   }
   if (Flag(status_, "policy_unconfirmed")) {
@@ -1185,6 +1242,8 @@ auto Console::Overview(std::string_view range_word) const -> json {
       byrule["bars"].push_back(
           {{"label", k.key},
            {"value", FormatCount(k.count)},
+           {"n", numbers::Text(static_cast<uint64_t>(k.count))},
+           {"nk", "count"},
            {"pct", static_cast<int>(100.0 * static_cast<double>(k.count) /
                                     max)},
            {"note", std::format("{}%", 100 * k.count / total_drops)},
@@ -1219,7 +1278,9 @@ auto Console::Overview(std::string_view range_word) const -> json {
                                                            : rows[0].second;
     for (const auto& [label, v] : rows) {
       byrule["bars"].push_back({{"label", label},
-                                {"value", Scaled(v)},
+                                {"value", PerSecond(v)},
+                                {"n", RawOf(v)},
+                                {"nk", "persec"},
                                 {"pct", static_cast<int>(100.0 * v / max)},
                                 {"note", ""},
                                 {"series", "blue"}});
@@ -1243,6 +1304,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
   for (const auto& k : drop_stats_.Top(DropStats::Dim::kSource, since, 8)) {
     const auto* last = drop_stats_.LastFrom(k.key);
     json r = {{"src", k.key}, {"count", FormatCount(k.count)},
+              {"count_n", numbers::Text(static_cast<uint64_t>(k.count))},
               {"zone", ""}, {"to", ""}, {"rule", ""}, {"last", ""}};
     if (last != nullptr) {
       r["zone"] = last->zone;
@@ -1814,6 +1876,8 @@ auto Console::Connections(const FdAnswer& answer, const RowFilter& f,
         {"delivered", delivered ? "yes" : "not yet"},
         {"packets",
          FormatCount(static_cast<uint64_t>(Num(*c, "packets")))},
+        {"packets_n",
+         numbers::Text(static_cast<uint64_t>(Num(*c, "packets")))},
         {"kind", kind.empty() ? std::string("–") : ConnKindWord(kind)},
         {"idle", c->contains("idle_s")
                      ? FormatDuration(Num(*c, "idle_s"))
@@ -1955,10 +2019,12 @@ auto Console::ZoneRates() const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   json out = json::object();
   for (const auto& [zone, zr] : zone_rates_) {
-    out[zone] = {{"dropped", zr.known ? Scaled(zr.dropped_pps)
+    out[zone] = {{"dropped", zr.known ? PerSecond(zr.dropped_pps)
                                       : std::string("\u2026")},
-                 {"allowed", zr.known ? Scaled(zr.allowed_pps)
+                 {"allowed", zr.known ? PerSecond(zr.allowed_pps)
                                       : std::string("\u2026")},
+                 {"dropped_n", zr.known ? RawOf(zr.dropped_pps) : ""},
+                 {"allowed_n", zr.known ? RawOf(zr.allowed_pps) : ""},
                  {"dropping", zr.known && zr.dropped_pps > 0}};
   }
   return out;
@@ -2065,10 +2131,10 @@ auto Console::System(std::string_view user, std::string_view role) const
                                            Str(status_, "fd_build_type"))));
     fd.push_back(kv("pid", std::to_string(Num(status_, "pid"))));
     fd.push_back(kv("uptime", FormatDuration(Num(status_, "uptime_s"))));
-    fd.push_back(kv("memory", std::format("{:.1f} MiB resident",
-                                          static_cast<double>(Num(
-                                              p, "resident_bytes")) /
-                                              1048576.0)));
+    fd.push_back(kv("memory",
+                    FormatBytes(static_cast<uint64_t>(
+                        std::max<int64_t>(0, Num(p, "resident_bytes")))) +
+                        " resident"));
     fd.push_back(kv("log level", Str(status_, "log_level")));
     fd.push_back(kv("autoreload",
                     Flag(status_, "autoreload")

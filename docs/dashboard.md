@@ -35,7 +35,7 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 | **Network › Zones** | Which ports are in which zone and how the program is attached. |
 | **Network › Change** | The network candidate against the system configuration that runs, the validator's verdict, the confirmed apply, and the change that is waiting for its confirmation. |
 | **Settings › Backup** | The box's whole configuration as one file to download, and a backup restored into your candidates ([Backup](#backup)). |
-| **Settings** | What you chose for yourself (theme, rows, times, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
+| **Settings** | What you chose for yourself (theme, rows, times, numbers, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
 
 ## What is measured, and what is not
 
@@ -147,6 +147,9 @@ They are yours alone. They are kept on the box with your account (one small file
 | **Start page** | The page a login lands on. A link to a page still opens that page. | Overview |
 | **Times** | Absolute (a date and a 24 hour clock) or Relative ("5 min ago", with the exact moment in the tip). | Absolute |
 | **Time zone** | This browser's, or UTC, which is marked as UTC. The clock in the status bar follows. | Browser |
+| **Numbers: Style** | Grouped (the whole number, its thousands apart: `100,000`) or Compact (`100.0k`, `1.2M`, `3.4G`). | Grouped |
+| **Numbers: Separator** | What stands between the thousands: Browser (what this browser's language writes), `1.000`, `1,000`, `1 000` (a narrow space) or `1000`. | Browser |
+| **Numbers: Bytes** | Binary (KiB, MiB) or decimal (kB, MB). | Binary |
 | **Editor theme** | The console's own, or always Dark, always Light, or Contrast. | Console |
 | **Vim keys** | Modal editing in the policy editor: normal, insert and visual mode, motions, `:w` to save into your candidate. The mode is shown under the text. | Off |
 | **Font size** | The editor's text, 11 to 22 pixels. | 14 |
@@ -156,6 +159,8 @@ They are yours alone. They are kept on the box with your account (one small file
 The theme and the density are written into the page by the server, so a page is drawn the right way the first time and nothing flashes. The theme button in the account menu sets the same preference.
 
 Times are written your way where the console lists moments (the change log, a change's events, the overview's record). A drop's time stays the box's own clock with milliseconds.
+
+[Numbers](#numbers) are written your way everywhere the console shows one. Times and numbers are chosen together, under *Formats*.
 
 A start page you can no longer open (its feature was turned off, or your role changed) is treated as the Overview.
 
@@ -378,16 +383,27 @@ A button looks the same wherever it stands and whatever element it is: its icon 
 
 `console_e2e.py --only polish` measures all of this on every page, sheet and dialog in Chromium and Firefox, in both themes and both densities, at 1440 and 390 pixels, and every other browser check measures it on the pages it draws.
 
+## Numbers
+
+Every count, rate and size the console shows is written the way you chose in *Settings*, *Formats*, by one formatter that the server and the page share (einheit-ui's `numbers.h` and `numbers.js`, held to the same output by `tests/number_vectors.json`): the server writes a page in your format before it is sent, and the page writes again what changes while it is open, so nothing flashes and a live value never changes its look.
+
+- **Grouped** writes the whole number: `18,691` hits, `48,213/s`. **Compact** writes it short with one decimal: `18.7k`, `48.2k/s`, `1.0M` (999,950 is rounded up to the next letter, never written `1000.0k`). Under a thousand both write the number itself; a rate under ten a second has one decimal (`7.1/s`).
+- **Packets and counts** take k, M, G (and T, P, E). **Bytes** are always written with their unit, as KiB and MiB or as kB and MB as you chose: `12.3 MiB`. **A link's rate** stays in bits a second (`412 Mb/s`), and **a duration** as the console writes it (`30m`, `24h`).
+- **The separator** follows the language your browser asks pages in (its `Accept-Language`) until you choose one: `1,000` for English, `1.000` for German, a narrow space for French. Where it is a dot, the decimal mark is a comma (`1,2M`); otherwise a dot.
+- **The exact value** of a number written short is in its tip (hover, focus, or a long press on a phone), and copying it gives the exact value. A table sorts such a column by the number, not by its text.
+
+Where: the Overview's cells, its ports table, drops by rule and top sources; Policy, Rules (hits); Policy, Counters; Policy, Tables (entries and the maximum); Traffic, Connections (packets, and the fill level under the list); Traffic, Drops (the counts under the list); Traffic, Leases (held and gone); Network, Zones (allowed and dropped); the numbers in the rail (the drop rate, connections, translations, tables, counters, zones, ports, leases); and the box's memory on Settings, *This box*. The plots keep their own axis, which is always short.
+
 ## Typed fields
 
-A field that takes an address, a prefix, a port, a number or a name says so in its markup (`data-w`, einheit-ui's `widgets.js`), and the same field is drawn the same way on every page: its name first, the control second, its refusal last, under the control. A value that is not one is refused when the field is left and before anything is sent, with `aria-invalid` and the refusal named by `aria-describedby`; the refusal is the server's own sentence wherever the server has one (`data-w-msg`, where `{}` is the value refused). What is pasted is tidied: spaces trimmed, a MAC written in colons, a list's spaces, commas, semicolons and line breaks made one separator. A phone is offered the keyboard the field needs. Without the script every field is a plain input and the form posts as it always did: the server stays the authority, and a field never refuses what the server takes.
+A field that takes an address, a prefix, a port, a number or a name says so in its markup (`data-w`, einheit-ui's `widgets.js`), and the same field is drawn the same way on every page: its name first, the control second, its refusal last, under the control. A value that is not one is refused when the field is left and before anything is sent, with `aria-invalid` and the refusal named by `aria-describedby`; the refusal is the server's own sentence wherever the server has one (`data-w-msg`, where `{}` is the value refused). What is pasted is tidied: spaces trimmed, a MAC written in colons, a list's spaces, commas, semicolons and line breaks made one separator. A number field that says what it takes beside digits (`data-w-units`) reads what a person writes: `100000`, `100,000`, `100.000` or `100 000` (`group`); that and `100k`, `1.5M`, `2G` (`si`); that and `64KiB`, `64kB` (`bytes`, where a bare `64k` is KiB or kB as you chose). A dot or a comma followed by three digits is your thousands separator when it is yours and the decimal mark otherwise (`1.500k` is 1,500,000 with dots between thousands and 1,500 with commas); without a letter after it, it can only be thousands. Such a field shows its number your way when it is not focused and the plain number while it is edited, and the server is sent the plain integer. A port, a VLAN ID, a prefix length, an option number, a count of probes take digits alone. A phone is offered the keyboard the field needs. Without the script every field is a plain input and the form posts as it always did: the server stays the authority, and a field never refuses what the server takes.
 
 | Page | Field | Takes | Widget |
 | --- | --- | --- | --- |
 | Rules | Counter | a counter's name | `ident` |
 | Rules | Destination port | ports and ranges | `port-range`, a list |
 | Rules | Source address, Destination address | an address or a prefix | `ip-or-cidr` |
-| Rules | Rate limit | packets per second, 1 or more | `int` |
+| Rules | Rate limit | packets per second, 1 or more: `1500`, `1,500`, `1.5k` | `int`, `si` |
 | Rules | Comment | one line | `comment` |
 | Interfaces | Address | an address with its prefix | `cidr` |
 | Interfaces | Gateway | an IPv4 address | `ipv4` |
@@ -396,7 +412,7 @@ A field that takes an address, a prefix, a port, a number or a name says so in i
 | DNS | Host record: Name, Address | a domain name; an address | `hostname`; `ip` |
 | NTP | Upstreams | host names or addresses | `host`, a list |
 | Logging | Host, Port | a host name or an address; a port | `host`; `port` |
-| Routes | Destination, Next hop, Metric | a prefix; an address; a number | `cidr`; `ip`; `int` |
+| Routes | Destination, Next hop, Metric | a prefix; an address; a number, `1,000` too | `cidr`; `ip`; `int`, `group` |
 | DHCP | Ranges | first-last pairs of IPv4 addresses, or prefixes (a /30 or wider, host bits clear) | `ip4-range`, a list |
 | DHCP | Lease time | 600s, 30m, 12h, 2d | `duration` |
 | DHCP | Gateway; DNS servers, NTP servers | an IPv4 address; several | `ipv4`; `ipv4`, a list |
@@ -406,7 +422,7 @@ A field that takes an address, a prefix, a port, a number or a name says so in i
 | Forwards | Port, Target port | one port | `port` |
 | Forwards | Source | an IPv4 address or prefix | `ip4-or-cidr4` |
 | Diagnostics | Target; Count; Timeout | an address or a host name; 1 to 10; 1 to 5 | `host`; `int`; `int` |
-| Connections | the eight timeouts | seconds, 1 to 2592000 | `int` |
+| Connections | the eight timeouts | seconds, 1 to 2592000: `86400`, `86,400` | `int`, `group` |
 | Settings | Certificate, Private key | PEM text | `pem` |
 
 Left as they are, and why: the DHCP option's value (an address, a text or several: the server reads it by the option's number); a forward's target address (it may carry its port, `10.10.0.20:8080`, which no type takes); a table's entry (its kind is the table's, and fd judges each entry as it is written); the review's comment and reason (an empty one is refused by the server in words that name the change rule asking for it); the numbers of Settings (native number fields that save as they change, bounded by the browser); filters and searches; the editor; and the setup and login pages, which load no script of the console. Every choice (zone, protocol, action, transport, confirm window) is a native select, and a file is chosen with the console's own button with the file's name beside it.

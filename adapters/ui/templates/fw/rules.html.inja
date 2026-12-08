@@ -52,7 +52,7 @@
 {% else %}
                 <td role="cell" class="c-rule-raw"><code data-fwl>{{ r.text }}</code></td>
 {% endif %}
-                <td role="cell" class="c-rule-hits">{{ r.hits }}</td>
+                <td role="cell" class="c-rule-hits">{% if default(r.hits_n, "") != "" %}<span class="c-num" data-n="{{ r.hits_n }}">{{ r.hits }}</span>{% else %}{{ r.hits }}{% endif %}</td>
                 <td role="cell" class="c-rule-line">{{ r.line }}</td>
                 <td role="cell" class="c-rule-note">{% if r.counter != "" %}<span class="c-rule-counter">{{ r.counter }}</span>{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
                 <td role="cell" class="c-rule-tools">{% if may_change %}{% if not r.is_default %}<button type="button" class="c-ibtn" data-tip data-own-click data-move="up" aria-label="Move rule {{ r.index }} up" data-keys="Alt+Up"{% if not r.can_up %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg></button><button type="button" class="c-ibtn" data-tip data-own-click data-move="down" aria-label="Move rule {{ r.index }} down" data-keys="Alt+Down"{% if not r.can_down %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg></button>{% endif %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Edit, move or remove rule {{ r.index }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Read rule {{ r.index }} as FWL"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></button>{% endif %}</td>
@@ -122,7 +122,7 @@
             <label class="c-fld" id="f-dst-table" hidden><span>Destination table</span>
               <select name="dst_table" data-kinds="{{ kinds_json }}">{% for t in tables %}<option value="{{ t }}">{{ t }}</option>{% endfor %}<option value="__new__">new table&#8230;</option></select></label>
             <label class="c-fld" id="f-limit"><span>Rate limit<small class="c-fld-q">packets/s per source</small></span>
-              <input name="limit" data-w="int" data-w-min="1" placeholder="no limit"></label>
+              <input name="limit" data-w="int" data-w-min="1" data-w-units="si" placeholder="no limit"></label>
             <label class="c-fld" data-when="add"><span>Position</span>
               <select name="position"><option value="0">default</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}</select></label>
             <label class="c-fld c-fld-wide"><span>Comment</span>
