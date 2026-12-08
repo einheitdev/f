@@ -632,6 +632,20 @@ components:
       Configuration revisions, the confirm deadline that has to survive
       a restart, the device journal and the DHCP leases.
 
+  - id: logrotate-f
+    group: data
+    kind: file
+    source: deploy/logrotate/f
+    dest: "{prefix}/share/f/logrotate.conf"
+    mode: "0644"
+    requirement: optional
+    required_when: logrotate is installed (the image has it)
+    needed_by: logrotate, for /var/log/f
+    why: >-
+      The rules the package's postinst and firstboot copy to
+      /etc/logrotate.d/f once: size and age limits, gzip and
+      copytruncate for what is written to /var/log/f.
+
   - id: dir-var-log-f
     group: dirs
     kind: dir

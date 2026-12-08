@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "f/sysconfig/net.h"
+#include "f/sysconfig/retention.h"
 
 namespace f::sysconfig {
 namespace {
@@ -40,6 +41,7 @@ class Validator {
     CheckVlans();
     CheckLogging();
     CheckMetrics();
+    CheckRetention();
     CheckAddressing();
     return {std::move(diags_)};
   }
@@ -273,6 +275,26 @@ class Validator {
             "whole host, and the kernel then ignores the router "
             "advertisements those ports take their addresses from. "
             "Use `ipv6: off`, or let f own every port");
+      }
+    }
+  }
+
+  auto CheckRetention() -> void {
+    const auto& r = cfg_.retention;
+    if (!r.stated) return;
+    const std::pair<const char*, int> values[] = {
+        {"journal_mb", r.journal_mb}, {"journal_days", r.journal_days},
+        {"file_mb", r.file_mb},       {"keep", r.keep},
+        {"history_mb", r.history_mb}, {"snapshots", r.snapshots}};
+    for (const auto& [key, v] : values) {
+      if (v == 0) continue;
+      for (const auto& b : RetentionBounds()) {
+        if (std::string_view(b.key) != key) continue;
+        if (v < b.least || v > b.most) {
+          Err("SC075", r.span,
+              std::format("logging.retention.{} is {}, not {} to {}", key,
+                          v, b.least, b.most));
+        }
       }
     }
   }

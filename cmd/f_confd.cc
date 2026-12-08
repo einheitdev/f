@@ -16,6 +16,7 @@
 /// (f::confd::SystemBackend) and a socket to reach it on.
 
 #include <grp.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -49,6 +50,8 @@
 #include "f/sysconfig/features.h"
 #include "f/sysconfig/metrics.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/retention.h"
+#include "f/sysconfig/storage.h"
 #include "f/control_socket.h"
 #include "f/health_probes.h"
 
@@ -163,6 +166,9 @@ auto main(int argc, char** argv) -> int {
   if (snapshot_opt->count() == 0) {
     opts.snapshot_dir = state_dir + "/snapshots";
   }
+  if (!no_activate) {
+    opts.journald_conf = f::sysconfig::kJournaldDropInPath;
+  }
   if (no_activate) {
     opts.activate = f::confd::NullActivator();
   } else {
@@ -207,6 +213,22 @@ auto main(int argc, char** argv) -> int {
     }
     for (const auto& line : report.units) {
       spdlog::warn("f-confd features: {}", line);
+    }
+  }
+
+  // Snapshots nothing names any more, once at start (each apply prunes
+  // again): the store had no bound at all before 0.17.
+  {
+    auto running = f::sysconfig::ParseSystemConfigFile(opts.config_path);
+    const auto limits = f::sysconfig::ResolveRetention(
+        running ? running->retention : f::sysconfig::LogRetention{});
+    const auto pruned = f::sysconfig::PruneSnapshots(
+        opts.snapshot_dir, limits.snapshots,
+        f::sysconfig::DigestsNamedIn(state_dir, opts.snapshot_dir));
+    if (!pruned.removed.empty()) {
+      spdlog::info("f-confd: {} configuration snapshot(s) nothing names "
+                   "removed, {} bytes",
+                   pruned.removed.size(), pruned.reclaimed);
     }
   }
 
@@ -337,6 +359,34 @@ auto main(int argc, char** argv) -> int {
     };
     src.now = [] {
       return static_cast<std::int64_t>(::time(nullptr));
+    };
+    src.disk = [path = opts.config_path]() -> nlohmann::json {
+      auto running = f::sysconfig::ParseSystemConfigFile(path);
+      const auto limits = f::sysconfig::ResolveRetention(
+          running ? running->retention : f::sysconfig::LogRetention{});
+      const auto use = f::sysconfig::DiskUse(limits);
+      struct statvfs vfs{};
+      std::uint64_t free_bytes = 0;
+      if (::statvfs("/var/log", &vfs) == 0) {
+        free_bytes = static_cast<std::uint64_t>(vfs.f_bavail) * vfs.f_frsize;
+      }
+      nlohmann::json cats = nlohmann::json::array();
+      for (const auto& c : use) {
+        cats.push_back({{"name", c.name}, {"path", c.path},
+                        {"bytes", c.bytes}, {"limit", c.limit}});
+      }
+      return {{"categories", cats},
+              {"free_bytes", free_bytes},
+              {"keep_free_bytes",
+               static_cast<std::uint64_t>(limits.keep_free_mb) << 20},
+              {"tight", f::sysconfig::DiskTight(use, free_bytes, limits)},
+              {"limits",
+               {{"journal_mb", limits.journal_mb},
+                {"journal_days", limits.journal_days},
+                {"file_mb", limits.file_mb},
+                {"keep", limits.keep},
+                {"history_mb", limits.history_mb},
+                {"snapshots", limits.snapshots}}}};
     };
     rt_opts.verbs[f::confd::kObserveVerb] =
         f::confd::ObserveVerb(std::move(src));

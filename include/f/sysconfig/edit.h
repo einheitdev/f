@@ -294,6 +294,12 @@ auto ClearDnsHost(std::string_view document, const std::string& name)
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Write `logging.retention` as `r` says, replacing what was there and
+/// leaving the collectors as they are. Validated before it is handed
+/// back.
+auto SetLogRetention(std::string_view document, const LogRetention& r)
+    -> std::expected<std::string, std::string>;
+
 /// Write the `metrics:` section as `m` says, replacing whatever was
 /// there. The result is re-parsed and validated before it is handed
 /// back.

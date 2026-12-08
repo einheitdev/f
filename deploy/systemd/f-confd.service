@@ -42,7 +42,10 @@ SystemCallArchitectures=native
 
 # /etc/rsyslog.d: the forwarding drop-in (logging.remote); `-` because
 # a box without rsyslog has no such directory and forwards nothing.
+#
+# /etc/systemd/journald.conf.d: the journal's caps (logging.retention).
 ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f -/etc/rsyslog.d
+ReadWritePaths=-/etc/systemd/journald.conf.d
 StateDirectory=f
 RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes

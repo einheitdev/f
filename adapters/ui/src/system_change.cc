@@ -825,6 +825,38 @@ auto EditSystem(std::string_view document, const json& op,
         std::format("route to {} via {}{}", to, via,
                     iface.empty() ? std::string() : " on " + iface));
   }
+  if (what == "retention") {
+    // logging.retention from Settings, Monitoring: each a number, or
+    // empty for the default.
+    const auto parsed = sc::ParseSystemConfigString(out.document);
+    auto r = parsed ? parsed->retention : sc::LogRetention{};
+    const std::pair<const char*, int*> keys[] = {
+        {"journal_mb", &r.journal_mb}, {"journal_days", &r.journal_days},
+        {"file_mb", &r.file_mb},       {"keep", &r.keep},
+        {"history_mb", &r.history_mb}, {"snapshots", &r.snapshots}};
+    std::string said;
+    for (const auto& [key, field] : keys) {
+      const auto v = Str(op, key);
+      if (v.empty()) {
+        *field = 0;
+        continue;
+      }
+      if (v.size() > 6 || v.find_first_not_of("0123456789") !=
+                              std::string::npos) {
+        return std::unexpected(std::format("{} '{}' is not a number", key,
+                                           v));
+      }
+      *field = std::stoi(v);
+      said += std::format(" {} {}", key, v);
+    }
+    r.stated = true;
+    return done(sc::SetLogRetention(out.document, r),
+                "einheit-f set log retention" + said,
+                "the logs' limits" + (said.empty() ? std::string(
+                                                         " back to their "
+                                                         "defaults")
+                                                   : said));
+  }
   if (what == "metrics") {
     // The words `set metrics` takes, from the Monitoring form.
     std::vector<std::string> words;

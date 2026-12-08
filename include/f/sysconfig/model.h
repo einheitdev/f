@@ -432,6 +432,28 @@ inline constexpr const char* kLogStreams[] = {
     "all", "system", "drops", "flows", "leases", "changes", "updates",
     "audit"};
 
+/// How much of the disk the box's logs may take (`logging.retention`).
+/// 0 in a field is its default; `f/sysconfig/retention.h` names both
+/// the defaults and the bounds.
+struct LogRetention {
+  bool stated = false;
+  /// The system journal's cap, MiB (journald SystemMaxUse).
+  int journal_mb = 0;
+  /// How long the journal keeps a line, days (MaxRetentionSec).
+  int journal_days = 0;
+  /// One of f's own record files (the console's change log) before it
+  /// is rotated and compressed, MiB.
+  int file_mb = 0;
+  /// Compressed generations of such a file that are kept.
+  int keep = 0;
+  /// The console's history on disk, MiB.
+  int history_mb = 0;
+  /// System configuration snapshots kept beyond what a revert or the
+  /// commit history still names.
+  int snapshots = 0;
+  Span span;
+};
+
 /// The box's own Prometheus endpoint (`metrics:`), served by
 /// f-metrics. docs/observability.md § On an appliance.
 struct MetricsConfig {
@@ -528,6 +550,8 @@ struct SystemConfig {
   std::vector<Route> routes;
   /// Where the log is copied to, in declaration order.
   std::vector<LogTarget> log_targets;
+  /// How much disk the logs may take.
+  LogRetention retention;
   /// The box's Prometheus endpoint.
   MetricsConfig metrics;
 

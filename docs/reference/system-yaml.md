@@ -331,6 +331,30 @@ logging:
 | `server_name` | `host` | With `tls`: the name the collector's certificate must carry. |
 | `rate` | `500` | Lines a second this collector is sent at most, 1 to 100000. |
 
+### `retention`
+
+How much disk the logs and records may take (`einheit-f set log retention ...`, Settings › Monitoring); [observability.md § Disk](../observability.md#disk-retention-and-rotation). Every key is optional and has a default.
+
+```yaml
+logging:
+  retention:
+    journal_mb: 200
+    journal_days: 90
+    file_mb: 4
+    keep: 5
+    history_mb: 64
+    snapshots: 100
+```
+
+| Key | Default | Bounds | |
+|---|---|---|---|
+| `journal_mb` | 200 | 32 to 8192 | The journal's cap (journald SystemMaxUse; each file a tenth). |
+| `journal_days` | 90 | 1 to 3650 | How long the journal keeps a line. |
+| `file_mb` | 4 | 1 to 256 | The console's change log is rotated at this size. |
+| `keep` | 5 | 1 to 50 | Its gzip generations kept. |
+| `history_mb` | 64 | 0 to 4096 | The console's history on disk; 0 keeps a day in memory only. |
+| `snapshots` | 100 | 10 to 100000 | Configuration snapshots kept beyond those the commit history or a confirm window names. |
+
 ## `metrics`
 
 The box's own Prometheus endpoint, served by `f-metrics` ([observability.md § On an appliance](../observability.md#on-an-appliance)). `einheit-f set metrics ...` and Settings › Monitoring write it.
@@ -365,6 +389,7 @@ metrics:
 | `/etc/systemd/journald.conf.d/10-f.conf` | fixed policy: journal cap, rate limiter disabled |
 | `/etc/f/generated/metrics.conf` | `metrics`, what `f-metrics` reads |
 | `/etc/rsyslog.d/10-f-remote.conf` | `logging.remote`: one action a collector, with its filter, template, TLS and queue |
+| `/etc/systemd/journald.conf.d/10-f.conf` | `logging.retention`: journald's caps and Compress, written by `f-sysconf apply` and by f-confd at every apply |
 | `/etc/f/generated/events.conf` | the `drops`, `flows` and `leases` streams `logging.remote` asks for, what `f-events` reads |
 
 Each carries a digest of its own body. An edit is reported as drift rather than silently overwritten, and `apply system` removes generated files whose interface has left the model: a leftover `.link` still competes for a MAC, and udev decides that by filename order.

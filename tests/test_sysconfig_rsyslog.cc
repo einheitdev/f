@@ -87,6 +87,8 @@ TEST(RsyslogPlanTest, EverythingIsForwardedNotJustOurOwnLines) {
       "    - host: 10.0.0.5\n")));
   EXPECT_EQ(plan.content.find("if "), std::string::npos) << plan.content;
   EXPECT_NE(plan.content.find("action(type=\"omfwd\""), std::string::npos);
+  // And no second copy in /var/log: the journal is the box's.
+  EXPECT_TRUE(plan.content.ends_with("stop\n")) << plan.content;
 }
 
 TEST(RsyslogPlanTest, TheQueueKeepsAMissingCollectorFromBlocking) {

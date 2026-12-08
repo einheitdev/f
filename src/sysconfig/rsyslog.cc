@@ -155,6 +155,13 @@ auto PlanRsyslog(const SystemConfig& cfg) -> RsyslogPlan {
     plan.targets.push_back(
         std::format("{}:{}/{}", t.host, t.port, t.protocol));
   }
+  // The journal is the box's own copy of every line, capped by
+  // journald. rsyslog's local files (Debian's rules come after this
+  // drop-in) would be a second, so a line goes no further than the
+  // collectors.
+  o << "# The journal keeps the box's own copy: no second one in\n"
+       "# /var/log from rsyslog's rules after this file.\n"
+       "stop\n";
   plan.content = WrapWithDigest(o.str());
   return plan;
 }

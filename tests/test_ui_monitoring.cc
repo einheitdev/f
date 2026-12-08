@@ -130,6 +130,20 @@ auto PageData(bool may, bool admin, bool admitted) -> json {
   d["parses"] = true;
   d["error"] = "";
   d["allow"] = ConsoleAllowJson(sc::FeatureSet());
+  d["disk_known"] = true;
+  d["disk_tight"] = !may;
+  d["disk_free"] = "300 MiB";
+  d["disk"] = json::array(
+      {{{"name", "journal"}, {"path", "/var/log/journal"},
+        {"bytes", "190 MiB"}, {"limit", "200 MiB"}, {"state", "warn"}},
+       {{"name", "leases"}, {"path", "/var/lib/f/ui/leases"},
+        {"bytes", "1 MiB"}, {"limit", ""}, {"state", ""}}});
+  d["retention"] = {{"journal_mb", ""}, {"journal_days", "30"},
+                    {"file_mb", ""}, {"keep", ""}, {"history_mb", ""},
+                    {"snapshots", ""}};
+  d["retention_default"] = {{"journal_mb", 200}, {"journal_days", 90},
+                            {"file_mb", 4}, {"keep", 5},
+                            {"history_mb", 64}, {"snapshots", 100}};
   return d;
 }
 
@@ -145,6 +159,12 @@ TEST(MonitoringPage, AnAdminChangesSetsTheAccountAndCopiesTheConfig) {
   EXPECT_TRUE(Has(html, "zone lan"));
   EXPECT_TRUE(Has(html, "job_name: f"));
   EXPECT_TRUE(Has(html, "id=\"metrics-copy\""));
+  // The disk and the limits, with the defaults said.
+  EXPECT_TRUE(Has(html, "190 MiB"));
+  EXPECT_TRUE(Has(html, "id=\"retention-save\""));
+  EXPECT_TRUE(Has(html, "placeholder=\"200\""));
+  EXPECT_TRUE(Has(html, "value=\"30\""));
+  EXPECT_FALSE(Has(html, "id=\"disk-tight\""));
 }
 
 TEST(MonitoringPage, AViewerReadsAndChangesNothing) {
@@ -152,6 +172,8 @@ TEST(MonitoringPage, AViewerReadsAndChangesNothing) {
   EXPECT_FALSE(Has(html, "id=\"metrics-save\""));
   EXPECT_FALSE(Has(html, "id=\"metrics-pw-form\""));
   EXPECT_TRUE(Has(html, "loopback only"));
+  EXPECT_TRUE(Has(html, "id=\"disk-tight\""));
+  EXPECT_FALSE(Has(html, "id=\"retention-save\""));
   EXPECT_TRUE(Has(html, "disabled"));
 }
 

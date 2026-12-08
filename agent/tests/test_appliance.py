@@ -185,6 +185,18 @@ def test_confd_families():
   assert value(p, "f_build_info", component="package", version="0.17.0-1",
                git_sha="") == 1
 
+def test_disk_families():
+  observed = dict(OBSERVED)
+  observed["disk"] = {"tight": True, "categories": [
+    {"name": "journal", "bytes": 190, "limit": 200},
+    {"name": "leases", "bytes": 5, "limit": 0}]}
+  p = parse(expo.render(appliance.confd_samples(observed, 0),
+                        appliance.APPLIANCE_CATALOGUE))
+  assert value(p, "f_log_disk_tight") == 1
+  assert value(p, "f_log_disk_bytes", category="journal") == 190
+  assert value(p, "f_log_disk_limit_bytes", category="journal") == 200
+  assert value(p, "f_log_disk_limit_bytes", category="leases") is None
+
 def test_no_window_is_zero_and_no_remaining():
   p = parse(expo.render(appliance.confd_samples({"confirm": {"open": False}},
                                                 0),

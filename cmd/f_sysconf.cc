@@ -35,6 +35,7 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/retention.h"
 #include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/service_status.h"
 #include "f/sysconfig/sysctl.h"
@@ -741,9 +742,10 @@ auto main(int argc, char** argv) -> int {
     // that fills its own disk stops working, and it does it at the
     // office rather than on the bench.
     {
-      auto log_plan = PlanLogging(LogPolicy{});
-      auto wrote = f::sysconfig::InstallArtifact(journald_path,
-                                                 log_plan.content);
+      // The same text f-confd writes at every apply: one generator.
+      auto wrote = f::sysconfig::InstallArtifact(
+          journald_path, f::sysconfig::PlanJournald(
+                             f::sysconfig::ResolveRetention(cfg->retention)));
       if (!wrote) {
         std::cerr << wrote.error() << "\n";
         return 1;

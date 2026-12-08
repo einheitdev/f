@@ -23,6 +23,10 @@ if [ "$1" = "configure" ]; then
   if [ ! -e "$root/etc/f/fd.yaml" ]; then
     cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"
   fi
+  # logrotate's rules for /var/log/f, once; an operator's are kept.
+  if [ -d "$root/etc/logrotate.d" ] && [ ! -e "$root/etc/logrotate.d/f" ]; then
+    cp "$root/usr/share/f/logrotate.conf" "$root/etc/logrotate.d/f"
+  fi
   # An upgrade does not restart fd, and must not: that is the
   # datapath. So the fd that is running bound its socket before the
   # group existed, owner-only, and would keep the dashboard out until

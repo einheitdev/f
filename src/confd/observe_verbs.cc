@@ -114,6 +114,7 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
     std::mutex mu;
     std::int64_t asked_s = -1;
     json update = nullptr;
+    json disk = nullptr;
   };
   auto cache = std::make_shared<Cache>();
   return [src = std::move(src), cache](const proto::Request& req) {
@@ -121,6 +122,7 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
       return Refusal("bad_args", "observe takes nothing");
     }
     json update;
+    json disk;
     {
       std::lock_guard<std::mutex> lk(cache->mu);
       const auto now = src.now ? src.now() : 0;
@@ -129,11 +131,16 @@ auto ObserveVerb(ObserveSources src) -> einheit::cli::confd::ProductVerb {
       if (cache->asked_s < 0 || now - cache->asked_s >= 60 ||
           now < cache->asked_s) {
         cache->update = src.update ? src.update() : json(nullptr);
+        // Walking the journal's files is the other slow part.
+        cache->disk = src.disk ? src.disk() : json(nullptr);
         cache->asked_s = now;
       }
       update = cache->update;
+      disk = cache->disk;
     }
-    return Reply(ObserveJson(src, update).dump());
+    auto out = ObserveJson(src, update);
+    out["disk"] = disk;
+    return Reply(out.dump());
   };
 }
 

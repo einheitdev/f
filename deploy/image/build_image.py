@@ -96,6 +96,8 @@ PACKAGES = [
   "dnsmasq", "chrony",
   # Copying the log to a collector, over TLS too (logging.remote).
   "rsyslog", "rsyslog-gnutls",
+  # Rotates rsyslog's local files and f's /var/log/f (/etc/logrotate.d).
+  "logrotate",
   "sudo", "curl", "ca-certificates", "iproute2", "ethtool",
 ]
 def run(argv, **kwargs):

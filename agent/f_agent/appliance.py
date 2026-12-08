@@ -161,6 +161,16 @@ OWN = {
   "f_update_phase": (GAUGE, "Always 1; the label says what f-update is "
                      "doing: idle, checking, downloading, applying, "
                      "confirming, ..."),
+  "f_log_disk_bytes": (GAUGE, "Bytes the box's logs and records take, by "
+                       "category: journal, history, changes, leases, "
+                       "updates, snapshots, syslog, f-logs."),
+  "f_log_disk_limit_bytes": (GAUGE, "The limit a category is held to "
+                             "(logging.retention), by category; absent "
+                             "where it keeps its own (a number of "
+                             "entries)."),
+  "f_log_disk_tight": (GAUGE, "1 when a category is past nine tenths of "
+                       "its limit or the disk has less free than the "
+                       "journal leaves, else 0."),
   # -- processes -------------------------------------------------------------
   "f_process_cpu_seconds_total": (COUNTER, "CPU time a process of the box "
                                   "has used, user and system, by "
@@ -369,6 +379,21 @@ def confd_samples(observed, now):
   up = observed.get("update")
   if isinstance(up, dict):
     out += update_samples(up)
+  out += disk_samples(observed.get("disk"))
+  return out
+
+def disk_samples(disk):
+  """The f_log_disk_* families from f-confd's `disk`."""
+  if not isinstance(disk, dict):
+    return []
+  out = [Sample("f_log_disk_tight", 1 if disk.get("tight") else 0)]
+  for c in disk.get("categories") or []:
+    name = c.get("name", "")
+    out.append(Sample("f_log_disk_bytes", expo.num(c.get("bytes")),
+                      category=name))
+    if expo.num(c.get("limit")) > 0:
+      out.append(Sample("f_log_disk_limit_bytes", expo.num(c.get("limit")),
+                        category=name))
   return out
 
 def update_samples(up):

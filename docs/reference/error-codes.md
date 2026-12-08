@@ -105,6 +105,12 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC073` | A collector's `format`, a stream or its `rate` is not one f knows. | `legacy`, `rfc5424` or `json`; streams `all`, `system`, `drops`, `flows`, `leases`, `changes`, `updates`, `audit`; a rate of 1 to 100000. |
 | `SC074` | A `tls` collector has no `ca`, or one outside `/etc/f/logging/`; or `ca`/`server_name` on a collector that is not `tls`; or a `server_name` that is not a host name. | `einheit-f set log remote <host> protocol tls ca <pem file>`. |
 
+### Retention
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC075` | A limit of `logging.retention` is not a number, or out of its bounds (journal 32 to 8192 MiB, 1 to 3650 days, a change log of 1 to 256 MiB with 1 to 50 kept, a history of 0 to 4096 MiB, 10 to 100,000 snapshots). | A number in its bounds, or leave it out for the default. |
+
 ### Metrics
 
 | Code | Meaning | Usual fix |

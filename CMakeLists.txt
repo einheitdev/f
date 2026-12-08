@@ -211,6 +211,7 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
   src/sysconfig/metrics.cc
+  src/sysconfig/retention.cc
   src/sysconfig/backup.cc
   src/sysconfig/dnsmasq.cc
   src/sysconfig/edit.cc
@@ -732,6 +733,10 @@ install(FILES
   DESTINATION ${F_SHARE}
   COMPONENT f
 )
+# logrotate's rules for /var/log/f, copied to /etc/logrotate.d/f once
+# (deploy/debian/postinst, firstboot).
+install(FILES deploy/logrotate/f DESTINATION ${F_SHARE}
+  RENAME logrotate.conf COMPONENT f)
 install(PROGRAMS deploy/firstboot/firstboot.py
   DESTINATION ${F_SHARE} COMPONENT f)
 # Reference only. Deliberately NOT installed into /etc/systemd/network:

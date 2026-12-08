@@ -302,7 +302,36 @@ class Parser {
       Err("SC102", SpanOf(n), "logging must be a map");
       return;
     }
-    RequireMapKeys(n, {"remote"}, "logging");
+    RequireMapKeys(n, {"remote", "retention"}, "logging");
+    if (auto r = n["retention"]; r) {
+      auto& ret = cfg->retention;
+      ret.stated = true;
+      ret.span = SpanOf(r);
+      if (!r.IsMap()) {
+        Err("SC102", SpanOf(r), "logging.retention must be a map");
+      } else {
+        RequireMapKeys(r,
+                       {"journal_mb", "journal_days", "file_mb", "keep",
+                        "history_mb", "snapshots"},
+                       "logging.retention");
+        for (const auto& [key, out] :
+             {std::pair{"journal_mb", &ret.journal_mb},
+              std::pair{"journal_days", &ret.journal_days},
+              std::pair{"file_mb", &ret.file_mb}, std::pair{"keep", &ret.keep},
+              std::pair{"history_mb", &ret.history_mb},
+              std::pair{"snapshots", &ret.snapshots}}) {
+          if (auto v = r[key]; v) {
+            try {
+              *out = v.as<int>();
+            } catch (const YAML::Exception&) {
+              Err("SC075", SpanOf(v),
+                  std::format("logging.retention.{} must be a number",
+                              key));
+            }
+          }
+        }
+      }
+    }
     auto rem = n["remote"];
     if (!rem) return;
     if (!rem.IsSequence()) {

@@ -653,6 +653,13 @@ class Firstboot:
       return self.record("fd.yaml", Outcome.FAILED,
                          f"no template at {self.fd_yaml_template}")
     shutil.copy2(self.fd_yaml_template, self.fd_yaml)
+    # logrotate's rules for /var/log/f, as the package's postinst puts
+    # them: a box made from an image never ran it.
+    rotate = self._at("/etc/logrotate.d")
+    shipped = self._at("/usr/share/f/logrotate.conf")
+    if rotate.is_dir() and shipped.exists() and \
+        not (rotate / "f").exists():
+      shutil.copy2(shipped, rotate / "f")
     return self.record("fd.yaml", Outcome.DONE,
                        f"from {self.fd_yaml_template}")
 

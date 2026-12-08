@@ -129,6 +129,14 @@ groups:
         annotations:
           summary: "fd refused a policy on {{ $labels.instance }}"
           runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxreloadfailed"
+      - alert: FBoxLogsNearLimit
+        expr: f_log_disk_tight == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the logs of {{ $labels.instance }} are near their limits, or its disk is near full"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxlogsnearlimit"
       - alert: FBoxUpdateAvailable
         expr: f_update_available == 1
         for: 1d

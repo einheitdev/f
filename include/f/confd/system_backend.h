@@ -81,6 +81,8 @@ struct Activation {
   bool metrics_changed = false;
   /// True when f-events' settings file changed: the unit restarts.
   bool events_changed = false;
+  /// True when journald's drop-in changed: journald restarts.
+  bool journald_changed = false;
   /// True when the model names a time source or serves time.
   ///
   /// Same reason as `serves_dhcp_or_dns`: a chronyd that is inactive
@@ -126,6 +128,9 @@ struct SystemBackendOptions {
   std::string dnsmasq_conf = "/etc/f/generated/dnsmasq.conf";
   std::string chrony_conf = "/etc/chrony/f-generated.conf";
   std::string rsyslog_conf = "/etc/rsyslog.d/10-f-remote.conf";
+  /// journald's drop-in (logging.retention). Empty: not written (a
+  /// test, --no-activate).
+  std::string journald_conf;
   /// f-metrics' settings (f/sysconfig/metrics.h). Empty: beside
   /// `dnsmasq_conf`, in the generated directory.
   std::string metrics_conf;

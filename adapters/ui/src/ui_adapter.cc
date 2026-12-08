@@ -86,6 +86,7 @@
 #include "adapters/fw/lease_watch.h"
 #include "adapters/fw/logs_page.h"
 #include "f/confd/journal_units.h"
+#include "f/sysconfig/retention.h"
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/metrics_view.h"
 #include "adapters/fw/leases_page.h"
@@ -732,6 +733,18 @@ auto Clock(int64_t seconds) -> std::string {
   return std::format("{}:{:02}", seconds / 60, seconds % 60);
 }
 
+// What the history may take: logging.retention.history_mb of the
+// running system configuration when it says, else --history-mb.
+auto HistoryBudget(const FwUiConfig& cfg) -> uint64_t {
+  if (const auto live =
+          ::f::sysconfig::ParseSystemConfigFile(cfg.system_config)) {
+    if (live->retention.history_mb > 0) {
+      return static_cast<uint64_t>(live->retention.history_mb) << 20;
+    }
+  }
+  return cfg.history_bytes;
+}
+
 // A series kept on disk while the history's budget lasts, in memory
 // past it.
 auto MakeSeriesFactory(std::shared_ptr<HistoryStore> store, int sample_ms)
@@ -764,9 +777,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
  public:
   explicit FwUiAdapter(FwUiConfig cfg)
       : cfg_(std::move(cfg)),
-        history_(cfg_.history_bytes > 0 && !cfg_.state_dir.empty()
+        history_(HistoryBudget(cfg_) > 0 && !cfg_.state_dir.empty()
                      ? std::make_shared<HistoryStore>(
-                           cfg_.state_dir + "/history", cfg_.history_bytes)
+                           cfg_.state_dir + "/history", HistoryBudget(cfg_))
                      : nullptr),
         console_(ConsoleConfig{
             .hostname = Hostname(),
@@ -777,7 +790,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
                               .fwl = cfg_.fwl_path,
-                              .change_rules = cfg_.change_rules_path},
+                              .change_rules = cfg_.change_rules_path,
+                              .log_limits = [this] { return LogLimits(); }},
                  MakeChangeDeps()),
         prefs_(cfg_.state_dir + "/prefs"),
         confd_(cfg_.confd_socket),
@@ -1612,7 +1626,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (op.starts_with("log_remote")) {
                 return Done("/network/logging");
               }
-              if (op == "metrics") return Done("/settings/monitoring");
+              if (op == "metrics" || op == "retention") {
+                return Done("/settings/monitoring");
+              }
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
                               : "/network/interfaces?iface=" +
@@ -3842,6 +3858,47 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         cm.enabled != lm.enabled || cm.port != lm.port ||
         cm.bind != lm.bind || cm.tls != lm.tls || cm.auth != lm.auth;
     data["is_admin"] = who.role == "admin";
+    // What the logs and records take, from f-confd, and their limits.
+    json disk = nullptr;
+    if (const auto got = confd_.Ask(who, "observe", {}, "");
+        got.reached && got.ok) {
+      const auto j = json::parse(got.data, nullptr, false);
+      if (j.is_object() && j.contains("disk")) disk = j["disk"];
+    }
+    json rows = json::array();
+    if (disk.is_object()) {
+      for (const auto& c : disk.value("categories", json::array())) {
+        const auto bytes = c.value("bytes", uint64_t{0});
+        const auto limit = c.value("limit", uint64_t{0});
+        rows.push_back(
+            {{"name", c.value("name", "")},
+             {"path", c.value("path", "")},
+             {"bytes", FormatBytes(bytes)},
+             {"limit", limit > 0 ? FormatBytes(limit) : std::string()},
+             {"state", limit > 0 && bytes * 10 > limit * 9 ? "warn" : ""}});
+      }
+    }
+    data["disk"] = rows;
+    data["disk_known"] = disk.is_object();
+    data["disk_tight"] = disk.is_object() && disk.value("tight", false);
+    data["disk_free"] = disk.is_object()
+                            ? FormatBytes(disk.value("free_bytes",
+                                                     uint64_t{0}))
+                            : std::string();
+    const auto ret = cand ? cand->retention : ::f::sysconfig::LogRetention{};
+    const auto lim = ::f::sysconfig::ResolveRetention(ret);
+    auto field = [](int v) { return v == 0 ? std::string() : std::to_string(v); };
+    data["retention"] = {
+        {"journal_mb", field(ret.journal_mb)},
+        {"journal_days", field(ret.journal_days)},
+        {"file_mb", field(ret.file_mb)},
+        {"keep", field(ret.keep)},
+        {"history_mb", field(ret.history_mb)},
+        {"snapshots", field(ret.snapshots)}};
+    data["retention_default"] = {
+        {"journal_mb", 200}, {"journal_days", 90}, {"file_mb", 4},
+        {"keep", 5}, {"history_mb", 64}, {"snapshots", 100}};
+    (void)lim;
     SystemPageCommon(who, &data);
     return data;
   }
@@ -3946,6 +4003,17 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         })
         .onmessage([](crow::websocket::connection& /*conn*/,
                       const std::string& /*data*/, bool /*binary*/) {});
+  }
+
+  /// The change log's rotation, from logging.retention of the running
+  /// system configuration.
+  auto LogLimits() -> RotationLimits {
+    const auto live =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    const auto l = ::f::sysconfig::ResolveRetention(
+        live ? live->retention : ::f::sysconfig::LogRetention{});
+    return {.max_bytes = static_cast<uint64_t>(l.file_mb) << 20,
+            .keep = l.keep};
   }
 
   /// The journal of f's units through f-confd's `journal` verb: the

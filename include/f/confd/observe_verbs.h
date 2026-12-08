@@ -43,6 +43,9 @@ struct ObserveSources {
   std::function<nlohmann::json()> update;
   /// The clock, epoch seconds.
   std::function<std::int64_t()> now;
+  /// What the logs and records take on disk, and the limits
+  /// (f/sysconfig/retention.h). Called at most once a minute.
+  std::function<nlohmann::json()> disk;
 };
 
 /// The answer of `observe`, built from `src`. Pure but for `src`.

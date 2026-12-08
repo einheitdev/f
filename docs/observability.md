@@ -517,6 +517,9 @@ The names it shares with f-agent mean what the tables above say: `f_fd_up`, `f_f
 | `f_update_last_check_timestamp_seconds` | gauge | | when the box last asked its channel; 0 for never |
 | `f_update_last_check_ok` | gauge | | 1 when that check reached it |
 | `f_update_phase` | gauge | `phase` | always 1; what f-update is doing |
+| `f_log_disk_bytes` | gauge | `category` (`journal`, `history`, `changes`, `leases`, `updates`, `snapshots`, `syslog`, `f-logs`) | what the box's logs and records take ([Disk](#disk-retention-and-rotation)) |
+| `f_log_disk_limit_bytes` | gauge | `category` | the limit `logging.retention` holds it to; absent where it keeps a number of entries of its own |
+| `f_log_disk_tight` | gauge | | 1 when a category is past nine tenths of its limit or the disk has less free than the journal leaves |
 | `f_process_cpu_seconds_total` | counter | `process` (`f-confd`, `einheit-f-ui`, `dnsmasq`, `chronyd`, `rsyslogd`) | CPU time of each of the box's other processes |
 | `f_process_resident_memory_bytes` | gauge | `process` | their resident memory |
 | `f_process_start_time_seconds` | gauge | `process` | when each started; a change is a restart |
@@ -554,6 +557,29 @@ Drops, flows and leases are records, not log lines: `f-events` (`f-events.servic
 **Rates.** Two limits keep a flood (a scan's drops) from filling the journal and the link. f-events writes at most `rate` lines a second a stream (twice that at once) and says every ten seconds how many it left out. And each collector has an rsyslog queue of its own, in memory, that sends it at most `rate` lines a second (500 by default); a collector that stops answering blocks nothing, and past 9,000 queued lines those of notice and below are dropped.
 
 **Proof.** `tests/system/test_log_shipping.py` runs the drop-in `f-sysconf render rsyslog` makes in one container and a collector in another (Debian's rsyslog and rsyslog-gnutls) and finds each line where it belongs: UDP `system` without a stranger's line, TCP JSON `drops` and nothing else, a flood of 2,000 drops at 50 a second arriving at that pace, TLS RFC 5424 with the pinned CA and name, and nothing at all for a collector pinned to another CA. A Loki push is not built: Loki reads syslog through promtail's or Alloy's syslog receiver, which takes the `rfc5424` format over `tcp` or `tls` as it is.
+
+### Disk: retention and rotation
+
+*Since 0.17.* Every file f writes that grows is held, and Settings › Monitoring shows what each takes and its limit; `show status` says when one is past nine tenths of its limit or the disk has less free than the journal leaves.
+
+| what | written by | held by | default |
+|---|---|---|---|
+| the journal (`/var/log/journal`) | every unit | journald's caps, written by f-confd from `logging.retention` (`/etc/systemd/journald.conf.d/10-f.conf`: SystemMaxUse, SystemMaxFileSize a tenth of it, SystemKeepFree, MaxRetentionSec, Compress, which is zstd) | 200 MiB, 90 days, 512 MiB left free |
+| the console's history (`/var/lib/f/ui/history`) | the console | its budget of fixed-size files ([dashboard.md](dashboard.md#history-and-its-limits)) | 64 MiB |
+| the console's change log (`/var/lib/f/ui/changes.jsonl`) | the console | rotated by the console at a size into gzip generations, read across them | 4 MiB, 5 kept |
+| lease events (`/var/lib/f/ui/leases/events.jsonl`) | the console | its own: 30 days and 20,000 events, the file rewritten past a tenth more | |
+| f-update's state and history (`/var/lib/f/update`) | f-update | its own: 200 entries | |
+| configuration snapshots (`/var/lib/f/confd/snapshots`) | f-confd | removed after every apply and at f-confd's start when neither the commit history nor an open confirm window names them, beyond the newest | 100 kept |
+| rsyslog's local files (`/var/log/syslog`, ...) | rsyslog | not written while a collector is configured (the drop-in stops every line after forwarding); otherwise rsyslog's own logrotate rules | |
+| `/var/log/f` | fd's to write; on a box only what is run by hand writes there | logrotate, `/etc/logrotate.d/f`: 10 MiB, 5 kept, 90 days, gzip, copytruncate | |
+
+Drop events and flow records stay in fd's memory; the drops stream puts them in the journal, rate-limited. The image's disk is 6 GiB, so the defaults hold the logs to about 300 MiB.
+
+```
+einheit-f set log retention journal 400 days 30 files 8 keep 10 history 128 snapshots 50
+```
+
+The bounds: journal 32 to 8192 MiB, 1 to 3650 days, a change log of 1 to 256 MiB with 1 to 50 kept, a history of 0 (memory only) to 4096 MiB, 10 to 100,000 snapshots. A limit is part of `system.yaml` and goes through the candidate and the confirm window; journald is restarted with new caps, the console reads its change log's at every entry and its history's at its next start.
 
 ### Appliance alert runbooks
 
@@ -610,6 +636,10 @@ A change waits to be confirmed and reverts in under two minutes (`plane` says wh
 #### FBoxReloadFailed
 
 `fd` refused a policy in the last ten minutes: the box enforces the one it had. Look: Policy › Changes, `journalctl -u fd -n 50` for the compiler's or the verifier's words.
+
+#### FBoxLogsNearLimit
+
+A category of the box's logs has been past nine tenths of its limit for half an hour, or the disk has less free than the journal leaves (`f_log_disk_bytes`, Settings › Monitoring, `show status`). The oldest lines go first, so nothing stops; what is lost is history. Raise the limit (`set log retention`) or copy the logs off the box (Log shipping) and keep less on it.
 
 #### FBoxUpdateAvailable
 

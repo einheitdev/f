@@ -93,7 +93,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "timezone_clear", "ntp_set", "ntp_delete", "route_set",
       "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
       "log_remote_delete", "set_reservation", "no_reservation",
-      "metrics_set"};
+      "metrics_set", "log_retention_set"};
   static const std::set<std::string> kOpens = {
       "commit_confirmed", "apply_system_confirmed", "apply_system_auto",
       "update_apply"};

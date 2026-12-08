@@ -17,6 +17,7 @@
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
+#include "f/sysconfig/retention.h"
 #include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
@@ -1120,6 +1121,9 @@ class FLocalTransport final
       return HandleLogRemoteSet(req);
     }
     if (req.command == "metrics_set") return HandleMetricsSet(req);
+    if (req.command == "log_retention_set") {
+      return HandleLogRetentionSet(req);
+    }
     if (req.command == "show_metrics") return HandleShowMetrics(req);
     if (req.command == "metrics_password_set" ||
         req.command == "metrics_password_delete") {
@@ -2355,6 +2359,40 @@ class FLocalTransport final
   /// network (the factory LAN is 192.168.0.1/24, and so is many an
   /// upstream router): what is wrong and what to do, for `show status`
   /// and the local console. Nothing is changed for it.
+  /// The logs and records over nine tenths of their limits, or the disk
+  /// under what journald is told to leave: one line, from f-confd's
+  /// `observe` (f/sysconfig/retention.h). Nothing when f-confd cannot
+  /// say.
+  auto AddLogDiskNote(const proto::Request& from, json* body) -> void {
+    if (!confd_) return;
+    auto resp = ConfdRequest(from, "observe", {}, {},
+                             std::chrono::seconds(10));
+    if (!resp || resp->status != proto::ResponseStatus::Ok) return;
+    const auto j = json::parse(resp->data.begin(), resp->data.end(),
+                               nullptr, false);
+    if (!j.is_object() || !j.contains("disk") || !j["disk"].is_object()) {
+      return;
+    }
+    const auto& d = j["disk"];
+    if (!d.value("tight", false)) return;
+    std::string over;
+    for (const auto& c : d.value("categories", json::array())) {
+      const auto bytes = c.value("bytes", uint64_t{0});
+      const auto limit = c.value("limit", uint64_t{0});
+      if (limit > 0 && bytes * 10 > limit * 9) {
+        over += std::format("{}{} {} MiB of {}", over.empty() ? "" : ", ",
+                            c.value("name", ""), bytes >> 20, limit >> 20);
+      }
+    }
+    (*body)["log_disk"] =
+        over.empty()
+            ? std::format("{} MiB free where the logs are, under the {} "
+                          "MiB journald leaves",
+                          d.value("free_bytes", uint64_t{0}) >> 20,
+                          d.value("keep_free_bytes", uint64_t{0}) >> 20)
+            : over + " (`set log retention`)";
+  }
+
   auto AddLanClashNote(json* body) const -> void {
     const auto clash =
         fw::FindLanClash(ReadFile(cfg_.fw_source), fw::KernelNetworksOf);
@@ -2557,6 +2595,7 @@ class FLocalTransport final
     body["pending_changes"] = pending;
     AddFeaturesNote(&body);
     AddLanClashNote(&body);
+    AddLogDiskNote(req, &body);
     if (candidate_.active) {
       body["session"] = {
           {"policy_dirty", PolicyDirty()},
@@ -6771,6 +6810,63 @@ class FLocalTransport final
     }
     json j = {{"host", req.args[0]},
               {"removed", true},
+              {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `set log retention journal <MiB> days <n> files <MiB> keep <n>
+  /// history <MiB> snapshots <n>`, as many pairs as wanted; `default`
+  /// as a value goes back to the default.
+  auto HandleLogRetentionSet(const proto::Request& req)
+      -> proto::Response {
+    constexpr const char* kUsage =
+        "set log retention journal <MiB> days <n> files <MiB> keep <n> "
+        "history <MiB> snapshots <n>";
+    auto parsed = sc::ParseSystemConfigString(SystemDocument());
+    auto r = parsed ? parsed->retention : sc::LogRetention{};
+    const std::pair<const char*, int*> keys[] = {
+        {"journal", &r.journal_mb}, {"days", &r.journal_days},
+        {"files", &r.file_mb},      {"keep", &r.keep},
+        {"history", &r.history_mb}, {"snapshots", &r.snapshots}};
+    if (req.args.empty() || req.args.size() % 2 != 0) {
+      return MakeErr(req.id, "missing_args",
+                     std::string("Usage: ") + kUsage);
+    }
+    for (std::size_t i = 0; i + 1 < req.args.size(); i += 2) {
+      const auto& k = req.args[i];
+      const auto& v = req.args[i + 1];
+      int* out = nullptr;
+      for (const auto& [name, field] : keys) {
+        if (k == name) out = field;
+      }
+      if (out == nullptr) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("unknown limit '{}'", k), kUsage);
+      }
+      if (v == "default") {
+        *out = 0;
+      } else if (v.empty() || v.size() > 6 ||
+                 v.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("'{}' is not a number", v), kUsage);
+      } else {
+        *out = std::stoi(v);
+      }
+    }
+    r.stated = true;
+    auto edited = sc::SetLogRetention(SystemDocument(), r);
+    if (!edited) return MakeErr(req.id, "invalid_edit", edited.error());
+    const auto l = sc::ResolveRetention(r);
+    json j = {{"retention",
+               {{"journal_mb", l.journal_mb},
+                {"journal_days", l.journal_days},
+                {"file_mb", l.file_mb},
+                {"keep", l.keep},
+                {"history_mb", l.history_mb},
+                {"snapshots", l.snapshots}}},
               {"config", SystemConfigPath()}};
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
     j["applied"] = true;

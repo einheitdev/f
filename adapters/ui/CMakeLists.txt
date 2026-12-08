@@ -8,6 +8,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/history.cc
   src/history_store.cc
   src/logs_page.cc
+  src/rotating_log.cc
   src/fwl_highlight.cc
   src/console.cc
   src/policy_change.cc
@@ -27,7 +28,9 @@ target_include_directories(einheit_ui_adapter_fw_views PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+find_package(ZLIB REQUIRED)
 target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
+  ZLIB::ZLIB
   einheit_adapter_fw_policy
   einheit_adapter_fw_features
   libf-counters

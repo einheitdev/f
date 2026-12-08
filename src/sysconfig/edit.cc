@@ -9,6 +9,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1103,6 +1104,59 @@ auto FindLogItem(const Lines& lines, const std::string& host)
 
 }  // namespace
 
+auto SetLogRetention(std::string_view document, const LogRetention& r)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  Lines entry = {"  retention:"};
+  const std::pair<const char*, int> values[] = {
+      {"journal_mb", r.journal_mb}, {"journal_days", r.journal_days},
+      {"file_mb", r.file_mb},       {"keep", r.keep},
+      {"history_mb", r.history_mb}, {"snapshots", r.snapshots}};
+  for (const auto& [key, v] : values) {
+    if (v != 0) entry.push_back(std::format("    {}: {}", key, v));
+  }
+  const bool empty = entry.size() == 1;
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) {
+    if (!empty) {
+      if (!lines.empty() && lines.back().empty()) lines.pop_back();
+      lines.push_back("logging:");
+      for (auto& l : entry) lines.push_back(std::move(l));
+      lines.push_back("");
+    }
+  } else {
+    auto [tb, te] = BlockRange(lines, top);
+    if (const auto ret = FindChildKey(lines, tb, te, "retention");
+        ret != std::string::npos) {
+      auto [rb, re] = BlockRange(lines, ret);
+      (void)rb;
+      lines.erase(lines.begin() + static_cast<long>(ret),
+                  lines.begin() + static_cast<long>(re));
+      std::tie(tb, te) = BlockRange(lines, top);
+    }
+    if (!empty) {
+      lines.insert(lines.begin() + static_cast<long>(te), entry.begin(),
+                   entry.end());
+    } else if (FindChildKey(lines, tb, te, "remote") == std::string::npos) {
+      lines.erase(lines.begin() + static_cast<long>(top),
+                  lines.begin() + static_cast<long>(te));
+    }
+  }
+  auto text = Join(lines);
+  auto parsed = Reparse(text);
+  if (!parsed) return std::unexpected(parsed.error());
+  auto vr = Validate(*parsed);
+  if (vr.HasErrors()) {
+    std::string why;
+    for (const auto& e : vr.Errors()) {
+      if (!why.empty()) why += "; ";
+      why += e.Format();
+    }
+    return std::unexpected(why + " -- nothing was changed");
+  }
+  return text;
+}
+
 auto SetMetrics(std::string_view document, const MetricsConfig& m)
     -> std::expected<std::string, std::string> {
   auto lines = SplitLines(document);
@@ -1245,8 +1299,18 @@ auto ClearLogRemote(std::string_view document,
       if (lines[i][ind] == '-') any = true;
     }
     if (!any) {
-      lines.erase(lines.begin() + static_cast<long>(top),
-                  lines.begin() + static_cast<long>(te));
+      // `logging.retention` is not a collector: only `remote:` goes.
+      const auto ret = FindChildKey(lines, tb, te, "retention");
+      if (ret == std::string::npos) {
+        lines.erase(lines.begin() + static_cast<long>(top),
+                    lines.begin() + static_cast<long>(te));
+      } else if (const auto rem = FindChildKey(lines, tb, te, "remote");
+                 rem != std::string::npos) {
+        auto [rb, re] = BlockRange(lines, rem);
+        (void)rb;
+        lines.erase(lines.begin() + static_cast<long>(rem),
+                    lines.begin() + static_cast<long>(re));
+      }
     }
   }
   return Join(lines);

@@ -81,7 +81,8 @@ python3-yaml, clang, llvm, libbpf-dev, systemd")
 # (logging.remote); without them the drop-in is written and nothing reads
 # it, which `apply system` says.
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
-  "dnsmasq, chrony, nano | editor, ieee-data, rsyslog, rsyslog-gnutls")
+  "dnsmasq, chrony, nano | editor, ieee-data, rsyslog, rsyslog-gnutls, \
+logrotate")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst

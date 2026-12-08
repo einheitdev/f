@@ -625,6 +625,10 @@ auto RenderShowStatus(const Response& resp,
     row("network", "LAN AND UPLINK ARE ONE NETWORK: " + clash,
         Semantic::Bad);
   }
+  // The logs near their limits, or the disk near full.
+  if (const auto disk = j.value("log_disk", std::string()); !disk.empty()) {
+    row("logs", "NEAR THEIR LIMIT: " + disk, Semantic::Warn);
+  }
   RenderFormatted(t, renderer);
 }
 
@@ -5084,6 +5088,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeSetLogRemote(),
         MakeNoLogRemote(),
         MakeSetMetrics(),
+        MakeSetLogRetention(),
         MakeShowMetrics(),
         MakeSetMetricsPassword(),
         MakeNoMetricsPassword(),
@@ -5288,6 +5293,17 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "log_remote_set" ||
                wc == "log_remote_delete") {
       RenderLogRemote(response, renderer);
+    } else if (wc == "log_retention_set") {
+      const auto j = ParseData(response);
+      if (j.is_object() && j.contains("retention")) {
+        const auto& r = j["retention"];
+        renderer.Out() << std::format(
+            "journal {} MiB for {} days; change log {} MiB, {} kept; "
+            "history {} MiB; {} snapshots\n",
+            r.value("journal_mb", 0), r.value("journal_days", 0),
+            r.value("file_mb", 0), r.value("keep", 0),
+            r.value("history_mb", 0), r.value("snapshots", 0));
+      }
     } else if (wc == "show_metrics" || wc == "metrics_set" ||
                wc == "metrics_password_set" ||
                wc == "metrics_password_delete") {
@@ -6833,6 +6849,27 @@ class FwAdapter final : public cli::ProductAdapter {
     c.role = RoleGate::AdminOnly;
     c.args = {{.name = "setting",
                .help = "enabled|port|bind|tls|auth <value>, repeated",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetLogRetention() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log retention";
+    c.wire_command = "log_retention_set";
+    c.help = "How much disk the logs and records may take: the journal "
+             "(`journal` MiB, 200; `days`, 90), the console's change log "
+             "(`files` MiB before it is rotated, 4, and `keep` gzip "
+             "generations, 5), the console's history (`history` MiB, "
+             "64) and the configuration snapshots kept beyond what the "
+             "history names (`snapshots`, 100). `default` puts one "
+             "back. `show status` warns when the logs pass nine tenths "
+             "of a limit.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "limit",
+               .help = "journal|days|files|keep|history|snapshots <n>, "
+                       "repeated",
                .required = true}};
     c.variadic = true;
     return c;

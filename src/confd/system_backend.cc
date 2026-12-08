@@ -17,6 +17,7 @@
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
 #include "f/sysconfig/metrics.h"
+#include "f/sysconfig/retention.h"
 #include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
@@ -114,7 +115,17 @@ auto DefaultActivator(std::string systemctl) -> Activator {
   return [systemctl = std::move(systemctl)](const Activation& act)
              -> std::expected<std::string, std::string> {
     std::string report;
+    if (act.journald_changed) {
+      // The caps count from journald's next start; its socket keeps
+      // every line meanwhile.
+      auto [rc, out] =
+          RunCommand({"systemctl", "restart", "systemd-journald.service"});
+      report += rc == 0 ? "journald restarted with the new caps"
+                        : std::format("journald was not restarted ({}): {}",
+                                      rc, out);
+    }
     if (!act.networkd_changed.empty()) {
+      if (!report.empty()) report += "; ";
       auto [rc, out] = RunCommand({"networkctl", "reload"});
       if (rc != 0) {
         return std::unexpected(std::format(
@@ -580,6 +591,18 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
     activation.events_changed = *ev;
   }
 
+  // journald's caps, from logging.retention.
+  if (!opts_.journald_conf.empty()) {
+    auto jd = sc::InstallArtifact(
+        opts_.journald_conf,
+        sc::PlanJournald(sc::ResolveRetention(parsed->retention)));
+    if (!jd) {
+      return std::unexpected(
+          Fail(cc::ApplyError::HardwareRejected, jd.error()));
+    }
+    activation.journald_changed = *jd;
+  }
+
   // The configuration itself becomes the running one only once
   // everything derived from it is on disk.
   auto installed = sc::InstallArtifact(opts_.config_path, text);
@@ -633,6 +656,21 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   {
     std::lock_guard<std::mutex> lock(mu_);
     last_report_ = report;
+  }
+  // Snapshots nothing needs any more: neither the commit history nor a
+  // confirm window names them, and they are not among the newest.
+  {
+    const auto state =
+        std::filesystem::path(opts_.snapshot_dir).parent_path().string();
+    const auto pruned = sc::PruneSnapshots(
+        opts_.snapshot_dir,
+        sc::ResolveRetention(parsed->retention).snapshots,
+        sc::DigestsNamedIn(state, opts_.snapshot_dir));
+    if (!pruned.removed.empty()) {
+      std::lock_guard<std::mutex> lock(mu_);
+      last_report_ += std::format("; {} old snapshot(s) removed",
+                                  pruned.removed.size());
+    }
   }
   return ++generation_;
 }
