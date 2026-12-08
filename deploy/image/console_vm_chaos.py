@@ -90,7 +90,11 @@ s["dns"] = [{"zone": "tlan", "upstream": ["198.51.100.53"]}]
 s["ntp"] = [{"zone": "tlan", "upstream": ["pool.ntp.org"],
              "serve": True}]
 d["logging"] = {"remote": [{"host": "198.51.100.1", "port": 5140}]}
-yaml.safe_dump(d, open("/etc/f/system.yaml", "w"), sort_keys=False)
+class Dumper(yaml.SafeDumper):
+  def increase_indent(self, flow=False, indentless=False):
+    return super().increase_indent(flow, False)
+yaml.dump(d, open("/etc/f/system.yaml", "w"), Dumper=Dumper,
+          sort_keys=False, default_flow_style=False)
 """
 
 ZONES = """zone tlan = [tl0] { stats = on }
@@ -263,7 +267,8 @@ class Box:
     try:
       if not web.login(ADMIN, self.password):
         return None
-      return web.get("/overview/part?part=services")
+      reply = web.get("/overview/part?part=services")
+      return reply[1] if isinstance(reply, tuple) else reply
     except OSError:
       return None
 
@@ -271,6 +276,11 @@ class Box:
 def set_up(box, deb):
   """Install, provision, and build the chaos around the box."""
   console_vm.boot(box.state, box.ssh_port, box.console_port)
+  # rsyslog before f: f-confd may write /etc/rsyslog.d only if it existed
+  # when f-confd started (deploy/systemd/f-confd.service).
+  box.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q "
+         ">/dev/null 2>&1; apt-get install -y -q rsyslog ethtool "
+         ">/dev/null 2>&1; systemctl enable --now rsyslog")
   console_vm.install(box.state, box.ssh_port, deb)
   wan, lan = console_vm.port_names(box.sh("ip -br link").stdout)
   done = box.sh("/usr/share/f/firstboot.py --non-interactive --provision -",
@@ -279,8 +289,6 @@ def set_up(box, deb):
     sys.exit(f"firstboot: {done.stdout[-600:]}{done.stderr[-600:]}")
   box.sh(f"einheit-f set ui user {ADMIN} role admin",
          stdin=box.password + "\n" + box.password + "\n")
-  box.sh("export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q "
-         "rsyslog ethtool >/dev/null 2>&1; systemctl enable --now rsyslog")
   box.sh(TOPOLOGY, check=True)
   for name, text in (("probe.py", PROBE), ("collector.py", COLLECTOR),
                      ("squat.py", SQUAT), ("hog.py", HOG),

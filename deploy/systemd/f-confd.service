@@ -49,7 +49,10 @@ ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f
 # they were not listed, so on every packaged box `set ntp` and `set log
 # remote` were refused with "cannot write": nothing had run f-confd
 # under its own unit with either configured (the KVM chaos walk,
-# deploy/image/console_vm_chaos.py, did).
+# deploy/image/console_vm_chaos.py, did). A directory that appears
+# later (rsyslog installed after f) is writable from the next start of
+# f-confd: the package's postinst restarts it, apt installing rsyslog
+# does not.
 ReadWritePaths=-/etc/chrony -/etc/rsyslog.d -/etc/sysctl.d
 StateDirectory=f
 RuntimeDirectory=f
