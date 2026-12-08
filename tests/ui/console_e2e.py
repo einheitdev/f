@@ -5900,6 +5900,161 @@ def reject_checks(b, c, url, shots):
     _set_pref(b, url, "theme", "dark")
     _post(b, "/policy/discard", {})
 
+# ---- FWL pasted into the Rules builder -----------------------------------
+
+PASTE_VALID = ("# e2e: X11 from the office only\n"
+               "drop if pkt.proto == tcp and pkt.dst_port in 6000..6010\n"
+               "       and not pkt.src_ip in 10.9.0.0/24\n"
+               "log(sample=50) if pkt.proto == udp and pkt.dst_port == 69")
+PASTE_FIRST = ("drop if pkt.proto == tcp and pkt.dst_port in 6000..6010 "
+               "and not pkt.src_ip in 10.9.0.0/24")
+
+def _rows_text(b):
+  return b.js("Array.from(document.querySelectorAll('#rules-table "
+              "tr[data-row]')).map(r => r.dataset.text)")
+
+def _open_raw(b, opener_js):
+  """Open the rule sheet with `opener_js` and wait for its FWL editor."""
+  b.js(opener_js)
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.js("var m = document.querySelector('#rule-mode [data-mode=fwl]');"
+       "if (m.getAttribute('aria-pressed') !== 'true') m.click()")
+  b.wait("!!document.querySelector('#rule-raw .cm-content') && "
+         "!document.querySelector('#rule-raw-pane').hidden",
+         "the FWL editor in the sheet")
+
+def _raw_submit(b):
+  b.js("document.querySelector('#rule-form button[type=submit]"
+       ":not([hidden])').click()")
+
+def paste_checks(b, c, url, shots):
+  """FWL typed or pasted in the Rules builder: checked by the compiler
+  first, put exactly where asked, read back as a row, edited in place.
+  Leaves no candidate."""
+  _post(b, "/policy/discard", {})
+  try:
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    before = _rows_text(b)
+    # ---- a valid statement over several lines, above rule 2
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("document.querySelector('#rule-form').elements.raw_position"
+         ".value = '2'")
+    b.js(f"window.rulesRaw.set({PASTE_VALID!r})")
+    b.pump(0.3)
+    c.that(b.js("!!document.querySelector('#rule-raw .e-tok-drop')"),
+           "the pasted FWL is highlighted as the editor highlights it")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      box = b.js("(function () { var s = document.querySelector("
+                 "'#rule-sheet').getBoundingClientRect(), e = document"
+                 ".querySelector('#rule-raw .cm-editor')"
+                 ".getBoundingClientRect(); return {right: s.right, "
+                 "left: s.left, ed: e.height, edw: e.width, "
+                 "vw: innerWidth}; })()")
+      c.that(box["left"] >= 0 and box["right"] <= box["vw"] + 1 and
+             box["ed"] >= 120 and box["edw"] >= 200,
+             f"at {w}px the FWL sheet is in the window and its editor is "
+             f"a few lines high ({box})")
+      b.shot(shots / f"paste-mode-{w}.png")
+    b.size(*DESKTOP)
+    b.js("document.querySelector('#raw-check').click()")
+    b.wait("document.querySelector('#rule-form').dataset.rawState === 'ok'",
+           "the check of the pasted FWL")
+    c.that(_rows_text(b) == before, "a check alone changes nothing")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 2}", "the two pasted statements as rows")
+    rows = _rows_text(b)
+    c.that(rows[0] == before[0] and rows[1] == PASTE_FIRST and
+           rows[2].startswith("log(sample=50)") and rows[3] == before[1],
+           f"the position was respected: above rule 2 ({rows[:4]})")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.editable") == "false" and
+           b.js("!!document.querySelector('#rules-table tr[data-row=\"2\"] "
+                "code[data-fwl]')"),
+           "a pasted statement the form does not hold is a read-only, "
+           "highlighted row")
+    c.that(b.js("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+                ".dataset.comment") == "e2e: X11 from the office only",
+           "its comment came with it")
+    # ---- an invalid one: the error on the line it is on, nothing saved
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("window.rulesRaw.set('allow if pkt.proto == udp\\n"
+         "allow if pkt.proto == tcp and pkt.dst_prot == 7')")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rule-form').dataset.rawState === "
+           "'bad'", "the compiler's refusal")
+    where = b.js("Array.from(document.querySelectorAll('#rule-raw-diags "
+                 "span')).map(s => [s.dataset.where, s.textContent])")
+    c.that(any(w == "paste" and t.startswith("line 2:") for w, t in where),
+           f"the problem is placed on line 2 of what was pasted ({where})")
+    c.that(b.js("!!document.querySelector('#rule-raw .cm-lintRange-error, "
+                "#rule-raw .cm-lint-marker-error')"),
+           "and marked in the FWL editor")
+    for w, h in (DESKTOP, PHONE):
+      b.size(w, h)
+      b.pump(0.4)
+      b.shot(shots / f"paste-error-{w}.png")
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "a refused paste is not in the candidate")
+    # ---- edit a pasted row in place
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"2\"] "
+                 "[data-edit]').click()")
+    text = b.js("window.rulesRaw.text()")
+    c.that(text.startswith("# e2e: X11 from the office only\ndrop if") and
+           "       and not pkt.src_ip" in text,
+           f"the row opens with its FWL as written ({text!r})")
+    b.js("window.rulesRaw.set(window.rulesRaw.text()"
+         ".replace('6000..6010', '6000..6020'))")
+    _raw_submit(b)
+    b.wait("document.querySelector('#rules-table tr[data-row=\"2\"]')"
+           ".dataset.text.includes('6000..6020')", "the edited row")
+    c.that(len(_rows_text(b)) == len(before) + 2,
+           "editing in place changes that statement and adds none")
+    # ---- "insert FWL here" above rule 4
+    _open_raw(b, "document.querySelector('#rules-table tr[data-row=\"4\"] "
+                 "[data-insert]').click()")
+    c.that(b.js("document.querySelector('#rule-form').elements.raw_position"
+                ".value") == "4", "insert here asks for that place")
+    b.js("window.rulesRaw.set('count e2e_here')")
+    _raw_submit(b)
+    b.wait("document.querySelectorAll('#rules-table tr[data-row]').length "
+           f"=== {len(before) + 3}", "the inserted statement")
+    c.that(_rows_text(b)[3] == "count e2e_here",
+           f"it is rule 4 ({_rows_text(b)[2:5]})")
+    # The candidate compiles and the review shows the pasted text.
+    b.goto(url + "/policy/review")
+    c.that(b.js("document.querySelector('#review-diff').textContent"
+                ".includes('6000..6020')"),
+           "the review's diff holds the pasted text")
+    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "and the candidate may be applied")
+    c.no_errors(b, "paste")
+  finally:
+    b.size(*DESKTOP)
+    _post(b, "/policy/discard", {})
+
+def paste_viewer_checks(c, args, url, password):
+  """A viewer has no FWL mode and no "insert here", and the server
+  refuses a paste from one."""
+  v = Browser(args.chromium)
+  try:
+    v.size(*DESKTOP)
+    _login_as(v, url, args.viewer_user, password)
+    v.goto(url + "/policy/rules?zone=lan")
+    for sel in ("#rule-mode", "#rule-raw", "[data-insert]"):
+      c.that(not v.js(f"!!document.querySelector({sel!r})"),
+             f"a viewer has no {sel}")
+    got = _post(v, "/policy/rules/edit",
+                {"op": "paste", "zone": "lan", "text": "count v"})
+    c.that(got[0] == 403, f"and a paste of theirs is refused ({got})")
+  finally:
+    v.close()
+
 def _iface_form(b, url, iface):
   """Open a port's panel on Network, Interfaces."""
   b.goto(url + f"/network/interfaces?iface={iface}")
@@ -7413,6 +7568,24 @@ def run_catchup(c, args, url, password, only):
         catchup_lesser_checks(c, args, url, user, pathlib.Path(
             secret).read_text().strip())
 
+def run_policy_files(c, args, url, password, only):
+  """`--only paste`: FWL pasted in the builder, as the policy
+  account."""
+  user, secret = _policy_account(args, password)
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, user, secret)
+    if "paste" in only:
+      print("paste: FWL typed and pasted into the builder")
+      paste_checks(b, c, url, args.shots)
+  finally:
+    b.close()
+  if "paste" in only and args.viewer_user:
+    print("paste: a viewer")
+    paste_viewer_checks(c, args, url, pathlib.Path(
+        args.viewer_password_file).read_text().strip())
+
 # What `--only polish` opens on a page before it measures: a path, and
 # the control that opens a sheet or a dialog there ("" for the page as
 # it is).
@@ -7842,6 +8015,8 @@ def main():
       run_widgets(c, args, url, password)
     if "updates" in only:
       run_updates(c, args, url, password)
+    if only & {"paste"}:
+      run_policy_files(c, args, url, password, only)
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)

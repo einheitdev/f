@@ -42,7 +42,7 @@
             <thead role="rowgroup"><tr role="row"><th role="columnheader" class="c-rule-grip"><span class="c-visually-hidden">Move</span></th><th role="columnheader" class="c-rule-n">#</th><th role="columnheader" class="c-rule-act">Action</th><th role="columnheader" class="c-rule-proto">Proto</th><th role="columnheader" class="c-rule-src">Source</th><th role="columnheader" class="c-rule-dst">Destination</th><th role="columnheader" class="c-rule-port">Dest port</th><th role="columnheader" class="c-rule-limit">Limit</th><th role="columnheader" class="c-rule-hits" title="Only what the policy counts with a count statement: fd reports no hits per rule">Hits</th><th role="columnheader" class="c-rule-line">Line</th><th role="columnheader" class="c-rule-tools"><span class="c-visually-hidden">Open</span></th></tr></thead>
             <tbody role="rowgroup">
 {% for r in z.rows %}
-              <tr role="row" class="c-rule" tabindex="-1" data-act="{{ r.act }}" data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
+              <tr role="row" class="c-rule" tabindex="-1" data-act="{{ r.act }}" data-row="{{ r.index }}" data-line="{{ r.line }}" data-editable="{{ r.editable }}" data-default="{{ r.is_default }}" data-up="{{ r.can_up }}" data-down="{{ r.can_down }}" data-text="{{ r.text }}" data-source="{{ r.source }}" data-comment="{{ r.comment }}" data-rule="{{ r.rule_json }}"{% if z.moved == r.index %} data-moved="true"{% endif %}>
                 <td role="cell" class="c-rule-grip">{% if may_change %}{% if r.is_default %}<span class="c-grip" aria-disabled="true" title="The zone's default stays last: nothing after it would ever be reached, so it does not move and nothing moves below it"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></span>{% else %}<button type="button" class="c-grip" data-grip data-own-click aria-pressed="false" aria-label="Move rule {{ r.index }}: {{ r.text }}" data-tip="Drag to reorder. Or focus, Space to pick up, arrows to move, Space to drop, Esc to cancel"><svg viewBox="0 0 10 14" aria-hidden="true"><circle cx="2" cy="2" r="1.4"/><circle cx="8" cy="2" r="1.4"/><circle cx="2" cy="7" r="1.4"/><circle cx="8" cy="7" r="1.4"/><circle cx="2" cy="12" r="1.4"/><circle cx="8" cy="12" r="1.4"/></svg></button>{% endif %}{% endif %}</td>
                 <td role="cell" class="c-rule-n">{{ r.index }}</td>
                 <td role="cell" class="c-rule-act"><span class="c-act">{{ r.action }}</span></td>
@@ -55,7 +55,7 @@
                 <td role="cell" class="c-rule-hits">{{ r.hits }}</td>
                 <td role="cell" class="c-rule-line">{{ r.line }}</td>
                 <td role="cell" class="c-rule-note">{% if r.counter != "" %}<span class="c-rule-counter">{{ r.counter }}</span>{% if r.comment != "" %} &#183; {% endif %}{% endif %}{{ r.comment }}</td>
-                <td role="cell" class="c-rule-tools">{% if may_change %}{% if not r.is_default %}<button type="button" class="c-ibtn" data-tip data-own-click data-move="up" aria-label="Move rule {{ r.index }} up" data-keys="Alt+Up"{% if not r.can_up %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg></button><button type="button" class="c-ibtn" data-tip data-own-click data-move="down" aria-label="Move rule {{ r.index }} down" data-keys="Alt+Down"{% if not r.can_down %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg></button>{% endif %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Edit, move or remove rule {{ r.index }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Read rule {{ r.index }} as FWL"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></button>{% endif %}</td>
+                <td role="cell" class="c-rule-tools">{% if may_change %}{% if not r.is_default %}<button type="button" class="c-ibtn" data-tip data-own-click data-move="up" aria-label="Move rule {{ r.index }} up" data-keys="Alt+Up"{% if not r.can_up %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg></button><button type="button" class="c-ibtn" data-tip data-own-click data-move="down" aria-label="Move rule {{ r.index }} down" data-keys="Alt+Down"{% if not r.can_down %} disabled{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg></button>{% endif %}<button type="button" class="c-ibtn" data-tip data-own-click data-insert aria-label="Insert FWL above rule {{ r.index }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></button><button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Edit, move or remove rule {{ r.index }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg></button>{% else %}<button type="button" class="c-ibtn" data-tip data-own-click data-edit aria-label="Read rule {{ r.index }} as FWL"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg></button>{% endif %}</td>
               </tr>
 {% endfor %}
             </tbody>
@@ -100,6 +100,18 @@
         <div class="c-form">
           <input type="hidden" name="zone" value="{{ z.zone }}">
           <input type="hidden" name="index" value="">
+          <div class="c-seg" id="rule-mode" role="group" aria-label="How the rule is written" style="align-self: flex-start">
+            <button type="button" data-mode="form" aria-pressed="true"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg> Form</button>
+            <button type="button" data-mode="fwl" aria-pressed="false"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg> FWL</button>
+          </div>
+          <div class="c-col" id="rule-raw-pane" hidden>
+            <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>FWL for zone {{ z.zone }}<button type="button" class="c-info" popovertarget="raw-about" aria-label="About writing FWL here" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="raw-about" popover>Type or paste one or more statements of zone {{ z.zone }}'s block: anything FWL takes there, comments and continuation lines included. It goes in where Position says, as written. The compiler checks it with the rest of your candidate first; a problem is marked on the line it is on, and nothing is saved until it compiles. Ctrl+Enter checks. The same from the CLI: <span class="c-inline-code">einheit-f insert rule {{ z.zone }} at 3 &lt;fwl&gt;</span>.</span></div>
+            <label class="c-fld" id="raw-position-field"><span>Position</span>
+              <select name="raw_position"><option value="0">default</option>{% for r in z.rows %}<option value="{{ r.index }}">above {{ r.index }}</option>{% endfor %}<option value="{{ length(z.rows) + 1 }}">at the end</option></select></label>
+            <div class="c-editor" id="rule-raw" data-zone="{{ z.zone }}" style="flex: none; height: 11rem; border: 1px solid var(--c-border); border-radius: var(--c-rs)"></div>
+            <ul class="c-list" id="rule-raw-diags" aria-live="polite"></ul>
+            <p class="c-hint" id="rule-raw-open" hidden><a id="rule-raw-link" href="/policy/editor">Open in Editor</a></p>
+          </div>
           <div class="c-fields" id="rule-fields">
             <label class="c-fld"><span>Action</span>
               <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option></select></label>
@@ -128,12 +140,7 @@
             <label class="c-fld c-fld-wide"><span>Comment</span>
               <input name="comment" data-w="comment" placeholder="why this rule exists"></label>
           </div>
-          <div class="c-col" id="rule-foreign" hidden>
-            <p class="c-hint">FWL the form does not hold: move or remove it here, change it in the editor.</p>
-            <pre class="c-pre"><code id="rule-foreign-code" data-fwl></code></pre>
-            <p><a class="c-btn" id="rule-foreign-link" href="/policy/editor"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>Open in Editor</a></p>
-          </div>
-          <div class="c-col c-col-tight">
+          <div class="c-col c-col-tight" id="rule-preview-col">
             <div class="c-form-label"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>FWL</div>
             <pre class="c-pre" id="rule-preview" aria-live="polite"></pre>
             <p class="c-hint" id="rule-preview-note" data-state="bad" hidden></p>
@@ -144,6 +151,9 @@
       <div class="c-sheet-foot">
         <button type="submit" class="c-btn c-btn-solid" data-when="add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add rule</button>
         <button type="submit" class="c-btn c-btn-solid" data-when="edit" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Save rule</button>
+        <button type="submit" class="c-btn c-btn-solid" data-when="raw-add" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add FWL</button>
+        <button type="submit" class="c-btn c-btn-solid" data-when="raw-edit" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save FWL</button>
+        <button type="button" class="c-btn" id="raw-check" data-when="raw" hidden data-tip="Ctrl+Enter"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Check</button>
         <button type="button" class="c-btn" data-op="up" data-when="row" hidden data-tip="Alt+Up"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-up"/></svg>Move up</button>
         <button type="button" class="c-btn" data-op="down" data-when="row" hidden data-tip="Alt+Down"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg>Move down</button>
         <button type="button" class="c-btn c-btn-danger" data-op="remove" data-when="row" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove</button>

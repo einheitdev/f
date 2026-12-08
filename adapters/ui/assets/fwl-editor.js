@@ -23,8 +23,9 @@
   'use strict';
   var doc = document;
   var host = doc.getElementById('fwl-editor');
-  if (!host || !window.CM || !window.Fwl) return;
+  if (!host || !window.CM || !window.Fwl || !window.FwlCode) return;
   var CM = window.CM;
+  var Code = window.FwlCode;
   function $(sel) { return doc.querySelector(sel); }
 
   var mayChange = host.dataset.mayChange === 'true';
@@ -71,42 +72,11 @@
     return out;
   }
 
-  // ---- highlighting -------------------------------------------------------
+  // ---- highlighting (fwl-code.js), not in a test file ---------------------
 
-  var marks = {};
-  function mark(cls) {
-    if (!marks[cls]) marks[cls] = CM.Decoration.mark({ class: cls });
-    return marks[cls];
-  }
-
-  function decorate(v) {
-    if (files[current].test) return CM.Decoration.none;
-    var ranges = [];
-    v.visibleRanges.forEach(function (r) {
-      var pos = r.from;
-      while (pos <= r.to) {
-        var line = v.state.doc.lineAt(pos);
-        var at = line.from;
-        window.Fwl.tokens(line.text).forEach(function (t) {
-          if (t[0] && t[1].length) {
-            ranges.push(mark(t[0]).range(at, at + t[1].length));
-          }
-          at += t[1].length;
-        });
-        pos = line.to + 1;
-      }
-    });
-    return CM.Decoration.set(ranges, true);
-  }
-
-  var highlighter = CM.ViewPlugin.fromClass(function (v) {
-    this.decorations = decorate(v);
-    this.update = function (u) {
-      if (u.docChanged || u.viewportChanged) {
-        this.decorations = decorate(u.view);
-      }
-    };
-  }, { decorations: function (p) { return p.decorations; } });
+  var highlighter = Code.highlighter(function () {
+    return files[current].test;
+  });
 
   // ---- completion ---------------------------------------------------------
 
@@ -172,35 +142,6 @@
   var checkTimer = null;
   var checkSeq = 0;
 
-  function toCm(d, state) {
-    var n = Math.min(Math.max(d.line || 1, 1), state.doc.lines);
-    var line = state.doc.line(n);
-    var from = Math.min(line.from + Math.max((d.col || 1) - 1, 0), line.to);
-    var to = line.to;
-    if (d.found && line.text.indexOf(d.found, from - line.from) ===
-        from - line.from) {
-      to = from + d.found.length;
-    } else {
-      var rest = line.text.slice(from - line.from);
-      var m = rest.match(/^[\w.]+/);
-      if (m) to = from + m[0].length;
-    }
-    if (to <= from) to = Math.min(from + 1, line.to);
-    var out = { from: from, to: to, severity: d.severity || 'error',
-                message: d.message, source: 'fwl check' };
-    if (d.found && d.suggestions && d.suggestions.length) {
-      out.actions = d.suggestions.map(function (s) {
-        return {
-          name: 'Use ' + s,
-          apply: function (v, f, t) {
-            v.dispatch({ changes: { from: f, to: t, insert: s } });
-          },
-        };
-      });
-    }
-    return out;
-  }
-
   function showDiagnostics(list, compiles) {
     var ul = $('#diagnostics');
     var state = $('#check-state');
@@ -232,9 +173,7 @@
       li.appendChild(text);
       ul.appendChild(li);
     });
-    view.dispatch(CM.setDiagnostics(view.state, list.filter(function (d) {
-      return d.line > 0;
-    }).map(function (d) { return toCm(d, view.state); })));
+    Code.showDiagnostics(view, list);
   }
 
   function check() {
@@ -544,48 +483,7 @@
 
   // ---- the editor itself --------------------------------------------------
 
-  var theme = CM.EditorView.theme({
-    '&': { color: 'var(--c-text)', backgroundColor: 'var(--c-bg)',
-           height: '100%' },
-    '.cm-content': { caretColor: 'var(--c-text)', padding: '8px 0' },
-    '.cm-cursor': { borderLeftColor: 'var(--c-text)' },
-    '.cm-gutters': { backgroundColor: 'var(--c-bg)', color: 'var(--c-dim)',
-                     border: 'none' },
-    '.cm-activeLine': { backgroundColor: 'var(--c-hover)' },
-    '.cm-activeLineGutter': { backgroundColor: 'var(--c-hover)',
-                              color: 'var(--c-text2)' },
-    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
-      backgroundColor: 'color-mix(in srgb, var(--c-blue) 30%, transparent)',
-    },
-    '.cm-selectionMatch': {
-      backgroundColor: 'color-mix(in srgb, var(--c-amber) 25%, transparent)',
-    },
-    '.cm-tooltip': { backgroundColor: 'var(--c-panel)',
-                     border: '1px solid var(--c-border-strong)',
-                     borderRadius: '6px', color: 'var(--c-text)' },
-    '.cm-tooltip-autocomplete ul li[aria-selected]': {
-      backgroundColor: 'var(--c-panel2)', color: 'var(--c-text)',
-    },
-    '.cm-completionDetail': { color: 'var(--c-muted)',
-                              fontStyle: 'normal', marginLeft: '10px' },
-    '.cm-completionInfo': { backgroundColor: 'var(--c-panel)',
-                            border: '1px solid var(--c-border-strong)',
-                            padding: '6px 9px', maxWidth: '320px' },
-    '.cm-panels': { backgroundColor: 'var(--c-panel)',
-                    color: 'var(--c-text)',
-                    borderTop: '1px solid var(--c-border)' },
-    '.cm-textfield': { backgroundColor: 'var(--c-bg)',
-                       color: 'var(--c-text)',
-                       border: '1px solid var(--c-border-strong)' },
-    '.cm-button': { backgroundImage: 'none',
-                    backgroundColor: 'var(--c-panel2)',
-                    color: 'var(--c-text)',
-                    border: '1px solid var(--c-border-strong)' },
-    '.cm-diagnostic': { fontFamily: 'var(--c-sans)', fontSize: '12px' },
-    '.cm-diagnostic-error': { borderLeftColor: 'var(--c-red)' },
-    '.cm-diagnosticAction': { backgroundColor: 'var(--c-solid-bg)',
-                              color: 'var(--c-solid-fg)' },
-  });
+  var theme = Code.theme;
 
   function makeState(text) {
     return CM.EditorState.create({

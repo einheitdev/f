@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-136 commands, and 26 of the shell's own.
+137 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -122,6 +122,12 @@ Finding more       help <word>       Commands that start with it: `help show`
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
 | `extend [<minutes>]` | operator | policy-edit | ends or extends a window | Start the confirm window of the pending policy change again: that many minutes from now (5 when left out). |
+
+### insert
+
+| Command | Role | Feature | Goes through | What it does |
+|---|---|---|---|---|
+| `insert rule <zone> [<fwl>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Put FWL as it is written into a zone's block: one or more statements, whatever FWL takes there (a conntrack match, `remember`, `redirect`, `or`, `log`, a port range), comments and continuation lines included. |
 
 ### load
 

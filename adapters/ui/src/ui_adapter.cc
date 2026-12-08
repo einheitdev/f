@@ -1070,7 +1070,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       return Page(*eng, req, "fw/rules", RulesData(req), "Rules",
                   "policy.rules", "policy", {"box", "policy", "rules"},
-                  {"/brand/fwl.js", "/brand/policy.js", "/brand/tables.js"});
+                  {"/assets/cm6/codemirror.js", "/brand/fwl.js",
+                   "/brand/fwl-code.js", "/brand/policy.js",
+                   "/brand/tables.js"});
     });
     CROW_ROUTE(app, "/policy/rules/preview")
         .methods(crow::HTTPMethod::Post)(
@@ -1165,7 +1167,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return Page(*eng, req, "fw/editor", EditorData(req), "Editor",
                   "policy.editor", "policy", {"box", "policy", "editor"},
                   {"/assets/cm6/codemirror.js", "/brand/fwl.js",
-                   "/brand/fwl-editor.js"});
+                   "/brand/fwl-code.js", "/brand/fwl-editor.js"});
     });
     CROW_ROUTE(app, "/policy/vocab.json")
     ([this](const crow::request& req) {
@@ -2968,6 +2970,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto op = Field(body, "op");
     const auto zone = Field(body, "zone");
     const auto text = changes_.Text(who.user);
+    if (op == "paste" || op == "paste_replace") {
+      return PasteRules(who, body, text);
+    }
     std::expected<BuilderEdit, std::string> edit =
         std::unexpected(std::string("what should be done to the rule?"));
     if (op == "add" || op == "replace") {
@@ -3003,6 +3008,67 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto saved = changes_.Save(who, edit->document, edit->summary);
     if (!saved) return Failed(saved.error());
     return Done("/policy/rules?zone=" + zone);
+  }
+
+  /// FWL typed or pasted into a zone's block, or in place of one of
+  /// its statements: put where it was asked, compiled with the rest of
+  /// the candidate, and saved only when the compiler takes it. A
+  /// refusal carries the compiler's diagnostics on the lines and
+  /// columns of the text that was given. With `dry`, only the check.
+  auto PasteRules(const Who& who, const json& body, const std::string& text)
+      -> crow::response {
+    const auto zone = Field(body, "zone");
+    const auto raw = Field(body, "text");
+    if (raw.size() > 64 * 1024) {
+      return Failed("that is more than 64 KiB of FWL: the editor is for "
+                    "that much");
+    }
+    const bool replace = Field(body, "op") == "paste_replace";
+    const auto edit =
+        replace ? ReplaceStatement(text, zone, IntField(body, "index"), raw)
+                : InsertStatements(text, zone, IntField(body, "position"),
+                                   raw);
+    if (!edit) return Failed(edit.error());
+    const auto check = changes_.CheckText(edit->document);
+    const bool compiles =
+        check.value("ran", false) && check.value("ok", false);
+    if (!compiles) {
+      auto diags = MapPasted(*edit, check.value("diagnostics", json::array()));
+      int here = 0;
+      for (const auto& d : diags) {
+        if (d.value("where", "") == "paste") ++here;
+      }
+      return JsonReply(
+          {{"ok", false},
+           {"diagnostics", std::move(diags)},
+           {"error", here > 0 ? "the compiler does not take it: see the "
+                                "marked line"
+                              : "with this text the policy does not "
+                                "compile; the problem is outside what "
+                                "was given"}});
+    }
+    if (body.value("dry", false)) {
+      return JsonReply({{"ok", true},
+                        {"dry", true},
+                        {"diagnostics",
+                         MapPasted(*edit,
+                                   check.value("diagnostics", json::array()))},
+                        {"summary", edit->summary}});
+    }
+    const auto saved = changes_.Save(who, edit->document, edit->summary);
+    if (!saved) return Failed(saved.error());
+    // The page comes back with the first pasted statement selected.
+    const auto view = BuilderView(edit->document);
+    int select = 0;
+    for (const auto& z : view.value("zones", json::array())) {
+      if (z.value("zone", "") != zone) continue;
+      for (const auto& r : z.value("rows", json::array())) {
+        if (r.value("line", 0) >= edit->first_line && select == 0) {
+          select = r.value("index", 0);
+        }
+      }
+    }
+    return Done(std::format("/policy/rules?zone={}&select={}", zone, select));
   }
 
   /// Policy, Forwards: the candidate's forwards against what is

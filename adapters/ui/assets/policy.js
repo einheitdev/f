@@ -21,34 +21,52 @@
   var table = $('#rules-table');
   var sheet = $('#rule-sheet');
   var selected = null;
+  // FWL typed or pasted instead of the form (`raw`), in a small FWL
+  // editor (fwl-code.js) made the first time it is shown.
+  var raw = false;
+  var rawEd = null;
 
   function field(name) { return form ? form.elements[name] : null; }
 
-  function setMode(row) {
+  function setMode(row, asRaw) {
     selected = row;
     if (!form) { showReadOnly(row); return; }
     var editing = Boolean(row);
     var editable = editing && row.dataset.editable === 'true';
     var isDefault = editing && row.dataset.default === 'true';
+    // A statement the form does not hold is written as FWL, in place.
+    raw = Boolean(asRaw) || (editing && !editable);
     $('#rule-title').textContent = !editing
-        ? 'Add a rule to ' + form.dataset.zone
+        ? (raw ? 'Add FWL to ' : 'Add a rule to ') + form.dataset.zone
         : (editable ? 'Rule ' : 'Statement ') + row.dataset.row + ' of ' +
           form.dataset.zone;
-    $('#rule-fields').hidden = editing && !editable;
-    $('#rule-foreign').hidden = !editing || editable;
-    if (editing && !editable) {
-      var code = $('#rule-foreign-code');
-      code.textContent = row.dataset.text;
-      delete code.dataset.fwlDone;
-      window.Fwl.paint($('#rule-foreign'));
-      $('#rule-foreign-link').href = '/policy/editor?line=' +
-                                     row.dataset.line;
+    $('#rule-fields').hidden = raw;
+    $('#rule-raw-pane').hidden = !raw;
+    $('#rule-preview-col').hidden = raw;
+    $$('#rule-mode [data-mode]').forEach(function (b) {
+      b.setAttribute('aria-pressed',
+                     String((b.dataset.mode === 'fwl') === raw));
+      // A statement the form cannot read has no form to switch to.
+      b.disabled = b.dataset.mode === 'form' && editing && !editable;
+    });
+    $('#raw-position-field').hidden = editing;
+    $('#rule-raw-open').hidden = !editing;
+    if (editing) {
+      $('#rule-raw-link').href = '/policy/editor?line=' + row.dataset.line;
+    }
+    if (raw) {
+      var ed = rawEditor();
+      if (ed && editing) ed.set(row.dataset.source || row.dataset.text);
+      showRawDiagnostics([]);
     }
     field('index').value = editing ? row.dataset.row : '';
     $$('[data-when]', form).forEach(function (el) {
       var w = el.dataset.when;
-      el.hidden = !((w === 'add' && !editing) ||
-                    (w === 'edit' && editing && editable) ||
+      el.hidden = !((w === 'add' && !editing && !raw) ||
+                    (w === 'edit' && editing && editable && !raw) ||
+                    (w === 'raw' && raw) ||
+                    (w === 'raw-add' && raw && !editing) ||
+                    (w === 'raw-edit' && raw && editing) ||
                     (w === 'row' && editing && !isDefault) ||
                     (w === 'any-row' && editing));
     });
@@ -176,6 +194,100 @@
     }, 150);
   }
 
+  // ---- FWL typed or pasted ------------------------------------------------
+
+  function rawEditor() {
+    if (rawEd || !window.FwlCode) return rawEd;
+    var host = $('#rule-raw');
+    if (!host) return null;
+    rawEd = window.FwlCode.small(host, {
+      label: 'FWL for zone ' + form.dataset.zone,
+      onSubmit: function () { sendRaw(true); },
+      onChange: function () { showRawDiagnostics(null); },
+    });
+    // For the end-to-end test: what is in it, and putting text in.
+    window.rulesRaw = rawEd;
+    return rawEd;
+  }
+
+  // The compiler's word on what was given: on its lines in the editor,
+  // and as a list under it. `null` clears the marks only.
+  function showRawDiagnostics(list) {
+    var ul = $('#rule-raw-diags');
+    if (!ul) return;
+    if (list === null) {
+      if (rawEd) rawEd.diagnostics([]);
+      return;
+    }
+    ul.textContent = '';
+    var here = [];
+    list.forEach(function (d) {
+      var li = doc.createElement('li');
+      var text = doc.createElement('span');
+      text.className = d.severity === 'warning' ? 'c-warn' : 'c-bad';
+      text.dataset.where = d.where || '';
+      if (d.where === 'paste') {
+        here.push(d);
+        text.textContent = 'line ' + d.line + (d.col ? ':' + d.col : '') +
+                           '  ' + d.message;
+      } else {
+        text.textContent = 'elsewhere in the policy' +
+            (d.line ? ', line ' + d.line : '') + ': ' + d.message;
+      }
+      li.appendChild(text);
+      ul.appendChild(li);
+    });
+    if (rawEd) rawEd.diagnostics(here);
+  }
+
+  function setRaw(on) {
+    if (!form) return;
+    if (on === raw) return;
+    var row = selected;
+    // From the form to FWL: what the form says now is the start.
+    var start = on && !row ? ($('#rule-preview').textContent || '') : '';
+    setMode(row, on);
+    var ed = rawEditor();
+    if (on && ed && !row && start && !ed.text().trim()) ed.set(start);
+    if (on && ed) ed.focus();
+  }
+
+  // Check the FWL (dry), or put it into the candidate.
+  function sendRaw(dry) {
+    var ed = rawEditor();
+    if (!ed) return;
+    var err = $('[data-error]', form);
+    err.hidden = true;
+    var body = {
+      op: selected ? 'paste_replace' : 'paste',
+      zone: form.dataset.zone,
+      text: ed.text(),
+      dry: Boolean(dry),
+    };
+    if (selected) {
+      body.index = parseInt(selected.dataset.row, 10);
+    } else {
+      body.position = parseInt(field('raw_position').value, 10) || 0;
+    }
+    form.dataset.rawState = 'checking';
+    window.Console.postJson('/policy/rules/edit', body).then(function (j) {
+      showRawDiagnostics(j.diagnostics || []);
+      form.dataset.rawState = j.ok ? 'ok' : 'bad';
+      if (j.ok && !dry) { location.href = j.next || location.href; return; }
+      if (j.ok) {
+        var ul = $('#rule-raw-diags');
+        if (!(j.diagnostics || []).length) {
+          var li = doc.createElement('li');
+          li.textContent = 'fwl check: ok';
+          ul.appendChild(li);
+        }
+        return;
+      }
+      err.textContent = j.error;
+      err.hidden = false;
+    });
+  }
+
   // Where a refusal is said: in the sheet while it is open, above the
   // list when the edit came from the list itself.
   function errorBox() {
@@ -204,11 +316,12 @@
 
   // The sheet on one rule, or empty for a new one. Closing it gives
   // the focus back to `opener`: the button that opened it, or the row.
-  function openSheet(row, opener) {
-    setMode(row);
+  function openSheet(row, opener, asRaw) {
+    setMode(row, asRaw);
     if (!sheet || (!form && !row)) return;
     window.Console.openSheet(
         sheet, opener || (row && ($('[data-edit]', row) || row)));
+    if (raw && rawEd) setTimeout(function () { rawEd.focus(); }, 0);
   }
 
   function markSelected(row) {
@@ -272,6 +385,16 @@
       }
     });
     table.addEventListener('click', function (e) {
+      // "Insert FWL here": an empty FWL sheet above this rule.
+      var ins = e.target.closest('[data-insert]');
+      if (ins && form) {
+        var at = ins.closest('tr');
+        clearSelection();
+        openSheet(null, ins, true);
+        if (rawEd && !rawEd.text().trim()) rawEd.set('');
+        field('raw_position').value = at.dataset.row;
+        return;
+      }
       var edit = e.target.closest('[data-edit]');
       var move = e.target.closest('[data-move]');
       var row = (edit || move) ? (edit || move).closest('tr') : null;
@@ -304,12 +427,27 @@
       form.addEventListener('input', function () { sync(); preview(); });
       form.addEventListener('submit', function (e) {
         e.preventDefault();
+        if (raw) { sendRaw(false); return; }
         send(selected ? 'replace' : 'add');
       });
+      $$('#rule-mode [data-mode]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          setRaw(b.dataset.mode === 'fwl');
+        });
+      });
+      var check = $('#raw-check');
+      if (check) {
+        check.addEventListener('click', function () { sendRaw(true); });
+      }
       $$('[data-op]', form).forEach(function (b) {
         b.addEventListener('click', function () {
           var op = b.dataset.op;
-          if (op === 'new') { clearSelection(); setMode(null); return; }
+          if (op === 'new') {
+            clearSelection();
+            setMode(null, raw);
+            if (raw && rawEd) rawEd.set('');
+            return;
+          }
           if (op === 'remove') {
             window.Console.ask({
               title: 'Remove rule ' + selected.dataset.row + '?',

@@ -314,6 +314,132 @@ auto NoSuch(const std::string& zone, size_t n, int index) -> std::string {
                      n, index);
 }
 
+// The 0-based line of `zone`'s `@xdp(...)` header, or the end.
+auto HeaderLine(const std::vector<std::string>& lines,
+                const std::string& zone) -> size_t {
+  for (size_t i = 0; i < lines.size(); ++i) {
+    auto head = std::string(Trim(lines[i]));
+    head = head.substr(0, head.find('#'));
+    head.erase(std::remove(head.begin(), head.end(), ' '), head.end());
+    if (head == "@xdp(" + zone + ")") return i;
+  }
+  return lines.size();
+}
+
+// The 0-based line a statement put at `position` of the block goes
+// before: 0 is where `set rule` puts one (after the last guarded
+// statement, else before the first that acts on every packet), 1..n
+// above that statement and its comment, n + 1 after the last.
+auto InsertIndex(const Located& where, const std::vector<std::string>& lines,
+                 int position, const std::string& zone = {}) -> size_t {
+  const auto n = static_cast<int>(where.stmts.size());
+  if (where.stmts.empty()) {
+    // An empty block: right under its header.
+    const auto head = HeaderLine(lines, zone);
+    return head < lines.size() ? head + 1 : lines.size();
+  }
+  if (position == 0) {
+    const policy::Statement* last_guarded = nullptr;
+    for (const auto* s : where.stmts) {
+      if (s->guarded) last_guarded = s;
+    }
+    if (last_guarded != nullptr) {
+      return static_cast<size_t>(last_guarded->line - 1 +
+                                 last_guarded->lines);
+    }
+    const auto* target = where.stmts.back();
+    for (const auto* s : where.stmts) {
+      const bool acts = !s->guarded &&
+                        (s->verb == policy::Verb::kDefault ||
+                         s->text.starts_with("allow") ||
+                         s->text.starts_with("drop") ||
+                         s->text.starts_with("reject") ||
+                         s->text.starts_with("masquerade") ||
+                         s->text.starts_with("redirect"));
+      if (acts) {
+        target = s;
+        break;
+      }
+    }
+    return CommentAbove(lines, static_cast<size_t>(target->line) - 1).first;
+  }
+  if (position <= n) {
+    const auto* before = where.stmts[static_cast<size_t>(position) - 1];
+    return CommentAbove(lines, static_cast<size_t>(before->line) - 1).first;
+  }
+  const auto* last = where.stmts.back();
+  return static_cast<size_t>(last->line - 1 + last->lines);
+}
+
+// A pasted text as lines: line ends made `\n`, empty lines at either
+// end taken off (those at the front counted), and the indentation
+// every other line has in common taken off (its width counted).
+struct Normalised {
+  std::vector<std::string> lines;
+  int skipped = 0;
+  int dedent = 0;
+};
+
+auto Normalise(std::string_view text) -> Normalised {
+  std::string flat;
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\r') {
+      if (i + 1 < text.size() && text[i + 1] == '\n') continue;
+      flat.push_back('\n');
+      continue;
+    }
+    // A tab is two columns, as the editor indents.
+    if (text[i] == '\t') {
+      flat += "  ";
+      continue;
+    }
+    flat.push_back(text[i]);
+  }
+  Normalised out;
+  out.lines = SplitLines(flat);
+  for (auto& l : out.lines) {
+    while (!l.empty() && l.back() == ' ') l.pop_back();
+  }
+  while (!out.lines.empty() && out.lines.front().empty()) {
+    out.lines.erase(out.lines.begin());
+    ++out.skipped;
+  }
+  while (!out.lines.empty() && out.lines.back().empty()) {
+    out.lines.pop_back();
+  }
+  size_t common = std::string::npos;
+  for (const auto& l : out.lines) {
+    if (l.empty()) continue;
+    common = std::min(common, l.find_first_not_of(' '));
+  }
+  if (common != std::string::npos && common > 0) {
+    for (auto& l : out.lines) {
+      if (!l.empty()) l = l.substr(common);
+    }
+    out.dedent = static_cast<int>(common);
+  }
+  return out;
+}
+
+// The first statement of a pasted text, for a summary: its first line
+// that is not a comment, and how many more lines there are.
+auto PasteHead(const std::vector<std::string>& lines) -> std::string {
+  std::string head;
+  int more = 0;
+  for (const auto& l : lines) {
+    const auto t = Trim(l);
+    if (t.empty() || t.starts_with("#")) continue;
+    if (head.empty()) {
+      head = std::string(t);
+    } else {
+      ++more;
+    }
+  }
+  if (head.empty()) head = "a comment";
+  if (head.size() > 80) head = head.substr(0, 77) + "...";
+  return more == 0 ? head : std::format("{} (+{} line(s))", head, more);
+}
+
 }  // namespace
 
 auto RuleRefusal(const BuilderRule& r) -> std::string {
@@ -535,41 +661,7 @@ auto AddRule(std::string_view document, const std::string& zone,
   }
 
   auto lines = SplitLines(document);
-  size_t at = lines.size();
-  if (position == 0) {
-    // Where `set rule` puts one: after the last guarded statement,
-    // else before the first statement that acts on every packet.
-    const policy::Statement* last_guarded = nullptr;
-    for (const auto* s : where->stmts) {
-      if (s->guarded) last_guarded = s;
-    }
-    if (last_guarded != nullptr) {
-      at = static_cast<size_t>(last_guarded->line - 1 +
-                               last_guarded->lines);
-    } else if (!where->stmts.empty()) {
-      const auto* target = where->stmts.back();
-      for (const auto* s : where->stmts) {
-        const bool acts = !s->guarded &&
-                          (s->verb == policy::Verb::kDefault ||
-                           s->text.starts_with("allow") ||
-                           s->text.starts_with("drop") ||
-                           s->text.starts_with("reject") ||
-                           s->text.starts_with("masquerade") ||
-                           s->text.starts_with("redirect"));
-        if (acts) {
-          target = s;
-          break;
-        }
-      }
-      at = CommentAbove(lines, static_cast<size_t>(target->line) - 1).first;
-    }
-  } else if (position <= n) {
-    const auto* before = where->stmts[static_cast<size_t>(position) - 1];
-    at = CommentAbove(lines, static_cast<size_t>(before->line) - 1).first;
-  } else {
-    const auto* last = where->stmts.back();
-    at = static_cast<size_t>(last->line - 1 + last->lines);
-  }
+  const size_t at = InsertIndex(*where, lines, position, zone);
   auto insert = CommentLines(comment);
   insert.push_back(*statement);
   // As `set rule` leaves it: a rule put at the end of the guarded
@@ -730,6 +822,143 @@ auto MoveRuleTo(std::string_view document, const std::string& zone,
   }
   out.summary = std::format("move in {}: rule {} to position {}: {}", zone,
                             index, to, text);
+  return out;
+}
+
+auto RawRefusal(std::string_view text) -> std::string {
+  const auto norm = Normalise(text);
+  bool any = false;
+  for (size_t i = 0; i < norm.lines.size(); ++i) {
+    const auto t = Trim(norm.lines[i]);
+    if (t.empty() || t.starts_with("#")) continue;
+    any = true;
+    const auto line = static_cast<int>(i) + 1 + norm.skipped;
+    if (t.starts_with("@")) {
+      return std::format(
+          "line {} opens a block ({}): what is pasted here goes inside "
+          "the zone's block, so paste its statements, or write a new "
+          "block in the editor",
+          line, std::string(t.substr(0, t.find(')') + 1)));
+    }
+    for (const char* word : {"zone", "endpoints", "table", "def"}) {
+      const std::string w = word;
+      if (t.starts_with(w + " ") || t == w) {
+        return std::format(
+            "line {} is a `{}`, which is declared outside a zone's block: "
+            "write it in the editor",
+            line, w);
+      }
+    }
+  }
+  if (!any) return "there is no statement in it";
+  return {};
+}
+
+namespace {
+
+// `text` in place of lines [first, end) of `document`, at the place
+// `zone`'s statements put it.
+auto SpliceRaw(std::string_view document, size_t first, size_t end,
+               std::string_view text, std::string summary)
+    -> std::expected<RawEdit, std::string> {
+  if (auto why = RawRefusal(text); !why.empty()) {
+    return std::unexpected(why);
+  }
+  const auto norm = Normalise(text);
+  auto lines = SplitLines(document);
+  first = std::min(first, lines.size());
+  end = std::clamp(end, first, lines.size());
+  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first),
+              lines.begin() + static_cast<std::ptrdiff_t>(end));
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first),
+               norm.lines.begin(), norm.lines.end());
+  RawEdit out;
+  out.document = Join(lines);
+  out.summary = std::move(summary) + PasteHead(norm.lines);
+  out.first_line = static_cast<int>(first) + 1;
+  out.lines = static_cast<int>(norm.lines.size());
+  out.dedent = norm.dedent;
+  out.skipped = norm.skipped;
+  return out;
+}
+
+}  // namespace
+
+auto InsertStatements(std::string_view document, const std::string& zone,
+                      int position, std::string_view text)
+    -> std::expected<RawEdit, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  const auto n = static_cast<int>(where->stmts.size());
+  if (position < 0 || position > n + 1) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), position));
+  }
+  const auto lines = SplitLines(document);
+  const auto at = InsertIndex(*where, lines, position, zone);
+  return SpliceRaw(document, at, at, text,
+                   position == 0
+                       ? std::format("paste into {}: ", zone)
+                       : std::format("paste into {} at {}: ", zone,
+                                     std::min(position, n + 1)));
+}
+
+auto ReplaceStatement(std::string_view document, const std::string& zone,
+                      int index, std::string_view text)
+    -> std::expected<RawEdit, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  if (index < 1 || index > static_cast<int>(where->stmts.size())) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  const auto* target = where->stmts[static_cast<size_t>(index) - 1];
+  const auto lines = SplitLines(document);
+  const auto at = static_cast<size_t>(target->line) - 1;
+  const auto first = CommentAbove(lines, at).first;
+  return SpliceRaw(document, first, at + static_cast<size_t>(target->lines),
+                   text,
+                   std::format("change {} in {} (was: {}): ", index, zone,
+                               target->text));
+}
+
+auto StatementSource(std::string_view document, const std::string& zone,
+                     int index) -> std::expected<std::string, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return std::unexpected(where.error());
+  if (index < 1 || index > static_cast<int>(where->stmts.size())) {
+    return std::unexpected(NoSuch(zone, where->stmts.size(), index));
+  }
+  const auto* target = where->stmts[static_cast<size_t>(index) - 1];
+  const auto lines = SplitLines(document);
+  const auto at = static_cast<size_t>(target->line) - 1;
+  const auto first = CommentAbove(lines, at).first;
+  std::string out;
+  const auto end =
+      std::min(lines.size(), at + static_cast<size_t>(target->lines));
+  for (size_t i = first; i < end; ++i) {
+    if (!out.empty()) out.push_back('\n');
+    out += lines[i];
+  }
+  return out;
+}
+
+auto MapPasted(const RawEdit& edit, const json& diagnostics) -> json {
+  json out = json::array();
+  if (!diagnostics.is_array()) return out;
+  for (auto d : diagnostics) {
+    const int line = d.value("line", 0);
+    const bool inside = line >= edit.first_line &&
+                        line < edit.first_line + edit.lines &&
+                        d.value("file", std::string()).empty();
+    if (inside) {
+      d["where"] = "paste";
+      d["doc_line"] = line;
+      d["line"] = line - edit.first_line + 1 + edit.skipped;
+      if (d.value("col", 0) > 0) d["col"] = d.value("col", 0) + edit.dedent;
+    } else {
+      d["where"] = "elsewhere";
+    }
+    out.push_back(std::move(d));
+  }
   return out;
 }
 
@@ -917,10 +1146,18 @@ auto BuilderView(std::string_view document) -> json {
       const auto [first, last] = CommentAbove(lines, at);
       const bool is_default = s->verb == policy::Verb::kDefault;
       const auto rule = ParseRule(s->text);
+      std::string source;
+      for (size_t k = first;
+           k < std::min(lines.size(), at + static_cast<size_t>(s->lines));
+           ++k) {
+        if (!source.empty()) source.push_back('\n');
+        source += lines[k];
+      }
       json row = {
           {"index", s->index},
           {"line", s->line},
           {"text", s->text},
+          {"source", source},
           {"action", s->text.substr(0, s->text.find(' '))},
           // What the row is drawn as: a default that rejects is a
           // reject, with its edge, and every other default a default.

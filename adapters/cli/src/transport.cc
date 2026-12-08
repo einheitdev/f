@@ -987,6 +987,9 @@ class FLocalTransport final
     if (req.command == "set_rule") {
       return HandleSetRule(req);
     }
+    if (req.command == "insert_rule") {
+      return HandleInsertRule(req);
+    }
     if (req.command == "no_rule") {
       return HandleNoRule(req);
     }
@@ -5230,6 +5233,136 @@ class FLocalTransport final
       return *fail;
     }
     return MakeOk(req.id, j);
+  }
+
+  /// `insert rule <zone> [at <n> | replace <n>] <fwl>...`: FWL as it
+  /// is written, one or more statements, into a zone's block. The words
+  /// after the place are the text, joined by spaces; none, or `-`,
+  /// reads it from stdin (when that is not a terminal), so a statement
+  /// over several lines, with its comments, is piped in. The compiler
+  /// checks it with the rest of the policy first, and its line and
+  /// column are said on the text that was given.
+  auto HandleInsertRule(const proto::Request& req) -> proto::Response {
+    const std::string usage =
+        "insert rule <zone> [at <position> | replace <position>] <fwl>, "
+        "or the FWL on stdin";
+    if (req.args.empty()) {
+      return MakeErr(req.id, "missing_args", "Usage: " + usage);
+    }
+    const auto& zone = req.args[0];
+    size_t next = 1;
+    int at = 0;
+    int replace = 0;
+    if (req.args.size() > 2 &&
+        (req.args[1] == "at" || req.args[1] == "replace")) {
+      const auto& n = req.args[2];
+      const int v = n.size() <= 6 && !n.empty() &&
+                            n.find_first_not_of("0123456789") ==
+                                std::string::npos
+                        ? std::atoi(n.c_str())
+                        : 0;
+      if (v < 1) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a position: 1 or more", n),
+            std::format("`show policy {}` numbers the statements", zone));
+      }
+      (req.args[1] == "at" ? at : replace) = v;
+      next = 3;
+    }
+    std::string text;
+    for (size_t i = next; i < req.args.size(); ++i) {
+      if (!text.empty()) text.push_back(' ');
+      text += req.args[i];
+    }
+    if (text.empty() || text == "-") {
+      if (::isatty(STDIN_FILENO) != 0) {
+        return MakeErr(req.id, "missing_args",
+            "no FWL given: write it after the zone (and the place), or "
+            "pipe it on stdin",
+            "Usage: " + usage);
+      }
+      std::ostringstream in;
+      in << std::cin.rdbuf();
+      text = in.str();
+    }
+    if (text.size() > 64 * 1024) {
+      return MakeErr(req.id, "bad_argument",
+          "that is more than 64 KiB of FWL: use `configure`, `edit`");
+    }
+    auto file = FileForZone(zone);
+    if (!file) return MakeErr(req.id, "no_such_zone", file.error());
+    const auto doc = ReadFile(*file);
+    const auto edit = replace > 0
+                          ? fw::ReplaceStatement(doc, zone, replace, text)
+                          : fw::InsertStatements(doc, zone, at, text);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          std::format("`show policy {}` numbers the statements", zone));
+    }
+    // The compiler's word first, put back on the lines of the text
+    // that was given: "line 2:9 of the FWL given" rather than a line of
+    // a file the operator has not seen.
+    if (auto why = PastedRefusal(*file, *edit); !why.empty()) {
+      return MakeErr(req.id, "validation_failed", why,
+          std::format("{} is unchanged and the running policy is "
+                      "unchanged",
+                      *file));
+    }
+    json j = {{"zone", zone},
+              {"action", replace > 0
+                             ? std::format("replace rule {}", replace)
+                             : (at > 0 ? std::format("insert rule at {}",
+                                                     at)
+                                       : std::string("insert rule"))}};
+    j["statement"] = edit->summary.substr(edit->summary.find(": ") + 2);
+    j["position"] = replace > 0 ? replace : at;
+    j["line"] = edit->first_line;
+    if (auto fail =
+            InstallPolicyDocument(req, *file, edit->document, &j)) {
+      return *fail;
+    }
+    return MakeOk(req.id, j);
+  }
+
+  /// Why the compiler refuses a policy with pasted text in it, said on
+  /// that text's lines, or empty when it compiles.
+  auto PastedRefusal(const std::string& file, const fw::RawEdit& edit)
+      -> std::string {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    PolicyTools tools{
+        .run =
+            [](const std::vector<std::string>& argv) {
+              auto [code, out] = RunSubprocess(argv);
+              return ToolResult{code, out};
+            },
+        .fwl = cfg_.fwl_path,
+        .scratch_dir = (fs::temp_directory_path(ec) /
+                        std::format("f-policy-paste-{}", ::getpid()))
+                           .string(),
+        .file_name = fs::path(file).filename().string()};
+    const auto check = CheckPolicyText(tools, edit.document);
+    fs::remove_all(tools.scratch_dir, ec);
+    if (check.value("ok", false)) return {};
+    std::string out;
+    for (const auto& d :
+         fw::MapPasted(edit, check.value("diagnostics", json::array()))) {
+      if (d.value("severity", "") == "warning") continue;
+      if (!out.empty()) out += "\n";
+      const int line = d.value("line", 0);
+      if (d.value("where", "") == "paste") {
+        out += std::format("line {}:{} of the FWL given: {}", line,
+                           d.value("col", 0),
+                           d.value("message", std::string()));
+      } else {
+        out += std::format("{}{}", line > 0
+                                       ? std::format("{} line {}: ",
+                                                     file, line)
+                                       : std::string(),
+                           d.value("message", std::string()));
+      }
+    }
+    return out.empty() ? check.value("raw", std::string()) : out;
   }
 
   /// `move rule <zone> <from> <to>`: a statement to another place in

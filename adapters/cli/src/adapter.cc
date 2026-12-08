@@ -4951,6 +4951,7 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeShowFiles(),
         MakeShowPolicy(),
         MakeSetRule(),
+        MakeInsertRule(),
         MakeMoveRule(),
         MakeNoRule(),
         MakeSetTable(),
@@ -5162,6 +5163,7 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "show_policy") {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
+               wc == "insert_rule" ||
                wc == "move_rule" || wc == "set_table" ||
                wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
@@ -6235,6 +6237,36 @@ class FwAdapter final : public cli::ProductAdapter {
     // Match terms are variadic; the framework refuses surplus tokens
     // for a wire command that declares its arity, and this one does
     // not have a fixed one.
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeInsertRule() -> CommandSpec {
+    CommandSpec c;
+    c.path = "insert rule";
+    c.wire_command = "insert_rule";
+    c.help = "Put FWL as it is written into a zone's block: one or more "
+             "statements, whatever FWL takes there (a conntrack match, "
+             "`remember`, `redirect`, `or`, `log`, a port range), "
+             "comments and continuation lines included. Where `set "
+             "rule` would put a rule, or `at <position>` above that "
+             "statement; `replace <position>` puts it in place of that "
+             "statement and the comment above it.\n\n"
+             "The words after the place are the FWL. With none, or "
+             "`-`, it is read from stdin, so a statement over several "
+             "lines is piped in: `einheit-f insert rule wan at 3 < "
+             "ssh.fw`. The policy is compiled with it first, and a "
+             "problem is said on the line and column of the FWL given; "
+             "then it is tested and applied as `set rule` is.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "zone", .help = "Zone whose block to edit",
+         .required = true},
+        {.name = "fwl",
+         .help = "`at <position>` or `replace <position>`, then the "
+                 "FWL; none or `-` reads it from stdin",
+         .required = false},
+    };
     c.variadic = true;
     return c;
   }
