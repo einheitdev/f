@@ -15,6 +15,8 @@ their own, a dnsmasq that f-confd really starts, and real clients.
                      systemd-networkd, and traffic from the LAN leaving
                      with the leased address, before and after the
                      lease changes
+  dhcpbox.py howto   the command sequences the documents quote, printed
+                     as the box said them
   dhcpbox.py console this tree's web console in the box, on this
                      machine's loopback, for tests/ui/console_e2e.py
                      --only dhcp: real leases to list and make static
@@ -523,6 +525,106 @@ def uplink(_args):
   return 1 if w.failed else 0
 
 
+HOWTO_MAC = "52:54:00:f1:00:aa"
+
+
+def howto_yaml(zone):
+  """The box as the howtos have it: one inside zone on 10.10.0.1/24."""
+  return f"""# f-dhcp-box: written by tests/cli/dhcpbox.py for `howto`.
+addressing: external
+
+zones:
+  wan:
+  {zone}:
+
+interfaces:
+  eth0:
+    mac: "{devbox.mac_of(BOX, 'eth0')}"
+    zone: wan
+  lan0:
+    mac: "{devbox.mac_of(BOX, 'lan0')}"
+    addressing: f
+    address: 10.10.0.1/24
+    zone: {zone}
+
+services: {{}}
+"""
+
+
+def howto(_args):
+  """The command sequences the documents quote, run on the box and
+  printed: what a document shows is what the box said. The client is
+  given the MAC the documents use, for the length of this run."""
+  devbox.host_unchanged()
+  services()
+  was = lan_mac()
+  sh("ip -n lanhost addr flush dev eth0 scope global; "
+     "ip -n lanhost link set eth0 down; "
+     f"ip -n lanhost link set eth0 address {HOWTO_MAC}; "
+     "ip -n lanhost link set eth0 up")
+  devbox.put(BOX, UPLINK_POLICY, "/etc/f/rules.fw")
+  sh("rm -rf /etc/f/tests")
+  cli("reload firewall")
+  try:
+    print("==== give-a-zone-internet-access: the services are already on")
+    start_confd(howto_yaml("lan"))
+    show("set dhcp lan 10.10.0.100-10.10.0.150 12h")
+    show("confirm")
+    show("show services")
+
+    print("==== first-hour and identify-a-device: a board is plugged in")
+    start_confd(howto_yaml("testnet"))
+    session(["configure", "set dhcp testnet 10.10.0.100-10.10.0.200 12h",
+             "set dns testnet 9.9.9.9 1.1.1.1", "show diff system",
+             "commit confirmed"])
+    show("confirm")
+    print("client:", client(hostname="bench-3"))
+    show("show leases")
+    show("show services")
+    show("show dhcp")
+
+    print("==== pin-an-address-to-a-board")
+    show(f"set reservation {HOWTO_MAC} 10.10.0.55 bench-3")
+    show(f"show device {HOWTO_MAC}")
+    show("confirm")
+    print("client:", client(hostname="bench-3"))
+    show(f"show device {HOWTO_MAC}")
+    show("show leases")
+    print(lookup("bench-3", "10.10.0.1"))
+
+    print("==== serve-dhcp-on-a-zone: what else a client is handed")
+    session(["configure",
+             "set dhcp testnet 10.10.0.100-10.10.0.149,"
+             "10.10.0.160-10.10.0.200 8h",
+             "set dhcp domain testnet bench.example",
+             "set dhcp search testnet bench.example example.com",
+             "set dhcp ntp testnet 10.10.0.7",
+             "set dhcp option testnet 66 10.10.0.5",
+             "set dhcp option testnet 67 pxelinux.0",
+             "show diff system", "commit confirmed"])
+    show("confirm")
+    show("show dhcp testnet")
+    print("client:", client(hostname="bench-3"))
+    print(lookup("bench-3.bench.example", "10.10.0.1"))
+    show("set dhcp static-only testnet on")
+    show("confirm")
+    show("set dhcp option testnet 6 9.9.9.9")
+    show("set dhcp gateway testnet 10.77.0.1")
+    show("no dhcp option testnet 67")
+    show("confirm")
+    show(f"no reservation {HOWTO_MAC}")
+    show("confirm")
+    show("no reservation 52:54:00:f1:00:ff")
+    print(sh("cat /etc/f/system.yaml"))
+    print(sh("sed -n '/--- dhcp/,$p' /etc/f/generated/dnsmasq.conf"))
+  finally:
+    sh("ip -n lanhost addr flush dev eth0 scope global; "
+       "ip -n lanhost link set eth0 down; "
+       f"ip -n lanhost link set eth0 address {was}; "
+       "ip -n lanhost link set eth0 up")
+  devbox.host_unchanged()
+
+
 CONSOLE_ACCOUNTS = (("dhcp-op", "operator"), ("dhcp-view", "viewer"))
 
 
@@ -625,7 +727,8 @@ def main():
   """Parse the command line and run one command."""
   global BOX
   p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-  p.add_argument("command", choices=["up", "lan", "uplink", "console", "down"])
+  p.add_argument("command", choices=["up", "lan", "uplink", "console",
+                                     "howto", "down"])
   p.add_argument("--name", default=BOX,
                  help=f"the container to make and use (default {BOX})")
   p.add_argument("--build", type=pathlib.Path, default=F_TREE / "build")
@@ -647,7 +750,7 @@ def main():
   if devbox.exists(BOX):
     devbox.never_host_network(BOX)
   sys.exit({"up": up, "lan": lan, "uplink": uplink, "console": console,
-            "down": down}[args.command](args) or 0)
+            "howto": howto, "down": down}[args.command](args) or 0)
 
 
 if __name__ == "__main__":
