@@ -1794,6 +1794,21 @@ auto EngineRun(Engine& e, std::stop_token stop)
       }
     }
 
+    // The masquerade source follows the uplink's address: once a
+    // second, on this thread, so it cannot run under a reload that is
+    // replacing the maps it writes.
+    if (const auto now_s = static_cast<std::int64_t>(CurrentTimeS());
+        now_s != e.last_masq_refresh_s) {
+      e.last_masq_refresh_s = now_s;
+      for (const auto& c : RefreshMasqueradeAddresses(&e.zone_bundle)) {
+        spdlog::info(
+            "zone '{}' masquerade address {} -> {}: the address of "
+            "the zone it redirects to changed",
+            c.zone, c.before == 0 ? "none" : Ipv4Str(c.before),
+            Ipv4Str(c.after));
+      }
+    }
+
     auto evicted = e.conntrack.MaybeRunGc(now_ns);
     if (evicted > 0) {
       spdlog::debug("conntrack gc: evicted {} entries",

@@ -1,0 +1,16 @@
+{# Network, DHCP: who holds a lease now, as dnsmasq's lease file says
+   it. Re-fetched by the page every few seconds; "make static" opens
+   the reservation sheet with the lease's own values (dhcp.js). #}
+{% if length(leases) == 0 %}
+<div class="c-empty" id="dhcp-leases-none"{% if not leases_state.ok %} data-state="warn"{% endif %}><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>{{ leases_state.headline }}</strong><p>{{ leases_state.detail }}</p></div>
+{% else %}
+<table class="c-table" id="dhcp-leases-table" data-sortable style="min-width: 860px">
+  <colgroup><col style="width: 170px"><col style="width: 190px"><col><col style="width: 110px"><col style="width: 130px"><col style="width: 96px"></colgroup>
+  <thead><tr><th data-sort="text">Address</th><th data-sort="text">MAC</th><th data-sort="text">Hostname</th><th data-sort="text">Zone</th><th class="c-right" title="How long the lease still runs">Expires in</th><th><span class="c-visually-hidden">Make static</span></th></tr></thead>
+  <tbody>
+{% for l in leases %}
+    <tr data-lease="{{ l.mac }}"><td>{{ l.address }}</td><td>{{ l.mac }}</td><td>{% if l.hostname != "" %}{{ l.hostname }}{% else %}<span class="c-sub">none sent</span>{% endif %}</td><td>{% if l.zone != "" %}{{ l.zone }}{% else %}<span class="c-warn" title="No interface the configuration declares is on this address's segment">no zone</span>{% endif %}</td><td class="c-right">{{ l.expires }}</td><td class="c-right">{% if l.reserved %}<span class="c-word" data-state="info" title="This device has a reservation">static</span>{% else if l.can_reserve and may_system %}<button type="button" class="c-ibtn c-ibtn-line" data-tip data-dhcp-reserve data-form="{{ l.form }}" aria-label="Make {{ l.address }} static for {{ l.mac }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg></button>{% endif %}</td></tr>
+{% endfor %}
+  </tbody>
+</table>
+{% endif %}

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""A systemctl for a box with no systemd, that really runs the unit.
+
+tests/support/fake_systemctl.py keeps a unit table and starts nothing,
+which is right for a test of f-confd's decisions and useless for a
+test of DHCP: nobody ever got a lease from a table. This one reads the
+unit file f ships, runs its AssertPathExists, ExecCondition,
+ExecStartPre and ExecStart as systemd would, keeps the main process's
+pid, and answers `show` from whether that process is alive. A client
+in another namespace then gets its address from the dnsmasq that
+`set dhcp` started, or does not.
+
+Only units listed in REAL are run. f-chrony.service is kept as a table
+entry and never started: chronyd would set the clock, and in a
+privileged container that is the host's clock.
+
+Not part of f, and not installed by its package: tests/cli/dhcpbox.py
+puts it on f-confd's PATH in its own container and nowhere else.
+"""
+
+import json
+import os
+import pathlib
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+UNIT_DIR = pathlib.Path(os.environ.get("DHCPBOX_UNITS", "/opt/dhcpbox/units"))
+STATE = pathlib.Path(os.environ.get("DHCPBOX_STATE", "/run/dhcpbox"))
+LOGS = pathlib.Path("/var/log/f")
+# Units whose processes are really started.
+REAL = ("f-dnsmasq.service",)
+# Units that exist as a table entry only.
+TABLE = ("f-chrony.service",)
+
+
+def read_unit(name):
+  """A unit file's keys as {key: [values]}, continuation lines joined."""
+  out = {}
+  path = UNIT_DIR / name
+  if not path.exists():
+    return None
+  pending = ""
+  for raw in path.read_text().splitlines():
+    line = pending + raw.strip()
+    pending = ""
+    if line.endswith("\\"):
+      pending = line[:-1].rstrip() + " "
+      continue
+    if not line or line.startswith("#") or line.startswith("["):
+      continue
+    key, sep, value = line.partition("=")
+    if sep:
+      out.setdefault(key.strip(), []).append(value.strip())
+  return out
+
+
+def table():
+  """Enabled flags and the table-only units' states."""
+  path = STATE / "units.json"
+  if not path.exists():
+    return {}
+  return json.loads(path.read_text())
+
+
+def save(tab):
+  """Write the table back."""
+  STATE.mkdir(parents=True, exist_ok=True)
+  (STATE / "units.json").write_text(json.dumps(tab, indent=2))
+
+
+def pid_of(name):
+  """The unit's main pid if that process is alive, else 0."""
+  path = STATE / f"{name}.pid"
+  if not path.exists():
+    return 0
+  try:
+    pid = int(path.read_text().strip())
+  except ValueError:
+    return 0
+  stat = pathlib.Path(f"/proc/{pid}/stat")
+  if not stat.exists():
+    return 0
+  # A zombie is not a running service.
+  if stat.read_text().rsplit(")", 1)[-1].split()[0] == "Z":
+    return 0
+  return pid
+
+
+def log(name, text):
+  """One line in the unit's log."""
+  LOGS.mkdir(parents=True, exist_ok=True)
+  with open(LOGS / f"{name}.log", "a", encoding="utf-8") as f:
+    f.write(f"{time.strftime('%H:%M:%S')} {text}\n")
+
+
+def run_step(name, what, command):
+  """Run one Exec line to its end; its exit status."""
+  with open(LOGS / f"{name}.log", "a", encoding="utf-8") as f:
+    r = subprocess.run(shlex.split(command), stdout=f, stderr=f,
+                       check=False)
+  log(name, f"{what}: `{command}` exited {r.returncode}")
+  return r.returncode
+
+
+def start(name, tab):
+  """Start a unit as systemd would; (exit status, words)."""
+  rec = tab.setdefault(name, {})
+  if name in TABLE:
+    rec["active"] = True
+    return 0, ""
+  unit = read_unit(name)
+  if unit is None:
+    return 5, f"Unit {name} not found."
+  if pid_of(name):
+    return 0, ""
+  LOGS.mkdir(parents=True, exist_ok=True)
+  for path in unit.get("AssertPathExists", []):
+    if not pathlib.Path(path).exists():
+      rec["result"] = "assert"
+      log(name, f"AssertPathExists={path} failed")
+      return 1, f"Assertion failed for {name}: {path} does not exist."
+  for command in unit.get("ExecCondition", []):
+    rc = run_step(name, "ExecCondition", command)
+    if rc != 0:
+      # 1 to 254 skips the start without calling it a failure.
+      rec["result"] = "exec-condition" if rc < 255 else "exit-code"
+      return 0, ""
+  for command in unit.get("ExecStartPre", []):
+    if run_step(name, "ExecStartPre", command) != 0:
+      rec["result"] = "exit-code"
+      return 1, f"Job for {name} failed: a start-pre step failed."
+  command = unit["ExecStart"][0]
+  with open(LOGS / f"{name}.log", "a", encoding="utf-8") as f:
+    # pylint: disable=consider-using-with
+    p = subprocess.Popen(shlex.split(command), stdout=f, stderr=f,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+  STATE.mkdir(parents=True, exist_ok=True)
+  (STATE / f"{name}.pid").write_text(str(p.pid))
+  # Type=simple is "started" at once; a config it cannot bind shows
+  # in the next moment, and `show` reads that.
+  time.sleep(0.4)
+  if p.poll() is not None:
+    rec["result"] = "exit-code"
+    log(name, f"ExecStart exited {p.returncode} at once")
+    return 1, f"Job for {name} failed: the main process exited."
+  rec["result"] = "success"
+  log(name, f"started, pid {p.pid}")
+  return 0, ""
+
+
+def stop(name, tab):
+  """Stop a unit and wait until its process is gone."""
+  rec = tab.setdefault(name, {})
+  if name in TABLE:
+    rec["active"] = False
+    return
+  pid = pid_of(name)
+  if not pid:
+    return
+  os.kill(pid, signal.SIGTERM)
+  for _ in range(50):
+    if not pid_of(name):
+      break
+    time.sleep(0.1)
+  else:
+    os.kill(pid, signal.SIGKILL)
+  (STATE / f"{name}.pid").unlink(missing_ok=True)
+  log(name, f"stopped, pid {pid}")
+
+
+def show(name, tab, props, bare=False):
+  """Print the properties asked for, one `key=value` per line (or the
+  values alone, for `--value`)."""
+  rec = tab.get(name, {})
+  known = name in TABLE or read_unit(name) is not None
+  active = bool(rec.get("active")) if name in TABLE else bool(pid_of(name))
+  values = {
+      "LoadState": "loaded" if known else "not-found",
+      "ActiveState": "active" if active else (
+          "failed" if rec.get("result") == "exit-code" else "inactive"),
+      "SubState": "running" if active else (
+          "failed" if rec.get("result") == "exit-code" else "dead"),
+      "Result": rec.get("result", "success"),
+      "UnitFileState": "enabled" if rec.get("enabled") else (
+          "disabled" if known else ""),
+      "NRestarts": "0",
+      "MainPID": str(0 if name in TABLE else pid_of(name)),
+  }
+  for prop in props or values:
+    print(values.get(prop, "") if bare else f"{prop}={values.get(prop, '')}")
+
+
+def main():
+  """One systemctl verb."""
+  argv = sys.argv[1:]
+  # `-p X` is `--property=X`.
+  while "-p" in argv:
+    at = argv.index("-p")
+    argv[at:at + 2] = [f"--property={argv[at + 1]}"]
+  flags = [a for a in argv if a.startswith("--")]
+  words = [a for a in argv if not a.startswith("--")]
+  if not words:
+    return 0
+  verb, units = words[0], words[1:]
+  tab = table()
+  if verb == "show":
+    props = [f.split("=", 1)[1] for f in flags if f.startswith("--property=")]
+    for name in units:
+      show(name, tab, props, bare="--value" in flags)
+    return 0
+  if verb in ("is-active", "is-enabled"):
+    name = units[0]
+    rec = tab.get(name, {})
+    if verb == "is-enabled":
+      on = bool(rec.get("enabled"))
+      print("enabled" if on else "disabled")
+      return 0 if on else 1
+    on = bool(rec.get("active")) if name in TABLE else bool(pid_of(name))
+    print("active" if on else "inactive")
+    return 0 if on else 3
+  status, said = 0, ""
+  for name in units:
+    known = name in TABLE or name in REAL and read_unit(name) is not None
+    if not known:
+      status, said = 5, f"Unit {name} not found."
+      continue
+    rec = tab.setdefault(name, {})
+    if verb == "enable":
+      rec["enabled"] = True
+      if "--now" in flags:
+        status, said = start(name, tab)
+    elif verb == "disable":
+      rec["enabled"] = False
+      if "--now" in flags:
+        stop(name, tab)
+    elif verb == "start":
+      status, said = start(name, tab)
+    elif verb == "stop":
+      stop(name, tab)
+    elif verb in ("restart", "try-restart"):
+      running = bool(rec.get("active")) if name in TABLE else bool(
+          pid_of(name))
+      if verb == "restart" or running:
+        stop(name, tab)
+        status, said = start(name, tab)
+    elif verb == "reload":
+      pid = pid_of(name)
+      if pid:
+        os.kill(pid, signal.SIGHUP)
+  save(tab)
+  if said:
+    sys.stderr.write(said + "\n")
+  return status
+
+
+if __name__ == "__main__":
+  sys.exit(main())

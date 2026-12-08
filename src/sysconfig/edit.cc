@@ -172,6 +172,22 @@ auto ValueAfterColon(const std::string& line) -> std::string {
   return out;
 }
 
+/// The option number a line of an `options:` block is keyed by
+/// (`66: "x"`, `"66": x`), or 0.
+auto OptionCodeOf(const std::string& line) -> int {
+  auto colon = line.find(':');
+  if (colon == std::string::npos) return 0;
+  std::string key = line.substr(0, colon);
+  std::string digits;
+  for (char c : key) {
+    if (c == ' ' || c == '\t' || c == '"' || c == '\'') continue;
+    if (c < '0' || c > '9') return 0;
+    digits.push_back(c);
+  }
+  if (digits.empty() || digits.size() > 3) return 0;
+  return std::stoi(digits);
+}
+
 /// The line range of the block nested under a key line inside an item.
 /// `base` is the key's own column, passed in rather than measured: a
 /// key that shares the `- ` line is indented to the dash, and measuring
@@ -1462,12 +1478,141 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
                    const std::string& range_end,
                    const std::string& lease)
     -> std::expected<std::string, std::string> {
+  return SetDhcpRanges(document, zone,
+                       {std::format("{}-{}", range_start, range_end)},
+                       lease);
+}
+
+namespace {
+
+/// The `services.dhcp` item bound to `zone`, or why there is none.
+auto FindDhcpItem(const Lines& lines, const std::string& zone)
+    -> std::expected<ItemRange, std::string> {
+  auto seq = FindDhcpSequence(lines);
+  if (!seq) return std::unexpected(seq.error());
+  ServiceSequence s{seq->begin, seq->end, 4};
+  auto item = FindServiceItem(lines, s, zone);
+  if (!item) {
+    return std::unexpected(std::format(
+        "no DHCP server is bound to zone '{}'; `set dhcp {} "
+        "<range>` first", zone, zone));
+  }
+  return *item;
+}
+
+/// Where a new key of an item goes: after its last line that says
+/// something, so it lands inside the item and not behind the blank
+/// line or the comment that introduces what follows it.
+auto ItemInsertPoint(const Lines& lines, const ItemRange& item)
+    -> std::size_t {
+  auto at = item.end;
+  while (at > item.begin + 1 && IsBlankOrComment(lines[at - 1])) --at;
+  return at;
+}
+
+/// Set `key: text` in a sequence item, replacing the key where it is
+/// and adding it at the end of the item where it is not. An empty
+/// `text` removes the key. A block nested under the key (a list
+/// written one entry per line) goes with the line it belonged to.
+auto PutItemKey(Lines* lines, const ItemRange& item,
+                const std::string& key, const std::string& text)
+    -> std::expected<void, std::string> {
+  const auto key_indent = item.dash_indent + 2;
+  const std::string pad(key_indent, ' ');
+  auto at = ItemKeyLine(*lines, item, key);
+  if (at == std::string::npos) {
+    if (text.empty()) return {};
+    lines->insert(lines->begin() +
+                      static_cast<long>(ItemInsertPoint(*lines, item)),
+                  std::format("{}{}: {}", pad, key, text));
+    return {};
+  }
+  auto [bbegin, bend] = KeyBlockRange(*lines, at, key_indent, item.end);
+  // Only what is nested under the key, never a sibling: the range is
+  // empty for a key whose value is on its own line.
+  while (bend > bbegin && IsBlankOrComment((*lines)[bend - 1])) --bend;
+  lines->erase(lines->begin() + static_cast<long>(bbegin),
+               lines->begin() + static_cast<long>(bend));
+  if (at == item.begin) {
+    // The key shares the `- ` line: the dash stays.
+    if (text.empty()) {
+      return std::unexpected(std::format(
+          "'{}' is the first key of its entry and cannot be taken "
+          "out from here: move another key above it in the file",
+          key));
+    }
+    (*lines)[at] = std::format("{}- {}: {}",
+                               std::string(item.dash_indent, ' '), key,
+                               text);
+    return {};
+  }
+  if (text.empty()) {
+    lines->erase(lines->begin() + static_cast<long>(at));
+  } else {
+    (*lines)[at] = std::format("{}{}: {}", pad, key, text);
+  }
+  return {};
+}
+
+auto FlowList(const std::vector<std::string>& values) -> std::string {
+  std::string list;
+  for (const auto& v : values) {
+    if (!list.empty()) list += ", ";
+    list += v;
+  }
+  return "[" + list + "]";
+}
+
+/// One `<first>-<last>` as its two addresses, or nullopt.
+auto SplitRange(const std::string& range)
+    -> std::optional<DhcpRange> {
+  auto dash = range.find('-');
+  if (dash == std::string::npos) return std::nullopt;
+  DhcpRange r{range.substr(0, dash), range.substr(dash + 1)};
+  if (!ParseIpv4(r.start) || !ParseIpv4(r.end)) return std::nullopt;
+  return r;
+}
+
+auto SameRanges(const std::vector<DhcpRange>& a,
+                const std::vector<DhcpRange>& b) -> bool {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].start != b[i].start || a[i].end != b[i].end) return false;
+  }
+  return true;
+}
+
+const char kDidNotTake[] =
+    "the edit did not take — nothing was changed";
+
+}  // namespace
+
+auto SetDhcpRanges(std::string_view document, const std::string& zone,
+                   const std::vector<std::string>& ranges,
+                   const std::string& lease)
+    -> std::expected<std::string, std::string> {
   auto model = RequireDeclaredZone(document, zone);
   if (!model) return std::unexpected(model.error());
-  if (!ParseIpv4(range_start) || !ParseIpv4(range_end)) {
+  if (ranges.empty()) {
+    return std::unexpected(std::string(
+        "a DHCP server needs a range to hand addresses out of: "
+        "<first>-<last>"));
+  }
+  std::vector<DhcpRange> want;
+  std::string text;
+  for (const auto& r : ranges) {
+    auto one = SplitRange(r);
+    if (!one) {
+      return std::unexpected(std::format(
+          "'{}' is not a pair of IPv4 addresses, <first>-<last>", r));
+    }
+    if (!text.empty()) text += ", ";
+    text += one->start + "-" + one->end;
+    want.push_back(std::move(*one));
+  }
+  if (!lease.empty() && !ParseSeconds(lease)) {
     return std::unexpected(std::format(
-        "'{}-{}' is not a pair of IPv4 addresses", range_start,
-        range_end));
+        "'{}' is not a lease time: 600s, 30m, 12h or 2d", lease));
   }
 
   auto lines = SplitLines(document);
@@ -1475,32 +1620,24 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
   if (!opened) return std::unexpected(opened.error());
   const auto& seq = *opened;
   auto existing = FindServiceItem(lines, seq, zone);
-  const std::string range =
-      std::format("{}-{}", range_start, range_end);
-
   if (existing) {
-    const std::string pad(existing->dash_indent + 2, ' ');
-    auto rl = ItemKeyLine(lines, *existing, "range");
-    if (rl != std::string::npos) {
-      lines[rl] = std::format("{}range: {}", pad, range);
-    } else {
-      lines.insert(lines.begin() + static_cast<long>(existing->end),
-                   std::format("{}range: {}", pad, range));
-    }
+    // The lease first: it may add a line, and the range's line is
+    // found again after it rather than remembered across it.
     if (!lease.empty()) {
-      auto ll = ItemKeyLine(lines, *existing, "lease");
-      if (ll != std::string::npos) {
-        lines[ll] = std::format("{}lease: {}", pad, lease);
-      } else {
-        lines.insert(lines.begin() + static_cast<long>(existing->end),
-                     std::format("{}lease: {}", pad, lease));
+      if (auto r = PutItemKey(&lines, *existing, "lease", lease); !r) {
+        return std::unexpected(r.error());
       }
+      existing = FindServiceItem(
+          lines, *OpenServiceSequence(&lines, "dhcp"), zone);
+    }
+    if (auto r = PutItemKey(&lines, *existing, "range", text); !r) {
+      return std::unexpected(r.error());
     }
   } else {
     const std::string pad(seq.item_indent, ' ');
     Lines block = {
         std::format("{}- zone: {}", pad, zone),
-        std::format("{}  range: {}", pad, range),
+        std::format("{}  range: {}", pad, text),
     };
     if (!lease.empty()) {
       block.push_back(std::format("{}  lease: {}", pad, lease));
@@ -1512,16 +1649,263 @@ auto SetDhcpServer(std::string_view document, const std::string& zone,
   auto out = Join(lines);
   auto parsed = Reparse(out);
   if (!parsed) return std::unexpected(parsed.error());
-  for (const auto& d : parsed->dhcp) {
-    if (d.bind.zone != zone) continue;
-    if (d.range_start == range_start && d.range_end == range_end) {
-      return out;
-    }
-    return std::unexpected(
-        "the edit did not take — nothing was changed");
+  const auto* d = parsed->FindDhcp(zone);
+  if (d == nullptr || !SameRanges(d->Ranges(), want)) {
+    return std::unexpected(std::string(kDidNotTake));
   }
-  return std::unexpected(
-      "the edit did not take — nothing was changed");
+  if (!lease.empty() && d->lease_seconds != *ParseSeconds(lease)) {
+    return std::unexpected(std::string(kDidNotTake));
+  }
+  return out;
+}
+
+auto SetDhcpKey(std::string_view document, const std::string& zone,
+                DhcpKey key, const std::vector<std::string>& values)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindDhcpItem(lines, zone);
+  if (!item) return std::unexpected(item.error());
+
+  auto one = [&values](const char* what)
+      -> std::expected<std::string, std::string> {
+    if (values.size() > 1) {
+      return std::unexpected(std::format("{} is one value", what));
+    }
+    return values.empty() ? std::string() : values.front();
+  };
+  auto all = [&values](bool (*good)(const std::string&),
+                       const char* what)
+      -> std::expected<void, std::string> {
+    for (const auto& v : values) {
+      if (!good(v)) {
+        return std::unexpected(
+            std::format("'{}' is not {}", v, what));
+      }
+    }
+    return {};
+  };
+  const auto ipv4 = [](const std::string& v) {
+    return ParseIpv4(v).has_value();
+  };
+
+  std::string name;
+  std::string text;
+  switch (key) {
+    case DhcpKey::kDnsServers:
+    case DhcpKey::kNtpServers: {
+      name = key == DhcpKey::kDnsServers ? "dns_servers" : "ntp_servers";
+      if (auto r = all(ipv4, "an IPv4 address"); !r) {
+        return std::unexpected(r.error());
+      }
+      if (!values.empty()) text = FlowList(values);
+      break;
+    }
+    case DhcpKey::kSearch: {
+      name = "search";
+      if (auto r = all(IsDomainName, "a domain name"); !r) {
+        return std::unexpected(r.error());
+      }
+      if (!values.empty()) text = FlowList(values);
+      break;
+    }
+    case DhcpKey::kGateway: {
+      name = "gateway";
+      auto v = one("the gateway");
+      if (!v) return std::unexpected(v.error());
+      if (!v->empty() && !ParseIpv4(*v)) {
+        return std::unexpected(
+            std::format("'{}' is not an IPv4 address", *v));
+      }
+      text = *v;
+      break;
+    }
+    case DhcpKey::kDomain: {
+      name = "domain";
+      auto v = one("the domain");
+      if (!v) return std::unexpected(v.error());
+      if (!v->empty() && !IsDomainName(*v)) {
+        return std::unexpected(
+            std::format("'{}' is not a domain name", *v));
+      }
+      text = *v;
+      break;
+    }
+    case DhcpKey::kLease: {
+      name = "lease";
+      auto v = one("the lease time");
+      if (!v) return std::unexpected(v.error());
+      if (!v->empty() && !ParseSeconds(*v)) {
+        return std::unexpected(std::format(
+            "'{}' is not a lease time: 600s, 30m, 12h or 2d", *v));
+      }
+      text = *v;
+      break;
+    }
+    case DhcpKey::kStaticOnly: {
+      name = "static_only";
+      auto v = one("static-only");
+      if (!v) return std::unexpected(v.error());
+      if (*v == "on" || *v == "true") {
+        text = "true";
+      } else if (!v->empty() && *v != "off" && *v != "false") {
+        return std::unexpected(
+            std::format("'{}' is neither on nor off", *v));
+      }
+      break;
+    }
+  }
+  if (auto r = PutItemKey(&lines, *item, name, text); !r) {
+    return std::unexpected(r.error());
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  const auto* d = parsed->FindDhcp(zone);
+  if (d == nullptr) return std::unexpected(std::string(kDidNotTake));
+  bool took = false;
+  switch (key) {
+    case DhcpKey::kDnsServers:
+      took = d->dns_servers == values;
+      break;
+    case DhcpKey::kNtpServers:
+      took = d->ntp_servers == values;
+      break;
+    case DhcpKey::kSearch:
+      took = d->search == values;
+      break;
+    case DhcpKey::kGateway:
+      took = d->gateway == text;
+      break;
+    case DhcpKey::kDomain:
+      took = d->domain == text;
+      break;
+    case DhcpKey::kLease:
+      took = text.empty() ? d->lease_seconds == DhcpServer{}.lease_seconds
+                          : d->lease_seconds == *ParseSeconds(text);
+      break;
+    case DhcpKey::kStaticOnly:
+      took = d->static_only == (text == "true");
+      break;
+  }
+  if (!took) return std::unexpected(std::string(kDidNotTake));
+  return out;
+}
+
+auto SetDhcpOption(std::string_view document, const std::string& zone,
+                   int code, const std::string& value)
+    -> std::expected<std::string, std::string> {
+  if (code < 1 || code > 254) {
+    return std::unexpected(std::format(
+        "{} is not a DHCP option number (1 to 254)", code));
+  }
+  if (!IsDhcpOptionValue(value)) {
+    return std::unexpected(std::string(
+        "an option's value is printable ASCII without \", \\ and #; "
+        "bytes are written as hex, 01:02:03"));
+  }
+  auto lines = SplitLines(document);
+  auto item = FindDhcpItem(lines, zone);
+  if (!item) return std::unexpected(item.error());
+  const auto key_indent = item->dash_indent + 2;
+  const std::string pad(key_indent, ' ');
+  const auto entry = [&](std::size_t indent) {
+    return std::format("{}{}: \"{}\"", std::string(indent, ' '), code,
+                       value);
+  };
+
+  auto ol = ItemKeyLine(lines, *item, "options");
+  if (ol != std::string::npos && InlineValue(lines[ol]) == "{}") {
+    lines[ol] = std::format("{}options:", pad);
+  } else if (ol != std::string::npos && !InlineValue(lines[ol]).empty()) {
+    return std::unexpected(std::string(
+        "options: is written on one line in the file; write it one "
+        "option per line and this can change it"));
+  }
+  if (ol == std::string::npos) {
+    Lines block = {std::format("{}options:", pad),
+                   entry(key_indent + 2)};
+    lines.insert(lines.begin() +
+                     static_cast<long>(ItemInsertPoint(lines, *item)),
+                 block.begin(), block.end());
+  } else {
+    auto [bbegin, bend] =
+        KeyBlockRange(lines, ol, key_indent, item->end);
+    std::size_t indent = key_indent + 2;
+    bool replaced = false;
+    bool first = true;
+    for (std::size_t i = bbegin; i < bend; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      if (first) indent = Indent(lines[i]);
+      first = false;
+      if (OptionCodeOf(lines[i]) != code) continue;
+      lines[i] = entry(Indent(lines[i]));
+      replaced = true;
+      break;
+    }
+    if (!replaced) {
+      lines.insert(lines.begin() + static_cast<long>(bend),
+                   entry(indent));
+    }
+  }
+
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  const auto* d = parsed->FindDhcp(zone);
+  if (d != nullptr) {
+    for (const auto& o : d->options) {
+      if (o.code == code && o.value == value) return out;
+    }
+  }
+  return std::unexpected(std::string(kDidNotTake));
+}
+
+auto ClearDhcpOption(std::string_view document, const std::string& zone,
+                     int code)
+    -> std::expected<std::string, std::string> {
+  auto lines = SplitLines(document);
+  auto item = FindDhcpItem(lines, zone);
+  if (!item) return std::unexpected(item.error());
+  const auto key_indent = item->dash_indent + 2;
+  auto ol = ItemKeyLine(lines, *item, "options");
+  bool erased = false;
+  if (ol != std::string::npos) {
+    auto [bbegin, bend] =
+        KeyBlockRange(lines, ol, key_indent, item->end);
+    std::size_t left = 0;
+    for (std::size_t i = bbegin; i < bend; ++i) {
+      if (IsBlankOrComment(lines[i])) continue;
+      if (!erased && OptionCodeOf(lines[i]) == code) {
+        lines.erase(lines.begin() + static_cast<long>(i));
+        erased = true;
+        --i;
+        --bend;
+        continue;
+      }
+      ++left;
+    }
+    // An `options:` with nothing under it is a null, which the model
+    // refuses: the key goes with its last entry.
+    if (erased && left == 0) {
+      lines.erase(lines.begin() + static_cast<long>(ol),
+                  lines.begin() + static_cast<long>(bend));
+    }
+  }
+  if (!erased) {
+    return std::unexpected(std::format(
+        "the DHCP server on zone '{}' sets no option {}", zone, code));
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  const auto* d = parsed->FindDhcp(zone);
+  if (d != nullptr) {
+    for (const auto& o : d->options) {
+      if (o.code == code) return std::unexpected(std::string(kDidNotTake));
+    }
+  }
+  return out;
 }
 
 auto ClearDhcpServer(std::string_view document,
@@ -1611,57 +1995,7 @@ auto SetDhcpDnsServers(std::string_view document,
                        const std::string& zone,
                        const std::vector<std::string>& servers)
     -> std::expected<std::string, std::string> {
-  auto lines = SplitLines(document);
-  auto services = FindTopLevelKey(lines, "services");
-  if (services == std::string::npos) {
-    return std::unexpected(
-        "the system configuration declares no services");
-  }
-  auto [sbegin, send] = BlockRange(lines, services);
-  auto key = FindChildKey(lines, sbegin, send, "dhcp");
-  if (key == std::string::npos) {
-    return std::unexpected(
-        "no DHCP server is declared in the system configuration");
-  }
-  auto [kbegin, kend] =
-      KeyBlockRange(lines, key, Indent(lines[key]), send);
-  ServiceSequence seq{kbegin, kend, 4};
-  auto item = FindServiceItem(lines, seq, zone);
-  if (!item) {
-    return std::unexpected(std::format(
-        "no DHCP server is bound to zone '{}'; `set dhcp {} "
-        "<range>` first", zone, zone));
-  }
-
-  std::string list;
-  for (const auto& srv : servers) {
-    if (!list.empty()) list += ", ";
-    list += srv;
-  }
-  const std::string pad(item->dash_indent + 2, ' ');
-  auto dl = ItemKeyLine(lines, *item, "dns_servers");
-  if (servers.empty()) {
-    if (dl != std::string::npos) {
-      lines.erase(lines.begin() + static_cast<long>(dl));
-    }
-  } else if (dl != std::string::npos) {
-    lines[dl] = std::format("{}dns_servers: [{}]", pad, list);
-  } else {
-    lines.insert(lines.begin() + static_cast<long>(item->end),
-                 std::format("{}dns_servers: [{}]", pad, list));
-  }
-
-  auto out = Join(lines);
-  auto parsed = Reparse(out);
-  if (!parsed) return std::unexpected(parsed.error());
-  for (const auto& d : parsed->dhcp) {
-    if (d.bind.zone != zone) continue;
-    if (d.dns_servers == servers) return out;
-    return std::unexpected(
-        "the edit did not take — nothing was changed");
-  }
-  return std::unexpected(
-      "the edit did not take — nothing was changed");
+  return SetDhcpKey(document, zone, DhcpKey::kDnsServers, servers);
 }
 
 auto SetHostname(std::string_view document, const std::string& name)

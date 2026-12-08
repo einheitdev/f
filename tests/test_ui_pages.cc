@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/console.h"
+#include "adapters/fw/dhcp_page.h"
 #include "adapters/fw/interfaces_view.h"
 #include "adapters/fw/policy_builder.h"
 #include "adapters/fw/policy_zones.h"
@@ -1505,6 +1506,146 @@ TEST(NetworkChangePage, ALiveChangeCountsDownAndOffersConfirmAndRevert) {
   EXPECT_TRUE(Has(RenderWith(eng, "fw/network_review_live",
                              NetworkReview(true, true)),
                   "id=\"net-left\""));
+}
+
+// -- Network, DHCP ---------------------------------------------------------
+
+constexpr const char* kDhcpYaml = R"(zones:
+  wan:
+  lan:
+interfaces:
+  wan0:
+    mac: "52:54:00:aa:bb:01"
+    address: dhcp
+    zone: wan
+  lan0:
+    mac: "52:54:00:aa:bb:02"
+    address: 10.9.0.1/24
+    zone: lan
+services:
+  dhcp:
+    - zone: lan
+      range: 10.9.0.100-10.9.0.150
+      static_only: true
+      reservations:
+        - mac: "aa:bb:cc:dd:ee:01"
+          address: 10.9.0.50
+          hostname: bench-1
+)";
+
+// The page as the adapter hands it to the template.
+auto DhcpPage(bool may_change, bool with_leases) -> json {
+  DhcpPageInput in;
+  in.system_text = kDhcpYaml;
+  in.system_live = kDhcpYaml;
+  in.now_s = 1000;
+  in.report.lease_path = "/var/lib/f/dnsmasq.leases";
+  if (with_leases) {
+    ::f::lease::Device held;
+    held.mac = "aa:bb:cc:dd:ee:01";
+    held.address = "10.9.0.50";
+    held.hostname = "bench-1";
+    held.zone = "lan";
+    held.expiry = 2800;
+    held.active = true;
+    ::f::lease::Device loose = held;
+    loose.mac = "aa:bb:cc:dd:ee:09";
+    loose.address = "10.9.0.117";
+    // A name is whatever the device sent.
+    loose.hostname = "<b>x\"y";
+    in.report.devices = {held, loose};
+  } else {
+    in.report.leases = ::f::lease::LeaseAvailability::kUnreadable;
+    in.report.detail = "Permission denied";
+  }
+  UplinkLease up;
+  up.iface = "wan0";
+  up.zone = "wan";
+  up.readable = true;
+  up.leased = true;
+  up.address = "192.0.2.110/24";
+  up.gateway = "192.0.2.1";
+  up.server = "192.0.2.1";
+  up.dns = {"192.0.2.53"};
+  up.held_s = 20;
+  up.left_s = 100;
+  up.renew_in_s = 40;
+  in.uplinks = {up};
+  auto data = DhcpPageView(in);
+  data["may_system"] = may_change;
+  data["system_why"] = may_change ? "" : "Your role (viewer) may look "
+                                         "and may not change anything.";
+  data["sys_candidate"] = {{"dirty", true}};
+  data["net_pending"] = false;
+  data["confd_up"] = true;
+  data["confd_error"] = "";
+  data["system_file"] = "system.yaml";
+  return data;
+}
+
+TEST(DhcpPageHtml, ServersReservationsLeasesAndTheUplinksOwnLease) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(true, true));
+  for (const char* want :
+       {"data-server=\"lan\"", ">reserved only<",
+        "gateway 10.9.0.1 (this box), no DNS server",
+        "data-reservation=\"aa:bb:cc:dd:ee:01\"", ">holds it<",
+        // The lease list refreshes itself and is only read.
+        "id=\"dhcp-leases\" data-poll=\"/network/dhcp/leases\"",
+        "data-lease=\"aa:bb:cc:dd:ee:09\"", "data-dhcp-reserve",
+        ">static<",
+        // Every change is an edit of the candidate, by the same route.
+        "data-post=\"/network/edit\"", "op&quot;: &quot;dhcp&quot;",
+        "op&quot;: &quot;reservation_off&quot;",
+        "id=\"review-network\" href=\"/network/review\"",
+        "<dialog class=\"c-sheet\" id=\"dhcp-server-sheet\"",
+        "<dialog class=\"c-sheet\" id=\"dhcp-reservation-sheet\"",
+        // What this box was leased where it is the client.
+        "data-uplink=\"wan0\"", "192.0.2.110/24", "in 1m", "in 40s",
+        // The CLI that does the same is said.
+        "einheit-f set dhcp lan", "einheit-f show leases"}) {
+    EXPECT_TRUE(Has(html, want)) << want;
+  }
+  // A device that has a reservation is not offered a second one.
+  EXPECT_EQ(html.find("data-dhcp-reserve"),
+            html.rfind("data-dhcp-reserve"));
+  EXPECT_FALSE(Has(html, "data-readonly"));
+  // No em dash (U+2014) in what the console says.
+  EXPECT_FALSE(Has(html, "\xe2\x80\x94"));
+  // A device names itself, and the page shows that name as text: in
+  // the cell and in the attribute the sheet is filled from.
+  EXPECT_FALSE(Has(html, "<b>x"));
+  EXPECT_TRUE(Has(html, "&lt;b&gt;x"));
+}
+
+TEST(DhcpPageHtml, AViewerReadsItAndIsOfferedNoChange) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/dhcp", DhcpPage(false, true));
+  EXPECT_TRUE(Has(html, "data-server=\"lan\""));
+  EXPECT_TRUE(Has(html, "data-lease=\"aa:bb:cc:dd:ee:09\""));
+  EXPECT_TRUE(Has(html, "data-readonly"));
+  for (const char* gone :
+       {"data-post=", "data-dhcp-server", "data-dhcp-reservation",
+        "data-dhcp-reserve", "<dialog"}) {
+    EXPECT_FALSE(Has(html, gone)) << gone;
+  }
+}
+
+TEST(DhcpPageHtml, ALeaseFileThatCannotBeReadIsNotDrawnAsNoLeases) {
+  const auto eng = ConsoleEngine();
+  const auto unreadable =
+      RenderWith(eng, "fw/dhcp_leases", DhcpPage(true, false));
+  EXPECT_TRUE(Has(unreadable, "The lease file cannot be read"));
+  EXPECT_TRUE(Has(unreadable, "Permission denied"));
+  EXPECT_TRUE(Has(unreadable, "data-state=\"warn\""));
+  auto empty = DhcpPage(true, true);
+  empty["leases"] = json::array();
+  empty["leases_state"] = {{"ok", true},
+                           {"headline", "No device holds a lease"},
+                           {"detail", "x"}};
+  const auto none = RenderWith(eng, "fw/dhcp_leases", empty);
+  EXPECT_TRUE(Has(none, "No device holds a lease"));
+  EXPECT_NE(none, unreadable);
 }
 
 }  // namespace
