@@ -37,7 +37,9 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 | **Changes › Live** | The change that waits for its confirmation: whose, how long, and what the box says of each part since. |
 | **Changes › History** | Every change that ended and how, every commit of the configuration's history, a version restored into your candidates, the change log and the history's remote. |
 | **Settings › Backup** | The backups the box keeps by itself, with their schedule; the box's whole configuration as one file to download; and a backup, stored or uploaded, restored into your candidates ([Backup](#backup)). |
-| **Settings** | What you chose for yourself (theme, rows, times, numbers, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
+| **Settings** | The box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history. See [Settings](#settings). |
+| **Settings › Access** | Who may reach the box and how: the console's accounts and their roles, the console's certificate and where it listens, the SSH server, the zones that reach it, its host keys and everybody's keys. See [Access](#access). |
+| **My account** | Yours, in the account menu: who you are, your password, your SSH keys and where they reach, what you chose for yourself (theme, rows, times, numbers, the start page, the editor), and your sessions. See [My account](#my-account). |
 | **Settings › Monitoring** | The box's Prometheus endpoint: on or off, its port, HTTPS and its account, where it listens and why, a scrape configuration to copy, and one scrape to look at. See [observability.md § On an appliance](observability.md#on-an-appliance). |
 | **Settings › Logs** | The journal of the box's own services (fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, firstboot, sshd, rsyslog), filtered by unit, priority, range and text, new lines arriving while it is open, and an export of what is filtered. See [Logs](#logs). |
 
@@ -182,11 +184,21 @@ The history and its routes go with the `history` feature; the console's own reco
 
 Policy › Changes, the policy review, Network › Change and Settings › History are this area now, and their addresses lead here: `/policy/review` and `/network/review` to Pending (or Live), `/policy/changes` and `/settings/history` to History, a change's page (`/policy/changes/<id>`, with what the box measured since its apply) to `/changes/record/<id>`. A page's *Review* button leads to Pending.
 
-## Settings
+## My account
 
-*Settings* is the last entry of the navigation (`g s`), and the account menu links it. It has these parts, and two pages under it: [Backup](#backup) and [Updates](#updates). The configuration's history is in [Changes › History](#history).
+*My account* is the first entry of the account menu (the initials at the top right), and *Go to a page* (Ctrl K) finds it. It is every signed-in user's own, a viewer's included, and holds nothing that is the box's: the box's settings are under [Settings](#settings).
 
-Every control saves when it is changed; there is no Save button. The word "saved", or why not, appears beside it. What a setting does is behind the *i* next to its name.
+**Who you are**: your name, your role and what it may change. Your role is an admin's to set, under [Settings › Access](#access).
+
+**Password** (with the `console-users` feature on): your current one, and the new one twice, 10 characters or more. The current one is checked by the console against the accounts file, the new one is hashed there and handed to `f-confd`, which writes the file. A new password ends every session of your account, the one you changed it from included: the next page is the login. Five wrong current passwords in a row and the form waits fifteen minutes.
+
+### SSH keys
+
+Yours, for an admin and an operator; a viewer has no SSH and has no such part. Paste the line of a `.pub` file, or choose or drop the file, and *Add*. The field judges a key where it is pasted, with the same words the box uses: ed25519, ECDSA (P-256, P-384, P-521), RSA of 3072 bits or more and the two security key types are taken; options before the key (`command=`, `from=`), certificates, DSA and short RSA keys are refused, and a private key is named as one and never sent (a private key file that is chosen is not even read into the page). Each key is listed with its fingerprint, comment, type and size, and when and by whom it was added; the bin takes it away at once.
+
+With a key you sign in as `ssh <you>@<box>`, into `einheit-f` with your console role, once the box runs SSH (Settings › Access › SSH). The word beside *SSH keys* says where you stand: *active*, *kept* (the box does not run SSH yet), *no key*. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has what that account is.
+
+Beside the keys, **Where they reach**: the name you sign in as, into what, whether the box runs SSH with f and on which port, and the zones whose policy admits it. These are the box's to set (Settings › Access › SSH); here they are only said.
 
 ### My preferences
 
@@ -219,6 +231,22 @@ Times are written your way where the console lists moments (the change log, a ch
 
 A start page you can no longer open (its feature was turned off, or your role changed) is treated as the Overview.
 
+### Sessions
+
+**This browser**: who it is signed in as, and how long a session lasts unused and at most. *Log out* in the account menu ends it; a new password ends every browser's. The console does not list your browsers one by one, so it cannot sign out one other browser alone.
+
+**Your terminals** (an admin's and an operator's, with the `web-terminal` feature on): each terminal the console keeps for you, when it started, how long it has been idle, whether a page shows it, and why one ended. The bin ends an open one at once.
+
+### Where the old addresses went
+
+Settings used to hold the preferences, the keys, the certificate and SSH on one page. `/settings/prefs` (a page address; posting a preference to it still works) leads to My account › My preferences, `/settings/ssh/keys` to My account › SSH keys, `/settings/ssh` and `/settings/certificate` to Settings › Access, and a bookmark of the old page's sections (`/settings#my-preferences`, `#my-account`, `#ssh`, `#console-certificate` and the rest) is sent on to the same places.
+
+## Settings
+
+*Settings* is the last entry of the navigation (`g s`), and the second of the account menu. It is the box's: an admin changes it, everybody else reads what their role may read. The page itself has the change rules and what the box is; under it are [Access](#access), [Backup](#backup), [Updates](#updates), Monitoring and [Logs](#logs). The configuration's history is in [Changes › History](#history). Nothing of yours is here: that is [My account](#my-account).
+
+Every control saves when it is changed; there is no Save button. The word "saved", or why not, appears beside it. What a setting does is behind the *i* next to its name.
+
 ### Change rules
 
 What a change must have gone through before the box applies it: [reference/change-rules.md](reference/change-rules.md). Every role sees them. An admin has controls; `einheit-f set change-rule` sets the same rules, and a rule set in either place is in force in both at once.
@@ -227,21 +255,25 @@ In Changes the rules show as what they ask for: the windows offered are the ones
 
 A rule about something this box does not do is not shown and cannot be set from the console: with `policy-edit` off there is no `tests` rule and no editor preferences, and with nothing changeable from the box there is no *Change rules* section at all.
 
-### My account
+### This box
 
-What is yours beyond your preferences: for now, your **SSH keys** (admins and operators; a viewer has no SSH and sees no such part). Paste the line of a `.pub` file, or choose or drop the file, and *Add*. The field judges a key where it is pasted, with the same words the box uses: ed25519, ECDSA (P-256, P-384, P-521), RSA of 3072 bits or more and the two security key types are taken; options before the key (`command=`, `from=`), certificates, DSA and short RSA keys are refused, and a private key is named as one and never sent (a private key file that is chosen is not even read into the page). Each key is listed with its fingerprint, comment, type and size, and when and by whom it was added; the bin takes it away at once.
+What the System page showed. `/system` still leads here. Three panels of key/value rows: the firewall daemon (its version and commit, its process and how long it has run, its memory, log level, autoreload, the bundle it runs and the last good one, what it does when a load fails, and whether the box forwards), this dashboard (how often it samples, how much history it keeps, since when, its series and the drop events it holds). Who is signed in is under [My account](#my-account). A label is a word or two; a value is short, a state is a word in its colour, a moment is written your way (the bundles' names are moments too), and what is long (why the box forwards, what the history keeps, what a role may change) is behind *more*.
 
-With a key you sign in as `ssh <you>@<box>`, into `einheit-f` with your console role, once the box runs SSH (Settings › SSH). The word beside *SSH keys* says where you stand: *active*, *kept* (the box does not run SSH yet), *no key*. [security.md § SSH on an appliance](security.md#ssh-on-an-appliance) has what that account is.
+### Access
 
-### SSH
+Settings › Access is who may reach the box and how.
+
+**Console users** (an admin's, with the `console-users` feature on): every account of the console and its role. An admin adds one (a name, a role, a password twice), gives one another role, sets another account's password, or removes one after the console's own dialog. These are `einheit-f set ui user`, `no ui user` and `show ui users`, asked of `f-confd`, which alone writes `/etc/f/ui-users`: the console may not write `/etc/f`. A removed account and an account with a new password have their open sessions ended at their next request; one whose role changed has the new role at its next request. Your own row has no control: your password is changed under My account, your role and your removal by another admin. The box always keeps an admin: removing or demoting the last one is refused.
+
+**Console**: the console's certificate (its fingerprint, how long it is valid, whether the box made it or an admin installed it, and for an admin the form that replaces it, as `einheit-f set ui certificate` does), and where the console listens: its address, whether the policy chose it (`--bind management`: the first zone that admits the port and that no zone leaves through, with `console-lan` on) or it was given, and why. On loopback the page says how to reach it through SSH.
+
+#### SSH
+
+With the `ssh` feature on; an admin's to change, an operator's to read, a viewer has no SSH.
 
 The box's SSH server, for admins to change and operators to read. **Server**: whether f runs sshd and whether it is up, the port, passwords (by default off once anybody has a key) and root's login (a break-glass key only, or not at all). A change is staged in your network candidate and applied from Changes with a confirm window, as `einheit-f set ssh` does; *Run SSH with f* is the first one, *To the system* gives sshd back. **Reached from**: each zone of the policy and whether it admits the port. The page never opens a port: *Admit* puts `allow if pkt.proto == tcp and pkt.dst_port == <port>` in your policy candidate, which goes through Changes like any rule, and a port no zone admits is refused. **Host keys**: the fingerprint of each of the box's host keys, to compare with what `ssh` shows on a first connection; the box's local console prints them too.
 
 An admin also sees **everybody's keys**, with each account's state, and may take any away, and **root, break-glass**: keys that sign in as root, into a shell, meant to be kept offline. root also reads its own `.ssh/authorized_keys` (what provisioning wrote); the page counts those and leaves them alone.
-
-### This box
-
-What the System page showed. `/system` still leads here. Three panels of key/value rows: the firewall daemon (its version and commit, its process and how long it has run, its memory, log level, autoreload, the bundle it runs and the last good one, what it does when a load fails, and whether the box forwards), this dashboard (how often it samples, how much history it keeps, since when, its series and the drop events it holds), and who is signed in. A label is a word or two; a value is short, a state is a word in its colour, a moment is written your way (the bundles' names are moments too), and what is long (why the box forwards, what the history keeps, what a role may change) is behind *more*.
 
 ## Interfaces
 
