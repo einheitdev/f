@@ -567,7 +567,11 @@
     });
     [this.fromDate, this.fromTime, this.toDate, this.toTime].forEach(
         function (i) {
-          i.addEventListener('input', function () { self.typed(); });
+          i.addEventListener('input', function () {
+            // To typed by hand is the time it says, not now.
+            if (i === self.toDate || i === self.toTime) self.toIsNow = null;
+            self.typed();
+          });
         });
     body.appendChild(abs);
     dlg.appendChild(body);
@@ -951,7 +955,10 @@
       return { why: 'At most ' + longDuration(this.longest) + ' at once',
                field: this.fromDate };
     }
-    var live = b.at >= now - 60 && this.toIsNow !== false;
+    // To as the dialog wrote it for a live period, or the current
+    // minute typed: now.
+    var live = this.toIsNow === true ||
+               (b.at >= now - 60 && this.toIsNow !== false);
     return { since: a.at, until: Math.min(b.at, now),
              to: live || b.at >= now ? 'now' : isoUtc(b.at) };
   };
@@ -971,7 +978,6 @@
 
   // Typed into a field: the calendar shows what the fields say.
   Picker.prototype.typed = function () {
-    this.toIsNow = null;
     var a = readMoment(this.fromDate.value, '00:00', 'From');
     var b = readMoment(this.toDate.value, '00:00', 'To');
     if (!a.why) {
