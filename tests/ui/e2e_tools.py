@@ -149,6 +149,76 @@ def stream_checks(b, c, url):
   c.no_errors(b, "diagnostics stream")
 
 
+RAW = "document.querySelector('#diag-output')"
+RAW_JUMP = "document.querySelector('#diag-jump')"
+RAW_AT_BOTTOM = ("(s => s.scrollHeight - s.scrollTop - s.clientHeight <= 8)"
+                 f"({RAW})")
+# The line in the middle of Raw, marked to be found again; its top.
+RAW_MARK = f"""(() => {{
+  const s = {RAW};
+  const box = s.getBoundingClientRect();
+  const lines = [...s.querySelectorAll('.c-line')];
+  const mid = box.top + s.clientHeight / 2;
+  const l = lines.find(x => x.getBoundingClientRect().bottom > mid);
+  if (!l) return null;
+  l.dataset.e2eMark = '1';
+  return l.getBoundingClientRect().top;
+}})()"""
+RAW_MARKED = ("(l => l ? l.getBoundingClientRect().top : null)"
+              "(document.querySelector('#diag-output [data-e2e-mark]'))")
+
+
+def raw_tail_checks(b, c, url, e2e):
+  """Raw reads like a terminal: it stays at the newest line while the
+  reader is there; scrolled up it stays put, counts what arrived, and
+  End goes back."""
+  b.size(e2e.DESKTOP[0], 520)
+  try:
+    page(b, url)
+    b.js("document.querySelector('#diag-result [data-view=raw]')"
+         "?.click()")
+    # Runs are a few seconds apart (stream_checks waits too).
+    b.pump(3.2)
+    run = run_ui(b, {"tool": "ping", "target": "10.9.0.2", "count": "24",
+                     "wait": "1"})
+    c.that(bool(run), f"a ping for Raw starts ({refusal(b, 'ping')!r})")
+    b.js("document.querySelector('#diag-result [data-view=raw]').click()")
+    b.wait(f"{RAW}.scrollHeight > {RAW}.clientHeight + 40",
+           "Raw to overflow", 40)
+    b.pump(0.3)
+    c.that(b.js(RAW_AT_BOTTOM) and b.js(f"{RAW_JUMP}.hidden"),
+           "Raw follows the newest line while the run prints")
+    b.js(f"(s => {{ s.scrollTop = 0; }})({RAW})")
+    b.wait(f"!{RAW_JUMP}.hidden", "Raw's jump control", 5)
+    at = b.js(RAW_MARK)
+    n = len(lines(b))
+    b.wait(f"document.querySelectorAll('#diag-output .c-line').length >= "
+           f"{n + 2}", "two more lines", 10)
+    b.pump(0.3)
+    c.that(b.js(RAW_MARKED) is not None and abs(b.js(RAW_MARKED) - at) <= 1
+           and not b.js(RAW_AT_BOTTOM),
+           f"scrolled up, Raw does not move ({at} -> {b.js(RAW_MARKED)})")
+    words = b.js(f"{RAW_JUMP}.textContent").strip()
+    c.that(re.fullmatch(r"\d+ new lines, jump to latest", words) is not None,
+           f"and the control counts what arrived ({words!r})")
+    b.js(f"{RAW}.focus()")
+    b.key("End")
+    b.pump(0.3)
+    c.that(b.js(RAW_AT_BOTTOM) and b.js(f"{RAW_JUMP}.hidden"),
+           "End goes back to the newest line")
+    b.js("document.querySelector('#diag-stop').click()")
+    wait_done(b, "the ping for Raw", 10)
+    # View has nothing to jump to; Raw again opens at its newest.
+    b.js("document.querySelector('#diag-result [data-view=view]').click()")
+    c.that(b.js(f"{RAW_JUMP}.hidden"), "View shows no jump control")
+    b.js("document.querySelector('#diag-result [data-view=raw]').click()")
+    b.pump(0.2)
+    c.that(b.js(RAW_AT_BOTTOM), "Raw opens at its newest line again")
+    b.js("document.querySelector('#diag-result [data-view=view]').click()")
+  finally:
+    b.size(*e2e.DESKTOP)
+
+
 def view(b, js):
   """Evaluate `js` with `v` bound to the live view."""
   return b.js("(() => { try { const v = document.querySelector("
@@ -564,6 +634,7 @@ def run(c, args, url, password, e2e):
     login(e2e, b, url, args.user, password)
     print("tools: the stream")
     stream_checks(b, c, url)
+    raw_tail_checks(b, c, url, e2e)
     if args.box:
       setup_dns(args.box, e2e)
     print("tools: ping, trace, dns, scan, http against their raw output")

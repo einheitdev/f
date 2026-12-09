@@ -97,7 +97,7 @@
     </section>
   </div>
   <div class="c-row">
-    <section class="c-panel" aria-label="Result" id="diag-result" hidden>
+    <section class="c-panel t-tail" aria-label="Result" id="diag-result" hidden>
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span id="diag-title">Result</span>
         <span class="c-note t-summary" id="diag-summary"></span>
@@ -113,6 +113,7 @@
         <div class="c-cli-label t-words" id="diag-words"></div>
         <div class="t-view" id="diag-view" aria-live="polite"></div>
         <pre class="c-pre t-raw" id="diag-output" tabindex="0" aria-label="What the run printed" hidden></pre>
+        <button type="button" class="c-btn c-btn-sm t-jump" id="diag-jump" data-unread="0" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg><span data-tail-words>Jump to latest</span></button>
       </div>
     </section>
   </div>

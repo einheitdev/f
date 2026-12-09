@@ -1,17 +1,21 @@
-// logs.js: Settings, Logs. The filter is the page's address; new lines
-// arrive while Live is on:
+// logs.js: Settings, Logs. The filter is the page's address; the lines
+// read like a terminal, the oldest at the top and the newest at the
+// bottom, where the list opens and stays while the reader is there
+// (tail.js); new lines arrive while Live is on:
 //
 //   - /settings/logs/events is a WebSocket on which the console says
 //     the journal of f's units has new lines (its watcher asks f-confd
 //     every two seconds while a page listens). The page then fetches
 //     what came after its newest line, with its own filter, and puts it
-//     on top. A socket that closes is opened again, a little later each
-//     time. This is the Leases page's pattern; when the console has one
+//     at the bottom; past MOST_ROWS the oldest go from the top. A
+//     socket that closes is opened again, a little later each time.
+//     This is the Leases page's pattern; when the console has one
 //     shared stream, the watcher becomes a topic of it and only
 //     listen() below changes.
-//   - The exports are the same filter, as text or as JSON lines.
+//   - The exports are the same filter, as text or as JSON lines,
+//     oldest first as the page is.
 //
-// No framework, no dependency; loaded after console.js.
+// No framework, no dependency; loaded after console.js and tail.js.
 (function () {
   'use strict';
   var doc = document;
@@ -21,6 +25,7 @@
   var busy = false;
   var again = false;
   var wait = 1000;
+  var tail = null;
 
   function $(sel) { return doc.querySelector(sel); }
 
@@ -53,15 +58,20 @@
           if (j.cursor) page.dataset.cursor = j.cursor;
           if (j.html) {
             var body = $('#logs-rows');
-            body.insertAdjacentHTML('afterbegin', j.html);
-            var rows = body.querySelectorAll('tr[data-log-row]');
-            for (var i = MOST_ROWS; i < rows.length; i += 1) {
-              rows[i].remove();
-            }
+            body.insertAdjacentHTML('beforeend', j.html);
             if (window.Console && window.Console.renderTimes) {
               window.Console.renderTimes(body);
             }
+            // The oldest go, from the top; tail.js holds the view of a
+            // reader who is up there.
+            var rows = body.querySelectorAll('tr[data-log-row]');
+            for (var i = 0; i < rows.length - MOST_ROWS; i += 1) {
+              rows[i].remove();
+            }
             setCount();
+            if (tail) {
+              tail.changed(typeof j.count === 'number' ? j.count : undefined);
+            }
             root.dataset.logsTold = String(Date.now());
           }
           if (again) { again = false; fetchNew(); }
@@ -124,14 +134,34 @@
     });
   }
 
+  function initTail() {
+    var scroller = $('#logs-scroll');
+    if (!scroller || !window.Tail) return;
+    tail = window.Tail.attach(scroller, {
+      rows: 'tr[data-log-row]',
+      jump: $('#logs-jump'),
+      keys: $('#logs-panel'),
+      page: true,
+      content: [$('#logs-table')]
+    });
+    // Where the filter and the lines do not both fit (a phone), the
+    // page opens scrolled down to the lines, so that the newest is in
+    // view; the filter is above, a scroll away.
+    var page = $('#logs-page');
+    if (page && page.scrollHeight > page.clientHeight) {
+      page.scrollTop = page.scrollHeight;
+    }
+  }
+
   function init() {
     initFilter();
     initLive();
+    initTail();
     listen();
     root.dataset.logsReady = 'true';
   }
   function start() {
-    if (window.Console) { init(); return; }
+    if (window.Console && window.Tail) { init(); return; }
     setTimeout(start, 20);
   }
   if (doc.readyState === 'loading') {

@@ -402,6 +402,14 @@ TEST(LeasesPage, ADeviceHasItsHistoryNewestFirst) {
   const auto box = LeaseEventsView(h, 10, 10000);
   EXPECT_EQ(box["events"].size(), 3u);
   EXPECT_EQ(box["kept"], 3);
+  // The box's events read like a log: oldest first, the newest last.
+  EXPECT_EQ(box["events"][0]["at"], 9000);
+  EXPECT_EQ(box["events"][2]["at"], 9700);
+  // The newest n of them, still oldest first.
+  const auto two = LeaseEventsView(h, 2, 10000);
+  ASSERT_EQ(two["events"].size(), 2u);
+  EXPECT_EQ(two["events"][0]["at"], 9600);
+  EXPECT_EQ(two["events"][1]["at"], 9700);
 }
 
 TEST(LeaseCountdown, SecondsMinutesHoursDays) {

@@ -1,5 +1,7 @@
-{# Traffic, Leases: the box's newest lease events, newest first, from
-   the console's lease history (lease_watch.h). #}
+{# Traffic, Leases: the box's newest lease events, from the console's
+   lease history (lease_watch.h), read like a log: oldest first, the
+   newest at the bottom, where the panel stays (leases.js, tail.js).
+   data-key is an event's identity across two fetches. #}
 {% if length(history.events) == 0 %}
 <div class="c-empty" id="lease-events-none"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>Nothing has happened yet</strong><p>A device that takes, renews or lets go of an address is listed here from the moment the console sees it.</p></div>
 {% else %}
@@ -8,7 +10,7 @@
   <thead><tr><th>When</th><th>What</th><th>MAC</th><th>Hostname</th><th>Event</th></tr></thead>
   <tbody>
 {% for e in history.events %}
-    <tr data-event="{{ e.kind }}"><td data-label="When"><time data-ts="{{ e.at }}" data-ts-form="datetime"></time></td><td data-label="What"><span class="c-word"{% if e.kind == "conflict" %} data-state="bad"{% else if e.kind == "new" %} data-state="good"{% else if e.kind == "expired" %} data-state="warn"{% endif %}>{{ e.kind }}</span></td><td data-label="MAC">{{ e.mac }}</td><td data-label="Hostname">{{ e.hostname }}</td><td data-label="Event">{{ e.words }}</td></tr>
+    <tr data-event="{{ e.kind }}" data-key="{{ e.at }} {{ e.kind }} {{ e.mac }} {{ e.address }}"><td data-label="When"><time data-ts="{{ e.at }}" data-ts-form="datetime"></time></td><td data-label="What"><span class="c-word"{% if e.kind == "conflict" %} data-state="bad"{% else if e.kind == "new" %} data-state="good"{% else if e.kind == "expired" %} data-state="warn"{% endif %}>{{ e.kind }}</span></td><td data-label="MAC">{{ e.mac }}</td><td data-label="Hostname">{{ e.hostname }}</td><td data-label="Event">{{ e.words }}</td></tr>
 {% endfor %}
   </tbody>
 </table>

@@ -1,7 +1,9 @@
 {# Settings, Logs: the journal of f's own units, as f-confd reads it
    for the console (the console reads no journal itself). Filters are in
    the address; new lines arrive while the page is open (logs.js, over
-   /settings/logs/events); a filtered range can be exported. #}
+   /settings/logs/events); a filtered range can be exported. The lines
+   read like a terminal: oldest at the top, the newest at the bottom,
+   where their own scroller opens and stays (tail.js). #}
 <div class="c-toolbar">
   <span class="c-title">Logs</span>
   <div class="c-seg" data-seg="range" data-default="1h" role="group" aria-label="Time range">
@@ -15,7 +17,7 @@
   <a class="c-btn c-btn-sm" id="logs-export-text" href="/settings/logs/export?format=text" data-export><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>Text</a>
   <a class="c-btn c-btn-sm" id="logs-export-json" href="/settings/logs/export?format=json" data-export><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg>JSON</a>
   <button type="button" class="c-info" popovertarget="logs-about" aria-label="About the logs" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-  <div class="c-pop" id="logs-about" popover><p>The journal of this box's own services: fd, f-confd, f-update, dnsmasq, chrony, this console, f-metrics, firstboot, sshd and rsyslog. The console asks f-confd for it and reads nothing else of the journal.</p><p>Up to 500 lines of the range, newest first; new lines arrive while Live is on. An export is up to 5,000 lines of the same filter. From the box: <span class="c-inline-code">journalctl -u fd -u f-confd</span></p></div>
+  <div class="c-pop" id="logs-about" popover><p>The journal of this box's own services: fd, f-confd, f-update, dnsmasq, chrony, this console, f-metrics, firstboot, sshd and rsyslog. The console asks f-confd for it and reads nothing else of the journal.</p><p>Up to 500 lines of the range, the newest at the bottom; new lines arrive there while Live is on, and the list stays at the bottom unless you scroll up (End goes back). An export is up to 5,000 lines of the same filter. From the box: <span class="c-inline-code">journalctl -u fd -u f-confd</span></p></div>
 </div>
 <div class="c-content" id="logs-page" data-cursor="{{ cursor }}">
   <div class="c-row">
@@ -38,8 +40,10 @@
 {% if error != "" %}
   <div class="c-banner c-banner-box" data-state="bad" id="logs-error">{{ error }}</div>
 {% endif %}
-  <section class="c-panel" aria-label="Log lines">
-    <div class="c-panel-body">
+  <div class="c-row c-row-fill t-tail-row">
+  <section class="c-panel t-tail" aria-label="Log lines" id="logs-panel">
+    <div class="c-panel-body c-stack">
+      <div class="c-scroll" id="logs-scroll" tabindex="0" aria-label="Log lines, the newest at the bottom">
 {% if count == 0 and error == "" %}
       <div class="c-empty" id="logs-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><strong>No line</strong><p>Nothing of these units at this priority in this range.</p></div>
 {% endif %}
@@ -50,6 +54,9 @@
 {% include "fw/logs_rows" %}
         </tbody>
       </table>
+      </div>
+      <button type="button" class="c-btn c-btn-sm t-jump" id="logs-jump" data-unread="0" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg><span data-tail-words>Jump to latest</span></button>
     </div>
   </section>
+  </div>
 </div>

@@ -2686,8 +2686,11 @@ TEST(LeasesPageHtml, ADeviceInTheDockAndTheBoxsEvents) {
   EXPECT_TRUE(Has(dock, "took 10.9.0.50"));
   const auto events = RenderWith(
       eng, "fw/lease_events", {{"history", LeaseEventsView(h, 10, 10000)}});
-  EXPECT_TRUE(Has(events, "<tr data-event=\"conflict\">"));
+  EXPECT_TRUE(Has(events, "<tr data-event=\"conflict\" data-key=\""));
   EXPECT_TRUE(Has(events, "data-state=\"bad\">conflict</span>"));
+  // A log's order: the older event above, the newest at the bottom.
+  EXPECT_LT(events.find("data-event=\"new\""),
+            events.find("data-event=\"conflict\""));
   const auto tick = RenderWith(eng, "fw/leases_tick", {{"v", 7}});
   EXPECT_TRUE(Has(tick, "<i id=\"leases-tick\" data-v=\"7\" hidden></i>"));
 }
