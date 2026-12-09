@@ -608,8 +608,17 @@ TEST(FwEditLock, EditOpensAZonesFileOrMainInAPolicyDirectory) {
   auto main = Send(*alice, Req("edit", {"main"}, "alice"));
   ASSERT_TRUE(Ok(main)) << Explain(main);
   EXPECT_EQ(Read(dir / "main.fw"), "zone lan = [lo]\nzone dmz = [lo2]\n");
-  // Nothing else of the directory can be named.
-  for (const char* bad : {"Lan", "../x", "zones/../main.fw", "rules.fw"}) {
+  // A file of another name is made and imported, the zone files'
+  // import lines put in main.fw first: the same text.
+  box.UseEditor(box.ScriptEditor("tables-editor", "# tables\n"));
+  ASSERT_TRUE(Ok(Send(*alice, Req("edit", {"tables.fw"}, "alice"))));
+  EXPECT_EQ(Read(dir / "tables.fw"), "# tables\n");
+  EXPECT_EQ(Read(dir / "main.fw"),
+            "zone lan = [lo]\nzone dmz = [lo2]\nimport \"zones/lan.fw\"\n"
+            "import \"zones/dmz.fw\"\nimport \"tables.fw\"\n");
+  // Nothing that is not a policy file's path can be named.
+  for (const char* bad :
+       {"Lan", "../x", "zones/../main.fw", "x.txt", ".x.fw", "/etc/x.fw"}) {
     auto refused = Send(*alice, Req("edit", {bad}, "alice"));
     ASSERT_FALSE(Ok(refused)) << bad;
     EXPECT_EQ(Err(refused), "bad_argument") << bad;
