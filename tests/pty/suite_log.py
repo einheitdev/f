@@ -319,6 +319,15 @@ def pipes_and_completion(s):
     out = plain(cli.run("log explore | grep x"))
     s.check("the explorer is not piped", "takes the whole terminal" in out,
             out)
+    # The pipe captures before f's own hook runs the follow, at the
+    # prompt as in a one-shot, so the follow is refused here too and
+    # does not stream past the filter.
+    out = plain(cli.run("show log fd follow | grep x", 6.0))
+    refused = "grep <text>" in out
+    s.check("at the prompt a follow through a pipe is refused, with the "
+            "way", refused and "attached" not in out, out)
+    if not refused:
+      cli.send("\x03", 1.0)
     cli.send("show log fd priority w")
     out = plain(cli.send("\t", 1.2))
     s.check("Tab completes a priority", "warning" in out, out)
