@@ -173,6 +173,13 @@ class FakeBox(fu.System):
     self.apt_update_error = False
     # fd after its start limit: down until it is started again.
     self.fd_failed = False
+    # The bundle fd's status names as running: None is what `current`
+    # names, as an fd that keeps it up to date reports; a name is what
+    # an older fd reported after a reload, the bundle it started with.
+    self.fd_says = None
+    # The bundle a started fd falls back to, '' when it loads `current`.
+    self.fd_falls_back_to = ""
+    self.fd_degraded = False
 
   def now(self):
     return self.t
@@ -214,7 +221,11 @@ class FakeBox(fu.System):
       return 0, self.deb_version(argv[2]) + "\n"
     if argv[:2] == ["fctl", "status"]:
       j = {"policy_unconfirmed": self.policy_pending,
-           "bundle": {"running": "v-1"}}
+           "bundle": {"running": self.fd_says or os.readlink(
+             self.at("/var/lib/f/compiled/current"))}}
+      if self.fd_degraded:
+        j["bundle"].update(degraded=True,
+                           reason="current did not load; falling back")
       if self.policy_pending:
         j.update(policy_revert_in_s=120, policy_pending_by="alice")
       return 0, json.dumps(j)
@@ -236,6 +247,9 @@ class FakeBox(fu.System):
       self.exe[argv[2]] = "new" if argv[2] in self.exe else ""
       if argv[2] == "fd.service":
         self.fd_failed = not self.healthy()
+        # A started fd says what it loaded.
+        self.fd_says = self.fd_falls_back_to or None
+        self.fd_degraded = bool(self.fd_falls_back_to)
       return 0, ""
     if argv[:3] == ["systemctl", "start", "--no-block"]:
       self.unit_started += 1
@@ -483,6 +497,95 @@ def test_rollback_now(box):
   assert res["outcome"] == "rolled-back"
   assert "alice asked for it" in res["message"]
   assert fake.installed == "0.17.0-1"
+
+def test_bundle_expectation_is_what_current_named_before():
+  before = {"current": "20261209T104344Z", "bundle": "v-20261208T200507Z"}
+  now = "20261209T104344Z"
+
+  def fd(running, **guard):
+    return {"bundle": {"running": running, **guard}}
+  # A restarted fd runs what `current` named: healthy, whatever an older
+  # fd said before it was restarted.
+  assert fu.bundle_problems(before, fd(now), now) == []
+  # An fd that was not restarted still says the bundle it started with.
+  assert fu.bundle_problems(before, fd("v-20261208T200507Z"), now) == []
+  # Anything else is not the policy that ran.
+  problems = fu.bundle_problems(before, fd("20261209T110000Z"), now)
+  assert problems == ["fd runs bundle 20261209T110000Z, not "
+                      "20261209T104344Z, the one it ran before the update"]
+  # `current` moved: the next start loads another policy.
+  problems = fu.bundle_problems(before, fd(now), "v-20261208T200507Z")
+  assert len(problems) == 1 and problems[0].startswith(
+    "v-20261208T200507Z is the bundle fd loads at its next start, not "
+    "20261209T104344Z")
+  # A fallback to the bundle it reported before is caught by `degraded`.
+  problems = fu.bundle_problems(
+    before, fd("v-20261208T200507Z", degraded=True, reason="quarantined"),
+    now)
+  assert problems == ["fd fell back to another bundle: quarantined"]
+  # A box that was already degraded is not blamed on the update.
+  assert fu.bundle_problems(
+    {**before, "degraded": True},
+    fd("v-20261208T200507Z", degraded=True), now) == []
+  # A policy change made while the update ran is named as such.
+  problems = fu.bundle_problems(
+    before, {**fd("20261209T110000Z"), "policy_unconfirmed": True,
+             "policy_pending_by": "bob"}, now)
+  assert problems[-1] == ("a policy change by bob was applied during the "
+                          "update and waits to be confirmed")
+
+def test_without_a_current_only_what_fd_said_is_expected():
+  before = {"current": "", "bundle": "v-1"}
+  assert fu.bundle_problems(before, {"bundle": {"running": "v-1"}}, "") == []
+  assert fu.bundle_problems(before, {"bundle": {"running": "v-2"}}, "")
+  assert fu.bundle_problems({}, {"bundle": {"running": "v-2"}}, "") == []
+
+def _policy_changed_since_fd_started(fake, root):
+  """What the owner's box had: fd started with v-1, a policy change was
+  applied and confirmed (v-2, `current`), and fd's status still named
+  v-1, as an fd before the fix did."""
+  (root / "var/lib/f/compiled/v-2").mkdir()
+  (root / "var/lib/f/compiled/current").unlink()
+  (root / "var/lib/f/compiled/current").symlink_to("v-2")
+  fake.fd_says = "v-1"
+
+def test_an_update_after_a_confirmed_policy_change_is_healthy(box):
+  fake, up, root = box
+  _policy_changed_since_fd_started(fake, root)
+  ask(up, "check")
+  res = ask(up, "apply")
+  assert res["outcome"] == "installed", res
+  assert ["systemctl", "restart", "fd.service"] in fake.calls
+  assert ask(up, "confirm")["outcome"] == "confirmed"
+  assert os.readlink(root / "var/lib/f/compiled/current") == "v-2"
+
+def test_a_rollback_after_a_confirmed_policy_change_ends_healthy(box):
+  fake, up, root = box
+  _policy_changed_since_fd_started(fake, root)
+  ask(up, "check")
+  ask(up, "apply")
+  res = ask(up, "rollback")
+  assert res["outcome"] == "rolled-back", res
+  assert fake.installed == "0.17.0-1"
+
+def test_a_broken_version_rolled_back_after_a_policy_change(box):
+  fake, up, root = box
+  _policy_changed_since_fd_started(fake, root)
+  fake.broken.add("0.17.1-1")
+  ask(up, "check")
+  res = ask(up, "apply")
+  assert res["outcome"] == "rolled-back", res
+  assert "runs bundle" not in res["message"]
+
+def test_a_new_fd_that_falls_back_is_rolled_back(box):
+  fake, up, root = box
+  _policy_changed_since_fd_started(fake, root)
+  fake.fd_falls_back_to = "v-1"
+  ask(up, "check")
+  res = ask(up, "apply")
+  assert res["outcome"] in ("rolled-back", "rollback-failed"), res
+  assert "fd fell back to another bundle: current did not load" in \
+    res["message"]
 
 def test_refused_while_a_policy_change_is_pending(box):
   fake, up, _ = box

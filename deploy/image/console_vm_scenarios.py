@@ -29,7 +29,8 @@ these may never do to this machine: they keep to it).
       loopback and reached through QEMU's user-mode gateway. Install OLD
       (built with the test key as its repository key), provision it,
       point f's source at URL, then four walks: an update refused while
-      a policy change waits to be confirmed; an update installed from
+      a policy change waits to be confirmed; the policy split by zone
+      from the console and confirmed, then an update installed from
       the console, the console back on the LAN over HTTPS with the
       confirm banner, and confirmed; a new version whose fd does not
       start, rolled back by the health check; and one nobody confirms,
@@ -446,6 +447,15 @@ def _policy(sh):
   return (sh("readlink /var/lib/f/compiled/current").stdout.strip(),
           _xdp_ports(sh))
 
+def _fd_bundle(sh):
+  """The `bundle` section of fd's status: what runs, current,
+  last-known-good."""
+  out = sh("fctl status", check=False).stdout.strip().splitlines()
+  try:
+    return json.loads(out[-1]).get("bundle") or {}
+  except (ValueError, IndexError):
+    return {}
+
 def _console_back(console_port, password, limit=180, user=UPDATE_ADMIN):
   """The console answering HTTPS on its LAN address again; a session."""
   end = time.time() + limit
@@ -544,6 +554,35 @@ def update(state, args, ssh_port, console_port):
   web.post("/policy/revert", {})
   web.post("/policy/discard", {})
   time.sleep(2)
+
+  # What the owner's box did before an update was rolled back for a
+  # stale expectation: fd's status named the bundle fd had started with,
+  # and the restarted fd ran the split's.
+  print("a policy change confirmed before the update: split by zone")
+  web.post("/policy/split", {})
+  web.get("/policy/review")
+  status, applied = web.post("/policy/apply", {"minutes": 5})
+  c.that(status == 200 and "error" not in applied,
+         "the split is applied with a window", str(applied)[:200])
+  lkg_on_trial = sh("readlink /var/lib/f/compiled/last-known-good",
+                    check=False).stdout.strip()
+  c.that(lkg_on_trial != _policy(sh)[0],
+         "on trial, the split is not the last-known-good",
+         f"{lkg_on_trial} vs {_policy(sh)[0]}")
+  time.sleep(2)
+  status, _ = web.post("/policy/confirm", {})
+  c.that(status == 200, "and confirmed")
+  # Autoreload looks every 5 s; let it see the directory.
+  time.sleep(8)
+  c.that(sh("test -d /etc/f/policy && echo dir", check=False).stdout.strip()
+         == "dir", "the policy is a directory now")
+  split_bundle = _policy(sh)[0]
+  guard = _fd_bundle(sh)
+  c.that(guard.get("running") == split_bundle,
+         "fd's status names the split's bundle as running", str(guard))
+  c.that(sh("readlink /var/lib/f/compiled/last-known-good",
+            check=False).stdout.strip() == split_bundle,
+         "confirmed, it is the last-known-good", str(guard))
 
   print(f"install {new} from the console, and confirm it")
   before_policy = _policy(sh)
