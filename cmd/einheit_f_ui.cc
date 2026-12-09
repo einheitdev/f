@@ -54,6 +54,25 @@
 #error "einheit-f-ui cannot serve TLS without CROW_ENABLE_SSL"
 #endif
 
+namespace {
+
+// The policy as the compiler reads it: the file, or a policy directory
+// beside it (`/etc/f/policy`, after a split or on an appliance) when the
+// file is not there. `path` may name the directory itself. Never an
+// ifstream on the path: reading a directory throws.
+auto PolicyTextAt(const std::string& path) -> std::string {
+  std::string source = path;
+  std::error_code missing;
+  if (!std::filesystem::exists(source, missing)) {
+    const auto dir = std::filesystem::path(source).parent_path() / "policy";
+    if (std::filesystem::is_directory(dir, missing)) source = dir.string();
+  }
+  const auto files = f::policy::ReadPolicySource(source);
+  return files ? f::policy::PolicyText(*files) : std::string();
+}
+
+}  // namespace
+
 auto main(int argc, char** argv) -> int {
   CLI::App app{
       "einheit-f-ui — f firewall web dashboard"};
@@ -194,11 +213,8 @@ auto main(int argc, char** argv) -> int {
                                resolve_for);
       return 2;
     }
-    std::ifstream in(policy_file, std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)),
-                           std::istreambuf_iterator<char>());
     const auto c = einheit::adapters::fw::ChooseListen(
-        text, port, switches.Enabled(*feature),
+        PolicyTextAt(policy_file), port, switches.Enabled(*feature),
         einheit::adapters::fw::KernelAddressesOf);
     std::cout << nlohmann::json{{"address", c.address},
                                 {"zone", c.zone},
@@ -234,21 +250,8 @@ auto main(int argc, char** argv) -> int {
     f::sysconfig::FeaturePaths paths;
     paths.etc = features;
     const auto switches = f::sysconfig::LoadFeatures(paths);
-    // The policy as the compiler reads it: the file, or a policy
-    // directory beside it (`/etc/f/policy`, after a split or on an
-    // appliance) when the file is not there.
-    std::string source = policy_file;
-    std::error_code missing;
-    if (!std::filesystem::exists(source, missing)) {
-      const auto dir =
-          std::filesystem::path(source).parent_path() / "policy";
-      if (std::filesystem::is_directory(dir, missing)) source = dir.string();
-    }
-    const auto files = f::policy::ReadPolicySource(source);
-    const std::string text = files ? f::policy::PolicyText(*files)
-                                   : std::string();
     return einheit::adapters::fw::ChooseListen(
-        text, port,
+        PolicyTextAt(policy_file), port,
         switches.Enabled(f::sysconfig::Feature::kConsoleLan),
         einheit::adapters::fw::KernelAddressesOf);
   };

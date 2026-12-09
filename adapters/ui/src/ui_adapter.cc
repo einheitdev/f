@@ -4634,12 +4634,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto cm = cand ? cand->metrics : lm;
     const bool feature =
         CurrentFeatures().Enabled(sc::Feature::kMetrics);
-    std::string policy;
-    {
-      std::ifstream in(console_.SourcePath(), std::ios::binary);
-      policy.assign(std::istreambuf_iterator<char>(in),
-                    std::istreambuf_iterator<char>());
-    }
+    // The policy as the compiler reads it: one file, or a policy
+    // directory's files assembled (an ifstream on a directory throws).
+    const auto files = ::f::policy::ReadPolicySource(console_.SourcePath());
+    const std::string policy =
+        files ? ::f::policy::PolicyText(*files) : std::string();
     const auto listen = ChooseListen(policy,
                                      static_cast<std::uint16_t>(lm.port),
                                      feature, KernelAddressesOf);

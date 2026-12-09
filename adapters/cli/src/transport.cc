@@ -7064,7 +7064,7 @@ class FLocalTransport final
   /// The zones of the policy, each with whether it admits TCP `port`.
   auto SshZonesJson(int port) const -> json {
     auto out = json::array();
-    for (const auto& z : fw::ListenZones(ReadFile(cfg_.fw_source),
+    for (const auto& z : fw::ListenZones(SourceText(),
                                          static_cast<std::uint16_t>(port))) {
       out.push_back(
           {{"zone", z.name}, {"admits", z.admits}, {"uplink", z.uplink}});
@@ -7987,7 +7987,7 @@ class FLocalTransport final
 
   auto MetricsJson(const sc::MetricsConfig& m) -> json {
     const auto listen = fw::ChooseListen(
-        ReadFile(cfg_.fw_source), static_cast<std::uint16_t>(m.port),
+        SourceText(), static_cast<std::uint16_t>(m.port),
         Features().Enabled(sc::Feature::kMetrics), fw::KernelAddressesOf);
     return fw::MetricsView(m, Features().Enabled(sc::Feature::kMetrics),
                            listen.zone.empty() ? std::string()

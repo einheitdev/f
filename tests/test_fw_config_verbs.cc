@@ -1176,4 +1176,33 @@ TEST(FwSurface, TheChangePipelineIsRegistered) {
   }
 }
 
+// After a split the policy is a directory. Reading it as one file
+// throws ("basic_filebuf::underflow ... Is a directory"), which took
+// down Settings, Monitoring in the console; the CLI's metrics and SSH
+// views read it the same way.
+TEST_F(ConfigVerbs, MetricsAndSshReadAPolicyDirectory) {
+  const auto dir = dir_ / "policy";
+  WriteText(dir / "main.fw",
+            "zone testnet = [lo]\nimport \"zones/testnet.fw\"\n");
+  WriteText(dir / "zones" / "testnet.fw",
+            std::string(kPolicy).substr(std::string(kPolicy).find('@')));
+  std::filesystem::remove(PolicyPath());
+  cfg_.fw_source = dir.string();
+
+  auto metrics = Send("show_metrics");
+  ASSERT_EQ(metrics.status, proto::ResponseStatus::Ok)
+      << (metrics.error ? metrics.error->message : "");
+  EXPECT_TRUE(Body(metrics).contains("port")) << Body(metrics).dump();
+
+  auto ssh = Send("show_ssh");
+  ASSERT_EQ(ssh.status, proto::ResponseStatus::Ok)
+      << (ssh.error ? ssh.error->message : "");
+  // The zones come from the directory's text, so testnet is there and
+  // admits SSH on 22 as its file says.
+  const auto zones = Body(ssh).value("zones", json::array());
+  ASSERT_EQ(zones.size(), 1U) << zones.dump();
+  EXPECT_EQ(zones[0].value("zone", ""), "testnet");
+  EXPECT_TRUE(zones[0].value("admits", false));
+}
+
 }  // namespace
