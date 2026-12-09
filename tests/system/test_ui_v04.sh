@@ -12,7 +12,7 @@ SOCK=ipc:///tmp/fdtest.sock
 
 fail() { echo "FAIL: $*"; pkill -f "einheit-f-ui --socket" 2>/dev/null; bash "$here/lib/gw_topo.sh" down; exit 1; }
 
-FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fd}" \
+FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fwd}" \
   bash "$here/lib/gw_topo.sh" up "$BUNDLE" || fail "topology up"
 
 # Inject a masqueraded flow so NAT + (potentially) conntrack populate.

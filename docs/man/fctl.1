@@ -1,0 +1,38 @@
+.TH FCTL 1 "December 2026" "f" "User Commands"
+.SH NAME
+fctl \- control the f firewall daemon
+.SH SYNOPSIS
+.B fctl
+[\fB\-s\fR \fIADDRESS\fR] \fBstatus\fR | \fBhealth\fR [\fB\-q\fR] | \fBstop\fR | \fBload\fR \fIVERSION\fR
+.SH DESCRIPTION
+.B fctl
+talks to
+.BR fwd (1)
+on its control socket, without the CLI's session layer: it is what is
+left when the rest of the box is broken.
+.SH COMMANDS
+.TP
+.B status
+Print the daemon's status as JSON. Exits 2 when fwd does not answer.
+.TP
+.BR health " [\fB\-q\fR]"
+Exit 0 when the datapath is armed, 1 when fwd answers but is not
+filtering, 2 when fwd does not answer.
+.B \-q
+prints nothing.
+.TP
+.B stop
+Stop the daemon.
+.TP
+.BI load " VERSION"
+Load a bundle that is already compiled under the compiled directory,
+named by its directory, and make it current.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-socket " \fIADDRESS\fR"
+The control socket, by default
+.IR ipc:///run/f/control.sock .
+A member of the group f-control may use it.
+.SH SEE ALSO
+.BR fwd (1),
+.BR fwl (1)

@@ -243,7 +243,7 @@ def deploy_f(container, build, state):
   # f-sysconf too: the units' ExecCondition is `f-sysconf gate`, and an
   # image's older copy has no such command.
   # f-ssh-sync: f-confd runs it for the SSH accounts (no systemd here).
-  for name in ("fd", "einheit-f", "fctl", "f-confd", "f-sysconf",
+  for name in ("fwd", "einheit-f", "fctl", "f-confd", "f-sysconf",
                "f-ssh-sync"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
@@ -254,12 +254,14 @@ def deploy_f(container, build, state):
   run("docker", "cp", stage, f"{container}:/opt/stage-f")
   stop_by_pidfile(container, "confd")
   sh(container, f"""
-pid=$(pgrep -x fd || true)
+pid=$(pgrep -x 'fwd|fd' || true)
 if [ -n "$pid" ]; then
   kill $pid
-  for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
+  for i in $(seq 1 40); do
+    pgrep -x 'fwd|fd' >/dev/null || break; sleep 0.25
+  done
 fi
-install -m 755 /opt/stage-f/fd /opt/stage-f/einheit-f /opt/stage-f/fctl \
+install -m 755 /opt/stage-f/fwd /opt/stage-f/einheit-f /opt/stage-f/fctl \
   /opt/stage-f/f-confd /opt/stage-f/f-sysconf /opt/stage-f/f-ssh-sync \
   /usr/bin/
 rm -rf /usr/lib/f/python/fwl /usr/lib/f/python/f_agent
@@ -270,7 +272,7 @@ find /usr/lib/f/python/fwl -name __pycache__ -prune -exec rm -rf {{}} +
 rm -rf /opt/stage-f
 echo {marker} > /opt/f-build
 """)
-  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf, fwl and "
+  print(f"{container}: fwd, f-confd, einheit-f, fctl, f-sysconf, fwl and "
         "f-metrics of "
         f"{marker[:7]}")
 
@@ -288,14 +290,14 @@ def start_fd(container):
 getent group f-control >/dev/null || groupadd --system f-control
 [ -S /run/f/control.sock ] || exit 0
 [ "$(stat -c %G:%a /run/f/control.sock)" = f-control:660 ] && exit 0
-pid=$(pgrep -x fd || true)
+pid=$(pgrep -x 'fwd|fd' || true)
 [ -n "$pid" ] || exit 0
 kill $pid
-for i in $(seq 1 40); do pgrep -x fd >/dev/null || break; sleep 0.25; done
+for i in $(seq 1 40); do pgrep -x 'fwd|fd' >/dev/null || break; sleep 0.25; done
 """)
   sh(container, """
 fctl status >/dev/null 2>&1 ||
-  setsid nohup /usr/bin/fd -c /etc/f/fd.yaml run \
+  setsid nohup /usr/bin/fwd -c /etc/f/fd.yaml run \
     > /var/log/f/fd.log 2>&1 &
 for i in $(seq 1 80); do
   [ -S /run/f/control.sock ] && fctl status >/dev/null 2>&1 && exit 0

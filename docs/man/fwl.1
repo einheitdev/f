@@ -1,0 +1,52 @@
+.TH FWL 1 "December 2026" "f" "User Commands"
+.SH NAME
+fwl \- the f policy compiler
+.SH SYNOPSIS
+.B fwl
+\fICOMMAND\fR [\fIOPTIONS\fR] \fIPOLICY\fR
+.SH DESCRIPTION
+.B fwl
+reads a policy written in FWL, checks it, and compiles it to the eBPF C
+programs and the bundle that
+.BR fwd (1)
+loads. A policy is a file, or a directory whose
+.I main.fw
+imports the others. The C is compiled with
+.BR clang (1).
+.SH COMMANDS
+.TP
+.BI check " POLICY"
+Parse and analyse a policy; print its warnings and errors.
+.TP
+.BI compile " POLICY " \-\-bundle " DIR"
+Compile a policy into a bundle directory: one object per zone, the
+maps, and the manifest fwd reads.
+.TP
+.BI parse " POLICY"
+Print the policy as fwl understood it.
+.TP
+.BI interpret " POLICY PACKETS"
+Decide packets with the reference interpreter, without the kernel.
+.TP
+.BI test " DIR"
+Run a policy's tests.
+.TP
+.BI split " POLICY"
+Split a policy file into a directory with a file per zone.
+.TP
+.BI join " DIR"
+Join a policy directory into one file.
+.TP
+.B version
+Print the version.
+.PP
+.B fwl \fICOMMAND\fR \-\-help
+lists each command's options.
+.SH EXAMPLES
+.nf
+fwl check /etc/f/rules.fw
+fwl compile /etc/f/rules.fw \-\-bundle /var/lib/f/compiled/v\-1
+.fi
+.SH SEE ALSO
+.BR fwd (1),
+.BR fctl (1)

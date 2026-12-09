@@ -42,7 +42,7 @@ FW
 rm -rf "$BUNDLE"
 "$FWL" compile "$SRC" --bundle "$BUNDLE" >/dev/null 2>&1 || fail "prebuild"
 
-FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fd}" FT_SOURCE="$SRC" FT_FWL="$FWL" \
+FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fwd}" FT_SOURCE="$SRC" FT_FWL="$FWL" \
   bash "$here/lib/gw_topo.sh" up "$BUNDLE" || fail "topology up failed"
 
 # 1. Baseline.

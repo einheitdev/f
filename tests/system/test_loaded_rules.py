@@ -47,7 +47,7 @@ netns, with the web UI beside it:
      apart.
 
 Run on the target, as root:
-  sudo ./test_loaded_rules.py --fd ../../build/fd \\
+  sudo ./test_loaded_rules.py --fd ../../build/fwd \\
       --cli ../../build/einheit-f --ui ../../build/einheit-f-ui
 """
 import argparse
@@ -1013,7 +1013,7 @@ def scenario_bundle_recompiled_behind_the_daemon(fd, cli_bin, ui_bin,
 def main():
   ap = argparse.ArgumentParser()
   here = os.path.dirname(os.path.abspath(__file__))
-  ap.add_argument("--fd", default=os.path.join(here, "../../build/fd"))
+  ap.add_argument("--fd", default=os.path.join(here, "../../build/fwd"))
   ap.add_argument("--cli", default=os.path.join(
       here, "../../build/einheit-f"))
   ap.add_argument("--ui", default=os.path.join(

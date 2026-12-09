@@ -523,7 +523,7 @@ def hwmon_by_name(name: str) -> str:
 
 def fd_process() -> dict:
   """fd's RSS, CPU and uptime, read from /proc rather than claimed."""
-  pid = out(["pidof", "fd"]).split()
+  pid = out(["pidof", "fwd"]).split()
   info = {"pid": -1, "rss_kb": -1, "cpu_ms": -1}
   if not pid:
     return info

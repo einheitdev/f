@@ -53,7 +53,7 @@ namespace plus ip_forward, and is worth doing"). It needs root and a
 kernel with veth XDP; it does not need the rig.
 
 Usage:
-  sudo python3 three_zone_gateway_netns.py --fd build/fd [--fwl fwl]
+  sudo python3 three_zone_gateway_netns.py --fd build/fwd [--fwl fwl]
 """
 import argparse
 import atexit
@@ -370,7 +370,7 @@ def arm_forwarding_restore(saved):
 def main() -> int:
   """Build the bench, run both exchanges, and report."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", required=True, help="path to the fd binary")
+  ap.add_argument("--fd", required=True, help="path to the fwd binary")
   ap.add_argument("--fwl", default="fwl", help="the fwl compiler")
   ap.add_argument("--fctl", default=None,
                   help="path to fctl (default: beside fd)")

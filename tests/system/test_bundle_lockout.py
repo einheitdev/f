@@ -53,7 +53,7 @@ usually a `pip install --user` script that root cannot see, so pass it
 as a command:
 
     sudo env PYTHONPATH=fwl python3 tests/system/test_bundle_lockout.py \
-      --fd build/fd --fwl "python3 -c 'from fwl.cli import main; main()'"
+      --fd build/fwd --fwl "python3 -c 'from fwl.cli import main; main()'"
 """
 
 import argparse
@@ -453,7 +453,7 @@ SCENARIOS = [
 
 def main():
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd", help="path to the fd binary")
+  ap.add_argument("--fd", default="build/fwd", help="path to the fwd binary")
   ap.add_argument(
     "--fwl", default=shutil.which("fwl") or "fwl",
     help="the compiler, as a command. Split like a shell word list, so "

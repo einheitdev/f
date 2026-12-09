@@ -51,7 +51,7 @@ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
 Start the daemon. It attaches to the interfaces the bundle's zones name; there is no interface flag, because a list that disagreed with the policy was a box enforcing something nobody wrote:
 
 ```bash
-sudo ./build/fd run --bundle-dir /var/lib/f/compiled
+sudo ./build/fwd run --bundle-dir /var/lib/f/compiled
 ```
 
 `fd` refuses to start without a compiled bundle at `<bundle-dir>/current`; [docs/install.md](install.md) shows how the first one gets there.

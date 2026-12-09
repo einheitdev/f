@@ -1,0 +1,83 @@
+.TH FWD 1 "December 2026" "f" "User Commands"
+.SH NAME
+fwd \- the f firewall daemon
+.SH SYNOPSIS
+.B fwd
+[\fIOPTIONS\fR] \fBrun\fR | \fBstart\fR | \fBverify-bundle\fR [\fIDIR\fR] | \fBclose-forwarding\fR
+.SH DESCRIPTION
+.B fwd
+loads a policy compiled by
+.BR fwl (1)
+into the kernel as eBPF programs, attaches them to the interfaces the
+policy names with XDP and tc, and keeps the connection tracking, NAT,
+routes and neighbours they use.
+It is run by systemd as
+.BR fd.service ,
+whose name it kept when the program was renamed from
+.B fd
+(the name of another Debian package's program).
+.PP
+fwd loads the bundle that
+.I /var/lib/f/compiled/current
+names, and refuses to start without one.
+It answers
+.BR fctl (1)
+and the CLI on a ZeroMQ socket, by default
+.IR ipc:///run/f/control.sock .
+.SH COMMANDS
+.TP
+.B run
+Run in the foreground. Under systemd, readiness is reported once the
+programs are attached.
+.TP
+.B start
+Daemonize and run.
+.TP
+.BR verify-bundle " [\fIDIR\fR]"
+Ask the kernel whether it takes a bundle, without attaching it or moving
+.IR current .
+.TP
+.B close-forwarding
+Set net.ipv4.ip_forward to 0 and exit. fd.service runs this after the
+daemon has stopped, however it stopped, so the box does not route
+without a firewall.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIFILE\fR"
+The configuration file, usually
+.IR /etc/f/fd.yaml .
+Options on the command line override it.
+.TP
+.BR \-s ", " \-\-socket " \fIADDRESS\fR"
+The control socket's ZeroMQ address.
+.TP
+.BI \-\-pin\-path " DIR"
+Where BPF maps are pinned, under /sys/fs/bpf.
+.TP
+.BI \-\-bundle\-dir " DIR"
+The root of the compiled bundles, by default
+.IR /var/lib/f/compiled .
+.TP
+.BI \-\-change\-rules " FILE"
+The change rules every policy apply is held to.
+.TP
+.BR \-l ", " \-\-log\-level " \fILEVEL\fR"
+One of trace, debug, info, warn, error; also read from F_LOG_LEVEL.
+.SH FILES
+.TP
+.I /etc/f/fd.yaml
+The daemon's configuration; a template is in
+.IR /usr/share/f/fd.yaml .
+.TP
+.I /var/lib/f/compiled
+Compiled bundles, and the links current and last-known-good.
+.TP
+.I /run/f/control.sock
+The control socket, owned by the group f-control.
+.SH EXIT STATUS
+0 on a clean stop, non-zero when the bundle could not be loaded or the
+daemon failed.
+.SH SEE ALSO
+.BR fctl (1),
+.BR fwl (1),
+.BR bpftool (8)

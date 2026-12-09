@@ -1,0 +1,11 @@
+# fwl checks and compiles a policy, with clang and the BPF headers the
+# package depends on.
+Tests: fwl-compiles
+Depends: f-firewall-core
+Restrictions: allow-stderr
+
+# fwd loads that policy on a veth pair in a network namespace of its
+# own, and fctl sees it armed: BPF needs root and a kernel of its own.
+Tests: fwd-runs
+Depends: f-firewall-core, iproute2
+Restrictions: needs-root, isolation-machine, allow-stderr

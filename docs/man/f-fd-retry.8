@@ -1,0 +1,26 @@
+.TH F-FD-RETRY 8 "December 2026" "f" "System Administration"
+.SH NAME
+f-fd-retry \- start the f firewall daemon again after systemd gave up on it
+.SH SYNOPSIS
+.B f-fd-retry
+.SH DESCRIPTION
+.B fd.service
+keeps a start limit, three starts in five minutes, so that a policy that
+cannot load releases network.target and the box's management access at
+boot. On a running box that limit would leave the firewall down for
+good.
+.B f-fd-retry
+runs as fd.service's OnFailure= unit,
+.BR f-fd-retry.service :
+it waits 10 seconds, then 20, 40 and at most 60, clears the failure and
+starts fd.service again without waiting for it. The wait goes back to 10
+seconds once fwd has stayed up for ten minutes.
+.PP
+It is not meant to be run by hand.
+.SH FILES
+.TP
+.I /run/f/fd-retry.json
+The last attempt and when it was made.
+.SH SEE ALSO
+.BR fwd (1),
+.BR systemd.unit (5)

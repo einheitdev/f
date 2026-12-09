@@ -1,5 +1,5 @@
 #!/bin/sh
-# f-firewall postrm. /etc/f and /var/lib/f are left alone on remove;
+# f-kubernetes postrm. /etc/f and /var/lib/f are left alone on remove;
 # they are the box's configuration and its policy history.
 #
 # On remove and purge, f's Kubernetes CNI configuration and plugin go:

@@ -537,6 +537,9 @@ def test_the_bundle_of_a_split_policy_is_the_one_files(tmp_path, example):
   """Through `fwl compile --bundle`: every object byte for byte, and the
   manifest the same but for where the source is."""
   src = FWL / example
+  if not src.exists():
+    # The core's own source (f-firewall-core) has no console dev box.
+    pytest.skip(f"{example} is not in this tree")
   d = tmp_path / "policy"
   policydir.write_dir(d, policydir.split(src.read_text()))
   one = _bundle(tmp_path, src, "one")

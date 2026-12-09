@@ -1,0 +1,13 @@
+#!/bin/sh
+# f-appliance postinst: systemd is told about the units, and nothing is
+# started. firstboot, the updater, the backups and the history are
+# started by firstboot or by the console, never by an install.
+#
+# DPKG_ROOT is dpkg's --root, and what the package test runs this under.
+set -e
+
+if [ "$1" = "configure" ] && [ -z "${DPKG_ROOT:-}" ] &&
+   [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+exit 0

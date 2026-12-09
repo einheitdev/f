@@ -86,7 +86,7 @@ latency_stats() {
 
 fd_cpu_ms() {
   awk '{print int(($14 + $15) * 1000 / '"$(getconf CLK_TCK)"')}' \
-    "/proc/$(pidof fd)/stat"
+    "/proc/$(pidof fwd)/stat"
 }
 
 # --- 1. baseline: empty table ---------------------------------------

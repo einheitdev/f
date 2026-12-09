@@ -312,3 +312,91 @@ def test_helm_arch():
   assert build.helm_arch("aarch64") == "arm64"
   with pytest.raises(build.StepFailed):
     build.helm_arch("riscv64")
+def test_the_core_source_is_the_firewall_and_not_the_rest():
+  """dist-core's selection, on the paths that decide it."""
+  tracked = ["CMakeLists.txt", "cmd/fwd.cc", "cmd/fctl.cc",
+             "cmd/einheit_f.cc", "src/engine.cc", "src/terminal.cc",
+             "src/confd/system_backend.cc", "src/sysconfig/model.cc",
+             "src/ssh/files.cc", "src/ssh/pubkey.cc", "include/f/engine.h",
+             "include/f/terminal.h", "include/f/confd/x.h",
+             "include/f/ssh/files.h", "include/f/ssh/pubkey.h",
+             "tests/test_engine_lifecycle.cc", "tests/test_fw_verbs.cc",
+             "tests/test_confd_system.cc", "tests/test_ui_pages.cc",
+             "tests/support/fake_systemctl.py", "fwl/fwl/cli.py",
+             "fwl/tests/unit/test_parser.py",
+             "fwl/tests/system/fail_closed_netns.py",
+             "adapters/ui/assets/fwl.js", "deploy/f_update.py",
+             "deploy/fwl_launcher.py", "deploy/systemd/fd.service",
+             "deploy/systemd/einheit-f-ui.service", "docs/man/fwd.1",
+             "docs/install.md", "cmake/deps.cmake",
+             "cmake/system_deps.cmake"]
+  assert build.core_source_files(tracked) == sorted([
+      "CMakeLists.txt", "cmd/fwd.cc", "cmd/fctl.cc", "src/engine.cc",
+      "src/sysconfig/model.cc", "src/ssh/files.cc", "include/f/engine.h",
+      "include/f/ssh/files.h", "tests/test_engine_lifecycle.cc",
+      "tests/support/fake_systemctl.py", "fwl/fwl/cli.py",
+      "fwl/tests/unit/test_parser.py", "deploy/fwl_launcher.py",
+      "deploy/systemd/fd.service", "docs/man/fwd.1",
+      "cmake/system_deps.cmake"])
+def test_the_core_tarball_is_reproducible(tmp_path):
+  """Two tarballs of the same files are the same bytes."""
+  src = tmp_path / "src"
+  (src / "fwl").mkdir(parents=True)
+  (src / "VERSION").write_text("1.2.3\n")
+  (src / "fwl" / "run").write_text("#!/bin/sh\n")
+  (src / "fwl" / "run").chmod(0o775)
+  (src / "fwl" / "VERSION").symlink_to("../VERSION")
+  files = ["VERSION", "fwl/VERSION", "fwl/run"]
+  a = build.write_core_tarball(tmp_path / "a.tar.gz", files, "1.2.3", 7, src)
+  b = build.write_core_tarball(tmp_path / "b.tar.gz", files, "1.2.3", 7, src)
+  assert a.read_bytes() == b.read_bytes()
+  import tarfile
+  with tarfile.open(a) as tar:
+    members = {m.name: m for m in tar.getmembers()}
+  assert set(members) == {f"f-firewall-core-1.2.3/{f}" for f in files}
+  run = members["f-firewall-core-1.2.3/fwl/run"]
+  assert (run.mode, run.uid, run.mtime) == (0o755, 0, 7)
+  assert members["f-firewall-core-1.2.3/fwl/VERSION"].issym()
+def test_the_core_builds_from_its_own_build_depends():
+  """The image the offline build runs in installs the control file's
+  Build-Depends, and nothing during the build is downloaded."""
+  control = (build.CORE_PACKAGING / "debian" / "control").read_text()
+  deps = build.build_depends(control)
+  assert {"debhelper-compat", "libspdlog-dev", "nlohmann-json3-dev",
+          "libcli11-dev", "libgtest-dev", "cppzmq-dev"} <= set(deps)
+  assert not [d for d in deps if "(" in d or "<" in d]
+  image = build.core_image_dockerfile(control)
+  assert "lintian" in image and "nlohmann-json3-dev" in image
+def test_the_core_step_runs_without_a_network(tmp_path, monkeypatch):
+  monkeypatch.setattr(build, "step_dist_core",
+                      lambda runner, o: o.dist / "f-firewall-core-1.tar.gz")
+  runner = FakeRunner()
+  build.step_core(runner, opts(tmp_path))
+  run = [c for c in runner.calls if c.startswith("docker run")][0]
+  assert "--network none" in run and "--memory" in run
+  assert "-DF_CORE_ONLY=ON" in run
+  assert "FETCHCONTENT_FULLY_DISCONNECTED=ON" in run
+  assert "build/_deps" in run and "dpkg-buildpackage" in run
+  assert "lintian" in run and "--fail-on error" in run
+def test_package_needs_every_package_once(tmp_path):
+  dist = tmp_path / "dist"
+  dist.mkdir()
+  for name in build.PACKAGES[:-1]:
+    (dist / f"{name}_1-2_amd64.deb").write_text("")
+  with pytest.raises(build.StepFailed, match="0 f-firewall .debs"):
+    build.package_files(dist)
+  (dist / "f-firewall_1-2_amd64.deb").write_text("")
+  assert [p.name.split("_")[0] for p in build.package_files(dist)] == \
+    list(build.PACKAGES)
+def test_deb_smoke_installs_the_core_alone_first(tmp_path):
+  dist = tmp_path / "dist"
+  dist.mkdir()
+  for name in build.PACKAGES:
+    (dist / f"{name}_1-2_amd64.deb").write_text("")
+  runner = FakeRunner()
+  build.step_deb_smoke(runner, opts(tmp_path))
+  script = runner.calls[0]
+  core = script.index("/dist/f-firewall-core_1-2_amd64.deb")
+  assert script.index("fwl compile") > core
+  assert script.index("test ! -e /usr/bin/einheit-f") < script.index(
+    "/dist/f-cli_1-2_amd64.deb")

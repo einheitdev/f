@@ -15,7 +15,7 @@ except Exception:
 print(json.dumps({str(e['key']):
   sum(v['value'] for v in e['values']) for e in entries}))
 ")
-fd_rss=$(awk '/VmRSS/{print $2}' /proc/$(pidof fd)/status \
+fd_rss=$(awk '/VmRSS/{print $2}' /proc/$(pidof fwd)/status \
   2>/dev/null || echo 0)
 ct=$(fctl status 2>/dev/null | python3 -c "
 import json, sys

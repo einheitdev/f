@@ -1,0 +1,56 @@
+Source: f-firewall-core
+Section: net
+Priority: optional
+Maintainer: Karl Ruskowski <khruskowski@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ clang,
+ cmake (>= 3.20),
+ cppzmq-dev,
+ libbpf-dev,
+ libcli11-dev,
+ libgmock-dev <!nocheck>,
+ libgtest-dev <!nocheck>,
+ libspdlog-dev,
+ libyaml-cpp-dev,
+ libzmq3-dev,
+ llvm <!nocheck>,
+ ninja-build,
+ nlohmann-json3-dev,
+ pkgconf,
+ python3,
+ python3-click <!nocheck>,
+ python3-lark <!nocheck>,
+ python3-pytest <!nocheck>,
+ python3-yaml <!nocheck>,
+Standards-Version: 4.7.2
+Homepage: https://github.com/einheitdev/f
+Vcs-Browser: https://github.com/einheitdev/f/tree/master/packaging/debian-core
+Vcs-Git: https://github.com/einheitdev/f.git
+Rules-Requires-Root: no
+
+Package: f-firewall-core
+Architecture: linux-any
+Depends:
+ clang,
+ libbpf-dev,
+ python3-click,
+ python3-lark,
+ python3-yaml,
+ ${misc:Depends},
+ ${python3:Depends},
+ ${shlibs:Depends},
+Suggests:
+ bpftool,
+Description: eBPF/XDP firewall: the daemon fwd, fctl and the compiler fwl
+ f is a stateful firewall whose policy is written in its own language,
+ FWL, and compiled to eBPF programs that the kernel runs at the
+ interfaces with XDP and tc: zones, connection tracking, NAT, rate
+ limits and named tables.
+ .
+ This package is the firewall alone: fwd, the daemon (run as
+ fd.service), fctl to control and probe it, and fwl, the compiler that
+ checks a policy and turns it into the programs fwd loads. fwl compiles
+ with clang at policy time, which is why clang and the BPF headers are
+ dependencies.

@@ -2,7 +2,7 @@
 #
 # f as OCI images. Two targets from one build:
 #
-#   runtime   (the default) fd, fctl, f-confd, f-sysconf, einheit-f and
+#   runtime   (the default) fwd, fctl, f-confd, f-sysconf, einheit-f and
 #             einheit-f-ui under tini. No compiler: this is the image
 #             that runs privileged, and several hundred MB of clang
 #             have no business in it (RELEASE_GAP_MAP I-B3).
@@ -65,7 +65,9 @@ RUN set -e; \
       -DF_CLI_GIT_SHA="${F_CLI_GIT_SHA}" \
       -DF_UI_GIT_SHA="${F_UI_GIT_SHA}"; \
     cmake --build /build; \
-    DESTDIR=/out cmake --install /build --component f
+    for c in core cli console appliance kubernetes; do \
+      DESTDIR=/out cmake --install /build --component $c; \
+    done
 
 # ---------------------------------------------------------------------
 # The reference `loopback` CNI plugin, which the container runtime runs
@@ -109,7 +111,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       libbpf1 libzmq5 libyaml-cpp0.8 libsodium23 libssl3t64 tini \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/usr/bin/fd /out/usr/bin/fctl \
+COPY --from=builder /out/usr/bin/fwd /out/usr/bin/fctl \
      /out/usr/bin/f-confd /out/usr/bin/f-sysconf \
      /out/usr/bin/einheit-f /out/usr/bin/einheit-f-ui \
      /out/usr/bin/f-cni /usr/bin/
@@ -133,4 +135,4 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=3 \
   CMD ["/usr/bin/fctl", "health"]
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/usr/bin/fd", "run"]
+CMD ["/usr/bin/fwd", "run"]

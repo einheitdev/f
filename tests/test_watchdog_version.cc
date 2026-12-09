@@ -34,6 +34,12 @@ TEST(VersionTest, TheBuildIdentifiesItself) {
 // found. "unknown" is allowed for the commit (a tree with no git), but
 // the origin is always one of the three cmake/frameworks.cmake sets.
 TEST(VersionTest, TheFrameworksIdentifyThemselves) {
+  // The core's own build (F_CORE_ONLY) has neither framework, and says
+  // so for both.
+  if (std::string(kCliOrigin) == "none") {
+    EXPECT_STREQ(kUiOrigin, "none");
+    GTEST_SKIP() << "built without the frameworks (F_CORE_ONLY)";
+  }
   EXPECT_STRNE(kCliGitSha, "");
   EXPECT_STRNE(kUiGitSha, "");
   for (const std::string origin : {kCliOrigin, kUiOrigin}) {

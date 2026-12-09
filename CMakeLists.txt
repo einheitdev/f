@@ -62,16 +62,35 @@ set(F_CLI_GIT_SHA "" CACHE STRING
 set(F_UI_GIT_SHA "" CACHE STRING
   "Override the einheit-ui commit stamped into the binaries")
 
+# ON, only the firewall is built: fwd, fctl and the compiler fwl, the
+# f-firewall-core package. It needs neither framework and fetches
+# nothing: every library comes from the system (cmake/system_deps.cmake
+# names the Debian packages), which is what lets the core build from
+# its own source tarball with the network off (`ci/build.py
+# dist-core`, packaging/debian-core).
+option(F_CORE_ONLY
+  "Build only fwd, fctl and fwl, against system libraries" OFF)
+
 # Where cli and ui come from. Must precede the version stamp, which
 # names their commits too.
-include("cmake/frameworks.cmake")
+if(F_CORE_ONLY)
+  set(F_CLI_SOURCE_DIR "")
+  set(F_UI_SOURCE_DIR "")
+  set(F_CLI_SOURCE_DIR_ORIGIN "none")
+  set(F_UI_SOURCE_DIR_ORIGIN "none")
+else()
+  include("cmake/frameworks.cmake")
+endif()
 
 if(NOT F_EMBED_SOURCE_PATHS)
   add_compile_options(
     -ffile-prefix-map=${CMAKE_SOURCE_DIR}=f
-    -ffile-prefix-map=${F_CLI_SOURCE_DIR}=cli
-    -ffile-prefix-map=${F_UI_SOURCE_DIR}=ui
     -ffile-prefix-map=${CMAKE_BINARY_DIR}=build)
+  if(NOT F_CORE_ONLY)
+    add_compile_options(
+      -ffile-prefix-map=${F_CLI_SOURCE_DIR}=cli
+      -ffile-prefix-map=${F_UI_SOURCE_DIR}=ui)
+  endif()
 endif()
 
 # Build identity, regenerated on every build. See
@@ -181,9 +200,13 @@ message(STATUS "libbpf: ${BPF_LIB}")
 message(STATUS "libbpf headers: ${BPF_INCLUDE_DIR}")
 
 # ============================================================================
-# FetchContent dependencies + BPF compile rules
+# Dependencies: fetched for the whole build, the system's for the core
 # ============================================================================
-include("cmake/deps.cmake")
+if(F_CORE_ONLY)
+  include("cmake/system_deps.cmake")
+else()
+  include("cmake/deps.cmake")
+endif()
 
 # No BPF program is built here. `fwl compile --bundle` emits one
 # `<zone>.bpf.o` per @xdp block and compiles them with clang at policy
@@ -271,6 +294,7 @@ target_include_directories(libf-policy PUBLIC
 # apart from libf-sysconfig because the model is what we declare and
 # this is what actually turned up.
 # ============================================================================
+if(NOT F_CORE_ONLY)
 add_library(libf-lease STATIC
   src/lease/journal.cc
   src/lease/lease.cc
@@ -285,6 +309,7 @@ target_link_libraries(libf-lease PUBLIC
   libf-sysconfig
   nlohmann_json::nlohmann_json
 )
+endif()
 
 # ============================================================================
 # Named counters
@@ -443,6 +468,28 @@ target_link_libraries(libf-engine PUBLIC
 add_dependencies(libf-engine f-version)
 
 # ============================================================================
+# fwd: the BPF engine daemon, run as fd.service. The program was `fd`
+# until 0.17; Debian's fdclone owns /usr/bin/fd, and the unit keeps its
+# name.
+# ============================================================================
+add_executable(fwd cmd/fwd.cc)
+target_link_libraries(fwd PRIVATE
+  libf-engine CLI11::CLI11 yaml-cpp::yaml-cpp)
+
+# ============================================================================
+# fctl: engine control CLI
+# ============================================================================
+add_executable(fctl cmd/fctl.cc)
+target_include_directories(fctl PRIVATE
+  ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(fctl PRIVATE
+  libf-engine CLI11::CLI11)
+
+# Everything from here to the install rules is the rest of f: the CLI,
+# the console, the appliance and Kubernetes, with the frameworks.
+if(NOT F_CORE_ONLY)
+
+# ============================================================================
 # CNI plugin (RELEASE_GAP_MAP IV-A2)
 #
 # The CNI contract, host-local IPAM, the veth plumbing and a ZMTP
@@ -580,13 +627,6 @@ add_executable(f-ssh-sync cmd/f_ssh_sync.cc)
 target_link_libraries(f-ssh-sync PRIVATE libf-ssh CLI11::CLI11)
 
 # ============================================================================
-# fd — BPF engine daemon
-# ============================================================================
-add_executable(fd cmd/fd.cc)
-target_link_libraries(fd PRIVATE
-  libf-engine CLI11::CLI11 yaml-cpp::yaml-cpp)
-
-# ============================================================================
 # f-cni — the CNI plugin, static (it runs on the node, not in the image)
 # ============================================================================
 add_executable(f-cni cmd/f_cni.cc)
@@ -620,15 +660,6 @@ target_link_libraries(libf-terminal PUBLIC libf-sysconfig
   nlohmann_json::nlohmann_json util)
 add_executable(f-terminal cmd/f_terminal.cc)
 target_link_libraries(f-terminal PRIVATE libf-terminal CLI11::CLI11)
-
-# ============================================================================
-# fctl — engine control CLI
-# ============================================================================
-add_executable(fctl cmd/fctl.cc)
-target_include_directories(fctl PRIVATE
-  ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(fctl PRIVATE
-  libf-engine CLI11::CLI11)
 
 # ============================================================================
 # f CLI adapter
@@ -676,6 +707,8 @@ target_compile_definitions(einheit-f-ui PRIVATE
   EINHEIT_UI_ASSETS_DIR="${F_UI_ASSETS_DIR}"
 )
 
+endif()
+
 # ============================================================================
 # Install rules
 #
@@ -685,20 +718,26 @@ target_compile_definitions(einheit-f-ui PRIVATE
 # units, created at start and never packaged.
 #
 # `deploy/manifest.yaml` is the enumeration of the same set with a
-# sentence on what breaks without each item, and `f-install verify
-# --root` checks an unpacked .deb against it (ci/build.py does, on
-# every build). `deploy/tests/test_manifest_covers_build.py` fails if
-# the binaries named here and there ever disagree.
+# sentence on what breaks without each item and the package that ships
+# it, and `f-install verify --root` checks the unpacked packages
+# against it (ci/build.py does, on every build).
+# `deploy/tests/test_manifest_covers_build.py` fails if the binaries
+# named here and there ever disagree, and
+# `deploy/tests/test_package_layout.py` if a file is in no package or
+# in two.
 #
-# Everything is COMPONENT f, and the package is built from that
-# component alone: the frameworks' own install rules (headers, the
-# einheit-ui binary) are not part of a firewall.
+# Every rule names the COMPONENT that is its package
+# (cmake/package.cmake): core is f-firewall-core, the firewall alone;
+# cli, console, appliance and kubernetes are einheit's packages on top
+# of it; meta is the f-firewall metapackage's own documentation. The
+# frameworks' own install rules (headers, the einheit-ui binary) are in
+# no component of ours and in no package.
 # ============================================================================
 set(F_SHARE ${CMAKE_INSTALL_DATADIR}/f)
 # Absolute whatever the prefix: these are the paths the daemons read
 # (include/f/paths.h), not ones the install chooses. A /usr/local build
-# that put them under /usr/local/etc would install a box fd cannot find
-# its configuration on.
+# that put them under /usr/local/etc would install a box fwd cannot
+# find its configuration on.
 set(F_ETC /etc/f)
 set(F_STATE /var/lib/f)
 set(F_LOG /var/log/f)
@@ -706,124 +745,159 @@ set(F_LOG /var/log/f)
 # multiarch triplet, and a unit file is not an architecture-specific
 # library. systemd reads <prefix>/lib/systemd/system.
 set(F_UNIT_DIR lib/systemd/system)
+set(F_DOC ${CMAKE_INSTALL_DATADIR}/doc)
+# 0755 for every directory a package makes, whatever the umask of the
+# machine that built it (lintian: non-standard-dir-perm).
+set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
+  OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+  WORLD_READ WORLD_EXECUTE)
 
-install(TARGETS fd fctl f-sysconf f-confd einheit-f einheit-f-ui f-cni
-  f-ssh-sync
+# ----- core: f-firewall-core -------------------------------------------------
+install(TARGETS fwd fctl
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  COMPONENT f
+  COMPONENT core
 )
-# Diagnostics' path probe, run by the console (include/f/probe.h).
-install(TARGETS f-probe
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  COMPONENT f
-)
-# The web console's terminal (include/f/terminal.h), started by systemd
-# for each connection to f-terminal.socket.
-install(TARGETS f-terminal
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  COMPONENT f
-)
-install(PROGRAMS deploy/f_install.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT f)
+# fd.service's OnFailure= helper and the tuning ordered before it.
 install(PROGRAMS deploy/f_fd_retry.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-fd-retry
-  COMPONENT f
-)
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-fd-retry COMPONENT core)
 install(PROGRAMS deploy/f_datapath_tune.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-datapath-tune
-  COMPONENT f)
-install(PROGRAMS deploy/f_update.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-update COMPONENT f)
-install(PROGRAMS deploy/f_backup.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-backup COMPONENT f)
-install(PROGRAMS deploy/f_history.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-history COMPONENT f)
-# The key f's APT repository is signed with, when this tree has it
-# (deploy/apt/einheit-archive-keyring.asc, the public half of the
-# site's repository key). f-update pins the source to it. A build
-# without it carries no key, and `update check` says so.
-set(F_APT_KEY "${PROJECT_SOURCE_DIR}/deploy/apt/einheit-archive-keyring.asc"
-  CACHE FILEPATH "Public key of f's APT repository, installed if present")
-if(EXISTS "${F_APT_KEY}")
-  install(FILES "${F_APT_KEY}" DESTINATION share/keyrings
-    RENAME einheit-archive-keyring.asc COMPONENT f)
-else()
-  message(STATUS "No APT repository key at ${F_APT_KEY}: the package "
-    "carries none, and the box cannot verify an update")
-endif()
-
+  COMPONENT core)
 # The compiler: a private package tree and the launcher that finds it.
 # deploy/fwl_launcher.py says why this is not pip. fwl/fwl/VERSION is a
 # link into the repository and would dangle on a box, so the file it
 # points at is installed in its place.
 install(PROGRAMS deploy/fwl_launcher.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME fwl COMPONENT f)
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME fwl COMPONENT core)
 install(DIRECTORY fwl/fwl/
   DESTINATION lib/f/python/fwl
-  COMPONENT f
+  COMPONENT core
   PATTERN "__pycache__" EXCLUDE
   PATTERN "*.pyc" EXCLUDE
   PATTERN "VERSION" EXCLUDE
 )
-install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT f)
-# The license, where Debian policy looks for it.
-install(FILES LICENSE DESTINATION share/doc/f-firewall RENAME copyright
-        COMPONENT f)
-# The upstream changelog beside it, under the name Debian policy gives it.
-install(FILES CHANGELOG.md DESTINATION share/doc/f-firewall
-        RENAME changelog COMPONENT f)
-# The Kubernetes node agent: a second package beside the compiler, which
-# it runs, and its own launcher (deploy/f_agent_launcher.py).
-install(PROGRAMS deploy/f_agent_launcher.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-agent COMPONENT f)
-# f-metrics, the appliance's Prometheus endpoint: the same package, its
-# own launcher (deploy/f_metrics_launcher.py).
+install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT core)
+install(FILES deploy/fd.yaml deploy/datapath.yaml
+  DESTINATION ${F_SHARE} COMPONENT core)
+install(FILES
+  deploy/systemd/fd.service
+  deploy/systemd/f-fd-retry.service
+  deploy/systemd/f-datapath-tune.service
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT core
+)
+# The f-control group fwd grants its socket to, for a box no postinst
+# ran on (an image): read by systemd-sysusers at boot.
+install(FILES deploy/sysusers/f.conf
+  DESTINATION lib/sysusers.d COMPONENT core)
+# The manual pages, compressed here because a CPack package has no
+# dh_compress (docs/man/).
+foreach(_page fwd.1 fctl.1 fwl.1 f-fd-retry.8 f-datapath-tune.8)
+  string(REGEX REPLACE ".*\\." "" _section "${_page}")
+  add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/man/${_page}.gz
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/man
+    COMMAND gzip -9nc ${PROJECT_SOURCE_DIR}/docs/man/${_page}
+            > ${CMAKE_BINARY_DIR}/man/${_page}.gz
+    DEPENDS ${PROJECT_SOURCE_DIR}/docs/man/${_page}
+    VERBATIM)
+  list(APPEND _man_pages ${CMAKE_BINARY_DIR}/man/${_page}.gz)
+  install(FILES ${CMAKE_BINARY_DIR}/man/${_page}.gz
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man${_section} COMPONENT core)
+endforeach()
+# The directories the units and fwd expect to exist. /var/lib/f/compiled
+# is where bundles live (f/paths.h); it is created empty, and a box has
+# no policy until firstboot or `fwl compile --bundle` puts one there.
+# /var/log/f is one of fd.service's ReadWritePaths, which refuse a
+# path that does not exist.
+foreach(_dir ${F_ETC} ${F_STATE} ${F_STATE}/compiled ${F_LOG})
+  install(DIRECTORY DESTINATION ${_dir} COMPONENT core)
+endforeach()
+
+# The license and the changelogs, where Debian policy looks for them,
+# in each package: core always, the others only in the whole build.
+# Upstream's changelog compressed, as changelog.gz, and a Debian
+# changelog of one entry for the package's own version.
+#
+# Except in the metapackage, f-firewall, whose changelog stays the
+# plain file it was in the single package: f-update and the site's
+# APT repository read the version's section from
+# usr/share/doc/f-firewall/changelog (deploy/f_update.py,
+# changes_from_deb), the updaters of older versions included.
+set(F_PACKAGE_COMPONENTS core)
+if(NOT F_CORE_ONLY)
+  list(APPEND F_PACKAGE_COMPONENTS cli console appliance kubernetes meta)
+endif()
+include(cmake/package_names.cmake)
+string(TIMESTAMP F_CHANGELOG_DATE "%a, %d %b %Y %H:%M:%S +0000" UTC)
+set(F_DOC_BUILD ${CMAKE_BINARY_DIR}/doc)
+add_custom_command(
+  OUTPUT ${F_DOC_BUILD}/changelog.gz
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${F_DOC_BUILD}
+  COMMAND gzip -9nc ${PROJECT_SOURCE_DIR}/CHANGELOG.md
+          > ${F_DOC_BUILD}/changelog.gz
+  DEPENDS ${PROJECT_SOURCE_DIR}/CHANGELOG.md
+  VERBATIM)
+set(_docs ${F_DOC_BUILD}/changelog.gz)
+foreach(_component ${F_PACKAGE_COMPONENTS})
+  string(TOUPPER "${_component}" _upper)
+  set(_pkg ${F_PACKAGE_${_upper}})
+  install(FILES LICENSE DESTINATION ${F_DOC}/${_pkg}
+    RENAME copyright COMPONENT ${_component})
+  if(_component STREQUAL "meta")
+    install(FILES CHANGELOG.md DESTINATION ${F_DOC}/${_pkg}
+      RENAME changelog COMPONENT ${_component})
+    continue()
+  endif()
+  file(WRITE ${F_DOC_BUILD}/${_pkg}/changelog.Debian
+"${_pkg} (${F_DEB_VERSION}) unstable; urgency=medium
+
+  * Upstream version ${F_VERSION}, packaged by einheit; what changed is
+    in changelog.gz.
+
+ -- ${F_PACKAGE_MAINTAINER}  ${F_CHANGELOG_DATE}
+")
+  add_custom_command(
+    OUTPUT ${F_DOC_BUILD}/${_pkg}/changelog.Debian.gz
+    COMMAND gzip -9nc ${F_DOC_BUILD}/${_pkg}/changelog.Debian
+            > ${F_DOC_BUILD}/${_pkg}/changelog.Debian.gz
+    DEPENDS ${F_DOC_BUILD}/${_pkg}/changelog.Debian
+    VERBATIM)
+  list(APPEND _docs ${F_DOC_BUILD}/${_pkg}/changelog.Debian.gz)
+  install(FILES ${F_DOC_BUILD}/changelog.gz
+    ${F_DOC_BUILD}/${_pkg}/changelog.Debian.gz
+    DESTINATION ${F_DOC}/${_pkg} COMPONENT ${_component})
+endforeach()
+add_custom_target(f-docs ALL DEPENDS ${_man_pages} ${_docs})
+
+if(NOT F_CORE_ONLY)
+# ----- cli: f-cli ------------------------------------------------------------
+install(TARGETS f-sysconf f-confd einheit-f f-ssh-sync f-probe
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT cli
+)
+# f-metrics, the appliance's Prometheus endpoint, and f-events, its log
+# bridge: launchers of the f_agent package, which f-agent (kubernetes)
+# runs as well and which therefore lives here, the lower of the two.
 install(PROGRAMS deploy/f_metrics_launcher.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-metrics COMPONENT f)
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-metrics COMPONENT cli)
 install(PROGRAMS deploy/f_events_launcher.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-events COMPONENT f)
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-events COMPONENT cli)
 install(DIRECTORY agent/f_agent/
   DESTINATION lib/f/python/f_agent
-  COMPONENT f
+  COMPONENT cli
   PATTERN "__pycache__" EXCLUDE
   PATTERN "*.pyc" EXCLUDE
 )
 # f's commit, for f_agent_info's git_sha (cmake/StampVersion.cmake).
 install(FILES ${CMAKE_BINARY_DIR}/generated/GIT_SHA
-  DESTINATION lib/f/python/f_agent COMPONENT f)
-# kubectl f, the cluster CLI (kubectl-f/), beside the agent in the
-# compiler image. Its VERSION, f-cni.yaml and configspec.py are links
-# into the repository and would dangle on a box, so the files they point
-# at are installed in their place.
-install(PROGRAMS deploy/kubectl_f_launcher.py
-  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME kubectl-f COMPONENT f)
-install(DIRECTORY kubectl-f/kubectl_f/
-  DESTINATION lib/f/python/kubectl_f
-  COMPONENT f
-  PATTERN "__pycache__" EXCLUDE
-  PATTERN "*.pyc" EXCLUDE
-  PATTERN "VERSION" EXCLUDE
-  PATTERN "f-cni.yaml" EXCLUDE
-  PATTERN "configspec.py" EXCLUDE
-)
-install(FILES VERSION deploy/k8s/f-cni.yaml agent/f_agent/configspec.py
-  DESTINATION lib/f/python/kubectl_f COMPONENT f)
-
-install(FILES
-  deploy/fd.yaml
-  deploy/datapath.yaml
-  deploy/system.yaml.example
-  deploy/firstboot/f-provision.yaml.example
-  deploy/manifest.yaml
-  DESTINATION ${F_SHARE}
-  COMPONENT f
-)
+  DESTINATION lib/f/python/f_agent COMPONENT cli)
+install(FILES deploy/system.yaml.example
+  DESTINATION ${F_SHARE} COMPONENT cli)
 # logrotate's rules for /var/log/f, copied to /etc/logrotate.d/f once
-# (deploy/debian/postinst, firstboot).
+# (deploy/debian/cli.postinst, firstboot).
 install(FILES deploy/logrotate/f DESTINATION ${F_SHARE}
-  RENAME logrotate.conf COMPONENT f)
-install(PROGRAMS deploy/firstboot/firstboot.py
-  DESTINATION ${F_SHARE} COMPONENT f)
+  RENAME logrotate.conf COMPONENT cli)
 # Reference only. Deliberately NOT installed into /etc/systemd/network:
 # `10-eth0.network` sorts before the model's own `10-f-eth0.network` and
 # would silently win, configuring the uplink from a v0.1 example instead
@@ -832,22 +906,81 @@ install(FILES
   deploy/networkd/10-eth0.network
   deploy/networkd/20-lan.network
   DESTINATION ${F_SHARE}/networkd
-  COMPONENT f
+  COMPONENT cli
 )
-
 install(FILES
-  deploy/systemd/fd.service
-  deploy/systemd/einheit-f-ui.service
-  deploy/systemd/einheit-f-ui-notice.service
-  deploy/systemd/f-firstboot.service
+  deploy/systemd/f-confd.service
   deploy/systemd/f-dnsmasq.service
   deploy/systemd/f-chrony.service
-  deploy/systemd/f-confd.service
-  deploy/systemd/f-datapath-tune.service
-  deploy/systemd/f-fd-retry.service
-  deploy/systemd/f-update.service
   deploy/systemd/f-metrics.service
   deploy/systemd/f-events.service
+  deploy/systemd/f-ssh-sync.service
+  deploy/systemd/f-ssh-sync.path
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT cli
+)
+# rsyslog's fence on an f box (docs/architecture.md): a drop-in for the
+# distribution's own unit, which f adds a forwarding fragment to.
+install(FILES deploy/systemd/rsyslog.service.d/50-f-limits.conf
+  DESTINATION ${F_UNIT_DIR}/rsyslog.service.d
+  COMPONENT cli
+)
+install(DIRECTORY DESTINATION ${F_ETC}/generated COMPONENT cli)
+
+# ----- console: f-console ----------------------------------------------------
+# The web console, and its terminal (include/f/terminal.h), started by
+# systemd for each connection to f-terminal.socket.
+install(TARGETS einheit-f-ui f-terminal
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT console
+)
+install(FILES
+  deploy/systemd/einheit-f-ui.service
+  deploy/systemd/einheit-f-ui-notice.service
+  deploy/systemd/f-terminal.socket
+  deploy/systemd/f-terminal@.service
+  DESTINATION ${F_UNIT_DIR}
+  COMPONENT console
+)
+# The dashboard's pages: the framework's, from whichever tree the build
+# used, and the firewall adapter's beside them under fw/.
+install(DIRECTORY ${F_UI_SOURCE_DIR}/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT console)
+install(DIRECTORY ${F_UI_SOURCE_DIR}/assets/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/assets
+  COMPONENT console)
+install(DIRECTORY adapters/ui/templates/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
+  COMPONENT console)
+# The firewall's own logos and favicon, served at /brand.
+install(DIRECTORY adapters/ui/assets/
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/brand
+  COMPONENT console)
+install(FILES ${CMAKE_BINARY_DIR}/fwl-vocab.json
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/brand
+  COMPONENT console)
+
+# ----- appliance: f-appliance ------------------------------------------------
+install(PROGRAMS deploy/f_install.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-install COMPONENT appliance)
+install(PROGRAMS deploy/f_update.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-update COMPONENT appliance)
+install(PROGRAMS deploy/f_backup.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-backup COMPONENT appliance)
+install(PROGRAMS deploy/f_history.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-history COMPONENT appliance)
+install(PROGRAMS deploy/firstboot/firstboot.py
+  DESTINATION ${F_SHARE} COMPONENT appliance)
+install(FILES
+  deploy/firstboot/f-provision.yaml.example
+  deploy/manifest.yaml
+  DESTINATION ${F_SHARE}
+  COMPONENT appliance
+)
+install(FILES
+  deploy/systemd/f-firstboot.service
+  deploy/systemd/f-update.service
   deploy/systemd/f-backup@.service
   deploy/systemd/f-backup.timer
   deploy/systemd/f-backup-change.path
@@ -856,59 +989,49 @@ install(FILES
   deploy/systemd/f-history.path
   deploy/systemd/f-history-push.service
   deploy/systemd/f-history-push.timer
-  deploy/systemd/f-ssh-sync.service
-  deploy/systemd/f-ssh-sync.path
   DESTINATION ${F_UNIT_DIR}
-  COMPONENT f
+  COMPONENT appliance
 )
-# The web console's terminal (include/f/terminal.h).
-install(FILES
-  deploy/systemd/f-terminal.socket
-  deploy/systemd/f-terminal@.service
-  DESTINATION ${F_UNIT_DIR}
-  COMPONENT f
+# The key f's APT repository is signed with, when this tree has it
+# (deploy/apt/einheit-archive-keyring.asc, the public half of the
+# site's repository key). f-update pins the source to it. A build
+# without it carries no key, and `update check` says so.
+set(F_APT_KEY "${PROJECT_SOURCE_DIR}/deploy/apt/einheit-archive-keyring.asc"
+  CACHE FILEPATH "Public key of f's APT repository, installed if present")
+if(EXISTS "${F_APT_KEY}")
+  install(FILES "${F_APT_KEY}" DESTINATION share/keyrings
+    RENAME einheit-archive-keyring.asc COMPONENT appliance)
+else()
+  message(STATUS "No APT repository key at ${F_APT_KEY}: the package "
+    "carries none, and the box cannot verify an update")
+endif()
+
+# ----- kubernetes: f-kubernetes ----------------------------------------------
+install(TARGETS f-cni
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  COMPONENT kubernetes
 )
-
-# rsyslog's fence on an f box (docs/architecture.md): a drop-in for the
-# distribution's own unit, which f adds a forwarding fragment to.
-install(FILES deploy/systemd/rsyslog.service.d/50-f-limits.conf
-  DESTINATION ${F_UNIT_DIR}/rsyslog.service.d
-  COMPONENT f
+# The Kubernetes node agent: its launcher (deploy/f_agent_launcher.py)
+# runs the f_agent package of f-cli and the compiler of the core.
+install(PROGRAMS deploy/f_agent_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-agent COMPONENT kubernetes)
+# kubectl f, the cluster CLI (kubectl-f/). Its VERSION, f-cni.yaml and
+# configspec.py are links into the repository and would dangle on a
+# box, so the files they point at are installed in their place.
+install(PROGRAMS deploy/kubectl_f_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME kubectl-f COMPONENT kubernetes)
+install(DIRECTORY kubectl-f/kubectl_f/
+  DESTINATION lib/f/python/kubectl_f
+  COMPONENT kubernetes
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN "*.pyc" EXCLUDE
+  PATTERN "VERSION" EXCLUDE
+  PATTERN "f-cni.yaml" EXCLUDE
+  PATTERN "configspec.py" EXCLUDE
 )
-
-# The f-control group, for a box no postinst ran on (an image): read by
-# systemd-sysusers at boot, from <prefix>/lib/sysusers.d.
-install(FILES deploy/sysusers/f.conf
-  DESTINATION lib/sysusers.d
-  COMPONENT f
-)
-
-# The dashboard's pages: the framework's, from whichever tree the build
-# used, and the firewall adapter's beside them under fw/.
-install(DIRECTORY ${F_UI_SOURCE_DIR}/templates/
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
-  COMPONENT f)
-install(DIRECTORY ${F_UI_SOURCE_DIR}/assets/
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/assets
-  COMPONENT f)
-install(DIRECTORY adapters/ui/templates/
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/templates
-  COMPONENT f)
-# The firewall's own logos and favicon, served at /brand.
-install(DIRECTORY adapters/ui/assets/
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/brand
-  COMPONENT f)
-install(FILES ${CMAKE_BINARY_DIR}/fwl-vocab.json
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/einheit-ui/brand
-  COMPONENT f)
-
-# The directories the units and fd expect to exist. /var/lib/f/compiled
-# is where bundles live (f/paths.h); it is created empty, and a box has
-# no policy until firstboot or `fwl compile --bundle` puts one there.
-foreach(_dir ${F_ETC} ${F_ETC}/generated ${F_STATE} ${F_STATE}/compiled
-             ${F_LOG})
-  install(DIRECTORY DESTINATION ${_dir} COMPONENT f)
-endforeach()
+install(FILES VERSION deploy/k8s/f-cni.yaml agent/f_agent/configspec.py
+  DESTINATION lib/f/python/kubectl_f COMPONENT kubernetes)
+endif()
 
 include(cmake/package.cmake)
 

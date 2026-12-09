@@ -564,7 +564,7 @@ def cli():
   """Parse arguments, check for root, and run."""
   global FD, FCTL, FWL
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd", help="path to the fd binary")
+  ap.add_argument("--fd", default="build/fwd", help="path to the fwd binary")
   ap.add_argument("--fctl", default=None,
                   help="path to fctl (default: beside fd)")
   ap.add_argument(

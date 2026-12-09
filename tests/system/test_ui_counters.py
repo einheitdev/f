@@ -31,7 +31,7 @@ the pages are compared with each other rather than merely inspected:
      claim: everything goes through the daemon socket.
 
 Run on the target, as root:
-  sudo ./test_ui_counters.py --fd ../../build/fd \\
+  sudo ./test_ui_counters.py --fd ../../build/fwd \\
       --ui ../../build/einheit-f-ui
 """
 import argparse
@@ -695,7 +695,7 @@ def scenario_egress_tracker(fd_bin, ui_bin, fwl_root, work):
 def main():
   ap = argparse.ArgumentParser()
   here = os.path.dirname(os.path.abspath(__file__))
-  ap.add_argument("--fd", default=os.path.join(here, "../../build/fd"))
+  ap.add_argument("--fd", default=os.path.join(here, "../../build/fwd"))
   ap.add_argument("--ui", default=os.path.join(
       here, "../../build/einheit-f-ui"))
   ap.add_argument("--fwl-root", default=os.path.join(here, "../../fwl"))

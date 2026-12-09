@@ -1,4 +1,4 @@
-"""The .deb's postrm: removing f takes its CNI configuration with it."""
+"""f-kubernetes' postrm: removing it takes f's CNI configuration with it."""
 
 import json
 import os
@@ -7,7 +7,8 @@ import subprocess
 
 import pytest
 
-POSTRM = pathlib.Path(__file__).resolve().parents[1] / "debian" / "postrm"
+SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "debian"
+POSTRM = SCRIPTS / "kubernetes" / "postrm"
 
 def _root(tmp_path, plugin_type="f-cni"):
   conf = tmp_path / "etc" / "cni" / "net.d"
@@ -51,3 +52,15 @@ def test_a_conflist_of_that_name_for_another_plugin_stays(tmp_path):
 
 def test_nothing_there_is_not_an_error(tmp_path):
   _run(tmp_path, "purge")
+
+@pytest.mark.parametrize("component", ["core", "cli", "console",
+                                       "appliance"])
+def test_the_other_packages_leave_the_cni_files(tmp_path, component):
+  """Only f-kubernetes has a say about the CNI's files: removing the
+  CLI from a node is not removing its network."""
+  conf, bins = _root(tmp_path)
+  env = dict(os.environ, DPKG_ROOT=str(tmp_path))
+  subprocess.run(["/bin/sh", str(SCRIPTS / component / "postrm"), "purge"],
+                 check=True, env=env)
+  assert (conf / "05-f.conflist").exists()
+  assert (bins / "f-cni").exists()

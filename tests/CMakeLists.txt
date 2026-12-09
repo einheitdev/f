@@ -4,8 +4,17 @@ file(GLOB_RECURSE test_sources
   CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.cc"
 )
 
+# The core's own build (F_CORE_ONLY) has the engine, the system model
+# and the policy, and none of the CLI, the console, the CNI plugin or
+# the configuration daemon: their tests are not built there.
+set(F_NOT_CORE_TESTS
+  "^test_(fw_|ui_|lease|cni|terminal|probe|ssh|confd)")
+
 foreach(test_source ${test_sources})
   get_filename_component(test_name ${test_source} NAME_WE)
+  if(F_CORE_ONLY AND test_name MATCHES "${F_NOT_CORE_TESTS}")
+    continue()
+  endif()
   add_executable(${test_name} ${test_source})
   # Shared test helpers, included as "support/<name>.h".
   target_include_directories(${test_name} PRIVATE
@@ -101,7 +110,7 @@ target_compile_definitions(test_policy_files PRIVATE
 # The editor's FWL vocabulary is generated from fwl itself; this checks
 # the generator against the compiler's own lists.
 find_package(Python3 COMPONENTS Interpreter)
-if(Python3_FOUND)
+if(Python3_FOUND AND NOT F_CORE_ONLY)
   add_test(NAME UiFwlVocabulary
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/ui/check_fwl_vocab.py

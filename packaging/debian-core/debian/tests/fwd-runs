@@ -1,0 +1,44 @@
+#!/bin/sh
+# fwd loads a policy on a veth pair inside a network namespace and
+# reports it armed; then it is stopped and the namespace removed.
+set -e
+dir="${AUTOPKGTEST_TMP:-$(mktemp -d)}"
+ns=f-autopkgtest
+cleanup() {
+  status=$?
+  [ "$status" -ne 0 ] && cat "$dir/fwd.log" >&2
+  [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null || true
+  ip netns del "$ns" 2>/dev/null || true
+}
+trap cleanup EXIT
+ip netns add "$ns"
+ip -n "$ns" link add f0 type veth peer name f1
+ip -n "$ns" link set f0 up
+ip -n "$ns" link set f1 up
+cat > "$dir/rules.fw" <<'POLICY'
+zone outside = [f0]
+
+@xdp(outside)
+
+allow if conntrack(pkt).state == established
+default drop
+POLICY
+fwl compile "$dir/rules.fw" --bundle "$dir/compiled/v-1"
+ln -s v-1 "$dir/compiled/current"
+# `ip netns exec` mounts a /sys of the namespace's own, without bpffs:
+# fwd mounts one there, private to its mount namespace, and pins in it.
+ip netns exec "$ns" sh -c '
+  mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+  mkdir -p /sys/fs/bpf/f-autopkgtest
+  exec fwd -s "ipc://$1/control.sock" --pin-path /sys/fs/bpf/f-autopkgtest \
+    --bundle-dir "$1/compiled" run' sh "$dir" >"$dir/fwd.log" 2>&1 &
+pid=$!
+for _ in $(seq 1 30); do
+  if ip netns exec "$ns" fctl -s "ipc://$dir/control.sock" health -q; then
+    break
+  fi
+  sleep 1
+done
+ip netns exec "$ns" fctl -s "ipc://$dir/control.sock" status
+ip netns exec "$ns" fctl -s "ipc://$dir/control.sock" health
+ip -n "$ns" link show f0 | grep -q xdp

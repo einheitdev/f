@@ -60,17 +60,18 @@ components:
   # `not_deployed` below; `deploy/tests/test_manifest_covers_build.py`
   # fails the build if a new binary appears in neither.
 
-  - id: fd
+  - id: fwd
     group: binaries
     kind: binary
-    source: fd
-    dest: "{prefix}/bin/fd"
+    source: fwd
+    dest: "{prefix}/bin/fwd"
     mode: "0755"
     requirement: required
     needed_by: fd.service
     why: >-
-      The datapath. Without it nothing is filtered and nothing is
-      forwarded between zones.
+      The datapath's daemon, which fd.service runs (named fd until
+      0.17). Without it nothing is filtered and nothing is forwarded
+      between zones.
 
   - id: fctl
     group: binaries
@@ -1079,9 +1080,10 @@ absent:
     skip_when_prefix: /usr/local
     installed_by: this manifest, when its prefix was /usr/local
     why: >-
-      /usr/local/bin is ahead of /usr/bin on PATH. An operator who
-      types `fd verify-bundle` gets the old daemon, not the one
-      fd.service runs, and the two can disagree about the bundle.
+      The daemon of an install from before the package, under its old
+      name. An operator who types `fd verify-bundle` gets that old
+      daemon, not the fwd fd.service runs, and the two can disagree
+      about the bundle.
 
   - id: stale-usr-local-fctl
     dest: /usr/local/bin/fctl

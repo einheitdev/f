@@ -498,7 +498,7 @@ def main():
   """Parse arguments, check for root, run, print a verdict per check."""
   global FD, FCNI, FWL
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd")
+  ap.add_argument("--fd", default="build/fwd")
   ap.add_argument("--f-cni", default="build/f-cni")
   ap.add_argument("--fwl", default=shutil.which("fwl") or "fwl",
                   help="the compiler, as a command; split like a shell "

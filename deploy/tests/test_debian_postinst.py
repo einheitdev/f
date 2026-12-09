@@ -1,12 +1,14 @@
-"""The .deb's postinst: the control group, and a running fd's sockets.
+"""The packages' postinsts: the groups, a running fd's sockets, and what
+an upgrade restarts, each package its own.
 
-The script is run under DPKG_ROOT against a scratch tree, with the
+The scripts are run under DPKG_ROOT against a scratch tree, with the
 commands that need root (`getent`, `groupadd`, `chgrp`) replaced by
 recorders on PATH. What they were asked to do is the assertion.
 """
 
 import os
 import pathlib
+import re
 import socket
 import stat
 import subprocess
@@ -14,7 +16,10 @@ import subprocess
 import pytest
 
 DEPLOY = pathlib.Path(__file__).resolve().parents[1]
-POSTINST = DEPLOY / "debian" / "postinst"
+SCRIPTS = DEPLOY / "debian"
+POSTINST = SCRIPTS / "core" / "postinst"
+CLI = SCRIPTS / "cli" / "postinst"
+CONSOLE = SCRIPTS / "console" / "postinst"
 GROUP = "f-control"
 
 RECORDER = """#!/bin/sh
@@ -70,14 +75,14 @@ class Box:
     path.chmod(mode)
     return path
 
-  def run(self, *args, **status):
-    """Run the postinst; returns the completed process."""
+  def run(self, *args, script=POSTINST, **status):
+    """Run a postinst (the core's by default); the completed process."""
     env = dict(os.environ, DPKG_ROOT=str(self.root),
                CALLS=str(self.calls),
                PATH=f"{self.bin}:{os.environ['PATH']}",
                GETENT_STATUS="0" if self.has_group else "2")
     env.update({k: str(v) for k, v in status.items()})
-    return subprocess.run(["/bin/sh", str(POSTINST), *args], env=env,
+    return subprocess.run(["/bin/sh", str(script), *args], env=env,
                           capture_output=True, text=True, check=False)
 
   def called(self, name):
@@ -89,9 +94,12 @@ def _mode(path):
   return stat.S_IMODE(path.stat().st_mode)
 
 def test_a_first_install_creates_the_group(tmp_path):
-  """f-control, and the two roles SSH accounts are kept in."""
+  """The core makes f-control, the socket's group; f-cli the two roles
+  SSH accounts are kept in."""
   box = Box(tmp_path)
   assert box.run("configure").returncode == 0
+  assert box.called("groupadd") == [f"groupadd --system {GROUP}"]
+  assert box.run("configure", script=CLI).returncode == 0
   groups = [GROUP, "f-admin", "f-operator"]
   assert box.called("getent") == [f"getent group {g}" for g in groups]
   assert box.called("groupadd") == [f"groupadd --system {g}"
@@ -105,7 +113,7 @@ def test_the_role_groups_are_the_ones_sysusers_and_sshd_name():
   for group in ("f-admin", "f-operator"):
     assert f"\ng {group} - -\n" in sysusers
     assert f'"{group}"' in header
-    assert group in POSTINST.read_text()
+    assert group in CLI.read_text()
 
 def test_a_group_that_exists_is_not_created_again(tmp_path):
   box = Box(tmp_path, has_group=True)
@@ -142,13 +150,15 @@ def test_an_upgrade_hands_the_running_sockets_to_the_group(tmp_path):
 
   The dashboard must reach fd after the upgrade without the datapath
   being restarted, so the live sockets get what the new fd would give
-  them at its next start.
+  them at its next start: fwd's from the core, f-confd's from f-cli.
   """
   box = Box(tmp_path, fd_yaml="socket: ipc:///run/f/control.sock\n")
   control = box.socket("control.sock", 0o600)
   confd = box.socket("confd.sock", 0o755)
   pub = box.socket("confd.pub", 0o755)
   assert box.run("configure", "0.15.1-1").returncode == 0
+  assert box.called("chgrp") == [f"chgrp {GROUP} {control}"]
+  assert box.run("configure", "0.15.1-1", script=CLI).returncode == 0
   assert box.called("chgrp") == [
     f"chgrp {GROUP} {control}", f"chgrp {GROUP} {confd}",
     f"chgrp {GROUP} {pub}"]
@@ -161,9 +171,11 @@ def test_an_operator_who_set_the_key_keeps_their_sockets(tmp_path, line):
   """Even an empty value is a decision, and it is theirs."""
   box = Box(tmp_path, fd_yaml=f"log_level: info\n{line}\n")
   control = box.socket("control.sock", 0o600)
+  confd = box.socket("confd.sock", 0o600)
   assert box.run("configure", "0.15.1-1").returncode == 0
+  assert box.run("configure", "0.15.1-1", script=CLI).returncode == 0
   assert box.called("chgrp") == []
-  assert _mode(control) == 0o600
+  assert _mode(control) == 0o600 and _mode(confd) == 0o600
 
 def test_a_commented_key_is_not_a_decision(tmp_path):
   """The shipped template has the key in a comment; 0.15's did too."""
@@ -193,11 +205,25 @@ def test_a_file_that_is_not_a_socket_is_left_alone(tmp_path):
   assert box.called("chgrp") == []
   assert _mode(stray) == 0o600
 
+@pytest.mark.parametrize("script", [POSTINST, CLI, CONSOLE,
+                                    SCRIPTS / "appliance" / "postinst"])
 @pytest.mark.parametrize("action", ["abort-upgrade", "abort-remove"])
-def test_other_actions_do_nothing(tmp_path, action):
+def test_other_actions_do_nothing(tmp_path, action, script):
   box = Box(tmp_path)
-  assert box.run(action).returncode == 0
+  assert box.run(action, script=script).returncode == 0
   assert box.calls.read_text() == ""
+
+
+def test_logrotate_is_copied_once_by_the_cli(tmp_path):
+  box = Box(tmp_path)
+  (box.root / "etc" / "logrotate.d").mkdir(parents=True)
+  (box.root / "usr" / "share" / "f" / "logrotate.conf").write_text("x\n")
+  assert box.run("configure", script=CLI).returncode == 0
+  rules = box.root / "etc" / "logrotate.d" / "f"
+  assert rules.read_text() == "x\n"
+  rules.write_text("mine\n")
+  box.run("configure", "0.17.0-2", script=CLI)
+  assert rules.read_text() == "mine\n"
 
 
 # ---- what an upgrade restarts -----------------------------------------
@@ -215,15 +241,16 @@ exit 0
 """
 
 
-def _upgrade(tmp_path, **env):
-  """Run `postinst configure` as an upgrade on a box with systemd, with
-  systemctl and fctl replaced by a recorder; what it ran and said."""
+def _upgrade(tmp_path, scripts=(POSTINST, CLI, CONSOLE), **env):
+  """Run each `postinst configure` as an upgrade on a box with systemd,
+  in dpkg's order (the core, f-cli, f-console), with systemctl and fctl
+  replaced by a recorder; what they ran and said."""
   root = tmp_path / "root"
-  (root / "etc/f").mkdir(parents=True)
-  (root / "usr/share/f").mkdir(parents=True)
+  (root / "etc/f").mkdir(parents=True, exist_ok=True)
+  (root / "usr/share/f").mkdir(parents=True, exist_ok=True)
   (root / "usr/share/f/fd.yaml").write_text("log_level: info\n")
   bins = tmp_path / "bin"
-  bins.mkdir()
+  bins.mkdir(exist_ok=True)
   for name in ("systemctl", "fctl", "groupadd", "getent"):
     stub = bins / name
     stub.write_text(STUB)
@@ -237,17 +264,21 @@ def _upgrade(tmp_path, **env):
       "".join(f"10{i} 100 0:30 {path} {path} rw,relatime - ext4 /dev/x rw\n"
               for i, path in enumerate(env.pop("F_FD_PATHS", "").split())))
   env["F_FD_MOUNTINFO"] = str(mounts)
+  env.setdefault("F_FD_EXE", "/usr/bin/fwd (deleted)")
   full = dict(os.environ, DPKG_ROOT=str(root), F_POSTINST_SYSTEMD="1",
               F_SYSTEMCTL=str(bins / "systemctl"),
               F_FCTL=str(bins / "fctl"), F_STUB_LOG=str(log),
               PATH=f"{bins}:{os.environ['PATH']}", **env)
-  proc = subprocess.run(["sh", str(POSTINST), "configure", "0.17.0"],
-                        env=full, capture_output=True, text=True,
-                        check=False)
-  assert proc.returncode == 0, proc.stderr
+  said = ""
+  for script in scripts:
+    proc = subprocess.run(["sh", str(script), "configure", "0.17.0"],
+                          env=full, capture_output=True, text=True,
+                          check=False)
+    assert proc.returncode == 0, proc.stderr
+    said += proc.stderr
   ran = [line for line in log.read_text().splitlines()
          if line.startswith("systemctl") and "restart" in line]
-  return ran, proc.stderr
+  return ran, said
 
 
 def _enabled_by_upgrade(tmp_path, **env):
@@ -272,13 +303,66 @@ def test_an_unprovisioned_box_gets_nothing_enabled(tmp_path):
   assert _enabled_by_upgrade(tmp_path, F_FD_ENABLED="1") == []
 
 
-def test_an_upgrade_restarts_confd_then_fd_then_the_console(tmp_path):
+def test_an_upgrade_restarts_fd_then_confd_then_the_console(tmp_path):
+  """Each package its own unit, in the order dpkg configures them."""
   ran, said = _upgrade(tmp_path,
                        F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f")
-  assert ran == ["systemctl try-restart f-confd.service",
-                 "systemctl try-restart fd.service",
+  assert ran == ["systemctl try-restart fd.service",
+                 "systemctl try-restart f-confd.service",
                  "systemctl try-restart einheit-f-ui.service"]
   assert "does not forward for the few seconds" in said
+
+
+@pytest.mark.parametrize("exe", ["/usr/bin/fd", "/usr/bin/fd (deleted)"])
+def test_an_fd_that_runs_the_old_program_is_restarted(tmp_path, exe):
+  """The upgrade from f-firewall before 0.17 removed /usr/bin/fd; the
+  fd that runs it is restarted onto /usr/bin/fwd, the unit's program."""
+  ran, said = _upgrade(
+      tmp_path, scripts=(POSTINST,), F_FD_EXE=exe,
+      F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
+  assert ran == ["systemctl try-restart fd.service"]
+  assert "so that it runs /usr/bin/fwd" in said
+
+
+def test_an_upgraded_fwd_is_not_restarted_for_its_name(tmp_path):
+  ran, _ = _upgrade(tmp_path, scripts=(POSTINST,),
+                    F_FD_EXE="/usr/bin/fwd (deleted)",
+                    F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
+  assert ran == []
+
+
+def test_the_old_program_is_not_restarted_inside_a_window(tmp_path):
+  ran, said = _upgrade(
+      tmp_path, scripts=(POSTINST,), F_FD_EXE="/usr/bin/fd (deleted)",
+      F_WINDOW="true",
+      F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
+  assert ran == []
+  assert "NOT restarted" in said and "/usr/bin/fwd" in said
+
+
+def _units_of(component):
+  """The unit files CMakeLists.txt installs into one component."""
+  text = (DEPLOY.parent / "CMakeLists.txt").read_text()
+  units = set()
+  for block in re.findall(r"install\(FILES(.*?)\)", text, re.S):
+    if re.search(rf"COMPONENT {component}\b", block):
+      units |= set(re.findall(r"deploy/systemd/([\w@.-]+\.(?:service|"
+                              r"socket|path|timer))", block))
+  return units
+
+
+@pytest.mark.parametrize("component", ["core", "cli", "console",
+                                       "appliance"])
+def test_each_postinst_restarts_and_enables_only_its_own_units(component):
+  """A package that restarts another's unit restarts it before that
+  package is configured, or after it is gone."""
+  text = (SCRIPTS / component / "postinst").read_text()
+  touched = set(re.findall(
+      r"(?:try-restart|enable --now|restart)\s+([\w@.-]+\.(?:service|"
+      r"socket))", text))
+  for unit in re.findall(r"for unit in ([^;]+);", text):
+    touched |= set(unit.split())
+  assert touched <= _units_of(component), touched - _units_of(component)
 
 
 def test_an_fd_that_may_already_write_etc_f_is_not_restarted(tmp_path):

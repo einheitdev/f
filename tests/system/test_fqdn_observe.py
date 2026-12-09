@@ -44,7 +44,7 @@ Every connection is a real TCP connect from inside the pod's namespace.
 Needs root; makes its own namespaces, a private bpffs and a tmpfs over
 /run/f, and touches nothing outside them.
 
-    sudo python3 tests/system/test_fqdn_observe.py --fd build/fd \\
+    sudo python3 tests/system/test_fqdn_observe.py --fd build/fwd \\
         --fwl "python3 -m fwl.cli"
 """
 
@@ -449,7 +449,7 @@ def main():
   """Parse arguments, isolate /run/f, run, and print a verdict per check."""
   global FD, FWL
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd", help="path to the fd binary")
+  ap.add_argument("--fd", default="build/fwd", help="path to the fwd binary")
   ap.add_argument(
     "--fwl", default=shutil.which("fwl") or "fwl",
     help="the compiler, as a command; split like a shell word list")

@@ -1,0 +1,34 @@
+.TH F-DATAPATH-TUNE 8 "December 2026" "f" "System Administration"
+.SH NAME
+f-datapath-tune \- tune a box for the f firewall's datapath
+.SH SYNOPSIS
+.B f-datapath-tune
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-dry\-run\fR] [\fIOPTIONS\fR] [\fIINTERFACE\fR...]
+.SH DESCRIPTION
+.B f-datapath-tune
+applies the tuning f's throughput figures were measured with: the
+deepest CPU idle states allowed, the frequency governor, and the
+weights of the network cards' receive queues across the CPUs. It
+reports the settings that only a reboot can change.
+.B f-datapath-tune.service
+runs it at boot, before fd.service. Every setting is a performance
+property: a box that cannot apply one still filters and forwards.
+.SH OPTIONS
+.TP
+.BI \-\-config " FILE"
+The settings, by default
+.IR /etc/f/datapath.yaml ;
+a template is in
+.IR /usr/share/f/datapath.yaml .
+.TP
+.B \-\-dry\-run
+Say what would be changed, and change nothing.
+.TP
+.B \-\-help
+Every option.
+.PP
+Without interfaces, every physical interface is weighted.
+.SH EXIT STATUS
+0 when everything was applied, 1 when a setting did not take.
+.SH SEE ALSO
+.BR fwd (1)

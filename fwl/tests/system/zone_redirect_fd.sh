@@ -61,7 +61,7 @@ mkdir -p "$WORK"
 
 if [ -z "$FD" ] || [ ! -x "$FD" ]; then
   fail "fd binary not given or not executable: '$FD'"
-  echo "usage: sudo bash $0 /path/to/build/fd"
+  echo "usage: sudo bash $0 /path/to/build/fwd"
   exit 1
 fi
 

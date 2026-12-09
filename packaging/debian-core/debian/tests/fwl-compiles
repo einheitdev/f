@@ -1,0 +1,16 @@
+#!/bin/sh
+# fwl checks and compiles a two-zone policy into a bundle.
+set -e
+dir="${AUTOPKGTEST_TMP:-$(mktemp -d)}"
+cat > "$dir/rules.fw" <<'POLICY'
+zone outside = [eth0]
+
+@xdp(outside)
+
+allow if conntrack(pkt).state == established
+default drop
+POLICY
+fwl version
+fwl check "$dir/rules.fw"
+fwl compile "$dir/rules.fw" --bundle "$dir/bundle"
+ls "$dir"/bundle/*.bpf.o
