@@ -1,0 +1,68 @@
+#!/usr/bin/make -f
+# f-firewall-core: the firewall alone, built with F_CORE_ONLY against
+# Debian's libraries (cmake/system_deps.cmake). Nothing is fetched.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/buildopts.mk
+include /usr/share/dpkg/pkg-info.mk
+
+ifneq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+  F_TESTS = OFF
+else
+  F_TESTS = ON
+endif
+
+%:
+	dh $@ --buildsystem=cmake+ninja
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+	  -DF_CORE_ONLY=ON \
+	  -DF_EMBED_SOURCE_PATHS=OFF \
+	  -DF_BUILD_TESTS=$(F_TESTS) \
+	  -DF_GIT_SHA=$(DEB_VERSION) \
+	  -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+
+# The C++ suite, then the compiler's own tests, which need no root.
+# StorageReportTest.NoSuppression reads the disk of the machine it runs
+# on, which a build's is not; upstream's CI leaves it out too.
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cd obj-$(DEB_HOST_GNU_TYPE) && ctest --output-on-failure \
+	  -j$(or $(DEB_BUILD_OPTION_PARALLEL),1) \
+	  -E '^StorageReportTest\.NoSuppression'
+	cd fwl && python3 -m pytest -q -p no:cacheprovider tests/unit
+endif
+
+# The maintainer scripts are upstream's (deploy/debian/core/), the
+# ones einheit's own package of the core runs too.
+execute_before_dh_installdeb:
+	cp deploy/debian/core/postinst debian/f-firewall-core.postinst
+	cp deploy/debian/core/postrm debian/f-firewall-core.postrm
+
+# fwd refuses to start without a compiled policy, and a restart of the
+# datapath on an upgrade is an outage: the package enables, starts and
+# restarts nothing (deploy/debian/core/postinst restarts it only when
+# it must).
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
+
+# fwl is a private package beside its launcher, not a module for
+# others to import (deploy/fwl_launcher.py).
+override_dh_python3:
+	dh_python3 usr/lib/f/python
+
+# CMake installs a changelog.gz and a changelog.Debian.gz of its own for
+# einheit's package of the core; here debhelper makes both, from
+# CHANGELOG.md and debian/changelog.
+execute_after_dh_auto_install:
+	rm -f debian/f-firewall-core/usr/share/doc/f-firewall-core/changelog.gz \
+	  debian/f-firewall-core/usr/share/doc/f-firewall-core/changelog.Debian.gz
+
+override_dh_installchangelogs:
+	dh_installchangelogs CHANGELOG.md
+
+# The binaries are built with clang (CMakeLists.txt picks it, and fwl
+# needs it anyway), whose DWARF 5 dwz cannot read.
+override_dh_dwz:

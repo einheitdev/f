@@ -9,9 +9,20 @@ rather than by pushing and waiting.
   ci/build.py test       configure the `ci` preset, build, run the C++
                          suite, the deploy tests and fwl's pytest
   ci/build.py package    configure the `release` preset, build, and
-                         write the .deb, a tarball and an fwl wheel to
-                         dist/, then check the unpacked .deb against
+                         write f's .debs (cmake/package_names.cmake), a
+                         tarball and an fwl wheel to dist/, then check
+                         the unpacked packages against
                          deploy/manifest.yaml
+  ci/build.py deb-smoke  install the core alone on a clean Debian 13 and
+                         compile a policy, then all of f
+  ci/build.py dist-core  write the core's own source tarball,
+                         f-firewall-core-<VERSION>.tar.gz: fwd, fctl and
+                         fwl, and nothing of the CLI, the console or
+                         their frameworks
+  ci/build.py core       from that tarball, in a Debian 13 container
+                         with no network: the core's build and tests
+                         (nothing fetched), then its Debian package
+                         (packaging/debian-core) and lintian
   ci/build.py image      build the runtime and compiler OCI images and
                          run each one's binaries
   ci/build.py chart      lint the Helm chart, hold it to the manifest
@@ -20,7 +31,7 @@ rather than by pushing and waiting.
                          release with its CHANGELOG.md section as
                          Artifact Hub's artifacthub.io/changes
   ci/build.py chart-push push dist/'s chart to --chart-repo (a release)
-  ci/build.py all        test, package, deb-smoke and image
+  ci/build.py all        test, package, deb-smoke, core and image
 
 The frameworks come from the pins in cmake/frameworks.cmake. For a pin
 not yet pushed, point the fetch at a local clone with --cli-repo and
@@ -57,6 +68,43 @@ DEFAULT_CTEST_EXCLUDE = "^Pty|^StorageReportTest\\.NoSuppression"
 # The clean machine deb-smoke installs onto: the distribution the .deb
 # is built for, with nothing of ours on it.
 DEB_SMOKE_IMAGE = "debian:trixie-slim"
+# f's packages, by component (cmake/package_names.cmake): the core first,
+# the metapackage last, which is the order apt is given them.
+PACKAGES = ("f-firewall-core", "f-cli", "f-console", "f-appliance",
+            "f-kubernetes", "f-firewall")
+CORE = PACKAGES[0]
+# The core's own source: what fwd, fctl and fwl need to build and test,
+# by `git ls-files` pattern. Not the CLI, the console, the frameworks,
+# the CNI plugin or anything fetched.
+CORE_SOURCES = (
+  "CMakeLists.txt", "VERSION", "LICENSE", "README.md", "CHANGELOG.md",
+  "cmake/StampVersion.cmake", "cmake/package.cmake",
+  "cmake/package_names.cmake", "cmake/package_refuse.cmake",
+  "cmake/system_deps.cmake",
+  "cmd/fwd.cc", "cmd/fctl.cc",
+  "src/*.cc", "src/sysconfig/*", "src/policy/*", "src/ssh/files.cc",
+  "include/f/*.h", "include/f/sysconfig/*", "include/f/policy/*",
+  "include/f/ssh/files.h", "include/f/lease/lease.h",
+  "tests/CMakeLists.txt", "tests/test_*.cc", "tests/support/*",
+  "fwl/*",
+  "deploy/fwl_launcher.py", "deploy/f_fd_retry.py",
+  "deploy/f_datapath_tune.py", "deploy/fd.yaml", "deploy/datapath.yaml",
+  "deploy/systemd/fd.service", "deploy/systemd/f-fd-retry.service",
+  "deploy/systemd/f-datapath-tune.service", "deploy/sysusers/f.conf",
+  "deploy/debian/core/*", "docs/man/*",
+  # FWL's guide and its specification: fwl's documentation, whose
+  # policies fwl's tests compile (fwl/tests/unit/test_docs.py).
+  "docs/fwl/*", "docs/FWL_V04_SPEC.md",
+)
+# What matches a pattern above and is still not the core's: the CLI's,
+# the console's, the configuration daemon's and the CNI plugin's own
+# sources and tests (tests/CMakeLists.txt, F_NOT_CORE_TESTS), and
+# fwl's tests that need root and a kernel.
+CORE_EXCLUDE = re.compile(
+  r"^(src/(health_probes|probe|terminal)\.cc"
+  r"|include/f/(health_probes|probe|terminal)\.h"
+  r"|tests/test_(fw_|ui_|lease|cni|terminal|probe|ssh|confd)[^/]*"
+  r"|fwl/tests/system/.*)$")
 # The helm that tests, packages and pushes the chart: one version,
 # fetched from get.helm.sh and checked against these digests (the
 # .sha256sum files published beside the archives). CI's Debian has no
@@ -184,34 +232,53 @@ def write_checksums(dist):
            for p in sorted(dist.iterdir())
            if p.is_file() and p.name != "SHA256SUMS"]
   (dist / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
-def check_deb_against_manifest(runner, deb):
-  """Unpack the .deb and ask the manifest whether it is complete.
+def check_deb_against_manifest(runner, debs):
+  """Unpack the .debs into one tree and ask the manifest whether it is
+  complete.
 
-  The .deb is made from CMake's install rules and an image from
+  The packages are made from CMake's install rules and an image from
   `f-install stage`; this is the check that they are the same set.
   Host-provided items are "not checked" in a staged root, so complete
-  here means every file f ships is in the package.
+  here means every file f ships is in one of the packages.
   """
   import f_install  # noqa: E402 - deploy/ is on the path above
+  debs = [debs] if isinstance(debs, Path) else list(debs)
   with tempfile.TemporaryDirectory(prefix="f-deb-") as tmp:
-    runner.run(["dpkg-deb", "-x", deb, tmp])
+    for deb in debs:
+      runner.run(["dpkg-deb", "-x", deb, tmp])
     manifest = f_install.load_manifest(REPO / "deploy" / "manifest.yaml")
     report = f_install.verify(manifest, root=tmp)
     f_install.render_report(report)
     if report.verdict is not f_install.Verdict.COMPLETE:
       raise StepFailed(
-        f"{deb.name} is {report.verdict.value} against "
-        f"deploy/manifest.yaml")
+        f"{', '.join(d.name for d in debs)} are {report.verdict.value} "
+        f"against deploy/manifest.yaml")
+def package_files(dist):
+  """dist/'s .deb of each of f's packages, in PACKAGES' order; raises
+  StepFailed naming the ones that are missing, or doubled."""
+  found = []
+  for name in PACKAGES:
+    debs = sorted(dist.glob(f"{name}_*.deb"))
+    if len(debs) != 1:
+      raise StepFailed(f"{len(debs)} {name} .debs in {dist}, not one: "
+                       f"run package")
+    found.append(debs[0])
+  return found
 def step_package(runner, opts):
   """The .deb, a tarball of the same tree, and the fwl wheel."""
   build_dir = configure_and_build(runner, opts, "release")
   opts.dist.mkdir(parents=True, exist_ok=True)
-  for stale in opts.dist.glob("f-firewall_*"):
+  for name in PACKAGES:
+    for stale in opts.dist.glob(f"{name}_*"):
+      stale.unlink()
+  for stale in opts.dist.glob("f-firewall-*-Linux.tar.gz"):
     stale.unlink()
-  runner.run(["cpack", "--config", build_dir / "CPackConfig.cmake",
-              "-B", build_dir / "_cpack"])
   out = build_dir / "_cpack"
-  produced = (sorted(out.glob("f-firewall*.deb")) +
+  shutil.rmtree(out, ignore_errors=True)
+  runner.run(["cpack", "--config", build_dir / "CPackConfig.cmake",
+              "-B", out])
+  produced = (sorted(p for name in PACKAGES
+                     for p in out.glob(f"{name}_*.deb")) +
               sorted(out.glob("f-firewall*.tar.gz")))
   if not produced:
     raise StepFailed("cpack produced no package")
@@ -228,11 +295,11 @@ def step_package(runner, opts):
                       "tests", "build", "dist"))
     runner.run([opts.python, "-m", "pip", "wheel", "--no-deps",
                 "--no-input", "-w", opts.dist, src])
-  debs = sorted(opts.dist.glob("f-firewall*.deb"))
+  debs = package_files(opts.dist)
   for deb in debs:
     runner.run(["dpkg-deb", "--info", deb])
     runner.run(["dpkg-deb", "--contents", deb])
-    check_deb_against_manifest(runner, deb)
+  check_deb_against_manifest(runner, debs)
   write_checksums(opts.dist)
   print((opts.dist / "SHA256SUMS").read_text(encoding="utf-8"))
   return build_dir
@@ -290,7 +357,7 @@ def step_image(runner, opts):
     return built
   run = ["docker", "run", "--rm"]
   runtime, compiler = built["runtime"], built["compiler"]
-  for binary in ("fd", "fctl", "einheit-f", "einheit-f-ui", "f-confd"):
+  for binary in ("fwd", "fctl", "einheit-f", "einheit-f-ui", "f-confd"):
     runner.run([*run, runtime, binary, "--help"])
   # The CNI plugin speaks only CNI: VERSION is its --help.
   runner.run([*run, "-e", "CNI_COMMAND=VERSION", runtime, "f-cni"])
@@ -320,7 +387,7 @@ def step_image(runner, opts):
 # verdict here.
 DEB_SMOKE = """set -e
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends /dist/{deb} >/dev/null
+apt-get install -y -qq --no-install-recommends /dist/{core} >/dev/null
 fwl version
 mkdir -p /tmp/p
 printf '%s\\n' 'zone outside = [eth0]' '' '@xdp(outside)' '' \\
@@ -329,27 +396,183 @@ printf '%s\\n' 'zone outside = [eth0]' '' '@xdp(outside)' '' \\
 fwl check /tmp/p/rules.fw
 fwl compile /tmp/p/rules.fw --bundle /tmp/b
 ls /tmp/b/*.bpf.o
-einheit-f show version
-fd --help >/dev/null
+fwd --help >/dev/null
 fctl --help >/dev/null
+test ! -e /usr/bin/einheit-f
+apt-get install -y -qq --no-install-recommends {all} >/dev/null
+einheit-f show version
 f-install verify --root / || true
 """
 def step_deb_smoke(runner, opts):
-  """Install the .deb on a clean Debian 13 and use it.
+  """Install the core alone on a clean Debian 13 and use it, then all
+  of f.
 
-  apt resolves the package's Depends, so this is also the check that
-  the dependency list is enough: a compile needs clang, the BPF headers
-  and python3-lark from them, and none is in the base image.
+  apt resolves the packages' Depends, so this is also the check that
+  the core's short list is enough: a compile needs clang, the BPF
+  headers and python3-lark from it, and none is in the base image.
   """
-  debs = sorted(opts.dist.glob("f-firewall_*.deb"))
-  if not debs:
-    raise StepFailed(f"no f-firewall .deb in {opts.dist}; run package")
+  debs = package_files(opts.dist)
   runner.run(["docker", "run", "--rm", "-v", f"{opts.dist}:/dist:ro",
               DEB_SMOKE_IMAGE, "sh", "-c",
-              DEB_SMOKE.replace("{deb}", debs[-1].name)])
+              DEB_SMOKE.replace("{core}", debs[0].name).replace(
+                "{all}", " ".join(f"/dist/{d.name}" for d in debs))])
 def read_version():
   """The repository's VERSION."""
   return (REPO / "VERSION").read_text(encoding="utf-8").strip()
+
+def source_pattern(pattern):
+  """A CORE_SOURCES pattern as a regex: `*` within one directory, and a
+  trailing `/*` the whole tree below it."""
+  if pattern.endswith("/*"):
+    return re.compile(re.escape(pattern[:-1]) + ".+")
+  return re.compile(re.escape(pattern).replace(r"\*", "[^/]*"))
+
+def core_source_files(tracked):
+  """The paths of `tracked` (git ls-files) that are the core's source,
+  sorted."""
+  patterns = [source_pattern(p) for p in CORE_SOURCES]
+  return sorted(path for path in tracked
+                if any(p.fullmatch(path) for p in patterns)
+                and not CORE_EXCLUDE.match(path))
+
+def core_tarball_name(version=None):
+  """f-firewall-core-<VERSION>.tar.gz."""
+  return f"{CORE}-{version or read_version()}.tar.gz"
+
+def write_core_tarball(out, files, version, mtime, repo=REPO):
+  """A reproducible tarball of `files` under f-firewall-core-<version>/:
+  sorted, owned by root, every time stamp `mtime`, gzip without a name
+  or a date."""
+  import gzip  # pylint: disable=import-outside-toplevel
+  top = f"{CORE}-{version}"
+  with open(out, "wb") as raw, \
+      gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
+      tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+    for rel in files:
+      info = tar.gettarinfo(str(repo / rel), arcname=f"{top}/{rel}")
+      info.uid = info.gid = 0
+      info.uname = info.gname = ""
+      info.mtime = mtime
+      if info.isreg():
+        info.mode = 0o755 if info.mode & 0o111 else 0o644
+        with open(repo / rel, "rb") as handle:
+          tar.addfile(info, handle)
+      else:
+        tar.addfile(info)
+  return out
+
+def step_dist_core(runner, opts):
+  """The core's own upstream source tarball, in dist/."""
+  tracked = runner.run(["git", "-C", REPO, "ls-files"],
+                       capture=True).split("\n")
+  files = core_source_files([t for t in tracked if t])
+  missing = [f for f in files if not (REPO / f).exists()
+             and not (REPO / f).is_symlink()]
+  if missing:
+    raise StepFailed(f"tracked but not in the tree: {missing[:5]}")
+  mtime = int(runner.run(["git", "-C", REPO, "log", "-1", "--format=%ct"],
+                         capture=True).strip() or 0)
+  opts.dist.mkdir(parents=True, exist_ok=True)
+  out = opts.dist / core_tarball_name()
+  write_core_tarball(out, files, read_version(), mtime)
+  print(f"{out.name}: {len(files)} files")
+  return out
+
+def debian_version(version):
+  """VERSION as Debian writes an upstream version: X.Y.Z~dev."""
+  return version.replace("-", "~")
+
+def build_depends(control_text):
+  """The package names of a debian/control's Build-Depends, the first
+  of each set of alternatives, without versions or profiles."""
+  m = re.search(r"^Build-Depends:(.*?)(?=^\S)", control_text, re.M | re.S)
+  names = []
+  for item in (m.group(1) if m else "").split(","):
+    first = item.split("|")[0].strip()
+    name = re.split(r"[\s(<\[]", first, maxsplit=1)[0]
+    if name:
+      names.append(name)
+  return names
+
+CORE_PACKAGING = REPO / "packaging" / "debian-core"
+# The tools around a Debian build that are not the package's own
+# Build-Depends: dpkg-buildpackage, the checker, and what fetches
+# nothing but makes autopkgtest's commands available.
+CORE_TOOLS = ("build-essential", "dpkg-dev", "fakeroot", "lintian")
+CORE_IMAGE = "f-core-build"
+
+def core_image_dockerfile(control_text):
+  """The image the core is built in: Debian 13 with the Build-Depends
+  installed, the only time anything is downloaded."""
+  deps = " ".join(sorted(set(build_depends(control_text)) |
+                         set(CORE_TOOLS)))
+  return (f"FROM {DEB_SMOKE_IMAGE}\n"
+          "RUN apt-get update && DEBIAN_FRONTEND=noninteractive "
+          f"apt-get install -y --no-install-recommends {deps} "
+          "&& rm -rf /var/lib/apt/lists/*\n")
+
+# Run in the core's image with no network, /dist the tarball's
+# directory and /packaging packaging/debian-core. The plain build first:
+# configure, build and test from the tarball with fetching off, and
+# nothing in _deps afterwards; then the Debian package and lintian.
+CORE_OFFLINE = """set -e
+cd /work
+tar -xzf /dist/{tarball}
+cmake -S {top} -B build -G Ninja -DF_CORE_ONLY=ON -DF_BUILD_TESTS=ON \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build build -j {jobs}
+if [ -e build/_deps ]; then
+  echo "core: something was fetched:"; ls build/_deps; exit 1
+fi
+ctest --test-dir build --output-on-failure --timeout 300 -j {jobs} \
+  -E '{exclude}'
+(cd {top}/fwl && python3 -m pytest -q -p no:cacheprovider tests/unit)
+cp /dist/{tarball} {orig}
+cp -r /packaging/debian {top}/debian
+(cd {top} && dpkg-buildpackage -us -uc -j{jobs})
+cp *.deb *.dsc *.changes *.buildinfo *.debian.tar.* /dist/debian/
+set +e
+lintian --pedantic --info --display-experimental --no-tag-display-limit \
+  --fail-on error {changes} > /dist/debian/lintian.txt 2>&1
+rc=$?
+set -e
+cat /dist/debian/lintian.txt
+exit $rc
+"""
+# A container's memory is not the caller's scope's: it is capped here.
+CORE_MEMORY = "12g"
+
+def step_core(runner, opts):
+  """The core from its tarball, offline: built, tested, packaged."""
+  tarball = step_dist_core(runner, opts)
+  control = (CORE_PACKAGING / "debian" / "control").read_text(
+    encoding="utf-8")
+  runner.run(["docker", "build", "-t", CORE_IMAGE, "-"],
+             stdin=core_image_dockerfile(control))
+  version = read_version()
+  top = f"{CORE}-{version}"
+  deb_upstream = debian_version(version)
+  changelog = (CORE_PACKAGING / "debian" / "changelog").read_text(
+    encoding="utf-8")
+  deb_version = re.match(r"\S+ \(([^)]+)\)", changelog).group(1)
+  (opts.dist / "debian").mkdir(parents=True, exist_ok=True)
+  script = (CORE_OFFLINE
+            .replace("{tarball}", tarball.name).replace("{top}", top)
+            .replace("{jobs}", str(opts.jobs or os.cpu_count() or 2))
+            .replace("{exclude}", opts.ctest_exclude or "^$")
+            .replace("{orig}", f"{CORE}_{deb_upstream}.orig.tar.gz")
+            .replace("{changes}",
+                     f"{CORE}_{deb_version.split(':')[-1]}_*.changes"))
+  work = opts.build_root / "build-core"
+  shutil.rmtree(work, ignore_errors=True)
+  work.mkdir(parents=True)
+  runner.run(["docker", "run", "--rm", "--network", "none",
+              "--memory", CORE_MEMORY, "--memory-swap", CORE_MEMORY,
+              "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/work",
+              "-v", f"{opts.dist}:/dist", "-v", f"{work}:/work",
+              "-v", f"{CORE_PACKAGING}:/packaging:ro",
+              CORE_IMAGE, "sh", "-c", script])
+  return opts.dist / "debian"
 
 def step_tag_check(runner, opts):
   """A release tag must be `v` + VERSION, or the release is refused.
@@ -538,10 +761,11 @@ def step_chart_push(runner, opts):
   runner.run([helm, "push", chart, opts.chart_repo])
 STEPS = {"test": step_test, "package": step_package,
          "deb-smoke": step_deb_smoke, "image": step_image,
+         "dist-core": step_dist_core, "core": step_core,
          "tag-check": step_tag_check, "chart": step_chart,
          "chart-push": step_chart_push}
 # What `all` runs. tag-check is only meaningful with --release-tag.
-ALL_STEPS = ("test", "package", "deb-smoke", "image")
+ALL_STEPS = ("test", "package", "deb-smoke", "core", "image")
 def build_parser():
   """Command-line interface."""
   parser = argparse.ArgumentParser(
