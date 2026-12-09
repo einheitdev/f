@@ -380,7 +380,7 @@
     grip.tabIndex = 0;
     drawer.appendChild(grip);
     var head = el('header', 't-drawer-head');
-    head.appendChild(icon('code'));
+    head.appendChild(icon('terminal'));
     head.appendChild(el('span', 't-drawer-title', 'Terminal'));
     head.appendChild(el('span', 'c-note', user + ' (' + role + ')'));
     ui.hint = el('span', 't-hint');

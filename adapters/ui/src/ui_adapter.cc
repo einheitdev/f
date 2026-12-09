@@ -3469,7 +3469,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
       shell["tools"] = json::array(
           {{{"id", "c-term-button"},
-            {"icon", "code"},
+            {"icon", "terminal"},
             {"label", "Terminal"},
             {"key", "Ctrl `"},
             {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});

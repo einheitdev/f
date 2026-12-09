@@ -323,7 +323,7 @@ auto PrefTable(const std::vector<StartPage>& starts) -> std::vector<PrefInfo> {
        .group = "terminal",
        .label = "Drawer height",
        .about = "The terminal drawer's height, in pixels.",
-       .icon = "code",
+       .icon = "terminal",
        .min = kTerminalHeightMin,
        .max = kTerminalHeightMax,
        .unit = "px"},
@@ -332,7 +332,7 @@ auto PrefTable(const std::vector<StartPage>& starts) -> std::vector<PrefInfo> {
        .group = "terminal",
        .label = "Drawer open",
        .about = "Whether the terminal drawer opens on the next page.",
-       .icon = "code",
+       .icon = "terminal",
        .options = on_off},
   };
 }
