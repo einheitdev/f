@@ -765,9 +765,10 @@ def run(c, args, url, password, e2e):
   finally:
     for x in (admin, b, other, viewer):
       x.close()
-    box(args, "sh", "-c", "for r in review comment tests confirm-min "
-        "confirm-max confirm-default; do einheit-f no change-rule $r; "
-        "done >/dev/null 2>&1")
+    # The box as it comes: no change rule set. There is no `no
+    # change-rule`; the file goes, as every other check takes it away,
+    # and a group run after this one is not held by these rules.
+    box(args, "rm", "-f", "/etc/f/change-rules.yaml", check=True)
   made = compare_shots()
   print(f"changes: {len(list(REAL.glob('real-*.png')))} screenshots, "
         f"{len(made)} beside the mock's, in {REAL}")
