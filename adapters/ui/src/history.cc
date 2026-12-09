@@ -152,6 +152,18 @@ auto Series::Read(size_t tier, int64_t now_s, int64_t span_s) const
   return w;
 }
 
+auto Series::Oldest() const -> int64_t {
+  int64_t oldest = 0;
+  for (const auto& t : tiers_) {
+    if (!t.open) continue;
+    const auto cap = static_cast<int64_t>(t.spec.capacity);
+    const int64_t b = std::max(t.first, t.bucket - cap + 1);
+    const int64_t at = b * t.spec.step_s;
+    if (oldest == 0 || at < oldest) oldest = at;
+  }
+  return oldest;
+}
+
 auto Downsample(const Window& w, size_t max_points) -> Window {
   if (max_points < 2 || w.values.size() <= max_points) return w;
   // One more group than a plain division may need: the first is
@@ -217,6 +229,19 @@ auto TierFor(const std::vector<TierSpec>& tiers, int64_t span_s)
   return tiers.empty() ? 0 : tiers.size() - 1;
 }
 
+auto TierForWindow(const std::vector<TierSpec>& tiers, int64_t span_s,
+                   int64_t age_s) -> size_t {
+  for (size_t i = 0; i < tiers.size(); ++i) {
+    const auto held =
+        static_cast<int64_t>(tiers[i].step_s) *
+        static_cast<int64_t>(tiers[i].capacity);
+    const bool fine_enough =
+        span_s / tiers[i].step_s <= 6 * 3600 || i + 1 >= tiers.size();
+    if (held >= std::max(span_s, age_s) && fine_enough) return i;
+  }
+  return tiers.empty() ? 0 : tiers.size() - 1;
+}
+
 auto ParseRange(std::string_view word, std::string_view fallback)
     -> RangeSpec {
   static const std::pair<const char*, int64_t> kWords[] = {
@@ -276,12 +301,14 @@ auto DropStats::Add(const DropFact& fact) -> void {
   last_[fact.src] = fact;
 }
 
-auto DropStats::Top(Dim dim, int64_t since_s, size_t n) const
-    -> std::vector<KeyCount> {
+auto DropStats::Top(Dim dim, int64_t since_s, size_t n,
+                    int64_t until_s) const -> std::vector<KeyCount> {
   std::unordered_map<std::string, uint64_t> sum;
   const int64_t first = BucketOf(since_s, 60);
+  const int64_t last =
+      until_s == kNoEnd ? kNoEnd : BucketOf(until_s - 1, 60);
   for (const auto& b : buckets_) {
-    if (b.minute < first) continue;
+    if (b.minute < first || b.minute > last) continue;
     for (const auto& [k, c] : b.by[static_cast<size_t>(dim)]) sum[k] += c;
   }
   std::vector<KeyCount> out;
@@ -294,11 +321,14 @@ auto DropStats::Top(Dim dim, int64_t since_s, size_t n) const
   return out;
 }
 
-auto DropStats::Total(int64_t since_s) const -> uint64_t {
+auto DropStats::Total(int64_t since_s, int64_t until_s) const
+    -> uint64_t {
   uint64_t total = 0;
   const int64_t first = BucketOf(since_s, 60);
+  const int64_t last =
+      until_s == kNoEnd ? kNoEnd : BucketOf(until_s - 1, 60);
   for (const auto& b : buckets_) {
-    if (b.minute >= first) total += b.total;
+    if (b.minute >= first && b.minute <= last) total += b.total;
   }
   return total;
 }

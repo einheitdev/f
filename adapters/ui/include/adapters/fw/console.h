@@ -38,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -45,6 +46,7 @@
 #include "f/policy/files.h"
 
 #include "adapters/fw/history.h"
+#include "adapters/fw/time_range.h"
 #include "adapters/fw/views.h"
 
 namespace einheit::adapters::fw {
@@ -137,7 +139,17 @@ struct DropFilter {
   std::vector<std::string> protos;
   /// Free text: every word must appear somewhere in the row.
   std::string q;
+  /// The period, as the page's address says it (adapters/fw/
+  /// time_range.h): `from`/`to`, or the old `range` word. All empty
+  /// is every drop still held; anything else is only those of the
+  /// period.
+  std::string from;
+  std::string to;
+  std::string range;
 };
+
+/// The longest period a plot is drawn for: what the history keeps.
+inline constexpr int64_t kLongestPlot = 365 * 86400LL;
 
 /// What the Connections and NAT pages are filtered by.
 struct RowFilter {
@@ -188,14 +200,29 @@ class Console {
   auto LoginInfo() const -> nlohmann::json;
 
   /// The Overview page.
-  /// @param range Time-range word.
-  auto Overview(std::string_view range) const -> nlohmann::json;
+  /// @param range The old time-range word, used when `from` is empty.
+  /// @param from, to The period (adapters/fw/time_range.h).
+  auto Overview(std::string_view range, std::string_view from = {},
+                std::string_view to = {}) const -> nlohmann::json;
 
   /// A plot's data: `throughput` or `drops`.
+  /// @param range The old time-range word, used when `from` is empty.
   /// @param of `""` for the box, `zone:<name>` for one zone's verdicts,
   ///   `port:<name>` for one port's traffic.
+  /// @param from, to The period (adapters/fw/time_range.h).
   auto Plot(std::string_view which, std::string_view range,
-            std::string_view of = {}) const -> nlohmann::json;
+            std::string_view of = {}, std::string_view from = {},
+            std::string_view to = {}) const -> nlohmann::json;
+
+  /// What a page's time range picker is told of a period: `from`,
+  /// `to`, `live`, `since`, `until` (seconds), `words` (in UTC, until a
+  /// script writes them in the reader's zone), `oldest_s` (the start
+  /// of what the plots still hold, 0 when nothing yet), `error` (why
+  /// the address's period was not taken, or empty).
+  /// @param default_s The period when the address names none.
+  auto RangeOf(std::string_view range, std::string_view from,
+               std::string_view to, int64_t default_s) const
+      -> nlohmann::json;
 
   /// What a plot may be drawn of: the box, each zone that counts its
   /// verdicts and each port, as `{value, label}`.
@@ -275,8 +302,14 @@ class Console {
   };
 
   auto Record(const std::string& name, int64_t now_s, double v) -> void;
-  auto ReadSeries(const std::string& name, const RangeSpec& r) const
-      -> Window;
+  auto ReadSeries(const std::string& name, int64_t since_s,
+                  int64_t until_s) const -> Window;
+  auto RangeJson(std::string_view range, std::string_view from,
+                 std::string_view to, int64_t default_s) const
+      -> nlohmann::json;
+  auto PeriodOf(std::string_view range, std::string_view from,
+                std::string_view to, int64_t default_s) const
+      -> std::pair<TimeRange, std::string>;
   auto MakeSeries(const std::string& name) const -> Series;
   auto LatestOf(const std::string& name) const -> double;
   auto Spark(const std::string& name) const -> std::string;

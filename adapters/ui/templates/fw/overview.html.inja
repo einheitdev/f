@@ -5,13 +5,7 @@
    shown because nothing measures it. #}
 <div class="c-toolbar">
   <span class="c-title">Overview</span>
-  <div class="c-seg" data-seg="range" data-default="1h" role="group" aria-label="Time range">
-    <button type="button" data-value="1h">1h</button>
-    <button type="button" data-value="24h">24h</button>
-    <button type="button" data-value="7d">7d</button>
-    <button type="button" data-value="30d">30d</button>
-    <button type="button" data-value="1y">1y</button>
-  </div>
+  <div class="f-tr-mark" data-timerange data-label="Time range" data-default="now-1h" data-from="{{ tr.from }}" data-to="{{ tr.to }}" data-since="{{ tr.since }}" data-until="{{ tr.until }}" data-oldest="{{ tr.oldest_s }}" data-longest="{{ tr.longest_s }}" data-oldest-note="{{ tr.note }}" data-zone="{{ tr.zone }}" data-zone-offset="{{ tr.zone_offset_s }}" data-error="{{ tr.error }}"><span class="c-note">{{ tr.words }}</span></div>
 {% if exists("subjects") %}
   <label id="ov-of-label" style="flex: 0 0 auto; max-width: 14rem"><span class="c-visually-hidden">Plot of</span>
     <select id="ov-of" data-query="of" aria-label="Plot of">{% for s in subjects %}<option value="{{ s.value }}"{% if s.value == of %} selected{% endif %}>{{ s.label }}</option>{% endfor %}</select></label>

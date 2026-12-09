@@ -107,6 +107,10 @@ class Series {
   /// @returns The window; empty values for a tier that does not exist.
   auto Read(size_t tier, int64_t now_s, int64_t span_s) const -> Window;
 
+  /// The start of the oldest second any tier still holds a bucket
+  /// for, or 0 when nothing was ever pushed or restored.
+  auto Oldest() const -> int64_t;
+
   /// How many tiers there are.
   auto Tiers() const -> size_t { return tiers_.size(); }
 
@@ -176,6 +180,12 @@ auto ParseRange(std::string_view word, std::string_view fallback = "1h")
 /// The finest tier of `tiers` that holds `span_s`, or the last.
 auto TierFor(const std::vector<TierSpec>& tiers, int64_t span_s) -> size_t;
 
+/// The finest tier of `tiers` that still holds `age_s` back from now
+/// and draws `span_s` in few enough points, or the last: a window of
+/// `span_s` that starts `age_s` ago.
+auto TierForWindow(const std::vector<TierSpec>& tiers, int64_t span_s,
+                   int64_t age_s) -> size_t;
+
 /// One dropped packet, as far as the aggregation cares.
 struct DropFact {
   int64_t time_s = 0;
@@ -217,15 +227,20 @@ class DropStats {
   /// Count one drop.
   auto Add(const DropFact& fact) -> void;
 
-  /// The most frequent keys since `since_s`.
+  /// The most frequent keys from `since_s` to `until_s`.
   /// @param dim The dimension.
   /// @param since_s Left edge; a bucket counts when it ends after it.
   /// @param n At most this many, most frequent first.
-  auto Top(Dim dim, int64_t since_s, size_t n) const
-      -> std::vector<KeyCount>;
+  /// @param until_s Right edge; a bucket counts when it starts before
+  /// it.
+  auto Top(Dim dim, int64_t since_s, size_t n,
+           int64_t until_s = kNoEnd) const -> std::vector<KeyCount>;
 
-  /// Drops counted since `since_s`.
-  auto Total(int64_t since_s) const -> uint64_t;
+  /// Drops counted from `since_s` to `until_s`.
+  auto Total(int64_t since_s, int64_t until_s = kNoEnd) const -> uint64_t;
+
+  /// No right edge.
+  static constexpr int64_t kNoEnd = INT64_MAX;
 
   /// The last drop seen from `src`, or nullptr.
   auto LastFrom(const std::string& src) const -> const DropFact*;

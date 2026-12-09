@@ -428,31 +428,74 @@ auto Console::Record(const std::string& name, int64_t now_s, double v)
   it->second.Push(now_s, v);
 }
 
-auto Console::ReadSeries(const std::string& name, const RangeSpec& r) const
-    -> Window {
+auto Console::ReadSeries(const std::string& name, int64_t since_s,
+                         int64_t until_s) const -> Window {
   const auto it = series_.find(name);
   // The shape of the window, with nothing in it.
   const Series blank(ShortTiers((cfg_.sample_ms + 500) / 1000));
   const Series& s = it == series_.end() ? blank : it->second;
   std::vector<TierSpec> tiers;
   for (size_t i = 0; i < s.Tiers(); ++i) tiers.push_back(s.Spec(i));
-  // The finest tier that holds the range; a series kept in memory only
-  // holds a day, and reads as gaps before that.
-  const auto tier = TierFor(tiers, r.span_s);
-  auto w = s.Read(tier, now_s_, r.span_s);
-  const auto held = tiers.empty()
-                        ? 0
-                        : static_cast<int64_t>(tiers[tier].step_s) *
-                              static_cast<int64_t>(tiers[tier].capacity);
-  if (held < r.span_s && !tiers.empty()) {
+  const int64_t span = std::max<int64_t>(1, until_s - since_s);
+  // The finest tier that still holds the window's start; a series kept
+  // in memory only holds a day, and reads as gaps before that.
+  const auto tier =
+      TierForWindow(tiers, span, std::max<int64_t>(0, now_s_ - since_s));
+  auto w = s.Read(tier, until_s, span);
+  if (!tiers.empty()) {
     // Pad the front with gaps, so that every series of a plot spans the
     // range asked for.
-    const auto missing =
-        static_cast<size_t>((r.span_s - held) / tiers[tier].step_s);
-    w.values.insert(w.values.begin(), missing, kNone);
-    w.start_s -= static_cast<int64_t>(missing) * tiers[tier].step_s;
+    const int64_t step = tiers[tier].step_s;
+    const auto have = static_cast<int64_t>(w.values.size()) * step;
+    if (have < span) {
+      const auto missing = static_cast<size_t>((span - have) / step);
+      w.values.insert(w.values.begin(), missing, kNone);
+      w.start_s -= static_cast<int64_t>(missing) * step;
+    }
   }
   return Downsample(w, kPlotPoints);
+}
+
+auto Console::PeriodOf(std::string_view range, std::string_view from,
+                       std::string_view to, int64_t default_s) const
+    -> std::pair<TimeRange, std::string> {
+  // Before the first sample the console has no time of its own yet.
+  const int64_t now = now_s_ > 0 ? now_s_ : std::time(nullptr);
+  return TimeRangeOfQuery(from, to, range, now, default_s,
+                          {.longest_s = kLongestPlot});
+}
+
+auto Console::RangeOf(std::string_view range, std::string_view from,
+                      std::string_view to, int64_t default_s) const
+    -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  return RangeJson(range, from, to, default_s);
+}
+
+auto Console::RangeJson(std::string_view range, std::string_view from,
+                        std::string_view to, int64_t default_s) const
+    -> json {
+  const auto [r, error] = PeriodOf(range, from, to, default_s);
+  int64_t oldest = 0;
+  for (const auto& [_, series] : series_) {
+    const auto o = series.Oldest();
+    if (o > 0 && (oldest == 0 || o < oldest)) oldest = o;
+  }
+  const int64_t now = now_s_ > 0 ? now_s_ : std::time(nullptr);
+  const auto zone = BoxZone(now);
+  return {{"from", r.from},
+          {"to", r.to},
+          {"live", r.live},
+          {"since", r.since},
+          {"until", r.until},
+          {"words", TimeRangeWords(r, now, zone.offset_s)},
+          {"zone", zone.name},
+          {"zone_offset_s", zone.offset_s},
+          {"oldest_s", oldest},
+          {"longest_s", kLongestPlot},
+          {"note", "The plots hold what this console sampled since it "
+                   "started, for a year at most."},
+          {"error", error}};
 }
 
 auto Console::LatestOf(const std::string& name) const -> double {
@@ -1009,12 +1052,15 @@ auto Console::Shell(std::string_view user, NavRole role,
       // views and the terminal's drawer (tools.css), the change bar
       // (changes.css), the clear button of every search and filter
       // field (search.js, search.css), no spelling or grammar marks in
-      // a field that takes code (codefields.js), and the Rules
-      // builder's rows and sheet (rules.css).
+      // a field that takes code (codefields.js), the Rules builder's
+      // rows and sheet (rules.css), and the time range picker of the
+      // pages that show a period (timerange.js, timerange.css).
       {"styles", json::array({"/brand/tools.css", "/brand/changes.css",
-                              "/brand/search.css", "/brand/rules.css"})},
+                              "/brand/search.css", "/brand/rules.css",
+                              "/brand/timerange.css"})},
       {"scripts",
-       json::array({"/brand/search.js", "/brand/codefields.js"})},
+       json::array({"/brand/search.js", "/brand/codefields.js",
+                    "/brand/timerange.js"})},
   };
 }
 
@@ -1102,13 +1148,20 @@ auto Console::Ports() const -> json {
   return out;
 }
 
-auto Console::Overview(std::string_view range_word) const -> json {
+auto Console::Overview(std::string_view range_word, std::string_view from,
+                       std::string_view to) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  const auto range = ParseRange(range_word);
+  const auto [range, range_error] = PeriodOf(range_word, from, to, 3600);
   // The drop events' counts are kept for a day, in memory: a longer
   // range says so instead of counting less than it names.
-  const auto drop_span = std::min<int64_t>(range.span_s, 86400);
-  const std::string drop_word = range.span_s > 86400 ? "24h" : range.word;
+  const int64_t drop_since =
+      std::max<int64_t>(range.since, now_s_ - 86400);
+  const int64_t drop_until =
+      range.live ? DropStats::kNoEnd : range.until;
+  const std::string drop_word =
+      range.live ? "the last " + DurationToken(std::min<int64_t>(
+                                     range.until - range.since, 86400))
+                 : "this period";
   const bool up = Connected();
   size_t armed = 0, total = 0;
   ArmedText(&armed, &total);
@@ -1230,12 +1283,13 @@ auto Console::Overview(std::string_view range_word) const -> json {
     number(RawOf(pps), "rate");
     if (drops_state == "ok") {
       const auto dps = LatestOf("drop_pps");
-      const auto n = FormatCount(drop_stats_.Total(now_s_ - drop_span));
+      const auto n =
+          FormatCount(drop_stats_.Total(drop_since, drop_until));
       cell("Dropped", "minus", FormatRate(std::isfinite(dps) ? dps : 0),
-           std::format("{} in the last {}", n, drop_word),
+           std::format("{} in {}", n, drop_word),
            std::isfinite(dps) && dps > 0 ? "bad" : "", Spark("drop_pps"),
            "red",
-           std::format("{} drop events recorded in the last {}; the rate "
+           std::format("{} drop events recorded in {}; the rate "
                        "is the policy's drop tally",
                        n, drop_word));
       number(RawOf(std::isfinite(dps) ? dps : 0), "rate");
@@ -1307,19 +1361,25 @@ auto Console::Overview(std::string_view range_word) const -> json {
   json byrule = {{"bars", json::array()},
                  {"zones", json::array()},
                  {"title", "Drops by rule"},
-                 {"tools", "last " + drop_word},
+                 {"tools", range.live ? drop_word.substr(4) : drop_word},
                  {"empty_title", ""},
                  {"empty_text", ""},
                  {"state", ""}};
-  const auto since = now_s_ - drop_span;
-  const auto total_drops = drop_stats_.Total(since);
+  const auto since = drop_since;
+  const auto total_drops = drop_stats_.Total(since, drop_until);
+  // A period that ended more than a day ago: its drops are not kept.
+  const bool forgotten = range.until <= now_s_ - 86400;
   if (drops_state == "ok" || total_drops > 0) {
     if (total_drops == 0) {
-      byrule["empty_title"] = "No drops in the last " + drop_word;
+      byrule["empty_title"] = "No drops in " + drop_word;
       byrule["empty_text"] =
-          "Drop events are on and none was recorded in this time.";
+          forgotten ? "The console keeps the drop counts of the last day "
+                      "only."
+                    : "Drop events are on and none was recorded in this "
+                      "time.";
     }
-    const auto top = drop_stats_.Top(DropStats::Dim::kRule, since, 6);
+    const auto top =
+        drop_stats_.Top(DropStats::Dim::kRule, since, 6, drop_until);
     const double max = top.empty() ? 1 : static_cast<double>(top[0].count);
     for (const auto& k : top) {
       byrule["bars"].push_back(
@@ -1333,7 +1393,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
            {"series", "red"}});
     }
     for (const auto& k :
-         drop_stats_.Top(DropStats::Dim::kZone, since, 4)) {
+         drop_stats_.Top(DropStats::Dim::kZone, since, 4, drop_until)) {
       byrule["zones"].push_back(
           {{"zone", k.key}, {"pct", 100 * k.count / total_drops}});
     }
@@ -1384,7 +1444,8 @@ auto Console::Overview(std::string_view range_word) const -> json {
                   {"empty_title", ""},
                   {"empty_text", ""},
                   {"state", ""}};
-  for (const auto& k : drop_stats_.Top(DropStats::Dim::kSource, since, 8)) {
+  for (const auto& k :
+       drop_stats_.Top(DropStats::Dim::kSource, since, 8, drop_until)) {
     const auto* last = drop_stats_.LastFrom(k.key);
     json r = {{"src", k.key}, {"count", FormatCount(k.count)},
               {"count_n", numbers::Text(static_cast<uint64_t>(k.count))},
@@ -1412,7 +1473,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
           "Sources are known only for drops the policy records. See "
           "Traffic, Drops for how to turn that on.";
     } else {
-      sources["empty_title"] = "No drops in the last " + drop_word;
+      sources["empty_title"] = "No drops in " + drop_word;
       sources["empty_text"] = "Nothing was dropped by a recording zone.";
     }
   }
@@ -1430,7 +1491,9 @@ auto Console::Overview(std::string_view range_word) const -> json {
   }
 
   return {
-      {"range", range.word},
+      {"range", RangeWord(range)},
+      {"range_error", range_error},
+      {"tr", RangeJson(range_word, from, to, 3600)},
       {"connected", up},
       {"cells", std::move(cells)},
       {"byrule", std::move(byrule)},
@@ -1448,9 +1511,11 @@ auto Console::Overview(std::string_view range_word) const -> json {
 }
 
 auto Console::Plot(std::string_view which, std::string_view range_word,
-                   std::string_view of) const -> json {
+                   std::string_view of, std::string_view from,
+                   std::string_view to) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
-  const auto range = ParseRange(range_word, which == "drops" ? "15m" : "1h");
+  const auto [range, range_error] =
+      PeriodOf(range_word, from, to, which == "drops" ? 900 : 3600);
   struct Def {
     const char* key;
     const char* label;
@@ -1509,7 +1574,7 @@ auto Console::Plot(std::string_view which, std::string_view range_word,
   bool first = true;
   int step = 1;
   for (const auto& d : defs) {
-    const auto w = ReadSeries(d.key, range);
+    const auto w = ReadSeries(d.key, range.since, range.until);
     step = w.step_s;
     json values = json::array();
     for (size_t i = 0; i < w.values.size(); ++i) {
@@ -1523,7 +1588,13 @@ auto Console::Plot(std::string_view which, std::string_view range_word,
                       {"color", d.color},
                       {"values", std::move(values)}});
   }
-  return {{"range", range.word},
+  return {{"range", RangeWord(range)},
+          {"from", range.from},
+          {"to", range.to},
+          {"since", range.since},
+          {"until", range.until},
+          {"live", range.live},
+          {"range_error", range_error},
           {"of", std::string(of)},
           {"measured", !measured_of.empty() ? measured_of
                        : which != "drops" && Connected() &&
@@ -1558,8 +1629,15 @@ auto Console::Drops(const DropFilter& f) const -> json {
   size_t matched = 0;
   // The flags column is there when the records carry flags at all.
   bool has_flags = false;
+  // A period in the address: only its drops.
+  const bool timed = !f.from.empty() || !f.to.empty() || !f.range.empty();
+  const auto period = PeriodOf(f.range, f.from, f.to, 900).first;
   for (auto it = drop_events_.rbegin(); it != drop_events_.rend(); ++it) {
     const auto& ev = *it;
+    if (timed) {
+      const auto t = Num(ev, "time_ns") / 1'000'000'000;
+      if (t < period.since || (!period.live && t >= period.until)) continue;
+    }
     const auto zone = Str(ev, "zone");
     const auto src = Str(ev, "src");
     const auto dst = Str(ev, "dst");
@@ -1688,7 +1766,8 @@ auto Console::Drops(const DropFilter& f) const -> json {
           {"stale_text", "fd is not answering: " + FdError() +
                              ". These were recorded before."},
           {"has_flags", has_flags},
-          {"tz", ZoneAbbrev(now_s_)}};
+          {"tz", ZoneAbbrev(now_s_)},
+          {"tr", RangeJson(f.range, f.from, f.to, 900)}};
 }
 
 auto PolicySource::DocLine(const std::string& file, int line) const -> int {

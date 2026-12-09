@@ -15,16 +15,6 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr std::pair<const char*, int64_t> kRanges[] = {
-    {"15m", 900}, {"1h", 3600}, {"24h", 86400}, {"7d", 7 * 86400}};
-
-auto SpanOf(std::string_view range) -> int64_t {
-  for (const auto& [w, s] : kRanges) {
-    if (range == w) return s;
-  }
-  return 3600;
-}
-
 auto IsUnit(std::string_view word) -> bool {
   const auto& all = ::f::confd::JournalUnits();
   return std::any_of(all.begin(), all.end(), [&](const auto& u) {
@@ -62,7 +52,9 @@ auto LogUnits() -> json {
 
 auto ParseLogFilter(const std::vector<std::string>& units,
                     std::string_view prio, std::string_view range,
-                    std::string_view q) -> LogFilter {
+                    std::string_view q, int64_t now_s,
+                    std::string_view from, std::string_view to)
+    -> LogFilter {
   LogFilter f;
   for (const auto& u : units) {
     if (IsUnit(u) &&
@@ -73,9 +65,9 @@ auto ParseLogFilter(const std::vector<std::string>& units,
   if (prio.size() == 1 && prio[0] >= '0' && prio[0] <= '7') {
     f.priority = prio[0] - '0';
   }
-  for (const auto& [w, _] : kRanges) {
-    if (range == w) f.range = w;
-  }
+  auto [r, why] = TimeRangeOfQuery(from, to, range, now_s, 3600);
+  f.range = std::move(r);
+  f.range_error = std::move(why);
   f.text = std::string(q.substr(0, 200));
   return f;
 }
@@ -88,7 +80,13 @@ auto LogFlags(const LogFilter& f, int64_t now_s, int limit,
   for (const auto& u : f.units) units += (units.empty() ? "" : ",") + u;
   if (!units.empty()) out["units"] = units;
   out["priority"] = std::to_string(f.priority);
-  out["since"] = std::to_string(now_s - SpanOf(f.range));
+  if (f.range.live) {
+    out["since"] =
+        std::to_string(now_s - (f.range.until - f.range.since));
+  } else {
+    out["since"] = std::to_string(f.range.since);
+    out["until"] = std::to_string(f.range.until);
+  }
   if (!f.text.empty()) out["text"] = f.text;
   if (!after.empty()) out["after"] = std::string(after);
   out["limit"] = std::to_string(limit);
@@ -143,7 +141,7 @@ auto LogExport(const json& answer, std::string_view format) -> std::string {
 }
 
 auto LogsView(const LogFilter& f, const json& answer,
-              const std::string& error) -> json {
+              const std::string& error, int64_t now_s) -> json {
   json units = json::array();
   for (const auto& u : LogUnits()) {
     const auto w = u["word"].get<std::string>();
@@ -159,10 +157,30 @@ auto LogsView(const LogFilter& f, const json& answer,
                      {"on", p == f.priority}});
   }
   const auto rows = LogRows(answer);
+  const auto zone = BoxZone(now_s);
   return {{"units", std::move(units)},
           {"unit_chosen", !f.units.empty()},
           {"priorities", std::move(prios)},
-          {"range", f.range},
+          {"tr",
+           {{"from", f.range.from},
+            {"to", f.range.to},
+            {"live", f.range.live},
+            {"since", f.range.since},
+            {"until", f.range.until},
+            {"words", TimeRangeWords(f.range, now_s, zone.offset_s)},
+            {"zone", zone.name},
+            {"zone_offset_s", zone.offset_s},
+            {"oldest_s", f.journal_days > 0 && now_s > 0
+                             ? now_s - int64_t{f.journal_days} * 86400
+                             : int64_t{0}},
+            {"note",
+             f.journal_days > 0
+                 ? std::format("The journal keeps a line for {} days at "
+                               "most (logging.retention), and less when "
+                               "it fills its space.",
+                               f.journal_days)
+                 : std::string()},
+            {"error", f.range_error}}},
           {"q", f.text},
           {"rows", rows},
           {"count", rows.size()},
