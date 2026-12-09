@@ -20,6 +20,7 @@ whose policy records none cannot satisfy.
 
 import argparse
 import base64
+import collections
 import itertools
 import json
 import pathlib
@@ -28,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -849,6 +851,11 @@ class Firefox:
     if not url:
       self.close()
       raise RuntimeError("Firefox did not open its BiDi port")
+    # Firefox goes on writing to stderr (a warning for every password
+    # field on an http page, among others). A pipe nobody reads fills,
+    # and then Firefox blocks on its next write and every page hangs.
+    self.stderr_tail = collections.deque(maxlen=50)
+    threading.Thread(target=self._drain, daemon=True).start()
     self._ws = connect(url + "/session", max_size=MAX_FRAME,
                        ping_interval=None)
     self._ids = itertools.count(1)
@@ -859,6 +866,11 @@ class Firefox:
               events=["browsingContext.userPromptOpened"])
     tree = self.call("browsingContext.getTree")
     self._ctx = tree["contexts"][0]["context"]
+
+  def _drain(self):
+    """Read Firefox's stderr to its end, keeping the last lines."""
+    for line in self._proc.stderr:
+      self.stderr_tail.append(line.rstrip())
 
   def close(self):
     """Stop the browser this object started, and only that one."""
@@ -10453,8 +10465,11 @@ def main():
       b.goto(url + path)
       c.has(b, selector, f"{title}: {selector} is on the page")
       c.that(title in b.js("document.title"), f"{title} is in the tab title")
-      c.that(b.js("!!document.querySelector('.c-rail [aria-current="
-                  "\"page\"]')"), f"{title} is marked in the rail")
+      # My account is the account menu's, not the rail's.
+      marked = b.js("!!document.querySelector('.c-rail [aria-current="
+                    "\"page\"]')")
+      c.that(marked == (path != "/account"),
+             f"{title} is marked in the rail, or is the menu's")
       b.pump(1.0)
       c.no_errors(b, title)
     if args.policy:
