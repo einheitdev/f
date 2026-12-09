@@ -124,7 +124,7 @@
 .t-drawer-grip:focus-visible { outline: 2px solid var(--c-blue); }
 .t-drawer-head {
   flex: none; display: flex; align-items: center; gap: 8px;
-  min-height: 36px; padding: 0 6px 0 var(--c-pad);
+  min-height: 40px; padding: 4px 8px 4px var(--c-pad);
   background: var(--c-panel); border-bottom: 1px solid var(--c-border);
   font-size: var(--c-fs-sm); white-space: nowrap; min-width: 0;
 }
@@ -134,9 +134,17 @@
           overflow: hidden; }
 .t-hint-cmd { font-family: var(--c-mono); cursor: pointer;
               overflow: hidden; text-overflow: ellipsis; }
-.t-drawer-acts { margin-left: auto; display: inline-flex; gap: 2px;
+.t-drawer-acts { margin-left: auto; display: inline-flex; gap: 6px;
                  flex: none; }
-.t-drawer-acts .c-btn { min-width: 30px; height: 28px; }
+/* Smaller than a form's controls (the framework's min-height is
+ * --c-ctl-h, 36px, which filled the bar edge to edge), with air above,
+ * below and between them. */
+.t-drawer-acts .c-btn { min-width: 30px; min-height: 28px; height: 28px; }
+/* A touch screen keeps big targets: the bar grows instead. */
+@media (pointer: coarse) {
+  .t-drawer-acts .c-btn { min-width: 40px; min-height: 36px;
+                          height: 36px; }
+}
 .t-term { flex: 1 1 0; min-height: 0; padding: 4px 0 0 6px;
           background: var(--c-bg); overflow: hidden; }
 .t-keys { display: none; flex: none; gap: 4px; padding: 6px;
