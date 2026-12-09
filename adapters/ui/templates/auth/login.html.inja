@@ -27,22 +27,28 @@
   <title>Log in{% if exists("host") %} · {{ host }}{% endif %}</title>
   <link rel="icon" href="/brand/favicon-32.png">
   <link rel="stylesheet" href="/assets/console/console.css">
+  <style>
+    .c-auth-logo { display: flex; justify-content: center;
+                   margin: 4px 0 18px; }
+    .c-auth-logo img { height: clamp(44px, 13vw, 56px); width: auto;
+                       max-width: 100%; }
+    .c-auth-card > [role="status"] { margin: 0 auto 14px;
+                                     display: flex; width: fit-content; }
+  </style>
 </head>
 <body class="c-auth">
-  <header class="c-auth-head">
-    <div class="c-logo">
+  <main class="c-auth-card"{% if exists("kind") %} data-kind="{{ kind }}"{% endif %}>
+    {# The lockup is the card's head: the page is this box's way in,
+       and its name is in the window's title. #}
+    <div class="c-logo c-auth-logo">
       <img class="c-logo-dark" src="/brand/lockup-dark.svg" alt="einheit f">
       <img class="c-logo-light" src="/brand/lockup-light.svg" alt="einheit f">
     </div>
-    <div class="c-auth-where">einheit f{% if exists("host") %} on <b>{{ host }}</b>{% endif %}</div>
 {% if exists("state_text") %}{% if state_text != "" %}
     <div class="c-auth-state" role="status"><span class="c-dot" data-state="bad"></span>{{ state_text }}</div>
 {% endif %}{% endif %}
-  </header>
-  <main class="c-auth-card"{% if exists("kind") %} data-kind="{{ kind }}"{% endif %}>
     <form method="post" action="/login" autocomplete="on">
-      <h1>Log in</h1>
-      <p class="c-auth-sub">The dashboard of this firewall.</p>
+      <h1 class="c-sr">Log in</h1>
 {% if error != "" %}
       <div class="c-auth-msg" role="alert"{% if exists("kind") %} data-kind="{{ kind }}"{% endif %}>
         <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{% if exists("kind") and kind == "credentials" %}alert{% else %}clock{% endif %}"/></svg>

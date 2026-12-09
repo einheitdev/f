@@ -2170,11 +2170,19 @@ TEST(AuthPages, TheLoginFormInTheConsolesIdentity) {
         "Wrong user name or password.", "data-kind=\"credentials\"",
         "/assets/console/console.css", "/brand/lockup-dark.svg",
         "/brand/lockup-light.svg", "method=\"post\" action=\"/login\"",
-        "einheit f on <b>fw-edge-01</b>", "f 0.15.1", "id=\"reveal\"",
+        "<title>Log in · fw-edge-01</title>", "f 0.15.1", "id=\"reveal\"",
         "Caps Lock is on", "autocomplete=\"current-password\"",
         "prefers-color-scheme"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
+  // The lockup heads the card; the box's name is in the title only,
+  // and the form says nothing a login form need not say.
+  EXPECT_TRUE(Has(html, "<main class=\"c-auth-card\""));
+  EXPECT_LT(html.find("<main class=\"c-auth-card\""),
+            html.find("/brand/lockup-dark.svg"));
+  EXPECT_FALSE(Has(html, "einheit f on"));
+  EXPECT_FALSE(Has(html, "The dashboard of this firewall"));
+  EXPECT_FALSE(Has(html, "c-auth-head"));
   // Nothing is fetched from anywhere but this box.
   EXPECT_FALSE(Has(html, "http://"));
   EXPECT_FALSE(Has(html, "https://"));

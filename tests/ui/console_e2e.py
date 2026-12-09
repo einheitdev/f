@@ -98,7 +98,7 @@ SHELL_AUDIT = r"""
   // 2. The shell and every card and panel are inside the window.
   const inside = '.c-top > *, .c-top-right > *, .c-toolbar > *, ' +
                  '.c-cell, .c-panel, .c-legacy .card, .c-rail, ' +
-                 '.c-auth-card, .c-auth-head, .c-auth-card input, ' +
+                 '.c-auth-card, .c-auth-card input, ' +
                  '.c-auth-card .c-btn';
   for (const el of document.querySelectorAll(inside)) {
     if (!shown(el)) continue;
@@ -1320,22 +1320,26 @@ def auth_page_checks(b, c, url, setup_url, shots, tag=""):
              f"{page} at {name}{tag} does not scroll sideways")
       c.that(b.js("document.querySelector('.c-logo-dark').naturalWidth > 0"),
              f"{page} at {name}{tag} shows the lockup")
-      # The lockup is the page's largest thing and stays inside it.
+      # The lockup heads the card: inside it, above the first field,
+      # and the largest thing in it.
       box = b.js("(function () { var r = Array.from(document."
-                 "querySelectorAll('.c-auth-head .c-logo img')).map(e => "
-                 "e.getBoundingClientRect()).filter(r => r.height > 0)[0];"
-                 " var h = document.querySelector('.c-auth-card h1')."
+                 "querySelectorAll('.c-auth-card .c-auth-logo img'))."
+                 "map(e => e.getBoundingClientRect()).filter(r => "
+                 "r.height > 0)[0]; var c = document.querySelector("
+                 "'.c-auth-card').getBoundingClientRect(); var f = "
+                 "document.querySelector('.c-auth-card .c-field, "
+                 ".c-auth-card pre, .c-auth-card .c-btn')."
                  "getBoundingClientRect(); return [r.height, r.left, "
-                 "r.right, innerWidth, h.height, r.bottom, document."
-                 "querySelector('.c-auth-card').getBoundingClientRect()"
-                 ".top]; })()")
-      c.that(box[0] >= (52 if w < 600 else 72),
+                 "r.right, c.left, c.right, r.top, c.top, r.bottom, "
+                 "f.top]; })()")
+      c.that(box[0] >= (40 if w < 600 else 44),
              f"{page} at {name}{tag}: the lockup is {box[0]:.0f}px tall")
-      c.that(box[1] >= 0 and box[2] <= box[3],
-             f"{page} at {name}{tag}: the lockup is inside the window")
-      c.that(box[0] >= 2 * box[4] and box[5] < box[6],
-             f"{page} at {name}{tag}: the lockup dominates and the form "
-             "sits below it")
+      c.that(box[1] >= box[3] and box[2] <= box[4] and box[5] >= box[6],
+             f"{page} at {name}{tag}: the lockup is inside the card")
+      c.that(box[7] <= box[8],
+             f"{page} at {name}{tag}: the form sits below the lockup")
+      c.that(not b.js("document.body.innerText.includes('einheit f on')"),
+             f"{page} at {name}{tag}: no 'einheit f on' line")
   b.size(*DESKTOP)
   # Light, as a system set to light gets it with no choice stored.
   b.goto(url + "/login", ready=False)
