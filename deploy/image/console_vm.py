@@ -293,14 +293,24 @@ def boot(state, ssh_port, console_port, image=None, lifetime=LIFETIME_S,
       "systemd-detect-virt").stdout.replace("\n", "; "))
 
 
+def package_files(deb):
+  """The .debs `deb` names: itself, or every .deb in a directory (f's
+  packages since 0.17, f-firewall and the packages it depends on)."""
+  deb = pathlib.Path(deb)
+  return sorted(deb.glob("*.deb")) if deb.is_dir() else [deb]
+
+
 def install(state, ssh_port, deb, name="f-firewall.deb"):
-  """Copy a .deb into the guest and install it with apt; what apt and
-  the package's scripts said."""
+  """Copy a .deb, or a directory's .debs, into the guest and install
+  them with apt in one run; what apt and the packages' scripts said."""
+  where = f"/root/{pathlib.Path(name).stem}"
+  files = package_files(deb)
+  guest(state, ssh_port, f"rm -rf {where}; mkdir -p {where}")
   run(["scp", "-i", state / "id_ed25519", "-P", ssh_port,
        "-o", "StrictHostKeyChecking=no",
        "-o", f"UserKnownHostsFile={state / 'known_hosts'}",
        "-o", "IdentityAgent=none", "-o", "LogLevel=ERROR",
-       deb, f"root@127.0.0.1:/root/{name}"])
+       *files, f"root@127.0.0.1:{where}/"])
   installed = guest(
       state, ssh_port,
       "export DEBIAN_FRONTEND=noninteractive; apt-get update -q >/dev/null "
@@ -308,7 +318,7 @@ def install(state, ssh_port, deb, name="f-firewall.deb"):
       # own timeout and retries end it.
       f"; apt-get install -y -q -o Acquire::https::Timeout=30 "
       f"-o Acquire::http::Timeout=30 -o Acquire::Retries=5 "
-      f"--allow-downgrades /root/{name} 2>&1")
+      f"--allow-downgrades {where}/*.deb 2>&1")
   return installed.stdout
 
 
@@ -336,7 +346,8 @@ def main():
   ap.add_argument("what", choices=["fetch", "up", "ssh", "walk", "down"])
   ap.add_argument("--state", type=pathlib.Path, default=default_state())
   ap.add_argument("--deb", type=pathlib.Path,
-                  help="for `up`: the f-firewall .deb to install")
+                  help="for `up`: the f-firewall .deb to install, or a "
+                  "directory of f's packages")
   ap.add_argument("--ssh-port", type=int, default=0,
                   help="loopback port for the guest's SSH (remembered)")
   ap.add_argument("--console-port", type=int, default=0,

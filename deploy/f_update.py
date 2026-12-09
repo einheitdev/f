@@ -25,7 +25,7 @@ sandboxed (no network, a read-only /usr), and the package's own
 postinst restarts f-confd, which would kill an apt running under it.
 
 What makes the way back independent of what was installed. Before the
-install, this file and the installed version's .deb are copied to
+install, this file and the installed version's .debs are copied to
 /var/lib/f/update/keep, and a timer is written into /etc/systemd/system
 that runs that copy at the deadline (and two minutes after every boot
 while it exists). A new version whose f-confd, console or updater is
@@ -60,8 +60,12 @@ DEFAULT_CHANNEL = "stable"
 DEFAULT_WINDOW_MIN = 10
 MIN_WINDOW_MIN = 2
 MAX_WINDOW_MIN = 60
-# f's packages: what the source serves, what is held and kept.
-PACKAGES = ("f-firewall",)
+# f's packages: what the source serves, what is held and kept. The
+# first is the version of f a box has: the metapackage since 0.17 (it
+# depends on the others at its own version), everything before.
+PACKAGES = ("f-firewall", "f-firewall-core", "f-cli", "f-console",
+            "f-appliance", "f-kubernetes")
+META = PACKAGES[0]
 # The services an update may restart, in the order the postinst does.
 # A unit that was active before must be active after.
 UNITS = ("f-confd.service", "fd.service", "einheit-f-ui.service",
@@ -679,7 +683,7 @@ class Updater:
                        "updates f here")
     return True, ""
 
-  def installed(self, package=PACKAGES[0]):
+  def installed(self, package=META):
     """The installed version of `package`, '' when it is not."""
     rc, text = self.sys.run(
       ["dpkg-query", "-W", "-f", "${Status}\t${Version}", package],
@@ -688,6 +692,24 @@ class Updater:
       return ""
     status, version = text.strip().split("\t", 1)
     return version if status.endswith(" installed") else ""
+
+  def installed_versions(self):
+    """{package: version} of f's packages on this box: f-firewall alone
+    before 0.17, the metapackage and the packages it depends on after.
+    f-firewall-core may be Debian's, at a revision of its own."""
+    out = {}
+    for package in PACKAGES:
+      version = self.installed(package)
+      if version:
+        out[package] = version
+    return out
+
+  def target_packages(self, version):
+    """The packages the repository has at `version`: what an update to
+    it installs. f-firewall alone for a version from before 0.17, which
+    takes the others' files back (they Break it, and apt removes them)."""
+    found = [p for p in PACKAGES if p == META or self.record_of(version, p)]
+    return found
 
   def fd_status(self):
     """fd's status as JSON, or None when it does not answer."""
@@ -852,16 +874,21 @@ class Updater:
     the policy is off the ports for a few seconds and the box does not
     forward meanwhile: it fails closed."""
     done = []
-    for unit, exe in (("f-confd.service", "/usr/bin/f-confd"),
-                      ("fd.service", "/usr/bin/fd"),
-                      ("einheit-f-ui.service", "/usr/bin/einheit-f-ui")):
+    # fd.service's program is /usr/bin/fwd since 0.17 and was
+    # /usr/bin/fd before: going back to an older version, the one
+    # installed is the old name, and the fd that runs the removed fwd
+    # is restarted onto it.
+    for unit, exes in (("f-confd.service", ("/usr/bin/f-confd",)),
+                       ("fd.service", ("/usr/bin/fwd", "/usr/bin/fd")),
+                       ("einheit-f-ui.service", ("/usr/bin/einheit-f-ui",))):
       if unit == "fd.service" and not allow_fd:
         continue
       pid = self.main_pid(unit)
       if not pid or not self.unit_active(unit):
         continue
       running = self.sys.exe_inode(pid)
-      installed = self.sys.file_inode(self.paths.at(exe))
+      installed = next((i for i in (self.sys.file_inode(self.paths.at(e))
+                                    for e in exes) if i is not None), None)
       if running is None or installed is None or running == installed:
         continue
       self.log(f"restarting {unit}: it runs a program that is no longer "
@@ -918,12 +945,17 @@ class Updater:
       if not same:
         write_atomic(path, text)
         changed.append(path)
-    # Held, so that `apt upgrade` and unattended-upgrades leave f
-    # alone: an update of f is one with a confirm window.
-    for package in PACKAGES:
-      if self.installed(package):
-        self.sys.run(["apt-mark", "hold", package], timeout=60)
+    self.hold_installed()
     return changed
+
+  def hold_installed(self):
+    """Hold every one of f's packages on the box, so that `apt upgrade`
+    and unattended-upgrades leave f alone: an update of f is one with a
+    confirm window. Done again after each install and confirm, since an
+    update from before 0.17 was installed by an updater that knew only
+    f-firewall."""
+    for package in self.installed_versions():
+      self.sys.run(["apt-mark", "hold", package], timeout=60)
 
   def apt_update(self):
     """apt-get update of f's source alone; the error, '' when none."""
@@ -938,7 +970,7 @@ class Updater:
            if line.startswith(("Err:", "W: GPG", "E:"))]
     return bad[0] if bad else ""
 
-  def record_of(self, version, package=PACKAGES[0]):
+  def record_of(self, version, package=META):
     """apt's record of one version: Version, Size, SHA256, Changes."""
     rc, text = self.sys.run(["apt-cache", "show", f"{package}={version}"],
                             timeout=60)
@@ -1181,7 +1213,7 @@ class Updater:
       return self.finish(st, "check", "failed", error, by)
     installed = self.installed()
     _, versions = parse_policy(
-      self.sys.run(["apt-cache", "policy", PACKAGES[0]], timeout=60)[1],
+      self.sys.run(["apt-cache", "policy", META], timeout=60)[1],
       cfg["repository"])
     newer = sorted((v for v in versions
                     if not installed or compare_versions(v, installed) > 0),
@@ -1203,7 +1235,7 @@ class Updater:
                        f"{best} is available ({installed} is installed)",
                        by, version=best)
 
-  def find_archive(self, version, package=PACKAGES[0]):
+  def find_archive(self, version, package=META):
     """The .deb of `package` at `version` in apt's cache, or ''."""
     try:
       names = os.listdir(self.paths.archives)
@@ -1220,26 +1252,34 @@ class Updater:
     return ""
 
   def download(self, st, version):
-    """Fetch `version` into apt's cache and hold it to the index's
-    SHA-256; the path."""
+    """Fetch `version` of each of f's packages the repository has into
+    apt's cache and hold each to the index's SHA-256; the metapackage's
+    path."""
     self.set_phase(st, st["phase"], f"downloading {version}")
+    packages = self.target_packages(version)
     rc, text = self.sys.run(
       ["apt-get", "install", "-d", "-y", "-q", "--allow-downgrades",
-       "--allow-change-held-packages", f"{PACKAGES[0]}={version}"],
+       "--allow-change-held-packages",
+       *[f"{p}={version}" for p in packages]],
       timeout=1800, env={"DEBIAN_FRONTEND": "noninteractive"})
     if rc != 0:
       raise Refused(f"the download of {version} failed: "
                     f"{text.strip().splitlines()[-1] if text.strip() else rc}")
-    path = self.find_archive(version)
-    if not path:
-      raise Refused(f"apt says it downloaded {version} and its cache has no "
-                    "such package")
-    want = self.record_of(version).get("SHA256", "")
-    got = sha256_file(path)
-    if want and got != want:
-      raise Refused(f"{os.path.basename(path)} is not the package the signed "
-                    f"index names (SHA-256 {got}, not {want})")
-    st["downloaded"] = {"version": version, "path": path, "sha256": got}
+    paths = {}
+    for package in packages:
+      path = self.find_archive(version, package)
+      if not path:
+        raise Refused(f"apt says it downloaded {package} {version} and its "
+                      "cache has no such package")
+      want = self.record_of(version, package).get("SHA256", "")
+      got = sha256_file(path)
+      if want and got != want:
+        raise Refused(f"{os.path.basename(path)} is not the package the "
+                      f"signed index names (SHA-256 {got}, not {want})")
+      paths[package] = path
+    path = paths[META]
+    st["downloaded"] = {"version": version, "path": path,
+                        "sha256": sha256_file(path), "paths": paths}
     if st.get("available") and st["available"].get("version") == version \
         and not st["available"].get("changes"):
       st["available"]["changes"] = self.changes_from_deb(path, version)
@@ -1254,10 +1294,25 @@ class Updater:
                        "signed index", req.get("by", ""),
                        version=req["version"])
 
-  def keep_installed(self, version, package=PACKAGES[0]):
-    """A copy of the installed version's .deb in keep/, for the way
-    back; its path. apt's cache can be cleaned, so this is a copy of
-    its own. Raises Refused when there is no way to get one."""
+  def keep_installed(self, version):
+    """A copy of the .deb of every one of f's packages installed now in
+    keep/, for the way back; their paths, the metapackage's (at
+    `version`) first. apt's cache can be cleaned, so these are copies of
+    their own. Raises Refused when there is no way to get one."""
+    versions = self.installed_versions()
+    versions[META] = version
+    paths = [self.keep_one(package, versions[package])
+             for package in PACKAGES if package in versions]
+    # Exactly one way back: older copies go.
+    names = {os.path.basename(p) for p in paths}
+    keep = self.paths.state("keep")
+    for cand in os.listdir(keep):
+      if cand.endswith(".deb") and cand not in names:
+        os.unlink(os.path.join(keep, cand))
+    return paths
+
+  def keep_one(self, package, version):
+    """keep/'s copy of one package at one version; its path."""
     keep = self.paths.state("keep")
     os.makedirs(keep, exist_ok=True)
     name = f"{package}_{version.replace(':', '%3a')}.deb"
@@ -1281,14 +1336,11 @@ class Updater:
           break
     if not found:
       raise Refused(
-        f"there would be no way back: the package of the installed "
-        f"version {version} is neither on this box nor in the repository")
+        f"there would be no way back: the package {package} of the "
+        f"installed version {version} is neither on this box nor in the "
+        "repository")
     if found != path:
       shutil.copy2(found, path)
-    # Exactly one way back: older copies go.
-    for cand in os.listdir(keep):
-      if cand.endswith(".deb") and cand != name:
-        os.unlink(os.path.join(keep, cand))
     return path
 
   def backup(self, ident):
@@ -1329,6 +1381,11 @@ class Updater:
                 shutil.rmtree(full)
               else:
                 os.unlink(full)
+      # Only what differs is written. A file rewritten with the same
+      # bytes still has a new mtime, and fwd's watcher takes a policy
+      # file's new mtime for a change: it compiled the policy again
+      # and moved `current` under the check that compares it.
+      differ = []
       for name, m in members.items():
         full = os.path.join(self.paths.root, name)
         if m.isfile():
@@ -1341,8 +1398,12 @@ class Updater:
           if same:
             continue
           changed.append("/" + name)
+          differ.append(m)
+        elif not os.path.lexists(full):
+          differ.append(m)
       kw = {"filter": "tar"} if sys.version_info >= (3, 12) else {}
-      tar.extractall(self.paths.root, **kw)  # nosec: our own archive
+      tar.extractall(self.paths.root, members=differ,
+                     **kw)  # nosec: our own archive
     return changed
 
   def arm_deadline(self, deadline_s):
@@ -1373,21 +1434,26 @@ class Updater:
     self.sys.run(["systemctl", "daemon-reload"], timeout=120)
 
   def install(self, what):
-    """apt-get install of a version or a .deb file; the output."""
+    """apt-get install of versions (`package=version`) or .deb files,
+    one or a list, in one transaction; the output. A package of the
+    other shape goes in the same run: the packages of 0.17 and after
+    Break an f-firewall from before, so going back to one removes them,
+    and going forward takes its files over."""
+    what = [what] if isinstance(what, str) else list(what)
     rc, text = self.sys.run(
       ["apt-get", "install", "-y", "-q", "--allow-downgrades",
        "--allow-change-held-packages",
        "-o", "Dpkg::Options::=--force-confold",
-       "-o", "Dpkg::Options::=--force-confdef", what],
+       "-o", "Dpkg::Options::=--force-confdef", *what],
       timeout=1800, env={"DEBIAN_FRONTEND": "noninteractive"})
     for line in text.splitlines():
-      if line.startswith(("f-firewall:", "Setting up", "Unpacking", "E:")):
+      if line.startswith((*(f"{p}:" for p in PACKAGES), "Setting up",
+                          "Unpacking", "Removing", "E:")):
         self.log(f"apt: {line}")
     if rc != 0:
       raise Refused(text.strip().splitlines()[-1] if text.strip()
                     else f"apt-get exit {rc}")
-    for package in PACKAGES:
-      self.sys.run(["apt-mark", "hold", package], timeout=60)
+    self.hold_installed()
     return text
 
   def do_apply(self, st, req):
@@ -1402,12 +1468,14 @@ class Updater:
     installed = self.installed()
     if not installed:
       raise Refused("f-firewall is not installed as a package on this box")
-    keep_deb = self.keep_installed(installed)
+    keep_debs = self.keep_installed(installed)
     keep_script = self.paths.state("keep/f-update")
     shutil.copy2(self.script, keep_script)
     os.chmod(keep_script, 0o755)
-    if (st.get("downloaded") or {}).get("version") != target or \
-        not os.path.exists((st.get("downloaded") or {}).get("path", "")):
+    got = st.get("downloaded") or {}
+    paths = got.get("paths") or {META: got.get("path", "")}
+    if got.get("version") != target or \
+        not all(os.path.exists(p) for p in paths.values()):
       self.download(st, target)
     ident = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.sys.now()))
     self.set_phase(st, "applying", "taking a backup of /etc/f")
@@ -1416,7 +1484,7 @@ class Updater:
     window_s = int(req.get("window") or DEFAULT_WINDOW_MIN) * 60
     st["pending"] = {
       "from": installed, "to": target, "by": by, "backup": archive,
-      "keep": keep_deb, "before": before, "window_s": window_s,
+      "keep": keep_debs, "before": before, "window_s": window_s,
       "applied_s": int(self.sys.now()),
       "deadline_s": int(self.sys.now()) + INSTALL_GUARD_S,
       "installed": False}
@@ -1425,7 +1493,8 @@ class Updater:
     self.record("apply", "started", f"{installed} to {target}", by,
                 version=target)
     try:
-      self.install(f"{PACKAGES[0]}={target}")
+      self.install([f"{p}={target}"
+                    for p in self.target_packages(target)])
     except Refused as e:
       return self.rollback(st, f"the install failed: {e}", by)
     st["pending"]["installed"] = True
@@ -1456,6 +1525,7 @@ class Updater:
     if not pending or st.get("phase") not in ("confirming", "queued"):
       raise Refused("no update is waiting to be confirmed")
     self.disarm_deadline()
+    self.hold_installed()
     try:
       self.keep_installed(pending["to"])
     except Refused as e:
@@ -1482,8 +1552,10 @@ class Updater:
     self.record("rollback", "started", reason, by, version=pending["from"])
     errors = []
     if self.installed() != pending["from"]:
+      # A list since 0.17; one path when an older updater wrote it.
+      keep = pending["keep"]
       try:
-        self.install(pending["keep"])
+        self.install([keep] if isinstance(keep, str) else keep)
       except Refused as e:
         errors.append(f"the old package did not install: {e}")
     before = pending.get("before") or {}

@@ -10,6 +10,8 @@ would pass if the refusal were missing only by accident.
 
 import json
 import os
+import pathlib
+import re
 import shutil
 import subprocess
 
@@ -162,6 +164,12 @@ class FakeBox(fu.System):
     self.t = 1_000_000.0
     self.installed = "0.17.0-1"
     self.served = ["0.17.0-1", "0.17.1-1"]
+    # The versions served as f's packages of 0.17 and after: the
+    # metapackage and the packages it depends on. Any other version is
+    # f-firewall alone, as before.
+    self.split = set()
+    # The packages beside f-firewall on the box, at its version.
+    self.others = set()
     self.features = "updates on profile\n"
     self.active = {"fd.service", "f-confd.service", "einheit-f-ui.service"}
     self.policy_pending = False
@@ -170,6 +178,8 @@ class FakeBox(fu.System):
     self.exe = {"fd.service": "old", "f-confd.service": "old",
                 "einheit-f-ui.service": "old"}
     self.unit_started = 0
+    # The arguments of each `apt-get install` that installed.
+    self.installs = []
     self.apt_update_error = False
     # fd after its start limit: down until it is started again.
     self.fd_failed = False
@@ -189,6 +199,10 @@ class FakeBox(fu.System):
 
   def at(self, path):
     return os.path.join(self.root, path.lstrip("/"))
+
+  def packages_at(self, version):
+    """The packages the repository has at `version`."""
+    return list(fu.PACKAGES) if version in self.split else [fu.META]
 
   def deb_version(self, path):
     name = os.path.basename(path)
@@ -214,7 +228,7 @@ class FakeBox(fu.System):
     if argv[:2] == ["f-sysconf", "features"]:
       return 0, self.features
     if argv[0] == "dpkg-query":
-      if argv[-1] == "f-firewall" and self.installed:
+      if self.installed and (argv[-1] == fu.META or argv[-1] in self.others):
         return 0, f"install ok installed\t{self.installed}"
       return 1, ""
     if argv[0] == "dpkg-deb" and argv[1] == "-f":
@@ -274,34 +288,42 @@ class FakeBox(fu.System):
                      "Packages")
       return 0, "\n".join(lines) + "\n"
     if argv[:2] == ["apt-cache", "show"]:
-      v = argv[2].split("=", 1)[1]
-      path = self.at(f"/var/cache/apt/archives/f-firewall_{v}_amd64.deb")
+      pkg, v = argv[2].split("=", 1)
+      if pkg not in self.packages_at(v):
+        return 100, f"E: No packages found ({pkg} {v})"
+      path = self.at(f"/var/cache/apt/archives/{pkg}_{v}_amd64.deb")
       sha = fu.sha256_file(path) if os.path.exists(path) else \
-        fu.hashlib.sha256(f"deb {v}".encode()).hexdigest()
-      return 0, (f"Package: f-firewall\nVersion: {v}\nSize: 42\n"
+        fu.hashlib.sha256(f"deb {pkg} {v}".encode()).hexdigest()
+      return 0, (f"Package: {pkg}\nVersion: {v}\nSize: 42\n"
                  f"SHA256: {sha}\nChanges: - what {v} changed\n")
     if argv[:2] == ["apt-get", "install"] and "-d" in argv:
-      v = argv[-1].split("=", 1)[1]
-      if v not in self.served:
-        return 100, f"E: Version '{v}' for 'f-firewall' was not found"
-      path = self.at(f"/var/cache/apt/archives/f-firewall_{v}_amd64.deb")
-      os.makedirs(os.path.dirname(path), exist_ok=True)
-      with open(path, "w", encoding="utf-8") as f:
-        f.write(f"deb {v}")
+      for spec in [a for a in argv if "=" in a and not a.startswith("-")]:
+        pkg, v = spec.split("=", 1)
+        if v not in self.served or pkg not in self.packages_at(v):
+          return 100, f"E: Version '{v}' for '{pkg}' was not found"
+        path = self.at(f"/var/cache/apt/archives/{pkg}_{v}_amd64.deb")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+          f.write(f"deb {pkg} {v}")
       return 0, ""
     if argv[:2] == ["apt-get", "download"]:
-      v = argv[-1].split("=", 1)[1]
+      pkg, v = argv[-1].split("=", 1)
       if v not in self.served:
         return 100, "E: not found"
-      with open(os.path.join(cwd, f"f-firewall_{v}_amd64.deb"), "w",
+      with open(os.path.join(cwd, f"{pkg}_{v}_amd64.deb"), "w",
                 encoding="utf-8") as f:
-        f.write(f"deb {v}")
+        f.write(f"deb {pkg} {v}")
       return 0, ""
     if argv[:2] == ["apt-get", "install"]:
+      self.installs.append([a for a in argv[2:] if not a.startswith("-")
+                            and a != "Dpkg::Options::=--force-confold"
+                            and a != "Dpkg::Options::=--force-confdef"])
       what = argv[-1]
       v = self.deb_version(what) if what.endswith(".deb") else \
         what.split("=", 1)[1]
       self.installed = v
+      # A version of one package is a box of one; of the set, the set.
+      self.others = set(fu.PACKAGES[1:]) if v in self.split else set()
       # What the postinst does: f-confd and the console restart, fd is
       # left running the old program.
       self.exe["f-confd.service"] = "new"
@@ -750,3 +772,124 @@ def test_a_policy_directory_is_digested_whole(tmp_path):
   assert second != first
   (d / "zones" / "lan.fw").write_text("@xdp(lan)\ndefault drop\n")
   assert fu.sha256_policy(str(d)) != second
+
+# -- One package before 0.17, a set of them after ---------------------------
+
+def _names(paths):
+  return sorted(os.path.basename(p) for p in paths)
+
+def test_an_update_to_the_set_installs_every_package_of_it(box):
+  """f-firewall 0.17.0-1 alone, to 0.17.1-1 as the metapackage and the
+  packages it depends on: one apt run with each at that version."""
+  fake, up, root = box
+  fake.split.add("0.17.1-1")
+  ask(up, "check")
+  res = ask(up, "apply")
+  assert res["outcome"] == "installed", res
+  assert fake.installs[-1] == [f"{p}=0.17.1-1" for p in fu.PACKAGES]
+  # The way back is the one package there was.
+  keep = root / "var/lib/f/update/keep"
+  assert _names(keep.glob("*.deb")) == ["f-firewall_0.17.0-1.deb"]
+  # Every package is held, so `apt upgrade` leaves all of f alone.
+  held = [c[2] for c in fake.calls if c[:2] == ["apt-mark", "hold"]]
+  assert set(fu.PACKAGES) <= set(held)
+  # Each one was downloaded and held to the index.
+  got = up.read_state()["pending"]
+  assert got["to"] == "0.17.1-1"
+
+def test_going_back_from_the_set_installs_the_one_package(box):
+  fake, up, root = box
+  fake.split.add("0.17.1-1")
+  ask(up, "check")
+  ask(up, "apply")
+  res = ask(up, "rollback")
+  assert res["outcome"] == "rolled-back", res
+  assert fake.installs[-1] == [str(root / "var/lib/f/update/keep/"
+                                   "f-firewall_0.17.0-1.deb")]
+  assert fake.installed == "0.17.0-1" and fake.others == set()
+
+def test_a_confirmed_set_is_kept_whole(box):
+  fake, up, root = box
+  fake.split.add("0.17.1-1")
+  ask(up, "check")
+  ask(up, "apply")
+  fake.calls.clear()
+  ask(up, "confirm")
+  keep = root / "var/lib/f/update/keep"
+  assert _names(keep.glob("*.deb")) == sorted(
+    f"{p}_0.17.1-1.deb" for p in fu.PACKAGES)
+  # The update from one package was installed by the updater before
+  # 0.17, which held f-firewall alone; the confirm holds them all.
+  held = {c[2] for c in fake.calls if c[:2] == ["apt-mark", "hold"]}
+  assert held == set(fu.PACKAGES)
+
+def test_going_back_from_one_set_to_another_installs_all_of_it(box):
+  fake, up, root = box
+  fake.split |= {"0.17.0-1", "0.17.1-1"}
+  fake.others = set(fu.PACKAGES[1:])
+  ask(up, "check")
+  ask(up, "apply")
+  ask(up, "rollback")
+  keep = root / "var/lib/f/update/keep"
+  assert sorted(fake.installs[-1]) == sorted(
+    str(keep / f"{p}_0.17.0-1.deb") for p in fu.PACKAGES)
+  assert fake.installed == "0.17.0-1"
+  assert fake.others == set(fu.PACKAGES[1:])
+
+def test_a_way_back_an_older_updater_wrote_is_one_path(box):
+  """The update to the set is applied by the updater of the version
+  before it, which wrote `keep` as one path; this one rolls it back."""
+  fake, up, root = box
+  fake.split.add("0.17.1-1")
+  ask(up, "check")
+  ask(up, "apply")
+  st = up.read_state()
+  st["pending"]["keep"] = st["pending"]["keep"][0]
+  up.write_state(st)
+  assert ask(up, "rollback")["outcome"] == "rolled-back"
+  assert fake.installs[-1] == [str(root / "var/lib/f/update/keep/"
+                                   "f-firewall_0.17.0-1.deb")]
+
+def test_the_package_list_is_the_one_cmake_packages():
+  """f-update holds and keeps the packages cmake/package_names.cmake
+  makes, the metapackage first."""
+  text = (pathlib.Path(__file__).resolve().parents[2] / "cmake" /
+          "package_names.cmake").read_text()
+  names = dict(re.findall(r"^set\(F_PACKAGE_(\w+) ([\w-]+)\)", text, re.M))
+  assert fu.META == names["META"]
+  assert set(fu.PACKAGES) == set(names.values())
+
+def test_a_restore_writes_only_what_differs(box):
+  """fwd's watcher takes a policy file's new mtime for a change: a
+  rollback that rewrote every file made fwd compile the policy again
+  and move `current` under the check that compares it."""
+  _, up, root = box
+  policy = root / "etc/f/policy"
+  policy.mkdir()
+  (policy / "main.fw").write_text("import lan\n")
+  (policy / "lan.fw").write_text("zone lan { default drop }\n")
+  archive = up.backup("t1")
+  for f in (policy / "main.fw", policy / "lan.fw"):
+    os.utime(f, (1_000, 1_000))
+  os.utime(policy, (1_000, 1_000))
+  (root / "etc/f/rules.fw").write_text("changed\n")
+  changed = up.restore(archive)
+  assert changed == ["/etc/f/rules.fw"]
+  assert (root / "etc/f/rules.fw").read_text() == \
+    "zone lan { default drop }\n"
+  assert [int(f.stat().st_mtime) for f in
+          (policy / "main.fw", policy / "lan.fw", policy)] == [1_000] * 3
+
+def test_going_back_restarts_fd_onto_the_old_name(box, monkeypatch):
+  """Back to a version before 0.17, /usr/bin/fwd is gone and /usr/bin/fd
+  is the program: the fd that runs the removed fwd is restarted."""
+  fake, up, _ = box
+
+  def file_inode(path):
+    if path.endswith("/usr/bin/fwd"):
+      return None
+    return (1, hash("new"))
+  monkeypatch.setattr(fake, "file_inode", file_inode)
+  fake.exe["fd.service"] = "fwd, deleted"
+  fake.exe["f-confd.service"] = fake.exe["einheit-f-ui.service"] = "new"
+  assert up.restart_stale() == ["fd.service"]

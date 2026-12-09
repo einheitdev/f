@@ -7,13 +7,16 @@ way einheit.dev/repo is built and signed with a throwaway key.
       half as DIR/repo-key/key.asc. It is a test key: it lives in DIR
       and in the guests, and signs nothing else.
 
-  update_test_repo.py repack --deb A.deb --version V --out DIR
-                             [--changes TEXT] [--break-fd]
-      A.deb at another version: the control file's Version, and a
-      section for V in the changelog the package ships, so that the
-      repository's `Changes` field has something to say. --break-fd
-      replaces /usr/bin/fd with a program that exits 1: a new version
-      whose datapath does not start.
+  update_test_repo.py repack --deb A.deb [--deb B.deb]... --version V
+                             --out DIR [--changes TEXT] [--break-fd]
+      The packages at another version, as one set: each control file's
+      Version, the relations between them (`(= old)` and the core's
+      range of upstream versions) moved to V, and a section for V in
+      each changelog the packages ship, so that the repository's
+      `Changes` field has something to say. Replaces and Breaks stay:
+      they name the past. --break-fd replaces the daemon (/usr/bin/fwd,
+      or /usr/bin/fd before 0.17) with a program that exits 1: a new
+      version whose datapath does not start.
 
   update_test_repo.py build --pool DIR --out REPO --state DIR
                             --apt-repo-tool SITE/tools/apt_repo.py
@@ -39,8 +42,12 @@ import tempfile
 
 SIGNER = "test@f-update.invalid"
 BROKEN_FD = ("#!/bin/sh\n"
-             "echo 'fd: broken on purpose by the update walk' >&2\n"
+             "echo 'fwd: broken on purpose by the update walk' >&2\n"
              "exit 1\n")
+# The daemon's program, by its name since 0.17 and before.
+DAEMONS = ("usr/bin/fwd", "usr/bin/fd")
+# The control fields whose relations name the set's own version.
+RELATIONS = ("Depends", "Pre-Depends", "Recommends")
 
 def run(argv, **kw):
   """Run a command, checked, output captured as text."""
@@ -83,29 +90,64 @@ def add_section(changelog, version, changes, when="2026-12-08"):
   at = heads[0].start()
   return changelog[:at] + section + changelog[at:]
 
-def repack(deb, version, out_dir, changes="", break_fd=False):
-  """`deb` as `version`; the new .deb's path."""
+def upstream(version):
+  """The upstream part of a Debian version: no epoch, no revision."""
+  version = version.split(":", 1)[-1]
+  return version.rsplit("-", 1)[0] if "-" in version else version
+
+def move_relations(text, old, new):
+  """A control file's relation fields with `old` (the set's version)
+  moved to `new`: `(= old)`, and the core's `(>= U)` and `(<< U.~)`
+  of old's upstream version U. Replaces and Breaks are left alone."""
+  old_u, new_u = upstream(old), upstream(new)
+  out = []
+  for line in text.splitlines():
+    field = line.split(":", 1)[0]
+    if field in RELATIONS:
+      line = line.replace(f"(= {old})", f"(= {new})")
+      line = line.replace(f"(>= {old_u})", f"(>= {new_u})")
+      line = line.replace(f"(<< {old_u}.~)", f"(<< {new_u}.~)")
+    out.append(line)
+  return "\n".join(out) + "\n"
+
+def repack(debs, version, out_dir, changes="", break_fd=False):
+  """The packages `debs` (one path, or a list of a set's) as
+  `version`; the new .debs' paths, or the one path for one path."""
+  if isinstance(debs, (str, pathlib.Path)):
+    return repack_set([debs], version, out_dir, changes, break_fd)[0]
+  return repack_set(debs, version, out_dir, changes, break_fd)
+
+def repack_set(debs, version, out_dir, changes="", break_fd=False):
+  """Each of `debs` as `version`; the new paths, in the same order."""
+  return [repack_one(deb, version, out_dir, changes, break_fd)
+          for deb in debs]
+
+def repack_one(deb, version, out_dir, changes="", break_fd=False):
+  """One package of a set as `version`; the new .deb's path."""
   out_dir = pathlib.Path(out_dir)
   out_dir.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(prefix="f-repack-") as tmp:
     tree = pathlib.Path(tmp) / "tree"
     run(["dpkg-deb", "-R", deb, tree])
     control = tree / "DEBIAN" / "control"
-    text = re.sub(r"^Version: .*$", f"Version: {version}",
-                  control.read_text(), flags=re.M)
-    control.write_text(text)
+    text = control.read_text()
+    old = re.search(r"^Version: (.*)$", text, re.M).group(1).strip()
+    text = re.sub(r"^Version: .*$", f"Version: {version}", text,
+                  flags=re.M)
+    control.write_text(move_relations(text, old, version))
+    package = re.search(r"^Package: (.*)$", text, re.M).group(1).strip()
     changed = []
-    log = tree / "usr/share/doc/f-firewall/changelog"
-    if log.exists():
+    for log in sorted(tree.glob("usr/share/doc/*/changelog")):
       log.write_text(add_section(
         log.read_text(), version,
         changes or f"- {version}: a version made for the update walk"))
       changed.append(log)
-    if break_fd:
-      fd = tree / "usr/bin/fd"
-      fd.write_text(BROKEN_FD)
-      fd.chmod(0o755)
-      changed.append(fd)
+    for daemon in DAEMONS:
+      fd = tree / daemon
+      if break_fd and fd.exists():
+        fd.write_text(BROKEN_FD)
+        fd.chmod(0o755)
+        changed.append(fd)
     sums = tree / "DEBIAN" / "md5sums"
     if sums.exists():
       lines = []
@@ -117,7 +159,7 @@ def repack(deb, version, out_dir, changes="", break_fd=False):
         lines.append(f"{digest}  {name}")
       sums.write_text("\n".join(lines) + "\n")
     arch = run(["dpkg-deb", "-f", deb, "Architecture"]).stdout.strip()
-    name = f"f-firewall_{version.replace(':', '%3a')}_{arch}.deb"
+    name = f"{package}_{version.replace(':', '%3a')}_{arch}.deb"
     out = out_dir / name
     run(["dpkg-deb", "--root-owner-group", "-Zxz", "-b", tree, out])
   return out
@@ -152,7 +194,7 @@ def main(argv=None):
   k = sub.add_parser("key")
   k.add_argument("--state", required=True)
   r = sub.add_parser("repack")
-  r.add_argument("--deb", required=True)
+  r.add_argument("--deb", required=True, action="append")
   r.add_argument("--version", required=True)
   r.add_argument("--out", required=True)
   r.add_argument("--changes", default="")
@@ -167,8 +209,9 @@ def main(argv=None):
   if args.what == "key":
     print(make_key(args.state))
   elif args.what == "repack":
-    print(repack(args.deb, args.version, args.out, args.changes,
-                 args.break_fd))
+    for path in repack_set(args.deb, args.version, args.out, args.changes,
+                           args.break_fd):
+      print(path)
   else:
     debs, archs = build(args.pool, args.out, args.state,
                         args.apt_repo_tool, tuple(args.prerelease))

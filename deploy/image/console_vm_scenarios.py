@@ -21,8 +21,8 @@ these may never do to this machine: they keep to it).
       The same box on an uplink whose network is 192.168.0.0/24 too:
       the box says so on its console.
 
-  console_vm_scenarios.py update --deb OLD --pool DIR --repo DIR
-                          --repo-url URL --key-state DIR
+  console_vm_scenarios.py update --deb OLD [--new-debs NEW] --pool DIR
+                          --repo DIR --repo-url URL --key-state DIR
                           --apt-repo-tool SITE/tools/apt_repo.py
       The box updating itself from a local APT repository signed with a
       throwaway key (update_test_repo.py), served from this machine's
@@ -36,7 +36,11 @@ these may never do to this machine: they keep to it).
       start, rolled back by the health check; and one nobody confirms,
       rolled back by its deadline with /etc/f as it was and the policy
       loaded. The firewall's time off the ports is measured as the
-      upgrade walk measures it.
+      upgrade walk measures it. The versions in the repository are NEW
+      repacked (a .deb, or a directory of f's packages since 0.17; OLD
+      itself without it): OLD f-firewall from before 0.17 and NEW the
+      directory is the walk from one package to the set, with the
+      daemon's new name.
 
   console_vm_scenarios.py backups --deb NEW
       The box's own backups under a real systemd: a daily schedule a
@@ -142,8 +146,8 @@ def upgrade(state, old_deb, new_deb, ssh_port, console_port):
   said = console_vm.install(state, ssh_port, new_deb, "new.deb")
   time.sleep(8)
   sh("systemctl stop f-watch", check=False)
-  c.that("restarting fd so that it may write /etc/f" in said,
-         "the package says it restarts fd, and what that costs")
+  c.that("restarting fd so that it" in said and "does not forward" in said,
+         "the package says it restarts fd, why, and what that costs")
   rows = [line.split() for line in
           sh("cat /run/f-watch.log").stdout.splitlines()]
   off = [float(r[0]) for r in rows if len(r) == 3 and r[1] == "0"]
@@ -383,7 +387,9 @@ def _repo(args, add=None, break_fd=False, changes=""):
   sys.path.insert(0, str(HERE))
   import update_test_repo as utr  # pylint: disable=import-outside-toplevel
   if add:
-    utr.repack(args.deb, add, args.pool, changes, break_fd)
+    new = getattr(args, "new_debs", None) or args.deb
+    utr.repack_set(console_vm.package_files(new), add, args.pool, changes,
+                   break_fd)
   utr.build(args.pool, args.repo, args.key_state, args.apt_repo_tool)
 
 def _state(sh):
@@ -469,6 +475,79 @@ def _console_back(console_port, password, limit=180, user=UPDATE_ADMIN):
       pass
     time.sleep(3)
   return None
+
+def _the_set_runs(c, sh, args, version):
+  """With f's packages of 0.17 and after: each is installed at
+  `version` and held, and fd.service runs the daemon by its new name."""
+  new = getattr(args, "new_debs", None)
+  if not new or not pathlib.Path(new).is_dir():
+    return
+  names = [utr_name(deb) for deb in console_vm.package_files(new)]
+  got = sh("dpkg-query -W -f '${Package} ${Version}\\n' " + " ".join(names),
+           check=False).stdout.split("\n")
+  c.that(sorted(line for line in got if line) ==
+         sorted(f"{n} {version}" for n in names),
+         f"every package of the set is installed at {version}",
+         "; ".join(got))
+  c.that("ExecStart={ path=/usr/bin/fwd" in sh(
+      "systemctl show -p ExecStart fd.service").stdout,
+         "fd.service runs /usr/bin/fwd")
+  exe = sh("readlink /proc/$(systemctl show -p MainPID --value fd)/exe",
+           check=False).stdout.strip()
+  c.that(exe == "/usr/bin/fwd", "and the running fd is that program", exe)
+  c.that(sh("test -e /usr/bin/fd && echo there || echo gone",
+            check=False).stdout.strip() == "gone",
+         "/usr/bin/fd, the old name, is gone")
+
+def _back_to_one_package(c, sh, lan, new, old, console_port, password):
+  """The set installed over f-firewall from before 0.17, then rolled
+  back by an admin: the one package again, fd on its old program, the
+  console back, and the policy loaded throughout. A new console
+  session, since the rollback restarted the console."""
+  print(f"install {new} and roll it back to {old}, one package again")
+  before_policy = _policy(sh)
+  _watch(sh, lan, "f-upd-watch0")
+  out = sh(f"einheit-f update apply {new} 2>&1", check=False)
+  c.that(out.returncode == 0, "`update apply` starts it", out.stdout[-300:])
+  st = _wait_phase(sh, ("confirming", "idle"))
+  c.that(st.get("phase") == "confirming", f"{new} waits to be confirmed",
+         str(st.get("last"))[:300])
+  exe = sh("readlink /proc/$(systemctl show -p MainPID --value fd)/exe",
+           check=False).stdout.strip()
+  c.that(exe == "/usr/bin/fwd", "fd runs /usr/bin/fwd", exe)
+  out = sh("einheit-f update rollback 2>&1", check=False)
+  c.that(out.returncode == 0, "`update rollback` starts", out.stdout[-300:])
+  st = _wait_phase(sh, ("idle",), 600)
+  time.sleep(3)
+  gap, _, _, unfiltered = _gap(sh, "f-upd-watch0")
+  print(f"       the firewall was off the LAN port for about {gap:.1f} s at "
+        "its longest")
+  c.that((st.get("last") or {}).get("outcome") == "rolled-back",
+         "it is rolled back", str(st.get("last"))[:400])
+  c.that(sh("dpkg-query -W -f '${Version}' f-firewall").stdout == old,
+         f"{old} is installed again")
+  gone = sh("dpkg-query -W -f '${Package} ${Status}\\n' f-firewall-core "
+            "f-cli f-console f-appliance f-kubernetes 2>/dev/null | "
+            "grep -c ' installed$' || true", check=False).stdout.strip()
+  c.that(gone == "0", "and the packages of the set are gone", gone)
+  exe = sh("readlink /proc/$(systemctl show -p MainPID --value fd)/exe",
+           check=False).stdout.strip()
+  c.that(exe == "/usr/bin/fd", "fd runs /usr/bin/fd again", exe)
+  c.that(sh("systemctl is-active fd f-confd einheit-f-ui",
+            check=False).stdout.split() == ["active"] * 3 and
+         _policy(sh) == before_policy,
+         "fd, f-confd and the console run, the policy on both ports")
+  c.that(not unfiltered, "the box never forwarded unfiltered",
+         str(unfiltered[:3]))
+  web = _console_back(console_port, password)
+  c.that(web is not None, "the console answers and the admin signs in")
+  return web
+
+def utr_name(deb):
+  """A .deb's Package field."""
+  return subprocess.run(["dpkg-deb", "-f", str(deb), "Package"],
+                        check=True, capture_output=True,
+                        text=True).stdout.strip()
 
 def update(state, args, ssh_port, console_port):
   """The update walks; 0 when every check held."""
@@ -584,6 +663,10 @@ def update(state, args, ssh_port, console_port):
             check=False).stdout.strip() == split_bundle,
          "confirmed, it is the last-known-good", str(guard))
 
+  if getattr(args, "new_debs", None) and pathlib.Path(args.new_debs).is_dir():
+    web = _back_to_one_package(c, sh, lan, new, old, console_port,
+                               password) or web
+
   print(f"install {new} from the console, and confirm it")
   before_policy = _policy(sh)
   _watch(sh, lan, "f-upd-watch")
@@ -605,6 +688,7 @@ def update(state, args, ssh_port, console_port):
          "firewall on the port", str(unfiltered[:3]))
   c.that(sh("dpkg-query -W -f '${Version}' f-firewall").stdout == new,
          f"{new} is installed")
+  _the_set_runs(c, sh, args, new)
   c.that(_policy(sh) == before_policy, "the same policy is loaded on both "
          "ports", f"{_policy(sh)} vs {before_policy}")
   c.that("OnCalendar=" in sh("cat /etc/systemd/system/"
@@ -636,6 +720,15 @@ def update(state, args, ssh_port, console_port):
   kept_debs = sh("ls /var/lib/f/update/keep/").stdout.split()
   c.that(f"f-firewall_{new}.deb" in kept_debs,
          "its package is kept as the way back", " ".join(kept_debs))
+  new_debs = getattr(args, "new_debs", None)
+  if new_debs and pathlib.Path(new_debs).is_dir():
+    names = [utr_name(d) for d in console_vm.package_files(new_debs)]
+    c.that(sorted(kept_debs) == sorted([f"{n}_{new}.deb" for n in names]
+                                       + ["f-update"]),
+           "every package of the set is kept", " ".join(kept_debs))
+    held = sh("apt-mark showhold").stdout.split()
+    c.that(set(names) <= set(held), "and, confirmed, every one is held",
+           " ".join(held))
 
   print(f"{broken}: a new version whose fd does not start")
   _repo(args, add=broken, break_fd=True)
@@ -1502,6 +1595,10 @@ def main():
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
   ap.add_argument("--old-deb", type=pathlib.Path)
+  ap.add_argument("--new-debs", type=pathlib.Path,
+                  help="for `update`: what the repository's versions are "
+                       "made of, a .deb or a directory of f's packages "
+                       "(default: --deb)")
   ap.add_argument("--ssh-port", type=int, required=True)
   ap.add_argument("--console-port", type=int, required=True)
   ap.add_argument("--pool", type=pathlib.Path)
