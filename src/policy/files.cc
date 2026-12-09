@@ -504,7 +504,9 @@ auto MapEditImports(const PolicyFiles& before, const Assembled& a,
 
   std::set<std::string> old_zones;
   for (const auto& l : old_lines) {
-    if (auto z = HookZone(l); !z.empty()) old_zones.insert(z);
+    if (auto z = HookZone(l); !z.empty()) {
+      old_zones.insert(z);
+    }
   }
   std::set<std::string> names;
   for (const auto& f : before) names.insert(f.name);
@@ -1011,7 +1013,9 @@ auto RenameFile(const PolicyFiles& files, std::string_view from,
   if (to == kMainFile) {
     return std::unexpected(std::format("{} is there already", kMainFile));
   }
-  if (auto why = PathError(to); !why.empty()) return std::unexpected(why);
+  if (auto why = PathError(to); !why.empty()) {
+    return std::unexpected(why);
+  }
   if (Find(files, to) != nullptr) {
     return std::unexpected(
         std::format("{} is a file of the policy already", to));

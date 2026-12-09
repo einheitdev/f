@@ -48,6 +48,25 @@ TEST(Locked, APolicyFileIsNamedNeverGivenAsAPath) {
   }
 }
 
+// `policy file` names a file by its path in the policy directory, and
+// only a path a policy file may have.
+TEST(Locked, APolicyDirectorysFileIsAPathInIt) {
+  EXPECT_FALSE(LockedRefusal("policy_file_add", {"servers/web.fw"})
+                   .has_value());
+  EXPECT_FALSE(LockedRefusal("policy_file_rename",
+                             {"zones/lan.fw", "servers/web.fw"})
+                   .has_value());
+  EXPECT_FALSE(LockedRefusal("policy_file_remove", {"office.fw"})
+                   .has_value());
+  for (const char* bad : {"/etc/passwd", "../x.fw", "a/../b.fw", ".x.fw",
+                          "a b.fw", "x.txt", ""}) {
+    EXPECT_TRUE(LockedRefusal("policy_file_add", {bad}).has_value()) << bad;
+    EXPECT_TRUE(LockedRefusal("policy_file_rename", {"a.fw", bad})
+                    .has_value())
+        << bad;
+  }
+}
+
 TEST(Locked, EverythingElseIsTheCLIsOwnToJudge) {
   for (const char* cmd :
        {"show_status", "commit", "configure", "set_rule", "confirm",

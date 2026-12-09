@@ -79,7 +79,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
   const auto& w = spec.wire_command;
   static const std::set<std::string> kPolicyEdit = {
       "set_rule", "no_rule", "insert_rule", "move_rule", "set_forward",
-      "no_forward", "policy_split", "policy_join",
+      "no_forward", "policy_split", "policy_join", "policy_file_add",
+      "policy_file_rename", "policy_file_remove",
       "set_table", "no_table"};
   static const std::set<std::string> kSystemEdit = {
       "iface_set_address", "iface_del_address", "iface_set_gateway",

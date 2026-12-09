@@ -1500,9 +1500,45 @@ def from_dmz(pkt):
 
 ## Policy directories: a unit in several files
 
-A compilation unit may be written as one file or as a **policy directory**. There is no `include` statement and nothing in the language changes: a policy directory is a way of storing one unit, and the compiler reads it as the one text its files make together.
+A compilation unit may be written as one file or as a **policy directory**: `main.fw` and the files it imports. The language inside a file does not change. A directory is a way of storing one unit, and the compiler reads it as the one text its files make together.
 
-### Layout
+### Import lines
+
+`main.fw` names the files the policy is made of, one line each:
+
+```
+# main.fw
+zone wan = [eth0]
+zone lan = [eth1]
+zone dmz = [eth2]
+
+import "tables.fw"
+import "office.fw"          # the uplink and the office
+import "servers/web.fw"
+```
+
+An import line is the word `import` at the start of the line, one or more spaces or tabs, and the file's path in double quotes; after it there may be spaces and a `#` comment, and nothing else. A line that starts with `import` and a quote and is not that (indented, single quotes, something after the path) is an error, not something else. Only `main.fw` imports: an import line in an imported file is an error, so there is one level and no nesting.
+
+A path is the file's name in the policy directory:
+
+- relative to the directory, with `/` between directories (`servers/web.fw`), never absolute;
+- ending in `.fw`;
+- each part of it letters, digits, `_`, `-` and `.`, starting with a letter, a digit or `_`: no `.` or `..`, no hidden file, nothing that reads as an option; at most 64 bytes a part, 255 in all, and at most seven directories deep;
+- not `main.fw` itself.
+
+Upper case is allowed (`Office.fw`); the path is compared byte for byte, so `Office.fw` and `office.fw` are two files.
+
+### Assembly
+
+The text the compiler reads is `main.fw` with each import line replaced by the text of the file it names. The order is the order the lines are written in, and nothing else: not the files' names, not the zones' declarations. A file put in place of its import line that does not end with a new line is given one, unless nothing of `main.fw` follows the line. Nothing else is added, removed or reordered.
+
+An imported file may hold anything that is valid where its import line is: one zone's blocks, several zones' blocks, the tables, the helpers, declarations. Where a file goes is where its import line is, so a file of tables is imported above the blocks that read them, and a file of blocks below the zones' declarations. Order matters as in one file: the order of the blocks is part of what the compiler emits (the zones' numbering in the shared header).
+
+Every `.fw` file in the directory, at any depth, is imported exactly once. A `.fw` file nobody imports is an error rather than left out: a file that looks like policy and is not compiled is a rule nobody enforces. Files that are not `.fw` (notes, an editor's swap file) are not policy and are left alone. A link (symbolic) is read as the file it points to while that is in the directory; a link to a file or a directory outside it is an error. The directory itself may be a link.
+
+### Without import lines: one file per zone
+
+A `main.fw` with no import line is the form policy directories had before import lines: `main.fw` and `zones/<zone>.fw`, read in the order `main.fw` declares the zones (the `zone <name>` and `endpoints <name>` lines). It is read exactly as before, and it is the same as a `main.fw` that ends with the import lines of its zone files in that order:
 
 ```
 <dir>/main.fw            the `zone` and `endpoints` declarations, the
@@ -1512,39 +1548,40 @@ A compilation unit may be written as one file or as a **policy directory**. Ther
                          above and between them
 ```
 
-A zone's file holds every block of that zone and nothing else: its `@xdp(<zone>)` block, or the `@tc_ingress(<zone>)` and `@tc_egress(<zone>)` blocks of an endpoints zone, which share the file because they are one zone's policy (a block's hook is in its first line). The file name is the zone's name, so it follows the identifier rule (`[a-z_][a-z0-9_]*`, at most 64 characters). The one unit without declarations, a single `@xdp(<interface>)` block, is a `main.fw` with no declaration and one zone file named for the interface.
+In this form a zone's file holds every block of that zone and nothing else, and the file name is the zone's name (`[a-z_][a-z0-9_]*`, at most 64 characters). The one unit without declarations, a single `@xdp(<interface>)` block, is a `main.fw` with no declaration and one zone file named for the interface.
 
-Only these names are read. Any other `.fw` file in the directory, at any depth, is an error rather than left out: a file that looks like policy and is not compiled is a rule nobody enforces. Files that are not `.fw` (notes, an editor's swap file) are not policy and are left alone.
+The two forms do not mix. Once `main.fw` has an import line, the files it does not import are not compiled, `zones/<zone>.fw` included, and are refused as any other file nobody imports. A directory moves from one form to the other by adding the import lines of its zone files to the end of `main.fw`, which changes nothing in the text; `einheit-f policy file add` and the console do that when they add the first file of another name.
 
-### Assembly
-
-The text the compiler reads is `main.fw` followed by the zone files in the order `main.fw` declares their zones: the order of the `zone <name>` and `endpoints <name>` lines, never the order of the names. A file that does not end with a new line is given one, except the last. Nothing else is added, removed or reordered.
-
-Order matters: the order of the blocks is part of what the compiler emits (the zones' numbering in the shared header). Assembling in declaration order makes the order a statement the author wrote, in the one file that has all the declarations.
+### Errors
 
 | Refused | Reported in |
 |---|---|
 | no `main.fw` | `main.fw` |
-| a `.fw` file that is neither `main.fw` nor `zones/<zone>.fw` | that file |
-| a zone file whose zone `main.fw` does not declare (unless it declares none and there is one zone file) | that file |
-| a block in `main.fw`, or in another zone's file | the file it is in, its line |
-| a declaration, table or helper in a zone's file | the file it is in, its line |
-| a zone file with no block of its zone | that file |
+| a line that looks like an import and is not one | `main.fw`, its line |
+| an import of a path the rules above refuse, or of `main.fw` | `main.fw`, its line |
+| an import of a file that is not there | `main.fw`, its line |
+| a file imported twice | `main.fw`, the second line |
+| an import line in an imported file | that file, its line |
+| a `.fw` file `main.fw` does not import, or (with no import line) that is not `zones/<zone>.fw` | that file |
+| a `.fw` file whose name a policy file cannot have | that file |
+| a link out of the directory | that link |
 | a file of more than 4 MiB, or more than 8 MiB in all | that file |
+| with no import line: a zone file whose zone `main.fw` does not declare (unless it declares none and there is one zone file) | that file |
+| with no import line: a block in `main.fw` or in another zone's file, or a declaration, table or helper in a zone's file, or a zone file with no block of its zone | the file it is in, its line |
 
-### Errors and the manifest
+Every error and warning of the compiler names the file it is in and the line in that file: `error: servers/web.fw:12:9: ...`. A line named inside a message (`as declared at line 3`) is named in its file too (`line 3 of main.fw`). `main.fw`'s lines are its own, import lines counted. A one-file policy's messages are unchanged; an import line in one is an error that says import lines are a policy directory's.
 
-Every error and warning names the file it is in and the line in that file: `error: zones/wan.fw:12:9: ...`. A line named inside a message (`as declared at line 3`) is named in its file too (`line 3 of main.fw`). A one-file policy's messages are unchanged.
+### The manifest
 
-A bundle compiled from a directory records it: `policy_source.form` is `directory`, `policy_source.files` lists the files in their order with each one's first line in the assembled text, its line count and its digest, and every rule and default of every zone carries `file` and its `line` in that file. `policy_source.sha256`, the digest the policy id of a drop or flow record is cut from, is the digest of the assembled text, so it is the same as the one file's. `fwl interpret` names a deciding rule as `rule 3 at line 2 of zones/wan.fw`.
+A bundle compiled from a directory records it: `policy_source.form` is `directory`, and `policy_source.files` lists the runs of lines the assembled text is made of, in order, each with its file's `name`, its `first_line` in the assembled text, its line count (`lines`), the line of its file it starts at (`file_line`) and its digest. `main.fw` has a run between each two of its import lines that have lines between them. Every rule and default of every zone carries `file` and its `line` in that file. `policy_source.sha256`, the digest the policy id of a drop or flow record is cut from, is the digest of the assembled text, so it is the same as the one file's. `fwl interpret` names a deciding rule as `rule 3 at line 2 of servers/web.fw`.
 
 ### Split and join
 
-`fwl split <file> <dir>` writes a one-file policy as a directory: `main.fw` is everything above the first block, and each zone's file starts with the comment lines directly above its first block and runs to the next zone's (comments, empty lines and continuation lines stay where they are). `fwl join <dir>` prints the one file. Assembling what `split` wrote gives back the file byte for byte, so the two compile to the same objects, and `fwl/tests/unit/test_policydir.py` holds that for every policy in the repository: 761 corpus sources and the examples split and compile to the same C, and four through `fwl compile --bundle` to byte-identical objects. `split` refuses what files could not keep: blocks in another order than their zones' declarations (it says to order them first, rather than reorder them for you) and a zone's blocks with another zone's between them.
+`fwl split <file> <dir>` writes a one-file policy as a directory: `main.fw` is everything above the first block followed by an import line for each zone's file, `import "zones/<zone>.fw"` in the order of the blocks, and each zone's file starts with the comment lines directly above its first block and runs to the next zone's (comments, empty lines and continuation lines stay where they are). The files can then be renamed, merged and reordered as the owner likes, with the import lines changed to match. `fwl join <dir>` prints the one file. Assembling what `split` wrote gives back the file byte for byte, so the two compile to the same objects, and `fwl/tests/unit/test_policydir.py` holds that for every policy in the repository: 761 corpus sources and the examples split and compile to the same C, and four through `fwl compile --bundle` to byte-identical objects. `split` refuses what files could not keep: blocks in another order than their zones' declarations (it says to order them first, rather than reorder them for you) and a zone's blocks with another zone's between them.
 
 ### On a box
 
-`fd`'s `watch.source` names the policy: `/etc/f/rules.fw` or `/etc/f/policy`. The tests are in `tests/` beside it either way (`/etc/f/tests`). What a client writes through `fd` is held to the names above (`IsPolicySourcePath`, `include/f/policy_confirm.h`); `einheit-f policy split` / `policy join` and the console's Editor convert, as one change with a confirm window that switches `watch.source` with the files and switches it back on a revert or at the deadline. An appliance starts with the directory form; a host keeps one file (`docs/install.md`).
+`fd`'s `watch.source` names the policy: `/etc/f/rules.fw` or `/etc/f/policy`. The tests are in `tests/` beside it either way (`/etc/f/tests`). `fd` notices a change in any `.fw` file of the directory, a new one and one taken away. What a client writes through `fd` is held to `main.fw` and the paths above, in the policy directory (`IsPolicySourcePath`, `include/f/policy_confirm.h`), and not through a link out of it (`PolicyPathStaysInside`). `einheit-f policy split` / `policy join` and the console's Editor convert, as one change with a confirm window that switches `watch.source` with the files and switches it back on a revert or at the deadline; `einheit-f policy file add`, `policy file rename` and `policy file remove` and the Editor's file actions make, rename and take away a file with its import line, as one change. An appliance starts with the directory form; a host keeps one file (`docs/install.md`).
 
 ## NAT: `masquerade`, `snat to <ip>`, `dnat to <ip>:<port>` (Phase 5)
 

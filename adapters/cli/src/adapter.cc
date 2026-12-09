@@ -5390,6 +5390,9 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeInsertRule(),
         MakePolicyForm(true),
         MakePolicyForm(false),
+        MakePolicyFile("add"),
+        MakePolicyFile("rename"),
+        MakePolicyFile("remove"),
         MakeMoveRule(),
         MakeNoRule(),
         MakeSetTable(),
@@ -5621,7 +5624,8 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowPolicy(response, renderer);
     } else if (wc == "set_rule" || wc == "no_rule" ||
                wc == "insert_rule" || wc == "policy_split" ||
-               wc == "policy_join" ||
+               wc == "policy_join" || wc == "policy_file_add" ||
+               wc == "policy_file_rename" || wc == "policy_file_remove" ||
                wc == "move_rule" || wc == "set_table" ||
                wc == "no_table" ||
                wc == "set_forward" || wc == "no_forward") {
@@ -7023,19 +7027,61 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = split
                  ? "Write the policy as a policy directory beside it: "
                    "main.fw with the zone declarations, the tables and "
-                   "the helpers, and zones/<zone>.fw with each zone's "
+                   "the helpers and an `import \"zones/<zone>.fw\"` line "
+                   "for each zone, and zones/<zone>.fw with that zone's "
                    "blocks. The text, its comments and its order stay "
                    "exactly as they are (`fwl split`), so the policy "
                    "compiles to the same program. Applied as one change "
                    "with a confirm window: fd writes the files, takes "
                    "the one file away and makes the directory its "
                    "policy source; a revert or the deadline puts all of "
-                   "it back. Then `edit <zone>` opens a zone's file."
+                   "it back. Then `edit <zone>` opens a zone's file, and "
+                   "`policy file` names and orders the files."
                  : "Write a policy directory as one file beside it, "
-                   "rules.fw: main.fw and the zone files one after the "
-                   "other, the same text. Applied as one change with a "
-                   "confirm window, which switches fd's policy source "
-                   "back to the file.";
+                   "rules.fw: main.fw with each import line replaced by "
+                   "the file it names, the same text. Applied as one "
+                   "change with a confirm window, which switches fd's "
+                   "policy source back to the file.";
+    c.role = RoleGate::OperatorOrAdmin;
+    return c;
+  }
+
+  static auto MakePolicyFile(const std::string& op) -> CommandSpec {
+    CommandSpec c;
+    c.path = "policy file " + op;
+    c.wire_command = "policy_file_" + op;
+    if (op == "add") {
+      c.help = "Make a file of the policy directory, empty, and an "
+               "`import \"<file>\"` line for it at the end of main.fw. "
+               "Name it as you like: a path in the directory ending in "
+               ".fw, such as office.fw or servers/web.fw. Then `edit "
+               "<file>` fills it; what is in a file is compiled where "
+               "its import line is, so move the line in main.fw to "
+               "order it. A directory whose main.fw imports nothing is "
+               "given the import lines of its zone files first. Applied "
+               "as one change with a confirm window.";
+      c.args = {{.name = "file",
+                 .help = "Path in the policy directory, ending in .fw",
+                 .required = true}};
+    } else if (op == "rename") {
+      c.help = "Give a file of the policy directory another name, and "
+               "change the line of main.fw that imports it in the same "
+               "change, so the policy compiles to the same program. "
+               "main.fw keeps its name. Applied as one change with a "
+               "confirm window.";
+      c.args = {{.name = "from", .help = "The file's path now",
+                 .required = true},
+                {.name = "to", .help = "Its new path, ending in .fw",
+                 .required = true}};
+    } else {
+      c.help = "Take a file of the policy directory away, and the line "
+               "of main.fw that imports it. The policy is compiled "
+               "without it first: a file whose zones or tables the rest "
+               "still names is refused. main.fw is not removed. Applied "
+               "as one change with a confirm window.";
+      c.args = {{.name = "file", .help = "The file's path",
+                 .required = true}};
+    }
     c.role = RoleGate::OperatorOrAdmin;
     return c;
   }
@@ -7189,7 +7235,9 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "new file";
     c.wire_command = "new_file";
-    c.help = "Create a new .fw rules file";
+    c.help = "Create a new .fw rules file. In a policy directory, a "
+             "file by its path in it, imported by main.fw in the same "
+             "session";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
@@ -7204,7 +7252,8 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "rename file";
     c.wire_command = "rename_file";
-    c.help = "Rename a .fw rules file";
+    c.help = "Rename a .fw rules file. In a policy directory, main.fw's "
+             "import line is renamed with it";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {
@@ -7222,7 +7271,8 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "delete file";
     c.wire_command = "delete_file";
-    c.help = "Delete a .fw rules file";
+    c.help = "Delete a .fw rules file. In a policy directory, main.fw's "
+             "import line goes with it";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
@@ -7240,15 +7290,18 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "Open a firewall rules file in the "
              "editor (default: main source file). A policy in several "
              "files (`policy split`): `edit` or `edit main` opens "
-             "main.fw, `edit <zone>` that zone's file, made with its "
-             "block when it is new; a save is checked with the other "
-             "files, as fd compiles them";
+             "main.fw, `edit <zone>` the file that holds that zone's "
+             "blocks (a new zone's file is made with its block), and "
+             "`edit <file>.fw` any file by its path, a new one made and "
+             "imported by main.fw in the same session; a save is "
+             "checked with the other files, as fd compiles them";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
     c.args = {{
         .name = "file",
         .help = "Filename to edit (relative to /etc/f/ or absolute "
-                "path); in a policy directory `main` or a zone's name",
+                "path); in a policy directory `main`, a zone's name or "
+                "a file's path in it",
         .required = false,
     }};
     return c;

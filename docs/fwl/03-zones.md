@@ -100,18 +100,28 @@ default drop
 
 This policy has a real hole in it, and it is the one the next step closes: the `wan` block admits *anything* to the DMZ on 80 and 443, including a packet that is not an answer to anything, and the `lan` block has no way to get replies back. Zones move packets; they do not remember conversations.
 
-## One file per zone
+## A policy in several files
 
-A policy with several zones can be kept as a directory instead of one file: `main.fw` with the declarations, tables and helpers, and `zones/<zone>.fw` with each zone's blocks. The three-zone shape above becomes:
+A policy with several zones can be kept as a directory instead of one file. `main.fw` has the declarations and an `import` line for each other file, and the files are named and organised as you like:
 
 ```
-policy/main.fw           zone wan = [...]  zone lan = [...]  zone dmz = [...]
-policy/zones/wan.fw      @xdp(wan) ...
-policy/zones/lan.fw      @xdp(lan) ...
-policy/zones/dmz.fw      @xdp(dmz) ...
+# policy/main.fw
+zone wan = [eth0]
+zone lan = [eth1]
+zone dmz = [eth2]
+
+import "office.fw"        # wan and lan
+import "servers/web.fw"   # the dmz
 ```
 
-It is the same policy: `fwl` reads the files one after the other, `main.fw` first and then the zones in the order `main.fw` declares them, and compiles that. An error says which file and which line. `fwl split rules.fw policy` makes the directory from a file, keeping every comment where it was, and `fwl join policy` gives the file back. On a box, `einheit-f policy split` and the Editor's *Split by zone* do it as a change you confirm; then `einheit-f edit lan` and the Editor's tab for `zones/lan.fw` open one zone's rules. [The spec](../FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files) has the rules.
+```
+policy/office.fw          @xdp(wan) ...  @xdp(lan) ...
+policy/servers/web.fw     @xdp(dmz) ...
+```
+
+It is the same policy: `fwl` reads `main.fw` with each import line replaced by the file it names, in the order the lines are written, and compiles that. An error says which file and which line. A file may hold one zone's blocks, several, or the tables; what matters is where its import line is, so the blocks come in the order you import them. Only `main.fw` imports, each file once, and a `.fw` file in the directory that `main.fw` does not import is an error rather than a rule that is quietly not enforced. A path is relative to the directory and ends in `.fw`; it has no `..` and no hidden part.
+
+`fwl split rules.fw policy` makes the directory from a file, keeping every comment where it was: `main.fw` with an `import "zones/<zone>.fw"` line for each zone, and the zone files. `fwl join policy` gives the file back. On a box, `einheit-f policy split` and the Editor's *Split by zone* do it as a change you confirm; `einheit-f policy file add`, `policy file rename` and `policy file remove`, and the Editor's file actions, then make, rename and take away files with their import lines; `einheit-f edit lan` opens whichever file holds the `lan` block, and the Editor has a tab for each file in the order `main.fw` imports them. A `main.fw` with no import line is still read the older way, as `main.fw` and `zones/<zone>.fw` in the order of the zones' declarations. [The spec](../FWL_V04_SPEC.md#policy-directories-a-unit-in-several-files) has the rules.
 
 ## Hairpins
 
