@@ -36,9 +36,9 @@
   </span>
 {% else if scene == "history" %}
   <span class="c-toolbar-right">
-    <a class="c-btn" href="/changes/log" id="chg-log"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Log</a>
+    <a class="c-btn" href="/changes/log" id="chg-log" aria-label="Log"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span class="chg-blabel">Log</span></a>
 {% if git %}
-    <a class="c-btn" href="/changes/remote" id="chg-remote"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg>Remote</a>
+    <a class="c-btn" href="/changes/remote" id="chg-remote" aria-label="Remote"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg><span class="chg-blabel">Remote</span></a>
 {% endif %}
   </span>
 {% endif %}
@@ -70,7 +70,7 @@
 {% if scene == "pending" and counts.groups > 0 %}
       <div class="chg-lfoot" id="chg-foot" data-open="false">
         <div class="chg-foot-row">
-          <span class="chg-foot-n"><b>{{ counts.groups }}</b> group{% if counts.groups != 1 %}s{% endif %} <span class="chg-counts"><span class="chg-add">+{{ counts.added }}</span><span class="chg-del">&#8722;{{ counts.removed }}</span></span></span>
+          <span class="chg-foot-n"><span><b>{{ counts.groups }}</b>group{% if counts.groups != 1 %}s{% endif %}</span><span class="chg-counts"><span class="chg-add">+{{ counts.added }}</span><span class="chg-del">&#8722;{{ counts.removed }}</span></span></span>
 {% if may_change %}
           <span class="chg-foot-prog"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg><span data-chg-viewed-n>{{ progress.viewed }}/{{ progress.total }}</span><span class="chg-prog"><span data-chg-viewed-bar style="width: {{ progress.pct }}%"></span></span></span>
 {% endif %}

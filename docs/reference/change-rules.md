@@ -36,7 +36,7 @@ $ einheit-f show change-rules
 
 What counts as having looked depends on where the change is made.
 
-- **In the console** the review page has a box to tick, *I have read the diff*, and Apply is refused without it. The tick alone is not enough: the server remembers for which candidate it served you the review page, so a request that claims the tick for a candidate that was edited since is refused.
+- **In the console** every group of the change in Changes, Pending (a policy file, a test, a part of `system.yaml`) has a *Viewed* tick, and Apply is refused until every group is ticked. A tick is kept by the server for the group's content as it was shown: a group edited after its tick is unread again, so a request that claims the review for a candidate that was edited since is refused.
 - **At the CLI** it is `show diff` (or `show diff system`) in the `configure` session, after the last edit and before `commit`. An edit after it makes it void.
 
 A single `set rule` or `set address` outside `configure`, and `reload firewall`, show nobody a diff, so with `review: on` they are refused and say to use a session.

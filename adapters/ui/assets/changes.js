@@ -147,8 +147,24 @@
     var d = doc.querySelector('[data-detail="' + CSS.escape(id) + '"]');
     if (d && narrow()) window.scrollTo(0, 0);
     if (d && window.Fwl) window.Fwl.paint(d);
+    if (d) noteInView(d);
     return true;
   }
+  // What a check says about a line of the group, in view in its panel.
+  function noteInView(d) {
+    var body = d.querySelector('.chg-dbody');
+    var note = body && Array.prototype.find.call(
+        body.querySelectorAll('.chg-anno'),
+        function (a) { return a.offsetParent !== null; });
+    if (!note) return;
+    var top = note.getBoundingClientRect().top -
+        body.getBoundingClientRect().top + body.scrollTop;
+    if (top > body.clientHeight - 60) {
+      body.scrollTop = Math.max(0, top - body.clientHeight / 2);
+    }
+  }
+  var shownFirst = doc.querySelector('.chg-detail:not([hidden])');
+  if (shownFirst) noteInView(shownFirst);
   doc.addEventListener('click', function (e) {
     var a = e.target.closest('a.chg-li[data-pick]');
     if (a && !e.target.closest('input') && !e.metaKey && !e.ctrlKey) {

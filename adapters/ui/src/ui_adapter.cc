@@ -826,7 +826,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/policy/forwards", "Forwards", "policy.forwards", "shield"},
         {"/policy/tables", "Tables", "policy.tables", "shield"},
         {"/policy/editor", "Editor", "policy.editor", "shield"},
-        {"/policy/changes", "Changes", "policy.changes", "shield"},
         {"/policy", "Loaded policy", "policy.loaded", "shield"},
         {"/counters", "Counters", "policy.counters", "list"},
         {"/network/interfaces", "Interfaces", "network.interfaces",
@@ -839,11 +838,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/network/logging", "Logging", "network.logging", "network"},
         {"/network/diagnostics", "Diagnostics", "network.diagnostics",
          "network"},
-        {"/network/review", "Network change", "network.review", "network"},
+        {"/changes/pending", "Pending changes", "changes.pending", "changes"},
+        {"/changes/history", "History of changes", "changes.history",
+         "changes"},
         {"/settings", "Settings", "system", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
-        {"/settings/history", "History", "system.history", "monitor"},
     };
   }
 
@@ -1461,11 +1461,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/policy/changes/<string>")
     ([this](const crow::request& req, const std::string& id) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      for (const auto& e : area_->History(1000)) {
-        if (e.value("policy_id", std::string()) == id) {
-          return Moved(std::format("/changes/history/{}", e.value("n", 0)));
-        }
-      }
       return Moved("/changes/record/" + id);
     });
 
@@ -1520,6 +1515,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return JsonReply(
           {{"ok", true},
            {"live", live.is_object() ? live.value("n", 0) : 0},
+           {"user", live.is_object() ? live.value("user", "") : ""},
+           {"policy_id",
+            live.is_object() ? live.value("policy_id", "") : ""},
+           {"system", live.is_object() && live.value("system", false)},
            {"left_s", live.is_object() ? live.value("left_s", int64_t{0})
                                        : int64_t{0}}});
     });
@@ -1594,6 +1593,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!MayChange(WhoOf(req).role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
               const auto r = area_->Rebase(WhoOf(req));
               if (!r) return Failed(r.error());
               return Done("/changes/pending");
@@ -1610,6 +1614,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               }
               const auto applied = area_->Apply(who, AskOf(BodyJson(req)));
               ForgetSystemPending();
+              ForgetPendingCount(who.user);
               if (!applied) return Failed(applied.error());
               SampleOnce(events_);
               return Done("/changes/live");
@@ -1618,6 +1623,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!MayChange(WhoOf(req).role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
               const auto who = WhoOf(req);
               const auto r = area_->Confirm(who);
               ForgetSystemPending();
@@ -1632,6 +1642,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!MayChange(WhoOf(req).role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
               const auto who = WhoOf(req);
               const auto r = area_->Revert(who);
               ForgetSystemPending();
@@ -1645,6 +1660,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!MayChange(WhoOf(req).role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
               const auto who = WhoOf(req);
               const auto body = BodyJson(req);
               const auto rules = changes_.Rules().rules;
@@ -1777,7 +1797,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!op) return Failed(op.error());
               const auto edit = system_.Edit(who, *op);
               if (!edit) return Failed(edit.error());
-              return Done("/network/review");
+              return Done("/changes/pending");
             });
     // One SSH key added or taken away: `{op: add|delete, who, keys |
     // fingerprint}`. f-confd keeps them and says what it did in its
@@ -2614,7 +2634,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   applied->value("summary", std::string()) +
                       (ask.comment.empty() ? std::string()
                                            : " (" + ask.comment + ")"));
-              return Done("/network/review");
+              return Done("/changes/live");
             });
     CROW_ROUTE(app, "/network/confirm")
         .methods(crow::HTTPMethod::Post)(
@@ -2626,7 +2646,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!r) return Failed(r.error());
               changes_.Record(who, "network confirmed",
                               r->value("summary", std::string()));
-              return Done("/network/review");
+              return Done("/changes/pending");
             });
     CROW_ROUTE(app, "/network/revert")
         .methods(crow::HTTPMethod::Post)(
@@ -2638,7 +2658,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!r) return Failed(r.error());
               changes_.Record(who, "network reverted",
                               r->value("summary", std::string()));
-              return Done("/network/review");
+              return Done("/changes/pending");
             });
     CROW_ROUTE(app, "/network/discard")
         .methods(crow::HTTPMethod::Post)(
@@ -4032,7 +4052,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                         : fill ? "Add entries" : "Entries";
       r["action_href"] =
           r["action"] == "Review"
-              ? std::string("/policy/review")
+              ? std::string("/changes/pending")
               // No fragment where the entry field takes the focus: a
               // browser that scrolls to one takes the focus away again.
               : std::format("/policy/tables?table={}{}",
@@ -5541,130 +5561,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                     : std::string("/network/interfaces"));
   }
 
-  /// A network change as far as it has come: four steps, no tests.
-  static auto SystemSteps(const json& candidate, const json& check,
-                          const json& pending, const json& last) -> json {
-    auto step = [](int n, const char* title, std::string note,
-                   const char* state) {
-      return json{{"n", n}, {"title", title}, {"note", std::move(note)},
-                  {"state", state}};
-    };
-    json out = json::array();
-    const bool live = pending.is_object();
-    const auto edits =
-        live ? pending.value("edits", json::array()).size()
-             : candidate.value("edit_count", size_t{0});
-    out.push_back(step(1, "Candidate",
-                       std::format("{} edit{}", edits, edits == 1 ? "" : "s"),
-                       edits > 0 || live ? "done" : "todo"));
-    const bool ok = live || check.value("ok", false);
-    out.push_back(step(
-        2, "Check",
-        ok ? (check.value("warnings", 0) > 0 && !live
-                  ? std::format("valid, {} warning(s)",
-                                check.value("warnings", 0))
-                  : std::string("the validator accepts it"))
-           : std::format("{} problem(s)", check.value("errors", 0)),
-        ok ? "done" : "fail"));
-    out.push_back(step(
-        3, "Apply",
-        live ? "at " + TimeOfDay(pending.value("applied_s", int64_t{0}))
-             : std::string("not yet"),
-        live ? "done" : "todo"));
-    const auto ended = last.is_object() ? last.value("state", "") : "";
-    out.push_back(step(
-        4, "Confirm",
-        live ? "reverts by itself in " +
-                   Clock(pending.value("left_s", int64_t{0}))
-             : std::string("not yet"),
-        live ? "wait" : "todo"));
-    (void)ended;
-    return out;
-  }
-
-  auto NetworkReviewData(const crow::request& req) -> json {
-    const auto who = WhoOf(req);
-    auto data = PolicyCommon(req);
-    data.erase("pending");
-    const auto review = system_.Review(who);
-    const auto pending = SystemPending();
-    const auto last = system_.Last();
-    const auto status = system_.Status();
-    const auto kernel = KernelNow();
-    const auto session = SessionInterface(req.remote_ip_address, kernel);
-    const bool live = pending.is_object();
-    data["live"] = live;
-    data["may_change"] = MayChange(who.role);
-    data["steps"] = SystemSteps(review["candidate"], review["check"],
-                                pending, last);
-    data["diff"] = live && pending.contains("diff") ? pending["diff"]
-                                                    : review["diff"];
-    data["has_diff"] = !live || pending.contains("diff");
-    data["check"] = review["check"];
-    data["can_apply"] = review.value("can_apply", false) && !live &&
-                        status.value("up", false) &&
-                        !changes_.Pending().is_object();
-    data["why_not"] =
-        live ? std::string("a network change is live and unconfirmed")
-        : !review.value("why_not", std::string()).empty()
-              ? review.value("why_not", std::string())
-        : !status.value("up", false)
-              ? "f-confd is not answering (" +
-                    status.value("error", std::string()) +
-                    "): the countdown and the revert are its, so "
-                    "nothing is applied without it"
-        : changes_.Pending().is_object()
-              ? std::string("a policy change is live and unconfirmed: "
-                            "confirm or revert it first")
-              : std::string();
-    data["candidate"] = review["candidate"];
-    data["edits"] = live ? pending.value("edits", json::array())
-                         : review["candidate"].value("edits", json::array());
-    data["confd_up"] = status.value("up", false);
-    data["confd_error"] = status.value("error", std::string());
-    data["commits"] = status.value("commits", int64_t{0});
-    data["system_file"] = cfg_.system_config;
-    RulesForReview(&data);
-    // Whether the change is about the port the session arrives on.
-    bool touches = false;
-    const auto& ifaces = live ? pending.value("ifaces", json::array())
-                              : review.value("ifaces", json::array());
-    for (const auto& i : ifaces) {
-      touches = touches || (session.known && i == session.iface);
-    }
-    data["session"] = {{"known", session.known},
-                       {"iface", session.iface},
-                       {"words", session.words},
-                       {"touched", touches},
-                       {"warn", touches || !session.known}};
-    data["pending"] = live ? pending : json::object();
-    data["left"] = live ? Clock(pending.value("left_s", int64_t{0}))
-                        : std::string();
-    data["foreign"] = live && pending.value("foreign", false);
-    data["summary"] = live ? pending.value("summary", std::string())
-                           : std::string();
-    data["by"] = live ? std::format("{}{}", pending.value("user", ""),
-                                    pending.value("from", "").empty()
-                                        ? ""
-                                        : ", from " +
-                                              pending.value("from", ""))
-                      : std::string();
-    data["alive"] = std::format("this page was just served to {}",
-                                req.remote_ip_address);
-    data["has_last"] = last.is_object();
-    if (last.is_object()) {
-      const auto state = last.value("state", std::string());
-      data["last"] = {
-          {"state", state},
-          {"good", state == "confirmed"},
-          {"summary", last.value("summary", std::string())},
-          {"when", TimeOfDay(last.value("ended_s", int64_t{0}))},
-          {"by", last.value("ended_by", std::string())},
-          {"note", last.value("note", std::string())}};
-    }
-    return data;
-  }
-
   auto EditorData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     auto data = PolicyCommon(req);
@@ -5756,29 +5652,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         : state.empty()        ? "todo"
                                : "fail"));
     return out;
-  }
-
-  auto ReviewData(const crow::request& req) -> json {
-    const auto who = WhoOf(req);
-    auto data = PolicyCommon(req);
-    auto review = changes_.Review(who);
-    review["candidate"].erase("text");
-    data["steps"] = Steps(data["candidate"], review["check"],
-                          review["test"], json(nullptr));
-    data["diff"] = review["diff"];
-    data["check"] = review["check"];
-    data["test"] = review["test"];
-    data["can_apply"] = review["can_apply"];
-    data["why_not"] = review["why_not"];
-    data["stale"] = review["candidate"].value("stale", false);
-    data["dirty"] = review["candidate"].value("dirty", false);
-    data["edits"] = review["candidate"].value("edits", json::array());
-    // What the box's change rules ask of this apply.
-    data["windows"] = review["windows"];
-    data["needs"] = review["needs"];
-    data["tests_off"] = review["tests_off"];
-    data["default_minutes"] = changes_.Rules().rules.confirm_default;
-    return data;
   }
 
   // ---- the Changes area ----------------------------------------------------

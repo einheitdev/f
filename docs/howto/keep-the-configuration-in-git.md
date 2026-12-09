@@ -23,7 +23,7 @@ $ sudo einheit-f show history                 # the commits, and the push
 $ sudo einheit-f show history 3f2a9c1b         # one commit, with its diff
 ```
 
-On the console: Settings › History, a table of the commits (when, who, the change, its kind and window, the commit), and per commit its page with the diff of every file.
+On the console: Changes › History, every change with how it ended and every commit, newest first, and per commit who, when and the diff of each part it changed; *Remote* there is the remote and the push.
 
 ## Push it somewhere
 
@@ -35,7 +35,7 @@ On the console: Settings › History, a table of the commits (when, who, the cha
    $ sudo einheit-f set history remote ssh://git@git.example.lan:2222/ops/fw-config.git branch gw-office
    ```
 
-   The branch is the box's hostname unless you name one, so several boxes can share one repository. The answer prints the **deploy key** the box made for this (an ed25519 key, `/var/lib/f/history/id_ed25519`, root's): add its public half to the repository as a deploy key **with write access**. On the console, Settings › History has the same form and shows the key to copy.
+   The branch is the box's hostname unless you name one, so several boxes can share one repository. The answer prints the **deploy key** the box made for this (an ed25519 key, `/var/lib/f/history/id_ed25519`, root's): add its public half to the repository as a deploy key **with write access**. On the console, Changes › History › Remote has the same form and shows the key to copy.
 3. The box pushes after every commit. The first push pins the server's **host key** (`/var/lib/f/history/known_hosts`); `show history` and the console show its fingerprint: compare it with the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server). A server that later answers with another key is refused, and the push says so.
 4. A push that fails (the key not added yet, the server down) is tried again after a minute, then two, doubling to an hour, by `f-history-push.timer`. `einheit-f history push` (or *Push now*) tries at once. `show history` says when the last push landed and why the last one failed.
 

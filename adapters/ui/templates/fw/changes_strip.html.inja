@@ -3,7 +3,7 @@
    line, in its group. #}
 <div class="chg-strip" role="list" aria-label="Checks" id="chg-strip">
 {% for c in strip %}
-  <button type="button" class="chg-chk" role="listitem" data-state="{{ c.state }}" data-check="{{ c.key }}" popovertarget="chg-chk-{{ c.key }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.icon }}"/></svg><span class="chg-chk-label">{{ c.label }}</span><span class="chg-chk-val"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.sicon }}"/></svg><span>{{ c.value }}</span></span></button>
+  <button type="button" class="chg-chk" role="listitem" data-state="{{ c.state }}" data-check="{{ c.key }}" popovertarget="chg-chk-{{ c.key }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.icon }}"/></svg><span class="chg-chk-label">{{ c.label }}</span><span class="chg-chk-val"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.sicon }}"/></svg><span class="chg-long">{{ c.value }}</span><span class="chg-short">{{ c.short }}</span></span></button>
   <div class="c-pop chg-pop-list" id="chg-chk-{{ c.key }}" popover>
     <ul>
 {% for d in c.detail %}

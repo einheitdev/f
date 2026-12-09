@@ -14,10 +14,10 @@
   <span class="c-note" id="if-counts">{{ counts.total }} interface{% if counts.total != 1 %}s{% endif %} &#183; {{ counts.up }} up{% if counts.vlans > 0 %} &#183; {{ counts.vlans }} VLAN{% if counts.vlans != 1 %}s{% endif %}{% endif %}{% if counts.unfiltered > 0 %} &#183; {{ counts.unfiltered }} not filtered{% endif %}</span>
   <span class="c-toolbar-right">
 {% if candidate.dirty and allow.policy_edit %}
-    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy</a>
+    <a class="c-btn c-btn-solid" id="review-policy" href="/changes/pending"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy</a>
 {% endif %}
 {% if sys_candidate.dirty and allow.sysdoc %}
-    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
+    <a class="c-btn c-btn-solid" id="review-network" href="/changes/pending"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
 {% endif %}
   </span>
 </div>
@@ -30,7 +30,7 @@
   <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Addresses, service zones and VLANs can be prepared here and not applied: the countdown and the revert are f-confd's.</div>
 {% endif %}
 {% if net_pending %}
-  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/network/review">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/changes/live">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
 {% endif %}
   <div class="c-row c-row-fill">
     <section class="c-panel c-f13" aria-label="Interfaces">

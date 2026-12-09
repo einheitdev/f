@@ -254,6 +254,8 @@ auto ChangesArea::Pending(const Who& who) -> json {
                              ? std::format("#{}", base_entry.value("n", 0))
                              : std::string("what runs");
   json base = {{"state", "good"}, {"value", base_word}, {"rebase", false},
+               {"short", base_entry.is_object() ? base_word
+                                                : std::string("now")},
                {"detail", json::array()}};
   const bool mine = live.is_object() && live.value("user", "") == who.user &&
                     !live.value("foreign", false);
@@ -261,6 +263,7 @@ auto ChangesArea::Pending(const Who& who) -> json {
     const auto n = live.value("n", 0);
     base["state"] = "warn";
     base["value"] = std::format("after #{}", n);
+    base["short"] = std::format("#{}", n);
     base["detail"] = json::array(
         {{{"state", "warn"},
           {"label", std::format("#{} {}", n, live.value("user", ""))},
@@ -273,6 +276,7 @@ auto ChangesArea::Pending(const Who& who) -> json {
              pr["candidate"].value("stale", false)) {
     base["state"] = "bad";
     base["value"] = "rebase";
+    base["short"] = "rebase";
     base["rebase"] = MayChange(who.role);
     base["detail"] = json::array(
         {{{"state", "bad"},
@@ -283,6 +287,7 @@ auto ChangesArea::Pending(const Who& who) -> json {
   } else if (sr.is_object() && sr["candidate"].value("stale", false)) {
     base["state"] = "bad";
     base["value"] = "stale";
+    base["short"] = "stale";
     base["detail"] = json::array(
         {{{"state", "bad"},
           {"label", "system.yaml"},
@@ -407,10 +412,14 @@ auto ChangesArea::Discard(const Who& who, const std::string& id)
   auto* sys = deps_.system;
   if (id.empty()) {
     if (pol != nullptr && pol->Candidate(who.user).value("exists", false)) {
-      if (auto r = pol->Discard(who); !r) return r;
+      if (auto r = pol->Discard(who); !r) {
+        return r;
+      }
     }
     if (sys != nullptr && sys->Candidate(who.user).value("exists", false)) {
-      if (auto r = sys->Discard(who); !r) return r;
+      if (auto r = sys->Discard(who); !r) {
+        return r;
+      }
     }
     viewed_.Clear(who.user);
     return {};
@@ -593,7 +602,9 @@ auto ChangesArea::Confirm(const Who& who) -> std::expected<json, std::string> {
   const auto p = deps_.policy != nullptr ? deps_.policy->Pending()
                                          : json(nullptr);
   if (p.is_object()) {
-    if (auto r = deps_.policy->Confirm(who); !r) errors = r.error();
+    if (auto r = deps_.policy->Confirm(who); !r) {
+      errors = r.error();
+    }
   }
   const auto s = deps_.system_pending ? deps_.system_pending()
                                       : json(nullptr);
@@ -622,7 +633,9 @@ auto ChangesArea::Revert(const Who& who) -> std::expected<json, std::string> {
   const auto s = deps_.system_pending ? deps_.system_pending()
                                       : json(nullptr);
   if (s.is_object()) {
-    if (auto r = deps_.system->Revert(who); !r) errors = r.error();
+    if (auto r = deps_.system->Revert(who); !r) {
+      errors = r.error();
+    }
   }
   const auto p = deps_.policy != nullptr ? deps_.policy->Pending()
                                          : json(nullptr);

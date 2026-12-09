@@ -372,7 +372,7 @@
       link = doc.createElement('a');
       link.className = 'c-btn c-btn-solid';
       link.id = 'review-link';
-      link.href = '/policy/review';
+      link.href = '/changes/pending';
       link.innerHTML = '<svg class="c-ic c-ic-13" aria-hidden="true">' +
           '<use href="/assets/console/icons.svg#check"/></svg>Review';
       right.appendChild(link);

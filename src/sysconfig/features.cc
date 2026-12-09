@@ -91,7 +91,7 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
     {Feature::kHistory, "history", "configuration history",
      "the configuration in a git repository on the box, a commit for "
      "every confirmed change with who made it, pushed to a remote over "
-     "SSH when one is set (`show history`, Settings, History); "
+     "SSH when one is set (`show history`, Changes, History); "
      "f-history.path. Off, nothing is recorded",
      true, true, false},
 }};

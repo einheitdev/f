@@ -1,15 +1,15 @@
 {# Settings, SSH: sshd as f runs it (adapters/fw/ssh_page.h,
    f/sysconfig/ssh.h). An admin changes it, an operator reads it, a
    viewer does not see it. A change is an edit of the admin's system
-   candidate, applied from Network, Change with the confirm window: a
+   candidate, applied from Changes with the confirm window: a
    port or a setting that cuts the session it came from goes back by
    itself. Where SSH is reached from is the policy's to say: the page
    shows which zones admit the port and makes the rule that would admit
    another in the policy candidate, never more. #}
 {% if exists("ssh") %}{% if ssh.shown %}
-  <h2 class="c-section" id="ssh"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#terminal"/></svg>SSH<span class="c-word" id="ssh-managed" data-state="{% if ssh.managed %}good{% else %}muted{% endif %}">{% if ssh.managed %}on{% else %}{% if ssh.service.managed %}off{% else %}system{% endif %}{% endif %}</span>{% if not ssh.may_set %}<span class="c-word" data-state="muted">read only</span>{% endif %}<button type="button" class="c-info" popovertarget="about-ssh" aria-label="About SSH" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-ssh" popover><p>The box's SSH server. Once f runs it, admins and operators sign in with their own keys (My account, SSH keys) into <code>einheit-f</code> with their console role; viewers have no SSH, and root signs in only with a key from its break-glass list.</p><p>A change here is staged with your other network changes and applied from Network, Change with a confirm window, as <code>einheit-f set ssh</code> does. Which zones reach the port is the policy's: this page never opens one.</p></span></h2>
+  <h2 class="c-section" id="ssh"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#terminal"/></svg>SSH<span class="c-word" id="ssh-managed" data-state="{% if ssh.managed %}good{% else %}muted{% endif %}">{% if ssh.managed %}on{% else %}{% if ssh.service.managed %}off{% else %}system{% endif %}{% endif %}</span>{% if not ssh.may_set %}<span class="c-word" data-state="muted">read only</span>{% endif %}<button type="button" class="c-info" popovertarget="about-ssh" aria-label="About SSH" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-ssh" popover><p>The box's SSH server. Once f runs it, admins and operators sign in with their own keys (My account, SSH keys) into <code>einheit-f</code> with their console role; viewers have no SSH, and root signs in only with a key from its break-glass list.</p><p>A change here is staged with your other network changes and applied from Changes with a confirm window, as <code>einheit-f set ssh</code> does. Which zones reach the port is the policy's: this page never opens one.</p></span></h2>
 {% if ssh.service.staged %}
-  <div class="c-banner-box" data-state="warn" id="ssh-staged"><p class="c-hint c-pad">Your candidate changes SSH. Nothing is different on the box until it is applied: <a href="/network/review">Network, Change</a>.</p></div>
+  <div class="c-banner-box" data-state="warn" id="ssh-staged"><p class="c-hint c-pad">Your candidate changes SSH. Nothing is different on the box until it is applied: <a href="/changes/pending">Changes, Pending</a>.</p></div>
 {% endif %}
   <div class="c-row" data-settings="ssh">
     <section class="c-panel c-panel-form c-f4" aria-label="SSH server" id="ssh-service">
@@ -37,7 +37,7 @@
           </div>
           <div class="c-form-error" data-error hidden id="ssh-form-error"></div>
           <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="ssh-stage"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>{% if ssh.service.managed %}Stage{% else %}Run SSH with f{% endif %}</button>{% if ssh.service.managed %}<button type="button" class="c-btn" id="ssh-release" data-post="/settings/ssh" data-body="{&quot;op&quot;: &quot;release&quot;}" data-confirm="Give sshd back to the system?" data-confirm-effect="Once your candidate is applied, f's settings and the accounts it keeps for console users go, and sshd runs as the image set it up. Nothing changes until the candidate is reviewed, applied and confirmed." data-confirm-ok="Stage it"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#undo"/></svg>To the system</button>{% endif %}</div>
-          <p class="c-hint">Staged in your network candidate, applied from Network, Change with a confirm window.</p>
+          <p class="c-hint">Staged in your network candidate, applied from Changes with a confirm window.</p>
         </form>
 {% endif %}
       </div>
@@ -54,7 +54,7 @@
 {% endfor %}
         </dl>
 {% endif %}
-        <p class="c-hint c-pad">{% if ssh.admitted %}The rules that admit TCP {{ ssh.service.form.port }} are in Policy, Rules.{% else %}No zone admits TCP {{ ssh.service.form.port }}: SSH on it is reached from nowhere.{% endif %} Admit makes the rule in your policy candidate; it is applied from Policy, Changes.</p>
+        <p class="c-hint c-pad">{% if ssh.admitted %}The rules that admit TCP {{ ssh.service.form.port }} are in Policy, Rules.{% else %}No zone admits TCP {{ ssh.service.form.port }}: SSH on it is reached from nowhere.{% endif %} Admit makes the rule in your policy candidate; it is applied from Changes.</p>
       </div>
     </section>
     <section class="c-panel c-f4" aria-label="Host keys" id="ssh-host-keys">

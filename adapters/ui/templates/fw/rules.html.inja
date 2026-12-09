@@ -66,7 +66,7 @@
 {% endif %}
           <div class="c-visually-hidden" id="rules-live" aria-live="assertive"></div>
 {% if z.move_note != "" %}
-          <div class="c-panel-foot c-panel-foot-wrap" id="move-note" data-state="{{ z.move_state }}"><span{% if z.move_state == "bad" %} class="c-bad"{% endif %}>{{ z.move_note }}</span>{% if z.move_state == "bad" %}<a href="/policy/review">See the tests</a>{% endif %}</div>
+          <div class="c-panel-foot c-panel-foot-wrap" id="move-note" data-state="{{ z.move_state }}"><span{% if z.move_state == "bad" %} class="c-bad"{% endif %}>{{ z.move_note }}</span>{% if z.move_state == "bad" %}<a href="/changes/pending">See the tests</a>{% endif %}</div>
 {% endif %}
           <div class="c-panel-foot c-panel-foot-wrap" id="zone-observing" data-post-scope>
             <span>Drop events: <b data-observing="drop_events">{% if z.drop_events %}recorded{% else %}off{% endif %}</b></span>

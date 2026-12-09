@@ -1101,7 +1101,7 @@ TEST(RulesPage, AnAdminGetsRowsAFormAndTheWayToReview) {
         "<option value=\"drop\">drop</option><option value=\"reject\">"
         "reject</option><option value=\"count\">count</option>",
         "id=\"rule-preview\"", "candidate: 2 edits, not applied",
-        "href=\"/policy/review\"", "data-post=\"/policy/discard\"",
+        "href=\"/changes/pending\"", "data-post=\"/policy/discard\"",
         // A row the form holds carries its values; one it does not is
         // FWL to be highlighted, and says so to the form.
         "data-editable=\"true\"", "data-editable=\"false\"",
@@ -1155,7 +1155,7 @@ TEST(RulesPage, AViewerGetsTheRulesAndNoControl) {
   EXPECT_TRUE(Has(html, "id=\"rules-table\""));
   EXPECT_TRUE(Has(html, "rules.fw as it is loaded"));
   for (const char* gone :
-       {"id=\"rule-form\"", "data-post=", "href=\"/policy/review\"",
+       {"id=\"rule-form\"", "data-post=", "href=\"/changes/pending\"",
         "Add rule", "data-move=", "id=\"rule-mode\"", "id=\"rule-raw\"",
         "data-insert", "raw_position"}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
@@ -1303,7 +1303,7 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   // panel.
   auto data = TablesPage(true, false);
   data["tables"][1]["action"] = "Review";
-  data["tables"][1]["action_href"] = "/policy/review";
+  data["tables"][1]["action_href"] = "/changes/pending";
   data["sel"]["can_write"] = false;
   data["sel"]["can_reload"] = false;
   data["sel"]["loaded"] = false;
@@ -1311,8 +1311,8 @@ TEST(TablesPage, ATableThatCannotBeWrittenOffersTheStepThatMakesItSo) {
   data["sel"]["why_no_write"] = "This table is in your candidate and not "
                                 "on the box yet.";
   const auto fresh = RenderWith(eng, "fw/tables", data);
-  EXPECT_TRUE(Has(fresh, "data-table-action href=\"/policy/review\""));
-  EXPECT_TRUE(Has(fresh, "id=\"entries-step\" href=\"/policy/review\""));
+  EXPECT_TRUE(Has(fresh, "data-table-action href=\"/changes/pending\""));
+  EXPECT_TRUE(Has(fresh, "id=\"entries-step\" href=\"/changes/pending\""));
   EXPECT_TRUE(Has(fresh, "Review</a>"));
   EXPECT_TRUE(Has(fresh, "not on the box yet"));
   EXPECT_FALSE(Has(fresh, "id=\"entry-one\""));
@@ -1371,7 +1371,7 @@ TEST(ForwardsPage, ListsForwardsByZoneAndChangesThemInASheet) {
        {"<span class=\"c-title\">Forwards</span>",
         "<span>3 in your candidate</span>",
         // The candidate, and the way on, as on every policy page.
-        "candidate: 2 edits, not applied", "href=\"/policy/review\"",
+        "candidate: 2 edits, not applied", "href=\"/changes/pending\"",
         // One body of rows per zone the forwards arrive on.
         "<tbody data-zone=\"wan\">",
         "data-forward-row=\"wan udp/5060\"",
@@ -1529,7 +1529,7 @@ TEST(DnsPageHtml, ForwardersHostRecordsAndASheetForEach) {
         "&quot;nas.lab.example&quot;",
         "data-body=\"{&quot;op&quot;: &quot;dns_host&quot;}\"",
         "einheit-f set dns host nas.lab.example 10.9.0.7",
-        "href=\"/network/review\""}) {
+        "href=\"/changes/pending\""}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
   EXPECT_FALSE(Has(html, "\u2014"));
@@ -1713,8 +1713,8 @@ TEST(BackupPageHtml, AnAdminTakesOneAndPutsOneBackIntoCandidates) {
   waiting["candidate"]["dirty"] = true;
   waiting["sys_candidate"]["dirty"] = true;
   const auto on = RenderWith(eng, "fw/backup", waiting);
-  EXPECT_TRUE(Has(on, "id=\"review-network\" href=\"/network/review\""));
-  EXPECT_TRUE(Has(on, "id=\"review-policy\" href=\"/policy/review\""));
+  EXPECT_TRUE(Has(on, "id=\"review-network\" href=\"/changes/pending\""));
+  EXPECT_TRUE(Has(on, "id=\"review-policy\" href=\"/changes/pending\""));
   EXPECT_TRUE(Has(on, "a network candidate and a policy candidate that "
                       "are not applied"));
 }
@@ -1920,91 +1920,6 @@ auto ReviewPage(bool compiles, const std::string& tests) -> json {
   data["tests_off"] = false;
   data["default_minutes"] = rules.confirm_default;
   return data;
-}
-
-TEST(ReviewPage, TheChangeRulesAskForWhatTheyWantSaid) {
-  const auto eng = ConsoleEngine();
-  auto data = ReviewPage(true, "fail");
-  // `tests: override-reason`, `review: on`, `comment: on`, and windows
-  // of 3 to 20 minutes with 10 the default.
-  auto rules = f::sysconfig::ChangeRules{};
-  rules.confirm_min = 3;
-  rules.confirm_max = 20;
-  rules.confirm_default = 10;
-  data["windows"] = WindowOptions(rules);
-  data["default_minutes"] = 10;
-  data["needs"] = {{"ack", true}, {"comment", true}, {"reason", true}};
-  data["can_apply"] = true;
-  data["why_not"] = "";
-  const auto html = RenderWith(eng, "fw/review", data);
-  for (const char* want :
-       {"<option value=\"3\">3 minutes</option>",
-        "<option value=\"10\" selected>10 minutes</option>",
-        "<option value=\"20\">20 minutes</option>",
-        "name=\"comment\"", "required aria-required=\"true\"",
-        "id=\"apply-override\"", "name=\"override_tests\" value=\"yes\"",
-        "name=\"reason\"", "id=\"apply-ack\"",
-        "name=\"ack\" value=\"yes\"", "I have read the diff",
-        "einheit-f reload firewall confirmed 10"}) {
-    EXPECT_TRUE(Has(html, want)) << want;
-  }
-  // Nothing outside the range is offered.
-  EXPECT_FALSE(Has(html, "<option value=\"1\">"));
-  EXPECT_FALSE(Has(html, "<option value=\"30\">"));
-
-  // With no rule set: a window, an optional comment, nothing to tick.
-  const auto plain =
-      RenderWith(eng, "fw/review", ReviewPage(true, "pass"));
-  EXPECT_TRUE(Has(plain, "Comment<small class=\"c-fld-q\">optional</small>"));
-  EXPECT_FALSE(Has(plain, "id=\"apply-ack\""));
-  EXPECT_FALSE(Has(plain, "id=\"apply-override\""));
-  EXPECT_FALSE(Has(plain, "aria-required"));
-
-  // `tests: off`: the page says why there is no verdict.
-  auto off = ReviewPage(true, "skipped");
-  off["tests_off"] = true;
-  const auto skipped = RenderWith(eng, "fw/review", off);
-  EXPECT_TRUE(Has(skipped, "change rule <code>tests</code> is off"));
-  EXPECT_FALSE(Has(skipped, "does not compile"));
-}
-
-TEST(ReviewPage, ACandidateThatMayBeAppliedHasAnApplyAndAWindow) {
-  const auto eng = ConsoleEngine();
-  const auto html = RenderWith(eng, "fw/review", ReviewPage(true, "none"));
-  for (const char* want :
-       {"data-step=\"Check\"", "data-state=\"done\"",
-        "data-kind=\"add\"", "data-kind=\"del\"", "data-kind=\"gap\"",
-        "id=\"apply-button\" data-post=\"/policy/apply\">",
-        "<option value=\"5\" selected>5 minutes</option>",
-        "<option value=\"1\">1 minute</option>",
-        "No tests", "einheit-f reload firewall confirmed 5",
-        "add to wan: allow if pkt.proto == icmp"}) {
-    EXPECT_TRUE(Has(html, want)) << want;
-  }
-  // What a candidate holds is text, never markup.
-  EXPECT_FALSE(Has(html, "<script>x"));
-  EXPECT_TRUE(Has(html, "&lt;script&gt;x"));
-}
-
-TEST(ReviewPage, ACandidateThatDoesNotCompileHasNoApplyAndSaysWhy) {
-  const auto eng = ConsoleEngine();
-  const auto html =
-      RenderWith(eng, "fw/review", ReviewPage(false, "skipped"));
-  EXPECT_TRUE(Has(html, "id=\"apply-button\" data-post=\"/policy/apply\" "
-                        "disabled>"));
-  EXPECT_TRUE(Has(html, "Not applicable: the candidate does not compile."));
-  // The compiler's own words, with where.
-  EXPECT_TRUE(Has(html, "rules.fw:9:10: `pkt.dst_prt` is not a field"));
-  EXPECT_TRUE(Has(html, "href=\"/policy/editor?line=9\""));
-  EXPECT_TRUE(Has(html, "Not run: the candidate does not compile."));
-  EXPECT_FALSE(Has(html, "<option value=\"5\" selected>"));
-
-  const auto failing =
-      RenderWith(eng, "fw/review", ReviewPage(true, "fail"));
-  EXPECT_TRUE(Has(failing, "disabled>"));
-  EXPECT_TRUE(Has(failing, "interpreter: expected allow, got drop"));
-  EXPECT_TRUE(Has(failing, "1 of 2 pass"));
-  EXPECT_TRUE(Has(failing, ">fail<"));
 }
 
 TEST(ChangePage, AnUnconfirmedChangeOffersThreeThingsAndRefreshesItself) {
@@ -2286,7 +2201,7 @@ TEST(InterfacesPage, EveryPortIsARowThatFiltersSortsGroupsAndSelects) {
         "data-session=\"true\"", ">your session<", "arrives on eth1",
         "data-inspect-url=\"/network/interfaces/detail\"",
         "id=\"bulk-zone\" data-picker", "id=\"bulk-assign\"",
-        "id=\"review-network\" href=\"/network/review\"",
+        "id=\"review-network\" href=\"/changes/pending\"",
         "<th data-sort=\"text\">Interface</th>"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
@@ -2301,7 +2216,7 @@ TEST(InterfacesPage, AViewerSeesThePortsAndNoWayToChangeThem) {
   EXPECT_TRUE(Has(html, "data-row=\"eth0\""));
   EXPECT_TRUE(Has(html, "data-readonly"));
   for (const char* gone : {"data-pick", "id=\"if-bulk\"", "id=\"if-range\"",
-                           "href=\"/network/review\""}) {
+                           "href=\"/changes/pending\""}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
   const auto detail = RenderWith(eng, "fw/interface_detail",
@@ -2338,7 +2253,7 @@ TEST(InterfacesPage, AFeatureThatIsOffHasNoFormNoHintAndNoCliLine) {
   const auto ro = RenderWith(eng, "fw/tables", tables);
   for (const char* gone :
        {"href=\"/policy/rules", "href=\"/policy/editor\"",
-        "href=\"/policy/review\""}) {
+        "href=\"/changes/pending\""}) {
     EXPECT_FALSE(Has(ro, gone)) << gone;
   }
   EXPECT_TRUE(Has(ro, ">rule 3<"));
@@ -2404,144 +2319,6 @@ TEST(InterfacesPage, ThePortsPanelSaysWhichDocumentEachChangeIsIn) {
   const auto none = RenderWith(eng, "fw/interface_detail",
                                InterfacesPage(true, "eth77"));
   EXPECT_TRUE(Has(none, "No such interface"));
-}
-
-// Network, Change as the route assembles it (NetworkReviewData).
-auto NetworkReview(bool live, bool can_apply) -> json {
-  auto data = PolicyCommon(true, false);
-  data["live"] = live;
-  data["steps"] = json::array(
-      {{{"n", 1}, {"title", "Candidate"}, {"note", "1 edit"},
-        {"state", "done"}},
-       {{"n", 4}, {"title", "Confirm"},
-        {"note", live ? "reverts by itself in 4:12" : "not yet"},
-        {"state", live ? "wait" : "todo"}}});
-  data["diff"] = {
-      {"same", false}, {"added", 1}, {"removed", 1},
-      {"rows",
-       json::array({{{"kind", "del"}, {"a", 9}, {"b", 0},
-                     {"text", "    address: 10.9.0.1/24"}},
-                    {{"kind", "add"}, {"a", 0}, {"b", 9},
-                     {"text", "    address: 10.9.0.5/24"}}})}};
-  data["has_diff"] = true;
-  data["check"] = {
-      {"ok", can_apply}, {"errors", can_apply ? 0 : 1}, {"warnings", 0},
-      {"diagnostics",
-       can_apply ? json::array()
-                 : json::array({{{"code", "SC081"}, {"severity", "error"},
-                                 {"message", "an address on a port the "
-                                             "host owns"},
-                                 {"hint", "addressing: f"}, {"line", 9}}})}};
-  data["can_apply"] = can_apply && !live;
-  data["why_not"] = can_apply ? "" : "the validator refuses it (1 "
-                                     "problem(s))";
-  data["candidate"] = {{"exists", !live}, {"dirty", !live}};
-  data["edits"] = json::array(
-      {{{"what", "lan0: address 10.9.0.5/24"},
-        {"cli", {"einheit-f set address lan0 10.9.0.5/24"}}}});
-  data["confd_up"] = true;
-  data["confd_error"] = "";
-  data["windows"] = WindowOptions(f::sysconfig::ChangeRules{});
-  data["needs"] = {{"ack", false}, {"comment", false}, {"reason", false}};
-  data["default_minutes"] = 5;
-  data["commits"] = 3;
-  data["system_file"] = "/etc/f/system.yaml";
-  data["session"] = {{"known", true}, {"iface", "lan0"},
-                     {"words", "Your session (10.9.0.2) arrives on lan0."},
-                     {"touched", true}, {"warn", true}};
-  data["pending"] = json::object();
-  data["left"] = live ? "4:12" : "";
-  data["foreign"] = false;
-  data["summary"] = live ? "lan0: address 10.9.0.5/24" : "";
-  data["by"] = live ? "ada, from 10.9.0.2" : "";
-  data["alive"] = "this page was just served to 10.9.0.2";
-  data["has_last"] = !live;
-  data["last"] = {{"state", "expired"}, {"good", false},
-                  {"summary", "lan0: address 10.9.0.9/24"},
-                  {"when", "12:03:11"}, {"by", "f-confd"},
-                  {"note", "not confirmed in time"}};
-  return data;
-}
-
-TEST(NetworkChangePage, ACandidateIsReviewedAndAppliedThroughFConfd) {
-  const auto eng = ConsoleEngine();
-  const auto html =
-      RenderWith(eng, "fw/network_review", NetworkReview(false, true));
-  for (const char* want :
-       {"id=\"net-apply\" data-post=\"/network/apply\"",
-        "name=\"minutes\"", "address: 10.9.0.5/24",
-        // The change is about the port the session arrives on.
-        "id=\"net-session\"", "arrives on lan0",
-        "einheit-f apply system confirmed 5",
-        "einheit-f set address lan0 10.9.0.5/24",
-        "data-post=\"/network/discard\"",
-        // And how the last one ended.
-        "id=\"net-last\" data-state=\"expired\"", "not confirmed in time"}) {
-    EXPECT_TRUE(Has(html, want)) << want;
-  }
-  EXPECT_FALSE(Has(html, "id=\"net-confirm\""));
-  EXPECT_FALSE(Has(html, "data-poll="));
-  // No rule set: a comment may be given, nothing has to be ticked.
-  EXPECT_TRUE(Has(html, "id=\"net-apply-comment\""));
-  EXPECT_FALSE(Has(html, "id=\"net-apply-ack\""));
-  auto ruled = NetworkReview(false, true);
-  ruled["needs"] = {{"ack", true}, {"comment", true}, {"reason", false}};
-  const auto asked = RenderWith(eng, "fw/network_review", ruled);
-  EXPECT_TRUE(Has(asked, "id=\"net-apply-ack\""));
-  EXPECT_TRUE(Has(asked, "required aria-required=\"true\""));
-
-  const auto refused =
-      RenderWith(eng, "fw/network_review", NetworkReview(false, false));
-  EXPECT_TRUE(Has(refused, "id=\"net-why-not\""));
-  EXPECT_TRUE(Has(refused, "SC081: an address on a port the host owns"));
-  EXPECT_TRUE(Has(refused, "id=\"net-apply\" data-post=\"/network/apply\""
-                           " disabled"));
-}
-
-// The error box console.js writes a refusal into is the first
-// `[data-error]` inside the button's nearest `[data-post-scope]`. On
-// both review pages that has to be the one in the apply form, beside
-// the button, and not a box at the top of the page.
-auto RefusalLandsInForm(const std::string& html, const std::string& form,
-                        const std::string& button) -> bool {
-  const auto open = html.find("<form class=\"c-form\" id=\"" + form +
-                              "\" data-post-scope>");
-  if (open == std::string::npos) return false;
-  const auto close = html.find("</form>", open);
-  const auto box = html.find("data-error", open);
-  const auto press = html.find("id=\"" + button + "\"", open);
-  return box != std::string::npos && press != std::string::npos &&
-         box < press && press < close;
-}
-
-TEST(ReviewPages, ARefusedApplyIsSaidBesideTheButtonOnBoth) {
-  const auto eng = ConsoleEngine();
-  EXPECT_TRUE(RefusalLandsInForm(
-      RenderWith(eng, "fw/review", ReviewPage(true, "none")), "apply-form",
-      "apply-button"));
-  EXPECT_TRUE(RefusalLandsInForm(
-      RenderWith(eng, "fw/network_review", NetworkReview(false, true)),
-      "net-apply-form", "net-apply"));
-}
-
-TEST(NetworkChangePage, ALiveChangeCountsDownAndOffersConfirmAndRevert) {
-  const auto eng = ConsoleEngine();
-  const auto html =
-      RenderWith(eng, "fw/network_review", NetworkReview(true, true));
-  for (const char* want :
-       {"id=\"net-confirm\" data-post=\"/network/confirm\"",
-        "id=\"net-revert\" data-post=\"/network/revert\"",
-        "data-poll=\"/network/review?part=live\"",
-        "id=\"net-left\">4:12<", "ada, from 10.9.0.2",
-        "einheit-f confirm system", "einheit-f rollback system",
-        "no verb that lengthens a window"}) {
-    EXPECT_TRUE(Has(html, want)) << want;
-  }
-  EXPECT_FALSE(Has(html, "id=\"net-apply\""));
-  // The part that is re-fetched renders by itself.
-  EXPECT_TRUE(Has(RenderWith(eng, "fw/network_review_live",
-                             NetworkReview(true, true)),
-                  "id=\"net-left\""));
 }
 
 // -- Network, DHCP ---------------------------------------------------------
@@ -2632,7 +2409,7 @@ TEST(DhcpPageHtml, ServersReservationsAndTheUplinksOwnLease) {
         // Every change is an edit of the candidate, by the same route.
         "data-post=\"/network/edit\"", "op&quot;: &quot;dhcp&quot;",
         "op&quot;: &quot;reservation_off&quot;",
-        "id=\"review-network\" href=\"/network/review\"",
+        "id=\"review-network\" href=\"/changes/pending\"",
         "<dialog class=\"c-sheet\" id=\"dhcp-server-sheet\"",
         "<dialog class=\"c-sheet\" id=\"dhcp-reservation-sheet\"",
         // What this box was leased where it is the client.

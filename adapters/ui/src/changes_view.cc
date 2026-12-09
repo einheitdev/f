@@ -1198,6 +1198,19 @@ auto DecorateGroups(json* groups) -> void {
 auto DecorateStrip(json* strip) -> void {
   for (auto& c : *strip) {
     c["sicon"] = StateIcon(c.value("state", std::string()));
+    // What a narrow strip says: the number alone, or the word when
+    // there is none.
+    auto value = c.value("value", std::string());
+    std::string brief = value;
+    if (const auto sp = value.find(' '); sp != std::string::npos) {
+      const auto head = value.substr(0, sp);
+      const bool number = !head.empty() &&
+                          head.find_first_not_of("0123456789/") ==
+                              std::string::npos;
+      brief = number ? head : value.substr(value.rfind(' ') + 1);
+    }
+    if (c.value("state", "") == "none") brief = "–";
+    if (c.value("short", std::string()).empty()) c["short"] = brief;
     for (auto& d : c["detail"]) {
       d["sicon"] = StateIcon(d.value("state", std::string()));
     }
@@ -1330,7 +1343,7 @@ auto Annotate(json* groups, const CheckInput& in) -> json {
     const int line = d.value("line", 0);
     const auto msg = d.value("message", std::string());
     json* g = FindGroup(groups, file);
-    if (g == nullptr && in.single_file.empty() == false && !d.contains("file")) {
+    if (g == nullptr && !in.single_file.empty() && !d.contains("file")) {
       g = FirstPolicyGroup(groups);
     }
     json* row = g == nullptr ? nullptr : RowAt(g, line, false);
@@ -1542,7 +1555,9 @@ auto CheckStrip(const CheckInput& in, bool has_policy, bool has_system,
            {"text", s.value("text", s.value("name", std::string()))}});
     }
     bool bad = false;
-    for (const auto& d : v["detail"]) bad = bad || d.value("state", "") == "bad";
+    for (const auto& d : v["detail"]) {
+      bad = bad || d.value("state", "") == "bad";
+    }
     if (touched == 0) {
       v["state"] = "none";
       v["value"] = "none touched";
@@ -1559,6 +1574,7 @@ auto CheckStrip(const CheckInput& in, bool has_policy, bool has_system,
     b["value"] = base.value("value", std::string());
     b["detail"] = base.value("detail", json::array());
     b["rebase"] = base.value("rebase", false);
+    b["short"] = base.value("short", std::string());
     out.push_back(std::move(b));
   }
   return out;
