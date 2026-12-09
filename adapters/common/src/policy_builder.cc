@@ -149,77 +149,103 @@ auto Condition(const BuilderRule& r) -> std::string {
   return out;
 }
 
-// One `a op b` term of a condition into `r`; false when it is not one
-// the form holds, or holds already.
-auto TakeTerm(std::string_view term, BuilderRule* r) -> bool {
+// One `a op b` term of a condition into `r`. Empty when the form holds
+// it, else why not, naming the term.
+auto TakeTerm(std::string_view term, BuilderRule* r) -> std::string {
+  const auto no = [term] {
+    return std::format("the form has no field for `{}`", term);
+  };
+  if (term.starts_with("not ") || term.starts_with("(") ||
+      term.find(" or ") != std::string_view::npos) {
+    return std::format(
+        "the form joins its conditions with `and` only, and this rule "
+        "says `{}`",
+        term);
+  }
   const auto sp1 = term.find(' ');
-  if (sp1 == std::string_view::npos) return false;
+  if (sp1 == std::string_view::npos) return no();
   const auto sp2 = term.find(' ', sp1 + 1);
-  if (sp2 == std::string_view::npos) return false;
+  if (sp2 == std::string_view::npos) return no();
   const auto field = term.substr(0, sp1);
   const auto op = term.substr(sp1 + 1, sp2 - sp1 - 1);
   const auto value = term.substr(sp2 + 1);
+  const auto twice = [field] {
+    return std::format(
+        "the form holds one condition on `{}`, and this rule has two",
+        field);
+  };
+  const auto cannot = [term] {
+    return std::format("the form cannot say `{}`", term);
+  };
   if (field == "pkt.proto") {
-    if (op != "==" || !r->proto.empty()) return false;
-    if (value != "tcp" && value != "udp" && value != "icmp") return false;
+    if (!r->proto.empty()) return twice();
+    if (op != "==" ||
+        (value != "tcp" && value != "udp" && value != "icmp")) {
+      return std::format(
+          "the form's protocols are tcp, udp and icmp, and this rule "
+          "says `{}`",
+          term);
+    }
     r->proto = std::string(value);
-    return true;
+    return {};
   }
   if (field == "pkt.src_ip") {
-    if (!r->src.empty() || !r->src_table.empty()) return false;
+    if (!r->src.empty() || !r->src_table.empty()) return twice();
     if (op == "==" && IsAddress(value) &&
         value.find('/') == std::string_view::npos) {
       r->src = std::string(value);
-      return true;
+      return {};
     }
     if (op == "in" && IsAddress(value) &&
         value.find('/') != std::string_view::npos) {
       r->src = std::string(value);
-      return true;
+      return {};
     }
     if (op == "in" && IsName(value)) {
       r->src_table = std::string(value);
-      return true;
+      return {};
     }
-    return false;
+    return cannot();
   }
   if (field == "pkt.dst_ip") {
-    if (!r->dst.empty() || !r->dst_table.empty()) return false;
+    if (!r->dst.empty() || !r->dst_table.empty()) return twice();
     if (op == "in" && IsName(value)) {
       r->dst_table = std::string(value);
-      return true;
+      return {};
     }
-    if (!IsAddress(value)) return false;
+    if (!IsAddress(value)) return cannot();
     const bool cidr = value.find('/') != std::string_view::npos;
     if ((op == "==" && cidr) || (op == "in" && !cidr) ||
         (op != "==" && op != "in")) {
-      return false;
+      return cannot();
     }
     r->dst = std::string(value);
-    return true;
+    return {};
   }
   if (field == "pkt.dst_port") {
-    if (!r->ports.empty()) return false;
+    if (!r->ports.empty()) return twice();
     if (op == "==" && IsNumber(value)) {
       r->ports.push_back(std::stoi(std::string(value)));
-      return true;
+      return {};
     }
     if (op == "in" && value.size() > 2 && value.front() == '[' &&
         value.back() == ']') {
+      // Read loosely: `[22,80]` and `[22]` are ports the form holds,
+      // though it writes them `[22, 80]` and `== 22`.
       auto list = value.substr(1, value.size() - 2);
-      while (!list.empty()) {
-        const auto comma = list.find(", ");
-        const auto item = list.substr(0, comma);
-        if (!IsNumber(item)) return false;
+      while (true) {
+        const auto comma = list.find(',');
+        const auto item = Trim(list.substr(0, comma));
+        if (!IsNumber(item)) return cannot();
         r->ports.push_back(std::stoi(std::string(item)));
         if (comma == std::string_view::npos) break;
-        list = list.substr(comma + 2);
+        list = list.substr(comma + 1);
       }
-      return r->ports.size() > 1;
+      return {};
     }
-    return false;
+    return cannot();
   }
-  return false;
+  return no();
 }
 
 // The comment lines directly above line `at` (0-based), as a range.
@@ -515,13 +541,22 @@ auto RenderRule(const BuilderRule& r)
   return out;
 }
 
-auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
+auto ReadRule(std::string_view statement)
+    -> std::expected<BuilderRule, std::string> {
   BuilderRule r;
   auto rest = statement;
   const auto sp = rest.find(' ');
   r.action = std::string(rest.substr(0, sp));
   rest = sp == std::string_view::npos ? std::string_view{}
                                       : rest.substr(sp + 1);
+  if (r.action.empty()) {
+    return std::unexpected(std::string("there is no statement to read"));
+  }
+  if (r.action == "default") {
+    return std::unexpected(std::string(
+        "this is the zone's default, which the form does not write: "
+        "change it as FWL"));
+  }
   if (r.action == "count") {
     const auto end = rest.find(' ');
     r.counter = std::string(rest.substr(0, end));
@@ -529,7 +564,10 @@ auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
                                          : rest.substr(end + 1);
   } else if (r.action != "allow" && r.action != "drop" &&
              r.action != "reject") {
-    return std::nullopt;
+    return std::unexpected(std::format(
+        "the form writes allow, drop, reject and count rules, and this "
+        "statement is `{}`",
+        r.action));
   }
   constexpr std::string_view kLimit = "limited by rate_limit(";
   constexpr std::string_view kPer = ", per=src_ip)";
@@ -545,27 +583,45 @@ auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
     }
   }
   if (!rest.empty()) {
+    if (!rest.starts_with("limited by ")) {
+      return std::unexpected(std::format("the form cannot say `{}`", rest));
+    }
     if (!rest.starts_with(kLimit) || !rest.ends_with(kPer)) {
-      return std::nullopt;
+      return std::unexpected(std::format(
+          "the form's rate limit is per source address, "
+          "`rate_limit(<n>, per=src_ip)`, and this rule says `{}`",
+          rest));
     }
     const auto n = rest.substr(kLimit.size(),
                                rest.size() - kLimit.size() - kPer.size());
-    if (!IsNumber(n)) return std::nullopt;
+    if (!IsNumber(n) || std::stoi(std::string(n)) == 0) {
+      return std::unexpected(std::format("the form cannot say `{}`", rest));
+    }
     r.limit = std::stoi(std::string(n));
-    if (r.limit == 0) return std::nullopt;
   }
   while (!cond.empty()) {
     const auto conj = cond.find(" and ");
-    if (!TakeTerm(cond.substr(0, conj), &r)) return std::nullopt;
+    if (auto why = TakeTerm(cond.substr(0, conj), &r); !why.empty()) {
+      return std::unexpected(why);
+    }
     if (conj == std::string_view::npos) break;
     cond = cond.substr(conj + 5);
   }
-  // Only what renders back to exactly this text is the form's. That
-  // refuses terms in another order, other spacing, a second term on a
-  // field, and anything `RuleRefusal` would not write.
-  const auto back = RenderRule(r);
-  if (!back || *back != statement) return std::nullopt;
+  if (auto why = RuleRefusal(r); !why.empty()) {
+    return std::unexpected(why);
+  }
   return r;
+}
+
+auto ParseRule(std::string_view statement) -> std::optional<BuilderRule> {
+  const auto r = ReadRule(statement);
+  if (!r) return std::nullopt;
+  // Only what renders back to exactly this text is the form's to
+  // rewrite in place. That refuses terms in another order and a port
+  // list written another way, which `ReadRule` takes.
+  const auto back = RenderRule(*r);
+  if (!back || *back != statement) return std::nullopt;
+  return *r;
 }
 
 auto RuleFromForm(const json& form)
@@ -1179,26 +1235,11 @@ auto BuilderView(std::string_view document) -> json {
         const auto name = s->text.substr(6, s->text.find(' ', 6) - 6);
         row["counter"] = name;
       }
-      if (rule) {
-        std::string ports;
-        for (const int p : rule->ports) {
-          ports += (ports.empty() ? "" : ", ") + std::to_string(p);
-        }
-        row["rule"] = {
-            {"action", rule->action},
-            {"counter", rule->counter},
-            {"proto", rule->proto.empty() ? "any" : rule->proto},
-            {"src_kind", !rule->src_table.empty() ? "table"
-                         : (rule->src.empty() ? "any" : "address")},
-            {"src", rule->src_table.empty() ? rule->src : rule->src_table},
-            {"dst_kind", !rule->dst_table.empty() ? "table"
-                         : (rule->dst.empty() ? "any" : "address")},
-            {"dst", rule->dst_table.empty() ? rule->dst : rule->dst_table},
-            {"ports", ports},
-            {"limit", rule->limit > 0 ? std::to_string(rule->limit)
-                                      : std::string()},
-        };
-      }
+      if (rule) row["rule"] = FormFields(*rule);
+      // Why the form cannot take the statement as its FWL reads, which
+      // is what the sheet's Form button says; empty when it can.
+      const auto read = ReadForForm(source);
+      row["form_why"] = read ? std::string() : read.error();
       rows.push_back(std::move(row));
     }
     zones.push_back({{"zone", zone}, {"rows", std::move(rows)}});
@@ -1213,6 +1254,81 @@ auto BuilderView(std::string_view document) -> json {
     }
   }
   return {{"zones", std::move(zones)}, {"other_blocks", std::move(other)}};
+}
+
+auto ReadForForm(std::string_view text)
+    -> std::expected<FormRead, std::string> {
+  if (auto why = RawRefusal(text); !why.empty()) {
+    return std::unexpected(why);
+  }
+  // The text as a block of its own, read the way the policy is read:
+  // continuation lines fold, comments are not statements.
+  const auto norm = Normalise(text);
+  const std::string zone = "form";
+  std::vector<std::string> lines = {"@xdp(" + zone + ")"};
+  lines.insert(lines.end(), norm.lines.begin(), norm.lines.end());
+  const auto document = Join(lines);
+  const auto view = policy::ReadPolicy(document);
+  const auto stmts = view.InZone(zone);
+  if (stmts.size() != 1) {
+    return std::unexpected(std::format(
+        "this is {} statements, and the form holds one rule",
+        stmts.size()));
+  }
+  const auto* s = stmts.front();
+  const auto at = static_cast<size_t>(s->line) - 1;
+  const auto end = at + static_cast<size_t>(s->lines);
+  const auto [first, last] = CommentAbove(lines, at);
+  // Comments the form would drop: any but those directly above, and
+  // one at the end of a line of the statement.
+  for (size_t i = 1; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (t.empty() || (i >= first && i < end && t.starts_with("#"))) {
+      continue;
+    }
+    const auto line = i + static_cast<size_t>(norm.skipped);
+    if (i < first || i >= end) {
+      return std::unexpected(std::format(
+          "the form keeps a rule and the comment directly above it, and "
+          "line {} is neither",
+          line));
+    }
+    if (t.find('#') != std::string_view::npos) {
+      return std::unexpected(std::format(
+          "line {} ends in a comment, which the form does not keep: put "
+          "it on a line of its own above the rule",
+          line));
+    }
+  }
+  auto rule = ReadRule(s->text);
+  if (!rule) return std::unexpected(rule.error());
+  FormRead out;
+  out.rule = std::move(*rule);
+  out.comment = CommentText(lines, first, last);
+  out.fwl = *RenderRule(out.rule);
+  out.exact = out.fwl == s->text;
+  return out;
+}
+
+auto FormFields(const BuilderRule& rule) -> json {
+  std::string ports;
+  for (const int p : rule.ports) {
+    ports += (ports.empty() ? "" : ", ") + std::to_string(p);
+  }
+  return {
+      {"action", rule.action},
+      {"counter", rule.counter},
+      {"proto", rule.proto.empty() ? "any" : rule.proto},
+      {"src_kind", !rule.src_table.empty() ? "table"
+                   : (rule.src.empty() ? "any" : "address")},
+      {"src", rule.src_table.empty() ? rule.src : rule.src_table},
+      {"dst_kind", !rule.dst_table.empty() ? "table"
+                   : (rule.dst.empty() ? "any" : "address")},
+      {"dst", rule.dst_table.empty() ? rule.dst : rule.dst_table},
+      {"ports", ports},
+      {"limit", rule.limit > 0 ? std::to_string(rule.limit)
+                               : std::string()},
+  };
 }
 
 }  // namespace einheit::adapters::fw

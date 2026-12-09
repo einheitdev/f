@@ -165,7 +165,7 @@ TEST(Shell, SixSectionsWithTheirLiveCounts) {
             json::array({"/brand/search.js", "/brand/codefields.js"}));
   EXPECT_EQ(shell["styles"],
             json::array({"/brand/tools.css", "/brand/changes.css",
-                         "/brand/search.css"}));
+                         "/brand/search.css", "/brand/rules.css"}));
   // Read-only for every role: an admin sees what a viewer sees, but
   // for Logs, an operator's and an admin's (logs carry addresses and
   // user names).

@@ -1,0 +1,25 @@
+/* rules.css: the Rules builder (templates/fw/rules.html.inja) where f's
+ * rows ask more of einheit-ui's `.c-rules` (console.css) than it gives.
+ *
+ * A rule a person may change has two tools, "Insert FWL above" and
+ * "Edit", where console.css sizes the tools column for one: the second
+ * button stood over the Line column, its `<>` on the line number. The
+ * column is as wide as its buttons, so nothing reaches into the next.
+ * Where moving is by the row's arrows (no fine pointer), it holds four,
+ * each as large as a touch target. */
+.c-rules[data-reorder="true"] {
+  --c-rule-tools: calc(2 * 32px + 4px + 8px);
+}
+@media (pointer: coarse) {
+  .c-rules[data-reorder="true"] {
+    --c-rule-tools: calc(4 * var(--c-touch) + 3 * 4px + 8px);
+  }
+}
+
+/* The sheet's Form/FWL switch: Form, where the form cannot hold the
+ * statement, looks unavailable and still answers a click with why. */
+.c-seg button[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+#rule-mode-note { margin: 0; }

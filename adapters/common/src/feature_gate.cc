@@ -296,6 +296,8 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
        All({Feature::kPolicyEdit})},
       {"route", "/policy/rules/preview", "rule preview",
        All({Feature::kPolicyEdit})},
+      {"route", "/policy/rules/parse", "rule FWL read into the form (POST)",
+       All({Feature::kPolicyEdit})},
       {"route", "/policy/rules/edit", "rule edit (POST)",
        All({Feature::kPolicyEdit})},
       {"route", "/policy/editor", "editor page",

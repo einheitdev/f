@@ -9,6 +9,13 @@
 // keyboard), by Alt+Up and Alt+Down when it is selected, by the
 // sheet's buttons, and where there is neither a mouse nor an Alt key
 // by the two arrows on the rule itself.
+//
+// The sheet writes a rule as the form or as FWL, and the switch carries
+// what is written across both ways: the form's rule into the editor,
+// the editor's FWL read back into the form (/policy/rules/parse). A
+// rule opens as the form when the form holds it as written, unless FWL
+// was the last choice; a statement the form cannot hold opens as FWL,
+// and its Form button says why.
 (function () {
   'use strict';
   var doc = document;
@@ -25,17 +32,72 @@
   // editor (fwl-code.js) made the first time it is shown.
   var raw = false;
   var rawEd = null;
+  // The FWL last in the editor and what the form said then: switching
+  // from a form nobody changed back to FWL gives that text again, as it
+  // was written, and not the form's rendering of it.
+  var lastRaw = null;
+  // Form or FWL, as the person last chose it with the switch: what a
+  // rule the form can hold opens in.
+  var MODE_KEY = 'f:rules:mode';
+  // The editor holds an existing rule's FWL, not a draft of a new one.
+  var rawHoldsRow = false;
 
   function field(name) { return form ? form.elements[name] : null; }
 
-  function setMode(row, asRaw) {
-    selected = row;
-    if (!form) { showReadOnly(row); return; }
+  function keptMode() {
+    try { return localStorage.getItem(MODE_KEY); } catch (e) { return null; }
+  }
+  function keepMode(mode) {
+    // In private mode it is not kept.
+    try { localStorage.setItem(MODE_KEY, mode); } catch (e) { return; }
+  }
+
+  // What the form says, to tell whether it changed since.
+  function formState() { return JSON.stringify(values()); }
+
+  // Why the form cannot hold the FWL in the editor, as the server said
+  // it of the statement the sheet opened on; '' once that text changed
+  // or for a new rule, when only trying says.
+  var formReason = '';
+
+  function formWhy(row) { return row ? row.dataset.formWhy || '' : ''; }
+
+  // The server's reason as a sentence of its own.
+  function sentence(why) {
+    var s = String(why || '').trim();
+    if (!s) return '';
+    s = s.charAt(0).toUpperCase() + s.slice(1);
+    return /[.!?]$/.test(s) ? s : s + '.';
+  }
+
+  // The Form button as available, or as not with its reason.
+  function showFormButton() {
+    var b = $('#rule-mode [data-mode="form"]');
+    if (!b) return;
+    if (formReason) {
+      b.setAttribute('aria-disabled', 'true');
+      b.dataset.tip = sentence(formReason);
+    } else {
+      b.removeAttribute('aria-disabled');
+      delete b.dataset.tip;
+    }
+  }
+
+  // The line under the switch: why it did not switch, or nothing.
+  function modeNote(text) {
+    var note = $('#rule-mode-note');
+    if (!note) return;
+    note.textContent = text || '';
+    note.hidden = !text;
+    note.dataset.state = text ? 'bad' : '';
+  }
+
+  // The sheet as Form or FWL (`raw`) for `selected`; fills nothing.
+  function showMode() {
+    var row = selected;
     var editing = Boolean(row);
     var editable = editing && row.dataset.editable === 'true';
     var isDefault = editing && row.dataset.default === 'true';
-    // A statement the form does not hold is written as FWL, in place.
-    raw = Boolean(asRaw) || (editing && !editable);
     $('#rule-title').textContent = !editing
         ? (raw ? 'Add FWL to ' : 'Add a rule to ') + form.dataset.zone
         : (editable ? 'Rule ' : 'Statement ') + row.dataset.row + ' of ' +
@@ -46,39 +108,71 @@
     $$('#rule-mode [data-mode]').forEach(function (b) {
       b.setAttribute('aria-pressed',
                      String((b.dataset.mode === 'fwl') === raw));
-      // A statement the form cannot read has no form to switch to.
-      b.disabled = b.dataset.mode === 'form' && editing && !editable;
     });
+    // A statement the form cannot hold has no form to switch to, and
+    // the switch says why rather than doing nothing.
+    showFormButton();
     $('#raw-position-field').hidden = editing;
     $('#rule-raw-open').hidden = !editing;
     if (editing) {
       $('#rule-raw-link').href = '/policy/editor?line=' + row.dataset.line;
     }
-    if (raw) {
-      var ed = rawEditor();
-      if (ed && editing) ed.set(row.dataset.source || row.dataset.text);
-      showRawDiagnostics([]);
-    }
-    field('index').value = editing ? row.dataset.row : '';
     $$('[data-when]', form).forEach(function (el) {
       var w = el.dataset.when;
       el.hidden = !((w === 'add' && !editing && !raw) ||
-                    (w === 'edit' && editing && editable && !raw) ||
+                    (w === 'edit' && editing && !raw) ||
                     (w === 'raw' && raw) ||
                     (w === 'raw-add' && raw && !editing) ||
                     (w === 'raw-edit' && raw && editing) ||
                     (w === 'row' && editing && !isDefault) ||
                     (w === 'any-row' && editing));
     });
-    var up = $('[data-op="up"]', form), down = $('[data-op="down"]', form);
-    if (up) up.disabled = !editing || row.dataset.up !== 'true';
-    if (down) down.disabled = !editing || row.dataset.down !== 'true';
+  }
+
+  // The sheet on `row` (null: a new rule), as FWL when `asRaw` is
+  // true, as the form when it is false, and when it is not given as
+  // the form if the form holds the rule as written and FWL was not the
+  // last choice.
+  function setMode(row, asRaw) {
+    selected = row;
+    if (!form) { showReadOnly(row); return; }
+    var editing = Boolean(row);
+    var editable = editing && row.dataset.editable === 'true';
+    if (asRaw === undefined) {
+      // A statement the form does not hold as written opens as FWL.
+      raw = (editing && !editable) || keptMode() === 'fwl';
+    } else {
+      raw = Boolean(asRaw);
+    }
+    if (editing && !editable) raw = true;
     if (editing && editable) {
       fill(JSON.parse(row.dataset.rule), row.dataset.comment);
     } else if (!editing) {
       fill(prefill() || { action: 'allow', proto: 'tcp', src_kind: 'any' },
            (prefill() || {}).comment || '');
     }
+    lastRaw = editing
+        ? { text: row.dataset.source || row.dataset.text,
+            form: editable ? formState() : null }
+        : null;
+    formReason = formWhy(row);
+    // A new rule never starts from the FWL of the rule last open.
+    if (!editing && rawEd && rawHoldsRow) rawEd.set('');
+    rawHoldsRow = false;
+    if (raw) {
+      var ed = rawEditor();
+      if (ed && editing) {
+        ed.set(lastRaw.text);
+        rawHoldsRow = true;
+      }
+      showRawDiagnostics([]);
+    }
+    field('index').value = editing ? row.dataset.row : '';
+    showMode();
+    modeNote('');
+    var up = $('[data-op="up"]', form), down = $('[data-op="down"]', form);
+    if (up) up.disabled = !editing || row.dataset.up !== 'true';
+    if (down) down.disabled = !editing || row.dataset.down !== 'true';
     var err = $('[data-error]', form);
     if (err) err.hidden = true;
     sync();
@@ -203,7 +297,16 @@
     rawEd = window.FwlCode.small(host, {
       label: 'FWL for zone ' + form.dataset.zone,
       onSubmit: function () { sendRaw(true); },
-      onChange: function () { showRawDiagnostics(null); },
+      onChange: function () {
+        showRawDiagnostics(null);
+        // Changed FWL may be one the form holds: trying says.
+        if (formReason && rawEd && lastRaw &&
+            rawEd.text() !== lastRaw.text) {
+          formReason = '';
+          showFormButton();
+          modeNote('');
+        }
+      },
     });
     // For the end-to-end test: what is in it, and putting text in.
     window.rulesRaw = rawEd;
@@ -240,28 +343,92 @@
     if (rawEd) rawEd.diagnostics(here);
   }
 
-  function setRaw(on) {
-    if (!form) return;
-    if (on === raw) return;
-    var row = selected;
-    // From the form to FWL: what the form says now is the start.
-    var start = on && !row ? ($('#rule-preview').textContent || '') : '';
-    setMode(row, on);
-    var ed = rawEditor();
-    if (on && ed && !row && start && !ed.text().trim()) ed.set(start);
-    if (on && ed) ed.focus();
+  // The FWL the form says, with its comment above it: a promise of
+  // `{ok, text}`, or `{ok: false, error}` while the form makes no rule.
+  function formFwl() {
+    return window.Console.postJson('/policy/rules/preview', values())
+      .then(function (j) {
+        if (!j.ok) return { ok: false, error: j.error };
+        var c = values().comment.trim();
+        return { ok: true, text: (c ? '# ' + c + '\n' : '') + j.fwl };
+      });
   }
 
-  // Check the FWL (dry), or put it into the candidate.
-  function sendRaw(dry) {
+  // Switch the sheet between Form and FWL, carrying what is written
+  // across: the form's rule into the editor, the editor's FWL into the
+  // form. A promise of whether it switched; when it did not, the line
+  // under the switch says why.
+  function setRaw(on) {
+    if (!form) return Promise.resolve(false);
+    if (on === raw) return Promise.resolve(true);
     var ed = rawEditor();
-    if (!ed) return;
+    modeNote('');
+    if (on) {
+      // From the form: the FWL as it was written while the form is as
+      // it was, else what the form says now.
+      var same = lastRaw && lastRaw.form !== null &&
+                 lastRaw.form === formState();
+      var done = function (text, note) {
+        raw = true;
+        if (ed && text !== null) {
+          ed.set(text);
+          rawHoldsRow = Boolean(selected);
+        }
+        showRawDiagnostics([]);
+        showMode();
+        modeNote(note || '');
+        if (ed) ed.focus();
+        return true;
+      };
+      if (same) return Promise.resolve(done(lastRaw.text));
+      return formFwl().then(function (f) {
+        if (f.ok) return done(f.text);
+        // A form that makes no rule yet leaves the FWL as it was.
+        return done(lastRaw ? lastRaw.text : null,
+                    'The form makes no rule yet (' + f.error +
+                    '), so the FWL is as it was.');
+      });
+    }
+    // From FWL: what the editor holds, read into the form, or why the
+    // form cannot hold it.
+    var text = ed ? ed.text() : '';
+    if (formReason) {
+      modeNote(sentence(formReason));
+      return Promise.resolve(false);
+    }
+    if (!text.trim() && !selected) {
+      raw = false;
+      showMode();
+      return Promise.resolve(true);
+    }
+    return window.Console.postJson('/policy/rules/parse', { text: text })
+      .then(function (j) {
+        if (!j.ok) {
+          modeNote(sentence(j.error));
+          return false;
+        }
+        fill(j.rule, j.comment);
+        raw = false;
+        formReason = '';
+        lastRaw = { text: text, form: formState() };
+        showMode();
+        sync();
+        preview();
+        return true;
+      });
+  }
+
+  // Check the FWL (dry), or put it into the candidate. `text` is what
+  // to send instead of the editor's.
+  function sendRaw(dry, text) {
+    var ed = rawEditor();
+    if (!ed && text === undefined) return;
     var err = $('[data-error]', form);
     err.hidden = true;
     var body = {
       op: selected ? 'paste_replace' : 'paste',
       zone: form.dataset.zone,
-      text: ed.text(),
+      text: text === undefined ? ed.text() : text,
       dry: Boolean(dry),
     };
     if (selected) {
@@ -428,11 +595,33 @@
       form.addEventListener('submit', function (e) {
         e.preventDefault();
         if (raw) { sendRaw(false); return; }
+        // A statement the form took from FWL that was not written as
+        // the form writes it: its place is replaced by what the form
+        // says now, as FWL, since `replace` changes only rules written
+        // the form's way.
+        if (selected && selected.dataset.editable !== 'true') {
+          if (window.ConsoleWidgets &&
+              !window.ConsoleWidgets.check($('#rule-form'))) {
+            return;
+          }
+          formFwl().then(function (f) {
+            if (f.ok) { sendRaw(false, f.text); return; }
+            var err = $('[data-error]', form);
+            err.textContent = f.error;
+            err.hidden = false;
+          });
+          return;
+        }
         send(selected ? 'replace' : 'add');
       });
       $$('#rule-mode [data-mode]').forEach(function (b) {
         b.addEventListener('click', function () {
-          setRaw(b.dataset.mode === 'fwl');
+          var mode = b.dataset.mode;
+          setRaw(mode === 'fwl').then(function (switched) {
+            // The choice is kept only when it was one: a refused
+            // switch is not a preference.
+            if (switched) keepMode(mode);
+          });
         });
       });
       var check = $('#raw-check');
@@ -731,7 +920,7 @@
     // What arrives as a filled-in form ("Allow this" from a drop, a
     // table just made for a rule) arrives with the form open.
     if (form && sheet && form.dataset.hasPrefill === 'true') {
-      openSheet(null, $('#rule-add'));
+      openSheet(null, $('#rule-add'), false);
     }
     // `z` opens the zone picker, `n` a new rule.
     doc.addEventListener('keydown', function (e) {
