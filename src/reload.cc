@@ -261,7 +261,23 @@ auto RevertPolicy(Engine& e, const std::string& version)
         "reverted the running policy to {}, but {} -- the next boot "
         "would load the abandoned bundle", version, c.error()));
   }
+  // The bundle a window goes back to is the one confirmed before it.
+  NoteLive(e, version, Acceptance::kAccepted);
   return {};
+}
+
+auto NoteLive(Engine& e, const std::string& version, Acceptance acceptance)
+    -> void {
+  auto lkg = NoteBundleLive(e.guard, &e.guard_status, version,
+                            DatapathArmed(e).armed, acceptance);
+  if (!lkg) {
+    spdlog::warn("bundle guard: '{}' is attached but the last-known-good "
+                 "marker could not be written ({})",
+                 version, lkg.error());
+  } else if (*lkg) {
+    spdlog::info("bundle guard: '{}' is attached and is now the "
+                 "last-known-good.", version);
+  }
 }
 
 auto ApplyBundle(Engine& e, std::string_view bundle_dir)
@@ -475,7 +491,8 @@ namespace {
 /// bundle, commit `current`, prune. Shared by ReloadFromSource and
 /// LoadCompiledBundle so a bundle compiled elsewhere goes on through
 /// exactly the steps one compiled here does.
-auto InstallBundle(Engine& e, const std::string& version)
+auto InstallBundle(Engine& e, const std::string& version,
+                   Acceptance acceptance)
     -> std::expected<ReloadResult, Error<ReloadError>> {
   const auto bundle_dir =
       std::filesystem::path(e.watcher.compiled_dir) / version;
@@ -516,21 +533,14 @@ auto InstallBundle(Engine& e, const std::string& version)
                      std::format("{}; {}", c.error(), undo));
   }
 
-  // The bundle is attached: if the datapath is armed on it, it is the
+  // The bundle is attached: `fctl status` says it runs, and if the
+  // datapath is armed on it and no confirm window holds it, it is the
   // last-known-good, as at a cold boot. f-agent's bootstrap keeps a
   // `current` only when it is (reconcile.py `bootstrap`).
   // By its directory, the name `current` and the bootstrap compare.
-  auto lkg = BundleGuardCommitReload(e.guard, version,
-                                     DatapathArmed(e).armed);
-  if (!lkg) {
-    spdlog::warn("bundle guard: '{}' is attached but the last-known-good "
-                 "marker could not be written ({})",
-                 version, lkg.error());
-  } else if (*lkg) {
-    e.guard_status.last_known_good = version;
-    spdlog::info("bundle guard: '{}' is attached and is now the "
-                 "last-known-good.", version);
-  }
+  // A window that is already open holds whatever goes live inside it.
+  NoteLive(e, version,
+           e.confirm.armed ? Acceptance::kOnTrial : acceptance);
 
   // Bound the set here, because here is where it grows. Every reload
   // writes a new timestamped bundle and nothing ever removed the old
@@ -602,7 +612,7 @@ auto LoadCompiledBundleImpl(Engine& e, std::string_view version)
                                  dir.string()));
   }
   spdlog::info("reload: loading the compiled bundle {}", dir.string());
-  return InstallBundle(e, std::string(version));
+  return InstallBundle(e, std::string(version), Acceptance::kAccepted);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -630,7 +640,7 @@ auto LoadCompiledBundle(Engine& e, std::string_view version)
   return r;
 }
 
-auto ReloadFromSource(Engine& e)
+auto ReloadFromSource(Engine& e, Acceptance acceptance)
     -> std::expected<ReloadResult, Error<ReloadError>> {
   if (e.watcher.source_path.empty()
       || e.watcher.compiled_dir.empty()) {
@@ -672,7 +682,7 @@ auto ReloadFromSource(Engine& e)
   }
 
   const auto t1 = Clock::now();
-  auto installed = InstallBundle(e, version);
+  auto installed = InstallBundle(e, version, acceptance);
   out.load_ms = MsSince(t1);
   if (!installed) out.error = installed.error().message;
   RecordReload(e.reloads, out, WallSeconds());

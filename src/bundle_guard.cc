@@ -386,6 +386,23 @@ auto BundleGuardCommitReload(const GuardConfig& cfg,
   return true;
 }
 
+auto NoteBundleLive(const GuardConfig& cfg, GuardStatus* status,
+                    const std::string& version, bool armed,
+                    Acceptance acceptance)
+    -> std::expected<bool, std::string> {
+  if (version.empty() || version == kCurrentLink) return false;
+  status->current = version;
+  status->running = version;
+  // What fd's start said (a fallback, a second attempt) was about the
+  // bundle it started with; this one replaced it.
+  status->degraded = false;
+  status->reason.clear();
+  if (acceptance != Acceptance::kAccepted) return false;
+  auto moved = BundleGuardCommitReload(cfg, version, armed);
+  if (moved && *moved) status->last_known_good = version;
+  return moved;
+}
+
 auto BundleGuardNoteFailure(const GuardConfig& cfg,
                             const std::string& version,
                             const std::string& why) -> void {

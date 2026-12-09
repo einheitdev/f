@@ -228,6 +228,42 @@ struct GuardStatus {
   AttemptRecord record;
 };
 
+/// Whether a bundle that has just gone live is one the operator has
+/// accepted.
+enum class Acceptance : std::uint8_t {
+  /// Applied with no confirm window (a plain reload, autoreload, a
+  /// bundle loaded by f-agent), confirmed, or the confirmed bundle a
+  /// window went back to.
+  kAccepted,
+  /// Live inside a confirm window: it reverts unless confirmed.
+  kOnTrial,
+};
+
+/// After a bundle went live at runtime (a reload, a load, a revert, a
+/// confirm): `status` names it as `current` and `running`, a fallback
+/// or a warning from fd's start is over, and it becomes the
+/// last-known-good when the datapath is armed on it (`armed`) and it is
+/// accepted.
+///
+/// What `last-known-good` means, then: the last bundle this box was
+/// observed to filter with that nobody can still take back. A bundle on
+/// trial is not it: when its window runs out the box reverts, and a
+/// marker naming the abandoned bundle would make it the fallback of the
+/// next start. It becomes it when it is confirmed.
+///
+/// `status->running` used to be set once, at fd's start, so after any
+/// policy change `fctl status` named the bundle fd had started with;
+/// f-update compared a restarted fd against that and rolled back a
+/// healthy box.
+///
+/// Returns true when the marker moved, false when it did not have to
+/// (not armed, on trial, nothing to name), an error when it could not
+/// be written.
+auto NoteBundleLive(const GuardConfig& cfg, GuardStatus* status,
+                    const std::string& version, bool armed,
+                    Acceptance acceptance)
+    -> std::expected<bool, std::string>;
+
 }  // namespace f
 
 #endif  // INCLUDE_F_BUNDLE_GUARD_H_
