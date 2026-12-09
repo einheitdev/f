@@ -97,6 +97,12 @@
 /* A row's Diagnostics actions stay whole. */
 #diag-neighbours td.c-act { white-space: nowrap; overflow: visible; }
 
+/* The inspector holds rows of buttons (a drop's Ping and Trace, Allow,
+ * Open in Editor) in a body that scrolls. The body ends a pad above the
+ * panel's edge, so a button the scroll shows whole is never closer to
+ * that edge than the pad, whatever the content above it. */
+.c-panel[data-inspector] > .c-panel-body { margin-bottom: var(--c-pad-y); }
+
 /* ---- the terminal drawer (terminal.js) -------------------------------- */
 
 /* The last of the shell's rows: it takes its height from the page,
