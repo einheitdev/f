@@ -63,9 +63,12 @@
 {% if length(ssh.host_keys) == 0 %}
         <p class="c-hint">This box has no SSH host key.</p>
 {% else %}
-        <dl class="c-kvs c-kvs-wide" id="ssh-host-key-list">
+{# A fingerprint is fifty characters: beside its label it is a paragraph
+   in a third of a row, so the label stands above it and the value has
+   the panel's width, two lines at most down to a phone. #}
+        <dl class="c-kvs" id="ssh-host-key-list">
 {% for h in ssh.host_keys %}
-          <div class="c-kv" data-host-key="{{ h.family }}"><dt>{{ h.family }}</dt><dd class="c-mono c-wrap">{{ h.fingerprint }}</dd></div>
+          <div class="c-kv" data-host-key="{{ h.family }}" style="flex-direction: column; align-items: stretch; gap: 2px"><dt style="flex: none">{{ h.family }}</dt><dd class="c-mono c-wrap">{{ h.fingerprint }}</dd></div>
 {% endfor %}
         </dl>
 {% endif %}

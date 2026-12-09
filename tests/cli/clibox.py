@@ -268,7 +268,10 @@ def e2e(_args):
     out = session(["configure", "set rule lan allow tcp 9446",
                    "commit confirmed", "commit confirmed 2 "
                    "ignore-failing-tests"])
-    w.has("the commit is refused, then applied with the word", out,
+    # The refusal is a box that wraps its words at the terminal's width:
+    # read it as one line, without the box.
+    said = " ".join(out.replace("│", " ").split())
+    w.has("the commit is refused, then applied with the word", said,
           "Nothing was applied", "FAILING tests")
     rc, out = cli("rollback now")
     w.check("and reverted", "9446" not in rules_text(), out)
@@ -705,6 +708,11 @@ def restart_confd(unit_table):
     What f-confd logged while starting.
   """
   devbox.stop_by_pidfile(BOX, "confd")
+  # The box's own systemctl is tests/cli/dhcpbox's (devbox.deploy_f puts
+  # it there), which runs dnsmasq for real: an apply before this one may
+  # have started it. Stopped, the fake's table is the only state of the
+  # units, for f-confd and for the CLI's `show status` alike.
+  sh("systemctl stop f-dnsmasq.service >/dev/null 2>&1 || true")
   devbox.put(BOX, (F_TREE / "tests/support/fake_systemctl.py").read_text(),
              "/opt/devbox/bin/systemctl", "755")
   devbox.put(BOX, unit_table, "/run/f-feat-units.json")

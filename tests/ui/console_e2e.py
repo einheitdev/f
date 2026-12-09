@@ -3621,15 +3621,18 @@ def dhcp_checks(b, c, url, shots, box):
   c.that(b.js("!document.querySelector('#leases-rows "
               "[data-lease-act=reserve]')"),
          "a lease that is static already offers no make static")
-  c.that(b.js("Array.from(document.querySelectorAll('#leases-rows "
-              "[data-lease-act]')).map(e => e.dataset.leaseAct).join()")
-         == "copy,ping,connections,drops",
-         "and copy, ping, its connections and its drops")
+  # The terminal's button is there where the box has a terminal.
+  acts = b.js("Array.from(document.querySelectorAll('#leases-rows "
+              "[data-lease-act]')).map(e => e.dataset.leaseAct)")
+  c.that([a for a in acts if a != "terminal"]
+         == ["copy", "ping", "connections", "drops"],
+         f"and copy, ping, its connections and its drops ({acts})")
   ping = b.js("document.querySelector('#leases-rows [data-lease-act=ping]')"
               ".getAttribute('href')")
   b.goto(url + ping)
-  c.that(b.js("document.querySelector('#diag-form').elements.target.value")
-         == "10.9.0.50", "ping opens Diagnostics with the address in it")
+  c.that(b.js("document.querySelector('[data-tool-form=\"ping\"]')"
+              ".elements.target.value") == "10.9.0.50",
+         "ping opens Diagnostics with the address in it")
   _leases_shots(b, c, url, shots, "leases")
   _dhcp_page(b, url)
   b.shot(shots / "dhcp-1440.png")
@@ -4042,8 +4045,10 @@ def dhcp_rules_checks(b, c, url, shots, box):
     c.has(b, "#chg-rule-review", "the apply says what review asks")
     c.has(b, "#chg-apply-fields input[name=comment][required]",
           "and for what the change is for")
-    c.that("lease 45m" in _changes_words(b, "sys-dhcp"),
-           "and it is the DHCP edit that is under review")
+    # The words name what changed: the lease, from what it was.
+    words = _changes_words(b, "sys-dhcp")
+    c.that("lease 30m → 45m" in words,
+           f"and it is the DHCP edit that is under review ({words[:80]!r})")
     said = _net_refusal(b, c, "review")
     c.that("review" in said and "set change-rule review" in said and
            "/etc/f/change-rules.yaml" in said,
@@ -5464,11 +5469,17 @@ UPDATE_STATES = {
 
 UPDATE_SYSTEMCTL = """#!/bin/sh
 # devbox: f-update.service is not started here; anything else goes to
-# the real systemctl.
+# the box's systemctl.
 for a in "$@"; do
   [ "$a" = f-update.service ] && exit 0
 done
-exec /usr/bin/systemctl "$@"
+# devbox.py puts its service shim (tests/cli/dhcpbox/systemctl, which
+# runs f-dnsmasq) in /usr/local/bin: it goes there where it is, so
+# that f-confd, which finds this one first, still applies DNS and DHCP.
+for s in /usr/local/bin/systemctl /usr/bin/systemctl; do
+  [ -x "$s" ] && exec "$s" "$@"
+done
+exit 1
 """
 
 def _update_state(box, name, now):
@@ -5839,11 +5850,17 @@ def settings_look_checks(b, c, url, box, shots):
 
 BACKUP_SYSTEMCTL = """#!/bin/sh
 # devbox: f-update's and f-backup's units are not started here; anything
-# else goes to the real systemctl.
+# else goes to the box's systemctl.
 for a in "$@"; do
   case "$a" in f-update.service|f-backup*) exit 0 ;; esac
 done
-exec /usr/bin/systemctl "$@"
+# devbox.py puts its service shim (tests/cli/dhcpbox/systemctl, which
+# runs f-dnsmasq) in /usr/local/bin: it goes there where it is, so
+# that f-confd, which finds this one first, still applies DNS and DHCP.
+for s in /usr/local/bin/systemctl /usr/bin/systemctl; do
+  [ -x "$s" ] && exec "$s" "$@"
+done
+exit 1
 """
 
 def _prepare_backup_box(box):
