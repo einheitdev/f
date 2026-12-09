@@ -176,9 +176,9 @@ auto ParseVerdict(std::string_view output, std::string_view source,
     -> json {
   static const std::regex kLine(R"(^(\w+) \((.*)\)\s*$)");
   static const std::regex kRule(
-      R"(rule (\d+) at line (\d+)(?: of ([A-Za-z0-9_./]+))?)");
+      R"(rule (\d+) at line (\d+)(?: of ([A-Za-z0-9_./-]+))?)");
   static const std::regex kDefault(
-      R"(default \w+ at line (\d+)(?: of ([A-Za-z0-9_./]+))?)");
+      R"(default \w+ at line (\d+)(?: of ([A-Za-z0-9_./-]+))?)");
   std::string first(output.substr(0, output.find('\n')));
   std::smatch m;
   if (!std::regex_match(first, m, kLine)) {
@@ -224,12 +224,10 @@ auto ParseVerdict(std::string_view output, std::string_view source,
   int doc_line = out["line"].get<int>();
   if (!file.empty()) {
     out["file"] = file;
-    doc_line = 0;
-    for (const auto& s : segments) {
-      if (s.name == file && out["line"].get<int>() <= s.lines) {
-        doc_line = s.first_line + out["line"].get<int>() - 1;
-      }
-    }
+    // A file's own line, wherever its run of the text is (main.fw is
+    // cut where it imports).
+    doc_line = ::f::policy::Assembled{"", segments}.LineOf(
+        file, out["line"].get<int>());
   }
   if (doc_line > 0) out["statement"] = LineOf(source, doc_line);
   return out;

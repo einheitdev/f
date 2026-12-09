@@ -30,8 +30,8 @@
 
   var mayChange = host.dataset.mayChange === 'true';
   var policyName = host.dataset.file || 'policy.fw';
-  // A policy directory: a tab per file, main.fw first and then the
-  // zones' (`dir`); else the one file.
+  // A policy directory: a tab per file, main.fw first and then the files
+  // in the order it imports them (`dir`); else the one file.
   var dirFiles = [];
   try { dirFiles = JSON.parse(host.dataset.files || '[]'); } catch (e) {
     dirFiles = [];
@@ -346,6 +346,7 @@
       });
       box.appendChild(b);
     });
+    fileButtons();
   }
 
   function open(i) {
@@ -445,6 +446,7 @@
       });
     });
     return last.then(function (j) {
+      syncFiles(j.files);
       markState();
       updateCandidate(j.candidate);
       showTests(j.test);
@@ -498,42 +500,232 @@
     }).then(function (got) { if (got) addTest(got.name); });
   }
 
-  // A new zone's file in a policy directory: its block, to start with.
-  // Its zone is declared in main.fw, which the check says if it is not.
-  function newZoneFile() {
+  // ---- the files of a policy directory: main.fw imports them -------------
+
+  // The policy's files as the server has them now, in the order they are
+  // compiled (a save or a file action can change main.fw's imports).
+  // The tab stays on `name` (or the open file) where it still is.
+  function syncFiles(list, name) {
+    if (!dir || !list || !list.length) return;
+    var mine = files.filter(function (f) { return !f.test; });
+    var same = !name && mine.length === list.length &&
+        list.every(function (f, i) {
+          return mine[i].name === f.name && mine[i].saved === f.text &&
+                 mine[i].text === f.text;
+        });
+    if (same) return;
+    var want = name || files[current].name;
+    var tests = files.filter(function (f) { return f.test; });
+    files.length = 0;
+    list.forEach(function (f) {
+      files.push({ name: f.name, text: f.text, saved: f.text, test: false });
+    });
+    tests.forEach(function (f) { files.push(f); });
+    current = 0;
+    files.forEach(function (f, i) { if (f.name === want) current = i; });
+    view.setState(makeState(files[current].text));
+    hookVim();
+    tabs();
+    outline();
+    check();
+  }
+
+  // A file name as a policy directory has it (fwl's `path_error`).
+  function pathProblem(v) {
+    if (!v) return 'The file needs a name.';
+    if (v.charAt(0) === '/') return 'Name it from the policy directory.';
+    if (!/\.fw$/.test(v)) return 'A policy file ends in .fw.';
+    var parts = v.split('/');
+    if (parts.length > 8) return 'At most seven directories deep.';
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === '.' || parts[i] === '..') {
+        return 'No . or .. in the path.';
+      }
+      if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(parts[i]) ||
+          parts[i] === '.fw') {
+        return 'Letters, digits, _, - and ., each part starting with a ' +
+               'letter, digit or _.';
+      }
+    }
+    if (v === 'main.fw') return 'main.fw is there already.';
+    if (files.some(function (f) { return f.name === v; })) {
+      return 'There is a file ' + v + ' already.';
+    }
+    return '';
+  }
+
+  // Make, rename or take away a file, main.fw's import line with it:
+  // what is typed is saved first, the server does the rest.
+  function fileOp(body, openName) {
+    var before = dirty() ? save() : Promise.resolve(true);
+    return before.then(function (ok) {
+      if (!ok) return null;
+      return window.Console.postJson('/policy/editor/file', body)
+        .then(function (j) {
+          if (!j.ok) throw new Error(j.error || 'not changed');
+          syncFiles(j.files, openName);
+          markState();
+          updateCandidate(j.candidate);
+          showTests(j.test);
+          return j;
+        });
+    }).catch(function (e) { fail(e.message); return null; });
+  }
+
+  // A new file, imported at the end of main.fw. A zone's file under
+  // zones/ starts with the zone's block.
+  function newFile() {
     window.Console.ask({
-      title: 'New zone file',
-      text: 'A file of its own for one zone\'s blocks. Declare the zone ' +
-            'in main.fw too: the files are put together in the order ' +
-            'main.fw declares their zones.',
+      title: 'New file',
+      text: 'A file of the policy, with a line at the end of main.fw ' +
+            'that imports it. The files are put together in the order ' +
+            'main.fw imports them.',
       ok: 'Create file',
       fields: [{
-        name: 'zone',
-        label: 'Zone',
-        value: '',
-        hint: 'Lowercase letters, digits and _, as the zone is called.',
+        name: 'path',
+        label: 'File',
+        value: 'zones/',
+        hint: 'A path in the policy directory ending in .fw, such as ' +
+              'office.fw or servers/web.fw.',
+        normalise: function (v) { return v.trim(); },
+        validate: function (v) { return pathProblem(v.trim()); },
+      }],
+    }).then(function (got) {
+      if (!got) return;
+      var path = got.path.trim();
+      var zone = /^zones\/([a-z_][a-z0-9_]{0,63})\.fw$/.exec(path);
+      fileOp({ op: 'add', file: path,
+               text: zone ? '@xdp(' + zone[1] + ')\ndefault drop\n' : '' },
+             path);
+    });
+  }
+
+  function renameFile() {
+    var f = files[current];
+    if (!dir || f.test || f.name === 'main.fw') return;
+    window.Console.ask({
+      title: 'Rename ' + f.name,
+      text: 'The file gets its new name and main.fw\'s line that imports ' +
+            'it says the new name, in the same edit. The policy is the ' +
+            'same text.',
+      ok: 'Rename',
+      fields: [{
+        name: 'to',
+        label: 'New name',
+        value: f.name,
+        normalise: function (v) { return v.trim(); },
         validate: function (v) {
-          var z = v.trim();
-          if (!/^[a-z_][a-z0-9_]{0,63}$/.test(z)) {
-            return 'Lowercase letters, digits and _, starting with a ' +
-                   'letter or _.';
-          }
-          if (files.some(function (f) {
-            return f.name === 'zones/' + z + '.fw';
-          })) {
-            return 'There is a file for zone ' + z + ' already.';
-          }
-          return '';
+          return v.trim() === f.name ? 'That is its name now.'
+                                     : pathProblem(v.trim());
         },
       }],
     }).then(function (got) {
       if (!got) return;
-      var z = got.zone.trim();
-      files.push({ name: 'zones/' + z + '.fw', saved: '', test: false,
-                   text: '@xdp(' + z + ')\ndefault drop\n' });
-      open(files.length - 1);
-      markState();
+      fileOp({ op: 'rename', file: f.name, to: got.to.trim() },
+             got.to.trim());
     });
+  }
+
+  function deleteFile() {
+    var f = files[current];
+    if (!dir || f.test || f.name === 'main.fw') return;
+    window.Console.ask({
+      title: 'Delete ' + f.name + '?',
+      text: 'The file is taken out of your candidate with the line of ' +
+            'main.fw that imports it.',
+      effect: 'What the file holds is no longer part of the policy once ' +
+              'the change is applied. Nothing changes on the box until ' +
+              'then.',
+      kind: 'danger',
+      ok: 'Delete',
+    }).then(function (yes) {
+      if (!yes) return;
+      fileOp({ op: 'remove', file: f.name }, 'main.fw');
+    });
+  }
+
+  // The file action buttons say what they act on: main.fw and the tests
+  // are not renamed or deleted here.
+  function fileButtons() {
+    var f = files[current];
+    var fixed = f.test || f.name === 'main.fw';
+    ['#ed-rename-file', '#ed-delete-file'].forEach(function (id) {
+      var b = $(id);
+      if (b) b.disabled = fixed;
+    });
+  }
+
+  // An import line of main.fw: the file it names is a link to its tab,
+  // clicked or with Ctrl+Enter on the line.
+  var IMPORT_LINE = /^import[ \t]+("([^"\n]*)")[ \t]*(#.*)?$/;
+  function importAt(line) {
+    var m = IMPORT_LINE.exec(line);
+    return m ? m[2] : null;
+  }
+  function openImport(path) {
+    var i = -1;
+    files.forEach(function (f, k) { if (f.name === path && !f.test) i = k; });
+    if (i < 0) {
+      fail('main.fw imports ' + path + ', and there is no such file. ' +
+           'New file makes it.');
+      return;
+    }
+    open(i);
+    view.focus();
+  }
+  function importMarks(v) {
+    if (!dir || files[current].test || files[current].name !== 'main.fw') {
+      return CM.Decoration.none;
+    }
+    var ranges = [];
+    v.visibleRanges.forEach(function (r) {
+      var pos = r.from;
+      while (pos <= r.to) {
+        var line = v.state.doc.lineAt(pos);
+        var m = IMPORT_LINE.exec(line.text);
+        if (m) {
+          var at = line.from + line.text.indexOf(m[1]);
+          ranges.push(CM.Decoration.mark({
+            class: 'c-import-link',
+            attributes: { 'data-import': m[2],
+                          title: 'Open ' + m[2] + ' (Ctrl+Enter)' },
+          }).range(at, at + m[1].length));
+        }
+        pos = line.to + 1;
+      }
+    });
+    return CM.Decoration.set(ranges, true);
+  }
+  var importLinks = [
+    CM.ViewPlugin.fromClass(function (v) {
+      this.decorations = importMarks(v);
+      this.update = function (u) {
+        if (u.docChanged || u.viewportChanged) {
+          this.decorations = importMarks(u.view);
+        }
+      };
+    }, { decorations: function (p) { return p.decorations; } }),
+    CM.EditorView.domEventHandlers({
+      mousedown: function (e) {
+        var link = e.target.closest && e.target.closest('.c-import-link');
+        if (!link || e.button !== 0) return false;
+        e.preventDefault();
+        openImport(link.dataset.import);
+        return true;
+      },
+    }),
+    CM.EditorView.theme({
+      '.c-import-link': { textDecoration: 'underline', cursor: 'pointer',
+                          textUnderlineOffset: '2px' },
+    }),
+  ];
+  function openImportAtCursor() {
+    if (!dir || files[current].name !== 'main.fw') return false;
+    var path = importAt(view.state.doc.lineAt(
+        view.state.selection.main.head).text);
+    if (!path) return false;
+    openImport(path);
+    return true;
   }
 
   function goToIn(file, line) {
@@ -587,11 +779,13 @@
         CM.autocompletion({ override: [complete] }),
         CM.lintGutter(),
         highlighter,
+        importLinks,
         theme,
         CM.EditorState.readOnly.of(!mayChange),
         CM.keymap.of([
           { key: 'Mod-s', preventDefault: true,
             run: function () { save(); return true; } },
+          { key: 'Mod-Enter', run: openImportAtCursor },
         ].concat(CM.closeBracketsKeymap, CM.defaultKeymap, CM.searchKeymap,
                  CM.historyKeymap, CM.completionKeymap,
                  [CM.indentWithTab])),
@@ -666,8 +860,10 @@
   });
   $('#run-tests').addEventListener('click', runTests);
   if ($('#new-test')) $('#new-test').addEventListener('click', newTest);
-  if ($('#ed-new-zone')) $('#ed-new-zone').addEventListener('click',
-                                                            newZoneFile);
+  [['#ed-new-file', newFile], ['#ed-rename-file', renameFile],
+   ['#ed-delete-file', deleteFile]].forEach(function (b) {
+    if ($(b[0])) $(b[0]).addEventListener('click', b[1]);
+  });
   doc.addEventListener('click', function (e) {
     var li = e.target.closest('li[data-go]');
     if (!li) return;

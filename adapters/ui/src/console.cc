@@ -1690,12 +1690,8 @@ auto Console::Drops(const DropFilter& f) const -> json {
 
 auto PolicySource::DocLine(const std::string& file, int line) const -> int {
   if (file.empty()) return line;
-  for (const auto& s : segments) {
-    if (s.name == file && line >= 1 && line <= s.lines) {
-      return s.first_line + line - 1;
-    }
-  }
-  return 0;
+  // main.fw is cut where it imports: its line is in one of its runs.
+  return ::f::policy::Assembled{"", segments}.LineOf(file, line);
 }
 
 auto Console::CodeAround(const std::string& zone, int line,

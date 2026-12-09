@@ -1289,5 +1289,20 @@ TEST(History, APolicysCountersDoNotSpendTheDashboardsMemory) {
   EXPECT_EQ(series["v"], "256");
 }
 
+// A rule's file and line, as a line of the assembled text: main.fw is
+// cut where it imports, so its later lines are in a later run.
+TEST(PolicySourceLines, AFilesLineIsALineOfTheText) {
+  const auto a = ::f::policy::Assemble(
+      {{"main.fw", "zone wan = [eth0]\nimport \"a/wan.fw\"\n# end\n"},
+       {"a/wan.fw", "@xdp(wan)\ndefault drop\n"}});
+  ASSERT_TRUE(a) << a.error();
+  PolicySource src;
+  src.segments = a->segments;
+  EXPECT_EQ(src.DocLine("a/wan.fw", 2), 3);
+  EXPECT_EQ(src.DocLine("main.fw", 3), 4);
+  EXPECT_EQ(src.DocLine("main.fw", 2), 0);
+  EXPECT_EQ(src.DocLine("", 7), 7);
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw
