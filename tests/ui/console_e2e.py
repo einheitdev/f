@@ -967,8 +967,8 @@ PAGES = [
     ("/policy/forwards", "Forwards", "#forwards-list"),
     ("/policy/tables", "Tables", "#tables-list"),
     ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
-    ("/policy/review", "Review change", ".c-steps"),
-    ("/policy/changes", "Changes", ".c-panel"),
+    ("/changes/pending", "Pending", "#chg-list"),
+    ("/changes/history", "History", "#chg-hlist"),
     ("/policy", "Loaded policy", "#policy-rules"),
     ("/counters", "Counters", "#counters-table"),
     ("/zones", "Zones", "#zones-table"),
@@ -980,7 +980,6 @@ PAGES = [
     ("/network/logging", "Logging", "#logging-targets"),
     ("/network/diagnostics", "Diagnostics", "#diag-neighbours"),
     ("/settings/backup", "Backup", "#backup-page"),
-    ("/network/review", "Network change", ".c-steps"),
     ("/settings", "Settings", "#settings .c-set"),
 ]
 
@@ -1007,8 +1006,8 @@ def login(b, c, url, user, password):
 
 def shell_checks(b, c, url):
   b.goto(url + "/")
-  c.that(b.js("document.querySelectorAll('.c-rail-item').length") == 5,
-         "the rail has five sections")
+  c.that(b.js("document.querySelectorAll('.c-rail-item').length") == 6,
+         "the rail has six sections (Changes is one)")
   c.has(b, ".c-top .c-logo img", "the logo is in the top bar")
   c.has(b, ".c-node .c-dot", "the node shows its state dot")
   c.has(b, "[data-cmd]", "the command field is there")
@@ -1513,7 +1512,7 @@ class Interfered(Exception):
 
 def _who_did(b, url, change):
   """The change log's rows about one change, as text."""
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   return b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
               f".filter(r => r.innerHTML.includes({change!r}))"
               ".map(r => Array.from(r.cells).slice(0, 4).map("
@@ -1584,23 +1583,124 @@ def _set_pref(b, url, key, value):
   if got[0] != 200 or '"ok":true' not in got[1]:
     raise AssertionError(f"the preference {key}={value} was not kept: {got}")
 
+# ---- Changes: the one place a candidate is read and applied ----------------
+
+CHG_ERROR = ("(document.querySelector('#chg-apply-fields [data-error]') || "
+             "document.querySelector('#chg [data-error]'))")
+
+def _changes_state(b):
+  """What /changes/state says: the live change's number, whose, its
+  policy part's id and whether it has a system part."""
+  return b.js("fetch('/changes/state', {credentials: 'same-origin', "
+              "headers: {'Accept': 'application/json'}}).then(r => r.json())")
+
+def strip_state(b, key):
+  """The state of one check of Changes, Pending's strip, or None."""
+  return b.js("(e => e ? e.dataset.state : null)(document.querySelector("
+              f"'[data-check=\"{key}\"]'))")
+
+def _changes_diff(b):
+  """Every group's one-column diff on the page, as text."""
+  return b.js("Array.from(document.querySelectorAll('[data-detail] "
+              ".chg-view[data-v=\"inline\"]')).map(d => d.textContent)"
+              ".join('\\n')")
+
+def _changes_words(b, group):
+  """What a group of Changes, Pending says in words."""
+  return b.js("(e => e ? e.textContent.replace(/\\s+/g, ' ') : '')("
+              "document.querySelector('[data-detail=\"" + group + "\"] "
+              ".chg-view[data-v=\"sem\"]'))")
+
+def _changes_view_all(b, c, url, what="the change"):
+  """Tick every group of the caller's candidates viewed, in the list of
+  Changes, Pending, as a person does."""
+  b.goto(url + "/changes/pending")
+  b.wait("!!document.querySelector('#chg')", "Changes, Pending")
+  ids = b.js("Array.from(document.querySelectorAll("
+             "'.chg-li input[data-chg-viewed]')).filter(x => !x.checked)"
+             ".map(x => x.dataset.chgViewed)")
+  for gid in ids:
+    b.js("document.querySelector('.chg-li input[data-chg-viewed=\"" + gid +
+         "\"]').click()")
+    b.wait("(i => !!i && i.checked && !i.disabled)(document.querySelector("
+           "'.chg-li input[data-chg-viewed=\"" + gid + "\"]'))",
+           f"{what}: {gid} ticked viewed")
+  b.wait("(t => t.length === 2 && t[0] === t[1])((document.querySelector("
+         "'[data-chg-viewed-n]') || {textContent: '0/1'}).textContent"
+         ".trim().split('/'))", f"{what}: every group viewed")
+  _forget(b, "/changes/viewed")
+
+def _changes_open_apply(b, url):
+  """Changes, Pending with its apply open (the sheet, or the footer on a
+  phone)."""
+  b.goto(url + "/changes/pending")
+  b.wait("!!document.querySelector('[data-chg-apply-open]')",
+         "the Apply button")
+  b.js("Array.from(document.querySelectorAll('[data-chg-apply-open]'))"
+       ".find(x => x.offsetParent !== null).click()")
+  b.wait("!!document.querySelector('#chg-apply-fields') && "
+         "document.querySelector('#chg-apply-fields').offsetParent !== null",
+         "the apply's fields")
+
+def _changes_apply(b, c, url, minutes=1, comment="", reason="",
+                   what="the change", expect_live=True):
+  """Apply the caller's candidates from Changes: every group viewed, a
+  window of `minutes`, a comment, and an override with `reason` when a
+  test fails. Returns /changes/state of the change that went live, or,
+  with `expect_live` false, the refusal the page showed."""
+  _changes_view_all(b, c, url, what)
+  _changes_open_apply(b, url)
+  c.that(not b.js("document.querySelector('#chg-apply').disabled"),
+         f"{what}: the candidate can be applied ("
+         + str(b.js("(document.querySelector('#chg-why-not') || "
+                    "{textContent: ''}).textContent")) + ")")
+  b.js("document.querySelector('#chg-apply-fields select[name=minutes]')"
+       f".value = '{minutes}'")
+  b.js("document.querySelector('#chg-apply-fields input[name=comment]')"
+       f".value = {comment!r}")
+  if reason and b.js("!!document.querySelector('[data-chg-override]')"):
+    b.js("document.querySelector('[data-chg-override]').click()")
+    b.js("document.querySelector('#chg-apply-fields input[name=reason]')"
+         f".value = {reason!r}")
+  b.js("document.querySelector('#chg-apply').click()")
+  if not expect_live:
+    b.wait(f"!{CHG_ERROR}.hidden", f"{what}: the refusal", seconds=45)
+    _forget(b, "/changes/apply")
+    return b.js(f"{CHG_ERROR}.textContent")
+  b.wait("location.pathname.startsWith('/changes/live')",
+         f"{what}: the apply to land on Live", seconds=60)
+  b.wait("document.documentElement.dataset.consoleReady === 'true'",
+         f"{what}: Changes, Live")
+  return _changes_state(b)
+
+def _changes_end(b, c, url, how="confirm", what="the change"):
+  """Confirm the live change, or revert it now, from Changes, Live."""
+  b.goto(url + "/changes/live")
+  b.wait(f"!!document.querySelector('#chg-{how}')", f"{what}: {how}")
+  asks = b.js(f"!!document.querySelector('#chg-{how}').dataset.confirm")
+  b.js(f"document.querySelector('#chg-{how}').click()")
+  if asks:
+    _dialog(b, c, f"{what}: {how}")
+    _dialog_press(b)
+  b.wait("location.pathname.startsWith('/changes/history') || "
+         "location.pathname === '/changes/pending'",
+         f"{what}: {how} to land", seconds=60)
+  b.wait("document.readyState === 'complete'", f"{what}: the next page")
+
 def _apply(b, c, url, minutes):
-  """Review the candidate and apply it; returns the change's id."""
-  b.goto(url + "/policy/review")
-  if not b.js("!!document.querySelector('[data-step=\"Check\"]')"):
-    raise AssertionError("the review page has no steps: " + str(b.js(
-        "document.querySelector('.c-main, body').innerText.slice(0, 400)")))
-  c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
-              ".dataset.state") == "done", "the review shows the check passed")
-  c.that(not b.js("document.querySelector('#apply-button').disabled"),
-         "a candidate that compiles and passes can be applied")
-  b.js(f"document.querySelector('#apply-form select').value = '{minutes}'")
-  b.js("document.querySelector('#apply-button').click()")
-  b.wait("location.pathname.startsWith('/policy/changes/')",
-         "the apply to land on the change's page", seconds=45)
+  """Apply the policy candidate from Changes and open the page the
+  console keeps for it (/changes/record/<id>); returns its id."""
+  b.goto(url + "/changes/pending")
+  c.that(b.js("(document.querySelector('[data-check=\"compile\"]') || "
+              "{dataset: {}}).dataset.state") == "good",
+         "the strip shows the candidate compiles")
+  state = _changes_apply(b, c, url, minutes, comment="e2e",
+                         what="the policy change")
+  change = state.get("policy_id", "")
+  b.goto(url + f"/changes/record/{change}")
   b.wait("document.documentElement.dataset.consoleReady === 'true'",
          "the change page")
-  return b.js("location.pathname.split('/').pop()")
+  return change
 
 def policy_checks(b, c, url, shots):
   """The write path, end to end, against a box that really reloads."""
@@ -1655,11 +1755,11 @@ def policy_checks(b, c, url, shots):
   b.key("Escape")
   b.wait("!document.querySelector('#rule-sheet').open", "Esc to close it")
 
-  b.goto(url + "/policy/review")
-  c.that(b.js("Array.from(document.querySelectorAll('#review-diff "
-              ".c-diff-row[data-kind=\"add\"]')).some(r => "
-              f"r.textContent.includes({want!r}))"),
-         "the review's diff shows the added rule")
+  b.goto(url + "/changes/pending")
+  c.that(b.js("Array.from(document.querySelectorAll('[data-detail] "
+              ".chg-view[data-v=\"inline\"] .c-diff-row[data-kind=\"add\"]'))"
+              f".some(r => r.textContent.includes({want!r}))"),
+         "the candidate's diff shows the added rule")
   b.pump(0.5)
   b.shot(shots / "phase2-review.png")
   for problem in b.js(LAYOUT_AUDIT):
@@ -1667,11 +1767,13 @@ def policy_checks(b, c, url, shots):
   change = _apply(b, c, url, 1)
   c.that(not b.js("document.querySelector('.c-pending').hidden"),
          "the pending bar is up")
-  c.that("reverts in" in b.js("document.querySelector('.c-pending')"
-                              ".textContent"),
+  c.that(re.search(r"\d+:\d\d", b.js(
+      "document.querySelector('.c-pending-clock').textContent")) is not None,
          "the bar says when it reverts")
-  c.that(b.js("document.querySelectorAll('.c-pending-actions button')"
-              ".length") == 3, "the bar offers Confirm, Revert now, Extend")
+  c.that(b.js("Array.from(document.querySelectorAll('.c-pending-actions "
+              "button')).filter(x => x.offsetParent).map(x => "
+              "x.textContent.trim())") == ["Confirm", "Revert now", "Extend"],
+         "the bar offers Confirm, Revert now, Extend")
   c.that(b.js("document.querySelector('#change-state').textContent") ==
          "unconfirmed", "the change is unconfirmed")
   first = b.js("document.querySelector('.c-pending').textContent")
@@ -1744,7 +1846,7 @@ def policy_checks(b, c, url, shots):
   c.that("not applied" in b.js("document.querySelector('#candidate-note')"
                                ".textContent"),
          "the candidate that expired is still its author's")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   c.that(b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
               ".some(r => r.textContent.includes('expired') && "
               "r.textContent.includes('fd'))"),
@@ -1783,13 +1885,15 @@ def policy_checks(b, c, url, shots):
   c.that(b.js("!document.querySelector('#zone-observing "
               "[data-body*=\"stats\"]')"),
          "what is on is not offered again")
-  b.goto(url + "/policy/review")
-  diff = b.js("document.querySelector('#review-diff').textContent")
+  b.goto(url + "/changes/pending")
+  diff = _changes_diff(b)
   c.that("zone lan = [lan0] { drop_events = on  stats = on }" in diff,
-         "the review shows the zone's declaration with what was added")
-  c.has(b, "#apply-button:not([disabled])",
-        "and the compiler takes it: it can be applied")
+         "the candidate's diff shows the zone's declaration with what was "
+         "added")
+  c.that(strip_state(b, "compile") == "good",
+         "and the compiler takes it: it can be applied")
   b.shot(shots / "phase2-observe-zone.png")
+  b.goto(url + "/policy/rules")
   _discard(b, c)
   b.wait("!document.querySelector('[data-post=\"/policy/discard\"]')",
          "the candidate to be discarded")
@@ -1833,7 +1937,7 @@ def policy_checks(b, c, url, shots):
          .startswith("Ln "),
          "the editor's foot says where the cursor is and counts problems")
   # Leaving with unsaved text asks, in the console's own dialog.
-  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+  b.js("document.querySelector('.c-rail a[href=\"/changes/pending\"]')"
        ".click()")
   facts = _dialog(b, c, "leave with unsaved text")
   c.that("Leave" in facts["title"], "leaving with unsaved text asks first")
@@ -1856,13 +1960,15 @@ def policy_checks(b, c, url, shots):
   c.that(b.js("document.querySelector('#ed-save').dataset.dirty") == "false"
          and b.js("document.querySelector('#ed-revert').disabled"),
          "saved, the Save button is quiet again")
-  b.goto(url + "/policy/review")
-  c.that(b.js("document.querySelector('#apply-button').disabled"),
+  b.goto(url + "/changes/pending")
+  c.that(b.js("document.querySelector('#chg-apply').disabled"),
          "a candidate that does not compile has no Apply")
   c.that("does not compile" in b.js(
-      "document.querySelector('#why-not').textContent"),
+      "document.querySelector('#chg-why-not').textContent"),
          "and the page says why")
-  c.has(b, "#review-diagnostics li", "with the compiler's message")
+  c.that(strip_state(b, "compile") == "bad" and b.js(
+      "!!document.querySelector('[data-detail] .chg-anno')"),
+         "with the compiler's message, on its line")
   refused = b.js(
       "window.Console.postJson('/policy/apply', {minutes: 1})")
   c.that(refused.get("ok") is False and
@@ -1894,7 +2000,7 @@ def policy_checks(b, c, url, shots):
   b.key("Escape")
   # Leaving with unsaved text is asked about in the console's dialog,
   # when a link of the page is followed.
-  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+  b.js("document.querySelector('.c-rail a[href=\"/changes/pending\"]')"
        ".click()")
   facts = _dialog(b, c, "leave with unsaved text",
                   shots / "modal-unsaved")
@@ -1903,16 +2009,18 @@ def policy_checks(b, c, url, shots):
   b.wait(f"!{OPEN_DIALOG}", "Esc to close the dialog")
   c.that(b.js("location.pathname") == "/policy/editor",
          "Esc stays on the page")
-  b.js("document.querySelector('.c-rail a[href=\"/policy/changes\"]')"
+  b.js("document.querySelector('.c-rail a[href=\"/changes/pending\"]')"
        ".click()")
   _dialog(b, c, "leave with unsaved text, again")
   _dialog_press(b, "extra")
-  b.wait("location.pathname === '/policy/changes'",
+  b.wait("location.pathname === '/changes/pending'",
          "leaving without saving")
   # The candidate still holds the saved mistake: let none of it stay.
-  b.goto(url + "/policy/review")
+  b.goto(url + "/policy/rules")
   _discard(b, c)
-  b.wait("location.pathname === '/policy/rules'", "the discard")
+  b.wait("document.readyState === 'complete' && "
+         "!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the discard")
   b.errors.clear()
   modal_checks(b, c, url, shots)
   drag_checks(b, c, url, shots)
@@ -2003,7 +2111,7 @@ def modal_checks(b, c, url, shots):
   _add_rule(b, c, url, "lan", port + 1, "e2e: reverted by hand")
   before = _status(b, "policy")
   _apply(b, c, url, 5)
-  b.js("document.querySelector('.c-pending [data-post=\"/policy/revert\"]')"
+  b.js("document.querySelector('.c-pending [data-post=\"/changes/revert\"]')"
        ".click()")
   facts = _dialog(b, c, "revert now", shots / "modal-revert-now")
   c.that(facts["ok"] == "Revert now" and "at once" in facts["effect"],
@@ -2081,6 +2189,10 @@ def drag_checks(b, c, url, shots, tag=""):
   b.goto(url + "/policy/rules?zone=wan")
   if b.js("!!document.querySelector('[data-post=\"/policy/discard\"]')"):
     _discard(b, c)
+    b.wait("location.pathname === '/policy/rules' && "
+           "document.readyState === 'complete' && "
+           "!document.querySelector('[data-post=\"/policy/discard\"]')",
+           "the candidate to be discarded")
     b.goto(url + "/policy/rules?zone=wan")
   before = b.js(RULE_TEXTS)
   c.that(len(before) >= 6, f"wan has rules to reorder ({len(before)}){tag}")
@@ -2130,19 +2242,24 @@ def drag_checks(b, c, url, shots, tag=""):
          f"the tests ran on the new order, and the row says so "
          f"({note.strip()!r}){tag}")
   b.shot(shots / f"drag-dropped{tag}.png")
-  b.goto(url + "/policy/review")
-  rows = b.js("Array.from(document.querySelectorAll('#review-diff "
-              ".c-diff-row')).filter(r => ['add', 'del'].includes("
-              "r.dataset.kind)).map(r => [r.dataset.kind, "
-              "r.dataset.moved || '', r.textContent])")
-  c.that(len(rows) >= 2 and all(r[1] == "true" for r in rows),
+  b.goto(url + "/changes/pending")
+  rows = b.js("Array.from(document.querySelectorAll('[data-detail] "
+              ".chg-view[data-v=\"inline\"] .c-diff-row')).filter(r => "
+              "['add', 'del'].includes(r.dataset.kind)).map(r => "
+              "[r.dataset.kind, r.querySelector('.c-diff-text')"
+              ".textContent])")
+  adds = sorted(r[1] for r in rows if r[0] == "add")
+  dels = sorted(r[1] for r in rows if r[0] == "del")
+  c.that(len(rows) >= 2 and adds == dels,
          f"the diff shows a move and nothing else ({rows}){tag}")
-  c.that(b.js("document.querySelector('[data-step=\"Test\"]')"
-              ".dataset.state") == "done",
-         f"the review ran the tests and they pass{tag}")
+  c.that(strip_state(b, "tests") == "good",
+         f"the tests ran and they pass{tag}")
   b.shot(shots / f"drag-review{tag}.png")
+  b.goto(url + "/policy/rules")
   _discard(b, c)
-  b.wait("location.pathname === '/policy/rules'", "the discard")
+  b.wait("document.readyState === 'complete' && "
+         "!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the discard")
 
 def drag_keyboard_and_warning(b, c, url, shots):
   """The keyboard's way to reorder, and a move that breaks a test."""
@@ -2208,11 +2325,14 @@ def drag_keyboard_and_warning(b, c, url, shots):
          f"a move that changes what decides for a test says so at the "
          f"rule ({note.strip()!r})")
   b.shot(shots / "drag-warning.png")
-  b.goto(url + "/policy/review")
-  c.that(b.js("document.querySelector('#apply-button').disabled"),
+  b.goto(url + "/changes/pending")
+  c.that(b.js("document.querySelector('#chg-apply').disabled"),
          "and the pipeline will not apply it")
+  b.goto(url + "/policy/rules")
   _discard(b, c)
-  b.wait("location.pathname === '/policy/rules'", "the discard")
+  b.wait("document.readyState === 'complete' && "
+         "!document.querySelector('[data-post=\"/policy/discard\"]')",
+         "the discard")
 
 def _set_field(b, name, value):
   """Set one field of the open dialog as a person typing would."""
@@ -2439,7 +2559,7 @@ def tables_checks(b, c, url, shots):
          "review" and "not on the box yet" in b.js(
              "document.querySelector('#entries-why-text').textContent") and
          b.js("document.querySelector('#entries-step')"
-              ".getAttribute('href')") == "/policy/review",
+              ".getAttribute('href')") == "/changes/pending",
          "it says why, and offers Review right there")
   c.that(b.js(f"document.querySelector('tr[data-table=\"{name}\"] "
               "[data-table-action]').textContent.trim()") ==
@@ -2562,7 +2682,7 @@ def tables_checks(b, c, url, shots):
            banned not in _entries(b), "the learned entry is forgotten")
 
   # ---- both kinds of change are on the record
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   log = b.js("document.querySelector('.c-table').textContent")
   c.that("table add" in log and f"{name}: 2 entries" in log and
          "table remove" in log and "table forget" in log and
@@ -2785,9 +2905,9 @@ def fill_checks(b, c, url, shots):
          "the rule form offers a destination in a table")
 
 def _net_pending(b):
-  return b.js("!document.querySelector('.c-pending').hidden && "
-              "/network change/.test(document.querySelector("
-              "'.c-pending-text').textContent)")
+  """A change with a part of system.yaml waits, and the bar says so."""
+  return b.js("!document.querySelector('.c-pending').hidden") and bool(
+      _changes_state(b).get("system"))
 
 def _iface_row(b, name):
   """One row of the interfaces table, as {column heading: text}."""
@@ -2818,15 +2938,22 @@ def _set_address(b, c, url, iface, address):
   b.js("document.querySelector('#detail-address-save').click()")
 
 def _apply_network(b, c, url, minutes=1):
-  b.goto(url + "/network/review")
-  why = b.js("(document.querySelector('#net-why-not') || {}).textContent")
-  c.that(not b.js("document.querySelector('#net-apply').disabled"),
-         f"a network candidate the validator accepts can be applied ({why})")
-  b.js("document.querySelector('#net-apply-form select').value = "
-       f"'{minutes}'")
-  b.js("document.querySelector('#net-apply').click()")
-  b.wait("!!document.querySelector('#net-confirm')",
-         "the apply to come back with the change live", seconds=45)
+  """Apply the network candidate from Changes; lands on Live. Returns
+  /changes/state of the change."""
+  return _changes_apply(b, c, url, minutes, comment="e2e",
+                        what="the network change")
+
+def _change_outcome(b, url, n, seconds=0):
+  """How change #n ended, as its History says; waits up to `seconds`
+  for it to have ended."""
+  deadline = time.time() + seconds
+  while True:
+    b.goto(url + f"/changes/history/{n}")
+    o = b.js("(e => e ? e.dataset.o : '')(document.querySelector("
+             "'#chg-cmeta .chg-out'))")
+    if o not in ("", "watching") or time.time() >= deadline:
+      return o
+    b.pump(1)
 
 def network_checks(b, c, url, shots):
   """An interface's address through the pipeline: candidate, check,
@@ -2912,10 +3039,10 @@ def network_checks(b, c, url, shots):
   row = _iface_row(b, "g1")
   c.that(row["Filtered in"] == "lan" and "candidate" in row["Interface"],
          f"the move is in the policy candidate, and the row says so ({row})")
-  b.goto(url + "/policy/review")
-  c.that("zone lan = [lan0, g1]" in b.js(
-      "document.querySelector('#review-diff').textContent"),
-         "it goes through the policy's review as the zone line it is")
+  b.goto(url + "/changes/pending")
+  c.that("zone lan = [lan0, g1]" in _changes_diff(b),
+         "it goes through Changes as the policy's zone line it is")
+  b.goto(url + "/policy/rules")
   _discard(b, c)
   b.pump(1.0)
 
@@ -2954,23 +3081,32 @@ def network_checks(b, c, url, shots):
          _iface_row(b, "lan0")["Filtered in"] == "lan",
          "the zone whose services a port carries is changed apart from "
          "the zone it is filtered in")
-  b.goto(url + "/network/review")
-  edits = b.js("document.querySelector('#net-edits').textContent")
-  c.that("einheit-f set vlan lan0v120 parent lan0 id 120" in edits and
-         "einheit-f set interface zone lan0 wan" in edits,
-         "both are in the review, each with the CLI verb that does it")
-  b.js("document.querySelector('#net-discard').click()")
+  # Both are in the candidate's Interfaces group (the CLI verbs that
+  # write them are no longer listed: the group's diff is the record).
+  b.goto(url + "/changes/pending")
+  diff = _changes_diff(b)
+  c.that("lan0v120:" in diff and "vlan: 120" in diff and
+         "zone: wan" in diff and
+         "sys-interfaces" in b.js("document.querySelector('#chg')"
+                                  ".innerHTML"),
+         "both are in the candidate's Interfaces group")
+  b.js("document.querySelector('#chg-discard-all').click()")
   facts = _dialog(b, c, "discard the network candidate")
   c.that("not touched" in facts["effect"],
          "discarding says what it leaves alone")
   _dialog_press(b)
-  b.wait("location.pathname === '/network/interfaces' && "
-         "document.documentElement.dataset.networkReady === 'true'",
-         "the discard")
+  b.wait("location.pathname === '/changes/pending' && "
+         "document.readyState === 'complete' && "
+         "!document.querySelector('.chg-li')", "the discard")
+  b.goto(url + "/network/interfaces")
+  b.wait("document.documentElement.dataset.networkReady === 'true' && "
+         "!!document.querySelector('tr[data-row=\"lan0\"]')", "network.js")
   c.that(_iface_row(b, "lan0v120") is None and
          _iface_row(b, "lan0")["Services"] == "lan" and
          b.js("!document.querySelector('#review-network')"),
-         "discarded, the candidate's VLAN and zone are gone")
+         "discarded, the candidate's VLAN and zone are gone ("
+         f"{_iface_row(b, 'lan0v120')}, {_iface_row(b, 'lan0')}, "
+         f"{b.js('!!document.querySelector(\"#review-network\")')})")
 
   # ---- 1. an address, applied, not confirmed: it comes back by itself
   _set_address(b, c, url, "lan0", other)
@@ -2979,26 +3115,24 @@ def network_checks(b, c, url, shots):
   c.that("candidate" in _iface_row(b, "lan0")["Interface"] and
          base in _iface_row(b, "lan0")["Addresses"],
          "the candidate is marked on the row, and the link is untouched")
-  b.goto(url + "/network/review")
-  diff = b.js("document.querySelector('#net-diff').textContent")
+  b.goto(url + "/changes/pending")
+  diff = _changes_diff(b)
   c.that(f"address: {other}" in diff and f"address: {base}" in diff,
-         "the review shows the diff of system.yaml")
-  c.that(f"einheit-f set address lan0 {other}" in b.js(
-      "document.querySelector('#net-edits').textContent") and
-         "einheit-f apply system confirmed" in b.js(
-             "document.querySelector('#net-apply-form').textContent"),
-         "and the CLI that does the same")
+         "Changes shows the diff of system.yaml")
+  c.that(f"lan0: address {base}" in _changes_words(b, "sys-interfaces"),
+         "and says it in words")
   b.shot(shots / "network-review.png")
   for problem in b.js(LAYOUT_AUDIT):
     c.that(False, f"network review: {problem}")
-  _apply_network(b, c, url, 1)
+  state = _apply_network(b, c, url, 1)
   c.that(_net_pending(b), "the bar says a network change is unconfirmed")
-  left = b.js("document.querySelector('#net-left').textContent")
+  left = b.js("document.querySelector('#chg-live-strip [data-countdown]')"
+              ".textContent")
   c.that(left in ("1:00", "0:59", "0:58", "0:57", "0:56"),
          f"the countdown is f-confd's ({left})")
-  c.that(b.js("!document.querySelector('[data-post=\"/network/extend\"]')")
+  c.that(b.js("!document.querySelector('[data-post=\"/changes/extend\"]')")
          and "no verb that lengthens" in b.js(
-             "document.querySelector('#net-live').textContent"),
+             "document.querySelector('#chg-no-extend').textContent"),
          "there is no Extend, and the page says f-confd has none")
   b.shot(shots / "network-unconfirmed.png")
   for problem in b.js(LAYOUT_AUDIT):
@@ -3006,16 +3140,14 @@ def network_checks(b, c, url, shots):
   b.goto(url + "/network/interfaces")
   c.that(other in _iface_row(b, "lan0")["Addresses"],
          "the address is on the link: f-confd applied it")
-  # A policy change is not applied while the network one waits.
-  r = b.js("window.Console.postJson('/policy/apply', {minutes: 1})")
+  # Nothing else is applied while it waits.
+  r = b.js("window.Console.postJson('/changes/apply', {minutes: 1})")
   c.that(r.get("ok") is False, "nothing else is applied while it waits")
   b.errors.clear()
-  b.goto(url + "/network/review")
-  b.wait("!document.querySelector('#net-confirm') && "
-         "!!document.querySelector('#net-last')",
+  b.wait("document.querySelector('.c-pending').hidden",
          "the window to run out", seconds=100)
-  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
-         "expired", "not confirmed, the change is recorded as expired")
+  c.that(_change_outcome(b, url, state["live"], 15) == "expired",
+         "not confirmed, the change is recorded as expired")
   b.goto(url + "/network/interfaces")
   row = _iface_row(b, "lan0")
   c.that(base in row["Addresses"] and row["Configured"] == base,
@@ -3025,12 +3157,10 @@ def network_checks(b, c, url, shots):
   # ---- 2. applied and confirmed: it stays
   _set_address(b, c, url, "lan0", other)
   b.wait("!!document.querySelector('#review-network')", "the candidate")
-  _apply_network(b, c, url, 1)
-  b.js("document.querySelector('#net-confirm').click()")
-  b.wait("!document.querySelector('#net-confirm') && "
-         "!!document.querySelector('#net-last')", "the confirm", seconds=30)
-  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
-         "confirmed", "a confirmed change is recorded as confirmed")
+  state = _apply_network(b, c, url, 1)
+  _changes_end(b, c, url, "confirm", "the network change")
+  c.that(_change_outcome(b, url, state["live"]) == "confirmed",
+         "a confirmed change is recorded as confirmed")
   b.goto(url + "/network/interfaces")
   c.that(other in _iface_row(b, "lan0")["Addresses"] and
          not _net_pending(b), "and its address stays on the link")
@@ -3038,21 +3168,21 @@ def network_checks(b, c, url, shots):
   # ---- 3. applied and reverted now, from the bar
   _set_address(b, c, url, "lan0", third)
   b.wait("!!document.querySelector('#review-network')", "the candidate")
-  _apply_network(b, c, url, 2)
+  state = _apply_network(b, c, url, 2)
   b.goto(url + "/network/interfaces")
   c.that(third in _iface_row(b, "lan0")["Addresses"],
          "the third address is on the link")
   b.js("Array.from(document.querySelectorAll('.c-pending-actions button'))"
-       ".find(e => e.textContent === 'Revert now').click()")
+       ".find(e => e.textContent.trim() === 'Revert now').click()")
   facts = _dialog(b, c, "revert the network change", shots /
                   "modal-network-revert")
-  c.that("f-confd applies the system configuration that was running" in
-         facts["effect"], "reverting says what f-confd will do")
+  c.that("comes back at once" in facts["effect"],
+         f"reverting says what it does ({facts['effect']!r})")
   _dialog_press(b)
-  b.wait("location.pathname === '/network/review' && "
-         "!!document.querySelector('#net-last')", "the revert", seconds=45)
-  c.that(b.js("document.querySelector('#net-last').dataset.state") ==
-         "reverted", "a reverted change is recorded as reverted")
+  b.wait("location.pathname === '/changes/pending'", "the revert",
+         seconds=45)
+  c.that(_change_outcome(b, url, state["live"]) == "reverted",
+         "a reverted change is recorded as reverted")
   b.goto(url + "/network/interfaces")
   c.that(other in _iface_row(b, "lan0")["Addresses"],
          "and the address before it is back on the link")
@@ -3061,9 +3191,7 @@ def network_checks(b, c, url, shots):
   _set_address(b, c, url, "lan0", base)
   b.wait("!!document.querySelector('#review-network')", "the candidate")
   _apply_network(b, c, url, 1)
-  b.js("document.querySelector('#net-confirm').click()")
-  b.wait("!document.querySelector('#net-confirm')", "the confirm",
-         seconds=30)
+  _changes_end(b, c, url, "confirm", "the network change")
   b.goto(url + "/network/interfaces")
   row = _iface_row(b, "lan0")
   c.that(base in row["Addresses"] and row["Configured"] == base and
@@ -3071,12 +3199,14 @@ def network_checks(b, c, url, shots):
          f"the box is back at its base address, nothing pending ({row})")
 
   # ---- all of it is on the record
-  b.goto(url + "/policy/changes")
+  # A change applied from Changes is in History with its outcome; the
+  # change log keeps how each ended.
+  b.goto(url + "/changes/log")
   log = b.js("document.querySelector('.c-table').textContent")
-  c.that("network applied" in log and "network expired" in log and
-         "network confirmed" in log and "network reverted" in log,
-         "applied, expired, confirmed and reverted are in the change log")
-  _type(b, "#changes-filter", "network reverted")
+  c.that("network expired" in log and "change confirmed" in log and
+         "change reverted" in log,
+         "expired, confirmed and reverted are in the change log")
+  _type(b, "#changes-filter", "change reverted")
   b.wait("/match/.test(document.querySelector('#changes-count')"
          ".textContent)", "the change log's filter")
   shown = b.js("Array.from(document.querySelectorAll('#changes-table "
@@ -3084,7 +3214,7 @@ def network_checks(b, c, url, shots):
                "r.textContent)")
   total = b.js("document.querySelectorAll('#changes-table tbody tr').length")
   c.that(1 <= len(shown) < total and all(
-      "network" in r and "reverted" in r for r in shown),
+      "change" in r and "reverted" in r for r in shown),
          f"the change log filters by every word typed ({len(shown)} of "
          f"{total})")
 
@@ -3124,9 +3254,7 @@ def _dhcp_row(b, selector):
 def _confirm_network(b, c, url):
   """Apply the network candidate with a window and keep it."""
   _apply_network(b, c, url, 1)
-  b.js("document.querySelector('#net-confirm').click()")
-  b.wait("!document.querySelector('#net-confirm')", "the confirm",
-         seconds=30)
+  _changes_end(b, c, url, "confirm", "the network change")
 
 # How long after dnsmasq wrote its lease file an open Leases page was
 # told, each time it was measured (seconds).
@@ -3300,12 +3428,12 @@ def _dhcp_prefix_checks(b, c, url, shots):
          f"a prefix is taken: the row says it as written and the "
          f"addresses it hands out, not the box's own ({row})")
   b.shot(shots / "dhcp-prefix-1440.png")
-  b.goto(url + "/network/review")
-  diff = b.js("document.querySelector('#net-diff').textContent")
-  edits = b.js("document.querySelector('#net-edits').textContent")
-  c.that("range: 10.9.0.0/24" in diff and
-         "einheit-f set dhcp lan 10.9.0.0/24" in edits,
-         f"system.yaml is given the prefix, by the CLI's verb ({edits})")
+  b.goto(url + "/changes/pending")
+  diff = _changes_diff(b)
+  words = _changes_words(b, "sys-dhcp")
+  c.that("range: 10.9.0.0/24" in diff and "10.9.0.0/24" in words,
+         f"system.yaml is given the prefix, and DHCP says it in words "
+         f"({words})")
   b.js("window.Console.postJson('/network/discard', {})")
   b.pump(0.5)
 
@@ -3385,17 +3513,16 @@ def dhcp_checks(b, c, url, shots, box):
          f"the server is in the candidate, and its row says what a client "
          f"would be handed ({row})")
   c.has(b, "#review-network", "and the page offers the review")
-  b.goto(url + "/network/review")
-  diff = b.js("document.querySelector('#net-diff').textContent")
-  edits = b.js("document.querySelector('#net-edits').textContent")
+  b.goto(url + "/changes/pending")
+  diff = _changes_diff(b)
+  words = _changes_words(b, "sys-dhcp")
   c.that("range: 10.9.0.100-10.9.0.120, 10.9.0.140-10.9.0.150" in diff and
          '66: "10.9.0.5"' in diff,
-         "the review shows the lines of system.yaml it writes")
-  c.that("einheit-f set dhcp lan 10.9.0.100-10.9.0.120,10.9.0.140-"
-         "10.9.0.150 30m" in edits and
-         "einheit-f set dhcp domain lan lab.example" in edits and
-         "einheit-f set dhcp option lan 66 10.9.0.5" in edits,
-         f"and each edit with the CLI verb that makes it ({edits})")
+         "Changes shows the lines of system.yaml it writes")
+  c.that("10.9.0.100-10.9.0.120, 10.9.0.140-10.9.0.150" in words and
+         "lease 30m" in words and "domain lab.example" in words and
+         "1 option" in words,
+         f"and DHCP says them in words ({words})")
   _confirm_network(b, c, url)
 
   # ---- a real client, and its lease on Traffic, Leases, pushed: the
@@ -3561,12 +3688,12 @@ def dhcp_checks(b, c, url, shots, box):
   c.that("reserved only" in row and "gateway 10.77.0.1" in row and
          "candidate" in row,
          f"a changed server is marked on its row ({row})")
-  b.goto(url + "/network/review")
-  said = b.js("document.querySelector('#net-live').textContent")
-  c.that("SC033" in said and b.js(
-      "document.querySelector('#net-apply').disabled"),
-         "a gateway off the segment is refused by the validator in the "
-         "review, and cannot be applied")
+  b.goto(url + "/changes/pending")
+  said = b.js("document.querySelector('#chg').textContent")
+  c.that("SC033" in said and strip_state(b, "system") == "bad" and b.js(
+      "document.querySelector('#chg-apply').disabled"),
+         "a gateway off the segment is refused by the validator in "
+         "Changes, and cannot be applied")
   b.js("window.Console.postJson('/network/discard', {})")
   b.pump(0.5)
   _dhcp_prefix_checks(b, c, url, shots)
@@ -3835,18 +3962,23 @@ def _dhcp_served(box):
   return sorted({line.rsplit(",", 1)[-1] for line in conf.splitlines()
                  if line.startswith("dhcp-range=")})
 
-# The refusal of an apply on the network review: the form's own error
-# box, beside the button that was pressed, as on the policy review.
-NET_ERROR = "document.querySelector('#net-apply-form [data-error]')"
-NET_PAGE_ERROR = "document.querySelector('.c-content > [data-error]')"
+# The refusal of an apply in Changes: the apply's own error box, beside
+# the button that was pressed.
+NET_ERROR = "document.querySelector('#chg-apply-fields [data-error]')"
+NET_PAGE_ERROR = "document.querySelector('#chg > [data-error]')"
 
-def _net_refusal(b, c, rule):
-  """Press Apply on the network review and wait to be refused by
-  `rule`; what the page said."""
-  b.js("document.querySelector('#net-apply').click()")
+def _net_refusal(b, c, rule, fill=None):
+  """Press Apply in Changes' apply (opened, `fill` run on it) and wait
+  to be refused by `rule`; what the page said."""
+  if not b.js("!!document.querySelector('#chg-apply-sheet[open], "
+              "#chg-foot[data-open=\"true\"]')"):
+    _changes_open_apply(b, b.js("location.origin"))
+  if fill:
+    b.js(fill)
+  b.js("document.querySelector('#chg-apply').click()")
   b.wait(f"!{NET_ERROR}.hidden && {NET_ERROR}.textContent.includes("
          f"{rule!r})", f"the apply to be refused by {rule}")
-  _forget(b, "/network/apply")
+  _forget(b, "/changes/apply")
   box = b.js(f"(function () {{ var r = {NET_ERROR}.getBoundingClientRect();"
              " return [r.top, r.bottom, innerHeight]; })()")
   c.that(box[0] >= 0 and box[1] <= box[2] and box[1] > box[0],
@@ -3857,7 +3989,7 @@ def _net_refusal(b, c, rule):
          "box at the top of the page stays empty")
   near = b.js(
       f"(function () {{ var e = {NET_ERROR}.getBoundingClientRect();"
-      " var a = document.querySelector('#net-apply')"
+      " var a = document.querySelector('#chg-apply')"
       ".getBoundingClientRect(); return a.top - e.bottom; })()")
   c.that(0 <= near <= 40,
          f"the refusal by {rule} stands directly above the Apply button "
@@ -3887,10 +4019,7 @@ def dhcp_rules_checks(b, c, url, shots, box):
                   f"lan is live with 30 minute leases ({_dhcp_served(box)})")
     return
   try:
-    _post(b, "/network/discard", {})
-    # What this account was last shown is the review of no change at
-    # all, whatever an earlier run had on that page.
-    b.goto(url + "/network/review")
+    _post(b, "/changes/discard", {"group": ""})
     # ---- review and comment: refused until both are said
     rule("review", "on")
     rule("comment", "on")
@@ -3898,45 +4027,47 @@ def dhcp_rules_checks(b, c, url, shots, box):
     c.that("45m" in row and "candidate" in row,
            f"with rules set, a DHCP edit still goes into the candidate "
            f"({row})")
-    # Straight from the DHCP page, claiming a tick: nobody was shown
-    # the diff of this candidate.
-    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+    # Straight from the DHCP page, claiming a tick: nobody ticked the
+    # groups of this candidate viewed.
+    got = _post(b, "/changes/apply", {"minutes": "1", "ack": "yes",
                                       "comment": "claimed"})
-    c.that('"ok":false' in got[1] and "change rule `review: on`" in got[1],
+    c.that('"ok":false' in got[1] and "review" in got[1],
            "review: on refuses a DHCP change applied from the DHCP page "
            f"by a request that claims the tick ({got[1][:90]!r})")
-    b.goto(url + "/network/review")
-    c.has(b, "#net-apply-ack input[name=ack]",
-          "the network review asks that the diff was read")
-    c.has(b, "#net-apply-comment input[required]",
+    _forget(b, "/changes/apply")
+    b.goto(url + "/changes/pending")
+    c.has(b, "[data-chg-viewed=\"sys-dhcp\"]",
+          "Changes asks that each group is ticked viewed")
+    _changes_open_apply(b, url)
+    c.has(b, "#chg-rule-review", "the apply says what review asks")
+    c.has(b, "#chg-apply-fields input[name=comment][required]",
           "and for what the change is for")
-    c.that("einheit-f set dhcp lan" in b.js(
-        "document.querySelector('#net-edits').textContent"),
+    c.that("lease 45m" in _changes_words(b, "sys-dhcp"),
            "and it is the DHCP edit that is under review")
-    said = _net_refusal(b, c, "review: on")
-    c.that("change rule `review: on`" in said and
-           "set change-rule review" in said and
+    said = _net_refusal(b, c, "review")
+    c.that("review" in said and "set change-rule review" in said and
            "/etc/f/change-rules.yaml" in said,
            f"untouched, the apply of a DHCP change is refused by the "
            f"review rule, which is named with where it is set ({said!r})")
-    b.js("document.querySelector('#net-apply-ack input').checked = true")
+    _changes_view_all(b, c, url, "dhcp")
     said = _net_refusal(b, c, "comment: on")
     c.that("change rule `comment: on`" in said,
            f"ticked and with no comment, by the comment rule "
            f"({said[:70]!r})")
     b.shot(shots / "dhcp-refused-by-rule.png")
     c.that(_dhcp_served(box) == ["1800"] and
-           b.js("!document.querySelector('#net-confirm')"),
+           not _changes_state(b).get("live"),
            "and dnsmasq still hands out what it did: nothing was applied")
-    # An edit after the diff was read: the tick no longer counts.
+    # An edit after the groups were ticked: the tick no longer counts.
     mac = "52:54:00:f1:00:aa"
     _post(b, "/network/edit", {"op": "reservation", "mac": mac,
                                "address": "10.9.0.60"})
-    got = _post(b, "/network/apply", {"minutes": "1", "ack": "yes",
+    got = _post(b, "/changes/apply", {"minutes": "1", "ack": "yes",
                                       "comment": "e2e: read before"})
-    c.that('"ok":false' in got[1] and "review: on" in got[1],
+    c.that('"ok":false' in got[1] and "review" in got[1],
            "a reservation added after the diff was read makes it unread "
            f"again ({got[1][:90]!r})")
+    _forget(b, "/changes/apply")
     _post(b, "/network/edit", {"op": "reservation_off", "mac": mac})
     # The CLI is held by the same two rules, in the same words.
     rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
@@ -3945,23 +4076,15 @@ def dhcp_rules_checks(b, c, url, shots, box):
            f"`set dhcp` at the CLI is refused by the same rule "
            f"({flat[:110]!r})")
     # ---- both said: applied, and the record keeps what it was for
-    b.goto(url + "/network/review")
-    b.js("document.querySelector('#net-apply-ack input').checked = true;"
-         "document.querySelector('#net-apply-comment input').value = "
-         "'e2e: leases of 45 minutes';"
-         "document.querySelector('#net-apply-form select').value = '1'")
-    b.js("document.querySelector('#net-apply').click()")
-    b.wait("!!document.querySelector('#net-confirm')",
-           "the DHCP change to be applied once both are said", seconds=45)
+    state = _changes_apply(b, c, url, 1, comment="e2e: leases of 45 minutes",
+                           what="the DHCP change")
     c.that(_dhcp_served(box) == ["2700"],
            f"read and commented, the DHCP change is applied: dnsmasq "
            f"hands out 45 minute leases ({_dhcp_served(box)})")
-    b.js("document.querySelector('#net-confirm').click()")
-    b.wait("!document.querySelector('#net-confirm')", "the confirm",
-           seconds=30)
-    b.goto(url + "/policy/changes")
+    _changes_end(b, c, url, "confirm", "the DHCP change")
+    b.goto(url + f"/changes/history/{state['live']}")
     c.text(b, "e2e: leases of 45 minutes",
-           "and the record of changes says what it was for")
+           "and the history says what it was for")
     rule("review", "off")
     rc, flat = cli("set", "dhcp", "lan", "10.9.0.100-10.9.0.120", "50m")
     c.that("change rule `comment: on`" in flat,
@@ -3975,17 +4098,19 @@ def dhcp_rules_checks(b, c, url, shots, box):
     row = _dhcp_lease_time(b, url, "50m")
     c.that("50m" in row and "candidate" in row,
            f"a second DHCP edit is in the candidate ({row})")
-    b.goto(url + "/network/review")
-    offered = b.js("Array.from(document.querySelectorAll('#net-apply-form "
-                   "select option')).map(o => Number(o.value))")
+    _changes_open_apply(b, url)
+    offered = b.js("Array.from(document.querySelectorAll("
+                   "'#chg-apply-fields select option')).map(o => "
+                   "Number(o.value))")
     c.that(offered and max(offered) == 20 and
-           b.js("!document.querySelector('#net-apply-ack')"),
-           f"the review offers windows up to the rule's 20 minutes, and "
-           f"no tick when review is off ({offered})")
-    got = _post(b, "/network/apply", {"minutes": "45"})
+           b.js("!document.querySelector('#chg-rule-review')"),
+           f"the apply offers windows up to the rule's 20 minutes, and "
+           f"asks no tick when review is off ({offered})")
+    got = _post(b, "/changes/apply", {"minutes": "45"})
     c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
            f"a DHCP change with a longer window is refused "
            f"({got[1][:90]!r})")
+    _forget(b, "/changes/apply")
     rc, flat = cli("apply", "system")
     c.that("change rule `confirm-required: on`" in flat,
            f"at the CLI an apply with no window is refused ({flat[:90]!r})")
@@ -3996,7 +4121,7 @@ def dhcp_rules_checks(b, c, url, shots, box):
     c.that(_dhcp_served(box) == ["3000"],
            "with confirm-required: on the console's apply, which always "
            f"has a window, goes through ({_dhcp_served(box)})")
-    got = _post(b, "/network/revert", {})
+    got = _post(b, "/changes/revert", {})
     c.that('"ok":true' in got[1] and _dhcp_served(box) == ["2700"],
            f"and reverted, the leases are 45 minutes again "
            f"({got[1][:60]!r}, {_dhcp_served(box)})")
@@ -4007,7 +4132,7 @@ def dhcp_rules_checks(b, c, url, shots, box):
     c.no_errors(b, "dhcp under change rules")
   finally:
     _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
-    _post(b, "/network/discard", {})
+    _post(b, "/changes/discard", {"group": ""})
 
 def _visible_rows(b, table="#if-table"):
   return b.js("Array.from(document.querySelectorAll('" + table +
@@ -4368,15 +4493,15 @@ def scale_checks(b, c, url, shots, change=False):
            "/not filtered/.test(r.textContent) && "
            "document.documentElement.dataset.networkReady === 'true'; })()",
            "the port out of every zone", seconds=20)
-    b.goto(url + "/policy/review")
-    diff = b.js("document.querySelector('#review-diff').textContent")
+    b.goto(url + "/changes/pending")
+    diff = _changes_diff(b)
     c.that("zone e2ezone = [eth17]" in diff and "@xdp(e2ezone)" in diff
            and "default drop" in diff and
            "zone cameras = [eth15, eth18]" in diff,
-           "the review shows the zone lines and the new block as FWL")
-    c.that(b.js("document.querySelector('[data-step=\"Check\"]')"
-                ".dataset.state") == "done",
+           "Changes shows the zone lines and the new block as FWL")
+    c.that(strip_state(b, "compile") == "good",
            "and the compiler accepts the policy with the new zone")
+    b.goto(url + "/policy/rules")
     _discard(b, c)
     b.pump(1.0)
 
@@ -4524,7 +4649,12 @@ def viewer_checks(c, args, url, password):
                         {"op": "address", "iface": "lan0", "mode": "dhcp"}),
                        ("/network/apply", {"minutes": 1}),
                        ("/network/confirm", {}), ("/network/revert", {}),
-                       ("/network/discard", {})):
+                       ("/network/discard", {}),
+                       ("/changes/apply", {"minutes": 1}),
+                       ("/changes/confirm", {}), ("/changes/revert", {}),
+                       ("/changes/discard", {"group": ""}),
+                       ("/changes/viewed", {"group": "fw-rules",
+                                            "digest": "x"})):
       r = v.js(f"window.Console.postJson({path!r}, {json.dumps(body)})")
       c.that(r.get("ok") is False and "may" in r.get("error", ""),
              f"the server refuses a viewer's POST to {path}")
@@ -4859,14 +4989,14 @@ def time_and_start_checks(b, c, args, url, password):
     got = _post(b, "/settings/rules",
                 {"key": "confirm-default", "value": value})
     c.that(got[0] == 200, f"an admin sets a rule by a request ({got})")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   first = "document.querySelector('.c-table time[data-ts]')"
   b.wait(f"!!{first}", "a change with its time")
   absolute = b.js(f"{first}.textContent")
   c.that(len(absolute) == 8 and absolute[2] == ":" and absolute[5] == ":",
          f"a time is a 24 hour clock by default ({absolute!r})")
   _set_pref(b, url, "time_style", "relative")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   relative = b.js(f"{first}.textContent")
   c.that(relative == "just now" or relative.endswith(" ago"),
          f"relative times say how long ago ({relative!r})")
@@ -4874,7 +5004,7 @@ def time_and_start_checks(b, c, args, url, password):
          "with the exact moment in the tip")
   _set_pref(b, url, "time_style", "absolute")
   _set_pref(b, url, "time_zone", "utc")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   utc = b.js(f"{first}.textContent")
   c.that(utc.endswith(" UTC"), f"UTC times say they are UTC ({utc!r})")
   want = b.js(f"new Date(Number({first}.dataset.ts) * 1000)"
@@ -5080,46 +5210,38 @@ def rules_checks(b, c, args, url, shots):
 
   # ---- the console is refused: no comment, and nobody read the diff
   want = _candidate(b, c, url, 9461)
-  b.goto(url + "/policy/review")
-  c.has(b, "#apply-ack input[name=ack]",
-        "the review page asks that the diff was read")
-  c.has(b, "#apply-comment input[required]",
+  b.goto(url + "/changes/pending")
+  c.has(b, "[data-chg-viewed]",
+        "Changes asks that each group is ticked viewed")
+  _changes_open_apply(b, url)
+  c.has(b, "#chg-rule-review", "the apply says what review asks")
+  c.has(b, "#chg-apply-fields input[name=comment][required]",
         "and for what the change is for")
-  b.js("document.querySelector('#apply-button').click()")
-  b.wait("!document.querySelector('#apply-form [data-error]').hidden",
-         "the apply to be refused")
-  said = b.js("document.querySelector('#apply-form [data-error]')"
-              ".textContent")
-  c.that("change rule `review: on`" in said and
-         "set change-rule review" in said and
+  said = _net_refusal(b, c, "review")
+  c.that("review" in said and "set change-rule review" in said and
          "/etc/f/change-rules.yaml" in said,
          f"the console's refusal names the rule and where it is set "
          f"({said!r})")
-  c.that(b.js("location.pathname") == "/policy/review" and
+  c.that(b.js("location.pathname") == "/changes/pending" and
          b.js("document.querySelector('.c-pending').hidden"),
          "and nothing was applied")
-  _forget(b, "/policy/apply")
   b.shot(shots / "review-refused-by-rule.png")
   # Ticked, and still no comment: the other rule.
-  b.js("document.querySelector('#apply-ack input').checked = true")
-  b.js("document.querySelector('#apply-button').click()")
-  b.wait("document.querySelector('#apply-form [data-error]').textContent"
-         ".includes('comment: on')", "the comment rule to refuse")
-  said = b.js("document.querySelector('#apply-form [data-error]')"
-              ".textContent")
+  _changes_view_all(b, c, url, "the rules' candidate")
+  said = _net_refusal(b, c, "comment: on")
   c.that("change rule `comment: on`" in said,
          f"without a comment the comment rule refuses ({said[:70]!r})")
-  _forget(b, "/policy/apply")
   # A request that only claims the tick, for a candidate edited since
-  # the review page was served: the server knows it was not read.
+  # its groups were ticked: the server knows it was not read.
   _post(b, "/policy/rules/edit", {"op": "add", "zone": "lan",
                                   "action": "allow", "proto": "tcp",
                                   "ports": "9462"})
-  got = _post(b, "/policy/apply", {"minutes": "5", "ack": "yes",
-                                   "comment": "claimed"})
-  c.that('"ok":false' in got[1] and "review: on" in got[1],
+  got = _post(b, "/changes/apply", {"minutes": "5", "ack": "yes",
+                                    "comment": "claimed"})
+  c.that('"ok":false' in got[1] and "review" in got[1],
          "a request that claims the tick for a diff nobody was shown is "
          f"refused by the server ({got[1][:90]!r})")
+  _forget(b, "/changes/apply")
   rc, status = _box(box, "fctl", "status")
   c.that('"policy_unconfirmed":false' in status,
          "fd has no change waiting after three refusals")
@@ -5139,11 +5261,11 @@ def rules_checks(b, c, args, url, shots):
                                    "address": "10.9.0.5/24"})
   c.that('"ok":true' in got[1],
          f"a network candidate to be refused is made ({got[1][:90]!r})")
-  b.goto(url + "/network/review")
-  said = _net_refusal(b, c, "review: on")
+  b.goto(url + "/changes/pending")
+  said = _net_refusal(b, c, "review")
   c.that("set change-rule review" in said and
          "/etc/f/change-rules.yaml" in said,
-         f"the network review's refusal names the rule and where it is "
+         f"the refusal of a network change names the rule and where it is "
          f"set ({said!r})")
   b.shot(shots / "network-review-refused-by-rule.png")
   _post(b, "/network/discard", {})
@@ -5165,15 +5287,8 @@ def rules_checks(b, c, args, url, shots):
          "the policy file holds none of the refused changes")
 
   # ---- with both said, it is applied, and fd keeps the comment
-  b.goto(url + "/policy/review")
-  b.js("document.querySelector('#apply-ack input').checked = true;"
-       "document.querySelector('#apply-comment input').value = "
-       "'e2e: the proxy moves to 9461'")
-  b.js("document.querySelector('#apply-button').click()")
-  b.wait("location.pathname.startsWith('/policy/changes/')",
-         "the apply to land on the change's page", seconds=45)
-  b.wait("document.documentElement.dataset.consoleReady === 'true'",
-         "the change page")
+  _changes_apply(b, c, url, 5, comment="e2e: the proxy moves to 9461",
+                 what="the rules' candidate")
   c.text(b, "e2e: the proxy moves to 9461",
          "the change's page shows what it is for")
   rc, status = _box(box, "fctl", "status")
@@ -5181,7 +5296,7 @@ def rules_checks(b, c, args, url, shots):
          "and fd holds the comment with the window")
   rc, rules = _box(box, "cat", "/etc/f/rules.fw")
   c.that(want in rules, "the rule is in the policy file")
-  got = _post(b, "/policy/revert", {})
+  got = _post(b, "/changes/revert", {})
   c.that('"ok":true' in got[1], f"the change is reverted ({got[1][:80]!r})")
   b.pump(1.0)
 
@@ -5207,13 +5322,14 @@ def rules_checks(b, c, args, url, shots):
   _choose(b, "rule", "confirm-required", "on")
   _saved(b, "confirm-required", "the window to be required")
   _candidate(b, c, url, 9464)
-  b.goto(url + "/policy/review")
-  offered = b.js("Array.from(document.querySelectorAll('#apply-form select "
-                 "option')).map(o => [Number(o.value), o.selected])")
+  _changes_open_apply(b, url)
+  offered = b.js("Array.from(document.querySelectorAll('#chg-apply-fields "
+                 "select option')).map(o => [Number(o.value), o.selected])")
   c.that(offered and max(m for m, _ in offered) == 20 and
          [m for m, sel in offered if sel] == [10],
-         f"the review offers windows up to 20 with 10 chosen ({offered})")
-  got = _post(b, "/policy/apply", {"minutes": "45"})
+         f"the apply offers windows up to 20 with 10 chosen ({offered})")
+  got = _post(b, "/changes/apply", {"minutes": "45"})
+  _forget(b, "/changes/apply")
   c.that('"ok":false' in got[1] and "confirm-max: 20" in got[1],
          f"a longer window is refused by the server ({got[1][:90]!r})")
   rc, out = _box(box, "einheit-f", "reload", "firewall", "confirmed", "45")
@@ -5775,7 +5891,7 @@ def backups_checks(b, c, url, box, shots):
   c.that(got[0] == 200 and got[1].endswith(f'-{ident}.f-backup"') and
          got[2].startswith("# f appliance configuration backup."),
          f"Download gives the document ({got[0]}, {got[1]})")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   c.that("backup downloaded" in b.js("document.body.textContent"),
          "the download is on the change record")
   # The schedule: a refusal where it is typed, then saved.
@@ -5922,29 +6038,38 @@ def history_checks(b, c, url, box, shots):
   a restore into the candidates; the page measured as Settings is."""
   _prepare_history_box(box)
   b.goto(url + "/settings/history")
-  c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/settings/"
-              "history\"]')"), "History is under Settings")
+  c.that(b.js("location.pathname") == "/changes/history",
+         "Settings, History is the Changes area's History now")
+  c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/changes/"
+              "history\"]')"), "History is under Changes")
+  c.that(b.js("Array.from(document.querySelectorAll('.chg-hli'))"
+              ".filter(a => /^[0-9a-f]{40}$/.test(a.dataset.pick))"
+              ".length") >= 3, "the commits are in the area's History")
+  b.goto(url + "/changes/remote")
   rows = b.js("document.querySelectorAll('#hist-table tbody tr').length")
   c.that(rows == 3, f"three commits are listed ({rows})")
   for theme in ("dark", "light"):
     for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
       _set_pref(b, url, "theme", theme)
       b.size(w, h)
-      b.goto(url + "/settings/history")
+      b.goto(url + "/changes/remote")
       bad = b.js(GRID_AUDIT) + b.js(LAYOUT_AUDIT)
       c.that(not bad, f"history {size} {theme}: the page holds ({bad[:3]})")
       b.shot(shots / f"settings-history-{size}-{theme}.png")
   b.size(*DESKTOP)
   _set_pref(b, url, "theme", "dark")
-  b.goto(url + "/settings/history")
+  b.goto(url + "/changes/remote")
   b.js("document.querySelector('#hist-table a[href^=\"/settings/history/"
        "\"]').click()")
-  b.wait("!!document.querySelector('#commit-page')", "the commit's page")
-  c.that(b.js("!!document.querySelector('.c-diff-row[data-kind=\"del\"]')"),
+  b.wait("location.pathname.startsWith('/changes/history/') && "
+         "!!document.querySelector('.chg-commit')", "the commit's page")
+  c.that(b.js("!!document.querySelector('.chg-commit .c-diff-row"
+              "[data-kind=\"del\"], .chg-commit .c-diff-row"
+              "[data-kind=\"add\"]')"),
          "the commit shows its diff")
   b.shot(shots / "settings-history-commit.png")
   # The remote: refused where it is not SSH, then the key is shown.
-  b.goto(url + "/settings/history")
+  b.goto(url + "/changes/remote")
   got = _post(b, "/settings/history/remote",
               {"url": "https://example.com/c.git", "branch": "gw1"})
   c.that(got[0] != 200 and "HTTPS remote is not supported" in got[1],
@@ -5953,7 +6078,7 @@ def history_checks(b, c, url, box, shots):
               {"url": "ssh://git@192.0.2.1:2222/srv/git/c.git",
                "branch": "gw1"})
   c.that(got[0] == 200, f"an SSH remote is kept ({got})")
-  b.goto(url + "/settings/history")
+  b.goto(url + "/changes/remote")
   c.that(b.js("document.querySelector('#hist-key').value")
          .startswith("ssh-ed25519 "), "the deploy key is shown to copy")
   # A restore of the oldest commit: staged, nothing applied.
@@ -5965,17 +6090,16 @@ def history_checks(b, c, url, box, shots):
   _dialog(b, c, "Restore this version?", shots / "settings-history-restore")
   b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
   time.sleep(2)
-  c.that(b.js("location.pathname") == "/policy/review",
-         "the restore leads to the review of what it staged")
+  c.that(b.js("location.pathname") == "/changes/pending",
+         "the restore leads to Changes, Pending, with what it staged")
   c.that("for the history check" not in _box(box, "cat",
                                              "/etc/f/rules.fw")[1],
          "and nothing is applied")
-  b.goto(url + "/policy/review")
-  c.that("for the history check" in b.js("document.body.textContent"),
-         "the policy review shows the restored version")
+  b.goto(url + "/changes/pending")
+  c.that("for the history check" in _changes_diff(b),
+         "Changes shows the restored version")
   _post(b, "/settings/history/remote-clear", {})
-  _post(b, "/policy/discard", {})
-  _post(b, "/network/discard", {})
+  _post(b, "/changes/discard", {"group": ""})
   c.no_errors(b, "Settings, History")
 
 def history_role_checks(c, args, url):
@@ -5987,12 +6111,15 @@ def history_role_checks(c, args, url):
     b.size(*DESKTOP)
     _login_as(b, url, args.viewer_user,
               pathlib.Path(args.viewer_password_file).read_text().strip())
-    b.goto(url + "/settings/history")
+    b.goto(url + "/changes/remote")
     c.that(b.js("!!document.querySelector('#hist-table')") and
-           not b.js("!!document.querySelector('[data-post]')"),
+           not b.js("!!document.querySelector('.c-main [data-post]')"),
            "a viewer reads the history and is offered nothing")
     commit = b.js("document.querySelector('#hist-table tbody tr')"
                   ".dataset.commit")
+    b.goto(url + "/changes/history")
+    c.that(not b.js("!!document.querySelector('#chg-restore')"),
+           "and the area's History offers a viewer no restore")
     for path in ("/settings/history/push", "/settings/history/remote",
                  f"/settings/history/{commit}/restore"):
       got = _post(b, path, {"url": "ssh://git@h/x.git"})
@@ -6081,15 +6208,15 @@ FEATURE_BOXES = {
         # A host firewall keeps the policy, the tables and its zones,
         # and with the zones a system document to review: what goes is
         # addressing a port, VLANs, and the hints for both.
-        "nav": ["Rules", "Tables", "Editor", "Changes", "Loaded",
-                "Interfaces", "Zones", "Change"],
+        "nav": ["Rules", "Tables", "Editor", "Loaded", "Interfaces",
+                "Zones", "Pending", "History"],
         # A host serves no DHCP: the page goes with the feature, and it
         # has no terminal (web-terminal is the appliance's).
         "no_nav": ["DHCP"],
         "gone": ["/network/dhcp", "/terminal", "/terminal/sessions"],
         "no_stream": ["/terminal/stream"],
         "served": ["/policy/rules", "/policy/tables", "/network/interfaces",
-                   "/network/review"],
+                   "/changes/pending"],
         "refused": [("/network/edit", {"op": "address", "iface": "lan0",
                                        "address": "10.9.0.1/24"}),
                     ("/network/edit", {"op": "vlan", "parent": "lan0",
@@ -6101,12 +6228,12 @@ FEATURE_BOXES = {
     "dhcp-off": {
         # DHCP alone turned off: the page, its routes and its edits go,
         # and nothing else does.
-        "nav": ["Rules", "Tables", "Interfaces", "Zones", "Change"],
+        "nav": ["Rules", "Tables", "Interfaces", "Zones", "Pending"],
         "no_nav": ["DHCP", "Leases"],
         "gone": ["/network/dhcp", "/traffic/leases", "/traffic/leases/rows",
                  "/traffic/leases/inspect", "/traffic/leases/history"],
         "no_stream": ["/traffic/leases/events"],
-        "served": ["/network/interfaces", "/network/review"],
+        "served": ["/network/interfaces", "/changes/pending"],
         "refused": [("/network/edit", {"op": "dhcp", "zone": "lan",
                                        "ranges": "10.9.0.100-10.9.0.200"}),
                     ("/network/edit", {"op": "dhcp_off", "zone": "lan"}),
@@ -6123,7 +6250,7 @@ FEATURE_BOXES = {
         # page: every one of them goes, with its routes and its edits,
         # and what has no switch of its own (routes, the backup) stays.
         "nav": ["Rules", "Tables", "Interfaces", "DHCP", "Routes",
-                "Change", "Backup"],
+                "Pending", "Backup"],
         "no_nav": ["DNS", "NTP", "Logging", "Forwards"],
         "gone": ["/network/dns", "/network/ntp", "/network/ntp/clock",
                  "/network/logging", "/policy/forwards"],
@@ -6151,8 +6278,9 @@ FEATURE_BOXES = {
         "profile": "appliance",
     },
     "policy-edit-off": {
-        "nav": ["Tables", "Loaded", "Counters", "Interfaces"],
-        "no_nav": ["Rules", "Forwards", "Editor", "Changes"],
+        # The Changes area stays for the system configuration's groups.
+        "nav": ["Tables", "Loaded", "Counters", "Interfaces", "Pending"],
+        "no_nav": ["Rules", "Forwards", "Editor"],
         "gone": ["/policy/rules", "/policy/forwards", "/policy/editor",
                  "/policy/review", "/policy/changes", "/policy/vocab.json"],
         "served": ["/policy", "/counters", "/policy/tables"],
@@ -6396,11 +6524,10 @@ def reject_checks(b, c, url, shots):
     b.size(*DESKTOP)
     _set_pref(b, url, "theme", "dark")
     # The review names it, and the candidate compiles.
-    b.goto(url + "/policy/review")
-    c.that(b.js("document.querySelector('#review-diff').textContent"
-                f".includes({reject!r})"),
-           "the review's diff holds the reject")
-    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+    b.goto(url + "/changes/pending")
+    c.that(reject in _changes_diff(b),
+           "the candidate's diff holds the reject")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "a candidate with a reject compiles and may be applied")
     c.no_errors(b, "reject")
   finally:
@@ -6535,11 +6662,10 @@ def paste_checks(b, c, url, shots):
     c.that(_rows_text(b)[3] == "count e2e_here",
            f"it is rule 4 ({_rows_text(b)[2:5]})")
     # The candidate compiles and the review shows the pasted text.
-    b.goto(url + "/policy/review")
-    c.that(b.js("document.querySelector('#review-diff').textContent"
-                ".includes('6000..6020')"),
-           "the review's diff holds the pasted text")
-    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+    b.goto(url + "/changes/pending")
+    c.that("6000..6020" in _changes_diff(b),
+           "the candidate's diff holds the pasted text")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "and the candidate may be applied")
     c.no_errors(b, "paste")
   finally:
@@ -6572,7 +6698,7 @@ def _tabs(b):
 def _confirm_change(b, c, url, what):
   """Review the candidate, apply it for 5 minutes and confirm it."""
   change = _apply(b, c, url, 5)
-  got = _post(b, "/policy/confirm", {})
+  got = _post(b, "/changes/confirm", {})
   c.that(got[0] == 200, f"{what}: confirmed ({got[1][:120]})")
   return change
 
@@ -6598,11 +6724,11 @@ def policy_dir_checks(b, c, url, shots, box):
     c.that(tabs == ["main.fw", "zones/wan.fw", "zones/lan.fw",
                     "zones/guests.fw"],
            f"a tab for main.fw and one per zone, in their order ({tabs})")
-    b.goto(url + "/policy/review")
-    c.has(b, "#diff-reshaped", "the review says the form changes and "
-                               "the text does not")
-    c.that(b.js("document.querySelector('#diff-reshaped').textContent")
-           .find("zones/lan.fw") >= 0, "and names the files")
+    b.goto(url + "/changes/pending")
+    ids = b.js("Array.from(document.querySelectorAll('.chg-li'))"
+               ".map(a => a.dataset.pick)")
+    c.that("fw-main" in ids and "fw-zones-lan" in ids and "fw-rules" in ids,
+           f"Changes lists the new files and the one that goes ({ids})")
     _confirm_change(b, c, url, "the split")
     rc, ls = _box(box, "sh", "-c", "ls /etc/f/policy /etc/f/policy/zones; "
                   "test -e /etc/f/rules.fw && echo RULES || echo NORULES")
@@ -6647,17 +6773,16 @@ def policy_dir_checks(b, c, url, shots, box):
     c.that(href == "/policy/editor?file=zones/lan.fw",
            f"the Rules page's Editor opens zone lan's file ({href})")
     rule = _add_rule(b, c, url, "lan", 9481, "e2e: a zone file")
-    b.goto(url + "/policy/review")
-    states = b.js("Object.fromEntries(Array.from(document.querySelectorAll("
-                  "'#diff-files .c-diff-file')).map(d => [d.dataset.file, "
-                  "d.dataset.state]))")
-    c.that(states == {"zones/lan.fw": "changed"},
-           f"the review's diff is one file: zones/lan.fw ({states})")
-    c.that(b.js("document.querySelector('#diff-unchanged').textContent")
-           .find("main.fw") >= 0, "the others are named unchanged")
+    b.goto(url + "/changes/pending")
+    ids = b.js("Array.from(document.querySelectorAll('.chg-li'))"
+               ".map(a => a.dataset.pick)")
+    # A file the change does not touch is not a group (the old review
+    # named the unchanged files in a line; the area lists what changes).
+    c.that(ids == ["fw-zones-lan"],
+           f"the candidate is one group: zones/lan.fw ({ids})")
     for w, h in (DESKTOP, PHONE):
       b.size(w, h)
-      b.goto(url + "/policy/review")
+      b.goto(url + "/changes/pending")
       b.pump(0.4)
       b.shot(shots / f"diff-per-file-{w}.png")
     b.size(*DESKTOP)
@@ -6767,15 +6892,10 @@ def gateway_checks(b, c, url, shots):
            "on a phone")
     b.shot(shots / "gateway-interfaces-390.png")
     b.size(*DESKTOP)
-    b.goto(url + "/network/review")
-    edits = b.js("document.querySelector('#net-edits').textContent")
-    c.that("lan0: gateway 10.9.0.254" in edits and
-           "einheit-f set gateway lan0 10.9.0.254" in edits,
-           f"the review lists it with the CLI verb ({edits[:200]!r})")
-    c.that(b.js("document.querySelector('#net-diff').textContent"
-                ".includes('gateway: 10.9.0.254')"),
-           "the diff is the line `set gateway` writes")
-    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+    _review_lists(b, c, url, "sys-routes", "lan0: gateway 10.9.0.254")
+    c.that("gateway: 10.9.0.254" in _changes_diff(b),
+           "the diff is the line `set gateway` writes, in Routes")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "the validator takes it: it may be applied")
     # Saved again as it is: said, not staged twice.
     _iface_form(b, url, "lan0")
@@ -6946,7 +7066,7 @@ def conntrack_checks(b, c, url, shots, box):
       _, yaml = _box(box, "sh", "-c", "cat /etc/f/fd.yaml")
       c.that(f"icmp: {want}" in yaml,
              "and fd wrote it to fd.yaml")
-    b.goto(url + "/policy/changes")
+    b.goto(url + "/changes/log")
     c.that(b.js("document.body.textContent.includes("
                 f"'icmp {want}s (was {was}s)')"),
            "the change log says who set which timeout, and from what")
@@ -6972,7 +7092,7 @@ def conntrack_checks(b, c, url, shots, box):
   _dialog_press(b)
   b.wait("document.readyState === 'complete' && "
          "!!document.querySelector('#ct-foot')", "the page again")
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   c.that(b.js(f"document.body.textContent.includes({flow!r})") and
          b.js("document.body.textContent.includes('conntrack forget')"),
          f"the change log says which flow was forgotten ({flow})")
@@ -7010,7 +7130,7 @@ def conntrack_checks(b, c, url, shots, box):
   b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
   b.wait(f"!{OPEN_DIALOG}", "the typed word to be taken")
   b.pump(1.0)
-  b.goto(url + "/policy/changes")
+  b.goto(url + "/changes/log")
   said = b.js("Array.from(document.querySelectorAll('.c-table tbody tr'))"
               ".map(r => r.textContent).filter(t => t.includes("
               "'every flow'))[0] || ''")
@@ -7109,15 +7229,15 @@ def _service_looks(b, c, url, shots, path, slug, sheet_opener, sheet):
     _set_pref(b, url, "theme", "dark")
     _set_pref(b, url, "density", "comfortable")
 
-def _review_lists(b, c, url, what, cli):
-  """Network, Change lists the edit with its CLI verb, and the
-  validator takes the candidate."""
-  b.goto(url + "/network/review")
-  edits = b.js("(document.querySelector('#net-edits') || {}).textContent "
-               "|| ''")
-  c.that(what in edits and cli in edits,
-         f"the review lists {what!r} with {cli!r} ({edits[:240]!r})")
-  return edits
+def _review_lists(b, c, url, group, words):
+  """Changes, Pending has the edit as group `group`, saying `words` in
+  words; what the group says. (The CLI verb of each edit is no longer
+  listed: the group's diff is the record of what it writes.)"""
+  b.goto(url + "/changes/pending")
+  said = _changes_words(b, group)
+  c.that(words in said,
+         f"Changes has {group} saying {words!r} ({said[:240]!r})")
+  return said
 
 def dns_checks(b, c, url, shots):
   """Network, DNS: a forwarder and a host record, in their sheets, as
@@ -7175,15 +7295,15 @@ def dns_checks(b, c, url, shots):
     hosts = _rows(b, "host")
     c.that(list(hosts) == ["store.lab.example 10.9.0.7"],
            f"one record, under the new name ({list(hosts)})")
-    edits = _review_lists(b, c, url, "DNS forwarded for lan",
-                          "einheit-f set dns lan 9.9.9.9 1.1.1.1")
-    c.that("einheit-f set dns host store.lab.example 10.9.0.7" in edits,
-           "and the host record with its verb")
-    diff = b.js("document.querySelector('#net-diff').textContent")
+    edits = _review_lists(b, c, url, "sys-dns",
+                          "lan: upstream 9.9.9.9, 1.1.1.1")
+    c.that("store.lab.example → 10.9.0.7" in edits,
+           "and the host record in words")
+    diff = _changes_diff(b)
     c.that("dns_hosts:" in diff and "name: store.lab.example" in diff and
            "upstream: [9.9.9.9, 1.1.1.1]" in diff,
            "the diff is the lines the verbs write")
-    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "the validator takes the candidate")
     _service_looks(b, c, url, shots, path, "dns", "#dns-host-new",
                    "dns-host-sheet")
@@ -7252,9 +7372,9 @@ def ntp_checks(b, c, url, shots, box):
            and "candidate" in row,
            f"its row says where the time comes from and that the zone is "
            f"served ({row!r})")
-    _review_lists(b, c, url, "time on lan",
-                  "einheit-f set ntp lan serve pool.ntp.org 192.0.2.123")
-    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+    _review_lists(b, c, url, "sys-ntp",
+                  "serve lan · upstream pool.ntp.org, 192.0.2.123")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "the validator takes the candidate")
     _service_looks(b, c, url, shots, path, "ntp",
                    "tr[data-ntp=lan] [data-sheet-fill]", "ntp-sheet")
@@ -7308,9 +7428,7 @@ def logging_checks(b, c, url, shots):
            "candidate" in row,
            f"its row says the port, the transport and that it is not "
            f"applied yet ({row!r})")
-    _review_lists(b, c, url, "the log is copied to 192.0.2.5:6514 over tcp",
-                  "einheit-f set log remote 192.0.2.5 port 6514 protocol "
-                  "tcp")
+    _review_lists(b, c, url, "sys-logging", "192.0.2.5:6514 · tcp")
     _service_looks(b, c, url, shots, path, "logging", "#log-new",
                    "log-sheet")
     _service_page(b, url, path)
@@ -7327,20 +7445,9 @@ def logging_checks(b, c, url, shots):
 
 def _apply_and_confirm(b, c, url, what, comment=""):
   """Apply the network candidate with a one minute window and confirm
-  it, from Network, Change."""
-  b.goto(url + "/network/review")
-  c.that(not b.js("document.querySelector('#net-apply').disabled"),
-         f"{what}: the candidate may be applied")
-  if comment:
-    b.js("document.querySelector('#net-apply-comment input').value = "
-         f"{comment!r}")
-  b.js("document.querySelector('#net-apply-form select').value = '1'")
-  b.js("document.querySelector('#net-apply').click()")
-  b.wait("!!document.querySelector('#net-confirm')",
-         f"{what}: the apply to come back with the change live", 45)
-  b.js("document.querySelector('#net-confirm').click()")
-  b.wait("!document.querySelector('#net-confirm') && "
-         "document.readyState === 'complete'", f"{what}: the confirm", 45)
+  it, from Changes."""
+  _changes_apply(b, c, url, 1, comment=comment, what=what)
+  _changes_end(b, c, url, "confirm", what)
 
 def _kernel_routes(b, url):
   """The kernel's table as the Routes page shows it."""
@@ -7395,8 +7502,7 @@ def routes_and_backup_checks(b, c, url, shots, box):
            "candidate" in row,
            f"its row says the next hop and the port that was worked out "
            f"({row!r})")
-    _review_lists(b, c, url, f"route to {to} via {via}",
-                  f"einheit-f set route {to} via {via}")
+    _review_lists(b, c, url, "sys-routes", f"{to} via {via}")
     _service_looks(b, c, url, shots, "/network/routes", "routes",
                    "#route-new", "route-sheet")
     # ---- a change rule refuses the apply, beside the button
@@ -7404,7 +7510,7 @@ def routes_and_backup_checks(b, c, url, shots, box):
       _box(box, "einheit-f", "set", "change-rule", "comment", "on",
            check=True)
       try:
-        b.goto(url + "/network/review")
+        b.goto(url + "/changes/pending")
         said = _net_refusal(b, c, "comment: on")
         c.that("change rule `comment: on`" in said,
                f"a route is held by the box's change rules ({said[:80]!r})")
@@ -7541,14 +7647,12 @@ def routes_and_backup_checks(b, c, url, shots, box):
       c.that(to not in text, "and system.yaml on the box is untouched")
     c.that("candidate" in _rows(b, "route").get(to, ""),
            "the route is back, in the candidate")
-    b.goto(url + "/network/review")
-    diff = b.js("document.querySelector('#net-diff').textContent")
-    c.that(to in diff and b.js(
-        "(document.querySelector('#net-edits') || {}).textContent || ''")
-           .count("the system configuration of the backup") == 1,
-           "the review shows the backup's route as a diff, and names the "
-           "edit as a restore")
-    c.that(not b.js("document.querySelector('#net-apply').disabled"),
+    b.goto(url + "/changes/pending")
+    diff = _changes_diff(b)
+    # The edit's name (a restore) is in the change log, not on the page.
+    c.that(to in diff and to in _changes_words(b, "sys-routes"),
+           "Changes shows the backup's route as a diff, and in words")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "and it goes on from there like any network change")
     for theme in ("dark", "light"):
       _set_pref(b, url, "theme", theme)
@@ -7727,12 +7831,13 @@ def forwards_checks(b, c, url, shots, box):
     c.that("candidate: 1 edit" in b.js(
         "document.querySelector('#candidate-note').textContent"),
            "it is one edit of the policy candidate")
-    b.goto(url + "/policy/review")
-    diff = b.js("document.querySelector('#review-diff').textContent")
+    b.goto(url + "/changes/pending")
+    diff = _changes_diff(b)
     c.that(pair in diff and "redirect to lan if pkt.proto == tcp and "
            "pkt.dst_port == 9480" in diff,
-           "the review's diff is the dnat and the redirect with one guard")
-    c.that(not b.js("document.querySelector('#apply-button').disabled"),
+           "the candidate's diff is the dnat and the redirect with one "
+           "guard")
+    c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "the candidate compiles and may be applied")
     if box:
       # What the CLI would have written for the same words.
@@ -7831,27 +7936,17 @@ def forwards_checks(b, c, url, shots, box):
       _box(box, "einheit-f", "set", "change-rule", "comment", "on",
            check=True)
       try:
-        b.goto(url + "/policy/review")
-        b.js("document.querySelector('#apply-button').click()")
-        b.wait("!document.querySelector('#apply-form [data-error]').hidden",
-               "the apply to be refused by the comment rule")
-        said = b.js("document.querySelector('#apply-form [data-error]')"
-                    ".textContent")
+        b.goto(url + "/changes/pending")
+        said = _net_refusal(b, c, "comment: on")
         c.that("change rule `comment: on`" in said,
                f"a forward is held by the box's change rules like any "
                f"policy change ({said[:90]!r})")
-        _forget(b, "/policy/apply")
         b.shot(shots / "forwards-refused-by-rule.png")
       finally:
         _box(box, "sh", "-c", "rm -f /etc/f/change-rules.yaml")
         _box(box, "einheit-f", "show", "change-rules")
       # ---- applied with a window: the file, the CLI and fd agree
-      b.goto(url + "/policy/review")
-      b.pump(0.5)
-      b.js("document.querySelector('#apply-form select').value = '1'")
-      b.js("document.querySelector('#apply-button').click()")
-      b.wait("location.pathname.startsWith('/policy/changes/')",
-             "the apply to land on its change", 40)
+      _changes_apply(b, c, url, 1, what="the forward")
       _, text = _box(box, "cat", "/etc/f/rules.fw")
       c.that("dnat to 10.9.0.21:8080 if pkt.proto == tcp and pkt.dst_port "
              "== 9480 and pkt.src_ip in 203.0.113.0/24" in text and
@@ -7861,11 +7956,7 @@ def forwards_checks(b, c, url, shots, box):
       _, shown = _box(box, "einheit-f", "show", "policy")
       c.that("dnat to 10.9.0.21:8080" in shown,
              "einheit-f show policy lists it")
-      b.js("document.querySelector('[data-post=\"/policy/confirm\"]')"
-           ".click()")
-      b.wait("document.readyState === 'complete' && "
-             "!document.querySelector('[data-post=\"/policy/confirm\"]')",
-             "the confirm", 40)
+      _changes_end(b, c, url, "confirm", "the forward")
       b.goto(url + path)
       rows = _forward_rows(b)
       row = rows.get("wan tcp/9480", [])
@@ -8967,10 +9058,10 @@ def run_ssh(c, args, url, password):
     # reviewed and applied from Network, Change: here only staged.
     b.goto(url + "/settings")
     b.js("document.querySelector('#ssh-stage').click()")
-    b.wait("location.pathname === '/network/review' && "
-           "document.readyState === 'complete'", "the network review")
-    c.that("ssh:" in b.js("document.body.textContent"),
-           "the review shows the ssh: section")
+    b.wait("location.pathname.startsWith('/changes/pending') && "
+           "document.readyState === 'complete'", "Changes, Pending")
+    c.that("ssh:" in _changes_diff(b),
+           "Changes shows the ssh: section")
     b.shot(shots / "ssh-staged-review.png")
     got = _post(b, "/network/discard", {})
     c.that(got[0] == 200, f"the candidate is discarded again ({got})")
@@ -9005,6 +9096,10 @@ def main():
   ap.add_argument("--viewer-user", default="",
                   help="a viewer account, for what a viewer may not do")
   ap.add_argument("--viewer-password-file", default="")
+  ap.add_argument("--other-user", default="",
+                  help="for --only changes: a second operator, whose "
+                       "change waits while --policy-user's candidate does")
+  ap.add_argument("--other-password-file", default="")
   ap.add_argument("--expect-stats", action="store_true",
                   help="a zone of the box counts its verdicts and records "
                        "its drops with TCP flags (stats, drop_events)")
@@ -9135,6 +9230,10 @@ def main():
       run_policy_files(c, args, url, password, only)
     if "ssh" in only:
       run_ssh(c, args, url, password)
+    # The Changes area's checks (tests/ui/e2e_changes.py).
+    if "changes" in only:
+      import e2e_changes  # pylint: disable=import-outside-toplevel
+      e2e_changes.run(c, args, url, password, sys.modules[__name__])
     if LEASE_DELAY:
       print("leases: the open page was told "
             + ", ".join(f"{d * 1000:.0f} ms" for d in LEASE_DELAY)
