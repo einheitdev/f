@@ -120,19 +120,25 @@ TEST(Format, SpliceReplacesTheFirstMarkerOnly) {
   EXPECT_EQ(SpliceRaw("nothing", "<!--X-->", "<i>"), "nothing");
 }
 
-TEST(Shell, FiveSectionsWithTheirLiveCounts) {
+TEST(Shell, SixSectionsWithTheirLiveCounts) {
   auto c = Healthy();
   c.Ingest(FirstTick(kT0));
   const auto shell = c.Shell("karl", NavRole::kViewer);
-  ASSERT_EQ(shell["sections"].size(), 5U);
+  ASSERT_EQ(shell["sections"].size(), 6U);
   std::vector<std::string> labels;
   for (const auto& s : shell["sections"]) labels.push_back(s["label"]);
   EXPECT_EQ(labels, (std::vector<std::string>{"Overview", "Traffic",
                                               "Policy", "Network",
-                                              "Settings"}));
+                                              "Changes", "Settings"}));
+  // Every change, whatever it touches: its own section, `g c`.
+  EXPECT_EQ(shell["sections"][4]["href"], "/changes");
+  EXPECT_EQ(shell["sections"][4]["key"], "c");
+  ASSERT_EQ(shell["sections"][4]["items"].size(), 2U);
+  EXPECT_EQ(shell["sections"][4]["items"][0]["href"], "/changes/pending");
+  EXPECT_EQ(shell["sections"][4]["items"][1]["href"], "/changes/history");
   // What was System is Settings, at its own address, on the same key.
-  EXPECT_EQ(shell["sections"][4]["href"], "/settings");
-  EXPECT_EQ(shell["sections"][4]["key"], "s");
+  EXPECT_EQ(shell["sections"][5]["href"], "/settings");
+  EXPECT_EQ(shell["sections"][5]["key"], "s");
   // Policy: the builder first, then the editor and the record.
   std::vector<std::string> policy;
   for (const auto& i : shell["sections"][2]["items"]) {
@@ -140,8 +146,7 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   }
   EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Forwards",
                                               "Tables", "Editor",
-                                              "Changes", "Loaded",
-                                              "Counters"}));
+                                              "Loaded", "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];
   ASSERT_EQ(traffic.size(), 4U);
@@ -330,17 +335,16 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
-  // Settings is a page of its own with five more under it: it keeps
+  // Settings is a page of its own with four more under it: it keeps
   // its address, and stays when what is under it is filtered out.
   for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
     if (sec["slug"] != "system") continue;
     EXPECT_EQ(sec["href"], "/settings");
-    ASSERT_EQ(sec["items"].size(), 5U);
+    ASSERT_EQ(sec["items"].size(), 4U);
     EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
     EXPECT_EQ(sec["items"][1]["href"], "/settings/updates");
-    EXPECT_EQ(sec["items"][2]["href"], "/settings/history");
-    EXPECT_EQ(sec["items"][3]["href"], "/settings/monitoring");
-    EXPECT_EQ(sec["items"][4]["href"], "/settings/logs");
+    EXPECT_EQ(sec["items"][2]["href"], "/settings/monitoring");
+    EXPECT_EQ(sec["items"][3]["href"], "/settings/logs");
   }
   const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
     return slug != "system.backup" && slug != "system.updates" &&

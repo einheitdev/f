@@ -1,0 +1,68 @@
+{# One group: its header and tools, and its diff three ways: in words
+   (sem), as one column (inline) and side by side (split); the group's
+   data-mode picks one. What a check says of a line is under the line.
+   Expects `g` and `scene`. #}
+<section class="c-panel chg-detail" data-detail="{{ g.id }}" data-mode="{{ g.mode }}" data-lang="{{ g.lang }}" aria-label="{{ g.title }}"{% if g.id != pick %} hidden{% endif %}>
+  <div class="c-panel-head chg-dhead">
+    <a class="c-ibtn chg-back" href="/changes/{{ scene }}" data-chg-back aria-label="Back to the list"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-left"/></svg></a>
+    <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.icon }}"/></svg><span class="chg-dtitle">{{ g.title }}</span>{% if g.path != "" %}<span class="chg-gpath">{{ g.path }}</span>{% endif %}
+    <span class="chg-dtools">
+{% for f in g.flags %}
+      <span class="chg-flag" data-state="{{ f.state }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg>{{ f.text }}</span>
+{% endfor %}
+{% if g.lang != "none" %}
+      <span class="c-seg chg-modes" role="group" aria-label="View"><button type="button" data-mode="sem" aria-pressed="{% if g.mode == "sem" %}true{% else %}false{% endif %}" title="In words" aria-label="In words"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#sum"/></svg></button><button type="button" data-mode="inline" aria-pressed="{% if g.mode == "inline" %}true{% else %}false{% endif %}" title="One column" aria-label="One column"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#inline"/></svg></button><button type="button" data-mode="split" aria-pressed="{% if g.mode == "split" %}true{% else %}false{% endif %}" title="Side by side" aria-label="Side by side"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#split"/></svg></button></span>
+{% endif %}
+{% if scene == "pending" and may_change %}
+      <label class="c-tick chg-viewed"><input type="checkbox" data-chg-viewed="{{ g.id }}" data-digest="{{ g.digest }}"{% if g.viewed %} checked{% endif %}><span>Viewed</span></label>
+      <button type="button" class="c-ibtn c-ibtn-danger chg-discard" data-post="/changes/discard" data-body='{"group": "{{ g.id }}"}' data-confirm="Discard {{ g.title }}?" data-confirm-effect="Its edits leave your candidate. What runs is not touched." data-confirm-ok="Discard" data-confirm-kind="danger" aria-label="Discard {{ g.title }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>
+{% endif %}
+    </span>
+  </div>
+{% if scene == "live" %}
+  <div class="chg-dhealth" data-state="{{ g.health.state }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.health.icon }}"/></svg><b>Since apply</b><span>{{ g.health.text }}</span></div>
+{% endif %}
+  <div class="c-panel-body chg-dbody">
+    <div class="chg-view" data-v="sem">
+      <ul class="chg-sem">
+{% for i in g.summary %}
+        <li data-kind="{{ i.kind }}"><span class="chg-sem-sign">{% if i.kind == "add" %}+{% else if i.kind == "del" %}&#8722;{% else if i.kind == "mod" %}~{% else %}&#183;{% endif %}</span><span>{% if i.kind == "mod" %}{% if i.subject != "" %}{{ i.subject }} {% endif %}<s>{{ i.before }}</s> &#8594; <b>{{ i.after }}</b>{% else %}{% if i.subject != "" %}<b>{{ i.subject }}</b> {% endif %}{{ i.text }}{% endif %}</span></li>
+{% endfor %}
+      </ul>
+{% for n in g.notes %}
+      <div class="chg-anno" data-state="{{ n.state }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>{{ n.text }}</span></div>
+{% endfor %}
+    </div>
+    <div class="chg-view" data-v="inline">
+      <div class="c-diff chg-diff">
+{% for r in g.rows %}
+{% if r.kind == "gap" %}
+        <div class="c-diff-row" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-no"></span><span class="c-diff-sign"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+        <div class="c-diff-row" data-kind="{{ r.kind }}"><span class="c-diff-no">{% if r.kind != "add" %}{{ r.a }}{% endif %}</span><span class="c-diff-no">{% if r.kind != "del" %}{{ r.b }}{% endif %}</span><span class="c-diff-sign">{% if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ r.text }}</span></div>
+{% if existsIn(r, "notes") %}
+{% for n in r.notes %}
+        <div class="chg-anno" data-state="{{ n.state }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>{{ n.text }}</span></div>
+{% endfor %}
+{% endif %}
+{% endif %}
+{% endfor %}
+      </div>
+    </div>
+    <div class="chg-view" data-v="split">
+      <div class="chg-sbs">
+        <div class="chg-sbs-head"><span>{% if scene == "pending" %}runs now{% else %}before{% endif %}</span><span>{% if scene == "pending" %}candidate{% else if scene == "live" %}live{% else %}after{% endif %}</span></div>
+{% for p in g.pairs %}
+{% if p.kind == "gap" %}
+        <div class="chg-sbs-cell" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-text">&#8943;</span></div><div class="chg-sbs-cell" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+{% if p.hl %}<div class="chg-sbs-cell" data-kind="{% if p.kind == "ctx" %}ctx{% else %}del{% endif %}"><span class="c-diff-no">{{ p.l.no }}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ p.l.text }}</span></div>{% else %}<div class="chg-sbs-cell" data-kind="none"><span class="c-diff-no"></span><span class="c-diff-text"></span></div>{% endif %}{% if p.hr %}<div class="chg-sbs-cell" data-kind="{% if p.kind == "ctx" %}ctx{% else %}add{% endif %}"><span class="c-diff-no">{{ p.r.no }}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ p.r.text }}</span></div>{% else %}<div class="chg-sbs-cell" data-kind="none"><span class="c-diff-no"></span><span class="c-diff-text"></span></div>{% endif %}
+{% for n in p.notes %}
+        <div class="chg-sbs-anno"><div class="chg-anno" data-state="{{ n.state }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg><span>{{ n.text }}</span></div></div>
+{% endfor %}
+{% endif %}
+{% endfor %}
+      </div>
+    </div>
+  </div>
+</section>

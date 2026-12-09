@@ -145,6 +145,15 @@ if(TARGET test_ui_pages)
   )
 endif()
 
+# The Changes area's page, rendered for each scene.
+if(TARGET test_ui_changes_pages)
+  target_link_libraries(test_ui_changes_pages PRIVATE ui_render)
+  target_compile_definitions(test_ui_changes_pages PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 # Settings, History: its views and its two pages, rendered.
 if(TARGET test_ui_config_history)
   target_link_libraries(test_ui_config_history PRIVATE ui_render)

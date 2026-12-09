@@ -257,7 +257,7 @@ def identity_checks(b, c, url, box, e2e, user):
   b.goto(url + "/")
   b.wait("!document.querySelector('.c-pending').hidden", "the pending bar")
   line = b.js("document.querySelector('.c-pending-text').textContent")
-  c.that(line.startswith(f"{user}'s network change"),
+  c.that(re.match(rf"#\d+ by {re.escape(user)}\b", line) is not None,
          f"the pending change is {user}'s ({line[:70]!r})")
   b.js("window.FTerminal.open()")
   ready(b)

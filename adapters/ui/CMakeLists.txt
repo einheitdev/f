@@ -29,6 +29,8 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/tool_parsers.cc
   src/terminal_sessions.cc
   src/ssh_page.cc
+  src/changes_view.cc
+  src/changes_area.cc
 )
 
 target_include_directories(einheit_ui_adapter_fw_views PUBLIC
@@ -51,6 +53,8 @@ target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   # einheit-ui's render library, no Crow: the number formatter every
   # count, rate and size of a page is written with.
   ui_render
+  # The Changes area reads YAML the model has no words for key by key.
+  yaml-cpp::yaml-cpp
 )
 
 add_library(einheit_ui_adapter_fw STATIC

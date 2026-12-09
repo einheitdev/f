@@ -14,7 +14,7 @@
   <span class="c-note" id="dhcp-counts">{{ counts.servers }} server{% if counts.servers != 1 %}s{% endif %} &#183; {{ counts.reservations }} reservation{% if counts.reservations != 1 %}s{% endif %} &#183; <a href="/traffic/leases" id="dhcp-to-leases">{{ counts.leases }} lease{% if counts.leases != 1 %}s{% endif %}</a></span>
   <span class="c-toolbar-right">
 {% if sys_candidate.dirty and allow.sysdoc %}
-    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review</a>
+    <a class="c-btn c-btn-solid" id="review-network" href="/changes/pending"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review</a>
 {% endif %}
   </span>
 </div>
@@ -29,7 +29,7 @@
   <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Changes can be prepared here and not applied.</div>
 {% endif %}
 {% if net_pending %}
-  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/network/review">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/changes/live">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
 {% endif %}
 {% if length(removed) > 0 %}
   <div class="c-banner c-banner-box" id="dhcp-removed" data-state="warn">Your candidate removes the DHCP server on{% for z in removed %} {{ z }}{% endfor %}. It answers until the candidate is applied.</div>

@@ -12,10 +12,10 @@
     <button type="button" class="c-btn" id="backup-now" data-post="/settings/backup/now" data-w-skip><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Back up now</button>
 {% endif %}
 {% if sys_candidate.dirty and allow.sysdoc %}
-    <a class="c-btn c-btn-solid" id="review-network" href="/network/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
+    <a class="c-btn c-btn-solid" id="review-network" href="/changes/pending"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review network</a>
 {% endif %}
 {% if candidate.dirty and allow.policy_edit %}
-    <a class="c-btn c-btn-solid" id="review-policy" href="/policy/review"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy</a>
+    <a class="c-btn c-btn-solid" id="review-policy" href="/changes/pending"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Review policy</a>
 {% endif %}
   </span>
 </div>

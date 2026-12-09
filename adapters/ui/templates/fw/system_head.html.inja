@@ -11,5 +11,5 @@
   <div class="c-banner c-banner-box" id="confd-down" data-state="warn">f-confd is not answering ({{ confd_error }}). Changes can be prepared here and not applied.</div>
 {% endif %}
 {% if net_pending %}
-  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/network/review">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
+  <div class="c-banner c-banner-box" data-state="warn">A network change is live and unconfirmed.{% if allow.sysdoc %} <a href="/changes/live">Confirm it or revert it</a>{% else %} Confirm it or revert it{% endif %} before applying another.</div>
 {% endif %}
