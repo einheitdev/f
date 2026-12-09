@@ -392,12 +392,90 @@ struct LogTarget {
   std::string host;
   /// Syslog port. 514 is the convention for both transports.
   int port = 514;
-  /// "udp" or "tcp". UDP is the default because it is what every
-  /// collector accepts; TCP is what you want if losing lines
-  /// silently is not acceptable.
+  /// "udp", "tcp" or "tls". UDP is the default because it is what
+  /// every collector accepts; TCP is what you want if losing lines
+  /// silently is not acceptable; TLS is TCP that the collector has to
+  /// prove itself on (`ca`) and nobody on the way can read.
   std::string protocol = "udp";
+  /// How each line is written: `legacy` (rsyslog's traditional
+  /// forward format, what this box sent before there was a choice),
+  /// `rfc5424` or `json` (one JSON object per line).
+  std::string format = "legacy";
+  /// What goes: `all` (everything the box logs, the default) or any
+  /// of `system` (the journal of f's own units), `drops`, `flows`,
+  /// `leases`, `changes`, `updates`, `audit`. See
+  /// `f/sysconfig/rsyslog.h` for what each one selects.
+  std::vector<std::string> streams;
+  /// With `tls`: the PEM file of the one CA the collector's
+  /// certificate must chain to, under `/etc/f/logging/`. Nothing else
+  /// is trusted for this collector, the system's store included.
+  std::string ca;
+  /// With `tls`: the name the collector's certificate must carry.
+  /// Empty: `host`.
+  std::string server_name;
+  /// Lines a second this collector is sent at most; what is over is
+  /// dropped and counted, so a drop flood cannot fill the link. 0:
+  /// the default, `kLogRateDefault`.
+  int rate = 0;
   Span span;
 };
+
+/// The default and the ceiling of `LogTarget::rate`, lines a second.
+inline constexpr int kLogRateDefault = 500;
+inline constexpr int kLogRateMax = 100000;
+
+/// Where a TLS collector's CA files live.
+inline constexpr const char* kLogCaDir = "/etc/f/logging";
+
+/// The streams a log target may name.
+inline constexpr const char* kLogStreams[] = {
+    "all", "system", "drops", "flows", "leases", "changes", "updates",
+    "audit"};
+
+/// How much of the disk the box's logs may take (`logging.retention`).
+/// 0 in a field is its default; `f/sysconfig/retention.h` names both
+/// the defaults and the bounds.
+struct LogRetention {
+  bool stated = false;
+  /// The system journal's cap, MiB (journald SystemMaxUse).
+  int journal_mb = 0;
+  /// How long the journal keeps a line, days (MaxRetentionSec).
+  int journal_days = 0;
+  /// One of f's own record files (the console's change log) before it
+  /// is rotated and compressed, MiB.
+  int file_mb = 0;
+  /// Compressed generations of such a file that are kept.
+  int keep = 0;
+  /// The console's history on disk, MiB.
+  int history_mb = 0;
+  /// System configuration snapshots kept beyond what a revert or the
+  /// commit history still names.
+  int snapshots = 0;
+  Span span;
+};
+
+/// The box's own Prometheus endpoint (`metrics:`), served by
+/// f-metrics. docs/observability.md § On an appliance.
+struct MetricsConfig {
+  /// True when the document says `metrics:` at all.
+  bool stated = false;
+  bool enabled = false;
+  /// TCP port. 9890, the port f-agent serves on a Kubernetes node.
+  int port = 9890;
+  /// Empty: the address of the first management zone whose policy
+  /// admits `port` (the console's rule, never the uplink), else
+  /// loopback. An address: that one.
+  std::string bind;
+  /// HTTPS with the console's certificate.
+  bool tls = true;
+  /// HTTP basic auth against `/etc/f/metrics-users`
+  /// (`set metrics password`).
+  bool auth = false;
+  Span span;
+};
+
+/// The default metrics port.
+inline constexpr int kMetricsPortDefault = 9890;
 
 /// A static route: a destination prefix and the next hop to reach it.
 ///
@@ -494,6 +572,10 @@ struct SystemConfig {
   std::vector<Route> routes;
   /// Where the log is copied to, in declaration order.
   std::vector<LogTarget> log_targets;
+  /// How much disk the logs may take.
+  LogRetention retention;
+  /// The box's Prometheus endpoint.
+  MetricsConfig metrics;
   /// The SSH server's settings; `ssh.stated` false leaves sshd alone.
   SshService ssh;
 

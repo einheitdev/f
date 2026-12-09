@@ -23,7 +23,9 @@
 /// **Every kind of empty has its own words.** No drops, drop events
 /// off, and `fd` not answering are three different pages.
 ///
-/// **History is the dashboard's, and short.** See history.h.
+/// **History is the dashboard's.** A day by the second, thirty days by
+/// the minute, a year by the hour, kept on disk by `HistoryStore` when
+/// the adapter gives one (`ConsoleConfig::make_series`). See history.h.
 
 #ifndef INCLUDE_ADAPTERS_FW_CONSOLE_H_
 #define INCLUDE_ADAPTERS_FW_CONSOLE_H_
@@ -107,6 +109,13 @@ struct ConsoleConfig {
   int sample_ms = 1000;
   /// Drop events kept for the Drops page.
   size_t max_drop_events = 4096;
+  /// Makes the series `name`: the adapter's gives one kept on disk
+  /// (history_store.h) while the budget lasts. Unset, every series is
+  /// `ShortTiers` in memory.
+  std::function<Series(const std::string& name)> make_series;
+  /// What the history keeps and where, for the System page and the
+  /// status bar: "a year on disk, 12.4 MiB of 64 MiB". Unset: in memory.
+  std::function<std::string()> history_said;
 };
 
 /// A logged-in caller's role, as far as navigation cares.
@@ -183,8 +192,14 @@ class Console {
   auto Overview(std::string_view range) const -> nlohmann::json;
 
   /// A plot's data: `throughput` or `drops`.
-  auto Plot(std::string_view which, std::string_view range) const
-      -> nlohmann::json;
+  /// @param of `""` for the box, `zone:<name>` for one zone's verdicts,
+  ///   `port:<name>` for one port's traffic.
+  auto Plot(std::string_view which, std::string_view range,
+            std::string_view of = {}) const -> nlohmann::json;
+
+  /// What a plot may be drawn of: the box, each zone that counts its
+  /// verdicts and each port, as `{value, label}`.
+  auto PlotSubjects() const -> nlohmann::json;
 
   /// The Drops page's table.
   auto Drops(const DropFilter& filter) const -> nlohmann::json;
@@ -262,6 +277,7 @@ class Console {
   auto Record(const std::string& name, int64_t now_s, double v) -> void;
   auto ReadSeries(const std::string& name, const RangeSpec& r) const
       -> Window;
+  auto MakeSeries(const std::string& name) const -> Series;
   auto LatestOf(const std::string& name) const -> double;
   auto Spark(const std::string& name) const -> std::string;
   auto NoteReloads(const nlohmann::json& status, int64_t now_s) -> void;
@@ -299,6 +315,7 @@ class Console {
   std::vector<IfaceSample> ifaces_;
 
   std::map<std::string, Series> series_;
+  int64_t flushed_s_ = 0;
   std::map<std::string, RateTracker> rates_;
   std::map<std::string, PortRate> port_rates_;
   // Zones (and endpoint hooks, as "<zone> <hook>") that count their

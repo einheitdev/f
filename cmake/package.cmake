@@ -86,7 +86,7 @@ python3-yaml, clang, llvm, libbpf-dev, systemd")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
   "dnsmasq, chrony, nano | editor, ieee-data, \
 iputils-ping, iputils-tracepath, bind9-dnsutils, nmap, curl, git, \
-openssh-client")
+openssh-client, rsyslog, rsyslog-gnutls, logrotate")
 set(CPACK_DEBIAN_PACKAGE_SUGGESTS "bpftool")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
   ${PROJECT_SOURCE_DIR}/deploy/debian/postinst

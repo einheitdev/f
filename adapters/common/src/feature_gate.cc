@@ -160,6 +160,11 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"update_confirm", All({Feature::kUpdates})},
       {"update_rollback", All({Feature::kUpdates})},
       {"update_channel", All({Feature::kUpdates})},
+      // The box's Prometheus endpoint (f-metrics).
+      {"metrics_set", All({Feature::kMetrics})},
+      {"show_metrics", All({Feature::kMetrics})},
+      {"metrics_password_set", All({Feature::kMetrics})},
+      {"metrics_password_delete", All({Feature::kMetrics})},
       // The backups the box keeps by itself (f-backup).
       {"show_backups", All({Feature::kBackups})},
       {"backup_now", All({Feature::kBackups})},
@@ -429,6 +434,17 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"route", "/settings/updates/<verb>",
        "check, download, apply, confirm, rollback, channel (POST)",
        All({Feature::kUpdates})},
+      // -- metrics ---------------------------------------------------
+      {"nav", "system.monitoring", "Monitoring: the metrics endpoint",
+       All({Feature::kMetrics})},
+      {"route", "/settings/monitoring", "Monitoring page",
+       All({Feature::kMetrics})},
+      {"route", "/settings/monitoring/password",
+       "the metrics account (POST)", All({Feature::kMetrics})},
+      {"route", "/settings/monitoring/sample", "one scrape, for a look",
+       All({Feature::kMetrics})},
+      {"route", "/network/edit#metrics", "the metrics settings",
+       All({Feature::kMetrics})},
       // -- backups ---------------------------------------------------
       {"route", "/settings/backup/now", "take a backup now (POST)",
        All({Feature::kBackups})},

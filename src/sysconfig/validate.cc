@@ -4,6 +4,7 @@
 #include "f/sysconfig/validate.h"
 
 #include <algorithm>
+#include <cctype>
 #include <format>
 #include <map>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "f/sysconfig/net.h"
+#include "f/sysconfig/retention.h"
 
 namespace f::sysconfig {
 namespace {
@@ -38,6 +40,8 @@ class Validator {
     CheckDefaultRoutes();
     CheckVlans();
     CheckLogging();
+    CheckMetrics();
+    CheckRetention();
     CheckAddressing();
     CheckSsh();
     return {std::move(diags_)};
@@ -301,6 +305,55 @@ class Validator {
     }
   }
 
+  auto CheckRetention() -> void {
+    const auto& r = cfg_.retention;
+    if (!r.stated) return;
+    const std::pair<const char*, int> values[] = {
+        {"journal_mb", r.journal_mb}, {"journal_days", r.journal_days},
+        {"file_mb", r.file_mb},       {"keep", r.keep},
+        {"history_mb", r.history_mb}, {"snapshots", r.snapshots}};
+    for (const auto& [key, v] : values) {
+      if (v == 0) continue;
+      for (const auto& b : RetentionBounds()) {
+        if (std::string_view(b.key) != key) continue;
+        if (v < b.least || v > b.most) {
+          Err("SC075", r.span,
+              std::format("logging.retention.{} is {}, not {} to {}", key,
+                          v, b.least, b.most));
+        }
+      }
+    }
+  }
+
+  auto CheckMetrics() -> void {
+    const auto& m = cfg_.metrics;
+    if (!m.stated) return;
+    if (m.port < 1 || m.port > 65535) {
+      Err("SC090", m.span,
+          std::format("metrics port {} is out of range", m.port));
+    } else if (m.port == 22 || m.port == 80 || m.port == 443 ||
+               m.port == 53 || m.port == 67 || m.port == 123) {
+      // The console, ssh and the box's own services already have
+      // these; two listeners on one port is one that does not start.
+      Err("SC090", m.span,
+          std::format("metrics port {} is one this box already serves",
+                      m.port),
+          "the default is 9890");
+    }
+    if (!m.bind.empty() && !ParseIpv4(m.bind)) {
+      Err("SC091", m.span,
+          std::format("metrics bind '{}' is not an IPv4 address",
+                      m.bind),
+          "leave it out: the policy then decides, as for the console");
+    }
+    if (m.enabled && !m.tls && !m.auth) {
+      Warn("SC092", m.span,
+           "metrics are served over plain HTTP without a password: "
+           "anyone who reaches the port reads them",
+           "`set metrics tls on` and `set metrics auth on`");
+    }
+  }
+
   auto CheckLogging() -> void {
     std::set<std::pair<std::string, int>> seen;
     for (const auto& t : cfg_.log_targets) {
@@ -309,10 +362,61 @@ class Validator {
             "host: <address of the collector>");
         continue;
       }
-      if (t.protocol != "udp" && t.protocol != "tcp") {
+      if (t.protocol != "udp" && t.protocol != "tcp" &&
+          t.protocol != "tls") {
         Err("SC070", t.span, std::format(
-            "log target '{}': protocol '{}' is not udp or tcp",
+            "log target '{}': protocol '{}' is not udp, tcp or tls",
             t.host, t.protocol));
+      }
+      if (t.format != "legacy" && t.format != "rfc5424" &&
+          t.format != "json") {
+        Err("SC073", t.span, std::format(
+            "log target '{}': format '{}' is not legacy, rfc5424 or json",
+            t.host, t.format));
+      }
+      for (const auto& st : t.streams) {
+        const bool known = std::any_of(
+            std::begin(kLogStreams), std::end(kLogStreams),
+            [&](const char* k) { return st == k; });
+        if (!known) {
+          Err("SC073", t.span, std::format(
+              "log target '{}': '{}' is not a stream", t.host, st),
+              "all, system, drops, flows, leases, changes, updates, audit");
+        }
+      }
+      if (t.rate != 0 && (t.rate < 1 || t.rate > kLogRateMax)) {
+        Err("SC073", t.span, std::format(
+            "log target '{}': rate {} is not 1 to {} lines a second",
+            t.host, t.rate, kLogRateMax));
+      }
+      if (t.protocol == "tls") {
+        // A TLS collector that is not checked against a CA of the
+        // operator's is a collector anybody on the way can be.
+        const std::string dir = std::string(kLogCaDir) + "/";
+        if (t.ca.empty()) {
+          Err("SC074", t.span, std::format(
+              "log target '{}': tls needs the collector's CA (`ca:`)",
+              t.host),
+              "einheit-f set log remote <host> protocol tls ca <pem file>");
+        } else if (!t.ca.starts_with(dir) || t.ca.find("..") !=
+                                                 std::string::npos) {
+          Err("SC074", t.span, std::format(
+              "log target '{}': ca '{}' is not a file under {}", t.host,
+              t.ca, dir));
+        }
+      } else if (!t.ca.empty() || !t.server_name.empty()) {
+        Err("SC074", t.span, std::format(
+            "log target '{}': ca and server_name are for protocol tls",
+            t.host));
+      }
+      for (const char ch : t.server_name) {
+        const auto u = static_cast<unsigned char>(ch);
+        if (!(std::isalnum(u) || ch == '.' || ch == '-')) {
+          Err("SC074", t.span, std::format(
+              "log target '{}': '{}' is not a host name", t.host,
+              t.server_name));
+          break;
+        }
       }
       if (t.port < 1 || t.port > 65535) {
         Err("SC070", t.span, std::format(

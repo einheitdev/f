@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <set>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -153,9 +154,17 @@ TEST(Shell, FiveSectionsWithTheirLiveCounts) {
   EXPECT_EQ(shell["node"]["state"], "good");
   EXPECT_EQ(shell["user"]["initials"], "KA");
   EXPECT_FALSE(shell["pending"]["on"].get<bool>());
-  // Read-only for every role: an admin sees what a viewer sees.
-  EXPECT_EQ(c.Shell("root", NavRole::kAdmin)["sections"],
-            shell["sections"]);
+  // Read-only for every role: an admin sees what a viewer sees, but
+  // for Logs, an operator's and an admin's (logs carry addresses and
+  // user names).
+  auto admin = c.Shell("root", NavRole::kAdmin)["sections"];
+  auto& settings = admin[4]["items"];
+  ASSERT_EQ(settings.back()["href"], "/settings/logs");
+  settings.erase(settings.size() - 1);
+  EXPECT_EQ(admin, shell["sections"]);
+  EXPECT_EQ(c.Shell("op", NavRole::kOperator)["sections"][4]["items"]
+                .back()["href"],
+            "/settings/logs");
   EXPECT_EQ(ParseNavRole("admin"), NavRole::kAdmin);
   EXPECT_EQ(ParseNavRole("operator"), NavRole::kOperator);
   EXPECT_EQ(ParseNavRole("nonsense"), NavRole::kViewer);
@@ -321,19 +330,22 @@ TEST(Shell, AnEntryThatIsOffIsNotInTheNavigation) {
   EXPECT_FALSE(has(none, "network"));
   EXPECT_TRUE(has(none, "system"));
   EXPECT_TRUE(has(none, "overview"));
-  // Settings is a page of its own with three more under it: it keeps
+  // Settings is a page of its own with five more under it: it keeps
   // its address, and stays when what is under it is filtered out.
   for (const auto& sec : c.Shell("karl", NavRole::kAdmin)["sections"]) {
     if (sec["slug"] != "system") continue;
     EXPECT_EQ(sec["href"], "/settings");
-    ASSERT_EQ(sec["items"].size(), 3U);
+    ASSERT_EQ(sec["items"].size(), 5U);
     EXPECT_EQ(sec["items"][0]["href"], "/settings/backup");
     EXPECT_EQ(sec["items"][1]["href"], "/settings/updates");
     EXPECT_EQ(sec["items"][2]["href"], "/settings/history");
+    EXPECT_EQ(sec["items"][3]["href"], "/settings/monitoring");
+    EXPECT_EQ(sec["items"][4]["href"], "/settings/logs");
   }
   const auto bare = c.Shell("karl", NavRole::kAdmin, [](auto slug) {
     return slug != "system.backup" && slug != "system.updates" &&
-           slug != "system.history";
+           slug != "system.history" && slug != "system.monitoring" &&
+           slug != "system.logs";
   });
   bool settings = false;
   for (const auto& sec : bare["sections"]) {
@@ -589,6 +601,56 @@ TEST(Plot, SeriesShareOneTimeAxisAndGapsAreNull) {
   EXPECT_EQ(c.Plot("throughput", "bogus")["range"], "1h");
   EXPECT_EQ(c.Plot("drops", "")["range"], "15m");
   EXPECT_EQ(c.Plot("drops", "")["series"].size(), 1U);
+}
+
+TEST(Plot, OnePortOverAYearIsAThousandPointsAtMost) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  c.Ingest(Tick(kT0 + 1));
+  c.Ingest(Tick(kT0 + 2));
+  const auto subjects = c.PlotSubjects();
+  ASSERT_FALSE(subjects.empty());
+  EXPECT_EQ(subjects[0]["value"], "");
+  std::string port;
+  for (const auto& s : subjects) {
+    const auto v = s["value"].get<std::string>();
+    if (v.starts_with("port:")) port = v;
+  }
+  ASSERT_FALSE(port.empty());
+  for (const char* range : {"1h", "24h", "7d", "30d", "1y"}) {
+    const auto p = c.Plot("throughput", range, port);
+    EXPECT_EQ(p["range"], range);
+    EXPECT_EQ(p["of"], port);
+    EXPECT_EQ(p["measured"], "port");
+    ASSERT_EQ(p["series"].size(), 2U) << range;
+    EXPECT_LE(p["t"].size(), kPlotPoints) << range;
+    EXPECT_EQ(p["series"][0]["values"].size(), p["t"].size()) << range;
+    // Every range spans what it says, even from a day kept in memory.
+    const auto span = p["t"].back().get<int64_t>() -
+                      p["t"][0].get<int64_t>() +
+                      p["step_s"].get<int64_t>();
+    EXPECT_GE(span, ParseRange(range).span_s * 9 / 10) << range;
+  }
+  // The newest value of the port's series is its own rate.
+  const auto p = c.Plot("throughput", "1h", port);
+  const auto rx = p["series"][0]["values"];
+  bool any = false;
+  for (const auto& v : rx) any = any || !v.is_null();
+  EXPECT_TRUE(any);
+}
+
+TEST(Plot, AConsoleWithAStoreMakesEverySeriesThere) {
+  std::vector<std::string> made;
+  ConsoleConfig cfg;
+  cfg.make_series = [&](const std::string& name) {
+    made.push_back(name);
+    return Series(ShortTiers(1));
+  };
+  cfg.history_said = [] { return std::string("on disk, 1 MiB of 64 MiB"); };
+  Console c(cfg);
+  c.Ingest(FirstTick(kT0));
+  EXPECT_NE(std::find(made.begin(), made.end(), "rx_pps"), made.end());
+  EXPECT_NE(c.Live().dump().find("history on disk"), std::string::npos);
 }
 
 TEST(Plot, ACounterResetIsAGapInTheDropRate) {

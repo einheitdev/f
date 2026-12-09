@@ -1,0 +1,179 @@
+# f on an appliance or a host firewall: alerts over what f-metrics
+# serves (docs/observability.md § On an appliance). A Prometheus rule
+# file: `rule_files: [f-appliance-rules.yaml]` in prometheus.yml. Every
+# alert has a `for:`, a severity and a runbook in observability.md.
+groups:
+  - name: f-appliance.records
+    rules:
+      - record: instance:f_box_conntrack_use:ratio
+        expr: >-
+          max by (instance, family)
+            (f_conntrack_entries / f_conntrack_capacity > 0)
+      - record: instance:f_box_nat_use:ratio
+        expr: >-
+          max by (instance, family) (f_nat_entries / f_nat_capacity > 0)
+      - record: instance:f_box_table_use:ratio
+        expr: >-
+          max by (instance, table) (f_table_entries / f_table_capacity > 0)
+      - record: zone:f_dhcp_pool_use:ratio
+        expr: >-
+          max by (instance, zone)
+            (f_dhcp_leases / f_dhcp_pool_addresses > 0)
+      - record: zone:f_zone_dropped:rate5m
+        expr: >-
+          sum by (instance, zone)
+            (rate(f_zone_packets_total{verdict="dropped"}[5m]))
+  - name: f-appliance.alerts
+    rules:
+      - alert: FBoxDatapathDown
+        expr: f_fd_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "fd does not answer on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxdatapathdown"
+      - alert: FBoxConfdDown
+        expr: f_confd_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "f-confd does not answer on {{ $labels.instance }}: no confirm window can be closed"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxconfddown"
+      - alert: FBoxPortDown
+        expr: f_interface_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "port {{ $labels.interface }} of zone {{ $labels.zone }} is down on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxportdown"
+      - alert: FBoxPortErrors
+        expr: rate(f_interface_errors_total[5m]) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "port {{ $labels.interface }} counts {{ $labels.direction }} errors on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxporterrors"
+      - alert: FBoxConntrackPressure
+        expr: f_conntrack_pressure_ratio < 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "conntrack is over 60% full on {{ $labels.instance }}: idle flows are given up early"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxconntrackpressure"
+      - alert: FBoxConntrackFilling
+        expr: instance:f_box_conntrack_use:ratio > 0.9
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the {{ $labels.family }} conntrack table is over 90% full on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxconntrackfilling"
+      - alert: FBoxNatFilling
+        expr: instance:f_box_nat_use:ratio > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the {{ $labels.family }} NAT table is over 90% full on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxnatfilling"
+      - alert: FBoxTableFilling
+        expr: instance:f_box_table_use:ratio > 0.9
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "table {{ $labels.table }} is over 90% full on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxtablefilling"
+      - alert: FBoxDhcpPoolFilling
+        expr: zone:f_dhcp_pool_use:ratio > 0.9
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the DHCP pool of zone {{ $labels.zone }} is over 90% leased on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxdhcppoolfilling"
+      - alert: FBoxDnsDown
+        expr: f_dns_up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "dnsmasq does not answer on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxdnsdown"
+      - alert: FBoxClockUnsynchronised
+        expr: f_ntp_synchronized == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the clock of {{ $labels.instance }} is not synchronised"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxclockunsynchronised"
+      - alert: FBoxChangeRevertsSoon
+        expr: f_confirm_window_remaining_seconds < 120
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "a {{ $labels.plane }} change on {{ $labels.instance }} reverts in under two minutes unless confirmed"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxchangerevertssoon"
+      - alert: FBoxReloadFailed
+        expr: increase(f_reloads_total{result="failed"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fd refused a policy on {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxreloadfailed"
+      - alert: FBoxLogsNearLimit
+        expr: f_log_disk_tight == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the logs of {{ $labels.instance }} are near their limits, or its disk is near full"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxlogsnearlimit"
+      - alert: FBoxBackupFailed
+        expr: f_backup_last_run_ok == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the last {{ $labels.trigger }} backup of {{ $labels.instance }} failed"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxbackupfailed"
+      - alert: FBoxBackupStale
+        expr: f_backups > 0 and time() - f_backup_last_timestamp_seconds > 8 * 86400
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "the newest backup of {{ $labels.instance }} is more than eight days old"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxbackupstale"
+      - alert: FBoxHistoryPushFailing
+        expr: f_history_last_push_ok == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} cannot push its configuration's history"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxhistorypushfailing"
+      - alert: FBoxUpdateAvailable
+        expr: f_update_available == 1
+        for: 1d
+        labels:
+          severity: info
+        annotations:
+          summary: "a newer release of f is available for {{ $labels.instance }}"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxupdateavailable"
+      - alert: FBoxUpdateCheckFailing
+        expr: f_update_last_check_ok == 0
+        for: 1d
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} cannot reach its update channel"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxupdatecheckfailing"

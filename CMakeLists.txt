@@ -210,6 +210,8 @@ add_library(libf-sysconfig STATIC
   src/sysconfig/artifact.cc
   src/sysconfig/chrony.cc
   src/sysconfig/rsyslog.cc
+  src/sysconfig/metrics.cc
+  src/sysconfig/retention.cc
   src/sysconfig/ssh.cc
   # Atomic writes with modes, used by the sshd drop-in and libf-ssh.
   src/ssh/files.cc
@@ -530,6 +532,8 @@ add_library(libf-confd STATIC
   # The door to the box's own update: runs f-update for a client that
   # may not run apt (f/confd/update_verb.h).
   src/confd/update_verb.cc
+  src/confd/observe_verbs.cc
+  src/confd/journal_verb.cc
   # The door to the box's stored backups (f/confd/backup_verb.h).
   src/confd/backup_verb.cc
   # The door to the configuration's history (f/confd/history_verb.h).
@@ -772,6 +776,12 @@ install(FILES CHANGELOG.md DESTINATION share/doc/f-firewall
 # it runs, and its own launcher (deploy/f_agent_launcher.py).
 install(PROGRAMS deploy/f_agent_launcher.py
   DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-agent COMPONENT f)
+# f-metrics, the appliance's Prometheus endpoint: the same package, its
+# own launcher (deploy/f_metrics_launcher.py).
+install(PROGRAMS deploy/f_metrics_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-metrics COMPONENT f)
+install(PROGRAMS deploy/f_events_launcher.py
+  DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME f-events COMPONENT f)
 install(DIRECTORY agent/f_agent/
   DESTINATION lib/f/python/f_agent
   COMPONENT f
@@ -808,6 +818,10 @@ install(FILES
   DESTINATION ${F_SHARE}
   COMPONENT f
 )
+# logrotate's rules for /var/log/f, copied to /etc/logrotate.d/f once
+# (deploy/debian/postinst, firstboot).
+install(FILES deploy/logrotate/f DESTINATION ${F_SHARE}
+  RENAME logrotate.conf COMPONENT f)
 install(PROGRAMS deploy/firstboot/firstboot.py
   DESTINATION ${F_SHARE} COMPONENT f)
 # Reference only. Deliberately NOT installed into /etc/systemd/network:
@@ -832,6 +846,8 @@ install(FILES
   deploy/systemd/f-datapath-tune.service
   deploy/systemd/f-fd-retry.service
   deploy/systemd/f-update.service
+  deploy/systemd/f-metrics.service
+  deploy/systemd/f-events.service
   deploy/systemd/f-backup@.service
   deploy/systemd/f-backup.timer
   deploy/systemd/f-backup-change.path

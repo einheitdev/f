@@ -16,6 +16,7 @@
 #include <sstream>
 #include <utility>
 
+#include "adapters/fw/metrics_view.h"
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/edit.h"
 #include "f/sysconfig/net.h"
@@ -824,6 +825,61 @@ auto EditSystem(std::string_view document, const json& op,
         std::format("route to {} via {}{}", to, via,
                     iface.empty() ? std::string() : " on " + iface));
   }
+  if (what == "retention") {
+    // logging.retention from Settings, Monitoring: each a number, or
+    // empty for the default.
+    const auto parsed = sc::ParseSystemConfigString(out.document);
+    auto r = parsed ? parsed->retention : sc::LogRetention{};
+    const std::pair<const char*, int*> keys[] = {
+        {"journal_mb", &r.journal_mb}, {"journal_days", &r.journal_days},
+        {"file_mb", &r.file_mb},       {"keep", &r.keep},
+        {"history_mb", &r.history_mb}, {"snapshots", &r.snapshots}};
+    std::string said;
+    for (const auto& [key, field] : keys) {
+      const auto v = Str(op, key);
+      if (v.empty()) {
+        *field = 0;
+        continue;
+      }
+      if (v.size() > 6 || v.find_first_not_of("0123456789") !=
+                              std::string::npos) {
+        return std::unexpected(std::format("{} '{}' is not a number", key,
+                                           v));
+      }
+      *field = std::stoi(v);
+      said += std::format(" {} {}", key, v);
+    }
+    r.stated = true;
+    return done(sc::SetLogRetention(out.document, r),
+                "einheit-f set log retention" + said,
+                "the logs' limits" + (said.empty() ? std::string(
+                                                         " back to their "
+                                                         "defaults")
+                                                   : said));
+  }
+  if (what == "metrics") {
+    // The words `set metrics` takes, from the Monitoring form.
+    std::vector<std::string> words;
+    for (const char* key : {"enabled", "port", "bind", "tls", "auth"}) {
+      const auto v = Str(op, key);
+      if (v.empty()) continue;
+      words.push_back(key);
+      words.push_back(v);
+    }
+    const auto parsed = sc::ParseSystemConfigString(out.document);
+    auto m = parsed ? parsed->metrics : sc::MetricsConfig{};
+    if (auto ok = ApplyMetricsWords(words, &m); !ok) {
+      return std::unexpected(ok.error());
+    }
+    std::string said;
+    for (const auto& w : words) said += " " + w;
+    return done(sc::SetMetrics(out.document, m),
+                "einheit-f set metrics" + said,
+                std::format("metrics {} on port {}{}{}",
+                            m.enabled ? "served" : "off", m.port,
+                            m.tls ? ", https" : ", plain http",
+                            m.auth ? ", with a password" : ""));
+  }
   if (what == "log_remote" || what == "log_remote_off") {
     const auto host = Str(op, "host");
     if (!IsHostOrAddress(host)) {
@@ -844,18 +900,57 @@ auto EditSystem(std::string_view document, const json& op,
           std::format("port '{}' is not from 1 to 65535", port_word));
     }
     const int port = port_word.empty() ? 514 : std::stoi(port_word);
-    auto protocol = Str(op, "protocol");
-    if (protocol.empty()) protocol = "udp";
-    if (protocol != "udp" && protocol != "tcp") {
+    sc::LogTarget t;
+    t.host = host;
+    t.port = port;
+    t.protocol = Str(op, "protocol").empty() ? "udp" : Str(op, "protocol");
+    if (t.protocol != "udp" && t.protocol != "tcp" && t.protocol != "tls") {
       return std::unexpected(std::format(
-          "'{}' is not a transport: udp or tcp", protocol));
+          "'{}' is not a transport: udp, tcp or tls", t.protocol));
     }
-    return done(
-        sc::SetLogRemote(out.document, host, port, protocol),
-        std::format("einheit-f set log remote {} port {} protocol {}",
-                    host, port, protocol),
-        std::format("the log is copied to {}:{} over {}", host, port,
-                    protocol));
+    t.format = Str(op, "format").empty() ? "legacy" : Str(op, "format");
+    // The streams: checkboxes stream_<name>, or a list.
+    for (const char* st : sc::kLogStreams) {
+      if (Str(op, (std::string("stream_") + st).c_str()) == "on") {
+        t.streams.push_back(st);
+      }
+    }
+    t.ca = Str(op, "ca");
+    t.server_name = Str(op, "server_name");
+    const auto rate_word = Str(op, "rate");
+    if (!rate_word.empty()) {
+      if (rate_word.size() > 6 ||
+          rate_word.find_first_not_of("0123456789") != std::string::npos) {
+        return std::unexpected(
+            std::format("rate '{}' is not a number", rate_word));
+      }
+      t.rate = std::stoi(rate_word);
+    }
+    // A TLS collector keeps the CA it has unless a new one was given.
+    if (t.protocol == "tls" && t.ca.empty()) {
+      if (const auto cur = sc::ParseSystemConfigString(out.document)) {
+        for (const auto& old : cur->log_targets) {
+          if (old.host == host) t.ca = old.ca;
+        }
+      }
+    }
+    if (t.protocol != "tls") {
+      t.ca.clear();
+      t.server_name.clear();
+    }
+    std::string cli = std::format(
+        "einheit-f set log remote {} port {} protocol {}", host, port,
+        t.protocol);
+    if (t.format != "legacy") cli += " format " + t.format;
+    if (!t.streams.empty()) {
+      std::string list;
+      for (const auto& st : t.streams) list += (list.empty() ? "" : ",") + st;
+      cli += " streams " + list;
+    }
+    if (t.rate != 0) cli += std::format(" rate {}", t.rate);
+    return done(sc::SetLogRemote(out.document, t), cli,
+                std::format("the log is copied to {}:{} over {}", host,
+                            port, t.protocol));
   }
   // sshd's settings (f/sysconfig/ssh.h), from Settings, SSH. Each
   // field that is present is one `set ssh`; `ssh_release` gives sshd

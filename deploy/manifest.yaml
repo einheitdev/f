@@ -238,6 +238,43 @@ components:
       Needs fwl beside it, because it compiles. An appliance never
       runs it.
 
+  - id: f-metrics
+    group: compiler
+    kind: python-package
+    source: agent/f_agent
+    dest: "{prefix}/bin/f-metrics"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/f_metrics_launcher.py
+    requirement: optional
+    required_when: metrics are served (`set metrics enabled on`)
+    needed_by: f-metrics.service
+    provided_by: this package; the standard library
+    features: [metrics]
+    verify_command: ["f-metrics", "--help"]
+    why: >-
+      The box's Prometheus endpoint: asks fd, f-confd, the kernel's
+      counters, dnsmasq and chronyd at every scrape and renders them
+      with f-agent's renderer and the names f-agent uses where they mean
+      the same.
+
+  - id: f-events
+    group: compiler
+    kind: python-package
+    source: agent/f_agent
+    dest: "{prefix}/bin/f-events"
+    lib_dest: "{prefix}/lib/f/python"
+    launcher: deploy/f_events_launcher.py
+    requirement: optional
+    required_when: a log collector asks for drops, flows or leases
+    needed_by: f-events.service
+    provided_by: this package; the standard library
+    features: [log-forwarding]
+    verify_command: ["f-events", "--help"]
+    why: >-
+      Asks fd for its drop events and flow records and reads the lease
+      file once a second, and writes each as one syslog line held to a
+      rate per stream, for the collectors that ask for them.
+
   - id: kubectl-f
     group: compiler
     kind: python-package
@@ -326,6 +363,34 @@ components:
       Runs an update f-confd was asked for: apt, the restarts, the
       health check and the confirm window. Without it `update check`
       and `update apply` are accepted and nothing ever runs them.
+
+  - id: unit-f-metrics
+    group: units
+    kind: file
+    source: deploy/systemd/f-metrics.service
+    dest: /usr/lib/systemd/system/f-metrics.service
+    mode: "0644"
+    requirement: required
+    needed_by: the metrics endpoint (set metrics, Settings, Monitoring)
+    features: [metrics]
+    why: >-
+      Runs f-metrics as a user of its own with the control group, its
+      certificate and account handed over by systemd. Without it
+      `metrics: enabled: on` is accepted and nothing serves /metrics.
+
+  - id: unit-f-events
+    group: units
+    kind: file
+    source: deploy/systemd/f-events.service
+    dest: /usr/lib/systemd/system/f-events.service
+    mode: "0644"
+    requirement: required
+    needed_by: the drops, flows and leases streams of a log collector
+    features: [log-forwarding]
+    why: >-
+      Runs f-events, which writes fd's drop events and flow records and
+      the lease changes as rate-limited syslog lines. Without it a
+      collector asked for those streams receives nothing of them.
 
   - id: unit-f-backup
     group: units
@@ -831,6 +896,20 @@ components:
     why: >-
       Configuration revisions, the confirm deadline that has to survive
       a restart, the device journal and the DHCP leases.
+
+  - id: logrotate-f
+    group: data
+    kind: file
+    source: deploy/logrotate/f
+    dest: "{prefix}/share/f/logrotate.conf"
+    mode: "0644"
+    requirement: optional
+    required_when: logrotate is installed (the image has it)
+    needed_by: logrotate, for /var/log/f
+    why: >-
+      The rules the package's postinst and firstboot copy to
+      /etc/logrotate.d/f once: size and age limits, gzip and
+      copytruncate for what is written to /var/log/f.
 
   - id: dir-var-log-f
     group: dirs

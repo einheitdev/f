@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""A journalctl for a dev box with no journald, for the Logs page's
+browser check only (tests/ui/e2e_observe.py puts it in place and takes
+it away).
+
+It answers the subset f-confd's `journal` verb asks for
+(src/confd/journal_verb.cc), from the dev box's daemon logs in
+/var/log/f: fd.log is fd.service, confd.log f-confd.service,
+console-ui.log einheit-f-ui.service. A line's cursor is its file and
+number; its time is when the line was read first (kept in a side file),
+so that new lines are newer.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+
+LOGS = {"fd.service": "/var/log/f/fd.log",
+        "f-confd.service": "/var/log/f/confd.log",
+        "einheit-f-ui.service": "/var/log/f/console-ui.log"}
+SEEN = "/run/fake-journal.json"
+
+def main():
+  """Print the entries asked for, as `journalctl -o json` does."""
+  args = sys.argv[1:]
+  units, prio, since, until, grep, after, lines = [], 7, 0, 0, None, "", 50
+  for a in args:
+    key, _, value = a.partition("=")
+    if key == "--unit":
+      units.append(value)
+    elif key == "--priority":
+      prio = int(value.split("..")[-1])
+    elif key == "--since":
+      since = int(value.lstrip("@"))
+    elif key == "--until":
+      until = int(value.lstrip("@"))
+    elif key == "--grep":
+      grep = re.compile(value, re.IGNORECASE)
+    elif key == "--after-cursor":
+      after = value
+    elif key == "--lines":
+      lines = int(value)
+  try:
+    with open(SEEN, encoding="utf-8") as f:
+      seen = json.load(f)
+  except (OSError, ValueError):
+    seen = {}
+  now = int(time.time() * 1e6)
+  out = []
+  for unit, path in LOGS.items():
+    if units and unit not in units:
+      continue
+    try:
+      with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read().splitlines()
+    except OSError:
+      continue
+    for n, line in enumerate(text):
+      key = f"{os.path.basename(path)}:{n}"
+      t = seen.setdefault(key, now)
+      p = 3 if "error" in line.lower() else 4 if "warn" in line.lower() else 6
+      out.append({"__CURSOR": f"s=fake;i={t:x}{n:x}",
+                  "__REALTIME_TIMESTAMP": str(t), "_SYSTEMD_UNIT": unit,
+                  "PRIORITY": str(p), "_PID": "1",
+                  "SYSLOG_IDENTIFIER": unit.split(".")[0],
+                  "MESSAGE": line, "_order": (t, key)})
+  with open(SEEN, "w", encoding="utf-8") as f:
+    json.dump(seen, f)
+  out.sort(key=lambda e: e["_order"])
+  if after:
+    at = [i for i, e in enumerate(out) if e["__CURSOR"] == after]
+    out = out[at[0] + 1:] if at else out
+  out = [e for e in out if int(e["PRIORITY"]) <= prio
+         and (not since or int(e["__REALTIME_TIMESTAMP"]) >= since * 1e6)
+         and (not until or int(e["__REALTIME_TIMESTAMP"]) <= until * 1e6)
+         and (grep is None or grep.search(e["MESSAGE"]))]
+  out = out[-lines:]
+  for e in out:
+    del e["_order"]
+    print(json.dumps(e))
+  return 0 if out else 1
+
+if __name__ == "__main__":
+  sys.exit(main())

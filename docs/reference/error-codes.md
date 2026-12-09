@@ -98,6 +98,27 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC084` | A zone asks for `ipv6: ra` in a document that has an externally addressed port. | Being the v6 router turns on IPv6 forwarding for the whole host, and the kernel then ignores the router advertisements the external ports take their addresses from. Use `ipv6: off`, or let f own every port. |
 | `SC085` | An f-addressed VLAN rides on an externally addressed parent. | f attaches a VLAN through its parent's `.network`, which it does not write for an external port. Create the VLAN on the host and mark it external too, or let f own the parent. |
 
+### Log shipping
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC073` | A collector's `format`, a stream or its `rate` is not one f knows. | `legacy`, `rfc5424` or `json`; streams `all`, `system`, `drops`, `flows`, `leases`, `changes`, `updates`, `audit`; a rate of 1 to 100000. |
+| `SC074` | A `tls` collector has no `ca`, or one outside `/etc/f/logging/`; or `ca`/`server_name` on a collector that is not `tls`; or a `server_name` that is not a host name. | `einheit-f set log remote <host> protocol tls ca <pem file>`. |
+
+### Retention
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC075` | A limit of `logging.retention` is not a number, or out of its bounds (journal 32 to 8192 MiB, 1 to 3650 days, a change log of 1 to 256 MiB with 1 to 50 kept, a history of 0 to 4096 MiB, 10 to 100,000 snapshots). | A number in its bounds, or leave it out for the default. |
+
+### Metrics
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC090` | `metrics.port` is out of range, or a port the box already serves (22, 53, 67, 80, 123, 443). | 9890, the default, or another free port. |
+| `SC091` | `metrics.bind` is not an IPv4 address. | Leave it out: the policy then decides where it listens, as for the console. |
+| `SC092` | A warning: metrics are served over plain HTTP without a password. | `tls: on` and `auth: on` ([observability.md](../observability.md#on-an-appliance)). |
+
 ### Time
 
 | Code | Meaning | Usual fix |

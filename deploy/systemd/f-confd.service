@@ -48,6 +48,9 @@ SystemCallArchitectures=native
 
 # sshd's drop-in (f/sysconfig/ssh.h): an apply writes it and checks it
 # with `sshd -t`. The leading "-" keeps a box without sshd starting.
+# /etc/rsyslog.d: the forwarding drop-in (logging.remote), and
+# /etc/systemd/journald.conf.d: the journal's caps (logging.retention);
+# `-` for each, as a box may have neither.
 ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f -/etc/ssh/sshd_config.d
 # The services' generated files that cannot live under /etc/f: chrony's
 # (Debian's AppArmor profile confines chronyd to /etc/chrony), rsyslog's
@@ -62,6 +65,8 @@ ReadWritePaths=/etc/f /etc/systemd/network /var/lib/f -/etc/ssh/sshd_config.d
 # f-confd: the package's postinst restarts it, apt installing rsyslog
 # does not.
 ReadWritePaths=-/etc/chrony -/etc/rsyslog.d -/etc/sysctl.d
+# journald's caps (logging.retention).
+ReadWritePaths=-/etc/systemd/journald.conf.d
 StateDirectory=f
 RuntimeDirectory=f
 RuntimeDirectoryPreserve=yes

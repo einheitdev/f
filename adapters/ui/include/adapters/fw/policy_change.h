@@ -74,6 +74,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/rotating_log.h"
 #include "adapters/fw/policy_check.h"
 #include "adapters/fw/views.h"
 #include "f/policy/files.h"
@@ -120,6 +121,10 @@ struct ChangeConfig {
   /// The box's change rules (f/sysconfig/change_rules.h), read again
   /// for every review and every apply.
   std::string change_rules = ::f::sysconfig::kChangeRulesPath;
+  /// How large the change log grows before it is rotated, and how many
+  /// compressed generations are kept (logging.retention), read at
+  /// every entry. Unset: 4 MiB and 5.
+  std::function<RotationLimits()> log_limits;
 };
 
 /// What an Apply was asked with: the window, and what the box's
@@ -348,6 +353,8 @@ class PolicyChanges {
 
   ChangeConfig cfg_;
   ChangeDeps deps_;
+  // changes.jsonl, rotated at a size into gzip generations.
+  RotatingLog log_;
   /// A digest of `user`'s candidate: its text and its tests.
   auto CandidateDigest(const std::string& user) const -> std::string;
 

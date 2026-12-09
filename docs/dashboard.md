@@ -8,7 +8,7 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 
 - **Top bar.** The node (its hostname, with a dot: green when `fd` answers and every port the policy names is filtered, amber when something is unconfirmed or the policy file differs from what is loaded, red when `fd` does not answer or a port is not filtered), where you are, a field that finds pages, and your account: the theme switch (dark and light) and logout.
 - **Rail.** Five sections. The numbers beside the entries are live: the drop rate, tracked connections, active translations, zones with rules, declared counters.
-- **Status bar.** Whether `fd` is connected, and if not, why, in `fd`'s or the kernel's own words; how many of the policy's ports are filtered; which policy file and digest is loaded and whether the file on disk still is that text; `fd`'s version and uptime; how often the dashboard samples and how much history it holds; the time.
+- **Status bar.** Whether `fd` is connected, and if not, why, in `fd`'s or the kernel's own words; how many of the policy's ports are filtered; which policy file and digest is loaded and whether the file on disk still is that text; `fd`'s version and uptime; how often the dashboard samples and how much history it keeps on disk; the time.
 - **A bar under the top bar** while a policy is live but unconfirmed: whose change it is, the time left until it reverts, and Confirm, Revert now and Extend for those who may change things.
 
 ## What each page answers
@@ -38,6 +38,8 @@ How to reach it is in [install.md](install.md#5-reaching-the-console): HTTPS on 
 | **Settings › Backup** | The backups the box keeps by itself, with their schedule; the box's whole configuration as one file to download; and a backup, stored or uploaded, restored into your candidates ([Backup](#backup)). |
 | **Settings › History** | The configuration's history in git: a commit for every confirmed change with who made it, the diff of each, a version restored into your candidates, and the remote it is pushed to ([History](#history)). |
 | **Settings** | What you chose for yourself (theme, rows, times, numbers, the start page, the editor), the box's change rules, and what the System page showed: `fd`'s version, process and bundle state, the dashboard's sampling and history, who you are logged in as. See [Settings](#settings). |
+| **Settings › Monitoring** | The box's Prometheus endpoint: on or off, its port, HTTPS and its account, where it listens and why, a scrape configuration to copy, and one scrape to look at. See [observability.md § On an appliance](observability.md#on-an-appliance). |
+| **Settings › Logs** | The journal of the box's own services (fd, f-confd, f-update, dnsmasq, chrony, the console, f-metrics, firstboot, sshd, rsyslog), filtered by unit, priority, range and text, new lines arriving while it is open, and an export of what is filtered. See [Logs](#logs). |
 
 ## What is measured, and what is not
 
@@ -433,24 +435,33 @@ A box with dozens of ports, tens of zones and hundreds of VLAN sub-interfaces is
 
 A filter is free text (every word must appear in the row), or `key=value` followed by `Enter`, which becomes a chip: `zone=`, `src=`, `dst=`, `port=`, `rule=` (a line number or text of the rule), `proto=`, and on Connections and NAT `state=`. Filters and the time range are in the address, so a filtered view can be bookmarked or sent to someone.
 
+## Logs
+
+Settings › Logs, for an operator or an admin (the lines carry addresses and user names, so a viewer is not offered the page and its routes refuse one; Settings › Monitoring stays every role's), shows the journal of the box's own services, newest first, up to 500 lines of the range (15m, 1h, 24h, 7d). **Unit** chooses one of them, **Priority** the least urgent shown (*info or worse* by default; *debug* shows everything), **Text** what a line must contain, in any case and as written: it is never read as a pattern. The filter is in the address. While **Live** is on, a line a service writes is on top of the page within two seconds; *Live* off keeps the page still. **Text** and **JSON** export what the filter selects, up to 5,000 lines (and a mebibyte), as one line each or one JSON object each.
+
+The console reads no journal file and is in no group that may (`systemd-journal` would let it read every unit's log, sshd's failed logins with the names tried among them). It asks `f-confd`, whose socket it already reaches, and `f-confd` runs `journalctl` for the units of one list in its code (f-backup and f-history by their identifier when asked for alone, since a backup taken now runs inside f-confd's own unit) with an argument vector it builds: no unit, pattern or path the browser sends is ever passed on. While a page is open the console asks for new lines every two seconds and tells the page on its own WebSocket, `/settings/logs/events`, as Traffic › Leases is told; nobody watching, nothing is asked. It is not the Diagnostics run stream: that one carries one user's run, line by line, and a version on a topic is all a page of the journal needs.
+
 ## History, and its limits
 
-`fd` keeps no history. The dashboard samples it every `--sample-ms` (one second by default) and keeps what it saw **in memory**:
+`fd` keeps no history. The dashboard samples it every `--sample-ms` (one second by default) and keeps what it saw, *since 0.17* **on disk**, in its state directory (`/var/lib/f/ui/history/`), so a restart of the console, an update or a reboot keeps it:
 
-| Range | Resolution |
-|---|---|
-| 15 minutes | every sample |
-| 6 hours | 10 second means |
-| 24 hours | 60 second means |
+| Kept for | Resolution | Ranges read from it |
+|---|---|---|
+| a day | every sample | 1h |
+| 30 days | one-minute means | 24h, 7d |
+| a year | one-hour means | 30d, 1y |
 
-- It starts when the dashboard starts and is **lost when the dashboard restarts**. The status bar says how much there is.
+The Overview's range control chooses 1h, 24h, 7d, 30d or 1y, and beside it what the plot is of: the box, one zone that counts its verdicts (`stats = on`), or one port. A plot is sent at most 1,000 points; a longer range is averaged down to that, and every number on it is written as you chose under [Numbers](#numbers).
+
+- **On disk.** One file per series of a fixed size, about 550 KiB (a day of seconds, thirty days of minutes and a year of hours as 32-bit floats), written in place: a sample is four bytes written where its slot is, so the files never grow and the oldest point is overwritten when a ring goes round. The series of the box come first, then each zone's and each port's (`rx`, `tx`, allowed, dropped) and the policy's counters. Together they may take at most `--history-mb` (64 MiB by default: about 115 series; a box with four ports, four zones and five counters keeps 35 series in about 19 MiB). A series past that is kept for a day in memory only, as all of it was before 0.17, and Settings says how much is on disk and of how much. Files of series that are no longer recorded are removed, the least recently written first, when the files are over the budget as the console starts.
+- **Across a restart.** What the open minute and the open hour held is written once a minute, so a restart loses at most a minute of the coarse tiers; the time the console was not running is a gap.
 - A stretch in which `fd` did not answer is a gap in the plot, not a zero.
 - When a counter starts again (a reload restarts the policy's counters and the drop tally), that sample has no rate: a gap, not a spike.
 - Drop counts by rule and by source are kept per minute for a day. A single minute keeps at most 512 distinct sources; the rest are counted together as `(other)`.
 - The Drops table holds the most recent 4,096 events and shows the newest 200 that match the filter.
 - "Recent reloads" lists what the dashboard itself saw happen, plus `fd`'s start and last reload as `fd` reported them when the dashboard started. `fd` keeps no log of changes and none of who made them.
 
-For anything longer, or across restarts, scrape `fd`'s metrics with Prometheus ([observability.md](observability.md)).
+For more than a year, more series, or the box's history somewhere else, scrape it with Prometheus ([observability.md § On an appliance](observability.md#on-an-appliance)).
 
 ## Labels and alignment
 

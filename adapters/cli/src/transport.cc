@@ -7,6 +7,7 @@
 
 #include "adapters/fw/dhcp_view.h"
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/metrics_view.h"
 #include "adapters/fw/verbs.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/policy_builder.h"
@@ -17,6 +18,7 @@
 #include "adapters/fw/policy_zones.h"
 #include "adapters/fw/password_prompt.h"
 #include "f/version.h"
+#include "f/sysconfig/retention.h"
 #include "f/sysconfig/backup.h"
 
 #include <arpa/inet.h>
@@ -1167,6 +1169,15 @@ class FLocalTransport final
     }
     if (req.command == "log_remote_set") {
       return HandleLogRemoteSet(req);
+    }
+    if (req.command == "metrics_set") return HandleMetricsSet(req);
+    if (req.command == "log_retention_set") {
+      return HandleLogRetentionSet(req);
+    }
+    if (req.command == "show_metrics") return HandleShowMetrics(req);
+    if (req.command == "metrics_password_set" ||
+        req.command == "metrics_password_delete") {
+      return HandleMetricsPassword(req);
     }
     if (req.command == "log_remote_delete") {
       return HandleLogRemoteDelete(req);
@@ -2421,6 +2432,40 @@ class FLocalTransport final
   /// network (the factory LAN is 192.168.0.1/24, and so is many an
   /// upstream router): what is wrong and what to do, for `show status`
   /// and the local console. Nothing is changed for it.
+  /// The logs and records over nine tenths of their limits, or the disk
+  /// under what journald is told to leave: one line, from f-confd's
+  /// `observe` (f/sysconfig/retention.h). Nothing when f-confd cannot
+  /// say.
+  auto AddLogDiskNote(const proto::Request& from, json* body) -> void {
+    if (!confd_) return;
+    auto resp = ConfdRequest(from, "observe", {}, {},
+                             std::chrono::seconds(10));
+    if (!resp || resp->status != proto::ResponseStatus::Ok) return;
+    const auto j = json::parse(resp->data.begin(), resp->data.end(),
+                               nullptr, false);
+    if (!j.is_object() || !j.contains("disk") || !j["disk"].is_object()) {
+      return;
+    }
+    const auto& d = j["disk"];
+    if (!d.value("tight", false)) return;
+    std::string over;
+    for (const auto& c : d.value("categories", json::array())) {
+      const auto bytes = c.value("bytes", uint64_t{0});
+      const auto limit = c.value("limit", uint64_t{0});
+      if (limit > 0 && bytes * 10 > limit * 9) {
+        over += std::format("{}{} {} MiB of {}", over.empty() ? "" : ", ",
+                            c.value("name", ""), bytes >> 20, limit >> 20);
+      }
+    }
+    (*body)["log_disk"] =
+        over.empty()
+            ? std::format("{} MiB free where the logs are, under the {} "
+                          "MiB journald leaves",
+                          d.value("free_bytes", uint64_t{0}) >> 20,
+                          d.value("keep_free_bytes", uint64_t{0}) >> 20)
+            : over + " (`set log retention`)";
+  }
+
   auto AddLanClashNote(json* body) const -> void {
     const auto clash =
         fw::FindLanClash(SourceText(), fw::KernelNetworksOf);
@@ -2635,6 +2680,7 @@ class FLocalTransport final
     }
     AddFeaturesNote(&body);
     AddLanClashNote(&body);
+    AddLogDiskNote(req, &body);
     if (candidate_.active) {
       body["session"] = {
           {"policy_dirty", PolicyDirty()},
@@ -7735,44 +7781,102 @@ class FLocalTransport final
 
   auto HandleLogRemoteSet(const proto::Request& req)
       -> proto::Response {
-    // `set log remote <host> [port <n>] [protocol udp|tcp]`
-    std::string host, proto = "udp";
-    int port = 514;
+    // `set log remote <host> [port <n>] [protocol udp|tcp|tls]
+    //  [format legacy|rfc5424|json] [streams <a,b>] [ca <pem file>]
+    //  [name <server name>] [rate <lines a second>]`
+    constexpr const char* kUsage =
+        "set log remote <host> [port <n>] [protocol udp|tcp|tls] "
+        "[format legacy|rfc5424|json] [streams all|system,drops,...] "
+        "[ca <pem file>] [name <server name>] [rate <n>]";
+    sc::LogTarget t;
+    std::string ca_file;
+    auto number = [&](const std::string& v, int* out) {
+      if (v.empty() || v.size() > 6 ||
+          v.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+      }
+      *out = std::stoi(v);
+      return true;
+    };
     for (std::size_t i = 0; i < req.args.size(); ++i) {
       const auto& a = req.args[i];
+      const bool has = i + 1 < req.args.size();
       if (i == 0) {
-        host = a;
-      } else if (a == "port" && i + 1 < req.args.size()) {
-        const auto& v = req.args[++i];
-        if (v.empty() ||
-            v.find_first_not_of("0123456789") != std::string::npos) {
+        t.host = a;
+      } else if (a == "port" && has) {
+        if (!number(req.args[++i], &t.port)) {
           return MakeErr(req.id, "bad_argument",
-              std::format("port '{}' is not a number", v));
+              std::format("port '{}' is not a number", req.args[i]));
         }
-        port = std::stoi(v);
-      } else if (a == "protocol" && i + 1 < req.args.size()) {
-        proto = req.args[++i];
+      } else if (a == "protocol" && has) {
+        t.protocol = req.args[++i];
+      } else if (a == "format" && has) {
+        t.format = req.args[++i];
+      } else if (a == "streams" && has) {
+        const auto& list = req.args[++i];
+        for (std::size_t at = 0; at <= list.size();) {
+          auto end = list.find(',', at);
+          if (end == std::string::npos) end = list.size();
+          if (end > at) t.streams.push_back(list.substr(at, end - at));
+          at = end + 1;
+        }
+      } else if (a == "ca" && has) {
+        ca_file = req.args[++i];
+      } else if (a == "name" && has) {
+        t.server_name = req.args[++i];
+      } else if (a == "rate" && has) {
+        if (!number(req.args[++i], &t.rate)) {
+          return MakeErr(req.id, "bad_argument",
+              std::format("rate '{}' is not a number", req.args[i]));
+        }
       } else {
         return MakeErr(req.id, "bad_argument",
-            std::format("unexpected '{}'", a),
-            "set log remote <host> [port <n>] "
-            "[protocol udp|tcp]");
+                       std::format("unexpected '{}'", a), kUsage);
       }
     }
-    if (host.empty()) {
+    if (t.host.empty()) {
       return MakeErr(req.id, "missing_args",
-          "Usage: set log remote <host> [port <n>] "
-          "[protocol udp|tcp]");
+                     std::string("Usage: ") + kUsage);
     }
-    auto edited = sc::SetLogRemote(SystemDocument(),
-                                   host, port, proto);
+    // The CA travels as text to f-confd, which checks it is one
+    // certificate and keeps it where the drop-in names it.
+    if (!ca_file.empty()) {
+      const auto pem = ReadFile(ca_file);
+      if (pem.empty()) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("{} cannot be read", ca_file));
+      }
+      if (auto denied = ConfdDenied(req.id)) return *denied;
+      auto resp = ConfdRequest(req, "log_ca", {t.host, pem});
+      if (!resp) return MakeErr(req.id, "confd_error", resp.error());
+      if (resp->status != proto::ResponseStatus::Ok) {
+        return MakeErr(req.id, "refused",
+                       resp->error ? resp->error->message : "refused");
+      }
+      const std::string kv(resp->data.begin(), resp->data.end());
+      const auto at = kv.find("path=");
+      if (at == std::string::npos) {
+        return MakeErr(req.id, "confd_error", "f-confd said no path");
+      }
+      t.ca = kv.substr(at + 5, kv.find('\n', at) - at - 5);
+    } else if (t.protocol == "tls") {
+      // Keep the CA a collector already has.
+      if (auto live = sc::ParseSystemConfigString(SystemDocument())) {
+        for (const auto& old : live->log_targets) {
+          if (old.host == t.host) t.ca = old.ca;
+        }
+      }
+    }
+    auto edited = sc::SetLogRemote(SystemDocument(), t);
     if (!edited) {
       return MakeErr(req.id, "invalid_edit", edited.error());
     }
     json j = {
-        {"host", host},
-        {"port", port},
-        {"protocol", proto},
+        {"host", t.host},
+        {"port", t.port},
+        {"protocol", t.protocol},
+        {"format", t.format},
+        {"streams", t.streams},
         {"config", SystemConfigPath()},
     };
     if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
@@ -7799,6 +7903,144 @@ class FLocalTransport final
     j["applied"] = true;
     j["persisted"] = true;
     return MakeOk(req.id, j);
+  }
+
+  /// `set log retention journal <MiB> days <n> files <MiB> keep <n>
+  /// history <MiB> snapshots <n>`, as many pairs as wanted; `default`
+  /// as a value goes back to the default.
+  auto HandleLogRetentionSet(const proto::Request& req)
+      -> proto::Response {
+    constexpr const char* kUsage =
+        "set log retention journal <MiB> days <n> files <MiB> keep <n> "
+        "history <MiB> snapshots <n>";
+    auto parsed = sc::ParseSystemConfigString(SystemDocument());
+    auto r = parsed ? parsed->retention : sc::LogRetention{};
+    const std::pair<const char*, int*> keys[] = {
+        {"journal", &r.journal_mb}, {"days", &r.journal_days},
+        {"files", &r.file_mb},      {"keep", &r.keep},
+        {"history", &r.history_mb}, {"snapshots", &r.snapshots}};
+    if (req.args.empty() || req.args.size() % 2 != 0) {
+      return MakeErr(req.id, "missing_args",
+                     std::string("Usage: ") + kUsage);
+    }
+    for (std::size_t i = 0; i + 1 < req.args.size(); i += 2) {
+      const auto& k = req.args[i];
+      const auto& v = req.args[i + 1];
+      int* out = nullptr;
+      for (const auto& [name, field] : keys) {
+        if (k == name) out = field;
+      }
+      if (out == nullptr) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("unknown limit '{}'", k), kUsage);
+      }
+      if (v == "default") {
+        *out = 0;
+      } else if (v.empty() || v.size() > 6 ||
+                 v.find_first_not_of("0123456789") != std::string::npos) {
+        return MakeErr(req.id, "bad_argument",
+                       std::format("'{}' is not a number", v), kUsage);
+      } else {
+        *out = std::stoi(v);
+      }
+    }
+    r.stated = true;
+    auto edited = sc::SetLogRetention(SystemDocument(), r);
+    if (!edited) return MakeErr(req.id, "invalid_edit", edited.error());
+    const auto l = sc::ResolveRetention(r);
+    json j = {{"retention",
+               {{"journal_mb", l.journal_mb},
+                {"journal_days", l.journal_days},
+                {"file_mb", l.file_mb},
+                {"keep", l.keep},
+                {"history_mb", l.history_mb},
+                {"snapshots", l.snapshots}}},
+              {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// The `metrics:` of the system configuration as it is on disk.
+  auto LiveMetrics() -> sc::MetricsConfig {
+    auto parsed = sc::ParseSystemConfigString(SystemDocument());
+    return parsed ? parsed->metrics : sc::MetricsConfig{};
+  }
+
+  /// `set metrics enabled on|off | port <n> | bind <a>|management |
+  /// tls on|off | auth on|off`, as many pairs as wanted.
+  auto HandleMetricsSet(const proto::Request& req) -> proto::Response {
+    auto m = LiveMetrics();
+    if (auto ok = fw::ApplyMetricsWords(req.args, &m); !ok) {
+      return MakeErr(req.id, "bad_argument", ok.error(),
+                     "set metrics enabled on port 9890 tls on auth on");
+    }
+    auto edited = sc::SetMetrics(SystemDocument(), m);
+    if (!edited) return MakeErr(req.id, "invalid_edit", edited.error());
+    json j = {{"metrics", MetricsJson(m)}, {"config", SystemConfigPath()}};
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  auto MetricsJson(const sc::MetricsConfig& m) -> json {
+    const auto listen = fw::ChooseListen(
+        ReadFile(cfg_.fw_source), static_cast<std::uint16_t>(m.port),
+        Features().Enabled(sc::Feature::kMetrics), fw::KernelAddressesOf);
+    return fw::MetricsView(m, Features().Enabled(sc::Feature::kMetrics),
+                           listen.zone.empty() ? std::string()
+                                               : listen.address,
+                           listen.zone, listen.why);
+  }
+
+  /// `show metrics`: the settings, where it listens and why, the URL,
+  /// and the scrape configuration a Prometheus needs.
+  auto HandleShowMetrics(const proto::Request& req) -> proto::Response {
+    json j = MetricsJson(LiveMetrics());
+    return MakeOk(req.id, j);
+  }
+
+  /// `set metrics password <user>` (asked for, never an argument) and
+  /// `no metrics password`. Hashed here; f-confd is given the hash.
+  auto HandleMetricsPassword(const proto::Request& req)
+      -> proto::Response {
+    std::vector<std::string> args;
+    std::string user;
+    if (req.command == "metrics_password_set") {
+      if (req.args.size() != 1) {
+        return MakeErr(req.id, "missing_args",
+                       "Usage: set metrics password <user>");
+      }
+      user = req.args[0];
+      auto pw = cfg_.read_password ? cfg_.read_password(user)
+                                   : ReadNewPassword(user);
+      if (!pw) {
+        return MakeErr(req.id, "no_password", pw.error(),
+                       "the password is asked for, never given as an "
+                       "argument; pipe it on stdin from a script");
+      }
+      auto hash = fw::HashMetricsPassword(*pw);
+      ui::auth::Wipe(*pw);
+      if (!hash) return MakeErr(req.id, "bad_password", hash.error());
+      args = {user, *hash};
+    }
+    if (auto denied = ConfdDenied(req.id)) return *denied;
+    auto resp = ConfdRequest(req, "metrics_password", args);
+    if (!resp) {
+      return MakeErr(req.id, "confd_error", resp.error(),
+                     "f-confd writes the metrics account; start it "
+                     "(systemctl start f-confd)");
+    }
+    if (resp->status != proto::ResponseStatus::Ok) {
+      return MakeErr(req.id, "refused",
+                     resp->error ? resp->error->message
+                                 : std::string("refused"));
+    }
+    return MakeOk(req.id, {{"user", user},
+                           {"cleared", user.empty()},
+                           {"auth", LiveMetrics().auth}});
   }
 
   auto HandleVlanSet(const proto::Request& req) -> proto::Response {

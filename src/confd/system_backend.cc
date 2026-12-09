@@ -18,6 +18,8 @@
 
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/chrony.h"
+#include "f/sysconfig/metrics.h"
+#include "f/sysconfig/retention.h"
 #include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/dnsmasq.h"
 #include "f/sysconfig/model.h"
@@ -221,6 +223,7 @@ auto DefaultActivator(std::string systemctl,
     };
 
     if (!act.networkd_changed.empty()) {
+      if (!report.empty()) report += "; ";
       auto [rc, out] = RunCommand({"networkctl", "reload"});
       if (rc != 0) {
         if (fail(std::format("networkctl reload failed ({}): {}", rc,
@@ -284,6 +287,12 @@ auto DefaultActivator(std::string systemctl,
       if (act.chrony_changed) {
         ropts.config_changed.push_back("f-chrony.service");
       }
+      if (act.metrics_changed) {
+        ropts.config_changed.push_back("f-metrics.service");
+      }
+      if (act.events_changed) {
+        ropts.config_changed.push_back("f-events.service");
+      }
       auto services = sc::ReconcileServices(*act.model, ropts);
       // Log forwarding, through the same judgement. rsyslog is the
       // distribution's unit: f restarts it onto a changed fragment and
@@ -305,6 +314,15 @@ auto DefaultActivator(std::string systemctl,
         }
       }
       say(services.Format());
+    }
+    if (act.journald_changed) {
+      // The caps count from journald's next start; its socket keeps
+      // every line meanwhile. Not a reason to refuse a change.
+      auto [rc, out] =
+          RunCommand({"systemctl", "restart", "systemd-journald.service"});
+      say(rc == 0 ? std::string("journald restarted with the new caps")
+                  : std::format("journald was not restarted ({}): {}", rc,
+                                out));
     }
     if (!act.hostname.empty()) {
       auto [rc, out] = RunCommand(
@@ -597,6 +615,21 @@ auto SystemBackend::Apply(const cc::Candidate& candidate)
   auto done =
       Install(*parsed, text, prior ? &*prior : nullptr, force, false);
   if (done) {
+    // Snapshots nothing needs any more: neither the commit history nor a
+    // confirm window names them, and they are not among the newest.
+    {
+      const auto state =
+          std::filesystem::path(opts_.snapshot_dir).parent_path().string();
+      const auto pruned = sc::PruneSnapshots(
+          opts_.snapshot_dir,
+          sc::ResolveRetention(parsed->retention).snapshots,
+          sc::DigestsNamedIn(state, opts_.snapshot_dir));
+      if (!pruned.removed.empty()) {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_report_ += std::format("; {} old snapshot(s) removed",
+                                    pruned.removed.size());
+      }
+    }
     std::lock_guard<std::mutex> lock(mu_);
     if (running_digest != digest) prior_digest_ = running_digest;
     return ++generation_;
@@ -784,6 +817,58 @@ auto SystemBackend::Install(const sc::SystemConfig& next,
     if (tz_ec || link.string() != want) {
       activation.timezone = next.timezone;
     }
+  }
+
+  // f-metrics' settings: written always, so that turning metrics off
+  // is read by a unit that is still starting, and a port change
+  // restarts it. Its own island: a change that leaves metrics.conf as
+  // it was does not act on f-metrics.
+  {
+    const auto path =
+        !opts_.metrics_conf.empty()
+            ? opts_.metrics_conf
+            : (std::filesystem::path(opts_.dnsmasq_conf).parent_path() /
+               "metrics.conf")
+                  .string();
+    auto mc = sc::ApplyMetricsConf(next, path);
+    if (!mc) {
+      return stop(cc::ApplyError::HardwareRejected, mc.error().message,
+                  true);
+    }
+    activation.metrics_changed = mc->changed;
+  }
+
+  // f-events' settings, beside them: which streams it writes.
+  {
+    const auto path =
+        (std::filesystem::path(opts_.dnsmasq_conf).parent_path() /
+         "events.conf")
+            .string();
+    auto ev = sc::InstallArtifact(path, sc::PlanEventsConf(next));
+    if (!ev) {
+      return stop(cc::ApplyError::HardwareRejected, ev.error(), true);
+    }
+    activation.events_changed = *ev;
+  }
+  // The change is about them exactly when their file changed.
+  if (activation.touched) {
+    if (activation.metrics_changed) {
+      activation.touched->push_back("f-metrics.service");
+    }
+    if (activation.events_changed) {
+      activation.touched->push_back("f-events.service");
+    }
+  }
+
+  // journald's caps, from logging.retention.
+  if (!opts_.journald_conf.empty()) {
+    auto jd = sc::InstallArtifact(
+        opts_.journald_conf,
+        sc::PlanJournald(sc::ResolveRetention(next.retention)));
+    if (!jd) {
+      return stop(cc::ApplyError::HardwareRejected, jd.error(), true);
+    }
+    activation.journald_changed = *jd;
   }
 
   // The configuration itself becomes the running one only once

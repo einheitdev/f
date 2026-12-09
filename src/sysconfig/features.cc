@@ -94,6 +94,11 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "SSH when one is set (`show history`, Settings, History); "
      "f-history.path. Off, nothing is recorded",
      true, true, false},
+    {Feature::kMetrics, "metrics", "the metrics endpoint",
+     "the box's own Prometheus endpoint (`metrics:`, `set metrics`, "
+     "Settings, Monitoring); f-metrics.service. Off on a Kubernetes "
+     "node, where f-agent serves the node's metrics",
+     true, true, false},
 }};
 
 auto Index(Feature f) -> std::size_t {
@@ -471,6 +476,12 @@ auto CheckFeatures(const SystemConfig& cfg, const FeatureSet& features)
           "system.yaml configures time (`services.ntp`)"));
     }
   }
+  if (off(Feature::kMetrics) && cfg.metrics.enabled) {
+    out.push_back(Contradiction(features, Feature::kMetrics,
+                                cfg.metrics.span,
+                                "system.yaml serves metrics "
+                                "(`metrics.enabled`)"));
+  }
   if (off(Feature::kSsh) && cfg.ssh.stated) {
     out.push_back(Contradiction(features, Feature::kSsh, cfg.ssh.span,
                                 "system.yaml runs sshd (`ssh:`)"));
@@ -502,6 +513,8 @@ auto UnitFeatures(const std::string& unit) -> std::vector<Feature> {
   }
   if (unit == "f-chrony.service") return {Feature::kNtp};
   if (unit == "f-update.service") return {Feature::kUpdates};
+  if (unit == "f-metrics.service") return {Feature::kMetrics};
+  if (unit == "f-events.service") return {Feature::kLogForwarding};
   if (unit.starts_with("f-backup")) return {Feature::kBackups};
   if (unit.starts_with("f-history")) return {Feature::kHistory};
   return {};
@@ -523,6 +536,8 @@ auto GateUnit(const std::string& unit, const SystemConfig* cfg,
       case Feature::kDhcp: return !cfg->dhcp.empty();
       case Feature::kDns: return !cfg->dns.empty();
       case Feature::kNtp: return !cfg->ntp.empty();
+      case Feature::kMetrics: return cfg->metrics.enabled;
+      case Feature::kLogForwarding: return !cfg->log_targets.empty();
       default: return false;
     }
   };

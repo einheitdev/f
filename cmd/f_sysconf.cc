@@ -45,6 +45,8 @@
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/networkd.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/retention.h"
+#include "f/sysconfig/rsyslog.h"
 #include "f/sysconfig/service_status.h"
 #include "f/sysconfig/sysctl.h"
 #include "f/sysconfig/storage.h"
@@ -445,7 +447,7 @@ auto main(int argc, char** argv) -> int {
   std::string what;
   render->add_option("what", what,
                      "dnsmasq | networkd | sysctl | ipv6 "
-                     "| chrony | units")
+                     "| chrony | rsyslog | units")
       ->required();
   auto* storage = app.add_subcommand(
       "storage", "Disk, bundles, and what logging has lost");
@@ -568,6 +570,8 @@ auto main(int argc, char** argv) -> int {
       std::cout << PlanIpv6(*cfg).sysctl_content;
     } else if (what == "chrony") {
       std::cout << PlanChrony(*cfg).content;
+    } else if (what == "rsyslog") {
+      std::cout << PlanRsyslog(*cfg).content;
     } else if (what == "units") {
       // The units the model implies, in the one derivation the apply
       // path acts on and `show services` reports against. Printed so
@@ -582,7 +586,7 @@ auto main(int argc, char** argv) -> int {
       }
     } else {
       std::cerr << "render: expected 'dnsmasq', 'networkd', 'sysctl', "
-                   "'ipv6', 'chrony' or 'units'\n";
+                   "'ipv6', 'chrony', 'rsyslog' or 'units'\n";
       return 2;
     }
     return 0;
@@ -823,9 +827,10 @@ auto main(int argc, char** argv) -> int {
     // that fills its own disk stops working, and it does it at the
     // office rather than on the bench.
     {
-      auto log_plan = PlanLogging(LogPolicy{});
-      auto wrote = f::sysconfig::InstallArtifact(journald_path,
-                                                 log_plan.content);
+      // The same text f-confd writes at every apply: one generator.
+      auto wrote = f::sysconfig::InstallArtifact(
+          journald_path, f::sysconfig::PlanJournald(
+                             f::sysconfig::ResolveRetention(cfg->retention)));
       if (!wrote) {
         std::cerr << wrote.error() << "\n";
         return 1;

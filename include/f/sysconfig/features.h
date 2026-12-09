@@ -93,10 +93,13 @@ enum class Feature {
   /// change, optionally pushed to a remote (`show history`, Settings,
   /// History). Off, nothing is recorded.
   kHistory,
+  /// The box's own Prometheus endpoint (`metrics:`, f-metrics). Off on
+  /// a Kubernetes node, where f-agent is the exporter.
+  kMetrics,
 };
 
 /// How many features there are.
-inline constexpr std::size_t kFeatureCount = 19;
+inline constexpr std::size_t kFeatureCount = 20;
 
 /// A preset: one answer for every feature.
 enum class Profile {

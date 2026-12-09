@@ -154,10 +154,29 @@ if(TARGET test_ui_config_history)
   )
 endif()
 
+# Settings, Monitoring: its template, rendered.
+if(TARGET test_ui_monitoring)
+  target_link_libraries(test_ui_monitoring PRIVATE ui_render
+    OpenSSL::Crypto)
+  target_compile_definitions(test_ui_monitoring PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 # Settings, Backup: the stored backups' view and the page, rendered.
 if(TARGET test_ui_backups)
   target_link_libraries(test_ui_backups PRIVATE ui_render)
   target_compile_definitions(test_ui_backups PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
+# Settings, Logs: its template, rendered.
+if(TARGET test_ui_logs)
+  target_link_libraries(test_ui_logs PRIVATE ui_render)
+  target_compile_definitions(test_ui_logs PRIVATE
     FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
     FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
   )

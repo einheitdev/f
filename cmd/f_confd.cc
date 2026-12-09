@@ -16,6 +16,7 @@
 /// (f::confd::SystemBackend) and a socket to reach it on.
 
 #include <grp.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -45,6 +46,8 @@
 #include "f/confd/backup_verb.h"
 #include "f/confd/console_setup.h"
 #include "f/confd/history_verb.h"
+#include "f/confd/journal_verb.h"
+#include "f/confd/observe_verbs.h"
 #include "f/confd/ssh_verbs.h"
 #include "f/confd/system_backend.h"
 #include "f/confd/system_verbs.h"
@@ -55,6 +58,10 @@
 #include "f/sysconfig/artifact.h"
 #include "f/sysconfig/change_rules.h"
 #include "f/sysconfig/features.h"
+#include "f/sysconfig/metrics.h"
+#include "f/sysconfig/parse.h"
+#include "f/sysconfig/retention.h"
+#include "f/sysconfig/storage.h"
 #include "f/control_socket.h"
 #include "f/health_probes.h"
 
@@ -199,6 +206,9 @@ auto main(int argc, char** argv) -> int {
   if (snapshot_opt->count() == 0) {
     opts.snapshot_dir = state_dir + "/snapshots";
   }
+  if (!no_activate) {
+    opts.journald_conf = f::sysconfig::kJournaldDropInPath;
+  }
   if (no_activate) {
     opts.activate = f::confd::NullActivator();
   } else {
@@ -308,6 +318,22 @@ auto main(int argc, char** argv) -> int {
     }
     for (const auto& line : report.units) {
       spdlog::warn("f-confd features: {}", line);
+    }
+  }
+
+  // Snapshots nothing names any more, once at start (each apply prunes
+  // again): the store had no bound at all before 0.17.
+  {
+    auto running = f::sysconfig::ParseSystemConfigFile(opts.config_path);
+    const auto limits = f::sysconfig::ResolveRetention(
+        running ? running->retention : f::sysconfig::LogRetention{});
+    const auto pruned = f::sysconfig::PruneSnapshots(
+        opts.snapshot_dir, limits.snapshots,
+        f::sysconfig::DigestsNamedIn(state_dir, opts.snapshot_dir));
+    if (!pruned.removed.empty()) {
+      spdlog::info("f-confd: {} configuration snapshot(s) nothing names "
+                   "removed, {} bytes",
+                   pruned.removed.size(), pruned.reclaimed);
     }
   }
 
@@ -422,7 +448,179 @@ auto main(int argc, char** argv) -> int {
     }
   }).detach();
 
+  // The journal of f's own units, for the console's Logs page: a client
+  // in the control group reads it here, and is never given the
+  // systemd-journal group, which reads every unit's
+  // (f/confd/journal_verb.h).
+  rt_opts.verbs[f::confd::kJournalVerb] = f::confd::JournalVerb(
+      "/usr/bin/journalctl",
+      f::confd::RealUpdateRunner(std::chrono::seconds(15)));
+
+  // What f-metrics exports of the configuration plane, and the metrics
+  // endpoint's account (f/confd/observe_verbs.h). The runtime is made
+  // below, from these options, so the verb reaches it through a
+  // pointer set once it exists.
+  //
+  // The runtime holds its lock while a verb runs, so the verb must not
+  // call back into it: what it says of the history and the window is
+  // a snapshot taken outside any request, every two seconds, by the
+  // thread below.
+  struct PlaneSnapshot {
+    std::mutex mu;
+    std::size_t commits = 0;
+    std::optional<nlohmann::json> confirm;
+  };
+  auto plane = std::make_shared<PlaneSnapshot>();
+  {
+    f::confd::ObserveSources src;
+    src.commits = [plane]() -> std::size_t {
+      std::lock_guard<std::mutex> lk(plane->mu);
+      return plane->commits;
+    };
+    src.confirm = [plane]() -> std::optional<nlohmann::json> {
+      std::lock_guard<std::mutex> lk(plane->mu);
+      return plane->confirm;
+    };
+    src.running = [path = opts.config_path]()
+        -> std::optional<f::sysconfig::SystemConfig> {
+      auto parsed = f::sysconfig::ParseSystemConfigFile(path);
+      if (!parsed) return std::nullopt;
+      return *parsed;
+    };
+    src.update = [update_tool,
+                  run = f::confd::RealUpdateRunner(
+                      std::chrono::seconds(20))]() -> nlohmann::json {
+      const auto [rc, out] = run({update_tool, "--json", "status"});
+      auto j = nlohmann::json::parse(out, nullptr, false);
+      if (rc != 0 || !j.is_object()) return nullptr;
+      // An observer reads the state, not the record of it.
+      j.erase("history");
+      j.erase("versions");
+      return j;
+    };
+    src.now = [] {
+      return static_cast<std::int64_t>(::time(nullptr));
+    };
+    src.disk = [path = opts.config_path]() -> nlohmann::json {
+      auto running = f::sysconfig::ParseSystemConfigFile(path);
+      const auto limits = f::sysconfig::ResolveRetention(
+          running ? running->retention : f::sysconfig::LogRetention{});
+      const auto use = f::sysconfig::DiskUse(limits);
+      struct statvfs vfs{};
+      std::uint64_t free_bytes = 0;
+      if (::statvfs("/var/log", &vfs) == 0) {
+        free_bytes = static_cast<std::uint64_t>(vfs.f_bavail) * vfs.f_frsize;
+      }
+      nlohmann::json cats = nlohmann::json::array();
+      for (const auto& c : use) {
+        cats.push_back({{"name", c.name}, {"path", c.path},
+                        {"bytes", c.bytes}, {"limit", c.limit}});
+      }
+      return {{"categories", cats},
+              {"free_bytes", free_bytes},
+              {"keep_free_bytes",
+               static_cast<std::uint64_t>(limits.keep_free_mb) << 20},
+              {"tight", f::sysconfig::DiskTight(use, free_bytes, limits)},
+              {"limits",
+               {{"journal_mb", limits.journal_mb},
+                {"journal_days", limits.journal_days},
+                {"file_mb", limits.file_mb},
+                {"keep", limits.keep},
+                {"history_mb", limits.history_mb},
+                {"snapshots", limits.snapshots}}}};
+    };
+    auto status_of = [](const std::string& tool) -> nlohmann::json {
+      const auto [rc, out] = f::confd::RealUpdateRunner(
+          std::chrono::seconds(20))({tool, "--json", "status"});
+      auto j = nlohmann::json::parse(out, nullptr, false);
+      return rc == 0 && j.is_object() ? j : nlohmann::json(nullptr);
+    };
+    src.backups = [backup_tool, status_of]() -> nlohmann::json {
+      nlohmann::json results = nlohmann::json::object();
+      for (const char* trigger : {"schedule", "change"}) {
+        const auto [rc, out] = f::confd::RealUpdateRunner(
+            std::chrono::seconds(10))(
+            {"/usr/bin/systemctl", "show", "-p", "Result", "--value",
+             std::string("f-backup@") + trigger + ".service"});
+        auto word = out;
+        while (!word.empty() && (word.back() == '\n' || word.back() == ' ')) {
+          word.pop_back();
+        }
+        if (rc == 0) results[trigger] = word;
+      }
+      return f::confd::BackupFacts(status_of(backup_tool), results);
+    };
+    src.history = [history_tool, status_of]() -> nlohmann::json {
+      return f::confd::HistoryFacts(status_of(history_tool));
+    };
+    rt_opts.verbs[f::confd::kObserveVerb] =
+        f::confd::ObserveVerb(std::move(src));
+  }
+  {
+    const std::string users = f::sysconfig::kMetricsUsersPath;
+    auto write = [](const std::string& path, const std::string& text) {
+      // Root's alone: f-metrics is given it by systemd
+      // (LoadCredential=), never by its mode.
+      const f::BindUmask narrow;
+      auto put = f::sysconfig::InstallArtifact(path, text);
+      if (!put) return put.error();
+      std::error_code ec;
+      std::filesystem::permissions(path,
+                                   std::filesystem::perms::owner_read |
+                                       std::filesystem::perms::owner_write,
+                                   ec);
+      return ec ? ec.message() : std::string();
+    };
+    // LoadCredential= refuses to start a unit whose file is missing:
+    // the file exists from the first start on, empty until an admin
+    // sets a password.
+    std::error_code ec;
+    if (!no_activate && !std::filesystem::exists(users, ec)) {
+      if (const auto err = write(users, "# no account yet\n");
+          !err.empty()) {
+        spdlog::warn("f-confd: {} could not be made: {}", users, err);
+      }
+    }
+    rt_opts.verbs[f::confd::kMetricsPasswordVerb] =
+        f::confd::MetricsPasswordVerb(
+            users, write, [no_activate] {
+              if (no_activate) return;
+              f::confd::RealUpdateRunner(std::chrono::seconds(20))(
+                  {"/usr/bin/systemctl", "try-restart",
+                   "f-metrics.service"});
+            });
+  }
+
+  // The CA of a TLS log collector (logging.remote[].ca), kept where the
+  // rsyslog drop-in names it. A certificate is no secret: 0644.
+  rt_opts.verbs[f::confd::kLogCaVerb] = f::confd::LogCaVerb(
+      f::sysconfig::kLogCaDir,
+      [](const std::string& path, const std::string& text) {
+        auto put = f::sysconfig::InstallArtifact(path, text);
+        return put ? std::string() : put.error();
+      });
+
   einheit::cli::confd::Runtime runtime(backend, rt_opts);
+  std::atomic<bool> stop_plane{false};
+  std::thread plane_watch([&runtime, plane, &stop_plane] {
+    for (int tick = 0; !stop_plane.load(); ++tick) {
+      if (tick % 20 == 0) {
+        const auto commits = runtime.HistorySize();
+        const auto p = runtime.PendingConfirmState();
+        std::optional<nlohmann::json> confirm;
+        if (p.armed) {
+          confirm = nlohmann::json{
+              {"pending", p.pending_commit},
+              {"rollback_to", p.rollback_to},
+              {"deadline_s", p.deadline_epoch_ms / 1000}};
+        }
+        std::lock_guard<std::mutex> lk(plane->mu);
+        plane->commits = commits;
+        plane->confirm = std::move(confirm);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  });
 
   einheit::cli::confd::ZmqServerConfig srv_cfg;
   srv_cfg.control_endpoint = control;
@@ -478,6 +676,8 @@ auto main(int argc, char** argv) -> int {
     std::unique_lock<std::mutex> lock(g_mu);
     g_cv.wait(lock, [] { return g_stop.load(); });
   }
+  stop_plane.store(true);
+  if (plane_watch.joinable()) plane_watch.join();
   spdlog::info("f-confd stopping.");
   return 0;
 }

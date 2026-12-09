@@ -8,7 +8,9 @@
 /// a ring that wrapped must not hand back what it held a lap ago.
 
 #include <cmath>
+#include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -175,33 +177,149 @@ TEST(Series, AnUnknownTierReadsEmpty) {
   EXPECT_EQ(none.Tiers(), 0U);
 }
 
-TEST(Tiers, ADayAtFallingResolution) {
+TEST(Tiers, AYearAtFallingResolution) {
   const auto t = DefaultTiers(1);
   ASSERT_EQ(t.size(), 3U);
-  EXPECT_EQ(t[0].step_s * static_cast<int>(t[0].capacity), 900);
-  EXPECT_EQ(t[1].step_s * static_cast<int>(t[1].capacity), 6 * 3600);
-  EXPECT_EQ(t[2].step_s * static_cast<int>(t[2].capacity), 24 * 3600);
-  // A slower sampler keeps the same quarter of an hour in fewer points.
+  EXPECT_EQ(t[0].step_s * static_cast<int>(t[0].capacity), 86400);
+  EXPECT_EQ(t[1].step_s * static_cast<int64_t>(t[1].capacity),
+            30 * 86400);
+  EXPECT_EQ(t[2].step_s * static_cast<int64_t>(t[2].capacity),
+            365 * 86400);
+  EXPECT_EQ(t[1].step_s, 60);
+  EXPECT_EQ(t[2].step_s, 3600);
+  // A slower sampler keeps the same day in fewer points.
   const auto slow = DefaultTiers(5);
   EXPECT_EQ(slow[0].step_s, 5);
-  EXPECT_EQ(slow[0].capacity, 180U);
+  EXPECT_EQ(slow[0].capacity, 17280U);
   EXPECT_EQ(DefaultTiers(0)[0].step_s, 1);
+  // What is kept in memory only, past the budget: a day.
+  const auto s = ShortTiers(1);
+  EXPECT_EQ(s[2].step_s * static_cast<int>(s[2].capacity), 86400);
 }
 
 TEST(Range, EachWordSelectsATierThatHoldsIt) {
   const auto tiers = DefaultTiers(1);
-  for (const char* word : {"15m", "1h", "6h", "24h"}) {
+  for (const char* word : {"15m", "1h", "6h", "24h", "7d", "30d", "1y"}) {
     const auto r = ParseRange(word);
     EXPECT_EQ(r.word, word);
     ASSERT_LT(r.tier, tiers.size());
     EXPECT_LE(r.span_s, tiers[r.tier].step_s *
                             static_cast<int64_t>(tiers[r.tier].capacity))
         << word;
+    // Never more points than a day of seconds' worth of six hours.
+    EXPECT_LE(r.span_s / tiers[r.tier].step_s, 6 * 3600) << word;
   }
+  EXPECT_EQ(ParseRange("1h").tier, 0U);
+  EXPECT_EQ(ParseRange("24h").tier, 1U);
+  EXPECT_EQ(ParseRange("7d").tier, 1U);
+  EXPECT_EQ(ParseRange("30d").tier, 2U);
+  EXPECT_EQ(ParseRange("1y").tier, 2U);
   EXPECT_EQ(ParseRange("").word, "1h");
   EXPECT_EQ(ParseRange("7 years").word, "1h");
   EXPECT_EQ(ParseRange("", "15m").word, "15m");
   EXPECT_EQ(ParseRange("x", "also wrong").word, "1h");
+}
+
+TEST(Range, AMemoryOnlySeriesReadsTheFinestTierThatHoldsTheSpan) {
+  const auto s = ShortTiers(1);
+  EXPECT_EQ(TierFor(s, 3600), 1U);
+  EXPECT_EQ(TierFor(s, 900), 0U);
+  // Past what it holds: the coarsest.
+  EXPECT_EQ(TierFor(s, 30 * 86400), 2U);
+}
+
+TEST(Downsample, MeansOfNeighboursAndGapsStayGaps) {
+  Window w;
+  w.start_s = 100;
+  w.step_s = 1;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  w.values = {1, 3, nan, nan, 5, nan, 7};
+  const auto d = Downsample(w, 4);
+  // Groups of three, the first aligned to 99: [-, 1, 3] [-, -, 5] [-, 7].
+  ASSERT_EQ(d.values.size(), 3U);
+  EXPECT_EQ(d.step_s, 3);
+  EXPECT_EQ(d.start_s, 99);
+  EXPECT_DOUBLE_EQ(d.values[0], 2.0);
+  EXPECT_DOUBLE_EQ(d.values[1], 5.0);
+  EXPECT_DOUBLE_EQ(d.values[2], 7.0);
+  w.values = {nan, nan, nan, nan, nan, nan, 1};
+  EXPECT_TRUE(std::isnan(Downsample(w, 4).values[1]));
+  // Short enough already: as it was.
+  EXPECT_EQ(Downsample(w, 100).values.size(), 7U);
+}
+
+TEST(Downsample, APointStandsForTheSameSecondsInEveryRead) {
+  Window a;
+  a.step_s = 1;
+  for (int i = 0; i < 400; ++i) a.values.push_back(i);
+  a.start_s = 1000;
+  Window b = a;
+  // A second later: the window moved on by one.
+  b.start_s = 1001;
+  b.values.erase(b.values.begin());
+  b.values.push_back(400);
+  const auto da = Downsample(a, 100);
+  const auto db = Downsample(b, 100);
+  ASSERT_LE(da.values.size(), 100U);
+  EXPECT_EQ(da.start_s % da.step_s, 0);
+  EXPECT_EQ(db.start_s % db.step_s, 0);
+  // Every point both reads have whole is the same.
+  for (size_t i = 1; i + 1 < da.values.size(); ++i) {
+    const auto t = da.start_s + static_cast<int64_t>(i) * da.step_s;
+    const auto j = static_cast<size_t>((t - db.start_s) / db.step_s);
+    if (j == 0 || j + 1 >= db.values.size()) continue;
+    EXPECT_DOUBLE_EQ(da.values[i], db.values[j]) << t;
+  }
+}
+
+TEST(Series, ASinkIsHandedEveryClosedBucketAndEverySilence) {
+  Series s({{1, 10}, {10, 5}});
+  std::vector<std::tuple<size_t, int64_t, size_t, float>> got;
+  s.SetSink([&](size_t tier, int64_t first, const std::vector<float>& v) {
+    got.emplace_back(tier, first, v.size(), v.front());
+  });
+  s.Push(100, 2.0);
+  s.Push(101, 4.0);
+  ASSERT_EQ(got.size(), 1U);
+  EXPECT_EQ(got[0], std::make_tuple(size_t{0}, int64_t{100}, size_t{1},
+                                    2.0f));
+  // Four silent seconds: the closed bucket, then a run of four gaps.
+  s.Push(106, 1.0);
+  ASSERT_EQ(got.size(), 3U);
+  EXPECT_EQ(std::get<1>(got[2]), 102);
+  EXPECT_EQ(std::get<2>(got[2]), 4U);
+  EXPECT_TRUE(std::isnan(std::get<3>(got[2])));
+  // Into the next ten seconds: tier 1 closes its bucket as the mean.
+  s.Push(110, 0.0);
+  bool coarse = false;
+  for (const auto& [tier, first, n, v] : got) {
+    if (tier == 1) {
+      coarse = true;
+      EXPECT_EQ(first, 10);
+      EXPECT_FLOAT_EQ(v, (2.0f + 4.0f + 1.0f) / 3.0f);
+    }
+  }
+  EXPECT_TRUE(coarse);
+}
+
+TEST(Series, RestoredRingsReadAsTheyWereAndTheNewestJoinsTheNextSample) {
+  Series a({{1, 10}});
+  a.Push(100, 1.0);
+  a.Push(101, 2.0);
+  a.Push(102, 3.0);
+  std::vector<float> ring(10, std::numeric_limits<float>::quiet_NaN());
+  ring[100 % 10] = 1.0f;
+  ring[101 % 10] = 2.0f;
+  ring[102 % 10] = 3.0f;
+  Series b({{1, 10}});
+  ASSERT_TRUE(b.Restore(0, 100, 102, ring));
+  EXPECT_EQ(b.Read(0, 102, 3).values, a.Read(0, 102, 3).values);
+  // A ring of another size, or a second restore, is refused.
+  EXPECT_FALSE(b.Restore(0, 100, 102, std::vector<float>(3)));
+  Series c({{1, 10}});
+  EXPECT_FALSE(c.Restore(0, 100, 102, std::vector<float>(3)));
+  b.Push(102, 5.0);
+  EXPECT_DOUBLE_EQ(b.Read(0, 102, 1).values[0], 4.0);
 }
 
 auto Fact(int64_t t, const std::string& src, const std::string& zone,

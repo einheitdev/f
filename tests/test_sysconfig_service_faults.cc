@@ -46,19 +46,21 @@ auto Probe(const std::string& active, const std::string& load)
 TEST(ServiceFaults, AHealthyBoxSaysNothing) {
   auto cfg = sc::ParseSystemConfigString(kForwarding);
   ASSERT_TRUE(cfg);
-  // What this document asks for runs; dnsmasq and chrony, which it
-  // does not ask for, do not.
+  // What this document asks for runs; dnsmasq, chrony, f-metrics and
+  // f-events (no drops, flows or leases stream), which it does not ask
+  // for, do not.
   auto probe = Probe("active", "loaded");
   probe.is_active_cmd = {
       "sh", "-c",
-      "case $0 in f-dnsmasq*|f-chrony*) echo inactive;; *) echo active;; "
-      "esac",
+      "case $0 in f-dnsmasq*|f-chrony*|f-metrics*|f-events*) echo inactive;; "
+      "*) echo active;; esac",
       "{}"};
   auto units = sc::QueryServices(*cfg, probe);
   for (auto& u : sc::QueryApplianceUnits(Probe("active", "loaded"))) {
     units.push_back(u);
   }
-  EXPECT_TRUE(sc::ServiceFaults(units).empty());
+  EXPECT_TRUE(sc::ServiceFaults(units).empty())
+      << ::testing::PrintToString(sc::ServiceFaults(units));
 }
 
 TEST(ServiceFaults, AFailedUnitIsNamedWithTheFirstLineOfItsLog) {

@@ -23,6 +23,8 @@
 #include <string_view>
 #include <vector>
 
+#include "f/sysconfig/model.h"
+
 namespace f::sysconfig {
 
 /// How to declare an interface the document does not mention yet.
@@ -292,12 +294,30 @@ auto ClearDnsHost(std::string_view document, const std::string& name)
 /// opt-in for the same reason DHCP is: a time server that appeared
 /// because someone set an upstream would be answering a zone nobody
 /// pointed it at.
+/// Write `logging.retention` as `r` says, replacing what was there and
+/// leaving the collectors as they are. Validated before it is handed
+/// back.
+auto SetLogRetention(std::string_view document, const LogRetention& r)
+    -> std::expected<std::string, std::string>;
+
+/// Write the `metrics:` section as `m` says, replacing whatever was
+/// there. The result is re-parsed and validated before it is handed
+/// back.
+auto SetMetrics(std::string_view document, const MetricsConfig& m)
+    -> std::expected<std::string, std::string>;
+
 /// Add or replace the log collector at `host`.
 ///
 /// Keyed on host: re-stating a collector changes it rather than
 /// adding a second copy, which would silently double every line.
 auto SetLogRemote(std::string_view document, const std::string& host,
                   int port, const std::string& protocol)
+    -> std::expected<std::string, std::string>;
+
+/// Add or replace the collector `t.host` with every setting of `t`:
+/// transport, format, streams, CA, server name and rate. A setting at
+/// its default is not written. Validated before it is handed back.
+auto SetLogRemote(std::string_view document, const LogTarget& t)
     -> std::expected<std::string, std::string>;
 
 /// Remove the log collector at `host`.

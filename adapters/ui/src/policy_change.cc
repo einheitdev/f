@@ -182,7 +182,10 @@ PolicyChanges::~PolicyChanges() {
 }
 
 PolicyChanges::PolicyChanges(ChangeConfig cfg, ChangeDeps deps)
-    : cfg_(std::move(cfg)), deps_(std::move(deps)) {
+    : cfg_(std::move(cfg)),
+      deps_(std::move(deps)),
+      log_((fs::path(cfg_.state_dir) / "changes.jsonl").string(),
+           cfg_.log_limits) {
   // One dashboard per state directory. Two of them would both notice
   // a window running out, both put the file back and both write the
   // record: the second to start looks and does not touch.
@@ -982,11 +985,7 @@ auto PolicyChanges::Review(const Who& who) const -> json {
 }
 
 auto PolicyChanges::Append(const json& entry) -> void {
-  std::error_code ec;
-  fs::create_directories(cfg_.state_dir, ec);
-  std::ofstream f(fs::path(cfg_.state_dir) / "changes.jsonl",
-                  std::ios::app);
-  f << entry.dump() << "\n";
+  log_.Append(entry.dump());
 }
 
 auto PolicyChanges::Note(const Who& who, const std::string& action,
@@ -1040,11 +1039,9 @@ auto PolicyChanges::Change(const std::string& id) const -> json {
 auto PolicyChanges::Log(size_t n) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   json out = json::array();
-  const auto lines =
-      SplitLines(ReadFile(fs::path(cfg_.state_dir) / "changes.jsonl"));
-  for (auto it = lines.rbegin(); it != lines.rend() && out.size() < n;
-       ++it) {
-    auto j = json::parse(*it, nullptr, false);
+  // Newest first, across the rotated generations.
+  for (const auto& line : log_.Tail(n)) {
+    auto j = json::parse(line, nullptr, false);
     if (j.is_object()) out.push_back(std::move(j));
   }
   return out;

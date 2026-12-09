@@ -9,11 +9,13 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "f/sysconfig/net.h"
 #include "f/sysconfig/parse.h"
+#include "f/sysconfig/validate.h"
 #include "f/sysconfig/yaml_shape.h"
 
 namespace f::sysconfig {
@@ -1135,13 +1137,103 @@ auto FindLogItem(const Lines& lines, const std::string& host)
 
 }  // namespace
 
-auto SetLogRemote(std::string_view document, const std::string& host,
-                  int port, const std::string& protocol)
+auto SetLogRetention(std::string_view document, const LogRetention& r)
     -> std::expected<std::string, std::string> {
   // Any valid shape of the document, in the one the editor edits
   // (f/sysconfig/yaml_shape.h).
   const std::string shaped = EditorShape(document);
   document = shaped;
+  auto lines = SplitLines(document);
+  Lines entry = {"  retention:"};
+  const std::pair<const char*, int> values[] = {
+      {"journal_mb", r.journal_mb}, {"journal_days", r.journal_days},
+      {"file_mb", r.file_mb},       {"keep", r.keep},
+      {"history_mb", r.history_mb}, {"snapshots", r.snapshots}};
+  for (const auto& [key, v] : values) {
+    if (v != 0) entry.push_back(std::format("    {}: {}", key, v));
+  }
+  const bool empty = entry.size() == 1;
+  auto top = FindTopLevelKey(lines, "logging");
+  if (top == std::string::npos) {
+    if (!empty) {
+      if (!lines.empty() && lines.back().empty()) lines.pop_back();
+      lines.push_back("logging:");
+      for (auto& l : entry) lines.push_back(std::move(l));
+      lines.push_back("");
+    }
+  } else {
+    auto [tb, te] = BlockRange(lines, top);
+    if (const auto ret = FindChildKey(lines, tb, te, "retention");
+        ret != std::string::npos) {
+      auto [rb, re] = BlockRange(lines, ret);
+      (void)rb;
+      lines.erase(lines.begin() + static_cast<long>(ret),
+                  lines.begin() + static_cast<long>(re));
+      std::tie(tb, te) = BlockRange(lines, top);
+    }
+    if (!empty) {
+      lines.insert(lines.begin() + static_cast<long>(te), entry.begin(),
+                   entry.end());
+    } else if (FindChildKey(lines, tb, te, "remote") == std::string::npos) {
+      lines.erase(lines.begin() + static_cast<long>(top),
+                  lines.begin() + static_cast<long>(te));
+    }
+  }
+  auto text = Join(lines);
+  auto parsed = Reparse(text);
+  if (!parsed) return std::unexpected(parsed.error());
+  auto vr = Validate(*parsed);
+  if (vr.HasErrors()) {
+    std::string why;
+    for (const auto& e : vr.Errors()) {
+      if (!why.empty()) why += "; ";
+      why += e.Format();
+    }
+    return std::unexpected(why + " -- nothing was changed");
+  }
+  return text;
+}
+
+auto SetMetrics(std::string_view document, const MetricsConfig& m)
+    -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
+  auto lines = SplitLines(document);
+  if (auto top = FindTopLevelKey(lines, "metrics");
+      top != std::string::npos) {
+    auto [tb, te] = BlockRange(lines, top);
+    (void)tb;
+    lines.erase(lines.begin() + static_cast<long>(top),
+                lines.begin() + static_cast<long>(te));
+  }
+  if (!lines.empty() && lines.back().empty()) lines.pop_back();
+  lines.push_back("metrics:");
+  lines.push_back(std::format("  enabled: {}", m.enabled ? "on" : "off"));
+  lines.push_back(std::format("  port: {}", m.port));
+  if (!m.bind.empty()) lines.push_back(std::format("  bind: {}", m.bind));
+  lines.push_back(std::format("  tls: {}", m.tls ? "on" : "off"));
+  lines.push_back(std::format("  auth: {}", m.auth ? "on" : "off"));
+  lines.push_back("");
+  auto text = Join(lines);
+  auto parsed = Reparse(text);
+  if (!parsed) return std::unexpected(parsed.error());
+  auto vr = Validate(*parsed);
+  if (vr.HasErrors()) {
+    std::string why;
+    for (const auto& e : vr.Errors()) {
+      if (!why.empty()) why += "; ";
+      why += e.Format();
+    }
+    return std::unexpected(why + " -- nothing was changed");
+  }
+  return text;
+}
+
+auto SetLogRemote(std::string_view document, const std::string& host,
+                  int port, const std::string& protocol)
+    -> std::expected<std::string, std::string> {
   if (host.empty()) return std::unexpected("no host named");
   if (port < 1 || port > 65535) {
     return std::unexpected(
@@ -1150,6 +1242,25 @@ auto SetLogRemote(std::string_view document, const std::string& host,
   if (protocol != "udp" && protocol != "tcp") {
     return std::unexpected(std::format(
         "protocol '{}' is not udp or tcp", protocol));
+  }
+  LogTarget t;
+  t.host = host;
+  t.port = port;
+  t.protocol = protocol;
+  return SetLogRemote(document, t);
+}
+
+auto SetLogRemote(std::string_view document, const LogTarget& t)
+    -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
+  const auto& host = t.host;
+  if (host.empty()) return std::unexpected("no host named");
+  if (t.port < 1 || t.port > 65535) {
+    return std::unexpected(
+        std::format("port {} is out of range", t.port));
   }
   auto lines = SplitLines(document);
   // Keyed on host, so re-stating a collector changes it rather than
@@ -1161,9 +1272,22 @@ auto SetLogRemote(std::string_view document, const std::string& host,
   }
   Lines entry = {
       std::format("    - host: {}", host),
-      std::format("      port: {}", port),
-      std::format("      protocol: {}", protocol),
+      std::format("      port: {}", t.port),
+      std::format("      protocol: {}", t.protocol),
   };
+  if (t.format != "legacy") {
+    entry.push_back(std::format("      format: {}", t.format));
+  }
+  if (!t.streams.empty()) {
+    std::string list;
+    for (const auto& st : t.streams) list += (list.empty() ? "" : ", ") + st;
+    entry.push_back(std::format("      streams: [{}]", list));
+  }
+  if (!t.ca.empty()) entry.push_back(std::format("      ca: {}", t.ca));
+  if (!t.server_name.empty()) {
+    entry.push_back(std::format("      server_name: {}", t.server_name));
+  }
+  if (t.rate != 0) entry.push_back(std::format("      rate: {}", t.rate));
 
   auto top = FindTopLevelKey(lines, "logging");
   if (top == std::string::npos) {
@@ -1172,20 +1296,33 @@ auto SetLogRemote(std::string_view document, const std::string& host,
     lines.push_back("  remote:");
     for (auto& l : entry) lines.push_back(std::move(l));
     lines.push_back("");
-    return Join(lines);
+  } else {
+    auto [tb, te] = BlockRange(lines, top);
+    auto rem = FindChildKey(lines, tb, te, "remote");
+    if (rem == std::string::npos) {
+      lines.insert(lines.begin() + static_cast<long>(te), "  remote:");
+      lines.insert(lines.begin() + static_cast<long>(te) + 1,
+                   entry.begin(), entry.end());
+    } else {
+      auto [rb, re] = BlockRange(lines, rem);
+      (void)rb;
+      lines.insert(lines.begin() + static_cast<long>(re), entry.begin(),
+                   entry.end());
+    }
   }
-  auto [tb, te] = BlockRange(lines, top);
-  auto rem = FindChildKey(lines, tb, te, "remote");
-  if (rem == std::string::npos) {
-    lines.insert(lines.begin() + static_cast<long>(te), "  remote:");
-    lines.insert(lines.begin() + static_cast<long>(te) + 1,
-                 entry.begin(), entry.end());
-    return Join(lines);
+  auto text = Join(lines);
+  auto parsed = Reparse(text);
+  if (!parsed) return std::unexpected(parsed.error());
+  auto vr = Validate(*parsed);
+  if (vr.HasErrors()) {
+    std::string why;
+    for (const auto& e : vr.Errors()) {
+      if (!why.empty()) why += "; ";
+      why += e.Format();
+    }
+    return std::unexpected(why + " -- nothing was changed");
   }
-  auto [rb, re] = BlockRange(lines, rem);
-  lines.insert(lines.begin() + static_cast<long>(re), entry.begin(),
-               entry.end());
-  return Join(lines);
+  return text;
 }
 
 auto ClearLogRemote(std::string_view document,
@@ -1216,8 +1353,18 @@ auto ClearLogRemote(std::string_view document,
       if (lines[i][ind] == '-') any = true;
     }
     if (!any) {
-      lines.erase(lines.begin() + static_cast<long>(top),
-                  lines.begin() + static_cast<long>(te));
+      // `logging.retention` is not a collector: only `remote:` goes.
+      const auto ret = FindChildKey(lines, tb, te, "retention");
+      if (ret == std::string::npos) {
+        lines.erase(lines.begin() + static_cast<long>(top),
+                    lines.begin() + static_cast<long>(te));
+      } else if (const auto rem = FindChildKey(lines, tb, te, "remote");
+                 rem != std::string::npos) {
+        auto [rb, re] = BlockRange(lines, rem);
+        (void)rb;
+        lines.erase(lines.begin() + static_cast<long>(rem),
+                    lines.begin() + static_cast<long>(re));
+      }
     }
   }
   return Join(lines);

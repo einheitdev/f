@@ -358,4 +358,33 @@ TEST_F(Box, AChangeToSshFixesAnSshdThatWasDown) {
       << units;
 }
 
+// f-metrics is an island like the modules: the change that turns it on
+// starts it, and a change about something else does not touch it.
+TEST_F(Box, TheMetricsEndpointIsActedOnOnlyByItsOwnChange) {
+  Units(R"({"f-metrics.service": {"active": "inactive", "sub": "dead",
+                                  "enabled": "disabled"}})");
+  auto opts = Options();
+  opts.metrics_conf = (root_ / "metrics.conf").string();
+  f::confd::SystemBackend backend(opts);
+  Running(backend, Doc("10.20.0.1/24", ""));
+
+  const auto on = Doc("10.20.0.1/24", "") + "metrics:\n  enabled: on\n";
+  auto r = ApplyText(backend, on);
+  ASSERT_TRUE(r.has_value()) << r.error().message;
+  auto units = UnitsText();
+  EXPECT_NE(units.find("\"active\": \"active\""), std::string::npos)
+      << units;
+  EXPECT_NE(ReadFile(root_ / "metrics.conf").find("enabled"),
+            std::string::npos);
+
+  // Somebody else stopped it; an address change leaves it alone.
+  Units(R"({"f-metrics.service": {"active": "failed", "sub": "failed",
+                                  "enabled": "enabled"}})");
+  r = ApplyText(backend, Doc("10.30.0.1/24", "") +
+                             "metrics:\n  enabled: on\n");
+  ASSERT_TRUE(r.has_value()) << r.error().message;
+  units = UnitsText();
+  EXPECT_EQ(units.find("\"calls\""), std::string::npos) << units;
+}
+
 }  // namespace

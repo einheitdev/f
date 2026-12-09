@@ -232,7 +232,11 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Updates", "system.updates", "/settings/updates", "n_updates",
          NavRole::kViewer},
         {"History", "system.history", "/settings/history", "n_history",
-         NavRole::kViewer}}},
+         NavRole::kViewer},
+        {"Monitoring", "system.monitoring", "/settings/monitoring",
+         "n_monitoring", NavRole::kViewer},
+        {"Logs", "system.logs", "/settings/logs", "n_logs",
+         NavRole::kOperator}}},
   };
   return kTree;
 }
@@ -406,6 +410,11 @@ auto Console::FdError() const -> std::string {
   return e.empty() ? "fd is not answering" : e;
 }
 
+auto Console::MakeSeries(const std::string& name) const -> Series {
+  if (cfg_.make_series) return cfg_.make_series(name);
+  return Series(ShortTiers((cfg_.sample_ms + 500) / 1000));
+}
+
 auto Console::Record(const std::string& name, int64_t now_s, double v)
     -> void {
   auto it = series_.find(name);
@@ -413,10 +422,7 @@ auto Console::Record(const std::string& name, int64_t now_s, double v)
     // A policy can declare any number of counters; the dashboard's
     // memory is not theirs to spend.
     if (series_.size() >= 256) return;
-    it = series_
-             .emplace(name,
-                      Series(DefaultTiers((cfg_.sample_ms + 500) / 1000)))
-             .first;
+    it = series_.emplace(name, MakeSeries(name)).first;
   }
   it->second.Push(now_s, v);
 }
@@ -424,12 +430,28 @@ auto Console::Record(const std::string& name, int64_t now_s, double v)
 auto Console::ReadSeries(const std::string& name, const RangeSpec& r) const
     -> Window {
   const auto it = series_.find(name);
-  if (it == series_.end()) {
-    // The shape of the window, with nothing in it.
-    Series blank(DefaultTiers((cfg_.sample_ms + 500) / 1000));
-    return blank.Read(r.tier, now_s_, r.span_s);
+  // The shape of the window, with nothing in it.
+  const Series blank(ShortTiers((cfg_.sample_ms + 500) / 1000));
+  const Series& s = it == series_.end() ? blank : it->second;
+  std::vector<TierSpec> tiers;
+  for (size_t i = 0; i < s.Tiers(); ++i) tiers.push_back(s.Spec(i));
+  // The finest tier that holds the range; a series kept in memory only
+  // holds a day, and reads as gaps before that.
+  const auto tier = TierFor(tiers, r.span_s);
+  auto w = s.Read(tier, now_s_, r.span_s);
+  const auto held = tiers.empty()
+                        ? 0
+                        : static_cast<int64_t>(tiers[tier].step_s) *
+                              static_cast<int64_t>(tiers[tier].capacity);
+  if (held < r.span_s && !tiers.empty()) {
+    // Pad the front with gaps, so that every series of a plot spans the
+    // range asked for.
+    const auto missing =
+        static_cast<size_t>((r.span_s - held) / tiers[tier].step_s);
+    w.values.insert(w.values.begin(), missing, kNone);
+    w.start_s -= static_cast<int64_t>(missing) * tiers[tier].step_s;
   }
-  return it->second.Read(r.tier, now_s_, r.span_s);
+  return Downsample(w, kPlotPoints);
 }
 
 auto Console::LatestOf(const std::string& name) const -> double {
@@ -452,8 +474,9 @@ auto Console::LatestOf(const std::string& name) const -> double {
 auto Console::Spark(const std::string& name) const -> std::string {
   const auto it = series_.find(name);
   if (it == series_.end()) return {};
-  // Four minutes in 10 s steps.
-  return SparkPoints(it->second.Read(1, now_s_, 240).values, 70, 16);
+  // Forty minutes, in 240 points.
+  return SparkPoints(
+      Downsample(it->second.Read(0, now_s_, 2400), 240).values, 70, 16);
 }
 
 auto Console::NoteReloads(const json& status, int64_t now_s) -> void {
@@ -565,6 +588,13 @@ auto Console::Ingest(SampleInput in) -> void {
   if (!sampled_) {
     sampled_ = true;
     started_s_ = in.now_s;
+    // The box's own series first: when the history's budget runs out,
+    // what is left out is a port's, a zone's or a counter's.
+    for (const char* name :
+         {"rx_pps", "rx_bps", "tx_bps", "conns", "allowed_pps",
+          "allowed_bps", "verdict_drop_pps", "drop_pps"}) {
+      series_.emplace(name, MakeSeries(name));
+    }
   }
   now_s_ = in.now_s;
   NoteReloads(in.status, in.now_s);
@@ -604,6 +634,9 @@ auto Console::Ingest(SampleInput in) -> void {
         rates_["if:" + i.name + ":txb"].Update(i.tx_bytes, in.mono_s) * 8;
     pr.known = std::isfinite(pr.rx_pps);
     port_rates_[i.name] = pr;
+    // Each port's own, for the plot of one port.
+    Record("port:" + i.name + ":rx_bps", in.now_s, pr.rx_bps);
+    Record("port:" + i.name + ":tx_bps", in.now_s, pr.tx_bps);
     if (pr.known) {
       any = true;
       rx_pps += pr.rx_pps;
@@ -647,6 +680,9 @@ auto Console::Ingest(SampleInput in) -> void {
     zr.dropped_pps = rates_[key + ":dp"].Update(zr.dropped_total, in.mono_s);
     zr.known = std::isfinite(zr.allowed_pps) && std::isfinite(zr.dropped_pps);
     zone_rates_[name] = zr;
+    // Each zone's own, for the plot of one zone.
+    Record("zone:" + name + ":allowed_pps", in.now_s, zr.allowed_pps);
+    Record("zone:" + name + ":dropped_pps", in.now_s, zr.dropped_pps);
     ++counting;
     if (!zr.known) return;
     // What an endpoint is delivered arrived somewhere else and was
@@ -694,6 +730,12 @@ auto Console::Ingest(SampleInput in) -> void {
     }
   }
   IngestDrops(in.drops, in.now_s, in.mono_s);
+  // What the open buckets hold so far, to disk once a minute: a restart
+  // then loses at most a minute of the coarse tiers.
+  if (in.now_s - flushed_s_ >= 60) {
+    for (auto& [_, series] : series_) series.Flush();
+    flushed_s_ = in.now_s;
+  }
 }
 
 auto Console::ArmedText(size_t* armed, size_t* total) const -> std::string {
@@ -761,6 +803,7 @@ auto Console::PendingText() const -> std::string {
 
 auto Console::HistoryText() const -> std::string {
   const auto age = now_s_ - started_s_;
+  if (cfg_.history_said) return "history " + cfg_.history_said();
   return std::format("history {} of 24h, in memory",
                      FormatDuration(std::min<int64_t>(age, 86400)));
 }
@@ -1051,6 +1094,10 @@ auto Console::Ports() const -> json {
 auto Console::Overview(std::string_view range_word) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   const auto range = ParseRange(range_word);
+  // The drop events' counts are kept for a day, in memory: a longer
+  // range says so instead of counting less than it names.
+  const auto drop_span = std::min<int64_t>(range.span_s, 86400);
+  const std::string drop_word = range.span_s > 86400 ? "24h" : range.word;
   const bool up = Connected();
   size_t armed = 0, total = 0;
   ArmedText(&armed, &total);
@@ -1172,14 +1219,14 @@ auto Console::Overview(std::string_view range_word) const -> json {
     number(RawOf(pps), "rate");
     if (drops_state == "ok") {
       const auto dps = LatestOf("drop_pps");
-      const auto n = FormatCount(drop_stats_.Total(now_s_ - range.span_s));
+      const auto n = FormatCount(drop_stats_.Total(now_s_ - drop_span));
       cell("Dropped", "minus", FormatRate(std::isfinite(dps) ? dps : 0),
-           std::format("{} in the last {}", n, range.word),
+           std::format("{} in the last {}", n, drop_word),
            std::isfinite(dps) && dps > 0 ? "bad" : "", Spark("drop_pps"),
            "red",
            std::format("{} drop events recorded in the last {}; the rate "
                        "is the policy's drop tally",
-                       n, range.word));
+                       n, drop_word));
       number(RawOf(std::isfinite(dps) ? dps : 0), "rate");
     } else if (drops_state == "off") {
       cell("Dropped", "minus", "Not measured", "no stats, no events", "",
@@ -1249,15 +1296,15 @@ auto Console::Overview(std::string_view range_word) const -> json {
   json byrule = {{"bars", json::array()},
                  {"zones", json::array()},
                  {"title", "Drops by rule"},
-                 {"tools", "last " + range.word},
+                 {"tools", "last " + drop_word},
                  {"empty_title", ""},
                  {"empty_text", ""},
                  {"state", ""}};
-  const auto since = now_s_ - range.span_s;
+  const auto since = now_s_ - drop_span;
   const auto total_drops = drop_stats_.Total(since);
   if (drops_state == "ok" || total_drops > 0) {
     if (total_drops == 0) {
-      byrule["empty_title"] = "No drops in the last " + range.word;
+      byrule["empty_title"] = "No drops in the last " + drop_word;
       byrule["empty_text"] =
           "Drop events are on and none was recorded in this time.";
     }
@@ -1354,7 +1401,7 @@ auto Console::Overview(std::string_view range_word) const -> json {
           "Sources are known only for drops the policy records. See "
           "Traffic, Drops for how to turn that on.";
     } else {
-      sources["empty_title"] = "No drops in the last " + range.word;
+      sources["empty_title"] = "No drops in the last " + drop_word;
       sources["empty_text"] = "Nothing was dropped by a recording zone.";
     }
   }
@@ -1389,8 +1436,8 @@ auto Console::Overview(std::string_view range_word) const -> json {
   };
 }
 
-auto Console::Plot(std::string_view which, std::string_view range_word) const
-    -> json {
+auto Console::Plot(std::string_view which, std::string_view range_word,
+                   std::string_view of) const -> json {
   std::lock_guard<std::mutex> lk(mu_);
   const auto range = ParseRange(range_word, which == "drops" ? "15m" : "1h");
   struct Def {
@@ -1402,7 +1449,33 @@ auto Console::Plot(std::string_view which, std::string_view range_word) const
   std::vector<Def> defs;
   std::string caption;
   std::string empty;
-  if (which == "drops") {
+  // Owned: Def keeps pointers into these.
+  std::string key_a, key_b, label_a, label_b;
+  std::string measured_of;
+  if (which != "drops" && of.starts_with("zone:")) {
+    const std::string z(of.substr(5));
+    key_a = "zone:" + z + ":allowed_pps";
+    key_b = "zone:" + z + ":dropped_pps";
+    label_a = z + " allowed pkt/s";
+    label_b = z + " dropped pkt/s";
+    defs = {{key_a.c_str(), label_a.c_str(), "allowed", "blue"},
+            {key_b.c_str(), label_b.c_str(), "dropped", "red"}};
+    caption = "Packets zone " + z + "'s program allowed and dropped, per "
+              "second";
+    empty = "this zone does not count its verdicts, or no samples yet";
+    measured_of = "zone";
+  } else if (which != "drops" && of.starts_with("port:")) {
+    const std::string i(of.substr(5));
+    key_a = "port:" + i + ":rx_bps";
+    key_b = "port:" + i + ":tx_bps";
+    label_a = i + " received bit/s";
+    label_b = i + " sent bit/s";
+    defs = {{key_a.c_str(), label_a.c_str(), "rx", "blue"},
+            {key_b.c_str(), label_b.c_str(), "tx", "violet"}};
+    caption = "Bits port " + i + " received and sent, per second";
+    empty = "no samples yet";
+    measured_of = "port";
+  } else if (which == "drops") {
     defs = {{"drop_pps", "dropped pkt/s", "drop", "red"}};
     caption = "Policy drops per second, from the drop-event tally";
     empty = DropsState() == "off" ? "drop events are off"
@@ -1440,7 +1513,10 @@ auto Console::Plot(std::string_view which, std::string_view range_word) const
                       {"values", std::move(values)}});
   }
   return {{"range", range.word},
-          {"measured", which != "drops" && Connected() && zones_counting_ > 0
+          {"of", std::string(of)},
+          {"measured", !measured_of.empty() ? measured_of
+                       : which != "drops" && Connected() &&
+                               zones_counting_ > 0
                            ? "verdicts"
                            : "interfaces"},
           {"step_s", step},
@@ -1448,6 +1524,20 @@ auto Console::Plot(std::string_view which, std::string_view range_word) const
           {"series", std::move(series)},
           {"caption", caption},
           {"empty", empty}};
+}
+
+auto Console::PlotSubjects() const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  json out = json::array({{{"value", ""}, {"label", "the box"}}});
+  for (const auto& [zone, zr] : zone_rates_) {
+    if (zone.find(' ') != std::string::npos) continue;
+    out.push_back({{"value", "zone:" + zone}, {"label", "zone " + zone}});
+  }
+  for (const auto& i : ifaces_) {
+    if (!i.present) continue;
+    out.push_back({{"value", "port:" + i.name}, {"label", "port " + i.name}});
+  }
+  return out;
 }
 
 auto Console::Drops(const DropFilter& f) const -> json {
@@ -2267,12 +2357,16 @@ auto Console::System(std::string_view user, std::string_view role) const
   ui.push_back(kv({.k = "Sampling", .v = std::format("every {} s", step)}));
   ui.push_back(kv(
       {.k = "History",
-       .v = "24 h",
-       .sub = "in memory",
-       .more = std::format("{} s steps for 15 min, 10 s for 6 h, 60 s for "
-                           "24 h; in memory, lost when the dashboard "
-                           "restarts",
-                           step)}));
+       .v = cfg_.history_said ? "1 y" : "24 h",
+       .sub = cfg_.history_said ? "on disk" : "in memory",
+       .more = cfg_.history_said
+                   ? std::format("{} s steps for a day, a minute for 30 "
+                                 "days, an hour for a year; {}",
+                                 step, cfg_.history_said())
+                   : std::format("{} s steps for 15 min, 10 s for 6 h, 60 "
+                                 "s for 24 h; in memory, lost when the "
+                                 "dashboard restarts",
+                                 step)}));
   ui.push_back(kv({.k = "Since", .v = When(started_s_, now_s_),
                    .ts = started_s_}));
   ui.push_back(kv({.k = "Series", .v = std::to_string(series_.size())}));

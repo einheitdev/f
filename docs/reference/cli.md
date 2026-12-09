@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-157 commands, and 26 of the shell's own.
+162 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -182,6 +182,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no hostname` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the name. |
 | `no interface zone <interface>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Take an interface out of its zone, leaving it declared and in no zone |
 | `no log remote <host>` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Stop copying the log to a collector. |
+| `no metrics password` | admin | metrics | immediate, not through the pipeline | Remove the metrics endpoint's account: with `auth on`, every scrape is refused until one is set again. |
 | `no ntp <zone>` | operator | ntp | system: staged in `configure`; outside it, applied with a confirm window | Stop learning and serving time on a zone |
 | `no reservation <mac>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Remove a static reservation |
 | `no route <prefix>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove a static route by its destination prefix. |
@@ -270,6 +271,9 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
 | `set log level <level>` | admin | - | immediate, not through the pipeline | How much the daemon logs. |
 | `set log remote <host> [<spec>...]` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Copy this box's log to a collector. |
+| `set log retention <limit>...` | admin | - | system: staged in `configure`; outside it, applied with a confirm window | How much disk the logs and records may take: the journal (`journal` MiB, 200; `days`, 90), the console's change log (`files` MiB before it is rotated, 4, and `keep` gzip generations, 5), the console's history (`history` MiB, 64) and the configuration snapshots kept beyond what the history names (`snapshots`, 100). |
+| `set metrics <setting>...` | admin | metrics | system: staged in `configure`; outside it, applied with a confirm window | The box's Prometheus endpoint (f-metrics): `enabled on`, `port <n>` (9890), `tls on\|off` (the console's certificate), `auth on\|off` (the account `set metrics password` makes), `bind <address>\|management`. |
+| `set metrics password <user>` | admin | metrics | immediate, not through the pipeline | The metrics endpoint's one account, for `auth on`. |
 | `set mtu <interface> <mtu>` | operator | interfaces | immediate, not through the pipeline | Set an interface's MTU on the live link, now. |
 | `set ntp <zone> [<upstream>...]` | operator | ntp | system: staged in `configure`; outside it, applied with a confirm window | Where this box learns the time. |
 | `set reservation <mac> <address> [<hostname>]` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Pin a MAC to an address in the system configuration, so the board keeps it across reboots |
@@ -311,6 +315,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show ipv6` | any | zones / interfaces | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |
 | `show leases [<filter>]` | any | dhcp | reads | Devices that have taken a DHCP address: what they are, when they appeared, when they were last seen. |
 | `show log [<lines>]` | any | - | reads | Recent daemon log entries |
+| `show metrics` | any | metrics | reads | The metrics endpoint: on or off, where it listens and why, its URL, and a scrape configuration for Prometheus. |
 | `show nat` | any | - | reads | Active NAT translations and masquerade source |
 | `show policy [<zone>]` | any | - | reads | What fd has LOADED, zone by zone in policy order, and the source on disk beside it, with a verdict on whether the file is still the policy in the packet path. |
 | `show routes` | any | - | reads | Where traffic goes: the static routes and the per-interface default gateways, which are routes too. |

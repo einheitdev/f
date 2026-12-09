@@ -247,6 +247,9 @@ def deploy_f(container, build, state):
                "f-ssh-sync"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
+  # f-metrics: f-agent's package with its own launcher.
+  run("cp", "-rL", F_TREE / "agent" / "f_agent", stage / "f_agent")
+  run("cp", F_TREE / "deploy" / "f_metrics_launcher.py", stage / "f-metrics")
   sh(container, "rm -rf /opt/stage-f")
   run("docker", "cp", stage, f"{container}:/opt/stage-f")
   stop_by_pidfile(container, "confd")
@@ -259,13 +262,16 @@ fi
 install -m 755 /opt/stage-f/fd /opt/stage-f/einheit-f /opt/stage-f/fctl \
   /opt/stage-f/f-confd /opt/stage-f/f-sysconf /opt/stage-f/f-ssh-sync \
   /usr/bin/
-rm -rf /usr/lib/f/python/fwl
+rm -rf /usr/lib/f/python/fwl /usr/lib/f/python/f_agent
 cp -r /opt/stage-f/fwl /usr/lib/f/python/fwl
+cp -r /opt/stage-f/f_agent /usr/lib/f/python/f_agent
+install -m 755 /opt/stage-f/f-metrics /usr/bin/f-metrics
 find /usr/lib/f/python/fwl -name __pycache__ -prune -exec rm -rf {{}} +
 rm -rf /opt/stage-f
 echo {marker} > /opt/f-build
 """)
-  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf and fwl of "
+  print(f"{container}: fd, f-confd, einheit-f, fctl, f-sysconf, fwl and "
+        "f-metrics of "
         f"{marker[:7]}")
 
 
@@ -354,6 +360,18 @@ command -v nmap >/dev/null && command -v dig >/dev/null &&
     nmap bind9-dnsutils mtr-tiny iputils-tracepath iputils-arping curl \
     >/dev/null 2>&1
 }
+# rsyslog and its TLS driver, which the package recommends: f-confd
+# checks a log collector's fragment with `rsyslogd -N1` before it
+# writes it, and refuses the change without rsyslogd.
+# The service shim (tests/cli/dhcpbox/systemctl) runs its unit.
+command -v rsyslogd >/dev/null &&
+  [ -e /usr/lib/x86_64-linux-gnu/rsyslog/lmnsd_gtls.so ] || {
+  apt-get update -qq >/dev/null 2>&1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+    --no-install-recommends rsyslog rsyslog-gnutls >/dev/null 2>&1
+}
+mkdir -p /opt/dhcpbox/units
+cp /usr/lib/systemd/system/rsyslog.service /opt/dhcpbox/units/
 ip link show lan0 >/dev/null 2>&1 || {
   ip netns del lanhost 2>/dev/null || true
   rm -f /run/netns/lanhost

@@ -22,6 +22,7 @@
 
 #include <CLI/CLI.hpp>
 #include <crow.h>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include "adapters/fw/console_listen.h"
@@ -87,6 +88,7 @@ auto main(int argc, char** argv) -> int {
   int session_idle_min = 15;
   std::string fd_socket = "ipc:///run/f/control.sock";
   int sample_ms = 1000;
+  int history_mb = 64;
   std::string templates_dir;
   std::string assets_dir;
   std::string brand_dir;
@@ -103,12 +105,18 @@ auto main(int argc, char** argv) -> int {
   std::string policy_file = "/etc/f/rules.fw";
   uint16_t redirect_port = 0;
   bool setup_code = false;
+  std::string resolve_for;
 
   app.add_option("--bind", bind,
                  "Bind address, or `management`: the address of the "
                  "first zone whose policy admits this port and that no "
                  "zone leaves through (never the uplink), and loopback "
                  "when there is none or the console-lan feature is off");
+  app.add_option("--resolve-bind", resolve_for,
+                 "Print where `--bind management` would listen for "
+                 "--port, as JSON, and exit; the value is the feature "
+                 "that lets it leave loopback (console-lan, metrics). "
+                 "f-metrics asks this, so one rule decides both");
   app.add_option("--policy-file", policy_file,
                  "The policy `--bind management` reads the zones from");
   app.add_option("--http-redirect-port", redirect_port,
@@ -136,6 +144,11 @@ auto main(int argc, char** argv) -> int {
                  "fd control socket endpoint");
   app.add_option("--sample-ms", sample_ms,
                  "Live-view sampling interval (ms)");
+  app.add_option("--history-mb", history_mb,
+                 "The most the history may take on disk, in the state "
+                 "directory (about half a MiB a series for a year); 0 "
+                 "keeps a day of it in memory only")
+      ->check(CLI::Range(0, 4096));
   app.add_option("--templates", templates_dir,
                  "Override templates root");
   app.add_option("--assets", assets_dir,
@@ -169,6 +182,31 @@ auto main(int argc, char** argv) -> int {
     app.parse(argc, argv);
   } catch (const CLI::ParseError& e) {
     return app.exit(e);
+  }
+
+  if (!resolve_for.empty()) {
+    f::sysconfig::FeaturePaths paths;
+    paths.etc = features;
+    const auto switches = f::sysconfig::LoadFeatures(paths);
+    const auto feature = f::sysconfig::FeatureByKey(resolve_for);
+    if (!feature) {
+      std::cerr << std::format("--resolve-bind: no feature '{}'\n",
+                               resolve_for);
+      return 2;
+    }
+    std::ifstream in(policy_file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const auto c = einheit::adapters::fw::ChooseListen(
+        text, port, switches.Enabled(*feature),
+        einheit::adapters::fw::KernelAddressesOf);
+    std::cout << nlohmann::json{{"address", c.address},
+                                {"zone", c.zone},
+                                {"interface", c.interface},
+                                {"why", c.why}}
+                     .dump()
+              << "\n";
+    return 0;
   }
 
   // `--bind management`: where this box's own policy admits the
@@ -251,6 +289,7 @@ auto main(int argc, char** argv) -> int {
   };
   ucfg.fd_socket = fd_socket;
   ucfg.sample_interval_ms = sample_ms;
+  ucfg.history_bytes = static_cast<uint64_t>(history_mb) * 1024 * 1024;
   ucfg.assets_dir = brand_dir;
   ucfg.state_dir = state_dir;
   ucfg.policy_state_dir = policy_state_dir;

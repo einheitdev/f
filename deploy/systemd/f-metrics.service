@@ -1,0 +1,58 @@
+[Unit]
+Description=f — the box's Prometheus metrics endpoint
+Documentation=https://github.com/einheitdev/f
+
+# Enabled and started by f-confd when system.yaml says `metrics:
+# enabled: on` (einheit-f set metrics enabled on, Settings, Monitoring),
+# stopped when it says off, and restarted when the settings file
+# /etc/f/generated/metrics.conf changes. Its listener is placed by the
+# policy, as the console's is: docs/observability.md § On an appliance.
+After=fd.service f-confd.service network.target
+Wants=fd.service f-confd.service
+
+[Service]
+Type=simple
+# The `metrics` feature (/etc/f/features.yaml): off on a Kubernetes
+# node, where f-agent is the exporter.
+ExecCondition=/usr/bin/f-sysconf gate f-metrics.service
+ExecStart=/usr/bin/f-metrics
+
+# A user of its own, made for each run, in the group that may ask fd
+# and f-confd: it reads their answers, the kernel's counters and /proc,
+# and nothing of /etc/f or /var/lib/f but the lease file.
+DynamicUser=yes
+SupplementaryGroups=f-control
+# The console's certificate and key (metrics.tls) and the endpoint's
+# account (metrics.auth), read by systemd as root and handed over in
+# $CREDENTIALS_DIRECTORY: neither file is readable by this user
+# itself. f-confd makes /etc/f/metrics-users at its first start.
+LoadCredential=tls.crt:/etc/f/tls/console.crt
+LoadCredential=tls.key:/etc/f/tls/console.key
+LoadCredential=users:/etc/f/metrics-users
+
+# 75: the management address moved; start again on the new one.
+Restart=always
+RestartSec=3s
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=128M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-metrics
+
+[Install]
+WantedBy=multi-user.target

@@ -634,6 +634,10 @@ auto RenderShowStatus(const Response& resp,
     row("network", "LAN AND UPLINK ARE ONE NETWORK: " + clash,
         Semantic::Bad);
   }
+  // The logs near their limits, or the disk near full.
+  if (const auto disk = j.value("log_disk", std::string()); !disk.empty()) {
+    row("logs", "NEAR THEIR LIMIT: " + disk, Semantic::Warn);
+  }
   RenderFormatted(t, renderer);
 }
 
@@ -3373,12 +3377,62 @@ auto RenderLogRemote(const Response& response, Renderer& renderer)
   if (j.value("removed", false)) {
     out << std::format("no longer forwarding the log to {}\n", host);
   } else {
-    out << std::format("forwarding this box's log to {}:{} over {}\n",
-                       host, j.value("port", 514),
-                       j.value("protocol", "udp"));
+    std::string streams;
+    if (j.contains("streams") && j["streams"].is_array()) {
+      for (const auto& st : j["streams"]) {
+        streams += (streams.empty() ? "" : ", ") + st.get<std::string>();
+      }
+    }
+    out << std::format("forwarding {} to {}:{} over {}, {}\n",
+                       streams.empty() ? "this box's log" : streams, host,
+                       j.value("port", 514), j.value("protocol", "udp"),
+                       j.value("format", "legacy"));
   }
   if (j.value("applied", false)) {
     out << std::format("  written to {}\n", j.value("config", ""));
+  }
+}
+
+/// The metrics endpoint: `show metrics`, `set metrics`, its password.
+auto RenderMetrics(const Response& response, Renderer& renderer)
+    -> void {
+  auto j = ParseData(response);
+  auto& out = renderer.Out();
+  if (!j.is_object()) return;
+  if (RenderDiagnostics(j, renderer)) {
+    out << "nothing was changed\n";
+    return;
+  }
+  if (j.contains("cleared")) {
+    if (j.value("cleared", false)) {
+      out << "the metrics endpoint has no account now";
+      out << (j.value("auth", false) ? ": every scrape is refused\n"
+                                     : "\n");
+    } else {
+      out << std::format("metrics account {} set\n",
+                         j.value("user", ""));
+    }
+    return;
+  }
+  if (j.contains("metrics")) j = j["metrics"];
+  const bool on = j.value("enabled", false);
+  out << std::format("metrics   {}\n", on ? "on" : "off");
+  if (!j.value("feature", true)) {
+    out << "          the metrics feature is off on this box\n";
+  }
+  out << std::format("url       {}\n", j.value("url", ""));
+  out << std::format("tls       {}\n", j.value("tls", false) ? "on" : "off");
+  out << std::format("auth      {}\n",
+                     j.value("auth", false) ? "on" : "off");
+  out << std::format("where     {}\n", j.value("why", ""));
+  if (!j.value("admitted", false)) {
+    out << std::format(
+        "          loopback only: allow TCP {} in the management zone's "
+        "block to reach it from the network\n",
+        j.value("port", 9890));
+  }
+  if (on) {
+    out << "\n# Prometheus\n" << j.value("scrape_config", "");
   }
 }
 
@@ -5418,6 +5472,11 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoVlan(),
         MakeSetLogRemote(),
         MakeNoLogRemote(),
+        MakeSetMetrics(),
+        MakeSetLogRetention(),
+        MakeShowMetrics(),
+        MakeSetMetricsPassword(),
+        MakeNoMetricsPassword(),
         MakeNoRoute(),
         MakeShowRoutes(),
         MakeShowVersion(),
@@ -5635,6 +5694,21 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "log_remote_set" ||
                wc == "log_remote_delete") {
       RenderLogRemote(response, renderer);
+    } else if (wc == "log_retention_set") {
+      const auto j = ParseData(response);
+      if (j.is_object() && j.contains("retention")) {
+        const auto& r = j["retention"];
+        renderer.Out() << std::format(
+            "journal {} MiB for {} days; change log {} MiB, {} kept; "
+            "history {} MiB; {} snapshots\n",
+            r.value("journal_mb", 0), r.value("journal_days", 0),
+            r.value("file_mb", 0), r.value("keep", 0),
+            r.value("history_mb", 0), r.value("snapshots", 0));
+      }
+    } else if (wc == "show_metrics" || wc == "metrics_set" ||
+               wc == "metrics_password_set" ||
+               wc == "metrics_password_delete") {
+      RenderMetrics(response, renderer);
     } else if (wc == "vlan_set" || wc == "vlan_delete") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "route_set" || wc == "route_delete") {
@@ -7466,23 +7540,102 @@ class FwAdapter final : public cli::ProductAdapter {
     c.path = "set log remote";
     c.wire_command = "log_remote_set";
     c.help = "Copy this box's log to a collector. Everything the "
-             "box logs is forwarded, not only firewall lines — the "
-             "kernel oops and the disk error that explain an outage "
-             "are exactly what would otherwise stay on the box that "
-             "had it.\n\n"
-             "UDP by default because every collector accepts it; "
-             "`protocol tcp` where losing lines silently is not "
-             "acceptable.";
+             "box logs is forwarded unless `streams` says less (system, "
+             "drops, flows, leases, changes, updates, audit): the kernel "
+             "oops and the disk error that explain an outage are exactly "
+             "what would otherwise stay on the box that had it.\n\n"
+             "UDP by default because every collector accepts it; `tcp` "
+             "where losing lines silently is not acceptable; `tls` with "
+             "`ca <pem file>`, the only CA the collector's certificate "
+             "may chain to, and `name` when the certificate's name is "
+             "not the host. `format rfc5424` or `json` for collectors "
+             "that read those; `rate` caps the lines a second (500).";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {
         {.name = "host",
          .help = "address of the collector",
          .required = true},
         {.name = "spec",
-         .help = "[port <n>] [protocol udp|tcp]",
+         .help = "[port <n>] [protocol udp|tcp|tls] [format "
+                 "legacy|rfc5424|json] [streams <a,b>] [ca <pem file>] "
+                 "[name <server name>] [rate <n>]",
          .required = false},
     };
     c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetMetrics() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set metrics";
+    c.wire_command = "metrics_set";
+    c.help = "The box's Prometheus endpoint (f-metrics): `enabled on`, "
+             "`port <n>` (9890), `tls on|off` (the console's "
+             "certificate), `auth on|off` (the account `set metrics "
+             "password` makes), `bind <address>|management`. It listens "
+             "where the policy admits its port, as the console does, and "
+             "never on the uplink: allow TCP to the port in the "
+             "management zone's block, or it stays on loopback. "
+             "`show metrics` says where and why.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "setting",
+               .help = "enabled|port|bind|tls|auth <value>, repeated",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetLogRetention() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set log retention";
+    c.wire_command = "log_retention_set";
+    c.help = "How much disk the logs and records may take: the journal "
+             "(`journal` MiB, 200; `days`, 90), the console's change log "
+             "(`files` MiB before it is rotated, 4, and `keep` gzip "
+             "generations, 5), the console's history (`history` MiB, "
+             "64) and the configuration snapshots kept beyond what the "
+             "history names (`snapshots`, 100). `default` puts one "
+             "back. `show status` warns when the logs pass nine tenths "
+             "of a limit.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "limit",
+               .help = "journal|days|files|keep|history|snapshots <n>, "
+                       "repeated",
+               .required = true}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeShowMetrics() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show metrics";
+    c.wire_command = "show_metrics";
+    c.help = "The metrics endpoint: on or off, where it listens and why, "
+             "its URL, and a scrape configuration for Prometheus.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeSetMetricsPassword() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set metrics password";
+    c.wire_command = "metrics_password_set";
+    c.help = "The metrics endpoint's one account, for `auth on`. The "
+             "password is asked for (twice, unechoed), or read from "
+             "stdin; it is hashed here and only the hash reaches the "
+             "box's files.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "user", .help = "e.g. prometheus", .required = true}};
+    return c;
+  }
+
+  static auto MakeNoMetricsPassword() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no metrics password";
+    c.wire_command = "metrics_password_delete";
+    c.help = "Remove the metrics endpoint's account: with `auth on`, "
+             "every scrape is refused until one is set again.";
+    c.role = RoleGate::AdminOnly;
     return c;
   }
 

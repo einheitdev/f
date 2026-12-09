@@ -473,6 +473,24 @@ TEST_F(ConntrackTeardownTest, TheClosedCountIsReported) {
   EXPECT_EQ(mgr.GetState()["closed"].get<uint32_t>(), 2u);
 }
 
+TEST_F(ConntrackTeardownTest, KindsAreCountedByTheSweepThatKeepsThem) {
+  // What f-metrics exports as f_conntrack_kind_entries: the entries
+  // the sweep left, by kind, and nothing before a sweep has run.
+  constexpr uint64_t kSec = 1'000'000'000ULL;
+  EXPECT_TRUE(mgr.GetState()["by_kind"].is_null());
+  Insert(1008, kConnTracked | kConnFinBoth, 100 * kSec);
+  Insert(1009, kConnTracked, 100 * kSec);
+  Insert(1010, kConnTracked, 1 * kSec);
+  mgr.RunGc(101 * kSec + 500 * kSec);
+  const auto kinds = mgr.GetState()["by_kind"];
+  ASSERT_TRUE(kinds.is_object());
+  uint32_t total = 0;
+  for (const auto& [_, n] : kinds.items()) total += n.get<uint32_t>();
+  // The idle ones went; what is counted is what is left.
+  EXPECT_EQ(total, static_cast<uint32_t>(mgr.GetState()["entries"]));
+  EXPECT_EQ(kinds.size(), kConnKinds.size());
+}
+
 TEST_F(ConntrackTeardownTest, TheIdleTimeoutStillAppliesToOpenFlows) {
   constexpr uint64_t kSec = 1'000'000'000ULL;
   auto old_conn = Insert(1007, kConnTracked, 1 * kSec);

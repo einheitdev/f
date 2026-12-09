@@ -34,7 +34,7 @@ class Parser {
     SystemConfig cfg;
     RequireMapKeys(doc, {"addressing", "hostname", "timezone",
                          "zones", "interfaces", "services", "routes",
-                         "logging", "ssh"},
+                         "logging", "ssh", "metrics"},
                    "top level");
     // First: every interface inherits it unless it says otherwise.
     if (auto a = doc["addressing"]; a) {
@@ -50,6 +50,7 @@ class Parser {
     ParseServices(doc["services"], &cfg);
     ParseRoutes(doc["routes"], &cfg);
     ParseLogging(doc["logging"], &cfg);
+    ParseMetrics(doc["metrics"], &cfg);
     ParseSsh(doc["ssh"], &cfg);
     return cfg;
   }
@@ -346,7 +347,36 @@ class Parser {
       Err("SC102", SpanOf(n), "logging must be a map");
       return;
     }
-    RequireMapKeys(n, {"remote"}, "logging");
+    RequireMapKeys(n, {"remote", "retention"}, "logging");
+    if (auto r = n["retention"]; r) {
+      auto& ret = cfg->retention;
+      ret.stated = true;
+      ret.span = SpanOf(r);
+      if (!r.IsMap()) {
+        Err("SC102", SpanOf(r), "logging.retention must be a map");
+      } else {
+        RequireMapKeys(r,
+                       {"journal_mb", "journal_days", "file_mb", "keep",
+                        "history_mb", "snapshots"},
+                       "logging.retention");
+        for (const auto& [key, out] :
+             {std::pair{"journal_mb", &ret.journal_mb},
+              std::pair{"journal_days", &ret.journal_days},
+              std::pair{"file_mb", &ret.file_mb}, std::pair{"keep", &ret.keep},
+              std::pair{"history_mb", &ret.history_mb},
+              std::pair{"snapshots", &ret.snapshots}}) {
+          if (auto v = r[key]; v) {
+            try {
+              *out = v.as<int>();
+            } catch (const YAML::Exception&) {
+              Err("SC075", SpanOf(v),
+                  std::format("logging.retention.{} must be a number",
+                              key));
+            }
+          }
+        }
+      }
+    }
     auto rem = n["remote"];
     if (!rem) return;
     if (!rem.IsSequence()) {
@@ -363,11 +393,24 @@ class Parser {
         cfg->log_targets.push_back(t);
         continue;
       }
-      RequireMapKeys(item, {"host", "port", "protocol"},
+      RequireMapKeys(item,
+                     {"host", "port", "protocol", "format", "streams",
+                      "ca", "server_name", "rate"},
                      "log target");
       t.host = Str(item, "host");
       auto proto = Str(item, "protocol");
       if (!proto.empty()) t.protocol = proto;
+      if (auto f = Str(item, "format"); !f.empty()) t.format = f;
+      t.streams = StrList(item, "streams", "log target");
+      t.ca = Str(item, "ca");
+      t.server_name = Str(item, "server_name");
+      if (auto rn = item["rate"]; rn) {
+        try {
+          t.rate = rn.as<int>();
+        } catch (const YAML::Exception&) {
+          Err("SC070", SpanOf(rn), "log target rate must be a number");
+        }
+      }
       if (auto pn = item["port"]; pn) {
         try {
           t.port = pn.as<int>();
@@ -376,6 +419,45 @@ class Parser {
         }
       }
       cfg->log_targets.push_back(t);
+    }
+  }
+
+  /// `on`/`off` and what YAML reads as the same, or nullopt.
+  auto Switch(const YAML::Node& n, const std::string& key,
+              const std::string& what) -> std::optional<bool> {
+    auto v = n[key];
+    if (!v) return std::nullopt;
+    const auto word = v.as<std::string>("");
+    if (word == "on" || word == "true" || word == "yes") return true;
+    if (word == "off" || word == "false" || word == "no") return false;
+    Err("SC102", SpanOf(v),
+        std::format("{}: {} must be on or off, not '{}'", what, key,
+                    word));
+    return std::nullopt;
+  }
+
+  auto ParseMetrics(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    cfg->metrics.stated = true;
+    cfg->metrics.span = SpanOf(n);
+    if (!n.IsMap()) {
+      Err("SC102", SpanOf(n), "metrics must be a map",
+          "metrics:\n  enabled: on\n  port: 9890");
+      return;
+    }
+    RequireMapKeys(n, {"enabled", "port", "bind", "tls", "auth"},
+                   "metrics");
+    auto& m = cfg->metrics;
+    if (auto v = Switch(n, "enabled", "metrics")) m.enabled = *v;
+    if (auto v = Switch(n, "tls", "metrics")) m.tls = *v;
+    if (auto v = Switch(n, "auth", "metrics")) m.auth = *v;
+    m.bind = Str(n, "bind");
+    if (auto pn = n["port"]; pn) {
+      try {
+        m.port = pn.as<int>();
+      } catch (const YAML::Exception&) {
+        Err("SC090", SpanOf(pn), "metrics port must be a number");
+      }
     }
   }
 

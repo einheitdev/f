@@ -37,6 +37,8 @@ add_library(einheit_adapter_fw_features STATIC
   # Which zone an address lives in, for a forward's target: the system
   # model answers it for both clients.
   src/zone_holding.cc
+  # The metrics endpoint as both clients show and change it.
+  src/metrics_view.cc
 )
 
 target_include_directories(einheit_adapter_fw_features PUBLIC
@@ -46,6 +48,7 @@ target_include_directories(einheit_adapter_fw_features PUBLIC
 target_link_libraries(einheit_adapter_fw_features PUBLIC
   libf-sysconfig
   nlohmann_json::nlohmann_json
+  OpenSSL::Crypto
 )
 
 target_link_libraries(einheit_adapter_fw_policy PUBLIC

@@ -242,8 +242,16 @@ struct ConntrackMgr : Component {
   uint32_t last_closed = 0;
   uint64_t last_gc_ns = 0;
   uint64_t total_evicted = 0;
+  /// Entries of each kind (`kConnKinds` order) the last sweep left in
+  /// the tables, both families: what `f_conntrack_kind_entries` reads.
+  /// The sweep already walks every entry, so this costs no second walk.
+  std::array<uint32_t, kConnKinds.size()> last_by_kind{};
+  /// False until a sweep has run: no count is not a count of zero.
+  bool swept = false;
 
   auto GetState() const -> nlohmann::json override;
+  /// `last_by_kind` by kind name, or null before the first sweep.
+  auto ByKindJson() const -> nlohmann::json;
   auto SetState(const nlohmann::json& j) -> bool override;
   /// The idle timeout of an entry, seconds, before pressure: its
   /// kind's, capped for an open TCP flow of a datapath without marks.

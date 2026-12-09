@@ -1,0 +1,132 @@
+{# Settings, Monitoring: the box's Prometheus endpoint (f-metrics).
+   Its settings are `metrics:` of the system configuration, changed in
+   your candidate and applied, reviewed and confirmed by f-confd like
+   every other part of it. Where it listens is the policy's decision,
+   by the console's own rule; the account is an admin's, through
+   f-confd. #}
+<div class="c-toolbar">
+  <span class="c-title">Monitoring</span>
+  <span class="c-word" id="metrics-state" data-state="{% if live.enabled %}good{% else %}muted{% endif %}">{% if live.enabled %}on{% else %}off{% endif %}</span>
+{% include "fw/system_review" %}
+</div>
+<div class="c-content" id="monitoring-page" data-service-page data-may-change="{{ may_system }}">
+{% include "fw/system_head" %}
+{% if not live.feature %}
+  <div class="c-banner c-banner-box" data-state="warn" id="metrics-feature-off">The metrics feature is off on this box (/etc/f/features.yaml): nothing serves metrics, whatever is set here.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-f6" aria-label="Endpoint" id="metrics-endpoint">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chart"/></svg><span>Endpoint</span>
+        <button type="button" class="c-info" popovertarget="metrics-about" aria-label="About the metrics endpoint" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="metrics-about" popover><p>A Prometheus endpoint for this box: its ports, zones, conntrack, NAT, tables, DHCP, DNS, the clock, changes waiting to be confirmed, the update state and its processes. Every scrape asks afresh.</p><p>It listens where the policy admits its port, by the console's own rule: the management zone's address, never the uplink. Allow TCP to the port in that zone's block, or it stays on loopback. HTTPS uses the console's certificate; the account is set below.</p><p>From the CLI: <span class="c-inline-code">einheit-f set metrics enabled on port 9890 tls on auth on</span>, <span class="c-inline-code">einheit-f show metrics</span></p></div>
+        <span class="c-form-error c-head-error" data-error hidden></span>
+      </div>
+      <div class="c-panel-body">
+        <form class="c-form" id="metrics-form" autocomplete="off" data-post-scope>
+          <div class="c-fields">
+            <label class="c-fld"><span>Serve</span>
+              <select name="enabled" id="metrics-enabled"{% if not may_system %} disabled{% endif %}><option value="on"{% if form.enabled == "on" %} selected{% endif %}>on</option><option value="off"{% if form.enabled == "off" %} selected{% endif %}>off</option></select></label>
+            <label class="c-fld"><span>Port</span>
+              <input name="port" id="metrics-port" data-w="port" data-w-msg="port '{}' is not from 1 to 65535" value="{{ form.port }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>HTTPS</span>
+              <select name="tls" id="metrics-tls"{% if not may_system %} disabled{% endif %}><option value="on"{% if form.tls == "on" %} selected{% endif %}>on</option><option value="off"{% if form.tls == "off" %} selected{% endif %}>off</option></select></label>
+            <label class="c-fld"><span>Password</span>
+              <select name="auth" id="metrics-auth"{% if not may_system %} disabled{% endif %}><option value="on"{% if form.auth == "on" %} selected{% endif %}>on</option><option value="off"{% if form.auth == "off" %} selected{% endif %}>off</option></select></label>
+            <label class="c-fld c-fld-wide"><span>Address</span>
+              <input name="bind" id="metrics-bind" value="{{ form.bind }}" placeholder="management"{% if not may_system %} disabled{% endif %}></label>
+          </div>
+{% if may_system %}
+          <div class="c-form-actions"><button type="button" class="c-btn c-btn-solid" id="metrics-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;metrics&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button>{% if candidate_differs %}<span class="c-word" data-state="info" id="metrics-candidate">candidate</span>{% endif %}</div>
+{% else %}
+          <p class="c-hint">{{ system_why }}</p>
+{% endif %}
+        </form>
+      </div>
+    </section>
+    <section class="c-panel c-f6" aria-label="Where" id="metrics-where">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Where</span></div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs c-kvs-wide">
+          <div class="c-kv"><dt>URL</dt><dd class="c-mono c-wrap" id="metrics-url">{{ live.url }}</dd></div>
+          <div class="c-kv"><dt>Reached</dt><dd id="metrics-admitted">{% if live.admitted %}<span class="c-word" data-state="good">{% if live.listen_zone != "" %}zone {{ live.listen_zone }}{% else %}{{ live.listen }}{% endif %}</span>{% else %}<span class="c-word" data-state="warn">loopback only</span>{% endif %}</dd></div>
+          <div class="c-kv"><dt>Why</dt><dd class="c-wrap" id="metrics-why">{{ live.why }}</dd></div>
+        </dl>
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel c-f6" aria-label="Scrape configuration" id="metrics-scrape">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#code"/></svg><span>Prometheus</span><span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="metrics-copy" data-copy-target="metrics-config"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#copy"/></svg>Copy</button></span></div>
+      <div class="c-panel-body"><pre class="c-pre c-mono" id="metrics-config">{{ live.scrape_config }}</pre></div>
+    </section>
+    <section class="c-panel c-f6" aria-label="Account" id="metrics-account">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Account</span>
+        <button type="button" class="c-info" popovertarget="metrics-account-about" aria-label="About the account" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="metrics-account-about" popover><p>The one user and password a scrape must send when Password is on. Hashed by this console before it reaches the box; Prometheus reads it from a file (<code>basic_auth.password_file</code>). It counts at once, without an apply.</p></div>
+      </div>
+      <div class="c-panel-body">
+{% if is_admin %}
+        <form class="c-form" id="metrics-pw-form" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld"><span>User</span><input name="user" id="metrics-user" value="prometheus" maxlength="32" required></label>
+            <label class="c-fld"><span>Password</span><input name="password" id="metrics-password" type="password" autocomplete="new-password" maxlength="256" required></label>
+          </div>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="metrics-pw-set"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Set</button><button type="button" class="c-btn" id="metrics-pw-clear"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg>Remove</button><span class="c-hint" id="metrics-pw-said" role="status"></span></div>
+        </form>
+{% else %}
+        <p class="c-hint">An admin sets the account.</p>
+{% endif %}
+      </div>
+    </section>
+  </div>
+{% if disk_tight %}
+  <div class="c-banner c-banner-box" data-state="warn" id="disk-tight">The logs are near their limits, or the disk under what the journal leaves free ({{ disk_free }} free). The oldest lines go first; raise a limit below or copy the logs off the box.</div>
+{% endif %}
+  <div class="c-row">
+    <section class="c-panel c-f6" aria-label="Disk" id="disk-use">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg><span>Disk</span>
+        <button type="button" class="c-info" popovertarget="disk-about" aria-label="About the disk" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+        <div class="c-pop" id="disk-about" popover><p>What the box's logs and records take now, and the limit each is held to. The journal is capped and compressed by journald; the console's history is a budget of fixed-size files; its change log is rotated into gzip generations; the leases' events and the update history keep a fixed number of entries; the configuration snapshots nobody names any more are removed after each apply.</p></div>
+      </div>
+      <div class="c-panel-body">
+{% if not disk_known %}
+        <p class="c-hint c-pad">f-confd did not say.</p>
+{% else %}
+        <table class="c-table" id="disk-table">
+          <thead><tr><th>What</th><th class="c-right">Now</th><th class="c-right">Limit</th></tr></thead>
+          <tbody>
+{% for d in disk %}
+            <tr{% if d.state != "" %} data-state="{{ d.state }}"{% endif %}><td title="{{ d.path }}">{{ d.name }}</td><td class="c-right c-mono">{{ d.bytes }}</td><td class="c-right c-mono">{% if d.limit != "" %}{{ d.limit }}{% else %}<span class="c-muted">its own</span>{% endif %}</td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+    <section class="c-panel c-f6" aria-label="Limits" id="retention">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#edit"/></svg><span>Limits</span><span class="c-form-error c-head-error" data-error hidden></span></div>
+      <div class="c-panel-body c-pad">
+        <form class="c-form" id="retention-form" autocomplete="off" data-post-scope>
+          <div class="c-fields">
+            <label class="c-fld"><span>Journal MiB</span><input name="journal_mb" data-w="int" data-w-min="32" data-w-max="8192" value="{{ retention.journal_mb }}" placeholder="{{ retention_default.journal_mb }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>Journal days</span><input name="journal_days" data-w="int" data-w-min="1" data-w-max="3650" value="{{ retention.journal_days }}" placeholder="{{ retention_default.journal_days }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>Change log MiB</span><input name="file_mb" data-w="int" data-w-min="1" data-w-max="256" value="{{ retention.file_mb }}" placeholder="{{ retention_default.file_mb }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>Kept</span><input name="keep" data-w="int" data-w-min="1" data-w-max="50" value="{{ retention.keep }}" placeholder="{{ retention_default.keep }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>History MiB</span><input name="history_mb" data-w="int" data-w-min="0" data-w-max="4096" value="{{ retention.history_mb }}" placeholder="{{ retention_default.history_mb }}"{% if not may_system %} disabled{% endif %}></label>
+            <label class="c-fld"><span>Snapshots</span><input name="snapshots" data-w="int" data-w-min="10" data-w-max="100000" value="{{ retention.snapshots }}" placeholder="{{ retention_default.snapshots }}"{% if not may_system %} disabled{% endif %}></label>
+          </div>
+{% if may_system %}
+          <div class="c-form-actions"><button type="button" class="c-btn c-btn-solid" id="retention-save" data-post="/network/edit" data-body="{&quot;op&quot;: &quot;retention&quot;}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#save"/></svg>Save to candidate</button></div>
+{% endif %}
+        </form>
+      </div>
+    </section>
+  </div>
+  <div class="c-row">
+    <section class="c-panel" aria-label="Sample" id="metrics-sample">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Sample</span><span class="c-panel-actions"><button type="button" class="c-btn c-btn-sm" id="metrics-sample-take"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg>Scrape now</button></span></div>
+      <div class="c-panel-body c-pad"><pre class="c-pre c-mono" id="metrics-sample-text" hidden></pre><p class="c-hint" id="metrics-sample-said">One scrape of what the endpoint serves, as this console sees it.</p></div>
+    </section>
+  </div>
+</div>

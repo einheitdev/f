@@ -1,0 +1,21 @@
+# f's plain log files: /etc/logrotate.d/f, from /usr/share/f/logrotate.conf
+# (the package's postinst and firstboot put it there once).
+#
+# What fd, f-confd and the console write themselves goes to the journal
+# (capped by journald, logging.retention) or to record files they rotate
+# themselves (the console's change log). /var/log/f is fd's to write and
+# holds what a box run by hand or a dev box writes there: copytruncate,
+# because such a writer keeps its file open and would go on writing into
+# a renamed one. rsyslog's own files are rotated by rsyslog's logrotate
+# configuration, and are not written while a collector is configured.
+/var/log/f/*.log {
+  size 10M
+  rotate 5
+  maxage 90
+  copytruncate
+  compress
+  delaycompress
+  missingok
+  notifempty
+  su root root
+}

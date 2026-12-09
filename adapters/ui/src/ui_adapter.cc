@@ -87,7 +87,13 @@
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/dhcp_page.h"
+#include "adapters/fw/history_store.h"
 #include "adapters/fw/lease_watch.h"
+#include "adapters/fw/logs_page.h"
+#include "f/confd/journal_units.h"
+#include "f/sysconfig/retention.h"
+#include "adapters/fw/console_listen.h"
+#include "adapters/fw/metrics_view.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/terminal_sessions.h"
@@ -759,17 +765,65 @@ auto Clock(int64_t seconds) -> std::string {
   return std::format("{}:{:02}", seconds / 60, seconds % 60);
 }
 
+// What the history may take: logging.retention.history_mb of the
+// running system configuration when it says, else --history-mb.
+auto HistoryBudget(const FwUiConfig& cfg) -> uint64_t {
+  if (const auto live =
+          ::f::sysconfig::ParseSystemConfigFile(cfg.system_config)) {
+    if (live->retention.history_mb > 0) {
+      return static_cast<uint64_t>(live->retention.history_mb) << 20;
+    }
+  }
+  return cfg.history_bytes;
+}
+
+// A series kept on disk while the history's budget lasts, in memory
+// past it.
+auto MakeSeriesFactory(std::shared_ptr<HistoryStore> store, int sample_ms)
+    -> std::function<Series(const std::string&)> {
+  const int step = std::max(1, (sample_ms + 500) / 1000);
+  if (!store) {
+    return [step](const std::string&) { return Series(ShortTiers(step)); };
+  }
+  return [store, step](const std::string& name) {
+    const auto tiers = DefaultTiers(step);
+    if (store->Admits(name, tiers)) return store->Open(name, tiers);
+    return Series(ShortTiers(step));
+  };
+}
+
+// "a year on disk, 12.4 MiB of 64.0 MiB", for the status bar.
+auto HistorySaid(std::shared_ptr<HistoryStore> store)
+    -> std::function<std::string()> {
+  if (!store) return {};
+  return [store] {
+    const auto err = store->Error();
+    if (!err.empty()) return "not kept: " + err;
+    return std::format("on disk, {} of {}",
+                       FormatBytes(store->DiskBytes()),
+                       FormatBytes(store->Budget()));
+  };
+}
+
 class FwUiAdapter final : public ui::ProductUiAdapter {
  public:
   explicit FwUiAdapter(FwUiConfig cfg)
       : cfg_(std::move(cfg)),
+        history_(HistoryBudget(cfg_) > 0 && !cfg_.state_dir.empty()
+                     ? std::make_shared<HistoryStore>(
+                           cfg_.state_dir + "/history", HistoryBudget(cfg_))
+                     : nullptr),
         console_(ConsoleConfig{
             .hostname = Hostname(),
             .sample_ms = cfg_.sample_interval_ms,
+            .make_series = MakeSeriesFactory(history_,
+                                             cfg_.sample_interval_ms),
+            .history_said = HistorySaid(history_),
         }),
         changes_(ChangeConfig{.state_dir = cfg_.state_dir,
                               .fwl = cfg_.fwl_path,
-                              .change_rules = cfg_.change_rules_path},
+                              .change_rules = cfg_.change_rules_path,
+                              .log_limits = [this] { return LogLimits(); }},
                  MakeChangeDeps()),
         prefs_(cfg_.state_dir + "/prefs"),
         confd_(cfg_.confd_socket),
@@ -786,6 +840,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   ~FwUiAdapter() override {
     sampler_stop_.store(true);
     if (sampler_.joinable()) sampler_.join();
+    logs_stop_.store(true);
+    if (logs_watch_.joinable()) logs_watch_.join();
     ui::SetLayoutMetaProvider({});
     ui::numbers::SetProvider({});
   }
@@ -831,6 +887,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
         {"/settings/history", "History", "system.history", "monitor"},
+        {"/settings/monitoring", "Monitoring", "system.monitoring",
+         "monitor"},
+        {"/settings/logs", "Logs", "system.logs", "monitor"},
     };
   }
 
@@ -899,6 +958,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     SampleOnce(events);
     StartSampler(events);
     StartLeases(*eng, app);
+    StartLogs(*eng, app);
     StartTools(app);
     StartTerminal(*eng, app);
 
@@ -951,7 +1011,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/overview", OverviewData(req), "Overview",
-                  "overview", "overview", {"box", "overview"});
+                  "overview", "overview", {"box", "overview"},
+                  {"/brand/overview.js"});
     });
     CROW_ROUTE(app, "/overview/part")
     ([eng, this](const crow::request& req) {
@@ -998,7 +1059,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     CROW_ROUTE(app, "/api/plot")
     ([this](const crow::request& req) {
       crow::response r{
-          200, console_.Plot(Param(req, "which"), Param(req, "range"))
+          200, console_.Plot(Param(req, "which"), Param(req, "range"),
+                             Param(req, "of"))
                    .dump()};
       r.set_header("Content-Type", "application/json; charset=utf-8");
       return r;
@@ -1753,7 +1815,30 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
-              const auto body = BodyJson(req);
+              auto body = BodyJson(req);
+              // A TLS collector's CA goes to f-confd first, which keeps
+              // it under /etc/f/logging and says where; the candidate
+              // names that file.
+              if (Field(body, "op") == "log_remote" &&
+                  !Field(body, "ca_pem").empty()) {
+                if (!MayChange(who.role)) {
+                  return Failed("your role may look and may not change "
+                                "anything",
+                                403);
+                }
+                const auto got = confd_.Ask(
+                    who, "log_ca", {Field(body, "host"),
+                                    Field(body, "ca_pem")}, "");
+                if (!got.reached) {
+                  return Failed("f-confd, which keeps the CA, is not "
+                                "answering; nothing was changed",
+                                503);
+                }
+                if (!got.ok) return Failed(got.error);
+                body["ca"] = ParseConfdReply(got.data).value(
+                    "path", std::string());
+                body.erase("ca_pem");
+              }
               const auto edit = system_.Edit(who, body);
               if (!edit) return Failed(edit.error());
               // An edit made on a service's page comes back to it.
@@ -1766,6 +1851,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (op.starts_with("route")) return Done("/network/routes");
               if (op.starts_with("log_remote")) {
                 return Done("/network/logging");
+              }
+              if (op == "metrics" || op == "retention") {
+                return Done("/settings/monitoring");
               }
               return Done(edit->ifaces.empty()
                               ? std::string("/network/interfaces")
@@ -2073,6 +2161,83 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                   "system", {"box", "dev", "widgets"});
     });
 #endif
+    // -- Settings: Monitoring --
+    //
+    // The box's Prometheus endpoint (f-metrics): `metrics:` of the
+    // system configuration, edited through the system candidate like
+    // every other part of it (POST /network/edit, op `metrics`), where
+    // it listens by the console's own rule, its account (an admin's,
+    // through f-confd, hashed here) and a sample of what it serves.
+    CROW_ROUTE(app, "/settings/monitoring")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/monitoring", MonitoringData(req),
+                  "Monitoring", "system.monitoring", "system",
+                  {"box", "settings", "monitoring"},
+                  {"/brand/services.js", "/brand/monitoring.js"});
+    });
+    CROW_ROUTE(app, "/settings/monitoring/password")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the metrics account is an admin's to set",
+                              403);
+              }
+              if (req.body.size() > 4096) return Failed("too long", 413);
+              const auto body = BodyJson(req);
+              const auto user = Field(body, "user");
+              auto password = Field(body, "password");
+              std::vector<std::string> args;
+              if (!user.empty()) {
+                auto hash = HashMetricsPassword(password);
+                std::fill(password.begin(), password.end(), '\0');
+                if (!hash) return Failed(hash.error());
+                args = {user, *hash};
+              }
+              const auto got = confd_.Ask(who, "metrics_password", args, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the metrics account, "
+                              "is not answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "metrics account",
+                              user.empty() ? std::string("removed")
+                                           : "set for " + user);
+              return JsonReply({{"ok", true}, {"user", user}});
+            });
+    // What f-metrics serves now: one scrape, run as this console's
+    // user (which may ask fd and f-confd), the first lines of it.
+    CROW_ROUTE(app, "/settings/monitoring/sample")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      {
+        std::lock_guard<std::mutex> lk(log_test_mu_);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < sample_next_) {
+          return Failed("a sample was taken a moment ago", 429);
+        }
+        sample_next_ = now + std::chrono::seconds(3);
+      }
+      const auto got = RunTool({"f-metrics", "--once"});
+      std::string text;
+      size_t lines = 0;
+      for (size_t at = 0; at < got.out.size() && lines < 80;) {
+        auto end = got.out.find('\n', at);
+        if (end == std::string::npos) end = got.out.size();
+        const auto line = got.out.substr(at, end - at);
+        at = end + 1;
+        if (line.starts_with("# HELP")) continue;
+        text += line + "\n";
+        ++lines;
+      }
+      return JsonReply({{"ok", got.rc == 0},
+                        {"text", text},
+                        {"error", got.rc == 0 ? std::string()
+                                              : got.out.substr(0, 400)}});
+    });
     CROW_ROUTE(app, "/settings/backup")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/backup", BackupData(req), "Backup",
@@ -2506,6 +2671,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   FwUiConfig cfg_;
   // The templates, for a handler that answers with a page of its own.
   const ui::render::TemplateEngine* eng_ = nullptr;
+  // Before console_, which is made with it.
+  std::shared_ptr<HistoryStore> history_;
   Console console_;
   PolicyChanges changes_;
   /// What each user chose (adapters/fw/prefs.h).
@@ -2542,8 +2709,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   // other three, is destroyed first.
   std::unique_ptr<ui::EventStream> lease_stream_;
   std::unique_ptr<LeaseHistory> lease_history_;
+  // When the next metrics sample may be taken.
+  std::chrono::steady_clock::time_point sample_next_{};
   OuiTable oui_;
   std::unique_ptr<LeaseWatch> lease_watch_;
+  // Settings, Logs: the stream that says new lines are there, and the
+  // watcher that asks f-confd for them while a page listens.
+  std::unique_ptr<ui::EventStream> logs_stream_;
+  std::thread logs_watch_;
+  std::atomic<bool> logs_stop_{false};
+  std::chrono::steady_clock::time_point export_next_{};
   // When the next log forwarding test may be written.
   std::mutex log_test_mu_;
   std::chrono::steady_clock::time_point log_test_next_{};
@@ -4155,6 +4330,90 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         std::filesystem::path(cfg_.system_config).filename().string();
   }
 
+  /// Settings, Monitoring: the live endpoint and where it listens, the
+  /// candidate's settings for the form, and who may change what.
+  auto MonitoringData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    namespace sc = ::f::sysconfig;
+    const auto live = sc::ParseSystemConfigString(system_.LiveText());
+    const auto cand = sc::ParseSystemConfigString(system_.Text(who.user));
+    const auto lm = live ? live->metrics : sc::MetricsConfig{};
+    const auto cm = cand ? cand->metrics : lm;
+    const bool feature =
+        CurrentFeatures().Enabled(sc::Feature::kMetrics);
+    std::string policy;
+    {
+      std::ifstream in(console_.SourcePath(), std::ios::binary);
+      policy.assign(std::istreambuf_iterator<char>(in),
+                    std::istreambuf_iterator<char>());
+    }
+    const auto listen = ChooseListen(policy,
+                                     static_cast<std::uint16_t>(lm.port),
+                                     feature, KernelAddressesOf);
+    json data;
+    data["parses"] = cand.has_value();
+    data["error"] =
+        cand || cand.error().diagnostics.empty()
+            ? std::string(cand ? "" : "the configuration does not parse")
+            : cand.error().diagnostics.front().Format();
+    data["live"] = MetricsView(lm, feature,
+                               listen.zone.empty() ? std::string()
+                                                   : listen.address,
+                               listen.zone, listen.why);
+    data["form"] = {{"enabled", cm.enabled ? "on" : "off"},
+                    {"port", cm.port},
+                    {"bind", cm.bind.empty() ? "management" : cm.bind},
+                    {"tls", cm.tls ? "on" : "off"},
+                    {"auth", cm.auth ? "on" : "off"}};
+    data["candidate_differs"] =
+        cm.enabled != lm.enabled || cm.port != lm.port ||
+        cm.bind != lm.bind || cm.tls != lm.tls || cm.auth != lm.auth;
+    data["is_admin"] = who.role == "admin";
+    // What the logs and records take, from f-confd, and their limits.
+    json disk = nullptr;
+    if (const auto got = confd_.Ask(who, "observe", {}, "");
+        got.reached && got.ok) {
+      const auto j = json::parse(got.data, nullptr, false);
+      if (j.is_object() && j.contains("disk")) disk = j["disk"];
+    }
+    json rows = json::array();
+    if (disk.is_object()) {
+      for (const auto& c : disk.value("categories", json::array())) {
+        const auto bytes = c.value("bytes", uint64_t{0});
+        const auto limit = c.value("limit", uint64_t{0});
+        rows.push_back(
+            {{"name", c.value("name", "")},
+             {"path", c.value("path", "")},
+             {"bytes", FormatBytes(bytes)},
+             {"limit", limit > 0 ? FormatBytes(limit) : std::string()},
+             {"state", limit > 0 && bytes * 10 > limit * 9 ? "warn" : ""}});
+      }
+    }
+    data["disk"] = rows;
+    data["disk_known"] = disk.is_object();
+    data["disk_tight"] = disk.is_object() && disk.value("tight", false);
+    data["disk_free"] = disk.is_object()
+                            ? FormatBytes(disk.value("free_bytes",
+                                                     uint64_t{0}))
+                            : std::string();
+    const auto ret = cand ? cand->retention : ::f::sysconfig::LogRetention{};
+    const auto lim = ::f::sysconfig::ResolveRetention(ret);
+    auto field = [](int v) { return v == 0 ? std::string() : std::to_string(v); };
+    data["retention"] = {
+        {"journal_mb", field(ret.journal_mb)},
+        {"journal_days", field(ret.journal_days)},
+        {"file_mb", field(ret.file_mb)},
+        {"keep", field(ret.keep)},
+        {"history_mb", field(ret.history_mb)},
+        {"snapshots", field(ret.snapshots)}};
+    data["retention_default"] = {
+        {"journal_mb", 200}, {"journal_days", 90}, {"file_mb", 4},
+        {"keep", 5}, {"history_mb", 64}, {"snapshots", 100}};
+    (void)lim;
+    SystemPageCommon(who, &data);
+    return data;
+  }
+
   /// Network, NTP. The clock's state is asked of the kernel and of
   /// chronyd at most every five seconds: every open page asks.
   auto NtpData(const crow::request& req) -> json {
@@ -4255,6 +4514,171 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         })
         .onmessage([](crow::websocket::connection& /*conn*/,
                       const std::string& /*data*/, bool /*binary*/) {});
+  }
+
+  /// The change log's rotation, from logging.retention of the running
+  /// system configuration.
+  auto LogLimits() -> RotationLimits {
+    const auto live =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    const auto l = ::f::sysconfig::ResolveRetention(
+        live ? live->retention : ::f::sysconfig::LogRetention{});
+    return {.max_bytes = static_cast<uint64_t>(l.file_mb) << 20,
+            .keep = l.keep};
+  }
+
+  /// The journal of f's units through f-confd's `journal` verb: the
+  /// answer, or why there is none.
+  auto AskJournal(const Who& who,
+                  std::map<std::string, std::string> flags)
+      -> std::pair<json, std::string> {
+    const auto got = confd_.Ask(who, "journal", {}, "", std::move(flags));
+    if (!got.reached) {
+      return {json::object(),
+              "f-confd, which reads the journal for the console, is not "
+              "answering"};
+    }
+    if (!got.ok) return {json::object(), got.error};
+    auto j = json::parse(got.data, nullptr, false);
+    if (!j.is_object()) return {json::object(), "f-confd's answer is not "
+                                                "the journal"};
+    return {j, ""};
+  }
+
+  static auto LogFilterOf(const crow::request& req) -> LogFilter {
+    return ParseLogFilter(ParamList(req, "unit"), Param(req, "prio"),
+                          Param(req, "range"), Param(req, "q"));
+  }
+
+  /// Settings, Logs. The page, its rows after a cursor, an export, and
+  /// the stream on which an open page is told new lines are there.
+  auto StartLogs(const ui::render::TemplateEngine& eng, ui::App& app)
+      -> void {
+    logs_stream_ = std::make_unique<ui::EventStream>(eng);
+    logs_stream_->Bind(ui::TopicBinding{.topic = "fw.logs",
+                                        .fragment = "fw/leases_tick",
+                                        .swap_target = "logs-tick"});
+    CROW_ROUTE(app, "/settings/logs")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
+      const auto f = LogFilterOf(req);
+      const auto [answer, error] =
+          AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, ""));
+      return Page(eng, req, "fw/logs", LogsView(f, answer, error), "Logs",
+                  "system.logs", "system", {"box", "settings", "logs"},
+                  {"/brand/logs.js"});
+    });
+    CROW_ROUTE(app, "/settings/logs/rows")
+    ([&eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
+      const auto f = LogFilterOf(req);
+      const auto after = Param(req, "after");
+      const auto [answer, error] =
+          AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, after));
+      if (!error.empty()) return Failed(error, 502);
+      const auto rows = LogRows(answer);
+      std::string html;
+      if (!rows.empty()) {
+        auto r = eng.Render("fw/logs_rows", json{{"rows", rows}});
+        if (r) html = *r;
+      }
+      return JsonReply({{"ok", true},
+                        {"html", html},
+                        {"count", rows.size()},
+                        {"cursor", answer.value("cursor", after)}});
+    });
+    CROW_ROUTE(app, "/settings/logs/export")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      // Logs carry addresses and user names: an operator's and an
+      // admin's, not a viewer's.
+      if (!MayChange(WhoOf(req).role)) {
+        return Failed("the logs are an operator's or an admin's to read",
+                      403);
+      }
+      {
+        std::lock_guard<std::mutex> lk(log_test_mu_);
+        const auto now = std::chrono::steady_clock::now();
+        if (now < export_next_) {
+          return Failed("an export was made a moment ago", 429);
+        }
+        export_next_ = now + std::chrono::seconds(2);
+      }
+      const auto f = LogFilterOf(req);
+      const auto format = Param(req, "format") == "json" ? "json" : "text";
+      const auto [answer, error] = AskJournal(
+          WhoOf(req), LogFlags(f, NowS(), ::f::confd::kJournalMost, ""));
+      if (!error.empty()) return Failed(error, 502);
+      crow::response r{200, LogExport(answer, format)};
+      r.set_header("Content-Type", std::string(format) == "json"
+                                       ? "application/x-ndjson"
+                                       : "text/plain; charset=utf-8");
+      r.set_header("Content-Disposition",
+                   std::format("attachment; filename=\"f-logs-{}.{}\"",
+                               NowS(), std::string(format) == "json"
+                                           ? "jsonl"
+                                           : "log"));
+      return r;
+    });
+    CROW_WEBSOCKET_ROUTE(app, "/settings/logs/events")
+        .onaccept([&app](const crow::request& req, void** /*data*/) {
+          return ui::auth::UpgradeAllowed(ui::auth::GateOf(app), req) &&
+                 ConsoleAllows("/settings/logs/events", CurrentFeatures());
+        })
+        .onopen([this](crow::websocket::connection& conn) {
+          try {
+            logs_stream_->OnOpen(conn);
+          } catch (...) {
+          }
+        })
+        .onclose([this](crow::websocket::connection& conn,
+                        const std::string& /*reason*/, uint16_t /*code*/) {
+          try {
+            logs_stream_->OnClose(conn);
+          } catch (...) {
+          }
+        })
+        .onmessage([](crow::websocket::connection& /*conn*/,
+                      const std::string& /*data*/, bool /*binary*/) {});
+    // Asks f-confd for what is newer than the last line it saw, every
+    // two seconds, and only while a page listens: a box nobody watches
+    // runs no journalctl for the console.
+    logs_watch_ = std::thread([this] {
+      const Who self{.user = "console", .role = "viewer", .from = ""};
+      std::string cursor;
+      std::uint64_t v = 0;
+      for (int tick = 0; !logs_stop_.load(); ++tick) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (tick % 8 != 0) continue;
+        if (logs_stream_->SubscriberCount() == 0) {
+          cursor.clear();
+          continue;
+        }
+        std::map<std::string, std::string> flags = {
+            {"priority", "7"}, {"limit", cursor.empty() ? "1" : "100"}};
+        if (!cursor.empty()) flags["after"] = cursor;
+        const auto [answer, error] = AskJournal(self, flags);
+        if (!error.empty()) continue;
+        const auto next = answer.value("cursor", std::string());
+        const bool fresh = !cursor.empty() && !next.empty();
+        if (!next.empty()) cursor = next;
+        if (fresh) {
+          (void)logs_stream_->Publish("fw.logs", json{{"v", ++v}});
+        }
+      }
+    });
   }
 
   /// The box as a plan is decided against: its programs, its own
@@ -5680,6 +6104,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
 
   auto OverviewData(const crow::request& req) -> json {
     auto data = console_.Overview(Param(req, "range"));
+    // What the plot can be of, and what it is of now.
+    data["subjects"] = console_.PlotSubjects();
+    data["of"] = Param(req, "of");
     json rows = json::array();
     for (const auto& e : changes_.Log(8)) rows.push_back(LogRow(e));
     data["changes"] = std::move(rows);
