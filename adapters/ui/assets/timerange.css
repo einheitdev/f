@@ -7,6 +7,14 @@
  * it; on a phone the dialog is a sheet from the bottom, the screen's
  * width, with targets a finger can hit. */
 
+/* The marker before the script has made it a picker takes the place
+ * the picker will take, so that nothing below it moves when it does
+ * (a page that opened scrolled to its newest line stays there). */
+[data-timerange] {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--c-ctl-h);
+}
 .f-tr {
   display: inline-flex;
   align-items: center;
@@ -307,7 +315,7 @@
 /* ---- a phone: a sheet from the bottom ---------------------------------- */
 
 @media (max-width: 640px) {
-  .f-tr { flex: 1 1 100%; }
+  .f-tr, [data-timerange] { flex: 1 1 100%; min-height: var(--c-touch); }
   .f-tr-trigger { flex: 1 1 auto; }
   .f-tr .c-btn { min-height: var(--c-touch); }
   .f-tr-step { min-width: var(--c-touch); }
