@@ -16,9 +16,7 @@
 //                            out), data-oldest-note (what keeps it, in
 //                            words), data-longest (seconds; 0 is no
 //                            limit), data-error (why the address's
-//                            period was not taken), data-zone and
-//                            data-zone-offset (the box's zone: its
-//                            name, seconds east of UTC) and data-label.
+//                            period was not taken) and data-label.
 //
 // The marker becomes a trigger that says the period in words ("Last 1
 // hour", "Today", "9 Dec 10:00 to 14:30") and in which zone, the
@@ -29,10 +27,11 @@
 // the address as `from` and `to` (an old `range=` is dropped) and the
 // page is loaded again, so a link or a reload keeps it.
 //
-// Times are the box's: in its zone and named by it (data-zone, as the
-// Drops table heads its time column), or in UTC where the user chose
-// UTC for every time of the console (console.js,
-// `Console.prefs.time.zone`).
+// Times are written and read in the zone every other time of the
+// console is: the browser's, with its own rules, named as the status
+// bar names it ("GMT+1"), or UTC where the user chose UTC for every
+// time of the console (console.js, `Console.prefs.time.zone`). The
+// address holds only what needs no zone: now-1h, or ISO times in UTC.
 // Recently used ranges are kept in this browser, per user.
 //
 // No framework, no dependency.
@@ -91,47 +90,54 @@
 
   // ---- the zone ----------------------------------------------------------
 
-  // The box's zone, as the server read it (data-zone, data-zone-offset
-  // of the first marker), or UTC where the user chose UTC for every
-  // time of the console. Without a marker's word: the browser's zone.
-  var zone = null;
-
+  // The zone every time of the console is written in: the browser's,
+  // with its own rules (a period across a change of summer time is
+  // right on both sides), or UTC where the user chose it.
   function utc() {
     var p = window.Console && window.Console.prefs;
     return !!(p && p.time && p.time.zone === 'utc');
   }
 
-  function setZone(box) {
-    if (utc()) {
-      zone = { offset: 0, name: 'UTC' };
-      return;
-    }
-    var off = parseInt(box.dataset.zoneOffset || '', 10);
-    if (!isNaN(off) && box.dataset.zone) {
-      zone = { offset: off, name: box.dataset.zone };
-      return;
-    }
-    var o = -new Date().getTimezoneOffset() * 60;
-    zone = { offset: o, name: 'UTC' + (o < 0 ? '-' : '+') +
-             two(Math.floor(Math.abs(o) / 3600)) + ':' +
-             two(Math.floor(Math.abs(o) % 3600 / 60)) };
+  // The zone's name at a moment, as the status bar's clock writes it
+  // (console.js, initClock): "GMT+1", "CET", or UTC.
+  var zoneFormat = null;
+  function zoneName(s) {
+    if (utc()) return 'UTC';
+    try {
+      zoneFormat = zoneFormat || new Intl.DateTimeFormat(undefined, {
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false, timeZoneName: 'short',
+      });
+      var parts = zoneFormat.formatToParts(new Date((s || nowS()) * 1000));
+      for (var i = 0; i < parts.length; i += 1) {
+        if (parts[i].type === 'timeZoneName') return parts[i].value;
+      }
+    } catch (e) { /* no Intl: the offset below */ }
+    var o = -new Date((s || nowS()) * 1000).getTimezoneOffset();
+    return 'UTC' + (o < 0 ? '-' : '+') + two(Math.floor(Math.abs(o) / 60)) +
+           ':' + two(Math.abs(o) % 60);
   }
-
-  function zoneName() { return zone.name; }
 
   // The parts of a moment (seconds) in the zone; wd 0 is Monday.
   function partsOf(s) {
-    var d = new Date((s + zone.offset) * 1000);
-    return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1,
-             d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(),
-             s: d.getUTCSeconds(), wd: (d.getUTCDay() + 6) % 7 };
+    var d = new Date(s * 1000);
+    if (utc()) {
+      return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1,
+               d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(),
+               s: d.getUTCSeconds(), wd: (d.getUTCDay() + 6) % 7 };
+    }
+    return { y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(),
+             h: d.getHours(), mi: d.getMinutes(), s: d.getSeconds(),
+             wd: (d.getDay() + 6) % 7 };
   }
 
   // A moment from its parts in the zone; the month and the day may
   // overflow, as Date's do.
   function momentOf(y, mo, d, h, mi, s) {
-    return Math.floor(Date.UTC(y, mo - 1, d, h || 0, mi || 0, s || 0) /
-                      1000) - zone.offset;
+    var ms = utc() ? Date.UTC(y, mo - 1, d, h || 0, mi || 0, s || 0)
+                   : new Date(y, mo - 1, d, h || 0, mi || 0, s || 0)
+                       .getTime();
+    return Math.floor(ms / 1000);
   }
 
   function dayStart(s) {
@@ -515,7 +521,7 @@
     this.relInput.type = 'text';
     this.relInput.autocomplete = 'off';
     this.relInput.spellcheck = false;
-    this.relInput.placeholder = 'last 3h, 2d, 90 min';
+    this.relInput.placeholder = 'last 3h, 2d, today, 14:30';
     this.relInput.setAttribute('aria-describedby', id + '-relmsg');
     row.appendChild(this.relInput);
     var relGo = el('button', 'c-btn f-tr-relgo', 'Show');
@@ -792,14 +798,19 @@
           b.title = day > now ? 'In the future'
                               : (this.note || 'No data this far back');
         }
-        var inRange = lo !== null && day >= lo && day <= hi;
-        if (inRange) {
+        // The selection: two caps and one band between; a single day
+        // is a cap on both sides. While the last day is still to be
+        // picked, the days to the pointer are a preview, drawn apart.
+        var pending = this.selEnd === null && this.selStart !== null;
+        var sLo = pending ? this.selStart : lo;
+        var sHi = pending ? this.selStart : hi;
+        if (sLo !== null && day >= sLo && day <= sHi) {
           td.setAttribute('aria-selected', 'true');
-          b.dataset.sel = day === lo || day === hi ? 'end' : 'in';
-          if (this.selEnd === null && this.selStart !== null &&
-              day !== this.selStart) {
-            b.dataset.preview = 'true';
-          }
+          b.dataset.sel = sLo === sHi ? 'only'
+              : day === sLo ? 'start' : day === sHi ? 'end' : 'in';
+          td.dataset.band = b.dataset.sel;
+        } else if (pending && lo !== null && day >= lo && day <= hi) {
+          b.dataset.preview = day === lo || day === hi ? 'end' : 'in';
         }
         td.appendChild(b);
         row.appendChild(td);
@@ -1000,12 +1011,40 @@
     go(isoUtc(j.since), j.to);
   };
 
+  // today, yesterday or a time of day (time_range.h reads them too), in
+  // the zone: the start it names, or null.
+  function dayPoint(text, now) {
+    var s = String(text || '').trim().toLowerCase();
+    var today = dayStart(now);
+    if (s === 'today') return today;
+    if (s === 'yesterday') return addDays(today, -1);
+    var m = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+    if (!m || +m[1] > 23 || +m[2] > 59 || +(m[3] || 0) > 59) return null;
+    var p = partsOf(now);
+    return momentOf(p.y, p.mo, p.d, +m[1], +m[2], +(m[3] || 0));
+  }
+
   Picker.prototype.applyRelative = function () {
+    var now = nowS();
+    var at = dayPoint(this.relInput.value, now);
+    if (at !== null && at < now) {
+      this.dlg.close();
+      go(isoUtc(at), 'now');
+      return;
+    }
+    if (at !== null) {
+      this.relMsg.textContent = this.relInput.value.trim() +
+          ' is later than now: a start must be in the past';
+      this.relMsg.dataset.state = 'bad';
+      this.relInput.setAttribute('aria-invalid', 'true');
+      this.relInput.focus();
+      return;
+    }
     var back = parseRelative(this.relInput.value);
     if (back === null) {
       this.relMsg.textContent = '“' + this.relInput.value.trim() +
           '” is not a length of time: a number and a unit, like ' +
-          '3h, 2d, 90 min or last 1w';
+          '3h, 2d, 90 min or last 1w, or today, yesterday, 14:30';
       this.relMsg.dataset.state = 'bad';
       this.relInput.setAttribute('aria-invalid', 'true');
       this.relInput.focus();
@@ -1095,11 +1134,49 @@
     back.focus();
   };
 
+  // ---- times to the millisecond ------------------------------------------
+
+  // time[data-ms] (milliseconds since the epoch) is written HH:MM:SS.mmm
+  // in the zone of every other time of the console, with the zone's
+  // name after it where it has data-ms-named; [data-ms-zone] is that
+  // name (a table's head). The Drops table and its inspector use them;
+  // what the server wrote stays where there is no script.
+  function renderMs(scope) {
+    Array.prototype.forEach.call(scope.querySelectorAll('time[data-ms]'),
+                                 function (t) {
+      var ms = Number(t.dataset.ms);
+      if (!(ms > 0)) return;
+      var p = partsOf(Math.floor(ms / 1000));
+      var text = two(p.h) + ':' + two(p.mi) + ':' + two(p.s) + '.' +
+                 String(1000 + ms % 1000).slice(1);
+      if (t.hasAttribute('data-ms-named')) {
+        text += ' ' + zoneName(Math.floor(ms / 1000));
+      }
+      if (t.textContent !== text) t.textContent = text;
+      t.setAttribute('datetime', new Date(ms).toISOString());
+    });
+    Array.prototype.forEach.call(scope.querySelectorAll('[data-ms-zone]'),
+                                 function (z) {
+      var name = zoneName(nowS());
+      if (z.textContent !== name) z.textContent = name;
+    });
+  }
+
+  function initMs() {
+    renderMs(doc);
+    new MutationObserver(function (records) {
+      records.forEach(function (r) {
+        Array.prototype.forEach.call(r.addedNodes, function (n) {
+          if (n.nodeType === 1) renderMs(n.parentNode || n);
+        });
+      });
+    }).observe(doc.body, { childList: true, subtree: true });
+  }
+
   function init() {
+    initMs();
     var made = [];
-    var first = doc.querySelector('[data-timerange]');
-    if (!first) return;
-    setZone(first);
+    if (!doc.querySelector('[data-timerange]')) return;
     Array.prototype.forEach.call(doc.querySelectorAll('[data-timerange]'),
                                  function (box) {
                                    if (box.dataset.timerangeReady) return;

@@ -16,7 +16,7 @@
          aria-label="Filter" style="width: 290px; max-width: 100%"
          title="Free text, or key=value and Enter for a chip: zone, src, dst, port, rule (a line or text), proto"
          placeholder="filter: text, or src=, port=, rule=">
-  <div class="f-tr-mark" data-timerange data-label="Time range of the drops" data-default="now-15m" data-from="{{ tr.from }}" data-to="{{ tr.to }}" data-since="{{ tr.since }}" data-until="{{ tr.until }}" data-oldest="{{ tr.oldest_s }}" data-longest="{{ tr.longest_s }}" data-oldest-note="{{ tr.note }}" data-zone="{{ tr.zone }}" data-zone-offset="{{ tr.zone_offset_s }}" data-error="{{ tr.error }}"><span class="c-note">{{ tr.words }}</span></div>
+  <div class="f-tr-mark" data-timerange data-label="Time range of the drops" data-default="now-15m" data-from="{{ tr.from }}" data-to="{{ tr.to }}" data-since="{{ tr.since }}" data-until="{{ tr.until }}" data-oldest="{{ tr.oldest_s }}" data-longest="{{ tr.longest_s }}" data-oldest-note="{{ tr.note }}" data-error="{{ tr.error }}"><span class="c-note">{{ tr.words }}</span></div>
   <span class="c-live"><span class="c-dot" data-state="live" data-live-dot></span><span data-live-word>live</span></span>
   <span class="c-toolbar-right">
     <button type="button" class="c-btn" data-pause aria-pressed="false"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#pause"/></svg><span data-pause-label>Pause</span></button>

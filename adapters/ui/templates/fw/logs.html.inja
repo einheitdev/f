@@ -6,7 +6,7 @@
    where their own scroller opens and stays (tail.js). #}
 <div class="c-toolbar">
   <span class="c-title">Logs</span>
-  <div class="f-tr-mark" data-timerange data-label="Time range of the log" data-default="now-1h" data-from="{{ tr.from }}" data-to="{{ tr.to }}" data-since="{{ tr.since }}" data-until="{{ tr.until }}" data-oldest="{{ tr.oldest_s }}" data-longest="0" data-oldest-note="{{ tr.note }}" data-zone="{{ tr.zone }}" data-zone-offset="{{ tr.zone_offset_s }}" data-error="{{ tr.error }}"><span class="c-note">{{ tr.words }}</span></div>
+  <div class="f-tr-mark" data-timerange data-label="Time range of the log" data-default="now-1h" data-from="{{ tr.from }}" data-to="{{ tr.to }}" data-since="{{ tr.since }}" data-until="{{ tr.until }}" data-oldest="{{ tr.oldest_s }}" data-longest="0" data-oldest-note="{{ tr.note }}" data-error="{{ tr.error }}"><span class="c-note">{{ tr.words }}</span></div>
   <span class="c-note" id="logs-count">{{ count }} line{% if count != 1 %}s{% endif %}</span>
   <button type="button" class="c-btn c-btn-sm" id="logs-live" aria-pressed="true"><span class="c-dot" data-state="live" id="logs-dot"></span><span id="logs-live-word">live</span></button>
   <a class="c-btn c-btn-sm" id="logs-export-text" href="/settings/logs/export?format=text" data-export><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>Text</a>

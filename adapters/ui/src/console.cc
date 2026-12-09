@@ -1678,6 +1678,8 @@ auto Console::Drops(const DropFilter& f) const -> json {
                     {"flags", flagged ? flags_it->get<std::string>()
                                       : std::string()},
                     {"time", ClockMs(Num(ev, "time_ns"))},
+                    // For the page to write it in the reader's zone.
+                    {"ms", Num(ev, "time_ns") / 1'000'000},
                     {"zone", zone},
                     {"src", src_ep},
                     {"dst", dst_ep},
@@ -1948,6 +1950,8 @@ auto Console::DropInspect(uint64_t seq) const -> json {
     fact("in", in);
   }
   fact("time", ClockMs(Num(ev, "time_ns")) + " " + ZoneAbbrev(now_s_));
+  // For the page to write it in the reader's zone, as every other time.
+  facts.back()["ms"] = Num(ev, "time_ns") / 1'000'000;
   if (!rule.empty()) {
     DropFact as;
     as.zone = zone;

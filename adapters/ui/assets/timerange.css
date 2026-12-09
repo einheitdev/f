@@ -188,9 +188,11 @@
 }
 .f-tr-month { font-weight: 600; }
 .f-tr-grid {
+  /* The band of a selection runs from cell to cell: no gap across. */
+  --f-tr-band: color-mix(in srgb, var(--c-solid-bg) 20%, transparent);
   width: 100%;
   border-collapse: separate;
-  border-spacing: 0 2px;
+  border-spacing: 0 3px;
   table-layout: fixed;
 }
 .f-tr-grid th {
@@ -201,7 +203,19 @@
   text-align: center;
 }
 .f-tr-grid td { padding: 0; text-align: center; }
+/* The band sits on the cells: a cap's cell carries it on its inner
+ * half, so the band meets the cap without a seam. */
+.f-tr-grid td[data-band="in"] { background: var(--f-tr-band); }
+.f-tr-grid td[data-band="start"] {
+  background: linear-gradient(to right, transparent 50%,
+                              var(--f-tr-band) 50%);
+}
+.f-tr-grid td[data-band="end"] {
+  background: linear-gradient(to left, transparent 50%,
+                              var(--f-tr-band) 50%);
+}
 .f-tr-day {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -217,23 +231,44 @@
   cursor: pointer;
 }
 .f-tr-day:hover { background: var(--c-hover); }
-.f-tr-day[aria-current="date"] {
-  border-color: var(--c-border-strong);
-  font-weight: 700;
+/* Today: a dot under its number, never a box: a box is a selection. */
+.f-tr-day[aria-current="date"] { font-weight: 700; }
+.f-tr-day[aria-current="date"]::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--c-blue);
 }
-.f-tr-day[data-sel="in"] {
-  border-radius: 0;
-  background: var(--c-sel);
-}
-.f-tr-day[data-sel="end"] {
+/* The first and the last day: solid caps. */
+.f-tr-day[data-sel="start"], .f-tr-day[data-sel="end"],
+.f-tr-day[data-sel="only"] {
   background: var(--c-solid-bg);
   color: var(--c-solid-fg);
+  font-weight: 700;
 }
-.f-tr-day[data-preview="true"] {
-  background: var(--c-hover);
-  color: var(--c-text);
+.f-tr-day[data-sel="start"]::after, .f-tr-day[data-sel="end"]::after,
+.f-tr-day[data-sel="only"]::after { background: var(--c-solid-fg); }
+/* Between them: the band, nothing of the day's own. */
+.f-tr-day[data-sel="in"],
+.f-tr-day[data-sel="in"]:hover {
+  border-radius: 0;
+  background: transparent;
+}
+/* A preview (the last day still to be picked): a dashed outline, no
+ * fill, so it is never taken for what is chosen. */
+.f-tr-day[data-preview="in"] {
+  border-radius: 0;
+  border-color: var(--c-border-strong) transparent;
   border-style: dashed;
-  border-color: var(--c-border-strong);
+}
+.f-tr-day[data-preview="end"] {
+  border-color: var(--c-solid-bg);
+  border-style: dashed;
 }
 .f-tr-day[aria-disabled="true"] {
   color: var(--c-dim);
