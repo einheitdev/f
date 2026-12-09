@@ -10,6 +10,7 @@
 
 #include "f/version.h"
 
+#include <algorithm>
 #include <array>
 #include <ctime>
 #include <cstddef>
@@ -27,6 +28,7 @@
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
+#include "einheit/cli/render/line_marks.h"
 #include "einheit/cli/render/sparkline.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/schema.h"
@@ -2808,14 +2810,23 @@ auto RenderConfigureLock(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
-/// `show log` as the transport answers it: the lines as the shell
-/// prints them itself (log_command.h), one JSON line an entry under
-/// `--format json`.
+/// `show log`: the lines as the shell prints them itself
+/// (log_command.h), one JSON line an entry under `--format json`.
+///
+/// At a terminal with no pipe after it they are written to the
+/// terminal at once rather than handed to the shell to show: the
+/// shell would page an answer longer than the screen from its top, and
+/// a log is read from its bottom, the newest line just above the
+/// prompt. Through a pipe (`| grep`, `| tail`, `| less`) they go where
+/// the pipe takes them: one line an entry, so a filter keeps or drops
+/// an entry whole, and the caption and the header marked as structure
+/// (render/line_marks.h), so `| grep` keeps them.
 auto RenderShowLog(const Response& resp,
                    Renderer& renderer) -> void {
   const auto j = ParseData(resp);
   const auto entries = LogEntries(j);
-  auto& out = renderer.Out();
+  const bool piped = cli::render::LineMarksOn();
+  auto& out = !piped && renderer.Caps().is_tty ? std::cout : renderer.Out();
   if (renderer.Format() == cli::render::OutputFormat::Json ||
       renderer.Format() == cli::render::OutputFormat::Yaml) {
     for (const auto& e : entries) out << LogJsonLine(e) << "\n";
@@ -2823,8 +2834,16 @@ auto RenderShowLog(const Response& resp,
   }
   auto style = LogStyleFor(renderer.Caps(), renderer.GetTheme());
   style.zone = j.value("zone", std::string());
+  if (piped) style.width = 0;
+  const auto dim = style.theme ? cli::render::FgAnsi(style.theme->dim)
+                               : std::string();
+  auto said = [&](const std::string& line, char mark) {
+    return cli::render::MarkLines(
+        std::format("{}{}{}\n", dim, line, dim.empty() ? "" : "\x1b[0m"),
+        1, mark);
+  };
   if (const auto note = j.value("note", std::string()); !note.empty()) {
-    Prose(renderer) << "  " << note << "\n";
+    out << said("  " + note, cli::render::kNoticeMark);
   }
   if (entries.empty()) {
     LogRequest r;
@@ -2836,15 +2855,25 @@ auto RenderShowLog(const Response& resp,
       r.since = q.value("since", std::string());
       r.until = q.value("until", std::string());
     }
-    Prose(renderer) << "  " << LogNothingMatched(r) << "\n";
+    const auto caption = j.value("caption", std::string());
+    out << said(caption.empty()
+                    ? "  " + LogNothingMatched(r)
+                    : std::format("  no log lines match ({})", caption),
+                cli::render::kNoticeMark);
     return;
   }
+  std::string head;
   if (const auto caption = j.value("caption", std::string());
       !caption.empty()) {
-    Prose(renderer) << " " << caption << "\n";
+    head += std::format(" {}{}{}\n", dim, caption,
+                        dim.empty() ? "" : "\x1b[0m");
   }
-  out << FormatLogHeader(style);
+  head += FormatLogHeader(style);
+  out << cli::render::MarkLines(
+      head, static_cast<std::size_t>(std::count(head.begin(), head.end(),
+                                                '\n')));
   for (const auto& e : entries) out << FormatLogEntry(e, style);
+  out << std::flush;
 }
 
 /// Diagnostics render the way FWL renders a bad policy: named,
@@ -5837,6 +5866,20 @@ class FwAdapter final : public cli::ProductAdapter {
     return s;
   }
 
+  /// What Tab offers for an argument: `show log`'s and `log explore`'s
+  /// units, keywords, priorities and times (LogCompletions). The
+  /// fixed lists only; nothing is asked of the box on a key press.
+  auto CompleteArg(const CommandSpec& spec,
+                   const std::vector<std::string>& args,
+                   std::string_view /*partial*/) const
+      -> std::vector<std::string> override {
+    if (spec.wire_command == "show_log") return LogCompletions(args, true);
+    if (spec.wire_command == kLogExploreWire) {
+      return LogCompletions(args, false);
+    }
+    return {};
+  }
+
   /// Which topics `watch <cmd>` should subscribe to.
   ///
   /// Only `show leases` has a live source behind it, and saying so
@@ -6501,6 +6544,8 @@ class FwAdapter final : public cli::ProductAdapter {
     c.variadic = true;
     c.usage = "log explore [<unit>...] [priority <p>] [grep <text>] "
               "[since <t>] [until <t>] [lines <n>]";
+    // It takes the terminal: there is no output for a pipe to filter.
+    c.interactive = true;
     c.examples = {"log explore", "log explore fd priority warning"};
     return c;
   }

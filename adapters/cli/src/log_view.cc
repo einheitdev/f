@@ -289,6 +289,35 @@ auto ParseLogArgs(const std::vector<std::string>& args)
   return r;
 }
 
+auto LogCompletions(const std::vector<std::string>& args, bool follow)
+    -> std::vector<std::string> {
+  const std::string prev = args.empty() ? std::string() : args.back();
+  if (prev == "priority") {
+    return {"emerg", "alert", "crit", "err",
+            "warning", "notice", "info", "debug"};
+  }
+  if (prev == "since") {
+    return {"15m", "1h", "24h", "7d", "today", "yesterday"};
+  }
+  if (prev == "until") return {"now", "1h", "today"};
+  if (prev == "lines") return {"50", "200", "1000", "5000"};
+  if (prev == "grep") return {};
+  std::vector<std::string> out;
+  for (auto& w : LogUnitWords()) {
+    if (std::find(args.begin(), args.end(), w) == args.end()) {
+      out.push_back(std::move(w));
+    }
+  }
+  for (const char* k : {"priority", "grep", "since", "until", "lines",
+                        "follow"}) {
+    if (std::string_view(k) == "follow" && !follow) continue;
+    if (std::find(args.begin(), args.end(), k) == args.end()) {
+      out.emplace_back(k);
+    }
+  }
+  return out;
+}
+
 auto LogArgs(const LogRequest& r) -> std::vector<std::string> {
   std::vector<std::string> out = r.units;
   if (r.priority != 6) {

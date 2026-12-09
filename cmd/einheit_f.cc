@@ -2,6 +2,7 @@
 /// @brief f firewall appliance CLI. Reads BPF maps directly;
 ///        talks to fd over raw IPC for control commands.
 
+#include <algorithm>
 #include <cstdlib>
 #include <format>
 #include <iostream>
@@ -360,12 +361,22 @@ auto main(int argc, char** argv) -> int {
         return 1;
       }
     }
-    // `show log`, `logs` and `log explore` run here, not as a request
-    // whose answer is rendered afterwards: `follow` and the explorer
-    // do not come back until they are ended (log_command.h).
-    if (auto parsed = cli::Parse(s.tree, leftovers, s.caller.role);
+    // `show log ... follow` and `log explore` run here, not as a
+    // request whose answer is rendered afterwards: they do not come
+    // back until they are ended (log_command.h). Through a pipe the
+    // framework refuses the explorer (it is interactive); a follow
+    // never ends, so a pipe, which shows what it caught at the end,
+    // would show nothing, and it is refused here.
+    const auto bar = std::find(leftovers.begin(), leftovers.end(), "|");
+    const std::vector<std::string> command(leftovers.begin(), bar);
+    if (auto parsed = cli::Parse(s.tree, command, s.caller.role);
         parsed) {
-      if (auto rc = adapters::fw::RunLogCommand(s, *parsed); rc) {
+      if (bar != leftovers.end()) {
+        if (auto why = adapters::fw::LogPipeRefusal(*parsed)) {
+          std::cerr << std::format("error: {}\n", *why);
+          return 1;
+        }
+      } else if (auto rc = adapters::fw::RunLogCommand(s, *parsed); rc) {
         return *rc;
       }
     }

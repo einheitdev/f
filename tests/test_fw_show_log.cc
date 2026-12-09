@@ -374,14 +374,23 @@ TEST_F(ShowLog, TheAdapterDrawsTheTable) {
   EXPECT_EQ(parsed[1]["unit"], "dnsmasq");
 }
 
-/// The shell runs `show log` itself and prints straight to stdout.
+/// `show log` the way `einheit-f show log ...` runs it: the framework's
+/// one-shot shell, pipes and all, over this transport and adapter.
 class ShellShowLog : public ShowLog {
  protected:
+  struct Ran {
+    bool ok = false;
+    std::string out;
+  };
+
   auto Run(const std::vector<std::string>& line, cli::RoleGate role,
            cli::render::OutputFormat format =
                cli::render::OutputFormat::Table,
-           bool real_times = false)
-      -> std::pair<std::optional<int>, std::string> {
+           bool real_times = false) -> Ran {
+    // The real grammar in a box at UTC, or the fixture's stand-in.
+    if (real_times) cfg_.parse_time = nullptr;
+    cfg_.log_clock = [] { return kT; };
+    cfg_.log_zone = [](int64_t) { return fw::Zone{0, "UTC"}; };
     cli::shell::Shell s;
     auto tx = fw::NewFLocalTransport(cfg_);
     EXPECT_TRUE(tx.has_value());
@@ -394,55 +403,85 @@ class ShellShowLog : public ShowLog {
     s.format = format;
     s.caller.user = "op";
     s.caller.role = role;
-    const auto parsed = cli::Parse(s.tree, line, cli::RoleGate::AdminOnly);
-    EXPECT_TRUE(parsed.has_value());
+    s.theme = cli::render::EinheitDarkTheme();
     std::ostringstream out;
     auto* old = std::cout.rdbuf(out.rdbuf());
-    // The real grammar in a box at UTC, or the fixture's stand-in.
-    fw::LogCommandEnv env{
-        .parse = real_times ? fw::TimePointParser() : cfg_.parse_time,
-        .now = [] { return kT; },
-        .zone = [](int64_t) { return fw::Zone{0, "UTC"}; }};
-    const auto rc = fw::RunLogCommand(s, *parsed, env);
+    const auto r = cli::shell::RunOneshot(s, line);
     std::cout.rdbuf(old);
-    return {rc, out.str()};
+    return {.ok = r.has_value() &&
+                  !(r->response && fw::IsRefusal(*r->response)),
+            .out = out.str()};
   }
 };
 
 TEST_F(ShellShowLog, PrintsTheLinesNewestLast) {
   confd_->Start();
-  const auto [rc, out] =
+  const auto r =
       Run({"show", "log", "dnsmasq", "fd"}, cli::RoleGate::AdminOnly);
-  ASSERT_EQ(rc, std::optional<int>(0));
-  EXPECT_EQ(out.find(" dnsmasq, fd, info and more urgent; any time\n"
-                     " TIME (UTC) "),
+  ASSERT_TRUE(r.ok) << r.out;
+  EXPECT_EQ(r.out.find(" dnsmasq, fd, info and more urgent; any time\n"
+                       " TIME (UTC) "),
             0U)
-      << out;
-  EXPECT_LT(out.find("attached lan0"), out.find("lease refused"));
-  EXPECT_EQ(out.substr(out.size() - std::string("lease refused\n").size()),
-            "lease refused\n");
+      << r.out;
+  EXPECT_LT(r.out.find("attached lan0"), r.out.find("lease refused"));
+  EXPECT_EQ(
+      r.out.substr(r.out.size() - std::string("lease refused\n").size()),
+      "lease refused\n");
+}
+
+TEST_F(ShellShowLog, ThroughGrepTheCaptionAndTheHeaderStay) {
+  confd_->Start();
+  auto r = Run({"show", "log", "|", "grep", "lease"},
+               cli::RoleGate::AdminOnly);
+  ASSERT_TRUE(r.ok) << r.out;
+  EXPECT_NE(r.out.find("f's units, info and more urgent; any time"),
+            std::string::npos)
+      << r.out;
+  EXPECT_NE(r.out.find("TIME (UTC)"), std::string::npos) << r.out;
+  EXPECT_NE(r.out.find("lease refused"), std::string::npos) << r.out;
+  EXPECT_EQ(r.out.find("attached lan0"), std::string::npos) << r.out;
+  // No mark reaches the reader.
+  EXPECT_EQ(r.out.find('\x1e'), std::string::npos);
+  r = Run({"show", "log", "|", "tail", "1"}, cli::RoleGate::AdminOnly);
+  EXPECT_NE(r.out.find("TIME (UTC)"), std::string::npos) << r.out;
+  EXPECT_NE(r.out.find("lease refused"), std::string::npos) << r.out;
+  EXPECT_EQ(r.out.find("attached lan0"), std::string::npos) << r.out;
+  r = Run({"show", "log", "|", "count"}, cli::RoleGate::AdminOnly);
+  EXPECT_NE(r.out.find("2"), std::string::npos) << r.out;
+}
+
+TEST_F(ShellShowLog, ThroughAPipeAnEntryIsOneLine) {
+  confd_->SetJournal(JournalLine(kT, "fd.service", 6,
+                                 std::string(150, 'x') + " tail-word", 1));
+  confd_->Start();
+  const auto r = Run({"show", "log", "|", "grep", "tail-word"},
+                     cli::RoleGate::AdminOnly);
+  ASSERT_TRUE(r.ok) << r.out;
+  // Wrapped, the matching line would be the continuation alone.
+  EXPECT_NE(r.out.find("| fd         | info     | xxx"), std::string::npos)
+      << r.out;
 }
 
 TEST_F(ShellShowLog, TimesInTheConsolesGrammarAndTheBoxsZone) {
   confd_->Start();
-  const auto [rc, out] =
-      Run({"show", "log", "since", "2h"}, cli::RoleGate::AdminOnly,
-          cli::render::OutputFormat::Table, true);
-  ASSERT_EQ(rc, std::optional<int>(0));
-  EXPECT_EQ(out.find(" f's units, info and more urgent; Last 2 hours\n"
-                     " TIME (UTC) "),
-            0U)
-      << out;
+  const auto r = Run({"show", "log", "since", "2h"}, cli::RoleGate::AdminOnly,
+                     cli::render::OutputFormat::Table, true);
+  ASSERT_TRUE(r.ok) << r.out;
+  EXPECT_NE(r.out.find(" f's units, info and more urgent; Last 2 hours"),
+            std::string::npos)
+      << r.out;
+  EXPECT_NE(r.out.find(" TIME (UTC) "), std::string::npos) << r.out;
   const auto ran = confd_->Ran();
   ASSERT_EQ(ran.size(), 1U);
   EXPECT_TRUE(HasArg(ran[0], std::format("--since=@{}", kT - 7200)));
   // today until 10:00, in the box's zone (UTC here).
   const auto midnight = kT - (14 * 3600 + 3 * 60 + 22);
-  auto [rc2, out2] = Run({"show", "log", "since", "today", "until", "10:00"},
-                         cli::RoleGate::AdminOnly,
-                         cli::render::OutputFormat::Table, true);
-  ASSERT_EQ(rc2, std::optional<int>(0));
-  EXPECT_NE(out2.find("9 Dec 00:00 to 10:00"), std::string::npos) << out2;
+  const auto r2 = Run({"show", "log", "since", "today", "until", "10:00"},
+                      cli::RoleGate::AdminOnly,
+                      cli::render::OutputFormat::Table, true);
+  ASSERT_TRUE(r2.ok) << r2.out;
+  EXPECT_NE(r2.out.find("9 Dec 00:00 to 10:00"), std::string::npos)
+      << r2.out;
   const auto ran2 = confd_->Ran();
   ASSERT_EQ(ran2.size(), 2U);
   EXPECT_TRUE(HasArg(ran2[1], std::format("--since=@{}", midnight)));
@@ -451,41 +490,139 @@ TEST_F(ShellShowLog, TimesInTheConsolesGrammarAndTheBoxsZone) {
 
 TEST_F(ShellShowLog, ABadTimeIsRefusedWithWhyAndAsksNothing) {
   confd_->Start();
-  const auto [rc, out] =
-      Run({"show", "log", "since", "whenever"}, cli::RoleGate::AdminOnly,
-          cli::render::OutputFormat::Table, true);
-  EXPECT_EQ(rc, std::optional<int>(1));
-  EXPECT_TRUE(out.empty());
+  const auto r = Run({"show", "log", "since", "whenever"},
+                     cli::RoleGate::AdminOnly,
+                     cli::render::OutputFormat::Table, true);
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.out.find("'whenever' is not a time"), std::string::npos)
+      << r.out;
   EXPECT_TRUE(confd_->Ran().empty());
 }
 
 TEST_F(ShellShowLog, LogsIsShowLog) {
   confd_->Start();
-  const auto [rc, out] = Run({"logs", "fd"}, cli::RoleGate::AdminOnly,
-                             cli::render::OutputFormat::Json);
-  ASSERT_EQ(rc, std::optional<int>(0));
-  EXPECT_EQ(out.find("{"), 0U) << out;
-  EXPECT_NE(out.find("\"time\":\"2026-12-09T14:03:22.000000Z\""),
+  const auto r = Run({"logs", "fd"}, cli::RoleGate::AdminOnly,
+                     cli::render::OutputFormat::Json);
+  ASSERT_TRUE(r.ok) << r.out;
+  EXPECT_EQ(r.out.find("{"), 0U) << r.out;
+  EXPECT_NE(r.out.find("\"time\":\"2026-12-09T14:03:22.000000Z\""),
             std::string::npos)
-      << out;
+      << r.out;
 }
 
-TEST_F(ShellShowLog, AViewerIsRefusedAndOtherCommandsPassBy) {
+TEST_F(ShellShowLog, AViewerIsRefused) {
   confd_->Start();
-  auto [rc, out] = Run({"show", "log"}, cli::RoleGate::AnyAuthenticated);
-  EXPECT_EQ(rc, std::optional<int>(1));
+  const auto r = Run({"show", "log"}, cli::RoleGate::AnyAuthenticated);
+  EXPECT_FALSE(r.ok);
   EXPECT_TRUE(confd_->Ran().empty());
-  std::tie(rc, out) = Run({"show", "status"}, cli::RoleGate::AdminOnly);
-  EXPECT_FALSE(rc.has_value());
 }
 
-TEST_F(ShellShowLog, ExploreWantsATerminal) {
+TEST_F(ShellShowLog, TheExplorerCannotBePiped) {
+  confd_->Start();
+  const auto r = Run({"log", "explore", "|", "grep", "x"},
+                     cli::RoleGate::AdminOnly);
+  EXPECT_FALSE(r.ok);
+  EXPECT_TRUE(confd_->Ran().empty());
+}
+
+/// The shell's own runner: follow and the explorer, nothing else.
+class RunLog : public ShowLog {
+ protected:
+  auto Run(const std::vector<std::string>& line, cli::RoleGate role)
+      -> std::optional<int> {
+    cli::shell::Shell s;
+    auto tx = fw::NewFLocalTransport(cfg_);
+    EXPECT_TRUE(tx.has_value());
+    s.tx = std::move(*tx);
+    s.adapter = fw::NewFwAdapter();
+    for (auto& c : s.adapter->Commands()) {
+      (void)cli::Register(s.tree, std::move(c));
+    }
+    s.caller.role = role;
+    const auto parsed = cli::Parse(s.tree, line, cli::RoleGate::AdminOnly);
+    EXPECT_TRUE(parsed.has_value());
+    std::ostringstream out;
+    auto* old = std::cout.rdbuf(out.rdbuf());
+    const auto rc = fw::RunLogCommand(s, *parsed, {.parse = cfg_.parse_time});
+    std::cout.rdbuf(old);
+    return rc;
+  }
+};
+
+TEST_F(RunLog, APlainShowLogIsTheTransportsAndOthersPassBy) {
+  confd_->Start();
+  EXPECT_FALSE(Run({"show", "log", "fd"}, cli::RoleGate::AdminOnly));
+  EXPECT_FALSE(Run({"show", "log", "nginx"}, cli::RoleGate::AdminOnly));
+  EXPECT_FALSE(Run({"show", "status"}, cli::RoleGate::AdminOnly));
+  EXPECT_TRUE(confd_->Ran().empty());
+}
+
+TEST_F(RunLog, AViewerMayNotFollow) {
+  confd_->Start();
+  EXPECT_EQ(Run({"show", "log", "follow"}, cli::RoleGate::AnyAuthenticated),
+            std::optional<int>(1));
+  EXPECT_TRUE(confd_->Ran().empty());
+}
+
+TEST_F(RunLog, ExploreWantsATerminal) {
   confd_->Start();
   // ctest runs with no terminal on stdin.
   if (::isatty(STDIN_FILENO) != 0) GTEST_SKIP() << "stdin is a terminal";
-  const auto [rc, out] = Run({"log", "explore"}, cli::RoleGate::AdminOnly);
-  EXPECT_EQ(rc, std::optional<int>(1));
-  EXPECT_TRUE(out.empty());
+  EXPECT_EQ(Run({"log", "explore"}, cli::RoleGate::AdminOnly),
+            std::optional<int>(1));
+}
+
+TEST(LogPipe, AFollowIsRefusedThroughAPipeAndThePlainIsNot) {
+  cli::CommandTree tree;
+  for (auto& c : fw::NewFwAdapter()->Commands()) {
+    (void)cli::Register(tree, std::move(c));
+  }
+  auto parse = [&](std::vector<std::string> line) {
+    return *cli::Parse(tree, line, cli::RoleGate::AdminOnly);
+  };
+  const auto why = fw::LogPipeRefusal(parse({"show", "log", "fd", "follow"}));
+  ASSERT_TRUE(why.has_value());
+  EXPECT_NE(why->find("grep <text>"), std::string::npos);
+  EXPECT_FALSE(fw::LogPipeRefusal(parse({"show", "log", "fd"})));
+  EXPECT_FALSE(fw::LogPipeRefusal(parse({"show", "status"})));
+  EXPECT_TRUE(tree.by_path.at("log explore").interactive);
+  EXPECT_FALSE(tree.by_path.at("show log").interactive);
+}
+
+TEST(LogCompletion, TabOffersUnitsKeywordsAndValues) {
+  auto adapter = fw::NewFwAdapter();
+  cli::CommandSpec show;
+  cli::CommandSpec explore;
+  for (const auto& c : adapter->Commands()) {
+    if (c.path == "show log") show = c;
+    if (c.path == "log explore") explore = c;
+  }
+  auto has = [](const std::vector<std::string>& v, const char* w) {
+    return std::find(v.begin(), v.end(), w) != v.end();
+  };
+  auto v = adapter->CompleteArg(show, {}, "");
+  EXPECT_TRUE(has(v, "fd") && has(v, "dnsmasq") && has(v, "priority") &&
+              has(v, "follow"));
+  v = adapter->CompleteArg(show, {"fd", "priority"}, "");
+  EXPECT_EQ(v, (std::vector<std::string>{"emerg", "alert", "crit", "err",
+                                         "warning", "notice", "info",
+                                         "debug"}));
+  v = adapter->CompleteArg(show, {"fd", "priority", "err"}, "");
+  EXPECT_FALSE(has(v, "fd"));
+  EXPECT_FALSE(has(v, "priority"));
+  EXPECT_TRUE(has(v, "sshd") && has(v, "grep"));
+  EXPECT_TRUE(has(adapter->CompleteArg(show, {"since"}, ""), "today"));
+  EXPECT_TRUE(adapter->CompleteArg(show, {"grep"}, "").empty());
+  EXPECT_FALSE(has(adapter->CompleteArg(explore, {}, ""), "follow"));
+  // Through the framework, as Tab asks: filtered by what is typed.
+  cli::CommandTree tree;
+  for (auto& c : adapter->Commands()) (void)cli::Register(tree, std::move(c));
+  const auto* a = adapter.get();
+  const auto got = cli::ArgCompletions(
+      tree, {"show", "log", "fd", "priority"}, "w",
+      [a](const cli::CommandSpec& spec, const std::vector<std::string>& args,
+          std::string_view word) { return a->CompleteArg(spec, args, word); });
+  EXPECT_EQ(got, (std::vector<std::string>{"warning"}));
 }
 
 }  // namespace

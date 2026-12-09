@@ -8898,8 +8898,8 @@ class FLocalTransport final
                      "in the shell",
                      "einheit-f show log follow");
     }
-    const auto now = NowSeconds();
-    const auto zone = BoxZone(now);
+    const auto now = cfg_.log_clock ? cfg_.log_clock() : NowSeconds();
+    const auto zone = cfg_.log_zone ? cfg_.log_zone(now) : BoxZone(now);
     const auto period = ResolveLogPeriod(
         *r, now, zone.offset_s,
         cfg_.parse_time ? cfg_.parse_time : DefaultLogTimeParser());

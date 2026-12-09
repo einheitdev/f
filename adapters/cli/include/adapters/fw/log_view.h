@@ -79,6 +79,16 @@ auto LogUnitWords() -> std::vector<std::string>;
 auto ParseLogArgs(const std::vector<std::string>& args)
     -> std::expected<LogRequest, std::string>;
 
+/// What Tab offers after `args` (the words typed after `show log`,
+/// `logs` or `log explore`): after `priority` the priorities, after
+/// `since` or `until` a few times, after `lines` a few counts, after
+/// `grep` nothing (the text is the operator's), and otherwise the unit
+/// words not yet named and the keywords not yet used (`follow` only
+/// when `follow` is allowed). Unfiltered: the framework keeps what
+/// starts with the word being typed. Cheap; it runs on a key press.
+auto LogCompletions(const std::vector<std::string>& args, bool follow)
+    -> std::vector<std::string>;
+
 /// The arguments that ask `r` again: `ParseLogArgs` of them is `r`.
 auto LogArgs(const LogRequest& r) -> std::vector<std::string>;
 

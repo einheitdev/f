@@ -302,12 +302,53 @@ def oneshot_writes_json_lines(s):
     box.close()
 
 
+def pipes_and_completion(s):
+  box = _box(s, "pipes")
+  if box is None:
+    return
+  cli = box.shell(cols=120)
+  try:
+    out = plain(cli.run("show log | grep lease"))
+    s.check("| grep keeps the caption and the header",
+            "any time" in out and "PRIORITY" in out, out)
+    s.check("and only the entries that match",
+            "lease refused" in out and "attached" not in out, out)
+    out = plain(cli.run("show log | tail 1"))
+    s.check("| tail is the newest", "Failed password" in out and
+            "lease refused" not in out and "PRIORITY" in out, out)
+    out = plain(cli.run("log explore | grep x"))
+    s.check("the explorer is not piped", "takes the whole terminal" in out,
+            out)
+    cli.send("show log fd priority w")
+    out = plain(cli.send("\t", 1.2))
+    s.check("Tab completes a priority", "warning" in out, out)
+    cli.send("\x03", 0.8)
+    cli.send("show log dnsm")
+    out = plain(cli.send("\t", 1.2))
+    s.check("Tab completes a unit", "dnsmasq" in out, out)
+    cli.send("\x03", 0.8)
+  finally:
+    cli.close()
+  try:
+    r = box.oneshot("show", "log", "fd", "follow", "|", "grep", "x")
+    s.check("a one-shot follow through a pipe is refused, with the way",
+            r.returncode != 0 and "grep <text>" in r.stdout + r.stderr,
+            r.stdout + r.stderr)
+    r = box.oneshot("show", "log", "|", "grep", "lease")
+    s.check("a one-shot show log through a pipe is filtered",
+            r.returncode == 0 and "lease refused" in r.stdout and
+            "attached" not in r.stdout, r.stdout + r.stderr)
+  finally:
+    box.close()
+
+
 CASES = [
     show_log_prints_the_lines_newest_last,
     follow_prints_new_lines_until_ctrl_c,
     explore_follows_pauses_and_searches,
     a_locked_session_follows_and_explores,
     oneshot_writes_json_lines,
+    pipes_and_completion,
 ]
 
 if __name__ == "__main__":

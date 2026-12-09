@@ -20,6 +20,7 @@
 #include "adapters/fw/log_explorer.h"
 #include "adapters/fw/time_range.h"
 #include "einheit/cli/audit.h"
+#include "einheit/cli/render/line_marks.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/theme.h"
 
@@ -129,13 +130,41 @@ auto TransportJournal(cli::transport::Transport& tx,
   };
 }
 
+auto LogPipeRefusal(const cli::ParsedCommand& parsed)
+    -> std::optional<std::string> {
+  if (parsed.spec == nullptr || parsed.spec->wire_command != "show_log") {
+    return std::nullopt;
+  }
+  const auto r = ParseLogArgs(parsed.args);
+  if (!r || !r->follow) return std::nullopt;
+  return std::string(
+      "`follow` does not end, and a pipe shows what it caught when the "
+      "command has ended: filter it with the command's own `grep "
+      "<text>` (show log grep <text> follow)");
+}
+
 auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
                    const LogCommandEnv& env) -> std::optional<int> {
   if (parsed.spec == nullptr) return std::nullopt;
   const auto& wire = parsed.spec->wire_command;
   const bool explore = wire == kLogExploreWire;
   if (wire != "show_log" && !explore) return std::nullopt;
+  // A plain `show log` is a request like any other, answered by the
+  // transport and drawn by the adapter, so a pipe after it sees its
+  // lines (RenderShowLog). Only what does not come back until it is
+  // ended runs here.
+  if (!explore) {
+    const auto r = ParseLogArgs(parsed.args);
+    if (!r || !r->follow) return std::nullopt;
+  }
   if (!s.tx) return Refuse(s, "show_log", "no transport", "");
+  // A shell that captures for a pipe while this runs (render/
+  // line_marks.h) would show the capture only when it ended.
+  if (cli::render::LineMarksOn()) {
+    if (auto why = LogPipeRefusal(parsed)) {
+      return Refuse(s, "pipe", *why, "");
+    }
+  }
 
   // The console's Logs page is an operator's and an admin's: logs
   // carry addresses and user names.
@@ -226,21 +255,6 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
     return 0;
   }
 
-  const auto answer =
-      source(LogJournalFlags(*request, *period, request->lines));
-  if (!answer) return Refuse(s, "journal", answer.error(), "");
-  SayNote(*answer, style);
-  const auto entries = LogEntries(*answer);
-  if (entries.empty()) {
-    if (!as_json) {
-      std::cout << std::format("{}  no log lines match ({}){}\n", dim,
-                               caption, dim.empty() ? "" : "\x1b[0m");
-    }
-    return 0;
-  }
-  std::string out = header;
-  for (const auto& e : entries) out += write_entry(e);
-  std::cout << out << std::flush;
   return 0;
 }
 

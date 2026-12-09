@@ -20,6 +20,7 @@
 #include "einheit/cli/error.h"
 #include "einheit/cli/transport/transport.h"
 #include "adapters/fw/log_view.h"
+#include "adapters/fw/time_range.h"
 #include "einheit/ui/auth/password.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
@@ -144,6 +145,11 @@ struct FLocalConfig {
   /// Reads `show log`'s `since` and `until`. Empty: the time range
   /// grammar (log_command.h, DefaultLogTimeParser).
   TimePointParser parse_time;
+  /// The clock `show log` reads its period against, seconds since the
+  /// epoch, and the box's zone at a time. Empty: the system's, and
+  /// BoxZone. A test sets both.
+  std::function<int64_t()> log_clock;
+  std::function<Zone(int64_t)> log_zone;
 };
 
 /// Whether a response says the command did not do what was asked.

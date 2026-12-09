@@ -8,6 +8,9 @@
 #include <condition_variable>
 #include <ctime>
 #include <format>
+#include <iostream>
+#include <streambuf>
+#include <string_view>
 #include <mutex>
 #include <thread>
 
@@ -207,6 +210,38 @@ auto KeyOf(const Event& e) -> std::string {
   return {};
 }
 
+// FTXUI asks the terminal for its cursor's shape when it starts
+// (DECRQSS) and sets one on the way out. An answer that arrives after
+// the explorer has gone, or that the console's drawer gives again when
+// it replays its scrollback to a reopened page, is typed at the
+// shell's prompt as `1$r1 q`. The explorer changes no cursor shape, so
+// it neither asks nor restores: this buffer passes everything FTXUI
+// writes but those two, as the framework's pager does (einheit-cli
+// pager_view.cc).
+class NoCursorQuery : public std::streambuf {
+ public:
+  explicit NoCursorQuery(std::streambuf* out) : out_(out) {}
+
+ protected:
+  auto overflow(int_type c) -> int_type override {
+    if (traits_type::eq_int_type(c, traits_type::eof())) {
+      return traits_type::not_eof(c);
+    }
+    return out_->sputc(traits_type::to_char_type(c));
+  }
+  auto xsputn(const char* s, std::streamsize n) -> std::streamsize override {
+    const std::string_view chunk(s, static_cast<std::size_t>(n));
+    if (chunk == kQuery || chunk == kRestore) return n;
+    return out_->sputn(s, n);
+  }
+  auto sync() -> int override { return out_->pubsync(); }
+
+ private:
+  static constexpr std::string_view kQuery = "\x1bP$q q\x1b\\";
+  static constexpr std::string_view kRestore = "\x1b[1 q";
+  std::streambuf* out_;
+};
+
 // The box's zone and the clock, for the time range prompt.
 auto Now() -> int64_t {
   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -315,7 +350,19 @@ auto RunLogExplorer(LogExplorerModel& m, const JournalSource& source,
       screen.PostEvent(Event::Custom);
     }
   });
-  screen.Loop(app);
+  std::cout << std::flush;
+  {
+    NoCursorQuery filter(std::cout.rdbuf());
+    std::streambuf* const previous = std::cout.rdbuf(&filter);
+    try {
+      screen.Loop(app);
+    } catch (...) {
+      std::cout.rdbuf(previous);
+      throw;
+    }
+    std::cout.flush();
+    std::cout.rdbuf(previous);
+  }
   {
     std::lock_guard<std::mutex> lk(mu);
     stop = true;
