@@ -21,6 +21,10 @@ beside the console (`devbox.start_terminal`).
   roles     an operator's terminal is an operator's; a viewer has none
   feature   web-terminal off: no button, no page, no socket
   shots     a command's output, dark and light, 1440 and 390
+  pipes     `show interfaces | grep up` keeps the table's header,
+            `| count`, a refused `| save`, and `show config | less`:
+            the CLI's own pager opens, searches and gives the prompt
+            back, dark and light
 """
 
 import json
@@ -339,6 +343,65 @@ def look_checks(b, c, url, shots, e2e):
   e2e._set_pref(b, url, "theme", "dark")
 
 
+def wait_screen(b, needle, what, seconds=10):
+  """Wait until the terminal's screen (the pager's, while it is open)
+  shows `needle`."""
+  b.wait("window.FTerminal.text().includes(" + json.dumps(needle) + ")",
+         what, seconds)
+
+
+def pipe_checks(b, c, url, shots, e2e):
+  """Output filters and the built-in pager in a locked terminal."""
+  for theme in ("dark", "light"):
+    b.size(*e2e.DESKTOP)
+    # pylint: disable-next=protected-access
+    e2e._set_pref(b, url, "theme", theme)
+    b.goto(url + "/network/interfaces")
+    b.js("window.FTerminal.open()")
+    ready(b)
+    whole = run(b, "show interfaces", "lan0")
+    out = run(b, "show interfaces | grep up", "@f >")
+    rows = [x for x in out.splitlines()[:-1] if x.strip()]
+    header = whole.splitlines()[0] if whole.strip() else ""
+    c.that(rows and header.strip() and rows[0].strip() == header.strip(),
+           f"`| grep up` keeps the table's header ({theme})")
+    c.that(len(rows) > 1 and all("up" in r for r in rows[1:]),
+           f"and only rows with `up` ({theme})")
+    b.pump(0.3)
+    b.shot(shots / f"terminal-pipes-grep-{theme}.png")
+    out = run(b, "show interfaces | count", "rows")
+    c.that(re.search(r"\b\d+ rows?\b", out) is not None,
+           f"`| count` counts the rows ({theme})")
+    out = run(b, "show interfaces | save /tmp/x", "never writes a file")
+    c.that("never writes a file" in out,
+           f"`| save` is refused in the locked terminal ({theme})")
+    b.js("window.FTerminal.paste('show config | less\\r')")
+    wait_screen(b, "h keys, q quits", f"the pager to open ({theme})")
+    c.that("@f >" not in text(b),
+           f"`| less` takes the terminal's screen ({theme})")
+    b.js("window.FTerminal.paste('/lan\\r')")
+    b.pump(0.8)
+    c.that("pattern not found" not in text(b),
+           f"`/lan` finds a match in the pager ({theme})")
+    b.shot(shots / f"terminal-pipes-less-{theme}.png")
+    b.js("window.FTerminal.paste('q')")
+    b.wait("/@f > *$/.test(window.FTerminal.text().trimEnd())",
+           f"q to give the prompt back ({theme})", 10)
+    c.that("show config | less" in text(b),
+           f"and the scrollback is as it was ({theme})")
+    b.js("window.FTerminal.paste('show config | less\\r')")
+    wait_screen(b, "h keys, q quits", f"the pager again ({theme})")
+    b.js("window.FTerminal.paste('\\u0003')")
+    b.wait("/@f > *$/.test(window.FTerminal.text().trimEnd())",
+           f"Ctrl C to leave the pager ({theme})", 10)
+    out = run(b, "show version", "@f >")
+    c.that(len(out.strip().splitlines()) > 1,
+           f"Ctrl C leaves the pager and the CLI answers ({theme})")
+    b.js("window.FTerminal.close()")
+  # pylint: disable-next=protected-access
+  e2e._set_pref(b, url, "theme", "dark")
+
+
 def feature_checks(b, c, url, box, e2e):
   """web-terminal off: no button, no page, no socket, no f-terminal."""
   in_box(e2e, box, "sh", "-c",
@@ -437,6 +500,8 @@ def run_all(c, args, url, password, e2e):
     identity_checks(b, c, url, args.box, e2e, args.user)
     print("terminal: screenshots")
     look_checks(b, c, url, args.shots, e2e)
+    print("terminal: pipes and the pager")
+    pipe_checks(b, c, url, args.shots, e2e)
     if args.box:
       print("terminal: the feature off")
       feature_checks(b, c, url, args.box, e2e)

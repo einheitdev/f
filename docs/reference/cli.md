@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-167 commands, and 25 of the shell's own.
+167 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -36,7 +36,7 @@ Apply and confirm  show diff         What the candidate changes
 
 Finding more       help <word>       Commands that start with it: `help show`
                    help <command>    Its arguments, its role and an example
-                   help all          Every command, in one index
+                   help all          All commands; | grep, | less: `help pipes`
                    ? or Tab          What can come next here; complete the word
 ```
 
@@ -405,6 +405,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `macro record` | any | Start recording a macro; `macro end` stops |
 | `macro run` | any | Replay a saved macro by name |
 | `macro show` | any | Show the commands in a saved macro |
+| `pager [<mode>]` | any | Say or set how output longer than the screen is shown: `pager builtin`, `pager external` ($PAGER), `pager off`. |
 | `quit` | any | Exit the shell |
 | `shell` | admin | Drop to a POSIX shell (audit-logged) |
 | `show env` | any | Show terminal caps, active theme, aliases, target, session |
@@ -443,7 +444,7 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--color always\|never\|auto` | |
 | `--ascii` | Force ASCII table borders. |
 | `--width N` | Override the detected terminal width. |
-| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no editor (`edit`, `set editor`), no pager, no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name), no macro or alias file, history in memory only. See [security.md](../security.md#the-terminal). |
+| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no editor (`edit`, `set editor`), no `$PAGER` (long output opens the CLI's own pager), no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name), no macro or alias file, history in memory only. See [security.md](../security.md#the-terminal). |
 | `--socket <endpoint>` | `fd` control socket. |
 | `--confd-socket <endpoint>` | `f-confd` control socket, the daemon that owns the commit-confirm revert timer. |
 | `--system-config <path>` | The system configuration. Default `/etc/f/system.yaml`. |
@@ -603,7 +604,23 @@ The lines are printed oldest first, so the newest is the last, just above the pr
 
 ### Shell conveniences
 
-`help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
+`help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `pager builtin|external|off`, `show env`, `shell`, `exit`, `quit`.
+
+### Filtering and paging output
+
+Any command's output can be filtered or paged: `<command> | <filter> [| <filter>...]`, as in `show interfaces | grep up`, `show log | tail 20` or `show config | grep -i rule | less`. The filters are the CLI's own and run on the text the command printed; none of them is a program and none writes a file, so the console's terminal and an operator's SSH session (both `--locked`) have them too. `save`, `tee`, `sh` and the like after a `|` are refused by name.
+
+| Filter | What it does |
+|---|---|
+| `grep [-i] [-v] [-E] [-c] <pattern>` | The lines that match a POSIX regular expression (basic; extended with `-E`): `-i` ignores case, `-v` keeps the lines that do not match, `-c` prints how many matched. A match is highlighted. |
+| `match <pattern>`, `except <pattern>` | `grep -E` and `grep -v -E`, as Junos spells them. |
+| `head [<n>]`, `tail [<n>]` | The first or last n lines, 10 by default. |
+| `count` | How many lines, or rows of a table. |
+| `less [-S]`, `more [-S]` | Read it in the CLI's own pager: `j` `k` and the arrows a line, Space and `b` a page, `d` `u` half a page, `g` `G` the top and the end, `/` and `?` search forward and back with `n` `N` for the next and previous match, `-S` cuts long lines instead of wrapping them (left and right then scroll), `q` or Ctrl-C leaves. `more` leaves by itself at the end, and prints what fits on one screen. |
+
+A table keeps its header, and an error is never filtered away. A `|` inside quotes or after a backslash is part of the pattern: `grep -E "eth0|wg0"`. Under `--format json` or `yaml` the filters see that text line by line: `grep` finds the lines a value is on, not whole records, and YAML puts one field on a line. A command that takes the whole terminal (`history explore`, `watch`, `edit`) cannot be piped and says so. As a one-shot the pipe is a word of its own: `einheit-f show leases '|' grep printer`. `help pipes` says all of this at the prompt, and Tab after a `|` completes the filters and their flags.
+
+**Long output.** Output taller than the terminal is paged. In the console's terminal and any other `--locked` session that is the CLI's own pager; elsewhere it is `$PAGER` (`less -R` by default), as before. `pager builtin`, `pager external` and `pager off` change that for the session (`EINHEIT_PAGER` sets it from the environment); a locked session refuses `pager external`. A terminal that cannot draw a pager (`TERM=dumb`, output to a pipe) gets the text printed.
 
 ### Colours
 
