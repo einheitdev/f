@@ -14,7 +14,7 @@ end to end on it.
   clibox.py console  start this tree's web console in the box (on the
                    box's loopback only) and walk a change between it
                    and the CLI, both ways
-  clibox.py pty    run the three PTY suites in it, as root (the role
+  clibox.py pty    run the PTY suites in it, as root (the role
                    they need: see tests/pty and the framework's auth)
   clibox.py features  walk the feature switches on it: a switch thrown
                    in /etc/f/features.yaml, what the CLI then lists and
@@ -654,7 +654,7 @@ def console(args):
   return 1 if w.failed else 0
 
 def pty(args):
-  """The three PTY suites, as root in the box."""
+  """The PTY suites, as root in the box."""
   stage = args.state / "pty"
   devbox.run("rm", "-rf", stage)
   (stage / "f" / "tests").mkdir(parents=True)
@@ -672,7 +672,8 @@ def pty(args):
   for suite, extra in (("suite_shell.py", "build/einheit-f build/f-confd"),
                        ("suite_editor.py", "build/einheit-f"),
                        ("suite_commit_auto.py",
-                        "build/einheit-f build/f-confd")):
+                        "build/einheit-f build/f-confd"),
+                       ("suite_log.py", "build/einheit-f build/f-confd")):
     # USER is what the suites read history by, and `docker exec` sets
     # none.
     r = devbox.run(

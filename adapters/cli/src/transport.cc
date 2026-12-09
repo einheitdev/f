@@ -3,6 +3,8 @@
 
 #include "adapters/fw/transport.h"
 #include "adapters/fw/locked.h"
+#include "adapters/fw/log_command.h"
+#include "adapters/fw/log_view.h"
 #include "adapters/fw/console_listen.h"
 
 #include "adapters/fw/dhcp_view.h"
@@ -68,6 +70,7 @@
 #include "einheit/cli/transport/zmq_local.h"
 #include "einheit/ui/auth/password.h"
 #include "einheit/ui/auth/user_store.h"
+#include "f/confd/journal_verb.h"
 #include "f/confd/system_backend.h"
 #include "f/control_socket.h"
 #include "f/counters.h"
@@ -1237,6 +1240,16 @@ class FLocalTransport final
     }
     if (req.command == "show_log") {
       return HandleShowLog(req);
+    }
+    if (req.command == kLogJournalWire) {
+      return HandleLogJournal(req);
+    }
+    if (req.command == kLogExploreWire) {
+      // The shell runs it (log_command.h); a request that gets here
+      // came from something with no terminal to draw on.
+      return MakeErr(req.id, "no_terminal",
+                     "`log explore` is full-screen and runs in the shell",
+                     "`show log` prints the same lines");
     }
     if (req.command == "show_system") {
       return HandleShowSystem(req);
@@ -8794,58 +8807,112 @@ class FLocalTransport final
     });
   }
 
-  auto HandleShowLog(const proto::Request& req)
-      -> proto::Response {
-    // Try journalctl first.
-    std::string lines = "20";
-    if (!req.args.empty()) lines = req.args[0];
-    auto [rc, output] = RunSubprocess(
-        {"journalctl", "-u", "fd.service", "-n", lines,
-         "--no-pager", "-o", "short-iso"});
-    if (rc == 0 && !output.empty() &&
-        output.find("No journal files") ==
-            std::string::npos) {
-      json entries = json::array();
-      std::istringstream ss(output);
-      std::string line;
-      while (std::getline(ss, line)) {
-        if (!line.empty()) {
-          entries.push_back(line);
+  /// The journal of f's units, as the console reads it: f-confd's
+  /// `journal` verb with `flags` (f/confd/journal_verb.h).
+  ///
+  /// When f-confd is not there to ask (stopped, or a box from before
+  /// the verb), the same verb is run here: the same argument vector
+  /// from the same checked flags, journalctl's output read by the same
+  /// parser. That reads the journal as this process, which root and
+  /// the systemd-journal group may; the answer says so in `note`.
+  auto AskJournal(const proto::Request& from, const JournalFlags& flags)
+      -> std::expected<json, std::string> {
+    if (ConfdAvailable()) {
+      auto resp = ConfdRequest(from, ::f::confd::kJournalVerb, {}, {},
+                               std::chrono::seconds(20), flags);
+      if (resp && resp->status == proto::ResponseStatus::Ok) {
+        auto j = json::parse(resp->data.begin(), resp->data.end(),
+                             nullptr, false);
+        if (!j.is_object()) {
+          return std::unexpected("f-confd's answer is not the journal");
         }
+        return j;
       }
-      return MakeOk(req.id, {
-          {"source", "journald"},
-          {"entries", entries},
-      });
-    }
-    // Fallback: check for a log file.
-    std::string log_path = "/var/log/fd.log";
-    if (std::filesystem::exists(log_path)) {
-      std::ifstream f(log_path);
-      json entries = json::array();
-      std::string line;
-      int n = std::stoi(lines);
-      std::vector<std::string> all;
-      while (std::getline(f, line)) all.push_back(line);
-      int start = std::max(0,
-          static_cast<int>(all.size()) - n);
-      for (int i = start;
-           i < static_cast<int>(all.size()); i++) {
-        entries.push_back(all[i]);
+      if (!resp) return std::unexpected(resp.error());
+      const auto code = resp->error ? resp->error->code : std::string();
+      if (code != "unknown") {
+        return std::unexpected(resp->error ? resp->error->message
+                                           : std::string("refused"));
       }
-      return MakeOk(req.id, {
-          {"source", "file"},
-          {"path", log_path},
-          {"entries", entries},
-      });
     }
-    return MakeOk(req.id, {
-        {"source", "none"},
-        {"entries", json::array()},
-        {"message", "No log source available — fd is "
-                    "not running as a systemd service "
-                    "and no log file found"},
-    });
+    proto::Request local;
+    local.id = from.id;
+    for (const auto& [k, v] : flags) local.flags[k] = v;
+    const auto q = ::f::confd::ParseJournalQuery(local);
+    if (!q) return std::unexpected(q.error());
+    const auto [rc, out] =
+        RunSubprocess(::f::confd::JournalArgv(*q, cfg_.journalctl));
+    // journalctl exits 1 when nothing after a cursor matched.
+    if (rc != 0 && rc != 1) {
+      return std::unexpected(std::format(
+          "f-confd is not answering, and journalctl, asked here "
+          "instead, answered with status {}",
+          rc));
+    }
+    auto j = ::f::confd::ParseJournalOutput(out);
+    std::string note =
+        "f-confd is not answering; this is the journal as this user "
+        "reads it";
+    if (out.find("insufficient permissions") != std::string::npos ||
+        out.find("not seeing messages") != std::string::npos) {
+      note += ", which is not all of it (root and the systemd-journal "
+              "group read all of it)";
+    }
+    j["note"] = note;
+    return j;
+  }
+
+  static auto MayReadLogs(const proto::Request& req) -> bool {
+    return req.role == "admin" || req.role == "operator";
+  }
+
+  /// The shell's ask for the journal (log_command.h): the `journal`
+  /// verb's own flags, its own answer.
+  auto HandleLogJournal(const proto::Request& req) -> proto::Response {
+    if (!MayReadLogs(req)) {
+      return MakeErr(req.id, "permission_denied",
+                     "the logs are an operator's or an admin's to read");
+    }
+    JournalFlags flags(req.flags.begin(), req.flags.end());
+    const auto got = AskJournal(req, flags);
+    if (!got) return MakeErr(req.id, "journal", got.error());
+    return MakeOk(req.id, *got);
+  }
+
+  /// `show log [<unit>...] [priority <p>] [grep <text>] [since <t>]
+  /// [until <t>] [lines <n>]`: the newest lines of f's units that
+  /// match, oldest first, from f-confd's `journal` verb. The shell
+  /// runs the same thing itself (log_command.h); this is the answer to
+  /// a client that sends the request.
+  auto HandleShowLog(const proto::Request& req) -> proto::Response {
+    if (!MayReadLogs(req)) {
+      return MakeErr(req.id, "permission_denied",
+                     "the logs are an operator's or an admin's to read");
+    }
+    const auto r = ParseLogArgs(req.args);
+    if (!r) return MakeErr(req.id, "bad_argument", r.error(), LogUsage());
+    if (r->follow) {
+      return MakeErr(req.id, "no_terminal",
+                     "`follow` keeps printing until it is ended, and runs "
+                     "in the shell",
+                     "einheit-f show log follow");
+    }
+    const auto now = NowSeconds();
+    const auto period = ResolveLogPeriod(
+        *r, now, BoxZoneOffset(now),
+        cfg_.parse_time ? cfg_.parse_time : DefaultLogTimeParser());
+    if (!period) {
+      return MakeErr(req.id, "bad_argument", period.error(), LogUsage());
+    }
+    auto got = AskJournal(req, LogJournalFlags(*r, *period, r->lines));
+    if (!got) return MakeErr(req.id, "journal", got.error());
+    (*got)["request"] = {{"units", r->units},
+                         {"priority", r->priority},
+                         {"grep", r->grep},
+                         {"since", r->since},
+                         {"until", r->until},
+                         {"lines", r->lines}};
+    return MakeOk(req.id, *got);
   }
 
   // -- system configuration model ------------------------------------

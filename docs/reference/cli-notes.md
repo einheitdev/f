@@ -160,6 +160,31 @@ A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps o
 
 **The system configuration goes the same way, through its own daemon.** In a session a system `set` verb is staged (`show diff system`), and `apply system confirmed [minutes]` applies the staged edits with one window held by `f-confd`; `commit confirmed` does the same for a session that changed only the system configuration. A session that changed both documents applies them one after the other: one change waits at a time.
 
+### Logs
+
+`show log` reads what the console's Settings › Logs reads, the same way: f-confd's `journal` verb, which runs `journalctl` for the units of one allow-list and nothing else (`include/f/confd/journal_units.h`). The filter becomes the verb's flags exactly as the page's filter does, so the same question gets the same lines in both places (`tests/test_ui_log_parity.cc` holds the two to it). Like the page it is an operator's or an admin's: the lines carry addresses and user names.
+
+```
+show log [<unit>...] [priority <p>] [grep <text>] [since <t>] [until <t>] [lines <n>] [follow]
+log explore [<unit>...] [priority <p>] [grep <text>] [since <t>] [until <t>] [lines <n>]
+```
+
+- **Units** are words: `fd`, `f-confd`, `f-update`, `dnsmasq`, `chrony`, `console`, `f-metrics`, `firstboot`, `f-backup`, `f-history`, `f-ssh-sync`, `f-terminal`, `sshd`, `rsyslog`. None named is all of them.
+- **`priority <p>`** is the least urgent shown: `emerg`, `alert`, `crit`, `err` (or `error`), `warning` (or `warn`), `notice`, `info` (the default), `debug`, or 0 to 7.
+- **`grep <text>`** keeps the lines that contain the text, in any case, matched literally. The text runs to the next keyword (`priority`, `grep`, `since`, `until`, `lines`, `follow`); quote it to put a keyword in it (`grep "since boot"`).
+- **`since <t>` and `until <t>`** take the console's time range grammar: `15m`, `3h`, `2d`, `now-1h`, `today`, `yesterday`, an ISO time (`2026-12-09T10:00`, in the box's time zone unless it names one). The time runs to the next keyword or unit word.
+- **`lines <n>`** is how many of the newest, 1 to 5000; 50 by default. A bare number is the same, so `show log 100` still works.
+
+The lines are printed oldest first, so the newest is the last, just above the prompt, and never through the pager. Times are in the box's time zone. The priority is coloured with the theme's roles: red for `err` and worse, amber for `warning`, dim for `debug` (a debug line is dim whole). A message wider than the terminal wraps under the message column; into a pipe it is one line an entry. A control character in a message is shown as `^X`, never sent to the terminal. `--format json` writes one JSON object a line, the console's JSON export.
+
+`follow` prints the matching lines and then each new one as it arrives, until Ctrl-C, from where the last line left off (the journal's cursor), so nothing written between two looks is missed or printed twice. It works in a `--locked` session and over SSH: it starts no pager and no shell. `until` and `follow` do not go together.
+
+`log explore` is the same filter full-screen, in the console's terminal (its colours) as over SSH. It opens on the newest line and follows new ones while the selection is there; moving up pauses it and the status line counts what arrives (`3 new lines`), `End` goes back and follows again. `/` searches the messages and marks the matches, `n` goes to the next older match and `N` the next newer, round the end; `u` ticks units, `p` chooses the least urgent priority, `t` asks for a time range (`1h`, `2026-12-09T10:00 until 2026-12-09T12:00`, empty for any); `Enter` shows a line whole with its journal fields (time in the box's zone and in UTC, unit, priority, process, identifier, cursor); `q` or Ctrl-C quits. It holds the newest 5000 lines.
+
+**Where the lines come from when f-confd is not there.** `show log` runs the verb itself: the same `journalctl` arguments from the same checked flags, read by the same parser, and says so above the lines. That reads the journal as the user running `einheit-f`, which for root and the `systemd-journal` group is all of it.
+
+**`logs` is `show log`.** The framework's `logs` had no daemon log to print on this product and printed nothing; here it takes the same filter and `follow`.
+
 ### Shell conveniences
 
 `help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
@@ -190,4 +215,5 @@ Recorded here because a reader looking for one of these should find out it does 
 - **`no rule` on one half of a port forward is allowed.** It names the survivor in a warning (a `redirect` without its `dnat` sends untranslated frames into the inside zone), but it does not refuse. Use `no forward` for the pair.
 - **A name this box answers itself is `set dns host`.** `set dns host nas.lab.example 10.9.0.7` adds a host record (`services.dns_hosts`), answered on every zone the box forwards DNS for and never asked upstream; the name is matched exactly and the address resolves back to it. A name has one IPv4 and one IPv6 address at most, and naming it again replaces the one of that family. `no dns host <name>` removes every record of the name. Nothing answers until a zone forwards DNS, and the verb says so. `show dns` lists the forwarder of each zone (where it answers, whom it asks) and the host records, and `show services` says how many records there are and whether anything answers with them.
 - **The UI has no view for `show device`, `show ipv6`, `show storage`.** Those exist only on the CLI. `show time` has one now (Network › NTP: the clock's state beside the time service), and so have `show routes` (Network › Routes, with the kernel's own table), `ping` (Network › Diagnostics, which also takes a host name, runs a traceroute and a lookup, and lists the neighbours) and `save config` and `load config` (Settings › Backup, where a backup goes into candidates). The leases have one now (Network › DHCP: who holds an address, with the servers and reservations beside it), without the arrival history `show leases` keeps. `show counters` now has one (`/counters`, the same opcode and the same four states), and `/policy` shows what `fd` has loaded per zone, rules included: the same opcode-13 answer `show policy` renders, so the two surfaces agree by construction. What `/policy` does **not** show is the drift verdict, because computing it means reading the `.fw` on disk and that page's whole claim is the packet path; it prints the loaded policy's source name and digest instead, and names `einheit-f show policy` as the thing that makes the comparison.
+- **Tab does not complete `show log`'s units or priorities.** The framework completes command words and schema paths, and has no way for a product to offer the values of an argument; `help show log` lists them.
 - **An unrecognised `--option` becomes a command token.** The CLI accepts extra arguments so that command words can reach the shell, so `einheit-f --no-such-flag show system` reports `no matching command` rather than an unknown option.

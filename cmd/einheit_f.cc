@@ -15,6 +15,7 @@
 
 #include "adapters/fw/adapter.h"
 #include "adapters/fw/cli_theme.h"
+#include "adapters/fw/log_command.h"
 #include "adapters/fw/login_shell.h"
 #include "adapters/fw/transport.h"
 #include "einheit/cli/auth.h"
@@ -54,6 +55,10 @@ auto BuildTree(einheit::cli::CommandTree& tree,
   (void)einheit::cli::RegisterGlobals(
       tree, einheit::cli::GlobalsOptions{.config_verbs = false});
   for (auto& spec : adapter.Commands()) {
+    // A product command takes the place of the framework's of the same
+    // path: `logs`, which has no daemon log of its own to print here,
+    // is `show log` (the reference says the same, reference.cc).
+    tree.by_path.erase(spec.path);
     (void)einheit::cli::Register(
         tree, std::move(spec));
   }
@@ -355,6 +360,15 @@ auto main(int argc, char** argv) -> int {
         return 1;
       }
     }
+    // `show log`, `logs` and `log explore` run here, not as a request
+    // whose answer is rendered afterwards: `follow` and the explorer
+    // do not come back until they are ended (log_command.h).
+    if (auto parsed = cli::Parse(s.tree, leftovers, s.caller.role);
+        parsed) {
+      if (auto rc = adapters::fw::RunLogCommand(s, *parsed); rc) {
+        return *rc;
+      }
+    }
     auto r = cli::shell::RunOneshot(s, leftovers);
     if (!r) {
       std::cerr << std::format("error: {}\n",
@@ -369,6 +383,13 @@ auto main(int argc, char** argv) -> int {
     return 0;
   }
 
+  // At the prompt the same three run before dispatch. Not set for a
+  // one-shot command: there the framework then leaves its own verbs
+  // (`help`, `watch`) to a hook, and this hook has none of them.
+  s.pre_dispatch = [](cli::shell::Shell& sh,
+                      const cli::ParsedCommand& parsed) {
+    return adapters::fw::RunLogCommand(sh, parsed).has_value();
+  };
   auto rc = cli::shell::RunShell(s);
   if (!rc) {
     std::cerr << std::format("shell: {}\n",
