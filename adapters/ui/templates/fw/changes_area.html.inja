@@ -18,7 +18,7 @@
     <a href="/changes/history" id="chg-tab-history"{% if scene == "history" %} aria-current="page"{% endif %}>History</a>
   </nav>
 {% if scene == "pending" %}
-  <span class="c-note chg-on" id="chg-on">on {{ base.value }}{% if counts.groups > 0 %} &#183; {{ counts.groups }} group{% if counts.groups != 1 %}s{% endif %}{% endif %}</span>
+  <span class="c-note chg-on" id="chg-on">{% if apply.waits %}{{ base.value }}{% else %}on {{ base.value }}{% endif %}{% if counts.groups > 0 %} &#183; {{ counts.groups }} group{% if counts.groups != 1 %}s{% endif %}{% endif %}</span>
   <span class="c-toolbar-right chg-tbar">
 {% if may_change and counts.groups > 0 %}
     <span class="chg-progress" title="Viewed"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg><span data-chg-viewed-n>{{ progress.viewed }}/{{ progress.total }}</span><span class="chg-prog"><span data-chg-viewed-bar style="width: {{ progress.pct }}%"></span></span></span>
