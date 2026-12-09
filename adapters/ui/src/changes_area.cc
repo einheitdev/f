@@ -499,9 +499,17 @@ auto ChangesArea::Apply(const Who& who, const ApplyAsk& ask)
   // `review`, said here: every group of the change was ticked viewed at
   // the content it has now.
   if (doc.Ok() && doc.rules.review && !reviewed) {
+    // The rule's own words, which say where it is set.
+    sc::ChangeFacts facts;
+    facts.confirmed = true;
+    facts.minutes = minutes;
+    facts.reviewed = false;
+    facts.tests = "pass";
+    facts.comment = "given";
+    const auto no = sc::JudgeChange(doc, facts);
     return std::unexpected(std::format(
-        "the change rule review asks that every group was viewed before "
-        "the apply: {} of {} are",
+        "{} ({} of {} groups are ticked viewed)",
+        no ? no->message : std::string("the change rule review refuses it"),
         p["progress"].value("viewed", 0), p["progress"].value("total", 0)));
   }
   json policy_change = nullptr;

@@ -1616,6 +1616,13 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               ForgetSystemPending();
               ForgetPendingCount(who.user);
               if (!applied) return Failed(applied.error());
+              changes_.Record(
+                  who, "change applied",
+                  std::format("#{}: {}{}", applied->value("n", 0),
+                              applied->value("comment", std::string()),
+                              applied->value("system", false)
+                                  ? std::string(" (policy and network)")
+                                  : std::string()));
               SampleOnce(events_);
               return Done("/changes/live");
             });
@@ -3334,9 +3341,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             {"confirm", mine ? std::format("Revert #{} now?", n)
                              : std::format("Revert {}'s #{} now?", whose, n)},
             {"confirm_effect",
-             mine ? std::string("What ran before comes back at once. Your "
-                                "candidate does not keep the edits; they "
-                                "are in the history.")
+             mine ? std::string("What ran before comes back at once. "
+                                "Your candidates are not touched.")
                   : std::format("{}'s change ends at once and what ran "
                                 "before comes back. {} is told who "
                                 "reverted it.",
