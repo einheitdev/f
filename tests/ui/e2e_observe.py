@@ -155,9 +155,10 @@ def history(c, args, url, password, _viewer):
     b.size(*e2e.DESKTOP)
     e2e._login_as(b, url, args.user, password)  # pylint: disable=W0212
     b.goto(url + "/?range=1h")
-    words = b.js("[...document.querySelectorAll('[data-seg=\"range\"] "
-                 "button')].map(x => x.dataset.value).join(',')")
-    c.that(words == "1h,24h,7d,30d,1y", f"the ranges are 1h to 1y "
+    b.wait("document.documentElement.dataset.timerangeReady === 'true'",
+           "the time range picker")
+    words = b.js("document.querySelector('.f-tr-words').textContent")
+    c.that(words == "Last 1 hour", f"an old range= link is its period "
            f"({words})")
     # A console just started has not a minute yet: wait for it.
     deadline = time.time() + 120
