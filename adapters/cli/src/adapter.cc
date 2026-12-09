@@ -7297,6 +7297,8 @@ class FwAdapter final : public cli::ProductAdapter {
              "checked with the other files, as fd compiles them";
     c.role = RoleGate::OperatorOrAdmin;
     c.requires_session = true;
+    // The editor takes the terminal: there is no output to pipe.
+    c.interactive = true;
     c.args = {{
         .name = "file",
         .help = "Filename to edit (relative to /etc/f/ or absolute "

@@ -173,7 +173,8 @@ The console offers its operators and admins `einheit-f` in the browser ([dashboa
 |---|---|---|
 | `shell` builtin | framework `globals.cc` | refused (`locked_policy.h`) |
 | `!!`, `!<id>`, `!<prefix>` | framework `shell.cc` | re-run a CLI line from history; no program; history is in memory only |
-| Pager (`less` for long output) | framework `render/pager.cc` | never started when locked; `PAGER` is unset |
+| Pager (`less` for long output) | framework `render/pager.cc` | `$PAGER` never started when locked (`pager external` refused); `PAGER` is unset. Long output and `\| less` open the built-in pager (`pager_view.h`), which is part of the CLI and runs no program |
+| Output filters (`\| grep`, `\| head`, `\| less`) | framework `pipes.h` | allowed: they run in the CLI on its own output; none is a program, none names a file, and `save`, `tee`, `sh` after a `\|` are refused by name |
 | `edit`, `set editor` | f `transport.cc` (`RunInteractive`, an `execvp` of the editor) | refused (`adapters/fw/locked.h`); `EDITOR`, `VISUAL` unset |
 | `load config <file>`, `set ui certificate <cert> <key>` | f `transport.cc` | refused: they read a file named on the command line, as root |
 | `new`/`rename`/`delete file` | f `transport.cc` (`ResolveFwPath` takes absolute paths) | a plain name in the policy's directory only |
