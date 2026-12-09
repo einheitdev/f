@@ -1,0 +1,111 @@
+{# Settings, Access (adapters/fw/account_page.h): who may reach the box
+   and how. The console's accounts (an admin's: `set ui user`, `no ui
+   user` and `show ui users` at the CLI, through f-confd here), the
+   console's certificate and where it listens, and the SSH server with
+   everybody's keys (fw/access_ssh). An admin changes them; an operator
+   and a viewer read what is theirs to read. What is the signed-in
+   user's own is My account (/account). #}
+<div class="c-toolbar"><span class="c-title">Access</span><span class="c-note">{{ host }}</span></div>
+<div class="c-content" id="access" data-settings-page>
+{% if users.shown %}
+  <h2 class="c-section" id="console-users"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>Console users<span class="c-word" data-state="info">admin</span><button type="button" class="c-info" popovertarget="about-users" aria-label="About the console's users" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-users" popover><p>Who signs in to this console, and with which role: an admin changes everything, an operator the policy and the system, a viewer nothing. The same accounts sign in over SSH with a key, into <code>einheit-f</code> with their role.</p><p>At the box, <code>einheit-f set ui user &lt;name&gt; role &lt;role&gt;</code>, <code>no ui user &lt;name&gt;</code> and <code>show ui users</code> do the same. A new password or a removed account ends that account's open sessions. The box always keeps one admin.</p></span></h2>
+{% if users.error != "" %}
+  <div class="c-banner-box" data-state="bad" id="users-error"><p class="c-hint c-pad" data-state="bad">{{ users.error }}</p></div>
+{% endif %}
+  <div class="c-row" data-settings="users">
+    <section class="c-panel c-f7" aria-label="Accounts" id="users-list">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Accounts</span><span class="c-panel-tools">{{ length(users.rows) }}</span></div>
+      <div class="c-panel-body">
+        <table class="c-table c-table-wrap" id="users-table">
+          <colgroup><col><col style="width: 220px"><col style="width: 56px"></colgroup>
+          <thead><tr><th>Account</th><th>Role</th><th><span class="c-visually-hidden">Remove</span></th></tr></thead>
+          <tbody>
+{% for u in users.rows %}
+            <tr data-user="{{ u.name }}" data-role="{{ u.role }}"><td>{{ u.name }}{% if u.you %} <span class="c-word" data-state="info">you</span>{% endif %}</td><td>{% if u.you %}{{ u.role }}{% else %}<form data-post="/settings/access/users" data-body="{&quot;op&quot;: &quot;role&quot;, &quot;name&quot;: &quot;{{ u.name }}&quot;}" style="display: flex; gap: 6px; align-items: center"><select name="role" class="c-select" style="width: 120px" aria-label="{{ u.name }}'s role">{% for r in users.roles %}<option value="{{ r }}"{% if r == u.role %} selected{% endif %}>{{ r }}</option>{% endfor %}</select><button type="submit" class="c-btn" data-w-skip aria-label="Give {{ u.name }} this role">Set</button></form>{% endif %}</td><td class="c-right">{% if not u.you %}<button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/settings/access/users" data-body="{&quot;op&quot;: &quot;delete&quot;, &quot;name&quot;: &quot;{{ u.name }}&quot;}" data-confirm="Remove {{ u.name }}?" data-confirm-effect="{{ u.name }} can no longer sign in to the console, and their open sessions end at their next request. Their SSH keys stop letting them in." data-confirm-ok="Remove" data-confirm-kind="danger" aria-label="Remove {{ u.name }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>{% endif %}</td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+        <div class="c-form-error c-pad" data-error hidden id="users-said"></div>
+      </div>
+    </section>
+    <section class="c-panel c-panel-form c-f5" aria-label="Add an account" id="users-add">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg><span>Add an account</span></div>
+      <div class="c-panel-body c-pad">
+        <form class="c-form" id="user-add-form" data-post="/settings/access/users" data-body="{&quot;op&quot;: &quot;add&quot;}" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld" for="user-add-name"><span>Name<small class="c-fld-q">a-z, 0-9, _ . -</small></span>
+              <input id="user-add-name" name="name" maxlength="32" autocapitalize="off" spellcheck="false" required></label>
+            <label class="c-fld" for="user-add-role"><span>Role</span>
+              <select id="user-add-role" name="role">{% for r in users.roles %}<option value="{{ r }}"{% if r == "viewer" %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+            <label class="c-fld" for="user-add-password"><span>Password<small class="c-fld-q">{{ users.min }} characters or more</small></span>
+              <input type="password" id="user-add-password" name="password" autocomplete="new-password" minlength="{{ users.min }}" required></label>
+            <label class="c-fld" for="user-add-again"><span>Again</span>
+              <input type="password" id="user-add-again" name="again" autocomplete="new-password" minlength="{{ users.min }}" required></label>
+          </div>
+          <div class="c-form-error" data-error hidden id="user-add-said"></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="user-add"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Add</button></div>
+        </form>
+        <form class="c-form" id="user-password-form" data-post="/settings/access/users" data-body="{&quot;op&quot;: &quot;password&quot;}" autocomplete="off">
+          <p class="c-hint">A new password for somebody else: theirs ends their open sessions. Your own is changed under My account.</p>
+          <div class="c-fields">
+            <label class="c-fld" for="user-password-name"><span>Account</span>
+              <select id="user-password-name" name="name">{% for u in users.rows %}{% if not u.you %}<option value="{{ u.name }}">{{ u.name }}</option>{% endif %}{% endfor %}</select></label>
+            <label class="c-fld" for="user-password-new"><span>New password</span>
+              <input type="password" id="user-password-new" name="password" autocomplete="new-password" minlength="{{ users.min }}" required></label>
+            <label class="c-fld" for="user-password-again"><span>Again</span>
+              <input type="password" id="user-password-again" name="again" autocomplete="new-password" minlength="{{ users.min }}" required></label>
+          </div>
+          <div class="c-form-error" data-error hidden id="user-password-said"></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn" id="user-password-set"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg>Set password</button></div>
+        </form>
+      </div>
+    </section>
+  </div>
+{% endif %}
+  <h2 class="c-section" id="console-certificate"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>Console{% if exists("cert") %}{% if cert.shown %}<span class="c-word" data-state="{% if cert.self_signed %}warn{% else %}good{% endif %}" id="cert-origin">{% if cert.self_signed %}self-signed{% else %}installed{% endif %}</span>{% endif %}{% endif %}<button type="button" class="c-info" popovertarget="about-cert" aria-label="About the console's certificate" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-cert" popover><p>What this console proves its identity with. The box made a self-signed certificate at its first start, which a browser cannot check: compare the fingerprint below with the one the browser shows, once, and with <code>einheit-f show setup-code</code> on the box.</p><p>An admin replaces it with a certificate a browser accepts, here or with <code>einheit-f set ui certificate &lt;certificate&gt; &lt;key&gt;</code>. The box checks that the two belong together before it changes anything, and the console starts again with the new one.</p><p>Where it listens is the policy's: the first zone that admits its port and that no zone leaves through, with the <code>console-lan</code> feature on; else loopback, reached through SSH.</p></span></h2>
+  <div class="c-row" data-settings="certificate">
+{% if exists("cert") %}{% if cert.shown %}
+    <section class="c-panel c-panel-form c-f7" aria-label="Console certificate" id="cert-panel">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg><span>Certificate</span>{% if not cert.may_set %}<span class="c-panel-tools">an admin replaces it</span>{% endif %}</div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>SHA-256</dt><dd id="cert-fingerprint" title="{{ cert.fingerprint }}">{% if existsIn(cert, "fingerprint_short") %}{{ cert.fingerprint_short }}{% else %}{{ cert.fingerprint }}{% endif %}<button type="button" class="c-info c-info-more" popovertarget="cert-fingerprint-all" aria-expanded="false">all</button><span class="c-pop" id="cert-fingerprint-all" popover>{% if existsIn(cert, "fingerprint_groups") %}{% for g in cert.fingerprint_groups %}<span style="white-space: nowrap">{{ g }}</span>{% if not loop.is_last %} {% endif %}{% endfor %}{% else %}{{ cert.fingerprint }}{% endif %}</span></dd></div>
+          <div class="c-kv"><dt>Valid until</dt><dd id="cert-until">{{ cert.until }}</dd></div>
+          <div class="c-kv"><dt>From</dt><dd>{% if cert.self_signed %}<span class="c-word" data-state="warn">self-signed</span> made by this box{% else %}<span class="c-word" data-state="good">installed</span> by an admin{% endif %}</dd></div>
+        </dl>
+{% if cert.may_set %}
+        <form id="cert-form" class="c-form" autocomplete="off">
+          <div class="c-fields">
+            <label class="c-fld c-fld-wide" for="cert-pem"><span>Certificate<small class="c-fld-q">PEM, with its chain</small></span>
+              <textarea id="cert-pem" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" required></textarea></label>
+            <label class="c-fld c-fld-wide" for="cert-key"><span>Private key<small class="c-fld-q">PEM, no passphrase</small></span>
+              <textarea id="cert-key" rows="6" data-w="pem" maxlength="65536" placeholder="-----BEGIN PRIVATE KEY-----" required></textarea></label>
+          </div>
+          <p class="c-hint">The key is sent to this box over this connection and kept in a file only the box's services read. The console restarts when the pair is accepted, and you sign in again.</p>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="cert-install"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Install</button><span class="c-hint" id="cert-said" role="status"></span></div>
+        </form>
+{% endif %}
+      </div>
+    </section>
+{% endif %}{% endif %}
+{% if listen.shown %}
+    <section class="c-panel c-f5" aria-label="Where the console listens" id="console-listen">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Where it listens</span>{% if listen.loopback %}<span class="c-word" data-state="muted">loopback</span>{% else %}<span class="c-word" data-state="good">{{ listen.zone }}</span>{% endif %}</div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>Address</dt><dd class="c-mono" id="listen-url">{{ listen.url }}</dd></div>
+          <div class="c-kv"><dt>Chosen</dt><dd>{{ listen.how }}</dd></div>
+{% if listen.zone != "" %}
+          <div class="c-kv"><dt>Zone</dt><dd>{{ listen.zone }}{% if listen.interface != "" %} <span class="c-sub">{{ listen.interface }}</span>{% endif %}</dd></div>
+{% endif %}
+        </dl>
+        <p class="c-hint" id="listen-why">{{ listen.why }}{% if listen.loopback %} Reached through SSH: <code>ssh -L 8443:127.0.0.1:{{ listen.port }}</code>.{% endif %}</p>
+      </div>
+    </section>
+{% endif %}
+  </div>
+{% include "fw/access_ssh" %}
+{% if not users.shown and not ssh.shown %}
+  <p class="c-hint" id="access-read-only">The console's users are an admin's to see, and the SSH server an admin's and an operator's. Your own account is under <a href="/account">My account</a>.</p>
+{% endif %}
+</div>

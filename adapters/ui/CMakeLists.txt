@@ -29,6 +29,7 @@ add_library(einheit_ui_adapter_fw_views STATIC
   src/tool_parsers.cc
   src/terminal_sessions.cc
   src/ssh_page.cc
+  src/account_page.cc
   src/changes_view.cc
   src/changes_area.cc
 )
@@ -55,6 +56,9 @@ target_link_libraries(einheit_ui_adapter_fw_views PUBLIC
   ui_render
   # The Changes area reads YAML the model has no words for key by key.
   yaml-cpp::yaml-cpp
+  # My account and Settings, Access: what a name and a password must
+  # be, as the framework's account file has them.
+  einheit_ui_auth
 )
 
 add_library(einheit_ui_adapter_fw STATIC

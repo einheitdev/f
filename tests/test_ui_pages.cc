@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/account_page.h"
 #include "adapters/fw/backup_page.h"
 #include "adapters/fw/console.h"
 #include "adapters/fw/dhcp_page.h"
@@ -939,29 +940,46 @@ TEST(ConnectionsPage, ATableUnderPressureSaysSoOverTheList) {
   EXPECT_TRUE(Has(full_rows, "The table is full"));
 }
 
-// What the Settings page is given: the System page's three panels, a
-// user's preferences and the box's change rules.
+// What the Settings page is given: what the System page showed of fd
+// and the dashboard, and the box's change rules (SettingsData).
 auto SettingsPage(const std::string& role, const std::string& rules_text,
                   bool policy = true, bool system = true) -> json {
   Console c(ConsoleConfig{.hostname = "fw-edge-01"});
   Sample(&c);
   auto data = c.System("karl", role);
+  data.erase("account");
   SettingsInput in;
   in.starts = {{"/", "Overview"}, {"/policy/rules", "Policy, Rules"}};
-  in.prefs.theme = "light";
-  in.prefs.editor_vim = true;
-  in.prefs.start = "/policy/rules";
   in.rules = f::sysconfig::ParseChangeRules(
       rules_text, rules_text.empty() ? "" : "/etc/f/change-rules.yaml");
   if (rules_text.empty()) in.rules.source.clear();
   in.role = role;
   in.policy_changes = policy;
   in.system_changes = system;
-  const auto view = SettingsView(in);
-  data["groups"] = view["groups"];
-  data["rules"] = view["rules"];
+  data["rules"] = SettingsView(in)["rules"];
   data["user"] = "karl";
   data["role"] = role;
+  data["moved"] = MovedAnchors().dump();
+  return data;
+}
+
+// What My account is given (AccountData): the view, and the user's
+// preferences as SettingsView groups them.
+auto AccountPage(const std::string& role, bool policy = true) -> json {
+  AccountInput in;
+  in.user = "karl";
+  in.role = role;
+  in.ssh = json{{"shown", false}};
+  auto data = AccountView(in);
+  SettingsInput s;
+  s.starts = {{"/", "Overview"}, {"/policy/rules", "Policy, Rules"}};
+  s.prefs.theme = "light";
+  s.prefs.editor_vim = true;
+  s.prefs.start = "/policy/rules";
+  s.role = role;
+  s.policy_changes = policy;
+  s.system_changes = true;
+  data["groups"] = SettingsView(s)["groups"];
   return data;
 }
 
@@ -978,31 +996,56 @@ TEST(SettingsPage, KeepsWhatTheSystemPageShowed) {
                         "class=\"c-info c-info-more\""));
   EXPECT_TRUE(Has(html, "lost when the dashboard restarts"));
   EXPECT_TRUE(Has(html, "<dt>Since</dt><dd><time data-ts=\""));
-  EXPECT_TRUE(Has(html, "<dt>User</dt><dd>karl</dd>"));
-  EXPECT_TRUE(Has(html, "<dt>Role</dt><dd><span class=\"c-word\" "
-                        "data-state=\"info\">admin</span></dd>"));
-  // Every row of This box is a key/value pair of the one grid, and no
-  // label is the long kind that wraps.
-  EXPECT_FALSE(Has(html, "c-kvs-wide\">\n{% for"));
   for (const char* gone :
        {"<dt>last known good</dt>", "<dt>collecting since</dt>",
         "<dt>can change</dt>", "(c43eb3f6989d, Release)"}) {
     EXPECT_FALSE(Has(html, gone)) << gone;
   }
-  // In three sections, each under its own heading.
+  // The rules and the box, each under its own heading.
   for (const char* want :
-       {"id=\"my-preferences\"", "id=\"change-rules\"",
-        "id=\"this-box\"", ">Settings</span>"}) {
+       {"id=\"change-rules\"", "id=\"this-box\"", ">Settings</span>"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
 }
 
-TEST(SettingsPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
+TEST(SettingsPage, HoldsNothingOfTheSignedInUsersOwn) {
+  const auto eng = ConsoleEngine();
+  for (const char* role : {"admin", "operator", "viewer"}) {
+    const auto html =
+        RenderWith(eng, "fw/settings", SettingsPage(role, "review: on\n"));
+    // No preference, no key, no account, nothing of SSH or of the
+    // console's certificate: My account and Settings, Access have them.
+    for (const char* gone :
+         {"id=\"my-preferences\"", "data-pref=\"", "id=\"my-account\"",
+          "id=\"ssh-key-form\"", "id=\"ssh\"", "id=\"console-certificate\"",
+          "<dt>User</dt>", "aria-label=\"Account\""}) {
+      EXPECT_FALSE(Has(html, gone)) << role << ": " << gone;
+    }
+    // Where they went, said and linked.
+    EXPECT_TRUE(Has(html, "<a href=\"/account\">My account</a>")) << role;
+    EXPECT_TRUE(Has(html, "<a href=\"/settings/access\">Access</a>"))
+        << role;
+  }
+}
+
+TEST(SettingsPage, SendsTheOldAnchorsOnToWhereTheyAreNow) {
   const auto eng = ConsoleEngine();
   const auto html =
-      RenderWith(eng, "fw/settings", SettingsPage("viewer", ""));
+      RenderWith(eng, "fw/settings", SettingsPage("admin", ""));
+  // settings.js reads the map from the page; as an attribute, escaped.
+  EXPECT_TRUE(Has(html, "data-moved=\"{&quot;console-certificate&quot;:"
+                        "&quot;/settings/access#console-certificate&quot;"));
+  EXPECT_TRUE(Has(html, "&quot;my-preferences&quot;:&quot;"
+                        "/account#my-preferences&quot;"));
+  EXPECT_TRUE(Has(html, "data-settings-page"));
+}
+
+TEST(AccountPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
+  const auto eng = ConsoleEngine();
+  const auto html = RenderWith(eng, "fw/account", AccountPage("viewer"));
   for (const char* want :
-       {// A choice of one, with the chosen option pressed.
+       {"id=\"my-preferences\"",
+        // A choice of one, with the chosen option pressed.
         "data-choice=\"theme\" data-pref=\"theme\" "
         "data-chosen=\"light\"",
         "data-value=\"light\" aria-pressed=\"true\">Light<",
@@ -1022,9 +1065,18 @@ TEST(SettingsPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
         // The long of it is behind an i, not on the page.
         "popovertarget=\"about-theme\"", "id=\"about-editor_vim\"",
         // Each control has somewhere to say that it was saved.
-        "data-set-state"}) {
+        "data-set-state", "data-settings-page"}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }
+}
+
+TEST(AccountPage, EditorPreferencesOnlyWhereThePolicyIsEdited) {
+  const auto eng = ConsoleEngine();
+  const auto html =
+      RenderWith(eng, "fw/account", AccountPage("admin", false));
+  EXPECT_FALSE(Has(html, "data-pref=\"editor_vim\""));
+  EXPECT_FALSE(Has(html, "id=\"prefs-editor\""));
+  EXPECT_TRUE(Has(html, "data-pref=\"theme\""));
 }
 
 TEST(SettingsPage, AnAdminSetsTheChangeRulesAndTheOthersReadThem) {
@@ -1065,28 +1117,22 @@ TEST(SettingsPage, AnAdminSetsTheChangeRulesAndTheOthersReadThem) {
         << role;
     EXPECT_TRUE(Has(html, "an admin sets these")) << role;
     EXPECT_TRUE(Has(html, ">read only</span>")) << role;
-    // Their own preferences are still theirs to set.
-    EXPECT_TRUE(Has(html, "data-pref=\"theme\"")) << role;
   }
 }
 
 TEST(SettingsPage, ARuleAboutWhatThisBoxDoesNotDoIsNotThere) {
   const auto eng = ConsoleEngine();
-  // The policy is not edited from this box: no tests rule, no editor
-  // preferences; the rules that bind the system configuration stay.
+  // The policy is not edited from this box: no tests rule; the rules
+  // that bind the system configuration stay.
   const auto no_policy = RenderWith(
       eng, "fw/settings", SettingsPage("admin", "", false, true));
   EXPECT_FALSE(Has(no_policy, "data-rule=\"tests\""));
-  EXPECT_FALSE(Has(no_policy, "data-pref=\"editor_vim\""));
-  EXPECT_FALSE(Has(no_policy, "id=\"prefs-editor\""));
   EXPECT_TRUE(Has(no_policy, "data-rule=\"confirm-required\""));
-  EXPECT_TRUE(Has(no_policy, "data-pref=\"theme\""));
   // Nothing is changed from this box at all: no rules section.
   const auto nothing = RenderWith(
       eng, "fw/settings", SettingsPage("admin", "", false, false));
   EXPECT_FALSE(Has(nothing, "id=\"change-rules\""));
   EXPECT_FALSE(Has(nothing, "data-rule=\""));
-  EXPECT_TRUE(Has(nothing, "id=\"my-preferences\""));
   EXPECT_TRUE(Has(nothing, "id=\"this-box\""));
 }
 
@@ -1102,10 +1148,12 @@ TEST(SettingsPage, ARulesFileInErrorIsSaidOnThePage) {
 TEST(SettingsPage, NoCopyCarriesAnEmDash) {
   const auto eng = ConsoleEngine();
   for (const char* role : {"admin", "viewer"}) {
-    const auto html = RenderWith(
-        eng, "fw/settings", SettingsPage(role, "review: on\n"));
-    EXPECT_FALSE(Has(html, "\u2014")) << role;
-    EXPECT_FALSE(Has(html, "&mdash;")) << role;
+    for (const auto& html :
+         {RenderWith(eng, "fw/settings", SettingsPage(role, "review: on\n")),
+          RenderWith(eng, "fw/account", AccountPage(role))}) {
+      EXPECT_FALSE(Has(html, "—")) << role;
+      EXPECT_FALSE(Has(html, "&mdash;")) << role;
+    }
   }
 }
 
@@ -2794,11 +2842,16 @@ TEST(TypedFields, AForwardsPortIsOnePortAndItsSourceAnIpv4Prefix) {
 
 TEST(TypedFields, ACertificateAndItsKeyArePemText) {
   const auto eng = ConsoleEngine();
-  auto data = SettingsPage("admin", "");
+  AccessInput in;
+  in.user = "karl";
+  in.role = "admin";
+  auto data = AccessView(in);
+  data["host"] = "fw-edge-01";
+  data["ssh"] = json{{"shown", false}};
   data["cert"] = {{"shown", true},         {"may_set", true},
                   {"self_signed", true},   {"fingerprint", "AB:CD"},
                   {"until", "2027-12-08"}};
-  const auto html = RenderWith(eng, "fw/settings", data);
+  const auto html = RenderWith(eng, "fw/access", data);
   for (const char* want :
        {"<span>Certificate<small class=\"c-fld-q\">PEM, with its chain"
         "</small></span>",

@@ -255,9 +255,16 @@ auto main(int argc, char** argv) -> int {
         switches.Enabled(f::sysconfig::Feature::kConsoleLan),
         einheit::adapters::fw::KernelAddressesOf);
   };
+  // Where the console listens, for Settings, Access to say.
+  einheit::adapters::fw::ConsoleListenInfo listen_info;
+  listen_info.how = by_policy ? "management" : "fixed";
+  listen_info.tls = tls;
   if (by_policy) {
     const auto choice = resolve();
     bind = choice.address;
+    listen_info.zone = choice.zone;
+    listen_info.interface = choice.interface;
+    listen_info.why = choice.why;
     spdlog::info("--bind management: {} ({})", bind, choice.why);
     if (!tls && bind != "127.0.0.1") {
       // Never plain HTTP on a network because a policy admitted it.
@@ -265,6 +272,10 @@ auto main(int argc, char** argv) -> int {
                    "loopback instead of {}",
                    bind);
       bind = "127.0.0.1";
+      listen_info.zone.clear();
+      listen_info.interface.clear();
+      listen_info.why = "no certificate was given, so the console stays "
+                        "on loopback";
     }
   }
   std::atomic<bool> stop_watch{false};
@@ -303,6 +314,14 @@ auto main(int argc, char** argv) -> int {
   ucfg.features_path = features;
   ucfg.change_rules_path = change_rules;
   ucfg.ssh_dir = ssh_dir;
+  ucfg.users_file = users_file;
+  ucfg.session_idle_min = session_idle_min;
+  listen_info.address = bind;
+  listen_info.port = port;
+  if (listen_info.why.empty()) {
+    listen_info.why = "the address --bind names";
+  }
+  ucfg.listen = listen_info;
   auto adapter =
       einheit::adapters::fw::NewFwUiAdapter(
           std::move(ucfg));

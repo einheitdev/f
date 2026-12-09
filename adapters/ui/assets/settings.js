@@ -1,4 +1,8 @@
-// settings.js: the Settings page (templates/fw/settings.html.inja).
+// settings.js: the pages of settings that save as they are changed:
+// Settings (templates/fw/settings.html.inja, the box's change rules),
+// My account (fw/account, the user's preferences) and Settings, Access
+// (fw/access, the console's certificate). Each marks its content
+// [data-settings-page].
 //
 // A control saves when it is changed. A preference (`data-pref`) is
 // posted to /settings/prefs as {key: value} and applied to this page
@@ -9,8 +13,31 @@
 (function () {
   'use strict';
   var doc = document;
-  var page = doc.getElementById('settings');
-  if (!page || !window.Console) return;
+  var page = doc.querySelector('[data-settings-page]');
+  if (!page) return;
+
+  // An address of the old Settings page whose part has moved (My
+  // preferences, My account, SSH, the certificate) goes on to where it
+  // is now: the server never sees a fragment.
+  if (page.dataset.moved && location.hash.length > 1) {
+    var moved = {};
+    try { moved = JSON.parse(page.dataset.moved); } catch (e) { moved = {}; }
+    var anchor = decodeURIComponent(location.hash.slice(1));
+    var to = moved[anchor];
+    if (!to) {
+      Object.keys(moved).forEach(function (k) {
+        if (!to && k.slice(-1) === '*' &&
+            anchor.indexOf(k.slice(0, -1)) === 0) {
+          to = moved[k];
+        }
+      });
+    }
+    if (to) {
+      location.replace(to);
+      return;
+    }
+  }
+  if (!window.Console) return;
 
   // The preference a control sets, as Console.setPref names it.
   var LIVE = { theme: 'theme', density: 'density',

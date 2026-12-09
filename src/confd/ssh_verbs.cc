@@ -276,7 +276,7 @@ auto SshVerbs::Delete(const proto::Request& req) -> proto::Response {
           "this is the last key anybody could sign in over SSH with, and "
           "removing it would leave nobody able to",
           "add another key first, turn passwords on, or turn SSH off "
-          "(Settings, SSH)");
+          "(Settings, Access, SSH)");
     }
     if (auto w = ss::SaveKeyStore(*store, deps_.store_path); !w) {
       return Refusal("write_failed", w.error());

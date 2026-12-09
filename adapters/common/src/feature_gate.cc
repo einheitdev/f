@@ -439,11 +439,26 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"form", "detail-vlan", "interface detail: add-VLAN form",
        All({Feature::kVlans})},
       // -- ssh -------------------------------------------------------
-      {"route", "/settings/ssh", "Settings, SSH: sshd's settings (POST)",
-       All({Feature::kSsh})},
+      {"route", "/settings/ssh", "Settings, Access, SSH: sshd's settings "
+       "(POST)", All({Feature::kSsh})},
       {"route", "/settings/ssh/keys",
        "My account, SSH keys; everybody's keys (POST)",
        All({Feature::kSsh})},
+      {"panel", "access-ssh", "Settings, Access: the SSH server and "
+       "everybody's keys", All({Feature::kSsh})},
+      {"panel", "account-ssh", "My account: your SSH keys",
+       All({Feature::kSsh})},
+      // -- console-users: the console's own accounts ------------------
+      {"route", "/settings/access/users",
+       "Settings, Access: make, change or remove a console account "
+       "(POST)",
+       All({Feature::kConsoleUsers})},
+      {"panel", "access-users", "Settings, Access: the console's accounts",
+       All({Feature::kConsoleUsers})},
+      {"route", "/account/password", "My account: a new password (POST)",
+       All({Feature::kConsoleUsers})},
+      {"panel", "account-password", "My account: the password form",
+       All({Feature::kConsoleUsers})},
       // -- updates ---------------------------------------------------
       {"nav", "system.updates", "Updates: the box's own update",
        All({Feature::kUpdates})},
@@ -543,6 +558,11 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"route", "/terminal/stream", "the terminal's socket",
        All({Feature::kWebTerminal})},
       {"route", "/terminal/sessions", "the caller's terminals",
+       All({Feature::kWebTerminal})},
+      {"route", "/account/terminals/close",
+       "My account: end one of your terminals (POST)",
+       All({Feature::kWebTerminal})},
+      {"panel", "account-terminals", "My account: your terminals",
        All({Feature::kWebTerminal})},
       {"form", "terminal-drawer", "the terminal button and its drawer",
        All({Feature::kWebTerminal})},

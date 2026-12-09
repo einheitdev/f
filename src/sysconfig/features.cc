@@ -60,7 +60,9 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "attaching and listing endpoints (containers, pods)", true, true,
      true},
     {Feature::kConsoleUsers, "console-users", "console accounts",
-     "the web console's own accounts", true, true, false},
+     "the web console's own accounts (`set ui user`; Settings, Access, "
+     "Console users; My account, Password)",
+     true, true, false},
     {Feature::kConsoleLan, "console-lan", "console on the LAN",
      "the web console listens on a management zone's address (a zone "
      "whose policy admits its port and that no zone leaves through); "
@@ -80,8 +82,8 @@ const std::array<FeatureInfo, kFeatureCount> kTable = {{
      "f running sshd (`ssh:` in system.yaml: its port, passwords, root's "
      "login), an OS account for each console admin or operator with an "
      "SSH key, and the keys (`show ssh`, `set ssh`, `add ssh key`; "
-     "Settings, SSH; My account, SSH keys); f-ssh-sync.service. Off, "
-     "sshd and the box's accounts are the host's own administrator's",
+     "Settings, Access, SSH; My account, SSH keys); f-ssh-sync.service. "
+     "Off, sshd and the box's accounts are the host's own administrator's",
      true, false, false},
     {Feature::kBackups, "backups", "scheduled backups",
      "the box backs its configuration up by itself, on a schedule or "

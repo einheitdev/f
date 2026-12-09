@@ -1,11 +1,12 @@
 /// @file ssh_page.h
-/// @brief What Settings shows of SSH: My account, SSH keys and
-/// Settings, SSH. The judgement is here and the handlers only fetch.
+/// @brief What the console shows of SSH: My account, SSH keys and
+/// Settings, Access, SSH. The judgement is here and the handlers only
+/// fetch.
 ///
 /// - **My account, SSH keys** is an admin's and an operator's: their
 ///   own keys, added by pasting a public key or choosing its file, and
 ///   removed one by one. A viewer has no SSH and sees neither section.
-/// - **Settings, SSH** is sshd as f runs it: an admin changes it (an
+/// - **Settings, Access, SSH** is sshd as f runs it: an admin changes it (an
 ///   edit of the system candidate, applied from Network, Change with
 ///   the confirm window), an operator reads it. Beside it the zones
 ///   the policy admits the port on (admitting another is a rule, made
@@ -51,7 +52,7 @@ struct SshViewInput {
 /// feature off.
 auto SshView(const SshViewInput& in) -> nlohmann::json;
 
-/// The edit of the system candidate a Settings, SSH form asks for, as
+/// The edit of the system candidate the SSH form asks for, as
 /// `EditSystem` takes it, or why it is refused. Only what differs from
 /// `candidate` is in it.
 /// @param form `{enabled, port, password, root_login}` or `{op:

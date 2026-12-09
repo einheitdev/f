@@ -1,6 +1,7 @@
-{# Settings, SSH: sshd as f runs it (adapters/fw/ssh_page.h,
-   f/sysconfig/ssh.h). An admin changes it, an operator reads it, a
-   viewer does not see it. A change is an edit of the admin's system
+{# Settings, Access, SSH: sshd as f runs it (adapters/fw/ssh_page.h,
+   f/sysconfig/ssh.h), and everybody's keys. An admin changes it, an
+   operator reads it, a viewer does not see it. One's own keys are under
+   My account (fw/account_ssh). A change is an edit of the admin's system
    candidate, applied from Changes with the confirm window: a
    port or a setting that cuts the session it came from goes back by
    itself. Where SSH is reached from is the policy's to say: the page

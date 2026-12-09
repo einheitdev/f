@@ -276,7 +276,7 @@ def terminal_checks(b, c, e2e, url):
 
 def settings_checks(b, c, url):
   """The switch, under Editor, after Tab width."""
-  b.goto(url + "/settings")
+  b.goto(url + "/account")
   keys = b.js("[...document.querySelectorAll('#prefs-editor [data-pref]')]"
               ".map(e => e.dataset.pref).filter((k, i, a) => a.indexOf(k) "
               "=== i)")
