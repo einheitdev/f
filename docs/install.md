@@ -9,10 +9,27 @@ Every command on this page was run on a real target before the page shipped, and
 | | You are here |
 |---|---|
 | **A factory board.** Nothing configured, nothing connected, you are at a console or a serial cable. | [The short path](#the-short-path-a-factory-board): put the image on it and turn it on. |
-| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network): install the `.deb`; f filters the ports and leaves their addressing alone. |
+| **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network): install the packages; f filters the ports and leaves their addressing alone. |
 | **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have): install by hand, then provision with `--addressing f`. |
 
 ---
+
+## Which packages
+
+From 0.17 f is six Debian packages, not one. `f-firewall` is still there, as the package that depends on all the others, so a box that had `f-firewall` upgrades to all of them by itself. Install less when you need less:
+
+| package | what it is | install it for |
+|---|---|---|
+| `f-firewall-core` | the firewall alone: `fwd` (the daemon `fd.service` runs), `fctl`, the compiler `fwl`, their units, `fd.yaml`'s template and their manual pages. Depends on `clang`, `libbpf-dev` and `fwl`'s Python libraries, nothing of the rest | a host firewall you configure with a policy file and `systemctl` |
+| `f-cli` | `einheit-f`, `f-confd` (the system configuration with a confirm window), `f-sysconf`, `f-ssh-sync`, `f-metrics`, `f-events`, `f-probe`, and the dnsmasq, chrony, sshd and rsyslog drop-ins they write | a box you configure with `einheit-f` |
+| `f-console` | the web console `einheit-f-ui` and its terminal `f-terminal` | the console in a browser (needs `f-cli`) |
+| `f-appliance` | firstboot, `f-update`, `f-backup`, `f-history`, `f-install` and their units | an appliance: provisioning, updates with a confirm window, backups and history (needs `f-console`) |
+| `f-kubernetes` | `f-cni`, `f-agent`, `kubectl-f` | f's CNI on a node from Debian rather than from the Helm chart (needs `f-cli`, whose `f_agent` it runs) |
+| `f-firewall` | nothing of its own: depends on all five | everything, as before 0.17 |
+
+`f-firewall-core` is also meant to be in Debian itself, built from its own source ([packaging/debian-core](../packaging/debian-core)). einheit's packages take either: each depends on `f-firewall-core` of the same upstream version, whoever built it.
+
+The daemon's program is `fwd` since 0.17. It was `fd`, which is Debian's `fdclone`'s `/usr/bin/fd`. The unit is still `fd.service`, the journal still says `fd`, and on this site "fd" still means the service.
 
 ## What has to be on the box
 
@@ -227,7 +244,7 @@ f-firewall_0.16.0-1_amd64.deb: OK
 $ sudo apt install ./f-firewall_0.16.0-1_amd64.deb
 ```
 
-(`gh release download v0.16.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+(`gh release download v0.16.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) From 0.17.0 the release has [one `.deb` per package](#which-packages): check them the same way and install the ones you want in one `apt install`, e.g. `sudo apt install ./f-*_0.17.0-2_amd64.deb` for all of f, or `./f-firewall-core_0.17.0-2_amd64.deb` alone for the firewall. [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
 
 Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
@@ -395,9 +412,13 @@ CPack: - package: /…/f/build-release/pkg/f-firewall_0.16.0-1_amd64.deb generat
 CPack: - package: /…/f/build-release/pkg/f-firewall-0.16.0-Linux.tar.gz generated.
 ```
 
+From 0.17 the same `cpack` writes [one `.deb` per package](#which-packages), `f-firewall-core_<version>-2_amd64.deb` to `f-firewall_<version>-2_amd64.deb`, and the tarball of all of them.
+
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`--branch v0.16.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked `.deb` against `deploy/manifest.yaml` before it calls the package good.
+`--branch v0.16.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`s, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked packages against `deploy/manifest.yaml` before it calls them good.
+
+**The core alone, from Debian's libraries.** `f-firewall-core` builds without the frameworks and without fetching anything: `cmake -B build -DF_CORE_ONLY=ON` finds spdlog, nlohmann-json, CLI11, yaml-cpp, cppzmq and googletest from the system (the Build-Depends in `packaging/debian-core/debian/control`). `ci/build.py dist-core` writes its own source tarball, and `ci/build.py core` builds and tests that tarball and its Debian package in a Debian 13 container with no network.
 
 ### 2. Install it
 
@@ -405,9 +426,11 @@ CPack: - package: /…/f/build-release/pkg/f-firewall-0.16.0-Linux.tar.gz genera
 $ sudo apt install ./build-release/pkg/f-firewall_0.16.0-1_amd64.deb
 ```
 
+From 0.17, all of f is `sudo apt install ./build-release/pkg/*.deb`, and the firewall alone `sudo apt install ./build-release/pkg/f-firewall-core_*.deb` ([which packages](#which-packages)).
+
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
 
-- `clang`, `llvm` and `libbpf-dev`: `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
+- `clang` and `libbpf-dev`: `fwl` emits BPF C and needs clang to turn it into the `.bpf.o` that `fwd` loads, and every program it emits includes `<bpf/bpf_helpers.h>`, which only `libbpf-dev` ships. Without them a compile still succeeds and writes a bundle with no objects in it. `f-install verify` names both for exactly that reason, and firstboot refuses a bundle that has a manifest and no `.bpf.o` beside it.
 - `python3-lark`, `python3-click` and `python3-yaml`: `fwl` itself is a private package under `/usr/lib/f/python`, run by `/usr/bin/fwl`; its dependencies are the distribution's. Nothing is installed with pip.
 
 `dnsmasq` and `chrony` are recommended, and only needed if a zone binds `dhcp`, `dns` or `ntp`; `f-install verify` reports them as optional with the condition attached. Install them now if you will want them:
@@ -420,7 +443,7 @@ The package starts nothing. `fd` refuses to start without a compiled bundle, and
 
 | path | what |
 |---|---|
-| `/usr/bin` | `fd`, `fctl`, `f-confd`, `f-sysconf`, `einheit-f`, `einheit-f-ui`, `fwl`, `f-install`, `f-datapath-tune` |
+| `/usr/bin` | `fwd`, `fctl`, `fwl`, `f-datapath-tune` (`f-firewall-core`); `f-confd`, `f-sysconf`, `einheit-f` (`f-cli`); `einheit-f-ui` (`f-console`); `f-install` (`f-appliance`) |
 | `/usr/lib/f/python` | the compiler |
 | `/usr/lib/systemd/system` | the units |
 | `/usr/share/f` | the `fd.yaml` template, `system.yaml.example`, the provisioning example, the manifest, firstboot |
@@ -432,7 +455,7 @@ A box that had an install from before 2026-11-29 has binaries in `/usr/local/bin
 
 ### 3. Mount bpffs
 
-`fd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf`, so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
+`fwd` pins its maps there, and its unit has `ConditionPathIsMountPoint=/sys/fs/bpf`, so a missing mount is a unit that is *skipped*, which reads as `inactive` in `systemctl` and as nothing at all in the journal.
 
 ```
 $ sudo mkdir -p /sys/fs/bpf
@@ -456,7 +479,7 @@ It does four things in this order, and the order is the point:
 3. **Report.** Every item, one line, done or not. An item that could not be installed is named and the rest still are.
 4. **Verify.** The same check `f-install verify` runs, straight afterwards, so the install's last word is about the box rather than about itself.
 
-The exit status is the verify verdict, not the install's own. It needs the compiler's dependencies from apt as the package does: `sudo apt install python3-lark python3-click python3-yaml clang llvm libbpf-dev`.
+The exit status is the verify verdict, not the install's own. It needs the compiler's dependencies from apt as the package does: `sudo apt install python3-lark python3-click python3-yaml clang libbpf-dev`.
 
 > **Upgrading a box that predates the installer?** You will see this, and it is not a false positive:
 >
@@ -547,7 +570,7 @@ $ sudo einheit-f update rollback              # or go back now
 `update check` writes f's APT source if the box has none (`/etc/apt/sources.list.d/einheit-f.sources`, from `/etc/f/update.yaml`), updates the index of that source alone, and shows the newest version in the channel with what it changes. `update download` fetches a version into apt's cache and holds it to the SHA-256 of the signed index. `update apply` does, in this order:
 
 1. **Refuses while a change waits to be confirmed**, a policy change in `fd` or a network change in `f-confd`: a policy window lives in `fd`'s memory, and the update restarts `fd`. Confirm or roll that change back first; the refusal names it and the command.
-2. **Keeps the way back**: the installed version's package is copied to `/var/lib/f/update/keep` (from apt's cache, or downloaded from the repository), because apt's cache can be cleaned. Without it the update is refused. The updater itself is copied there too.
+2. **Keeps the way back**: the installed version's packages are copied to `/var/lib/f/update/keep` (from apt's cache, or downloaded from the repository), because apt's cache can be cleaned: every one of [f's packages](#which-packages) that is installed, or `f-firewall` alone on a box from before 0.17. Without them the update is refused. The updater itself is copied there too. An update installs each package the repository has at the new version in one apt run, and going back installs the kept ones the same way; going back from 0.17 to an earlier version removes the packages that version did not have.
 3. **Backs up** `/etc/f`, the console's state (`/var/lib/f/ui`) and `f-confd`'s (`/var/lib/f/confd`) to `/var/lib/f/update/backups`, and notes which bundle `fd` runs: the one `current` names, which `fd` keeps at the bundle that is attached. A policy change made and confirmed before the update (an editor apply, a split into zone files) is that bundle; `last-known-good` plays no part.
 4. **Arms the deadline**: a timer in `/etc/systemd/system` (`f-update-deadline.timer`) that runs the kept copy of the updater, so a new version that is broken cannot keep itself. It also runs two minutes after every boot while it exists.
 5. **Installs** the version with apt, non-interactively, keeping the box's configuration files. The package restarts `f-confd` and the console; the updater restarts `fd`, because `fd` still runs the old program. With `on_stop: detach` (the default) the policy is off the ports for a few seconds and the box does not forward meanwhile: it fails closed. Measured on a KVM guest sampling ten times a second: one sample, so 0.1 to 0.2 s, and at no sample did the box forward without the policy on its port. A new version whose `fd` does not start took the policy off the ports for 8 s: systemd gives up on it after three tries, the check ends at once, and the rollback starts the old `fd`.
@@ -574,7 +597,7 @@ $ printf 'Types: deb\nURIs: https://einheit.dev/repo\nSuites: stable\nComponents
 $ sudo apt update && sudo apt install f-firewall
 ```
 
-An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must ([the package's postinst](../deploy/debian/postinst) says when); there is no window.
+An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must ([f-firewall-core's postinst](../deploy/debian/core/postinst) says when: the upgrade from a version before 0.17 is one, since the running daemon is the removed `/usr/bin/fd`); there is no window. Each package restarts only its own units ([deploy/debian](../deploy/debian)).
 
 **The repository is not published yet.** Until its key exists and the site serves it, `https://einheit.dev/repo` answers 404, and a package built without the key (`deploy/apt/einheit-archive-keyring.asc`) says so on `update check` instead of trusting anything.
 
@@ -619,8 +642,8 @@ Each [release](https://github.com/einheitdev/f/releases) carries five files. `sh
 
 | file | what it is | what to do with it |
 |---|---|---|
-| `f-firewall_<version>-1_amd64.deb` | the firewall: `fd`, `einheit-f`, the compiler, the units, firstboot | `sudo apt install ./f-firewall_<version>-1_amd64.deb` on Debian 13, then [the host path](#the-host-path-a-vm-or-server-that-keeps-its-network) or [the long path's step 3](#3-mount-bpffs) |
-| `f-firewall-<version>-Linux.tar.gz` | the same files as the `.deb`, as a tree (`usr/`, `etc/`, `var/` under one top directory), without the package's dependencies or its install script | for a system without dpkg, or for staging into an image: `sudo tar -xzf f-firewall-<version>-Linux.tar.gz -C / --strip-components=1`, then the apt packages of [step 2](#2-install-it) (or your distribution's equivalents), `sudo systemctl daemon-reload`, and `f-install verify`. firstboot copies `fd.yaml` into `/etc/f` as the package's install script does. This route has not been walked; the `.deb` has. |
+| `f-firewall_<version>-1_amd64.deb` | up to 0.16, the firewall: `fd`, `einheit-f`, the compiler, the units, firstboot. From 0.17 the [metapackage](#which-packages), beside `f-firewall-core`, `f-cli`, `f-console`, `f-appliance` and `f-kubernetes` (revision `-2`) | `sudo apt install ./f-*_<version>-*_amd64.deb` on Debian 13 for all of f, then [the host path](#the-host-path-a-vm-or-server-that-keeps-its-network) or [the long path's step 3](#3-mount-bpffs) |
+| `f-firewall-<version>-Linux.tar.gz` | the same files as the `.deb`s, as a tree (`usr/`, `etc/`, `var/` under one top directory), without the package's dependencies or its install script | for a system without dpkg, or for staging into an image: `sudo tar -xzf f-firewall-<version>-Linux.tar.gz -C / --strip-components=1`, then the apt packages of [step 2](#2-install-it) (or your distribution's equivalents), `sudo systemctl daemon-reload`, and `f-install verify`. firstboot copies `fd.yaml` into `/etc/f` as the package's install script does. This route has not been walked; the `.deb` has. |
 | `fwl-<version>-py3-none-any.whl` | the policy compiler alone, `fwl` | `pip install` it into a virtual environment to write and test policy on a laptop or in CI ([FWL guide, before you start](fwl/README.md#before-you-start)) |
 | `f-<version>.tgz` | the Helm chart, for Kubernetes | the same chart as `oci://ghcr.io/einheitdev/charts/f`; [kubernetes.md § With Helm](kubernetes.md#with-helm) |
 | `SHA256SUMS` | the SHA-256 of each file above | `sha256sum -c --ignore-missing SHA256SUMS` |
