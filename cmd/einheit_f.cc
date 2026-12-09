@@ -203,8 +203,8 @@ auto main(int argc, char** argv) -> int {
                  "read when --features does not exist");
   app.add_flag("--locked", locked,
                "Restricted mode, as the web console's terminal runs it: "
-               "no shell, editor, pager, or file named on the command "
-               "line");
+               "no shell, editor, $PAGER, or file named on the command "
+               "line (long output opens the CLI's own pager)");
 
   try {
     app.parse(argc, argv);
