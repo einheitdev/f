@@ -9089,6 +9089,315 @@ def run_ssh(c, args, url, password):
     _box(args.box, "einheit-f", "no", "ui", "user", user)
   _box(args.box, "rm", "-f", "/etc/f/ssh/keys.json")
 
+# ---- search fields: the clear button (assets/search.js) ---------------------
+
+# What a field's clear button is and where it is, as the page draws it:
+# null when the field has no button at all.
+SEARCH_X = r"""
+((sel) => {
+  const f = document.querySelector(sel);
+  const box = f && f.closest('.f-search');
+  const x = box && box.querySelector(':scope > .f-search-x');
+  if (!x) return null;
+  const r = x.getBoundingClientRect(), i = f.getBoundingClientRect();
+  const cs = getComputedStyle(f);
+  return {
+    shown: r.width > 0 && r.height > 0,
+    label: x.getAttribute('aria-label'),
+    tip: x.hasAttribute('data-tip'),
+    icon: (x.querySelector('use') || {getAttribute: () => ''})
+        .getAttribute('href'),
+    tab: x.tabIndex,
+    x: r.left + r.width / 2, y: r.top + r.height / 2,
+    w: r.width, h: r.height,
+    inside: r.left >= i.left - 1 && r.right <= i.right + 1 &&
+            r.top >= i.top - 1 && r.bottom <= i.bottom + 1,
+    room: parseFloat(cs.paddingRight) >= r.width,
+    value: f.value,
+    focused: document.activeElement === f,
+  };
+})
+"""
+
+def _search_x(b, sel):
+  """The clear button of the field `sel`, measured (see SEARCH_X)."""
+  return b.js(f"{SEARCH_X}({sel!r})")
+
+def _press_x(b, sel):
+  """Click a field's clear button where a person would: at its middle."""
+  x = _search_x(b, sel)
+  b.click(x["x"], x["y"])
+
+def _search_typed(b, sel, text):
+  """Type into a field as a person would, and let its listeners run."""
+  b.js(f"(function () {{ var i = document.querySelector({sel!r}); "
+       f"i.focus(); i.value = {text!r}; "
+       "i.dispatchEvent(new Event('input', {bubbles: true})); "
+       "i.dispatchEvent(new Event('keyup', {bubbles: true})); "
+       "i.dispatchEvent(new Event('change', {bubbles: true})); })()")
+
+def _query(b, key):
+  return b.js(f"new URLSearchParams(location.search).get({key!r})")
+
+def _search_button_checks(b, c, where, sel, label="Clear search"):
+  """A field with text has a clear button that says what it does."""
+  x = _search_x(b, sel)
+  c.that(x is not None and x["shown"],
+         f"{where}: a field with text has its clear button ({x})")
+  if not x:
+    return
+  c.that(x["label"] == label, f"{where}: the button says {label!r} "
+                              f"({x['label']!r})")
+  c.that(x["tip"] and x["icon"].endswith("icons.svg#close"),
+         f"{where}: the console's tip and its close icon ({x})")
+  c.that(x["inside"] and x["room"],
+         f"{where}: the button is inside the field's right end and the "
+         f"text keeps clear of it ({x})")
+
+def _search_cleared(b, c, where, sel):
+  """After a clear: the field is empty, has the focus, and no button."""
+  x = _search_x(b, sel)
+  c.that(x is not None and x["value"] == "" and not x["shown"],
+         f"{where}: cleared, the field is empty and the button gone ({x})")
+  c.that(x is not None and x["focused"],
+         f"{where}: the focus is back in the field")
+
+def search_checks(b, c, url, shots):
+  """Every kind of search field can be cleared, by its button and by
+  Escape, and what it narrowed is whole again."""
+  # ---- Leases: the framework's live filter, kept in the URL.
+  _leases_page(b, url, "?q=alph")
+  sel = "[data-filter]"
+  c.that(b.js("document.querySelector('[data-filter]').value") == "alph",
+         "Leases: the search from the address is in the field")
+  _search_button_checks(b, c, "Leases", sel)
+  # (The browser's own clear button of a type=search field, which
+  # search.css hides, is a pseudo-element no script can measure: the
+  # screenshot search-leases-phone.png shows one button.)
+  _press_x(b, sel)
+  b.wait("!new URLSearchParams(location.search).has('q')",
+         "Leases: the search to leave the URL")
+  _search_cleared(b, c, "Leases", sel)
+  b.key("Escape")
+  c.that(not b.js("document.activeElement === "
+                  "document.querySelector('[data-filter]')"),
+         "Leases: Escape in the empty search leaves it, as before")
+  c.no_errors(b, "search: Leases")
+
+  # ---- Drops: Escape clears, a second Escape leaves; the keyboard
+  # reaches the button with Tab.
+  b.goto(url + "/traffic/drops")
+  _search_typed(b, sel, "zzz-nothing")
+  b.wait("new URLSearchParams(location.search).get('q') === 'zzz-nothing'",
+         "Drops: the filter in the URL")
+  _search_button_checks(b, c, "Drops", sel, "Clear the filter")
+  b.key("Escape")
+  b.wait("!new URLSearchParams(location.search).has('q')",
+         "Drops: Escape to take the filter out of the URL")
+  _search_cleared(b, c, "Drops (Escape)", sel)
+  _search_typed(b, sel, "zzz-nothing")
+  b.key("Tab")
+  c.that(b.js("document.activeElement.classList.contains('f-search-x')"),
+         "Drops: Tab from the field reaches its clear button")
+  b.key("Enter")
+  b.wait("!new URLSearchParams(location.search).has('q')",
+         "Drops: Enter on the button to take the filter out of the URL")
+  _search_cleared(b, c, "Drops (keyboard)", sel)
+
+  # ---- a picker's search (einheit-ui's select.js), made as it opens.
+  b.js("document.querySelector('#drops-zone .c-picker-btn').click()")
+  b.wait("!!document.querySelector('.c-picker-pop .c-picker-search')",
+         "the zone picker to open")
+  psel = ".c-picker-pop .c-picker-search"
+  every = b.js("document.querySelectorAll('.c-picker-pop "
+               "[role=option]').length")
+  _search_typed(b, psel, "zzz")
+  b.wait("document.querySelectorAll('.c-picker-pop [role=option]')"
+         ".length < " + str(every), "the picker's search to narrow it")
+  _search_button_checks(b, c, "the zone picker", psel)
+  _press_x(b, psel)
+  c.that(b.js("document.querySelectorAll('.c-picker-pop "
+              "[role=option]').length") == every,
+         "the zone picker: cleared, every zone is offered again")
+  c.that(b.js("!!document.querySelector('.c-picker-pop')"),
+         "the zone picker: it stays open while its search is cleared")
+  _search_cleared(b, c, "the zone picker", psel)
+  _search_typed(b, psel, "zzz")
+  b.key("Escape")
+  c.that(b.js("!!document.querySelector('.c-picker-pop')") and
+         b.js(f"document.querySelector({psel!r}).value") == "",
+         "the zone picker: Escape with text clears it and leaves it open")
+  b.key("Escape")
+  c.that(b.js("!document.querySelector('.c-picker-pop')"),
+         "the zone picker: Escape in its empty search closes it, as before")
+  c.no_errors(b, "search: Drops")
+
+  # ---- Connections: the same filter on another page, by Escape.
+  b.goto(url + "/traffic/connections?q=zzz-nothing")
+  _search_button_checks(b, c, "Connections", sel, "Clear the filter")
+  b.js("document.querySelector('[data-filter]').focus()")
+  b.key("Escape")
+  b.wait("!new URLSearchParams(location.search).has('q')",
+         "Connections: Escape to take the filter out of the URL")
+  _search_cleared(b, c, "Connections", sel)
+
+  # ---- Interfaces: a list's own filter (select.js data-rows-filter).
+  b.goto(url + "/network/interfaces")
+  isel = "#if-filter"
+  rows = "document.querySelectorAll('#if-table tr[data-row]:not([hidden])')"
+  whole = b.js(rows + ".length")
+  _search_typed(b, isel, "zzz-nothing")
+  b.wait(rows + ".length === 0", "Interfaces: the filter to hide every row")
+  _search_button_checks(b, c, "Interfaces", isel, "Clear the filter")
+  _press_x(b, isel)
+  b.wait(rows + f".length === {whole}", "Interfaces: every row again")
+  _search_cleared(b, c, "Interfaces", isel)
+  c.that(b.js("!document.querySelector('#if-range').closest('.f-search')"),
+         "Interfaces: the field that selects by range is not a search")
+
+  # ---- Changes, History: the history's own filter.
+  b.goto(url + "/changes/history")
+  hsel = "[data-chg-filter]"
+  items = "document.querySelectorAll('.chg-hli:not([hidden])').length"
+  whole = b.js(items)
+  _search_typed(b, hsel, "zzz-nothing")
+  c.that(b.js(items) == 0, "History: the filter hides every change")
+  _search_button_checks(b, c, "History", hsel, "Clear the filter")
+  _press_x(b, hsel)
+  c.that(b.js(items) == whole, f"History: every change again ({whole})")
+  _search_cleared(b, c, "History", hsel)
+  c.no_errors(b, "search: Connections, Interfaces, History")
+
+  # ---- Tables: a GET form; cleared, it asks again for everything and
+  # the address carries no query.
+  b.goto(url + "/policy/tables?table=blocked")
+  entries = "document.querySelectorAll('tr[data-entry]').length"
+  whole = b.js(entries)
+  b.goto(url + "/policy/tables?table=blocked&q=198.51")
+  tsel = "input[name=q]"
+  some = b.js(entries)
+  c.that(0 < some < whole,
+         f"Tables: the search narrows the entries ({some} of {whole})")
+  _search_button_checks(b, c, "Tables", tsel)
+  _press_x(b, tsel)
+  b.wait("!location.search.includes('q=198') && "
+         "document.readyState === 'complete' && "
+         "document.documentElement.dataset.consoleReady === 'true'",
+         "Tables: the page without the search", seconds=15)
+  c.that(_query(b, "table") == "blocked" and
+         "q=" not in b.js("location.search"),
+         f"Tables: the URL keeps the table and loses the query "
+         f"({b.js('location.search')})")
+  c.that(b.js(entries) == whole, "Tables: every entry again")
+  # Emptied by hand and sent with Enter: no `q=` either.
+  b.goto(url + "/policy/tables?table=blocked&q=198.51")
+  b.js("var i = document.querySelector('input[name=q]'); i.focus();"
+       "i.value = '';")
+  b.key("Enter")
+  b.wait("!location.search.includes('q=198') && "
+         "document.readyState === 'complete'", "Tables: Enter on nothing")
+  c.that("q=" not in b.js("location.search"),
+         f"Tables: an emptied search sends no q= "
+         f"({b.js('location.search')})")
+  # Escape clears and asks again.
+  b.goto(url + "/policy/tables?table=blocked&q=198.51")
+  b.js("document.querySelector('input[name=q]').focus()")
+  b.key("Escape")
+  b.wait("!location.search.includes('q=') && "
+         "document.readyState === 'complete'", "Tables: Escape")
+  c.that(b.js(entries) == whole, "Tables: Escape shows every entry again")
+  c.that(b.js("!document.querySelector('#entry-add input')"
+              " || !document.querySelector('#entry-add input')"
+              ".closest('.f-search')"),
+         "Tables: the field an entry is typed into is not a search")
+  c.no_errors(b, "search: Tables")
+
+  # ---- Logs: a form the page's script sends; cleared, it asks again.
+  b.goto(url + "/settings/logs?q=zzz-nothing")
+  lsel = "#logs-q"
+  _search_button_checks(b, c, "Logs", lsel)
+  _press_x(b, lsel)
+  b.wait("!location.search.includes('q=') && "
+         "document.readyState === 'complete' && "
+         "document.documentElement.dataset.consoleReady === 'true'",
+         "Logs: the page without the text filter", seconds=15)
+  c.that(b.js("document.querySelector('#logs-q').value") == "",
+         "Logs: the text filter is gone after the clear")
+  c.no_errors(b, "search: Logs")
+
+  # ---- the editor's find: a button, but Escape stays the editor's.
+  b.goto(url + "/policy/editor")
+  b.wait("!!document.querySelector('#fwl-editor .cm-content')", "the editor")
+  b.js("document.querySelector('#ed-find').click()")
+  b.wait("!!document.querySelector('.cm-search input[main-field]')",
+         "the find panel")
+  fsel = ".cm-search input[main-field]"
+  _search_typed(b, fsel, "zone")
+  _search_button_checks(b, c, "the editor's find", fsel)
+  _press_x(b, fsel)
+  _search_cleared(b, c, "the editor's find", fsel)
+  c.that(b.js("!!document.querySelector('.cm-search')"),
+         "the editor's find: the panel stays open while it is cleared")
+  _search_typed(b, fsel, "zone")
+  b.key("Escape")
+  c.that(b.js("!document.querySelector('.cm-search')"),
+         "the editor's find: Escape still closes the panel, as the editor "
+         "has it")
+  c.no_errors(b, "search: the editor")
+
+  # ---- Go to a page: a button; Escape empties and leaves, as before.
+  b.goto(url + "/")
+  csel = "[data-cmd]"
+  _search_typed(b, csel, "dro")
+  _search_button_checks(b, c, "Go to a page", csel)
+  _press_x(b, csel)
+  _search_cleared(b, c, "Go to a page", csel)
+  _search_typed(b, csel, "dro")
+  b.key("Escape")
+  c.that(b.js("document.querySelector('[data-cmd]').value") == "" and
+         b.js("document.activeElement !== "
+              "document.querySelector('[data-cmd]')"),
+         "Go to a page: Escape empties the field and leaves it, as before")
+
+  # ---- a page of forms has no clear button but the shell's.
+  b.goto(url + "/network/diagnostics")
+  n = b.js("document.querySelectorAll('.f-search').length")
+  c.that(n == 1, f"Diagnostics: no form field is made a search ({n})")
+  c.no_errors(b, "search: Go to a page, Diagnostics")
+
+  # ---- a phone: the button is a finger's, and the text keeps clear.
+  b.size(*PHONE)
+  try:
+    for path, fsel, name in (
+        ("/traffic/leases?q=alph", "[data-filter]", "leases"),
+        ("/traffic/drops?q=zzz-nothing", "[data-filter]", "drops"),
+        ("/policy/tables?table=blocked&q=198.51", "input[name=q]",
+         "tables")):
+      b.goto(url + path)
+      x = _search_x(b, fsel)
+      c.that(x is not None and x["shown"] and x["inside"] and x["room"],
+             f"phone, {name}: the button is inside the field and the text "
+             f"keeps clear of it ({x})")
+      c.that(x is not None and x["w"] >= 36 and x["h"] >= 32,
+             f"phone, {name}: a finger can hit the button ({x})")
+      b.shot(shots / f"search-{name}-phone.png")
+      layout = b.js(SHELL_AUDIT)
+      c.that(not layout, f"phone, {name}: the layout holds ({layout})")
+  finally:
+    b.size(*DESKTOP)
+  c.no_errors(b, "search: phone")
+
+def run_search(c, args, url, password):
+  """`--only search`, as --user, in Chromium."""
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    b.own_focus()
+    _login_as(b, url, args.user, password)
+    search_checks(b, c, url, args.shots)
+  finally:
+    b.close()
+
 def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("--url", default="http://127.0.0.1:8444")
@@ -9139,6 +9448,7 @@ def main():
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
+                       "search, "
                        "updates, ssh, paste, policydir, backups, history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
@@ -9243,6 +9553,8 @@ def main():
       run_history(c, args, url, password)
     if "numbers" in only:
       run_numbers(c, args, url, password)
+    if "search" in only:
+      run_search(c, args, url, password)
     if only & {"paste", "policydir"}:
       run_policy_files(c, args, url, password, only)
     if "ssh" in only:
