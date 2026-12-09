@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/log_view.h"
+#include "adapters/fw/time_range.h"
 #include "einheit/cli/render/theme.h"
 
 namespace {
@@ -479,13 +480,15 @@ TEST(LogTimes, TheBoxsCalendarWords) {
   EXPECT_EQ(Point("09:30:15"), kMidnight + 9 * 3600 + 1815);
 }
 
-TEST(LogTimes, BadInputSaysWhatWouldDo) {
+TEST(LogTimes, BadInputIsTheParsersReasonOnce) {
   auto bad = Point("soon");
   ASSERT_FALSE(bad.has_value());
   EXPECT_NE(bad.error().find("'soon' is not a time"), std::string::npos)
       << bad.error();
-  EXPECT_NE(bad.error().find("today, yesterday, 10:00"), std::string::npos)
-      << bad.error();
+  // The shared parser's sentence, as the console says it, and nothing
+  // added after it.
+  EXPECT_EQ(bad.error(),
+            fw::ParseTimePoint("soon", kT, {.zone_offset_s = kCet}).error());
   bad = Point("25:00");
   ASSERT_FALSE(bad.has_value());
   EXPECT_NE(bad.error().find("not a time of day"), std::string::npos);
