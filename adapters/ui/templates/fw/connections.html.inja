@@ -3,7 +3,7 @@
 <div class="c-toolbar">
   <span class="c-title">Connections</span>
   <span class="c-chips" data-chips></span>
-  <input class="c-input" type="text" data-filter spellcheck="false" autocomplete="off"
+  <input class="c-input" type="text" data-filter data-search spellcheck="false" autocomplete="off"
          aria-label="Filter" style="width: 290px; max-width: 100%"
          title="Free text, or key=value and Enter for a chip: proto, state, src, dst, port"
          placeholder="filter: text, or proto=, port=">

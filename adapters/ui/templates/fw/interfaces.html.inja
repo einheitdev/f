@@ -39,7 +39,7 @@
       </div>
       <div class="c-panel-body c-stack" data-post-scope>
         <div class="c-listbar">
-          <input class="c-input" type="text" id="if-filter" spellcheck="false" autocomplete="off" aria-label="Filter the interfaces" placeholder="filter: name, address, zone, vlan 120">
+          <input class="c-input" type="text" id="if-filter" data-search spellcheck="false" autocomplete="off" aria-label="Filter the interfaces" placeholder="filter: name, address, zone, vlan 120">
           <span id="if-count"></span>
 {% if may_policy %}
           <input class="c-input" type="text" id="if-range" data-rows-range="#if-table" data-note="#if-range-note" data-button="#if-range-go" spellcheck="false" autocomplete="off" aria-label="Select interfaces by name or range" placeholder="select: eth1-eth24, eth30" title="Names, ranges and * select rows: eth1-eth24, eth30, wan*. Or tick rows; shift-click ticks the rows between.">

@@ -1005,6 +1005,13 @@ auto Console::Shell(std::string_view user, NavRole role,
         {"text", text.value("pending", "")}}},
       {"sections", std::move(sections)},
       {"status", {{"left", std::move(left)}, {"right", std::move(right)}}},
+      // What every page loads of the product's own: the network tools'
+      // views and the terminal's drawer (tools.css), the change bar
+      // (changes.css), and the clear button of every search and filter
+      // field (search.js, search.css).
+      {"styles", json::array({"/brand/tools.css", "/brand/changes.css",
+                              "/brand/search.css"})},
+      {"scripts", json::array({"/brand/search.js"})},
   };
 }
 
