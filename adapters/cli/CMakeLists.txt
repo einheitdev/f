@@ -1,5 +1,6 @@
 add_library(einheit_adapter_fw STATIC
   src/adapter.cc
+  src/cli_theme.cc
   src/help_topics.cc
   src/login_shell.cc
   src/password_prompt.cc
