@@ -96,6 +96,7 @@ auto main(int argc, char** argv) -> int {
   std::string update_tool = "/usr/bin/f-update";
   std::string backup_tool = "/usr/bin/f-backup";
   std::string history_tool = "/usr/bin/f-history";
+  std::string journalctl = "/usr/bin/journalctl";
   std::string history_notes = f::confd::kHistoryNotes;
   f::confd::SshVerbDeps ssh_deps;
   std::string sshd_path = "/usr/sbin/sshd";
@@ -156,6 +157,9 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--history-tool", history_tool,
                  "The tool f-confd runs for `history ...` (the "
                  "configuration's history; f/confd/history_verb.h)");
+  app.add_option("--journalctl", journalctl,
+                 "The journalctl f-confd runs for `journal` (the logs of "
+                 "f's units; f/confd/journal_verb.h)");
   app.add_option("--history-notes", history_notes,
                  "Where a system commit's author and comment are noted "
                  "for f-history");
@@ -453,7 +457,7 @@ auto main(int argc, char** argv) -> int {
   // systemd-journal group, which reads every unit's
   // (f/confd/journal_verb.h).
   rt_opts.verbs[f::confd::kJournalVerb] = f::confd::JournalVerb(
-      "/usr/bin/journalctl",
+      journalctl,
       f::confd::RealUpdateRunner(std::chrono::seconds(15)));
 
   // What f-metrics exports of the configuration plane, and the metrics

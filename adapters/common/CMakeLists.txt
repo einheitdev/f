@@ -39,6 +39,9 @@ add_library(einheit_adapter_fw_features STATIC
   src/zone_holding.cc
   # The metrics endpoint as both clients show and change it.
   src/metrics_view.cc
+  # A period of time in one grammar: the console's time range picker
+  # and the CLI's `show log since ... until ...`.
+  src/time_range.cc
 )
 
 target_include_directories(einheit_adapter_fw_features PUBLIC

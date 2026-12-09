@@ -146,7 +146,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
   if (kImmediate.contains(w)) {
     return "immediate, not through the pipeline";
   }
-  if (w.starts_with("show_") || spec.path.starts_with("show ")) {
+  if (w.starts_with("show_") || spec.path.starts_with("show ") ||
+      w == "log_explore") {
     return "reads";
   }
   // The framework's own verbs carry no wire command.
@@ -178,6 +179,14 @@ auto RenderCliReference(std::vector<CommandSpec> product,
   auto by_path = [](const CommandSpec& a, const CommandSpec& b) {
     return a.path < b.path;
   };
+  // A product command takes the place of the framework's of the same
+  // path, as it does in the shell (cmd/einheit_f.cc, BuildTree).
+  std::erase_if(framework, [&](const CommandSpec& f) {
+    return std::any_of(product.begin(), product.end(),
+                       [&](const CommandSpec& p) {
+                         return p.path == f.path;
+                       });
+  });
   std::sort(product.begin(), product.end(), by_path);
   std::sort(framework.begin(), framework.end(), by_path);
 

@@ -3,11 +3,14 @@
 
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/help_topics.h"
+#include "adapters/fw/log_command.h"
+#include "adapters/fw/log_view.h"
 #include "adapters/fw/pipeline.h"
 #include "adapters/fw/adapter.h"
 
 #include "f/version.h"
 
+#include <algorithm>
 #include <array>
 #include <ctime>
 #include <cstddef>
@@ -25,6 +28,7 @@
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
+#include "einheit/cli/render/line_marks.h"
 #include "einheit/cli/render/sparkline.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/schema.h"
@@ -2806,29 +2810,70 @@ auto RenderConfigureLock(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
+/// `show log`: the lines as the shell prints them itself
+/// (log_command.h), one JSON line an entry under `--format json`.
+///
+/// At a terminal with no pipe after it they are written to the
+/// terminal at once rather than handed to the shell to show: the
+/// shell would page an answer longer than the screen from its top, and
+/// a log is read from its bottom, the newest line just above the
+/// prompt. Through a pipe (`| grep`, `| tail`, `| less`) they go where
+/// the pipe takes them: one line an entry, so a filter keeps or drops
+/// an entry whole, and the caption and the header marked as structure
+/// (render/line_marks.h), so `| grep` keeps them.
 auto RenderShowLog(const Response& resp,
                    Renderer& renderer) -> void {
-  auto j = ParseData(resp);
-  if (j.contains("message")) {
-    Table t;
-    AddColumn(t, "LOG");
-    AddRow(t, {Cell{j["message"].get<std::string>(),
-                    Semantic::Dim}});
-    RenderFormatted(t, renderer);
+  const auto j = ParseData(resp);
+  const auto entries = LogEntries(j);
+  const bool piped = cli::render::LineMarksOn();
+  auto& out = !piped && renderer.Caps().is_tty ? std::cout : renderer.Out();
+  if (renderer.Format() == cli::render::OutputFormat::Json ||
+      renderer.Format() == cli::render::OutputFormat::Yaml) {
+    for (const auto& e : entries) out << LogJsonLine(e) << "\n";
     return;
   }
-  auto entries = j.value("entries", json::array());
+  auto style = LogStyleFor(renderer.Caps(), renderer.GetTheme());
+  style.zone = j.value("zone", std::string());
+  if (piped) style.width = 0;
+  const auto dim = style.theme ? cli::render::FgAnsi(style.theme->dim)
+                               : std::string();
+  auto said = [&](const std::string& line, char mark) {
+    return cli::render::MarkLines(
+        std::format("{}{}{}\n", dim, line, dim.empty() ? "" : "\x1b[0m"),
+        1, mark);
+  };
+  if (const auto note = j.value("note", std::string()); !note.empty()) {
+    out << said("  " + note, cli::render::kNoticeMark);
+  }
   if (entries.empty()) {
-    Table t;
-    AddColumn(t, "LOG");
-    AddRow(t, {Cell{"no log entries", Semantic::Dim}});
-    RenderFormatted(t, renderer);
+    LogRequest r;
+    if (j.contains("request") && j["request"].is_object()) {
+      const auto& q = j["request"];
+      r.units = q.value("units", std::vector<std::string>{});
+      r.priority = q.value("priority", 6);
+      r.grep = q.value("grep", std::string());
+      r.since = q.value("since", std::string());
+      r.until = q.value("until", std::string());
+    }
+    const auto caption = j.value("caption", std::string());
+    out << said(caption.empty()
+                    ? "  " + LogNothingMatched(r)
+                    : std::format("  no log lines match ({})", caption),
+                cli::render::kNoticeMark);
     return;
   }
-  auto& out = renderer.Out();
-  for (const auto& entry : entries) {
-    out << entry.get<std::string>() << "\n";
+  std::string head;
+  if (const auto caption = j.value("caption", std::string());
+      !caption.empty()) {
+    head += std::format(" {}{}{}\n", dim, caption,
+                        dim.empty() ? "" : "\x1b[0m");
   }
+  head += FormatLogHeader(style);
+  out << cli::render::MarkLines(
+      head, static_cast<std::size_t>(std::count(head.begin(), head.end(),
+                                                '\n')));
+  for (const auto& e : entries) out << FormatLogEntry(e, style);
+  out << std::flush;
 }
 
 /// Diagnostics render the way FWL renders a bad policy: named,
@@ -5367,6 +5412,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeConfirmSystem(),
         MakeRollbackSystem(),
         MakeShowLog(),
+        MakeLogs(),
+        MakeLogExplore(),
         MakeConfigure(),
         MakeConfigureForce(),
         MakeShowConfigureLock(),
@@ -5817,6 +5864,20 @@ class FwAdapter final : public cli::ProductAdapter {
       return out;
     };
     return s;
+  }
+
+  /// What Tab offers for an argument: `show log`'s and `log explore`'s
+  /// units, keywords, priorities and times (LogCompletions). The
+  /// fixed lists only; nothing is asked of the box on a key press.
+  auto CompleteArg(const CommandSpec& spec,
+                   const std::vector<std::string>& args,
+                   std::string_view /*partial*/) const
+      -> std::vector<std::string> override {
+    if (spec.wire_command == "show_log") return LogCompletions(args, true);
+    if (spec.wire_command == kLogExploreWire) {
+      return LogCompletions(args, false);
+    }
+    return {};
   }
 
   /// Which topics `watch <cmd>` should subscribe to.
@@ -6412,16 +6473,80 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  /// The filter `show log`, `logs` and `log explore` share.
+  static auto LogFilterArg() -> cli::ArgSpec {
+    return {.name = "filter",
+            .help = "unit words (fd, f-confd, dnsmasq, ...), priority "
+                    "<p>, grep <text>, since <t>, until <t>, lines <n>",
+            .required = false};
+  }
+
   static auto MakeShowLog() -> CommandSpec {
     CommandSpec c;
     c.path = "show log";
     c.wire_command = "show_log";
-    c.help = "Recent daemon log entries";
-    c.args = {{
-        .name = "lines",
-        .help = "Number of lines to show (default 20)",
-        .required = false,
-    }};
+    c.help =
+        "The journal of f's units, the lines the console's Settings, "
+        "Logs shows for the same filter: oldest first, so the newest is "
+        "just above the prompt; times in the box's time zone. With no "
+        "filter, the newest 50 lines of every unit of f, info and more "
+        "urgent.\n\n"
+        "Units are named by word, any number of them (fd, f-confd, "
+        "f-update, dnsmasq, chrony, console, f-metrics, firstboot, "
+        "f-backup, f-history, f-ssh-sync, f-terminal, sshd, rsyslog). "
+        "`priority <p>` is the least urgent shown (emerg, alert, crit, "
+        "err, warning, notice, info, debug). `grep <text>` keeps the "
+        "lines that contain the text, in any case; the text runs to the "
+        "next keyword. `since <t>` and `until <t>` take 15m, 3h, 2d, "
+        "now-1h, today, yesterday or an ISO time. `lines <n>` is how "
+        "many of the newest (to 5000); a bare number is the same. "
+        "`follow` prints the lines and then new ones as they come, "
+        "until Ctrl-C. `--format json` writes one JSON object a line, "
+        "the console's export. `log explore` is the same, full-screen.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {LogFilterArg()};
+    c.variadic = true;
+    c.usage = LogUsage();
+    c.examples = {"show log", "show log fd f-confd priority warning",
+                  "show log grep dhcp since 1h", "show log dnsmasq follow",
+                  "show log since today lines 200"};
+    return c;
+  }
+
+  /// The framework's `logs` printed nothing on this product: it has no
+  /// daemon log of its own to print. Here it is `show log`, for the
+  /// hands that type it first.
+  static auto MakeLogs() -> CommandSpec {
+    CommandSpec c = MakeShowLog();
+    c.path = "logs";
+    c.help = "The same as `show log`: the journal of f's units, with "
+             "the same filter and `follow`.";
+    c.usage = "logs [<unit>...] [priority <p>] [grep <text>] [since <t>] "
+              "[until <t>] [lines <n>] [follow]";
+    c.examples = {"logs", "logs fd follow"};
+    return c;
+  }
+
+  static auto MakeLogExplore() -> CommandSpec {
+    CommandSpec c;
+    c.path = "log explore";
+    c.wire_command = kLogExploreWire;
+    c.help =
+        "The journal of f's units full-screen. It opens on the newest "
+        "line and follows new ones while it is there; moving up pauses "
+        "it and counts what arrives, End goes back. / searches and "
+        "marks the matches, n and N go to the next older and newer; u "
+        "chooses units, p the least urgent priority, t a time range; "
+        "Enter shows a line whole with its journal fields; q quits. "
+        "Takes the filter of `show log`.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {LogFilterArg()};
+    c.variadic = true;
+    c.usage = "log explore [<unit>...] [priority <p>] [grep <text>] "
+              "[since <t>] [until <t>] [lines <n>]";
+    // It takes the terminal: there is no output for a pipe to filter.
+    c.interactive = true;
+    c.examples = {"log explore", "log explore fd priority warning"};
     return c;
   }
 

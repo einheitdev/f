@@ -2,6 +2,12 @@ add_library(einheit_adapter_fw STATIC
   src/adapter.cc
   src/cli_theme.cc
   src/help_topics.cc
+  # `show log`, `logs`, `log explore`: what they decide, how the
+  # explorer is drawn, and how the shell runs them.
+  src/log_command.cc
+  src/log_explorer.cc
+  src/log_explorer_ui.cc
+  src/log_view.cc
   src/login_shell.cc
   src/password_prompt.cc
   src/pipeline.cc
