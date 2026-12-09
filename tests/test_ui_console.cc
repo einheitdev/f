@@ -163,11 +163,15 @@ TEST(Shell, SixSectionsWithTheirLiveCounts) {
   // for Logs, an operator's and an admin's (logs carry addresses and
   // user names).
   auto admin = c.Shell("root", NavRole::kAdmin)["sections"];
-  auto& settings = admin[4]["items"];
+  // Settings by its address, not its place: Changes came before it.
+  std::size_t at = 0;
+  while (at < admin.size() && admin[at]["href"] != "/settings") ++at;
+  ASSERT_LT(at, admin.size());
+  auto& settings = admin[at]["items"];
   ASSERT_EQ(settings.back()["href"], "/settings/logs");
   settings.erase(settings.size() - 1);
   EXPECT_EQ(admin, shell["sections"]);
-  EXPECT_EQ(c.Shell("op", NavRole::kOperator)["sections"][4]["items"]
+  EXPECT_EQ(c.Shell("op", NavRole::kOperator)["sections"][at]["items"]
                 .back()["href"],
             "/settings/logs");
   EXPECT_EQ(ParseNavRole("admin"), NavRole::kAdmin);
