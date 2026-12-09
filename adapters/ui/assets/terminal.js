@@ -111,9 +111,11 @@
     if (text !== undefined) e.textContent = text;
     return e;
   }
-  function icon(name) {
+  // `cls` is the size: 13 px for the header's buttons by default; the
+  // header's own glyph is a panel head's, 14 px.
+  function icon(name, cls) {
     var s = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    s.setAttribute('class', 'c-ic c-ic-13');
+    s.setAttribute('class', cls || 'c-ic c-ic-13');
     s.setAttribute('aria-hidden', 'true');
     var u = doc.createElementNS('http://www.w3.org/2000/svg', 'use');
     u.setAttribute('href', '/assets/console/icons.svg#' + name);
@@ -165,14 +167,15 @@
     return {
       background: bg, foreground: fg, cursor: cssVar('--c-blue', '#5aa0ff'),
       cursorAccent: bg, selectionBackground: cssVar('--c-sel', '#3a4a66'),
-      black: cssVar('--c-panel2', '#222'), red: cssVar('--c-red', '#e05555'),
+      black: cssVar('--c-panel2', '#222'),
+      red: cssVar('--c-red-text', '#e05555'),
       green: cssVar('--c-green', '#4caf50'),
       yellow: cssVar('--c-amber', '#e0a030'),
       blue: cssVar('--c-blue', '#5aa0ff'),
       magenta: cssVar('--c-violet', '#b080ff'),
       cyan: cssVar('--c-cyan', '#40c0c0'), white: fg,
       brightBlack: cssVar('--c-muted', '#888'),
-      brightRed: cssVar('--c-red', '#e05555'),
+      brightRed: cssVar('--c-red-text', '#e05555'),
       brightGreen: cssVar('--c-green', '#4caf50'),
       brightYellow: cssVar('--c-amber', '#e0a030'),
       brightBlue: cssVar('--c-blue', '#5aa0ff'),
@@ -380,7 +383,7 @@
     grip.tabIndex = 0;
     drawer.appendChild(grip);
     var head = el('header', 't-drawer-head');
-    head.appendChild(icon('terminal'));
+    head.appendChild(icon('terminal', 'c-ic'));
     head.appendChild(el('span', 't-drawer-title', 'Terminal'));
     head.appendChild(el('span', 'c-note', user + ' (' + role + ')'));
     ui.hint = el('span', 't-hint');

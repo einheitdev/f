@@ -6,6 +6,7 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include <CLI/CLI.hpp>
 
 #include "adapters/fw/adapter.h"
+#include "adapters/fw/cli_theme.h"
 #include "adapters/fw/login_shell.h"
 #include "adapters/fw/transport.h"
 #include "einheit/cli/auth.h"
@@ -23,6 +25,7 @@
 #include "einheit/cli/render/terminal_caps.h"
 #include "einheit/cli/render/theme.h"
 #include "einheit/cli/shell.h"
+#include "einheit/cli/workstation_state.h"
 #include "f/lease/journal.h"
 #include "f/lease/lease.h"
 #include "f/sysconfig/change_rules.h"
@@ -280,7 +283,20 @@ auto main(int argc, char** argv) -> int {
   s.caps = caps;
   s.locked = locked;
   s.format = out_format;
-  s.theme = cli::render::PickTheme(caps, false);
+  // The console's palette, and in the console's own terminal the
+  // terminal's sixteen colours, which that terminal takes from the
+  // page (adapters/fw/cli_theme.h). A `theme use` choice wins.
+  {
+    std::optional<std::string> saved;
+    if (auto st = cli::workstation::Load(cli::workstation::DefaultPath());
+        st) {
+      saved = st->active_theme;
+    }
+    const char* where = std::getenv("EINHEIT_TERMINAL");
+    s.theme = adapters::fw::CliTheme(
+        caps, cli::render::DetectLightTerminal(),
+        adapters::fw::IsWebTerminal(where ? where : ""), saved);
+  }
 
   // The caller's identity comes from the OS, and both fields come
   // from the same place.

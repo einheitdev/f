@@ -164,6 +164,10 @@ A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps o
 
 `help`, `?`, `explain <command>`, `history`, `history explore`, `history replay`, `alias`, `macro record|end|list|show|run|delete`, `theme list|use`, `statusbar on|off`, `show env`, `shell`, `exit`, `quit`.
 
+### Colours
+
+`einheit-f` draws in the web console's palette, the framework's `einheit` theme: the console's dark colours, or its light ones on a terminal that says it is light (`COLORFGBG`), and the terminal's own sixteen colours in the console's terminal, which paints them from the page. The logo and the prompt are the terminal's own foreground. `theme list` shows the other themes (`psychotropic`, `ocean`, `forest`, `solarized-dark`, `high-contrast`, and `einheit-light` and `einheit-ansi` to force a variant); `theme use <name>` switches to one and keeps the choice in `~/.einheit/state` for the next session. The code is `adapters/cli/src/cli_theme.cc`.
+
 ### Command history
 
 History is per user, persistent across sessions, and written the way the configuration store is written: appended and fsynced before the command runs, so a box that loses power in the middle of a change still has the command that was running when it went. It lives at `/var/lib/einheit/users/<user>/history`.
