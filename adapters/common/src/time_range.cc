@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
 #include <format>
 #include <utility>
 
@@ -455,6 +456,15 @@ auto TimeRangeWords(const TimeRange& r, int64_t now, int64_t zone_offset_s)
     return start + " to " + Clock(b);
   }
   return start + " to " + Day(b, local_now.y) + " " + Clock(b);
+}
+
+auto BoxZone(int64_t t) -> Zone {
+  const auto tt = static_cast<std::time_t>(t);
+  std::tm tm{};
+  if (::localtime_r(&tt, &tm) == nullptr) return {0, "UTC"};
+  char buf[16] = {};
+  std::strftime(buf, sizeof(buf), "%Z", &tm);
+  return {tm.tm_gmtoff, buf[0] != 0 ? buf : "UTC"};
 }
 
 }  // namespace einheit::adapters::fw

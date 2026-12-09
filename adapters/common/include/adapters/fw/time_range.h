@@ -20,8 +20,8 @@
 /// and the console's old `range=` words (15m, 1h, 6h, 24h, 7d, 30d, 1y),
 /// which are `from=now-<word>`.
 ///
-/// Nothing here reads the clock or the time zone: both are arguments,
-/// which is what makes it testable.
+/// Nothing here reads the clock, and only BoxZone reads the time zone:
+/// both are arguments everywhere else, which is what makes it testable.
 #ifndef INCLUDE_ADAPTERS_FW_TIME_RANGE_H_
 #define INCLUDE_ADAPTERS_FW_TIME_RANGE_H_
 
@@ -110,6 +110,15 @@ auto IsoUtc(int64_t t) -> std::string;
 /// it is not the year of `now`. Weeks start on Monday.
 auto TimeRangeWords(const TimeRange& r, int64_t now,
                     int64_t zone_offset_s = 0) -> std::string;
+
+/// The zone this machine writes times in at `t`: seconds east of UTC
+/// and its abbreviation (`CET`, `UTC`), from the C library's local time
+/// (TZ, /etc/localtime).
+struct Zone {
+  int64_t offset_s = 0;
+  std::string name;
+};
+auto BoxZone(int64_t t) -> Zone;
 
 }  // namespace einheit::adapters::fw
 

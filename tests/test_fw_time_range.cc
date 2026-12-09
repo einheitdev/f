@@ -260,5 +260,13 @@ TEST(TimeRangeTest, TodayYesterdayAndThisWeekInTheirZone) {
   EXPECT_EQ(TimeRangeWords(*week, kNow, kHour), "This week");
 }
 
+TEST(TimeRangeTest, TheBoxZoneIsTheCLibrarys) {
+  // The test's own process: whatever zone it runs in, it has a name and
+  // an offset of at most a day.
+  const auto z = BoxZone(kNow);
+  EXPECT_FALSE(z.name.empty());
+  EXPECT_LT(z.offset_s < 0 ? -z.offset_s : z.offset_s, kDay);
+}
+
 }  // namespace
 }  // namespace einheit::adapters::fw
