@@ -7,8 +7,11 @@ reads the box's journal through f-confd; the dev box has no journald,
 so the stand-in journalctl of tests/ui/devbox/journalctl is put in for
 the run and taken out again, as e2e_observe.py does.
 
-  closed    the trigger in words and in the box's zone, the old
+  closed    the trigger in words and in the browser's zone (the status
+            bar's), the Drops table headed with the same, the old
             segmented control gone, Later off and Now hidden while live
+  zone      a period across the change to summer time, in the
+            browser's zone's own rules; UTC where the user chose it
   presets   a quick range, into the address, remembered as recently used
   relative  "last 3h" and Enter; what is not a length of time is said
   mouse     a first and a last day by mouse, the days between previewed
@@ -85,18 +88,26 @@ def _enabled_days(b):
               "[data-day]:not([aria-disabled=\"true\"])')]"
               ".map(x => +x.dataset.day)")
 
+def _status_zone(b):
+  """The zone the status bar's clock names: its last word."""
+  b.wait("/[0-9]{2}:[0-9]{2}:[0-9]{2}/.test(document.querySelector("
+         "'[data-clock]').textContent)", "the status bar's clock")
+  return b.js("document.querySelector('[data-clock]').textContent.trim()"
+              ".split(' ').pop()")
+
 def closed_checks(b, c, url):
   """The trigger, closed."""
   _page(b, url, "/traffic/drops")
   c.that(b.js(WORDS) == "Last 15 minutes",
          f"Drops: the default period in words ({b.js(WORDS)!r})")
-  zone = b.js("document.querySelector('[data-timerange]').dataset.zone")
+  zone = _status_zone(b)
   c.that(zone and b.js("document.querySelector('.f-tr-zone').textContent")
-         == zone, f"the trigger names the box's zone ({zone})")
-  head = b.js("(document.querySelector('#drops-rows th') || {}).textContent"
-              " || ''")
-  c.that(not head or zone in head,
-         f"the same zone the Drops table heads its times with ({head!r})")
+         == zone, f"the trigger names the zone the status bar's clock "
+                  f"does ({zone})")
+  b.wait("!!document.querySelector('#drops-rows th')", "the drops table")
+  head = b.js("document.querySelector('#drops-rows th').textContent")
+  c.that(head == f"Time ({zone})",
+         f"the Drops table heads its times with the same zone ({head!r})")
   c.that(not b.js("!!document.querySelector('[data-seg=\"range\"]')"),
          "the old segmented range control is gone")
   c.that(b.js("document.querySelector('.f-tr-step[data-step=forward]')"
@@ -110,6 +121,40 @@ def closed_checks(b, c, url):
   c.that("Last 15 minutes" in label and zone in label,
          f"the trigger's name says the period and the zone ({label!r})")
   c.no_errors(b, "timerange: closed")
+
+def zone_checks(b, c, url):
+  """The browser's zone with its own rules; UTC where chosen."""
+  b.call("Emulation.setTimezoneOverride", timezoneId="Europe/Berlin")
+  try:
+    # Midnight to midnight across the change to summer time: 23 hours.
+    _page(b, url, "/settings/logs?from=2026-03-28T23:00:00Z"
+          "&to=2026-03-29T22:00:00Z")
+    words = b.js(WORDS)
+    c.that(words.startswith("29 Mar") and words.endswith(
+        "00:00 to 30 Mar 00:00"), f"across summer time: midnight to "
+                                  f"midnight ({words!r})")
+    c.that(b.js("document.querySelector('.f-tr-zone').textContent")
+           == _status_zone(b), "named as the status bar names it")
+    _open(b)
+    vals = b.js("[...document.querySelectorAll('dialog[open] .f-tr-times "
+                "input')].map(x => x.value)")
+    c.that(vals == ["2026-03-29", "00:00", "2026-03-29", "24:00"],
+           f"From and To are that day's 00:00 and 24:00 ({vals})")
+    b.key("Escape")
+  finally:
+    b.call("Emulation.setTimezoneOverride", timezoneId="")
+  E._set_pref(b, url, "time_zone", "utc")  # pylint: disable=W0212
+  try:
+    _page(b, url, "/traffic/drops?from=now-1h")
+    b.wait("!!document.querySelector('#drops-rows th')", "the table")
+    names = b.js("[document.querySelector('.f-tr-zone').textContent, "
+                 "document.querySelector('#drops-rows th').textContent]")
+    c.that(names == ["UTC", "Time (UTC)"] and _status_zone(b) == "UTC",
+           f"UTC chosen: the picker, the table and the clock say UTC "
+           f"({names})")
+  finally:
+    E._set_pref(b, url, "time_zone", "browser")  # pylint: disable=W0212
+  c.no_errors(b, "timerange: zone")
 
 def preset_checks(b, c, url):
   """A quick range, and the recently used list."""
@@ -186,6 +231,25 @@ def relative_checks(b, c, url):
   c.that(_q(b, "from") == "now-3h", f"last 3h is from=now-3h "
                                     f"({b.js('location.search')})")
   c.that(b.js(WORDS) == "Last 3 hours", f"in words ({b.js(WORDS)!r})")
+  # today and a time of day, in the browser's zone: absolute starts.
+  for typed in ("today", "00:00"):
+    _page(b, url, "/traffic/drops?from=now-1h")
+    _open(b)
+    before = b.js("location.href")
+    b.js(f"{field}.focus(); {field}.value = {typed!r}")
+    b.key("Enter")
+    _left(b, before)
+    c.that(b.js(WORDS) == "Today" and _q(b, "to") == "now",
+           f"{typed!r} is today ({b.js(WORDS)!r}, {_q(b, 'from')})")
+  _open(b)
+  b.js(f"{field}.focus(); {field}.value = '23:59:59'")
+  b.key("Enter")
+  b.pump(0.3)
+  msg = b.js("document.querySelector('dialog[open] .f-tr-rel .f-tr-msg')"
+             ".textContent")
+  c.that(b.js(OPEN) and "later than now" in msg,
+         f"a time of day still to come is not a start ({msg!r})")
+  b.key("Escape")
   for typed, token in (("2d", "now-2d"), ("90 min", "now-1h30m")):
     _open(b)
     before = b.js("location.href")
@@ -212,10 +276,36 @@ def mouse_checks(b, c, url, shots):
   b.pump(0.3)
   mid = days[-3]
   c.that(b.js(f"document.querySelector('dialog[open] button[data-day="
-              f"\"{mid}\"]').dataset.preview") == "true",
+              f"\"{mid}\"]').dataset.preview") == "in",
          "hovering the last day previews the days between")
+  look = b.js(f"(() => {{ const s = getComputedStyle(document.querySelector("
+              f"'dialog[open] button[data-day=\"{mid}\"]')); return "
+              "[s.borderTopStyle, s.backgroundColor]; })()")
+  clear = ("rgba(0, 0, 0, 0)", "transparent")
+  c.that(look[0] == "dashed" and look[1] in clear,
+         f"a preview is a dashed outline, not a fill ({look})")
   b.click(*_center(b, f"dialog[open] button[data-day=\"{z}\"]"))
   b.pump(0.2)
+  shade = b.js(
+      "(() => { const bg = x => getComputedStyle(x).backgroundColor;"
+      f" const q = d => document.querySelector('dialog[open] button"
+      f"[data-day=\"' + d + '\"]'); const a = q({a}), m = q({mid}),"
+      f" z = q({z}); return {{caps: [bg(a), bg(z)], marks: [a.dataset.sel,"
+      " m.dataset.sel, z.dataset.sel], band: bg(m.parentNode), mid: bg(m),"
+      " today: (() => { const t = document.querySelector('dialog[open] "
+      "[aria-current=\"date\"]'); if (!t) return null; const s = "
+      "getComputedStyle(t); return [t.dataset.sel || '', s.borderTopColor,"
+      " s.backgroundColor]; })()}; })()")
+  c.that(shade["marks"] == ["start", "in", "end"] and
+         shade["caps"][0] == shade["caps"][1],
+         f"two caps alike, and the day between in the band ({shade})")
+  c.that(shade["band"] not in ("rgba(0, 0, 0, 0)", "transparent") and
+         shade["mid"] in ("rgba(0, 0, 0, 0)", "transparent"),
+         f"the band is the cells', one colour, not the day's own ({shade})")
+  t = shade["today"]
+  c.that(t is None or t[0] or (t[1] == "rgba(0, 0, 0, 0)" and
+                               t[2] in ("rgba(0, 0, 0, 0)", "transparent")),
+         f"today, not selected, has no box and no fill ({t})")
   sel = b.js("[...document.querySelectorAll('dialog[open] button"
              "[data-sel]')].map(x => +x.dataset.day)")
   c.that(sel == [a, mid, z], f"the three days are selected ({sel})")
@@ -225,7 +315,7 @@ def mouse_checks(b, c, url, shots):
               "input')].map(x => x.value)")
   c.that(vals[1] == "00:00" and vals[3] == "24:00",
          f"From is the first day's 00:00, To the last day's 24:00 ({vals})")
-  b.shot(shots / "timerange-open-1440-dark.png")
+  b.shot(shots / "timerange2-open-1440-dark.png")
   before = b.js("location.href")
   b.js("document.querySelector('dialog[open] .f-tr-apply').click()")
   _left(b, before)
@@ -291,7 +381,7 @@ def keyboard_checks(b, c, url):
   b.key("ArrowRight")
   b.pump(0.2)
   c.that(b.js("document.querySelectorAll('dialog[open] button"
-              "[data-preview=\"true\"]').length") >= 1,
+              "[data-preview]').length") >= 1,
          "moving after the first day previews the range")
   b.key("Enter")
   b.pump(0.2)
@@ -483,11 +573,6 @@ def logs_checks(b, c, url, args):
          "the export carries the period")
   c.no_errors(b, "timerange: logs")
 
-def _day_s(clock):
-  """Seconds into the day of a row's `HH:MM:SS.mmm`."""
-  h, m, rest = clock.split(":")
-  return int(h) * 3600 + int(m) * 60 + int(float(rest))
-
 def drops_checks(b, c, url):
   """The Drops plot spans the period; its rows are of it."""
   frm = int(time.time()) - 1800
@@ -500,22 +585,28 @@ def drops_checks(b, c, url):
   c.that(p["t"] and p["t"][-1] <= to and p["t"][0] >= frm - 60,
          f"its points are of the period ({p['t'][:1]} .. {p['t'][-1:]})")
   b.wait("!!document.querySelector('#drops-plot .u-wrap')", "the plot")
-  # A minute that ended a minute ago, while the box's traffic ran: its
-  # drops, and only its, written in the box's zone.
-  until = int(time.time()) - 60
-  since = until - 60
+  # Half a minute that ended twenty seconds ago, while the box's
+  # traffic ran (the console holds a few minutes of drops at most): its
+  # drops, and only its.
+  until = int(time.time()) - 20
+  since = until - 30
   _page(b, url, f"/traffic/drops?from={_iso(since)}&to={_iso(until)}")
   b.wait("!!document.querySelector('#drops-rows tr[data-row]')",
-         "the rows of the minute", 10)
-  off = b.js("+document.querySelector('[data-timerange]').dataset"
-             ".zoneOffset")
-  clocks = b.js("[...document.querySelectorAll('#drops-rows tr[data-row] "
-                "td:first-child')].map(t => t.textContent.trim())")
-  lo, hi = (since + off) % 86400, (until + off) % 86400
-  inside = [x for x in clocks if lo <= _day_s(x) <= hi]
-  c.that(clocks and (hi < lo or len(inside) == len(clocks)),
-         f"Drops: the rows are of the minute chosen ({len(clocks)} rows, "
-         f"{clocks[:1]} .. {clocks[-1:]}, {lo}..{hi})")
+         "the rows of the half minute", 10)
+  got = b.js("[...document.querySelectorAll('#drops-rows tr[data-row] "
+             "time[data-ms]')].map(t => [+t.dataset.ms, t.textContent])")
+  inside = [ms for ms, _ in got if since * 1000 <= ms <= until * 1000 + 999]
+  c.that(got and len(inside) == len(got),
+         f"Drops: the rows are of the period chosen ({len(got)} rows)")
+  # Written in the browser's zone, to the millisecond, as the status
+  # bar's clock is.
+  want = b.js(f"(() => {{ const d = new Date({got[0][0] if got else 0}); "
+              "const two = n => String(n).padStart(2, '0'); return "
+              "two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + "
+              "two(d.getSeconds()) + '.' + String(d.getMilliseconds())"
+              ".padStart(3, '0'); })()")
+  c.that(got and got[0][1] == want,
+         f"Drops: a row's time is the browser's ({got[:1]}, {want})")
   _page(b, url, f"/traffic/drops?from={_iso(frm - 86400 * 3)}"
         f"&to={_iso(frm - 86400 * 3 + 60)}")
   b.wait("document.readyState === 'complete'", "the page")
@@ -576,23 +667,23 @@ def shots_of(b, c, url, shots, mouse_days):
   for theme in ("dark", "light"):
     E._set_pref(b, url, "theme", theme)  # pylint: disable=protected-access
     _page(b, url, "/settings/logs?from=now-1h")
-    b.shot(shots / f"timerange-closed-1440-{theme}.png")
+    b.shot(shots / f"timerange2-closed-1440-{theme}.png")
     _page(b, url, f"/settings/logs?from={_iso(a)}&to={_iso(z + 86400)}")
     _open(b)
     b.js("document.querySelector('dialog[open] .f-tr-relin').blur()")
-    b.shot(shots / f"timerange-open-1440-{theme}.png")
+    b.shot(shots / f"timerange2-open-1440-{theme}.png")
     problems = b.js(E.LAYOUT_AUDIT)
     c.that(not problems,
            f"the page under the open dialog holds ({theme}: {problems[:3]})")
     b.key("Escape")
     _page(b, url, "/traffic/drops?from=now-6h")
-    b.shot(shots / f"timerange-drops-1440-{theme}.png")
+    b.shot(shots / f"timerange2-drops-1440-{theme}.png")
     b.size(*E.PHONE)
     try:
       _page(b, url, "/settings/logs?from=now-24h")
-      b.shot(shots / f"timerange-closed-390-{theme}.png")
+      b.shot(shots / f"timerange2-closed-390-{theme}.png")
       _open(b)
-      b.shot(shots / f"timerange-sheet-390-{theme}.png")
+      b.shot(shots / f"timerange2-sheet-390-{theme}.png")
       b.key("Escape")
     finally:
       b.size(*E.DESKTOP)
@@ -616,6 +707,7 @@ def run(c, args, url, password, e2e):
     b.own_focus()
     E._login_as(b, url, args.user, password)  # pylint: disable=W0212
     steps = [("closed", lambda: closed_checks(b, c, url)),
+             ("zone", lambda: zone_checks(b, c, url)),
              ("presets", lambda: preset_checks(b, c, url)),
              ("relative", lambda: relative_checks(b, c, url)),
              ("keyboard", lambda: keyboard_checks(b, c, url)),
