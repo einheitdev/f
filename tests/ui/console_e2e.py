@@ -4701,8 +4701,9 @@ PREF_DEFAULTS = {
     "theme": "dark", "density": "comfortable", "time_style": "absolute",
     "time_zone": "browser", "start": "/", "editor_theme": "console",
     "editor_vim": "off", "editor_font": "14", "editor_wrap": "off",
-    "editor_tab": "2", "num_style": "grouped", "num_group": "browser",
-    "num_bytes": "binary", "terminal_height": "320", "terminal_open": "off",
+    "editor_tab": "2", "editor_spell": "on", "num_style": "grouped",
+    "num_group": "browser", "num_bytes": "binary", "terminal_height": "320",
+    "terminal_open": "off",
 }
 
 # The contrast of two CSS colours as `rgb(r, g, b)`, by WCAG's formula.
@@ -9448,7 +9449,7 @@ def main():
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
-                       "search, "
+                       "search, spelling, "
                        "updates, ssh, paste, policydir, backups, history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
@@ -9533,6 +9534,10 @@ def main():
     if "terminal" in only:
       import e2e_terminal  # pylint: disable=import-outside-toplevel
       e2e_terminal.run_all(c, args, url, password, sys.modules[__name__])
+    # No spelling or grammar marks in code (tests/ui/e2e_spelling.py).
+    if "spelling" in only:
+      import e2e_spelling  # pylint: disable=import-outside-toplevel
+      e2e_spelling.run(c, args, url, password, sys.modules[__name__])
     # Diagnostics' checks are the tools' (tests/ui/e2e_tools.py).
     if only & {"tools", "diagnostics"}:
       import e2e_tools  # pylint: disable=import-outside-toplevel

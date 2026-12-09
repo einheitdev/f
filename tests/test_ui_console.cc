@@ -159,8 +159,10 @@ TEST(Shell, SixSectionsWithTheirLiveCounts) {
   EXPECT_EQ(shell["node"]["state"], "good");
   EXPECT_EQ(shell["user"]["initials"], "KA");
   EXPECT_FALSE(shell["pending"]["on"].get<bool>());
-  // Every page, whoever reads it, can clear its search fields.
-  EXPECT_EQ(shell["scripts"], json::array({"/brand/search.js"}));
+  // Every page, whoever reads it, can clear its search fields, and
+  // keeps spelling and grammar checkers out of its code fields.
+  EXPECT_EQ(shell["scripts"],
+            json::array({"/brand/search.js", "/brand/codefields.js"}));
   EXPECT_EQ(shell["styles"],
             json::array({"/brand/tools.css", "/brand/changes.css",
                          "/brand/search.css"}));

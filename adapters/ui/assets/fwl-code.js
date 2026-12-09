@@ -4,7 +4,10 @@
 //   - highlighting by the same tokenizer as everywhere else (fwl.js);
 //   - the compiler's diagnostics as CodeMirror's own, with its "did you
 //     mean" as a fix;
-//   - the console's colours.
+//   - the console's colours;
+//   - code is not prose: no spellcheck, autocorrect or capitals, and
+//     grammar extensions kept out, with the browser's own spellcheck
+//     in comments only when the user wants it.
 //
 // `FwlCode.small(host, opts)` makes a small editor of a few lines for a
 // statement or two: what the Rules page types or pastes FWL into.
@@ -13,15 +16,52 @@
   var CM = window.CM;
   if (!CM || !window.Fwl) return;
 
-  var marks = {};
-  function mark(cls) {
-    if (!marks[cls]) marks[cls] = CM.Decoration.mark({ class: cls });
-    return marks[cls];
+  // On the editable element itself, which is where each of them looks:
+  // the browser's spellcheck, a phone's autocorrect and capitals, and
+  // the extensions that check grammar. LanguageTool and Grammarly do
+  // not read `spellcheck`; they read their own attributes. An
+  // extension works on the whole editable element, so it is kept out
+  // of comments too. (codefields.js puts the same on the console's
+  // other code fields.)
+  var CODE_ATTRS = {
+    spellcheck: 'false',
+    autocorrect: 'off',
+    autocapitalize: 'off',
+    'data-gramm': 'false',
+    'data-gramm_editor': 'false',
+    'data-enable-grammarly': 'false',
+    'data-lt-active': 'false',
+  };
+  var codeAttributes = CM.EditorView.contentAttributes.of(CODE_ATTRS);
+
+  // Whether the user wants the browser's spellcheck in comments
+  // (Settings, My preferences, Editor: Spelling). On unless turned off.
+  function spellInComments() {
+    var editor = window.Console && window.Console.prefs &&
+                 window.Console.prefs.editor;
+    return !editor || editor.spell !== false;
   }
 
-  // `skip()` says when not to colour (a test file in the editor).
-  function decorate(v, skip) {
+  var marks = {};
+  // A token's colour; a comment's mark, with `spell`, also asks the
+  // browser to check its spelling there and only there: the content
+  // element says spellcheck=false, and a browser asks the nearest
+  // element that says either.
+  function mark(cls, spell) {
+    var key = cls + (spell ? ' spell' : '');
+    if (!marks[key]) {
+      marks[key] = CM.Decoration.mark(spell
+          ? { class: cls, attributes: { spellcheck: 'true' } }
+          : { class: cls });
+    }
+    return marks[key];
+  }
+
+  // `skip()` says when not to colour (a test file in the editor);
+  // `spell()` whether comments are spellchecked.
+  function decorate(v, skip, spell) {
     if (skip && skip()) return CM.Decoration.none;
+    var checked = Boolean(spell && spell());
     var ranges = [];
     v.visibleRanges.forEach(function (r) {
       var pos = r.from;
@@ -30,7 +70,8 @@
         var at = line.from;
         window.Fwl.tokens(line.text).forEach(function (t) {
           if (t[0] && t[1].length) {
-            ranges.push(mark(t[0]).range(at, at + t[1].length));
+            var m = mark(t[0], checked && t[0] === 'e-tok-comment');
+            ranges.push(m.range(at, at + t[1].length));
           }
           at += t[1].length;
         });
@@ -40,12 +81,12 @@
     return CM.Decoration.set(ranges, true);
   }
 
-  function highlighter(skip) {
+  function highlighter(skip, spell) {
     return CM.ViewPlugin.fromClass(function (v) {
-      this.decorations = decorate(v, skip);
+      this.decorations = decorate(v, skip, spell);
       this.update = function (u) {
         if (u.docChanged || u.viewportChanged) {
-          this.decorations = decorate(u.view, skip);
+          this.decorations = decorate(u.view, skip, spell);
         }
       };
     }, { decorations: function (p) { return p.decorations; } });
@@ -134,7 +175,8 @@
   });
 
   // A small FWL editor in `host`: `opts.text`, `opts.onChange(text)`,
-  // `opts.onSubmit()` for Ctrl+Enter, `opts.label` for its name.
+  // `opts.onSubmit()` for Ctrl+Enter, `opts.label` for its name. Its
+  // comments are spellchecked as the editor's are.
   function small(host, opts) {
     opts = opts || {};
     var state = CM.EditorState.create({
@@ -148,8 +190,9 @@
         CM.closeBrackets(),
         CM.lintGutter(),
         CM.EditorState.tabSize.of(2),
-        highlighter(null),
+        highlighter(null, spellInComments),
         theme,
+        codeAttributes,
         CM.keymap.of([
           { key: 'Mod-Enter', preventDefault: true,
             run: function () {
@@ -183,6 +226,8 @@
 
   window.FwlCode = {
     highlighter: highlighter,
+    codeAttributes: codeAttributes,
+    spellInComments: spellInComments,
     toCm: toCm,
     showDiagnostics: showDiagnostics,
     theme: theme,

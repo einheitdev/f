@@ -488,6 +488,7 @@ TEST(ConsoleLayout, EveryPageLoadsTheClearButtonOfItsSearchFields) {
   const auto html = RenderWith(eng, "console", ctx);
   EXPECT_TRUE(Has(html, "rel=\"stylesheet\" href=\"/brand/search.css\""));
   EXPECT_TRUE(Has(html, "<script src=\"/brand/search.js\" defer>"));
+  EXPECT_TRUE(Has(html, "<script src=\"/brand/codefields.js\" defer>"));
   // The stylesheets every page had before are still there.
   EXPECT_TRUE(Has(html, "href=\"/brand/tools.css\""));
   EXPECT_TRUE(Has(html, "href=\"/brand/changes.css\""));
@@ -1010,6 +1011,7 @@ TEST(SettingsPage, MyPreferencesAreControlsThatShowWhatIsChosen) {
         "data-pref=\"density\"", "data-pref=\"time_style\"",
         "data-pref=\"time_zone\"", "data-pref=\"editor_theme\"",
         "data-pref=\"editor_wrap\"", "data-pref=\"editor_tab\"",
+        "data-pref=\"editor_spell\" data-chosen=\"on\"",
         // Vim keys are on for this user.
         "data-pref=\"editor_vim\" data-chosen=\"on\"",
         // The start page is one of the pages this user can open.
