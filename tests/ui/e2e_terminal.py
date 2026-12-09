@@ -14,9 +14,9 @@ beside the console (`devbox.start_terminal`).
             run; a dropped socket is reconnected
   escapes   no shell, no editor, no file named on the command line, no
             macro or alias file, and Ctrl-Z and Ctrl-\\ do not stop it
-  full-screen  `log explore` draws and quits, and the drawer attached
-            again replays it without typing the terminal's answers
-            into the prompt
+  full-screen  `log explore` and `history explore` draw and quit, and
+            the drawer attached again replays them without typing the
+            terminal's answers into the prompt
   identity  a change made in it is recorded as the console user's
   roles     an operator's terminal is an operator's; a viewer has none
   feature   web-terminal off: no button, no page, no socket
@@ -258,23 +258,29 @@ def escape_checks(b, c, url):
 
 
 def full_screen_checks(b, c, url):
-  """A full-screen program (`log explore`) in the drawer, and the
-  drawer attached again on the next page: what the program asked the
-  terminal while it ran is not answered again into the prompt."""
-  b.js("window.FTerminal.paste('log explore\\r')")
-  b.wait("window.FTerminal.text().includes('Enter the line')",
-         "`log explore` to draw", 15)
-  c.that("log: f's units" in text(b), "`log explore` draws in the drawer")
-  b.js("window.FTerminal.paste('q')")
-  b.wait("/@f > *$/.test(window.FTerminal.text().trimEnd())",
-         "the prompt after `q`", 10)
-  b.goto(url + "/network/interfaces")
-  b.js("window.FTerminal.open(); true")
-  ready(b, "the terminal attached again")
-  b.pump(1.0)
-  c.that(text(b).rstrip().endswith("@f >"),
-         "attached again, the prompt is empty (no replayed answer typed "
-         "into it)")
+  """A full-screen program (`log explore`, `history explore`) in the
+  drawer, and the drawer attached again on the next page: what the
+  program asked the terminal while it ran is not answered again into
+  the prompt."""
+  programs = [
+      ("log explore", "Enter the line", "log: f's units"),
+      ("history explore", "history —", "history —"),
+  ]
+  for line, drawn, says in programs:
+    b.js("window.FTerminal.paste(" + json.dumps(line + "\r") + ")")
+    b.wait("window.FTerminal.text().includes(" + json.dumps(drawn) + ")",
+           f"`{line}` to draw", 15)
+    c.that(says in text(b), f"`{line}` draws in the drawer")
+    b.js("window.FTerminal.paste('q')")
+    b.wait("/@f > *$/.test(window.FTerminal.text().trimEnd())",
+           f"the prompt after `q` in `{line}`", 10)
+    b.goto(url + "/network/interfaces")
+    b.js("window.FTerminal.open(); true")
+    ready(b, "the terminal attached again")
+    b.pump(1.0)
+    c.that(text(b).rstrip().endswith("@f >"),
+           f"after `{line}`, attached again, the prompt is empty (no "
+           "replayed answer typed into it)")
 
 
 def identity_checks(b, c, url, box, e2e, user):
