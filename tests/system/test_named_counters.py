@@ -36,7 +36,7 @@ netns:
      numbers.
 
 Run on the target, as root:
-  sudo ./test_named_counters.py --fd ../../build/fd --cli ../../build/einheit-f
+  sudo ./test_named_counters.py --fd ../../build/fwd --cli ../../build/einheit-f
 """
 import argparse
 import json
@@ -562,7 +562,7 @@ def scenario_reload_renames(fd_bin, cli_bin, fwl_root, work):
 def main():
   ap = argparse.ArgumentParser()
   here = os.path.dirname(os.path.abspath(__file__))
-  ap.add_argument("--fd", default=os.path.join(here, "../../build/fd"))
+  ap.add_argument("--fd", default=os.path.join(here, "../../build/fwd"))
   ap.add_argument("--cli",
                   default=os.path.join(here, "../../build/einheit-f"))
   ap.add_argument("--fwl-root", default=os.path.join(here, "../../fwl"))

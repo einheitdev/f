@@ -50,7 +50,7 @@ literally. So this is not a policy that resembles the one that ships.
 
 Usage, as root, on a VM:
 
-  sudo python3 tier2_gateway_netns.py --fd build/fd [--fwl fwl]
+  sudo python3 tier2_gateway_netns.py --fd build/fwd [--fwl fwl]
 """
 import argparse
 import atexit
@@ -466,7 +466,7 @@ def plant_policy(work: pathlib.Path) -> pathlib.Path:
 def main() -> int:
   """Build the bench, deploy both bundles, and report."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", required=True, help="path to the fd binary")
+  ap.add_argument("--fd", required=True, help="path to the fwd binary")
   ap.add_argument("--fwl", default="fwl", help="the fwl compiler")
   ap.add_argument("--fctl", default=None,
                   help="path to fctl (default: beside fd)")

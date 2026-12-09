@@ -138,7 +138,7 @@ spec:
       containers:
         - name: fd
           image: ghcr.io/einheitdev/f:0.16.0
-          args: ["/usr/bin/fd", "-c", "/etc/f/fd.yaml", "run"]
+          args: ["/usr/bin/fwd", "-c", "/etc/f/fd.yaml", "run"]
           securityContext:
             # Privileged, for three reasons docs/container.md spells
             # out: Bidirectional mount propagation for the host bpffs

@@ -7,7 +7,7 @@
 /// the box down while it is being loaded takes it down on *every*
 /// boot, before anyone can reach it to change the symlink. Every other
 /// anti-lockout property in this project is defended (commit-confirm
-/// in confd, the revert timer, `fd close-forwarding` on ExecStopPost);
+/// in confd, the revert timer, `fwd close-forwarding` on ExecStopPost);
 /// the bundle load path had nothing.
 ///
 /// **The load cannot report its own failure.** That is the whole

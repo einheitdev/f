@@ -59,7 +59,7 @@ the value is PRINTED on every run. A restore nobody can see is a
 restore nobody can tell did not happen.
 
 Usage:
-  sudo python3 fail_closed_netns.py --fd build/fd [--fwl fwl]
+  sudo python3 fail_closed_netns.py --fd build/fwd [--fwl fwl]
 """
 
 import argparse
@@ -334,7 +334,7 @@ def phase_killed(res, fd_bin, bundle, work):
   set_forwarding(1)
   closed = run([fd_bin, "close-forwarding"])
   res.check(closed.returncode == 0 and forwarding() == "0",
-            f"`fd close-forwarding` — the command ExecStopPost runs — "
+            f"`fwd close-forwarding` — the command ExecStopPost runs — "
             f"leaves ip_forward = {forwarding()}")
   run(["ip", "link", "set", "dev", LEG, "xdp", "off"])
 
@@ -344,7 +344,7 @@ def build_parser():
   parser = argparse.ArgumentParser(
     prog="fail_closed_netns.py",
     description="Does this box forward only while it filters?")
-  parser.add_argument("--fd", default="build/fd")
+  parser.add_argument("--fd", default="build/fwd")
   parser.add_argument("--fwl", default="fwl")
   return parser
 

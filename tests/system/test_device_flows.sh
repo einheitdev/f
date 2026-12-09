@@ -19,7 +19,7 @@ BUNDLE="${FT_BUNDLE:-$HOME/fwtest/bundle}"
 SOCK="${FT_SOCK:-ipc:///tmp/fdtest.sock}"
 CLI="${FT_CLI:-$root/build/einheit-f}"
 export FT_SOCK
-export FT_FD="${FT_FD:-$root/build/fd}"
+export FT_FD="${FT_FD:-$root/build/fwd}"
 
 work="$(mktemp -d /tmp/f-devflow-XXXXXX)"
 fail() {

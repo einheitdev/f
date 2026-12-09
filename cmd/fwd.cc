@@ -1,4 +1,4 @@
-/// @file fd.cc
+/// @file fwd.cc
 /// @brief BPF engine daemon. No HTTP.
 
 #include <signal.h>
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
   // reload that then succeeded.
   f::InstallLibbpfLogger();
 
-  CLI::App app{"fd — eBPF firewall engine"};
+  CLI::App app{"fwd: the f firewall daemon, run as fd.service"};
   app.require_subcommand(1);
   app.fallthrough();
 
@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
   app.add_option("--bundle-dir", bundle_dir,
                  std::format("Compiled-bundle root (default {}); "
                              "<dir>/current must hold a compiled "
-                             "bundle or fd refuses to start",
+                             "bundle or fwd refuses to start",
                              f::kBundleDir));
   // F_LOG_LEVEL: f-cni-config's `log-level` on Kubernetes, which sets
   // the agent's level too. Empty is unset, and the config file's holds.
@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
   // Load config file. CLI flags override config values: the config
   // is read into separate variables and applied only where the
   // corresponding flag was not given. (It used to overwrite CLI
-  // values unconditionally — a standalone `fd -s ipc://... run`
+  // values unconditionally — a standalone `fwd -s ipc://... run`
   // silently bound the config file's socket instead; found by the
   // netns system tests running against a rig with /etc/f/fd.yaml.)
   f::DaemonConfig cfg;
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
     // CLI flags override config values: the config is applied only
     // where the corresponding flag was not given. (It used to
     // overwrite CLI values unconditionally -- a standalone
-    // `fd -s ipc://... run` silently bound the config file's socket
+    // `fwd -s ipc://... run` silently bound the config file's socket
     // instead; found by the netns system tests running against a rig
     // with /etc/f/fd.yaml.)
     if (!resolved_config.empty()) {

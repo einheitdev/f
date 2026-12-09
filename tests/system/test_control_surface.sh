@@ -13,7 +13,7 @@ SOCK="${FT_SOCK:-ipc:///tmp/fdtest.sock}"
 ctl() { python3 "$here/lib/fdctl.py" "$1" "$SOCK"; }
 fail() { echo "FAIL: $*"; bash "$here/lib/gw_topo.sh" down; exit 1; }
 
-FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fd}" \
+FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fwd}" \
   bash "$here/lib/gw_topo.sh" up "$BUNDLE" || fail "topology up failed"
 
 lan_mac="$(cat /sys/class/net/lan0/address)"

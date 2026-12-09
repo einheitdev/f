@@ -82,10 +82,10 @@ assert_eq "restarted cleanly" \
   "$(ip -d link show "$RECV_IF" | grep -c ' xdp' || true)" 1
 
 # ---------- 3. SIGHUP is not a reload ----------
-PID_BEFORE=$(pidof fd || echo 0)
+PID_BEFORE=$(pidof fwd || echo 0)
 kill -HUP "$PID_BEFORE" 2>/dev/null || true
 sleep 4
-PID_AFTER=$(pidof fd || echo 0)
+PID_AFTER=$(pidof fwd || echo 0)
 STATE=$(systemctl is-active fd || true)
 log "SIGHUP: pid $PID_BEFORE -> $PID_AFTER, unit=$STATE"
 

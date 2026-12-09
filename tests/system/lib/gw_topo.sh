@@ -20,7 +20,7 @@ set -uo pipefail
 PIN="${FT_PIN:-/sys/fs/bpf/ftest}"
 SOCK="${FT_SOCK:-ipc:///tmp/fdtest.sock}"
 ROOT="${FT_ROOT:-/tmp/ftest-gwroot}"
-FD="${FT_FD:-$HOME/f-appliance/f/build/fd}"
+FD="${FT_FD:-$HOME/f-appliance/f/build/fwd}"
 FDLOG="${FT_FDLOG:-/tmp/ftest-fd.log}"
 FDPID="${FT_FDPID:-/tmp/ftest-fd.pid}"
 

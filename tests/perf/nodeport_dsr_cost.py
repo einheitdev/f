@@ -14,7 +14,7 @@ only, so nothing is left switched on), and the bytes each node sent
 
   sudo unshare -m --propagation private \\
     env PYTHONPATH=agent:fwl python3 tests/perf/nodeport_dsr_cost.py \\
-      --fd build/fd --fwl fwl
+      --fd build/fwd --fwl fwl
 
 Prints (or writes to `--out`) one JSON document: per mode, per node,
 per program, `runs` and `ns_per_run`, and `bytes_sent` per node.
@@ -172,7 +172,7 @@ def run(rounds, mode):
 def main():
   """Parse arguments and print the measurements."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd")
+  ap.add_argument("--fd", default="build/fwd")
   ap.add_argument("--fwl", default="fwl")
   ap.add_argument("--mode", choices=("tcx", "clsact"), default="tcx")
   ap.add_argument("--rounds", type=int, default=20)

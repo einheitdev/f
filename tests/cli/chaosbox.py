@@ -260,7 +260,7 @@ ip netns exec uplink setsid nohup python3 /opt/chaos/collector.py \
     sys.exit(f"{BOX}: the chaos policy did not load\n{out}")
   dhcpbox.start_confd(system_yaml())
   # fd's place in the OOM order, as fd.service sets it.
-  sh("echo -900 > /proc/$(pgrep -x fd)/oom_score_adj")
+  sh("echo -900 > /proc/$(pgrep -x fwd)/oom_score_adj")
   sh(f"""
 ip -n lanhost addr flush dev eth0 scope global
 ip -n lanhost addr add 10.9.0.2/24 dev eth0
@@ -432,7 +432,7 @@ def claims(w, step, fault, t0):
 def walk_fault(w, step, fault, results):
   """One row of the matrix."""
   print(f"==== {fault.service}: {fault.how}")
-  fd_pid = sh("pgrep -x fd").strip()
+  fd_pid = sh("pgrep -x fwd").strip()
   t0 = time.time()
   fault.inflict()
   time.sleep(1.5)
@@ -473,7 +473,7 @@ def walk_fault(w, step, fault, results):
               "/etc/rsyslog.d/10-f-remote.conf 2>/dev/null || true").strip()
     w.check("the hand edit is replaced by the generated file", not left,
             left)
-  w.check("fd was never restarted", sh("pgrep -x fd").strip() == fd_pid)
+  w.check("fd was never restarted", sh("pgrep -x fwd").strip() == fd_pid)
   results.append((fault.service, fault.how, t))
 
 
@@ -484,11 +484,11 @@ def walk_fd(w, results):
     pids = {u: sh(f"cat /run/dhcpbox/{u}.pid").strip()
             for u in ("f-dnsmasq.service", "rsyslog.service")}
     t0 = time.time()
-    sh(f"kill -{signal} $(pgrep -x fd)")
+    sh(f"kill -{signal} $(pgrep -x fwd)")
     # systemd's RestartSec=2s, in its place.
     time.sleep(2)
     devbox.start_fd(BOX)
-    sh("echo -900 > /proc/$(pgrep -x fd)/oom_score_adj")
+    sh("echo -900 > /proc/$(pgrep -x fwd)/oom_score_adj")
     time.sleep(2)
     t = traffic(t0, time.time())
     print(f"  traffic across fd {how}: {t}")

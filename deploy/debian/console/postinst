@@ -1,0 +1,34 @@
+#!/bin/sh
+# f-console postinst: the console, restarted when it runs, and the
+# terminal socket a provisioned box has. dpkg configures this after
+# f-cli, so the console comes back to a new f-confd.
+#
+# DPKG_ROOT is dpkg's --root, and what the package test runs this under.
+set -e
+
+root="${DPKG_ROOT:-}"
+
+if [ "$1" = "configure" ]; then
+  systemctl="${F_SYSTEMCTL:-systemctl}"
+  if { [ -z "$root" ] && [ -d /run/systemd/system ]; } ||
+     [ -n "${F_POSTINST_SYSTEMD:-}" ]; then
+    "$systemctl" daemon-reload || true
+    "$systemctl" try-restart einheit-f-ui.service || true
+    # Units a newer version brings that f-firstboot enables on a new
+    # box (deploy/firstboot/firstboot.py, `units`). A box provisioned
+    # by an older version never ran that step for them, so after an
+    # upgrade the console showed a terminal button whose socket was
+    # disabled and absent. Only on a provisioned box (fd enabled), and
+    # never fd itself: nothing here starts the datapath. A unit gated
+    # by a feature that is off refuses on its own (f-terminal checks
+    # `web-terminal`), so enabling it is harmless there.
+    if "$systemctl" is-enabled --quiet fd.service; then
+      for unit in f-terminal.socket; do
+        if ! "$systemctl" is-enabled --quiet "$unit"; then
+          "$systemctl" enable --now "$unit" || true
+        fi
+      done
+    fi
+  fi
+fi
+exit 0

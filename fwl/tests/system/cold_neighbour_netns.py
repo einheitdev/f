@@ -94,7 +94,7 @@ it, it is verified by reading the knob back, and the value is PRINTED on
 every run.
 
 Usage:
-  sudo python3 cold_neighbour_netns.py --fd build/fd [--fwl fwl]
+  sudo python3 cold_neighbour_netns.py --fd build/fwd [--fwl fwl]
 """
 import argparse
 import atexit
@@ -659,7 +659,7 @@ def report_quiet(res):
 def main():
   """Build the bench, run both phases, and report."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", required=True, help="path to the fd binary")
+  ap.add_argument("--fd", required=True, help="path to the fwd binary")
   ap.add_argument("--fwl", default="fwl", help="the fwl compiler")
   ap.add_argument("--fctl", default=None,
                   help="path to fctl (default: beside fd)")

@@ -92,7 +92,7 @@ def fd_rss_kb():
   for p in pathlib.Path('/proc').iterdir():
     if not p.name.isdigit():
       continue
-    if read(p / 'comm') != 'fd':
+    if read(p / 'comm') != 'fwd':
       continue
     for line in read(p / 'status').splitlines():
       if line.startswith('VmRSS:'):

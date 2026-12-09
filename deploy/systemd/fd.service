@@ -38,7 +38,7 @@ OnFailure=f-fd-retry.service
 # rather than merely until the process has been exec'd.
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/bin/fd -c /etc/f/fd.yaml run
+ExecStart=/usr/bin/fwd -c /etc/f/fd.yaml run
 
 # Fail closed on the path fd cannot cover from inside itself.
 #
@@ -53,7 +53,7 @@ ExecStart=/usr/bin/fd -c /etc/f/fd.yaml run
 # Written with the same binary rather than `sh -c 'echo 0 > ...'` so
 # the reason is journalled under this unit's own identity, and so
 # there is one place that knows the path.
-ExecStopPost=-/usr/bin/fd close-forwarding
+ExecStopPost=-/usr/bin/fwd close-forwarding
 
 # CAP_CHOWN is for one call: handing /run/f/control.sock to the
 # control group (f-control, or fd.yaml's control_group). root without

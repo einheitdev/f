@@ -37,7 +37,7 @@ mounts is private:
 
   sudo unshare -m --propagation private \\
     env PYTHONPATH=agent:fwl python3 tests/system/test_dsr.py \\
-      --fd build/fd --fwl fwl --mode tcx
+      --fd build/fwd --fwl fwl --mode tcx
 
 Attaches to nothing outside the namespaces it creates; each fd runs in a
 mount namespace of its own with a private /run/f.
@@ -567,7 +567,7 @@ def cli():
   """Parse arguments, check for root, and run."""
   global FD, FWL
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd", help="path to the fd binary")
+  ap.add_argument("--fd", default="build/fwd", help="path to the fwd binary")
   ap.add_argument(
     "--fwl", default=shutil.which("fwl") or "fwl",
     help="the compiler, as a command; split like a shell word list")

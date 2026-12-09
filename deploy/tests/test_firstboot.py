@@ -132,8 +132,8 @@ def make_box(tmp_path, ports=(("enp1s0", "52:54:00:aa:bb:01", True),
   if appliance:
     (root / "usr/share/f/appliance-image").write_text("test image\n")
 
-  items = [{"id": "fd", "requirement": "required", "state": "present",
-            "dest": "/usr/bin/fd", "needed_by": "fd.service"}]
+  items = [{"id": "fwd", "requirement": "required", "state": "present",
+            "dest": "/usr/bin/fwd", "needed_by": "fd.service"}]
   if not install_ok:
     items.append({"id": "f-confd", "requirement": "required",
                   "state": "missing",
@@ -829,8 +829,8 @@ def test_a_binary_that_cannot_load_stops_the_run(tmp_path):
   report = json.dumps({
     "verdict": "incomplete",
     "items": [
-      {"id": "fd", "requirement": "required", "state": "unusable",
-       "dest": "/usr/bin/fd", "needed_by": "fd.service",
+      {"id": "fwd", "requirement": "required", "state": "unusable",
+       "dest": "/usr/bin/fwd", "needed_by": "fd.service",
        "detail": "will not start: no libzmq5.so.5 on this box"},
     ]})
   runner = FakeRunner(outputs={"f-install verify --format": report})

@@ -43,10 +43,10 @@ try:
 except Exception:
   print(-1)
 ")
-fd_rss=$(awk '/VmRSS/{print $2}' /proc/"$(pidof fd)"/status \
+fd_rss=$(awk '/VmRSS/{print $2}' /proc/"$(pidof fwd)"/status \
   2>/dev/null || echo 0)
 fd_cpu=$(awk '{print int(($14 + $15) * 1000 / '"$(getconf CLK_TCK)"')}' \
-  /proc/"$(pidof fd)"/stat 2>/dev/null || echo 0)
+  /proc/"$(pidof fwd)"/stat 2>/dev/null || echo 0)
 temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
 nic=$(cat /sys/class/hwmon/hwmon8/temp1_input 2>/dev/null || echo 0)
 errs=$(journalctl -u fd --since "-5min" -p err --no-pager -q | wc -l)

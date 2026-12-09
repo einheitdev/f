@@ -17,7 +17,7 @@ LAN_SRC=10.0.0.2
 
 fail() { echo "FAIL: $*"; bash "$here/lib/gw_topo.sh" down; exit 1; }
 
-FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fd}" \
+FT_FD="${FT_FD:-$HOME/f-appliance/f/build/fwd}" \
   bash "$here/lib/gw_topo.sh" up "$BUNDLE" || fail "topology up failed"
 
 out="$(bash "$here/nat_masquerade_probe.sh" 2>/dev/null)"

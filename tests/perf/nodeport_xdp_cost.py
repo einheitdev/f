@@ -29,7 +29,7 @@ so.
 
   sudo unshare -m --propagation private \\
     env PYTHONPATH=agent:fwl python3 tests/perf/nodeport_xdp_cost.py \\
-      --fd build/fd --fwl fwl --rounds 3 --seconds 10
+      --fd build/fwd --fwl fwl --rounds 3 --seconds 10
 """
 
 import argparse
@@ -221,7 +221,7 @@ def run(rounds, seconds):
 def main():
   """Parse arguments and print the measurements."""
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--fd", default="build/fd")
+  ap.add_argument("--fd", default="build/fwd")
   ap.add_argument("--fwl", default="fwl")
   ap.add_argument("--rounds", type=int, default=3)
   ap.add_argument("--seconds", type=int, default=10)

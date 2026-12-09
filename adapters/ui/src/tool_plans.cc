@@ -608,7 +608,7 @@ auto ToolPrograms(const ToolEnv& env) -> json {
         {"installed", has("ping")}}},
       {"trace",
        {{"program", probe ? "f-probe" : "tracepath"},
-        {"package", probe ? "f-firewall" : "iputils-tracepath"},
+        {"package", probe ? "f-cli" : "iputils-tracepath"},
         {"installed", probe || has("tracepath")},
         {"live", probe}}},
       {"dns",

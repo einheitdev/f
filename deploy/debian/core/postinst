@@ -1,0 +1,110 @@
+#!/bin/sh
+# f-firewall-core postinst. Deliberately enables and starts nothing:
+# fwd refuses to start without a compiled bundle, and starting the
+# datapath on a box nobody has provisioned is how a package upgrade
+# becomes an outage. `f-firstboot` (or docs/install.md) does that.
+#
+# Each of f's packages restarts only its own units (deploy/debian/*/).
+# dpkg configures this one first, since the others depend on it.
+#
+# DPKG_ROOT is dpkg's --root, and what the package test runs this under.
+set -e
+
+# The group fwd and f-confd grant their control sockets to, and the one
+# einheit-f-ui.service joins (deploy/sysusers/f.conf says what
+# membership is worth). Empty: nothing here makes anybody a member.
+GROUP=f-control
+root="${DPKG_ROOT:-}"
+
+if [ "$1" = "configure" ]; then
+  # Before anything can use the socket: a unit that names a group that
+  # does not exist dies at step GROUP, status 216, before exec.
+  if ! getent group "$GROUP" >/dev/null 2>&1; then
+    groupadd --system "$GROUP"
+  fi
+  # The template, once. An operator's fd.yaml is never overwritten.
+  if [ ! -e "$root/etc/f/fd.yaml" ]; then
+    cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"
+  fi
+  # An upgrade does not restart fd unless it must: that is the
+  # datapath. So the fd that is running may have bound its socket
+  # before the group existed, owner-only, and would keep the console
+  # out until the next reboot. Hand the live socket to the group now,
+  # which is exactly what the new fwd does at its next start -- and
+  # only when it would: an fd.yaml that says anything about
+  # control_group, even "", is an operator's decision and is left alone.
+  if ! grep -Eq '^control_group[[:space:]]*:' "$root/etc/f/fd.yaml"; then
+    if [ -S "$root/run/f/control.sock" ]; then
+      chgrp "$GROUP" "$root/run/f/control.sock" &&
+        chmod 0660 "$root/run/f/control.sock" || true
+    fi
+  fi
+  # fd only when it must, and never over an open window. It must when
+  # the running fd cannot do what the new unit allows, or no longer
+  # runs the installed program:
+  #
+  #  - The fd that runs was started from an old unit that could not
+  #    write /etc/f, so it cannot write the policy the console hands
+  #    it, nor persist a log level or a change rule. Only a restart
+  #    gives it the new unit's file system.
+  #  - It runs /usr/bin/fd, the program's name until 0.17 (now fwd),
+  #    which the upgrade removed. The unit names /usr/bin/fwd, and a
+  #    box whose fd.service runs a program no package has is a box
+  #    nobody can reason about.
+  #
+  # A restart of fd is not free and this says what it costs: with
+  # `on_stop: detach` (the default) the firewall is taken off the
+  # ports and forwarding is off until the new fwd has loaded the same
+  # bundle, a few seconds; the box fails closed, and tracked flows are
+  # kept in the pinned conntrack. And a policy confirm window lives in
+  # fd's memory: restarting fd inside one would make an unconfirmed
+  # policy permanent. So with a window open fd is left alone and the
+  # operator is told what to run afterwards.
+  systemctl="${F_SYSTEMCTL:-systemctl}"
+  fctl="${F_FCTL:-fctl}"
+  if { [ -z "$root" ] && [ -d /run/systemd/system ]; } ||
+     [ -n "${F_POSTINST_SYSTEMD:-}" ]; then
+    "$systemctl" daemon-reload || true
+    if "$systemctl" is-active --quiet fd.service; then
+      fd_pid=$("$systemctl" show -p MainPID --value fd.service \
+                 2>/dev/null || true)
+      # What the RUNNING fd may write is read from its own mount
+      # namespace: under ProtectSystem=strict a path it may write is a
+      # mount of its own, read-write. (Not from `systemctl show`: by
+      # now systemd has read the new unit, whoever reloaded it, and
+      # answers for an fd it has not started yet.)
+      mounts="${F_FD_MOUNTINFO:-/proc/${fd_pid:-0}/mountinfo}"
+      if awk '$5 == "/etc/f" && $6 ~ /^rw/ { found = 1 }
+              END { exit found ? 0 : 1 }' "$mounts" 2>/dev/null; then
+        why=""
+      else
+        why="so that it may write /etc/f"
+      fi
+      # The program it runs. An upgraded fwd shows as
+      # "/usr/bin/fwd (deleted)", which is no reason; the old name is.
+      exe="${F_FD_EXE:-$(readlink "/proc/${fd_pid:-0}/exe" 2>/dev/null ||
+                         true)}"
+      case "$exe" in
+        */bin/fd|*/bin/fd" (deleted)")
+          renamed="so that it runs /usr/bin/fwd, the program's new name"
+          why="${why:+$why, and }$renamed"
+          ;;
+      esac
+      if [ -n "$why" ]; then
+        if "$fctl" status 2>/dev/null |
+             grep -Eq '"policy_unconfirmed"[[:space:]]*:[[:space:]]*true'
+        then
+          echo "f-firewall-core: a policy change is waiting to be" \
+               "confirmed, so fd was NOT restarted ($why). After" \
+               "\`einheit-f confirm\` or \`rollback now\`:" \
+               "systemctl restart fd" >&2
+        else
+          echo "f-firewall-core: restarting fd $why; the box does not" \
+               "forward for the few seconds this takes" >&2
+          "$systemctl" try-restart fd.service || true
+        fi
+      fi
+    fi
+  fi
+fi
+exit 0

@@ -30,7 +30,7 @@
 #
 # Requires root. Run on the VM:
 #   sudo env FWL=~/venv/bin/fwl PYBIN=~/venv/bin/python3 \
-#       bash nat_gateway_netns.sh /path/to/build/fd
+#       bash nat_gateway_netns.sh /path/to/build/fwd
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WS="$(cd "$HERE/../.." && pwd)"

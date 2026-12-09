@@ -129,7 +129,7 @@ def up(args):
   sh("rm -f /opt/f-build")
   devbox.deploy_f(BOX, args.build, args.state)
   rules = (devbox.FILES / "rules.fw").read_text()
-  sh("pid=$(pgrep -x fd || true); [ -n \"$pid\" ] && kill $pid; sleep 1; "
+  sh("pid=$(pgrep -x fwd || true); [ -n \"$pid\" ] && kill $pid; sleep 1; "
      "rm -rf /var/lib/f/policy /etc/f/tests; true", check=False)
   devbox.first_bundle(BOX, rules)
   devbox.start_fd(BOX)

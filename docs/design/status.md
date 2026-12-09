@@ -40,7 +40,7 @@ A Linux XDP firewall with a C++23 userspace daemon, a REST/HTMX API server, and 
 ### Static rule engine via fctl/socket
 
 ```
-sudo ./build/fd -i eth0 run                  # load XDP, attach
+sudo ./build/fwd -i eth0 run                  # load XDP, attach
 ./build/fctl status                          # confirm attached
 # Send a ConfigMsg over /tmp/fd-control.sock  (no fctl wrapper yet)
 ./build/f-api --port 8080                    # REST on pinned maps
@@ -61,7 +61,7 @@ watch:
 ```
 
 ```
-sudo ./build/fd -c /etc/f/fd.yaml run        # starts daemon + watcher
+sudo ./build/fwd -c /etc/f/fd.yaml run        # starts daemon + watcher
 
 # Edit /etc/f/rules.fw — within `interval` seconds:
 #   watcher: change detected

@@ -102,9 +102,9 @@ def _finding(report, item_id):
   return matches[0]
 def test_manifest_substitutes_the_prefix(manifest):
   """{prefix} is resolved, and an override moves everything at once."""
-  assert _item(manifest, "fd").dest == "/usr/bin/fd"
+  assert _item(manifest, "fwd").dest == "/usr/bin/fwd"
   moved = f_install.load_manifest(MANIFEST, prefix="/opt/f")
-  assert _item(moved, "fd").dest == "/opt/f/bin/fd"
+  assert _item(moved, "fwd").dest == "/opt/f/bin/fwd"
   # Absolute destinations that were never prefixed do not move.
   assert _item(moved, "unit-fd").dest == (
     "/usr/lib/systemd/system/fd.service")
@@ -166,9 +166,9 @@ def test_missing_is_not_the_same_value_as_unreadable(tmp_path,
     report = f_install.verify(manifest, root=root)
   finally:
     closed.chmod(stat.S_IMODE(mode))
-  assert _finding(report, "fd").state is State.UNREADABLE
+  assert _finding(report, "fwd").state is State.UNREADABLE
   assert report.verdict is Verdict.INDETERMINATE
-  assert "fd" in {f.item.id for f in report.not_checked}
+  assert "fwd" in {f.item.id for f in report.not_checked}
 def test_a_staged_root_does_not_claim_the_hosts_clang(tmp_path,
                                                       manifest):
   """A directory cannot answer whether clang is installed."""
@@ -293,7 +293,7 @@ def test_a_missing_optional_source_is_reported_and_skipped(
   skipped = next(a for a in actions
                  if a.item.id == "networkd-examples")
   assert not skipped.done and "optional" in skipped.detail
-  assert (root / "usr/bin/fd").exists()
+  assert (root / "usr/bin/fwd").exists()
 def test_stage_then_verify_is_complete(tmp_path, manifest):
   """The round trip: everything the manifest names ends up staged."""
   build = _fake_build_dir(tmp_path, manifest)
@@ -367,7 +367,7 @@ def test_main_verify_returns_the_verdicts_code(tmp_path, manifest,
   _complete_a_staged_root(root)
   assert f_install.main(
     ["--manifest", str(MANIFEST), "verify", "--root", str(root)]) == 0
-  (root / "usr/bin/fd").unlink()
+  (root / "usr/bin/fwd").unlink()
   assert f_install.main(
     ["--manifest", str(MANIFEST), "verify", "--root", str(root)]) == 1
   out = capsys.readouterr().out
@@ -392,7 +392,7 @@ def test_json_report_carries_the_reasons(tmp_path, manifest):
 # -- present is not the same as runnable ------------------------------
 
 def test_a_binary_whose_libraries_are_missing_is_not_present():
-  """The defect: `fd` installed, executable, and dead at exec.
+  """The defect: `fd` (now fwd) installed, executable, and dead at exec.
 
   It was linked against a libspdlog.so that lived in the build tree
   and was on no list. The unit reported exit 127 and the box reported
@@ -435,7 +435,7 @@ def test_the_shipped_binaries_are_self_contained():
   """
   repo = REPO
   build = repo / "build"
-  if not (build / "fd").exists():
+  if not (build / "fwd").exists():
     pytest.skip("no native build here to inspect")
   manifest = f_install.load_manifest(MANIFEST)
   for item in manifest.components:
@@ -465,15 +465,15 @@ def test_a_running_binary_can_be_replaced(tmp_path, manifest):
   build = _fake_build_dir(tmp_path, manifest)
   root = tmp_path / "root"
   f_install.stage(manifest, build, REPO, root, with_fwl=False)
-  binary = root / "usr/bin/fd"
+  binary = root / "usr/bin/fwd"
   binary.write_text("#!/bin/sh\nsleep 30\n")
   binary.chmod(0o755)
   running = subprocess.Popen([str(binary)])
   try:
-    (build / "fd").write_text("#!/bin/sh\necho new\n")
+    (build / "fwd").write_text("#!/bin/sh\necho new\n")
     actions = f_install.stage(manifest, build, REPO, root,
                               with_fwl=False)
-    replaced = next(a for a in actions if a.item.id == "fd")
+    replaced = next(a for a in actions if a.item.id == "fwd")
     assert replaced.done, replaced.detail
     assert "echo new" in binary.read_text()
   finally:
@@ -499,9 +499,9 @@ def test_one_unwritable_item_does_not_stop_the_rest(tmp_path,
   assert "unit-fd" in blocked and "unit-f-confd" in blocked, blocked
   # Everything outside that directory still went in, and every one of
   # them is reported as done rather than swallowed by the first error.
-  assert (root / "usr/bin/fd").exists()
+  assert (root / "usr/bin/fwd").exists()
   assert (root / "usr/share/f/firstboot.py").exists()
-  assert "fd" not in blocked and "firstboot" not in blocked
+  assert "fwd" not in blocked and "firstboot" not in blocked
 def test_the_compiler_is_installed_without_pip(tmp_path, manifest):
   """A package tree and a launcher, and nothing written to site-packages.
 
@@ -563,8 +563,8 @@ def test_ui_sources_follow_the_build(tmp_path, manifest):
   assert f_install.source_path(item, build, REPO) == (
     ui / "assets").resolve()
 def test_an_old_prefix_is_stale_only_when_it_is_not_this_one():
-  """/usr/local/bin/fd shadows /usr/bin/fd on PATH, unless it IS the
-  install."""
+  """/usr/local/bin/fd is an old install's daemon, unless that prefix
+  IS the install."""
   usr = f_install.load_manifest(MANIFEST)
   assert "stale-usr-local-fd" in {i.id for i in usr.absent}
   local = f_install.load_manifest(MANIFEST, prefix="/usr/local")
@@ -672,7 +672,7 @@ def test_an_item_whose_features_are_off_is_not_a_finding(manifest):
   assert state("ext-chronyd", {"ntp"}) is State.SWITCHED_OFF
   # An item no feature owns is never taken out, whatever is off.
   everything = {"dhcp", "dns", "ntp", "interfaces", "policy-edit"}
-  assert state("fd", everything) is not State.SWITCHED_OFF
+  assert state("fwd", everything) is not State.SWITCHED_OFF
 def test_a_staged_root_ignores_the_feature_switches(tmp_path, manifest):
   """A staged root is a set of files; no box's switches apply to it."""
   root = tmp_path / "root"

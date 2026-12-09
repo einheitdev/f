@@ -50,13 +50,13 @@ def test_a_rootfs_whose_binaries_load_passes(monkeypatch):
   assert build_image.check_binaries_load("/rootfs", manifest) == {}
 def test_an_unloadable_binary_is_named_with_its_library(monkeypatch):
   """The answer has to say which binary and which library."""
-  fake = FakeChroot({"/usr/bin/fd": ["libzmq.so.5",
-                                     "libyaml-cpp.so.0.8"]})
+  fake = FakeChroot({"/usr/bin/fwd": ["libzmq.so.5",
+                                      "libyaml-cpp.so.0.8"]})
   monkeypatch.setattr(build_image.subprocess, "run", fake)
   manifest = f_install.load_manifest(MANIFEST)
   found = build_image.check_binaries_load("/rootfs", manifest)
-  assert found == {"/usr/bin/fd": ["libzmq.so.5",
-                                   "libyaml-cpp.so.0.8"]}
+  assert found == {"/usr/bin/fwd": ["libzmq.so.5",
+                                    "libyaml-cpp.so.0.8"]}
 def test_every_binary_in_the_manifest_is_asked(monkeypatch):
   """A gate that skipped one binary would have missed this defect.
 
@@ -85,7 +85,7 @@ def test_the_libraries_the_binaries_need_are_in_the_package_list():
   """
   import pytest
   build = Path(__file__).resolve().parent.parent.parent / "build-aarch64"
-  if not (build / "fd").exists():
+  if not (build / "fwd").exists():
     pytest.skip("no aarch64 cross build here to inspect")
   # Sonames the base system always provides; everything else has to be
   # named in PACKAGES by the package that ships it.

@@ -396,7 +396,7 @@ def scenario_refused_reload_keeps_running(fd_bin, fwl_root, work):
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--fd", default=os.path.expanduser(
-      "~/f-appliance/f/build/fd"))
+      "~/f-appliance/f/build/fwd"))
   ap.add_argument("--fwl-root", default=os.path.expanduser(
       "~/f-appliance/f/fwl"))
   args = ap.parse_args()
