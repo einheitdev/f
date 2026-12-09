@@ -354,6 +354,39 @@ auto IsPolicySourcePath(std::string_view source_root,
   return false;
 }
 
+auto PolicyPathStaysInside(std::string_view source_root,
+                           std::string_view path,
+                           std::string_view policy_dir) -> bool {
+  namespace fs = std::filesystem;
+  const auto root = fs::path{NormalRoot(source_root)};
+  const fs::path p{std::string(path)};
+  const auto dir = root / std::string(policy_dir);
+  const bool in_dir = !policy_dir.empty() &&
+                      p.string().starts_with(dir.string() + "/");
+  const auto base = in_dir ? dir : root;
+  std::error_code ec;
+  const auto real_base = fs::weakly_canonical(base, ec);
+  if (ec) return false;
+  auto under = [&](const fs::path& real) {
+    const auto rel = real.lexically_relative(real_base);
+    return !rel.empty() && *rel.begin() != ".." && *rel.begin() != ".";
+  };
+  // Each link on the way, a dangling one too, followed by itself:
+  // `weakly_canonical` stops at the first part that does not exist.
+  fs::path at = base;
+  for (const auto& part : p.lexically_relative(base)) {
+    at /= part;
+    if (!fs::is_symlink(fs::symlink_status(at, ec))) continue;
+    auto target = fs::read_symlink(at, ec);
+    if (ec) return false;
+    if (target.is_relative()) target = at.parent_path() / target;
+    const auto real = fs::weakly_canonical(target, ec);
+    if (ec || !under(real)) return false;
+  }
+  const auto real = fs::weakly_canonical(p, ec);
+  return !ec && under(real);
+}
+
 auto ReadSourceFile(const std::string& path) -> std::optional<std::string> {
   std::ifstream in(path, std::ios::in | std::ios::binary);
   if (!in) return std::nullopt;
@@ -395,7 +428,8 @@ auto WriteSourceFile(const std::string& path, const std::string& text)
   return {};
 }
 
-auto RemoveSourceFile(const std::string& path) -> std::string {
+auto RemoveSourceFile(const std::string& path, std::string_view stop_at)
+    -> std::string {
   if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
     return std::strerror(errno);
   }
@@ -404,6 +438,16 @@ auto RemoveSourceFile(const std::string& path) -> std::string {
   // removes only what is empty.
   namespace fs = std::filesystem;
   const fs::path p(path);
+  if (!stop_at.empty()) {
+    const fs::path stop{NormalRoot(stop_at)};
+    for (auto d = p.parent_path(); d != stop && d.has_relative_path();
+         d = d.parent_path()) {
+      const auto rel = d.lexically_relative(stop);
+      if (rel.empty() || *rel.begin() == ".." || *rel.begin() == ".") break;
+      if (::rmdir(d.c_str()) != 0) break;
+    }
+    return {};
+  }
   const auto parent = p.parent_path();
   if (parent.filename() == policy::kZonesDir) {
     ::rmdir(parent.c_str());
@@ -431,14 +475,22 @@ auto ApplyConfirmed(PolicyConfirm* state, ConfirmOutcome* last,
   for (const auto& [path, _] : req.files) {
     if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir)) {
       return Err(std::format(
-          "{} is not a file of this box's policy (a .fw file in {}, or "
-          "a .pkt file in its tests/); nothing was changed",
+          "{} is not a file of this box's policy (a .fw file in {} or "
+          "its policy directory, or a .pkt file in its tests/); nothing "
+          "was changed",
           path, deps.source_root.empty() ? "<no source configured>"
                                          : deps.source_root));
     }
+    if (!PolicyPathStaysInside(deps.source_root, path, deps.policy_dir)) {
+      return Err(std::format(
+          "{} is behind a link out of the policy's directory, and fd "
+          "writes no file there; nothing was changed",
+          path));
+    }
   }
   for (const auto& path : req.remove) {
-    if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir)) {
+    if (!IsPolicySourcePath(deps.source_root, path, deps.policy_dir) ||
+        !PolicyPathStaysInside(deps.source_root, path, deps.policy_dir)) {
       return Err(std::format(
           "{} is not a file of this box's policy; nothing was changed",
           path));

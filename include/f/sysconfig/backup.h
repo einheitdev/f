@@ -54,7 +54,7 @@ struct Backup {
   /// The policy source, verbatim. Empty when the box has none. A
   /// policy directory's files assembled, as the compiler reads them.
   std::string rules_fw;
-  /// A policy directory's files (`main.fw`, `zones/<zone>.fw`) in their
+  /// A policy directory's files (`main.fw` and what it imports) in their
   /// order, so it comes back as files; empty for a one-file policy.
   /// `rules_fw` is their text either way, for a reader that knows no
   /// directories.

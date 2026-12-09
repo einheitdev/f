@@ -401,7 +401,9 @@ auto ConfirmDepsFor(Engine& e) -> ConfirmDeps {
   };
   d.read_file = ReadSourceFile;
   d.write_file = WriteSourceFile;
-  d.remove_file = RemoveSourceFile;
+  d.remove_file = [root = d.source_root](const std::string& path) {
+    return RemoveSourceFile(path, root);
+  };
   d.source_changed = [&e] { WatcherRebaseline(e.watcher); };
   d.autoreload = [&e] { return e.watcher.running.load(); };
   d.rules = [&e] { return sysconfig::LoadChangeRules(e.change_rules_path); };

@@ -77,6 +77,37 @@ TEST(WatcherTest, CheckOnceFiresOnMtimeChange) {
   std::filesystem::remove(src);
 }
 
+// A policy directory whose main.fw imports files of any name: a change
+// in one of them, a new one and one taken away are each a change of
+// the policy.
+TEST(WatcherTest, APolicyDirectorysImportedFilesAreWatched) {
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path() / "fwl_watcher_imports";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "servers" / "inner");
+  std::ofstream(dir / "main.fw") << "import \"servers/inner/web.fw\"\n";
+  std::ofstream(dir / "servers" / "inner" / "web.fw") << "default drop\n";
+  Watcher w;
+  ASSERT_TRUE(WatcherInit(w, dir.string(), "/tmp/f_watcher_out",
+                          std::chrono::seconds(5)));
+  EXPECT_FALSE(WatcherCheckOnce(w));
+  // The imported file's text, at the same size and time.
+  const auto web = dir / "servers" / "inner" / "web.fw";
+  const auto when = fs::last_write_time(web);
+  std::ofstream(web) << "default pass\n";
+  fs::last_write_time(web, when);
+  EXPECT_TRUE(WatcherCheckOnce(w));
+  EXPECT_FALSE(WatcherCheckOnce(w));
+  // A new file.
+  std::ofstream(dir / "servers" / "office.fw") << "# soon\n";
+  EXPECT_TRUE(WatcherCheckOnce(w));
+  // A file taken away.
+  fs::remove(dir / "servers" / "office.fw");
+  EXPECT_TRUE(WatcherCheckOnce(w));
+  EXPECT_FALSE(WatcherCheckOnce(w));
+  fs::remove_all(dir);
+}
+
 TEST(WatcherTest, ConsumeReloadClearsFlag) {
   auto src = MakeTempSource("ConsumeReloadClearsFlag");
   Watcher w;

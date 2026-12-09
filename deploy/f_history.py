@@ -351,7 +351,7 @@ class History:
     policy = self.at(fd.get("autoreload_source") or DEFAULT_POLICY)
     policy = policy.rstrip("/")
     if os.path.isdir(policy):
-      # main.fw and zones/<zone>.fw, at their paths under policy/.
+      # main.fw and the files it imports, at their paths under policy/.
       for dirpath, dirnames, filenames in os.walk(policy):
         dirnames.sort()
         for name in sorted(filenames):
@@ -819,7 +819,7 @@ class History:
       return self.git("show", f"{sha}:{path}") if path in paths else ""
     policy = [p for p in paths if p.startswith("policy/") and
               p.endswith(".fw") and not p.startswith("policy/tests/")]
-    # A policy directory is main.fw and zones/<zone>.fw: its files go
+    # A policy directory is main.fw and the files it imports: they go
     # back by name (the reader assembles them as the compiler does); a
     # one-file policy is its text.
     is_dir = "policy/main.fw" in policy
