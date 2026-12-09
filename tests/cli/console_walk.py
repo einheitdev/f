@@ -37,7 +37,7 @@ class Console:
         "user": user, "password": password, "next": "/",
         "csrf": token.group(1)}).encode()
     self.opener.open(url + "/login", data=form, timeout=15).read()
-    page = self.get("/policy/review")
+    page = self.get("/changes/pending")
     found = (re.search(r'name="csrf"[^>]*(?:value|content)="([^"]*)"', page)
              or re.search(r'(?:value|content)="([^"]*)"[^>]*name="csrf"',
                           page))
@@ -71,7 +71,7 @@ def main():
   rest = sys.argv[4:]
   console = Console(url, user, sys.stdin.readline().rstrip("\n"))
   if step == "bar":
-    page = console.get("/policy/changes")
+    page = console.get("/changes/history")
     line = re.search(r'id="[^"]*pending[^"]*"[^>]*>([^<]+)<', page)
     print(json.dumps({"ok": True,
                       "pending": line.group(1).strip() if line else "",
