@@ -81,8 +81,12 @@ auto Row(const LogExplorerModel& m, std::size_t i, const LogStyle& style)
   if (p <= 3) prio = prio | Coloured(style, &render::Theme::bad);
   if (p == 4) prio = prio | Coloured(style, &render::Theme::warn);
   if (p == 7) prio = prio | Coloured(style, &render::Theme::dim);
-  const auto sep = ftxui::text(style.unicode ? " \xe2\x94\x82 " : " | ") |
-                   Coloured(style, &render::Theme::border);
+  // A new element each time: one element placed three times in a box
+  // is drawn only where it was laid out last.
+  const auto sep = [&] {
+    return ftxui::text(style.unicode ? " \xe2\x94\x82 " : " | ") |
+           Coloured(style, &render::Theme::border);
+  };
   auto message =
       Highlighted(OneLine(e.value("message", std::string())), m.search,
                   style);
@@ -90,11 +94,11 @@ auto Row(const LogExplorerModel& m, std::size_t i, const LogStyle& style)
   auto row = ftxui::hbox({
       ftxui::text(" " + Pad(LogTime(e.value("t", int64_t{0}), style), 15)) |
           Coloured(style, &render::Theme::dim),
-      sep,
+      sep(),
       ftxui::text(Pad(e.value("unit", std::string()), 10)),
-      sep,
+      sep(),
       prio,
-      sep,
+      sep(),
       message | ftxui::flex,
   });
   if (i == m.selected) row = row | ftxui::inverted;

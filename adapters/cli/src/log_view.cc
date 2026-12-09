@@ -65,9 +65,10 @@ auto Unquote(std::string s) -> std::string {
   return s;
 }
 
-auto Join(const std::vector<std::string>& words) -> std::string {
+auto Join(const std::vector<std::string>& words, const char* sep = " ")
+    -> std::string {
   std::string out;
-  for (const auto& w : words) out += (out.empty() ? "" : " ") + w;
+  for (const auto& w : words) out += (out.empty() ? "" : sep) + w;
   return out;
 }
 
@@ -282,7 +283,7 @@ auto ParseLogArgs(const std::vector<std::string>& args)
     }
     return std::unexpected(std::format(
         "'{}' is not a unit, a keyword or a number of lines. Units: {}",
-        word.substr(0, 40), Join(LogUnitWords())));
+        word.substr(0, 40), Join(LogUnitWords(), ", ")));
   }
   return r;
 }
@@ -483,7 +484,7 @@ auto LogJsonLine(const json& entry) -> std::string {
 }
 
 auto LogNothingMatched(const LogRequest& r) -> std::string {
-  std::string what = r.units.empty() ? "f's units" : Join(r.units);
+  std::string what = r.units.empty() ? "f's units" : Join(r.units, ", ");
   what += std::format(", {} and more urgent", LogPriorityWord(r.priority));
   if (!r.grep.empty()) what += std::format(", containing \"{}\"", r.grep);
   if (!r.since.empty()) what += std::format(", since {}", r.since);

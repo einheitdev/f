@@ -14,6 +14,9 @@ beside the console (`devbox.start_terminal`).
             run; a dropped socket is reconnected
   escapes   no shell, no editor, no file named on the command line, no
             macro or alias file, and Ctrl-Z and Ctrl-\\ do not stop it
+  full-screen  `log explore` draws and quits, and the drawer attached
+            again replays it without typing the terminal's answers
+            into the prompt
   identity  a change made in it is recorded as the console user's
   roles     an operator's terminal is an operator's; a viewer has none
   feature   web-terminal off: no button, no page, no socket
@@ -250,6 +253,26 @@ def escape_checks(b, c, url):
          "Ctrl-Z and Ctrl-\\ leave the CLI running")
 
 
+def full_screen_checks(b, c, url):
+  """A full-screen program (`log explore`) in the drawer, and the
+  drawer attached again on the next page: what the program asked the
+  terminal while it ran is not answered again into the prompt."""
+  b.js("window.FTerminal.paste('log explore\\r')")
+  b.wait("window.FTerminal.text().includes('Enter the line')",
+         "`log explore` to draw", 15)
+  c.that("log: f's units" in text(b), "`log explore` draws in the drawer")
+  b.js("window.FTerminal.paste('q')")
+  b.wait("/@f > *$/.test(window.FTerminal.text().trimEnd())",
+         "the prompt after `q`", 10)
+  b.goto(url + "/network/interfaces")
+  b.js("window.FTerminal.open(); true")
+  ready(b, "the terminal attached again")
+  b.pump(1.0)
+  c.that(text(b).rstrip().endswith("@f >"),
+         "attached again, the prompt is empty (no replayed answer typed "
+         "into it)")
+
+
 def identity_checks(b, c, url, box, e2e, user):
   """A change made in the terminal is the console user's."""
   name = "term-e2e.lab.test"
@@ -408,6 +431,8 @@ def run_all(c, args, url, password, e2e):
     kept_checks(b, c, args, url, password, e2e, height)
     print("terminal: escapes")
     escape_checks(b, c, url)
+    print("terminal: a full-screen program")
+    full_screen_checks(b, c, url)
     print("terminal: who a change is")
     identity_checks(b, c, url, args.box, e2e, args.user)
     print("terminal: screenshots")

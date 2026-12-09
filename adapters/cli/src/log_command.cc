@@ -83,7 +83,7 @@ auto IsJson(const cli::shell::Shell& s) -> bool {
 
 // Said once on stderr, dim: where the lines came from when it was not
 // f-confd.
-auto SayNote(const cli::shell::Shell& s, const json& answer,
+auto SayNote(const json& answer,
              const LogStyle& style) -> void {
   if (!answer.is_object() || !answer.contains("note")) return;
   const auto note = answer.value("note", std::string());
@@ -91,7 +91,6 @@ auto SayNote(const cli::shell::Shell& s, const json& answer,
   const auto dim = style.theme ? render::FgAnsi(style.theme->dim) : "";
   std::cerr << std::format("{}  {}{}\n", dim, note,
                            dim.empty() ? "" : "\x1b[0m");
-  (void)s;
 }
 
 }  // namespace
@@ -200,12 +199,13 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
       std::cerr << "following; Ctrl-C ends it\n";
     }
     FollowIo io;
+    bool noted = false;
     io.ask = [&](const JournalFlags& flags) {
       auto got = source(flags);
-      if (got) {
-        SayNote(s, *got, style);
-        // Said once.
-        got->erase("note");
+      // Where the lines come from is said once, not at every ask.
+      if (got && !noted) {
+        SayNote(*got, style);
+        noted = got->contains("note");
       }
       return got;
     };
@@ -228,7 +228,7 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
   const auto answer =
       source(LogJournalFlags(*request, *period, request->lines));
   if (!answer) return Refuse(s, "journal", answer.error(), "");
-  SayNote(s, *answer, style);
+  SayNote(*answer, style);
   const auto entries = LogEntries(*answer);
   if (entries.empty()) {
     if (!as_json) {

@@ -201,6 +201,13 @@
   var seen = 0;
   var ended = false;
   var wait = 500;
+  // The scrollback an attach replays is what was already answered: a
+  // full-screen program in it (`log explore`, `history explore`) asked
+  // the terminal things (its cursor's shape), and xterm.js answering
+  // again would type the answer at whatever prompt is there now. So
+  // what the terminal says while it reads the replay is not sent.
+  var backlog = false;
+  var muted = false;
   var host = null;
   var ui = {};
 
@@ -239,7 +246,13 @@
         if (end <= seen) return;
         if (at < seen) bytes = bytes.subarray(seen - at);
         seen = end;
-        term.write(bytes);
+        if (backlog) {
+          backlog = false;
+          muted = true;
+          term.write(bytes, function () { muted = false; });
+        } else {
+          term.write(bytes);
+        }
         return;
       }
       var m;
@@ -251,6 +264,8 @@
         say('');
         doc.documentElement.dataset.terminalSession = m.id;
       } else if (m.type === 'attached') {
+        // The next frame is the replay, sent before anything new.
+        backlog = true;
         say('');
         doc.documentElement.dataset.terminalSession = m.id;
       } else if (m.type === 'ended') {
@@ -316,7 +331,9 @@
         });
         fit = new window.FitAddon.FitAddon();
         term.loadAddon(fit);
-        term.onData(function (d) { send({op: 'input', d: d}); });
+        term.onData(function (d) {
+          if (!muted) send({op: 'input', d: d});
+        });
         term.onResize(function (s) {
           send({op: 'resize', cols: s.cols, rows: s.rows});
         });
