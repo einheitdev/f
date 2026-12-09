@@ -296,6 +296,7 @@ auto main(int argc, char** argv) -> int {
     s.theme = adapters::fw::CliTheme(
         caps, cli::render::DetectLightTerminal(),
         adapters::fw::IsWebTerminal(where ? where : ""), saved);
+    s.named_theme = adapters::fw::NamedFTheme;
   }
 
   // The caller's identity comes from the OS, and both fields come

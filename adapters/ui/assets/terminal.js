@@ -161,21 +161,26 @@
     var v = getComputedStyle(doc.documentElement).getPropertyValue(name).trim();
     return v || fallback;
   }
+  // The page's palette as the terminal's sixteen colours. einheit-f
+  // writes plain indices here (adapters/cli/include/adapters/fw/
+  // cli_theme.h): its greys are 7 (labels, the host), 8 (dim) and 0
+  // (rules), its signals 1, 2 and 3, and f's red on the prompt 9.
   function theme() {
     var bg = cssVar('--c-bg', '#101010');
     var fg = cssVar('--c-text', '#e0e0e0');
     return {
-      background: bg, foreground: fg, cursor: cssVar('--c-blue', '#5aa0ff'),
+      background: bg, foreground: fg, cursor: fg,
       cursorAccent: bg, selectionBackground: cssVar('--c-sel', '#3a4a66'),
-      black: cssVar('--c-panel2', '#222'),
+      black: cssVar('--c-border-strong', '#3a3f46'),
       red: cssVar('--c-red-text', '#e05555'),
       green: cssVar('--c-green', '#4caf50'),
       yellow: cssVar('--c-amber', '#e0a030'),
       blue: cssVar('--c-blue', '#5aa0ff'),
       magenta: cssVar('--c-violet', '#b080ff'),
-      cyan: cssVar('--c-cyan', '#40c0c0'), white: fg,
+      cyan: cssVar('--c-cyan', '#40c0c0'),
+      white: cssVar('--c-text2', '#c3c5c7'),
       brightBlack: cssVar('--c-muted', '#888'),
-      brightRed: cssVar('--c-red-text', '#e05555'),
+      brightRed: cssVar('--c-red', '#ff5a4e'),
       brightGreen: cssVar('--c-green', '#4caf50'),
       brightYellow: cssVar('--c-amber', '#e0a030'),
       brightBlue: cssVar('--c-blue', '#5aa0ff'),
