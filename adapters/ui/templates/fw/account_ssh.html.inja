@@ -1,14 +1,15 @@
-{# Settings, My account: what is the signed-in user's own beyond their
-   preferences. Its first part is their SSH keys (adapters/fw/ssh_page.h):
-   an admin's and an operator's, never a viewer's, who has no SSH. A key
-   is added by pasting the line of a .pub file or choosing the file, and
-   taken away one by one; f-confd keeps them and makes the account they
-   sign in with. #}
+{# My account, SSH keys: the signed-in user's own (adapters/fw/ssh_page.h,
+   adapters/fw/account_page.h): an admin's and an operator's, never a
+   viewer's, who has no SSH. A key is added by pasting the line of a
+   .pub file or choosing the file, and taken away one by one; f-confd
+   keeps them and makes the account they sign in with. Where they reach
+   is the box's to say (Settings, Access, SSH): here it is read, never
+   set. #}
 {% if exists("ssh") %}{% if ssh.shown %}
-  <h2 class="c-section" id="my-account"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My account<button type="button" class="c-info" popovertarget="about-account" aria-label="About my account" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-account" popover><p>Yours alone, kept with your console account ({{ ssh.user }}, {{ ssh.account.role }}).</p><p>With an SSH key here you sign in to the box as <code>{{ ssh.user }}</code>, into <code>einheit-f</code> with your console role. The box keeps an account of that name for you while you have a key: it has no password, and it goes when your last key does, when your role becomes viewer, or when your console account is removed.</p></span></h2>
+  <h2 class="c-section" id="my-ssh"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg>SSH keys<button type="button" class="c-info" popovertarget="about-account" aria-label="About your SSH keys" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-account" popover><p>Yours alone, kept with your console account ({{ ssh.user }}, {{ ssh.account.role }}).</p><p>With an SSH key here you sign in to the box as <code>{{ ssh.user }}</code>, into <code>einheit-f</code> with your console role. The box keeps an account of that name for you while you have a key: it has no password, and it goes when your last key does, when your role becomes viewer, or when your console account is removed.</p></span></h2>
   <div class="c-row" data-settings="account">
-    <section class="c-panel c-panel-form" aria-label="SSH keys" id="ssh-keys" style="display: block">
-      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>SSH keys</span><span class="c-word" data-state="{{ ssh.account.status.tone }}" id="ssh-my-state" title="{{ ssh.account.status.text }}">{{ ssh.account.status.word }}</span><span class="c-panel-tools">{{ length(ssh.account.keys) }} of 32</span></div>
+    <section class="c-panel c-panel-form c-f7" aria-label="SSH keys" id="ssh-keys" style="display: block">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>Your keys</span><span class="c-word" data-state="{{ ssh.account.status.tone }}" id="ssh-my-state" title="{{ ssh.account.status.text }}">{{ ssh.account.status.word }}</span><span class="c-panel-tools">{{ length(ssh.account.keys) }} of 32</span></div>
       <div class="c-panel-body">
 {% if ssh.error != "" %}
         <p class="c-hint c-pad" data-state="bad" id="ssh-keys-error">{{ ssh.error }}</p>
@@ -44,5 +45,19 @@
         </form>
       </div>
     </section>
+{% if existsIn(ssh, "reach") %}
+    <section class="c-panel c-f4" aria-label="Where your keys reach" id="ssh-reach">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#network"/></svg><span>Where they reach</span></div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs" id="ssh-reach-list">
+          <div class="c-kv"><dt>Sign in as</dt><dd><code>{{ ssh.user }}</code></dd></div>
+          <div class="c-kv"><dt>Into</dt><dd><code>einheit-f</code>, {{ ssh.account.role }}</dd></div>
+          <div class="c-kv"><dt>Server</dt><dd id="ssh-reach-server">{% if ssh.reach.managed %}<span class="c-word" data-state="good">on</span> TCP {{ ssh.reach.port }}{% else %}<span class="c-word" data-state="muted">not f's</span>{% endif %}</dd></div>
+          <div class="c-kv"><dt>From</dt><dd id="ssh-reach-zones">{% if length(ssh.reach.zones) == 0 %}<span class="c-sub">no zone</span>{% else %}{% for z in ssh.reach.zones %}<span class="c-word" data-state="info">{{ z }}</span>{% if not loop.is_last %} {% endif %}{% endfor %}{% endif %}</dd></div>
+        </dl>
+        <p class="c-hint" id="ssh-reach-text">{{ ssh.reach.text }} The server and the zones are the box's: an admin sets them under Settings, Access.</p>
+      </div>
+    </section>
+{% endif %}
   </div>
 {% endif %}{% endif %}

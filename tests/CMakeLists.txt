@@ -215,6 +215,15 @@ if(TARGET test_ui_ssh)
   )
 endif()
 
+# My account and Settings, Access: their views and pages, rendered.
+if(TARGET test_ui_account)
+  target_link_libraries(test_ui_account PRIVATE ui_render)
+  target_compile_definitions(test_ui_account PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 if(TARGET test_ui_updates)
   target_link_libraries(test_ui_updates PRIVATE ui_render)
   target_compile_definitions(test_ui_updates PRIVATE

@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/account_page.h"
 #include "einheit/ui/adapter.h"
 
 namespace einheit::adapters::fw {
@@ -58,10 +59,19 @@ struct FwUiConfig {
   /// (docs/reference/change-rules.md). Read for every review and
   /// apply; an admin sets one under Settings, and fd writes the file.
   std::string change_rules_path = "/etc/f/change-rules.yaml";
-  /// Where sshd's host keys are (Settings, SSH), and the systemctl
-  /// ssh.service's state is read with.
+  /// Where sshd's host keys are (Settings, Access, SSH), and the
+  /// systemctl ssh.service's state is read with.
   std::string ssh_dir = "/etc/ssh";
   std::string systemctl = "systemctl";
+  /// The console's accounts (the framework's file): My account checks a
+  /// current password against it. Only f-confd writes it.
+  std::string users_file = "/etc/f/ui-users";
+  /// How long a session lasts unused, and at most: what My account says.
+  int session_idle_min = 15;
+  int session_max_h = 12;
+  /// Where this console listens, as it decided at its start (Settings,
+  /// Access).
+  ConsoleListenInfo listen;
   /// End this process so that its supervisor starts it again: called
   /// a moment after the console's certificate was replaced, because a
   /// server reads its certificate once. Unset: nothing restarts, and

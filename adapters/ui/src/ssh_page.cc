@@ -1,5 +1,5 @@
 /// @file ssh_page.cc
-/// @brief Settings: My account, SSH keys and Settings, SSH.
+/// @brief My account, SSH keys and Settings, Access, SSH.
 
 #include "adapters/fw/ssh_page.h"
 
@@ -78,7 +78,7 @@ auto StateWords(const json& account, int keys, bool managed) -> json {
             {"word", "kept"},
             {"tone", "muted"},
             {"text", "kept, and used once this box runs SSH (Settings, "
-                     "SSH)"}};
+                     "Access, SSH)"}};
   }
   if (state == "active") {
     return {{"state", "active"},

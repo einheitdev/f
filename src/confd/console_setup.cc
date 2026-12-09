@@ -27,6 +27,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <nlohmann/json.hpp>
+
 #include "einheit/ui/auth/user_store.h"
 
 namespace f::confd {
@@ -552,6 +554,186 @@ auto ConsoleSetup::StatusVerb() -> einheit::cli::confd::ProductVerb {
     }
     return Reply(body);
   };
+}
+
+namespace {
+
+auto AdminsIn(const std::vector<auth::UserRecord>& users) -> int {
+  return static_cast<int>(
+      std::count_if(users.begin(), users.end(), [](const auto& u) {
+        return u.role == auth::Role::Admin;
+      }));
+}
+
+auto JsonReply(const nlohmann::json& body) -> proto::Response {
+  return Reply(body.dump());
+}
+
+}  // namespace
+
+auto ConsoleSetup::UsersRefused(const proto::Request& req,
+                                bool admin_only) const
+    -> std::optional<proto::Response> {
+  if (deps_.users_off) {
+    if (auto off = deps_.users_off()) return Refusal("feature_off", *off);
+  }
+  if (admin_only && req.role != "admin") {
+    return Refusal("forbidden", "the console's accounts are an admin's");
+  }
+  if (AccountsOf(paths_.users_file) == Accounts::kBroken) {
+    return Refusal("users_unreadable",
+                   std::format("{} cannot be read as accounts",
+                               paths_.users_file),
+                   "fix or remove the line it names, at the box");
+  }
+  return std::nullopt;
+}
+
+auto ConsoleSetup::WriteUsers(const std::vector<auth::UserRecord>& users)
+    -> std::optional<proto::Response> {
+  auth::WriteOptions opts;
+  opts.mode = 0640;
+  opts.group = deps_.group;
+  if (const auto wrote = auth::WriteUsersFile(paths_.users_file, users, opts);
+      !wrote) {
+    return Refusal("write_failed", "the accounts could not be written: " +
+                                       wrote.error().message);
+  }
+  return std::nullopt;
+}
+
+auto ConsoleSetup::Users(const proto::Request& req) -> proto::Response {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (auto no = UsersRefused(req, true)) return *no;
+  const auto users = auth::LoadUsersFile(paths_.users_file);
+  nlohmann::json list = nlohmann::json::array();
+  if (users) {
+    for (const auto& u : *users) {
+      list.push_back(
+          {{"user", u.name}, {"role", std::string(auth::RoleName(u.role))}});
+    }
+  }
+  return JsonReply({{"users", list}});
+}
+
+auto ConsoleSetup::UserSet(const proto::Request& req) -> proto::Response {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (auto no = UsersRefused(req, true)) return *no;
+  if (req.args.size() != 3) {
+    return Refusal("bad_args",
+                   "ui_account_set takes a name, a role and a password hash "
+                   "or -");
+  }
+  const auto& name = req.args[0];
+  if (!auth::ValidUserName(name)) {
+    return Refusal("bad_name",
+                   "that is not a name an account can have: letters, "
+                   "digits, `.`, `-` and `_`, starting with a letter");
+  }
+  const auto role = auth::ParseRoleName(req.args[1]);
+  if (!role) {
+    return Refusal("bad_role", "a role is admin, operator or viewer");
+  }
+  const bool keep = req.args[2] == "-";
+  if (!keep && !LooksLikeHash(req.args[2])) {
+    return Refusal("bad_hash", "the password hash is not an argon2id hash");
+  }
+  auto users = auth::LoadUsersFile(paths_.users_file);
+  std::vector<auth::UserRecord> list =
+      users ? std::move(*users) : std::vector<auth::UserRecord>{};
+  if (list.empty()) {
+    return Refusal("no_accounts",
+                   "this box has no console account yet; the first is "
+                   "made with the setup code");
+  }
+  const auto* had = auth::FindUser(list, name);
+  if (had == nullptr && keep) {
+    return Refusal("not_found",
+                   std::format("there is no console account '{}'", name),
+                   "a new account needs a password");
+  }
+  auth::UserRecord rec{.name = name,
+                       .role = *role,
+                       .hash = keep ? had->hash : req.args[2]};
+  const bool existed = auth::UpsertUser(list, std::move(rec));
+  if (AdminsIn(list) == 0) {
+    return Refusal("last_admin",
+                   std::format("{} is the box's only admin; make another "
+                               "admin first",
+                               name));
+  }
+  if (auto no = WriteUsers(list)) return *no;
+  return JsonReply({{"user", name},
+                    {"role", std::string(auth::RoleName(*role))},
+                    {"action", existed ? "changed" : "created"},
+                    {"password", !keep}});
+}
+
+auto ConsoleSetup::UserDelete(const proto::Request& req) -> proto::Response {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (auto no = UsersRefused(req, true)) return *no;
+  if (req.args.size() != 1) {
+    return Refusal("bad_args", "ui_account_delete takes a name");
+  }
+  const auto& name = req.args[0];
+  auto users = auth::LoadUsersFile(paths_.users_file);
+  std::vector<auth::UserRecord> list =
+      users ? std::move(*users) : std::vector<auth::UserRecord>{};
+  if (!auth::RemoveUser(list, name)) {
+    return Refusal("not_found",
+                   std::format("there is no console account '{}'", name));
+  }
+  if (AdminsIn(list) == 0) {
+    return Refusal("last_admin",
+                   std::format("{} is the box's only admin; make another "
+                               "admin first",
+                               name));
+  }
+  if (auto no = WriteUsers(list)) return *no;
+  return JsonReply({{"user", name}, {"action", "removed"}});
+}
+
+auto ConsoleSetup::Password(const proto::Request& req) -> proto::Response {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (auto no = UsersRefused(req, false)) return *no;
+  if (req.args.size() != 2) {
+    return Refusal("bad_args", "ui_password takes a name and a hash");
+  }
+  const auto& name = req.args[0];
+  if (req.role != "admin" && name != req.user) {
+    return Refusal("forbidden", "a password is its own account's to change");
+  }
+  if (!LooksLikeHash(req.args[1])) {
+    return Refusal("bad_hash", "the password hash is not an argon2id hash");
+  }
+  auto users = auth::LoadUsersFile(paths_.users_file);
+  std::vector<auth::UserRecord> list =
+      users ? std::move(*users) : std::vector<auth::UserRecord>{};
+  const auto* had = auth::FindUser(list, name);
+  if (had == nullptr) {
+    return Refusal("not_found",
+                   std::format("there is no console account '{}'", name));
+  }
+  auth::UpsertUser(list, {.name = name, .role = had->role,
+                          .hash = req.args[1]});
+  if (auto no = WriteUsers(list)) return *no;
+  return JsonReply({{"user", name}, {"action", "password"}});
+}
+
+auto ConsoleSetup::UsersVerb() -> einheit::cli::confd::ProductVerb {
+  return [this](const proto::Request& req) { return Users(req); };
+}
+
+auto ConsoleSetup::UserSetVerb() -> einheit::cli::confd::ProductVerb {
+  return [this](const proto::Request& req) { return UserSet(req); };
+}
+
+auto ConsoleSetup::UserDeleteVerb() -> einheit::cli::confd::ProductVerb {
+  return [this](const proto::Request& req) { return UserDelete(req); };
+}
+
+auto ConsoleSetup::PasswordVerb() -> einheit::cli::confd::ProductVerb {
+  return [this](const proto::Request& req) { return Password(req); };
 }
 
 }  // namespace f::confd

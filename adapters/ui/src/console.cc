@@ -228,9 +228,13 @@ auto NavTree() -> const std::vector<NavSection>& {
          NavRole::kViewer},
         {"History", "changes.history", "/changes/history", "n_history",
          NavRole::kViewer}}},
-      // Settings is a page of its own, with one more under it.
+      // Settings is the box's: a page of its own (the change rules and
+      // the box), and the pages under it. What is the signed-in user's
+      // own is My account (/account), in the account menu.
       {"Settings", "system", "/settings", "system", "s", NavRole::kViewer,
-       {{"Backup", "system.backup", "/settings/backup", "n_backup",
+       {{"Access", "system.access", "/settings/access", "n_access",
+         NavRole::kViewer},
+        {"Backup", "system.backup", "/settings/backup", "n_backup",
          NavRole::kViewer},
         {"Updates", "system.updates", "/settings/updates", "n_updates",
          NavRole::kViewer},

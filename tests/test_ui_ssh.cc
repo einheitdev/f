@@ -1,5 +1,5 @@
 /// @file test_ui_ssh.cc
-/// @brief Settings: My account, SSH keys and Settings, SSH
+/// @brief My account, SSH keys and Settings, Access, SSH
 /// (adapters/fw/ssh_page.h), the view and the two templates.
 
 #include <string>
@@ -94,9 +94,9 @@ TEST(SshView, AViewerSeesNoSshAndTheFeatureOffHidesIt) {
   auto in = Input("admin", "karl");
   in.feature = false;
   EXPECT_FALSE(SshView(in)["shown"].get<bool>());
-  EXPECT_TRUE(Render("fw/settings_account", SshView(Input("viewer", "vic")))
+  EXPECT_TRUE(Render("fw/account_ssh", SshView(Input("viewer", "vic")))
                   .find("ssh-keys") == std::string::npos);
-  EXPECT_TRUE(Render("fw/settings_ssh", SshView(Input("viewer", "vic")))
+  EXPECT_TRUE(Render("fw/access_ssh", SshView(Input("viewer", "vic")))
                   .find("ssh-service") == std::string::npos);
 }
 
@@ -107,14 +107,14 @@ TEST(SshView, AnOperatorManagesTheirOwnKeysAndReadsTheServer) {
   EXPECT_FALSE(v.contains("root"));
   ASSERT_EQ(v["account"]["keys"].size(), 1u);
   EXPECT_EQ(v["account"]["status"]["state"], "active");
-  const auto account = Render("fw/settings_account", v);
+  const auto account = Render("fw/account_ssh", v);
   EXPECT_TRUE(Has(account, "id=\"ssh-key-form\""));
   EXPECT_TRUE(Has(account, "data-w=\"ssh-pubkey\""));
   EXPECT_TRUE(Has(account, "SHA256:ana"));
   // A comment is the key owner's text: escaped, never markup.
   EXPECT_FALSE(Has(account, "<b>ana</b>"));
   EXPECT_TRUE(Has(account, "&lt;b&gt;ana&lt;/b&gt;"));
-  const auto ssh = Render("fw/settings_ssh", v);
+  const auto ssh = Render("fw/access_ssh", v);
   EXPECT_TRUE(Has(ssh, "id=\"ssh-service\""));
   EXPECT_TRUE(Has(ssh, "read only"));
   EXPECT_FALSE(Has(ssh, "id=\"ssh-form\""));
@@ -128,7 +128,7 @@ TEST(SshView, AnAdminSeesEverybodyAndRootsListAndChangesTheServer) {
   EXPECT_TRUE(v["may_set"].get<bool>());
   EXPECT_EQ(v["everyone"].size(), 2u);
   EXPECT_EQ(v["root"].size(), 1u);
-  const auto ssh = Render("fw/settings_ssh", v);
+  const auto ssh = Render("fw/access_ssh", v);
   EXPECT_TRUE(Has(ssh, "id=\"ssh-form\""));
   EXPECT_TRUE(Has(ssh, "id=\"ssh-everyone\""));
   EXPECT_TRUE(Has(ssh, "SHA256:ana"));
@@ -141,14 +141,14 @@ TEST(SshView, SaysWhereThePolicyAdmitsThePortAndOffersTheRuleOnlyInside) {
   const auto v = SshView(Input("admin", "karl"));
   ASSERT_EQ(v["zones"].size(), 2u);
   EXPECT_TRUE(v["admitted"].get<bool>());
-  const auto ssh = Render("fw/settings_ssh", v);
+  const auto ssh = Render("fw/access_ssh", v);
   // lan admits 22; wan does not, and is the uplink: no Admit for it.
   EXPECT_TRUE(Has(ssh, "data-ssh-zone=\"lan\""));
   EXPECT_FALSE(Has(ssh, "Admit TCP 22 on wan"));
   auto in = Input("admin", "karl");
   in.policy = "zone lan = [lan0]\nzone dmz = [dmz0]\n@xdp(lan)\n"
               "default drop\n@xdp(dmz)\ndefault drop\n";
-  const auto none = Render("fw/settings_ssh", SshView(in));
+  const auto none = Render("fw/access_ssh", SshView(in));
   EXPECT_TRUE(Has(none, "Admit TCP 22 on lan"));
   EXPECT_TRUE(Has(none, "reached from nowhere"));
 }
@@ -160,7 +160,7 @@ TEST(SshView, AStagedChangeIsSaidAndTheFormShowsIt) {
   EXPECT_TRUE(v["service"]["staged"].get<bool>());
   EXPECT_EQ(v["service"]["port"], 22);
   EXPECT_EQ(v["service"]["form"]["port"], 2222);
-  EXPECT_TRUE(Has(Render("fw/settings_ssh", v), "id=\"ssh-staged\""));
+  EXPECT_TRUE(Has(Render("fw/access_ssh", v), "id=\"ssh-staged\""));
 }
 
 TEST(SshView, BeforeFRunsSshdKeysAreKeptAndSaidToBe) {

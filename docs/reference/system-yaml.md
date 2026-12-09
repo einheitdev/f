@@ -314,7 +314,7 @@ ssh:
   root_login: keys
 ```
 
-Any `ssh:` at all, even an empty one, hands sshd to f; a document without it leaves sshd as the image or the distribution set it up, and f writes nothing for it. `einheit-f set ssh <setting> <value>` and the console's Settings › SSH edit it; `no ssh` takes it out.
+Any `ssh:` at all, even an empty one, hands sshd to f; a document without it leaves sshd as the image or the distribution set it up, and f writes nothing for it. `einheit-f set ssh <setting> <value>` and the console's Settings › Access › SSH edit it; `no ssh` takes it out.
 
 | Key | Default | |
 |---|---|---|

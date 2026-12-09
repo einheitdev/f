@@ -1,0 +1,104 @@
+{# My account (adapters/fw/account_page.h): what is the signed-in user's
+   own, and nothing that is the box's. Who they are and what their role
+   may do, their password, their SSH keys (fw/account_ssh), their
+   preferences and the terminals the console keeps for them. Every
+   signed-in user has it, a viewer included.
+
+   A preference saves when it is changed (/brand/settings.js posts it to
+   /settings/prefs); the password and the keys are forms. #}
+<div class="c-toolbar"><span class="c-title">My account</span><span class="c-note">{{ user }}</span><span class="c-word" data-state="info" id="account-role">{{ role }}</span></div>
+<div class="c-content" id="account" data-settings-page>
+  <h2 class="c-section" id="who-you-are"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>Who you are</h2>
+  <div class="c-row">
+    <section class="c-panel c-f4" aria-label="Signed in" id="account-who">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>Signed in</span></div>
+      <div class="c-panel-body c-pad"><dl class="c-kvs">
+{% for f in who %}
+        <div class="c-kv"><dt>{{ f.k }}</dt><dd>{% if existsIn(f, "word") %}<span class="c-word" data-state="{{ f.state }}">{{ f.word }}</span>{% if f.v != "" %} {% endif %}{% endif %}{{ f.v }}{% if existsIn(f, "more") %}<button type="button" class="c-info c-info-more" popovertarget="who-more-{{ loop.index }}" aria-expanded="false">more</button><span class="c-pop" id="who-more-{{ loop.index }}" popover>{{ f.more }}</span>{% endif %}</dd></div>
+{% endfor %}
+      </dl>
+      <p class="c-hint">Your role is set by an admin, under Settings, Access.</p></div>
+    </section>
+{% if password.shown %}
+    <section class="c-panel c-panel-form c-f5" aria-label="Password" id="password">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#key"/></svg><span>Password</span></div>
+      <div class="c-panel-body c-pad">
+        <form class="c-form" id="password-form" data-post="/account/password" autocomplete="off" data-confirm="Change your password?" data-confirm-effect="Every browser you are signed in with is signed out, this one included: you sign in again with the new password." data-confirm-ok="Change it">
+          <div class="c-fields">
+            <label class="c-fld" for="password-current"><span>Current password</span>
+              <input type="password" id="password-current" name="current" autocomplete="current-password" required></label>
+            <label class="c-fld" for="password-new"><span>New password<small class="c-fld-q">{{ password.min }} or more</small></span>
+              <input type="password" id="password-new" name="password" autocomplete="new-password" minlength="{{ password.min }}" required></label>
+            <label class="c-fld" for="password-again"><span>Again</span>
+              <input type="password" id="password-again" name="again" autocomplete="new-password" minlength="{{ password.min }}" required></label>
+          </div>
+          <div class="c-form-error" data-error hidden id="password-said"></div>
+          <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="password-change"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Change</button></div>
+        </form>
+      </div>
+    </section>
+{% endif %}
+  </div>
+{% include "fw/account_ssh" %}
+  <h2 class="c-section" id="my-preferences"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg>My preferences<button type="button" class="c-info" popovertarget="about-prefs" aria-label="About my preferences" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-prefs" popover>Yours alone, kept on this box with your account ({{ user }}), so they are the same in every browser you sign in from. Each is saved when you change it.</span></h2>
+  <div class="c-row" data-settings="prefs">
+{% for g in groups %}
+    <section class="c-panel c-f4" aria-label="{{ g.title }}" id="prefs-{{ g.key }}">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.icon }}"/></svg><span>{{ g.title }}</span></div>
+      <div class="c-panel-body">
+        <ul class="c-set c-set-stack">
+{% for it in g.items %}
+          <li data-setting="{{ it.key }}">
+            <span class="c-set-label"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{{ it.icon }}"/></svg><span id="label-{{ it.key }}">{{ it.label }}</span><button type="button" class="c-info" popovertarget="about-{{ it.key }}" aria-label="About {{ it.label }}" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-{{ it.key }}" popover>{{ it.about }}</span></span>
+            <span class="c-set-control">
+{% if it.kind == "choice" or it.kind == "switch" %}
+              <span class="c-seg" data-choice="{{ it.key }}" data-pref="{{ it.key }}" data-chosen="{{ it.value }}" role="group" aria-labelledby="label-{{ it.key }}">{% for o in it.options %}<button type="button" data-value="{{ o.value }}" aria-pressed="{% if o.on %}true{% else %}false{% endif %}">{{ o.label }}</button>{% endfor %}</span>
+{% else if it.kind == "select" %}
+              <select data-pref="{{ it.key }}" aria-labelledby="label-{{ it.key }}">{% for o in it.options %}<option value="{{ o.value }}"{% if o.on %} selected{% endif %}>{{ o.label }}</option>{% endfor %}</select>
+{% else %}
+              <input type="number" data-pref="{{ it.key }}" min="{{ it.min }}" max="{{ it.max }}" step="1" value="{{ it.value }}" inputmode="numeric" aria-labelledby="label-{{ it.key }}"><span class="c-set-unit">{{ it.unit }}</span>
+{% endif %}
+              <span class="c-set-state" data-set-state role="status"></span>
+            </span>
+          </li>
+{% endfor %}
+        </ul>
+      </div>
+    </section>
+{% endfor %}
+  </div>
+  <h2 class="c-section" id="my-sessions"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Sessions<button type="button" class="c-info" popovertarget="about-sessions" aria-label="About your sessions" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="about-sessions" popover><p>A browser stays signed in until it signs out, is left for {{ session.idle_min }} minutes, or has been signed in for {{ session.max_h }} hours. A new password signs out every browser of yours; the console does not list them one by one.</p><p>A terminal is kept for you while you move from page to page, and ends when you close it, when the CLI ends, or after 15 minutes without a key typed in it.</p></span></h2>
+  <div class="c-row">
+    <section class="c-panel c-f4" aria-label="This browser" id="session-browser">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#user"/></svg><span>This browser</span><span class="c-word" data-state="good">signed in</span></div>
+      <div class="c-panel-body c-pad">
+        <dl class="c-kvs">
+          <div class="c-kv"><dt>As</dt><dd>{{ user }}</dd></div>
+          <div class="c-kv"><dt>Idle limit</dt><dd>{{ session.idle_min }} min</dd></div>
+          <div class="c-kv"><dt>Longest</dt><dd>{{ session.max_h }} h</dd></div>
+        </dl>
+        <p class="c-hint">Log out, in the account menu, ends this browser's session{% if password.shown %}; a new password ends every browser's{% endif %}.</p>
+      </div>
+    </section>
+{% if terminals.shown %}
+    <section class="c-panel c-f7" aria-label="Your terminals" id="session-terminals">
+      <div class="c-panel-head"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#terminal"/></svg><span>Your terminals</span><span class="c-panel-tools">{{ length(terminals.rows) }}</span></div>
+      <div class="c-panel-body">
+{% if length(terminals.rows) == 0 %}
+        <div class="c-empty" id="terminals-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#terminal"/></svg><strong>No terminal</strong><p>Open one with the terminal button in the top bar.</p></div>
+{% else %}
+        <table class="c-table" id="terminal-list">
+          <colgroup><col><col style="width: 22%"><col style="width: 22%"><col style="width: 52px"></colgroup>
+          <thead><tr><th>Session</th><th>Started</th><th>Idle</th><th><span class="c-visually-hidden">End</span></th></tr></thead>
+          <tbody>
+{% for t in terminals.rows %}
+            <tr data-terminal="{{ t.id }}"><td><span class="c-mono">{{ t.short }}</span> {% if t.open %}<span class="c-word" data-state="good">{% if t.attached > 0 %}on a page{% else %}open{% endif %}</span>{% else %}<span class="c-word" data-state="muted">ended</span> <span class="c-sub">{{ t.why }}</span>{% endif %}</td><td><time data-ts="{{ t.started }}">{{ t.age }}</time></td><td>{{ t.idle }}</td><td class="c-right">{% if t.open %}<button type="button" class="c-ibtn c-ibtn-danger" data-tip data-post="/account/terminals/close" data-body="{&quot;id&quot;: &quot;{{ t.id }}&quot;}" data-confirm="End this terminal?" data-confirm-effect="The einheit-f session in it ends at once, and a page that shows it says so." data-confirm-ok="End it" data-confirm-kind="danger" aria-label="End the terminal {{ t.short }}"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>{% endif %}</td></tr>
+{% endfor %}
+          </tbody>
+        </table>
+{% endif %}
+      </div>
+    </section>
+{% endif %}
+  </div>
+</div>

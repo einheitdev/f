@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -74,6 +75,20 @@ std::atomic<bool> g_stop{false};
 auto RequestStop() -> void {
   g_stop.store(true);
   g_cv.notify_all();
+}
+
+/// Why the console's accounts may not be changed through this daemon
+/// now (the `console-users` feature is off), or nothing: read at each
+/// ask, as every feature is.
+auto UsersOff(const f::sysconfig::FeaturePaths& features)
+    -> std::function<std::optional<std::string>()> {
+  return [features]() -> std::optional<std::string> {
+    const auto now = f::sysconfig::LoadFeatures(features);
+    if (now.Enabled(f::sysconfig::Feature::kConsoleUsers)) {
+      return std::nullopt;
+    }
+    return now.WhyOff(f::sysconfig::Feature::kConsoleUsers);
+  };
 }
 
 }  // namespace
@@ -403,6 +418,7 @@ auto main(int argc, char** argv) -> int {
       console_deps.hostname = host;
     }
   }
+  console_deps.users_off = UsersOff(opts.features);
   f::confd::ConsoleSetup console_setup(console, console_deps);
   if (!no_console) {
     for (const auto& line : console_setup.Prepare()) {
@@ -413,6 +429,12 @@ auto main(int argc, char** argv) -> int {
         console_setup.TlsInstallVerb();
     rt_opts.verbs[f::confd::kUiConsoleStatusVerb] =
         console_setup.StatusVerb();
+    // The accounts, from Settings, Access and My account.
+    rt_opts.verbs[f::confd::kUiUsersVerb] = console_setup.UsersVerb();
+    rt_opts.verbs[f::confd::kUiUserSetVerb] = console_setup.UserSetVerb();
+    rt_opts.verbs[f::confd::kUiUserDeleteVerb] =
+        console_setup.UserDeleteVerb();
+    rt_opts.verbs[f::confd::kUiPasswordVerb] = console_setup.PasswordVerb();
   }
 
   // The box's own update. f-confd only runs `f-update`, which writes

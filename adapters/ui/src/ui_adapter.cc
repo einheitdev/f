@@ -77,6 +77,7 @@
 #include "einheit/cli/transport/zmq_local.h"
 #include "einheit/ui/auth/gate.h"
 #include "einheit/ui/auth/password.h"
+#include "einheit/ui/auth/user_store.h"
 #include "einheit/ui/route.h"
 #include "einheit/ui/static_files.h"
 #include "einheit/ui/stream.h"
@@ -84,6 +85,7 @@
 #include "einheit/ui/numbers.h"
 #include "einheit/ui/widgets/gallery.h"
 
+#include "adapters/fw/account_page.h"
 #include "adapters/fw/changes_area.h"
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
@@ -897,7 +899,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/changes/pending", "Pending changes", "changes.pending", "changes"},
         {"/changes/history", "History of changes", "changes.history",
          "changes"},
+        {"/account", "My account", "account", "user"},
         {"/settings", "Settings", "system", "monitor"},
+        {"/settings/access", "Access", "system.access", "monitor"},
         {"/settings/backup", "Backup", "system.backup", "monitor"},
         {"/settings/updates", "Updates", "system.updates", "monitor"},
         {"/settings/monitoring", "Monitoring", "system.monitoring",
@@ -946,6 +950,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             Reachable(prefs_.Get(user), StartPagesOf(shell)),
             "/settings/prefs", !prefs_.Has(user),
             ui::numbers::GroupForLanguages(ui::numbers::RequestLanguages()));
+        // The account menu: what is this user's own first, then the
+        // box's settings (everybody reads them; an admin changes them).
+        shell["account"] = {{"href", "/account"}, {"label", "My account"}};
         shell["settings"] = {{"href", "/settings"}, {"label", "Settings"}};
       }
       return json{{"console", std::move(shell)}};
@@ -1818,23 +1825,177 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               return Done();
             });
 
-    // -- Settings: what the user chose, the box's change rules, and
-    //    what the System page showed --
+    // -- Settings: the box's change rules and what the System page
+    //    showed. What is the user's own is My account; who may reach
+    //    the box is Settings, Access (adapters/fw/account_page.h) --
     CROW_ROUTE(app, "/system")([] { return Moved("/settings"); });
     CROW_ROUTE(app, "/settings")
     ([eng, this](const crow::request& req) {
       return Page(*eng, req, "fw/settings", SettingsData(req), "Settings",
                   "system", "system", {"box", "settings"},
+                  {"/brand/settings.js"});
+    });
+    // The pages that were part of Settings, for a bookmark or a hint
+    // that still names them.
+    CROW_ROUTE(app, "/settings/account")([] {
+      return Moved(*MovedTo("/settings/account"));
+    });
+    CROW_ROUTE(app, "/settings/users")([] {
+      return Moved(*MovedTo("/settings/users"));
+    });
+
+    // -- My account: the signed-in user's own, whatever their role --
+    CROW_ROUTE(app, "/account")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/account", AccountData(req), "My account",
+                  "account", "account", {"box", "my account"},
                   {"/brand/settings.js", "/brand/ssh.js"});
     });
+    // A new password for one's own account: the current one checked
+    // here against the accounts file, the new one hashed here and
+    // handed to f-confd, which writes the file. Every session of the
+    // account ends with it, this one included.
+    CROW_ROUTE(app, "/account/password")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved(*MovedTo("/account/password"));
+              }
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (req.body.size() > 8 * 1024) {
+                return Failed("that is not a password form", 413);
+              }
+              auto body = BodyJson(req);
+              if (auto no = PasswordFormRefusal(body)) return Failed(*no);
+              if (const auto wait = PasswordLocked(who.user); wait > 0) {
+                return Failed(std::format("too many wrong passwords; try "
+                                          "again in {} minute(s)",
+                                          (wait + 59) / 60),
+                              429);
+              }
+              const auto users = ui::auth::LoadUsersFile(cfg_.users_file);
+              const auto* rec =
+                  users ? ui::auth::FindUser(*users, who.user) : nullptr;
+              auto current = Field(body, "current");
+              const bool right =
+                  rec != nullptr &&
+                  ui::auth::VerifyPassword(rec->hash, current);
+              ui::auth::Wipe(current);
+              if (!right) {
+                PasswordFailed(who.user);
+                return Failed("that is not your current password", 403);
+              }
+              auto password = Field(body, "password");
+              const auto hash = ui::auth::HashPassword(password);
+              ui::auth::Wipe(password);
+              body = json();
+              if (!hash) return Failed(hash.error().message);
+              const auto got =
+                  confd_.Ask(who, "ui_password", {who.user, *hash}, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the accounts, is not "
+                              "answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(who, "password", "changed their own");
+              // The next page is the login: this session has ended.
+              return JsonReply({{"ok", true}, {"next", "/account"}});
+            });
+    // One of the user's own terminals, ended from My account.
+    CROW_ROUTE(app, "/account/terminals/close")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role) || !terminals_) {
+                return Failed("the terminal is an operator's or an admin's",
+                              403);
+              }
+              const auto id = Field(BodyJson(req), "id");
+              if (!terminals_->Close(id, who.user, "ended from My account")) {
+                return Failed("that is not a terminal of yours that is open",
+                              404);
+              }
+              return JsonReply({{"ok", true}});
+            });
+
+    // -- Settings, Access: who may reach the box, and how --
+    CROW_ROUTE(app, "/settings/access")
+    ([eng, this](const crow::request& req) {
+      return Page(*eng, req, "fw/access", AccessData(req), "Access",
+                  "system.access", "system", {"box", "settings", "access"},
+                  {"/brand/settings.js"});
+    });
+    // The console's accounts, an admin's: `{op: add|role|password|delete,
+    // name, role, password, again}`, judged by ConsoleUserEditOf and done
+    // by f-confd, as `set ui user` and `no ui user` are at the CLI.
+    CROW_ROUTE(app, "/settings/access/users")
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved("/settings/access#console-users");
+              }
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("the console's accounts are an admin's", 403);
+              }
+              if (req.body.size() > 8 * 1024) {
+                return Failed("that is not an account form", 413);
+              }
+              const auto users = confd_.Ask(who, "ui_accounts", {}, "");
+              if (!users.reached) {
+                return Failed("f-confd, which keeps the accounts, is not "
+                              "answering; nothing was changed",
+                              503);
+              }
+              if (!users.ok) return Failed(users.error);
+              auto edit = ConsoleUserEditOf(
+                  BodyJson(req), who.user,
+                  json::parse(users.data, nullptr, false));
+              if (!edit) return Failed(edit.error());
+              std::vector<std::string> args{edit->name};
+              if (edit->verb == "ui_account_set") args.push_back(edit->role);
+              if (!edit->password.empty()) {
+                const auto hash = ui::auth::HashPassword(edit->password);
+                ui::auth::Wipe(edit->password);
+                if (!hash) return Failed(hash.error().message);
+                args.push_back(*hash);
+              } else if (edit->verb == "ui_account_set") {
+                args.push_back("-");
+              }
+              const auto got = confd_.Ask(who, edit->verb, args, "");
+              if (!got.reached) {
+                return Failed("f-confd, which keeps the accounts, is not "
+                              "answering; nothing was changed",
+                              503);
+              }
+              if (!got.ok) return Failed(got.error);
+              changes_.Record(
+                  who, "console user",
+                  edit->what == "role"
+                      ? std::format("{} is {} now", edit->name, edit->role)
+                  : edit->what == "created"
+                      ? std::format("{} made, {}", edit->name, edit->role)
+                      : std::format("{}: {}", edit->name, edit->what));
+              return JsonReply(
+                  {{"ok", true},
+                   {"next", "/settings/access?users=" + Again() +
+                                "#console-users"}});
+            });
     // The console's own certificate, replaced by an admin's: the PEM
     // texts go to f-confd, which checks that they belong together and
     // writes them; this process may not write /etc/f. Then it ends,
     // and systemd starts it again with the new certificate: a server
     // reads its certificate once.
     CROW_ROUTE(app, "/settings/certificate")
-        .methods(crow::HTTPMethod::Post)(
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved(*MovedTo("/settings/certificate"));
+              }
               const auto who = WhoOf(req);
               if (who.role != "admin") {
                 return Failed("the console's certificate is an admin's "
@@ -1885,8 +2046,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // other (adapters/fw/ssh_page.h). The port must be one the policy
     // admits somewhere; this page never opens one.
     CROW_ROUTE(app, "/settings/ssh")
-        .methods(crow::HTTPMethod::Post)(
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved(*MovedTo("/settings/ssh"));
+              }
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               if (who.role != "admin") {
@@ -1905,8 +2069,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // fingerprint}`. f-confd keeps them and says what it did in its
     // log; an operator's are their own, an admin's anybody's.
     CROW_ROUTE(app, "/settings/ssh/keys")
-        .methods(crow::HTTPMethod::Post)(
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved(*MovedTo("/settings/ssh/keys"));
+              }
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               if (who.role != "admin" && who.role != "operator") {
@@ -1964,16 +2131,16 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                                     .value("fingerprint", std::string()),
                                 target));
               }
-              // A query that changes, so that the page is read again
-              // and not only scrolled to the anchor it is already at.
-              const auto again = std::to_string(
-                  std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count());
+              // One's own keys are on My account; somebody else's, and
+              // root's, under Settings, Access, where an admin took them
+              // away or added them.
+              const bool own = Field(body, "who").empty();
               json reply = {
                   {"ok", true},
-                  {"next", "/settings?ssh=" + again +
-                               (target == who.user ? "#ssh-keys" : "#ssh")}};
+                  {"next", own ? "/account?ssh=" + Again() + "#my-ssh"
+                               : "/settings/access?ssh=" + Again() +
+                                     (target == "root" ? "#ssh-root"
+                                                       : "#ssh-everyone")}};
               if (j.is_object() && j.contains("sync_error")) {
                 reply["warning"] = j["sync_error"];
               }
@@ -1982,8 +2149,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // One preference of whoever is signed in: `{key: value}`. Every
     // role may; it is their own.
     CROW_ROUTE(app, "/settings/prefs")
-        .methods(crow::HTTPMethod::Post)(
+        .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
             [this](const crow::request& req) {
+              if (req.method == crow::HTTPMethod::Get) {
+                return Moved(*MovedTo("/settings/prefs"));
+              }
               const auto who = WhoOf(req);
               const auto body = BodyJson(req);
               if (body.empty()) return Failed("no preference was named");
@@ -2939,6 +3109,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   /// By user: a digest of the staged system edits whose diff the
   /// network review page last showed them. The change rule `review`.
   std::mutex net_seen_mu_;
+  // Wrong current passwords on My account, by user: a few, then a
+  // wait, as at the login.
+  struct PasswordTries {
+    int failures = 0;
+    int64_t locked_until_s = 0;
+  };
+  std::mutex pw_mu_;
+  std::map<std::string, PasswordTries> pw_tries_;
   std::map<std::string, std::string> net_seen_;
   ConfdClient confd_;
   SystemChanges system_;
@@ -3471,10 +3649,21 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return SshView(in);
   }
 
+  /// Settings: the box's change rules and what the box is. What was
+  /// the user's own here is My account (AccountData).
   auto SettingsData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     auto data = console_.System(who.user, who.role);
+    data.erase("account");
     data["features"] = FeaturesJson(CurrentFeatures());
+    data["rules"] = SettingsView(SettingsInputOf(who))["rules"];
+    data["user"] = who.user;
+    data["role"] = who.role;
+    data["moved"] = MovedAnchors().dump();
+    return data;
+  }
+
+  auto SettingsInputOf(const Who& who) -> SettingsInput {
     SettingsInput in;
     in.starts = StartPagesOf(ShellMeta(who.user, who.role));
     in.prefs = prefs_.Get(who.user);
@@ -3482,14 +3671,87 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     in.role = who.role;
     in.policy_changes = ChangesPolicy();
     in.system_changes = ChangesSystem();
-    const auto view = SettingsView(in);
-    data["groups"] = view["groups"];
-    data["rules"] = view["rules"];
+    return in;
+  }
+
+  /// My account (adapters/fw/account_page.h): who the user is, their
+  /// password, SSH keys, preferences and terminals.
+  auto AccountData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto features = CurrentFeatures();
+    AccountInput in;
+    in.user = who.user;
+    in.role = who.role;
+    in.password = ConsoleAllows("account-password", features);
+    in.ssh = SshData(who);
+    in.terminals = MayChange(who.role) && terminals_ &&
+                   ConsoleAllows("account-terminals", features);
+    if (in.terminals) in.terminal_list = terminals_->List(who.user);
+    in.now_s = NowS();
+    in.session_idle_min = cfg_.session_idle_min;
+    in.session_max_h = cfg_.session_max_h;
+    auto data = AccountView(in);
+    data["groups"] = SettingsView(SettingsInputOf(who))["groups"];
+    return data;
+  }
+
+  /// Settings, Access (adapters/fw/account_page.h): the console's
+  /// accounts, its certificate and where it listens, and SSH.
+  auto AccessData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto features = CurrentFeatures();
+    AccessInput in;
+    in.user = who.user;
+    in.role = who.role;
+    in.users_feature = ConsoleAllows("access-users", features);
+    in.listen = cfg_.listen;
+    if (in.users_feature && who.role == "admin") {
+      const auto got = confd_.Ask(who, "ui_accounts", {}, "");
+      if (got.reached && got.ok) {
+        in.users = json::parse(got.data, nullptr, false);
+        if (!in.users.is_object()) in.users = nullptr;
+      } else {
+        in.users_error =
+            got.reached ? got.error
+                        : std::string("f-confd, which keeps the accounts, "
+                                      "is not answering");
+      }
+    }
+    auto data = AccessView(in);
+    data["host"] = console_.System(who.user, who.role).value("host", "");
     data["user"] = who.user;
     data["role"] = who.role;
     data["cert"] = CertificateData(who);
     data["ssh"] = SshData(who);
     return data;
+  }
+
+  /// A query that changes, so that a page is read again after a post
+  /// and not only scrolled to the anchor it is already at.
+  static auto Again() -> std::string {
+    return std::to_string(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+  }
+
+  /// Seconds `user` must still wait before a current password is
+  /// checked again, or 0.
+  auto PasswordLocked(const std::string& user) -> int64_t {
+    std::lock_guard<std::mutex> lk(pw_mu_);
+    const auto it = pw_tries_.find(user);
+    if (it == pw_tries_.end()) return 0;
+    return std::max<int64_t>(0, it->second.locked_until_s - NowS());
+  }
+
+  /// One wrong current password: five, and fifteen minutes' wait.
+  auto PasswordFailed(const std::string& user) -> void {
+    std::lock_guard<std::mutex> lk(pw_mu_);
+    auto& t = pw_tries_[user];
+    if (++t.failures >= 5) {
+      t.failures = 0;
+      t.locked_until_s = NowS() + 15 * 60;
+    }
   }
 
   auto ShellMeta(const std::string& user, const std::string& role) -> json {

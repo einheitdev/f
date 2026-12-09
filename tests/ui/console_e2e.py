@@ -20,6 +20,7 @@ whose policy records none cannot satisfy.
 
 import argparse
 import base64
+import collections
 import itertools
 import json
 import pathlib
@@ -28,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -849,6 +851,11 @@ class Firefox:
     if not url:
       self.close()
       raise RuntimeError("Firefox did not open its BiDi port")
+    # Firefox goes on writing to stderr (a warning for every password
+    # field on an http page, among others). A pipe nobody reads fills,
+    # and then Firefox blocks on its next write and every page hangs.
+    self.stderr_tail = collections.deque(maxlen=50)
+    threading.Thread(target=self._drain, daemon=True).start()
     self._ws = connect(url + "/session", max_size=MAX_FRAME,
                        ping_interval=None)
     self._ids = itertools.count(1)
@@ -859,6 +866,11 @@ class Firefox:
               events=["browsingContext.userPromptOpened"])
     tree = self.call("browsingContext.getTree")
     self._ctx = tree["contexts"][0]["context"]
+
+  def _drain(self):
+    """Read Firefox's stderr to its end, keeping the last lines."""
+    for line in self._proc.stderr:
+      self.stderr_tail.append(line.rstrip())
 
   def close(self):
     """Stop the browser this object started, and only that one."""
@@ -1022,6 +1034,8 @@ PAGES = [
     ("/network/diagnostics", "Diagnostics", "#diag-neighbours"),
     ("/settings/backup", "Backup", "#backup-page"),
     ("/settings", "Settings", "#settings .c-set"),
+    ("/settings/access", "Access", "#console-certificate"),
+    ("/account", "My account", "#account .c-set"),
 ]
 
 def login(b, c, url, user, password):
@@ -4879,35 +4893,53 @@ def _reset_settings(b, url, box):
     _box(box, "rm", "-f", "/etc/f/change-rules.yaml")
 
 def settings_page_checks(b, c, url, shots):
-  """The page itself: its sections, what it kept, and how it holds."""
+  """Settings is the box's; My account is the user's own: the sections
+  of each, what Settings kept, where the old addresses lead, the
+  account menu, and how both pages hold."""
   b.size(*DESKTOP)
   b.goto(url + "/system")
   c.that(b.js("location.pathname") == "/settings",
          "the System page's address leads to Settings")
   for sel, what in (
-      ("#my-preferences", "a section My preferences"),
       ("#change-rules", "a section Change rules"),
       ("#this-box", "and what the System page showed, under This box"),
-      ("#prefs-look [data-pref=theme]", "the theme, under Look"),
-      ("#prefs-time [data-pref=time_zone]", "the time zone, under Time"),
-      ("#prefs-editor [data-pref=editor_vim]", "Vim keys, under Editor"),
       ("#rules-list [data-rule=review]", "the review rule, for an admin"),
-      ("#features-profile", "the box's profile")):
+      ("#features-profile", "the box's profile"),
+      ("#settings-moved a[href='/account']", "a link to My account")):
     c.has(b, sel, f"Settings has {what}")
+  for sel in ("#my-preferences", "[data-pref]", "#my-ssh", "#ssh",
+              "#console-certificate"):
+    c.that(not b.js(f"!!document.querySelector({sel!r})"),
+           f"Settings has nothing of the user's own or of Access: no {sel}")
   kept = b.js("document.querySelector('#settings').innerText")
-  for word in ("Firewall daemon", "This dashboard", "Signed in",
-               "Sampling", "Autoreload"):
+  for word in ("Firewall daemon", "This dashboard", "Sampling",
+               "Autoreload"):
     c.that(word in kept, f"Settings still shows {word!r}")
   c.that(b.js("document.querySelector('.c-rail [aria-current=\"page\"]')"
               ".dataset.nav") == "Settings",
          "Settings is the marked entry of the rail")
+  # My account: who, the password, the preferences, the sessions.
+  b.goto(url + "/account")
+  for sel, what in (
+      ("#who-you-are", "who you are"),
+      ("#password-form", "the password form"),
+      ("#my-preferences", "a section My preferences"),
+      ("#prefs-look [data-pref=theme]", "the theme, under Look"),
+      ("#prefs-time [data-pref=time_zone]", "the time zone, under Time"),
+      ("#prefs-editor [data-pref=editor_vim]", "Vim keys, under Editor"),
+      ("#my-sessions", "the sessions")):
+    c.has(b, sel, f"My account has {what}")
+  c.that("Signed in" in b.js("document.querySelector('#account').innerText"),
+         "My account shows who is signed in")
+  c.that(not b.js("!!document.querySelector('.c-rail [aria-current]')"),
+         "My account is no entry of the rail: it is the account menu's")
   # Icons first, short labels, and the long of it behind an i.
-  labels = b.js("Array.from(document.querySelectorAll('#settings "
+  labels = b.js("Array.from(document.querySelectorAll('#account "
                 ".c-set-label > span:not(.c-pop)')).map(e => "
                 "e.textContent.trim())")
   c.that(labels and max(len(t) for t in labels) <= 20,
          f"every setting's label is a few words ({labels})")
-  c.that(b.js("Array.from(document.querySelectorAll('#settings .c-set > li'))"
+  c.that(b.js("Array.from(document.querySelectorAll('#account .c-set > li'))"
               ".every(li => li.querySelector('.c-set-label > svg.c-ic') && "
               "li.querySelector('.c-info[popovertarget]'))"),
          "every setting has its icon and an i for what it does")
@@ -4923,47 +4955,92 @@ def settings_page_checks(b, c, url, shots):
   b.key("Escape")
   b.wait("!document.querySelector('#about-theme').matches(':popover-open')",
          "Esc to close the popover")
-  # The account menu leads here.
+  # The old addresses lead to where their part is now.
+  for old, path, hash_ in (
+      ("/settings/prefs", "/account", "#my-preferences"),
+      ("/settings#my-preferences", "/account", "#my-preferences"),
+      ("/settings#prefs-editor", "/account", "#my-preferences"),
+      ("/settings#my-account", "/account", "#my-ssh"),
+      ("/settings/ssh", "/settings/access", "#ssh"),
+      ("/settings#console-certificate", "/settings/access",
+       "#console-certificate"),
+      ("/settings/certificate", "/settings/access",
+       "#console-certificate")):
+    b.goto(url + old)
+    b.wait(f"location.pathname === {path!r} && "
+           "document.readyState === 'complete'", f"{old} to lead on")
+    c.that(b.js("location.hash") == hash_,
+           f"{old} leads to {path}{hash_} ({b.js('location.hash')!r})")
+  # The account menu: My account first, then Settings, the theme and
+  # Log out; My account is found by "Go to a page".
   b.goto(url + "/")
   b.js("document.querySelector('.c-avatar').click()")
-  c.that(b.js("document.querySelector('#c-menu-settings')"
+  items = b.js("Array.from(document.querySelectorAll('#c-user-menu "
+               ".c-menu-item')).map(e => e.textContent.trim())")
+  c.that(items[:2] == ["My account", "Settings"] and
+         items[-1] == "Log out",
+         f"the account menu leads with My account, then Settings ({items})")
+  c.that(b.js("document.querySelector('#c-menu-account')"
+              ".getAttribute('href')") == "/account" and
+         b.js("document.querySelector('#c-menu-settings')"
               ".getAttribute('href')") == "/settings",
-         "the account menu has a link to Settings")
+         "and links to both")
   b.js("document.querySelector('.c-avatar').click()")
+  b.js("var i = document.querySelector('[data-cmd]'); i.focus(); "
+       "i.value = 'my acc'; i.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.pump(0.3)
+  found = b.js("Array.from(document.querySelectorAll('#c-cmd-menu a'))"
+               ".map(a => a.getAttribute('href'))")
+  c.that("/account" in found, f"Go to a page finds My account ({found})")
+  b.js("var i = document.querySelector('[data-cmd]'); "
+       "i.value = 'access'; i.dispatchEvent(new Event('input', "
+       "{bubbles: true}))")
+  b.pump(0.3)
+  found = b.js("Array.from(document.querySelectorAll('#c-cmd-menu a'))"
+               ".map(a => a.getAttribute('href'))")
+  c.that("/settings/access" in found,
+         f"and Settings, Access ({found})")
+  b.key("Escape")
   # Both themes, a desktop and a phone: nothing clipped, nothing wider
   # than the window, and the screenshots.
   for theme in ("dark", "light"):
     _set_pref(b, url, "theme", theme)
     for name, (w, h) in (("1440", DESKTOP), ("390", PHONE)):
       b.size(w, h)
+      for path, page, tag in (("/settings", "#settings", "settings"),
+                              ("/account", "#account", "account"),
+                              ("/settings/access", "#access", "access")):
+        b.goto(url + path)
+        c.that(b.js("document.documentElement.dataset.theme") == theme,
+               f"{path} is in the {theme} theme at {w}px")
+        for problem in b.js(LAYOUT_AUDIT):
+          c.that(False, f"{path}, {theme}, {w}px: {problem}")
+        c.that(b.js("document.documentElement.scrollWidth <= "
+                    "window.innerWidth + 1"),
+               f"{path} does not scroll sideways at {w}px ({theme})")
+        # Every control can be reached: none is wider than the page.
+        c.that(b.js(
+            f"Array.from(document.querySelectorAll('{page} .c-set-control "
+            "> *, " + page + " .c-fld')).every(e => { const r = "
+            "e.getBoundingClientRect(); return r.width === 0 || "
+            "(r.left >= 0 && r.right <= window.innerWidth + 1); })"),
+               f"every control of {path} is inside the window at {w}px "
+               f"({theme})")
+        b.pump(0.6)
+        b.shot(shots / f"{tag}-{theme}-{name}.png")
+        c.no_errors(b, f"{path} ({theme}, {w}px)")
       b.goto(url + "/settings")
-      c.that(b.js("document.documentElement.dataset.theme") == theme,
-             f"Settings is in the {theme} theme at {w}px")
-      for problem in b.js(LAYOUT_AUDIT):
-        c.that(False, f"Settings, {theme}, {w}px: {problem}")
-      c.that(b.js("document.documentElement.scrollWidth <= "
-                  "window.innerWidth + 1"),
-             f"Settings does not scroll sideways at {w}px ({theme})")
-      # Every control can be reached: none is wider than the page area.
-      c.that(b.js(
-          "Array.from(document.querySelectorAll('#settings .c-set-control "
-          "> *')).every(e => { const r = e.getBoundingClientRect(); "
-          "return r.width === 0 || (r.left >= 0 && "
-          "r.right <= window.innerWidth + 1); })"),
-             f"every control is inside the window at {w}px ({theme})")
-      b.pump(0.6)
-      b.shot(shots / f"settings-{theme}-{name}.png")
       b.js("document.querySelector('#change-rules').scrollIntoView()")
       b.pump(0.4)
       b.shot(shots / f"settings-rules-{theme}-{name}.png")
-      c.no_errors(b, f"Settings ({theme}, {w}px)")
   b.size(*DESKTOP)
   _set_pref(b, url, "theme", "dark")
 
 def theme_checks(b, c, args, url, password):
   """Dark, light and the system's, kept with the account, and readable."""
   b.size(*DESKTOP)
-  b.goto(url + "/settings")
+  b.goto(url + "/account")
   dark_bg = b.js("getComputedStyle(document.body).backgroundColor")
   _choose(b, "pref", "theme", "light")
   c.that(b.js("document.documentElement.dataset.theme") == "light",
@@ -4997,7 +5074,7 @@ def theme_checks(b, c, args, url, password):
     c.that(actions >= 2,
            f"{theme}: allow and drop are told apart by colour ({actions})")
   # Follow the system: the browser's own choice, live.
-  b.goto(url + "/settings")
+  b.goto(url + "/account")
   b.call("Emulation.setEmulatedMedia",
          features=[{"name": "prefers-color-scheme", "value": "light"}])
   _choose(b, "pref", "theme", "system")
@@ -5086,7 +5163,7 @@ def time_and_start_checks(b, c, args, url, password):
   c.that(True, "the clock in the status bar is in the same zone")
   _set_pref(b, url, "time_zone", "browser")
   # The start page: where a login lands, and only a login going nowhere.
-  b.goto(url + "/settings")
+  b.goto(url + "/account")
   options = b.js("Array.from(document.querySelector('select[data-pref="
                  "start]').options).map(o => o.value)")
   c.that("/policy/rules" in options and "/" in options,
@@ -5147,8 +5224,8 @@ def editor_pref_checks(b, c, url, shots):
          "without Vim keys, typing dd writes dd")
   b.js("window.fwlEditor.setText(" + json.dumps(text) + ")")
 
-  # Vim keys, on the Settings page, as a click.
-  b.goto(url + "/settings")
+  # Vim keys, on My account, as a click.
+  b.goto(url + "/account")
   _choose(b, "pref", "editor_vim", "on")
   _saved(b, "editor_vim", "Vim keys to be saved")
   _set_number(b, "pref", "editor_font", 18)
@@ -5466,7 +5543,8 @@ def roles_checks(c, args, url, shots):
       got = _post(v, "/settings/rules", {"key": "review", "value": "on"})
       c.that(got[0] == 403 and "admin" in got[1],
              f"{role}: a request to set one is refused ({got})")
-      # Their own preferences are theirs.
+      # Their own preferences are theirs, on My account.
+      v.goto(url + "/account")
       c.that(v.js("document.documentElement.dataset.theme") == "dark",
              f"{role}: the admin's theme is not this user's")
       _choose(v, "pref", "theme", "light")
@@ -5491,8 +5569,8 @@ def roles_checks(c, args, url, shots):
                v.js("localStorage.getItem('einheit:theme')") is None,
                f"{role}: a theme from before is now the account's "
                f"({kept[:60]!r})")
-        v.goto(url + "/settings")
-        v.shot(shots / "settings-viewer.png")
+        v.goto(url + "/account")
+        v.shot(shots / "account-viewer.png")
         starts = v.js("Array.from(document.querySelector('select[data-pref="
                       "start]').options).map(o => o.textContent)")
         c.that(len(starts) >= 5, f"{role}: and a start page ({starts[:4]})")
@@ -9265,14 +9343,14 @@ def numbers_checks(b, c, url, shots, args):
       _set_pref(b, url, key, value)
     for w, h, tag in ((1440, 900, "1440"), (390, 844, "390")):
       b.size(w, h)
-      b.goto(url + "/settings")
+      b.goto(url + "/account")
       c.has(b, "#prefs-time [data-setting=num_style]",
             f"Settings, {tag}px: Numbers beside Times")
       b.js("document.querySelector('#prefs-time').scrollIntoView()")
       b.pump(0.3)
       b.shot(user_shots / f"settings-{tag}.png")
     b.size(*DESKTOP)
-    b.goto(url + "/settings")
+    b.goto(url + "/account")
     _choose(b, "pref", "num_style", "compact")
     _saved(b, "num_style", "the Numbers style to be saved")
     b.js("var s = document.querySelector('select[data-pref=num_group]');"
@@ -9369,13 +9447,13 @@ def _ssh_prepare(box, keys, password):
     subprocess.run(["docker", "cp", keys[name + "_path"],
                     f"{box}:/etc/ssh/ssh_host_{kind}_key.pub"], check=True)
 
-def _ssh_look(b, c, url, shots, who, anchor):
-  """Settings at #anchor, both themes, 1440 and 390 px."""
+def _ssh_look(b, c, url, shots, who, anchor, path="/settings/access"):
+  """`path` at #anchor, both themes, 1440 and 390 px."""
   for theme in ("dark", "light"):
     _set_pref(b, url, "theme", theme)
     for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
       b.size(w, h)
-      b.goto(url + "/settings")
+      b.goto(url + path)
       b.wait("document.readyState === 'complete'", "the page")
       b.js(f"document.getElementById({anchor!r}).scrollIntoView()")
       b.pump(0.3)
@@ -9402,14 +9480,21 @@ def run_ssh(c, args, url, password):
     b.size(*DESKTOP)
     _login_as(b, url, args.user, password)
     print(f"ssh: {args.user}, an admin")
-    b.goto(url + "/settings")
-    for sel in ("#my-account", "#ssh-key-form", "#ssh", "#ssh-service",
-                "#ssh-form", "#ssh-zones", "#ssh-host-keys", "#ssh-everyone",
-                "#ssh-root"):
-      c.has(b, sel, f"admin: {sel} is on Settings")
+    b.goto(url + "/settings/access")
+    for sel in ("#ssh", "#ssh-service", "#ssh-form", "#ssh-zones",
+                "#ssh-host-keys", "#ssh-everyone", "#ssh-root"):
+      c.has(b, sel, f"admin: {sel} is on Settings, Access")
+    c.that(not b.js("!!document.querySelector('#ssh-key-form')"),
+           "admin: their own key form is not on Settings, Access")
     c.that("SHA256:" in b.js(
         "document.querySelector('#ssh-host-key-list').textContent"),
         "the host keys' fingerprints are shown")
+    b.goto(url + "/account")
+    for sel in ("#my-ssh", "#ssh-key-form", "#ssh-reach"):
+      c.has(b, sel, f"admin: {sel} is on My account")
+    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"admin: the box's {sel} is not on My account")
     c.that(b.js("document.querySelector('#ssh-key-text').dataset.w")
            == "ssh-pubkey", "the key is a typed field, ssh-pubkey")
 
@@ -9448,7 +9533,8 @@ def run_ssh(c, args, url, password):
     b.wait("document.querySelector('#ssh-key-text').value !== ''",
            "the key file to be read into the field")
     b.js("document.querySelector('#ssh-key-add').click()")
-    b.wait("location.hash === '#ssh-keys' && "
+    b.wait("location.pathname === '/account' && "
+           "location.hash === '#my-ssh' && "
            "location.search.startsWith('?ssh=') && "
            "document.readyState === 'complete' && "
            "!!document.querySelector('#ssh-my-keys')", "the key to be listed")
@@ -9460,6 +9546,7 @@ def run_ssh(c, args, url, password):
     fp = mine[0]["fingerprint"] if mine else ""
     c.that(b.js(f"!!document.querySelector('[data-ssh-key=\"{fp}\"]')"),
            "and listed under My account with its fingerprint")
+    b.goto(url + "/settings/access")
 
     # root's break-glass list.
     _ssh_fill(b, "#ssh-root-text", keys["ec"])
@@ -9477,13 +9564,19 @@ def run_ssh(c, args, url, password):
   try:
     b.size(*DESKTOP)
     _login_as(b, url, SSH_OPERATOR, password)
-    b.goto(url + "/settings")
-    for sel in ("#my-account", "#ssh-key-form", "#ssh-service",
-                "#ssh-host-keys"):
-      c.has(b, sel, f"operator: {sel} is on Settings")
-    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root"):
+    b.goto(url + "/settings/access")
+    for sel in ("#ssh-service", "#ssh-host-keys", "#console-certificate"):
+      c.has(b, sel, f"operator: {sel} is on Settings, Access")
+    for sel in ("#ssh-form", "#ssh-everyone", "#ssh-root", "#console-users",
+                "#cert-form"):
       c.that(not b.js(f"!!document.querySelector({sel!r})"),
              f"operator: no {sel}")
+    b.goto(url + "/account")
+    for sel in ("#my-ssh", "#ssh-key-form", "#ssh-reach"):
+      c.has(b, sel, f"operator: {sel} is on My account")
+    for sel in ("#ssh-form", "#ssh-service", "#rules-list"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"operator: no system control {sel} on My account")
     _ssh_fill(b, "#ssh-key-text", keys["rsa"])
     b.js("document.querySelector('#ssh-key-add').click()")
     b.wait("!!document.querySelector('#ssh-my-keys')", "the key listed")
@@ -9498,7 +9591,7 @@ def run_ssh(c, args, url, password):
     c.that(got[0] == 403, f"nor takes an admin's away ({got})")
     got = _post(b, "/settings/ssh", {"port": "2222"})
     c.that(got[0] == 403, f"nor changes the server ({got})")
-    _ssh_look(b, c, url, shots, "operator", "my-account")
+    _ssh_look(b, c, url, shots, "operator", "my-ssh", "/account")
     c.no_errors(b, "ssh as an operator")
   finally:
     b.close()
@@ -9508,10 +9601,11 @@ def run_ssh(c, args, url, password):
   try:
     b.size(*DESKTOP)
     _login_as(b, url, SSH_VIEWER, password)
-    b.goto(url + "/settings")
-    for sel in ("#my-account", "#ssh", "#ssh-key-form"):
-      c.that(not b.js(f"!!document.querySelector({sel!r})"),
-             f"viewer: no {sel}")
+    for path in ("/account", "/settings/access"):
+      b.goto(url + path)
+      for sel in ("#my-ssh", "#ssh", "#ssh-key-form", "#console-users"):
+        c.that(not b.js(f"!!document.querySelector({sel!r})"),
+               f"viewer: no {sel} on {path}")
     got = _post(b, "/settings/ssh/keys",
                 {"op": "add", "keys": keys["ec"]})
     c.that(got[0] == 403, f"a viewer adds no key ({got})")
@@ -9524,7 +9618,7 @@ def run_ssh(c, args, url, password):
   try:
     b.size(*DESKTOP)
     _login_as(b, url, args.user, password)
-    b.goto(url + "/settings")
+    b.goto(url + "/settings/access")
     c.has(b, f"#ssh-everyone [data-ssh-user=\"{SSH_OPERATOR}\"]",
           "the operator's key is under everybody's")
     b.js(f"document.querySelector('#ssh-everyone [data-ssh-user="
@@ -9536,11 +9630,11 @@ def run_ssh(c, args, url, password):
     b.pump(1.0)
     c.that(not _ssh_store(args.box)["users"].get(SSH_OPERATOR),
            "the operator's key is gone")
-    _ssh_look(b, c, url, shots, "admin", "my-account")
+    _ssh_look(b, c, url, shots, "admin", "my-ssh", "/account")
     _ssh_look(b, c, url, shots, "admin", "ssh")
     # Handing sshd to f is a change of the admin's network candidate,
     # reviewed and applied from Network, Change: here only staged.
-    b.goto(url + "/settings")
+    b.goto(url + "/settings/access")
     b.js("document.querySelector('#ssh-stage').click()")
     b.wait("location.pathname.startsWith('/changes/pending') && "
            "document.readyState === 'complete'", "Changes, Pending")
@@ -9555,6 +9649,305 @@ def run_ssh(c, args, url, password):
   for user in (SSH_OPERATOR, SSH_VIEWER):
     _box(args.box, "einheit-f", "no", "ui", "user", user)
   _box(args.box, "rm", "-f", "/etc/f/ssh/keys.json")
+
+# ---- My account and Settings, Access ----------------------------------------
+
+ACCT_OPERATOR = "acct-op"
+ACCT_VIEWER = "acct-view"
+ACCT_MADE = "acct-new"
+
+def _acct_users(box, password, users):
+  """Console accounts made at the CLI, as `set ui user` makes them."""
+  for user, role in users:
+    subprocess.run(["docker", "exec", "-i", box, "einheit-f", "set", "ui",
+                    "user", user, "role", role], input=password + "\n",
+                   capture_output=True, text=True, check=True, timeout=120)
+
+def _acct_roles(box):
+  """`show ui users`, as {name: role}: what the CLI says the box has."""
+  rc, out = _box(box, "einheit-f", "--format", "json", "show", "ui",
+                 "users")
+  try:
+    rows = json.loads(out) if rc == 0 else []
+  except ValueError:
+    rows = []
+  return {r.get("USER", ""): r.get("ROLE", "") for r in rows}
+
+def _fill(b, form, values):
+  """Set named fields of `form` and submit it as a person would."""
+  for name, value in values.items():
+    b.js(f"var f = document.querySelector({form!r}).elements[{name!r}];"
+         f"f.value = {value!r}; f.dispatchEvent(new Event('input', "
+         "{bubbles: true})); f.dispatchEvent(new Event('change', "
+         "{bubbles: true}));")
+  b.js(f"document.querySelector({form!r}).requestSubmit()")
+
+def _form_error(b, form):
+  return b.js(f"(function () {{ var e = document.querySelector({form!r})"
+              ".querySelector('[data-error]'); return e && !e.hidden ? "
+              "e.textContent : ''; })()")
+
+def _layout_shots(b, c, url, shots, path, tag):
+  """`path` in both themes at 1440 and 390 px, audited and shot."""
+  for theme in ("dark", "light"):
+    _set_pref(b, url, "theme", theme)
+    for (w, h), size in ((DESKTOP, "1440"), (PHONE, "390")):
+      b.size(w, h)
+      b.goto(url + path)
+      b.wait("document.readyState === 'complete'", path)
+      b.pump(0.4)
+      problems = b.js(LAYOUT_AUDIT)
+      c.that(not problems, f"{tag} {size} {theme}: the layout holds "
+             f"({problems[:3]})")
+      c.that(b.js("document.documentElement.scrollWidth <= "
+                  "window.innerWidth + 1"),
+             f"{tag} {size} {theme}: nothing scrolls sideways")
+      b.shot(shots / f"{tag}-{size}-{theme}.png")
+  b.size(*DESKTOP)
+  _set_pref(b, url, "theme", "dark")
+
+def run_account(c, args, url, password):
+  """`--only account`: My account for an operator and a viewer: who
+  they are, their keys (an operator's) and no control of the box's,
+  their preferences, a new password (refused when the current one is
+  wrong or the two do not match, and every session ended when it is
+  taken), the account menu, both themes at 1440 and 390 px."""
+  if not args.box:
+    c.that(False, "--only account needs --box, the dev box's container")
+    return
+  shots = args.shots
+  _acct_users(args.box, password,
+              ((ACCT_OPERATOR, "operator"), (ACCT_VIEWER, "viewer")))
+  new_password = password + "-new"
+  print(f"account: {ACCT_OPERATOR}, an operator")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, ACCT_OPERATOR, password)
+    b.js("document.querySelector('.c-avatar').click()")
+    b.js("document.querySelector('#c-menu-account').click()")
+    b.wait("location.pathname === '/account' && "
+           "document.readyState === 'complete'", "the menu's My account")
+    who = b.js("document.querySelector('#account-who').innerText")
+    c.that(ACCT_OPERATOR in who and "operator" in who,
+           f"My account says who the operator is ({who[:60]!r})")
+    for sel in ("#password-form", "#my-ssh", "#ssh-key-form", "#ssh-reach",
+                "#my-preferences", "[data-pref=theme]", "#my-sessions"):
+      c.has(b, sel, f"operator: My account has {sel}")
+    if _has_terminal(b):
+      c.has(b, "#session-terminals", "operator: and their terminals")
+    for sel in ("#ssh-form", "#ssh-service", "#ssh-everyone", "#ssh-root",
+                "#console-users", "#cert-form", "[data-rule]"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"operator: nothing of the box's on My account ({sel})")
+    reach = b.js("document.querySelector('#ssh-reach').innerText")
+    c.that(ACCT_OPERATOR in reach and "Settings, Access" in reach,
+           f"where the keys reach is said, and where it is set "
+           f"({reach[:80]!r})")
+    _layout_shots(b, c, url, shots, "/account", "account-operator")
+
+    # A new password: refused before anything is asked of the box,
+    # then refused for a wrong current one, then taken.
+    b.goto(url + "/account")
+    _fill(b, "#password-form", {"current": password,
+                                "password": new_password,
+                                "again": new_password + "x"})
+    _dialog(b, c, "change the password", shots / "account-password-ask")
+    _dialog_press(b)
+    b.wait("!!document.querySelector('#password-said:not([hidden])')",
+           "the mismatch to be said")
+    c.that("not the same" in _form_error(b, "#password-form"),
+           "two passwords that differ are refused")
+    _fill(b, "#password-form", {"current": "wrong " + password,
+                                "password": new_password,
+                                "again": new_password})
+    _dialog_press(b)
+    b.wait("document.querySelector('#password-said').textContent"
+           ".indexOf('current') >= 0", "a wrong current password refused")
+    c.that(b.js("location.pathname") == "/account",
+           "and the operator is still signed in")
+    _forget(b, "/account/password")
+    _fill(b, "#password-form", {"current": password,
+                                "password": new_password,
+                                "again": new_password})
+    _dialog_press(b)
+    b.wait("location.pathname === '/login'",
+           "the new password to end this session")
+    c.that(True, "a new password ends this session: the login is next")
+    # The page's own live refresh, asked once more by the session that
+    # ended, is refused, as it must be.
+    _forget(b, "/shell/live")
+    _login_as(b, url, ACCT_OPERATOR, new_password)
+    c.that(b.js("location.pathname") != "/login",
+           "the new password signs in")
+    got = _post(b, "/settings/access/users",
+                {"op": "role", "name": ACCT_OPERATOR, "role": "admin"})
+    c.that(got[0] == 403, f"an operator makes themselves no admin ({got})")
+    c.no_errors(b, "account as an operator")
+  finally:
+    b.close()
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    b.goto(url + "/login", ready=False)
+    b.js(f"document.querySelector('#user').value = {ACCT_OPERATOR!r};"
+         f"document.querySelector('#password').value = {password!r};"
+         "document.querySelector('form').submit()")
+    b.pump(2)
+    c.that(b.js("location.pathname") == "/login",
+           "the old password signs in no more")
+  finally:
+    b.close()
+
+  print(f"account: {ACCT_VIEWER}, a viewer")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, ACCT_VIEWER, password)
+    b.goto(url + "/account")
+    for sel in ("#account-who", "#password-form", "#my-preferences",
+                "#session-browser"):
+      c.has(b, sel, f"viewer: My account has {sel}")
+    for sel in ("#my-ssh", "#ssh-key-form", "#session-terminals"):
+      c.that(not b.js(f"!!document.querySelector({sel!r})"),
+             f"viewer: no {sel}")
+    _layout_shots(b, c, url, shots, "/account", "account-viewer")
+    c.no_errors(b, "account as a viewer")
+  finally:
+    b.close()
+  for user in (ACCT_OPERATOR, ACCT_VIEWER):
+    _box(args.box, "einheit-f", "no", "ui", "user", user)
+
+def _has_terminal(b):
+  """Whether this console offers its terminal to the signed-in user."""
+  return b.js("!!document.querySelector('#c-term-button')")
+
+def run_access(c, args, url, password):
+  """`--only access`: Settings, Access. An admin makes a console
+  account, gives it another role, a new password, and removes it, and
+  `show ui users` says each; refusals said where they were asked; the
+  admin's own row cannot be removed; everybody's SSH keys. An operator
+  and a viewer read it and change none of it. Both themes, 1440 and
+  390 px."""
+  if not args.box:
+    c.that(False, "--only access needs --box, the dev box's container")
+    return
+  shots = args.shots
+  _acct_users(args.box, password,
+              ((ACCT_OPERATOR, "operator"), (ACCT_VIEWER, "viewer")))
+  _box(args.box, "einheit-f", "no", "ui", "user", ACCT_MADE)
+  print(f"access: {args.user}, an admin")
+  b = Browser(args.chromium)
+  try:
+    b.size(*DESKTOP)
+    _login_as(b, url, args.user, password)
+    b.goto(url + "/settings")
+    b.js("document.querySelector('.c-rail a[href=\"/settings/access\"]')"
+         ".click()")
+    b.wait("location.pathname === '/settings/access' && "
+           "document.readyState === 'complete'", "the rail's Access")
+    for sel in ("#console-users", "#users-table", "#user-add-form",
+                "#user-password-form", "#console-certificate",
+                "#console-listen", "#ssh"):
+      c.has(b, sel, f"admin: Settings, Access has {sel}")
+    c.that(b.js(f"!!document.querySelector('#users-table tr[data-user="
+                f"\"{args.user}\"]')") and
+           not b.js(f"!!document.querySelector('#users-table tr[data-user="
+                    f"\"{args.user}\"] [data-post]')"),
+           "the admin's own row is there, with nothing to change it")
+    c.that(not b.js("!!document.querySelector('[data-pref]')"),
+           "nothing of the admin's own preferences is here")
+
+    # Refused where it is asked, and nothing made.
+    _fill(b, "#user-add-form", {"name": ACCT_MADE, "role": "viewer",
+                                "password": "short", "again": "short"})
+    b.wait("!!document.querySelector('#user-add-said:not([hidden])') || "
+           "!!document.querySelector('#user-add-form [aria-invalid=true]')",
+           "a short password refused")
+    c.that(ACCT_MADE not in _acct_roles(args.box),
+           "a short password makes no account")
+    _fill(b, "#user-add-form", {"name": ACCT_OPERATOR, "role": "viewer",
+                                "password": password, "again": password})
+    b.wait("document.querySelector('#user-add-said').textContent"
+           ".indexOf('already') >= 0", "a name that is taken refused")
+    c.that(_acct_roles(args.box).get(ACCT_OPERATOR) == "operator",
+           "and the account that has it is untouched")
+
+    # Made, as the CLI would make it.
+    _fill(b, "#user-add-form", {"name": ACCT_MADE, "role": "viewer",
+                                "password": password, "again": password})
+    b.wait(f"!!document.querySelector('#users-table tr[data-user="
+           f"\"{ACCT_MADE}\"]')", "the new account to be listed")
+    c.that(_acct_roles(args.box).get(ACCT_MADE) == "viewer",
+           f"show ui users has it, a viewer ({_acct_roles(args.box)})")
+    # Another role.
+    b.js(f"var f = document.querySelector('#users-table tr[data-user="
+         f"\"{ACCT_MADE}\"] form'); f.elements.role.value = 'operator';"
+         " f.requestSubmit()")
+    b.wait(f"!!document.querySelector('#users-table tr[data-user="
+           f"\"{ACCT_MADE}\"][data-role=operator]')", "the new role")
+    c.that(_acct_roles(args.box).get(ACCT_MADE) == "operator",
+           "show ui users has the new role")
+    # A new password for it, which then signs in.
+    _fill(b, "#user-password-form", {"name": ACCT_MADE,
+                                     "password": password + "-2",
+                                     "again": password + "-2"})
+    b.wait("location.search.indexOf('users=') >= 0 && "
+           "document.readyState === 'complete'", "the password to be set")
+    v = Browser(args.chromium)
+    try:
+      _login_as(v, url, ACCT_MADE, password + "-2")
+      c.that(v.js("location.pathname") != "/login",
+             "the password an admin set signs in")
+      v.goto(url + "/settings/access")
+      c.that(not v.js("!!document.querySelector('#console-users')"),
+             "and that operator sees no console users")
+    finally:
+      v.close()
+    _layout_shots(b, c, url, shots, "/settings/access", "access-admin")
+    # Removed, after the console's own dialog.
+    b.goto(url + "/settings/access")
+    b.js(f"document.querySelector('#users-table tr[data-user="
+         f"\"{ACCT_MADE}\"] button[data-post]').click()")
+    _dialog(b, c, "remove the account", shots / "access-remove-ask")
+    _dialog_press(b)
+    b.wait(f"!document.querySelector('#users-table tr[data-user="
+           f"\"{ACCT_MADE}\"]')", "the account to be gone")
+    c.that(ACCT_MADE not in _acct_roles(args.box),
+           "show ui users has it no more")
+    got = _post(b, "/settings/access/users",
+                {"op": "delete", "name": args.user})
+    c.that(got[0] != 200, f"the admin cannot remove themselves ({got})")
+    c.has(b, "#ssh-everyone", "everybody's SSH keys are here for an admin")
+    c.no_errors(b, "access as an admin")
+  finally:
+    b.close()
+
+  for user, role in ((ACCT_OPERATOR, "operator"), (ACCT_VIEWER, "viewer")):
+    print(f"access: {user}, {role}")
+    b = Browser(args.chromium)
+    try:
+      b.size(*DESKTOP)
+      _login_as(b, url, user, password)
+      b.goto(url + "/settings/access")
+      c.has(b, "#console-certificate", f"{role}: reads the certificate")
+      for sel in ("#console-users", "#user-add-form", "#cert-form",
+                  "#ssh-form", "#ssh-everyone"):
+        c.that(not b.js(f"!!document.querySelector({sel!r})"),
+               f"{role}: no {sel}")
+      c.that((role == "operator") ==
+             b.js("!!document.querySelector('#ssh-service')"),
+             f"{role}: the SSH server is read by an operator only")
+      got = _post(b, "/settings/access/users",
+                  {"op": "add", "name": "x" + user, "role": "admin",
+                   "password": password, "again": password})
+      c.that(got[0] == 403, f"{role}: makes no account ({got})")
+      _layout_shots(b, c, url, shots, "/settings/access", f"access-{role}")
+      c.no_errors(b, f"access as {role}")
+    finally:
+      b.close()
+  for user in (ACCT_OPERATOR, ACCT_VIEWER):
+    _box(args.box, "einheit-f", "no", "ui", "user", user)
 
 # ---- search fields: the clear button (assets/search.js) ---------------------
 
@@ -9916,7 +10309,8 @@ def main():
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
                        "search, spelling, timerange, "
-                       "updates, ssh, paste, policydir, rules, backups, "
+                       "updates, ssh, account, access, paste, policydir, "
+                       "rules, backups, "
                        "history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
@@ -10035,6 +10429,10 @@ def main():
     if "timerange" in only:
       import e2e_timerange  # pylint: disable=import-outside-toplevel
       e2e_timerange.run(c, args, url, password, sys.modules[__name__])
+    if "account" in only:
+      run_account(c, args, url, password)
+    if "access" in only:
+      run_access(c, args, url, password)
     # The Changes area's checks (tests/ui/e2e_changes.py).
     if "changes" in only:
       import e2e_changes  # pylint: disable=import-outside-toplevel
@@ -10082,8 +10480,11 @@ def main():
       b.goto(url + path)
       c.has(b, selector, f"{title}: {selector} is on the page")
       c.that(title in b.js("document.title"), f"{title} is in the tab title")
-      c.that(b.js("!!document.querySelector('.c-rail [aria-current="
-                  "\"page\"]')"), f"{title} is marked in the rail")
+      # My account is the account menu's, not the rail's.
+      marked = b.js("!!document.querySelector('.c-rail [aria-current="
+                    "\"page\"]')")
+      c.that(marked == (path != "/account"),
+             f"{title} is marked in the rail, or is the menu's")
       b.pump(1.0)
       c.no_errors(b, title)
     if args.policy:

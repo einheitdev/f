@@ -11,9 +11,11 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <optional>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "einheit/ui/auth/password.h"
 #include "einheit/ui/auth/user_store.h"
@@ -297,6 +299,184 @@ TEST_F(Setup, OnlyAPairThatCanServeReplacesTheCertificate) {
   EXPECT_NE(status.find("tls_origin=installed"), std::string::npos);
   EXPECT_NE(status.find("setup_pending=yes"), std::string::npos);
   EXPECT_EQ(status.find(Read(Paths().code_file)), std::string::npos);
+}
+
+// -- the accounts, from Settings, Access and My account ------------------
+
+class Accounts : public Setup {
+ protected:
+  void SetUp() override {
+    Setup::SetUp();
+    const char* const other =
+        "$argon2id$v=19$m=65536,t=2,p=1$b3RoZXJzYWx0b3RoZXJz$"
+        "QWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo";
+    auth::WriteUsersFile(Paths().users_file,
+                         {{"ada", auth::Role::Admin, kHash},
+                          {"olga", auth::Role::Operator, other}});
+    s_ = Make();
+  }
+
+  // One verb, asked by `user` in `role`, the way the console asks.
+  auto Call(const char* verb, const std::string& user,
+            const std::string& role, std::vector<std::string> args)
+      -> proto::Response {
+    proto::Request r;
+    r.command = verb;
+    r.user = user;
+    r.role = role;
+    r.args = std::move(args);
+    const std::string v = verb;
+    if (v == f::confd::kUiUsersVerb) return s_->UsersVerb()(r);
+    if (v == f::confd::kUiUserSetVerb) return s_->UserSetVerb()(r);
+    if (v == f::confd::kUiUserDeleteVerb) return s_->UserDeleteVerb()(r);
+    return s_->PasswordVerb()(r);
+  }
+
+  auto Users() const -> std::vector<auth::UserRecord> {
+    auto u = auth::LoadUsersFile(Paths().users_file);
+    return u ? *u : std::vector<auth::UserRecord>{};
+  }
+
+  auto Find(const std::string& name) const -> std::optional<auth::UserRecord> {
+    for (const auto& u : Users()) {
+      if (u.name == name) return u;
+    }
+    return std::nullopt;
+  }
+
+  std::unique_ptr<ConsoleSetup> s_;
+};
+
+TEST_F(Accounts, AnAdminListsThemAndNobodyElseDoes) {
+  const auto got = Call(f::confd::kUiUsersVerb, "ada", "admin", {});
+  ASSERT_EQ(got.status, proto::ResponseStatus::Ok);
+  const auto j = nlohmann::json::parse(Data(got));
+  ASSERT_EQ(j["users"].size(), 2U);
+  EXPECT_EQ(j["users"][1]["user"], "olga");
+  EXPECT_EQ(j["users"][1]["role"], "operator");
+  // Names and roles only: no hash ever leaves.
+  EXPECT_EQ(Data(got).find("argon2id"), std::string::npos);
+  for (const char* role : {"operator", "viewer"}) {
+    EXPECT_EQ(Call(f::confd::kUiUsersVerb, "olga", role, {}).error->code,
+              "forbidden")
+        << role;
+  }
+}
+
+TEST_F(Accounts, AnAdminMakesOneAndChangesItsRoleKeepingItsPassword) {
+  auto got = Call(f::confd::kUiUserSetVerb, "ada", "admin",
+                  {"vic", "viewer", kHash});
+  ASSERT_EQ(got.status, proto::ResponseStatus::Ok) << got.error->message;
+  EXPECT_EQ(nlohmann::json::parse(Data(got))["action"], "created");
+  ASSERT_TRUE(Find("vic").has_value());
+  EXPECT_EQ(Find("vic")->role, auth::Role::Viewer);
+  EXPECT_EQ(Mode(Paths().users_file), 0640);
+  const auto olga = Find("olga")->hash;
+  got = Call(f::confd::kUiUserSetVerb, "ada", "admin",
+             {"olga", "admin", "-"});
+  ASSERT_EQ(got.status, proto::ResponseStatus::Ok);
+  EXPECT_EQ(nlohmann::json::parse(Data(got))["action"], "changed");
+  EXPECT_EQ(Find("olga")->role, auth::Role::Admin);
+  EXPECT_EQ(Find("olga")->hash, olga);
+  // A new account needs a password; `-` keeps one that is there.
+  EXPECT_EQ(Call(f::confd::kUiUserSetVerb, "ada", "admin",
+                 {"nobody", "viewer", "-"})
+                .error->code,
+            "not_found");
+}
+
+TEST_F(Accounts, WhatIsNotANameARoleOrAHashIsRefused) {
+  for (const auto& args : std::vector<std::vector<std::string>>{
+           {"Bad Name", "viewer", kHash},
+           {"vic", "root", kHash},
+           {"vic", "viewer", "hunter2"},
+           {"vic", "viewer", std::string(kHash) + "\nmallory:admin:x"},
+           {"vic", "viewer"}}) {
+    const auto got = Call(f::confd::kUiUserSetVerb, "ada", "admin", args);
+    EXPECT_EQ(got.status, proto::ResponseStatus::Error) << args[0];
+  }
+  EXPECT_EQ(Users().size(), 2U);
+}
+
+TEST_F(Accounts, OnlyAnAdminChangesThem) {
+  EXPECT_EQ(Call(f::confd::kUiUserSetVerb, "olga", "operator",
+                 {"olga", "admin", "-"})
+                .error->code,
+            "forbidden");
+  EXPECT_EQ(Call(f::confd::kUiUserDeleteVerb, "olga", "operator", {"ada"})
+                .error->code,
+            "forbidden");
+  EXPECT_EQ(Find("olga")->role, auth::Role::Operator);
+  EXPECT_TRUE(Find("ada").has_value());
+}
+
+TEST_F(Accounts, TheBoxIsNeverLeftWithoutAnAdmin) {
+  EXPECT_EQ(Call(f::confd::kUiUserDeleteVerb, "ada", "admin", {"ada"})
+                .error->code,
+            "last_admin");
+  EXPECT_EQ(Call(f::confd::kUiUserSetVerb, "ada", "admin",
+                 {"ada", "operator", "-"})
+                .error->code,
+            "last_admin");
+  EXPECT_EQ(Find("ada")->role, auth::Role::Admin);
+  // With a second admin, the first may go.
+  ASSERT_EQ(Call(f::confd::kUiUserSetVerb, "ada", "admin",
+                 {"olga", "admin", "-"})
+                .status,
+            proto::ResponseStatus::Ok);
+  ASSERT_EQ(Call(f::confd::kUiUserDeleteVerb, "olga", "admin", {"ada"})
+                .status,
+            proto::ResponseStatus::Ok);
+  EXPECT_FALSE(Find("ada").has_value());
+  EXPECT_EQ(Call(f::confd::kUiUserDeleteVerb, "olga", "admin", {"ada"})
+                .error->code,
+            "not_found");
+}
+
+TEST_F(Accounts, APasswordIsItsOwnAccountsOrAnAdminsToChange) {
+  const auto hash = auth::HashPassword("a new one, long enough",
+                                       auth::MinimumCost());
+  ASSERT_TRUE(hash.has_value());
+  // Olga her own, keeping her role.
+  ASSERT_EQ(Call(f::confd::kUiPasswordVerb, "olga", "operator",
+                 {"olga", *hash})
+                .status,
+            proto::ResponseStatus::Ok);
+  EXPECT_TRUE(auth::VerifyPassword(Find("olga")->hash,
+                                   "a new one, long enough"));
+  EXPECT_EQ(Find("olga")->role, auth::Role::Operator);
+  // Not somebody else's.
+  EXPECT_EQ(Call(f::confd::kUiPasswordVerb, "olga", "operator",
+                 {"ada", *hash})
+                .error->code,
+            "forbidden");
+  EXPECT_EQ(Find("ada")->hash, kHash);
+  // An admin anybody's; a hash it is not, never.
+  EXPECT_EQ(Call(f::confd::kUiPasswordVerb, "ada", "admin",
+                 {"olga", kHash})
+                .status,
+            proto::ResponseStatus::Ok);
+  EXPECT_EQ(Call(f::confd::kUiPasswordVerb, "ada", "admin",
+                 {"ada", "plain text"})
+                .error->code,
+            "bad_hash");
+}
+
+TEST_F(Accounts, WithTheFeatureOffNothingIsListedOrChanged) {
+  f::confd::ConsoleDeps d;
+  d.now_s = [] { return std::int64_t{0}; };
+  d.users_off = [] {
+    return std::optional<std::string>("console accounts are turned off");
+  };
+  s_ = std::make_unique<ConsoleSetup>(Paths(), d);
+  for (const char* verb :
+       {f::confd::kUiUsersVerb, f::confd::kUiUserDeleteVerb,
+        f::confd::kUiPasswordVerb}) {
+    const auto got = Call(verb, "ada", "admin", {"olga", kHash});
+    ASSERT_EQ(got.status, proto::ResponseStatus::Error) << verb;
+    EXPECT_EQ(got.error->code, "feature_off") << verb;
+  }
+  EXPECT_EQ(Users().size(), 2U);
 }
 
 }  // namespace

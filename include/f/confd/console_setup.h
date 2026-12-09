@@ -25,6 +25,24 @@
 ///    certificate and key, after checking that both parse, belong
 ///    together and have not expired.
 ///
+/// Once the box has accounts, the console's Settings, Access and My
+/// account change them through four more verbs, the console's way to
+/// what `einheit-f set ui user`, `no ui user` and `show ui users` do as
+/// root. Who may is the role the client vouches for, as for every verb
+/// of this socket:
+///
+///  - `ui_accounts`: the accounts and their roles, as JSON. An admin's.
+///  - `ui_account_set <name> <role> <hash|->`: make an account, or change
+///    one's role and, with a hash, its password; `-` keeps the password
+///    of an account that exists. An admin's.
+///  - `ui_account_delete <name>`: remove an account. An admin's.
+///  - `ui_password <name> <hash>`: a new password for the caller's own
+///    account, or for anybody's when the caller is an admin.
+///
+/// None of them leaves the box without an admin, and none works while
+/// the `console-users` feature is off. A new hash ends the account's
+/// open sessions (the console's sessions carry a tag of the hash).
+///
 /// What a client can make this write is two fixed sets of files and
 /// nothing else: no request carries a path. The clock, the random
 /// bytes and the group are handed in, so all of it runs in a test.
@@ -45,6 +63,7 @@
 #include <vector>
 
 #include "einheit/cli/confd/runtime.h"
+#include "einheit/ui/auth/user_store.h"
 
 namespace f::confd {
 
@@ -52,6 +71,10 @@ namespace f::confd {
 inline constexpr const char* kUiSetupVerb = "ui_setup";
 inline constexpr const char* kUiTlsInstallVerb = "ui_tls_install";
 inline constexpr const char* kUiConsoleStatusVerb = "ui_console_status";
+inline constexpr const char* kUiUsersVerb = "ui_accounts";
+inline constexpr const char* kUiUserSetVerb = "ui_account_set";
+inline constexpr const char* kUiUserDeleteVerb = "ui_account_delete";
+inline constexpr const char* kUiPasswordVerb = "ui_password";
 
 /// The most a certificate chain or a key may be, in bytes.
 inline constexpr std::size_t kMaxPemBytes = 64 * 1024;
@@ -84,6 +107,9 @@ struct ConsoleDeps {
   std::optional<gid_t> group;
   /// This box's name, for the certificate's subject.
   std::string hostname = "f";
+  /// Why the `console-users` feature is off, or nothing when it is on.
+  /// Unset: on.
+  std::function<std::optional<std::string>()> users_off;
 };
 
 /// A certificate, described.
@@ -146,7 +172,36 @@ class ConsoleSetup {
   /// `tls_fingerprint=...`, `tls_not_after=<epoch>`. Never the code.
   auto StatusVerb() -> einheit::cli::confd::ProductVerb;
 
+  /// `ui_accounts`: `{"users": [{"user", "role"}]}`.
+  auto UsersVerb() -> einheit::cli::confd::ProductVerb;
+
+  /// `ui_account_set <name> <role> <hash|->`: `{"user", "role",
+  /// "action": "created"|"changed"}`.
+  auto UserSetVerb() -> einheit::cli::confd::ProductVerb;
+
+  /// `ui_account_delete <name>`: `{"user", "action": "removed"}`.
+  auto UserDeleteVerb() -> einheit::cli::confd::ProductVerb;
+
+  /// `ui_password <name> <hash>`: `{"user", "action": "password"}`.
+  auto PasswordVerb() -> einheit::cli::confd::ProductVerb;
+
  private:
+  auto Users(const einheit::cli::protocol::Request& req)
+      -> einheit::cli::protocol::Response;
+  auto UserSet(const einheit::cli::protocol::Request& req)
+      -> einheit::cli::protocol::Response;
+  auto UserDelete(const einheit::cli::protocol::Request& req)
+      -> einheit::cli::protocol::Response;
+  auto Password(const einheit::cli::protocol::Request& req)
+      -> einheit::cli::protocol::Response;
+  /// Why the accounts may not be listed or changed by `req`'s caller
+  /// now, or nothing.
+  auto UsersRefused(const einheit::cli::protocol::Request& req,
+                    bool admin_only) const
+      -> std::optional<einheit::cli::protocol::Response>;
+  /// Write `users` back, as the setup verb does.
+  auto WriteUsers(const std::vector<einheit::ui::auth::UserRecord>& users)
+      -> std::optional<einheit::cli::protocol::Response>;
   auto Setup(const einheit::cli::protocol::Request& req)
       -> einheit::cli::protocol::Response;
   auto TlsInstall(const einheit::cli::protocol::Request& req)

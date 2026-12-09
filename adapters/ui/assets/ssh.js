@@ -1,4 +1,4 @@
-// ssh.js: Settings, My account, SSH keys (templates/fw/settings_account).
+// ssh.js: My account, SSH keys (templates/fw/account_ssh).
 //
 // A key file chosen or dropped on the form is read here and put in the
 // field, where the typed field `ssh-pubkey` judges it as it judges a

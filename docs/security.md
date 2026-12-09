@@ -270,7 +270,7 @@ The box keeps its configuration in git and can push it ([howto/keep-the-configur
 - **Logged.** Every commit and every push, with its outcome, in `journalctl -t f-history`; the console's remote changes, pushes and restores are also on its change log.
 ## SSH on an appliance
 
-With the `ssh` feature on (the `appliance` profile) f can run the box's SSH server. It does not until `system.yaml` says `ssh:` (`einheit-f set ssh enabled on`, or *Run SSH with f* under Settings › SSH): until then sshd is the image's or the distribution's, and f writes nothing for it. In the `host` and `kubernetes` profiles the feature is off, because sshd and the accounts of a host belong to the host's own administrator.
+With the `ssh` feature on (the `appliance` profile) f can run the box's SSH server. It does not until `system.yaml` says `ssh:` (`einheit-f set ssh enabled on`, or *Run SSH with f* under Settings › Access › SSH): until then sshd is the image's or the distribution's, and f writes nothing for it. In the `host` and `kubernetes` profiles the feature is off, because sshd and the accounts of a host belong to the host's own administrator.
 
 **Who may sign in, and as what.** sshd admits the groups `root`, `f-admin` and `f-operator` and nobody else (`AllowGroups`), so an account f did not make for SSH, the image's `operator` included, is refused. SSH access follows the console account:
 
