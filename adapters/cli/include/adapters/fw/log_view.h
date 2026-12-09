@@ -172,11 +172,10 @@ auto LogJsonLine(const nlohmann::json& entry) -> std::string;
 auto LogNothingMatched(const LogRequest& r) -> std::string;
 
 /// One end of a period in the console's time grammar
-/// (adapters/fw/time_range.h: now, now-1h, 2d, an ISO time, @<s>), an
-/// ISO time without a zone read in the box's, and three words of the
-/// box's calendar: `today` and `yesterday` (their midnight) and a
-/// clock time, `10:00` or `10:00:30` (today at it). The
-/// TimePointParser `show log` reads `since` and `until` with.
+/// (adapters/fw/time_range.h, ParseTimePoint: now, now-1h, 2d, today,
+/// yesterday, 10:00, an ISO time, @<s>), with the box's zone for the
+/// day and for an ISO time that names none. The TimePointParser
+/// `show log` reads `since` and `until` with.
 auto LogTimePoint(std::string_view text, int64_t now,
                   int64_t zone_offset_s)
     -> std::expected<int64_t, std::string>;
