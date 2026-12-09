@@ -24,8 +24,8 @@
 #
 #   cmake --preset release -DF_CLI_GIT_REPOSITORY=/path/to/cli
 
-set(F_CLI_PIN 9e361994814362620ec9fa45acb4c0d35cc3410d)
-set(F_UI_PIN bf8285711eea0ff5028075f12c70ba94be610f99)
+set(F_CLI_PIN a191dbe785db80e76036ba066d8f160068de0d9d)
+set(F_UI_PIN 7e2b95ff66b5620bbb03288910a720fc5d747a58)
 
 set(F_CLI_GIT_REPOSITORY "https://github.com/einheitdev/cli.git"
   CACHE STRING "Where to fetch einheit-cli from when it is not local")
