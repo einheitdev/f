@@ -1415,16 +1415,26 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                     changes_.Save(who, text, "edited in the editor");
                 if (!saved) return Failed(saved.error());
               }
-              json out = {{"ok", true}};
-              out["candidate"] = CandidateBrief(who.user);
-              out["check"] = changes_.Check(who.user);
-              out["test"] = out["check"].value("ok", false)
-                                ? changes_.Test(who.user)
-                                : json{{"state", "skipped"},
-                                       {"cases", json::array()},
-                                       {"passed", 0},
-                                       {"total", 0}};
-              return JsonReply(out);
+              return JsonReply(EditorSaved(who));
+            });
+    // A file of a policy directory made, renamed or taken away, with
+    // main.fw's import lines in step: one edit of the candidate.
+    CROW_ROUTE(app, "/policy/editor/file")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              if (!ConsoleAllows("/policy/rules/edit", CurrentFeatures())) {
+                return Failed("the policy is not changed from this box", 403);
+              }
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              auto text = Field(body, "text");
+              if (!text.empty() && text.back() != '\n') text.push_back('\n');
+              const auto done =
+                  changes_.FileOp(who, Field(body, "op"), Field(body, "file"),
+                                  Field(body, "to"), text);
+              if (!done) return Failed(done.error());
+              return JsonReply(EditorSaved(who));
             });
     CROW_ROUTE(app, "/policy/editor/test")
         .methods(crow::HTTPMethod::Post)(
@@ -3757,8 +3767,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto counters = console_.CounterValues();
     // A policy directory: each row's line in its zone's file.
     std::optional<::f::policy::Assembled> assembled;
+    ::f::policy::PolicyFiles files;
     if (changes_.IsDirectory(who.user)) {
-      if (auto a = ::f::policy::Assemble(changes_.Files(who.user))) {
+      files = changes_.Files(who.user);
+      if (auto a = ::f::policy::Assemble(files)) {
         assembled = std::move(*a);
       }
     }
@@ -3875,10 +3887,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     data["zone_count"] = view["zones"].size();
     data["other_blocks"] = view["other_blocks"];
     data["zone"] = selected;
-    // The Editor opens on the zone's own file.
+    // The Editor opens on the file that holds the zone's blocks.
     if (assembled && !selected.empty()) {
-      data["editor_href"] = "/policy/editor?file=" +
-                            ::f::policy::ZoneFileName(selected);
+      const auto in_file = ::f::policy::FileOfZone(files, selected);
+      if (!in_file.empty()) {
+        data["editor_href"] = "/policy/editor?file=" + in_file;
+      }
     }
     data["tables"] = DeclaredNames(text)["tables"];
     // "Allow this" from a drop arrives as a filled-in form.
@@ -6007,6 +6021,32 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return Done(ifaces.size() == 1
                     ? "/network/interfaces?iface=" + ifaces.front()
                     : std::string("/network/interfaces"));
+  }
+
+  /// What the editor is told after it changed the candidate: the
+  /// candidate's state, its check and tests, and a policy directory's
+  /// files as they are now, in the order they are compiled (a save can
+  /// change main.fw's import lines too).
+  auto EditorSaved(const Who& who) -> json {
+    json out = {{"ok", true}};
+    const auto cand = changes_.Candidate(who.user);
+    out["candidate"] = CandidateBrief(who.user);
+    out["check"] = changes_.Check(who.user);
+    out["test"] = out["check"].value("ok", false)
+                      ? changes_.Test(who.user)
+                      : json{{"state", "skipped"},
+                             {"cases", json::array()},
+                             {"passed", 0},
+                             {"total", 0}};
+    json files = json::array();
+    if (cand.value("form", "") == "directory") {
+      for (const auto& f : cand.value("files", json::array())) {
+        files.push_back({{"name", f.value("name", "")},
+                         {"text", f.value("text", "")}});
+      }
+    }
+    out["files"] = std::move(files);
+    return out;
   }
 
   auto EditorData(const crow::request& req) -> json {

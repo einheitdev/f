@@ -5,6 +5,8 @@
 
 #include <format>
 
+#include "f/policy/files.h"
+
 namespace einheit::adapters::fw {
 
 auto IsPlainFileName(std::string_view name) -> bool {
@@ -47,6 +49,18 @@ auto LockedRefusal(std::string_view command,
             "'{}' is not a plain file name: in this terminal a policy "
             "file is named, never given as a path",
             a.size() > 80 ? a.substr(0, 80) + "..." : a);
+      }
+    }
+  }
+  // A file of the policy directory, by its path in it: what fd writes
+  // is held to the same rules, and to that directory.
+  if (command == "policy_file_add" || command == "policy_file_rename" ||
+      command == "policy_file_remove") {
+    for (const auto& a : args) {
+      if (const auto why = ::f::policy::PathError(a); !why.empty()) {
+        return std::format(
+            "'{}' is not a policy file's path: {}",
+            a.size() > 80 ? a.substr(0, 80) + "..." : a, why);
       }
     }
   }

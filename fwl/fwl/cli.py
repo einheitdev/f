@@ -11,9 +11,9 @@ Subcommands:
   join <dir>               A policy directory as one file.
   version                  Print version.
 
-Every <file> may be a policy directory (`main.fw` and `zones/<zone>.fw`,
-fwl/policydir.py): its files are assembled into one text, and an error
-names the file and its line.
+Every <file> may be a policy directory (`main.fw` and the files it
+imports, fwl/policydir.py): its files are assembled into one text, and
+an error names the file and its line.
 """
 from __future__ import annotations
 import dataclasses
@@ -647,7 +647,7 @@ def _place_in_files(manifest: dict, assembled) -> None:
       first = seg.first_line - 1
       body = "\n".join(lines[first:first + seg.lines])
       files.append({"name": seg.name, "first_line": seg.first_line,
-                    "lines": seg.lines,
+                    "lines": seg.lines, "file_line": seg.file_line,
                     "sha256": hashlib.sha256(
                       body.encode("utf-8")).hexdigest()})
     src["files"] = files
@@ -1091,7 +1091,8 @@ def test(directory: Path, source: Path | None) -> None:
                    "instead of writing them.")
 def split(source: Path, directory: Path | None, as_json: bool) -> None:
   """Write the one-file policy SOURCE as the policy directory DIRECTORY:
-  main.fw and zones/<zone>.fw. Comments and order are kept exactly, so
+  main.fw, which imports zones/<zone>.fw for each zone, and those
+  files. Comments and order are kept exactly, so
   `fwl join DIRECTORY` is SOURCE byte for byte and both compile to the
   same program."""
   import json
@@ -1123,8 +1124,8 @@ def split(source: Path, directory: Path | None, as_json: bool) -> None:
                                                 dir_okay=False),
               default=None, help="Write the file here instead of stdout.")
 def join(directory: Path, output: Path | None) -> None:
-  """The policy directory DIRECTORY as one file: its files in the order
-  they are compiled."""
+  """The policy directory DIRECTORY as one file: main.fw with each
+  import line replaced by the file it names."""
   _, assembled = _read_policy(directory)
   if output is None:
     click.echo(assembled.text, nl=False)

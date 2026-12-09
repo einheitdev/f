@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import importlib.resources
 import ipaddress
+import re
 
 from lark import Lark, Transformer, UnexpectedInput
 from lark.lexer import PatternStr
@@ -1942,6 +1943,11 @@ def _terminal_literal(name: str) -> str | None:
   return pattern.value if isinstance(pattern, PatternStr) else None
 
 
+# A policy directory's import line (fwl/policydir.py), which is never
+# part of the text the parser reads.
+_IMPORT = re.compile(r"^[ \t]*import[ \t]*[\"']")
+
+
 def parse(source: str) -> ast.Program:
   """Parse FWL source into an AST.
 
@@ -1957,6 +1963,11 @@ def parse(source: str) -> ast.Program:
     message = syntax_errors.describe(
       exc, source, _terminal_literal,
       syntax_errors.known_fields(_PARSER.terminals))
+    lines = source.split("\n")
+    if 0 < exc.line <= len(lines) and _IMPORT.match(lines[exc.line - 1]):
+      message = ("`import` is a line of a policy directory's main.fw, "
+                 "which puts the file it names in its place: a policy "
+                 "of one file has nothing to import")
     raise FwlException(
       FwlError(category="syntax", message=message, span=span)
     ) from exc

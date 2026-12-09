@@ -241,7 +241,7 @@ enum class Cmd : uint8_t {
 ///    is a client putting back what ran before, and is not.
 ///
 ///  - 4 (0.19): the policy source may be a policy directory
-///    (`main.fw` and `zones/<zone>.fw`, f/policy/files.h). The files
+///    (`main.fw` and the files it imports, f/policy/files.h). The files
 ///    `kReloadProgConfirmed` writes may be its files, and nothing else
 ///    in it (`IsPolicySourcePath` in f/policy_confirm.h); it and
 ///    `kReloadProg` take `source`, the policy source from then on (a

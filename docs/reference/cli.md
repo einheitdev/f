@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-162 commands, and 26 of the shell's own.
+165 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -108,7 +108,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `delete file <name>` | operator | policy-edit | works on the candidate | Delete a .fw rules file |
+| `delete file <name>` | operator | policy-edit | works on the candidate | Delete a .fw rules file. |
 
 ### discard
 
@@ -163,7 +163,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `new file <name>` | operator | policy-edit | works on the candidate | Create a new .fw rules file |
+| `new file <name>` | operator | policy-edit | works on the candidate | Create a new .fw rules file. |
 
 ### no
 
@@ -199,8 +199,11 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `policy join` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write a policy directory as one file beside it, rules.fw: main.fw and the zone files one after the other, the same text. |
-| `policy split` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write the policy as a policy directory beside it: main.fw with the zone declarations, the tables and the helpers, and zones/<zone>.fw with each zone's blocks. |
+| `policy file add <file>` | operator | - | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Make a file of the policy directory, empty, and an `import "<file>"` line for it at the end of main.fw. |
+| `policy file remove <file>` | operator | - | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Take a file of the policy directory away, and the line of main.fw that imports it. |
+| `policy file rename <from> <to>` | operator | - | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Give a file of the policy directory another name, and change the line of main.fw that imports it in the same change, so the policy compiles to the same program. |
+| `policy join` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write a policy directory as one file beside it, rules.fw: main.fw with each import line replaced by the file it names, the same text. |
+| `policy split` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Write the policy as a policy directory beside it: main.fw with the zone declarations, the tables and the helpers and an `import "zones/<zone>.fw"` line for each zone, and zones/<zone>.fw with that zone's blocks. |
 
 ### reload
 
@@ -212,7 +215,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file |
+| `rename file <from> <to>` | operator | policy-edit | works on the candidate | Rename a .fw rules file. |
 
 ### restart
 
@@ -410,7 +413,7 @@ There are two documents, and a change to either goes the same way, here and in t
 
 | Document | What it is | Applied by | The window is held by |
 |---|---|---|---|
-| `/etc/f/rules.fw`, or `/etc/f/policy/` | The firewall policy, one file or a policy directory (`main.fw`, `zones/<zone>.fw`). What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
+| `/etc/f/rules.fw`, or `/etc/f/policy/` | The firewall policy, one file or a policy directory (`main.fw` and the files it imports). What the box *does to packets*. | `commit confirmed [minutes]`, or a single `set rule` / `set forward` outside a session | `fd` |
 | `/etc/f/system.yaml` | Ports, zones, addresses, DHCP, DNS, NTP, the IPv6 stance. What the box *is*. | `apply system confirmed [minutes]`, or a single `set` verb outside a session | `f-confd` |
 
 One change waits at a time, whichever document it is and whichever client made it. `show status` names it, its author and the time it has left; `confirm` keeps it, `rollback now` reverts it, `extend [minutes]` restarts a policy window. While one waits, every other change is refused and told what is waiting.
@@ -525,7 +528,7 @@ The LOADED rows carry no position. `no rule` numbers the SOURCE statements (the 
 
 For anything these verbs cannot express (a helper, a port range, a chain, a condition with an `or` in it), the language is [fwl/](../fwl/README.md) and the file is still a file. The verbs are the changes you make weekly, not a front end for the language.
 
-**A policy in several files.** With the policy as a directory (`/etc/f/policy`: `main.fw` and `zones/<zone>.fw`), every verb reads the files in the order the compiler puts them together and writes into the one an edit belongs in: `set rule`, `insert rule`, `move rule`, `no rule` and `set forward` into the zone's file, `set table` and `set zone ... drop-events` into `main.fw`, and `set zone <z> interfaces` for a new zone (or `no zone <z> policy`) into both, the zone's file made (or taken away) with it. An edit is compiled with the other files, as `fd` compiles them, and a problem is named by its file and line. `edit` opens `main.fw`, `edit <zone>` the zone's file (made with its block when it is new). `show files` and `show policy` list the files in that order, `check` and `test` run once on the whole, and the drift verdict digests the files together, which is what the bundle records. `policy split` writes the one file as the directory (`fwl split`: the same text, comments and order kept) and `policy join` the directory as `rules.fw`; each is one change with a confirm window that switches `fd`'s `watch.source` with the files, and a revert or the deadline puts back the files and the source together. Neither runs inside `configure`. `save config` keeps a directory's files beside their text and `load config` puts them back as files.
+**A policy in several files.** With the policy as a directory (`/etc/f/policy`: `main.fw` and the files its `import "<path>.fw"` lines name, or with no import line `main.fw` and `zones/<zone>.fw`), every verb reads the files in the order the compiler puts them together and writes each line of an edit into the file the line around it is in: `set rule`, `insert rule`, `move rule`, `no rule` and `set forward` into the file that holds the zone's block, `set table` and `set zone ... drop-events` where the declarations are, and `set zone <z> interfaces` for a new zone (or `no zone <z> policy`) into both, a new zone's blocks in a file of their own, `zones/<zone>.fw`, imported by `main.fw` (or taken away with its line). An edit is compiled with the other files, as `fd` compiles them, and a problem is named by its file and line. `edit` opens `main.fw`, `edit <zone>` the file that holds the zone's blocks (a new zone's file is made with its block), `edit <path>.fw` any file of the directory (a new one is made and imported). `policy file add <path>`, `policy file rename <from> <to>` and `policy file remove <path>` make, rename and take away a file with the import line that names it, each as one change with a confirm window; inside `configure`, `new file`, `rename file` and `delete file` do the same in the candidate. The first file of another name puts a `main.fw` with no import line in the import form (the import lines of its zone files added at its end: the same text). `show files` and `show policy` list the files in that order, `check` and `test` run once on the whole, and the drift verdict digests the files together, which is what the bundle records. `policy split` writes the one file as the directory (`fwl split`: the same text, comments and order kept) and `policy join` the directory as `rules.fw`; each is one change with a confirm window that switches `fd`'s `watch.source` with the files, and a revert or the deadline puts back the files and the source together. Neither runs inside `configure`. `save config` keeps a directory's files beside their text and `load config` puts them back as files.
 
 ### Tracked flows and their idle timeouts
 

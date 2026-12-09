@@ -241,7 +241,9 @@ class FakeFd {
     };
     d.read_file = f::ReadSourceFile;
     d.write_file = f::WriteSourceFile;
-    d.remove_file = f::RemoveSourceFile;
+    d.remove_file = [root = d.source_root](const std::string& path) {
+      return f::RemoveSourceFile(path, root);
+    };
     d.source_changed = [] {};
     d.autoreload = [] { return false; };
     d.rules = [this] {
@@ -1705,6 +1707,15 @@ constexpr const char* kTwoZones =
     "allow if pkt.proto == icmp\n"
     "default drop\n";
 
+// What `policy split` writes as main.fw for kTwoZones: everything above
+// the first block's comments, and the zone files' import lines.
+constexpr const char* kTwoZonesMain =
+    "zone wan = [eth0]\n"
+    "zone lan = [lan0]\n"
+    "\n"
+    "import \"zones/wan.fw\"\n"
+    "import \"zones/lan.fw\"\n";
+
 // `policy split` through fd's real window: the directory written, the
 // one file gone, the source switched; a rule then lands in its zone's
 // file alone; the deadline puts the file and the source back.
@@ -1715,8 +1726,7 @@ TEST_F(Pipeline, ASplitAndAZonesRuleThroughTheWindow) {
   ASSERT_TRUE(Ok(split)) << Why(split);
   const auto dir = root_ / "etc" / "policy";
   EXPECT_FALSE(fs::exists(Source()));
-  EXPECT_EQ(ReadText(dir / "main.fw"),
-            "zone wan = [eth0]\nzone lan = [lan0]\n\n");
+  EXPECT_EQ(ReadText(dir / "main.fw"), kTwoZonesMain);
   EXPECT_EQ(ReadText(dir / "zones" / "lan.fw"),
             "# the inside\n@xdp(lan)\nallow if pkt.proto == icmp\n"
             "default drop\n");
@@ -1744,8 +1754,122 @@ TEST_F(Pipeline, ASplitAndAZonesRuleThroughTheWindow) {
   EXPECT_FALSE(fs::exists(dir / "main.fw"));
   fd_->Advance(3600);
   EXPECT_FALSE(fs::exists(root_ / "etc" / "rules.fw"));
+  EXPECT_EQ(ReadText(dir / "main.fw"), kTwoZonesMain);
+}
+
+// The files named as the owner likes, through fd's real window: a
+// rename takes main.fw's import line with it, a zone's rule lands in
+// whatever file holds its block, an added file is imported and a
+// removed one is not, and main.fw stays.
+TEST_F(Pipeline, PolicyFilesOfAnyNameThroughTheWindow) {
+  WriteText(Source(), kTwoZones);
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "policy_split")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  const auto dir = root_ / "etc" / "policy";
+  const auto lan_text = ReadText(dir / "zones" / "lan.fw");
+
+  const auto renamed = Ask(tx, "ada", "policy_file_rename",
+                           {"zones/lan.fw", "servers/web.fw"});
+  ASSERT_TRUE(Ok(renamed)) << Why(renamed);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  EXPECT_FALSE(fs::exists(dir / "zones" / "lan.fw"));
+  EXPECT_EQ(ReadText(dir / "servers" / "web.fw"), lan_text);
   EXPECT_EQ(ReadText(dir / "main.fw"),
-            "zone wan = [eth0]\nzone lan = [lan0]\n\n");
+            "zone wan = [eth0]\nzone lan = [lan0]\n\n"
+            "import \"zones/wan.fw\"\nimport \"servers/web.fw\"\n");
+  // The same text: the same program.
+  EXPECT_EQ(fd_->Loaded(), kTwoZones);
+
+  const auto rule = Ask(tx, "ada", "set_rule", {"lan", "allow", "tcp", "443"});
+  ASSERT_TRUE(Ok(rule)) << Why(rule);
+  EXPECT_NE(ReadText(dir / "servers" / "web.fw").find("dst_port == 443"),
+            std::string::npos);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+
+  const auto added = Ask(tx, "ada", "policy_file_add", {"notes/later.fw"});
+  ASSERT_TRUE(Ok(added)) << Why(added);
+  EXPECT_TRUE(fs::exists(dir / "notes" / "later.fw"));
+  EXPECT_TRUE(ReadText(dir / "main.fw").ends_with(
+      "import \"notes/later.fw\"\n"));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  const auto files = Body(Ask(tx, "ada", "show_files"));
+  ASSERT_EQ(files["files"].size(), 4u) << files.dump();
+  EXPECT_EQ(files["files"][2]["name"], "servers/web.fw");
+  EXPECT_EQ(files["files"][3]["name"], "notes/later.fw");
+
+  // main.fw is not taken away, nor a file named over another.
+  EXPECT_FALSE(Ok(Ask(tx, "ada", "policy_file_remove", {"main.fw"})));
+  EXPECT_FALSE(Ok(Ask(tx, "ada", "policy_file_rename",
+                      {"zones/wan.fw", "servers/web.fw"})));
+  EXPECT_TRUE(fs::exists(dir / "zones" / "wan.fw"));
+  // An empty one is, with its line, and the directory it was in.
+  const auto removed = Ask(tx, "ada", "policy_file_remove",
+                           {"notes/later.fw"});
+  ASSERT_TRUE(Ok(removed)) << Why(removed);
+  EXPECT_FALSE(fs::exists(dir / "notes"));
+  EXPECT_EQ(ReadText(dir / "main.fw").find("later"), std::string::npos);
+  // And the deadline puts it back.
+  fd_->Advance(3600);
+  EXPECT_TRUE(fs::exists(dir / "notes" / "later.fw"));
+
+  // What is not a policy file's path is refused before anything.
+  for (const char* bad : {"../x.fw", "/etc/x.fw", "x.txt", ".x.fw"}) {
+    const auto r = Ask(tx, "ada", "policy_file_add", {bad});
+    EXPECT_FALSE(Ok(r)) << bad;
+  }
+  EXPECT_FALSE(fs::exists(root_ / "etc" / "x.fw"));
+}
+
+// In a configure session: `edit <zone>` opens the file that holds the
+// zone's block, whatever its name; `edit <file>.fw` of a new file and
+// `new file` import it in main.fw in the candidate, `rename file` and
+// `delete file` keep the line in step, and a rollback puts all of it
+// back.
+TEST_F(Pipeline, ASessionKeepsMainsImportsInStep) {
+  WriteText(Source(), kTwoZones);
+  // An editor that marks what it was given.
+  WriteText(root_ / "ed", "#!/bin/sh\necho '# edited' >> \"$1\"\n");
+  ::chmod((root_ / "ed").c_str(), 0755);
+  WriteText(root_ / "editor.yaml",
+            "editor: " + (root_ / "ed").string() + "\n");
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "policy_split")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "policy_file_rename",
+                     {"zones/lan.fw", "servers/web.fw"})));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));
+  const auto dir = root_ / "etc" / "policy";
+  const auto main_before = ReadText(dir / "main.fw");
+  const auto web_before = ReadText(dir / "servers" / "web.fw");
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+
+  const auto lan = Ask(tx, "ada", "edit", {"lan"});
+  ASSERT_TRUE(Ok(lan)) << Why(lan);
+  EXPECT_EQ(Body(lan)["file"], (dir / "servers" / "web.fw").string());
+  EXPECT_EQ(ReadText(dir / "servers" / "web.fw"), web_before + "# edited\n");
+
+  const auto office = Ask(tx, "ada", "edit", {"office.fw"});
+  ASSERT_TRUE(Ok(office)) << Why(office);
+  EXPECT_EQ(ReadText(dir / "office.fw"), "# office.fw\n# edited\n");
+  EXPECT_EQ(ReadText(dir / "main.fw"), main_before + "import \"office.fw\"\n");
+
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "new_file", {"notes/a"})));
+  EXPECT_TRUE(fs::exists(dir / "notes" / "a.fw"));
+  EXPECT_NE(ReadText(dir / "main.fw").find("import \"notes/a.fw\"\n"),
+            std::string::npos);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "rename_file", {"notes/a.fw", "notes/b"})));
+  EXPECT_FALSE(fs::exists(dir / "notes" / "a.fw"));
+  EXPECT_NE(ReadText(dir / "main.fw").find("import \"notes/b.fw\"\n"),
+            std::string::npos);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "delete_file", {"notes/b.fw"})));
+  EXPECT_EQ(ReadText(dir / "main.fw").find("notes/"), std::string::npos);
+  EXPECT_FALSE(Ok(Ask(tx, "ada", "delete_file", {"main.fw"})));
+
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "rollback")));
+  EXPECT_EQ(ReadText(dir / "main.fw"), main_before);
+  EXPECT_EQ(ReadText(dir / "servers" / "web.fw"), web_before);
+  EXPECT_FALSE(fs::exists(dir / "office.fw"));
 }
 
 // A split refuses what it cannot keep, and nothing is changed.

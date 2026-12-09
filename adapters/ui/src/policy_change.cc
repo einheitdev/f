@@ -14,7 +14,9 @@
 #include <map>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "f/policy/files.h"
 #include "f/sha256.h"
@@ -37,10 +39,69 @@ constexpr const char* kBaseDir = "base.d";
 constexpr const char* kJoinedName = "rules.fw";
 constexpr const char* kSplitName = "policy";
 
-// The files of a candidate's directory.
+auto ReadFile(const fs::path& p) -> std::string;
+
+// `files` in the order they are compiled, or, when they are not a
+// policy directory's as they are (a file main.fw does not import, an
+// import of one that is not there), in the nearest order there is:
+// main.fw, the files its lines import, then the rest by name. A
+// candidate is the owner's work in progress, and is shown as it is;
+// the check says what is wrong with it.
+auto LenientOrder(const pol::PolicyFiles& files) -> pol::PolicyFiles {
+  auto ordered = pol::OrderFiles(files);
+  if (ordered) return *ordered;
+  pol::PolicyFiles out;
+  std::vector<bool> taken(files.size(), false);
+  auto take = [&](std::string_view name) {
+    for (size_t i = 0; i < files.size(); ++i) {
+      if (!taken[i] && files[i].name == name) {
+        taken[i] = true;
+        out.push_back(files[i]);
+      }
+    }
+  };
+  take(pol::kMainFile);
+  if (const auto* main = pol::FileText(files, pol::kMainFile)) {
+    size_t at = 0;
+    while (at < main->size()) {
+      auto nl = main->find('\n', at);
+      if (nl == std::string::npos) nl = main->size();
+      const std::string_view line(main->data() + at, nl - at);
+      const auto open = line.find('"');
+      const auto close = open == std::string_view::npos
+                             ? open
+                             : line.find('"', open + 1);
+      if (pol::IsImportLine(line) && close != std::string_view::npos) {
+        take(line.substr(open + 1, close - open - 1));
+      }
+      at = nl + 1;
+    }
+  }
+  std::vector<size_t> rest;
+  for (size_t i = 0; i < files.size(); ++i) {
+    if (!taken[i]) rest.push_back(i);
+  }
+  std::sort(rest.begin(), rest.end(), [&](size_t a, size_t b) {
+    return files[a].name < files[b].name;
+  });
+  for (const auto i : rest) out.push_back(files[i]);
+  return out;
+}
+
+// The files of a candidate's directory: every `.fw` file in it, as it
+// is, whether or not it is a policy directory yet.
 auto ReadTree(const fs::path& dir) -> pol::PolicyFiles {
-  auto files = pol::ReadPolicyDir(dir.string());
-  return files ? *files : pol::PolicyFiles{};
+  if (auto files = pol::ReadPolicyDir(dir.string())) return *files;
+  pol::PolicyFiles out;
+  std::error_code ec;
+  for (auto it = fs::recursive_directory_iterator(dir, ec);
+       !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const auto name = it->path().lexically_relative(dir).generic_string();
+    if (!name.ends_with(".fw") || !pol::IsPolicyFileName(name)) continue;
+    out.push_back({name, ReadFile(it->path())});
+  }
+  return LenientOrder(out);
 }
 
 auto FilesJson(const pol::PolicyFiles& files) -> json {
@@ -62,8 +123,7 @@ auto FilesFromJson(const json& j) -> pol::PolicyFiles {
   for (const auto& [name, text] : j.items()) {
     if (text.is_string()) out.push_back({name, text.get<std::string>()});
   }
-  auto ordered = pol::OrderFiles(out);
-  return ordered ? *ordered : out;
+  return LenientOrder(out);
 }
 
 constexpr uint8_t kOpReload = 4;
@@ -587,8 +647,8 @@ auto PolicyChanges::SaveFile(const Who& who, const std::string& name,
   }
   if (!pol::IsPolicyFileName(name)) {
     return std::unexpected(std::format(
-        "{} is not a file of a policy directory: {} or {}/<zone>.fw",
-        name, pol::kMainFile, pol::kZonesDir));
+        "{} is not a file of a policy directory: {}",
+        name, pol::PathError(name)));
   }
   if (text.size() > pol::kMaxFileBytes) {
     return std::unexpected("a policy file of more than 4 MiB is not one");
@@ -607,18 +667,28 @@ auto PolicyChanges::SaveFile(const Who& who, const std::string& name,
     return std::unexpected("main.fw is not removed: it holds the "
                            "declarations every zone needs");
   }
-  bool found = false;
-  for (auto it = files.begin(); it != files.end(); ++it) {
-    if (it->name != name) continue;
-    found = true;
-    if (gone) {
-      files.erase(it);
-    } else {
-      it->text = text;
+  // When main.fw imports its files, a file made or taken away here is
+  // imported or no longer: its line in main.fw goes with it.
+  const auto* main = pol::FileText(files, pol::kMainFile);
+  const bool imports = main != nullptr && pol::HasImports(*main);
+  const bool found = pol::FileText(files, name) != nullptr;
+  if (imports && name != pol::kMainFile && found != !gone) {
+    auto changed = gone ? pol::RemoveFile(files, name)
+                        : pol::AddFile(files, name, text);
+    if (!changed) return std::unexpected(changed.error());
+    files = std::move(*changed);
+  } else {
+    for (auto it = files.begin(); it != files.end(); ++it) {
+      if (it->name != name) continue;
+      if (gone) {
+        files.erase(it);
+      } else {
+        it->text = text;
+      }
+      break;
     }
-    break;
+    if (!found && !gone) files.push_back({name, text});
   }
-  if (!found && !gone) files.push_back({name, text});
   if (!WriteFiles(who.user, "policy", files, true)) {
     return std::unexpected("the candidate could not be written");
   }
@@ -630,6 +700,54 @@ auto PolicyChanges::SaveFile(const Who& who, const std::string& name,
     while (edits.size() > 200) edits.erase(edits.begin());
     WriteFile(dir / "edits.json", edits.dump());
   }
+  return {};
+}
+
+auto PolicyChanges::FileOp(const Who& who, const std::string& op,
+                           const std::string& name, const std::string& to,
+                           const std::string& text)
+    -> std::expected<void, std::string> {
+  if (!MayChange(who.role)) return std::unexpected(Refuse(who));
+  if (!owner_) return std::unexpected(NotOwner());
+  std::lock_guard<std::mutex> lk(mu_);
+  if (source_.empty()) {
+    return std::unexpected("fd has not said which file the policy is");
+  }
+  if (text.size() > pol::kMaxFileBytes) {
+    return std::unexpected("a policy file of more than 4 MiB is not one");
+  }
+  if (!EnsureCandidate(who.user)) {
+    return std::unexpected(std::format(
+        "the candidate could not be written under {}", cfg_.state_dir));
+  }
+  if (!CandIsDirectory(who.user)) {
+    return std::unexpected(
+        "the policy is one file: split it into files first");
+  }
+  const auto files = CandFiles(who.user);
+  std::expected<pol::PolicyFiles, std::string> after =
+      std::unexpected(std::format("there is no file operation {}", op));
+  std::string what;
+  if (op == "add") {
+    after = pol::AddFile(files, name, text);
+    what = std::format("new file {}, imported by {}", name, pol::kMainFile);
+  } else if (op == "rename") {
+    after = pol::RenameFile(files, name, to);
+    what = std::format("renamed {} to {}", name, to);
+  } else if (op == "remove") {
+    after = pol::RemoveFile(files, name);
+    what = std::format("removed {} and its import", name);
+  }
+  if (!after) return std::unexpected(after.error());
+  if (!WriteFiles(who.user, "policy", *after, true)) {
+    return std::unexpected("the candidate could not be written");
+  }
+  const fs::path dir = UserDir(who.user);
+  auto edits = json::parse(ReadFile(dir / "edits.json"), nullptr, false);
+  if (!edits.is_array()) edits = json::array();
+  edits.push_back(what);
+  while (edits.size() > 200) edits.erase(edits.begin());
+  WriteFile(dir / "edits.json", edits.dump());
   return {};
 }
 

@@ -190,9 +190,10 @@ auto ParseWho(std::string_view payload) -> std::string;
 /// a client: an absolute path with no `.` or `..` in it, and one of
 ///
 ///  - a `.fw` file directly in the root (the one-file policy);
-///  - `<root>/<policy_dir>/main.fw` or `<root>/<policy_dir>/zones/
-///    <zone>.fw`, a zone being a name the grammar has (f/policy/files.h):
-///    the files of a policy directory and nothing else in it;
+///  - `<root>/<policy_dir>/<name>`, `<name>` being `main.fw` or a path
+///    a file of a policy directory may have (`servers/web.fw`, the
+///    rules of `PathError` in f/policy/files.h): no hidden file, no other
+///    extension, at most seven directories deep;
 ///  - a `.pkt` file in `<root>/tests/`.
 ///
 /// Whoever reaches the control socket can already load any policy, so
@@ -209,6 +210,15 @@ auto IsPolicySourcePath(std::string_view source_root,
 auto IsPolicySourceRoot(std::string_view source_root,
                         std::string_view source,
                         std::string_view policy_dir = "policy") -> bool;
+
+/// Whether `path`, a path `IsPolicySourcePath` takes, stays where it
+/// says when the links on disk are followed: a file of the policy
+/// directory in it, any other in the root. A directory or file of the
+/// policy directory that is a link out of it would turn a write of a
+/// policy file into a write somewhere else.
+auto PolicyPathStaysInside(std::string_view source_root,
+                           std::string_view path,
+                           std::string_view policy_dir = "policy") -> bool;
 
 /// What a successful reload reports.
 struct ConfirmReload {
@@ -269,7 +279,12 @@ auto RulesRefusal(const ConfirmDeps& deps, const sysconfig::ChangeFacts& facts)
 auto ReadSourceFile(const std::string& path) -> std::optional<std::string>;
 auto WriteSourceFile(const std::string& path, const std::string& text)
     -> std::string;
-auto RemoveSourceFile(const std::string& path) -> std::string;
+/// `RemoveSourceFile` takes the directories the file was in with it
+/// when they are left empty, up to `stop_at` (not itself): a revert of
+/// a split leaves no empty `policy/` behind. With no `stop_at`, the
+/// directory the file was in and the one above it, at most.
+auto RemoveSourceFile(const std::string& path, std::string_view stop_at = "")
+    -> std::string;
 
 /// Apply, confirmed: write what the request carries, reload, and open
 /// (or keep open) the window. The reply is what goes to the client;

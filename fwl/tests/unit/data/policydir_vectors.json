@@ -1,5 +1,5 @@
 {
- "_about": "How a policy directory is put together, held by both implementations: fwl/fwl/policydir.py (fwl/tests/unit/test_policydir.py) and f::policy files (tests/test_policy_files.cc). `assemble` cases give files and the text, order and segments they assemble to; `refuse` cases give files assembly refuses and a word of the reason; `split` cases give a one-file text and the files it splits into.",
+ "_about": "How a policy directory is put together, held by both implementations: fwl/fwl/policydir.py (fwl/tests/unit/test_policydir.py) and f::policy files (tests/test_policy_files.cc). `assemble` cases give files and the text, order and segments ([file, first line in the text, lines, first line in the file]) they assemble to; `refuse` cases give files assembly refuses, a word of the reason and the file it names; `split` cases give a one-file text and the files it splits into.",
  "assemble": [
   {
    "name": "zones in the order main declares them, not by name",
@@ -18,17 +18,20 @@
     [
      "main.fw",
      1,
-     2
+     2,
+     1
     ],
     [
      "zones/wan.fw",
      3,
-     3
+     3,
+     1
     ],
     [
      "zones/lan.fw",
      6,
-     2
+     2,
+     1
     ]
    ]
   },
@@ -47,12 +50,14 @@
     [
      "main.fw",
      1,
+     1,
      1
     ],
     [
      "zones/pods.fw",
      2,
-     4
+     4,
+     1
     ]
    ]
   },
@@ -71,12 +76,14 @@
     [
      "main.fw",
      1,
-     2
+     2,
+     1
     ],
     [
      "zones/eth0.fw",
      3,
-     2
+     2,
+     1
     ]
    ]
   },
@@ -97,17 +104,158 @@
     [
      "main.fw",
      1,
-     3
+     3,
+     1
     ],
     [
      "zones/wan.fw",
      4,
-     2
+     2,
+     1
     ],
     [
      "zones/guests.fw",
      6,
-     2
+     2,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "imports in the order written, whatever the names",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nzone lan = [eth1]\nimport \"office.fw\"\n# the servers\nimport \"servers/web.fw\"  # port 80\n",
+    "office.fw": "@xdp(wan)\ndefault drop\n",
+    "servers/web.fw": "@xdp(lan)\nallow\n"
+   },
+   "order": [
+    "main.fw",
+    "office.fw",
+    "servers/web.fw"
+   ],
+   "text": "zone wan = [eth0]\nzone lan = [eth1]\n@xdp(wan)\ndefault drop\n# the servers\n@xdp(lan)\nallow\n",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     2,
+     1
+    ],
+    [
+     "office.fw",
+     3,
+     2,
+     1
+    ],
+    [
+     "main.fw",
+     5,
+     1,
+     4
+    ],
+    [
+     "servers/web.fw",
+     6,
+     2,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "a file without its last new line is given one where main.fw goes on",
+   "files": {
+    "main.fw": "import \"a.fw\"\nimport \"b.fw\"",
+    "a.fw": "zone wan = [eth0]",
+    "b.fw": "@xdp(wan)\ndefault drop"
+   },
+   "order": [
+    "main.fw",
+    "a.fw",
+    "b.fw"
+   ],
+   "text": "zone wan = [eth0]\n@xdp(wan)\ndefault drop",
+   "segments": [
+    [
+     "a.fw",
+     1,
+     1,
+     1
+    ],
+    [
+     "b.fw",
+     2,
+     2,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "one file may hold several zones and an empty file is nothing",
+   "files": {
+    "main.fw": "import \"decl.fw\"\nimport \"empty.fw\"\nimport \"zones/all.fw\"\n",
+    "decl.fw": "zone wan = [eth0]\nzone lan = [eth1]\n",
+    "empty.fw": "",
+    "zones/all.fw": "@xdp(wan)\ndefault drop\n@xdp(lan)\nallow\n"
+   },
+   "order": [
+    "main.fw",
+    "decl.fw",
+    "empty.fw",
+    "zones/all.fw"
+   ],
+   "text": "zone wan = [eth0]\nzone lan = [eth1]\n@xdp(wan)\ndefault drop\n@xdp(lan)\nallow\n",
+   "segments": [
+    [
+     "decl.fw",
+     1,
+     2,
+     1
+    ],
+    [
+     "empty.fw",
+     3,
+     0,
+     1
+    ],
+    [
+     "zones/all.fw",
+     3,
+     4,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "the older zone file names, imported, are in the import order",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nzone lan = [eth1]\nimport \"zones/lan.fw\"\nimport \"zones/wan.fw\"\n",
+    "zones/lan.fw": "@xdp(lan)\nallow\n",
+    "zones/wan.fw": "@xdp(wan)\ndefault drop\n"
+   },
+   "order": [
+    "main.fw",
+    "zones/lan.fw",
+    "zones/wan.fw"
+   ],
+   "text": "zone wan = [eth0]\nzone lan = [eth1]\n@xdp(lan)\nallow\n@xdp(wan)\ndefault drop\n",
+   "segments": [
+    [
+     "main.fw",
+     1,
+     2,
+     1
+    ],
+    [
+     "zones/lan.fw",
+     3,
+     2,
+     1
+    ],
+    [
+     "zones/wan.fw",
+     5,
+     2,
+     1
     ]
    ]
   }
@@ -161,6 +309,119 @@
     "zones/b.fw": "@xdp(b)\n"
    },
    "word": "declare"
+  },
+  {
+   "name": "a file main.fw does not import",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nimport \"wan.fw\"\n",
+    "wan.fw": "@xdp(wan)\n",
+    "lan.fw": "@xdp(lan)\n"
+   },
+   "word": "does not import this one",
+   "file": "lan.fw"
+  },
+  {
+   "name": "imports and the older zone files do not mix",
+   "files": {
+    "main.fw": "zone wan = [eth0]\nzone lan = [eth1]\nimport \"wan.fw\"\n",
+    "wan.fw": "@xdp(wan)\n",
+    "zones/lan.fw": "@xdp(lan)\n"
+   },
+   "word": "zones/lan.fw",
+   "file": "zones/lan.fw"
+  },
+  {
+   "name": "an import of a file that is not there",
+   "files": {
+    "main.fw": "import \"gone.fw\"\n"
+   },
+   "word": "no such file",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "a file imported twice",
+   "files": {
+    "main.fw": "import \"a.fw\"\n# again\nimport \"a.fw\"\n",
+    "a.fw": "@xdp(eth0)\n"
+   },
+   "word": "twice",
+   "file": "main.fw",
+   "line": 3
+  },
+  {
+   "name": "an import outside main.fw",
+   "files": {
+    "main.fw": "import \"a.fw\"\n",
+    "a.fw": "zone wan = [eth0]\nimport \"b.fw\"\n",
+    "b.fw": "@xdp(wan)\n"
+   },
+   "word": "only main.fw imports",
+   "file": "a.fw",
+   "line": 2
+  },
+  {
+   "name": "an import with a path out of the directory",
+   "files": {
+    "main.fw": "import \"../etc/x.fw\"\n"
+   },
+   "word": "..",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "an absolute import",
+   "files": {
+    "main.fw": "import \"/etc/f/x.fw\"\n"
+   },
+   "word": "absolute",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "an import of a file that is not .fw",
+   "files": {
+    "main.fw": "import \"notes.txt\"\n"
+   },
+   "word": ".fw",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "an import of a hidden file",
+   "files": {
+    "main.fw": "import \"servers/.web.fw\"\n"
+   },
+   "word": "not a name",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "main.fw importing itself",
+   "files": {
+    "main.fw": "import \"main.fw\"\n"
+   },
+   "word": "itself",
+   "file": "main.fw",
+   "line": 1
+  },
+  {
+   "name": "an import line that is not one",
+   "files": {
+    "main.fw": "zone wan = [eth0]\n  import \"a.fw\"\n",
+    "a.fw": "@xdp(wan)\n"
+   },
+   "word": "start of a line",
+   "file": "main.fw",
+   "line": 2
+  },
+  {
+   "name": "a name with a space",
+   "files": {
+    "main.fw": "import \"my file.fw\"\n",
+    "my file.fw": "x\n"
+   },
+   "word": "my file.fw"
   }
  ],
  "split": [
@@ -168,7 +429,7 @@
    "name": "comments directly above a block go with it, the rest stays",
    "text": "# the box\ntable t {\n  kind = ipv4\n  max = 8\n  ttl = 60\n}\nzone wan = [eth0]\nzone lan = [eth1]\n\n# --- uplink ---\n@xdp(wan)\ndrop if pkt.src_ip in t\ndefault drop\n\n# LAN\n# trusted\n@xdp(lan)\nallow\n# trailing\n",
    "files": {
-    "main.fw": "# the box\ntable t {\n  kind = ipv4\n  max = 8\n  ttl = 60\n}\nzone wan = [eth0]\nzone lan = [eth1]\n\n",
+    "main.fw": "# the box\ntable t {\n  kind = ipv4\n  max = 8\n  ttl = 60\n}\nzone wan = [eth0]\nzone lan = [eth1]\n\nimport \"zones/wan.fw\"\nimport \"zones/lan.fw\"\n",
     "zones/wan.fw": "# --- uplink ---\n@xdp(wan)\ndrop if pkt.src_ip in t\ndefault drop\n\n",
     "zones/lan.fw": "# LAN\n# trusted\n@xdp(lan)\nallow\n# trailing\n"
    }
@@ -177,8 +438,16 @@
    "name": "both hooks of an endpoints zone are one file",
    "text": "endpoints pods\n\n@tc_ingress(pods)\nallow\n\n@tc_egress(pods)\nallow\n",
    "files": {
-    "main.fw": "endpoints pods\n\n",
+    "main.fw": "endpoints pods\n\nimport \"zones/pods.fw\"\n",
     "zones/pods.fw": "@tc_ingress(pods)\nallow\n\n@tc_egress(pods)\nallow\n"
+   }
+  },
+  {
+   "name": "no declaration: main.fw is the import of the one block",
+   "text": "@xdp(eth0)\ndefault allow",
+   "files": {
+    "main.fw": "import \"zones/eth0.fw\"\n",
+    "zones/eth0.fw": "@xdp(eth0)\ndefault allow"
    }
   }
  ]

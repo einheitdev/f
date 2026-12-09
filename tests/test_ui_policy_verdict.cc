@@ -134,6 +134,41 @@ TEST(Verdict, TheAnswerNamesTheStatementThatDecided) {
   EXPECT_EQ(fall["line"], 0);
 }
 
+// A policy directory's verdict names a file and its own line; main.fw,
+// cut where it imports, is found in whichever of its runs the line is.
+TEST(Verdict, AFilesLineIsFoundInTheAssembledText) {
+  const auto a = ::f::policy::Assemble(
+      {{"main.fw", "zone wan = [eth0]\nimport \"rules/wan.fw\"\n"
+                   "# after\n@xdp(lan)\ndefault drop\n"},
+       {"rules/wan.fw", "@xdp(wan)\nallow if pkt.proto == icmp\n"
+                        "default drop\n"}});
+  ASSERT_TRUE(a) << a.error();
+  const auto in_file = ParseVerdict(
+      "XDP_PASS (zone wan, rule 0 at line 2 of rules/wan.fw: allow)\n",
+      a->text, a->segments);
+  EXPECT_EQ(in_file["file"], "rules/wan.fw");
+  EXPECT_EQ(in_file["statement"], "allow if pkt.proto == icmp");
+  const auto in_main = ParseVerdict(
+      "XDP_DROP (zone lan, default drop at line 5 of main.fw)\n", a->text,
+      a->segments);
+  EXPECT_EQ(in_main["file"], "main.fw");
+  EXPECT_EQ(in_main["line"], 5);
+  EXPECT_EQ(in_main["statement"], "default drop");
+  // An import line is no line of the text.
+  EXPECT_EQ(ParseVerdict(
+                "XDP_DROP (zone lan, default drop at line 2 of main.fw)\n",
+                a->text, a->segments)["statement"],
+            "");
+  // A name with a dash is a file's name too.
+  const auto b = ::f::policy::Assemble(
+      {{"main.fw", "import \"web-1.fw\"\n"},
+       {"web-1.fw", "@xdp(eth0)\ndefault drop\n"}});
+  ASSERT_TRUE(b) << b.error();
+  EXPECT_EQ(ParseVerdict("XDP_DROP (default drop at line 2 of web-1.fw)\n",
+                         b->text, b->segments)["file"],
+            "web-1.fw");
+}
+
 TEST(Verdict, WhatIsNotAVerdictIsKeptAsItWasSaid) {
   const auto bad = ParseVerdict("error: 3:1: no such zone\n", kSource);
   EXPECT_FALSE(bad["ok"].get<bool>());

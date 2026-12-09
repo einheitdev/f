@@ -6914,6 +6914,129 @@ def _confirm_change(b, c, url, what):
   c.that(got[0] == 200, f"{what}: confirmed ({got[1][:120]})")
   return change
 
+def _editor_ready(b, url, what, path="/policy/editor"):
+  b.goto(url + path)
+  b.wait("document.querySelector('#fwl-editor').dataset.ready === 'true'",
+         what)
+
+def _main_text(b):
+  return b.js("window.fwlEditor.files.filter(f => f.name === 'main.fw')"
+              "[0].text")
+
+def _file_action(b, c, button, what, fields=None):
+  """Press one of the editor's file actions, fill its dialog and wait
+  for the tabs to change."""
+  before = _tabs(b)
+  b.js(f"document.querySelector('{button}').click()")
+  _dialog(b, c, what)
+  for name, value in (fields or {}).items():
+    _set_field(b, name, value)
+  _dialog_press(b)
+  b.wait(f"JSON.stringify(Array.from(document.querySelectorAll("
+         f"'#file-tabs .c-tab[data-kind=policy]')).map(t => t.dataset.file))"
+         f" !== {json.dumps(json.dumps(before, separators=(',', ':')))}",
+         f"the tabs after: {what}", seconds=20)
+
+def import_checks(b, c, url, shots):
+  """A policy directory's main.fw imports its files: each import line
+  is a link to its tab, by click and by Ctrl+Enter, and New file,
+  Rename and Delete keep the import lines in step. Leaves the files in
+  the candidate named main.fw, office.fw, servers/web.fw and
+  zones/wan.fw for the screenshots; the caller discards it."""
+  _editor_ready(b, url, "the editor on main.fw",
+                "/policy/editor?file=main.fw")
+  main = _main_text(b)
+  c.that('import "zones/wan.fw"' in main and 'import "zones/lan.fw"' in main,
+         f"split wrote main.fw's import lines ({main[-120:]!r})")
+  links = b.js("Array.from(document.querySelectorAll('#fwl-editor "
+               ".c-import-link')).map(l => l.dataset.import)")
+  c.that(links == ["zones/wan.fw", "zones/lan.fw", "zones/guests.fw"],
+         f"each import line of main.fw is a link ({links})")
+  # A click on the name opens its tab.
+  b.js("document.querySelector('#fwl-editor .c-import-link[data-import="
+       "\"zones/lan.fw\"]').dispatchEvent(new MouseEvent('mousedown', "
+       "{bubbles: true, cancelable: true, button: 0}))")
+  c.that(b.js("window.fwlEditor.current()") == "zones/lan.fw",
+         "a click on an import opens that file's tab")
+  # Ctrl+Enter on the line does too.
+  b.js("window.fwlEditor.open('main.fw')")
+  b.js("(function () { var v = window.fwlEditor.view;"
+       " var at = v.state.doc.toString().indexOf('import \"zones/guests');"
+       " v.dispatch({selection: {anchor: at + 3}}); v.focus(); })()")
+  b.key("Enter", ctrl=True)
+  b.pump(0.3)
+  c.that(b.js("window.fwlEditor.current()") == "zones/guests.fw",
+         "Ctrl+Enter on an import line opens its file")
+  # Rename and delete do not act on main.fw.
+  b.js("window.fwlEditor.open('main.fw')")
+  c.that(b.js("document.querySelector('#ed-rename-file').disabled && "
+              "document.querySelector('#ed-delete-file').disabled"),
+         "main.fw is not renamed or deleted")
+  # ---- a new file, imported at the end of main.fw
+  b.js("document.querySelector('#ed-new-file').click()")
+  _dialog(b, c, "new file", shots / "modal-new-file")
+  _set_field(b, "path", "../x.fw")
+  b.js(OPEN_DIALOG + ".querySelector('[data-dialog=\"ok\"]').click()")
+  b.pump(0.2)
+  note = b.js(OPEN_DIALOG + ".querySelector('.c-dialog-note')"
+              "?.textContent || ''")
+  c.that(".." in note, f"a path out of the directory is refused ({note!r})")
+  _dialog_press(b, "cancel")
+  _file_action(b, c, "#ed-new-file", "new file",
+               {"path": "servers/web.fw"})
+  tabs = _tabs(b)
+  c.that(tabs[-1] == "servers/web.fw" and
+         _main_text(b).rstrip().endswith('import "servers/web.fw"'),
+         f"the new file is a tab and main.fw imports it ({tabs})")
+  # ---- rename: the file and its import line, in one edit
+  b.js("window.fwlEditor.open('zones/lan.fw')")
+  _file_action(b, c, "#ed-rename-file", "rename a file",
+               {"to": "office.fw"})
+  main = _main_text(b)
+  c.that("office.fw" in _tabs(b) and 'import "office.fw"' in main and
+         "zones/lan.fw" not in main,
+         f"renamed, and main.fw says the new name ({_tabs(b)})")
+  # ---- delete: the file and its import line
+  b.js("window.fwlEditor.open('zones/guests.fw')")
+  _file_action(b, c, "#ed-delete-file", "delete a file")
+  main = _main_text(b)
+  c.that("zones/guests.fw" not in _tabs(b) and "guests.fw" not in main,
+         f"deleted, with its import line ({_tabs(b)})")
+  # The empty servers/web.fw gets the lines guests had, so the layout
+  # compiles: main.fw importing office.fw, servers/web.fw, zones/wan.fw.
+  b.js("window.fwlEditor.open('servers/web.fw')")
+  b.js("window.fwlEditor.setText('# the guests, now here\\n"
+       "@tc_ingress(guests)\\ndefault allow\\n')")
+  b.js("window.fwlEditor.open('main.fw')")
+  head = "".join(line for line in _main_text(b).splitlines(True)
+                 if not line.startswith("import "))
+  layout = (head + 'import "office.fw"\n'
+            'import "servers/web.fw"  # the guests\n'
+            'import "zones/wan.fw"\n')
+  b.js(f"window.fwlEditor.setText({json.dumps(layout)})")
+  b.js("window.fwlEditor.save()")
+  b.wait("document.querySelector('#editor-state').textContent === 'saved'",
+         "the save", seconds=20)
+  tabs = _tabs(b)
+  c.that(tabs == ["main.fw", "office.fw", "servers/web.fw", "zones/wan.fw"],
+         f"the tabs are in main.fw's import order ({tabs})")
+  b.js("document.querySelector('#ed-check').click()")
+  b.wait("document.querySelector('#check-state').textContent !== "
+         "'checking'", "the check", seconds=20)
+  b.pump(1.5)
+  errors = b.js("window.fwlEditor.diagnostics().filter(d => "
+                "d.severity === 'error').map(d => d.message)")
+  c.that(not errors, f"the owner's layout compiles ({errors})")
+  for w, h in (DESKTOP, PHONE):
+    b.size(w, h)
+    b.pump(0.5)
+    b.shot(shots / f"editor-imports-main-{w}.png")
+  b.size(*DESKTOP)
+  b.js("window.fwlEditor.open('servers/web.fw')")
+  b.pump(0.5)
+  b.shot(shots / "editor-imports-servers-web-1440.png")
+  c.no_errors(b, "imports")
+
 def policy_dir_checks(b, c, url, shots, box):
   """The policy split into main.fw and a file per zone through review
   and confirm; the Editor's tabs; a builder rule in its zone's file;
@@ -6978,6 +7101,9 @@ def policy_dir_checks(b, c, url, shots, box):
           "and marked on the open file")
     b.js("window.fwlEditor.setText(window.fwlEditor.view.state.doc"
          ".toString().replace('\\ndrop if pkt.dst_prot == 9', ''))")
+    # ---- main.fw's imports: links, and files made, renamed and deleted
+    import_checks(b, c, url, shots)
+    _post(b, "/policy/discard", {})
     # ---- the builder writes into the zone's file
     b.goto(url + "/policy/rules?zone=lan")
     href = b.js("document.querySelector('.c-seg a[href*=\"editor\"]')"

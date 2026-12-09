@@ -56,16 +56,32 @@ def test_assembly_vectors(case):
   got = policydir.assemble(case["files"])
   assert got.names() == case["order"]
   assert got.text == case["text"]
-  got_segments = [[s.name, s.first_line, s.lines] for s in got.segments]
+  got_segments = [[s.name, s.first_line, s.lines, s.file_line]
+                  for s in got.segments]
   assert got_segments == case["segments"]
+  # Every line of every file but an import line is a line of the text,
+  # and the text's line leads back to it.
+  for name, text in case["files"].items():
+    for i, line in enumerate(text.splitlines(), start=1):
+      if policydir.IMPORT.match(line):
+        assert got.line_of(name, i) == 0
+        continue
+      at = got.line_of(name, i)
+      assert got.locate(at) == (name, i)
+      assert got.text.splitlines()[at - 1] == line
 
 
 @pytest.mark.parametrize("case", VECTORS["refuse"], ids=lambda c: c["name"])
 def test_refusal_vectors(case):
-  """The shared vectors: what is refused, and the refusal names it."""
+  """The shared vectors: what is refused, and the refusal names it, in
+  its file and at its line."""
   with pytest.raises(policydir.LayoutError) as err:
     policydir.assemble(case["files"])
   assert case["word"].lower() in err.value.error.format().lower()
+  if "file" in case:
+    assert err.value.error.file == case["file"]
+  if "line" in case:
+    assert err.value.error.span.line == case["line"]
 
 
 @pytest.mark.parametrize("case", VECTORS["split"], ids=lambda c: c["name"])
@@ -189,11 +205,17 @@ def test_split_and_join_commands(tmp_path):
                                       str(tmp_path / "p")])
   assert out.exit_code == 0, out.output
   assert "main.fw, zones/wan.fw, zones/lan.fw" in out.output
-  assert policydir.read_dir(tmp_path / "p") == DIR_POLICY
+  # What split writes says how it is put together: main.fw imports
+  # the zone files, and they are what the older form had.
+  written = policydir.read_dir(tmp_path / "p")
+  assert written["main.fw"] == DIR_POLICY["main.fw"] + (
+    'import "zones/wan.fw"\nimport "zones/lan.fw"\n')
+  assert {k: v for k, v in written.items() if k != "main.fw"} == {
+    k: v for k, v in DIR_POLICY.items() if k != "main.fw"}
   out = CliRunner().invoke(cli.main, ["join", str(tmp_path / "p")])
   assert out.output == src.read_text()
   as_json = CliRunner().invoke(cli.main, ["split", str(src), "--json"])
-  assert json.loads(as_json.output) == DIR_POLICY
+  assert json.loads(as_json.output) == written
   # A directory that holds something is not written over.
   again = CliRunner().invoke(cli.main, ["split", str(src),
                                         str(tmp_path / "p")])
@@ -234,6 +256,174 @@ def test_the_manifest_names_each_rules_file_and_line(tmp_path):
   # The digest is the assembled text's: the same as the one file's.
   assert src["sha256"] == rulemeta.source_identity(
     "x", policydir.join(DIR_POLICY))["sha256"]
+
+
+# ---- files named and organised by the owner, by import ----------------------
+
+IMPORTED = {
+  "main.fw": "# the box\n"
+             "zone wan = [eth0]\n"
+             "zone lan = [eth1]\n"
+             "import \"tables.fw\"\n"
+             "\n"
+             "# the uplink first\n"
+             "import \"zones/wan.fw\"\n"
+             "import \"servers/web.fw\"  # the inside\n",
+  "tables.fw": "table banned {\n"
+               "  kind = ipv4\n"
+               "  max = 64\n"
+               "  ttl = 60\n"
+               "}\n",
+  "zones/wan.fw": DIR_POLICY["zones/wan.fw"],
+  "servers/web.fw": DIR_POLICY["zones/lan.fw"],
+}
+
+
+def test_imports_put_files_where_their_lines_are():
+  """The text is main.fw with each import line replaced by its file, so
+  a table may be in a file of its own and a zone's blocks in any."""
+  a = policydir.assemble(IMPORTED)
+  assert a.explicit
+  assert a.names() == ["main.fw", "tables.fw", "zones/wan.fw",
+                       "servers/web.fw"]
+  assert a.text == ("# the box\nzone wan = [eth0]\nzone lan = [eth1]\n" +
+                    IMPORTED["tables.fw"] + "\n# the uplink first\n" +
+                    IMPORTED["zones/wan.fw"] + IMPORTED["servers/web.fw"])
+  # main.fw is cut where it imports, and keeps its own line numbers.
+  assert a.locate(4) == ("tables.fw", 1)
+  assert a.locate(9) == ("main.fw", 5)
+  assert a.locate(10) == ("main.fw", 6)
+  assert a.line_of("main.fw", 7) == 0
+  program = analyzer.analyze(policydir.parse(a))
+  assert [zp.zone_name for zp in program.programs] == ["wan", "lan"]
+
+
+def test_an_imported_layout_compiles_as_its_one_file(tmp_path):
+  d = write(tmp_path, IMPORTED)
+  out = CliRunner().invoke(cli.main, ["check", str(d)])
+  assert out.exit_code == 0, out.output
+  one = tmp_path / "rules.fw"
+  one.write_text(policydir.join(IMPORTED))
+  _, assembled = cli._read_policy(d)  # pylint: disable=protected-access
+  program = analyzer.analyze(policydir.parse(assembled))
+  assert emitter.emit_bundle(program) == emitter.emit_bundle(
+    analyzer.analyze(parser.parse(one.read_text())))
+
+
+def test_an_error_in_an_imported_file_is_in_that_file(tmp_path):
+  files = dict(IMPORTED)
+  files["servers/web.fw"] = files["servers/web.fw"].replace(
+    "pkt.proto == udp", "pkt.prot == udp")
+  files["main.fw"] += "@xdp(nosuch)\n"
+  d = write(tmp_path, files)
+  out = CliRunner().invoke(cli.main, ["check", str(d)])
+  want = "error: servers/web.fw:3:10: `pkt.prot` is not a field"
+  assert want in out.output
+  files["servers/web.fw"] = IMPORTED["servers/web.fw"]
+  files["tables.fw"] = files["tables.fw"].replace("max = 64", "max = x")
+  d2 = write(tmp_path / "2", files)
+  out = CliRunner().invoke(cli.main, ["check", str(d2)])
+  assert out.exit_code == 1
+  assert out.output.startswith("error: tables.fw:3:"), out.output
+
+
+def test_an_imported_layout_names_rules_in_their_files(tmp_path):
+  d = write(tmp_path, IMPORTED)
+  text, assembled = cli._read_policy(d)  # pylint: disable=protected-access
+  program = analyzer.analyze(policydir.parse(assembled))
+  manifest = {"programs": [{"zone": zp.zone_name,
+                            "rules": rulemeta.zone_rules(zp)}
+                           for zp in program.programs],
+              "policy_source": rulemeta.source_identity(str(d), text)}
+  cli._place_in_files(manifest, assembled)  # pylint: disable=W0212
+  lan = manifest["programs"][1]["rules"]
+  assert [(r["file"], r["line"]) for r in lan["rules"]] == [
+    ("servers/web.fw", 3)]
+  files = manifest["policy_source"]["files"]
+  assert [(f["name"], f["file_line"]) for f in files] == [
+    ("main.fw", 1), ("tables.fw", 1), ("main.fw", 5), ("zones/wan.fw", 1),
+    ("servers/web.fw", 1)]
+  stripped = _without_places(manifest)
+  line = stripped["programs"][1]["rules"]["rules"][0]["line"]
+  assert line == assembled.line_of("servers/web.fw", 3)
+
+
+def test_interpret_names_the_file(tmp_path):
+  d = write(tmp_path, IMPORTED)
+  case = tmp_path / "dns.pkt"
+  case.write_text(
+    "name: dns\ningress_zone: lan\ntest_packet:\n"
+    "  builder: udp(src_ip=\"10.0.0.2\", dst_ip=\"10.0.0.1\", "
+    "dst_port=53)\nexpected:\n  bpf_action: allow\n")
+  out = CliRunner().invoke(cli.main, ["interpret", str(d), str(case)])
+  assert out.exit_code == 0, out.output
+  assert "at line 3 of servers/web.fw" in out.output, out.output
+
+
+def test_a_directory_may_hold_any_names_main_imports(tmp_path):
+  d = write(tmp_path, IMPORTED)
+  (d / "servers" / "README").write_text("notes\n")
+  assert policydir.read_dir(d) == IMPORTED
+  # A file main.fw does not import is a rule nobody enforces.
+  (d / "servers" / "old.fw").write_text("@xdp(lan)\n")
+  out = CliRunner().invoke(cli.main, ["check", str(d)])
+  assert out.exit_code == 1
+  assert "servers/old.fw is not compiled" in out.output
+  (d / "servers" / "old.fw").unlink()
+  # A name a policy file cannot have is refused, not left out.
+  (d / "servers" / ".web.fw").write_text("x\n")
+  with pytest.raises(policydir.LayoutError) as err:
+    policydir.read_dir(d)
+  assert "servers/.web.fw is not compiled" in err.value.error.message
+
+
+def test_a_link_out_of_the_directory_is_refused(tmp_path):
+  d = write(tmp_path, IMPORTED)
+  outside = tmp_path / "elsewhere.fw"
+  outside.write_text(IMPORTED["tables.fw"])
+  (d / "tables.fw").unlink()
+  (d / "tables.fw").symlink_to(outside)
+  with pytest.raises(policydir.LayoutError) as err:
+    policydir.read_dir(d)
+  assert "link out of the policy directory" in err.value.error.message
+  # One to a file of the directory is the file.
+  (d / "tables.fw").unlink()
+  (d / "t").mkdir()
+  (d / "t" / "real.fw").write_text(IMPORTED["tables.fw"])
+  (d / "tables.fw").symlink_to(d / "t" / "real.fw")
+  files = policydir.read_dir(d)
+  assert files["tables.fw"] == IMPORTED["tables.fw"]
+  # A linked directory out of it, too.
+  (tmp_path / "far").mkdir()
+  (d / "far").symlink_to(tmp_path / "far")
+  with pytest.raises(policydir.LayoutError) as err:
+    policydir.read_dir(d)
+  assert "far is a link out" in err.value.error.message
+
+
+def test_the_older_form_says_how_to_import_a_stray_file():
+  files = dict(DIR_POLICY)
+  files["office.fw"] = "# more\n"
+  with pytest.raises(policydir.LayoutError) as err:
+    policydir.assemble(files)
+  assert 'import "office.fw"' in err.value.error.message
+
+
+def test_an_import_in_a_one_file_policy_says_what_import_is():
+  with pytest.raises(FwlException) as err:
+    parser.parse("zone wan = [eth0]\nimport \"wan.fw\"\n")
+  assert err.value.error.span.line == 2
+  assert "main.fw" in err.value.error.message
+
+
+def test_path_rules():
+  for good in ["a.fw", "zones/wan.fw", "servers/Web-1.v2.fw", "_x/y_.fw",
+               "a/b/c/d/e/f/g/h.fw"]:
+    assert policydir.path_error(good) is None, good
+  for bad in ["", "/a.fw", "a.txt", "a", ".fw", ".a.fw", "-a.fw", "a/../b.fw",
+              "./a.fw", "a//b.fw", "a b.fw", "a/b/c/d/e/f/g/h/i.fw",
+              "x" * 62 + "/" + "y" * 65 + ".fw", "a\\b.fw", "a\n.fw"]:
+    assert policydir.path_error(bad) is not None, bad
 
 
 # ---- the round trip on every policy in the repository ----------------------
@@ -290,8 +480,7 @@ def test_round_trip_on_every_policy_in_the_repository():
       # Each rule's place in its file leads back to the one file's line.
       for r in rules2["rules"]:
         f, line = assembled.locate(r["line"])
-        seg = next(s for s in assembled.segments if s.name == f)
-        assert seg.first_line + line - 1 == r["line"], name
+        assert assembled.line_of(f, line) == r["line"], name
   # The corpus is mostly the one block of an interface; what is refused
   # are the few whose blocks are not in their zones' order, which
   # `split` says how to fix.
@@ -317,11 +506,14 @@ def _without_places(manifest: dict) -> dict:
   """A manifest with what a directory adds taken off and its lines put
   back to the one file's."""
   src = manifest.get("policy_source") or {}
-  files = {f["name"]: f["first_line"] for f in src.get("files", [])}
+  segments = tuple(policydir.Segment(f["name"], f["first_line"], f["lines"],
+                                     f["file_line"])
+                   for f in src.get("files", []))
+  where = policydir.Assembled(text="", segments=segments)
 
   def back(entry):
     if isinstance(entry, dict) and "file" in entry:
-      entry["line"] = files[entry.pop("file")] + entry["line"] - 1
+      entry["line"] = where.line_of(entry.pop("file"), entry["line"])
 
   for p in manifest.get("programs", []):
     for r in p["rules"].get("rules", []):

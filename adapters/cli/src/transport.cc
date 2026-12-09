@@ -1039,6 +1039,11 @@ class FLocalTransport final
     if (req.command == "policy_split" || req.command == "policy_join") {
       return HandlePolicyForm(req, req.command == "policy_split");
     }
+    if (req.command == "policy_file_add" ||
+        req.command == "policy_file_rename" ||
+        req.command == "policy_file_remove") {
+      return HandlePolicyFile(req);
+    }
     if (req.command == "no_rule") {
       return HandleNoRule(req);
     }
@@ -3904,25 +3909,48 @@ class FLocalTransport final
     }
     std::string target;
     // A policy directory: `edit` is main.fw, `edit main` too, `edit
-    // <zone>` that zone's file (made with its block when it is new).
+    // <zone>` the file that holds that zone's blocks (a new zone's is
+    // made with its block), `edit <file>.fw` any file main.fw imports
+    // (a new one is made, and imported in the same change).
     std::string new_zone;
     if (SourceIsDir()) {
+      namespace pol = ::f::policy;
       const std::string word = req.args.empty() ? "main" : req.args[0];
+      const auto files = pol::ReadPolicyDir(SourcePath());
       std::string name = word;
       if (word == "main" || word == "main.fw") {
-        name = std::string(::f::policy::kMainFile);
-      } else if (::f::policy::IsZoneName(word)) {
-        name = ::f::policy::ZoneFileName(word);
-        new_zone = word;
+        name = std::string(pol::kMainFile);
+      } else if (pol::IsZoneName(word)) {
+        name = files ? pol::FileOfZone(*files, word) : std::string();
+        if (name.empty()) {
+          name = pol::ZoneFileName(word);
+          new_zone = word;
+        }
       }
-      if (!::f::policy::IsPolicyFileName(name)) {
+      if (!pol::IsPolicyFileName(name)) {
         return MakeErr(req.id, "bad_argument",
-            std::format("'{}' is not a file of this policy: `edit main` "
-                        "or `edit <zone>`",
+            std::format("'{}' is not a file of this policy: `edit main`, "
+                        "`edit <zone>` or `edit <file>.fw`",
                         word),
-            "`show files` lists them");
+            "`show files` lists them; " + pol::PathError(name));
       }
       target = (std::filesystem::path(SourcePath()) / name).string();
+      // A new file main.fw does not import yet: imported now, in the
+      // candidate with it. The older form's new zone file needs none.
+      const bool older = files && !pol::HasImports(files->front().text);
+      if (files && !std::filesystem::exists(target) &&
+          !(older && !pol::ZoneOfFile(name).empty())) {
+        auto after = pol::AddFile(
+            *files, name,
+            new_zone.empty()
+                ? std::format("# {}\n", name)
+                : std::format("@xdp({})\ndefault drop\n", new_zone));
+        if (!after) {
+          return MakeErr(req.id, "bad_argument", after.error(),
+                         "`show files` lists the policy's files");
+        }
+        ApplyFilesToCandidate(*files, *after);
+      }
     } else if (!req.args.empty()) {
       target = req.args[0];
       // Resolve relative to the source directory.
@@ -3996,8 +4024,7 @@ class FLocalTransport final
       return MakeErr(req.id, "editor_failed",
           std::format("{} exited with code {}", picked->chosen, rc),
           std::format("your text is kept at {}; `edit {}` reopens it",
-                      scratch,
-                      std::filesystem::path(target).filename().string()));
+                      scratch, EditWord(target)));
     }
 
     auto edited = ReadFile(scratch);
@@ -4023,8 +4050,7 @@ class FLocalTransport final
               : cout,
           std::format("{} is UNCHANGED; your text is kept at {} and "
                       "`edit {}` reopens it",
-                      target, scratch,
-                      std::filesystem::path(target).filename().string()));
+                      target, scratch, EditWord(target)));
     }
     if (!WriteFile(target, edited)) {
       return MakeErr(req.id, "write_failed",
@@ -4058,9 +4084,80 @@ class FLocalTransport final
                                               : candidate_.session_id);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    // A zone file by its zone: `wan.fw` is zones/wan.fw's buffer, and
-    // main.fw's is its own.
-    return (dir / std::filesystem::path(target).filename()).string();
+    // A policy directory's file by its path in it, `/` as `+` (which
+    // no path part has): `servers+web.fw` is servers/web.fw's buffer.
+    auto name = EditWord(target);
+    std::replace(name.begin(), name.end(), '/', '+');
+    return (dir / name).string();
+  }
+
+  /// The word `edit` takes for `target`: its path in a policy
+  /// directory, or its file name.
+  auto EditWord(const std::string& target) const -> std::string {
+    namespace fs = std::filesystem;
+    if (SourceIsDir()) {
+      const auto rel =
+          fs::path(target).lexically_relative(SourcePath()).generic_string();
+      if (!rel.empty() && !rel.starts_with("..")) return rel;
+    }
+    return fs::path(target).filename().string();
+  }
+
+  /// Put a policy directory's files `after` into the candidate where
+  /// they differ from `before`: each file written, or taken away, with
+  /// its text as it was kept for a rollback.
+  auto ApplyFilesToCandidate(const ::f::policy::PolicyFiles& before,
+                             const ::f::policy::PolicyFiles& after)
+      -> void {
+    namespace fs = std::filesystem;
+    for (const auto& name : ::f::policy::ChangedFiles(before, after)) {
+      const auto path = (fs::path(SourcePath()) / name).string();
+      if (!candidate_.snapshots.contains(path)) {
+        const bool there = fs::exists(path);
+        candidate_.snapshots[path] = there ? ReadFile(path) : "";
+        if (!there) candidate_.created.insert(path);
+      }
+      if (const auto* text = ::f::policy::FileText(after, name)) {
+        WriteFile(path, *text);
+      } else {
+        std::error_code ec;
+        fs::remove(path, ec);
+      }
+    }
+  }
+
+  /// `new file`, `rename file` and `delete file` in a policy
+  /// directory: the files of the candidate with main.fw's import lines
+  /// kept in step (f/policy/files.h).
+  auto HandleDirFile(const proto::Request& req, const std::string& op)
+      -> proto::Response {
+    namespace pol = ::f::policy;
+    auto before = pol::ReadPolicyDir(SourcePath());
+    if (!before) return MakeErr(req.id, "invalid_edit", before.error());
+    auto with_fw = [](std::string n) {
+      return n.ends_with(".fw") ? n : n + ".fw";
+    };
+    std::expected<pol::PolicyFiles, std::string> after;
+    json j = {{"changed", true}};
+    if (op == "new") {
+      const auto name = with_fw(req.args[0]);
+      after = pol::AddFile(*before, name, std::format("# {}\n", name));
+      j["file"] = name;
+    } else if (op == "rename") {
+      after = pol::RenameFile(*before, req.args[0], with_fw(req.args[1]));
+      j["from"] = req.args[0];
+      j["to"] = with_fw(req.args[1]);
+    } else {
+      after = pol::RemoveFile(*before, req.args[0]);
+      j["file"] = req.args[0];
+    }
+    if (!after) {
+      return MakeErr(req.id, "invalid_edit", after.error(),
+                     "`show files` lists the policy's files");
+    }
+    ApplyFilesToCandidate(*before, *after);
+    j["path"] = SourcePath();
+    return MakeOk(req.id, j);
   }
 
   /// Resolve the editor, prompting on first use.
@@ -4211,6 +4308,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
           "Usage: new file <name.fw>");
     }
+    if (SourceIsDir()) return HandleDirFile(req, "new");
     auto name = req.args[0];
     if (name.find('/') != std::string::npos) {
       return MakeErr(req.id, "invalid_name",
@@ -4252,6 +4350,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
           "Usage: rename file <from> <to>");
     }
+    if (SourceIsDir()) return HandleDirFile(req, "rename");
     auto from = ResolveFwPath(req.args[0]);
     auto to_name = req.args[1];
     if (!to_name.ends_with(".fw")) {
@@ -4293,6 +4392,7 @@ class FLocalTransport final
       return MakeErr(req.id, "missing_args",
           "Usage: delete file <name>");
     }
+    if (SourceIsDir()) return HandleDirFile(req, "delete");
     auto path = ResolveFwPath(req.args[0]);
     if (!std::filesystem::exists(path)) {
       return MakeErr(req.id, "not_found",
@@ -5825,6 +5925,81 @@ class FLocalTransport final
     json names = json::array();
     for (const auto& [p, _] : writes) names.push_back(p);
     j["files"] = names;
+    return MakeOk(req.id, j);
+  }
+
+  /// `policy file add <file>`, `policy file rename <from> <to>` and
+  /// `policy file remove <file>`: a file of a policy directory made,
+  /// renamed or taken away, with main.fw's import line in step, as one
+  /// change with a confirm window (f/policy/files.h). A directory in
+  /// the older form, with no import line, is put in the import form by
+  /// the first.
+  auto HandlePolicyFile(const proto::Request& req) -> proto::Response {
+    namespace fs = std::filesystem;
+    namespace pol = ::f::policy;
+    const auto op = req.command.substr(std::string("policy_file_").size());
+    const std::string verb = "policy file " + op;
+    if (candidate_.active) {
+      return MakeErr(req.id, "session_open",
+          std::format("{} is a change of its own: end the configure "
+                      "session first (`commit confirmed` or `rollback "
+                      "candidate`)",
+                      verb),
+          "in the session, `new file`, `rename file` and `delete file` "
+          "do the same in the candidate");
+    }
+    const size_t want = op == "rename" ? 2 : 1;
+    if (req.args.size() != want) {
+      return MakeErr(req.id, "missing_args",
+          op == "rename" ? "Usage: policy file rename <from> <to>"
+                         : std::format("Usage: {} <file>", verb),
+          "a file is named by its path in the policy directory, as in "
+          "`servers/web.fw`");
+    }
+    if (!SourceIsDir()) {
+      return MakeErr(req.id, "no_change",
+          std::format("{} is one file", SourcePath()),
+          "`policy split` makes it a policy directory first");
+    }
+    auto before = pol::ReadPolicyDir(SourcePath());
+    if (!before) return MakeErr(req.id, "invalid_edit", before.error());
+    std::expected<pol::PolicyFiles, std::string> after;
+    std::string statement;
+    if (op == "add") {
+      after = pol::AddFile(*before, req.args[0]);
+      statement = std::format("{} made, and imported by {}", req.args[0],
+                              pol::kMainFile);
+    } else if (op == "rename") {
+      after = pol::RenameFile(*before, req.args[0], req.args[1]);
+      statement = std::format("{} named {}, and {}'s import line with it",
+                              req.args[0], req.args[1], pol::kMainFile);
+    } else {
+      after = pol::RemoveFile(*before, req.args[0]);
+      statement = std::format("{} taken away, and its import line",
+                              req.args[0]);
+    }
+    if (!after) {
+      return MakeErr(req.id, "invalid_edit", after.error(),
+                     "`show files` lists the policy's files");
+    }
+    std::map<std::string, std::string> writes;
+    std::vector<std::string> removes;
+    for (const auto& name : pol::ChangedFiles(*before, *after)) {
+      const auto path = (fs::path(SourcePath()) / name).string();
+      if (const auto* text = pol::FileText(*after, name)) {
+        writes[path] = *text;
+      } else {
+        removes.push_back(path);
+      }
+    }
+    json j = {{"action", verb}, {"statement", statement}};
+    if (auto fail = InstallPolicyFiles(req, writes, removes, &j)) {
+      return *fail;
+    }
+    json names = json::array();
+    for (const auto& [p, _] : writes) names.push_back(p);
+    j["files"] = names;
+    if (!removes.empty()) j["removed"] = removes;
     return MakeOk(req.id, j);
   }
 

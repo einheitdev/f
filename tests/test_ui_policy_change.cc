@@ -1432,6 +1432,133 @@ TEST_F(Box, ASplitIsAChangeThatSwitchesTheSource) {
   EXPECT_FALSE(fs::exists(root_ / "etc" / "policy" / "main.fw"));
 }
 
+// ---- a policy directory whose main.fw imports files of any name --------
+
+constexpr const char* kImportMain =
+    "zone wan = [eth0]\n"
+    "zone lan = [eth1]\n"
+    "import \"office.fw\"\n"
+    "import \"servers/web.fw\"  # the inside\n";
+
+class ImportBox : public DirBox {
+ protected:
+  void SetUp() override {
+    Box::SetUp();
+    fs::remove(Box::Source());
+    Write(Dir() / "main.fw", kImportMain);
+    Write(Dir() / "office.fw", kWan);
+    Write(Dir() / "servers" / "web.fw", kLan);
+  }
+  auto Names(PolicyChanges& p) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (const auto& f : p.Files("ole")) out.push_back(f.name);
+    return out;
+  }
+};
+
+// The files are in the order main.fw imports them, and a builder edit
+// goes into the file its zone's block is in.
+TEST_F(ImportBox, TheFilesAreInImportOrderAndAnEditLandsInItsFile) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  EXPECT_EQ(Names(p), (std::vector<std::string>{"main.fw", "office.fw",
+                                                "servers/web.fw"}));
+  EXPECT_EQ(p.Text("ole"), std::string("zone wan = [eth0]\n"
+                                       "zone lan = [eth1]\n") +
+                               kWan + kLan);
+  auto text = p.Text("ole");
+  text.insert(text.rfind("default drop\n"),
+              "allow if pkt.proto == tcp and pkt.dst_port == 22\n");
+  ASSERT_TRUE(p.Save(kOle, text, "add to lan: ssh"));
+  const auto cand = p.Candidate("ole");
+  json changed = json::array();
+  for (const auto& f : cand["files"]) {
+    if (f["changed"].get<bool>()) changed.push_back(f["name"]);
+  }
+  EXPECT_EQ(changed, json::array({"servers/web.fw"}));
+}
+
+// New, rename and delete: each one edit, main.fw's imports in step, and
+// fd handed the files and the removals at the apply.
+TEST_F(ImportBox, FileActionsKeepMainsImportsInStep) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  ASSERT_TRUE(p.FileOp(kOle, "add", "zones/dmz.fw", "",
+                       "@xdp(dmz)\ndefault drop\n"));
+  EXPECT_EQ(Names(p).back(), "zones/dmz.fw");
+  auto main = *::f::policy::FileText(p.Files("ole"), "main.fw");
+  EXPECT_TRUE(main.ends_with("import \"zones/dmz.fw\"\n")) << main;
+  ASSERT_TRUE(p.FileOp(kOle, "rename", "office.fw", "zones/wan.fw", ""));
+  main = *::f::policy::FileText(p.Files("ole"), "main.fw");
+  EXPECT_NE(main.find("import \"zones/wan.fw\"\n"), std::string::npos);
+  EXPECT_EQ(main.find("office.fw"), std::string::npos);
+  EXPECT_EQ(Names(p)[1], "zones/wan.fw");
+  ASSERT_TRUE(p.FileOp(kOle, "remove", "zones/dmz.fw", "", ""));
+  EXPECT_EQ(Names(p), (std::vector<std::string>{"main.fw", "zones/wan.fw",
+                                                "servers/web.fw"}));
+  // What a file cannot be called, a file that is there, main.fw, a
+  // viewer: refused, the candidate as it was.
+  EXPECT_FALSE(p.FileOp(kOle, "add", "../x.fw", "", ""));
+  EXPECT_FALSE(p.FileOp(kOle, "add", "servers/web.fw", "", ""));
+  EXPECT_FALSE(p.FileOp(kOle, "rename", "main.fw", "x.fw", ""));
+  EXPECT_FALSE(p.FileOp(kOle, "remove", "main.fw", "", ""));
+  EXPECT_FALSE(p.FileOp(kOle, "move", "zones/wan.fw", "", ""));
+  EXPECT_FALSE(p.FileOp(kVic, "add", "y.fw", "", ""));
+  const auto edits = p.Candidate("ole")["edits"];
+  ASSERT_EQ(edits.size(), 3u);
+  EXPECT_EQ(edits[1], "renamed office.fw to zones/wan.fw");
+  // The same text all along: the apply is files, not a new program.
+  EXPECT_EQ(p.Text("ole"), std::string("zone wan = [eth0]\n"
+                                       "zone lan = [eth1]\n") +
+                               kWan + kLan);
+  const auto applied = p.Apply(kOle, 5, {});
+  ASSERT_TRUE(applied) << applied.error();
+  const auto ask = json::parse(asked_.back().second);
+  EXPECT_TRUE(ask["files"].contains((Dir() / "zones" / "wan.fw").string()));
+  EXPECT_TRUE(ask["files"].contains((Dir() / "main.fw").string()));
+  EXPECT_EQ(ask["remove"],
+            json::array({(Dir() / "office.fw").string()}));
+  EXPECT_EQ(Read(Dir() / "zones" / "wan.fw"), kWan);
+}
+
+// The editor's save of a new file imports it; saved empty, it goes with
+// its import line.
+TEST_F(ImportBox, ASavedNewFileIsImportedAndAnEmptyOneGoes) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  ASSERT_TRUE(p.SaveFile(kOle, "extra/notes.fw", "# later\n", "edited"));
+  EXPECT_EQ(Names(p).back(), "extra/notes.fw");
+  EXPECT_TRUE(::f::policy::FileText(p.Files("ole"), "main.fw")
+                  ->ends_with("import \"extra/notes.fw\"\n"));
+  ASSERT_TRUE(p.SaveFile(kOle, "extra/notes.fw", "", "removed"));
+  EXPECT_EQ(*::f::policy::FileText(p.Files("ole"), "main.fw"), kImportMain);
+  EXPECT_EQ(Names(p).size(), 3u);
+}
+
+// A main.fw saved without one of its import lines leaves a file it does
+// not import: the candidate still has the file, shown last, for the
+// owner to import or delete (the check says which).
+TEST_F(ImportBox, AFileMainNoLongerImportsIsStillInTheCandidate) {
+  auto owned = MakeDir();
+  auto& p = *owned;
+  ASSERT_TRUE(p.SaveFile(kOle, "main.fw",
+                         "zone wan = [eth0]\nzone lan = [eth1]\n"
+                         "import \"servers/web.fw\"\n",
+                         "edited main.fw"));
+  EXPECT_EQ(Names(p), (std::vector<std::string>{"main.fw", "servers/web.fw",
+                                                "office.fw"}));
+}
+
+// File actions are a policy directory's: a one-file policy is split
+// first.
+TEST_F(Box, FileActionsWantAPolicyDirectory) {
+  auto owned = Make();
+  auto& p = *owned;
+  const auto r = p.FileOp(kAda, "add", "x.fw", "", "");
+  ASSERT_FALSE(r);
+  EXPECT_NE(r.error().find("split"), std::string::npos) << r.error();
+}
+
 // Join: the files as one, and the directory's files taken away.
 TEST_F(DirBox, AJoinIsTheFilesAsOne) {
   auto owned = MakeDir();

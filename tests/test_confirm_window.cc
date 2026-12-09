@@ -211,24 +211,28 @@ TEST(PolicySourcePath, OnlyThePolicysOwnFiles) {
   EXPECT_FALSE(IsPolicySourcePath("", "/etc/f/rules.fw"));
 }
 
-// A policy directory's files are its files, by their names in it, and
-// nothing else in it is: not another directory, not a name the grammar
-// does not have, not a way out of it.
+// A policy directory's files are its files, by any name a policy file
+// may have in it (main.fw imports them), and nothing else in it is: not
+// another kind of file, not a hidden one, not a way out of it.
 TEST(PolicySourcePath, APolicyDirectorysFilesAndNothingElse) {
   for (const char* yes :
        {"/etc/f/policy/main.fw", "/etc/f/policy/zones/wan.fw",
         "/etc/f/policy/zones/guest_net2.fw", "/etc/f/tests/ssh.pkt",
-        "/etc/f/rules.fw"}) {
+        "/etc/f/rules.fw", "/etc/f/policy/rules.fw",
+        "/etc/f/policy/office.fw", "/etc/f/policy/servers/Web-1.fw",
+        "/etc/f/policy/zones/a/b.fw", "/etc/f/policy/zones/1x.fw",
+        "/etc/f/policy/a/b/c/d/e/f/g/h.fw"}) {
     EXPECT_TRUE(IsPolicySourcePath("/etc/f", yes)) << yes;
   }
   for (const char* no :
-       {"/etc/f/policy/rules.fw", "/etc/f/policy/zones/Wan.fw",
-        "/etc/f/policy/zones/wan.pkt", "/etc/f/policy/zones/a/b.fw",
-        "/etc/f/policy/zones/../main.fw", "/etc/f/policy/../fd.fw",
-        "/etc/f/policy/zones/.wan.fw", "/etc/f/policy/tests/x.pkt",
-        "/etc/f/other/main.fw", "/etc/f/policy/main.fw/x.fw",
-        "/etc/f/policyx/main.fw", "/etc/f/policy/zones/1x.fw",
-        "/etc/f/policy//main.fw", "/etc/f/policy/zones/x.fw.bak"}) {
+       {"/etc/f/policy/zones/wan.pkt", "/etc/f/policy/zones/../main.fw",
+        "/etc/f/policy/../fd.fw", "/etc/f/policy/zones/.wan.fw",
+        "/etc/f/policy/tests/x.pkt", "/etc/f/other/main.fw",
+        "/etc/f/policyx/main.fw", "/etc/f/policy//main.fw",
+        "/etc/f/policy/zones/x.fw.bak", "/etc/f/policy/a b.fw",
+        "/etc/f/policy/-x.fw", "/etc/f/policy/servers/",
+        "/etc/f/policy/a/b/c/d/e/f/g/h/i.fw", "/etc/f/policy/notes.txt",
+        "/etc/f/policy/.fw"}) {
     EXPECT_FALSE(IsPolicySourcePath("/etc/f", no)) << no;
   }
   // Another name for the directory is its own.
@@ -337,7 +341,7 @@ TEST(ConfirmWindow, ASwitchElsewhereIsRefusedBeforeAnything) {
        std::vector<std::pair<std::string, std::string>>{
            {"/etc/f/elsewhere", "/etc/f/policy/main.fw"},
            {"/etc/f/policy", "/etc/f/policy/zones/../../shadow.fw"},
-           {"/etc/f/policy", "/etc/f/policy/notes.fw"}}) {
+           {"/etc/f/policy", "/etc/f/policy/notes.txt"}}) {
     FakeBox box;
     PolicyConfirm state;
     ConfirmOutcome last;
@@ -744,6 +748,51 @@ TEST_F(SourceFiles, ANewFileInANewDirectoryIsMade) {
   EXPECT_FALSE(f::ReadSourceFile(path).has_value());
   // Removing what is not there is not an error.
   EXPECT_EQ(f::RemoveSourceFile(path), "");
+}
+
+// A nested file taken away takes the directories it leaves empty, up
+// to the root and not the root.
+TEST_F(SourceFiles, ARemovalTakesTheEmptyDirectoriesUpToTheRoot) {
+  const auto root = dir_.string();
+  const auto web = (dir_ / "policy" / "servers" / "a" / "web.fw").string();
+  const auto main = (dir_ / "policy" / "main.fw").string();
+  EXPECT_EQ(f::WriteSourceFile(web, "x\n"), "");
+  EXPECT_EQ(f::WriteSourceFile(main, "x\n"), "");
+  EXPECT_EQ(f::RemoveSourceFile(web, root), "");
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "policy" / "servers"));
+  EXPECT_TRUE(std::filesystem::exists(dir_ / "policy"));
+  EXPECT_EQ(f::RemoveSourceFile(main, root + "/"), "");
+  EXPECT_FALSE(std::filesystem::exists(dir_ / "policy"));
+  EXPECT_TRUE(std::filesystem::exists(dir_));
+}
+
+// A path that reads as one of the policy directory's and is a link out
+// of it on disk is not written.
+TEST_F(SourceFiles, ALinkOutOfThePolicyDirectoryIsNotWritten) {
+  namespace fs = std::filesystem;
+  const auto root = (dir_ / "etc").string();
+  fs::create_directories(dir_ / "etc" / "policy");
+  fs::create_directories(dir_ / "outside");
+  EXPECT_TRUE(f::PolicyPathStaysInside(
+      root, root + "/policy/servers/web.fw"));
+  EXPECT_TRUE(f::PolicyPathStaysInside(root, root + "/rules.fw"));
+  fs::create_directory_symlink(dir_ / "outside", dir_ / "etc" / "policy" /
+                                                     "servers");
+  EXPECT_FALSE(f::PolicyPathStaysInside(
+      root, root + "/policy/servers/web.fw"));
+  fs::create_symlink(dir_ / "outside" / "x.fw",
+                     dir_ / "etc" / "policy" / "office.fw");
+  EXPECT_FALSE(f::PolicyPathStaysInside(root, root + "/policy/office.fw"));
+  // One within the directory stays.
+  fs::create_directories(dir_ / "etc" / "policy" / "real");
+  fs::create_directory_symlink(dir_ / "etc" / "policy" / "real",
+                               dir_ / "etc" / "policy" / "alias");
+  EXPECT_TRUE(f::PolicyPathStaysInside(root, root + "/policy/alias/a.fw"));
+  // The policy directory itself may be a link, the owner's choice of
+  // where it is; what is in it stays in it.
+  fs::remove_all(dir_ / "etc" / "policy");
+  fs::create_directory_symlink(dir_ / "outside", dir_ / "etc" / "policy");
+  EXPECT_TRUE(f::PolicyPathStaysInside(root, root + "/policy/main.fw"));
 }
 
 TEST_F(SourceFiles, AWriteThatCannotHappenSaysWhy) {

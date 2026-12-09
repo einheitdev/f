@@ -169,9 +169,19 @@ class PolicyChanges {
 
   /// Put `text` in file `name` of `who`'s candidate (a policy
   /// directory's), creating the candidate first. Empty text removes a
-  /// zone's file.
+  /// file. When `main.fw` imports its files, a new file is imported by
+  /// a line at the end of `main.fw` and a removed one loses its line.
   auto SaveFile(const Who& who, const std::string& name,
                 const std::string& text, const std::string& what)
+      -> std::expected<void, std::string>;
+
+  /// A file of `who`'s candidate (a policy directory's) made, renamed
+  /// or taken away, `main.fw`'s import lines kept in step in the same
+  /// edit (f/policy/files.h `AddFile`, `RenameFile`, `RemoveFile`).
+  /// `op` is "add" (`name`, holding `text`), "rename" (`name` to `to`)
+  /// or "remove" (`name`).
+  auto FileOp(const Who& who, const std::string& op, const std::string& name,
+              const std::string& to, const std::string& text)
       -> std::expected<void, std::string>;
 
   /// Put `files`, a policy directory's, in `who`'s candidate in place
