@@ -5469,11 +5469,17 @@ UPDATE_STATES = {
 
 UPDATE_SYSTEMCTL = """#!/bin/sh
 # devbox: f-update.service is not started here; anything else goes to
-# the real systemctl.
+# the box's systemctl.
 for a in "$@"; do
   [ "$a" = f-update.service ] && exit 0
 done
-exec /usr/bin/systemctl "$@"
+# devbox.py puts its service shim (tests/cli/dhcpbox/systemctl, which
+# runs f-dnsmasq) in /usr/local/bin: it goes there where it is, so
+# that f-confd, which finds this one first, still applies DNS and DHCP.
+for s in /usr/local/bin/systemctl /usr/bin/systemctl; do
+  [ -x "$s" ] && exec "$s" "$@"
+done
+exit 1
 """
 
 def _update_state(box, name, now):
@@ -5844,11 +5850,17 @@ def settings_look_checks(b, c, url, box, shots):
 
 BACKUP_SYSTEMCTL = """#!/bin/sh
 # devbox: f-update's and f-backup's units are not started here; anything
-# else goes to the real systemctl.
+# else goes to the box's systemctl.
 for a in "$@"; do
   case "$a" in f-update.service|f-backup*) exit 0 ;; esac
 done
-exec /usr/bin/systemctl "$@"
+# devbox.py puts its service shim (tests/cli/dhcpbox/systemctl, which
+# runs f-dnsmasq) in /usr/local/bin: it goes there where it is, so
+# that f-confd, which finds this one first, still applies DNS and DHCP.
+for s in /usr/local/bin/systemctl /usr/bin/systemctl; do
+  [ -x "$s" ] && exec "$s" "$@"
+done
+exit 1
 """
 
 def _prepare_backup_box(box):
