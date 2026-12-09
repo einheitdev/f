@@ -6706,6 +6706,200 @@ def paste_viewer_checks(c, args, url, password):
   finally:
     v.close()
 
+# ---- the rule sheet's Form and FWL, and the row's tools -------------------
+
+# Rows whose line number and tool buttons overlap, as "row:button".
+RULE_TOOLS_OVERLAP = r"""
+(() => {
+  const out = [];
+  for (const row of document.querySelectorAll('#rules-table tr[data-row]')) {
+    const line = row.querySelector('.c-rule-line');
+    if (!line || !line.textContent.trim()) continue;
+    const r = document.createRange();
+    r.selectNodeContents(line);
+    const a = r.getBoundingClientRect();
+    for (const btn of row.querySelectorAll('.c-rule-tools .c-ibtn')) {
+      const b = btn.getBoundingClientRect();
+      if (!b.width) continue;
+      if (a.left < b.right && b.left < a.right && a.top < b.bottom &&
+          b.top < a.bottom) {
+        out.push(row.dataset.row + ':' + btn.getAttribute('aria-label'));
+      }
+    }
+  }
+  return out;
+})()
+"""
+
+RULE_MODE = ("document.querySelector('#rule-mode [data-mode=fwl]')"
+             ".getAttribute('aria-pressed') === 'true' ? 'fwl' : 'form'")
+
+def _rule_field(b, name):
+  return b.js(f"document.querySelector('#rule-form').elements[{name!r}]"
+              ".value")
+
+def _switch(b, mode):
+  """Click the sheet's Form or FWL and let the server answer."""
+  b.js(f"document.querySelector('#rule-mode [data-mode={mode}]').click()")
+  b.pump(0.6)
+
+def _open_rule(b, row_js):
+  """Open the sheet on the row `row_js` finds, by its edit button."""
+  b.js(f"({row_js}).querySelector('[data-edit]').click()")
+  b.wait("document.querySelector('#rule-sheet').open", "the rule sheet")
+  b.pump(0.4)
+
+def _close_rule(b):
+  b.js("document.querySelector('#rule-sheet [data-sheet-close]').click()")
+  b.pump(0.3)
+
+def rule_sheet_checks(b, c, url, shots):
+  """The Rules page: a rule's line number clear of its tools at a
+  desktop and a phone width, and the sheet's switch between Form and
+  FWL in both directions, keeping what was written, remembering the
+  last choice, and saying why when the form cannot hold a statement.
+  Leaves no candidate."""
+  _post(b, "/policy/discard", {})
+  b.js("localStorage.removeItem('f:rules:mode')")
+  try:
+    for theme in ("dark", "light"):
+      _set_pref(b, url, "theme", theme)
+      for w, h in (DESKTOP, PHONE):
+        b.size(w, h)
+        for zone in ("wan", "lan"):
+          b.goto(url + f"/policy/rules?zone={zone}")
+          b.pump(0.4)
+          bad = b.js(RULE_TOOLS_OVERLAP)
+          c.that(not bad, f"rules of {zone} at {w}px, {theme}: no line "
+                          f"number under a tool ({bad})")
+          b.shot(shots / f"rules-tools-{zone}-{theme}-{w}.png")
+    _set_pref(b, url, "theme", "dark")
+    b.size(*DESKTOP)
+    b.goto(url + "/policy/rules?zone=lan")
+    simple = ("Array.from(document.querySelectorAll('#rules-table "
+              "tr[data-editable=\"true\"][data-default=\"false\"]'))"
+              ".find(r => r.dataset.text.includes('pkt.dst_port'))")
+    c.that(b.js(f"!!({simple})"), "lan has a rule the form holds")
+    # ---- a rule the form holds opens as the form
+    _open_rule(b, simple)
+    c.that(b.js(RULE_MODE) == "form", "a rule the form holds opens as Form")
+    source = b.js(f"({simple}).dataset.source")
+    _switch(b, "fwl")
+    c.that(b.js("window.rulesRaw.text()") == source,
+           "Form to FWL, nothing changed: the rule as written "
+           f"({b.js('window.rulesRaw.text()')!r})")
+    # ---- FWL written in the editor comes into the form
+    b.js("window.rulesRaw.set('# e2e: two ports\\n"
+         "allow if pkt.proto == tcp and pkt.dst_port in [80,8443]')")
+    _switch(b, "form")
+    c.that(b.js(RULE_MODE) == "form" and
+           _rule_field(b, "ports") == "80, 8443" and
+           _rule_field(b, "proto") == "tcp" and
+           _rule_field(b, "comment") == "e2e: two ports",
+           "FWL to Form: the ports, protocol and comment are in the form "
+           f"({_rule_field(b, 'ports')!r}, {_rule_field(b, 'comment')!r})")
+    b.shot(shots / "rules-fwl-to-form.png")
+    # ---- and what the form changes goes back as FWL
+    b.js("var f = document.querySelector('#rule-form').elements.limit;"
+         "f.value = '50'; f.dispatchEvent(new Event('input', "
+         "{bubbles: true}))")
+    _switch(b, "fwl")
+    text = b.js("window.rulesRaw.text()")
+    c.that(b.js(RULE_MODE) == "fwl" and
+           text.startswith("# e2e: two ports\n") and "[80, 8443]" in text and
+           "rate_limit(50, per=src_ip)" in text,
+           f"Form to FWL: the form's edit is in the FWL ({text!r})")
+    _switch(b, "form")
+    c.that(_rule_field(b, "limit") == "50" and
+           _rule_field(b, "ports") == "80, 8443",
+           "and back again the form keeps it")
+    # ---- the last choice is what a rule opens in
+    _switch(b, "fwl")
+    _close_rule(b)
+    _open_rule(b, simple)
+    c.that(b.js(RULE_MODE) == "fwl" and
+           b.js("window.rulesRaw.text()") == source,
+           "after choosing FWL, a rule opens as FWL, as written")
+    _switch(b, "form")
+    _close_rule(b)
+    _open_rule(b, simple)
+    c.that(b.js(RULE_MODE) == "form", "and after Form, as Form")
+    # ---- FWL the form cannot hold: the switch says why
+    _switch(b, "fwl")
+    b.js("window.rulesRaw.set('allow if pkt.proto == udp and "
+         "pkt.src_port == 67')")
+    _switch(b, "form")
+    note = b.js("document.querySelector('#rule-mode-note').textContent")
+    c.that(b.js(RULE_MODE) == "fwl" and "pkt.src_port == 67" in note and
+           b.js("!document.querySelector('#rule-mode-note').hidden"),
+           f"typed FWL the form cannot hold stays FWL, and says why ({note})")
+    _close_rule(b)
+    b.goto(url + "/policy/rules?zone=wan")
+    odd = ("Array.from(document.querySelectorAll('#rules-table "
+           "tr[data-row]')).find(r => r.dataset.text.startsWith("
+           "'allow if conntrack'))")
+    c.that("conntrack" in b.js(f"({odd}).dataset.formWhy"),
+           "a conntrack rule says the form cannot hold it")
+    _open_rule(b, odd)
+    form_btn = "document.querySelector('#rule-mode [data-mode=form]')"
+    tip = b.js(f"{form_btn}.dataset.tip") or ""
+    c.that(b.js(RULE_MODE) == "fwl" and
+           b.js(f"{form_btn}.getAttribute('aria-disabled')") == "true" and
+           "conntrack" in tip,
+           f"it opens as FWL, and Form is marked unavailable with why ({tip})")
+    _switch(b, "form")
+    note = b.js("document.querySelector('#rule-mode-note').textContent")
+    c.that(b.js(RULE_MODE) == "fwl" and "conntrack" in note,
+           f"clicking Form says why instead of nothing ({note})")
+    b.shot(shots / "rules-form-refused.png")
+    _close_rule(b)
+    # FWL was the last choice: a new rule opens as FWL, and empty, not
+    # with the statement last open.
+    b.js("document.querySelector('[data-rule-add]').click()")
+    b.wait("document.querySelector('#rule-sheet').open", "the new rule")
+    b.pump(0.3)
+    c.that(b.js(RULE_MODE) == "fwl" and
+           b.js("window.rulesRaw.text()") == "",
+           "a new rule opens as the last choice, FWL, with nothing in it "
+           f"({b.js('window.rulesRaw.text()')!r})")
+    _close_rule(b)
+    # ---- a statement written another way: Form saves it the form's way
+    b.goto(url + "/policy/rules?zone=lan")
+    _open_raw(b, "document.querySelector('[data-rule-add]').click()")
+    b.js("window.rulesRaw.set('allow if pkt.proto == tcp and "
+         "pkt.dst_port in [9473,9474]')")
+    _raw_submit(b)
+    loose = ("Array.from(document.querySelectorAll('#rules-table "
+             "tr[data-row]')).find(r => r.dataset.text.includes('9473'))")
+    b.wait(f"!!({loose}) || document.querySelector('#rule-form')"
+           ".dataset.rawState === 'bad'", "the rule written another way")
+    diags = b.js("document.querySelector('#rule-raw-diags').textContent")
+    if not b.js(f"!!({loose})"):
+      c.that(False, f"the rule written another way is saved ({diags})")
+      return
+    c.that(b.js(f"({loose}).dataset.editable") == "false" and
+           b.js(f"({loose}).dataset.formWhy") == "",
+           "it is not the form's as written, but the form holds it")
+    _open_rule(b, loose)
+    c.that(b.js(RULE_MODE) == "fwl", "so it opens as FWL")
+    _switch(b, "form")
+    c.that(b.js(RULE_MODE) == "form" and
+           _rule_field(b, "ports") == "9473, 9474",
+           "and switches to Form with its ports")
+    b.js("document.querySelector('#rule-form button[type=submit]"
+         ":not([hidden])').click()")
+    b.wait("Array.from(document.querySelectorAll('#rules-table "
+           "tr[data-row]')).some(r => r.dataset.text === "
+           "'allow if pkt.proto == tcp and pkt.dst_port in [9473, 9474]')",
+           "the rule saved from the form")
+    c.that(b.js(f"({loose}).dataset.editable") == "true",
+           "saved from Form it is written the form's way, in its place")
+    c.no_errors(b, "rules")
+  finally:
+    b.size(*DESKTOP)
+    b.js("localStorage.removeItem('f:rules:mode')")
+    _post(b, "/policy/discard", {})
+
 # ---- a policy in several files ---------------------------------------------
 
 def _tabs(b):
@@ -8120,8 +8314,9 @@ def run_catchup(c, args, url, password, only):
             secret).read_text().strip())
 
 def run_policy_files(c, args, url, password, only):
-  """`--only paste,policydir`: FWL pasted in the builder, and a policy in
-  several files, as the policy account."""
+  """`--only paste,policydir,rules`: FWL pasted in the builder, a policy
+  in several files, and the rule sheet's Form and FWL, as the policy
+  account."""
   user, secret = _policy_account(args, password)
   b = Browser(args.chromium)
   try:
@@ -8133,6 +8328,9 @@ def run_policy_files(c, args, url, password, only):
     if "policydir" in only:
       print("policydir: split, file tabs, a zone file, review per file")
       policy_dir_checks(b, c, url, args.shots, args.box)
+    if "rules" in only:
+      print("rules: tools clear of the line, the sheet's Form and FWL")
+      rule_sheet_checks(b, c, url, args.shots)
   finally:
     b.close()
   if "paste" in only and args.viewer_user:
@@ -9449,7 +9647,8 @@ def main():
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
                        "search, "
-                       "updates, ssh, paste, policydir, backups, history, "
+                       "updates, ssh, paste, policydir, rules, backups, "
+                       "history, "
                        "settings-look, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
@@ -9555,7 +9754,7 @@ def main():
       run_numbers(c, args, url, password)
     if "search" in only:
       run_search(c, args, url, password)
-    if only & {"paste", "policydir"}:
+    if only & {"paste", "policydir", "rules"}:
       run_policy_files(c, args, url, password, only)
     if "ssh" in only:
       run_ssh(c, args, url, password)

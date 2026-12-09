@@ -71,6 +71,36 @@ auto RenderRule(const BuilderRule& rule)
 /// hold exactly: `RenderRule` of the result is `statement`.
 auto ParseRule(std::string_view statement) -> std::optional<BuilderRule>;
 
+/// Read a statement as `ParseRule` does, but take what the form holds
+/// written another way (its terms in another order, `[22,80]`, `[22]`),
+/// and say why when the form cannot hold it at all, naming the part it
+/// has no field for. `RenderRule` of the result may differ from
+/// `statement`: only `ParseRule` promises it does not.
+auto ReadRule(std::string_view statement)
+    -> std::expected<BuilderRule, std::string>;
+
+/// What the rule form makes of FWL typed for one statement.
+struct FormRead {
+  BuilderRule rule;
+  /// The comment directly above the statement, as one line.
+  std::string comment;
+  /// The statement as the form writes it.
+  std::string fwl;
+  /// `fwl` is the statement as it was written.
+  bool exact = false;
+};
+
+/// Read `text`, FWL as the sheet's editor holds it (comments and
+/// continuation lines as written), into the form: one statement
+/// `ReadRule` takes, and at most the comment directly above it.
+/// Anything else is refused with what the form would lose.
+auto ReadForForm(std::string_view text)
+    -> std::expected<FormRead, std::string>;
+
+/// `rule` as the form's fields: `{action, counter, proto, src_kind,
+/// src, dst_kind, dst, ports, limit}`, the names `RuleFromForm` reads.
+auto FormFields(const BuilderRule& rule) -> nlohmann::json;
+
 /// A `BuilderRule` from a submitted form (`action`, `counter`,
 /// `proto`, `src_kind`, `src`, `dst`, `ports`, `limit`).
 auto RuleFromForm(const nlohmann::json& form)
@@ -211,8 +241,10 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.
 /// @returns `{zones: [{zone, rows: [{index, line, text, source, verb,
-///   editable, rule, comment, counter, can_up, can_down}]}],
-///   other_blocks: [...]}`, `source` being `StatementSource`'s text.
+///   editable, rule, comment, counter, can_up, can_down, form_why}]}],
+///   other_blocks: [...]}`, `source` being `StatementSource`'s text
+///   and `form_why` what `ReadForForm` says of it (empty: the form
+///   can take it).
 auto BuilderView(std::string_view document) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw

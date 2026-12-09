@@ -1243,6 +1243,28 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!fwl) return Failed(fwl.error());
               return JsonReply({{"ok", true}, {"fwl", *fwl}});
             });
+    // The sheet's FWL read back into its form, for the switch from FWL
+    // to Form: the fields, or why the form cannot hold the text.
+    CROW_ROUTE(app, "/policy/rules/parse")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto text = Field(BodyJson(req), "text");
+              if (text.size() > 64 * 1024) {
+                return Failed("that is more FWL than one rule");
+              }
+              const auto read = ReadForForm(text);
+              // FWL the form cannot hold is an answer, not a bad
+              // request: the sheet says it under its switch.
+              if (!read) {
+                return JsonReply({{"ok", false}, {"error", read.error()}});
+              }
+              return JsonReply({{"ok", true},
+                                {"rule", FormFields(read->rule)},
+                                {"comment", read->comment},
+                                {"fwl", read->fwl},
+                                {"exact", read->exact}});
+            });
     CROW_ROUTE(app, "/policy/rules/edit")
         .methods(crow::HTTPMethod::Post)(
             [this](const crow::request& req) {

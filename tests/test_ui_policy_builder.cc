@@ -221,6 +221,120 @@ TEST(BuilderParse, WhatTheFormCannotHoldIsDetectedNeverMangled) {
   }
 }
 
+TEST(BuilderRead, WhatTheFormHoldsWrittenAnotherWayIsRead) {
+  // ParseRule refuses these; the form holds them, and writes them its
+  // own way.
+  for (const auto& [text, as] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"allow if pkt.dst_port == 22 and pkt.proto == tcp",
+            "allow if pkt.proto == tcp and pkt.dst_port == 22"},
+           {"allow if pkt.proto == tcp and pkt.dst_port in [22]",
+            "allow if pkt.proto == tcp and pkt.dst_port == 22"},
+           {"allow if pkt.proto == tcp and pkt.dst_port in [22,80]",
+            "allow if pkt.proto == tcp and pkt.dst_port in [22, 80]"},
+       }) {
+    const auto r = ReadRule(text);
+    ASSERT_TRUE(r.has_value()) << text << ": " << r.error();
+    EXPECT_EQ(*RenderRule(*r), as);
+    EXPECT_FALSE(ParseRule(text).has_value()) << text;
+  }
+  // What ParseRule reads, ReadRule reads the same.
+  const auto exact = "drop if pkt.proto == tcp and pkt.src_ip in banned";
+  EXPECT_EQ(*ReadRule(exact), *ParseRule(exact));
+}
+
+TEST(BuilderRead, WhatTheFormCannotHoldIsNamed) {
+  for (const auto& [text, says] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"allow if conntrack(pkt).state in [established, related]",
+            "conntrack(pkt).state in [established, related]"},
+           {"drop if pkt.src_ip6 in ::/0", "`pkt.src_ip6 in ::/0`"},
+           {"allow if pkt.proto == tcp or pkt.proto == udp", "`and` only"},
+           {"allow if not pkt.proto == tcp", "`and` only"},
+           {"allow if pkt.proto == udp and pkt.src_port == 67 and "
+            "pkt.dst_port == 68",
+            "no field for `pkt.src_port == 67`"},
+           {"remember pkt.src_ip in banned if pkt.proto == tcp",
+            "`remember`"},
+           {"default drop", "the zone's default"},
+           {"allow if pkt.proto == sctp", "`pkt.proto == sctp`"},
+           {"allow if pkt.proto == tcp and pkt.proto == udp",
+            "one condition on `pkt.proto`"},
+           {"drop if pkt.proto == tcp limited by rate_limit(10, "
+            "per=dst_ip)",
+            "per source address"},
+           {"allow", "no match condition"},
+           {"", "no statement"},
+       }) {
+    const auto r = ReadRule(text);
+    ASSERT_FALSE(r.has_value()) << text;
+    EXPECT_NE(r.error().find(says), std::string::npos)
+        << text << ": " << r.error();
+  }
+}
+
+TEST(BuilderRead, TheSheetsFwlIntoTheForm) {
+  const auto r = ReadForForm(
+      "  # Reaching the box\n"
+      "  # to configure it.\n"
+      "  allow if pkt.proto == tcp and\n"
+      "      pkt.dst_port == 22\n");
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->comment, "Reaching the box to configure it.");
+  EXPECT_EQ(r->rule.proto, "tcp");
+  EXPECT_EQ(r->rule.ports, std::vector<int>{22});
+  EXPECT_TRUE(r->exact);
+  EXPECT_EQ(FormFields(r->rule)["ports"], "22");
+  EXPECT_EQ(FormFields(r->rule)["src_kind"], "any");
+  const auto loose = ReadForForm("allow if pkt.dst_port == 22 and "
+                                 "pkt.proto == tcp");
+  ASSERT_TRUE(loose.has_value());
+  EXPECT_FALSE(loose->exact);
+  EXPECT_EQ(loose->fwl, "allow if pkt.proto == tcp and pkt.dst_port == 22");
+  EXPECT_EQ(loose->comment, "");
+}
+
+TEST(BuilderRead, TheSheetsFwlTheFormWouldLoseIsRefused) {
+  for (const auto& [text, says] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"allow if pkt.proto == icmp\ndrop if pkt.proto == udp",
+            "2 statements"},
+           {"# only a comment", "no statement"},
+           {"", "no statement"},
+           {"# far above\n\nallow if pkt.proto == icmp", "line 1 is"},
+           {"allow if pkt.proto == icmp  # ping", "ends in a comment"},
+           {"allow if pkt.proto == icmp\n# below", "line 2 is"},
+           {"allow if conntrack(pkt).state in [established]",
+            "no field for"},
+       }) {
+    const auto r = ReadForForm(text);
+    ASSERT_FALSE(r.has_value()) << text;
+    EXPECT_NE(r.error().find(says), std::string::npos)
+        << text << ": " << r.error();
+  }
+}
+
+TEST(BuilderView, ARowSaysWhyTheFormCannotHoldIt) {
+  const auto v = BuilderView(kPolicy);
+  const auto& wan = v["zones"][0]["rows"];
+  // Rules the form holds, with and without the comment above them.
+  EXPECT_EQ(wan[1]["form_why"], "");
+  EXPECT_EQ(wan[3]["form_why"], "");
+  // conntrack and the default are FWL's, and the row says so.
+  EXPECT_NE(wan[2]["form_why"].get<std::string>().find("conntrack"),
+            std::string::npos);
+  EXPECT_NE(wan[5]["form_why"].get<std::string>().find("default"),
+            std::string::npos);
+  // Written another way, not editable in place, but the form takes it.
+  const auto other = BuilderView(
+      "zone wan = [eth0]\n\n@xdp(wan)\n"
+      "allow if pkt.dst_port == 22 and pkt.proto == tcp\n"
+      "default drop\n");
+  const auto& row = other["zones"][0]["rows"][0];
+  EXPECT_FALSE(row["editable"].get<bool>());
+  EXPECT_EQ(row["form_why"], "");
+}
+
 TEST(BuilderForm, ASubmittedFormBecomesARule) {
   auto r = RuleFromForm(json{{"action", "allow"},
                              {"proto", "tcp"},
