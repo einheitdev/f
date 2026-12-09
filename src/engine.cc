@@ -381,7 +381,8 @@ auto SetConntrack(Engine& e, const std::string& arg) -> std::string {
 auto ConfirmDepsFor(Engine& e) -> ConfirmDeps {
   ConfirmDeps d;
   d.reload = [&e]() -> std::expected<ConfirmReload, std::string> {
-    auto r = ReloadFromSource(e);
+    // On trial: the last-known-good moves when it is confirmed.
+    auto r = ReloadFromSource(e, Acceptance::kOnTrial);
     if (!r) return std::unexpected(ReloadErrorReply(r.error()));
     return ConfirmReload{.version = r->version,
                          .program_updated = r->program_updated};
@@ -693,6 +694,11 @@ auto HandleRequest(Engine& e, const std::string& req_str)
         spdlog::info("policy {} confirmed{}; revert timer disarmed",
                      reply.value("confirmed", std::string()),
                      who.empty() ? std::string() : " by " + who);
+        // Confirmed: nobody can take it back now, so it is the
+        // last-known-good. What runs is what `current` names (a reload
+        // inside the window may have followed the first).
+        NoteLive(e, CurrentVersion(e.watcher.compiled_dir),
+                 Acceptance::kAccepted);
       }
       return reply.dump();
     }

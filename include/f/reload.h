@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include "f/bundle_guard.h"
 #include "f/error.h"
 
 namespace f {
@@ -67,8 +68,19 @@ auto CommitCurrentSymlink(const std::filesystem::path& compiled_dir)
 
 /// Compile the current source into a new bundle and apply it.
 /// On any failure, no state changes are visible to the data plane.
-auto ReloadFromSource(Engine& e)
+/// `acceptance` is kOnTrial for a reload that opens a confirm window:
+/// the bundle becomes the last-known-good when it is confirmed, not
+/// when it goes live (NoteBundleLive).
+auto ReloadFromSource(Engine& e,
+                      Acceptance acceptance = Acceptance::kAccepted)
     -> std::expected<ReloadResult, Error<ReloadError>>;
+
+/// `version` went live: `fctl status` names it, and the last-known-good
+/// moves to it when the datapath is armed on it and it is accepted
+/// (NoteBundleLive, which this logs). Also what a confirm calls, with
+/// the bundle that was confirmed.
+auto NoteLive(Engine& e, const std::string& version, Acceptance acceptance)
+    -> void;
 
 /// The control socket's reply for a failed reload or load:
 /// `{"error": <message>}`, plus `"stage": "compile"` when the policy
