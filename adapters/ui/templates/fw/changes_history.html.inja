@@ -27,10 +27,11 @@
 {% endif %}
         </span>
       </div>
+      <div class="c-panel-body chg-cscroll">
       <dl class="chg-cmeta" id="chg-cmeta">
-        <div><dt>Commit</dt><dd>{% if item.sha != "" %}<span class="chg-sha">{{ item.short }}</span>{% else if item.outcome == "confirmed" or item.outcome == "watching" %}<span class="c-dim">{% if git %}not in the history yet{% else %}none: this box keeps no history in git{% endif %}</span>{% else %}<span class="c-dim">none: it did not stay</span>{% endif %}{% if item.n > 0 %} &#183; change {{ item.n }}{% endif %}</dd></div>
+        <div><dt>Commit</dt><dd>{% if item.sha != "" %}<span class="chg-sha">{{ item.short }}</span>{% else if item.outcome == "confirmed" or item.outcome == "watching" %}<span class="c-dim">{% if git %}not in the history yet{% else %}none: this box keeps no history in git{% endif %}</span>{% else %}<span class="c-dim">none: it did not stay</span>{% endif %}{% if item.n > 0 %} <span class="chg-nb">&#183; change {{ item.n }}</span>{% endif %}</dd></div>
         <div><dt>Who</dt><dd><span class="chg-avatar" aria-hidden="true">{{ item.avatar }}</span>{{ item.who }} &#183; {{ item.via }}{% if existsIn(entry, "from") and entry.from != "" %} from {{ entry.from }}{% endif %}</dd></div>
-        <div><dt>When</dt><dd><time data-ts="{{ item.when_s }}">{{ item.when_s }}</time>{% if existsIn(entry, "window_s") %} &#183; window {{ entry.window_min }} min{% endif %}</dd></div>
+        <div><dt>When</dt><dd><time data-ts="{{ item.when_s }}">{{ item.when_s }}</time>{% if existsIn(entry, "window_s") %} <span class="chg-nb">&#183; window {{ entry.window_min }} min</span>{% endif %}</dd></div>
         <div><dt>Outcome</dt><dd><span class="chg-out" data-o="{{ item.outcome }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{% if item.outcome == "confirmed" or item.outcome == "import" %}check{% else if item.outcome == "reverted" %}revert{% else %}clock{% endif %}"/></svg>{{ item.outcome }}</span>{% if existsIn(entry, "ended_by") and entry.ended_by != "" %} by {{ entry.ended_by }}{% endif %}</dd></div>
 {% for m in meta %}
         <div><dt>{{ m.k }}</dt><dd>{{ m.v }}</dd></div>
@@ -74,6 +75,7 @@
 {% if length(groups) == 0 %}
       <div class="c-empty"><p>No diff of this change is kept here.</p></div>
 {% endif %}
+      </div>
     </section>
 {% else %}
     <div class="c-empty"><p>Pick a change.</p></div>

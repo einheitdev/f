@@ -380,25 +380,28 @@ table.chg-rules td { padding: 3px 10px 3px 0; vertical-align: top; }
 .chg-out[data-o="watching"] { color: var(--c-amber); }
 .chg-sha { font-family: var(--c-mono); font-size: var(--c-fs-xs);
            color: var(--c-blue); }
+/* The picked change's facts: as many columns as fit whole, each value
+   one line of text that wraps between words, never inside one. */
 .chg-cmeta {
   margin: 0; padding: 10px var(--c-pad); display: grid;
-  grid-template-columns: 1fr 1fr; gap: 4px 20px;
-  border-bottom: 1px solid var(--c-border);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 4px 20px; border-bottom: 1px solid var(--c-border);
 }
-.chg-cmeta div { display: flex; gap: 12px; align-items: center;
-                 min-height: 26px; min-width: 0; }
+.chg-cmeta div { display: flex; gap: 12px; align-items: baseline;
+                 min-height: 26px; min-width: 0; padding: 3px 0; }
 .chg-cmeta dt { flex: 0 0 70px; font-size: var(--c-fs-xs);
                 color: var(--c-muted); }
-.chg-cmeta dd { margin: 0; display: flex; gap: 6px; align-items: center;
+.chg-cmeta dd { margin: 0; flex: 1 1 0; min-width: 0; line-height: 1.6;
                 font-family: var(--c-mono); font-size: var(--c-fs-xs);
-                min-width: 0; overflow-wrap: anywhere; }
+                overflow-wrap: break-word; }
+.chg-cmeta dd .chg-avatar { margin-right: 6px; vertical-align: middle; }
+.chg-nb, .chg-cmeta time { white-space: nowrap; }
 .chg-cfile {
   display: flex; gap: 8px; align-items: center; padding: 8px var(--c-pad);
   border-bottom: 1px solid var(--c-border); background: var(--c-panel2);
   font-size: var(--c-fs-sm);
 }
 .chg-cfile .chg-counts { margin-left: auto; }
-.chg-commit { overflow: auto; }
 
 /* ---- a phone ----------------------------------------------------------- */
 @media (max-width: 900px) {

@@ -498,6 +498,47 @@ LAYOUT_AUDIT = ("(() => { const shell = " + SHELL_AUDIT.strip() +
                 "; const polish = " + POLISH_AUDIT.strip() +
                 "; return shell.concat(polish.bad); })()")
 
+# History's facts of a change (#chg-cmeta): every term and value is
+# inside the grid and no word of it is broken over two lines. A word
+# split by the line box is two client rects of one range. Returns
+# sentences, empty when it holds.
+META_AUDIT = r"""
+(() => {
+  const bad = [];
+  const grid = document.querySelector('#chg-cmeta');
+  if (!grid) return ['there is no #chg-cmeta'];
+  const g = grid.getBoundingClientRect();
+  for (const el of grid.querySelectorAll('dt, dd')) {
+    const r = el.getBoundingClientRect();
+    const what = el.tagName.toLowerCase() + ' "' +
+                 el.textContent.trim().slice(0, 40) + '"';
+    if (r.left < g.left - 1 || r.right > g.right + 1) {
+      bad.push(what + ' reaches outside the grid');
+    }
+    if (el.scrollWidth > el.clientWidth + 1) {
+      bad.push(what + ' is ' + el.scrollWidth + 'px wide in ' +
+               el.clientWidth + 'px');
+    }
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const s = n.textContent;
+      for (const m of s.matchAll(/\S+/g)) {
+        const range = document.createRange();
+        range.setStart(n, m.index);
+        range.setEnd(n, m.index + m[0].length);
+        const lines = new Set(Array.from(range.getClientRects())
+            .filter(q => q.width > 0).map(q => Math.round(q.top)));
+        if (lines.size > 1) {
+          bad.push('the word "' + m[0] + '" of ' + what +
+                   ' is broken over ' + lines.size + ' lines');
+        }
+      }
+    }
+  }
+  return bad;
+})()
+"""
+
 # The rule list may never cut a rule: no cell narrower than its text,
 # no ellipsis in effect, nothing outside its panel, and the document
 # does not scroll sideways. Returns sentences, empty when it holds.
@@ -6051,6 +6092,81 @@ f-history record >/dev/null
                  input="", text=True, check=True, capture_output=True,
                  timeout=120)
 
+# A change long enough that its diff is taller than any window.
+LONG_CHANGE_LINES = 84
+# Where the box's f-history is, when it has one.
+F_HISTORY = "/usr/bin/f-history"
+
+def _apply_policy_text(b, c, url, text, comment, what):
+  """Put `text` in the caller's policy candidate, apply it with a five
+  minute window and confirm it; returns the change's number."""
+  _post(b, "/changes/discard", {"group": ""})
+  got = _post(b, "/policy/editor/save", {"text": text})
+  c.that(got[0] == 200, f"{what}: the policy candidate took it ({got})")
+  state = _changes_apply(b, c, url, 5, comment=comment,
+                         reason="the e2e run checks the history's layout",
+                         what=what)
+  _changes_end(b, c, url, "confirm", what)
+  return state.get("live", 0)
+
+def long_change_checks(b, c, url, box, shots):
+  """A change of more than eighty lines in History, at every window
+  size: its diff scrolls in the panel and nothing is cut off, and the
+  facts above it wrap as whole words. Measured with f-history put
+  aside, so the Commit fact is its longest sentence (the box keeps no
+  history in git), which once broke the word "change"."""
+  _, before = _box(box, "cat", "/etc/f/rules.fw", check=True)
+  _box(box, "sh", "-c", f"[ ! -e {F_HISTORY} ] || mv {F_HISTORY} "
+       f"{F_HISTORY}.e2e-aside", check=True)
+  extra = "".join(f"# a long change for the history's layout, line {i}\n"
+                  for i in range(1, LONG_CHANGE_LINES + 1))
+  n = _apply_policy_text(b, c, url, before.rstrip("\n") + "\n" + extra,
+                         "a long change", "long change")
+  c.that(n, f"long change: it has a number ({n!r})")
+  try:
+    for name, w, h, scale in LAYOUTS:
+      b.size(w, h, scale)
+      b.goto(url + f"/changes/history/{n}")
+      b.wait("!!document.querySelector('.chg-commit .chg-cscroll')",
+             "the long change's page")
+      b.pump(0.6)
+      rows = b.js("document.querySelectorAll('.chg-commit "
+                  ".chg-view[data-v=\"inline\"] .c-diff-row"
+                  "[data-kind=\"add\"]').length")
+      c.that(rows >= LONG_CHANGE_LINES,
+             f"long change at {name}: all its lines are there ({rows})")
+      b.shot(shots / f"history-long-{name}.png")
+      fact = b.js("document.querySelector('#chg-cmeta dd').textContent")
+      c.that("keeps no history in git" in fact,
+             f"long change at {name}: the Commit fact is its longest "
+             f"({fact!r})")
+      bad = b.js(LAYOUT_AUDIT)
+      c.that(not bad, f"long change at {name}: the page holds ({bad[:3]})")
+      bad = b.js(META_AUDIT)
+      c.that(not bad, f"long change at {name}: its facts wrap as whole "
+             f"words ({bad[:3]})")
+      # The last line can be scrolled to and is then inside the panel.
+      seen = b.js(
+          "(() => { const s = document.querySelector('.chg-cscroll');"
+          "s.scrollTop = s.scrollHeight; const rows = s.querySelectorAll("
+          "'.chg-view[data-v=\"inline\"] .c-diff-row');"
+          "const r = rows[rows.length - 1].getBoundingClientRect();"
+          "const p = document.querySelector('.chg-commit')"
+          ".getBoundingClientRect();"
+          "return s.scrollHeight > s.clientHeight && r.bottom <= p.bottom + 1"
+          " && r.top >= p.top - 1; })()")
+      c.that(seen, f"long change at {name}: the diff scrolls to its last "
+             f"line")
+  finally:
+    b.size(*DESKTOP)
+    _apply_policy_text(b, c, url, before, "the policy as it was",
+                       "long change undone")
+    _box(box, "sh", "-c", f"[ ! -e {F_HISTORY}.e2e-aside ] || mv "
+         f"{F_HISTORY}.e2e-aside {F_HISTORY}", check=True)
+  c.that(_box(box, "cat", "/etc/f/rules.fw", check=True)[1] == before,
+         "long change: the policy is as it was")
+  c.no_errors(b, "long change")
+
 def history_checks(b, c, url, box, shots):
   """As the admin: the log, a commit's diff, the remote with its key,
   a restore into the candidates; the page measured as Settings is."""
@@ -6060,9 +6176,10 @@ def history_checks(b, c, url, box, shots):
          "Settings, History is the Changes area's History now")
   c.that(b.js("!!document.querySelector('a.c-rail-sub[href=\"/changes/"
               "history\"]')"), "History is under Changes")
-  c.that(b.js("Array.from(document.querySelectorAll('.chg-hli'))"
-              ".filter(a => /^[0-9a-f]{40}$/.test(a.dataset.pick))"
-              ".length") >= 3, "the commits are in the area's History")
+  # A commit that records a change of the console's is listed as that
+  # change, under its number and with its commit's short hash.
+  c.that(b.js("document.querySelectorAll('.chg-hli .chg-sha').length")
+         >= 3, "the commits are in the area's History")
   b.goto(url + "/changes/remote")
   rows = b.js("document.querySelectorAll('#hist-table tbody tr').length")
   c.that(rows == 3, f"three commits are listed ({rows})")
@@ -6155,6 +6272,7 @@ def run_history(c, args, url, password):
   try:
     b.size(*DESKTOP)
     _login_as(b, url, args.user, password)
+    long_change_checks(b, c, url, args.box, args.shots)
     history_checks(b, c, url, args.box, args.shots)
   finally:
     b.close()
