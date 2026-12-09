@@ -1209,6 +1209,7 @@ auto DecorateStrip(json* strip) -> void {
                               std::string::npos;
       brief = number ? head : value.substr(value.rfind(' ') + 1);
     }
+    if (value == "valid") brief = "ok";
     if (c.value("state", "") == "none") brief = "–";
     if (c.value("short", std::string()).empty()) c["short"] = brief;
     for (auto& d : c["detail"]) {

@@ -250,11 +250,14 @@ table.chg-rules td { padding: 3px 10px 3px 0; vertical-align: top; }
 }
 .chg-short { display: none; }
 @container (max-width: 760px) {
-  .chg-chk { padding: 0 10px; gap: 6px; justify-content: center; }
+  .chg-chk { padding: 0 4px; gap: 4px; justify-content: center; }
   .chg-chk-label { display: none; }
   .chg-chk-val { margin-left: 0; }
   .chg-long { display: none; }
   .chg-short { display: inline; }
+}
+@container (max-width: 300px) {
+  .chg-chk > .c-ic { display: none; }
 }
 .chg-pop-list { max-width: 420px; }
 .chg-pop-list ul { margin: 0; padding: 0; list-style: none; }
