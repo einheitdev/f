@@ -290,10 +290,14 @@ def mixed_checks(b, c, url, args):
          "mixed: discarding a group says what it leaves alone")
   # pylint: disable-next=protected-access
   E._dialog_press(b)
+  # The whole of the new page: a list still being parsed has neither
+  # the group that went nor yet all of the ones that stay.
   b.wait("location.pathname === '/changes/pending' && "
+         "document.readyState === 'complete' && "
          "!document.querySelector('[data-pick=\"sys-logging\"]')",
          "the group to be gone")
-  c.that("sys-dns" in groups(b), "mixed: the other groups stay")
+  c.that("sys-dns" in groups(b),
+         f"mixed: the other groups stay ({groups(b)})")
   # Read, group by group.
   # pylint: disable-next=protected-access
   E._changes_view_all(b, c, url, "mixed")
