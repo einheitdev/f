@@ -104,7 +104,8 @@ auto LeasesPageView(const LeasesPageInput& in) -> nlohmann::json;
 auto LeaseDeviceView(const LeasesPageInput& in, std::string_view mac)
     -> nlohmann::json;
 
-/// The box's newest lease events, for the history panel.
+/// The box's newest `n` lease events, for the history panel, oldest
+/// first: the newest is the last, at the bottom of the panel.
 auto LeaseEventsView(const LeaseHistory& history, std::size_t n,
                      std::int64_t now_s) -> nlohmann::json;
 

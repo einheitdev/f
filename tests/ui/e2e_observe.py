@@ -243,6 +243,192 @@ def history(c, args, url, password, _viewer):
 FAKE_JOURNALCTL = pathlib.Path(__file__).resolve().parent / "devbox" / \
     "journalctl"
 
+# The log lines' own scroller, and whether it is at its bottom.
+SCROLLER = "document.querySelector('#logs-scroll')"
+AT_BOTTOM = (f"(s => s.scrollHeight - s.scrollTop - s.clientHeight <= 8)"
+             f"({SCROLLER})")
+JUMP = "document.querySelector('#logs-jump')"
+# The rows' times, top to bottom, and the last row's message.
+TIMES = ("[...document.querySelectorAll('#logs-rows tr[data-log-row]')]"
+         ".map(r => Number(r.dataset.us))")
+LAST = ("(r => r ? r.querySelector('td:nth-child(4)').textContent : '')"
+        "(document.querySelector('#logs-rows tr[data-log-row]:last-child'))")
+# Where the row in the middle of the view is drawn, which a reader
+# scrolled up keeps seeing there; it is marked to be found again.
+MARK = f"""(() => {{
+  const s = {SCROLLER};
+  const box = s.getBoundingClientRect();
+  const y = (Math.max(box.top, 0) +
+             Math.min(box.top + s.clientHeight, window.innerHeight)) / 2;
+  const el = document.elementFromPoint(box.left + 40, y);
+  const row = el && el.closest('tr[data-log-row]');
+  if (!row) return null;
+  document.querySelectorAll('[data-e2e-mark]').forEach(
+      r => r.removeAttribute('data-e2e-mark'));
+  row.dataset.e2eMark = '1';
+  return row.getBoundingClientRect().top;
+}})()"""
+MARKED = ("(r => r && r.isConnected ? r.getBoundingClientRect().top : null)"
+          "(document.querySelector('[data-e2e-mark]'))")
+
+# Whether an element is wholly inside the window.
+IN_WINDOW = ("(e => {{ const r = e.getBoundingClientRect(); return r.height "
+             "> 0 && r.top >= 0 && r.bottom <= window.innerHeight; }})({})")
+
+def _fd_lines(container, words, n=1):
+  """Have fd's log say `words` n times (numbered from 1 when n > 1)."""
+  if n == 1:
+    box(container, f"echo 'reload: {words}' >> /var/log/f/fd.log")
+    return
+  box(container, f"for i in $(seq 1 {n}); do echo \"reload: {words} $i\"; "
+                 "done >> /var/log/f/fd.log")
+
+def _logs_open(b, url, query):
+  """Settings, Logs with `query`, its stream open."""
+  b.goto(url + "/settings/logs?" + query)
+  b.wait("document.documentElement.dataset.logsStream === 'open' && "
+         "document.documentElement.dataset.logsReady === 'true'",
+         "the stream", 20)
+  b.pump(0.3)
+
+def _scroll_up(b, by):
+  """The reader scrolls `by` pixels up from the bottom; whether the
+  page stopped following."""
+  b.js(f"(s => {{ s.scrollTop = s.scrollHeight - s.clientHeight - {by}; }})"
+       f"({SCROLLER})")
+  b.wait(f"{SCROLLER}.dataset.following === 'false' && !{JUMP}.hidden",
+         "the jump to the newest", 5)
+
+def tail_checks(c, args, b, url):
+  """The lines read like a terminal: oldest at the top, the newest at
+  the bottom, where the list opens and stays while the reader is there;
+  a reader scrolled up stays where they are, even while the oldest go,
+  and is told how many lines arrived. Returns a line it wrote."""
+  # Enough of fd's lines that the list scrolls.
+  _fd_lines(args.box, "filler for the scroll", 80)
+  _logs_open(b, url, "range=15m&unit=fd")
+  times = b.js(TIMES)
+  c.that(len(times) > 40 and times == sorted(times),
+         f"the lines in time order, the newest last ({len(times)})")
+  c.that(b.js(f"{SCROLLER}.scrollHeight > {SCROLLER}.clientHeight + 100"),
+         "the lines are their own scroller, and it scrolls")
+  c.that(b.js(AT_BOTTOM) and b.js(f"{JUMP}.hidden"),
+         "the page opens scrolled to the newest line")
+  # Following: a new line arrives at the bottom and the view stays.
+  token = f"tail-check-{int(time.time())}"
+  _fd_lines(args.box, token)
+  b.wait(f"{LAST}.endsWith({token!r})", "the new line", 20)
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM), "a new line arrives live, at the bottom, and "
+         "the view stays at the bottom")
+  c.that(b.js(TIMES) == sorted(b.js(TIMES)), "still in time order")
+  # Scrolled up: new lines do not move what is read; the count says.
+  _scroll_up(b, 600)
+  top = b.js(f"{SCROLLER}.scrollTop")
+  at = b.js(MARK)
+  _fd_lines(args.box, f"{token}-a")
+  _fd_lines(args.box, f"{token}-b")
+  b.wait(f"{LAST}.endsWith({token + '-b'!r}) && "
+         f"Number({JUMP}.dataset.unread) >= 2", "two new lines", 20)
+  b.pump(0.3)
+  c.that(b.js(MARKED) is not None and abs(b.js(MARKED) - at) <= 1,
+         f"scrolled up, the view does not move ({at} -> {b.js(MARKED)})")
+  c.that(not b.js(AT_BOTTOM) and
+         abs(b.js(f"{SCROLLER}.scrollTop") - top) <= 1,
+         "and it does not follow")
+  words = b.js(f"{JUMP}.textContent").strip()
+  c.that(words == "2 new lines, jump to latest" and
+         not b.js(f"{JUMP}.hidden"),
+         f"the control at the bottom counts them ({words!r})")
+  b.shot(args.shots / "logs-scrolled-up-1440-dark.png")
+  # Keyboard: from the lines, Tab reaches the control; End jumps.
+  b.js(f"{SCROLLER}.focus()")
+  b.key("Tab")
+  c.that(b.js(f"document.activeElement === {JUMP}"),
+         "Tab from the lines reaches the jump control")
+  b.key("End")
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM) and b.js(f"{JUMP}.hidden") and
+         b.js(f"{SCROLLER}.dataset.following") == "true",
+         "End goes to the newest line and follows again")
+  c.that(b.js(f"document.activeElement === {SCROLLER}"),
+         "and the focus stays with the lines, not lost with the control")
+  # The control itself, clicked.
+  _scroll_up(b, 400)
+  _fd_lines(args.box, f"{token}-c")
+  b.wait(f"{JUMP}.dataset.unread === '1'", "one new line", 20)
+  c.that(b.js(f"{JUMP}.textContent").strip() ==
+         "1 new line, jump to latest", "one line is one line")
+  b.js(f"{JUMP}.click()")
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM) and b.js(f"{JUMP}.hidden"),
+         "the control goes back to the newest line")
+  # Back at the bottom by scrolling: following again.
+  _scroll_up(b, 300)
+  b.js(f"(s => {{ s.scrollTop = s.scrollHeight; }})({SCROLLER})")
+  b.wait(f"{SCROLLER}.dataset.following === 'true' && {JUMP}.hidden",
+         "following again", 5)
+  _fd_lines(args.box, f"{token}-d")
+  b.wait(f"{LAST}.endsWith({token + '-d'!r})", "the next line", 20)
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM), "scrolled back down, the page follows again")
+  # The most a page keeps: the oldest go from the top, and a reader
+  # scrolled up does not see the view jump.
+  _logs_open(b, url, "range=15m&unit=fd")
+  _fd_lines(args.box, f"{token}-fill", 450)
+  b.wait(f"{LAST}.endsWith({token + '-fill 450'!r})", "450 lines", 30)
+  _scroll_up(b, 2000)
+  at = b.js(MARK)
+  before = len(b.js(TIMES))
+  _fd_lines(args.box, f"{token}-more", 450)
+  b.wait(f"{LAST}.endsWith({token + '-more 450'!r})", "450 more", 30)
+  b.pump(0.3)
+  rows = len(b.js(TIMES))
+  c.that(before < 1000 and rows == 1000,
+         f"past 1,000 lines the oldest go ({before} -> {rows})")
+  c.that(b.js(MARKED) is not None and abs(b.js(MARKED) - at) <= 1,
+         f"and the view of a reader above does not jump ({at} -> "
+         f"{b.js(MARKED)})")
+  c.that(b.js(TIMES) == sorted(b.js(TIMES)), "still in time order")
+  # A filter re-opens at the bottom.
+  b.js("document.querySelector('#logs-prio').value = '7';"
+       "document.querySelector('#logs-apply').click()")
+  b.wait("location.search.indexOf('prio=7') >= 0 && "
+         "document.readyState === 'complete' && "
+         "document.documentElement.dataset.logsReady === 'true'",
+         "the filtered page")
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM) and b.js(f"{JUMP}.hidden"),
+         "a filter re-opens the lines at the newest")
+  # A phone: the same, in a list that keeps most of the window.
+  b.size(*e2e.PHONE)
+  _logs_open(b, url, "range=15m&unit=fd")
+  c.that(b.js(AT_BOTTOM), "390: opens at the newest line")
+  c.that(b.js(IN_WINDOW.format(
+      "document.querySelector('#logs-rows tr[data-log-row]:last-child')")),
+         "390: and the newest line is in the window, not below it")
+  c.that(b.js(f"{SCROLLER}.clientHeight") >= 300,
+         f"390: the lines keep room ({b.js(f'{SCROLLER}.clientHeight')}px)")
+  _fd_lines(args.box, f"{token}-phone")
+  b.wait(f"{LAST}.endsWith({token + '-phone'!r})", "the phone's line", 20)
+  b.pump(0.3)
+  c.that(b.js(AT_BOTTOM), "390: a new line keeps the view at the bottom")
+  _scroll_up(b, 500)
+  at = b.js(MARK)
+  _fd_lines(args.box, f"{token}-phone2")
+  b.wait(f"{JUMP}.dataset.unread === '1'", "the phone's count", 20)
+  b.pump(0.3)
+  c.that(b.js(MARKED) is not None and abs(b.js(MARKED) - at) <= 1,
+         "390: scrolled up, the view does not move")
+  c.that(b.js(IN_WINDOW.format(JUMP)), "390: the jump control is in view")
+  problems = b.js(e2e.LAYOUT_AUDIT)
+  c.that(not problems, f"390, scrolled up: the layout holds "
+         f"({problems[:3]})")
+  b.shot(args.shots / "logs-scrolled-up-390-dark.png")
+  b.size(*e2e.DESKTOP)
+  _logs_open(b, url, "range=15m&unit=fd")
+  return token
+
 def logs(c, args, url, password, viewer_password):
   """Settings, Logs: filters, a line arriving live, an export. The dev
   box has no journald: a stand-in journalctl reads its daemons' log
@@ -303,23 +489,19 @@ def logs(c, args, url, password, viewer_password):
     c.that(b.js("document.querySelectorAll('#logs-rows tr').length") == 0,
            "a pattern is text, not a regular expression")
     b.shot(args.shots / "logs-filter-1440-dark.png")
-    # Live: a line fd writes arrives without a reload.
-    b.goto(url + "/settings/logs?range=15m&unit=fd")
-    b.wait("document.documentElement.dataset.logsStream === 'open'",
-           "the stream", 20)
-    token = f"tail-check-{int(time.time())}"
-    box(args.box, f"echo 'reload: {token}' >> /var/log/f/fd.log")
-    b.wait(f"document.querySelector('#logs-rows').textContent.indexOf("
-           f"{token!r}) >= 0", "the new line", 20)
-    c.that(b.js("document.querySelector('#logs-rows tr td:nth-child(4)')"
-                ".textContent").endswith(token),
-           "a new line arrives live, on top")
+    # Live: a line fd writes arrives without a reload, at the bottom,
+    # and the page reads like a terminal (tail_checks).
+    token = tail_checks(c, args, b, url)
     # Export, the same filter.
     href = b.js("document.querySelector('#logs-export-text').href")
     c.that("unit=fd" in href, "the export carries the filter")
     text = b.js(f"fetch({href!r}).then(r => r.text())")
     c.that(token in text and text.count("\n") >= 2,
            "the export is the lines, as text")
+    stamps = [line.split(" ", 1)[0] for line in text.splitlines()]
+    c.that(stamps == sorted(stamps) and
+           text.splitlines()[-1].endswith(f"{token}-phone2"),
+           "oldest first, as the page is: the newest line is the last")
     href = b.js("document.querySelector('#logs-export-json').href")
     time.sleep(2.2)
     lines = b.js(f"fetch({href!r}).then(r => r.text())").splitlines()
@@ -330,6 +512,9 @@ def logs(c, args, url, password, viewer_password):
       for (w, h), size in ((e2e.DESKTOP, "1440"), (e2e.PHONE, "390")):
         b.size(w, h)
         b.goto(url + "/settings/logs?range=1h")
+        b.pump(0.3)
+        c.that(b.js(AT_BOTTOM), f"logs {size} {theme}: opens at the newest "
+               "line")
         problems = b.js(e2e.LAYOUT_AUDIT)
         c.that(not problems, f"logs {size} {theme}: the layout holds "
                f"({problems[:3]})")
@@ -339,6 +524,12 @@ def logs(c, args, url, password, viewer_password):
     c.no_errors(b, "logs")
   finally:
     b.close()
+    # fd's log without the lines the check wrote, which would be most of
+    # the next run's newest lines; written over in place, as fd appends.
+    box(args.box, "f=/var/log/f/fd.log; grep -v -e 'reload: tail-check-' "
+                  "-e 'reload: filler for the scroll' $f > $f.e2e; "
+                  "cat $f.e2e > $f; rm -f $f.e2e /run/fake-journal.json",
+        check=False)
     box(args.box, "[ -e /usr/bin/journalctl.real ] && "
                   "mv /usr/bin/journalctl.real /usr/bin/journalctl || true",
         check=False)

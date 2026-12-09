@@ -53,7 +53,8 @@ auto LogFlags(const LogFilter& f, int64_t now_s, int limit,
 /// debug.
 auto PriorityWord(int priority) -> std::string;
 
-/// The rows a template draws from the verb's answer, newest first:
+/// The rows a template draws from the verb's answer, oldest first (the
+/// newest is the last, at the bottom of the page):
 /// `{ts (seconds), us, unit, priority, word, state (bad, warn or ""),
 /// pid, ident, message}`.
 auto LogRows(const nlohmann::json& answer) -> nlohmann::json;

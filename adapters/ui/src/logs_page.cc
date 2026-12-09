@@ -103,9 +103,9 @@ auto PriorityWord(int priority) -> std::string {
 
 auto LogRows(const json& answer) -> json {
   json rows = json::array();
-  const auto entries = Entries(answer);
-  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
-    const auto& e = *it;
+  // As the journal gives them, oldest first: the page reads like a
+  // terminal, the newest line at the bottom.
+  for (const auto& e : Entries(answer)) {
     const int p = e.value("priority", 6);
     const auto us = e.value("t", int64_t{0});
     rows.push_back({{"ts", us / 1000000},

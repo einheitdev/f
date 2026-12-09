@@ -9,9 +9,11 @@
 //     closes is opened again, a little later each time; the regions'
 //     own polling goes on meanwhile.
 //   - "Expires in" counts down every second, between two fetches.
+//   - The events read like a log, the newest at the bottom, where the
+//     panel opens and stays while the reader is there (tail.js).
 //   - Copy puts a lease's address, MAC and name on the clipboard.
 //
-// No framework, no dependency; loaded after console.js.
+// No framework, no dependency; loaded after console.js and tail.js.
 (function () {
   'use strict';
   var doc = document;
@@ -125,6 +127,19 @@
       }
     }, true);
     doc.addEventListener('console:polled', tick);
+    var events = $('#lease-events');
+    if (events && window.Tail) {
+      var tail = window.Tail.attach(events, {
+        rows: 'tr[data-key]',
+        key: function (row) { return row.dataset.key; },
+        jump: $('#lease-events-jump'),
+        noun: ['event', 'events'],
+        keys: $('#lease-events-panel')
+      });
+      events.addEventListener('console:polled', function () {
+        tail.changed();
+      });
+    }
     setInterval(tick, 1000);
     tick();
     listen();

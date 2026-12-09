@@ -179,3 +179,37 @@ body[data-terminal="max"] > .t-drawer { flex: 1 1 0; }
 .t-term-page { display: flex; flex-direction: column; min-height: 0;
                flex: 1 1 0; padding: 0; }
 .t-term-full { flex: 1 1 0; min-height: 300px; }
+
+/* A list that reads like a terminal (tail.js): Settings, Logs, the
+ * Leases page's events and a Diagnostics run's raw output. The newest
+ * line is at the bottom of its own scroller; scrolled up, the way back
+ * to it floats over the bottom of the panel. */
+.t-tail { position: relative; }
+.t-tail-row { min-height: 320px; }
+.c-app .t-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 3;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  background: var(--c-panel2);
+  box-shadow: var(--c-shadow);
+  user-select: none;
+}
+.c-app .t-jump:hover { background: var(--c-hover); }
+/* On a phone the filter is above the lines and the page scrolls: the
+ * lines are as high as the page area, so that scrolled down to them
+ * (logs.js opens it so) they fill it and their bottom is in view. */
+@container page (max-width: 860px) {
+  .c-content .c-row.c-row-fill.t-tail-row:has(> .t-tail) {
+    flex: none;
+    height: 100%;
+    min-height: 320px;
+  }
+  .c-content .c-row-fill.t-tail-row > .c-panel.t-tail {
+    flex: 1 1 0;
+    height: auto;
+    max-height: none;
+  }
+}

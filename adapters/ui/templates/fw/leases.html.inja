@@ -50,15 +50,16 @@
 {% include "fw/inspector" %}
   </div>
   <div class="c-row">
-    <section class="c-panel" aria-label="Lease events" id="lease-events-panel">
+    <section class="c-panel c-panel-cap t-tail" aria-label="Lease events" id="lease-events-panel">
       <div class="c-panel-head">
         <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Events</span>
         <button type="button" class="c-info" popovertarget="lease-events-about" aria-label="About the events" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
-        <div class="c-pop" id="lease-events-about" popover><p>What happened to the leases while the console watched: a device took an address, renewed it, let it go, let it run out, or took one another device held. Kept 30 days, at most 20,000 events, in the console's state directory.</p></div>
+        <div class="c-pop" id="lease-events-about" popover><p>What happened to the leases while the console watched: a device took an address, renewed it, let it go, let it run out, or took one another device held. Kept 30 days, at most 20,000 events, in the console's state directory. The newest is at the bottom, where the list stays unless you scroll up (End goes back).</p></div>
       </div>
-      <div class="c-panel-body" id="lease-events" data-poll="/traffic/leases/history" data-poll-ms="15000">
+      <div class="c-panel-body" id="lease-events" data-poll="/traffic/leases/history" data-poll-ms="15000" tabindex="0" aria-label="Lease events, the newest at the bottom">
 {% include "fw/lease_events" %}
       </div>
+      <button type="button" class="c-btn c-btn-sm t-jump" id="lease-events-jump" data-unread="0" hidden><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#arrow-down"/></svg><span data-tail-words>Jump to latest</span></button>
     </section>
   </div>
 </div>
