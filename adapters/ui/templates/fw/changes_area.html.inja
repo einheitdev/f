@@ -1,0 +1,105 @@
+{# Changes: every change, whatever it touches (adapters/fw/changes_area.h).
+   Three scenes. Pending: the caller's candidates as groups on the left,
+   the picked group's diff on the right, the checks as one strip and
+   Apply behind one button (a sheet; on a phone a footer that opens).
+   Live: the change that waits, each group with what the box says of it
+   since. History: every change that ended and every commit of the
+   history, the picked one's diff on the right. A group is a link
+   (/changes/<scene>/<id>); changes.js shows it without a page load. #}
+<div class="c-toolbar chg-toolbar">
+  <span class="c-title">Changes</span>
+  <nav class="c-seg chg-tabs" aria-label="Changes">
+{% if not has_live or not live_mine or pending_n > 0 %}
+    <a href="/changes/pending" id="chg-tab-pending"{% if scene == "pending" %} aria-current="page"{% endif %}>Pending<span class="c-count">{% if pending_n > 0 %}{{ pending_n }}{% endif %}</span></a>
+{% endif %}
+{% if has_live %}
+    <a href="/changes/live" id="chg-tab-live"{% if scene == "live" %} aria-current="page"{% endif %}>Live<span class="c-count" data-countdown data-live="pending_left">{{ live_left }}</span></a>
+{% endif %}
+    <a href="/changes/history" id="chg-tab-history"{% if scene == "history" %} aria-current="page"{% endif %}>History</a>
+  </nav>
+{% if scene == "pending" %}
+  <span class="c-note chg-on" id="chg-on">on {{ base.value }}{% if counts.groups > 0 %} &#183; {{ counts.groups }} group{% if counts.groups != 1 %}s{% endif %}{% endif %}</span>
+  <span class="c-toolbar-right chg-tbar">
+{% if may_change and counts.groups > 0 %}
+    <span class="chg-progress" title="Viewed"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg><span data-chg-viewed-n>{{ progress.viewed }}/{{ progress.total }}</span><span class="chg-prog"><span data-chg-viewed-bar style="width: {{ progress.pct }}%"></span></span></span>
+{% endif %}
+{% if may_change and base.rebase %}
+    <button type="button" class="c-btn" id="chg-rebase-bar" data-post="/changes/rebase"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Rebase</button>
+{% endif %}
+{% if may_change %}
+{% if apply.waits and not live_mine %}
+    <button type="button" class="c-btn c-btn-solid" id="chg-waits" disabled><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Waits for #{{ apply.waits_for }}</button>
+{% else %}
+    <button type="button" class="c-btn c-btn-solid" id="chg-apply-open" data-chg-apply-open{% if counts.groups == 0 %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply&#8230;</button>
+{% endif %}
+{% endif %}
+  </span>
+{% else if scene == "history" %}
+  <span class="c-toolbar-right">
+    <a class="c-btn" href="/changes/log" id="chg-log"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg>Log</a>
+{% if git %}
+    <a class="c-btn" href="/changes/remote" id="chg-remote"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg>Remote</a>
+{% endif %}
+  </span>
+{% endif %}
+</div>
+<div class="c-content chg" id="chg" data-scene="{{ scene }}" data-pick="{{ pick }}" data-pane="{% if picked %}detail{% else %}list{% endif %}"{% if has_live and scene != "history" and (live_mine or scene == "live") %} data-bar-quiet="true"{% endif %}{% if has_live %} data-live-n="{{ live.n }}"{% endif %}>
+  <div class="c-form-error c-banner-box" data-error hidden></div>
+{% if has_live and scene != "history" %}
+{% include "fw/changes_live" %}
+{% endif %}
+{% if scene == "pending" and counts.groups > 0 %}
+{% include "fw/changes_strip" %}
+{% endif %}
+{% if scene == "history" %}
+{% include "fw/changes_history" %}
+{% else %}
+  <div class="chg-split">
+    <section class="c-panel chg-left" aria-label="Groups">
+      <div class="c-panel-body chg-list" id="chg-list">
+{% for s in sections %}
+        <div class="chg-sec"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ s.icon }}"/></svg>{{ s.label }}<span class="chg-counts"><span class="chg-add">+{{ s.added }}</span><span class="chg-del">&#8722;{{ s.removed }}</span></span></div>
+{% for g in s.groups %}
+        <a class="chg-li" href="/changes/{{ scene }}/{{ g.id }}" data-pick="{{ g.id }}" data-viewed="{% if existsIn(g, "viewed") and g.viewed %}true{% else %}false{% endif %}" aria-current="{% if g.id == pick %}true{% else %}false{% endif %}">{% if scene == "live" %}<span class="chg-hdot" data-state="{{ g.health.state }}" title="{{ g.health.text }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.health.icon }}"/></svg></span>{% else if may_change %}<input type="checkbox" data-chg-viewed="{{ g.id }}" data-digest="{{ g.digest }}"{% if g.viewed %} checked{% endif %} aria-label="Viewed {{ g.title }}">{% endif %}<svg class="c-ic c-ic-13 chg-li-ic" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.icon }}"/></svg><span class="chg-li-t">{{ g.title }}</span>{% if g.mark != "" %}<span class="chg-sdot" data-state="{{ g.mark }}" title="{% for f in g.flags %}{{ f.text }} {% endfor %}"></span>{% endif %}<span class="chg-counts"><span class="chg-add">+{{ g.added }}</span><span class="chg-del">&#8722;{{ g.removed }}</span></span></a>
+{% endfor %}
+{% endfor %}
+{% if length(groups) == 0 %}
+        <div class="c-empty" id="chg-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#changes"/></svg><strong>{% if scene == "live" %}Nothing is live{% else if may_change %}Nothing pending{% else %}Nothing to apply{% endif %}</strong><p>{% if may_change %}Your candidates are what runs. An edit on any page of the policy or the network lands here, to be read and applied.{% else %}Your role looks and changes nothing: the change that waits and the history are here.{% endif %}</p></div>
+{% endif %}
+      </div>
+{% if scene == "pending" and counts.groups > 0 %}
+      <div class="chg-lfoot" id="chg-foot" data-open="false">
+        <div class="chg-foot-row">
+          <span class="chg-foot-n"><b>{{ counts.groups }}</b> group{% if counts.groups != 1 %}s{% endif %} <span class="chg-counts"><span class="chg-add">+{{ counts.added }}</span><span class="chg-del">&#8722;{{ counts.removed }}</span></span></span>
+{% if may_change %}
+          <span class="chg-foot-prog"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg><span data-chg-viewed-n>{{ progress.viewed }}/{{ progress.total }}</span><span class="chg-prog"><span data-chg-viewed-bar style="width: {{ progress.pct }}%"></span></span></span>
+{% endif %}
+{% if apply.failing %}
+          <span class="chg-flag chg-foot-flag" data-state="bad"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#alert"/></svg>{{ length(apply.failing_tests) }} test{% if length(apply.failing_tests) != 1 %}s fail{% else %} fails{% endif %}</span>
+{% endif %}
+{% if may_change %}
+          <button type="button" class="c-ibtn c-ibtn-danger" id="chg-discard-all" data-post="/changes/discard" data-body='{"group": ""}' data-confirm="Discard the candidate?" data-confirm-effect="All {{ counts.groups }} group{% if counts.groups != 1 %}s leave{% else %} leaves{% endif %} your candidate. What runs is not touched." data-confirm-ok="Discard all" data-confirm-kind="danger" aria-label="Discard all"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#trash"/></svg></button>
+{% if apply.waits and not live_mine %}
+          <button type="button" class="c-btn c-btn-solid chg-foot-open" disabled><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg>Waits for #{{ apply.waits_for }}</button>
+{% else %}
+          <button type="button" class="c-btn c-btn-solid chg-foot-open" id="chg-foot-open" data-chg-apply-open><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply&#8230;</button>
+{% endif %}
+{% endif %}
+        </div>
+        <div class="chg-foot-fields" data-chg-foot-fields></div>
+      </div>
+{% else if scene == "live" %}
+      <div class="chg-lfoot" id="chg-health-foot"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#heart"/></svg><span>{{ health.good }} ok{% if health.warn > 0 %} &#183; {{ health.warn }} to watch{% endif %}{% if health.bad > 0 %} &#183; {{ health.bad }} bad{% endif %}</span></div>
+{% endif %}
+    </section>
+    <div class="chg-right" id="chg-right">
+{% for g in groups %}
+{% include "fw/changes_group" %}
+{% endfor %}
+    </div>
+  </div>
+{% endif %}
+</div>
+{% if scene == "pending" and may_change and counts.groups > 0 %}
+{% include "fw/changes_apply" %}
+{% endif %}

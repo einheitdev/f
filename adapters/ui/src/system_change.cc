@@ -901,6 +901,21 @@ auto EditSystem(std::string_view document, const json& op,
     out.summary = summary;
     return out;
   }
+  if (what == "replace") {
+    // A part of the candidate taken back to what runs (the Changes
+    // area's discard of one group): the document as the caller made
+    // it, which still has to be one.
+    const auto text = Str(op, "document");
+    if (const auto parsed = sc::ParseSystemConfigString(text); !parsed) {
+      return std::unexpected(std::format(
+          "that would leave a system configuration that does not parse: "
+          "{}",
+          parsed.error().diagnostics.empty()
+              ? std::string("no reason given")
+              : parsed.error().diagnostics.front().Format()));
+    }
+    return done(std::string(text), "", Str(op, "what"));
+  }
   if (what == "restore") {
     // The system configuration out of a backup, whole: the candidate
     // becomes that document. The caller has read the backup and joined
@@ -1388,6 +1403,10 @@ auto SystemChanges::Apply(const Who& who, int minutes,
       {"commit", reply.value("commit_id", std::string())},
       {"before_sha", Sha256Hex(live)},
       {"after_sha", Sha256Hex(text)},
+      // Both documents, so the change can be read by its parts (the
+      // Changes area groups it) while it waits and after.
+      {"before", live},
+      {"after", text},
   };
   WriteFile(fs::path(files_.state_dir) / "system" / "pending.json",
             pending.dump());

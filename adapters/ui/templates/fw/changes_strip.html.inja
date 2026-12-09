@@ -1,0 +1,24 @@
+{# The checks as one strip: Compile, Tests, System, Services, Base. Each
+   opens what it found; what it found about a line is also under that
+   line, in its group. #}
+<div class="chg-strip" role="list" aria-label="Checks" id="chg-strip">
+{% for c in strip %}
+  <button type="button" class="chg-chk" role="listitem" data-state="{{ c.state }}" data-check="{{ c.key }}" popovertarget="chg-chk-{{ c.key }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.icon }}"/></svg><span class="chg-chk-label">{{ c.label }}</span><span class="chg-chk-val"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.sicon }}"/></svg><span>{{ c.value }}</span></span></button>
+  <div class="c-pop chg-pop-list" id="chg-chk-{{ c.key }}" popover>
+    <ul>
+{% for d in c.detail %}
+      <li data-state="{{ d.state }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ d.sicon }}"/></svg><b>{{ d.label }}</b><span>{{ d.text }}</span></li>
+{% endfor %}
+{% if length(c.detail) == 0 %}
+      <li data-state="none"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#minus"/></svg><b>{{ c.value }}</b><span>nothing of this change is checked here</span></li>
+{% endif %}
+    </ul>
+{% if c.key == "tests" and apply.failing %}
+    <p class="chg-pop-rule"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#policy"/></svg>rule <code>tests: {{ apply.rules.tests }}</code>{% if apply.needs.reason %}: apply with an override and a reason, or fix the test{% else if apply.needs.override %}: apply with an override, or fix the test{% else %}: fix the test first{% endif %}</p>
+{% endif %}
+{% if c.key == "base" and c.rebase %}
+    <p class="chg-pop-rule"><button type="button" class="c-btn" id="chg-rebase" data-post="/changes/rebase"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Rebase</button></p>
+{% endif %}
+  </div>
+{% endfor %}
+</div>

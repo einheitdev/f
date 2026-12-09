@@ -744,6 +744,24 @@ def interpret_case(case: pkt.PktCase, trace=None):
   return program, _interpret(case, program, trace)[0]
 
 
+def _decided_where(program: ast.Program, result) -> str:
+  """Where a verdict came from, for the message of a case that got
+  another one: the line of the rule or of the default that decided, in
+  the text the case ran on. Empty when neither did (a Tier 2 body, the
+  prelude, the Services translation)."""
+  try:
+    zp = program.programs[0]
+  except (AttributeError, IndexError):
+    return ""
+  rule = getattr(result, "rule", None)
+  by = getattr(result, "decided_by", "")
+  if by == "rule" and rule is not None and 0 <= rule < len(zp.rules):
+    return f" (decided by line {zp.rules[rule].span.line})"
+  if by == "default" and zp.default is not None:
+    return f" (the default, line {zp.default.span.line})"
+  return ""
+
+
 def _interpreter_oracle(
   case: pkt.PktCase, expected: interpreter.XdpAction
 ) -> OracleResult:
@@ -827,7 +845,8 @@ def _interpreter_oracle(
   if action != expected:
     return OracleResult(
       "interpreter", "fail",
-      f"expected {_word(expected)}, got {_word(action)}",
+      f"expected {_word(expected)}, got {_word(action)}"
+      f"{_decided_where(program, result)}",
     )
   op_diff = _check_output_packet(
     case.expected.get("output_packet"), output_packet, "interpreter"

@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -83,6 +84,7 @@
 #include "einheit/ui/numbers.h"
 #include "einheit/ui/widgets/gallery.h"
 
+#include "adapters/fw/changes_area.h"
 #include "adapters/fw/console.h"
 #include "adapters/fw/feature_gate.h"
 #include "adapters/fw/conntrack_page.h"
@@ -781,6 +783,17 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     features.paths.etc = cfg_.features_path;
     features.paths.packaged = cfg_.features_packaged;
     features.read = false;
+    AreaDeps area;
+    area.policy = &changes_;
+    area.system = &system_;
+    area.policy_on = [] { return ChangesPolicy(); };
+    area.system_on = [] { return ChangesSystem(); };
+    area.system_pending = [this] { return SystemPending(); };
+    area.policy_left = [this] { return console_.RevertInS(); };
+    area.baseline = [this] { return console_.Baseline(); };
+    area.now_s = [this] { return NowS(); };
+    area.log = [](const std::string& line) { spdlog::info("{}", line); };
+    area_ = std::make_unique<ChangesArea>(cfg_.state_dir, std::move(area));
   }
 
   ~FwUiAdapter() override {
@@ -943,8 +956,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // -- The shell's live values: rail counts, status bar --
     eng_ = eng;
     CROW_ROUTE(app, "/shell/live")
-    ([this](const crow::request&) {
-      return JsonReply(LiveJson());
+    ([this](const crow::request& req) {
+      return JsonReply(LiveJson(WhoOf(req)));
     });
 
     // -- Overview --
@@ -1339,15 +1352,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             });
 
     // -- Policy: review, apply, confirm --
+    // The review of a policy change is the Changes area's Pending now:
+    // the policy's files and tests are groups beside the network's.
     CROW_ROUTE(app, "/policy/review")
-    ([eng, this](const crow::request& req) {
+    ([this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      // This user is being shown the diff of the candidate as it is.
-      changes_.MarkReviewed(WhoOf(req));
-      return Page(*eng, req, "fw/review", ReviewData(req), "Review change",
-                  "policy.changes", "policy",
-                  {"box", "policy", "changes", "review"},
-                  {"/brand/fwl.js", "/brand/policy.js"});
+      return Moved("/changes/pending");
     });
     CROW_ROUTE(app, "/policy/apply")
         .methods(crow::HTTPMethod::Post)(
@@ -1441,14 +1451,99 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (!r) return Failed(r.error());
               return Done();
             });
+    // Policy, Changes was the change log and a page per change: both
+    // are in the Changes area now (History, its Log, a change's page).
     CROW_ROUTE(app, "/policy/changes")
-    ([eng, this](const crow::request& req) {
+    ([this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      return Page(*eng, req, "fw/changes", ChangesData(req), "Changes",
-                  "policy.changes", "policy",
-                  {"box", "policy", "changes"});
+      return Moved("/changes/history");
     });
     CROW_ROUTE(app, "/policy/changes/<string>")
+    ([this](const crow::request& req, const std::string& id) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      for (const auto& e : area_->History(1000)) {
+        if (e.value("policy_id", std::string()) == id) {
+          return Moved(std::format("/changes/history/{}", e.value("n", 0)));
+        }
+      }
+      return Moved("/changes/record/" + id);
+    });
+
+    // -- Changes: every change, whatever it touches, as one ---------------
+    //
+    // Pending is the caller's candidates (the policy's files and tests,
+    // the parts of system.yaml) as groups to read one by one; Live is
+    // the change that waits for its confirmation; History is every
+    // change that ended. adapters/fw/changes_area.h.
+    CROW_ROUTE(app, "/changes")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Moved(area_->Live().is_object() ? "/changes/live"
+                                             : "/changes/pending");
+    });
+    CROW_ROUTE(app, "/changes/pending")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "pending", Param(req, "g"));
+    });
+    CROW_ROUTE(app, "/changes/pending/<string>")
+    ([eng, this](const crow::request& req, const std::string& g) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "pending", g);
+    });
+    CROW_ROUTE(app, "/changes/live")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "live", Param(req, "g"));
+    });
+    CROW_ROUTE(app, "/changes/live/<string>")
+    ([eng, this](const crow::request& req, const std::string& g) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "live", g);
+    });
+    CROW_ROUTE(app, "/changes/history")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "history", Param(req, "c"));
+    });
+    CROW_ROUTE(app, "/changes/history/<string>")
+    ([eng, this](const crow::request& req, const std::string& c) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return ChangesPage(*eng, req, "history", c);
+    });
+    // What the area's pages ask while they are open: whether the live
+    // change is still the one they show, and how long it has.
+    CROW_ROUTE(app, "/changes/state")
+    ([this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      const auto live = area_->Live();
+      return JsonReply(
+          {{"ok", true},
+           {"live", live.is_object() ? live.value("n", 0) : 0},
+           {"left_s", live.is_object() ? live.value("left_s", int64_t{0})
+                                       : int64_t{0}}});
+    });
+    // The change log, as Policy, Changes had it.
+    CROW_ROUTE(app, "/changes/log")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      auto data = ChangesData(req);
+      data["area"] = true;
+      return Page(*eng, req, "fw/changes", std::move(data), "Change log",
+                  "changes.history", "changes",
+                  {"box", "changes", "log"});
+    });
+    // The history's remote and its push, as Settings, History had them.
+    CROW_ROUTE(app, "/changes/remote")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/config_history", HistoryData(req),
+                  "History remote", "changes.history", "changes",
+                  {"box", "changes", "remote"});
+    });
+    // One policy change as the console recorded it, with what the box
+    // measured since (the page Policy, Changes opened).
+    CROW_ROUTE(app, "/changes/record/<string>")
     ([eng, this](const crow::request& req, const std::string& id) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
       auto data = ChangeData(req, id);
@@ -1459,10 +1554,116 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       if (Param(req, "part") == "live") {
         return Fragment(*eng, req, "fw/change_live", data);
       }
-      return Page(*eng, req, "fw/change", data, "Change", "policy.changes",
-                  "policy", {"box", "policy", "changes", id},
+      return Page(*eng, req, "fw/change", data, "Change", "changes.history",
+                  "changes", {"box", "changes", id},
                   {"/brand/fwl.js", "/brand/policy.js"});
     });
+    CROW_ROUTE(app, "/changes/viewed")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto body = BodyJson(req);
+              const auto r = area_->SetViewed(
+                  WhoOf(req), Field(body, "group"), Field(body, "digest"),
+                  Field(body, "on") != "false");
+              if (!r) {
+                return Failed(r.error(),
+                              MayChange(WhoOf(req).role) ? 409 : 403);
+              }
+              return JsonReply({{"ok", true}, {"progress", *r}});
+            });
+    CROW_ROUTE(app, "/changes/discard")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
+              const auto group = Field(BodyJson(req), "group");
+              const auto r = area_->Discard(who, group);
+              if (!r) return Failed(r.error());
+              changes_.Record(who, "discarded",
+                              group.empty() ? std::string("the candidates")
+                                            : "the group " + group);
+              return Done("/changes/pending");
+            });
+    CROW_ROUTE(app, "/changes/rebase")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto r = area_->Rebase(WhoOf(req));
+              if (!r) return Failed(r.error());
+              return Done("/changes/pending");
+            });
+    CROW_ROUTE(app, "/changes/apply")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              if (!MayChange(who.role)) {
+                return Failed("your role may look and may not change "
+                              "anything",
+                              403);
+              }
+              const auto applied = area_->Apply(who, AskOf(BodyJson(req)));
+              ForgetSystemPending();
+              if (!applied) return Failed(applied.error());
+              SampleOnce(events_);
+              return Done("/changes/live");
+            });
+    CROW_ROUTE(app, "/changes/confirm")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              const auto r = area_->Confirm(who);
+              ForgetSystemPending();
+              if (!r) return Failed(r.error());
+              changes_.Record(who, "change confirmed",
+                              std::format("#{}", r->value("n", 0)));
+              SampleOnce(events_);
+              return Done(std::format("/changes/history/{}",
+                                      r->value("n", 0)));
+            });
+    CROW_ROUTE(app, "/changes/revert")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              const auto r = area_->Revert(who);
+              ForgetSystemPending();
+              if (!r) return Failed(r.error());
+              changes_.Record(who, "change reverted",
+                              std::format("#{}", r->value("n", 0)));
+              SampleOnce(events_);
+              return Done("/changes/pending");
+            });
+    CROW_ROUTE(app, "/changes/extend")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              if (auto no = Refused(*eng_, req)) return std::move(*no);
+              const auto who = WhoOf(req);
+              const auto body = BodyJson(req);
+              const auto rules = changes_.Rules().rules;
+              const auto live = area_->Live();
+              if (!live.is_object()) return Failed("no change is waiting");
+              // +5, +15, or the longest window the rules allow, counted
+              // from now.
+              const auto left_min =
+                  (live.value("left_s", int64_t{0}) + 59) / 60;
+              int minutes = Field(body, "to") == "max"
+                                ? rules.confirm_max
+                                : static_cast<int>(left_min) +
+                                      std::max(1, IntField(body, "minutes"));
+              minutes = std::min(minutes, rules.confirm_max);
+              const auto r = area_->Extend(who, minutes);
+              if (!r) return Failed(r.error());
+              return Done();
+            });
+
 
     // -- An action that is immediate: lifting a ban --
     //
@@ -2170,12 +2371,11 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     // f-confd's `history` verb. Commits are the box's, written when a
     // change is confirmed; here they are read, a commit is restored into
     // the caller's candidates, and an admin sets the remote and pushes.
+    // The history is the Changes area's; its remote is a page there.
     CROW_ROUTE(app, "/settings/history")
-    ([eng, this](const crow::request& req) {
+    ([this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      return Page(*eng, req, "fw/config_history", HistoryData(req),
-                  "History", "system.history", "system",
-                  {"box", "settings", "history"});
+      return Moved("/changes/history");
     });
     CROW_ROUTE(app, "/settings/history/<string>")
         .methods(crow::HTTPMethod::Get, crow::HTTPMethod::Post)(
@@ -2183,6 +2383,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               const auto who = WhoOf(req);
               if (req.method == crow::HTTPMethod::Get) {
+                // A commit is read in the Changes area's History.
+                if (Param(req, "classic") != "1") {
+                  return Moved("/changes/history/" + what);
+                }
                 const auto got = confd_.Ask(who, "history", {"show", what},
                                             "");
                 if (!got.reached) {
@@ -2363,18 +2567,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               return StoredBackup(req, id, what);
             });
 
+    // The review of a network change is the Changes area's Pending.
     CROW_ROUTE(app, "/network/review")
-    ([eng, this](const crow::request& req) {
+    ([this](const crow::request& req) {
       if (auto no = Refused(*eng_, req)) return std::move(*no);
-      auto data = NetworkReviewData(req);
-      // This user is being shown the diff of what is staged now.
-      MarkNetworkSeen(WhoOf(req));
-      if (Param(req, "part") == "live") {
-        return Fragment(*eng, req, "fw/network_review_live", data);
-      }
-      return Page(*eng, req, "fw/network_review", std::move(data),
-                  "Network change", "network.review", "network",
-                  {"box", "network", "change"}, {"/brand/network.js"});
+      return Moved(SystemPending().is_object() ? "/changes/live"
+                                               : "/changes/pending");
     });
     CROW_ROUTE(app, "/network/apply")
         .methods(crow::HTTPMethod::Post)(
@@ -2550,6 +2748,15 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   std::mutex system_mu_;
   json system_pending_;
   std::chrono::steady_clock::time_point system_pending_at_{};
+  // The Changes area: the two pipelines as one change
+  // (adapters/fw/changes_area.h).
+  std::unique_ptr<ChangesArea> area_;
+  // By user: how many groups their candidates held, and when that was
+  // counted (the rail's badge).
+  std::mutex pending_count_mu_;
+  std::map<std::string,
+           std::pair<std::chrono::steady_clock::time_point, size_t>>
+      pending_count_;
   // f-update's state file, read for the bar at most once a second.
   std::mutex update_mu_;
   json update_state_;
@@ -2581,7 +2788,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return Failed(no->why, no->status);
   }
 
-  static auto Moved(const char* to) -> crow::response {
+  static auto Moved(const std::string& to) -> crow::response {
     crow::response r(302);
     r.set_header("Location", to);
     return r;
@@ -3054,7 +3261,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         });
     // The network tools' views (and the terminal's drawer, which is on
     // every page).
-    shell["styles"] = json::array({"/brand/tools.css"});
+    shell["styles"] = json::array({"/brand/tools.css", "/brand/changes.css"});
     // The terminal: a button in the top bar on every page, for whoever
     // may have one, and the drawer behind it.
     if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
@@ -3066,57 +3273,73 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});
       shell["scripts"] = json::array({"/brand/terminal.js"});
     }
-    const auto pending = changes_.Pending();
-    if (pending.is_object()) {
-      const auto left = PendingLeft(pending);
+    // The change that waits for its confirmation, whatever it touches,
+    // with its countdown first (adapters/fw/changes_area.h).
+    const auto live = area_ ? area_->Live() : json(nullptr);
+    if (live.is_object()) {
+      const auto left = live.value("left_s", int64_t{0});
+      const bool mine = live.value("user", "") == user &&
+                        !live.value("foreign", false);
+      const auto n = live.value("n", 0);
+      const auto whose = live.value("user", std::string("somebody"));
       auto& p = shell["pending"];
       p["on"] = true;
-      p["text"] = PendingLine(pending, left);
-      p["href"] = "/policy/changes/" + pending.value("id", std::string());
+      p["kind"] = mine ? "mine" : "other";
+      p["text"] = ChangesArea::BarLine(live, user);
+      p["parts"] = BarParts(live, user);
+      p["left"] = Clock(left);
+      p["left_s"] = left;
+      p["total_s"] = std::max<int64_t>(1, live.value("window_s", 300));
+      p["who"] = whose;
+      p["initials"] = AvatarOf(whose);
+      p["mine"] = mine;
+      p["href"] = "/changes/live";
       p["actions"] = json::array();
+      p["extend"] = json::array();
       if (MayChange(role)) {
-        p["actions"] = json::array(
-            {{{"label", "Confirm"}, {"post", "/policy/confirm"},
-              {"body", "{}"}, {"solid", true}, {"confirm", ""}},
-             {{"label", "Revert now"}, {"post", "/policy/revert"},
-              {"body", "{}"}, {"solid", false},
-              {"confirm", "Put the previous policy back now?"},
-              {"confirm_effect", kRevertEffect},
-              {"confirm_ok", "Revert now"},
-              {"confirm_kind", "immediate"}},
-             {{"label",
-               std::format("Extend {} min",
-                           changes_.Rules().rules.confirm_default)},
-              {"post", "/policy/extend"},
-              {"body", "{}"}, {"solid", false},
-              {"confirm", ""}}});
-      }
-    }
-    const auto net = pending.is_object() ? json(nullptr) : SystemPending();
-    if (net.is_object()) {
-      auto& p = shell["pending"];
-      p["on"] = true;
-      p["text"] = SystemPendingLine(net);
-      p["href"] = "/network/review";
-      p["actions"] = json::array();
-      if (MayChange(role)) {
-        p["actions"] = json::array(
-            {{{"label", "Confirm"}, {"post", "/network/confirm"},
-              {"body", "{}"}, {"solid", true}, {"confirm", ""}},
-             {{"label", "Revert now"}, {"post", "/network/revert"},
-              {"body", "{}"}, {"solid", false},
-              {"confirm", "Put the previous network configuration back "
-                          "now?"},
-              {"confirm_effect", kSystemRevertEffect},
-              {"confirm_ok", "Revert now"},
-              {"confirm_kind", "immediate"}}});
+        json confirm = {{"label", "Confirm"}, {"post", "/changes/confirm"},
+                        {"body", "{}"}, {"solid", true}, {"icon", "check"},
+                        {"confirm", ""}};
+        if (!mine) {
+          confirm["confirm"] = std::format("Confirm {}'s #{}?", whose, n);
+          confirm["confirm_effect"] = std::format(
+              "{}'s change stays. You are recorded as who confirmed it.",
+              whose);
+          confirm["confirm_ok"] = "Confirm";
+          confirm["confirm_kind"] = "immediate";
+        }
+        json revert = {
+            {"label", "Revert now"}, {"post", "/changes/revert"},
+            {"body", "{}"}, {"solid", false}, {"icon", "revert"},
+            {"confirm", mine ? std::format("Revert #{} now?", n)
+                             : std::format("Revert {}'s #{} now?", whose, n)},
+            {"confirm_effect",
+             mine ? std::string("What ran before comes back at once. Your "
+                                "candidate does not keep the edits; they "
+                                "are in the history.")
+                  : std::format("{}'s change ends at once and what ran "
+                                "before comes back. {} is told who "
+                                "reverted it.",
+                                whose, whose)},
+            {"confirm_ok", "Revert now"},
+            {"confirm_kind", "danger"}};
+        p["actions"] = json::array({confirm, revert});
+        if (live.value("extend", false)) {
+          const auto max = changes_.Rules().rules.confirm_max;
+          p["extend"] = json::array(
+              {{{"label", "+5 min"}, {"post", "/changes/extend"},
+                {"body", R"({"minutes": 5})"}},
+               {{"label", "+15 min"}, {"post", "/changes/extend"},
+                {"body", R"({"minutes": 15})"}},
+               {{"label", std::format("to {} min", max)},
+                {"post", "/changes/extend"},
+                {"body", R"({"to": "max"})"}}});
+        }
       }
     }
     // An update waiting to be confirmed, when nothing else is: the same
     // bar, with the update's own Confirm and Roll back.
-    const auto upd = pending.is_object() || net.is_object()
-                         ? json(nullptr)
-                         : UpdatePending();
+    const auto upd = live.is_object() ? json(nullptr) : UpdatePending();
     if (upd.is_object()) {
       auto& p = shell["pending"];
       p["on"] = true;
@@ -3138,14 +3361,36 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
               {"confirm_kind", "immediate"}}});
       }
     }
+    // The rail: Changes says how many groups wait, or the countdown.
+    for (auto& section : shell["sections"]) {
+      if (section.value("slug", "") != "changes") continue;
+      section["badge_live"] = "changes_badge";
+      if (live.is_object()) {
+        section["badge"] = Clock(live.value("left_s", int64_t{0}));
+        section["badge_state"] = "warn";
+      } else {
+        const auto n = user.empty()
+                           ? size_t{0}
+                           : PendingCount(Who{.user = user, .role = role});
+        section["badge"] = n == 0 ? std::string() : std::to_string(n);
+        section["badge_state"] = "";
+      }
+    }
     // The rail's own words for the policy and network sections.
     for (auto& section : shell["sections"]) {
       for (auto& item : section["items"]) {
-        if (item.value("live", "") == "n_changes") {
-          item["count"] = pending.is_object() ? "1 pending" : "";
-        }
-        if (item.value("live", "") == "n_netchange") {
-          item["count"] = net.is_object() ? "1 pending" : "";
+        if (item.value("live", "") == "n_pending") {
+          item["count"] =
+              live.is_object()
+                  ? std::string()
+                  : (user.empty()
+                         ? std::string()
+                         : [&] {
+                             const auto n = PendingCount(
+                                 Who{.user = user, .role = role});
+                             return n == 0 ? std::string()
+                                           : std::to_string(n);
+                           }());
         }
         if (item.value("live", "") == "n_leases") {
           item["count"] = LeasesCount();
@@ -3172,24 +3417,27 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return n.empty() ? n : FormatCount(std::stoull(n));
   }
 
-  auto LiveJson() -> json {
+  auto LiveJson(const Who& who) -> json {
     auto live = console_.Live();
     live["text"]["n_leases"] = LeasesCount();
     if (const auto n = LeasesHeld(); !n.empty()) live["n"]["n_leases"] = n;
-    const auto pending = changes_.Pending();
-    live["text"]["n_changes"] = pending.is_object() ? "1 pending" : "";
-    if (pending.is_object()) {
-      live["text"]["pending"] = PendingLine(pending, PendingLeft(pending));
+    const auto change = area_ ? area_->Live() : json(nullptr);
+    if (change.is_object()) {
+      const auto left = Clock(change.value("left_s", int64_t{0}));
+      live["text"]["pending"] = ChangesArea::BarLine(change, who.user);
+      live["text"]["pending_left"] = left;
       live["show"]["pending"] = true;
-      live["text"]["n_netchange"] = "";
+      live["text"]["changes_badge"] = left;
+      live["state"]["changes_badge"] = "warn";
+      live["text"]["n_pending"] = "";
       return live;
     }
-    const auto net = SystemPending();
-    live["text"]["n_netchange"] = net.is_object() ? "1 pending" : "";
-    if (net.is_object()) {
-      live["text"]["pending"] = SystemPendingLine(net);
-      live["show"]["pending"] = true;
-      return live;
+    {
+      const auto n = who.user.empty() ? size_t{0} : PendingCount(who);
+      live["text"]["changes_badge"] = n == 0 ? std::string()
+                                             : std::to_string(n);
+      live["state"]["changes_badge"] = "";
+      live["text"]["n_pending"] = live["text"]["changes_badge"];
     }
     if (const auto upd = UpdatePending(); upd.is_object()) {
       live["text"]["pending"] = UpdatePendingLine(upd, NowS());
@@ -5100,9 +5348,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
                     staged["policy"].get<bool>() ? "staged" : "unchanged"));
     std::string to = next;
     if (to.empty()) {
-      to = staged["policy"].get<bool>()   ? "/policy/review"
-           : staged["system"].get<bool>() ? "/network/review"
-                                          : "/settings/history";
+      to = staged["policy"].get<bool>() || staged["system"].get<bool>()
+               ? "/changes/pending"
+               : "/changes/history";
     }
     return JsonReply({{"ok", true}, {"next", to}, {"staged", staged}});
   }
@@ -5533,6 +5781,463 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return data;
   }
 
+  // ---- the Changes area ----------------------------------------------------
+
+  /// Two letters of an account, for its avatar.
+  static auto AvatarOf(const std::string& user) -> std::string {
+    std::string out;
+    for (const char c : user) {
+      if (out.size() >= 2) break;
+      if (std::isalnum(static_cast<unsigned char>(c))) {
+        out.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c))));
+      }
+    }
+    return out.empty() ? std::string("?") : out;
+  }
+
+  /// The words of the bar for the live change, as parts: the change's
+  /// number and who in bold. The parts' text is `BarLine` exactly, so
+  /// the live poll leaves them standing.
+  static auto BarParts(const json& live, const std::string& user) -> json {
+    const auto line = ChangesArea::BarLine(live, user);
+    const bool mine = live.value("user", "") == user &&
+                      !live.value("foreign", false);
+    const auto number = std::format("#{}", live.value("n", 0));
+    const auto who = mine ? std::string("you") : live.value("user", "");
+    json parts = json::array();
+    parts.push_back({{"text", number}, {"strong", true}});
+    parts.push_back({{"text", " by "}, {"strong", false}});
+    parts.push_back({{"text", who}, {"strong", !mine}});
+    const auto head = number + " by " + who;
+    parts.push_back({{"text", line.substr(std::min(head.size(),
+                                                   line.size()))},
+                     {"strong", false}});
+    return parts;
+  }
+
+  /// How many groups `user`'s candidates hold, for the rail; asked at
+  /// most every five seconds per user.
+  auto PendingCount(const Who& who) -> size_t {
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lk(pending_count_mu_);
+      const auto it = pending_count_.find(who.user);
+      if (it != pending_count_.end() &&
+          now - it->second.first < std::chrono::seconds(5)) {
+        return it->second.second;
+      }
+    }
+    const auto n = MayChange(who.role)
+                       ? area_->Groups(who)["groups"].size()
+                       : size_t{0};
+    std::lock_guard<std::mutex> lk(pending_count_mu_);
+    pending_count_[who.user] = {now, n};
+    return n;
+  }
+  auto ForgetPendingCount(const std::string& user) -> void {
+    std::lock_guard<std::mutex> lk(pending_count_mu_);
+    pending_count_.erase(user);
+  }
+
+  /// What the box says of each group of the live change since it was
+  /// applied: the policy armed on its ports, a service's unit running,
+  /// a port up. Each group gains `health: {state, text}`; returns the
+  /// counts `{good, warn, bad}`.
+  auto LiveHealth(const json& live, json* groups) -> json {
+    int good = 0, warn = 0, bad = 0;
+    // The policy: fd's ports and drops since the apply.
+    json impact = json::array();
+    const auto pid = live.value("policy_id", std::string());
+    if (!pid.empty()) {
+      const auto c = changes_.Change(pid);
+      if (c.is_object()) {
+        impact = console_.Impact(c.value("baseline", json::object()),
+                                 c.value("applied_s", int64_t{0}));
+      }
+    }
+    std::string armed, armed_state = "good", drops;
+    for (const auto& r : impact) {
+      const auto k = r.value("k", std::string());
+      if (k == "ports armed") {
+        armed = r.value("v", std::string());
+        armed_state = r.value("state", std::string("good"));
+      }
+      if (k == "fd") {
+        armed = r.value("v", std::string());
+        armed_state = "bad";
+      }
+      if (k.starts_with("drops recorded")) drops = r.value("v", std::string());
+    }
+    // The services, as systemd says.
+    std::map<std::string, std::string> units;
+    if (live.value("system", false)) {
+      if (auto cfg = ::f::sysconfig::ParseSystemConfigString(
+              system_.LiveText());
+          cfg) {
+        for (const auto& u : ::f::sysconfig::QueryServices(*cfg)) {
+          units[u.unit] = ::f::sysconfig::ServiceStateName(u.state);
+        }
+      }
+    }
+    auto unit_state = [&units](const std::string& unit) -> json {
+      for (const auto& [u, st] : units) {
+        if (u.starts_with(unit)) {
+          const bool up = st == "active" || st == "running";
+          return {{"state", up ? "good" : "bad"},
+                  {"text", std::format("{} {}", u, st)}};
+        }
+      }
+      return {{"state", "info"}, {"text", "applied by f-confd"}};
+    };
+    for (auto& g : *groups) {
+      const auto id = g.value("id", std::string());
+      const auto lang = g.value("lang", std::string());
+      json h = {{"state", "good"}, {"text", "applied"}};
+      if (lang == "none") {
+        h = {{"state", "info"}, {"text", "applied with einheit-f"}};
+      } else if (lang == "fwl") {
+        h = {{"state", armed_state},
+             {"text", (armed.empty() ? std::string("loaded")
+                                     : "armed " + armed) +
+                          (drops.empty() ? std::string()
+                                         : " · drops since " + drops)}};
+      } else if (lang == "pkt") {
+        h = {{"state", "good"}, {"text", "in the policy's tests"}};
+        for (const auto& c : live.value("strip", json::array())) {
+          if (c.value("key", "") != "tests") continue;
+          const auto st = c.value("state", std::string());
+          h = {{"state", st == "bad" ? "warn" : "good"},
+               {"text", std::format("tests {} at the apply",
+                                    c.value("value", std::string()))}};
+        }
+      } else if (id == "sys-dhcp" || id == "sys-dns") {
+        h = unit_state("f-dnsmasq");
+      } else if (id == "sys-ntp") {
+        h = unit_state("f-chrony");
+      } else if (id == "sys-logging") {
+        h = unit_state("rsyslog");
+      } else if (id == "sys-ssh") {
+        h = unit_state("ssh");
+      } else if (id == "sys-interfaces") {
+        // The ports the change names, as the kernel has them now.
+        std::vector<std::string> said;
+        for (const auto& s : g.value("summary", json::array())) {
+          auto subject = s.value("subject", std::string());
+          if (const auto colon = subject.find(':');
+              colon != std::string::npos) {
+            subject = subject.substr(0, colon);
+          }
+          if (subject.empty() || subject == "zone" ||
+              subject == "addressing") {
+            continue;
+          }
+          const auto state = ReadSysfs(subject, "operstate");
+          if (!state.empty()) said.push_back(subject + " " + state);
+        }
+        if (!said.empty()) {
+          std::string text;
+          for (const auto& x : said) text += (text.empty() ? "" : " · ") + x;
+          h = {{"state", "good"}, {"text", text}};
+        } else {
+          h = {{"state", "good"}, {"text", "applied by f-confd"}};
+        }
+      } else if (lang == "yaml") {
+        h = {{"state", "good"}, {"text", "applied by f-confd"}};
+      }
+      // A warning at the apply stays one while it watches.
+      for (const auto& f : g.value("flags", json::array())) {
+        if (f.value("state", "") == "warn" && h.value("state", "") == "good") {
+          h["state"] = "warn";
+        }
+      }
+      const auto st = h.value("state", std::string());
+      h["icon"] = StateIcon(st);
+      good += st == "good" ? 1 : 0;
+      warn += st == "warn" || st == "info" ? 1 : 0;
+      bad += st == "bad" ? 1 : 0;
+      g["health"] = std::move(h);
+    }
+    return {{"good", good}, {"warn", warn}, {"bad", bad}};
+  }
+
+  /// One commit of f-history as the area's groups.
+  static auto CommitGroups(const json& show, const std::string& source,
+                           bool directory) -> json {
+    ChangesInput in;
+    in.policy_source = source;
+    in.policy_directory = directory;
+    for (const auto& c : show.value("changes", json::array())) {
+      const auto path = c.value("path", std::string());
+      const auto before = c.value("before", std::string());
+      const auto after = c.value("after", std::string());
+      auto d = DiffSummary(before, after);
+      const char* state = before.empty()  ? "added"
+                          : after.empty() ? "removed"
+                                          : "changed";
+      if (path.starts_with("policy/tests/")) {
+        in.test_files.push_back({{"name", path.substr(13)},
+                                 {"state", state},
+                                 {"diff", d}});
+      } else if (path.starts_with("policy/")) {
+        in.policy_files.push_back({{"name", path.substr(7)},
+                                   {"state", state},
+                                   {"diff", d}});
+      } else if (path == "system.yaml") {
+        in.system_live = before;
+        in.system_candidate = after;
+      } else {
+        in.other_files.push_back({path, {before, after}});
+      }
+    }
+    return ChangeGroups(in);
+  }
+
+  /// The History scene: the area's changes and f-history's commits as
+  /// one list, newest first, and the one picked.
+  auto HistoryScene(const Who& who, const std::string& pick, json* data)
+      -> json {
+    auto entries = area_->History(300);
+    json commits = json::array();
+    bool git = ConsoleAllows("/settings/history", CurrentFeatures());
+    if (git) {
+      const auto lg = confd_.Ask(who, "history", {"log", "300"}, "");
+      if (lg.reached && lg.ok) {
+        const auto j = json::parse(lg.data, nullptr, false);
+        if (j.is_object()) commits = j.value("commits", json::array());
+      } else {
+        // No history to read (f-history is not on this box, or f-confd
+        // did not answer): the console's own record is the list.
+        (*data)["git_error"] = lg.error.empty()
+                                   ? std::string("f-confd did not answer")
+                                   : lg.error;
+        git = false;
+      }
+    }
+    (*data)["git"] = git;
+    json items = json::array();
+    std::set<std::string> matched;
+    for (auto& e : entries) {
+      const auto pid = e.value("policy_id", std::string());
+      const auto sid = e.value("system_id", std::string());
+      for (const auto& c : commits) {
+        const auto cid = c["trailers"].value("Change-Id", std::string());
+        if (!cid.empty() && (cid == pid || cid == sid)) {
+          e["sha"] = c.value("sha", std::string());
+          e["short"] = c.value("short", std::string()).substr(0, 7);
+          matched.insert(c.value("sha", std::string()));
+        }
+      }
+      json tags = e.value("touched", json::array());
+      items.push_back({{"key", std::to_string(e.value("n", 0))},
+                       {"n", e.value("n", 0)},
+                       {"sha", e.value("sha", std::string())},
+                       {"short", e.value("short", std::string())},
+                       {"who", e.value("user", std::string())},
+                       {"avatar", AvatarOf(e.value("user", std::string()))},
+                       {"via", e.value("via", std::string())},
+                       {"when_s", e.value("applied_s", int64_t{0})},
+                       {"comment", e.value("comment", std::string())},
+                       {"tags", tags},
+                       {"outcome", e.value("outcome", std::string())}});
+    }
+    for (const auto& c : commits) {
+      const auto sha = c.value("sha", std::string());
+      if (matched.contains(sha)) continue;
+      const auto kind = c["trailers"].value("Change-Kind", std::string());
+      json tags = json::array();
+      std::string k;
+      std::istringstream ks(kind);
+      while (std::getline(ks, k, ',')) {
+        while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+        if (k == "policy") tags.push_back("Policy");
+        if (k == "system") tags.push_back("System");
+        if (k == "settings") tags.push_back("Settings");
+        if (k == "import") tags.push_back("Import");
+      }
+      items.push_back({{"key", sha},
+                       {"n", 0},
+                       {"sha", sha},
+                       {"short", c.value("short", std::string()).substr(0, 7)},
+                       {"who", c.value("author", std::string())},
+                       {"avatar", AvatarOf(c.value("author", std::string()))},
+                       {"via", "git"},
+                       {"when_s", c.value("at_s", int64_t{0})},
+                       {"comment", c.value("subject", std::string())},
+                       {"tags", tags},
+                       {"outcome", kind == "import" ? "import" : "confirmed"}});
+    }
+    std::stable_sort(items.begin(), items.end(),
+                     [](const json& a, const json& b) {
+                       return a.value("when_s", int64_t{0}) >
+                              b.value("when_s", int64_t{0});
+                     });
+    (*data)["items"] = items;
+    // The one picked: by number, by commit (whole or its start), or the
+    // newest.
+    json item = nullptr;
+    for (const auto& i : items) {
+      const auto key = i.value("key", std::string());
+      const auto sha = i.value("sha", std::string());
+      if (pick.empty() || key == pick ||
+          (!sha.empty() && pick.size() >= 7 && sha.starts_with(pick))) {
+        item = i;
+        break;
+      }
+    }
+    (*data)["item"] = item;
+    json groups = json::array();
+    json meta = json::array();
+    if (!item.is_object()) return groups;
+    (*data)["pick_key"] = item.value("key", std::string());
+    auto kv = [&meta](const char* k, std::string v) {
+      meta.push_back({{"k", k}, {"v", std::move(v)}});
+    };
+    const int n = item.value("n", 0);
+    const auto sha = item.value("sha", std::string());
+    if (n > 0) {
+      const auto e = area_->Entry(n);
+      if (e.is_object()) {
+        groups = e.value("groups", json::array());
+        (*data)["entry"] = e;
+        std::string checks;
+        for (const auto& c : e.value("strip", json::array())) {
+          if (c.value("state", "") == "none") continue;
+          checks += (checks.empty() ? "" : " · ") +
+                    c.value("label", std::string()) + " " +
+                    c.value("value", std::string());
+        }
+        if (!checks.empty()) kv("Checks", checks);
+        if (const auto r = e.value("reason", std::string()); !r.empty()) {
+          kv("Override", r);
+        }
+        if (const auto by = e.value("ended_by", std::string()); !by.empty()) {
+          kv("Ended by", by);
+        }
+      }
+    } else if (!sha.empty()) {
+      const auto got = confd_.Ask(who, "history", {"show", sha}, "");
+      if (got.reached && got.ok) {
+        const auto show = json::parse(got.data, nullptr, false);
+        if (show.is_object()) {
+          groups = CommitGroups(show, changes_.Source(),
+                                ::f::policy::IsPolicyDir(changes_.Source()));
+          const auto parent = show.value("parent", std::string());
+          kv("Parent", parent.empty() ? std::string("none")
+                                      : parent.substr(0, 7));
+          for (const auto& [k, v] : show.value("trailers", json::object())
+                                        .items()) {
+            if (v.is_string()) kv(k.c_str(), v.get<std::string>());
+          }
+        }
+      }
+    }
+    (*data)["meta"] = meta;
+    // A version is put back by an admin, and only one that is not what
+    // runs now.
+    (*data)["may_restore"] =
+        who.role == "admin" && git && !sha.empty() &&
+        !(items.size() > 0 && items[0].value("sha", "") == sha);
+    return groups;
+  }
+
+  /// The Changes area's three scenes: Pending (the caller's candidates),
+  /// Live (the change that waits) and History.
+  auto ChangesPage(const ui::render::TemplateEngine& eng,
+                   const crow::request& req, const std::string& scene,
+                   const std::string& pick) -> crow::response {
+    const auto who = WhoOf(req);
+    json data = {{"scene", scene},
+                 {"role", who.role},
+                 {"user", who.user},
+                 {"may_change", MayChange(who.role)},
+                 {"is_admin", who.role == "admin"}};
+    const auto live = area_->Live();
+    const bool mine = live.is_object() &&
+                      live.value("user", "") == who.user &&
+                      !live.value("foreign", false);
+    data["has_live"] = live.is_object();
+    data["live_mine"] = mine;
+    data["live"] = live.is_object() ? live : json::object();
+    if (live.is_object()) {
+      data["live_left"] = Clock(live.value("left_s", int64_t{0}));
+      data["live_line"] = ChangesArea::BarLine(live, who.user);
+      data["live_avatar"] = AvatarOf(live.value("user", std::string()));
+      data["live_when"] = TimeOfDay(live.value("applied_s", int64_t{0}))
+                              .substr(0, 5);
+    }
+    json groups = json::array();
+    data["entry"] = json::object();
+    data["meta"] = json::array();
+    data["may_restore"] = false;
+    data["item"] = nullptr;
+    data["items"] = json::array();
+    data["pick_key"] = "";
+    data["git"] = false;
+    data["health"] = {{"good", 0}, {"warn", 0}, {"bad", 0}};
+    data["counts"] = {{"groups", 0}, {"added", 0}, {"removed", 0}};
+    data["progress"] = {{"viewed", 0}, {"total", 0}, {"pct", 0},
+                        {"all", false}};
+    data["apply"] = {{"waits", false}, {"waits_for", 0}, {"can", false},
+                     {"failing", false}, {"failing_tests", json::array()}};
+    data["base"] = {{"value", ""}, {"rebase", false}};
+    data["strip"] = json::array();
+    if (scene == "pending") {
+      auto p = area_->Pending(who);
+      for (auto& [k, v] : p.items()) {
+        if (k != "live") data[k] = v;
+      }
+      groups = p["groups"];
+      ForgetPendingCount(who.user);
+      const int total = data["progress"].value("total", 0);
+      data["progress"]["pct"] =
+          total == 0 ? 0 : 100 * data["progress"].value("viewed", 0) / total;
+      DecorateStrip(&data["strip"]);
+      // What somebody else's live change and yours both touch.
+      if (live.is_object() && !mine) {
+        json overlap = json::array();
+        for (const auto& a : live.value("groups", json::array())) {
+          for (const auto& b : groups) {
+            if (a.value("id", "") == b.value("id", "")) {
+              overlap.push_back(b.value("title", std::string()));
+            }
+          }
+        }
+        data["live"]["overlap"] = overlap;
+      }
+    } else if (scene == "live") {
+      if (!live.is_object()) return Moved("/changes/pending");
+      groups = live.value("groups", json::array());
+      data["health"] = LiveHealth(live, &groups);
+    } else {
+      groups = HistoryScene(who, pick, &data);
+      if (data["entry"].is_object() && data["entry"].contains("window_s")) {
+        data["entry"]["window_min"] =
+            data["entry"].value("window_s", 0) / 60;
+      }
+    }
+    DecorateGroups(&groups);
+    // The group shown: the one asked for, else the first that has
+    // something to say, else the first. A commit shows all of its own.
+    const std::string chosen =
+        scene == "history" ? (groups.empty() ? std::string()
+                                             : groups[0].value("id", ""))
+                           : PickGroup(groups, pick);
+    data["pick"] = chosen;
+    data["picked"] = !pick.empty();
+    data["sections"] = ChangeSections(groups);
+    data["groups"] = groups;
+    data["pending_n"] = scene == "pending" ? groups.size() : PendingCount(who);
+    data["history_n"] = area_->History(1000).size();
+    const char* title = scene == "pending" ? "Pending"
+                        : scene == "live"  ? "Live"
+                                           : "History";
+    return Page(eng, req, "fw/changes_area", std::move(data), title,
+                scene == "history" ? "changes.history" : "changes.pending",
+                "changes", {"box", "changes", scene},
+                {"/brand/fwl.js", "/brand/changes.js"});
+  }
+
   /// A change-log entry as a table row.
   auto LogRow(const json& e) const -> json {
     const auto action = e.value("action", "");
@@ -5794,6 +6499,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     changes_.Tick(in.status, in.now_s);
     // A network change whose window ended with nobody at the page.
     if (SettleSystem()) ForgetSystemPending();
+    // And the change both make up, ended or taken up from einheit-f.
+    if (area_) area_->Settle();
     console_.Ingest(std::move(in));
     if (!watched) return;
 

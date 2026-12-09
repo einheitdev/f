@@ -807,6 +807,25 @@ auto PolicyChanges::Diff(const std::string& user) const -> json {
   return out;
 }
 
+auto PolicyChanges::TestDiffs(const std::string& user) const -> json {
+  std::lock_guard<std::mutex> lk(mu_);
+  pol::PolicyFiles live, mine;
+  for (const auto& [name, text] : LiveTests()) live.push_back({name, text});
+  for (const auto& [name, text] : CandidateTests(user)) {
+    mine.push_back({name, text});
+  }
+  return FileDiffs(live, mine);
+}
+
+auto PolicyChanges::LiveTestText(const std::string& name) const
+    -> std::optional<std::string> {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (const auto& [n, text] : LiveTests()) {
+    if (n == name) return text;
+  }
+  return std::nullopt;
+}
+
 auto PolicyChanges::Tools() const -> PolicyTools {
   // On a copy, under the policy's own file name: the compiler's
   // messages name the file, and the live one is never what it reads.

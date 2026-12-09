@@ -21,6 +21,22 @@ auto SystemDocument() -> FeatureNeed {
            Feature::kNtp, Feature::kLogForwarding}};
 }
 
+/// What the Changes area needs: something it can change (the policy,
+/// or a part of system.yaml).
+auto ChangeDocument() -> FeatureNeed {
+  return {{},
+          {Feature::kPolicyEdit, Feature::kInterfaces, Feature::kVlans,
+           Feature::kIdentity, Feature::kZones, Feature::kDhcp,
+           Feature::kDns, Feature::kNtp, Feature::kLogForwarding}};
+}
+
+/// What its history needs: the same, or the configuration in git.
+auto ChangeHistory() -> FeatureNeed {
+  auto need = ChangeDocument();
+  need.any.push_back(Feature::kHistory);
+  return need;
+}
+
 auto All(std::vector<Feature> features) -> FeatureNeed {
   return {std::move(features), {}};
 }
@@ -448,6 +464,46 @@ auto ConsoleSurfaces() -> const std::vector<ConsoleSurface>& {
       {"route", "/settings/history/<what>",
        "a commit, its restore, the remote, a push",
        All({Feature::kHistory})},
+      // -- the Changes area -------------------------------------------
+      {"nav", "changes", "Changes: every change, whatever it touches",
+       ChangeHistory()},
+      {"nav", "changes.pending", "Changes, Pending: the candidates",
+       ChangeDocument()},
+      {"nav", "changes.history", "Changes, History: every change that "
+       "ended", ChangeHistory()},
+      {"route", "/changes", "the Changes area", ChangeHistory()},
+      {"route", "/changes/pending", "the candidates, by group",
+       ChangeDocument()},
+      {"route", "/changes/pending/<group>", "one group of the candidates",
+       ChangeDocument()},
+      {"route", "/changes/live", "the change that waits",
+       ChangeDocument()},
+      {"route", "/changes/live/<group>", "one group of the change that "
+       "waits", ChangeDocument()},
+      {"route", "/changes/state", "the area's refresh", ChangeHistory()},
+      {"route", "/changes/viewed", "tick a group viewed (POST)",
+       ChangeDocument()},
+      {"route", "/changes/discard", "take a group back (POST)",
+       ChangeDocument()},
+      {"route", "/changes/rebase", "rebase the candidate (POST)",
+       All({Feature::kPolicyEdit})},
+      {"route", "/changes/apply", "apply the change (POST)",
+       ChangeDocument()},
+      {"route", "/changes/confirm", "confirm the change (POST)",
+       ChangeDocument()},
+      {"route", "/changes/revert", "revert the change now (POST)",
+       ChangeDocument()},
+      {"route", "/changes/extend", "a longer window (POST)",
+       ChangeDocument()},
+      {"route", "/changes/history", "every change that ended",
+       ChangeHistory()},
+      {"route", "/changes/history/<key>", "one change, or a commit",
+       ChangeHistory()},
+      {"route", "/changes/log", "the change log", ChangeDocument()},
+      {"route", "/changes/remote", "the history's remote and its push",
+       All({Feature::kHistory})},
+      {"route", "/changes/record/<id>", "one policy change as recorded",
+       All({Feature::kPolicyEdit})},
       // -- dhcp ------------------------------------------------------
       {"nav", "network.dhcp", "DHCP: servers and reservations",
        All({Feature::kDhcp})},

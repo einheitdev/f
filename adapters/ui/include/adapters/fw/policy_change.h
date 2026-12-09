@@ -67,6 +67,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -226,6 +227,16 @@ class PolicyChanges {
   /// removed | changed | same, added, removed, diff}`), and `reshaped`
   /// when only the form changes.
   auto Diff(const std::string& user) const -> nlohmann::json;
+
+  /// The policy's tests against `user`'s candidate's, one diff per
+  /// test as `Diff` lists the files: `[{name, state, added, removed,
+  /// diff}]`, the tests of either side by name.
+  auto TestDiffs(const std::string& user) const -> nlohmann::json;
+
+  /// The text of the live policy's test `name` (`<name>.pkt`), or
+  /// nothing when the policy has no such test.
+  auto LiveTestText(const std::string& name) const
+      -> std::optional<std::string>;
 
   /// `fwl check` on arbitrary text (the editor, as it is typed).
   auto CheckText(const std::string& text) const -> nlohmann::json;

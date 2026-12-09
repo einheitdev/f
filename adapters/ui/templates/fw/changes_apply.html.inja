@@ -1,0 +1,54 @@
+{# Apply: what goes, the checks, what the box's change rules ask of this
+   apply, and the button. One set of fields: a sheet on a wide screen,
+   the footer under the list on a phone (changes.js moves them). #}
+<dialog class="c-sheet chg-sheet" id="chg-apply-sheet" aria-labelledby="chg-apply-title">
+  <div class="c-sheet-form">
+    <div class="c-sheet-head">
+      <h2 class="c-sheet-title" id="chg-apply-title">Apply {{ counts.groups }} group{% if counts.groups != 1 %}s{% endif %}</h2>
+      <button type="button" class="c-info" popovertarget="chg-rules" aria-label="The change rules"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button>
+      <div class="c-pop" id="chg-rules" popover><p><b>Change rules on this box</b></p><table class="chg-rules"><tr><td><code>review</code></td><td><b>{% if apply.rules.review %}on{% else %}off{% endif %}</b></td><td>Every group viewed by whoever applies.</td></tr><tr><td><code>tests</code></td><td><b>{{ apply.rules.tests }}</b></td><td>What a failing test asks for.</td></tr><tr><td><code>comment</code></td><td><b>{% if apply.rules.comment %}on{% else %}off{% endif %}</b></td><td>An apply says what it is for.</td></tr><tr><td><code>confirm</code></td><td><b>{{ apply.rules.confirm }}</b></td><td>The windows offered, and the default.</td></tr></table><p class="c-dim">Settings &#8250; Change rules. If nobody confirms within the window, what ran before comes back by itself.</p></div>
+      <button type="button" class="c-sheet-close" data-sheet-close aria-label="Close"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg></button>
+    </div>
+    <div class="c-sheet-body">
+      <form class="c-form chg-apply-fields" id="chg-apply-fields" data-post-scope autocomplete="off" onsubmit="return false">
+        <ul class="chg-ssum">
+{% for s in sections %}
+          <li><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ s.icon }}"/></svg><b>{{ s.label }}</b><span>{% for g in s.groups %}{{ g.title }}{% if not loop.is_last %}, {% endif %}{% endfor %}</span><span class="chg-counts"><span class="chg-add">+{{ s.added }}</span><span class="chg-del">&#8722;{{ s.removed }}</span></span></li>
+{% endfor %}
+        </ul>
+        <ul class="chg-schecks">
+{% for c in strip %}
+{% if c.state != "none" %}
+          <li data-state="{{ c.state }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{{ c.sicon }}"/></svg><b>{{ c.label }}</b><span>{{ c.value }}</span></li>
+{% endif %}
+{% endfor %}
+        </ul>
+{% if apply.needs.review %}
+        <div class="chg-srule" id="chg-rule-review" data-state="{% if progress.all %}good{% else %}warn{% endif %}" data-chg-viewed-state><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg><span><b>Viewed</b> <span data-chg-viewed-n>{{ progress.viewed }}/{{ progress.total }}</span></span><span class="chg-rule">review</span></div>
+{% endif %}
+{% for t in apply.failing_tests %}
+        <div class="chg-srule" data-state="bad"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#play"/></svg><span><b>{{ t.file }}</b> fails</span><span class="chg-rule">tests: {{ apply.rules.tests }}</span></div>
+{% endfor %}
+{% if apply.needs.override %}
+        <label class="c-tick" id="chg-override"><input type="checkbox" name="override_tests" value="yes" data-chg-override><span>Override the failing test{% if length(apply.failing_tests) != 1 %}s{% endif %}</span></label>
+{% endif %}
+{% if apply.needs.reason %}
+        <label class="c-fld c-fld-wide chg-fld" id="chg-reason" data-chg-reason hidden><span>Reason <span class="c-word" data-state="warn">required</span></span>
+          <input type="text" name="reason" maxlength="200" placeholder="why it applies although a test fails" autocomplete="off" spellcheck="true"></label>
+{% endif %}
+        <label class="c-fld c-fld-wide chg-fld" id="chg-comment"><span>Comment{% if apply.needs.comment %} <span class="c-word" data-state="warn">required</span><span class="chg-rule">comment</span>{% else %}<small class="c-fld-q">optional</small>{% endif %}</span>
+          <input type="text" name="comment" maxlength="200" placeholder="what the change is for" autocomplete="off" spellcheck="true"{% if apply.needs.comment %} required aria-required="true"{% endif %}></label>
+        <label class="c-fld c-fld-wide chg-fld" id="chg-window"><span>Confirm within <small class="c-fld-q">{{ apply.min }} to {{ apply.max }} min</small></span>
+          <select name="minutes">{% for w in apply.windows %}<option value="{{ w.minutes }}"{% if w.selected %} selected{% endif %}>{{ w.label }}</option>{% endfor %}</select></label>
+{% if not apply.can %}
+        <p class="c-hint" data-state="bad" id="chg-why-not">Not applicable: {{ apply.why_not }}.</p>
+{% endif %}
+        <div class="c-form-error" data-error hidden></div>
+        <div class="chg-apply-act">
+          <button type="button" class="c-btn c-btn-solid" id="chg-apply" data-post="/changes/apply"{% if not apply.can %} disabled{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#bolt"/></svg>Apply</button>
+          <button type="button" class="c-btn" data-chg-cancel>Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</dialog>

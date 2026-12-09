@@ -1,0 +1,82 @@
+{# History: every change that ended (and the one that waits), and every
+   commit of the configuration's history that is not one of them, newest
+   first. The picked one on the right: who, when, how it ended, and its
+   groups; a version in git can be restored into the candidates. #}
+<div class="chg-split">
+  <section class="c-panel chg-left chg-hleft" aria-label="Changes">
+    <div class="chg-hsearch"><input class="c-input" type="text" id="chg-hfilter" data-chg-filter spellcheck="false" autocomplete="off" aria-label="Filter the history" placeholder="Filter: who, comment, file"></div>
+    <div class="c-panel-body chg-list chg-hlist" id="chg-hlist">
+{% for i in items %}
+      <a class="chg-hli" href="/changes/history/{{ i.key }}" data-pick="{{ i.key }}" data-filter-text="{{ i.who }} {{ i.comment }} {{ i.short }} {% for t in i.tags %}{{ t }} {% endfor %}" aria-current="{% if i.key == pick_key %}true{% else %}false{% endif %}"><span class="chg-avatar" aria-hidden="true">{{ i.avatar }}</span><span class="chg-hli-main"><span class="chg-hli-c">{% if i.comment != "" %}{{ i.comment }}{% else %}{% for t in i.tags %}{{ t }}{% if not loop.is_last %}, {% endif %}{% endfor %}{% endif %}</span><span class="chg-hli-m">{% if i.n > 0 %}<b>#{{ i.n }}</b> {% endif %}{% if i.short != "" %}<span class="chg-sha">{{ i.short }}</span> {% endif %}{{ i.who }} &#183; {{ i.via }} &#183; <time data-ts="{{ i.when_s }}" data-ts-form="time">{{ i.when_s }}</time></span><span class="chg-hli-m">{% for t in i.tags %}{{ t }} {% endfor %}</span></span><span class="chg-out" data-o="{{ i.outcome }}" title="{{ i.outcome }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{% if i.outcome == "confirmed" or i.outcome == "import" %}check{% else if i.outcome == "reverted" %}revert{% else %}clock{% endif %}"/></svg><span class="chg-out-w">{{ i.outcome }}</span></span></a>
+{% endfor %}
+{% if length(items) == 0 %}
+      <div class="c-empty" id="chg-hempty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><strong>No change yet</strong><p>Every change applied here or with einheit-f is listed once it ends, and every commit of the configuration's history.</p></div>
+{% endif %}
+    </div>
+  </section>
+  <div class="chg-right" id="chg-right">
+{% if existsIn(item, "key") %}
+    <section class="c-panel chg-detail chg-commit" data-detail="{{ item.key }}" data-mode="inline" data-mode-all aria-label="Change">
+      <div class="c-panel-head chg-dhead">
+        <a class="c-ibtn chg-back" href="/changes/history" data-chg-back aria-label="Back to the list"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-left"/></svg></a>
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#changes"/></svg><span class="chg-dtitle">{% if item.n > 0 %}#{{ item.n }} &#183; {% endif %}{% if item.comment != "" %}{{ item.comment }}{% else %}{{ item.short }}{% endif %}</span>
+        <span class="chg-dtools">
+          <span class="c-seg chg-modes" role="group" aria-label="View"><button type="button" data-mode="sem" aria-pressed="false" title="In words" aria-label="In words"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#sum"/></svg></button><button type="button" data-mode="inline" aria-pressed="true" title="One column" aria-label="One column"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#inline"/></svg></button><button type="button" data-mode="split" aria-pressed="false" title="Side by side" aria-label="Side by side"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#split"/></svg></button></span>
+{% if may_restore %}
+          <button type="button" class="c-btn c-btn-solid" id="chg-restore" data-post="/settings/history/{{ item.sha }}/restore" data-confirm="Restore {% if item.n > 0 %}#{{ item.n }}{% else %}{{ item.short }}{% endif %} into Pending?" data-confirm-effect="Your candidates become the box as of {% if item.n > 0 %}#{{ item.n }}{% else %}{{ item.short }}{% endif %} ({{ item.who }}). Nothing runs until it is applied and confirmed." data-confirm-ok="Restore"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#upload"/></svg>Restore this version</button>
+{% endif %}
+        </span>
+      </div>
+      <dl class="chg-cmeta" id="chg-cmeta">
+        <div><dt>Commit</dt><dd>{% if item.sha != "" %}<span class="chg-sha">{{ item.short }}</span>{% else if item.outcome == "confirmed" or item.outcome == "watching" %}<span class="c-dim">{% if git %}not in the history yet{% else %}none: this box keeps no history in git{% endif %}</span>{% else %}<span class="c-dim">none: it did not stay</span>{% endif %}{% if item.n > 0 %} &#183; change {{ item.n }}{% endif %}</dd></div>
+        <div><dt>Who</dt><dd><span class="chg-avatar" aria-hidden="true">{{ item.avatar }}</span>{{ item.who }} &#183; {{ item.via }}{% if existsIn(entry, "from") and entry.from != "" %} from {{ entry.from }}{% endif %}</dd></div>
+        <div><dt>When</dt><dd><time data-ts="{{ item.when_s }}">{{ item.when_s }}</time>{% if existsIn(entry, "window_s") %} &#183; window {{ entry.window_min }} min{% endif %}</dd></div>
+        <div><dt>Outcome</dt><dd><span class="chg-out" data-o="{{ item.outcome }}"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#{% if item.outcome == "confirmed" or item.outcome == "import" %}check{% else if item.outcome == "reverted" %}revert{% else %}clock{% endif %}"/></svg>{{ item.outcome }}</span>{% if existsIn(entry, "ended_by") and entry.ended_by != "" %} by {{ entry.ended_by }}{% endif %}</dd></div>
+{% for m in meta %}
+        <div><dt>{{ m.k }}</dt><dd>{{ m.v }}</dd></div>
+{% endfor %}
+      </dl>
+{% for g in groups %}
+      <div class="chg-cfile" data-group="{{ g.id }}"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#{{ g.icon }}"/></svg><b>{{ g.title }}</b><span class="chg-gpath">{{ g.path }}</span><span class="chg-counts"><span class="chg-add">+{{ g.added }}</span><span class="chg-del">&#8722;{{ g.removed }}</span></span></div>
+      <div class="chg-cbody" data-mode-host data-mode="inline" data-lang="{{ g.lang }}">
+        <div class="chg-view" data-v="sem">
+          <ul class="chg-sem">
+{% for x in g.summary %}
+            <li data-kind="{{ x.kind }}"><span class="chg-sem-sign">{% if x.kind == "add" %}+{% else if x.kind == "del" %}&#8722;{% else if x.kind == "mod" %}~{% else %}&#183;{% endif %}</span><span>{% if x.kind == "mod" %}{% if x.subject != "" %}{{ x.subject }} {% endif %}<s>{{ x.before }}</s> &#8594; <b>{{ x.after }}</b>{% else %}{% if x.subject != "" %}<b>{{ x.subject }}</b> {% endif %}{{ x.text }}{% endif %}</span></li>
+{% endfor %}
+          </ul>
+        </div>
+        <div class="chg-view" data-v="inline">
+          <div class="c-diff chg-diff">
+{% for r in g.rows %}
+{% if r.kind == "gap" %}
+            <div class="c-diff-row" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-no"></span><span class="c-diff-sign"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+            <div class="c-diff-row" data-kind="{{ r.kind }}"><span class="c-diff-no">{% if r.kind != "add" %}{{ r.a }}{% endif %}</span><span class="c-diff-no">{% if r.kind != "del" %}{{ r.b }}{% endif %}</span><span class="c-diff-sign">{% if r.kind == "add" %}+{% else if r.kind == "del" %}&#8722;{% endif %}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ r.text }}</span></div>
+{% endif %}
+{% endfor %}
+          </div>
+        </div>
+        <div class="chg-view" data-v="split">
+          <div class="chg-sbs">
+            <div class="chg-sbs-head"><span>before</span><span>after</span></div>
+{% for p in g.pairs %}
+{% if p.kind == "gap" %}
+            <div class="chg-sbs-cell" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-text">&#8943;</span></div><div class="chg-sbs-cell" data-kind="gap"><span class="c-diff-no"></span><span class="c-diff-text">&#8943;</span></div>
+{% else %}
+{% if p.hl %}<div class="chg-sbs-cell" data-kind="{% if p.kind == "ctx" %}ctx{% else %}del{% endif %}"><span class="c-diff-no">{{ p.l.no }}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ p.l.text }}</span></div>{% else %}<div class="chg-sbs-cell" data-kind="none"><span class="c-diff-no"></span><span class="c-diff-text"></span></div>{% endif %}{% if p.hr %}<div class="chg-sbs-cell" data-kind="{% if p.kind == "ctx" %}ctx{% else %}add{% endif %}"><span class="c-diff-no">{{ p.r.no }}</span><span class="c-diff-text"{% if g.lang == "fwl" %} data-fwl{% else %} data-yaml{% endif %}>{{ p.r.text }}</span></div>{% else %}<div class="chg-sbs-cell" data-kind="none"><span class="c-diff-no"></span><span class="c-diff-text"></span></div>{% endif %}
+{% endif %}
+{% endfor %}
+          </div>
+        </div>
+      </div>
+{% endfor %}
+{% if length(groups) == 0 %}
+      <div class="c-empty"><p>No diff of this change is kept here.</p></div>
+{% endif %}
+    </section>
+{% else %}
+    <div class="c-empty"><p>Pick a change.</p></div>
+{% endif %}
+  </div>
+</div>

@@ -563,6 +563,14 @@ auto GateRoute(std::string_view path, bool get, std::string_view op,
   if (id.starts_with(kUpdate)) id = "/settings/updates/<verb>";
   constexpr std::string_view kHist = "/settings/history/";
   if (id.starts_with(kHist)) id = "/settings/history/<what>";
+  for (const auto& [prefix, as] :
+       std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"/changes/pending/", "/changes/pending/<group>"},
+           {"/changes/live/", "/changes/live/<group>"},
+           {"/changes/history/", "/changes/history/<key>"},
+           {"/changes/record/", "/changes/record/<id>"}}) {
+    if (id.starts_with(prefix)) id = std::string(as);
+  }
   constexpr std::string_view kStored = "/settings/backup/stored/";
   if (id.starts_with(kStored)) id = "/settings/backup/stored/<id>/<what>";
   auto why = ConsoleRefusal(id, features);

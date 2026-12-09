@@ -1,0 +1,36 @@
+{# The change that waits, over the list and the diff. Yours: its
+   countdown and Confirm, Revert now, Extend (the bar above drops its
+   own buttons here). Somebody else's: whose, how long, what of yours it
+   touches too, and on Live the same buttons, each asking first. #}
+<div class="chg-lstrip" id="chg-live-strip" data-kind="{% if live_mine %}mine{% else %}other{% endif %}" role="status">
+{% if live_mine %}
+  <span class="chg-clock"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#clock"/></svg><b data-countdown data-live="pending_left">{{ live_left }}</b></span>
+  <div class="chg-ls-text"><b>#{{ live.n }} is live</b><span class="c-muted">{{ live.user }} &#183; {{ live_when }}{% if live.comment != "" %} &#183; {{ live.comment }}{% endif %}</span></div>
+{% else %}
+  <span class="chg-avatar" aria-hidden="true">{{ live_avatar }}</span>
+  <div class="chg-ls-text"><b>{{ live.user }}'s #{{ live.n }} is live</b><span class="c-muted">{{ live.via }} &#183; <span data-countdown data-live="pending_left">{{ live_left }}</span> left{% if live.comment != "" %} &#183; {{ live.comment }}{% endif %}</span></div>
+{% if existsIn(live, "overlap") %}
+{% for t in live.overlap %}
+  <span class="chg-flag" data-state="warn"><svg class="c-ic c-ic-12" aria-hidden="true"><use href="/assets/console/icons.svg#file"/></svg>{{ t }} too</span>
+{% endfor %}
+{% endif %}
+{% endif %}
+{% if scene == "live" %}
+  <span class="chg-ls-health" id="chg-ls-health"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#heart"/></svg><b>{{ health.good }}</b> ok{% if health.warn > 0 %} <b class="chg-warn">{{ health.warn }}</b> to watch{% endif %}{% if health.bad > 0 %} <b class="chg-bad">{{ health.bad }}</b> bad{% endif %}</span>
+{% endif %}
+  <span class="chg-ls-act">
+{% if scene == "live" or live_mine %}
+{% if may_change %}
+    <button type="button" class="c-btn c-btn-solid c-btn-amber" id="chg-confirm" data-post="/changes/confirm"{% if not live_mine %} data-confirm="Confirm {{ live.user }}'s #{{ live.n }}?" data-confirm-effect="{{ live.user }}'s change stays. You are recorded as who confirmed it." data-confirm-ok="Confirm" data-confirm-kind="immediate"{% endif %}><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Confirm</button>
+    <button type="button" class="c-btn" id="chg-revert" data-post="/changes/revert" data-confirm="{% if live_mine %}Revert #{{ live.n }} now?{% else %}Revert {{ live.user }}'s #{{ live.n }} now?{% endif %}" data-confirm-effect="{% if live_mine %}What ran before #{{ live.n }} comes back at once: {% for t in live.touched %}{{ t }}{% if not loop.is_last %}, {% endif %}{% endfor %}.{% else %}{{ live.user }}'s change ends at once and what ran before comes back. {{ live.user }} is told who reverted it.{% endif %}" data-confirm-ok="Revert now" data-confirm-kind="danger"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#revert"/></svg>Revert now</button>
+{% if live.extend %}
+    <span class="chg-ext"><button type="button" class="c-btn" id="chg-extend" popovertarget="chg-extend-menu"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#plus"/></svg>Extend</button><span class="c-pop chg-menu" id="chg-extend-menu" popover><button type="button" class="c-menu-item" data-post="/changes/extend" data-body='{"minutes": 5}'>+5 min</button><button type="button" class="c-menu-item" data-post="/changes/extend" data-body='{"minutes": 15}'>+15 min</button><button type="button" class="c-menu-item" data-post="/changes/extend" data-body='{"to": "max"}'>to the longest</button></span></span>
+{% else %}
+    <button type="button" class="c-info" popovertarget="chg-no-extend" aria-label="Why no Extend"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="chg-no-extend" popover>This change touches the system configuration, and f-confd has no verb that lengthens a window: confirm it, or let it revert.</span>
+{% endif %}
+{% endif %}
+{% else %}
+    <a class="c-btn" href="/changes/live" id="chg-look"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#eye"/></svg>Look</a>
+{% endif %}
+  </span>
+</div>
