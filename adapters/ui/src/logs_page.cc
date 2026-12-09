@@ -65,6 +65,7 @@ auto ParseLogFilter(const std::vector<std::string>& units,
   if (prio.size() == 1 && prio[0] >= '0' && prio[0] <= '7') {
     f.priority = prio[0] - '0';
   }
+  if (now_s == 0) now_s = std::time(nullptr);
   auto [r, why] = TimeRangeOfQuery(from, to, range, now_s, 3600);
   f.range = std::move(r);
   f.range_error = std::move(why);

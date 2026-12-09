@@ -48,10 +48,10 @@ auto LogUnits() -> nlohmann::json;
 /// not one, are left out (the default stands): the box judges again
 /// (f-confd's ParseJournalQuery). A period that is not one is the last
 /// hour, and `range_error` says why.
-/// @param now_s The clock, seconds since the epoch.
+/// @param now_s The clock, seconds since the epoch; 0 reads it.
 auto ParseLogFilter(const std::vector<std::string>& units,
                     std::string_view prio, std::string_view range,
-                    std::string_view q, int64_t now_s,
+                    std::string_view q, int64_t now_s = 0,
                     std::string_view from = {}, std::string_view to = {})
     -> LogFilter;
 
