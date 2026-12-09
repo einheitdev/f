@@ -18,6 +18,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapters/fw/time_range.h"
+
 namespace einheit::adapters::fw {
 
 /// What the page is filtered by, as its address says it.
@@ -26,8 +28,13 @@ struct LogFilter {
   std::vector<std::string> units;
   /// The least urgent priority shown, 0 to 7; 6 (info) by default.
   int priority = 6;
-  /// 15m, 1h, 24h or 7d.
-  std::string range = "1h";
+  /// The period (adapters/fw/time_range.h); the last hour by default.
+  TimeRange range;
+  /// Why the address's period was not taken, or empty.
+  std::string range_error;
+  /// How many days the journal keeps a line (logging.retention), 0 when
+  /// not known: the picker greys out the days before.
+  int journal_days = 0;
   /// Literal text, any case.
   std::string text;
 };
@@ -35,16 +42,22 @@ struct LogFilter {
 /// The units the page offers, as `{word, label}`.
 auto LogUnits() -> nlohmann::json;
 
-/// The filter from the page's query: `unit` (repeated), `prio`, `range`,
-/// `q`. A word that is not a unit, a priority that is not one, a range
-/// that is not one, are left out (the default stands): the box judges
-/// again (f-confd's ParseJournalQuery).
+/// The filter from the page's query: `unit` (repeated), `prio`, `q`,
+/// and the period: `from` and `to`, or the old `range` word (15m, 1h,
+/// 6h, 24h, 7d, 30d, 1y). A word that is not a unit, a priority that is
+/// not one, are left out (the default stands): the box judges again
+/// (f-confd's ParseJournalQuery). A period that is not one is the last
+/// hour, and `range_error` says why.
+/// @param now_s The clock, seconds since the epoch; 0 reads it.
 auto ParseLogFilter(const std::vector<std::string>& units,
                     std::string_view prio, std::string_view range,
-                    std::string_view q) -> LogFilter;
+                    std::string_view q, int64_t now_s = 0,
+                    std::string_view from = {}, std::string_view to = {})
+    -> LogFilter;
 
 /// The `journal` verb's flags for `f` at `now_s`, for at most `limit`
-/// entries, after `after` when it is not empty.
+/// entries, after `after` when it is not empty. A live period keeps
+/// its length and ends at `now_s`; one that ended stays where it is.
 auto LogFlags(const LogFilter& f, int64_t now_s, int limit,
               std::string_view after)
     -> std::map<std::string, std::string>;
@@ -65,9 +78,13 @@ auto LogRows(const nlohmann::json& answer) -> nlohmann::json;
 auto LogExport(const nlohmann::json& answer, std::string_view format)
     -> std::string;
 
-/// The page's data: the filter, the units to choose from, the rows.
+/// The page's data: the filter, the units to choose from, the rows,
+/// and `tr`, what the time range picker is told (`from`, `to`, `live`,
+/// `since`, `until`, `words`, `oldest_s`, `error`).
+/// @param now_s The clock, for the words and the oldest day kept.
 auto LogsView(const LogFilter& f, const nlohmann::json& answer,
-              const std::string& error) -> nlohmann::json;
+              const std::string& error, int64_t now_s = 0)
+    -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
 

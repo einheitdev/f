@@ -66,7 +66,7 @@ TEST(TimeRangeTest, RelativePoints) {
   EXPECT_EQ(ParseTimePoint("Last 2 days", kNow).value(), kNow - 2 * kDay);
   EXPECT_EQ(ParseTimePoint("-15m", kNow).value(), kNow - 900);
   EXPECT_FALSE(ParseTimePoint("now+1h", kNow).has_value());
-  EXPECT_FALSE(ParseTimePoint("yesterday", kNow).has_value());
+  EXPECT_FALSE(ParseTimePoint("tomorrow", kNow).has_value());
   EXPECT_FALSE(ParseTimePoint("", kNow).has_value());
 }
 
@@ -266,6 +266,68 @@ TEST(TimeRangeTest, TheBoxZoneIsTheCLibrarys) {
   const auto z = BoxZone(kNow);
   EXPECT_FALSE(z.name.empty());
   EXPECT_LT(z.offset_s < 0 ? -z.offset_s : z.offset_s, kDay);
+}
+
+TEST(TimeRangeTest, TodayYesterdayAndATimeOfDay) {
+  // kNow is 13:30:00Z on 9 Dec. In UTC, when no zone is named:
+  const int64_t midnight = kNow - 13 * kHour - 1800;
+  EXPECT_EQ(ParseTimePoint("today", kNow).value(), midnight);
+  EXPECT_EQ(ParseTimePoint("Yesterday", kNow).value(), midnight - kDay);
+  EXPECT_EQ(ParseTimePoint("09:15", kNow).value(), midnight + 9 * kHour + 900);
+  EXPECT_EQ(ParseTimePoint("09:15:30", kNow).value(),
+            midnight + 9 * kHour + 930);
+  EXPECT_EQ(ParseTimePoint("00:00", kNow).value(), midnight);
+  // East of UTC: at +05:30 it is 19:00 on 9 Dec, and its midnight is
+  // 18:30Z on the 8th.
+  TimeRangeOptions east{.zone_offset_s = 5 * kHour + 1800};
+  const int64_t east_midnight = midnight - 5 * kHour - 1800;
+  EXPECT_EQ(ParseTimePoint("today", kNow, east).value(), east_midnight);
+  EXPECT_EQ(ParseTimePoint("yesterday", kNow, east).value(),
+            east_midnight - kDay);
+  EXPECT_EQ(ParseTimePoint("18:00", kNow, east).value(),
+            east_midnight + 18 * kHour);
+  // Past local midnight while UTC is not: at +12:00 it is already the
+  // 10th, whose midnight is 12:00Z on the 9th.
+  TimeRangeOptions far{.zone_offset_s = 12 * kHour};
+  EXPECT_EQ(ParseTimePoint("today", kNow, far).value(), midnight + 12 * kHour);
+  // West of UTC: at -05:00 it is 08:30 on the 9th.
+  TimeRangeOptions west{.zone_offset_s = -5 * kHour};
+  EXPECT_EQ(ParseTimePoint("today", kNow, west).value(), midnight + 5 * kHour);
+  for (const char* bad : {"24:00", "12:60", "12:00:60", "9:15", "12:5",
+                          "12-15", "1215", "12:15:5", "today2"}) {
+    EXPECT_FALSE(ParseTimePoint(bad, kNow).has_value()) << bad;
+  }
+}
+
+TEST(TimeRangeTest, TodayAndATimeOfDayAsAStart) {
+  // today to now: absolute ends, written as ISO, and live.
+  const auto t = ParseTimeRange("today", "", kNow);
+  ASSERT_TRUE(t.has_value()) << t.error();
+  EXPECT_EQ(t->from, "2026-12-09T00:00:00Z");
+  EXPECT_TRUE(t->live);
+  EXPECT_EQ(TimeRangeWords(*t, kNow), "Today");
+  const auto y = ParseTimeRange("yesterday", "today", kNow);
+  ASSERT_TRUE(y.has_value());
+  EXPECT_EQ(y->to, "2026-12-09T00:00:00Z");
+  EXPECT_EQ(TimeRangeWords(*y, kNow), "Yesterday");
+  const auto morning = ParseTimeRange("09:00", "12:00", kNow);
+  ASSERT_TRUE(morning.has_value());
+  EXPECT_EQ(morning->until - morning->since, 3 * kHour);
+  EXPECT_FALSE(morning->live);
+  // A time of day later than now is a start in the future: refused.
+  const auto later = ParseTimeRange("14:00", "", kNow);
+  ASSERT_FALSE(later.has_value());
+  EXPECT_EQ(later.error(), "the start is not in the past");
+  // As an end, it is pulled back to now.
+  const auto to_later = ParseTimeRange("13:00", "23:00", kNow);
+  ASSERT_TRUE(to_later.has_value());
+  EXPECT_EQ(to_later->until, kNow);
+  EXPECT_TRUE(to_later->live);
+  // In a zone east of UTC, 18:00 there is 12:30Z.
+  TimeRangeOptions east{.zone_offset_s = 5 * kHour + 1800};
+  const auto e = ParseTimeRange("18:00", "", kNow, east);
+  ASSERT_TRUE(e.has_value());
+  EXPECT_EQ(e->from, "2026-12-09T12:30:00Z");
 }
 
 }  // namespace

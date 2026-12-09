@@ -1,0 +1,337 @@
+/* timerange.css: the time range picker (timerange.js), drawn from the
+ * console's own tokens (assets/console/console.css), so both themes and
+ * both densities hold. Loaded on every page.
+ *
+ * In the toolbar: step back, the trigger (the period in words and its
+ * zone), step forward, Now. The trigger opens a modal <dialog> under
+ * it; on a phone the dialog is a sheet from the bottom, the screen's
+ * width, with targets a finger can hit. */
+
+/* The marker before the script has made it a picker takes the place
+ * the picker will take, so that nothing below it moves when it does
+ * (a page that opened scrolled to its newest line stays there). */
+[data-timerange] {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--c-ctl-h);
+}
+.f-tr {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.f-tr-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.c-app .f-tr-trigger { font-weight: 600; }
+.f-tr-words {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.f-tr-zone {
+  flex: none;
+  color: var(--c-muted);
+  font-family: var(--c-mono);
+  font-size: var(--c-fs-2xs);
+  font-weight: 400;
+}
+.f-tr-trigger[data-state="warn"] { border-color: var(--c-amber); }
+.f-tr-step { flex: none; }
+.f-tr-now { flex: none; }
+.f-tr-now[hidden] { display: none; }
+.f-tr .c-btn:focus-visible,
+.f-tr-pop .c-btn:focus-visible,
+.f-tr-day:focus-visible,
+.f-tr-close:focus-visible {
+  outline: 2px solid var(--c-blue);
+  outline-offset: 1px;
+}
+
+/* ---- the dialog --------------------------------------------------------- */
+
+.f-tr-pop {
+  position: fixed;
+  inset: auto;
+  width: min(720px, calc(100vw - 16px));
+  max-width: none;
+  max-height: calc(100vh - 24px);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--c-r);
+  background: var(--c-panel);
+  color: var(--c-text);
+  font-family: var(--c-sans);
+  font-size: var(--c-fs);
+  line-height: var(--c-lh);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 35%);
+}
+.f-tr-pop[open] { display: block; }
+.f-tr-pop::backdrop { background: rgb(0 0 0 / 25%); }
+.f-tr-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 6px 6px var(--c-pad);
+  border-bottom: 1px solid var(--c-border);
+}
+.f-tr-title {
+  margin: 0;
+  font-size: var(--c-fs);
+  font-weight: 600;
+}
+.f-tr-zone-note {
+  flex: 1 1 auto;
+  color: var(--c-muted);
+  font-size: var(--c-fs-xs);
+}
+.f-tr-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--c-ctl-h);
+  height: var(--c-ctl-h);
+  padding: 0;
+  border: 0;
+  border-radius: var(--c-rs);
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+}
+.f-tr-close:hover { background: var(--c-hover); color: var(--c-text); }
+.f-tr-body {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(300px, 1.4fr);
+}
+.f-tr-quick {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: var(--c-pad);
+  border-right: 1px solid var(--c-border);
+}
+.f-tr-sec { margin: 0; }
+.f-tr-sec[hidden] { display: none; }
+.f-tr-h {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--c-muted);
+  font-size: var(--c-fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.f-tr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.f-tr-list .f-tr-choice {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.f-tr-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.f-tr-days {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 4px;
+}
+.c-app .f-tr-choice {
+  min-width: 0;
+  font-weight: 500;
+}
+.f-tr-choice[aria-pressed="true"] {
+  border-color: var(--c-blue);
+  background: var(--c-panel2);
+}
+.f-tr-relrow {
+  display: flex;
+  gap: 6px;
+}
+.f-tr-relin { flex: 1 1 auto; min-width: 0; }
+.f-tr-msg {
+  min-height: 1em;
+  margin: 6px 0 0;
+  color: var(--c-muted);
+  font-size: var(--c-fs-xs);
+}
+.f-tr-msg:empty { display: none; }
+.f-tr-msg[data-state="bad"] { color: var(--c-red-text); }
+.f-tr-note, .f-tr-help {
+  margin: 6px 0 0;
+  color: var(--c-dim);
+  font-size: var(--c-fs-xs);
+}
+.f-tr-note[hidden] { display: none; }
+.f-tr-pop .c-input[aria-invalid="true"] { border-color: var(--c-red); }
+
+.f-tr-abs {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  padding: var(--c-pad);
+}
+
+/* ---- the calendar ------------------------------------------------------- */
+
+.f-tr-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.f-tr-month { font-weight: 600; }
+.f-tr-grid {
+  /* The band of a selection runs from cell to cell: no gap across. */
+  --f-tr-band: color-mix(in srgb, var(--c-solid-bg) 20%, transparent);
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0 3px;
+  table-layout: fixed;
+}
+.f-tr-grid th {
+  padding: 2px 0;
+  color: var(--c-dim);
+  font-size: var(--c-fs-2xs);
+  font-weight: 600;
+  text-align: center;
+}
+.f-tr-grid td { padding: 0; text-align: center; }
+/* The band sits on the cells: a cap's cell carries it on its inner
+ * half, so the band meets the cap without a seam. */
+.f-tr-grid td[data-band="in"] { background: var(--f-tr-band); }
+.f-tr-grid td[data-band="start"] {
+  background: linear-gradient(to right, transparent 50%,
+                              var(--f-tr-band) 50%);
+}
+.f-tr-grid td[data-band="end"] {
+  background: linear-gradient(to left, transparent 50%,
+                              var(--f-tr-band) 50%);
+}
+.f-tr-day {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 34px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--c-rs);
+  background: transparent;
+  color: var(--c-text);
+  font-family: var(--c-mono);
+  font-size: var(--c-fs-sm);
+  cursor: pointer;
+}
+.f-tr-day:hover { background: var(--c-hover); }
+/* Today: a dot under its number, never a box: a box is a selection. */
+.f-tr-day[aria-current="date"] { font-weight: 700; }
+.f-tr-day[aria-current="date"]::after {
+  content: "";
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--c-blue);
+}
+/* The first and the last day: solid caps. */
+.f-tr-day[data-sel="start"], .f-tr-day[data-sel="end"],
+.f-tr-day[data-sel="only"] {
+  background: var(--c-solid-bg);
+  color: var(--c-solid-fg);
+  font-weight: 700;
+}
+.f-tr-day[data-sel="start"]::after, .f-tr-day[data-sel="end"]::after,
+.f-tr-day[data-sel="only"]::after { background: var(--c-solid-fg); }
+/* Between them: the band, nothing of the day's own. */
+.f-tr-day[data-sel="in"],
+.f-tr-day[data-sel="in"]:hover {
+  border-radius: 0;
+  background: transparent;
+}
+/* A preview (the last day still to be picked): a dashed outline, no
+ * fill, so it is never taken for what is chosen. */
+.f-tr-day[data-preview="in"] {
+  border-radius: 0;
+  border-color: var(--c-border-strong) transparent;
+  border-style: dashed;
+}
+.f-tr-day[data-preview="end"] {
+  border-color: var(--c-solid-bg);
+  border-style: dashed;
+}
+.f-tr-day[aria-disabled="true"] {
+  color: var(--c-dim);
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: transparent;
+}
+
+.f-tr-times {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+}
+.f-tr-fld {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--c-fs-xs);
+  color: var(--c-muted);
+}
+/* The time sits beside its date, under the date's label. */
+.f-tr-fld-time { justify-content: flex-end; }
+.f-tr-fld .c-input {
+  width: 100%;
+  min-width: 0;
+  font-family: var(--c-mono);
+}
+.f-tr-foot {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* ---- a phone: a sheet from the bottom ---------------------------------- */
+
+@media (max-width: 640px) {
+  .f-tr, [data-timerange] { flex: 1 1 100%; min-height: var(--c-touch); }
+  .f-tr-trigger { flex: 1 1 auto; }
+  .f-tr .c-btn { min-height: var(--c-touch); }
+  .f-tr-step { min-width: var(--c-touch); }
+  .f-tr-pop {
+    inset: auto 0 0 0;
+    width: 100vw;
+    max-height: 92vh;
+    border-width: 1px 0 0;
+    border-radius: var(--c-r) var(--c-r) 0 0;
+  }
+  .f-tr-pop::backdrop { background: rgb(0 0 0 / 45%); }
+  .f-tr-close { width: var(--c-touch); height: var(--c-touch); }
+  .f-tr-body { grid-template-columns: 1fr; }
+  .f-tr-quick { border-right: 0; border-bottom: 1px solid var(--c-border); }
+  .f-tr-pop .c-btn { min-height: var(--c-touch); }
+  .f-tr-day { height: var(--c-touch); }
+  .f-tr-pop .c-input { height: var(--c-touch); font-size: 16px; }
+  .f-tr-foot .c-btn { flex: 1 1 0; }
+}

@@ -191,6 +191,19 @@ auto Day(const Civil& c, int64_t this_year) -> std::string {
   return std::format("{} {}", c.d, kMonths[c.m - 1]);
 }
 
+// HH:MM or HH:MM:SS, digits where they belong.
+auto IsTimeOfDay(std::string_view s) -> bool {
+  if (s.size() != 5 && s.size() != 8) return false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    const bool colon = i == 2 || i == 5;
+    if (colon != (s[i] == ':')) return false;
+    if (!colon && !std::isdigit(static_cast<unsigned char>(s[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 auto LongDuration(int64_t s) -> std::string {
   struct Part {
     int64_t seconds;
@@ -288,6 +301,28 @@ auto ParseTimePoint(std::string_view text, int64_t now,
   if (raw.size() > 64) return std::unexpected("that time is too long");
   const auto s = Lower(raw);
   if (s == "now") return now;
+  // today, yesterday and a time of day are of the day in the caller's
+  // zone (UTC when it names none).
+  const int64_t offset = options.zone_offset_s.value_or(0);
+  const int64_t midnight = FloorDiv(now + offset, kDay) * kDay - offset;
+  if (s == "today") return midnight;
+  if (s == "yesterday") return midnight - kDay;
+  if (IsTimeOfDay(s)) {
+    size_t at = 0;
+    int64_t hh = 0, mm = 0, ss = 0;
+    Digits(s, &at, 2, &hh);
+    ++at;
+    Digits(s, &at, 2, &mm);
+    if (at < s.size()) {
+      ++at;
+      Digits(s, &at, 2, &ss);
+    }
+    if (hh > 23 || mm > 59 || ss > 59) {
+      return std::unexpected(std::format(
+          "'{}' is not a time of day, 00:00 to 23:59:59", raw));
+    }
+    return midnight + hh * 3600 + mm * 60 + ss;
+  }
   if (s.starts_with("@")) {
     int64_t v = 0;
     size_t at = 1;
@@ -335,7 +370,8 @@ auto Canonical(std::string_view text, int64_t t, int64_t now) -> std::string {
   const auto s = Lower(Trim(text));
   if (s == "now") return "now";
   const bool absolute =
-      s.starts_with("@") ||
+      s.starts_with("@") || s == "today" || s == "yesterday" ||
+      IsTimeOfDay(s) ||
       (s.size() >= 5 && std::isdigit(static_cast<unsigned char>(s[0])) &&
        s[4] == '-');
   if (absolute) return IsoUtc(t);

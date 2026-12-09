@@ -161,11 +161,14 @@ TEST(Shell, SixSectionsWithTheirLiveCounts) {
   EXPECT_FALSE(shell["pending"]["on"].get<bool>());
   // Every page, whoever reads it, can clear its search fields, and
   // keeps spelling and grammar checkers out of its code fields.
+  // The time range picker, too, where a page shows a period.
   EXPECT_EQ(shell["scripts"],
-            json::array({"/brand/search.js", "/brand/codefields.js"}));
+            json::array({"/brand/search.js", "/brand/codefields.js",
+                         "/brand/timerange.js"}));
   EXPECT_EQ(shell["styles"],
             json::array({"/brand/tools.css", "/brand/changes.css",
-                         "/brand/search.css", "/brand/rules.css"}));
+                         "/brand/search.css", "/brand/rules.css",
+                         "/brand/timerange.css"}));
   // Read-only for every role: an admin sees what a viewer sees, but
   // for Logs, an operator's and an admin's (logs carry addresses and
   // user names).
@@ -618,6 +621,65 @@ TEST(Plot, SeriesShareOneTimeAxisAndGapsAreNull) {
   EXPECT_EQ(c.Plot("drops", "")["series"].size(), 1U);
 }
 
+TEST(Plot, APeriodThatEndedIsDrawnWhereItWas) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  for (int i = 1; i <= 600; ++i) c.Ingest(Tick(kT0 + i));
+  // Five minutes that ended five minutes ago, as an ISO pair.
+  const auto p = c.Plot("throughput", "", "", IsoUtc(kT0 + 200),
+                        IsoUtc(kT0 + 500));
+  EXPECT_EQ(p["live"], false);
+  EXPECT_EQ(p["range"], "");
+  EXPECT_EQ(p["from"], IsoUtc(kT0 + 200));
+  EXPECT_EQ(p["to"], IsoUtc(kT0 + 500));
+  EXPECT_EQ(p["range_error"], "");
+  const auto n = p["t"].size();
+  EXPECT_EQ(n, 300U);
+  EXPECT_EQ(p["t"][0], kT0 + 201);
+  EXPECT_EQ(p["t"][n - 1], kT0 + 500);
+  EXPECT_EQ(p["series"][0]["values"][n - 1], 3000.0);
+  // Relative ends say the same.
+  const auto r = c.Plot("throughput", "", "", "now-400s", "now-100s");
+  EXPECT_EQ(r["t"][r["t"].size() - 1], kT0 + 500);
+  EXPECT_EQ(r["to"], "now-1m40s");
+  // The old word, and from/to that say it, are the same plot.
+  EXPECT_EQ(c.Plot("throughput", "15m")["t"],
+            c.Plot("throughput", "", "", "now-15m", "now")["t"]);
+  EXPECT_EQ(c.Plot("throughput", "", "", "now-15m")["range"], "15m");
+  // A period before the console ever sampled is gaps, at its length.
+  const auto before = c.Plot("throughput", "", "", IsoUtc(kT0 - 7200),
+                             IsoUtc(kT0 - 3600));
+  EXPECT_EQ(before["t"].size() * before["step_s"].get<size_t>(), 3600U);
+  for (const auto& v : before["series"][0]["values"]) {
+    EXPECT_TRUE(v.is_null());
+  }
+  // What cannot be read: the default, and why.
+  const auto bad = c.Plot("drops", "", "", "now-1h", "now-2h");
+  EXPECT_EQ(bad["range"], "15m");
+  EXPECT_EQ(bad["range_error"], "the start is not before the end");
+}
+
+TEST(Plot, ThePickerIsToldThePeriodAndWhatIsKept) {
+  auto c = Healthy();
+  c.Ingest(FirstTick(kT0));
+  c.Ingest(Tick(kT0 + 1));
+  const auto tr = c.RangeOf("24h", "", "", 900);
+  EXPECT_EQ(tr["from"], "now-24h");
+  EXPECT_EQ(tr["to"], "now");
+  EXPECT_EQ(tr["live"], true);
+  EXPECT_EQ(tr["words"], "Last 24 hours");
+  EXPECT_EQ(tr["until"], kT0 + 1);
+  // The oldest second a series holds: the minute the console began in
+  // (its coarsest tier's first bucket).
+  EXPECT_EQ(tr["oldest_s"], kT0 - kT0 % 60);
+  EXPECT_EQ(tr["longest_s"], 365 * 86400);
+  EXPECT_FALSE(tr["zone"].get<std::string>().empty());
+  EXPECT_EQ(c.RangeOf("", "", "", 900)["from"], "now-15m");
+  EXPECT_NE(c.RangeOf("", "junk", "", 900)["error"], "");
+  // A year at most.
+  EXPECT_EQ(c.RangeOf("", "now-3y", "", 900)["from"], "now-1y");
+}
+
 TEST(Plot, OnePortOverAYearIsAThousandPointsAtMost) {
   auto c = Healthy();
   c.Ingest(FirstTick(kT0));
@@ -748,6 +810,46 @@ TEST(Drops, FiltersNarrowAndCombine) {
   EXPECT_EQ(rows({.q = "default 9999"}), 1U);
   EXPECT_EQ(rows({.q = "G1 tc_ingress"}), 3U);
   EXPECT_EQ(rows({.dsts = {"10.9.1.1"}, .q = "nothing-like-this"}), 0U);
+}
+
+TEST(Drops, APeriodInTheAddressListsOnlyItsDrops) {
+  auto c = Healthy();
+  WithDrops(&c, kT0);
+  auto later = Tick(kT0 + 600);
+  later.drops = Ok(Drops(
+      json::array({Event(4, kT0 + 600, "10.9.1.9", 23, "default drop", 15)}),
+      4, 4));
+  c.Ingest(std::move(later));
+  auto rows = [&c](DropFilter f) { return c.Drops(f)["rows"].size(); };
+  // No period in the address: every drop still held.
+  EXPECT_EQ(rows({}), 4U);
+  EXPECT_EQ(rows({.range = "1h"}), 4U);
+  EXPECT_EQ(rows({.from = "now-5m"}), 1U);
+  EXPECT_EQ(rows({.from = IsoUtc(kT0), .to = IsoUtc(kT0 + 60)}), 3U);
+  EXPECT_EQ(rows({.from = IsoUtc(kT0), .to = IsoUtc(kT0 + 60),
+                  .q = "8080"}),
+            1U);
+  EXPECT_EQ(c.Drops({.from = "now-5m"})["tr"]["from"], "now-5m");
+  EXPECT_EQ(c.Drops({})["tr"]["from"], "now-15m");
+}
+
+TEST(Overview, AnEndedPeriodCountsItsOwnDrops) {
+  auto c = Healthy();
+  WithDrops(&c, kT0);
+  auto later = Tick(kT0 + 600);
+  later.drops = Ok(Drops(
+      json::array({Event(4, kT0 + 600, "10.9.1.9", 23, "default drop", 15)}),
+      4, 4));
+  c.Ingest(std::move(later));
+  const auto all = c.Overview("1h");
+  EXPECT_EQ(all["sources"]["rows"].size(), 3U);
+  EXPECT_EQ(all["byrule"]["tools"], "last 1h");
+  const auto ended = c.Overview("", IsoUtc(kT0), IsoUtc(kT0 + 120));
+  EXPECT_EQ(ended["sources"]["rows"].size(), 2U);
+  EXPECT_EQ(ended["byrule"]["tools"], "this period");
+  EXPECT_EQ(ended["tr"]["live"], false);
+  const auto none = c.Overview("", IsoUtc(kT0 + 200), IsoUtc(kT0 + 300));
+  EXPECT_EQ(none["sources"]["empty_title"], "No drops in this period");
 }
 
 // The zones answer of a box whose wan counts its verdicts.

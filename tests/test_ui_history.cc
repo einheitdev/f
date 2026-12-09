@@ -362,6 +362,44 @@ TEST(DropStats, ARangeLeavesOutWhatIsOlder) {
   EXPECT_EQ(s.Total(0), 3U);
 }
 
+TEST(DropStats, APeriodThatEndedLeavesOutWhatCameAfter) {
+  DropStats s;
+  s.Add(Fact(0, "old", "wan", "r", 1));
+  s.Add(Fact(3600, "new", "wan", "r", 1));
+  s.Add(Fact(7200, "newer", "wan", "r", 1));
+  EXPECT_EQ(s.Total(0, 3600), 1U);
+  EXPECT_EQ(s.Total(0, 3601), 2U);
+  EXPECT_EQ(s.Total(3600, 7200), 1U);
+  const auto top = s.Top(DropStats::Dim::kSource, 3600, 10, 7200);
+  ASSERT_EQ(top.size(), 1U);
+  EXPECT_EQ(top[0].key, "new");
+}
+
+TEST(Series, OldestIsTheFirstSecondAnyTierStillHolds) {
+  Series s({{1, 10}, {10, 100}});
+  EXPECT_EQ(s.Oldest(), 0);
+  s.Push(1000, 1);
+  EXPECT_EQ(s.Oldest(), 1000);
+  // The fine ring forgets after ten seconds; the coarse one holds on.
+  s.Push(1100, 1);
+  EXPECT_EQ(s.Oldest(), 1000);
+  s.Push(5000, 1);
+  EXPECT_EQ(s.Oldest(), 4010);
+}
+
+TEST(Range, AWindowInThePastReadsATierThatStillHoldsIt) {
+  const auto tiers = DefaultTiers(1);
+  // An hour that ended a minute ago: the seconds.
+  EXPECT_EQ(TierForWindow(tiers, 3600, 3660), 0U);
+  // An hour two days ago: the seconds are gone, the minutes are not.
+  EXPECT_EQ(TierForWindow(tiers, 3600, 2 * 86400), 1U);
+  // An hour sixty days ago: hours.
+  EXPECT_EQ(TierForWindow(tiers, 3600, 60 * 86400), 2U);
+  // A week, now: minutes, as the old word had it.
+  EXPECT_EQ(TierForWindow(tiers, 7 * 86400, 7 * 86400),
+            TierFor(tiers, 7 * 86400));
+}
+
 TEST(DropStats, AFloodOfSourcesIsBoundedAndStillAddsUp) {
   DropStats s(/*max_minutes=*/10, /*max_keys=*/4);
   for (int i = 0; i < 100; ++i) {

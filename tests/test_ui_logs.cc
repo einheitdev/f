@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -36,21 +38,25 @@ auto Answer() -> json {
 }
 
 TEST(LogFilter, OnlyWordsThePageKnows) {
-  const auto f =
-      ParseLogFilter({"fd", "cron", "fd", "console"}, "3", "24h", "boom");
+  const auto f = ParseLogFilter({"fd", "cron", "fd", "console"}, "3",
+                                "24h", "boom", 100000);
   EXPECT_EQ(f.units, (std::vector<std::string>{"fd", "console"}));
   EXPECT_EQ(f.priority, 3);
-  EXPECT_EQ(f.range, "24h");
+  // An old address's word is the same period in the new words.
+  EXPECT_EQ(f.range.from, "now-24h");
+  EXPECT_TRUE(f.range.live);
+  EXPECT_EQ(f.range_error, "");
   EXPECT_EQ(f.text, "boom");
-  const auto d = ParseLogFilter({}, "x", "1y", "");
+  const auto d = ParseLogFilter({}, "x", "5y", "", 100000);
   EXPECT_EQ(d.priority, 6);
-  EXPECT_EQ(d.range, "1h");
+  EXPECT_EQ(d.range.from, "now-1h");
+  EXPECT_NE(d.range_error, "");
   // The page offers exactly what f-confd allows.
   EXPECT_EQ(LogUnits().size(), ::f::confd::JournalUnits().size());
 }
 
 TEST(LogFilter, BecomesTheVerbsFlags) {
-  const auto f = ParseLogFilter({"fd", "console"}, "4", "15m", "x");
+  const auto f = ParseLogFilter({"fd", "console"}, "4", "15m", "x", 10000);
   const auto flags = LogFlags(f, 10000, 500, "s=c");
   EXPECT_EQ(flags.at("units"), "fd,console");
   EXPECT_EQ(flags.at("priority"), "4");
@@ -58,7 +64,10 @@ TEST(LogFilter, BecomesTheVerbsFlags) {
   EXPECT_EQ(flags.at("text"), "x");
   EXPECT_EQ(flags.at("after"), "s=c");
   EXPECT_EQ(flags.at("limit"), "500");
-  EXPECT_FALSE(LogFlags(ParseLogFilter({}, "", "", ""), 0, 1, "")
+  // A live period has no end, and keeps its length as time goes on.
+  EXPECT_FALSE(flags.contains("until"));
+  EXPECT_EQ(LogFlags(f, 10060, 500, "").at("since"), "9160");
+  EXPECT_FALSE(LogFlags(ParseLogFilter({}, "", "", "", 7200), 7200, 1, "")
                    .contains("units"));
 }
 
@@ -119,6 +128,67 @@ TEST(LogsPage, RendersRowsEscapedAndTheFilter) {
   const auto down = eng.Render("fw/logs", err);
   ASSERT_TRUE(down.has_value());
   EXPECT_NE(down->find("f-confd is not answering"), std::string::npos);
+}
+
+TEST(LogsPage, ThePickerIsToldThePeriodAndWhatTheJournalKeeps) {
+  ui::render::TemplateEngineConfig cfg;
+  cfg.search_paths = {FW_TEMPLATES_DIR, FW_FRAMEWORK_TEMPLATES_DIR};
+  ui::render::TemplateEngine eng(std::move(cfg));
+  auto f = ParseLogFilter({"fd"}, "4", "24h", "boom", 1796823000);
+  f.journal_days = 30;
+  auto data = LogsView(f, Answer(), "", 1796823000);
+  data["allow"] = ConsoleAllowJson(::f::sysconfig::FeatureSet());
+  const auto html = eng.Render("fw/logs", data);
+  ASSERT_TRUE(html.has_value()) << html.error().message;
+  // The marker: the period, the days the journal keeps, and no
+  // segmented range control any more.
+  EXPECT_NE(html->find("data-timerange"), std::string::npos);
+  EXPECT_NE(html->find("data-from=\"now-24h\" data-to=\"now\""),
+            std::string::npos);
+  EXPECT_NE(html->find("data-oldest=\"1794231000\""), std::string::npos);
+  EXPECT_NE(html->find("The journal keeps a line for 30 days"),
+            std::string::npos);
+  EXPECT_NE(html->find(">Last 24 hours<"), std::string::npos);
+  EXPECT_EQ(html->find("data-seg=\"range\""), std::string::npos);
+  // What the address said and the box could not read: why, for the
+  // trigger to say.
+  auto bad = LogsView(ParseLogFilter({}, "", "", "", 1796823000, "soon"),
+                      Answer(), "", 1796823000);
+  EXPECT_NE(bad["tr"]["error"].get<std::string>().find("soon"),
+            std::string::npos);
+  EXPECT_EQ(bad["tr"]["from"], "now-1h");
+}
+
+TEST(LogFilter, AnAbsolutePeriodBecomesSinceAndUntil) {
+  // 2026-12-09T09:00:00Z to 10:00, asked at 13:30.
+  const auto f =
+      ParseLogFilter({}, "", "", "", 1796823000, "2026-12-09T09:00:00Z",
+                     "2026-12-09T10:00:00Z");
+  EXPECT_EQ(f.range_error, "");
+  EXPECT_FALSE(f.range.live);
+  const auto flags = LogFlags(f, 1796823000, 500, "");
+  EXPECT_EQ(flags.at("since"), "1796806800");
+  EXPECT_EQ(flags.at("until"), "1796810400");
+  // Relative ends: now-2h to now-1h is a period that ended.
+  const auto rel =
+      ParseLogFilter({}, "", "", "", 1796823000, "now-2h", "now-1h");
+  EXPECT_EQ(LogFlags(rel, 1796823000, 5, "").at("until"), "1796819400");
+  // Refused, with why: the default, the last hour.
+  for (const auto& [from, to] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"2026-12-09T10:00:00Z", "2026-12-09T09:00:00Z"},
+           {"tomorrow", ""},
+           {"2027-01-01T00:00:00Z", ""},
+           {"", "now-1h"}}) {
+    const auto bad = ParseLogFilter({}, "", "", "", 1796823000, from, to);
+    EXPECT_NE(bad.range_error, "") << from << " " << to;
+    EXPECT_EQ(bad.range.from, "now-1h");
+  }
+  // The end in the future: pulled back to now, and live.
+  const auto ahead = ParseLogFilter({}, "", "", "", 1796823000, "now-3h",
+                                    "2027-01-01T00:00:00Z");
+  EXPECT_EQ(ahead.range_error, "");
+  EXPECT_TRUE(ahead.range.live);
 }
 
 }  // namespace

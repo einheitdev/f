@@ -16,7 +16,7 @@
   <div class="c-prose"><p>{{ prose }}</p></div>
   <dl class="c-kvs">
 {% for f in facts %}
-    <div class="c-kv"><dt>{{ f.k }}</dt><dd>{{ f.v }}</dd></div>
+    <div class="c-kv"><dt>{{ f.k }}</dt><dd>{% if existsIn(f, "ms") %}<time data-ms="{{ f.ms }}" data-ms-named>{{ f.v }}</time>{% else %}{{ f.v }}{% endif %}</dd></div>
 {% endfor %}
   </dl>
 {% if has_code %}

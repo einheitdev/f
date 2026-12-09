@@ -634,7 +634,7 @@ TEST(OverviewPage, EveryPanelRendersWhatWasMeasured) {
         "throughput\"", "Drops by rule", "guests \u00b7 default drop :15",
         "Top dropped sources", "href=\"/traffic/drops?src=10.9.1.2\"",
         ">eth0<", ">native<", ">tcx<", "Recent changes", ">reloaded<",
-        "f6bab8f", "data-seg=\"range\"",
+        "f6bab8f", "data-timerange", "data-from=\"now-1h\"",
         "data-poll=\"/overview/part?part=cells\""}) {
     EXPECT_TRUE(Has(html, want)) << want;
   }

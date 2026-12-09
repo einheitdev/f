@@ -1133,14 +1133,21 @@ def overview_checks(b, c, url, expect_stats=False):
                "Learned tables", "Pending change", "Throughput", "Ports",
                "Recent changes"):
     c.text(b, word)
-  # The time range is in the URL and the plot follows it.
-  b.js("document.querySelector('[data-seg] button[data-value=\"24h\"]')"
-       ".click()")
-  c.that("range=24h" in b.js("location.search"),
-         "the time range goes into the URL")
-  c.that(b.js("document.querySelector('[data-seg] button[data-value="
-              "\"24h\"]').getAttribute('aria-pressed')") == "true",
-         "the chosen range is the pressed one")
+  # The time range is in the URL (the picker, timerange.js; its own
+  # checks are `--only timerange`).
+  b.wait("document.documentElement.dataset.timerangeReady === 'true'",
+         "the time range picker")
+  b.js("document.querySelector('.f-tr-trigger').click()")
+  b.wait("!!document.querySelector('dialog.f-tr-pop[open]')",
+         "the time range dialog")
+  b.js("document.querySelector('dialog[open] .f-tr-choice[data-from="
+       "\"now-24h\"]').click()")
+  b.wait("new URLSearchParams(location.search).get('from') === 'now-24h'"
+         " && document.readyState === 'complete' && document"
+         ".documentElement.dataset.timerangeReady === 'true'",
+         "the page of the last 24 hours")
+  c.that(b.js("document.querySelector('.f-tr-words').textContent")
+         == "Last 24 hours", "the chosen range is the one shown")
   # A region re-fetched from the box replaces itself without an error.
   before = b.js("document.querySelector('#ov-cells').innerHTML")
   b.pump(4.5)
@@ -9908,7 +9915,7 @@ def main():
                        "account: fill, network, scale, features, dhcp; and "
                        "settings, reject, gateway, conntrack, forwards, "
                        "services, tools (or diagnostics), terminal, numbers, "
-                       "search, spelling, "
+                       "search, spelling, timerange, "
                        "updates, ssh, paste, policydir, rules, backups, "
                        "history, "
                        "settings-look, as --user, who is an admin")
@@ -10024,6 +10031,10 @@ def main():
       run_policy_files(c, args, url, password, only)
     if "ssh" in only:
       run_ssh(c, args, url, password)
+    # The time range picker (tests/ui/e2e_timerange.py).
+    if "timerange" in only:
+      import e2e_timerange  # pylint: disable=import-outside-toplevel
+      e2e_timerange.run(c, args, url, password, sys.modules[__name__])
     # The Changes area's checks (tests/ui/e2e_changes.py).
     if "changes" in only:
       import e2e_changes  # pylint: disable=import-outside-toplevel

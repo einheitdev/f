@@ -16,6 +16,11 @@
 ///                          is its midnight. Without a zone only where
 ///                          the caller says which zone it means
 ///   @1765274400            seconds since the epoch (journalctl's way)
+///   today, yesterday       midnight of the day, or of the day before
+///   14:30, 14:30:05        that time of today
+///
+/// today, yesterday and a time of day are read in
+/// TimeRangeOptions::zone_offset_s, and in UTC when it is unset.
 ///
 /// and the console's old `range=` words (15m, 1h, 6h, 24h, 7d, 30d, 1y),
 /// which are `from=now-<word>`.

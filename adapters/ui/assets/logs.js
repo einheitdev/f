@@ -101,7 +101,24 @@
     };
   }
 
+  // A period that has ended (the time range picker, timerange.js, put
+  // its end in the address) gets no new lines: Live is off.
+  function initPeriod() {
+    var tr = $('[data-timerange]');
+    if (!tr || !tr.dataset.to || tr.dataset.to === 'now') return;
+    live = false;
+    var button = $('#logs-live');
+    if (!button) return;
+    button.disabled = true;
+    button.setAttribute('aria-pressed', 'false');
+    button.title = 'This period has ended: no new line arrives in it';
+    $('#logs-dot').dataset.state = 'paused';
+    $('#logs-live-word').textContent = 'ended';
+  }
+
   function initFilter() {
+    // The filter's period first: one that has ended turns Live off.
+    initPeriod();
     var form = $('#logs-filter');
     if (!form) return;
     form.addEventListener('submit', function (e) {

@@ -1073,7 +1073,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     ([this](const crow::request& req) {
       crow::response r{
           200, console_.Plot(Param(req, "which"), Param(req, "range"),
-                             Param(req, "of"))
+                             Param(req, "of"), Param(req, "from"),
+                             Param(req, "to"))
                    .dump()};
       r.set_header("Content-Type", "application/json; charset=utf-8");
       return r;
@@ -3109,6 +3110,9 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     f.rules = ParamList(req, "rule");
     f.protos = ParamList(req, "proto");
     f.q = Param(req, "q");
+    f.from = Param(req, "from");
+    f.to = Param(req, "to");
+    f.range = Param(req, "range");
     return f;
   }
 
@@ -4852,9 +4856,19 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return {j, ""};
   }
 
-  static auto LogFilterOf(const crow::request& req) -> LogFilter {
+  auto LogFilterOf(const crow::request& req) -> LogFilter {
     return ParseLogFilter(ParamList(req, "unit"), Param(req, "prio"),
-                          Param(req, "range"), Param(req, "q"));
+                          Param(req, "range"), Param(req, "q"), NowS(),
+                          Param(req, "from"), Param(req, "to"));
+  }
+
+  /// How many days the journal keeps a line, for the picker's calendar.
+  auto JournalDays() -> int {
+    const auto live =
+        ::f::sysconfig::ParseSystemConfigString(system_.LiveText());
+    return ::f::sysconfig::ResolveRetention(
+               live ? live->retention : ::f::sysconfig::LogRetention{})
+        .journal_days;
   }
 
   /// Settings, Logs. The page, its rows after a cursor, an export, and
@@ -4874,10 +4888,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         return Failed("the logs are an operator's or an admin's to read",
                       403);
       }
-      const auto f = LogFilterOf(req);
+      auto f = LogFilterOf(req);
+      f.journal_days = JournalDays();
       const auto [answer, error] =
           AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, ""));
-      return Page(eng, req, "fw/logs", LogsView(f, answer, error), "Logs",
+      return Page(eng, req, "fw/logs", LogsView(f, answer, error, NowS()),
+                  "Logs",
                   "system.logs", "system", {"box", "settings", "logs"},
                   {"/brand/tail.js", "/brand/logs.js"});
     });
@@ -6746,7 +6762,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
   }
 
   auto OverviewData(const crow::request& req) -> json {
-    auto data = console_.Overview(Param(req, "range"));
+    auto data = console_.Overview(Param(req, "range"), Param(req, "from"),
+                                  Param(req, "to"));
     // What the plot can be of, and what it is of now.
     data["subjects"] = console_.PlotSubjects();
     data["of"] = Param(req, "of");
