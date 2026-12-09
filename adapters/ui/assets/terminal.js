@@ -309,6 +309,9 @@
         term = new window.Terminal({
           fontFamily: cssVar('--c-mono', 'monospace'),
           fontSize: fontSize(), cursorBlink: true, scrollback: 5000,
+          // Bold is weight, not a brighter colour: a bold header's
+          // rules (colour 0) would otherwise be drawn in colour 8.
+          drawBoldTextInBrightColors: false,
           theme: theme(), allowProposedApi: false
         });
         fit = new window.FitAddon.FitAddon();
