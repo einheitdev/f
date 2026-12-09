@@ -1008,10 +1008,12 @@ auto Console::Shell(std::string_view user, NavRole role,
       // What every page loads of the product's own: the network tools'
       // views and the terminal's drawer (tools.css), the change bar
       // (changes.css), and the clear button of every search and filter
-      // field (search.js, search.css).
+      // field (search.js, search.css), and no spelling or grammar marks
+      // in a field that takes code (codefields.js).
       {"styles", json::array({"/brand/tools.css", "/brand/changes.css",
                               "/brand/search.css"})},
-      {"scripts", json::array({"/brand/search.js"})},
+      {"scripts",
+       json::array({"/brand/search.js", "/brand/codefields.js"})},
   };
 }
 

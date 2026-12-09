@@ -70,6 +70,7 @@ auto Field(UserPrefs* p, std::string_view key) -> std::string* {
 auto Flag(UserPrefs* p, std::string_view key) -> bool* {
   if (key == "editor_vim") return &p->editor_vim;
   if (key == "editor_wrap") return &p->editor_wrap;
+  if (key == "editor_spell") return &p->editor_spell;
   if (key == "terminal_open") return &p->terminal_open;
   return nullptr;
 }
@@ -316,6 +317,17 @@ auto PrefTable(const std::vector<StartPage>& starts) -> std::vector<PrefInfo> {
                 "spaces the Tab key indents by.",
        .icon = "code",
        .options = {{"2", "2"}, {"4", "4"}, {"8", "8"}}},
+      {.key = "editor_spell",
+       .kind = "switch",
+       .group = "editor",
+       .label = "Spelling",
+       .about = "On: the browser's own spellcheck underlines misspelt "
+                "words in FWL comments, and only there. Off: nothing in "
+                "the editor is spellchecked. Code is never checked, and "
+                "grammar extensions such as LanguageTool and Grammarly "
+                "are kept out of the editor either way.",
+       .icon = "code",
+       .options = on_off},
       // The terminal drawer's own: set by the drawer, not shown on
       // the Settings page (it lists its groups by name).
       {.key = "terminal_height",
@@ -432,6 +444,7 @@ auto PrefsToJson(const UserPrefs& prefs) -> json {
           {"editor_font", prefs.editor_font},
           {"editor_wrap", prefs.editor_wrap},
           {"editor_tab", prefs.editor_tab},
+          {"editor_spell", prefs.editor_spell},
           {"terminal_height", prefs.terminal_height},
           {"terminal_open", prefs.terminal_open}};
 }
@@ -473,7 +486,8 @@ auto LayoutPrefs(const UserPrefs& prefs, std::string_view save_url,
                       {"vim", prefs.editor_vim},
                       {"font", prefs.editor_font},
                       {"wrap", prefs.editor_wrap},
-                      {"tab", prefs.editor_tab}}},
+                      {"tab", prefs.editor_tab},
+                      {"spell", prefs.editor_spell}}},
                     {"terminal",
                      {{"height", prefs.terminal_height},
                       {"open", prefs.terminal_open}}},

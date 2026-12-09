@@ -18,7 +18,8 @@
 // How it looks and behaves is the user's own (Settings, My
 // preferences), read from Console.prefs.editor: `theme` (the console's,
 // or a palette of its own), `vim` (modal keys; `:w` saves), `font` in
-// pixels, `wrap`, and `tab` (columns a tab is and spaces an indent is).
+// pixels, `wrap`, `tab` (columns a tab is and spaces an indent is), and
+// `spell` (the browser's spellcheck in comments; never in code).
 (function () {
   'use strict';
   var doc = document;
@@ -78,6 +79,7 @@
     font: Number(chosen.font) || 0,
     wrap: !!chosen.wrap,
     tab: Number(chosen.tab) || 2,
+    spell: Code.spellInComments(),
   };
   // A palette of its own, whatever the console's theme is.
   if (prefs.theme !== 'console') host.dataset.palette = prefs.theme;
@@ -88,6 +90,7 @@
   host.dataset.vim = prefs.vim ? 'on' : 'off';
   host.dataset.wrap = prefs.wrap ? 'on' : 'off';
   host.dataset.tab = String(prefs.tab);
+  host.dataset.spell = prefs.spell ? 'on' : 'off';
 
   function behaviour() {
     var out = [CM.EditorState.tabSize.of(prefs.tab)];
@@ -100,9 +103,10 @@
 
   // ---- highlighting (fwl-code.js), not in a test file ---------------------
 
+  // A test file is not coloured, so its comments are not checked either.
   var highlighter = Code.highlighter(function () {
     return files[current].test;
-  });
+  }, function () { return prefs.spell; });
 
   // ---- completion ---------------------------------------------------------
 
@@ -588,6 +592,7 @@
         CM.lintGutter(),
         highlighter,
         theme,
+        Code.codeAttributes,
         CM.EditorState.readOnly.of(!mayChange),
         CM.keymap.of([
           { key: 'Mod-s', preventDefault: true,

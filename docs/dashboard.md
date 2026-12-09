@@ -207,6 +207,9 @@ They are yours alone. They are kept on the box with your account (one small file
 | **Font size** | The editor's text, 11 to 22 pixels. | 14 |
 | **Wrap lines** | A long line continues on the next row instead of scrolling sideways. | Off |
 | **Tab width** | 2, 4 or 8: the columns a tab is drawn as and the spaces the Tab key indents by. | 2 |
+| **Spelling** | The browser's own spellcheck in FWL comments, in the editor and in the Rules page's FWL sheet, and nowhere else. Off: nothing there is spellchecked. | On |
+
+Code is never spellchecked. The editor, the Rules page's FWL sheet, the editor's find field, the terminal, every typed field (an address, a prefix, a port, a name, a key) and every field marked as not prose say so to the browser (`spellcheck=false`), to a phone's keyboard (no autocorrect, no capitals) and to Grammarly and LanguageTool, which read attributes of their own (`data-gramm`, `data-enable-grammarly`, `data-lt-active`). An extension works on the whole editable element, so it is kept out of comments too; only the browser's spellcheck can be limited to them (`adapters/ui/assets/fwl-code.js`, `adapters/ui/assets/codefields.js`). Chromium underlines a misspelt word of a comment once something is typed in a comment, and never a word of the code. A rule's comment in the rule form is prose and is left to the browser. `console_e2e.py --only spelling` checks all of it.
 
 The theme and the density are written into the page by the server, so a page is drawn the right way the first time and nothing flashes. The theme button in the account menu sets the same preference.
 

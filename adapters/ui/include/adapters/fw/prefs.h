@@ -60,6 +60,9 @@ struct UserPrefs {
   bool editor_wrap = false;
   /// Columns a tab is, and spaces an indent is.
   int editor_tab = 2;
+  /// The browser's own spellcheck in the comments of FWL, and nowhere
+  /// else. Off: no spellcheck in the editor at all.
+  bool editor_spell = true;
   /// The terminal drawer's height, pixels, and whether it is open: kept
   /// here so that it follows its user from browser to browser. Not on
   /// the Settings page: the drawer itself sets them.

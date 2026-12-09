@@ -63,6 +63,7 @@ TEST(Prefs, TheDefaultsAreTheConsoleAsItWas) {
   EXPECT_FALSE(p.editor_wrap);
   EXPECT_EQ(p.editor_font, 14);
   EXPECT_EQ(p.editor_tab, 2);
+  EXPECT_TRUE(p.editor_spell);
   EXPECT_EQ(p.terminal_height, 320);
   EXPECT_FALSE(p.terminal_open);
 }
@@ -97,8 +98,8 @@ TEST(Prefs, EveryPreferenceOfTheTableCanBeSetToEachOfItsOptions) {
                       "theme", "density", "start", "time_style",
                       "time_zone", "num_style", "num_group", "num_bytes",
                       "editor_theme", "editor_vim", "editor_font",
-                      "editor_wrap", "editor_tab", "terminal_height",
-                      "terminal_open"}));
+                      "editor_wrap", "editor_tab", "editor_spell",
+                      "terminal_height", "terminal_open"}));
 }
 
 TEST(Prefs, AWordAPreferenceDoesNotTakeIsRefusedAndSaysWhatItTakes) {
@@ -201,6 +202,55 @@ TEST(Prefs, TheTerminalDrawerIsKeptForItsUserWithinItsBounds) {
       EXPECT_FALSE(i["key"].get<std::string>().starts_with("terminal"));
     }
   }
+}
+
+TEST(Prefs, SpellingInCommentsIsOnUntilTurnedOffAndOnlyInTheEditor) {
+  fw::UserPrefs p;
+  // On for whoever never chose, and for a file from before the choice.
+  EXPECT_TRUE(fw::PrefsFromJson(json{{"theme", "light"}}).editor_spell);
+  auto all = json::parse(
+      fw::LayoutPrefs(p, "/settings/prefs")["json"].get<std::string>());
+  EXPECT_TRUE(all["editor"]["spell"].get<bool>());
+  ASSERT_TRUE(fw::SetPref(&p, "editor_spell", "off", kStarts));
+  EXPECT_FALSE(p.editor_spell);
+  EXPECT_EQ(fw::PrefValue(p, "editor_spell"), "off");
+  const auto refused = fw::SetPref(&p, "editor_spell", "comments", kStarts);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_NE(refused.error().find("Spelling is on or off"),
+            std::string::npos)
+      << refused.error();
+  EXPECT_FALSE(p.editor_spell);
+  // Kept as a boolean, read back the same; a word that is none is on.
+  const auto file = fw::PrefsToJson(p);
+  EXPECT_FALSE(file["editor_spell"].get<bool>());
+  EXPECT_EQ(fw::PrefsFromJson(file), p);
+  EXPECT_TRUE(
+      fw::PrefsFromJson(json{{"editor_spell", "sometimes"}}).editor_spell);
+  all = json::parse(
+      fw::LayoutPrefs(p, "/settings/prefs")["json"].get<std::string>());
+  EXPECT_FALSE(all["editor"]["spell"].get<bool>());
+  // A switch under Editor, after the tab width; gone where the policy
+  // is not edited from the console.
+  const auto view = fw::SettingsView({.prefs = p, .starts = kStarts,
+                                      .policy_changes = true});
+  std::vector<std::string> keys;
+  for (const auto& g : view["groups"]) {
+    if (g["key"] != "editor") continue;
+    for (const auto& i : g["items"]) {
+      keys.push_back(i["key"].get<std::string>());
+      if (i["key"] != "editor_spell") continue;
+      EXPECT_EQ(i["kind"], "switch");
+      EXPECT_EQ(i["value"], "off");
+      EXPECT_NE(i["about"].get<std::string>().find("comments"),
+                std::string::npos);
+    }
+  }
+  ASSERT_FALSE(keys.empty());
+  EXPECT_EQ(keys.back(), "editor_spell");
+  EXPECT_EQ(keys[keys.size() - 2], "editor_tab");
+  const auto no_policy = fw::SettingsView(
+      {.prefs = p, .starts = kStarts, .policy_changes = false});
+  for (const auto& g : no_policy["groups"]) EXPECT_NE(g["key"], "editor");
 }
 
 TEST(Prefs, TheLayoutGetsThemeAndDensityAndTheRestAsText) {
