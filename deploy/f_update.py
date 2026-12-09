@@ -497,6 +497,48 @@ def parse_confd_pending(text):
         return False, 0, 0
   return False, 0, 0
 
+def bundle_problems(before, fd, current):
+  """Whether fd runs the policy it ran before the update: [] when it
+  does, else what is not as it was.
+
+  The expectation is the bundle `current` named before the install.
+  fd keeps `current` at the bundle that is attached (a reload stages it
+  before the attach and commits it after; a fallback at a start
+  repoints it), and a restarted fd loads it. It is not
+  `last-known-good`, and it is not fd's own `bundle.running` alone: an
+  older fd set that once, at its start, and a policy change made after
+  (an editor apply, a split into zone files) left it naming the bundle
+  fd had started with. A restarted fd then reported the bundle it
+  really ran, and an update was rolled back for a change made and
+  confirmed before it began. So the name fd reported before is also
+  accepted, for an fd that was not restarted and still says it; a
+  restarted fd that fell back to an older bundle says `degraded`.
+
+  `before` is the snapshot taken before the install; `fd` is fd's
+  status now; `current` is what `current` names now."""
+  expected = before.get("current") or before.get("bundle") or ""
+  if not expected:
+    return []
+  problems = []
+  guard = fd.get("bundle") or {}
+  running = guard.get("running", "")
+  if before.get("current") and current != before["current"]:
+    problems.append(f"{current or 'nothing'} is the bundle fd loads at its "
+                    f"next start, not {expected}, the one it ran before "
+                    "the update")
+  accepted = {b for b in (before.get("current"), before.get("bundle")) if b}
+  if running not in accepted:
+    problems.append(f"fd runs bundle {running or 'none'}, not {expected}, "
+                    "the one it ran before the update")
+  if guard.get("degraded") and not before.get("degraded"):
+    problems.append("fd fell back to another bundle: " +
+                    (guard.get("reason") or "it does not say why"))
+  if fd.get("policy_unconfirmed"):
+    by = fd.get("policy_pending_by") or "somebody"
+    problems.append(f"a policy change by {by} was applied during the update "
+                    "and waits to be confirmed")
+  return problems
+
 def listen_addresses(ss_text, process="einheit-f-ui"):
   """(host, port) the console listens on for HTTPS, from `ss -Hltnp`:
   every address of the process but port 80, which only redirects."""
@@ -727,7 +769,7 @@ class Updater:
   def snapshot(self):
     """What a healthy box looks like now, for the check afterwards."""
     fd = self.fd_status() or {}
-    bundle = (fd.get("bundle") or {}).get("running", "")
+    guard = fd.get("bundle") or {}
     try:
       rules = sha256_policy(self.paths.rules)
     except OSError:
@@ -736,7 +778,8 @@ class Updater:
       "units": [u for u in UNITS if self.unit_active(u)],
       "fd_armed": self.sys.run(["fctl", "health", "-q"],
                                timeout=15)[0] == 0,
-      "bundle": bundle,
+      "bundle": guard.get("running", ""),
+      "degraded": bool(guard.get("degraded")),
       "current": self.current_bundle(),
       "xdp_ports": self.xdp_ports(),
       "rules": rules,
@@ -758,11 +801,8 @@ class Updater:
     if before.get("fd_armed"):
       if self.sys.run(["fctl", "health", "-q"], timeout=15)[0] != 0:
         problems.append("fd is not filtering (fctl health)")
-      fd = self.fd_status() or {}
-      bundle = (fd.get("bundle") or {}).get("running", "")
-      if before.get("bundle") and bundle != before["bundle"]:
-        problems.append(f"fd runs bundle {bundle or 'none'}, not "
-                        f"{before['bundle']}")
+      problems += bundle_problems(before, self.fd_status() or {},
+                                  self.current_bundle())
       ports = self.xdp_ports()
       if ports < before.get("xdp_ports", 0):
         problems.append(f"the policy is on {ports} port(s), not "

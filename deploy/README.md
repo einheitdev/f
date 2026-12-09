@@ -43,7 +43,9 @@ The systemd unit shipped under `deploy/systemd/fd.service` declares `After=sys-f
     └── ...
 ```
 
-`last-known-good` is written by `fd` itself, and only after the datapath is attached, not after a successful compile and not after a successful load. It is the bundle this box has been *observed* to run, which is the only evidence worth having after a board that stopped answering. Retention never prunes it.
+`last-known-good` is written by `fd` itself, and only after the datapath is attached, not after a successful compile and not after a successful load. It is the bundle this box has been *observed* to run that nobody can still take back, which is the only evidence worth having after a board that stopped answering. It moves when `fd` starts and arms a bundle, when a reload without a confirm window arms one (a plain `reload firewall`, autoreload on a file change, a bundle `f-agent` loads), when a change applied with a window is confirmed (the console's Apply then Confirm, a split or a join, `einheit-f commit` then `confirm`), and when a window that ran out or was rolled back goes back to the confirmed bundle. A bundle inside a confirm window runs, and is `current`, but is not the last-known-good until it is confirmed: if the window runs out, the marker still names the bundle the box went back to. Retention never prunes it.
+
+`einheit-f show status` (`fctl status`, its `bundle` section) names the bundle in the packet path as `running`, updated by every reload, revert and confirm, not only at `fd`'s start. `f-update` compares against what `current` named before an update, not against `last-known-good`.
 
 `.load-attempt.json` is the anti-lockout breadcrumb. `fd` writes it before it opens a bundle and removes it once XDP is on an interface, so a start that never returned still leaves a record that it happened. A version that has been started twice without the datapath ever coming up is quarantined and not opened again: `fd` loads `last-known-good` instead, repoints `current` at it, and says so at `critical` in the journal and in `einheit-f show status` for as long as it holds. Configure the trade in `/etc/f/fd.yaml`:
 

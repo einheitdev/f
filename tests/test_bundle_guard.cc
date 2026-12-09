@@ -137,6 +137,100 @@ TEST_F(BundleGuardTest, AReloadWithoutAGuardDirectoryCommitsNothing) {
   EXPECT_EQ(LastKnownGood(root_.string()), "");
 }
 
+// The owner's box: fd started with the firstboot bundle, a split into
+// zone files went live and was confirmed, and `fctl status` still named
+// the firstboot bundle as running. f-update compared a restarted fd
+// against that name and rolled a healthy box back.
+TEST_F(BundleGuardTest, ABundleThatGoesLiveIsWhatTheStatusSaysRuns) {
+  Stage("v-firstboot");
+  SetCurrent("v-firstboot");
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "v-firstboot").has_value());
+  GuardStatus status{.current = "v-firstboot",
+                     .last_known_good = "v-firstboot",
+                     .running = "v-firstboot",
+                     .degraded = true,
+                     .reason = "attempt 2 of 2"};
+  Stage("split");
+  SetCurrent("split");
+  auto r = NoteBundleLive(cfg_, &status, "split", /*armed=*/true,
+                          Acceptance::kAccepted);
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_TRUE(*r);
+  EXPECT_EQ(status.running, "split");
+  EXPECT_EQ(status.current, "split");
+  EXPECT_EQ(status.last_known_good, "split");
+  EXPECT_FALSE(status.degraded);
+  EXPECT_EQ(status.reason, "");
+  EXPECT_EQ(LastKnownGood(root_.string()), "split");
+}
+
+// Inside a confirm window the bundle runs and is not yet the
+// last-known-good: the window reverting would leave the marker on the
+// bundle nobody confirmed, and the next start's fallback would be it.
+TEST_F(BundleGuardTest, ABundleOnTrialRunsButIsNotTheLastKnownGood) {
+  Stage("confirmed");
+  SetCurrent("confirmed");
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "confirmed").has_value());
+  GuardStatus status{.current = "confirmed",
+                     .last_known_good = "confirmed",
+                     .running = "confirmed"};
+  Stage("trial");
+  SetCurrent("trial");
+  auto r = NoteBundleLive(cfg_, &status, "trial", /*armed=*/true,
+                          Acceptance::kOnTrial);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  EXPECT_EQ(status.running, "trial");
+  EXPECT_EQ(status.last_known_good, "confirmed");
+  EXPECT_EQ(LastKnownGood(root_.string()), "confirmed");
+  // Confirmed: now it is.
+  r = NoteBundleLive(cfg_, &status, "trial", /*armed=*/true,
+                     Acceptance::kAccepted);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_TRUE(*r);
+  EXPECT_EQ(LastKnownGood(root_.string()), "trial");
+  EXPECT_EQ(status.last_known_good, "trial");
+}
+
+// A window that runs out goes back to the confirmed bundle, which is
+// (again) the last-known-good, and the status names it as running.
+TEST_F(BundleGuardTest, ARevertedWindowLeavesTheConfirmedBundleGood) {
+  Stage("confirmed");
+  Stage("trial");
+  SetCurrent("trial");
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "confirmed").has_value());
+  GuardStatus status{.current = "trial",
+                     .last_known_good = "confirmed",
+                     .running = "trial"};
+  SetCurrent("confirmed");
+  auto r = NoteBundleLive(cfg_, &status, "confirmed", /*armed=*/true,
+                          Acceptance::kAccepted);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_EQ(status.running, "confirmed");
+  EXPECT_EQ(LastKnownGood(root_.string()), "confirmed");
+}
+
+// Not armed: it runs (what the status says) and proves nothing.
+TEST_F(BundleGuardTest, ABundleThatIsNotArmedRunsAndIsNotGood) {
+  Stage("boot");
+  ASSERT_TRUE(BundleGuardCommit(cfg_, "boot").has_value());
+  Stage("v2");
+  SetCurrent("v2");
+  GuardStatus status{.last_known_good = "boot", .running = "boot"};
+  auto r = NoteBundleLive(cfg_, &status, "v2", /*armed=*/false,
+                          Acceptance::kAccepted);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  EXPECT_EQ(status.running, "v2");
+  EXPECT_EQ(LastKnownGood(root_.string()), "boot");
+  // Nothing to name: nothing changes.
+  r = NoteBundleLive(cfg_, &status, "", /*armed=*/true,
+                     Acceptance::kAccepted);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_FALSE(*r);
+  EXPECT_EQ(status.running, "v2");
+}
+
 TEST_F(BundleGuardTest, TheAttemptIsRecordedBeforeTheLoadNotAfterIt) {
   // This is the whole mechanism. `Begin` returns kProceed and the
   // record already says an attempt is outstanding — because the caller
