@@ -260,6 +260,22 @@ def walk(args, c):
          f"({newest[:60]!r}; {len(arrived.splitlines())} lines there; "
          f"{out.strip()[-100:]})")
   c.that(">1 " in arrived[:20], "as RFC 5424")
+  # A backup, as f-backup logs it: on the Logs page under its own name,
+  # and at the collector (system stream), and counted by f-metrics.
+  out = sh("einheit-f backup now 2>&1 || true", check=False).stdout
+  time.sleep(6)
+  page = con.get("/settings/logs?unit=f-backup&range=15m")
+  c.that("f-backup" in page and "c-mono c-wrap" in page,
+         f"f-backup's lines are on the Logs page ({out.strip()[-80:]})")
+  c.that("f-backup" in collected(), "and at the collector")
+  time.sleep(61)
+  _, body = scrape(args.metrics_port, "prometheus", mpw)
+  got = re.search(r"^f_backups (\S+)$", body, re.M)
+  c.that(got and float(got.group(1)) >= 1 and
+         "f_backup_last_timestamp_seconds" in body and
+         "f_history_commits" in body,
+         f"f-metrics counts the backups and the history "
+         f"({got.group(0) if got else 'no f_backups'})")
   c.that("audit user=" in arrived, "and the audit stream with it")
   journal = sh("journalctl -u einheit-f-ui -n 200 --no-pager | "
                "grep -c 'journal' || true", check=False).stdout

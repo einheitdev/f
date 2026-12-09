@@ -18,6 +18,10 @@ struct JournalUnit {
   const char* word;
   const char* unit;
   const char* label;
+  /// The SYSLOG_IDENTIFIER of a tool f-confd also runs itself (a backup
+  /// taken now runs in f-confd.service, not in f-backup@): asked for
+  /// alone, the word is read by identifier, which its units set too.
+  const char* ident = nullptr;
 };
 
 /// The allow-list: f's daemons, the services f runs for the box, the
@@ -33,8 +37,8 @@ inline auto JournalUnits() -> const std::vector<JournalUnit>& {
       {"console", "einheit-f-ui.service", "console"},
       {"f-metrics", "f-metrics.service", "f-metrics"},
       {"firstboot", "f-firstboot.service", "firstboot"},
-      {"f-backup", "f-backup*.service", "f-backup"},
-      {"f-history", "f-history*.service", "f-history"},
+      {"f-backup", "f-backup*.service", "f-backup", "f-backup"},
+      {"f-history", "f-history*.service", "f-history", "f-history"},
       {"f-ssh-sync", "f-ssh-sync.service", "f-ssh-sync"},
       {"f-terminal", "f-terminal@*.service", "f-terminal"},
       {"sshd", "ssh.service", "sshd"},

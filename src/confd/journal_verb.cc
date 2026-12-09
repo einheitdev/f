@@ -146,12 +146,20 @@ auto JournalArgv(const JournalQuery& q, const std::string& tool)
                                 "--output=json",
                                 "--output-fields=MESSAGE,PRIORITY,_PID,"
                                 "SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,UNIT"};
+  auto asked = [&q](const JournalUnit& u) {
+    return q.units.empty() || std::find(q.units.begin(), q.units.end(),
+                                        u.word) != q.units.end();
+  };
+  // journalctl ANDs --unit with --identifier, so one kind or the other:
+  // identifiers when every word asked for has one, units otherwise.
+  bool by_ident = !q.units.empty();
   for (const auto& u : JournalUnits()) {
-    if (!q.units.empty() &&
-        std::find(q.units.begin(), q.units.end(), u.word) == q.units.end()) {
-      continue;
-    }
-    argv.push_back("--unit=" + std::string(u.unit));
+    if (asked(u) && u.ident == nullptr) by_ident = false;
+  }
+  for (const auto& u : JournalUnits()) {
+    if (!asked(u)) continue;
+    argv.push_back(by_ident ? "--identifier=" + std::string(u.ident)
+                            : "--unit=" + std::string(u.unit));
   }
   argv.push_back(std::format("--priority=0..{}", q.priority));
   if (q.since_s > 0) argv.push_back(std::format("--since=@{}", q.since_s));
@@ -192,11 +200,19 @@ auto ParseJournalOutput(std::string_view out) -> json {
     if ((unit.empty() || unit == "init.scope") && j.contains("UNIT")) {
       unit = Text(j["UNIT"]);
     }
+    // A tool f-confd ran is named as itself, not as f-confd.
+    std::string word = WordOf(unit);
+    if (j.contains("SYSLOG_IDENTIFIER")) {
+      const auto ident = Text(j["SYSLOG_IDENTIFIER"]);
+      for (const auto& u : JournalUnits()) {
+        if (u.ident != nullptr && ident == u.ident) word = u.word;
+      }
+    }
     const auto prio = j.contains("PRIORITY") ? Text(j["PRIORITY"]) : "6";
     cursor = j.contains("__CURSOR") ? Text(j["__CURSOR"]) : cursor;
     entries.push_back({
         {"t", t},
-        {"unit", WordOf(unit)},
+        {"unit", word},
         {"priority", prio.size() == 1 && prio[0] >= '0' && prio[0] <= '7'
                          ? prio[0] - '0'
                          : 6},

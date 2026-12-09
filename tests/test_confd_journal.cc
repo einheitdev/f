@@ -142,6 +142,30 @@ TEST(JournalOutput, ATemplatedUnitIsItsTemplatesWord) {
   EXPECT_EQ(j["entries"][2]["unit"], "f-terminal");
 }
 
+TEST(JournalArgv, AToolF_confdRunsIsAskedForByIdentifier) {
+  JournalQuery q;
+  q.units = {"f-backup"};
+  auto argv = JournalArgv(q, "journalctl");
+  EXPECT_NE(std::find(argv.begin(), argv.end(), "--identifier=f-backup"),
+            argv.end());
+  for (const auto& a : argv) EXPECT_FALSE(a.starts_with("--unit=")) << a;
+  // With a word that has no identifier, units for all of them.
+  q.units = {"f-backup", "fd"};
+  argv = JournalArgv(q, "journalctl");
+  EXPECT_NE(std::find(argv.begin(), argv.end(), "--unit=f-backup*.service"),
+            argv.end());
+  for (const auto& a : argv) {
+    EXPECT_FALSE(a.starts_with("--identifier=")) << a;
+  }
+  // A backup taken now runs in f-confd's unit and is still f-backup's.
+  const auto j = ParseJournalOutput(
+      R"({"__CURSOR":"c","__REALTIME_TIMESTAMP":"1",)"
+      R"("_SYSTEMD_UNIT":"f-confd.service","SYSLOG_IDENTIFIER":"f-backup",)"
+      R"("PRIORITY":"6","MESSAGE":"taken"})");
+  ASSERT_EQ(j["entries"].size(), 1U);
+  EXPECT_EQ(j["entries"][0]["unit"], "f-backup");
+}
+
 TEST(JournalOutput, ALongMessageIsCut) {
   const std::string out =
       R"({"__CURSOR":"c","__REALTIME_TIMESTAMP":"1","MESSAGE":")" +
