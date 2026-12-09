@@ -10,8 +10,14 @@
 ///
 /// These render the real `.inja` files off disk with the real engine.
 
+#include <filesystem>
+#include <fstream>
+#include <regex>
 #include <set>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -468,6 +474,102 @@ TEST(ConsoleLayout, TheShellRendersAroundAnyPage) {
   // A page of its own brings no HTMX and no socket.
   EXPECT_FALSE(Has(html, "htmx.min.js"));
   EXPECT_FALSE(Has(html, "ws-connect"));
+}
+
+TEST(ConsoleLayout, EveryPageLoadsTheClearButtonOfItsSearchFields) {
+  const auto eng = ConsoleEngine();
+  Console c(ConsoleConfig{});
+  c.Ingest(fixture::FirstTick(kT0));
+  const json ctx = {{"meta",
+                     {{"title", "x"}, {"active", ""}, {"user", "a"},
+                      {"role", "viewer"}, {"csrf", "t"},
+                      {"console", c.Shell("a", NavRole::kViewer)}}},
+                    {"data", json::object()}};
+  const auto html = RenderWith(eng, "console", ctx);
+  EXPECT_TRUE(Has(html, "rel=\"stylesheet\" href=\"/brand/search.css\""));
+  EXPECT_TRUE(Has(html, "<script src=\"/brand/search.js\" defer>"));
+  // The stylesheets every page had before are still there.
+  EXPECT_TRUE(Has(html, "href=\"/brand/tools.css\""));
+  EXPECT_TRUE(Has(html, "href=\"/brand/changes.css\""));
+}
+
+// Every <input ...> tag of a template, attributes and all.
+auto InputTags(const std::string& text) -> std::vector<std::string> {
+  std::vector<std::string> tags;
+  for (auto at = text.find("<input"); at != std::string::npos;
+       at = text.find("<input", at + 1)) {
+    const auto end = text.find('>', at);
+    if (end == std::string::npos) break;
+    tags.push_back(text.substr(at, end - at + 1));
+  }
+  return tags;
+}
+
+auto ReadTemplate(const std::string& path) -> std::string {
+  std::ifstream in(path);
+  std::stringstream s;
+  s << in.rdbuf();
+  return s.str();
+}
+
+TEST(SearchFields, EveryFilterOfAPageOffersAClearButton) {
+  namespace fs = std::filesystem;
+  // What makes a field one that searches or filters: the framework's
+  // live filter, a list's own filter (data-rows-filter names it), the
+  // Changes history's, or a query a form sends as `q`.
+  const std::regex rows_filter("data-rows-filter=\"#([\\w-]+)\"");
+  std::vector<std::pair<std::string, std::string>> templates;
+  std::set<std::string> filter_ids;
+  for (const auto& e :
+       fs::directory_iterator(std::string(FW_TEMPLATES_DIR) + "/fw")) {
+    const auto text = ReadTemplate(e.path().string());
+    for (std::sregex_iterator m(text.begin(), text.end(), rows_filter), z;
+         m != z; ++m) {
+      filter_ids.insert((*m)[1]);
+    }
+    templates.emplace_back(e.path().filename().string(), text);
+  }
+  const std::regex live_filter("\\sdata-(chg-)?filter[\\s>]");
+  const std::regex id("\\sid=\"([\\w-]+)\"");
+  int searches = 0;
+  for (const auto& [name, text] : templates) {
+    for (const auto& tag : InputTags(text)) {
+      std::smatch m;
+      const bool by_id = std::regex_search(tag, m, id) &&
+                         filter_ids.contains(m[1].str());
+      const bool search = by_id || std::regex_search(tag, live_filter) ||
+                          Has(tag, "name=\"q\"");
+      if (!search) continue;
+      ++searches;
+      EXPECT_TRUE(Has(tag, " data-search")) << name << ": " << tag;
+    }
+  }
+  // Leases, Drops, Connections, NAT, Changes, its history, Interfaces,
+  // Logs and a table's entries: the scan found them all.
+  EXPECT_GE(searches, 9);
+}
+
+TEST(SearchFields, OnlyAFieldTheServerSearchedIsSentAgainWhenCleared) {
+  // Logs and a table's entries are asked of the server: cleared, they
+  // ask again for everything. A field that only filters what is on the
+  // page has nothing to send.
+  for (const char* file : {"logs.html.inja", "tables.html.inja"}) {
+    bool found = false;
+    for (const auto& tag :
+         InputTags(ReadTemplate(std::string(FW_TEMPLATES_DIR) + "/fw/" +
+                                file))) {
+      if (!Has(tag, "name=\"q\"")) continue;
+      found = true;
+      EXPECT_TRUE(Has(tag, "data-search-submit")) << file;
+    }
+    EXPECT_TRUE(found) << file;
+  }
+  for (const char* file : {"leases.html.inja", "drops.html.inja"}) {
+    EXPECT_FALSE(Has(ReadTemplate(std::string(FW_TEMPLATES_DIR) + "/fw/" +
+                                  file),
+                     "data-search-submit"))
+        << file;
+  }
 }
 
 TEST(ConsoleLayout, AClassicPageGetsAToolbarItsSocketAndNoCrumbsNeeded) {

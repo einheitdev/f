@@ -1,0 +1,82 @@
+/* search.css: the clear button of every search and filter field
+ * (search.js), drawn from the console's own tokens
+ * (assets/console/console.css), so both themes and both densities
+ * hold. Loaded on every page.
+ *
+ * The field sits in a box of its own (.f-search) that takes the place
+ * the field had; the button sits inside the field's right end, there
+ * only while the field has text, and the field keeps room for it so
+ * that no text runs under it. */
+
+.f-search {
+  --f-search-x: 26px;
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.f-search > input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: calc(var(--f-search-x) + 4px);
+}
+/* The browser's own clear button of a type=search field: one is enough. */
+.f-search > input::-webkit-search-cancel-button { display: none; }
+.f-search > input::-webkit-search-decoration { display: none; }
+
+.f-search-x {
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--f-search-x);
+  height: min(var(--f-search-x), 100%);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--c-rs);
+  background: transparent;
+  color: var(--c-muted);
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+.f-search-x:hover { color: var(--c-text); background: var(--c-hover); }
+.f-search-x:focus-visible {
+  outline: 2px solid var(--c-blue);
+  outline-offset: -2px;
+  color: var(--c-text);
+}
+.f-search-x .c-ic { color: inherit; }
+/* Only while there is something to clear. */
+.f-search > input:placeholder-shown ~ .f-search-x,
+.f-search > input:disabled ~ .f-search-x,
+.f-search > input:read-only ~ .f-search-x { display: none; }
+
+/* Where the field filled its place, the box does. */
+.c-listbar > .f-search { flex: 1 1 150px; max-width: 260px; }
+.c-fld .f-search, .chg-hsearch .f-search { display: flex; width: 100%; }
+.c-fld .f-search > input, .chg-hsearch .f-search > input { width: 100%; }
+.c-picker-pop > .f-search { display: flex; flex: none; }
+.c-cmd-box > .f-search { flex: 1 1 0; align-self: stretch; }
+.c-cmd-box > .f-search > input { padding-right: var(--f-search-x); }
+/* The top bar's field is narrow on a phone: its placeholder keeps the
+ * room until there is something to clear. */
+.c-cmd-box > .f-search > input:placeholder-shown { padding-right: 0; }
+.cm-search .f-search { margin: 0 .2em; }
+.cm-search .f-search > input.cm-textfield {
+  margin: 0;
+  padding-right: calc(var(--f-search-x) + 4px);
+}
+/* The find panel's own rules space its buttons out; not this one. */
+.cm-search .f-search > button.f-search-x { margin: 0; }
+
+/* A finger: the button is as wide as a control is high, and as high as
+ * the field. */
+@media (pointer: coarse), (max-width: 640px) {
+  .f-search { --f-search-x: var(--c-touch); }
+  .f-search-x { right: 0; height: 100%; min-height: 32px; }
+}

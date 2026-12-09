@@ -3461,9 +3461,6 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         user, ParseNavRole(role), [&features](std::string_view slug) {
           return ConsoleAllows(slug, features);
         });
-    // The network tools' views (and the terminal's drawer, which is on
-    // every page).
-    shell["styles"] = json::array({"/brand/tools.css", "/brand/changes.css"});
     // The terminal: a button in the top bar on every page, for whoever
     // may have one, and the drawer behind it.
     if (MayChange(role) && ConsoleAllows("terminal-drawer", features)) {
@@ -3473,7 +3470,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             {"label", "Terminal"},
             {"key", "Ctrl `"},
             {"data", {{"terminal-user", user}, {"terminal-role", role}}}}});
-      shell["scripts"] = json::array({"/brand/terminal.js"});
+      shell["scripts"].push_back("/brand/terminal.js");
     }
     // The change that waits for its confirmation, whatever it touches,
     // with its countdown first (adapters/fw/changes_area.h).

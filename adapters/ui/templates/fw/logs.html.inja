@@ -28,7 +28,7 @@
           <label class="c-fld"><span>Priority</span>
             <select name="prio" id="logs-prio">{% for p in priorities %}<option value="{{ p.value }}"{% if p.on %} selected{% endif %}>{{ p.word }}{% if p.value > 0 %} or worse{% endif %}</option>{% endfor %}</select></label>
           <label class="c-fld c-fld-wide"><span>Text</span>
-            <input name="q" id="logs-q" value="{{ q }}" maxlength="200" placeholder="any case, as written"></label>
+            <input name="q" id="logs-q" data-search data-search-submit value="{{ q }}" maxlength="200" placeholder="any case, as written"></label>
         </div>
         <div class="c-form-actions"><button type="submit" class="c-btn c-btn-solid" id="logs-apply"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#search"/></svg>Filter</button></div>
       </form>

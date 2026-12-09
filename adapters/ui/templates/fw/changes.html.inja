@@ -15,7 +15,7 @@
         <div class="c-empty"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg><strong>No change yet</strong><p>Nothing was changed through this dashboard. What einheit-f does on the CLI is not on this record.</p></div>
 {% else %}
         <div class="c-listbar">
-          <input class="c-input" type="text" id="changes-filter" spellcheck="false" autocomplete="off" aria-label="Filter the changes" placeholder="filter: who, what, a zone, a table">
+          <input class="c-input" type="text" id="changes-filter" data-search spellcheck="false" autocomplete="off" aria-label="Filter the changes" placeholder="filter: who, what, a zone, a table">
           <span id="changes-count"></span>
           <span class="c-pager" id="changes-pager" hidden><button type="button" class="c-btn c-btn-sm" data-page="prev"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-left"/></svg>Previous</button><span data-page-label></span><button type="button" class="c-btn c-btn-sm" data-page="next"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#chevron-right"/></svg>Next</button></span>
         </div>
