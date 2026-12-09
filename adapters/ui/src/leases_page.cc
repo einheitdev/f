@@ -381,8 +381,13 @@ auto LeaseDeviceView(const LeasesPageInput& in, std::string_view mac)
 
 auto LeaseEventsView(const LeaseHistory& history, std::size_t n,
                      std::int64_t now_s) -> json {
+  // The newest n, drawn oldest first: the panel reads like a log, the
+  // newest event at the bottom.
+  auto recent = history.Recent(n);
   json events = json::array();
-  for (const auto& e : history.Recent(n)) events.push_back(EventJsonFor(e));
+  for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+    events.push_back(EventJsonFor(*it));
+  }
   return {{"events", std::move(events)},
           {"kept", history.Size()},
           {"error", history.Error()},

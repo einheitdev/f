@@ -3381,6 +3381,19 @@ def _lease_release_checks(b, c, url, box):
   c.that("let 10.9.0.50 go" in b.js(
       "document.querySelector('#lease-events').textContent"),
          "and the events say it was let go")
+  # The events read like a log: oldest first, the newest at the bottom,
+  # where the panel stays while the page is open.
+  b.pump(0.3)
+  ats = b.js("[...document.querySelectorAll('#lease-events tr[data-key]')]"
+             ".map(r => Number(r.dataset.key.split(' ')[0]))")
+  last = b.js("(r => r ? r.textContent : '')(document.querySelector("
+              "'#lease-events tr[data-key]:last-child'))")
+  c.that(len(ats) >= 2 and ats == sorted(ats) and "let 10.9.0.50 go" in last,
+         f"the events oldest first, the release the last ({len(ats)})")
+  c.that(b.js("(s => s.scrollHeight - s.scrollTop - s.clientHeight <= 8)"
+              "(document.querySelector('#lease-events'))") and
+         b.js("document.querySelector('#lease-events-jump').hidden"),
+         "and the events panel is at its newest")
   _leases_page(b, url, "?state=expired")
   c.that(len(_lease_macs(b)) == 1, "Leases?state=expired: the one let go")
 

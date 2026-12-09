@@ -2153,7 +2153,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       data["history"] = LeaseEventsView(*lease_history_, 40, NowS());
       return Page(*eng, req, "fw/leases", std::move(data), "Leases",
                   "traffic.leases", "traffic", {"box", "traffic", "leases"},
-                  {"/brand/leases.js"});
+                  {"/brand/tail.js", "/brand/leases.js"});
     });
     CROW_ROUTE(app, "/traffic/leases/rows")
     ([eng, this](const crow::request& req) {
@@ -2289,7 +2289,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       return Page(*eng, req, "fw/diagnostics", DiagnosticsData(req),
                   "Diagnostics", "network.diagnostics", "network",
                   {"box", "network", "diagnostics"},
-                  {"/brand/toolstream.js", "/brand/diagnostics.js"});
+                  {"/brand/tail.js", "/brand/toolstream.js",
+                   "/brand/diagnostics.js"});
     });
     CROW_ROUTE(app, "/network/diagnostics/neighbours")
     ([eng, this](const crow::request& req) {
@@ -4878,7 +4879,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
           AskJournal(WhoOf(req), LogFlags(f, NowS(), 500, ""));
       return Page(eng, req, "fw/logs", LogsView(f, answer, error), "Logs",
                   "system.logs", "system", {"box", "settings", "logs"},
-                  {"/brand/logs.js"});
+                  {"/brand/tail.js", "/brand/logs.js"});
     });
     CROW_ROUTE(app, "/settings/logs/rows")
     ([&eng, this](const crow::request& req) {

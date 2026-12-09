@@ -2,8 +2,10 @@
 // started over the page's stream (toolstream.js), and what the box
 // sends is drawn twice: each tool's live view from the events its
 // parser made (tool_parsers.h), and the program's own lines under Raw,
-// a click away and copyable. Nothing the box sends is put on the page
-// as markup: every value goes in as text.
+// a click away and copyable, read like a terminal: the newest line at
+// the bottom, where Raw stays while the reader is there (tail.js).
+// Nothing the box sends is put on the page as markup: every value goes
+// in as text.
 (function () {
   'use strict';
   var doc = document;
@@ -17,6 +19,7 @@
   var run = null;
   var stream = null;
   var mode = 'view';
+  var tail = null;
 
   function el(tag, cls, text) {
     var e = doc.createElement(tag);
@@ -504,6 +507,8 @@
     });
     $('#diag-view').hidden = m !== 'view';
     $('#diag-output').hidden = m !== 'raw';
+    // Raw opens at its newest line; the view has nothing to jump to.
+    if (tail) tail.latest();
   }
 
   function line(text, kind) {
@@ -511,7 +516,11 @@
     var e = el('span', 'c-line' + (kind ? ' c-line-' + kind : ''), text + '\n');
     out.appendChild(e);
     while (out.childNodes.length > MOST_LINES) out.removeChild(out.firstChild);
-    if (mode === 'raw') out.scrollTop = out.scrollHeight;
+    if (tail) {
+      tail.changed(1);
+    } else if (mode === 'raw') {
+      out.scrollTop = out.scrollHeight;
+    }
   }
 
   function show(r) {
@@ -527,6 +536,7 @@
     var out = $('#diag-output');
     out.textContent = '';
     out.dataset.run = r.id;
+    if (tail) tail.latest();
     delete out.dataset.state;
     r.view = VIEWS[r.tool] ? VIEWS[r.tool](view, r.params || {}) : null;
     stream.follow(r.id);
@@ -729,6 +739,13 @@
         }
       });
       window.DiagStream = stream;
+      if (window.Tail) {
+        tail = window.Tail.attach($('#diag-output'), {
+          rows: '.c-line',
+          jump: $('#diag-jump'),
+          keys: $('#diag-result')
+        });
+      }
       $$('[data-tool-tab]').forEach(function (b) {
         b.addEventListener('click', function () { select(b.dataset.toolTab); });
       });

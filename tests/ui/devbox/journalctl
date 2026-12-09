@@ -65,7 +65,10 @@ def main():
                   "__REALTIME_TIMESTAMP": str(t), "_SYSTEMD_UNIT": unit,
                   "PRIORITY": str(p), "_PID": "1",
                   "SYSLOG_IDENTIFIER": unit.split(".")[0],
-                  "MESSAGE": line, "_order": (t, key)})
+                  "MESSAGE": line,
+                  # By number, not by the key's text: line 1000 of a
+                  # file comes after its line 999.
+                  "_order": (t, os.path.basename(path), n)})
   with open(SEEN, "w", encoding="utf-8") as f:
     json.dump(seen, f)
   out.sort(key=lambda e: e["_order"])

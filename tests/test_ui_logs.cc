@@ -2,6 +2,8 @@
 /// @brief Settings, Logs: the filter, the verb's flags, the rows, the
 /// exports, and the page rendered.
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -60,15 +62,22 @@ TEST(LogFilter, BecomesTheVerbsFlags) {
                    .contains("units"));
 }
 
-TEST(LogRows, NewestFirstWithTheirUrgency) {
+// A terminal's order: the oldest at the top, the newest last, where the
+// page is scrolled to and where a new line is appended.
+TEST(LogRows, OldestFirstWithTheirUrgency) {
   const auto rows = LogRows(Answer());
   ASSERT_EQ(rows.size(), 3U);
-  EXPECT_EQ(rows[0]["message"], "third");
-  EXPECT_EQ(rows[0]["state"], "bad");
-  EXPECT_EQ(rows[0]["word"], "err");
+  EXPECT_EQ(rows[0]["message"], "first");
+  EXPECT_EQ(rows[0]["state"], "");
+  EXPECT_EQ(rows[0]["ts"], 1765200000);
   EXPECT_EQ(rows[1]["state"], "warn");
-  EXPECT_EQ(rows[2]["state"], "");
-  EXPECT_EQ(rows[2]["ts"], 1765200000);
+  EXPECT_EQ(rows[2]["message"], "third");
+  EXPECT_EQ(rows[2]["state"], "bad");
+  EXPECT_EQ(rows[2]["word"], "err");
+  for (std::size_t i = 1; i < rows.size(); ++i) {
+    EXPECT_LT(rows[i - 1]["us"].get<int64_t>(), rows[i]["us"].get<int64_t>())
+        << "row " << i;
+  }
   EXPECT_TRUE(LogRows(json::object()).empty());
 }
 
@@ -99,6 +108,11 @@ TEST(LogsPage, RendersRowsEscapedAndTheFilter) {
   EXPECT_NE(html->find("value=\"fd\" selected"), std::string::npos);
   EXPECT_NE(html->find("value=\"boom\""), std::string::npos);
   EXPECT_NE(html->find("data-cursor=\"s=1;i=3\""), std::string::npos);
+  // The page draws them as the rows say: the newest last.
+  EXPECT_LT(html->find(">first<"), html->find(">third<"));
+  // The lines are their own scroller, with the way back to the newest.
+  EXPECT_NE(html->find("id=\"logs-scroll\""), std::string::npos);
+  EXPECT_NE(html->find("id=\"logs-jump\""), std::string::npos);
   auto err = LogsView(ParseLogFilter({}, "", "", ""), json::object(),
                       "f-confd is not answering");
   err["allow"] = data["allow"];
