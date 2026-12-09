@@ -450,4 +450,101 @@ TEST(LogFollow, AFirstFailureEndsItALaterOneIsSaidOnce) {
   EXPECT_EQ(k.asked[3].at("after"), "c1");
 }
 
+// The box an hour east of UTC: kT is 15:03:22 there, its midnight 54202
+// seconds before.
+constexpr int64_t kCet = 3600;
+constexpr int64_t kMidnight = kT - 54202;
+
+auto Point(std::string_view text) -> std::expected<int64_t, std::string> {
+  return fw::LogTimePoint(text, kT, kCet);
+}
+
+TEST(LogTimes, TheConsolesGrammar) {
+  EXPECT_EQ(Point("now"), kT);
+  EXPECT_EQ(Point("2h"), kT - 7200);
+  EXPECT_EQ(Point("now-1h"), kT - 3600);
+  EXPECT_EQ(Point("last 3 hours"), kT - 3 * 3600);
+  EXPECT_EQ(Point("1h30m"), kT - 5400);
+  EXPECT_EQ(Point("@1796800000"), 1796800000);
+  EXPECT_EQ(Point("2026-12-09T10:00:00Z"), 1796810400);
+  // Without a zone, the box's.
+  EXPECT_EQ(Point("2026-12-09T10:00"), 1796810400 - kCet);
+  EXPECT_EQ(Point("2026-12-09 10:00"), 1796810400 - kCet);
+}
+
+TEST(LogTimes, TheBoxsCalendarWords) {
+  EXPECT_EQ(Point("today"), kMidnight);
+  EXPECT_EQ(Point("Yesterday"), kMidnight - 86400);
+  EXPECT_EQ(Point("10:00"), kMidnight + 36000);
+  EXPECT_EQ(Point("09:30:15"), kMidnight + 9 * 3600 + 1815);
+}
+
+TEST(LogTimes, BadInputSaysWhatWouldDo) {
+  auto bad = Point("soon");
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().find("'soon' is not a time"), std::string::npos)
+      << bad.error();
+  EXPECT_NE(bad.error().find("today, yesterday, 10:00"), std::string::npos)
+      << bad.error();
+  bad = Point("25:00");
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().find("not a time of day"), std::string::npos);
+  bad = Point("2026-13-40T10:00");
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_FALSE(bad.error().empty());
+}
+
+TEST(LogTimes, ThePeriodWithTheRealGrammar) {
+  auto p = fw::ResolveLogPeriod(Parse({"since", "today", "until", "10:00"}),
+                                kT, kCet, fw::LogTimePoint);
+  ASSERT_TRUE(p.has_value()) << p.error();
+  EXPECT_EQ(p->since_s, kMidnight);
+  EXPECT_EQ(p->until_s, kMidnight + 36000);
+  const auto later = fw::ResolveLogPeriod(Parse({"since", "23:00"}), kT,
+                                          kCet, fw::LogTimePoint);
+  ASSERT_FALSE(later.has_value());
+  EXPECT_EQ(later.error(), "since (23:00) is still to come");
+  const auto bad = fw::ResolveLogPeriod(Parse({"until", "tomorrowish"}), kT,
+                                        kCet, fw::LogTimePoint);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().find("until: 'tomorrowish' is not a time"), 0U)
+      << bad.error();
+}
+
+auto Words(std::initializer_list<const char*> args) -> std::string {
+  const auto r = Parse(args);
+  const auto p = fw::ResolveLogPeriod(r, kT, kCet, fw::LogTimePoint);
+  EXPECT_TRUE(p.has_value());
+  return fw::LogPeriodWords(r, p.value_or(fw::LogPeriod{}), kT, kCet);
+}
+
+TEST(LogTimes, ThePeriodInTheConsolesWords) {
+  EXPECT_EQ(Words({}), "");
+  EXPECT_EQ(Words({"since", "2h"}), "Last 2 hours");
+  EXPECT_EQ(Words({"since", "now-15m"}), "Last 15 minutes");
+  EXPECT_EQ(Words({"since", "today"}), "Today");
+  EXPECT_EQ(Words({"since", "yesterday", "until", "today"}), "Yesterday");
+  EXPECT_EQ(Words({"since", "today", "until", "10:00"}),
+            "9 Dec 00:00 to 10:00");
+  EXPECT_EQ(Words({"since", "2026-12-09T10:00"}), "9 Dec 10:00 to now");
+  EXPECT_EQ(Words({"until", "10:00"}), "until 9 Dec 10:00");
+}
+
+TEST(LogTimes, TheCaptionSaysTheFilterAndThePeriod) {
+  const auto r = Parse({"fd", "sshd", "priority", "warning", "since", "2h"});
+  const auto p = fw::ResolveLogPeriod(r, kT, kCet, fw::LogTimePoint);
+  ASSERT_TRUE(p.has_value());
+  EXPECT_EQ(fw::LogCaption(r, *p, kT, kCet),
+            "fd, sshd, warning and more urgent; Last 2 hours");
+  EXPECT_EQ(fw::LogCaption(Parse({}), {}, kT, kCet),
+            "f's units, info and more urgent; any time");
+}
+
+TEST(LogTimes, TheHeaderSaysTheZone) {
+  auto style = Plain(100);
+  style.zone = "CET";
+  EXPECT_EQ(fw::FormatLogHeader(style),
+            " TIME (CET)      | UNIT       | PRIORITY | MESSAGE\n");
+}
+
 }  // namespace

@@ -263,7 +263,8 @@ auto RunLogExplorer(LogExplorerModel& m, const JournalSource& source,
       status = status | Coloured(style, &render::Theme::warn);
     }
     return ftxui::vbox({
-        ftxui::text(" " + ExploreTitle(m)) | ftxui::bold,
+        ftxui::text(" " + ExploreTitle(m, Now(), style.zone)) |
+            ftxui::bold,
         ftxui::separator() | Coloured(style, &render::Theme::border),
         body | ftxui::flex,
         ftxui::separator() | Coloured(style, &render::Theme::border),

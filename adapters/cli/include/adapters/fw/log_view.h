@@ -126,6 +126,8 @@ struct LogStyle {
   /// Seconds since the epoch to the box's calendar; unset is the
   /// process's own zone (localtime_r), which on the box is the box's.
   std::function<std::tm(int64_t)> calendar;
+  /// The zone's name for the header (`CET`, `UTC`); empty says none.
+  std::string zone;
 };
 
 /// The style for a terminal of `caps` drawn in `theme`.
@@ -142,7 +144,8 @@ auto LogTime(int64_t us, const LogStyle& style) -> std::string;
 /// Newlines stay.
 auto LogPrintable(std::string_view message) -> std::string;
 
-/// The header line: TIME, UNIT, PRIORITY, MESSAGE.
+/// The header line: TIME (with the zone's name), UNIT, PRIORITY,
+/// MESSAGE.
 auto FormatLogHeader(const LogStyle& style) -> std::string;
 
 /// One entry: a line, and the message's further lines under the
@@ -157,6 +160,27 @@ auto LogJsonLine(const nlohmann::json& entry) -> std::string;
 
 /// What `show log` says when no line matched, naming the filter.
 auto LogNothingMatched(const LogRequest& r) -> std::string;
+
+/// One end of a period in the console's time grammar
+/// (adapters/fw/time_range.h: now, now-1h, 2d, an ISO time, @<s>), an
+/// ISO time without a zone read in the box's, and three words of the
+/// box's calendar: `today` and `yesterday` (their midnight) and a
+/// clock time, `10:00` or `10:00:30` (today at it). The
+/// TimePointParser `show log` reads `since` and `until` with.
+auto LogTimePoint(std::string_view text, int64_t now,
+                  int64_t zone_offset_s)
+    -> std::expected<int64_t, std::string>;
+
+/// The period in words, as the console says it (TimeRangeWords):
+/// `Last 2 hours`, `Today`, `Yesterday`, `9 Dec 10:00 to 14:30`;
+/// `until 10:00` for an end alone; empty for any time.
+auto LogPeriodWords(const LogRequest& r, const LogPeriod& p, int64_t now,
+                    int64_t zone_offset_s) -> std::string;
+
+/// The line above the table: the filter and the period in words, e.g.
+/// `fd, warning and more urgent; Last 2 hours`.
+auto LogCaption(const LogRequest& r, const LogPeriod& p, int64_t now,
+                int64_t zone_offset_s) -> std::string;
 
 /// Asks the journal: the flags, and the verb's answer or why there is
 /// none.

@@ -9,6 +9,7 @@
 #include <format>
 #include <set>
 
+#include "adapters/fw/time_range.h"
 #include "einheit/cli/render/table.h"
 #include "f/confd/journal_units.h"
 
@@ -363,6 +364,11 @@ auto ResolveLogPeriod(const LogRequest& r, int64_t now,
     return std::unexpected(std::format(
         "since ({}) is not before until ({})", r.since, r.until));
   }
+  // Nothing has been written yet that a start in the future would show.
+  if (p.since_s > now) {
+    return std::unexpected(
+        std::format("since ({}) is still to come", r.since));
+  }
   return p;
 }
 
@@ -423,8 +429,11 @@ auto FormatLogHeader(const LogStyle& style) -> std::string {
   const auto sep = Paint(bar, Sgr(style.theme, &render::Theme::border));
   const std::string bold = style.theme ? "\x1b[1m" : "";
   const std::string unbold = style.theme ? "\x1b[22m" : "";
+  const auto time =
+      style.zone.empty() ? std::string("TIME")
+                         : std::format("TIME ({})", style.zone);
   return std::format(" {}{}{} {} {}{}{} {} {}{}{} {} {}MESSAGE{}\n", bold,
-                     Pad("TIME", kTimeWidth), unbold, sep, bold,
+                     Pad(time, kTimeWidth), unbold, sep, bold,
                      Pad("UNIT", kUnitWidth), unbold, sep, bold,
                      Pad("PRIORITY", kPriorityWidth), unbold, sep, bold,
                      unbold);
@@ -490,6 +499,110 @@ auto LogNothingMatched(const LogRequest& r) -> std::string {
   if (!r.since.empty()) what += std::format(", since {}", r.since);
   if (!r.until.empty()) what += std::format(", until {}", r.until);
   return std::format("no log lines match ({})", what);
+}
+
+namespace {
+
+constexpr int64_t kDay = 86400;
+
+// Midnight of the box's day that holds `t`.
+auto Midnight(int64_t t, int64_t zone_offset_s) -> int64_t {
+  const auto local = t + zone_offset_s;
+  const auto day = local >= 0 ? local / kDay : (local - kDay + 1) / kDay;
+  return day * kDay - zone_offset_s;
+}
+
+// `10:00` or `10:00:30`: seconds into the day, or nothing.
+auto ClockTime(std::string_view s) -> std::optional<int64_t> {
+  if (s.size() != 5 && s.size() != 8) return std::nullopt;
+  auto two = [&](std::size_t at) -> std::optional<int> {
+    if (!std::isdigit(static_cast<unsigned char>(s[at])) ||
+        !std::isdigit(static_cast<unsigned char>(s[at + 1]))) {
+      return std::nullopt;
+    }
+    return (s[at] - '0') * 10 + (s[at + 1] - '0');
+  };
+  const auto h = two(0);
+  const auto m = s[2] == ':' ? two(3) : std::nullopt;
+  const auto sec = s.size() == 8 ? (s[5] == ':' ? two(6) : std::nullopt)
+                                 : std::optional<int>(0);
+  if (!h || !m || !sec || *h > 23 || *m > 59 || *sec > 59) {
+    return std::nullopt;
+  }
+  return *h * 3600 + *m * 60 + *sec;
+}
+
+auto LowerTrim(std::string_view text) -> std::string {
+  std::string s;
+  for (const char c : text) {
+    s += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  const auto b = s.find_first_not_of(' ');
+  if (b == std::string::npos) return {};
+  return s.substr(b, s.find_last_not_of(' ') - b + 1);
+}
+
+// A time said back from now (now-1h, 2d, last 3 hours), which the
+// console says as `Last ...`.
+auto IsRelative(std::string_view text) -> bool {
+  const auto s = LowerTrim(text);
+  if (s.empty() || s == "now" || s == "today" || s == "yesterday" ||
+      s.starts_with("@") || ClockTime(s)) {
+    return false;
+  }
+  return !(s.size() >= 5 && std::isdigit(static_cast<unsigned char>(s[0])) &&
+           s[4] == '-');
+}
+
+}  // namespace
+
+auto LogTimePoint(std::string_view text, int64_t now,
+                  int64_t zone_offset_s)
+    -> std::expected<int64_t, std::string> {
+  const auto s = LowerTrim(text);
+  const auto midnight = Midnight(now, zone_offset_s);
+  if (s == "today") return midnight;
+  if (s == "yesterday") return midnight - kDay;
+  if (const auto clock = ClockTime(s)) return midnight + *clock;
+  if (s.size() == 5 && s[2] == ':') {
+    return std::unexpected(std::format(
+        "'{}' is not a time of day: 00:00 to 23:59", text.substr(0, 20)));
+  }
+  auto t = ParseTimePoint(text, now,
+                          TimeRangeOptions{.zone_offset_s = zone_offset_s});
+  if (!t && t.error().find("is not a time:") != std::string::npos) {
+    // The grammar's own reason, and the words it does not know of.
+    return std::unexpected(t.error() + "; or today, yesterday, 10:00");
+  }
+  return t;
+}
+
+auto LogPeriodWords(const LogRequest& r, const LogPeriod& p, int64_t now,
+                    int64_t zone_offset_s) -> std::string {
+  if (p.since_s <= 0 && p.until_s <= 0) return {};
+  if (p.since_s <= 0) {
+    TimeRange end{.since = p.until_s, .until = p.until_s};
+    // `9 Dec 10:00 to 10:00`, of which the start is the end.
+    const auto w = TimeRangeWords(end, now, zone_offset_s);
+    return "until " + w.substr(0, w.find(" to "));
+  }
+  TimeRange range{.since = p.since_s,
+                  .until = p.until_s > 0 ? p.until_s : now,
+                  .live = p.until_s <= 0};
+  if (range.live && IsRelative(r.since)) {
+    range.from = "now-" + DurationToken(now - p.since_s);
+  }
+  return TimeRangeWords(range, now, zone_offset_s);
+}
+
+auto LogCaption(const LogRequest& r, const LogPeriod& p, int64_t now,
+                int64_t zone_offset_s) -> std::string {
+  std::string out = r.units.empty() ? "f's units" : Join(r.units, ", ");
+  out += std::format(", {} and more urgent", LogPriorityWord(r.priority));
+  if (!r.grep.empty()) out += std::format(", containing \"{}\"", r.grep);
+  const auto words = LogPeriodWords(r, p, now, zone_offset_s);
+  out += "; " + (words.empty() ? std::string("any time") : words);
+  return out;
 }
 
 auto FollowLog(const LogRequest& r, const LogPeriod& period,

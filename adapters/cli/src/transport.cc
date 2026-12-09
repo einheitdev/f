@@ -5,6 +5,7 @@
 #include "adapters/fw/locked.h"
 #include "adapters/fw/log_command.h"
 #include "adapters/fw/log_view.h"
+#include "adapters/fw/time_range.h"
 #include "adapters/fw/console_listen.h"
 
 #include "adapters/fw/dhcp_view.h"
@@ -8898,8 +8899,9 @@ class FLocalTransport final
                      "einheit-f show log follow");
     }
     const auto now = NowSeconds();
+    const auto zone = BoxZone(now);
     const auto period = ResolveLogPeriod(
-        *r, now, BoxZoneOffset(now),
+        *r, now, zone.offset_s,
         cfg_.parse_time ? cfg_.parse_time : DefaultLogTimeParser());
     if (!period) {
       return MakeErr(req.id, "bad_argument", period.error(), LogUsage());
@@ -8912,6 +8914,8 @@ class FLocalTransport final
                          {"since", r->since},
                          {"until", r->until},
                          {"lines", r->lines}};
+    (*got)["caption"] = LogCaption(*r, *period, now, zone.offset_s);
+    (*got)["zone"] = zone.name;
     return MakeOk(req.id, *got);
   }
 

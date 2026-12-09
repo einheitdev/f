@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "adapters/fw/log_explorer.h"
+#include "adapters/fw/time_range.h"
 #include "einheit/cli/audit.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/render/theme.h"
@@ -96,20 +97,11 @@ auto SayNote(const json& answer,
 }  // namespace
 
 auto DefaultLogTimeParser() -> TimePointParser {
-  // The time range picker's parser (adapters/fw/time_range.h) is wired
-  // here when it lands; until then a time is refused by name.
-  return [](std::string_view text, int64_t, int64_t)
-             -> std::expected<int64_t, std::string> {
-    return std::unexpected(std::format(
-        "'{}': this build reads no times yet", text.substr(0, 40)));
-  };
+  return LogTimePoint;
 }
 
 auto BoxZoneOffset(int64_t now) -> int64_t {
-  const auto t = static_cast<std::time_t>(now);
-  std::tm tm{};
-  ::localtime_r(&t, &tm);
-  return tm.tm_gmtoff;
+  return BoxZone(now).offset_s;
 }
 
 auto TransportJournal(cli::transport::Transport& tx,
@@ -165,7 +157,8 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
                   "`log explore` follows new lines already", "");
   }
   const auto now = env.now ? env.now() : SystemNow();
-  const auto zone = BoxZoneOffset(now);
+  const auto box_zone = env.zone ? env.zone(now) : BoxZone(now);
+  const auto zone = box_zone.offset_s;
   const auto parse = env.parse ? env.parse : DefaultLogTimeParser();
   const auto period = ResolveLogPeriod(*request, now, zone, parse);
   if (!period) {
@@ -173,12 +166,20 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
   }
 
   const auto source = TransportJournal(*s.tx, s.caller);
-  const auto style = LogStyleFor(s.caps, SessionTheme(s));
+  auto style = LogStyleFor(s.caps, SessionTheme(s));
+  style.zone = box_zone.name;
   const bool as_json = IsJson(s);
   const EntryWriter write_entry = [&](const json& e) {
     return as_json ? LogJsonLine(e) + "\n" : FormatLogEntry(e, style);
   };
-  const auto header = as_json ? std::string() : FormatLogHeader(style);
+  // The filter and the period in words, then the columns.
+  const auto caption = LogCaption(*request, *period, now, zone);
+  const auto dim = style.theme ? render::FgAnsi(style.theme->dim) : "";
+  const auto header =
+      as_json ? std::string()
+              : std::format(" {}{}{}\n", dim, caption,
+                            dim.empty() ? "" : "\x1b[0m") +
+                    FormatLogHeader(style);
 
   if (explore) {
     if (::isatty(STDIN_FILENO) == 0 || ::isatty(STDOUT_FILENO) == 0) {
@@ -187,7 +188,7 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
                     "`show log` prints the same lines; `show log "
                     "follow` keeps printing new ones");
     }
-    auto m = NewLogExplorer(*request, *period, now);
+    auto m = NewLogExplorer(*request, *period, now, zone);
     RunLogExplorer(m, source, style, parse, zone);
     return 0;
   }
@@ -232,10 +233,8 @@ auto RunLogCommand(cli::shell::Shell& s, const cli::ParsedCommand& parsed,
   const auto entries = LogEntries(*answer);
   if (entries.empty()) {
     if (!as_json) {
-      const auto dim = style.theme ? render::FgAnsi(style.theme->dim) : "";
-      std::cout << std::format("{}  {}{}\n", dim,
-                               LogNothingMatched(*request),
-                               dim.empty() ? "" : "\x1b[0m");
+      std::cout << std::format("{}  no log lines match ({}){}\n", dim,
+                               caption, dim.empty() ? "" : "\x1b[0m");
     }
     return 0;
   }

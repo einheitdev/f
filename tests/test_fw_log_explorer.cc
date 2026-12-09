@@ -364,9 +364,14 @@ TEST(LogExplorer, TheTitleSaysTheFilter) {
                              "x", "since", "1h"});
   auto m = fw::NewLogExplorer(*r, {}, kT);
   fw::ExploreReplace(m, Answer(0, 2));
-  EXPECT_EQ(fw::ExploreTitle(m),
+  EXPECT_EQ(fw::ExploreTitle(m, kT),
             "log: fd, sshd; warning and more urgent; containing \"x\"; "
-            "since 1h; 2 lines");
+            "2 lines");
+  // The period as the console says it, and the zone.
+  m.period = {.since_s = kT - 3600};
+  EXPECT_EQ(fw::ExploreTitle(m, kT, "CET"),
+            "log: fd, sshd; warning and more urgent; containing \"x\"; "
+            "Last 1 hour; 2 lines; times in CET");
 }
 
 }  // namespace

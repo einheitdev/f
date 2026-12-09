@@ -18,6 +18,7 @@
 #include <optional>
 
 #include "adapters/fw/log_view.h"
+#include "adapters/fw/time_range.h"
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/shell.h"
 
@@ -32,7 +33,8 @@ inline constexpr const char* kLogJournalWire = "log_journal";
 inline constexpr const char* kLogExploreWire = "log_explore";
 
 /// The time grammar the CLI reads `since` and `until` with: the time
-/// range picker's (adapters/fw/time_range.h).
+/// range picker's (adapters/fw/time_range.h), with the box's calendar
+/// words (LogTimePoint).
 auto DefaultLogTimeParser() -> TimePointParser;
 
 /// The box's zone at `now`, seconds east of UTC.
@@ -44,6 +46,8 @@ struct LogCommandEnv {
   TimePointParser parse;
   /// The clock, seconds since the epoch; empty is the system's.
   std::function<int64_t()> now;
+  /// The box's zone at a time; empty is BoxZone (the C library's).
+  std::function<Zone(int64_t)> zone;
 };
 
 /// Runs `parsed` when it is `show log`, `logs` or `log explore`.

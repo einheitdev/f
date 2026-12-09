@@ -215,9 +215,10 @@ auto PriorityKey(LogExplorerModel& m, std::string_view key)
 
 }  // namespace
 
-auto NewLogExplorer(LogRequest filter, LogPeriod period, int64_t now)
-    -> LogExplorerModel {
+auto NewLogExplorer(LogRequest filter, LogPeriod period, int64_t now,
+                    int64_t zone_offset_s) -> LogExplorerModel {
   LogExplorerModel m;
+  m.zone_offset_s = zone_offset_s;
   filter.follow = false;
   m.filter = std::move(filter);
   m.period = period;
@@ -448,7 +449,8 @@ auto ExploreDetail(const LogExplorerModel& m, const LogStyle& style)
   return out;
 }
 
-auto ExploreTitle(const LogExplorerModel& m) -> std::string {
+auto ExploreTitle(const LogExplorerModel& m, int64_t now,
+                  const std::string& zone) -> std::string {
   std::string units;
   for (const auto& u : m.filter.units) {
     units += (units.empty() ? "" : ", ") + u;
@@ -460,9 +462,11 @@ auto ExploreTitle(const LogExplorerModel& m) -> std::string {
   if (!m.filter.grep.empty()) {
     out += std::format("; containing \"{}\"", m.filter.grep);
   }
-  if (!m.filter.since.empty()) out += "; since " + m.filter.since;
-  if (!m.filter.until.empty()) out += "; until " + m.filter.until;
+  const auto words = LogPeriodWords(m.filter, m.period, now,
+                                    m.zone_offset_s);
+  if (!words.empty()) out += "; " + words;
   out += "; " + Plural(m.entries.size(), "line", "lines");
+  if (!zone.empty()) out += "; times in " + zone;
   return out;
 }
 

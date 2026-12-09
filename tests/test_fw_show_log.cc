@@ -347,9 +347,13 @@ TEST_F(ShowLog, TheAdapterDrawsTheTable) {
                           cli::render::EinheitDarkTheme());
   adapter->RenderResponse(spec, resp, r);
   const auto text = out.str();
-  EXPECT_EQ(text.find(" TIME            | UNIT       | PRIORITY | "
-                      "MESSAGE\n"),
-            0U)
+  // The filter and the period first, then the columns, the time's
+  // headed with the box's zone.
+  EXPECT_EQ(text.find(" f's units, info and more urgent; any time\n"), 0U)
+      << text;
+  EXPECT_NE(text.find("\n TIME ("), std::string::npos) << text;
+  EXPECT_NE(text.find(" | UNIT       | PRIORITY | MESSAGE\n"),
+            std::string::npos)
       << text;
   EXPECT_NE(text.find("| fd         | info     | attached lan0\n"),
             std::string::npos)
@@ -375,7 +379,8 @@ class ShellShowLog : public ShowLog {
  protected:
   auto Run(const std::vector<std::string>& line, cli::RoleGate role,
            cli::render::OutputFormat format =
-               cli::render::OutputFormat::Table)
+               cli::render::OutputFormat::Table,
+           bool real_times = false)
       -> std::pair<std::optional<int>, std::string> {
     cli::shell::Shell s;
     auto tx = fw::NewFLocalTransport(cfg_);
@@ -393,9 +398,12 @@ class ShellShowLog : public ShowLog {
     EXPECT_TRUE(parsed.has_value());
     std::ostringstream out;
     auto* old = std::cout.rdbuf(out.rdbuf());
-    const auto rc = fw::RunLogCommand(
-        s, *parsed,
-        {.parse = cfg_.parse_time, .now = [] { return kT; }});
+    // The real grammar in a box at UTC, or the fixture's stand-in.
+    fw::LogCommandEnv env{
+        .parse = real_times ? fw::TimePointParser() : cfg_.parse_time,
+        .now = [] { return kT; },
+        .zone = [](int64_t) { return fw::Zone{0, "UTC"}; }};
+    const auto rc = fw::RunLogCommand(s, *parsed, env);
     std::cout.rdbuf(old);
     return {rc, out.str()};
   }
@@ -406,10 +414,49 @@ TEST_F(ShellShowLog, PrintsTheLinesNewestLast) {
   const auto [rc, out] =
       Run({"show", "log", "dnsmasq", "fd"}, cli::RoleGate::AdminOnly);
   ASSERT_EQ(rc, std::optional<int>(0));
-  EXPECT_EQ(out.find(" TIME "), 0U) << out;
+  EXPECT_EQ(out.find(" dnsmasq, fd, info and more urgent; any time\n"
+                     " TIME (UTC) "),
+            0U)
+      << out;
   EXPECT_LT(out.find("attached lan0"), out.find("lease refused"));
   EXPECT_EQ(out.substr(out.size() - std::string("lease refused\n").size()),
             "lease refused\n");
+}
+
+TEST_F(ShellShowLog, TimesInTheConsolesGrammarAndTheBoxsZone) {
+  confd_->Start();
+  const auto [rc, out] =
+      Run({"show", "log", "since", "2h"}, cli::RoleGate::AdminOnly,
+          cli::render::OutputFormat::Table, true);
+  ASSERT_EQ(rc, std::optional<int>(0));
+  EXPECT_EQ(out.find(" f's units, info and more urgent; Last 2 hours\n"
+                     " TIME (UTC) "),
+            0U)
+      << out;
+  const auto ran = confd_->Ran();
+  ASSERT_EQ(ran.size(), 1U);
+  EXPECT_TRUE(HasArg(ran[0], std::format("--since=@{}", kT - 7200)));
+  // today until 10:00, in the box's zone (UTC here).
+  const auto midnight = kT - (14 * 3600 + 3 * 60 + 22);
+  auto [rc2, out2] = Run({"show", "log", "since", "today", "until", "10:00"},
+                         cli::RoleGate::AdminOnly,
+                         cli::render::OutputFormat::Table, true);
+  ASSERT_EQ(rc2, std::optional<int>(0));
+  EXPECT_NE(out2.find("9 Dec 00:00 to 10:00"), std::string::npos) << out2;
+  const auto ran2 = confd_->Ran();
+  ASSERT_EQ(ran2.size(), 2U);
+  EXPECT_TRUE(HasArg(ran2[1], std::format("--since=@{}", midnight)));
+  EXPECT_TRUE(HasArg(ran2[1], std::format("--until=@{}", midnight + 36000)));
+}
+
+TEST_F(ShellShowLog, ABadTimeIsRefusedWithWhyAndAsksNothing) {
+  confd_->Start();
+  const auto [rc, out] =
+      Run({"show", "log", "since", "whenever"}, cli::RoleGate::AdminOnly,
+          cli::render::OutputFormat::Table, true);
+  EXPECT_EQ(rc, std::optional<int>(1));
+  EXPECT_TRUE(out.empty());
+  EXPECT_TRUE(confd_->Ran().empty());
 }
 
 TEST_F(ShellShowLog, LogsIsShowLog) {

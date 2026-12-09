@@ -59,6 +59,8 @@ struct LogExplorerModel {
   /// When the explorer opened: the place to follow from while the
   /// journal has nothing of the units.
   int64_t started_s = 0;
+  /// The box's zone, seconds east of UTC: the period is said in it.
+  int64_t zone_offset_s = 0;
   /// The entries, oldest first, as the journal verb gives them.
   std::vector<nlohmann::json> entries;
   /// The newest entry's cursor: new lines are asked for after it.
@@ -97,9 +99,10 @@ enum class ExploreAction {
   kQuit,
 };
 
-/// A new explorer over `filter` read as `period`, opened at `now`.
-auto NewLogExplorer(LogRequest filter, LogPeriod period, int64_t now)
-    -> LogExplorerModel;
+/// A new explorer over `filter` read as `period`, opened at `now` in a
+/// box `zone_offset_s` east of UTC.
+auto NewLogExplorer(LogRequest filter, LogPeriod period, int64_t now,
+                    int64_t zone_offset_s = 0) -> LogExplorerModel;
 
 /// The flags of the ask that fills the explorer: the filter, the
 /// period, the newest kExploreLoad (or `lines` when it was given).
@@ -169,8 +172,12 @@ auto ExploreKey(LogExplorerModel& m, std::string_view key, int64_t now,
 auto ExploreDetail(const LogExplorerModel& m, const LogStyle& style)
     -> std::vector<std::pair<std::string, std::string>>;
 
-/// The filter in words, for the explorer's title.
-auto ExploreTitle(const LogExplorerModel& m) -> std::string;
+/// The filter in words, for the explorer's title: the units, the
+/// priority, the text, the period as the console says it (LogPeriodWords
+/// at `now`), the lines held and, when `zone` is not empty, the zone
+/// the times are in.
+auto ExploreTitle(const LogExplorerModel& m, int64_t now,
+                  const std::string& zone = {}) -> std::string;
 
 /// The line under the list: following, paused with what is new, the
 /// status, or the prompt being typed.

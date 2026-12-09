@@ -176,6 +176,15 @@ def show_log_prints_the_lines_newest_last(s):
     s.check("`logs` is `show log`", "lease refused" in out, out)
     out = plain(cli.run("show log grep nothing-like-this"))
     s.check("nothing matched says so", "no log lines match" in out, out)
+    out = plain(cli.run("show log since 5m"))
+    s.check("a period in the console's grammar, said in its words",
+            "Last 5 minutes" in out and "Failed password" in out, out)
+    s.check("and the times' zone in the header", "TIME (" in out, out)
+    out = plain(cli.run("show log since today until now"))
+    s.check("today is the box's day", "lease refused" in out, out)
+    out = plain(cli.run("show log since soon"))
+    s.check("a time that does not read says why",
+            "'soon' is not a time" in out, out)
   finally:
     cli.close()
     box.close()
@@ -231,6 +240,11 @@ def _explore(s, box, locked):
             out)
     out = plain(cli.send("G", 1.5))
     s.check("End follows again" + tag, "following new lines" in out, out)
+    cli.send("t", 0.5)
+    cli.send("1h", 0.5)
+    out = plain(cli.send("\r", 2.0))
+    s.check("t takes a time range in the console's grammar" + tag,
+            "Last 1 hour" in out, out)
     cli.send("/", 0.5)
     cli.send("lease", 0.5)
     out = plain(cli.send("\r", 1.5))

@@ -2821,7 +2821,8 @@ auto RenderShowLog(const Response& resp,
     for (const auto& e : entries) out << LogJsonLine(e) << "\n";
     return;
   }
-  const auto style = LogStyleFor(renderer.Caps(), renderer.GetTheme());
+  auto style = LogStyleFor(renderer.Caps(), renderer.GetTheme());
+  style.zone = j.value("zone", std::string());
   if (const auto note = j.value("note", std::string()); !note.empty()) {
     Prose(renderer) << "  " << note << "\n";
   }
@@ -2837,6 +2838,10 @@ auto RenderShowLog(const Response& resp,
     }
     Prose(renderer) << "  " << LogNothingMatched(r) << "\n";
     return;
+  }
+  if (const auto caption = j.value("caption", std::string());
+      !caption.empty()) {
+    Prose(renderer) << " " << caption << "\n";
   }
   out << FormatLogHeader(style);
   for (const auto& e : entries) out << FormatLogEntry(e, style);
