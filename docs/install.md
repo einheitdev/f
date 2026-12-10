@@ -234,17 +234,22 @@ These steps were walked on 2026-11-29 in a clean `debian:trixie` container, with
 
 ### 1. Install
 
-Download the release's package and its checksums, check it, and install it:
+Download the release's packages and their checksums, check them, and install them:
 
 ```
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/f-firewall_0.16.0-1_amd64.deb
-$ curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/SHA256SUMS
+$ gh release download v0.17.0 --repo einheitdev/f \
+    --pattern '*.deb' --pattern SHA256SUMS
 $ sha256sum -c --ignore-missing SHA256SUMS
-f-firewall_0.16.0-1_amd64.deb: OK
-$ sudo apt install ./f-firewall_0.16.0-1_amd64.deb
+f-appliance_0.17.0-1_amd64.deb: OK
+f-cli_0.17.0-1_amd64.deb: OK
+f-console_0.17.0-1_amd64.deb: OK
+f-firewall-core_0.17.0-1_amd64.deb: OK
+f-firewall_0.17.0-1_amd64.deb: OK
+f-kubernetes_0.17.0-1_amd64.deb: OK
+$ sudo apt install ./f-*_0.17.0-1_amd64.deb
 ```
 
-(`gh release download v0.16.0 --repo einheitdev/f` fetches every asset; [what each one is](#what-the-release-publishes).) From 0.17.0 the release has [one `.deb` per package](#which-packages): check them the same way and install the ones you want in one `apt install`, e.g. `sudo apt install ./f-*_0.17.0-2_amd64.deb` for all of f, or `./f-firewall-core_0.17.0-2_amd64.deb` alone for the firewall. [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
+That is all of f; the release has [one `.deb` per package](#which-packages), and `sudo apt install ./f-firewall-core_0.17.0-1_amd64.deb` alone installs the firewall without the CLI, the console or the appliance's services. Without `gh`, `curl -LO https://github.com/einheitdev/f/releases/download/v0.17.0/<file>` fetches each file ([what each one is](#what-the-release-publishes)). [Step 2 of the long path](#2-install-it) says what apt brings in and what the package puts where. To build the package yourself instead, for another architecture or from a commit, follow [the long path's step 1](#1-build-the-package).
 
 Mount bpffs as in [step 3](#3-mount-bpffs) if it is not mounted. Most distributions with systemd already mount it.
 
@@ -403,30 +408,35 @@ The build needs git first, to fetch the source, and then the packages listed one
 
 ```
 $ sudo apt install git ca-certificates
-$ git clone --branch v0.16.0 https://github.com/einheitdev/f && cd f
+$ git clone --branch v0.17.0 https://github.com/einheitdev/f && cd f
 $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-firewall_0.16.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-firewall-0.16.0-Linux.tar.gz generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-core_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-cli_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-console_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-appliance_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-kubernetes_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-0.17.0-Linux.tar.gz generated.
 ```
 
-From 0.17 the same `cpack` writes [one `.deb` per package](#which-packages), `f-firewall-core_<version>-2_amd64.deb` to `f-firewall_<version>-2_amd64.deb`, and the tarball of all of them.
+One `.deb` per package ([which packages](#which-packages)), and the tarball of all of them.
 
 `cmake --preset release` fetches `einheit-cli` and `einheit-ui` at the commits pinned in `cmake/frameworks.cmake`, and the other libraries at the tags in `cmake/deps.cmake`, so the machine needs to reach GitHub. It fetches no test framework: the release preset builds no tests.
 
-`--branch v0.16.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`s, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked packages against `deploy/manifest.yaml` before it calls them good.
+`--branch v0.17.0` builds the release; without it you build master, which is the next release in progress and reports a `-dev` version. `ci/build.py package` does the same and more: it writes the `.deb`s, the tarball, an `fwl` wheel and `SHA256SUMS` to `dist/`, the same files a release publishes, and checks the unpacked packages against `deploy/manifest.yaml` before it calls them good.
 
 **The core alone, from Debian's libraries.** `f-firewall-core` builds without the frameworks and without fetching anything: `cmake -B build -DF_CORE_ONLY=ON` finds spdlog, nlohmann-json, CLI11, yaml-cpp, cppzmq and googletest from the system (the Build-Depends in `packaging/debian-core/debian/control`). `ci/build.py dist-core` writes its own source tarball, and `ci/build.py core` builds and tests that tarball and its Debian package in a Debian 13 container with no network.
 
 ### 2. Install it
 
 ```
-$ sudo apt install ./build-release/pkg/f-firewall_0.16.0-1_amd64.deb
+$ sudo apt install ./build-release/pkg/*.deb
 ```
 
-From 0.17, all of f is `sudo apt install ./build-release/pkg/*.deb`, and the firewall alone `sudo apt install ./build-release/pkg/f-firewall-core_*.deb` ([which packages](#which-packages)).
+That is all of f; the firewall alone is `sudo apt install ./build-release/pkg/f-firewall-core_*.deb` ([which packages](#which-packages)).
 
 apt brings in what `f` needs and does not ship. The shared libraries were worked out from the binaries when the package was built; the rest is declared, because nothing can see it from a binary:
 
@@ -638,11 +648,14 @@ What runs: `f-backup` (Python) does the work as root. `f-confd` runs it for the 
 
 ## What the release publishes
 
-Each [release](https://github.com/einheitdev/f/releases) carries five files. `sha256sum -c --ignore-missing SHA256SUMS` checks whichever of them you downloaded.
+Each [release](https://github.com/einheitdev/f/releases) carries these files (up to 0.16, one `.deb`, `f-firewall_<version>-1_amd64.deb`, held all of f). `sha256sum -c --ignore-missing SHA256SUMS` checks whichever of them you downloaded.
 
 | file | what it is | what to do with it |
 |---|---|---|
-| `f-firewall_<version>-1_amd64.deb` | up to 0.16, the firewall: `fd`, `einheit-f`, the compiler, the units, firstboot. From 0.17 the [metapackage](#which-packages), beside `f-firewall-core`, `f-cli`, `f-console`, `f-appliance` and `f-kubernetes` (revision `-2`) | `sudo apt install ./f-*_<version>-*_amd64.deb` on Debian 13 for all of f, then [the host path](#the-host-path-a-vm-or-server-that-keeps-its-network) or [the long path's step 3](#3-mount-bpffs) |
+| `f-firewall-core_<version>-1_amd64.deb` | the firewall alone: `fwd`, `fctl`, the compiler `fwl` ([which packages](#which-packages)) | `sudo apt install ./f-firewall-core_<version>-1_amd64.deb` on Debian 13 for a host firewall run from a policy file and `systemctl` |
+| `f-cli_<version>-1_amd64.deb`, `f-console_<version>-1_amd64.deb`, `f-appliance_<version>-1_amd64.deb`, `f-kubernetes_<version>-1_amd64.deb` | einheit's packages around the core: the CLI and `f-confd`, the web console, the appliance's services, the CNI plugin and agent ([which packages](#which-packages)) | install with the core and with each other, in one `apt install` |
+| `f-firewall_<version>-1_amd64.deb` | the metapackage: nothing of its own, depends on the five above at this version | `sudo apt install ./f-*_<version>-1_amd64.deb` for all of f, then [the host path](#the-host-path-a-vm-or-server-that-keeps-its-network) or [the long path's step 3](#3-mount-bpffs) |
+| `f-firewall-core-<version>.tar.gz` | the core's own source: `fwd`, `fctl` and `fwl` and their tests, nothing of the CLI, the console or their frameworks (`ci/build.py dist-core`) | build the firewall from Debian's libraries with no network (`cmake -DF_CORE_ONLY=ON`), or package it ([packaging/debian-core](../packaging/debian-core)) |
 | `f-firewall-<version>-Linux.tar.gz` | the same files as the `.deb`s, as a tree (`usr/`, `etc/`, `var/` under one top directory), without the package's dependencies or its install script | for a system without dpkg, or for staging into an image: `sudo tar -xzf f-firewall-<version>-Linux.tar.gz -C / --strip-components=1`, then the apt packages of [step 2](#2-install-it) (or your distribution's equivalents), `sudo systemctl daemon-reload`, and `f-install verify`. firstboot copies `fd.yaml` into `/etc/f` as the package's install script does. This route has not been walked; the `.deb` has. |
 | `fwl-<version>-py3-none-any.whl` | the policy compiler alone, `fwl` | `pip install` it into a virtual environment to write and test policy on a laptop or in CI ([FWL guide, before you start](fwl/README.md#before-you-start)) |
 | `f-<version>.tgz` | the Helm chart, for Kubernetes | the same chart as `oci://ghcr.io/einheitdev/charts/f`; [kubernetes.md § With Helm](kubernetes.md#with-helm) |
