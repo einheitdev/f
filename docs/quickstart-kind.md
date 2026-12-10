@@ -427,7 +427,8 @@ Every node's agent runs the same check before it enforces a FirewallPolicy, so a
 kubectl apply -f web-guard.yaml
 kubectl f status --wait
 kubectl -n demo exec client -- sh -c 'for i in 1 2 3 4 5 6; do
-  wget -qO /dev/null -T 2 http://web && echo "$i ok" || echo "$i refused"
+  wget -qO /dev/null -T 2 http://web 2>/dev/null && echo "$i ok" ||
+    echo "$i refused"
 done'
 ```
 
@@ -441,15 +442,12 @@ f is healthy on all 2 nodes
 1 ok
 2 ok
 3 ok
-wget: download timed out
 4 refused
-wget: download timed out
 5 refused
-wget: download timed out
 6 refused
 ```
 
-The fourth connection's SYN got the client banned. The SYN itself passed, but the rest of its handshake did not, so that connection times out, and everything after it is refused: the same as the tests' fifth step, seen from the client. In a minute the ban expires. The exact count can vary by one with timing (a second boundary can fall inside the loop). Run the loop again after a minute to see it reset.
+The fourth connection's SYN got the client banned. The SYN itself passed, but the rest of its handshake did not, so that connection times out (wget's own message, `download timed out`, is left out with `2>/dev/null`, since it can arrive before or after the line around it), and everything after it is refused: the same as the tests' fifth step, seen from the client. In a minute the ban expires. The exact count can vary by one with timing (a second boundary can fall inside the loop). Run the loop again after a minute to see it reset.
 
 `ssh-guard` in [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl) is a fuller example, with a blocklist kept as data.
 
