@@ -597,9 +597,7 @@ Logging in and out, and everything under *Changing the policy*. All carry a CSRF
 
 - `fd` answers one request at a time. While it compiles and loads a large policy (a few seconds at thirty zones) a page may say that `fd` is not answering; a Confirm, Revert or Apply pressed then is still sent and waits for it.
 
-- One policy file. `fd` compiles the file it watches; a policy split over several files is edited with `einheit-f`.
 - A window is at least a minute: that is `fd`'s minimum.
-- `fd` has no "revert now" of its own. The dashboard disarms `fd`'s timer, loads the bundle the timer would have gone back to and restores the file, in that order; if the dashboard died between the first and the second step, the change would stay.
 - With `fd`'s file watcher on (`watch.enabled` in `fd.yaml`), `fd` also notices the file the dashboard has just written and loads it a second time; that is harmless. If it noticed first, the window would have nothing to revert to: the dashboard detects that, puts the previous policy back and asks you to apply again.
 - A candidate belongs to an account, not to a browser session: the same account in two browsers edits the same candidate.
 

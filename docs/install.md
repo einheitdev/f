@@ -413,10 +413,10 @@ $ sudo apt install $(grep -v '^#' ci/build-deps.txt) dpkg-dev file
 $ cmake --preset release
 $ cmake --build --preset release
 $ cpack --config build-release/CPackConfig.cmake -B build-release/pkg
-CPack: - package: /…/f/build-release/pkg/f-firewall-core_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-appliance_0.17.0-1_amd64.deb generated.
 CPack: - package: /…/f/build-release/pkg/f-cli_0.17.0-1_amd64.deb generated.
 CPack: - package: /…/f/build-release/pkg/f-console_0.17.0-1_amd64.deb generated.
-CPack: - package: /…/f/build-release/pkg/f-appliance_0.17.0-1_amd64.deb generated.
+CPack: - package: /…/f/build-release/pkg/f-firewall-core_0.17.0-1_amd64.deb generated.
 CPack: - package: /…/f/build-release/pkg/f-kubernetes_0.17.0-1_amd64.deb generated.
 CPack: - package: /…/f/build-release/pkg/f-firewall_0.17.0-1_amd64.deb generated.
 CPack: - package: /…/f/build-release/pkg/f-firewall-0.17.0-Linux.tar.gz generated.
