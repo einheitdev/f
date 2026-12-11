@@ -331,7 +331,7 @@ interfaces:
 
 ### 3. From cloud-init
 
-There are two shapes. Both need f installed in the image first: the `.deb` has to be baked into the image, as the APT repository ([Updating](#updating)) is not published yet.
+There are two shapes. Both need f installed in the image first: bake the `.deb`s into the image, or install them from the APT repository ([Updating](#updating)) while the image is built.
 
 **A `#cloud-config` that writes the document and runs firstboot.** `cloud-init schema` accepts this, but it has **not** been run at an instance's boot:
 
@@ -609,7 +609,7 @@ $ sudo apt update && sudo apt install f-firewall
 
 An upgrade by apt restarts `f-confd` and the console, and `fd` only when it must ([f-firewall-core's postinst](../deploy/debian/core/postinst) says when: the upgrade from a version before 0.17 is one, since the running daemon is the removed `/usr/bin/fd`); there is no window. Each package restarts only its own units ([deploy/debian](../deploy/debian)).
 
-**The repository is not published yet.** Until its key exists and the site serves it, `https://einheit.dev/repo` answers 404, and a package built without the key (`deploy/apt/einheit-archive-keyring.asc`) says so on `update check` instead of trusting anything.
+**The repository's key** is `einheit APT archive <ci@einheit.dev>`, ed25519, fingerprint `9F59 70C1 4BD6 1823 FA30  0FAD 0D10 8503 EA4C 13AD`; check it with `gpg --show-keys /usr/share/keyrings/einheit-archive-keyring.asc` after the download. f's packages carry the same key from 0.17.0 on. A package built without it (no `deploy/apt/einheit-archive-keyring.asc` in the tree) says so on `update check` instead of trusting anything.
 
 ## Backups
 
