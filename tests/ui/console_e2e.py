@@ -6993,6 +6993,13 @@ def rule_sheet_checks(b, c, url, shots):
           bad = b.js(RULE_TOOLS_OVERLAP)
           c.that(not bad, f"rules of {zone} at {w}px, {theme}: no line "
                           f"number under a tool ({bad})")
+          # The zone header's drop rate: a minus only before something
+          # dropped, never "-0/s".
+          facts = b.js("(document.querySelector('#zone-facts') || "
+                       "{}).textContent || ''")
+          c.that(not re.search("−[^1-9/]*/s", facts),
+                 f"rules of {zone}: no minus before a zero rate "
+                 f"({facts!r})")
           b.shot(shots / f"rules-tools-{zone}-{theme}-{w}.png")
     _set_pref(b, url, "theme", "dark")
     b.size(*DESKTOP)

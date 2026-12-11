@@ -140,6 +140,14 @@ auto PolicyFeatures(const FdAnswer& status) -> nlohmann::json;
 /// here; a long table name or prefix is the page's to wrap.
 auto RuleCells(const nlohmann::json& row) -> nlohmann::json;
 
+/// What a zone drops per second as the zone header and the picker
+/// say it: `shown` (the rate as the console's number format writes
+/// it, without a unit) after a minus sign and before "/s", as
+/// "\u221212/s". A rate that reads as zero ("0", "0.0") has no
+/// sign: "0/s", never "\u22120/s". Text that is not a number (the
+/// ellipsis of a rate not measured yet) is kept as it is.
+auto DroppedNote(const std::string& shown) -> std::string;
+
 /// One zone as the zone picker offers it (select.js): its name, the
 /// ports it filters (the first two and how many more as `sub`, all of
 /// them as `keys` so that a port's name finds its zone), how many

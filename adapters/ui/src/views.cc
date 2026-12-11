@@ -624,6 +624,14 @@ auto RuleCells(const json& row) -> json {
   return out;
 }
 
+auto DroppedNote(const std::string& shown) -> std::string {
+  // A minus is "taken away", and nothing taken away has no sign: a
+  // rate that reads as zero (or is not known yet) is written bare.
+  const bool some = std::ranges::any_of(
+      shown, [](char c) { return c >= '1' && c <= '9'; });
+  return (some ? "\u2212" : "") + shown + "/s";
+}
+
 auto ZoneOption(const std::string& zone,
                 const std::vector<std::string>& ports, size_t rules,
                 const json& rate) -> json {
@@ -644,7 +652,7 @@ auto ZoneOption(const std::string& zone,
               {"state", dropping ? "bad" : ""},
               {"state_title", "dropping now"}};
   if (counts) {
-    out["note"] = "\u2212" + rate.value("dropped", std::string()) + "/s";
+    out["note"] = DroppedNote(rate.value("dropped", std::string()));
     out["note_state"] = dropping ? "bad" : "";
     out["note_title"] = "Dropped per second, as the zone's own program "
                         "counts it (stats = on)";

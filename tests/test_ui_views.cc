@@ -837,9 +837,24 @@ TEST(ZoneOption, AZoneThatDoesNotCountHasNoRateAndNeverAZero) {
   // Counting and dropping nothing is a zero that was measured.
   const auto quiet = ZoneOption(
       "dmz", {}, 0, {{"dropped", "0"}, {"dropping", false}});
-  EXPECT_EQ(quiet["note"], "\u22120/s");
+  // A zero has no sign: "0/s", never "\u22120/s".
+  EXPECT_EQ(quiet["note"], "0/s");
   EXPECT_EQ(quiet["note_state"], "");
   EXPECT_EQ(quiet["sub"], "");
+}
+
+TEST(DroppedNote, AMinusOnlyBeforeSomethingDropped) {
+  EXPECT_EQ(DroppedNote("12"), "\u221212/s");
+  EXPECT_EQ(DroppedNote("0.4"), "\u22120.4/s");
+  EXPECT_EQ(DroppedNote("1.2k"), "\u22121.2k/s");
+  EXPECT_EQ(DroppedNote("1\u2019000"), "\u22121\u2019000/s");
+  // Zero, however the number format writes it, has no sign.
+  EXPECT_EQ(DroppedNote("0"), "0/s");
+  EXPECT_EQ(DroppedNote("0.0"), "0.0/s");
+  EXPECT_EQ(DroppedNote("0.0"), "0.0/s");
+  // Not measured yet: no sign on a number nobody has.
+  EXPECT_EQ(DroppedNote("\u2026"), "\u2026/s");
+  EXPECT_EQ(DroppedNote(""), "/s");
 }
 
 }  // namespace einheit::adapters::fw
