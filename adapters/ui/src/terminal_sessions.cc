@@ -256,6 +256,9 @@ auto TerminalSessions::Reader(std::shared_ptr<Session> s) -> void {
     if (s->master >= 0) close(s->master);
     s->conn = -1;
     s->master = -1;
+    // A close of ours names why, even when the terminal's hang-up was
+    // read before the loop saw `closing`.
+    if (s->closing && !s->why.empty()) why = s->why;
     End(*s, why);
   }
   if (log_) {
