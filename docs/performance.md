@@ -43,6 +43,9 @@ Netgate publishes a second figure for the same traffic through 10,000 ACLs. Meas
 | Netgate 8200 MAX, 10k ACLs | $1,749 | 18.55 Gb/s | 5.10 Gb/s |
 | **`f`, 10k prefixes** | ~200 EUR | **19.60 Gb/s** | **10.70 Gb/s** |
 
+![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](img/throughput-vs-appliances.png#gh-light-mode-only)
+![f against pfSense appliances: bidirectional L3 forwarding at IMIX, and through a 10,000-entry blocklist](img/throughput-vs-appliances-dark.png#gh-dark-mode-only)
+
 ![The same blocklist written as rules and as one table lookup](img/rules-vs-table.png#gh-light-mode-only)
 ![The same blocklist written as rules and as one table lookup](img/rules-vs-table-dark.png#gh-dark-mode-only)
 
