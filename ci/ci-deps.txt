@@ -14,3 +14,5 @@ llvm
 # binary (/usr/sbin/dnsmasq), as apply does on a box. -base is the binary
 # without the service, so nothing is started in the CI container.
 dnsmasq-base
+# f-history makes its deploy key with ssh-keygen (tests/test_f_history.py).
+openssh-client
