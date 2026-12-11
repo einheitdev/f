@@ -204,7 +204,6 @@ class CommitReloadTest : public ::testing::Test {
     // directory. A test that let it default would be writing into the
     // box's real one and racing every other test that did the same.
     cfg.policy_state_dir = tree.path() + "/state";
-    cfg.editor_pref_path = tree.path() + "/editor.yaml";
     auto tx = fw::NewFLocalTransport(cfg);
     EXPECT_TRUE(tx.has_value());
     (*tx)->Connect();

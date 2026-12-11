@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "f/sysconfig/editors.h"
 #include "f/sysconfig/net.h"
 #include "f/sysconfig/parse.h"
 #include "f/sysconfig/validate.h"
@@ -2462,6 +2463,61 @@ auto SetTimezone(std::string_view document, const std::string& tz)
   auto parsed = Reparse(out);
   if (!parsed) return std::unexpected(parsed.error());
   if (parsed->timezone != tz) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+auto SetEditor(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string> {
+  // Any valid shape of the document, in the one the editor edits
+  // (f/sysconfig/yaml_shape.h).
+  const std::string shaped = EditorShape(document);
+  document = shaped;
+  if (!FindEditor(name)) {
+    return std::unexpected(std::format(
+        "'{}' is not an editor this box runs: one of {}", name,
+        EditorNames()));
+  }
+  auto lines = SplitLines(document);
+  auto existing = FindTopLevelKey(lines, "editor");
+  if (existing != std::string::npos) {
+    lines[existing] = std::format("editor: {}", name);
+  } else {
+    // With the box's other scalars when it has them, else on top.
+    std::size_t at = 0;
+    for (const char* key : {"timezone", "hostname"}) {
+      const auto i = FindTopLevelKey(lines, key);
+      if (i != std::string::npos) {
+        at = i + 1;
+        break;
+      }
+    }
+    lines.insert(lines.begin() + static_cast<long>(at),
+                 std::format("editor: {}", name));
+    if (at == 0) lines.insert(lines.begin() + 1, "");
+  }
+  auto out = Join(lines);
+  auto parsed = Reparse(out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (parsed->editor != name) {
+    return std::unexpected(
+        "the edit did not take — nothing was changed");
+  }
+  return out;
+}
+
+auto ClearEditor(std::string_view document)
+    -> std::expected<std::string, std::string> {
+  const std::string shaped = EditorShape(document);
+  document = shaped;
+  auto out = DropTopLevelKey(document, "editor",
+                             "no editor is configured");
+  if (!out) return out;
+  auto parsed = Reparse(*out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (!parsed->editor.empty()) {
     return std::unexpected(
         "the edit did not take — nothing was changed");
   }

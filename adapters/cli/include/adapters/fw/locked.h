@@ -11,17 +11,28 @@
 /// locked mode they are refused with a sentence that says where the
 /// same thing is done instead.
 ///
-/// - `edit`, `set editor`: run an editor, which is a shell to whoever
-///   knows its escape (`:!sh` in vi), as root.
 /// - `load config`, `set ui certificate`: read a file named on the
 ///   command line, any file root may read.
 /// - `new file`, `rename file`, `delete file`: write, move or remove a
 ///   file named on the command line; in locked mode only a plain name
 ///   in the policy's own directory, never a path.
 ///
+/// `edit` is not refused. An editor is a shell to whoever knows its
+/// escape (`:!sh` in vi, `M-!` in emacs), so in locked mode it is the
+/// one the system configuration names (`set editor`, a role that may
+/// change the policy; $EDITOR and $VISUAL are gone from this process's
+/// environment), started in its restricted mode where it has one, in
+/// a transient systemd unit as a user that exists only while it runs,
+/// on a copy root reads back afterwards the way sudoedit does
+/// (adapters/fw/policy_editor.h). The sandbox is the boundary; an
+/// escape from the editor lands in it.
+///
 /// Everything else `einheit-f` runs as a helper (fwl, ip, journalctl,
-/// systemctl, f-install) is a fixed program with arguments the CLI
-/// builds, and stays.
+/// systemctl, systemd-run, f-install) is a fixed program with
+/// arguments the CLI builds, and stays. The `--editor-root`,
+/// `--edit-run-dir`, `--systemd-run` and `--systemctl` flags are for
+/// tests; they are not the caller's to set, because f-terminal writes
+/// this process's whole command line (include/f/terminal.h).
 
 #ifndef INCLUDE_ADAPTERS_FW_LOCKED_H_
 #define INCLUDE_ADAPTERS_FW_LOCKED_H_

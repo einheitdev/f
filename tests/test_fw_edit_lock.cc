@@ -27,9 +27,11 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -109,8 +111,14 @@ class Box {
     return p.string();
   }
 
+  /// Make `path` the configured editor: system.yaml names `nano`, and
+  /// `nano` (under the transport's editor root) is that script.
   auto UseEditor(const std::string& path) -> void {
-    Write(root_ / "editor.yaml", std::format("editor: {}\n", path));
+    const auto bin = root_ / "edroot" / "usr" / "bin";
+    fs::create_directories(bin);
+    fs::remove(bin / "nano");
+    fs::create_symlink(path, bin / "nano");
+    Write(root_ / "system.yaml", "editor: nano\n");
   }
 
   auto policy() const -> fs::path {
@@ -141,7 +149,12 @@ class Box {
     cfg.fwl_path = (root_ / "fwl").string();
     cfg.pin_path = (root_ / "pin").string();
     cfg.policy_state_dir = state();
-    cfg.editor_pref_path = (root_ / "editor.yaml").string();
+    cfg.system_config = (root_ / "system.yaml").string();
+    cfg.editor_root = (root_ / "edroot").string();
+    cfg.locked = locked_;
+    cfg.systemd_run = (root_ / "systemd-run").string();
+    cfg.systemctl = "/bin/true";
+    cfg.edit_run_dir = (root_ / "run-f-edit").string();
     auto tx = fw::NewFLocalTransport(cfg);
     EXPECT_TRUE(tx.has_value());
     (*tx)->Connect();
@@ -151,7 +164,22 @@ class Box {
   static constexpr const char* kGoodPolicy =
       "# f firewall rules\ndefault drop\n";
 
+  /// Run the transport as the console's terminal does, with a
+  /// systemd-run that runs the editor in place (the real unit is the
+  /// PTY suite's: tests/pty/suite_editor_sandbox.py). It records its
+  /// arguments beside it.
+  auto Lock() -> void {
+    locked_ = true;
+    MakeExecutable(root_ / "systemd-run",
+                   std::format("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n"
+                               "while [ \"$1\" != -- ]; do shift; done\n"
+                               "shift\nprog=$1\nfor a; do last=$a; done\n"
+                               "exec \"$prog\" \"$last\"\n",
+                               (root_ / "systemd-run.args").string()));
+  }
+
  private:
+  bool locked_ = false;
   fs::path root_;
   fs::path source_;
   static inline int counter_ = 0;
@@ -503,19 +531,53 @@ TEST(FwEditLock, AnEditorThatDiesDoesNotTouchTheCandidate) {
 
 TEST(FwEditLock, AnEditorThatIsNotThereIsNamedRatherThanRun) {
   // The rehearsal's finding: a missing editor reported as exit code
-  // 127, which reads as a program that ran and failed.
+  // 127, which reads as a program that ran and failed. Now with the
+  // package that has it.
   Box box;
-  Write(box.path() / "editor.yaml", "editor: definitely-not-here-9f3a\n");
+  Write(box.path() / "system.yaml", "editor: zile\n");
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {}, "alice"));
+  ASSERT_FALSE(Ok(edited));
+  EXPECT_EQ(Err(edited), "editor_not_installed");
+  EXPECT_NE(Explain(edited).find("zile"), std::string::npos)
+      << Explain(edited);
+  EXPECT_NE(Explain(edited).find("apt install zile"), std::string::npos)
+      << Explain(edited);
+  EXPECT_EQ(Explain(edited).find("127"), std::string::npos)
+      << "an editor that is not installed is not a program that ran";
+}
+
+TEST(FwEditLock, NoConfiguredEditorSaysHowToChooseOne) {
+  Box box;
   auto alice = box.Transport();
   ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
   auto edited = Send(*alice, Req("edit", {}, "alice"));
   ASSERT_FALSE(Ok(edited));
   EXPECT_EQ(Err(edited), "no_editor");
-  EXPECT_NE(Explain(edited).find("definitely-not-here-9f3a"),
-            std::string::npos)
+  EXPECT_NE(Explain(edited).find("set editor"), std::string::npos)
       << Explain(edited);
-  EXPECT_EQ(Explain(edited).find("127"), std::string::npos)
-      << "an editor that is not installed is not a program that ran";
+}
+
+TEST(FwEditLock, TheEnvironmentChoosesNoEditor) {
+  // $EDITOR and $VISUAL name nothing on this box: only system.yaml.
+  Box box;
+  auto marker = box.path() / "env-editor-ran";
+  auto env_editor = box.path() / "env-editor";
+  MakeExecutable(env_editor,
+                 std::format("#!/bin/sh\ntouch {}\n", marker.string()));
+  ::setenv("EDITOR", env_editor.c_str(), 1);
+  ::setenv("VISUAL", env_editor.c_str(), 1);
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto refused = Send(*alice, Req("edit", {}, "alice"));
+  EXPECT_EQ(Err(refused), "no_editor");
+  box.UseEditor(box.ScriptEditor("configured", "default drop\n"));
+  auto edited = Send(*alice, Req("edit", {}, "alice"));
+  EXPECT_TRUE(Ok(edited)) << Explain(edited);
+  ::unsetenv("EDITOR");
+  ::unsetenv("VISUAL");
+  EXPECT_FALSE(fs::exists(marker));
 }
 
 TEST(FwEditLock, TheEditorIsRecordedOnTheLockWhileItRuns) {
@@ -537,7 +599,8 @@ TEST(FwEditLock, TheEditorIsRecordedOnTheLockWhileItRuns) {
 
   EXPECT_NE(Read(observed).find("EDITOR "), std::string::npos)
       << Read(observed);
-  EXPECT_NE(Read(observed).find("watching-editor"), std::string::npos)
+  // By the name the configuration gives it.
+  EXPECT_NE(Read(observed).find("nano"), std::string::npos)
       << Read(observed);
   // And it is cleared afterwards: a lock that permanently claims an
   // editor is open is as misleading as one that never says it.
@@ -546,36 +609,125 @@ TEST(FwEditLock, TheEditorIsRecordedOnTheLockWhileItRuns) {
   EXPECT_TRUE((*after)->editor.empty());
 }
 
-TEST(FwEditLock, SetEditorRefusesAMissingBinaryAndOffersWhatIsThere) {
+TEST(FwEditLock, SetEditorTakesANameFromTheListNeverACommand) {
   Box box;
   auto alice = box.Transport();
-  auto refused =
-      Send(*alice, Req("set_editor", {"definitely-not-here-9f3a"}));
-  ASSERT_FALSE(Ok(refused));
-  EXPECT_EQ(Err(refused), "no_such_editor");
-  // The offered list is probed. On any box running this test `sh`
-  // exists but is not an editor, and the list must not contain
-  // anything WhichBinary did not find.
-  const auto hint = refused.error->hint;
-  EXPECT_EQ(hint.find("definitely-not-here-9f3a"), std::string::npos)
-      << hint;
+  for (const char* bad : {"/bin/sh", "definitely-not-here-9f3a",
+                          "vim -c '!sh'", "sh"}) {
+    auto refused = Send(*alice, Req("set_editor", {bad}));
+    ASSERT_FALSE(Ok(refused)) << bad;
+    EXPECT_EQ(Err(refused), "no_such_editor") << bad;
+  }
+  // On the list but not installed: refused, with the package.
+  auto missing = Send(*alice, Req("set_editor", {"emacs"}));
+  ASSERT_FALSE(Ok(missing));
+  EXPECT_EQ(Err(missing), "editor_not_installed");
+  EXPECT_NE(Explain(missing).find("apt install emacs-nox"),
+            std::string::npos)
+      << Explain(missing);
 }
 
-TEST(FwEditLock, SetEditorStoresBesideTheOtherOperatorPreferences) {
+TEST(FwEditLock, SetEditorIsASystemEditStagedInTheSession) {
+  // The editor is the system configuration's: in a session it is
+  // staged like `set hostname`, and `edit` in that session uses it.
   Box box;
   auto editor = box.ScriptEditor("my-editor", "default drop\n");
+  box.UseEditor(editor);
+  Write(box.path() / "system.yaml", "");
   auto alice = box.Transport();
-  auto set = Send(*alice, Req("set_editor", {editor}));
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto set = Send(*alice, Req("set_editor", {"nano"}));
   ASSERT_TRUE(Ok(set)) << Explain(set);
-  EXPECT_EQ(Body(set).value("config", ""),
-            (box.path() / "editor.yaml").string());
-  EXPECT_NE(Read(box.path() / "editor.yaml").find(editor),
-            std::string::npos);
-  // And it is what `edit` then runs.
-  auto reported = Send(*alice, Req("set_editor"));
-  ASSERT_TRUE(Ok(reported));
-  EXPECT_EQ(Body(reported).value("editor", ""), editor);
-  EXPECT_EQ(Body(reported).value("state", ""), "resolved");
+  EXPECT_TRUE(Body(set).value("staged", false)) << Text(set);
+  // Not written until it is applied.
+  EXPECT_EQ(Read(box.path() / "system.yaml"), "");
+  auto shown = Send(*alice, Req("show_editor"));
+  ASSERT_TRUE(Ok(shown));
+  EXPECT_EQ(Body(shown).value("editor", ""), "nano");
+  EXPECT_TRUE(Body(shown).value("installed", false));
+  ASSERT_TRUE(Ok(Send(*alice, Req("edit", {}, "alice"))));
+  auto cleared = Send(*alice, Req("editor_clear"));
+  ASSERT_TRUE(Ok(cleared)) << Explain(cleared);
+  EXPECT_EQ(Body(Send(*alice, Req("show_editor"))).value("editor", "x"),
+            "");
+}
+
+TEST(FwEditLock, ShowEditorListsEveryEditorWithItsPackage) {
+  Box box;
+  box.UseEditor(box.ScriptEditor("e", "default drop\n"));
+  auto alice = box.Transport();
+  auto shown = Send(*alice, Req("show_editor"));
+  ASSERT_TRUE(Ok(shown));
+  const auto j = Body(shown);
+  EXPECT_EQ(j.value("editor", ""), "nano");
+  std::set<std::string> names;
+  for (const auto& e : j["editors"]) {
+    names.insert(e.value("name", ""));
+    if (e.value("name", "") == "nvim") {
+      EXPECT_EQ(e.value("package", ""), "neovim");
+      EXPECT_FALSE(e.value("installed", true));
+    }
+  }
+  EXPECT_EQ(names, (std::set<std::string>{"nano", "vim", "vi", "nvim",
+                                          "emacs", "mg", "zile"}));
+}
+
+// ── The console's terminal: the sandbox's side of it ────────────
+
+TEST(FwEditLock, LockedRunsTheEditorThroughTheSandboxUnit) {
+  Box box;
+  box.Lock();
+  box.UseEditor(box.ScriptEditor("good",
+                                 "default drop\nallow if pkt.dst_port == 22\n"));
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {}, "alice"));
+  ASSERT_TRUE(Ok(edited)) << Explain(edited);
+  EXPECT_TRUE(Body(edited).value("sandboxed", false));
+  EXPECT_NE(Body(edited).value("diff", "").find("+"), std::string::npos);
+  EXPECT_NE(Read(box.policy()).find("dst_port == 22"), std::string::npos);
+  const auto args = Read(box.path() / "systemd-run.args");
+  for (const char* want :
+       {"--pty", "--wait", "DynamicUser=yes", "PrivateNetwork=yes",
+        "ProtectSystem=strict", "ProtectHome=yes", "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=", "SHELL=/usr/sbin/nologin", "-R"}) {
+    EXPECT_NE(args.find(want), std::string::npos) << want << "\n" << args;
+  }
+  // The copy's directory is gone afterwards.
+  EXPECT_TRUE(fs::is_empty(box.path() / "run-f-edit"));
+}
+
+TEST(FwEditLock, LockedRefusesACopyReplacedWithALink) {
+  // The sudoedit checks, end to end: an editor that leaves a link to
+  // a secret where its copy was gets nothing read.
+  Box box;
+  box.Lock();
+  Write(box.path() / "secret", "SECRET default drop\n");
+  auto evil = box.path() / "evil";
+  MakeExecutable(evil, std::format("#!/bin/sh\nrm \"$1\"\nln -s {} \"$1\"\n",
+                                   (box.path() / "secret").string()));
+  box.UseEditor(evil.string());
+  const auto before = Read(box.policy());
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {}, "alice"));
+  ASSERT_FALSE(Ok(edited));
+  EXPECT_EQ(Err(edited), "edit_refused");
+  EXPECT_NE(Explain(edited).find("symbolic link"), std::string::npos)
+      << Explain(edited);
+  EXPECT_EQ(Read(box.policy()), before);
+}
+
+TEST(FwEditLock, LockedWithoutTheSandboxHasNoEditor) {
+  Box box;
+  box.Lock();
+  fs::remove(box.path() / "systemd-run");
+  box.UseEditor(box.ScriptEditor("good", "default drop\n"));
+  auto alice = box.Transport();
+  ASSERT_TRUE(Ok(Send(*alice, Req("configure", {}, "alice"))));
+  auto edited = Send(*alice, Req("edit", {}, "alice"));
+  ASSERT_FALSE(Ok(edited));
+  EXPECT_EQ(Err(edited), "no_sandbox");
 }
 
 // ── A policy in several files ───────────────────────────────────

@@ -228,6 +228,7 @@ TEST(ChangesYamlPaths, GroupOfEachSection) {
   EXPECT_EQ(id({"ssh", "port"}), "sys-ssh");
   EXPECT_EQ(id({"hostname"}), "sys-hostname");
   EXPECT_EQ(id({"timezone"}), "sys-timezone");
+  EXPECT_EQ(id({"editor"}), "sys-editor");
   EXPECT_EQ(id({"metrics", "port"}), "sys-metrics");
   EXPECT_EQ(fw::YamlGroupOf({"metrics"}).section, "services");
   EXPECT_EQ(id({"backups", "keep"}), "sys-backups");
@@ -458,6 +459,16 @@ TEST(ChangesWords, TimeZoneAndHostName) {
                                            "hostname: fw-02\n",
                                            "sys-hostname"));
   EXPECT_EQ(s, (std::vector<std::string>{"host name fw-01 → fw-02"}));
+}
+
+TEST(ChangesWords, Editor) {
+  EXPECT_EQ(Texts(fw::SummariseSystem("", "editor: vim\n", "sys-editor")),
+            (std::vector<std::string>{"editor vim"}));
+  EXPECT_EQ(Texts(fw::SummariseSystem("editor: vim\n", "editor: emacs\n",
+                                      "sys-editor")),
+            (std::vector<std::string>{"editor vim → emacs"}));
+  EXPECT_EQ(Texts(fw::SummariseSystem("editor: vim\n", "", "sys-editor")),
+            (std::vector<std::string>{"editor vim (none configured)"}));
 }
 
 TEST(ChangesWords, SectionsTheModelDoesNotKnow) {

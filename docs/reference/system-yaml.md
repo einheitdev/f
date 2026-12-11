@@ -398,6 +398,14 @@ metrics:
 
 ---
 
+## `editor`
+
+```yaml
+editor: vim
+```
+
+The editor `einheit-f edit` opens a policy file in, for everybody on the box: one of `nano`, `vim`, `vi`, `nvim`, `emacs`, `mg` and `zile`, each one program in `/usr/bin` (`f/sysconfig/editors.h`). A name off that list is refused (`SC134`): it is a name, never a command, because the CLI runs it as root. Without the key there is no editor and `edit` says how to choose one. `set editor <name>` and `no editor` write it, and an operator may run them as well as an admin. `$EDITOR` and `$VISUAL` play no part. Nothing is generated from it: `edit` reads it, and in the console's terminal runs that editor in a sandbox ([cli.md](cli.md#the-policy)).
+
 ## What gets generated from this
 
 | Artifact | From |

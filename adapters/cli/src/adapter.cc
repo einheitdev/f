@@ -35,6 +35,7 @@
 
 #include "f/counters.h"
 #include "f/rules.h"
+#include "f/sysconfig/editors.h"
 
 namespace einheit::adapters::fw {
 
@@ -2552,7 +2553,29 @@ auto RenderEdit(const Response& resp,
              Cell{changed ? "yes" : "no",
                   changed ? Semantic::Good
                           : Semantic::Dim}});
+  if (j.contains("editor") && j["editor"].is_string()) {
+    AddRow(t, {Cell{"editor", Semantic::Info},
+               Cell{j["editor"].get<std::string>(), Semantic::Dim}});
+  }
+  if (j.value("sandboxed", false)) {
+    AddRow(t, {Cell{"ran as", Semantic::Info},
+               Cell{"an unprivileged user in a sandbox", Semantic::Dim}});
+  }
   RenderFormatted(t, renderer);
+  // What this edit changed, against the file as it was before it: the
+  // operator reads it before the change goes anywhere near `commit`.
+  const auto diff = j.value("diff", std::string());
+  auto& out = Prose(renderer);
+  if (!diff.empty()) out << "\n" << diff;
+  if (j.value("validated", false) && j.value("edited", false)) {
+    out << "\nfwl check passed and the change is in the candidate: "
+           "`show diff` shows all of it, `commit confirmed` installs "
+           "it with a confirm window, `rollback candidate` takes it "
+           "back.\n";
+  }
+  if (j.contains("note") && j["note"].is_string()) {
+    out << j["note"].get<std::string>() << "\n";
+  }
 }
 
 /// The units the model implies, as systemd reported them AFTER the
@@ -2658,47 +2681,37 @@ auto RenderIfaceConfig(const Response& resp,
   RenderFormatted(t, renderer);
 }
 
-auto RenderSetEditor(const Response& resp,
-                     Renderer& renderer) -> void {
+/// `show editor`: what `set editor` chose, and every editor it may
+/// choose with whether this box has it and the package that does.
+auto RenderShowEditor(const Response& resp, Renderer& renderer) -> void {
   auto j = ParseData(resp);
+  const auto chosen = j.value("editor", std::string());
   Table t;
-  AddColumn(t, "FIELD", Align::Left, Priority::High);
-  AddColumn(t, "VALUE", Align::Left, Priority::High);
-  const auto chosen = j.value("editor", "");
-  AddRow(t, {Cell{"editor", Semantic::Info},
-             Cell{chosen.empty() ? "(none chosen)" : chosen,
-                  chosen.empty() ? Semantic::Warn : Semantic::Good}});
-  if (j.contains("state")) {
-    AddRow(t, {Cell{"state", Semantic::Info},
-               Cell{j["state"].get<std::string>(),
-                    j["state"] == "resolved" ? Semantic::Good
-                                             : Semantic::Warn}});
-  }
-  if (j.contains("source") && !chosen.empty()) {
-    AddRow(t, {Cell{"from", Semantic::Info},
-               Cell{j["source"].get<std::string>(), Semantic::Dim}});
-  }
-  // The list is what the box HAS, probed. An operator told
-  // `vim|nano|emacs` on an image carrying none of them is the
-  // rehearsal's finding.
-  if (j.contains("installed")) {
-    std::string have;
-    for (const auto& e : j["installed"]) {
-      if (!have.empty()) have += ", ";
-      have += e.get<std::string>();
-    }
-    AddRow(t, {Cell{"installed", Semantic::Info},
-               Cell{have.empty() ? "none on this box" : have,
-                    have.empty() ? Semantic::Bad : Semantic::Dim}});
-  }
-  for (const char* key : {"config", "preference_file"}) {
-    if (j.contains(key)) {
-      AddRow(t, {Cell{"preference", Semantic::Info},
-                 Cell{j[key].get<std::string>(), Semantic::Dim}});
-      break;
-    }
+  AddColumn(t, "EDITOR", Align::Left, Priority::High);
+  AddColumn(t, "INSTALLED", Align::Left, Priority::High);
+  AddColumn(t, "PROGRAM", Align::Left, Priority::Medium);
+  AddColumn(t, "PACKAGE", Align::Left, Priority::Medium);
+  for (const auto& e : j.value("editors", json::array())) {
+    const auto name = e.value("name", std::string());
+    const bool here = e.value("installed", false);
+    AddRow(t, {Cell{name == chosen ? name + " (configured)" : name,
+                    name == chosen ? Semantic::Good : Semantic::Default},
+               Cell{here ? "yes" : "no",
+                    here ? Semantic::Good : Semantic::Dim},
+               Cell{e.value("path", std::string()), Semantic::Dim},
+               Cell{e.value("package", std::string()), Semantic::Dim}});
   }
   RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  if (chosen.empty()) {
+    out << "No editor is configured, so `edit` has none to run: "
+           "`set editor <name>` chooses one for everybody on this box.\n";
+  } else if (!j.value("installed", false)) {
+    out << std::format(
+        "The configured editor, {}, is not installed: `apt install {}`, "
+        "or `set editor` another.\n",
+        chosen, j.value("package", std::string()));
+  }
 }
 
 /// `configure` / `configure force`.
@@ -5453,6 +5466,10 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeRenameFile(),
         MakeDeleteFile(),
         MakeSetEditor(),
+        MakeNoEditor(),
+        Show("editor", "show_editor",
+             "The editor `edit` runs, and which of the ones it may run "
+             "are installed"),
         MakeSetAddress(),
         MakeSetZone(),
         MakeNoZone(),
@@ -5680,8 +5697,8 @@ class FwAdapter final : public cli::ProductAdapter {
     } else if (wc == "edit" || wc == "new_file" ||
                wc == "rename_file" || wc == "delete_file") {
       RenderEdit(response, renderer);
-    } else if (wc == "set_editor") {
-      RenderSetEditor(response, renderer);
+    } else if (wc == "show_editor") {
+      RenderShowEditor(response, renderer);
     } else if ((wc == "zone_set" || wc == "zone_delete") &&
                ParseData(response).contains("statement")) {
       // The policy's side of a zone is a policy edit.
@@ -5703,6 +5720,7 @@ class FwAdapter final : public cli::ProductAdapter {
                wc == "dhcp_option_delete" ||
                wc == "dns_set" || wc == "dns_delete" ||
                wc == "dns_host_set" || wc == "dns_host_delete" ||
+               wc == "set_editor" || wc == "editor_clear" ||
                wc == "rollback_system") {
       RenderIfaceConfig(response, renderer);
     } else if (wc == "autoreload_set" || wc == "autoreload_off" ||
@@ -7412,8 +7430,13 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "edit";
     c.wire_command = "edit";
-    c.help = "Open a firewall rules file in the "
-             "editor (default: main source file). A policy in several "
+    c.help = "Open a firewall rules file in the configured editor "
+             "(`set editor`), on a copy: when the editor closes the copy "
+             "is checked with fwl, the change is shown, and only a copy "
+             "that compiles joins the candidate for `commit`. In the "
+             "console's terminal the editor runs in a sandbox as an "
+             "unprivileged user (default: main source file). A policy in "
+             "several "
              "files (`policy split`): `edit` or `edit main` opens "
              "main.fw, `edit <zone>` the file that holds that zone's "
              "blocks (a new zone's file is made with its block), and "
@@ -7438,13 +7461,32 @@ class FwAdapter final : public cli::ProductAdapter {
     CommandSpec c;
     c.path = "set editor";
     c.wire_command = "set_editor";
-    c.help = "Set preferred editor (vim, nano, emacs)";
-    c.role = RoleGate::AnyAuthenticated;
-    c.args = {{
+    c.help = "The editor `edit` runs, for everybody on this box: one of "
+             + ::f::sysconfig::EditorNames() +
+             ". Part of the system configuration (`editor:` in "
+             "system.yaml), applied and confirmed like the rest of it, "
+             "and never taken from $EDITOR or $VISUAL. `show editor` "
+             "says which are installed.";
+    c.role = RoleGate::OperatorOrAdmin;
+    ::einheit::cli::ArgSpec a{
         .name = "name",
-        .help = "Editor command name",
-        .required = false,
-    }};
+        .help = "One of " + ::f::sysconfig::EditorNames(),
+        .required = true,
+    };
+    for (const auto& e : ::f::sysconfig::Editors()) {
+      a.choices.emplace_back(e.name);
+    }
+    c.args = {a};
+    return c;
+  }
+
+  static auto MakeNoEditor() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no editor";
+    c.wire_command = "editor_clear";
+    c.help = "Take the editor out of the system configuration: `edit` "
+             "then says none is configured.";
+    c.role = RoleGate::OperatorOrAdmin;
     return c;
   }
 

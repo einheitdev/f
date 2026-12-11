@@ -14,6 +14,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "f/sysconfig/editors.h"
 #include "f/sysconfig/net.h"
 
 namespace f::sysconfig {
@@ -32,7 +33,7 @@ class Parser {
  public:
   auto Run(const YAML::Node& doc) -> SystemConfig {
     SystemConfig cfg;
-    RequireMapKeys(doc, {"addressing", "hostname", "timezone",
+    RequireMapKeys(doc, {"addressing", "hostname", "timezone", "editor",
                          "zones", "interfaces", "services", "routes",
                          "logging", "ssh", "metrics"},
                    "top level");
@@ -45,6 +46,7 @@ class Parser {
     }
     ParseHostname(doc["hostname"], &cfg);
     ParseTimezone(doc["timezone"], &cfg);
+    ParseEditor(doc["editor"], &cfg);
     ParseZones(doc["zones"], &cfg);
     ParseInterfaces(doc["interfaces"], &cfg);
     ParseServices(doc["services"], &cfg);
@@ -652,6 +654,24 @@ class Parser {
       return;
     }
     cfg->timezone = n.as<std::string>("");
+  }
+
+  auto ParseEditor(const YAML::Node& n, SystemConfig* cfg) -> void {
+    if (!n) return;
+    if (!n.IsScalar()) {
+      Err("SC102", SpanOf(n), "editor must be a single name");
+      return;
+    }
+    const auto name = n.as<std::string>("");
+    // A name from the list and never a command: einheit-f runs it as
+    // root (f/sysconfig/editors.h).
+    if (!FindEditor(name)) {
+      Err("SC134", SpanOf(n),
+          std::format("editor '{}' is not one this box runs", name),
+          std::format("one of {}", EditorNames()));
+      return;
+    }
+    cfg->editor = name;
   }
 
   auto ParseNtp(const YAML::Node& n, SystemConfig* cfg) -> void {

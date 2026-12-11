@@ -150,7 +150,10 @@ auto main(int argc, char** argv) -> int {
   std::string lease_file = f::lease::kLeaseFilePath;
   std::string device_journal = f::lease::kJournalPath;
   std::string policy_state_dir = "/var/lib/f/policy";
-  std::string editor_pref_path;
+  std::string editor_root;
+  std::string edit_run_dir = "/run/f-edit";
+  std::string systemd_run = "/usr/bin/systemd-run";
+  std::string systemctl = "/usr/bin/systemctl";
   std::string fwl_path = "fwl";
   std::string ui_users = "/etc/f/ui-users";
   std::string change_rules = f::sysconfig::kChangeRulesPath;
@@ -197,9 +200,21 @@ auto main(int argc, char** argv) -> int {
                  "that file; empty leaves the group alone");
   app.add_option("--fwl", fwl_path,
                  "The fwl compiler `commit` and validate-on-save run");
-  app.add_option("--editor-pref", editor_pref_path,
-                 "Per-user editor preference file (default "
-                 "~/.einheit/editor.yaml)");
+  // Test seams for `edit`: where the editors are, where a sandboxed
+  // edit's directory goes, and the systemd it runs in. The editor
+  // itself is the system configuration's (`set editor`).
+  app.add_option("--editor-root", editor_root,
+                 "Prefix to the editors' paths (tests only)")
+      ->group("");
+  app.add_option("--edit-run-dir", edit_run_dir,
+                 "Where a sandboxed edit's directory is made (tests only)")
+      ->group("");
+  app.add_option("--systemd-run", systemd_run,
+                 "The systemd-run a sandboxed edit uses (tests only)")
+      ->group("");
+  app.add_option("--systemctl", systemctl,
+                 "The systemctl a sandboxed edit uses (tests only)")
+      ->group("");
   app.add_option("--features", feature_paths.etc,
                  "This box's feature switches (`show features`)");
   app.add_option("--change-rules", change_rules,
@@ -209,8 +224,9 @@ auto main(int argc, char** argv) -> int {
                  "read when --features does not exist");
   app.add_flag("--locked", locked,
                "Restricted mode, as the web console's terminal runs it: "
-               "no shell, editor, $PAGER, or file named on the command "
-               "line (long output opens the CLI's own pager)");
+               "no shell, $PAGER, or file named on the command line "
+               "(long output opens the CLI's own pager), and `edit` runs "
+               "the configured editor in a sandbox");
 
   try {
     app.parse(argc, argv);
@@ -241,7 +257,10 @@ auto main(int argc, char** argv) -> int {
   tcfg.lease_file = lease_file;
   tcfg.device_journal = device_journal;
   tcfg.policy_state_dir = policy_state_dir;
-  tcfg.editor_pref_path = editor_pref_path;
+  tcfg.editor_root = editor_root;
+  tcfg.edit_run_dir = edit_run_dir;
+  tcfg.systemd_run = systemd_run;
+  tcfg.systemctl = systemctl;
   tcfg.fwl_path = fwl_path;
   tcfg.ui_users_path = ui_users;
   tcfg.ui_users_group = ui_users_group;
@@ -251,7 +270,9 @@ auto main(int argc, char** argv) -> int {
   if (locked) {
     // Nothing this process starts may be one the caller chose: no
     // pager, no editor, no shell from the environment. The framework's
-    // own main does the same; einheit-f has its own main.
+    // own main does the same; einheit-f has its own main. `edit` takes
+    // its editor from the system configuration, and in this mode runs
+    // it in a sandbox (adapters/fw/policy_editor.h).
     for (const char* name : {"PAGER", "EDITOR", "VISUAL", "SHELL"}) {
       unsetenv(name);
     }

@@ -25,11 +25,20 @@ auto IsPlainFileName(std::string_view name) -> bool {
 auto LockedRefusal(std::string_view command,
                    const std::vector<std::string>& args)
     -> std::optional<std::string> {
-  if (command == "edit" || command == "set_editor") {
-    return std::string(
-        "there is no editor in this terminal: an editor is a shell to "
-        "whoever knows its escape. Change the policy with `set rule` "
-        "and its siblings here, or in the console's Policy, Editor");
+  // `edit` runs (in a sandbox, policy_editor.h), but on a policy file
+  // only: root reads the file it is given into the editor's copy, so a
+  // path elsewhere (`edit /etc/shadow`, `edit ui-users`) would be a
+  // way to read any file root may.
+  if (command == "edit" && !args.empty()) {
+    const auto& a = args[0];
+    const bool word = ::f::policy::IsZoneName(a) || a == "main";
+    if (!word && !::f::policy::IsPolicyFileName(a)) {
+      return std::format(
+          "'{}' is not a policy file: in this terminal `edit` opens "
+          "`main`, a zone's file or a policy file by its path in the "
+          "policy (`show files`), never a path elsewhere",
+          a.size() > 80 ? a.substr(0, 80) + "..." : a);
+    }
   }
   if (command == "load_config") {
     return std::string(

@@ -3,6 +3,7 @@
 
 #include "adapters/fw/transport.h"
 #include "adapters/fw/locked.h"
+#include "adapters/fw/policy_editor.h"
 #include "adapters/fw/log_command.h"
 #include "adapters/fw/log_view.h"
 #include "adapters/fw/time_range.h"
@@ -31,6 +32,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,6 +91,7 @@
 #include "f/sysconfig/features.h"
 #include "f/sysconfig/ipv6.h"
 #include "f/sysconfig/edit.h"
+#include "f/sysconfig/editors.h"
 #include "f/sysconfig/model.h"
 #include "f/sysconfig/net.h"
 #include "f/sysconfig/networkd.h"
@@ -506,90 +509,12 @@ auto SendRawToFd(zmq::socket_t& sock, uint8_t cmd,
       static_cast<char*>(reply.data()), reply.size());
 }
 
-auto DefaultConfigPath() -> std::string {
-  const char* home = std::getenv("HOME");
-  if (!home) return "";
-  return std::format("{}/.config/einheit-f/config.yaml",
-                     home);
-}
-
-auto LoadCliConfig(const std::string& path) -> json {
-  if (path.empty()) return json::object();
-  std::ifstream f(path);
-  if (!f) return json::object();
-  try {
-    return json::parse(f);
-  } catch (...) {
-    return json::object();
-  }
-}
-
-auto SaveCliConfig(const std::string& path,
-                   const json& cfg) -> bool {
-  if (path.empty()) return false;
-  auto dir = std::filesystem::path(path).parent_path();
-  std::filesystem::create_directories(dir);
-  std::ofstream f(path);
-  if (!f) return false;
-  f << cfg.dump(2) << "\n";
-  return f.good();
-}
-
-/// The absolute path of `name` on PATH, or empty. The framework's
-/// probe — one implementation, so the list `set editor` offers and the
-/// list the first-use prompt offers cannot disagree.
-///
-/// An appliance image is not a workstation. `vim` is a workstation
-/// habit and is not installed on one; `nano` is, and on a BusyBox
-/// image `vi` is a symlink. Asking the filesystem before the exec is
-/// the difference between "there is no editor called vim on this box"
-/// and `vim exited with code 127`, which reads as a program that ran
-/// and failed.
-auto WhichBinary(const std::string& name) -> std::string {
-  return cli::WhichBinary(name);
-}
-
-/// Where this operator's editor preference lives.
-auto EditorPrefPath(const FLocalConfig& cfg) -> std::string {
-  return cfg.editor_pref_path.empty() ? cli::EditorPreferencePath()
-                                      : cfg.editor_pref_path;
-}
-
-/// Everything the resolution is made from, including the legacy
-/// product-local file.
-///
-/// The preference moved to `~/.einheit/editor.yaml` because it is an
-/// operator preference and not device configuration — the same place
-/// `theme.yaml` and `aliases.yaml` live. The old
-/// `~/.config/einheit-f/config.yaml` is still read when the new file
-/// says nothing, so a box that already had a setting does not
-/// silently lose it across the upgrade.
-auto EditorInputsFor(const FLocalConfig& cfg) -> cli::EditorInputs {
-  auto in = cli::ReadEditorInputs(EditorPrefPath(cfg));
-  if (in.stored.empty()) {
-    auto conf_path = cfg.config_path.empty() ? DefaultConfigPath()
-                                             : cfg.config_path;
-    auto cli_cfg = LoadCliConfig(conf_path);
-    if (cli_cfg.contains("editor") &&
-        cli_cfg["editor"].is_string()) {
-      in.stored = cli_cfg["editor"].get<std::string>();
-    }
-  }
-  return in;
-}
-
-auto ResolveEditorChoice(const FLocalConfig& cfg) -> cli::EditorChoice {
-  return cli::ResolveEditor(EditorInputsFor(cfg), cli::WhichBinary);
-}
-
-/// A comma-separated list of what is installed, for a message.
-auto EditorList(const std::vector<std::string>& names) -> std::string {
-  std::string out;
-  for (const auto& n : names) {
-    if (!out.empty()) out += ", ";
-    out += n;
-  }
-  return out;
+/// The legacy per-user editor preference, which `edit` no longer
+/// reads: named in the refusal on a box where one is left, so the
+/// operator who had chosen an editor is told how to choose it again.
+auto LegacyEditorPreference() -> std::string {
+  const auto in = cli::ReadEditorInputs(cli::EditorPreferencePath());
+  return ::f::sysconfig::FindEditor(in.stored) ? in.stored : "";
 }
 
 auto RunSubprocess(const std::vector<std::string>& argv)
@@ -632,9 +557,15 @@ auto RunSubprocess(const std::vector<std::string>& argv)
 
 auto RunInteractive(const std::vector<std::string>& argv)
     -> int {
+  const pid_t parent = ::getpid();
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
+    // The editor (or the systemd-run holding the sandboxed one) ends
+    // with this process: a dropped session must not leave an editor,
+    // and in the console's terminal a unit, behind it.
+    ::prctl(PR_SET_PDEATHSIG, SIGHUP);
+    if (::getppid() != parent) _exit(127);
     std::vector<char*> args;
     for (auto& a : argv) {
       args.push_back(const_cast<char*>(a.c_str()));
@@ -1012,6 +943,12 @@ class FLocalTransport final
     }
     if (req.command == "set_editor") {
       return HandleSetEditor(req);
+    }
+    if (req.command == "editor_clear") {
+      return HandleEditorClear(req);
+    }
+    if (req.command == "show_editor") {
+      return HandleShowEditor(req);
     }
     if (req.command == "iface_set_address") {
       return HandleIfaceSetAddress(req);
@@ -3965,6 +3902,20 @@ class FLocalTransport final
         }
         ApplyFilesToCandidate(*files, *after);
       }
+    } else if (!req.args.empty() &&
+               (req.args[0] == "main" ||
+                ::f::policy::IsZoneName(req.args[0]))) {
+      // One file holds every zone: `edit main` and `edit <zone>` are it.
+      const auto view = ::f::policy::ReadPolicy(ReadFile(SourcePath()));
+      const auto& zones = view.zones;
+      if (req.args[0] != "main" &&
+          std::find(zones.begin(), zones.end(), req.args[0]) ==
+              zones.end()) {
+        return MakeErr(req.id, "bad_argument",
+            std::format("the policy has no zone '{}'", req.args[0]),
+            "`show zones` lists them; `edit` opens the policy file");
+      }
+      target = SourcePath();
     } else if (!req.args.empty()) {
       target = req.args[0];
       // Resolve relative to the source directory.
@@ -4027,64 +3978,111 @@ class FLocalTransport final
           std::format("cannot stage an edit buffer at {}", scratch),
           "the policy state directory is not writable");
     }
+    const auto before = ReadFile(target);
 
-    // Say on the lock that an editor is open, so a second operator's
-    // `show configure lock` reports a session that is silent BECAUSE
-    // somebody is typing in it, rather than one that merely looks dead.
-    NoteEditorOnLock(picked->chosen);
-    int rc = RunInteractive({picked->chosen, scratch});
-    NoteEditorOnLock("");
-    if (rc != 0) {
-      return MakeErr(req.id, "editor_failed",
-          std::format("{} exited with code {}", picked->chosen, rc),
-          std::format("your text is kept at {}; `edit {}` reopens it",
-                      scratch, EditWord(target)));
-    }
+    for (;;) {
+      // Say on the lock that an editor is open, so a second operator's
+      // `show configure lock` reports a session that is silent BECAUSE
+      // somebody is typing in it, rather than one that merely looks
+      // dead.
+      NoteEditorOnLock(picked->name);
+      auto ran = RunEditor(*picked, scratch, target);
+      NoteEditorOnLock("");
+      if (!ran) return MakeErr(req.id, ran.error());
 
-    auto edited = ReadFile(scratch);
-    // Validate on save. `fwl check` runs against the SCRATCH file, so
-    // a refusal leaves the candidate byte-for-byte what it was rather
-    // than half-applied. A policy directory's file is checked with the
-    // others, as fd compiles them.
-    int crc = 0;
-    std::string cout;
-    if (SourceIsDir()) {
-      const auto checked = CheckWith(target, edited);
-      crc = checked.value("ok", false) ? 0 : 1;
-      cout = checked.value("raw", std::string());
-    } else {
-      std::tie(crc, cout) =
-          RunSubprocess({cfg_.fwl_path, "check", scratch});
-    }
-    if (crc != 0) {
-      return MakeErr(req.id, "validation_failed",
-          cout.empty()
-              ? std::format("fwl check refused the edited policy ({})",
-                            scratch)
-              : cout,
-          std::format("{} is UNCHANGED; your text is kept at {} and "
-                      "`edit {}` reopens it",
-                      target, scratch, EditWord(target)));
-    }
-    if (!WriteFile(target, edited)) {
-      return MakeErr(req.id, "write_failed",
-          std::format("fwl check passed but {} could not be written",
-                      target),
-          std::format("your text is kept at {}", scratch));
-    }
-    std::error_code ec;
-    std::filesystem::remove(scratch, ec);
+      auto edited = ReadFile(scratch);
+      // Validate on save. `fwl check` runs against the SCRATCH file,
+      // as root and on root's own copy, so a refusal leaves the
+      // candidate byte-for-byte what it was rather than half-applied.
+      // A policy directory's file is checked with the others, as fd
+      // compiles them.
+      int crc = 0;
+      std::string cout;
+      if (SourceIsDir()) {
+        const auto checked = CheckWith(target, edited);
+        crc = checked.value("ok", false) ? 0 : 1;
+        cout = checked.value("raw", std::string());
+      } else {
+        std::tie(crc, cout) =
+            RunSubprocess({cfg_.fwl_path, "check", scratch});
+      }
+      if (crc != 0) {
+        const auto why =
+            cout.empty()
+                ? std::format("fwl check refused the edited policy ({})",
+                              scratch)
+                : cout;
+        // At a terminal the operator decides at once: back into the
+        // editor with their text, or throw it away. Anywhere else, and
+        // on Enter, the text is kept for a later `edit`.
+        const char choice = AskAfterRefusal(why);
+        if (choice == 'e') continue;
+        if (choice == 'd') {
+          std::error_code ec;
+          std::filesystem::remove(scratch, ec);
+          return MakeErr(req.id, "edit_discarded",
+              std::format("the edit was discarded: {} is UNCHANGED",
+                          target),
+              std::format("`edit {}` starts again from the candidate",
+                          EditWord(target)));
+        }
+        return MakeErr(req.id, "validation_failed", why,
+            std::format("{} is UNCHANGED; your text is kept at {} and "
+                        "`edit {}` reopens it",
+                        target, scratch, EditWord(target)));
+      }
+      if (!WriteFile(target, edited)) {
+        return MakeErr(req.id, "write_failed",
+            std::format("fwl check passed but {} could not be written",
+                        target),
+            std::format("your text is kept at {}", scratch));
+      }
+      std::error_code ec;
+      std::filesystem::remove(scratch, ec);
 
-    auto& snapshot = candidate_.snapshots[target];
-    bool changed = (edited != snapshot);
-    json j = {
-        {"file", target},
-        {"changed", changed},
-        {"editor", picked->chosen},
-        {"validated", true},
-    };
-    if (!resumed.is_null()) j["note"] = resumed;
-    return MakeOk(req.id, j);
+      auto& snapshot = candidate_.snapshots[target];
+      json j = {
+          {"file", target},
+          {"changed", edited != snapshot},
+          {"edited", edited != before},
+          {"editor", picked->name},
+          {"sandboxed", cfg_.locked},
+          {"validated", true},
+      };
+      // What this edit changed, against the file before it: shown
+      // before anything goes near `commit`.
+      if (edited != before) {
+        j["diff"] = std::format(
+            "--- {} (before this edit)\n+++ {} (edited)\n{}",
+            EditWord(target), EditWord(target),
+            DiffText(DiffSummary(before, edited)));
+      }
+      if (!resumed.is_null()) j["note"] = resumed;
+      return MakeOk(req.id, j);
+    }
+  }
+
+  /// After fwl refused an edit: `e` to edit again, `d` to discard it,
+  /// `k` to keep the text for a later `edit`. Asked only at a
+  /// terminal: a question written to a pipe is a hang.
+  auto AskAfterRefusal(const std::string& why) -> char {
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return 'k';
+    std::fprintf(stderr, "%s%s", why.c_str(),
+                 why.ends_with('\n') ? "" : "\n");
+    std::fprintf(stderr,
+                 "fwl check refused the edit, so nothing was written. "
+                 "[e]dit again, [d]iscard it, or Enter to keep the text "
+                 "for later: ");
+    std::fflush(stderr);
+    std::string line;
+    if (!std::getline(std::cin, line)) return 'k';
+    for (const char c : line) {
+      if (c == ' ' || c == '\t') continue;
+      if (c == 'e' || c == 'E') return 'e';
+      if (c == 'd' || c == 'D') return 'd';
+      break;
+    }
+    return 'k';
   }
 
   /// Where a rejected or in-progress edit buffer lives for this
@@ -4174,89 +4172,169 @@ class FLocalTransport final
     return MakeOk(req.id, j);
   }
 
-  /// Resolve the editor, prompting on first use.
-  auto PickEditor() -> std::expected<cli::EditorChoice, proto::ResponseError> {
-    auto choice = ResolveEditorChoice(cfg_);
-    if (!choice.chosen.empty()) return choice;
+  /// The editor `edit` runs, as the configuration names it.
+  struct PickedEditor {
+    std::string name;
+    std::string path;
+    EditorKind kind = EditorKind::kOther;
+  };
 
-    if (choice.needs_prompt) {
-      if (auto chosen = PromptForEditor(choice); !chosen.empty()) {
-        auto in = EditorInputsFor(cfg_);
-        in.stored = chosen;
-        return cli::ResolveEditor(in, cli::WhichBinary);
+  /// The configured editor, or why there is none to run. Never the
+  /// environment's: $EDITOR and $VISUAL choose nothing on this box,
+  /// over SSH or in the console (policy_editor.h).
+  auto PickEditor() -> std::expected<PickedEditor, proto::ResponseError> {
+    const auto name = ConfiguredEditor();
+    const auto have = InstalledEditors();
+    if (name.empty()) {
+      std::string hint =
+          have.empty()
+              ? std::format("none of {} is installed: `apt install nano` "
+                            "installs one, then `set editor nano`; `set "
+                            "rule` and `set forward` change the policy "
+                            "without an editor",
+                            sc::EditorNames())
+              : std::format("`set editor <name>` chooses one for this "
+                            "box; installed here: {}",
+                            have);
+      if (!cfg_.locked) {
+        if (const auto old = LegacyEditorPreference(); !old.empty()) {
+          hint += std::format(
+              ". Your own choice in {} ({}) is no longer read: the "
+              "editor is the box's configuration now",
+              cli::EditorPreferencePath(), old);
+        }
       }
       return std::unexpected(proto::ResponseError{
+          "no_editor", "no editor is configured on this box", hint});
+    }
+    const auto* spec = sc::FindEditor(name);
+    if (!spec) {
+      return std::unexpected(proto::ResponseError{
           "no_editor",
-          choice.installed.empty()
-              ? std::string("no editor is installed on this box")
-              : std::format("no editor has been chosen yet; this box "
-                            "has {}",
-                            EditorList(choice.installed)),
-          choice.installed.empty()
-              ? "install one, for example `apt install nano`, then run "
-                "`edit` again; `set rule` and `set forward` change the "
-                "policy without an editor"
-              : std::format("`set editor {}` picks one",
-                            choice.installed.front())});
+          std::format("the configured editor '{}' is not one this box "
+                      "runs",
+                      name),
+          std::format("`set editor` one of {}", sc::EditorNames())});
     }
     // Asked for something that is not here. Running a DIFFERENT editor
     // is not the fix: that is how an operator ends up in vi believing
     // they are in nano and cannot get out.
-    return std::unexpected(proto::ResponseError{
-        "no_editor",
-        std::format("there is no '{}' on this box ({})", choice.asked,
-                    cli::EditorSourceWord(choice.source)),
-        choice.installed.empty()
-            ? "no editor is installed at all; `set rule` and `set "
-              "forward` compose a policy without one"
-            : std::format("installed: {} — `set editor {}` picks one",
-                          EditorList(choice.installed),
-                          choice.installed.front())});
+    if (!EditorInstalled(*spec)) {
+      return std::unexpected(proto::ResponseError{
+          "editor_not_installed",
+          std::format("the configured editor, {}, is not installed on "
+                      "this box ({} is missing)",
+                      name, EditorPath(*spec)),
+          std::format("`apt install {}` installs it, or `set editor` "
+                      "another{}",
+                      spec->package,
+                      have.empty() ? std::string()
+                                   : "; installed here: " + have)});
+    }
+    PickedEditor out{name, EditorPath(*spec), EditorKind::kOther};
+    std::error_code ec;
+    const auto resolved = std::filesystem::canonical(out.path, ec);
+    out.kind = KindOf(name, ec ? out.path : resolved.string());
+    return out;
   }
 
-  /// Ask the operator, once, which of the editors THIS BOX HAS they
-  /// want. Returns empty when there is nothing to ask or nobody to
-  /// ask: a prompt written to a pipe is a hang, and a menu of editors
-  /// that are not installed is the rehearsal's defect with extra
-  /// steps.
-  auto PromptForEditor(const cli::EditorChoice& choice) -> std::string {
-    if (choice.installed.empty()) return "";
-    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) return "";
-    std::fprintf(stderr,
-                 "No editor has been chosen yet. This box has:\n");
-    for (std::size_t i = 0; i < choice.installed.size(); ++i) {
-      std::fprintf(stderr, "  %zu) %s\n", i + 1,
-                   choice.installed[i].c_str());
+  /// Run the editor on `scratch`: over SSH as the operator, in the
+  /// console's terminal in its sandbox.
+  auto RunEditor(const PickedEditor& ed, const std::string& scratch,
+                 const std::string& target)
+      -> std::expected<void, proto::ResponseError> {
+    if (cfg_.locked) return RunSandboxedEditor(ed, scratch, target);
+    const int rc = RunInteractive(PlainEditorArgv(ed.path, scratch));
+    if (rc != 0) {
+      return std::unexpected(proto::ResponseError{
+          "editor_failed",
+          std::format("{} exited with code {}", ed.name, rc),
+          std::format("your text is kept at {}; `edit {}` reopens it",
+                      scratch, EditWord(target))});
     }
-    std::fprintf(stderr, "Pick one [1-%zu], or Enter to cancel: ",
-                 choice.installed.size());
-    std::fflush(stderr);
-    std::string line;
-    if (!std::getline(std::cin, line)) return "";
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
-                             line.back() == ' ')) {
-      line.pop_back();
+    return {};
+  }
+
+  /// The sudoedit model (policy_editor.h): a copy in a directory of
+  /// its own, the editor in a transient unit as a user that exists
+  /// only while it runs, the unit stopped, and the copy read back by
+  /// root with every check sudoedit makes.
+  auto RunSandboxedEditor(const PickedEditor& ed,
+                          const std::string& scratch,
+                          const std::string& target)
+      -> std::expected<void, proto::ResponseError> {
+    namespace fs = std::filesystem;
+    const auto kept = std::format("{} is unchanged; your text is kept "
+                                  "at {} and `edit {}` reopens it",
+                                  target, scratch, EditWord(target));
+    std::error_code ec;
+    if (!fs::exists(cfg_.systemd_run, ec) ||
+        (cfg_.systemd_run == FLocalConfig{}.systemd_run &&
+         !fs::exists("/run/systemd/system", ec))) {
+      return std::unexpected(proto::ResponseError{
+          "no_sandbox",
+          "this terminal runs an editor only in a systemd sandbox, and "
+          "systemd is not running this box",
+          "`set rule` and its siblings change the policy here, or the "
+          "console's Policy, Editor"});
     }
-    if (line.empty()) return "";
-    std::size_t pick = 0;
-    for (const char c : line) {
-      if (c < '0' || c > '9') return "";
-      pick = pick * 10 + static_cast<std::size_t>(c - '0');
+    // What a session that died left behind: a directory whose unit
+    // has ended (RuntimeDirectoryPreserve keeps it).
+    SweepEditDirs(cfg_.edit_run_dir, [this](const std::string& id) {
+      return RunSubprocess({cfg_.systemctl, "is-active", "--quiet",
+                            "f-edit-" + id + ".service"})
+                 .first == 0;
+    });
+    const auto id = NewEditId();
+    const auto name = fs::path(target).filename().string();
+    auto dir = PrepareEditDir(cfg_.edit_run_dir, id, name,
+                              ReadFile(scratch));
+    if (!dir) {
+      return std::unexpected(proto::ResponseError{
+          "no_sandbox", "cannot make the editor's directory: " +
+                            dir.error(),
+          kept});
     }
-    if (pick < 1 || pick > choice.installed.size()) return "";
-    const auto name = choice.installed[pick - 1];
-    // Remember it, so this is genuinely a FIRST-use prompt. A prompt
-    // that reappears every session is a prompt operators learn to
-    // dismiss without reading.
-    auto saved = cli::SaveEditorPreference(EditorPrefPath(cfg_), name,
-                                           cli::WhichBinary);
-    std::fprintf(stderr,
-                 saved ? "Using %s from now on (%s).\n"
-                       : "Using %s for this session only — %s.\n",
-                 name.c_str(),
-                 saved ? EditorPrefPath(cfg_).c_str()
-                       : saved.error().message.c_str());
-    return name;
+    SandboxRun run;
+    run.systemd_run = cfg_.systemd_run;
+    run.unit = "f-edit-" + id;
+    // RuntimeDirectory= is relative to /run.
+    auto base = cfg_.edit_run_dir;
+    if (base.starts_with("/run/")) base = base.substr(5);
+    run.runtime_name = base + "/" + id;
+    run.dir = *dir;
+    const char* term = std::getenv("TERM");
+    run.term = SafeTerm(term ? term : "");
+    run.bind_to = UnitFromCgroup(ReadFile("/proc/self/cgroup"));
+    const int rc = RunInteractive(SandboxArgv(
+        run, LockedEditorArgv(ed.kind, ed.path, *dir + "/" + name)));
+    // However systemd-run ended, the unit ends before its copy is
+    // read: nothing of it may run while root reads.
+    (void)RunSubprocess({cfg_.systemctl, "stop", run.unit + ".service"});
+    auto text = ReadBackEdit(*dir, name);
+    RemoveEditDir(*dir);
+    if (!text) {
+      return std::unexpected(proto::ResponseError{
+          "edit_refused", text.error(), kept});
+    }
+    // Kept whatever the exit code: an editor that died may still have
+    // saved what the operator typed.
+    if (!WriteFile(scratch, *text)) {
+      return std::unexpected(proto::ResponseError{
+          "scratch_failed",
+          std::format("cannot keep the edited text at {}", scratch),
+          "the policy state directory is not writable"});
+    }
+    if (rc != 0) {
+      return std::unexpected(proto::ResponseError{
+          "editor_failed",
+          std::format("{} ended with code {} in its sandbox (anything "
+                      "systemd-run said is above)",
+                      ed.name, rc),
+          std::format("your text is kept at {}; `edit {}` reopens it",
+                      scratch, EditWord(target))});
+    }
+    return {};
   }
 
   auto ResolveFwPath(const std::string& name)
@@ -5072,12 +5150,14 @@ class FLocalTransport final
 
   // -- policy content --------------------------------------------------
   //
-  // `new file` created an empty policy and `edit` shelled out to
-  // $EDITOR, which is not a CLI for a firewall. These verbs compose
-  // the changes an operator makes weekly — open a port, close one,
-  // forward one — and hand the result to the compiler before anything
-  // is written. `fwl check` stays the authority on what a policy
-  // means; nothing here reimplements it.
+  // These verbs compose the changes an operator makes weekly: open a
+  // port, close one, forward one. They hand the result to the compiler
+  // before anything is written. `edit` is the other way in, for what
+  // they cannot express: the editor the system configuration names
+  // (never $EDITOR), on a scratch copy, sandboxed in the console's
+  // terminal (policy_editor.h), with the same `fwl check` before the
+  // candidate takes the text. `fwl check` stays the authority on what
+  // a policy means; nothing here reimplements it.
 
   /// The `.fw` file holding `@xdp(<zone>)`, or why it cannot be named.
   ///
@@ -8758,54 +8838,116 @@ class FLocalTransport final
     return MakeOk(req.id, j);
   }
 
+  /// The editor this box's configuration names, staged in this
+  /// session or applied, or empty.
+  auto ConfiguredEditor() -> std::string {
+    auto parsed = sc::ParseSystemConfigString(SystemDocument());
+    return parsed ? parsed->editor : std::string();
+  }
+
+  /// Where an editor's program is on this box (`editor_root` is a
+  /// test's).
+  auto EditorPath(const sc::EditorSpec& e) const -> std::string {
+    return cfg_.editor_root + std::string(e.path);
+  }
+
+  auto EditorInstalled(const sc::EditorSpec& e) const -> bool {
+    return ::access(EditorPath(e).c_str(), X_OK) == 0;
+  }
+
+  /// The installed editors' names, for a message.
+  auto InstalledEditors() const -> std::string {
+    std::string out;
+    for (const auto& e : sc::Editors()) {
+      if (!EditorInstalled(e)) continue;
+      if (!out.empty()) out += ", ";
+      out += e.name;
+    }
+    return out;
+  }
+
+  /// `set editor <name>`: the system configuration's `editor:`, staged
+  /// in a session or applied with a confirm window like any other
+  /// system edit.
   auto HandleSetEditor(const proto::Request& req)
       -> proto::Response {
-    auto choice = ResolveEditorChoice(cfg_);
     if (req.args.empty()) {
-      // With no argument this REPORTS. Four states, kept apart: a
-      // resolved editor, a name that is not on this box, no editor at
-      // all, and nothing chosen yet.
-      json j = {
-          {"asked", choice.asked},
-          {"source", cli::EditorSourceWord(choice.source)},
-          {"editor", choice.chosen},
-          {"installed", choice.installed},
-          {"preference_file", EditorPrefPath(cfg_)},
-      };
-      if (choice.needs_prompt) {
-        j["state"] = "unset";
-      } else if (choice.asked_missing) {
-        j["state"] = choice.installed.empty() ? "no editor on this box"
-                                              : "asked-for editor missing";
-      } else {
-        j["state"] = "resolved";
-      }
-      return MakeOk(req.id, j);
+      return MakeErr(req.id, "missing_args",
+                     "Usage: set editor <name>",
+                     std::format("one of {}; `show editor` says which "
+                                 "are installed",
+                                 sc::EditorNames()));
     }
-    auto name = req.args[0];
-    auto path = EditorPrefPath(cfg_);
-    auto saved =
-        cli::SaveEditorPreference(path, name, cli::WhichBinary);
-    if (!saved) {
-      if (saved.error().code == cli::EditorError::NotInstalled) {
-        // Storing a name nothing on the box answers to just moves the
-        // failure to the next `edit`, where it arrives as an exit code
-        // and reads as a program that ran and failed. The list is
-        // probed, never a shipped `vim|nano|emacs`.
-        return MakeErr(req.id, "no_such_editor",
-            saved.error().message,
-            choice.installed.empty()
-                ? "no editor is installed at all"
-                : std::format("installed: {}",
-                              EditorList(choice.installed)));
-      }
-      return MakeErr(req.id, "save_failed", saved.error().message);
+    const auto& name = req.args[0];
+    const auto* spec = sc::FindEditor(name);
+    if (!spec) {
+      return MakeErr(req.id, "no_such_editor",
+          std::format("'{}' is not an editor this box runs", name),
+          std::format("one of {}: the editor is a name from that list, "
+                      "never a command",
+                      sc::EditorNames()));
     }
-    return MakeOk(req.id, {
-        {"editor", name},
-        {"path", cli::WhichBinary(name)},
-        {"config", path},
-    });
+    // Configuring an editor nobody can start moves the failure to the
+    // next `edit`. The package is named, since it is the fix.
+    if (!EditorInstalled(*spec)) {
+      const auto have = InstalledEditors();
+      return MakeErr(req.id, "editor_not_installed",
+          std::format("{} is not installed on this box ({} is missing)",
+                      name, EditorPath(*spec)),
+          std::format("`apt install {}` installs it{}", spec->package,
+                      have.empty() ? std::string()
+                                   : "; installed here: " + have));
+    }
+    auto edited = sc::SetEditor(SystemDocument(), name);
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "set the editor"},
+        {"value", name},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `no editor`.
+  auto HandleEditorClear(const proto::Request& req) -> proto::Response {
+    auto edited = sc::ClearEditor(SystemDocument());
+    if (!edited) {
+      return MakeErr(req.id, "invalid_edit", edited.error());
+    }
+    json j = {
+        {"action", "configure no editor"},
+        {"config", SystemConfigPath()},
+    };
+    if (auto f = InstallSystemDocument(req, *edited, &j)) return *f;
+    j["applied"] = true;
+    j["persisted"] = true;
+    return MakeOk(req.id, j);
+  }
+
+  /// `show editor`.
+  auto HandleShowEditor(const proto::Request& req) -> proto::Response {
+    const auto chosen = ConfiguredEditor();
+    json list = json::array();
+    json j = {{"editor", chosen}, {"config", SystemConfigPath()}};
+    for (const auto& e : sc::Editors()) {
+      const bool here = EditorInstalled(e);
+      list.push_back({{"name", std::string(e.name)},
+                      {"path", EditorPath(e)},
+                      {"package", std::string(e.package)},
+                      {"installed", here}});
+      if (e.name == chosen) {
+        j["installed"] = here;
+        j["path"] = EditorPath(e);
+        j["package"] = std::string(e.package);
+      }
+    }
+    j["editors"] = list;
+    return MakeOk(req.id, j);
   }
 
   /// The journal of f's units, as the console reads it: f-confd's

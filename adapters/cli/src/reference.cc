@@ -95,7 +95,8 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "timezone_clear", "ntp_set", "ntp_delete", "route_set",
       "route_delete", "vlan_set", "vlan_delete", "log_remote_set",
       "log_remote_delete", "set_reservation", "no_reservation",
-      "ssh_set", "ssh_delete", "metrics_set", "log_retention_set"};
+      "ssh_set", "ssh_delete", "metrics_set", "log_retention_set",
+      "set_editor", "editor_clear"};
   static const std::set<std::string> kOpens = {
       "commit_confirmed", "apply_system_confirmed", "apply_system_auto",
       "update_apply"};
@@ -116,7 +117,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "change_rule_set",
       "conntrack_set", "conntrack_clear", "iface_set_mtu",
       "iface_set_state",
-      "ui_user_set", "ui_user_delete", "ui_certificate_set", "set_editor",
+      "ui_user_set", "ui_user_delete", "ui_certificate_set",
       "save_config",
       "clear_configure_lock", "update_check", "update_download",
       "update_channel", "ssh_key_add", "ssh_key_delete", "backup_now",

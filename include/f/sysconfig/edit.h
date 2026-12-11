@@ -392,6 +392,18 @@ auto ClearTimezone(std::string_view document)
 auto SetTimezone(std::string_view document, const std::string& tz)
     -> std::expected<std::string, std::string>;
 
+/// Set the editor `edit` runs: a name from f/sysconfig/editors.h.
+///
+/// Whether it is installed is the caller's to check, on the box that
+/// will run it; this only refuses a name that is not on the list.
+auto SetEditor(std::string_view document, const std::string& name)
+    -> std::expected<std::string, std::string>;
+
+/// Take the editor out of the configuration: `edit` then says none is
+/// configured.
+auto ClearEditor(std::string_view document)
+    -> std::expected<std::string, std::string>;
+
 /// Remove the time service bound to `zone`.
 auto ClearNtp(std::string_view document, const std::string& zone)
     -> std::expected<std::string, std::string>;

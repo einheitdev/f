@@ -120,7 +120,6 @@ class TableCliTest : public ::testing::Test {
     cfg.fwl_path = "/bin/true";
     cfg.pin_path = (dir_ / "pin").string();
     cfg.policy_state_dir = (dir_ / "state").string();
-    cfg.editor_pref_path = (dir_ / "editor.yaml").string();
     auto tx = fw::NewFLocalTransport(cfg);
     EXPECT_TRUE(tx.has_value());
     (*tx)->Connect();

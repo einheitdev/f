@@ -111,7 +111,6 @@ class Box {
     cfg.fd_socket = "ipc://" + (root_ / "fd.sock").string();
     cfg.fw_source = (root_ / "rules").string();
     cfg.policy_state_dir = (root_ / "state").string();
-    cfg.editor_pref_path = (root_ / "editor.yaml").string();
     cfg.fwl_path = "/bin/true";
     cfg.networkd_dir = (root_ / "network").string();
     cfg.sysctl_dir = (root_ / "sysctl.d").string();

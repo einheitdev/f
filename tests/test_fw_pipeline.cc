@@ -423,8 +423,8 @@ class Pipeline : public ::testing::Test {
     cfg.fd_socket = "ipc://" + (root_ / "fd.sock").string();
     cfg.fw_source = Source().string();
     cfg.policy_state_dir = (root_ / "state").string();
-    cfg.editor_pref_path = (root_ / "editor.yaml").string();
     cfg.fwl_path = (root_ / "fwl").string();
+    cfg.editor_root = (root_ / "edroot").string();
     cfg.change_rules = RulesPath().string();
     return cfg;
   }
@@ -1831,8 +1831,10 @@ TEST_F(Pipeline, ASessionKeepsMainsImportsInStep) {
   // An editor that marks what it was given.
   WriteText(root_ / "ed", "#!/bin/sh\necho '# edited' >> \"$1\"\n");
   ::chmod((root_ / "ed").c_str(), 0755);
-  WriteText(root_ / "editor.yaml",
-            "editor: " + (root_ / "ed").string() + "\n");
+  // The configured editor, `nano`, is that script.
+  fs::create_directories(root_ / "edroot" / "usr" / "bin");
+  fs::create_symlink(root_ / "ed", root_ / "edroot" / "usr" / "bin" / "nano");
+  WriteText(System(), ReadText(System()) + "editor: nano\n");
   auto& tx = Login();
   ASSERT_TRUE(Ok(Ask(tx, "ada", "policy_split")));
   ASSERT_TRUE(Ok(Ask(tx, "ada", "confirm")));

@@ -560,6 +560,17 @@ struct SystemConfig {
   /// box whose clock is right in a zone nobody declared produces
   /// evidence that is correct and unreadable.
   std::string timezone;
+  /// The editor `edit` runs, a name from f/sysconfig/editors.h. Empty
+  /// means none is configured and `edit` says so.
+  ///
+  /// It is configuration rather than an operator's preference because
+  /// the console's terminal runs `einheit-f` as root for a person who
+  /// has no account on the box: the environment there is nobody's to
+  /// trust, and which program the box starts on their behalf is a
+  /// decision that belongs with the other decisions about the box,
+  /// made by a role that may change the policy and kept in its audit
+  /// trail.
+  std::string editor;
   std::vector<Zone> zones;
   std::vector<Interface> interfaces;
   std::vector<DhcpServer> dhcp;

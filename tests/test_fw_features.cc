@@ -405,7 +405,6 @@ class Box {
     cfg.fd_socket = "ipc://" + Path("fd.sock");
     cfg.fw_source = Path("rules");
     cfg.policy_state_dir = Path("state");
-    cfg.editor_pref_path = Path("editor.yaml");
     cfg.fwl_path = "/bin/true";
     cfg.features.etc = Path("features.yaml");
     cfg.features.packaged = Path("packaged.yaml");
