@@ -340,8 +340,8 @@ PLANTS = [
         "the editor opens the live .fw file, so a broken policy sits "
         "in the file fd reads for as long as the operator takes",
         "f/adapters/cli/src/transport.cc",
-        "    int rc = RunInteractive({picked->chosen, scratch});",
-        "    int rc = RunInteractive({picked->chosen, target});",
+        "    const int rc = RunInteractive(PlainEditorArgv(ed.path, scratch));",
+        "    const int rc = RunInteractive(PlainEditorArgv(ed.path, target));",
         GT("f", "test_fw_edit_lock",
            "FwEditLock.ABrokenSaveIsRefusedAndTheCandidateIsUntouched")),
     Plant(
@@ -349,10 +349,10 @@ PLANTS = [
         "the edited text becomes the candidate without being checked, "
         "so the first thing that notices is `commit`",
         "f/adapters/cli/src/transport.cc",
-        "    if (crc != 0) {\n"
-        "      return MakeErr(req.id, \"validation_failed\",",
-        "    if (false) {\n"
-        "      return MakeErr(req.id, \"validation_failed\",",
+        "      if (crc != 0) {\n"
+        "        const auto why =",
+        "      if (false) {\n"
+        "        const auto why =",
         GT("f", "test_fw_edit_lock",
            "FwEditLock.ABrokenSaveIsRefusedAndTheCandidateIsUntouched")),
     Plant(
@@ -360,12 +360,12 @@ PLANTS = [
         "the rejected buffer is deleted with the refusal, which makes "
         "validate-on-save a reason to avoid the editor",
         "f/adapters/cli/src/transport.cc",
-        "    if (crc != 0) {\n"
-        "      return MakeErr(req.id, \"validation_failed\",",
-        "    if (crc != 0) {\n"
-        "      std::error_code rm;\n"
-        "      std::filesystem::remove(scratch, rm);\n"
-        "      return MakeErr(req.id, \"validation_failed\",",
+        "      if (crc != 0) {\n"
+        "        const auto why =",
+        "      if (crc != 0) {\n"
+        "        std::error_code rm;\n"
+        "        std::filesystem::remove(scratch, rm);\n"
+        "        const auto why =",
         GT("f", "test_fw_edit_lock",
            "FwEditLock.ARefusedSaveKeepsTheOperatorsText")),
     Plant(
@@ -373,22 +373,46 @@ PLANTS = [
         "a session silent for twenty minutes because somebody is "
         "typing looks exactly like one that has been abandoned",
         "f/adapters/cli/src/transport.cc",
-        "    NoteEditorOnLock(picked->chosen);",
-        "    NoteEditorOnLock(\"\");",
+        "      NoteEditorOnLock(picked->name);",
+        "      NoteEditorOnLock(\"\");",
         GT("f", "test_fw_edit_lock",
            "FwEditLock.TheEditorIsRecordedOnTheLockWhileItRuns")),
+
+    # ── the console's terminal: the sandbox ─────────────────────────
     Plant(
-        "the_first_use_answer_is_not_remembered",
-        "the prompt reappears every session, which is how operators "
-        "learn to dismiss a prompt without reading it",
+        "the_terminal_runs_the_editor_unsandboxed",
+        "in the console's terminal the editor runs as root, which is "
+        "a root shell to whoever knows its escape",
         "f/adapters/cli/src/transport.cc",
-        "    auto saved = cli::SaveEditorPreference(EditorPrefPath(cfg_)"
-        ", name,\n"
-        "                                           cli::WhichBinary);",
-        "    auto saved = cli::SaveEditorPreference(\"\", name,\n"
-        "                                           cli::WhichBinary);",
-        PTY("f", "suite_editor.py",
-            "the_first_use_prompt_offers_what_this_box_actually_has")),
+        "    if (cfg_.locked) return RunSandboxedEditor(ed, scratch, target);",
+        "    if (false) return RunSandboxedEditor(ed, scratch, target);",
+        GT("f", "test_fw_edit_lock",
+           "FwEditLock.LockedRunsTheEditorThroughTheSandboxUnit")),
+    Plant(
+        "the_read_back_follows_a_link",
+        "root reads the copy back through whatever link the editor's "
+        "user left in its place, so any file root may read is shown",
+        "f/adapters/cli/src/policy_editor.cc",
+        "                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY |",
+        "                 O_RDONLY | O_NONBLOCK | O_NOCTTY |",
+        GT("f", "test_fw_policy_editor", "EditDir.ALinkIsNeverFollowed")),
+    Plant(
+        "the_read_back_takes_a_hard_link",
+        "a second name for the copy is read, the shape of an editor's "
+        "user handing root a file that is not its copy",
+        "f/adapters/cli/src/policy_editor.cc",
+        "  if (fs.st_nlink != 1) {",
+        "  if (false) {",
+        GT("f", "test_fw_policy_editor", "EditDir.AHardLinkIsRefused")),
+    Plant(
+        "the_terminal_edits_any_path",
+        "`edit /etc/shadow` in the console's terminal copies any file "
+        "root may read into the editor's hands",
+        "f/adapters/cli/src/locked.cc",
+        "  if (command == \"edit\" && !args.empty()) {",
+        "  if (false) {",
+        GT("f", "test_fw_locked",
+           "Locked.EditOpensAPolicyFileAndNothingElse")),
 ]
 
 

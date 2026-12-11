@@ -12,8 +12,10 @@ beside the console (`devbox.start_terminal`).
             to /terminal with the same session; it is restarted and
             closed; a page's suggestion is put at the prompt and not
             run; a dropped socket is reconnected
-  escapes   no shell, no editor, no file named on the command line, no
-            macro or alias file, and Ctrl-Z and Ctrl-\\ do not stop it
+  escapes   no shell, no editor that is a command or comes from the
+            environment, `edit` on a policy file only, no file named on
+            the command line, no macro or alias file, and Ctrl-Z and
+            Ctrl-\\ do not stop it
   full-screen  `log explore` and `history explore` draw and quit, and
             the drawer attached again replays them without typing the
             terminal's answers into the prompt
@@ -228,20 +230,26 @@ def kept_checks(b, c, args, url, password, e2e, height):
 
 
 def escape_checks(b, c, url):
-  """Nothing in it reaches a shell, an editor or a file."""
+  """Nothing in it reaches a shell, a chosen program or a file."""
   for line, said in (
       ("shell", "shell escape disabled by --locked"),
-      ("set editor vim", "no editor in this terminal"),
+      ("set editor /bin/sh", "not an editor this box runs"),
       ("load config /etc/shadow", "reads no file named"),
       ("macro list", "disabled by --locked"),
       ("alias x show status", "not written in a locked shell")):
     out = run(b, line, said)
     c.that(said in out, f"`{line}` is refused ({said})")
-  # In configure mode, where the file verbs and the editor are.
+  # In configure mode, where the file verbs and the editor are. The
+  # editor runs (sandboxed, tests/pty/suite_editor_sandbox.py) on a
+  # policy file only.
   run(b, "configure", "@f")
-  run(b, "edit", "no editor in this terminal")
-  c.that("no editor in this terminal" in text(b),
-         "`edit` in configure is refused")
+  out = run(b, "edit /etc/shadow", "not a policy file")
+  c.that("not a policy file" in out,
+         "`edit` of a file outside the policy is refused")
+  out = run(b, "edit", "@f")
+  c.that("no editor is configured" in out or "systemd sandbox" in out
+         or "sandbox" in text(b),
+         "`edit` runs only the configured editor, in its sandbox")
   out = run(b, "delete file /etc/passwd", "plain file name")
   c.that("plain file name" in out,
          "a file given as a path is refused in configure")
