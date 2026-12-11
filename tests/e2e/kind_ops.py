@@ -71,8 +71,8 @@ def api_seed(slices):
 
 def helm_install(run, args):
   """deploy/helm/f with default values but the images, and without
-  kube-proxy the documented line for such a cluster (README, kubernetes.md
-  § With Helm): the API seed, which no default can know, and
+  kube-proxy the documented line for such a cluster (kubernetes.md § With
+  Helm, quickstart-kind.md): the API seed, which no default can know, and
   `nodeports=1`, since nothing else serves NodePorts there."""
   img, tag = args.image.rsplit(":", 1)
   cimg, ctag = args.compiler_image.rsplit(":", 1)

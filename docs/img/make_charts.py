@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the README's charts, light and dark, from measured rig numbers.
+"""Draws the performance charts, light and dark, from measured rig numbers.
 
 Run from anywhere: python3 docs/img/make_charts.py. Writes PNGs next to
 this file, each twice: <name>.png in the light theme (the default, what
