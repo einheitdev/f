@@ -256,6 +256,15 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_editor.py
             $<TARGET_FILE:einheit-f>)
   set_tests_properties(PtyEditor PROPERTIES TIMEOUT 600)
+  # The editor in the console's terminal: a transient systemd unit as a
+  # user that exists only while it runs, and every escape typed into
+  # every editor. It needs root and systemd as PID 1 and says skipped
+  # anywhere else; tests/pty/editor_box.py runs it in a container.
+  add_test(NAME PtyEditorSandbox
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_editor_sandbox.py
+            $<TARGET_FILE:einheit-f>)
+  set_tests_properties(PtyEditorSandbox PROPERTIES TIMEOUT 1200)
   # `apply system auto`: a real f-confd in a scratch tree, a real
   # check process, and a real terminal. The claim it tests cannot be
   # made in-process — the check runs in the daemon, outlives the
@@ -277,14 +286,15 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
   # has finished by waiting for the prompt reads too early on a loaded
   # machine, and a suite that fails when the box is busy is a suite
   # people learn to ignore.
-  set_tests_properties(PtyShell PtyEditor PtyCommitAuto PtyLog
-                       PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(PtyShell PtyEditor PtyEditorSandbox PtyCommitAuto
+                       PtyLog PROPERTIES RUN_SERIAL TRUE)
   # Run as a user who is not an admin they have nothing to drive, and
   # say so (tests/pty/role.py) instead of failing case by case.
-  set_tests_properties(PtyShell PtyEditor PtyCommitAuto PtyLog
-                       PROPERTIES SKIP_RETURN_CODE 77)
+  set_tests_properties(PtyShell PtyEditor PtyEditorSandbox PtyCommitAuto
+                       PtyLog PROPERTIES SKIP_RETURN_CODE 77)
   # The driver lives in the framework's tree, which may be the pinned
   # fetch rather than a sibling checkout.
-  set_tests_properties(PtyShell PtyEditor PtyCommitAuto PtyLog
+  set_tests_properties(PtyShell PtyEditor PtyEditorSandbox PtyCommitAuto
+                       PtyLog
                        PROPERTIES ENVIRONMENT "F_CLI_DIR=${F_CLI_SOURCE_DIR}")
 endif()

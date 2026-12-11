@@ -40,19 +40,18 @@ struct FLocalConfig {
   std::string fw_source = "/etc/f/rules.fw";
   /// Path to the fwl compiler.
   std::string fwl_path = "fwl";
-  /// Preferred editor (overridden by set editor / $EDITOR).
-  std::string editor = "vim";
-  /// Persistent config file for CLI preferences.
-  ///
-  /// LEGACY. The editor preference moved to the framework's per-user
-  /// file (`~/.einheit/editor.yaml`, beside `theme.yaml` and
-  /// `aliases.yaml`) because it is an operator preference and not
-  /// device configuration. This path is still READ so a box that
-  /// already had one does not silently lose it across the upgrade.
-  std::string config_path;
-  /// Per-user editor preference file. Empty means the framework
-  /// default, `$HOME/.einheit/editor.yaml`.
-  std::string editor_pref_path;
+  /// Prefixed to the editor's path (f/sysconfig/editors.h), so a test
+  /// can put a scripted editor where `/usr/bin/nano` would be. Empty
+  /// on a box.
+  std::string editor_root;
+  /// Where a sandboxed edit's directory is made (policy_editor.h).
+  /// systemd's RuntimeDirectory= is relative to /run, so on a box it is
+  /// /run/f-edit; a test with a fake systemd-run points it elsewhere.
+  std::string edit_run_dir = "/run/f-edit";
+  /// The systemd-run and systemctl a sandboxed edit runs. A test points
+  /// them at fakes.
+  std::string systemd_run = "/usr/bin/systemd-run";
+  std::string systemctl = "/usr/bin/systemctl";
   /// Durable state for the POLICY candidate: the configure-mode edit
   /// lock and the stashes a takeover leaves behind.
   ///
@@ -136,8 +135,9 @@ struct FLocalConfig {
   /// so `show features` and every refusal say what the file says now;
   /// which commands exist was decided when the CLI started.
   ::f::sysconfig::FeaturePaths features;
-  /// `--locked`: the verbs locked.h names are refused. The web
-  /// console's terminal runs einheit-f so.
+  /// `--locked`: the verbs locked.h names are refused, and `edit` runs
+  /// the editor in its sandbox (policy_editor.h). The web console's
+  /// terminal runs einheit-f so.
   bool locked = false;
   /// The journalctl `show log` runs itself when f-confd is not there
   /// to ask. A test points it at a fake.

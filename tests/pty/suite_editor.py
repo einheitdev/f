@@ -2,7 +2,7 @@
 """PTY suite for `einheit-f`'s external editor and the policy edit lock.
 
 Nothing in this file can be reached any other way. An editor takes over
-the terminal and hands it back; a first-use prompt asks a question and
+the terminal and hands it back; a refused save asks what to do and
 waits for an answer; a lock is held across an editor session, which
 only means anything if a SECOND process can look at it while the first
 one is blocked inside `waitpid`. A test that calls the adapter sees
@@ -14,10 +14,13 @@ disk, so two sessions must not both hold configure mode, and the editor
 must never run on that file directly — a refused save has to leave it
 byte-for-byte what it was.
 
-The "editor" is a script. That is not a shortcut: a scripted editor can
-be made to read from the terminal, so the assertion that the CLI hands
-the terminal over and takes it back is a real one, and it can be made
-to write text nobody would type by accident.
+The editor is the system configuration's (`editor:` in system.yaml),
+never the environment's. The "editor" is a script, installed as
+`/usr/bin/nano` under `--editor-root`. That is not a shortcut: a
+scripted editor can be made to read from the terminal, so the
+assertion that the CLI hands the terminal over and takes it back is a
+real one, and it can be made to write text nobody would type by
+accident.
 
   suite_editor.py [path-to-einheit-f]
 """
@@ -90,7 +93,10 @@ class Sandbox:
     self.root = tempfile.mkdtemp(prefix="fedit.", dir="/tmp")
     self.policy = os.path.join(self.root, "rules.fw")
     self.state = os.path.join(self.root, "state")
-    self.pref = os.path.join(self.root, "editor.yaml")
+    self.system = os.path.join(self.root, "system.yaml")
+    # The editors' root: `nano` is /usr/bin/nano under it
+    # (--editor-root), and system.yaml names it.
+    self.edroot = os.path.join(self.root, "edroot")
     self.home = os.path.join(self.root, "home")
     _write(self.policy, GOOD_POLICY)
     self.fwl = os.path.join(self.root, "fwl")
@@ -102,12 +108,17 @@ class Sandbox:
     _write(path, body, executable=True)
     return path
 
-  def use_editor(self, path):
-    _write(self.pref, f"editor: {path}\n")
+  def use_editor(self, path, name="nano"):
+    """Make the script at `path` the configured editor `name`."""
+    link = os.path.join(self.edroot, "usr", "bin", name)
+    os.makedirs(os.path.dirname(link), exist_ok=True)
+    if os.path.lexists(link):
+      os.remove(link)
+    os.symlink(path, link)
+    _write(self.system, f"editor: {name}\n")
 
-  def no_editor_preference(self):
-    if os.path.exists(self.pref):
-      os.remove(self.pref)
+  def no_editor_configured(self):
+    _write(self.system, "")
 
   def policy_text(self):
     with open(self.policy, "r", encoding="utf-8") as f:
@@ -117,10 +128,10 @@ class Sandbox:
     return [
         "--source", self.policy,
         "--policy-state-dir", self.state,
-        "--editor-pref", self.pref,
+        "--editor-root", self.edroot,
         "--fwl", self.fwl,
         "--socket", f"ipc://{self.root}/fd.sock",
-        "--system-config", os.path.join(self.root, "system.yaml"),
+        "--system-config", self.system,
         "--networkd-dir", os.path.join(self.root, "net"),
         "--sysctl-dir", os.path.join(self.root, "sysctl"),
         "--dnsmasq-conf", os.path.join(self.root, "dnsmasq.conf"),
@@ -131,9 +142,8 @@ class Sandbox:
   def shell(self, **kw):
     kw.setdefault("home", self.home)
     env = dict(kw.pop("env_extra", {}) or {})
-    # A first-use prompt is only correct when NOTHING has named an
-    # editor, so the environment must not quietly answer for the
-    # operator through whatever this workstation exports.
+    # The environment names no editor on this box; a test that says so
+    # sets these itself.
     env.setdefault("EDITOR", "")
     env.setdefault("VISUAL", "")
     return Cli(BINARY, args=self.cli_args(), env_extra=env, **kw)
@@ -189,7 +199,11 @@ def a_broken_save_is_refused_and_the_candidate_is_untouched(s):
   try:
     cli.run("configure")
     cli.send("edit\r", 6.0, expect="EDITOR-OPEN")
-    out = plain(cli.send("BROKEN nonsense\r", 8.0, until_prompt=True))
+    asked = plain(cli.send("BROKEN nonsense\r", 8.0, expect="[e]dit again"))
+    s.check("at a terminal the operator is asked what to do",
+            "[e]dit again" in asked and "[d]iscard" in asked, asked)
+    # Enter keeps the text for later.
+    out = asked + plain(cli.send("\r", 8.0, until_prompt=True))
     # The box wraps long messages across its border, so fwl's own
     # words are checked rather than the sentence they arrived in.
     s.check("the save is refused at edit time, in fwl's own words",
@@ -237,7 +251,8 @@ def a_refused_save_can_be_resumed_rather_than_retyped(s):
   try:
     cli.run("configure")
     cli.send("edit\r", 6.0, expect="EDITOR-OPEN")
-    cli.send("BROKEN nonsense\r", 8.0, until_prompt=True)
+    cli.send("BROKEN nonsense\r", 8.0, expect="[e]dit again")
+    cli.send("\r", 8.0, until_prompt=True)
     # An editor that REPAIRS whatever buffer it is handed. It can only
     # succeed if the buffer it is handed still holds the rejected text.
     box.use_editor(box.editor(
@@ -253,65 +268,108 @@ def a_refused_save_can_be_resumed_rather_than_retyped(s):
     box.close()
 
 
-def the_first_use_prompt_offers_what_this_box_actually_has(s):
-  # The rehearsal found `set editor` accepting a hardcoded
-  # `vim|nano|emacs` on an image where `vim` was not installed. The
-  # prompt must be built by asking the filesystem.
+def a_refused_save_can_be_edited_again_at_once(s):
   box = Sandbox()
-  box.no_editor_preference()
-  # A PATH holding exactly one editor-shaped thing, so what the prompt
-  # offers is knowable rather than whatever this workstation has.
-  bindir = os.path.join(box.root, "bin")
-  _write(os.path.join(bindir, "nano"), INTERACTIVE_EDITOR,
-         executable=True)
-  # PATH is JUST that directory. A test that left the workstation's
-  # /usr/bin on the path would be asserting about whatever this
-  # machine happens to have installed, which is the very thing the
-  # probe exists to stop the CLI doing.
-  cli = box.shell(env_extra={"PATH": bindir})
+  box.use_editor(box.editor("term-editor", INTERACTIVE_EDITOR))
+  cli = box.shell()
   try:
     cli.run("configure")
-    out = plain(cli.send("edit\r", 6.0, expect="Pick one"))
-    s.check("the operator is asked", "No editor has been chosen" in out,
-            out)
-    s.check("and offered the editor this box has", "nano" in out, out)
-    s.check("but not one it does not have", "emacs" not in out, out)
-    s.check("nor the workstation habit that is not on an appliance",
-            "vim" not in out, out)
-    s.check("and not vi either, which a BusyBox image would have and "
-            "this one does not", "1) nano" in out and "2)" not in out,
-            out)
-    picked = cli.send("1\r", 8.0, expect="EDITOR-OPEN")
-    s.check("answering opens that editor", "EDITOR-OPEN" in plain(picked),
-            picked)
-    cli.send("allow\r", 8.0, until_prompt=True)
-    # A first-use prompt that reappears every session is a prompt
-    # operators learn to dismiss without reading.
-    again = plain(cli.send("edit\r", 6.0, expect="EDITOR-OPEN"))
-    s.check("and it is not asked a second time",
-            "No editor has been chosen" not in again, again)
-    cli.send("allow\r", 8.0, until_prompt=True)
-    s.check("the answer was written down",
-            "nano" in open(box.pref, encoding="utf-8").read(),
-            open(box.pref, encoding="utf-8").read())
+    cli.send("edit\r", 6.0, expect="EDITOR-OPEN")
+    cli.send("BROKEN nonsense\r", 8.0, expect="[e]dit again")
+    again = plain(cli.send("e\r", 8.0, expect="EDITOR-OPEN"))
+    s.check("`e` opens the editor again", "EDITOR-OPEN" in again, again)
+    out = plain(cli.send("allow if pkt.proto == icmp\r", 8.0,
+                         until_prompt=True))
+    s.check("and the second save is accepted",
+            "pkt.proto == icmp" in box.policy_text(), out)
+    s.check("with the change shown", "+" in out and "icmp" in out, out)
   finally:
     cli.close(remove_home=False)
     box.close()
 
 
-def a_box_with_no_editor_says_so_rather_than_prompting(s):
+def a_refused_save_can_be_discarded(s):
   box = Sandbox()
-  box.no_editor_preference()
-  empty = os.path.join(box.root, "emptybin")
-  os.makedirs(empty, exist_ok=True)
-  cli = box.shell(env_extra={"PATH": empty})
+  before = box.policy_text()
+  box.use_editor(box.editor("term-editor", INTERACTIVE_EDITOR))
+  cli = box.shell()
+  try:
+    cli.run("configure")
+    cli.send("edit\r", 6.0, expect="EDITOR-OPEN")
+    cli.send("BROKEN nonsense\r", 8.0, expect="[e]dit again")
+    out = plain(cli.send("d\r", 8.0, until_prompt=True))
+    s.check("`d` discards it", "discarded" in out, out)
+    s.check("and the candidate is what it was",
+            box.policy_text() == before, box.policy_text())
+    # The next `edit` starts from the candidate, not the broken text.
+    seen = plain(cli.send("edit\r", 6.0, expect="EDITOR-OPEN"))
+    cli.send("allow\r", 8.0, until_prompt=True)
+    s.check("and the next edit starts again from the candidate",
+            "reopening" not in seen, seen)
+  finally:
+    cli.close(remove_home=False)
+    box.close()
+
+
+def the_environment_does_not_choose_the_editor(s):
+  # $EDITOR and $VISUAL name nothing: only system.yaml's `editor:`.
+  box = Sandbox()
+  marker = os.path.join(box.root, "env-editor-ran")
+  env_editor = box.editor("env-editor", f"#!/bin/sh\ntouch {marker}\n")
+  box.no_editor_configured()
+  cli = box.shell(env_extra={"EDITOR": env_editor, "VISUAL": env_editor})
   try:
     cli.run("configure")
     out = plain(cli.run("edit", 8.0))
-    s.check("it refuses rather than offering an empty menu",
-            "no editor is installed" in out, out)
-    s.check("and names the way to compose a policy without one",
-            "set rule" in out, out)
+    s.check("with no editor configured, `edit` says so",
+            "no editor is configured" in out, out)
+    s.check("and says how to choose one", "set editor" in out, out)
+    s.check("and the environment's editor never ran",
+            not os.path.exists(marker), out)
+  finally:
+    cli.close(remove_home=False)
+    box.close()
+
+
+def set_editor_is_a_system_setting(s):
+  # `set editor` stages `editor:` in the system configuration, and
+  # `edit` in the same session uses it.
+  box = Sandbox()
+  box.use_editor(box.editor("term-editor", INTERACTIVE_EDITOR))
+  box.no_editor_configured()
+  cli = box.shell()
+  try:
+    shown = plain(cli.run("show editor", 8.0))
+    s.check("`show editor` lists the editors and what is installed",
+            "nano" in shown and "emacs-nox" in shown and "yes" in shown,
+            shown)
+    cli.run("configure")
+    bad = plain(cli.run("set editor /bin/sh", 8.0))
+    s.check("a command is not an editor", "not an editor" in bad, bad)
+    staged = plain(cli.run("set editor nano", 8.0))
+    s.check("`set editor nano` is staged like any system edit",
+            "staged" in staged, staged)
+    opened = plain(cli.send("edit\r", 6.0, expect="EDITOR-OPEN"))
+    s.check("and `edit` runs it", "EDITOR-OPEN" in opened, opened)
+    cli.send("allow\r", 8.0, until_prompt=True)
+    diff = plain(cli.run("show diff system", 8.0))
+    s.check("the change is the system configuration's",
+            "editor: nano" in diff, diff)
+  finally:
+    cli.close(remove_home=False)
+    box.close()
+
+
+def a_box_without_the_configured_editor_names_the_package(s):
+  box = Sandbox()
+  _write(box.system, "editor: zile\n")
+  cli = box.shell()
+  try:
+    cli.run("configure")
+    out = plain(cli.run("edit", 8.0))
+    s.check("it refuses rather than running another editor",
+            "zile" in out and "not installed" in out, out)
+    s.check("and names the package", "apt install zile" in out, out)
   finally:
     cli.close(remove_home=False)
     box.close()
@@ -340,7 +398,7 @@ def a_lock_is_held_for_as_long_as_the_editor_is_open(s):
             "held by" in text or "alice" in text or "editor" in text,
             text)
     s.check("and it names the editor that is running",
-            "term-editor" in text, text)
+            "nano" in text, text)
     s.check("and reports the holder as still running",
             "still running" in text, text)
 
@@ -354,7 +412,7 @@ def a_lock_is_held_for_as_long_as_the_editor_is_open(s):
     cli.send("allow\r", 8.0, until_prompt=True)
     after = box.oneshot("show", "configure", "lock")
     s.check("the editor is no longer reported once it closes",
-            "term-editor" not in (after.stdout + after.stderr),
+            "nano" not in (after.stdout + after.stderr),
             after.stdout + after.stderr)
   finally:
     cli.close(remove_home=False)
@@ -469,8 +527,11 @@ CASES = [
     a_good_save_reaches_the_candidate,
     a_broken_save_is_refused_and_the_candidate_is_untouched,
     a_refused_save_can_be_resumed_rather_than_retyped,
-    the_first_use_prompt_offers_what_this_box_actually_has,
-    a_box_with_no_editor_says_so_rather_than_prompting,
+    a_refused_save_can_be_edited_again_at_once,
+    a_refused_save_can_be_discarded,
+    the_environment_does_not_choose_the_editor,
+    set_editor_is_a_system_setting,
+    a_box_without_the_configured_editor_names_the_package,
     a_lock_is_held_for_as_long_as_the_editor_is_open,
     a_session_whose_process_died_does_not_wedge_the_box,
     two_sessions_opened_in_the_same_second_are_still_two,

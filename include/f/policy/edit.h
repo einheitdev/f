@@ -1,10 +1,13 @@
 /// @file edit.h
 /// @brief Reading and editing an FWL policy as text.
 ///
-/// The `.fw` file is the policy. Until this module existed, nothing on
-/// a box could put content into one: `new file` created an empty one
-/// and `edit` shelled out to `$EDITOR`, which is not a CLI for a
-/// firewall — it is a text editor with a firewall next to it.
+/// The `.fw` file is the policy. These are the edits made one at a
+/// time from the command line (`set rule`, `no rule`, `set forward`).
+/// The whole file is edited with `edit`, which opens it in the editor
+/// the system configuration names (`set editor`, never `$EDITOR`), on
+/// a scratch copy and, in the console's terminal, in a sandbox
+/// (adapters/fw/policy_editor.h); the same `fwl check` decides whether
+/// that text reaches the candidate.
 ///
 /// What this is **not** is a second FWL front end. It does not parse
 /// expressions, resolve helpers or know what a rule means. It knows

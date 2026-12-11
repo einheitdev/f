@@ -113,12 +113,20 @@ TEST(TerminalChild, ItsEnvironmentAndArgumentsAreWrittenHere) {
         "TERM=xterm-256color", "COLUMNS=100", "LINES=30"}) {
     EXPECT_NE(std::find(env.begin(), env.end(), want), env.end()) << want;
   }
+  // No program the CLI starts is named by its environment: not a
+  // pager, not a shell, and not an editor. `edit` in the terminal runs
+  // the editor `set editor` put in system.yaml, in a sandbox
+  // (adapters/fw/policy_editor.h), and einheit-f --locked unsets these
+  // again in case something else set them.
   for (const auto& e : env) {
     EXPECT_FALSE(e.starts_with("F_TERMINAL_SECRET")) << e;
     EXPECT_FALSE(e.starts_with("EDITOR") || e.starts_with("PAGER") ||
                  e.starts_with("SHELL") || e.starts_with("VISUAL"))
         << e;
   }
+  // HOME names nothing an editor could read a configuration from.
+  EXPECT_NE(std::find(env.begin(), env.end(), "HOME=/nonexistent"),
+            env.end());
   TerminalConfig cfg;
   EXPECT_EQ(ChildArgv(cfg),
             (std::vector<std::string>{"/usr/bin/einheit-f", "--locked"}));

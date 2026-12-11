@@ -38,7 +38,6 @@ class ConntrackVerbs : public ::testing::Test {
     cfg.fd_socket = "ipc://" + (root_ / "fd.sock").string();
     cfg.fw_source = (root_ / "rules").string();
     cfg.policy_state_dir = (root_ / "state").string();
-    cfg.editor_pref_path = (root_ / "editor.yaml").string();
     cfg.fwl_path = "/bin/true";
     auto tx = fw::NewFLocalTransport(cfg);
     EXPECT_TRUE(tx.has_value());

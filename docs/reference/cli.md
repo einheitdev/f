@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-167 commands, and 26 of the shell's own.
+169 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -120,7 +120,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 
 | Command | Role | Feature | Goes through | What it does |
 |---|---|---|---|---|
-| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the editor (default: main source file). |
+| `edit [<file>]` | operator | policy-edit | works on the candidate | Open a firewall rules file in the configured editor (`set editor`), on a copy: when the editor closes the copy is checked with fwl, the change is shown, and only a copy that compiles joins the candidate for `commit`. |
 
 ### endpoint
 
@@ -188,6 +188,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no dhcp option <zone> <number>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Stop sending a DHCP option that was set by number |
 | `no dns <zone>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop forwarding DNS for a zone |
 | `no dns host <name>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Stop answering a name here: every record of it goes, and the name is asked upstream like any other. |
+| `no editor` | operator | policy-edit | system: staged in `configure`; outside it, applied with a confirm window | Take the editor out of the system configuration: `edit` then says none is configured. |
 | `no forward <zone> <proto> <port>` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Remove both halves of a port forward |
 | `no gateway <interface>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Remove an interface's default gateway. |
 | `no history remote` | admin | history | immediate, not through the pipeline | Stop pushing the history, and forget the remote's pinned host key. |
@@ -277,7 +278,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set dhcp static-only <zone> <state>` | operator | dhcp | system: staged in `configure`; outside it, applied with a confirm window | Answer only devices that have a reservation. |
 | `set dns <zone> [<upstream>...]` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | Forward DNS for a zone. |
 | `set dns host <name> <address>` | operator | dns | system: staged in `configure`; outside it, applied with a confirm window | A name this box answers itself, wherever it forwards DNS: `set dns host nas.lab.example 10.9.0.7`. |
-| `set editor [<name>]` | any | policy-edit | immediate, not through the pipeline | Set preferred editor (vim, nano, emacs) |
+| `set editor <name>` | operator | policy-edit | system: staged in `configure`; outside it, applied with a confirm window | The editor `edit` runs, for everybody on this box: one of nano, vim, vi, nvim, emacs, mg, zile. |
 | `set forward <zone> <proto> <port> <target> [<from>...]` | operator | policy-edit + forwards | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Forward a port to a machine inside. |
 | `set gateway <interface> <address>` | operator | interfaces | system: staged in `configure`; outside it, applied with a confirm window | Set the default gateway of a statically addressed interface: the router everything without a route of its own is sent to. |
 | `set history remote <url> [branch <name>...]` | admin | history | immediate, not through the pipeline | Push the history to a git server over SSH after every commit: git@host:path.git or ssh://git@host:port/path.git, to the branch named after the box unless `branch <name>`. |
@@ -321,6 +322,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show diff system` | any | any system | reads | The system edits this session has staged, against the system configuration on the box |
 | `show dns` | any | dns | reads | The DNS forwarder of each zone, where it answers and whom it asks, and the names this box answers itself (`set dns host`) |
 | `show drops [<filter>...]` | any | - | reads | Packets the policy dropped, and the rule that dropped each, for zones that record them (`set zone <z> drop-events on`). |
+| `show editor` | any | policy-edit | reads | The editor `edit` runs, and which of the ones it may run are installed |
 | `show endpoints` | any | endpoints | reads | Every endpoint attached at runtime: its identity, zone and attach mode, and whether the running policy's program is on each hook right now -- asked of the kernel. |
 | `show features` | any | - | reads | What this box does at all: each feature, on or off, and where that was decided. |
 | `show files` | any | - | reads | List firewall rule files |
@@ -444,7 +446,7 @@ A commit runs the tests in `tests/*.pkt` beside the policy and refuses a candida
 | `--color always\|never\|auto` | |
 | `--ascii` | Force ASCII table borders. |
 | `--width N` | Override the detected terminal width. |
-| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no editor (`edit`, `set editor`), no `$PAGER` (long output opens the CLI's own pager), no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name), no macro or alias file, history in memory only. See [security.md](../security.md#the-terminal). |
+| `--locked` | Restricted mode, as the web console's terminal runs it: no shell, no `$PAGER` (long output opens the CLI's own pager), no file named on the command line (`load config`, `set ui certificate`; a policy file is a plain name, and `edit` opens only a file of the policy), no macro or alias file, history in memory only. `edit` runs the configured editor in a sandbox (below). See [security.md](../security.md#the-terminal). |
 | `--socket <endpoint>` | `fd` control socket. |
 | `--confd-socket <endpoint>` | `f-confd` control socket, the daemon that owns the commit-confirm revert timer. |
 | `--system-config <path>` | The system configuration. Default `/etc/f/system.yaml`. |
@@ -528,9 +530,11 @@ Three things about these are decisions rather than details.
 
 **A port needs a protocol.** `set rule lan allow 443` is refused. FWL does not infer the guard, and the reason is better than the guess: without it the program reads whatever bytes sit at the port offset of a packet that has no ports.
 
-**The editor never opens the candidate.** `f`'s candidate *is* the file on disk: the one `reload firewall` reads, the one `fd` reads on a cold start, and the one another operator's editor would show. So `edit` copies it into a scratch buffer, runs the editor there, and runs `fwl check` on the result; only a clean check writes it back. A refused save leaves the file byte-for-byte what it was and names the buffer that still holds your text, because refusing a broken save *and* deleting it would make validate-on-save a reason to avoid the editor.
+**The editor never opens the candidate.** `f`'s candidate *is* the file on disk: the one `reload firewall` reads, the one `fd` reads on a cold start, and the one another operator's editor would show. So `edit` copies it into a scratch buffer, runs the editor there, and runs `fwl check` on the result; only a clean check writes it back, and the reply shows what the edit changed against the file before it, so the change is read before `commit confirmed` installs it. A refused save leaves the file byte-for-byte what it was and names the buffer that still holds your text, because refusing a broken save *and* deleting it would make validate-on-save a reason to avoid the editor. At a terminal you are asked at once: `e` opens the editor again on your text, `d` discards it, and Enter keeps it for a later `edit`.
 
-**The editor is an operator preference, not device configuration.** It lives per user in `~/.einheit/editor.yaml`, beside `theme.yaml` and `aliases.yaml`; it is not in the committed configuration and not in a backup of it. Resolution order is the stored preference, then `$VISUAL`, then `$EDITOR`, then (and only then) a first-use prompt. That prompt offers what is **installed on this box**, found by asking the filesystem: `vim` is a workstation habit and an appliance image does not have it, `nano` usually is, and on a BusyBox image `vi` is a symlink. A configured editor that is missing is named as missing and never quietly replaced with another one, because running `vi` for somebody who asked for `nano` is how an operator ends up in an editor they cannot leave.
+**The editor is the box's configuration.** `set editor <name>` chooses it for everybody on the box, `no editor` takes it away, and `show editor` lists the editors, whether each is installed and the package that has it. It is `editor:` in system.yaml, so `set editor` is staged in a session and applied with a confirm window like `set hostname`, and it is in backups and in the history. An operator or an admin sets it: the roles that may change the policy. The name is one of `nano`, `vim`, `vi`, `nvim`, `emacs`, `mg` and `zile`, each mapped to one program in `/usr/bin`, and never a command. `$EDITOR` and `$VISUAL` choose nothing, over SSH or in the console: one rule, so the editor does not depend on how you reached the box. Over SSH the editor runs as you, with your environment and your own configuration files (`~/.vimrc`), on the scratch copy. A configured editor that is not installed is named, with the package that has it (`apt install emacs-nox`), and never quietly replaced with another one, because running `vi` for somebody who asked for `nano` is how an operator ends up in an editor they cannot leave. The f-cli package suggests `vim | neovim | nano | emacs-nox` and requires none of them. The per-user `~/.einheit/editor.yaml` of earlier versions is no longer read; `edit` names it when it finds one.
+
+**In the console's terminal the editor runs in a sandbox, on the sudoedit model.** The terminal runs `einheit-f --locked` as root for a person who has no account on the box, and an editor is a shell to whoever knows its escape (`:!sh` in vim, `M-!` in emacs). So there `edit` does what `sudoedit` does. The copy goes into a directory of its own, `/run/f-edit/<id>`, that only root can reach. The editor runs in a transient systemd unit (`systemd-run --pty`) with `DynamicUser=yes`, a user that exists only while it runs, and `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateNetwork`, `PrivateDevices`, `NoNewPrivileges`, an empty capability set, a system call filter, and `/etc/f`, `/var/lib/f`, `/run/f` and `/var/log` out of sight; `systemd-analyze security` rates it 0.6, SAFE. Its whole environment is a `HOME` in its directory, `TERM`, `LANG`, `PATH` and `SHELL=/usr/sbin/nologin`, and the unit is bound to the terminal's session, so it ends with it. When the unit has ended, root reads the copy back as sudoedit does: by name, never through a link, and only a single regular file owned by the unit's user, at most 8 MiB; then `fwl check` runs on root's own copy. The editor is also started in its restricted mode, as a second layer and not the boundary: `vim -Z` with no vimrc, plugins, swap file or viminfo; `nano -R -I`; `emacs -nw -Q` with its shell, terminal, eval, package and dired commands replaced by a refusal. Neovim 0.10 (Debian trixie) has no restricted mode, and emacs, mg and zile have none either: in them a shell command can still be run, and it runs as the unit's user, with no network, nothing to write but the copy and no file of root's to read. `tests/pty/suite_editor_sandbox.py` types the escapes into every editor.
 
 **A forward is one edit, not two.** `dnat` rewrites the destination and falls through; `redirect` is what emits the frame into the inside zone. A `redirect` whose guard is wider than its `dnat`'s sends untranslated frames inside, so the pair is always written together with one guard, character for character. The inside zone is derived from `system.yaml`: the model knows which segment an address is in, so you are not asked and cannot get it wrong.
 

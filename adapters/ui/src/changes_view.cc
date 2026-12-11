@@ -516,6 +516,16 @@ auto SumBox(const sc::SystemConfig& a, const sc::SystemConfig& b,
   };
   if (which == "hostname") one("host name", a.hostname, b.hostname);
   if (which == "timezone") one("time zone", a.timezone, b.timezone);
+  // Not the image's when it is taken away: `edit` then has none.
+  if (which == "editor" && a.editor != b.editor) {
+    if (a.editor.empty()) {
+      Add(out, "editor", b.editor);
+    } else if (b.editor.empty()) {
+      Del(out, "editor", a.editor + " (none configured)");
+    } else {
+      Mod(out, "editor", a.editor, b.editor);
+    }
+  }
 }
 
 // ---- a YAML text the model does not know, key by key ------------------
@@ -698,6 +708,9 @@ auto YamlGroupOf(const std::vector<std::string>& path,
   }
   if (top == "timezone") {
     return Key("sys-timezone", "settings", "Time zone", "clock");
+  }
+  if (top == "editor") {
+    return Key("sys-editor", "settings", "Editor", "file");
   }
   if (top == "interfaces" && path.size() >= 3 && path[2] == "gateway") {
     return Key("sys-routes", "network", "Routes", "network");
@@ -1035,6 +1048,7 @@ auto SummariseSystem(std::string_view live, std::string_view candidate,
     if (id == "sys-logging") SumLogging(*a, *b, &out);
     if (id == "sys-hostname") SumBox(*a, *b, "hostname", &out);
     if (id == "sys-timezone") SumBox(*a, *b, "timezone", &out);
+    if (id == "sys-editor") SumBox(*a, *b, "editor", &out);
   }
   if (out.empty()) {
     // What the model has no words for: the section key by key.
@@ -1051,7 +1065,8 @@ auto SummariseSystem(std::string_view live, std::string_view candidate,
         {"sys-ssh", {"ssh"}},
         {"sys-logging", {"logging"}},
         {"sys-hostname", {"hostname"}},
-        {"sys-timezone", {"timezone"}}};
+        {"sys-timezone", {"timezone"}},
+        {"sys-editor", {"editor"}}};
     std::vector<std::string> under;
     if (const auto it = kUnder.find(id); it != kUnder.end()) {
       under = it->second;

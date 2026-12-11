@@ -119,6 +119,12 @@ error[SC081]: 5:3: interface 'ens5' sets address: 10.0.0.5/24, but its addressin
 | `SC091` | `metrics.bind` is not an IPv4 address. | Leave it out: the policy then decides where it listens, as for the console. |
 | `SC092` | A warning: metrics are served over plain HTTP without a password. | `tls: on` and `auth: on` ([observability.md](../observability.md#on-an-appliance)). |
 
+### Editor
+
+| Code | Meaning | Usual fix |
+|---|---|---|
+| `SC134` | `editor:` is not one of the editors the box runs. | One of `nano`, `vim`, `vi`, `nvim`, `emacs`, `mg`, `zile`: a name, never a command (`einheit-f set editor <name>`). |
+
 ### Time
 
 | Code | Meaning | Usual fix |

@@ -14,6 +14,7 @@ add_library(einheit_adapter_fw STATIC
   src/reference.cc
   src/verbs.cc
   src/locked.cc
+  src/policy_editor.cc
   src/transport.cc
 )
 

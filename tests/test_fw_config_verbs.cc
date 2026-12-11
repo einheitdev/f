@@ -109,7 +109,6 @@ class ConfigVerbs : public ::testing::Test {
     cfg_.dnsmasq_conf = (dir_ / "gen" / "dnsmasq.conf").string();
     cfg_.sysctl_dir = (dir_ / "gen").string();
     cfg_.sysctl_proc_dir = (dir_ / "gen" / "proc").string();
-    cfg_.config_path = (dir_ / "cli.json").string();
     cfg_.fwl_path = (dir_ / "fwl-ok").string();
     // Nothing is listening on these; that is the point.
     cfg_.fd_socket = "ipc://" + (dir_ / "no-fd.sock").string();

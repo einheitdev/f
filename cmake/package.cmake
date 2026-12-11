@@ -112,9 +112,10 @@ python3-click (>= 8.0), python3-yaml, clang, libbpf-dev"
   SCRIPTS ${F_SCRIPTS}/core/postinst ${F_SCRIPTS}/core/postrm)
 
 # dnsmasq and chrony only when a zone binds dhcp, dns or ntp; `f-install
-# verify` says so. An editor because `edit` has nothing to run without
-# one. rsyslog and logrotate for the box's own log files and their
-# forwarding.
+# verify` says so. rsyslog and logrotate for the box's own log files and
+# their forwarding. The editors are only suggested: `edit` runs the one
+# the system configuration names (`set editor`, f/sysconfig/editors.h),
+# and when it is not installed says which package has it.
 f_package(cli TAKES_OVER
   SUMMARY "f: the appliance CLI einheit-f and its configuration daemon"
   DESCRIPTION " einheit-f, the shell of an f appliance; f-confd, which applies\n\
@@ -122,8 +123,8 @@ f_package(cli TAKES_OVER
  configures: dnsmasq, chrony, sshd and rsyslog drop-ins, f-metrics and\n\
  f-events."
   DEPENDS "${F_CORE_RELATION}, python3 (>= 3.11), python3-yaml, systemd"
-  RECOMMENDS "dnsmasq, chrony, nano | editor, rsyslog, rsyslog-gnutls, \
-logrotate"
+  RECOMMENDS "dnsmasq, chrony, rsyslog, rsyslog-gnutls, logrotate"
+  SUGGESTS "vim | neovim | nano | emacs-nox"
   SCRIPTS ${F_SCRIPTS}/cli/postinst ${F_SCRIPTS}/cli/postrm)
 
 # ieee-data for the maker of a network card on Traffic, Leases, read

@@ -6,6 +6,17 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 
 ## [Unreleased]
 
+### Added
+
+- **`edit` in the console's terminal, in a sandbox** ([docs/reference/cli-notes.md](docs/reference/cli-notes.md#the-policy), [docs/security.md](docs/security.md#the-terminal), [docs/dashboard.md](docs/dashboard.md)). The browser terminal (`einheit-f --locked`) now opens a policy file in a real editor, vim and nvim full-screen included. It follows the sudoedit model: the file is copied into `/run/f-edit/<id>`, the editor runs in a transient systemd unit (`systemd-run --pty`) with `DynamicUser=yes`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateNetwork`, `PrivateDevices`, `NoNewPrivileges`, no capabilities, a system call filter and `/etc/f`, `/var/lib/f`, `/run/f` and `/var/log` out of sight (`systemd-analyze security`: 0.6, SAFE), bound to the terminal's session; when the unit has ended root reads the copy back with sudoedit's checks (by name, no link, one regular file owned by the unit's user, at most 8 MiB) and runs `fwl check` on its own copy. The editor is also started in its restricted mode where it has one (`vim -Z` with no vimrc or plugins, `nano -R`, emacs `-Q` with its shell, eval, package and dired commands replaced), as a second layer. In the terminal `edit` opens only a file of the policy. Without systemd there is no editor in the terminal, and it says so. `tests/pty/suite_editor_sandbox.py` (run by `tests/pty/editor_box.py` in a container) types the escapes into every editor.
+- **The editor is the box's configuration: `set editor`, `no editor`, `show editor`**. `editor:` in `system.yaml` names one of `nano`, `vim`, `vi`, `nvim`, `emacs`, `mg` and `zile`, each one program in `/usr/bin`, never a command (`SC134` for anything else). `set editor` is a system edit, staged in a session and applied with a confirm window, and an operator's as well as an admin's; `show editor` lists the editors, which are installed and the package of each. The console's Changes names the change.
+- **`edit` shows what it changed, and asks after a refused save**: the reply has the diff of the file against what it was before the edit, and at a terminal a save `fwl check` refuses asks whether to edit it again (`e`), discard it (`d`) or keep the text for a later `edit` (Enter). `edit main` and `edit <zone>` open the policy file when the policy is one file.
+
+### Changed
+
+- **`$EDITOR` and `$VISUAL` choose no editor, over SSH or in the console**, and the per-user `~/.einheit/editor.yaml` is no longer read (`edit` names it when it finds one): `set editor <name>` chooses the editor for the box. Over SSH the editor still runs as you, with your environment and configuration files. The first-use prompt is gone: with no editor configured `edit` says how to choose one, and a configured editor that is not installed is named with its package. `einheit-f --editor-pref` is gone.
+- The f-cli package suggests `vim | neovim | nano | emacs-nox` instead of recommending `nano | editor`.
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

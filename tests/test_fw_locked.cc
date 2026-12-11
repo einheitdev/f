@@ -1,6 +1,7 @@
 /// @file test_fw_locked.cc
 /// @brief `einheit-f --locked`, as the web console's terminal runs it:
-/// no editor, no file named on the command line.
+/// no file named on the command line, and `edit` only on a policy
+/// file (the editor itself runs in a sandbox: test_fw_policy_editor.cc).
 
 #include <string>
 #include <vector>
@@ -12,12 +13,24 @@
 namespace einheit::adapters::fw {
 namespace {
 
-TEST(Locked, NoEditor) {
-  const auto edit = LockedRefusal("edit", {"rules.fw"});
-  ASSERT_TRUE(edit.has_value());
-  EXPECT_NE(edit->find("no editor"), std::string::npos);
-  EXPECT_TRUE(LockedRefusal("edit", {}).has_value());
-  EXPECT_TRUE(LockedRefusal("set_editor", {"vim"}).has_value());
+// `edit` and `set editor` run: the editor is the configuration's and
+// runs sandboxed. What `edit` may open is a file of the policy.
+TEST(Locked, EditOpensAPolicyFileAndNothingElse) {
+  EXPECT_FALSE(LockedRefusal("edit", {}).has_value());
+  EXPECT_FALSE(LockedRefusal("set_editor", {"vim"}).has_value());
+  EXPECT_FALSE(LockedRefusal("editor_clear", {}).has_value());
+  for (const char* ok : {"main", "main.fw", "lan", "rules.fw",
+                         "zones/lan.fw", "servers/web.fw"}) {
+    EXPECT_FALSE(LockedRefusal("edit", {ok}).has_value()) << ok;
+  }
+  for (const char* bad :
+       {"/etc/shadow", "ui-users", "system.yaml", "../shadow.fw",
+        "/etc/f/rules.fw", "a/../../b.fw", ".hidden.fw", "x.txt",
+        "fd.yaml", ""}) {
+    const auto why = LockedRefusal("edit", {bad});
+    ASSERT_TRUE(why.has_value()) << bad;
+    EXPECT_NE(why->find("not a policy file"), std::string::npos) << *why;
+  }
 }
 
 TEST(Locked, NoFileNamedOnTheCommandLineIsRead) {
