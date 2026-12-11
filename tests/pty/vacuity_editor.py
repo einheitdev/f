@@ -51,6 +51,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import editor_box  # noqa: E402  pylint: disable=wrong-import-position
+import role  # noqa: E402  pylint: disable=wrong-import-position
+
 F = os.path.abspath(os.path.join(HERE, "..", ".."))
 WS = os.path.abspath(os.path.join(F, ".."))
 CLI = os.path.join(WS, "cli")
@@ -298,8 +302,8 @@ PLANTS = [
         "whatever is on disk under the new holder's nose",
         "f/adapters/cli/src/transport.cc",
         "    if (!StillHoldsLock()) return LockLostError(req.id);\n"
-        "    // Validate all .fw files with fwl check.",
-        "    // Validate all .fw files with fwl check.",
+        "    return RefuseIfPending(req);",
+        "    return RefuseIfPending(req);",
         GT("f", "test_fw_edit_lock",
            "FwEditLock.ADisplacedSessionCannotCommitOverTheThief")),
     Plant(
@@ -422,6 +426,43 @@ def build(tree):
   return r.returncode == 0, (r.stdout + r.stderr)[-2000:]
 
 
+def case_verdict(out, name):
+  """(green, detail) of the case `name` in a PTY suite's output.
+
+  The suite runs every case; a plant is about ONE of them, so the
+  verdict is that case's block rather than the exit code. A case that
+  is not in the output was never put, which is unrunnable (None), not
+  green: the suites skip themselves without the admin role, and a
+  skipped suite reported as green is a plant reported vacuous that was
+  never tried.
+  """
+  lines = out.splitlines()
+  for i, line in enumerate(lines):
+    if line.startswith("== ") and line[3:].strip() == name:
+      block = []
+      for b in lines[i + 1:]:
+        if b.startswith("== "):
+          break
+        block.append(b)
+      return all("FAIL" not in b for b in block), "\n".join(block)
+  return None, "the named case did not run at all: " + out.strip()[-300:]
+
+
+def pty_argv(suite, binary, as_admin):
+  """The command that runs a PTY suite with the admin role it needs.
+
+  As root or a member of f-admin it runs here. Otherwise it runs as
+  root in tests/pty/editor_box.py's image, with its own network
+  namespace and the workspace mounted read-only at the same path, so
+  the binary and the framework's driver are where the build put them.
+  """
+  if as_admin:
+    return [sys.executable, suite, binary]
+  return ["docker", "run", "--rm", "--network", "none",
+          "-v", f"{WS}:{WS}:ro", "-e", f"F_CLI_DIR={CLI}",
+          editor_box.IMAGE, "python3", suite, binary]
+
+
 def run_catcher(catcher):
   """Returns (green, detail)."""
   tree, kind, name = catcher
@@ -429,22 +470,10 @@ def run_catcher(catcher):
   if kind.startswith("pty:"):
     suite = os.path.join(HERE, kind[4:])
     binary = os.path.join(root, "einheit-f")
-    r = subprocess.run([sys.executable, suite, binary],
+    r = subprocess.run(pty_argv(suite, binary, role.holds_admin()),
                        capture_output=True, text=True, timeout=900,
                        check=False)
-    out = r.stdout + r.stderr
-    # The suite runs every case; this plant is about ONE of them, so
-    # the verdict is that case's block rather than the exit code.
-    lines = out.splitlines()
-    for i, line in enumerate(lines):
-      if line.startswith("== ") and line[3:].strip() == name:
-        block = []
-        for b in lines[i + 1:]:
-          if b.startswith("== "):
-            break
-          block.append(b)
-        return all("FAIL" not in b for b in block), "\n".join(block)
-    return True, "the named case did not run at all"
+    return case_verdict(r.stdout + r.stderr, name)
   r = subprocess.run([os.path.join(root, "tests", kind),
                       f"--gtest_filter={name}"],
                      capture_output=True, text=True, timeout=900,
@@ -484,6 +513,12 @@ def main():
     return 2
 
   trees = sorted({p.catcher[0] for p in plants})
+  # A PTY catcher needs the admin role: without it, root in a container.
+  if (any(p.catcher[1].startswith("pty:") for p in plants) and
+      not role.holds_admin() and not editor_box.image_ready()):
+    print("UNRUNNABLE: the PTY suites need the admin role, and "
+          f"{editor_box.IMAGE} to run them as root could not be built")
+    return 2
   print("== baseline (no plant) ==")
   for tree in trees:
     ok, detail = build(tree)

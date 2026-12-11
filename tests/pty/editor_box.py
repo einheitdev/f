@@ -58,6 +58,13 @@ def build_image():
     return run(["docker", "build", "-q", "-t", IMAGE, ctx]).returncode == 0
 
 
+def image_ready():
+  """True once the image exists, building it if it does not."""
+  have = subprocess.run(["docker", "image", "inspect", IMAGE],
+                        capture_output=True, check=False).returncode == 0
+  return have or build_image()
+
+
 def start(name):
   """Start the container and wait for systemd to come up."""
   rc = run(["docker", "run", "-d", "--name", name, "--privileged",
