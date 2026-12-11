@@ -557,7 +557,7 @@ A stateful policy (`conntrack(pkt).state`, `masquerade`, a port forward) keeps o
 | `icmp` | ICMP and ICMPv6 | 30 s |
 | `other` | every other protocol | 10 min |
 
-`set conntrack <kind> <seconds>` changes one, at once, and writes it to `fd.yaml` (`conntrack.<kind>`, with `_` for `-`). `set conntrack timeout <seconds>` sets every kind but `tcp-closed`: through 0.17 that was the one timeout there was, 300 s, and it ended every SSH and database session through the box that was quiet for five minutes. An `fd.yaml` that still says `timeout: 300s` gets the defaults above; a `timeout:` somebody changed still applies to every kind without a key of its own.
+`set conntrack <kind> <seconds>` changes one, at once, and writes it to `fd.yaml` (`conntrack.<kind>`, with `_` for `-`). `set conntrack timeout <seconds>` sets every kind but `tcp-closed`: through 0.16 that was the one timeout there was, 300 s, and it ended every SSH and database session through the box that was quiet for five minutes. An `fd.yaml` that still says `timeout: 300s` gets the defaults above; a `timeout:` somebody changed still applies to every kind without a key of its own.
 
 **A day and not longer**, because the table is a fixed 65,536 flows of each address family. When it is full a new flow is not tracked and the answers to it are dropped by any rule that asks for `established`: connections that were open go on, new ones hang, and `show status` reads `65536 flows`. So the sweep gives ground before that: above 60% full it applies a falling share of every timeout, a third of it when the table is full (`show conntrack settings` shows the share under NOW, and `fd` logs when it starts and stops). What a full table then holds is what was most recently used.
 

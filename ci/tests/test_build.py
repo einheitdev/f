@@ -367,6 +367,14 @@ def test_the_core_builds_from_its_own_build_depends():
   assert not [d for d in deps if "(" in d or "<" in d]
   image = build.core_image_dockerfile(control)
   assert "lintian" in image and "nlohmann-json3-dev" in image
+def test_the_core_changelog_names_this_version():
+  """dpkg-buildpackage looks for the orig tarball of the changelog's
+  upstream version, and `core` writes the one of VERSION: the two must
+  agree, or the core's package is not built at a release."""
+  text = (build.CORE_PACKAGING / "debian" / "changelog").read_text()
+  top = re.match(r"f-firewall-core \(([^)]+)\)", text).group(1)
+  upstream = top.split(":")[-1].rsplit("-", 1)[0]
+  assert upstream == build.debian_version(build.read_version())
 def test_the_core_step_runs_without_a_network(tmp_path, monkeypatch):
   monkeypatch.setattr(build, "step_dist_core",
                       lambda runner, o: o.dist / "f-firewall-core-1.tar.gz")

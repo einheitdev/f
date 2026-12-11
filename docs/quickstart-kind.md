@@ -2,7 +2,7 @@
 
 From nothing to a two-node Kubernetes cluster whose only network is f, then a NetworkPolicy, egress to a DNS name, and a ban written in FWL. About five minutes of machine time, most of it downloading images.
 
-Every command here was run as written against f 0.16.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses, pod names and which node a pod lands on will differ from the output shown. Long output lines are shortened with `...`, and kubectl's own `created`, `labeled` and `condition met` lines are left out.
+Every command here was run as written against f 0.17.0, with kind 0.33.0 (Kubernetes 1.37) on Debian 13. Your addresses, pod names and which node a pod lands on will differ from the output shown. Long output lines are shortened with `...`, and kubectl's own `created`, `labeled` and `condition met` lines are left out.
 
 ## What you need
 
@@ -74,12 +74,12 @@ Install `kubectl f`, pinned to the release:
 
 ```sh
 pipx install \
-  "git+https://github.com/einheitdev/f@v0.16.0#subdirectory=kubectl-f"
+  "git+https://github.com/einheitdev/f@v0.17.0#subdirectory=kubectl-f"
 kubectl f --version
 ```
 
 ```text
-kubectl-f 0.16.0
+kubectl-f 0.17.0
 ```
 
 If `kubectl f` says `unknown command "f"`, `~/.local/bin` is not on your `PATH`: run `pipx ensurepath` and open a new shell. Pin the tag: `kubectl f install` installs the images of its own version, and master is not a release.
@@ -98,7 +98,7 @@ f install on kind
     nodeports=1 (f translates NodePorts; kube-proxy is absent)
   note: no kube-proxy: f translates every Service; a new node's agent ...
 
-Applying f 0.16.0 with these settings: the DaemonSet f in kube-system, ...
+Applying f 0.17.0 with these settings: the DaemonSet f in kube-system, ...
 customresourcedefinition.apiextensions.k8s.io/fqdnpolicies.f.einheit.dev ...
 customresourcedefinition.apiextensions.k8s.io/firewallpolicies.f.einheit ...
 serviceaccount/f-agent created
@@ -119,7 +119,7 @@ To install with Helm instead, give the chart the same settings: on this cluster 
 API=$(kubectl get endpointslices -n default \
   -l kubernetes.io/service-name=kubernetes \
   -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
-helm install f oci://ghcr.io/einheitdev/charts/f --version 0.16.0 \
+helm install f oci://ghcr.io/einheitdev/charts/f --version 0.17.0 \
   --namespace kube-system --set-string config.api-host=$API \
   --set-string config.api-port=6443 --set-string config.nodeports=1
 ```
@@ -132,8 +132,8 @@ kubectl f status
 
 ```text
 NODE                NODE READY  F      VERSION  POLICY        FIREWALL  ...
-kind-control-plane  yes         ready  0.16.0   in force (0)  -         ...
-kind-worker         yes         ready  0.16.0   in force (0)  -         ...
+kind-control-plane  yes         ready  0.17.0   in force (0)  -         ...
+kind-worker         yes         ready  0.17.0   in force (0)  -         ...
 settings: routing native, encryption none, NodePorts on (snat), drop events off, flow records off
 
 f is healthy on all 2 nodes
@@ -209,8 +209,8 @@ kubectl f status --wait
 
 ```text
 NODE                NODE READY  F      VERSION  POLICY        FIREWALL  ...
-kind-control-plane  yes         ready  0.16.0   in force (1)  -         ...
-kind-worker         yes         ready  0.16.0   in force (1)  -         ...
+kind-control-plane  yes         ready  0.17.0   in force (1)  -         ...
+kind-worker         yes         ready  0.17.0   in force (1)  -         ...
 settings: routing native, encryption none, NodePorts on (snat), drop events off, flow records off
 
 f is healthy on all 2 nodes
@@ -287,8 +287,8 @@ kubectl -n demo exec client -- wget -qO- -T 5 http://example.org
 
 ```text
 NODE                NODE READY  F      VERSION  POLICY        FIREWALL  FQDN        ...
-kind-control-plane  yes         ready  0.16.0   in force (1)  -         1 in force  ...
-kind-worker         yes         ready  0.16.0   in force (1)  -         1 in force  ...
+kind-control-plane  yes         ready  0.17.0   in force (1)  -         1 in force  ...
+kind-worker         yes         ready  0.17.0   in force (1)  -         1 in force  ...
 settings: routing native, encryption none, NodePorts on (snat), drop events off, flow records off
 
 f is healthy on all 2 nodes
@@ -401,21 +401,21 @@ kubectl f policy test web-guard.yaml
 ```
 
 ```text
-kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.16.0 ...
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.17.0 ...
 ...
 PASS  FirewallPolicy web-guard
   pass  four connections in a second ban the source
   @tc_egress(pods): 2 rules in the node's policy
 ```
 
-The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.16.0`, about 850 MB) with docker, whose progress lines come before the result, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
+The first run pulls the compiler image (`ghcr.io/einheitdev/f-compiler:0.17.0`, about 850 MB) with docker, whose progress lines come before the result, and runs the check in it with no network and no cluster. A policy whose logic does not match its tests is refused. Try a limit of 5 instead of 3:
 
 ```sh
 sed 's/rate_limit(3/rate_limit(5/' web-guard.yaml | kubectl f policy test -
 ```
 
 ```text
-kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.16.0 ...
+kubectl f policy test: checking in ghcr.io/einheitdev/f-compiler:0.17.0 ...
 FAIL  FirewallPolicy web-guard
   FAIL  four connections in a second ban the source -- interpreter: step 5 ...
   refused: FirewallPolicy web-guard: 1 of 1 of its tests fail; the first, ...
@@ -427,29 +427,27 @@ Every node's agent runs the same check before it enforces a FirewallPolicy, so a
 kubectl apply -f web-guard.yaml
 kubectl f status --wait
 kubectl -n demo exec client -- sh -c 'for i in 1 2 3 4 5 6; do
-  wget -qO /dev/null -T 2 http://web && echo "$i ok" || echo "$i refused"
+  wget -qO /dev/null -T 2 http://web 2>/dev/null && echo "$i ok" ||
+    echo "$i refused"
 done'
 ```
 
 ```text
 NODE                NODE READY  F      VERSION  POLICY        FIREWALL    FQDN        ...
-kind-control-plane  yes         ready  0.16.0   in force (2)  1 in force  1 in force  ...
-kind-worker         yes         ready  0.16.0   in force (2)  1 in force  1 in force  ...
+kind-control-plane  yes         ready  0.17.0   in force (2)  1 in force  1 in force  ...
+kind-worker         yes         ready  0.17.0   in force (2)  1 in force  1 in force  ...
 settings: routing native, encryption none, NodePorts on (snat), drop events off, flow records off
 
 f is healthy on all 2 nodes
 1 ok
 2 ok
 3 ok
-wget: download timed out
 4 refused
-wget: download timed out
 5 refused
-wget: download timed out
 6 refused
 ```
 
-The fourth connection's SYN got the client banned. The SYN itself passed, but the rest of its handshake did not, so that connection times out, and everything after it is refused: the same as the tests' fifth step, seen from the client. In a minute the ban expires. The exact count can vary by one with timing (a second boundary can fall inside the loop). Run the loop again after a minute to see it reset.
+The fourth connection's SYN got the client banned. The SYN itself passed, but the rest of its handshake did not, so that connection times out (wget's own message, `download timed out`, is left out with `2>/dev/null`, since it can arrive before or after the line around it), and everything after it is refused: the same as the tests' fifth step, seen from the client. In a minute the ban expires. The exact count can vary by one with timing (a second boundary can fall inside the loop). Run the loop again after a minute to see it reset.
 
 `ssh-guard` in [kubernetes.md](kubernetes.md#firewallpolicy-policy-written-in-fwl) is a fuller example, with a blocklist kept as data.
 

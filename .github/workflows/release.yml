@@ -1,7 +1,9 @@
 name: release
 
-# A tag vX.Y.Z publishes the .deb, the tarball, the fwl wheel, the Helm
-# chart and their SHA256SUMS to a GitHub release, pushes the chart to
+# A tag vX.Y.Z publishes f's six .debs (cmake/package_names.cmake), the
+# tarball of all of them, the core's own source tarball
+# (f-firewall-core-X.Y.Z.tar.gz), the fwl wheel, the Helm chart and
+# their SHA256SUMS to a GitHub release, pushes the chart to
 # oci://ghcr.io/<owner>/charts/f (version = VERSION), and pushes
 # multi-arch images to ghcr.io and to Docker Hub (kruskowski/f). The tag
 # must match VERSION; ci/build.py tag-check refuses the release
@@ -46,8 +48,10 @@ jobs:
       - name: Tag matches VERSION
         run: python3 ci/build.py tag-check --release-tag "$GITHUB_REF_NAME"
 
+      # dist-core before package: package writes SHA256SUMS over all
+      # of dist/, the core's source tarball included.
       - name: Test, then package
-        run: python3 ci/build.py test chart package --python /opt/fwl-venv/bin/python
+        run: python3 ci/build.py test chart dist-core package --python /opt/fwl-venv/bin/python
 
       # docs/RELEASE_<tag>.md links to its neighbours relatively, which
       # GitHub resolves on the release page without `docs/`: every link

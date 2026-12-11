@@ -12,24 +12,33 @@ If you want a box with two ports that routes and hands out addresses, that is [f
 - **A way back in that does not depend on this box's network**, such as a console, or a hypervisor's. The policy firstboot writes keeps SSH open, but it is a firewall, and the next one is yours.
 - **bpffs** mounted at `/sys/fs/bpf`. systemd mounts it on every current distribution. `mount | grep /sys/fs/bpf` shows it.
 
-## 1. Download the package and check it
+## 1. Download the packages and check them
 
 ```sh
-curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/f-firewall_0.16.0-1_amd64.deb
-curl -LO https://github.com/einheitdev/f/releases/download/v0.16.0/SHA256SUMS
+url=https://github.com/einheitdev/f/releases/download/v0.17.0
+for p in f-firewall-core f-cli f-console f-appliance f-kubernetes f-firewall
+do
+  curl -LO "$url/${p}_0.17.0-1_amd64.deb"
+done
+curl -LO "$url/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ```text
-f-firewall_0.16.0-1_amd64.deb: OK
+f-appliance_0.17.0-1_amd64.deb: OK
+f-cli_0.17.0-1_amd64.deb: OK
+f-console_0.17.0-1_amd64.deb: OK
+f-firewall-core_0.17.0-1_amd64.deb: OK
+f-firewall_0.17.0-1_amd64.deb: OK
+f-kubernetes_0.17.0-1_amd64.deb: OK
 ```
 
-`gh release download v0.16.0 --repo einheitdev/f` fetches every asset at once instead. [install.md](install.md#what-the-release-publishes) says what each one is.
+f is six packages from 0.17, and `f-firewall` is the one that depends on all the others; this page uses all of them, since firstboot is in `f-appliance` and `einheit-f` in `f-cli`. `gh release download v0.17.0 --repo einheitdev/f --pattern '*.deb' --pattern SHA256SUMS` fetches the same at once. [install.md](install.md#which-packages) says what each package is, and [what the release publishes](install.md#what-the-release-publishes) every other file.
 
 ## 2. Install it
 
 ```sh
-sudo apt install ./f-firewall_0.16.0-1_amd64.deb
+sudo apt install ./f-*_0.17.0-1_amd64.deb
 ```
 
 apt brings in what f needs (clang, libbpf-dev and the compiler's Python packages among them). The package starts nothing: `fd` will not run until the box has a policy, and firstboot writes that.

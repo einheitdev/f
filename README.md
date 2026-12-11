@@ -13,7 +13,7 @@ f is one eBPF datapath and one policy language, FWL, behind two doors:
 - **Bans and rate limits learned in the datapath.** A source that crosses a rate is remembered in a kernel table and refused from then on, with nothing in userspace on the packet path.
 - **Measured against Cilium.** Against upstream Cilium 1.20.5 on GKE, f 0.15.0 as released was faster on one node on every cluster, with Cilium's Hubble on or off. Across nodes it had the lower median latency and a 4.7-16.9% higher connection rate than Cilium without Hubble, but a higher p99 latency in three of four runs on one of the two pairs of clusters. It programmed Services in about half the time, and its pods used 34.5-37.3% of Cilium's memory with the same history (61.6% with WireGuard). [The comparison](docs/performance.md#f-0150-against-upstream-cilium), with where f loses.
 
-It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, LoadBalancer addresses given out and announced on layer 2 without MetalLB, masquerade, IPv4 and IPv6, and WireGuard between nodes. It is no HTTP proxy: for Ingress and the Gateway API it runs under ingress-nginx or Envoy Gateway, with their addresses, their NetworkPolicies and a learned ban in front of them from f ([ingress.md](docs/ingress.md)). What it does not do that Cilium does: L7 (HTTP-aware) policy, an Ingress controller or Gateway API implementation of its own, BGP (a LoadBalancer address is announced by one node, by ARP), cluster mesh, and a flow UI like Hubble's ([what is not done yet](docs/kubernetes.md#not-done-yet)). Upstream conformance, passed / failed: kind with 0.16.0, GKE and EKS with 0.15.0, the same code ([conformance.md](docs/conformance.md)):
+It replaces the CNI and kube-proxy: pod networking, NetworkPolicy, Services of every type, LoadBalancer addresses given out and announced on layer 2 without MetalLB, masquerade, IPv4 and IPv6, and WireGuard between nodes. It is no HTTP proxy: for Ingress and the Gateway API it runs under ingress-nginx or Envoy Gateway, with their addresses, their NetworkPolicies and a learned ban in front of them from f ([ingress.md](docs/ingress.md)). What it does not do that Cilium does: L7 (HTTP-aware) policy, an Ingress controller or Gateway API implementation of its own, BGP (a LoadBalancer address is announced by one node, by ARP), cluster mesh, and a flow UI like Hubble's ([what is not done yet](docs/kubernetes.md#not-done-yet)). Upstream conformance, passed / failed: kind with 0.17.0, GKE and EKS with 0.15.0, the same code ([conformance.md](docs/conformance.md)):
 
 | suite | kind | GKE | EKS |
 |---|---|---|---|
@@ -29,10 +29,10 @@ On a machine with Docker, [kind](https://kind.sigs.k8s.io/), kubectl and [pipx](
 
 ```
 $ curl -fsSLO \
-    https://raw.githubusercontent.com/einheitdev/f/v0.16.0/deploy/kind/kind.yaml
+    https://raw.githubusercontent.com/einheitdev/f/v0.17.0/deploy/kind/kind.yaml
 $ kind create cluster --config kind.yaml        # no CNI, no kube-proxy
 $ pipx install \
-    "git+https://github.com/einheitdev/f@v0.16.0#subdirectory=kubectl-f"
+    "git+https://github.com/einheitdev/f@v0.17.0#subdirectory=kubectl-f"
 $ kubectl f install --platform kind
 $ kubectl f connectivity test
 ```
@@ -95,32 +95,32 @@ More in [`fwl/examples/`](fwl/examples), and a learning path in the [FWL guide](
 
 ## Install
 
-The latest release is [0.16.0](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as below.
+The latest release is [0.17.0](https://github.com/einheitdev/f/releases/latest). `master` is ahead of it and is not a release: install from a release, as below.
 
 - **Kubernetes:** `kubectl f`, the kubectl plugin, pinned to the release. Use pipx (or a virtual environment): plain `pip install` fails on Debian, Ubuntu and other distributions with `externally-managed-environment`. `kubectl-f` must be on your `PATH` (`pipx ensurepath`), and `kubectl f --version` should print the release you installed, since `kubectl f install` deploys the images of its own version.
 
   ```
   $ pipx install \
-      "git+https://github.com/einheitdev/f@v0.16.0#subdirectory=kubectl-f"
+      "git+https://github.com/einheitdev/f@v0.17.0#subdirectory=kubectl-f"
   $ kubectl f --version
-  kubectl-f 0.16.0
+  kubectl-f 0.17.0
   $ kubectl f install --platform kind      # or gke, eks
   ```
 
-  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.16.0 --namespace kube-system`. A cluster without kube-proxy, as the kind cluster above, also needs the API server's address, which `kubectl f install` finds for you:
+  Or with Helm: `helm install f oci://ghcr.io/einheitdev/charts/f --version 0.17.0 --namespace kube-system`. A cluster without kube-proxy, as the kind cluster above, also needs the API server's address, which `kubectl f install` finds for you:
 
   ```
   $ API=$(kubectl get endpointslices -n default \
       -l kubernetes.io/service-name=kubernetes \
       -o jsonpath='{.items[0].endpoints[0].addresses[0]}')
-  $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.16.0 \
+  $ helm install f oci://ghcr.io/einheitdev/charts/f --version 0.17.0 \
       --namespace kube-system --set-string config.api-host=$API \
       --set-string config.api-port=6443 --set-string config.nodeports=1
   ```
 
   The [Kubernetes guide](docs/kubernetes.md) has every option, and [gke.md](docs/gke.md) and [eks.md](docs/eks.md) the cloud steps.
-- **Debian 13:** `sudo apt install ./f-firewall_0.16.0-1_amd64.deb` from the [release](https://github.com/einheitdev/f/releases/latest), then [host firewall in ten minutes](docs/host-firewall.md) or [docs/install.md](docs/install.md).
-- **Containers:** `ghcr.io/einheitdev/f:0.16.0` and `ghcr.io/einheitdev/f-compiler:0.16.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.16.0` and `kruskowski/f:0.16.0-compiler` mirror it. See [docs/container.md](docs/container.md).
+- **Debian 13:** `sudo apt install ./f-*_0.17.0-1_amd64.deb` with the six `.deb`s of the [release](https://github.com/einheitdev/f/releases/latest) (`f-firewall-core` alone is the firewall without the CLI and the console: [which packages](docs/install.md#which-packages)), then [host firewall in ten minutes](docs/host-firewall.md) or [docs/install.md](docs/install.md).
+- **Containers:** `ghcr.io/einheitdev/f:0.17.0` and `ghcr.io/einheitdev/f-compiler:0.17.0`, for amd64 and arm64. ghcr.io/einheitdev is the canonical registry; Docker Hub's `kruskowski/f:0.17.0` and `kruskowski/f:0.17.0-compiler` mirror it. See [docs/container.md](docs/container.md).
 - **From source:** [docs/building.md](docs/building.md).
 
 ## Documentation

@@ -40,7 +40,13 @@ these may never do to this machine: they keep to it).
       repacked (a .deb, or a directory of f's packages since 0.17; OLD
       itself without it): OLD f-firewall from before 0.17 and NEW the
       directory is the walk from one package to the set, with the
-      daemon's new name.
+      daemon's new name. OLD may be a directory too (a release's set),
+      and the versions repacked are the ones above it (walk_versions).
+      --from-deb FIRST installs and provisions FIRST, a version from
+      before the updater such as 0.16.0, and upgrades it to OLD with
+      apt before the walks; --key-by-hand puts the test key where the
+      package's goes, for packages built without one (a release before
+      the repository's key exists).
 
   console_vm_scenarios.py backups --deb NEW
       The box's own backups under a real systemd: a daily schedule a
@@ -549,6 +555,25 @@ def utr_name(deb):
                         check=True, capture_output=True,
                         text=True).stdout.strip()
 
+def walk_versions(old):
+  """The three versions the update walk repacks, each above `old`: the
+  release of a development version (0.17.0~dev-2 is followed by
+  0.17.0-1), else the next patch releases (0.17.0-1 by 0.17.1-1)."""
+  upstream = old.split(":", 1)[-1].rsplit("-", 1)[0]
+  release, dev, _ = upstream.partition("~")
+  major, minor, patch = (int(n) for n in release.split(".")[:3])
+  first = patch if dev else patch + 1
+  return tuple(f"{major}.{minor}.{first + i}-1" for i in range(3))
+
+def meta_package(deb):
+  """f-firewall's .deb among `deb` (a .deb, or a directory of f's
+  packages): the package whose version is the set's."""
+  files = console_vm.package_files(deb)
+  for path in files:
+    if path.name.startswith("f-firewall_"):
+      return path
+  return files[0]
+
 def update(state, args, ssh_port, console_port):
   """The update walks; 0 when every check held."""
   def sh(script, check=True, stdin=None):
@@ -558,29 +583,49 @@ def update(state, args, ssh_port, console_port):
   results = {}
   sys.path.insert(0, str(HERE))
   import update_test_repo as utr  # pylint: disable=import-outside-toplevel
-  old = utr.run(["dpkg-deb", "-f", args.deb, "Version"]).stdout.strip()
-  new, broken, late = "0.17.0-1", "0.17.1-1", "0.17.2-1"
+  old = utr.run(["dpkg-deb", "-f", meta_package(args.deb),
+                 "Version"]).stdout.strip()
+  new, broken, late = walk_versions(old)
   for deb in pathlib.Path(args.pool).glob("*.deb"):
     deb.unlink()
   pathlib.Path(args.pool).mkdir(parents=True, exist_ok=True)
-  utr.run(["cp", args.deb, args.pool])
+  utr.run(["cp", *console_vm.package_files(args.deb), args.pool])
   _repo(args, add=new, changes="### Added\n\n- **Settings, Updates**: "
         "the box updates itself, with a confirm window.\n\n### Fixed\n\n"
         "- a version made for the update walk")
 
   console_vm.boot(state, ssh_port, console_port)
-  console_vm.install(state, ssh_port, args.deb, "old.deb")
+  from_deb = getattr(args, "from_deb", None)
+  console_vm.install(state, ssh_port, from_deb or args.deb, "old.deb")
   wan, lan = console_vm.port_names(sh("ip -br link").stdout)
   done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
             check=False, stdin=console_vm.provision_document(wan, lan))
-  c.that(done.returncode == 0, f"{old} is installed and provisioned",
+  first = sh("dpkg-query -W -f '${Version}' f-firewall").stdout
+  c.that(done.returncode == 0, f"{first} is installed and provisioned",
          done.stdout[-300:])
   password = secrets.token_urlsafe(18)
   sh(f"einheit-f set ui user {UPDATE_ADMIN} role admin", check=False,
      stdin=password + "\n" + password + "\n")
+  if from_deb:
+    # A box from before the updater: the way to the version that has
+    # one is apt, as the release notes say.
+    print(f"{first} upgraded to {old} with apt")
+    said = console_vm.install(state, ssh_port, args.deb, "set.deb")
+    c.that(sh("dpkg-query -W -f '${Version}' f-firewall").stdout == old,
+           f"apt upgraded {first} to {old}", said[-300:])
+    c.that(sh("systemctl is-active fd f-confd einheit-f-ui",
+              check=False).stdout.split() == ["active"] * 3 and
+           _xdp_ports(sh) == 2,
+           "fd, f-confd and the console run, the policy on both ports")
+  if getattr(args, "key_by_hand", False):
+    # The release's packages carry no repository key until the key
+    # exists (docs/install.md): the walk's own is put where theirs goes.
+    key = (pathlib.Path(args.key_state) / "repo-key" / "key.asc")
+    sh("cat > /usr/share/keyrings/einheit-archive-keyring.asc",
+       stdin=key.read_text())
   c.that(sh("test -s /usr/share/keyrings/einheit-archive-keyring.asc && "
             "echo yes", check=False).stdout.strip() == "yes",
-         "the package carries its repository key")
+         "the box has the repository's key")
   sh(f"printf 'repository: {args.repo_url}\\n' > /etc/f/update.yaml")
   web = _console_back(console_port, password)
   if not c.that(web is not None, "the admin logs in to the console"):
@@ -663,7 +708,9 @@ def update(state, args, ssh_port, console_port):
             check=False).stdout.strip() == split_bundle,
          "confirmed, it is the last-known-good", str(guard))
 
-  if getattr(args, "new_debs", None) and pathlib.Path(args.new_debs).is_dir():
+  if getattr(args, "new_debs", None) and \
+      pathlib.Path(args.new_debs).is_dir() and \
+      not pathlib.Path(args.deb).is_dir():
     web = _back_to_one_package(c, sh, lan, new, old, console_port,
                                password) or web
 
@@ -1595,6 +1642,13 @@ def main():
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
   ap.add_argument("--old-deb", type=pathlib.Path)
+  ap.add_argument("--from-deb", type=pathlib.Path,
+                  help="for `update`: install and provision this first "
+                       "(a version without the updater, such as 0.16.0), "
+                       "then --deb over it with apt")
+  ap.add_argument("--key-by-hand", action="store_true",
+                  help="for `update`: put the test key where the "
+                       "package's goes, for packages built without one")
   ap.add_argument("--new-debs", type=pathlib.Path,
                   help="for `update`: what the repository's versions are "
                        "made of, a .deb or a directory of f's packages "
