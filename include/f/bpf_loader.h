@@ -21,6 +21,7 @@
 #include "f/error.h"
 #include "f/rules.h"
 #include "f/tc_egress.h"
+#include "f/xdp_modes.h"
 
 // libbpf handle; opaque here so the header stays libbpf-free.
 struct bpf_object;
@@ -47,17 +48,35 @@ namespace f {
 // down (BUGLOG #43): there is no configuration in which "up, and not
 // enforcing the configured policy" is the correct outcome.
 
-/// Detach the XDP program from an interface.
+/// Detach the XDP program from an interface, in whichever mode it runs:
+/// a detach without the mode flag reaches only the driver-mode slot on
+/// a NIC with native XDP, and would leave a generic program in place.
 auto DetachXdp(int ifindex)
     -> std::expected<void, Error<BpfError>>;
 
 /// Atomically replace the XDP program on `ifindex`: swap `old_prog_fd`
 /// for `new_prog_fd` in a single kernel op (XDP_FLAGS_REPLACE), failing
 /// if the attached program is not `old_prog_fd`. Pass `old_prog_fd < 0`
-/// to attach without the replace constraint. The zero-drop hot-reload
-/// primitive used by ApplyBundle's single-program swap.
-auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd)
+/// to attach without the replace constraint. `mode` is
+/// XDP_FLAGS_DRV_MODE or XDP_FLAGS_SKB_MODE, or 0 for the kernel's
+/// default (driver mode where the NIC has it); a replace across modes
+/// fails, as the kernel never holds a native and a generic program on
+/// one port. The zero-drop hot-reload primitive.
+auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd,
+                uint32_t mode = 0)
     -> std::expected<void, Error<BpfError>>;
+
+/// The XDP_FLAGS_*_MODE flag of the program on `ifindex` now, or 0 when
+/// there is none or the kernel cannot be asked.
+auto CurrentXdpModeFlag(int ifindex) -> uint32_t;
+
+/// What the kernel says about one port's XDP abilities: name, driver
+/// and, when `features_known`, its `NETDEV_XDP_ACT_*` features.
+/// `native` is left false; the caller knows which mode it wants.
+auto QueryXdpPortCaps(int ifindex, bool features_known) -> XdpPortCaps;
+
+/// ETHTOOL_GDRVINFO's driver name for `ifindex`, or "".
+auto EthtoolDriverName(int ifindex) -> std::string;
 
 /// Whether a kernel program name is one fwl emits (`fwl_prog`,
 /// `fwl_stage_N`). An XDP attachment outlives the process that made
@@ -550,6 +569,14 @@ struct ZoneBundleHandles {
   std::string sock_zone;
   int sock_cfg_fd = -1;
   int sock_stats_fd = -1;
+  /// Every zone port's XDP mode and, for a generic one, why: a port
+  /// whose redirects would be dropped in native mode runs generic
+  /// (f/xdp_modes.h). In the order the ports were attached.
+  std::vector<XdpPortReport> xdp_ports;
+  /// Whether this kernel reports XDP features (6.3+). Without them a
+  /// port is taken to accept redirected frames when its native attach
+  /// succeeded.
+  bool xdp_features_known = false;
 };
 
 /// Every interface a loaded bundle is attached to, zone by zone, in

@@ -437,6 +437,22 @@ auto RenderShowStatus(const Response& resp,
           Semantic::Warn);
     }
   }
+  // A zone port running generic XDP, and why: either its driver has no
+  // native XDP, or it redirects to a port that cannot take frames from
+  // native XDP, where native mode would drop every forwarded frame
+  // without a counter moving. Slower either way, which is why it is
+  // said here; a port running native says nothing.
+  if (j.contains("xdp") && j["xdp"].is_object()) {
+    for (const auto& p : j["xdp"].value("ports", json::array())) {
+      if (!p.is_object() || p.value("mode", std::string{}) != "generic") {
+        continue;
+      }
+      const auto why = p.value("reason", std::string{});
+      row(std::format("xdp[{}]", p.value("interface", std::string{})),
+          why.empty() ? std::string("generic") : "generic: " + why,
+          Semantic::Warn);
+    }
+  }
   if (j.contains("route") && j["route"].value("enabled", false)) {
     auto& rt = j["route"];
     auto routed = rt.value("routed", uint64_t{0});
@@ -814,6 +830,17 @@ auto RenderShowZones(const Response& resp,
     AddRow(t, row);
   }
   RenderFormatted(t, renderer);
+  // Why a port is on the slow path, one line each, below the table: a
+  // MODE of `generic` alone does not say whether the NIC cannot do
+  // better or fd chose it so that forwarded frames arrive.
+  for (const auto& z : j) {
+    if (!z.is_object()) continue;
+    for (const auto& why : z.value("xdp_generic", json::array())) {
+      if (why.is_string()) {
+        Prose(renderer) << why.get<std::string>() << "\n";
+      }
+    }
+  }
   if (rated) {
     Prose(renderer) << std::format(
         "rates are the difference between two readings {:.1f} s apart; "

@@ -184,6 +184,50 @@ TEST_F(FwAdapterTest, RenderShowStatusNoData) {
             std::string::npos);
 }
 
+// A port moved to generic XDP so that its redirects arrive is named in
+// `show status`, with why; a native port is not mentioned.
+TEST_F(FwAdapterTest, RenderShowStatusNamesGenericXdpPorts) {
+  const auto* cmd = FindCommand("show status");
+  ASSERT_NE(cmd, nullptr);
+  json data = {
+      {"pid", 1},
+      {"xdp",
+       {{"features_known", true},
+        {"ports",
+         json::array(
+             {{{"interface", "enp1s0"},
+               {"zone", "lan"},
+               {"driver", "igc"},
+               {"mode", "generic"},
+               {"reason", "ndo_xdp_xmit"}},
+              {{"interface", "enp9s0"},
+               {"zone", "wan"},
+               {"driver", "ixgbe"},
+               {"mode", "native"},
+               {"reason", ""}}})}}},
+  };
+  auto output = RenderToString(*cmd, MakeResponse(data));
+  EXPECT_NE(output.find("xdp[enp1s0]"), std::string::npos) << output;
+  EXPECT_NE(output.find("generic"), std::string::npos) << output;
+  EXPECT_EQ(output.find("xdp[enp9s0]"), std::string::npos) << output;
+}
+
+TEST_F(FwAdapterTest, RenderShowZonesSaysWhyAPortIsGeneric) {
+  const auto* cmd = FindCommand("show zones");
+  ASSERT_NE(cmd, nullptr);
+  json data = json::array(
+      {{{"zone", "lan"},
+        {"interfaces", {"enp1s0"}},
+        {"attached", {"enp1s0"}},
+        {"attached_count", 1},
+        {"xdp_mode", "generic"},
+        {"redirects_to", {"wan"}},
+        {"masquerades", true},
+        {"xdp_generic", {"enp1s0 runs generic XDP: redirects to r8169"}}}});
+  auto output = RenderToString(*cmd, MakeResponse(data));
+  EXPECT_NE(output.find("redirects to r8169"), std::string::npos) << output;
+}
+
 TEST_F(FwAdapterTest, RenderShowInterfacesEmpty) {
   auto cmds = adapter_->Commands();
   cli::CommandSpec cmd;

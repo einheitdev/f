@@ -65,10 +65,16 @@ auto FindMap(struct bpf_object* obj, const char* name)
 // `extra` is OR-ed into both attempts; a cold attach to an empty
 // interface passes XDP_FLAGS_UPDATE_IF_NOEXIST so that a program
 // appearing between the check and the attach is refused, not replaced.
+//
+// `want_generic` skips the native attempt: the port's redirects would
+// be dropped in native mode (f/xdp_modes.h).
 auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic,
-                       __u32 extra = 0) -> int {
-  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE | extra,
-                           nullptr);
+                       __u32 extra = 0, bool want_generic = false)
+    -> int {
+  int err = want_generic
+                ? -EOPNOTSUPP
+                : bpf_xdp_attach(ifindex, prog_fd,
+                                 XDP_FLAGS_DRV_MODE | extra, nullptr);
   if (!err) {
     if (generic) *generic = false;
     return 0;
@@ -82,7 +88,78 @@ auto AttachXdpFallback(int ifindex, int prog_fd, bool* generic,
   return gerr;
 }
 
+// Move the program on `ifindex` to generic mode, keeping it the same
+// program. The kernel never holds a native and a generic program on
+// one port, so the native one comes off first and the port is bare for
+// the microseconds between; when the generic attach fails, the native
+// one goes back. 0 or a negative errno.
+auto DemoteToGeneric(int ifindex, int prog_fd) -> int {
+  bpf_xdp_detach(ifindex, XDP_FLAGS_DRV_MODE, nullptr);
+  int err = bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE, nullptr);
+  if (err) {
+    bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE, nullptr);
+  }
+  return err;
+}
+
 }  // namespace
+
+auto CurrentXdpModeFlag(int ifindex) -> uint32_t {
+  LIBBPF_OPTS(bpf_xdp_query_opts, opts);
+  if (bpf_xdp_query(ifindex, 0, &opts) != 0) return 0;
+  switch (opts.attach_mode) {
+    case XDP_ATTACHED_DRV:
+      return XDP_FLAGS_DRV_MODE;
+    case XDP_ATTACHED_SKB:
+      return XDP_FLAGS_SKB_MODE;
+    case XDP_ATTACHED_HW:
+      return XDP_FLAGS_HW_MODE;
+    default:
+      return 0;
+  }
+}
+
+auto EthtoolDriverName(int ifindex) -> std::string {
+  std::array<char, IF_NAMESIZE> name{};
+  if (if_indextoname(static_cast<unsigned>(ifindex), name.data()) ==
+      nullptr) {
+    return {};
+  }
+  int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return {};
+  struct ethtool_drvinfo info = {};
+  info.cmd = ETHTOOL_GDRVINFO;
+  struct ifreq ifr = {};
+  std::memcpy(ifr.ifr_name, name.data(), IF_NAMESIZE - 1);
+  // The ioctl's argument is untyped by its definition.
+  ifr.ifr_data = reinterpret_cast<char*>(&info);
+  int rc = ::ioctl(sock, SIOCETHTOOL, &ifr);
+  ::close(sock);
+  return rc == 0 ? std::string(info.driver) : std::string{};
+}
+
+auto QueryXdpPortCaps(int ifindex, bool features_known) -> XdpPortCaps {
+  XdpPortCaps caps;
+  caps.ifindex = ifindex;
+  std::array<char, IF_NAMESIZE> name{};
+  if (if_indextoname(static_cast<unsigned>(ifindex), name.data()) !=
+      nullptr) {
+    caps.ifname = name.data();
+  }
+  caps.driver = EthtoolDriverName(ifindex);
+  if (features_known) {
+    // libbpf asks the netdev genetlink family. A kernel without it
+    // answers with no features, which is why `features_known` comes
+    // from the kernel's version and not from this answer: a device
+    // with no XDP features at all (the r8169) answers the same.
+    LIBBPF_OPTS(bpf_xdp_query_opts, opts);
+    if (bpf_xdp_query(ifindex, 0, &opts) == 0) {
+      caps.features_known = true;
+      caps.features = opts.feature_flags;
+    }
+  }
+  return caps;
+}
 
 auto AttachedIfindexes(const ZoneBundleHandles& handles)
     -> std::vector<int> {
@@ -218,7 +295,7 @@ auto QueryIncumbentXdp(int ifindex, std::string_view pin_root)
 
 auto DetachXdp(int ifindex)
     -> std::expected<void, Error<BpfError>> {
-  int err = bpf_xdp_detach(ifindex, 0, nullptr);
+  int err = bpf_xdp_detach(ifindex, CurrentXdpModeFlag(ifindex), nullptr);
   if (err) {
     return MakeError(BpfError::kDetachFailed,
         std::format("bpf_xdp_detach ifindex={} failed: {}",
@@ -227,7 +304,8 @@ auto DetachXdp(int ifindex)
   return {};
 }
 
-auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd)
+auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd,
+                uint32_t mode)
     -> std::expected<void, Error<BpfError>> {
   // Atomic swap: the kernel replaces old_prog_fd with new_prog_fd on
   // ifindex in one operation, failing (EEXIST) if the currently
@@ -235,10 +313,10 @@ auto ReplaceXdp(int ifindex, int new_prog_fd, int old_prog_fd)
   // reload primitive. old_prog_fd < 0 means "attach if nothing is
   // there yet" (no REPLACE constraint).
   LIBBPF_OPTS(bpf_xdp_attach_opts, opts);
-  __u32 flags = 0;
+  __u32 flags = mode;
   if (old_prog_fd >= 0) {
     opts.old_prog_fd = old_prog_fd;
-    flags = XDP_FLAGS_REPLACE;
+    flags |= XDP_FLAGS_REPLACE;
   }
   int err = bpf_xdp_attach(ifindex, new_prog_fd, flags, &opts);
   if (err) {
@@ -2267,6 +2345,157 @@ auto LoadSocketPrograms(
   return std::nullopt;
 }
 
+// The XDP modes planned before anything is attached (f/xdp_modes.h).
+struct XdpAttachPlan {
+  bool features_known = false;
+  // Ports whose driver refused a native attach on the load before.
+  std::set<int> native_refused;
+  std::map<int, XdpPortCaps> caps;
+  std::map<int, XdpGenericReason> generic;
+
+  // Generic from the start: the plan says so, or the port has no
+  // native XDP to try.
+  auto WantGeneric(int idx) const -> bool {
+    auto it = caps.find(idx);
+    return generic.contains(idx) || (it != caps.end() && !it->second.native);
+  }
+};
+
+// A native port redirecting to one whose driver cannot take a frame
+// from native XDP loses every forwarded frame without a trace, which is
+// the home box with an Intel LAN port and a Realtek WAN port. This
+// finds those ports before the attach, from the manifest's redirects
+// and the kernel's XDP features.
+//
+// The kernel's version, not the answer, says whether the features can
+// be asked: before 6.3 libbpf reports none for every device, which is
+// also what a device without XDP reports on 6.3.
+auto PlanXdpAttach(const nlohmann::json& manifest,
+                   const std::map<std::string, std::vector<int>>& zone_ifs,
+                   const ZoneBundleHandles* replace) -> XdpAttachPlan {
+  using nlohmann::json;
+  XdpAttachPlan plan;
+  plan.features_known = KernelAtLeast(RunningKernelRelease(), "6.3");
+  std::vector<XdpZoneEdges> edges;
+  for (const auto& p : manifest.value("programs", json::array())) {
+    if (p.value("object", json()).is_null()) continue;
+    auto it = zone_ifs.find(p.value("zone", std::string{}));
+    if (it == zone_ifs.end()) continue;
+    XdpZoneEdges z;
+    z.zone = it->first;
+    z.ifindexes = it->second;
+    for (const auto& d : p.value("redirects_to", json::array())) {
+      if (d.is_string()) z.redirects_to.push_back(d.get<std::string>());
+    }
+    edges.push_back(std::move(z));
+  }
+  // What the load before this one learned. On a kernel without the
+  // feature query that is the only way to know, and planning with it
+  // keeps a reload from moving a port to native and straight back.
+  if (replace != nullptr) {
+    for (const auto& r : replace->xdp_ports) {
+      if (r.native_refused) plan.native_refused.insert(r.ifindex);
+    }
+  }
+  for (const auto& z : edges) {
+    for (int idx : z.ifindexes) {
+      auto caps = QueryXdpPortCaps(idx, plan.features_known);
+      caps.native = !plan.native_refused.contains(idx) &&
+                    (!caps.features_known ||
+                     (caps.features & kXdpActBasic) != 0);
+      plan.caps[idx] = caps;
+    }
+  }
+  plan.generic = PlanGenericPorts(edges, plan.caps);
+  return plan;
+}
+
+// After the attach loop: the plan again, from the modes the ports
+// actually run in, and the report of each port's mode.
+//
+// The plan before the attach could only guess where it was not told: a
+// kernel without the feature query (before 6.3) says nothing about a
+// driver until its native attach is refused, and a driver with native
+// XDP may still refuse it (an MTU too large, say). Such a port is no
+// target for a native redirect, so the native ports redirecting to it
+// are moved to generic here, each with a microsecond off the port
+// (f/xdp_modes.h says why it is the ingress port that has to change).
+auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
+                       const std::map<int, XdpGenericReason>& planned,
+                       const std::set<int>& native_refused,
+                       const std::set<int>& native_refused_now) -> void {
+  handles.xdp_features_known = features_known;
+  std::vector<XdpZoneEdges> edges;
+  std::map<int, XdpPortCaps> caps;
+  std::map<int, int> prog_of;
+  for (const auto& zp : handles.programs) {
+    XdpZoneEdges z;
+    z.zone = zp.zone;
+    z.ifindexes = zp.ifindexes;
+    z.redirects_to = zp.redirects_to;
+    edges.push_back(std::move(z));
+    for (int idx : zp.ifindexes) {
+      auto c = QueryXdpPortCaps(idx, features_known);
+      // A port the plan made generic counts as native here, so that
+      // the reason it is generic is found again and reported.
+      c.native = CurrentXdpModeFlag(idx) == XDP_FLAGS_DRV_MODE ||
+                 planned.contains(idx);
+      caps[idx] = c;
+      prog_of[idx] = zp.prog_fd;
+    }
+  }
+  const auto generic = PlanGenericPorts(edges, caps);
+  for (const auto& [idx, why] : generic) {
+    if (CurrentXdpModeFlag(idx) != XDP_FLAGS_DRV_MODE) continue;
+    const std::string what = DescribeGenericReason(caps[idx], why);
+    if (int err = DemoteToGeneric(idx, prog_of[idx]); err != 0) {
+      spdlog::error("{}; but the generic attach failed ({}), so it stays "
+                    "native and those frames are DROPPED",
+                    what, std::strerror(-err));
+    }
+  }
+  if (!features_known) {
+    bool redirects = false;
+    for (const auto& z : edges) redirects |= !z.redirects_to.empty();
+    if (redirects) {
+      spdlog::info(
+          "this kernel does not report XDP features (before 6.3): a port "
+          "is taken to accept redirected frames when its own native "
+          "attach succeeded. A driver with native XDP and no "
+          "ndo_xdp_xmit (ixgbevf, nicvf, nfp) is not detected, and frames "
+          "redirected to it from a native port are dropped");
+    }
+  }
+  handles.xdp_ports.clear();
+  std::set<int> seen;
+  for (const auto& zp : handles.programs) {
+    for (int idx : zp.ifindexes) {
+      if (!seen.insert(idx).second) continue;
+      const auto& c = caps[idx];
+      XdpPortReport r;
+      r.ifindex = idx;
+      r.ifname = c.ifname;
+      r.driver = c.driver;
+      r.zone = zp.zone;
+      r.generic = CurrentXdpModeFlag(idx) == XDP_FLAGS_SKB_MODE;
+      r.native_refused =
+          native_refused_now.contains(idx) || native_refused.contains(idx);
+      auto git = generic.find(idx);
+      if (git != generic.end()) {
+        r.reason = DescribeGenericReason(c, git->second);
+        spdlog::warn("{}", r.reason);
+      } else if (r.generic) {
+        r.reason = std::format(
+            "{}{} has no native XDP: it runs generic XDP, which is slower "
+            "and delivers every redirect",
+            r.ifname.empty() ? std::format("ifindex {}", idx) : r.ifname,
+            r.driver.empty() ? std::string{} : " (" + r.driver + ")");
+      }
+      handles.xdp_ports.push_back(std::move(r));
+    }
+  }
+}
+
 }  // namespace
 
 auto LoadZoneBundle(std::string_view bundle_dir,
@@ -2489,9 +2718,17 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   }
   // Interfaces already flipped/attached to NEW programs, for rollback
   // when a later step fails: replaced ones swap back to the old
-  // program, freshly attached ones detach.
-  std::vector<std::pair<int, int>> flipped;
+  // program (in the mode it ran in), freshly attached ones detach.
+  std::vector<std::tuple<int, int, uint32_t>> flipped;
   std::vector<int> fresh_attached;
+
+  // Which ports must run generic XDP for their redirects to arrive
+  // (f/xdp_modes.h), asked before anything is attached so that a port
+  // goes straight into the mode it stays in.
+  const XdpAttachPlan xdp_plan =
+      PlanXdpAttach(manifest, zone_ifindexes, replace);
+  // Ports whose native attach this load saw refused.
+  std::set<int> native_refused_now;
 
   // Which zone pinned each map name, so a shape conflict on a later
   // object can name the zone to compare against, not just a path.
@@ -2531,12 +2768,17 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   }
   auto bail = [&](BpfError code, std::string message)
       -> std::unexpected<Error<BpfError>> {
-    for (const auto& [idx, old_fd] : flipped) {
-      ReplaceXdp(idx, old_fd, -1);
+    for (const auto& [idx, old_fd, old_mode] : flipped) {
+      // Back in the mode it ran in: this load may have moved it.
+      const uint32_t now = CurrentXdpModeFlag(idx);
+      if (now != 0 && old_mode != 0 && now != old_mode) {
+        bpf_xdp_detach(idx, now, nullptr);
+      }
+      ReplaceXdp(idx, old_fd, -1, old_mode);
       RecordAttachedXdp(pin_root_str, idx, old_fd);
     }
     for (int idx : fresh_attached) {
-      bpf_xdp_detach(idx, 0, nullptr);
+      bpf_xdp_detach(idx, CurrentXdpModeFlag(idx), nullptr);
       ForgetAttachedXdp(pin_root_str, idx);
     }
     CloseZoneBundle(handles);
@@ -2885,6 +3127,9 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     // program: swap atomically (no detach, no NIC reset, no
     // policy-off window).
     for (int ifindex : zone_ifindexes[zone]) {
+      const bool gen = xdp_plan.WantGeneric(ifindex);
+      // The mode the port runs in now, before this load touches it.
+      const uint32_t cur_mode = CurrentXdpModeFlag(ifindex);
       auto old_it = old_prog_by_ifindex.find(ifindex);
       if (old_it != old_prog_by_ifindex.end()) {
         // Recorded BEFORE the swap is attempted, not after it
@@ -2893,21 +3138,28 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         // Rolling back an interface that was never touched re-attaches
         // the program already on it, which the kernel rejects and the
         // rollback ignores; leaving one bare is a hole in the firewall.
-        flipped.emplace_back(ifindex, old_it->second);
-        auto r = ReplaceXdp(ifindex, zh.prog_fd, old_it->second);
+        flipped.emplace_back(ifindex, old_it->second, cur_mode);
+        // In the mode the port should run in. A port that must change
+        // mode cannot be swapped atomically (the kernel never holds a
+        // native and a generic program on one port), and takes the
+        // fallback below.
+        auto r = ReplaceXdp(ifindex, zh.prog_fd, old_it->second,
+                            gen ? XDP_FLAGS_SKB_MODE : 0);
         if (!r) {
           // No atomic replace on this interface. Rather than fail the
           // reload, detach and re-attach this one interface: a gap of
           // microseconds on it alone, against a policy that does not
           // land at all.
           bool generic = false;
-          bpf_xdp_detach(ifindex, 0, nullptr);
-          int aerr = AttachXdpFallback(ifindex, zh.prog_fd, &generic);
+          bpf_xdp_detach(ifindex, cur_mode, nullptr);
+          int aerr = AttachXdpFallback(ifindex, zh.prog_fd, &generic, 0,
+                                       gen);
           if (aerr) {
             return bail(BpfError::kAttachFailed,
                 std::format("swap zone '{}' on ifindex {} failed: {}",
                             zone, ifindex, r.error().message));
           }
+          if (generic && !gen) native_refused_now.insert(ifindex);
           spdlog::warn(
               "zone '{}' ifindex {}: atomic XDP replace unavailable, "
               "re-attached ({} mode)",
@@ -2945,16 +3197,24 @@ auto LoadZoneBundle(std::string_view bundle_dir,
         }
         const __u32 extra =
             inc.id == 0 ? XDP_FLAGS_UPDATE_IF_NOEXIST : 0;
+        // Our own program, adopted in the other mode than this load
+        // wants first: it comes off before the attach, which the kernel
+        // would otherwise refuse (one mode per port at a time).
+        if (inc.id != 0 &&
+            cur_mode != (gen ? XDP_FLAGS_SKB_MODE : XDP_FLAGS_DRV_MODE)) {
+          bpf_xdp_detach(ifindex, cur_mode, nullptr);
+        }
         bool generic = false;
         int aerr =
-            AttachXdpFallback(ifindex, zh.prog_fd, &generic, extra);
+            AttachXdpFallback(ifindex, zh.prog_fd, &generic, extra, gen);
         if (aerr) {
           return bail(BpfError::kAttachFailed,
               std::format("attach zone '{}' to ifindex {} "
                           "failed: {}",
                           zone, ifindex, std::strerror(-aerr)));
         }
-        if (generic) {
+        if (generic && !gen) {
+          native_refused_now.insert(ifindex);
           spdlog::warn("zone '{}' ifindex {}: native XDP unavailable, "
                        "attached in generic (SKB) mode", zone, ifindex);
         }
@@ -2983,6 +3243,9 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
     handles.programs.push_back(std::move(zh));
   }
+
+  ReconcileXdpModes(handles, xdp_plan.features_known, xdp_plan.generic,
+                    xdp_plan.native_refused, native_refused_now);
 
   if (auto failed = LoadEndpointPrograms(manifest, dir, bundle_dir,
                                          pin_root_str, pinned_by, handles,
