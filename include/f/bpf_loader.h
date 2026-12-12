@@ -604,6 +604,16 @@ auto RunningKernelRelease() -> std::string;
 auto KernelAtLeast(const std::string& release, const std::string& floor)
     -> bool;
 
+/// Why this fwd will not load a bundle that holds flows for f-l7 (its
+/// manifest has an `l7` section), or nullopt for one that holds none.
+///
+/// A zone that holds flows fails closed by default: with nobody to
+/// decide, every inspected flow's data is held until its client gives
+/// up. f-l7 is LAYER7_PHASE1.md milestone 4; until fwd can start it and
+/// hand it the rings, loading such a bundle would be that outage.
+auto RefuseL7Bundle(const nlohmann::json& manifest)
+    -> std::optional<std::string>;
+
 /// Load every zone program in a `fwl compile --bundle` directory.
 ///
 /// Reads `<bundle_dir>/manifest.json` (zones, per-zone `<zone>.bpf.o`,

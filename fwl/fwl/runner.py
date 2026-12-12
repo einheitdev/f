@@ -23,7 +23,7 @@ from . import (
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
   flow_abi,
   handoff_oracle,
-  interpreter, log_abi,
+  interpreter, l7_abi, log_abi,
   tunnel_oracle,
   netns_oracle,
   parser, pkt, service_lb, table_entries,
@@ -2076,8 +2076,9 @@ def _build_conntrack_map_init(
   now_ns = time.monotonic_ns()
   given = dict(states)
   for key in seed:
-    value = struct.pack("<QQB7x", now_ns, 1,
-                        given.get(key, pkt.CT_STATE_BITS["tracked"]))
+    value = l7_abi.CtValue(
+      last_seen_ns=now_ns, packets=1,
+      state=given.get(key, pkt.CT_STATE_BITS["tracked"])).pack()
     name, kb = _ct_key_bytes(key)
     out.setdefault(name, {})[kb] = value
   return out

@@ -1,0 +1,261 @@
+"""A bench for the Layer 7 park: one loaded object and an f-l7 stand-in.
+
+`LAYER7_PHASE1.md` milestone 1. f-l7 itself is milestone 4; until then
+this is what drives the park's BPF from the other side. It loads one
+`@xdp` object, runs frames through it with `BPF_PROG_TEST_RUN`, drains
+the copy rings, reads and writes conntrack entries (a verdict, a guard),
+writes the heartbeat, and reads the park's tally. `fwl/tests/unit/
+test_l7_park.py` drives it packet by packet against `l7_model.py`.
+
+`frame` builds the TCP segments the tests send, with real checksums,
+802.1Q tags, IPv4 options and fragments.
+
+Needs CAP_BPF; the tests run it as root in a network namespace of its
+own, never against the host's interfaces (BPF_PROG_TEST_RUN touches
+none).
+"""
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import struct
+import time
+
+from fwl import bpf_runner
+from fwl import l7_abi
+from fwl.interpreter import XdpAction
+
+_BPF_EXIST = 2
+
+
+def now_ns() -> int:
+  """CLOCK_MONOTONIC in nanoseconds: the clock `bpf_ktime_get_ns` reads."""
+  return time.monotonic_ns()
+
+
+def _csum(data: bytes) -> int:
+  if len(data) % 2:
+    data += b"\0"
+  total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+  while total >> 16:
+    total = (total & 0xFFFF) + (total >> 16)
+  return ~total & 0xFFFF
+
+
+def frame(src: str, dst: str, sport: int, dport: int, *, seq: int = 0,
+          ack: int = 0, flags: str = "A", payload: bytes = b"",
+          vlan: int | None = None, ip_options: bytes = b"",
+          more_fragments: bool = False, frag_offset: int = 0,
+          doff_words: int | None = None) -> bytes:
+  """An Ethernet frame carrying one TCP segment, checksums right.
+
+  `flags` is a string of S, A, F, R, P. `src` and `dst` decide the
+  family. `doff_words` overrides the TCP header length, to make a
+  malformed segment.
+  """
+  bits = {"F": 0x01, "S": 0x02, "R": 0x04, "P": 0x08, "A": 0x10}
+  fl = 0
+  for ch in flags:
+    fl |= bits[ch]
+  a, b = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+  doff = doff_words if doff_words is not None else 5
+  tcp = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xFFFFFFFF,
+                    ack & 0xFFFFFFFF, doff << 4, fl, 65535, 0, 0)
+  seg = tcp + payload
+  if a.version == 4:
+    pseudo = a.packed + b.packed + struct.pack("!BBH", 0, 6, len(seg))
+  else:
+    pseudo = a.packed + b.packed + struct.pack("!IxxxB", len(seg), 6)
+  ck = _csum(pseudo + seg)
+  seg = seg[:16] + struct.pack("!H", ck) + seg[18:]
+  if a.version == 4:
+    if len(ip_options) % 4:
+      raise ValueError("IPv4 options are a multiple of 4 bytes")
+    ihl = 5 + len(ip_options) // 4
+    frag = (0x2000 if more_fragments else 0) | (frag_offset & 0x1FFF)
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x40 | ihl, 0, ihl * 4 + len(seg),
+                      0x1234, frag, 64, 6, 0, a.packed, b.packed)
+    hdr += ip_options
+    hdr = hdr[:10] + struct.pack("!H", _csum(hdr)) + hdr[12:]
+    l3, ethertype = hdr + seg, 0x0800
+  else:
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(seg), 6, 64,
+                      a.packed, b.packed)
+    l3, ethertype = hdr + seg, 0x86DD
+  eth = b"\x02\0\0\0\0\x02" + b"\x02\0\0\0\0\x01"
+  if vlan is not None:
+    eth += struct.pack("!HH", 0x8100, vlan)
+  eth += struct.pack("!H", ethertype)
+  out = eth + l3
+  # A wire's minimum frame, padded as a NIC pads it: padding is not
+  # data, which is what the park must read lengths from the header for.
+  if len(out) < 60:
+    out += b"\0" * (60 - len(out))
+  return out
+
+
+def ct_key(src: str, dst: str, sport: int, dport: int) -> tuple[str, bytes]:
+  """The conntrack map and key of a TCP flow (client to server)."""
+  a, b = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+  if a.version == 4:
+    return "conntrack", struct.pack("<4s4sHHB3x", a.packed, b.packed,
+                                    sport, dport, 6)
+  return "conntrack6", struct.pack("<16s16sHHB3x", a.packed, b.packed,
+                                   sport, dport, 6)
+
+
+# The maps a bundle's pins make one across its objects.
+SHARED_MAPS = frozenset(
+  ("conntrack", "conntrack6", "fwl_nat", "fwl_nat_stats",
+   l7_abi.CFG_MAP, l7_abi.STATS_MAP) + l7_abi.RING_MAPS)
+
+_SAMPLE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                              ctypes.c_size_t)
+
+
+class L7Bench:
+  """Loaded `@xdp` objects sharing their maps, and f-l7's side of them.
+
+  `sources` are the C of one or more zone objects, as `emitter.emit`
+  writes each; the first one's maps (conntrack, the NAT table, the
+  rings, the heartbeat, the tally) are every later one's, as a bundle's
+  pins make them one. `run(packet, obj)` runs a frame through object
+  `obj`: a gateway's LAN program is one, its WAN program another.
+  """
+
+  def __init__(self, sources: str | list[str]):
+    if isinstance(sources, str):
+      sources = [sources]
+    self._lib = bpf_runner._open_libbpf()
+    lib = self._lib
+    lib.ring_buffer__add.restype = ctypes.c_int
+    lib.ring_buffer__add.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                     ctypes.c_void_p, ctypes.c_void_p]
+    self._compiled = []
+    self._objs = []
+    self._progs = []
+    self._rb = None
+    try:
+      for src in sources:
+        compiled = bpf_runner.compile_c(src)
+        self._compiled.append(compiled)
+        obj = bpf_runner._open_onto(
+          lib, compiled.obj_path, self._objs[0] if self._objs else None,
+          SHARED_MAPS)
+        self._objs.append(obj)
+        self._progs.append(bpf_runner._resolve_entry_prog(lib, obj))
+    except BaseException:
+      self.close()
+      raise
+    self._raw: list[bytes] = []
+
+    @_SAMPLE_FN
+    def sample(_ctx, data, size):
+      self._raw.append(ctypes.string_at(data, size))
+      return 0
+
+    self._sample = sample
+    for name in l7_abi.RING_MAPS:
+      fd = self._map_fd(name)
+      if self._rb is None:
+        self._rb = lib.ring_buffer__new(fd, sample, None, None)
+        if not self._rb:
+          raise OSError(ctypes.get_errno(), "ring_buffer__new failed")
+      elif lib.ring_buffer__add(self._rb, fd, sample, None) != 0:
+        raise OSError(ctypes.get_errno(), "ring_buffer__add failed")
+
+  def close(self) -> None:
+    """Free the ring consumer, the objects and their compiled files."""
+    if self._rb:
+      self._lib.ring_buffer__free(self._rb)
+      self._rb = None
+    for obj in reversed(self._objs):
+      self._lib.bpf_object__close(obj)
+    self._objs = []
+    for compiled in self._compiled:
+      compiled.cleanup()
+    self._compiled = []
+
+  def __enter__(self) -> "L7Bench":
+    return self
+
+  def __exit__(self, *exc) -> None:
+    self.close()
+
+  def _map_fd(self, name: str) -> int:
+    for obj in self._objs:
+      m = self._lib.bpf_object__find_map_by_name(obj, name.encode())
+      if m:
+        return self._lib.bpf_map__fd(m)
+    raise KeyError(f"no map {name!r} in the objects")
+
+  def run(self, packet: bytes, obj: int = 0) -> tuple[XdpAction, bytes]:
+    """Object `obj`'s verdict on `packet`, and the packet as it left."""
+    fd, prog_type = self._progs[obj]
+    return bpf_runner._bpf_prog_test_run_out(fd, packet, prog_type)
+
+  def map_put(self, name: str, key: bytes, value: bytes) -> None:
+    """Write one entry of any map the objects hold."""
+    if self._update(name, key, value) != 0:
+      raise OSError(ctypes.get_errno(), f"update of {name} failed")
+
+  def events(self) -> list[l7_abi.Event]:
+    """Every copy waiting in the rings, decoded, in ring order."""
+    self._raw.clear()
+    self._lib.ring_buffer__consume(self._rb)
+    return [l7_abi.decode(r) for r in self._raw]
+
+  def _lookup(self, name: str, key: bytes, size: int) -> bytes | None:
+    k = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    v = (ctypes.c_ubyte * size)()
+    if self._lib.bpf_map_lookup_elem(self._map_fd(name), k, v) != 0:
+      return None
+    return bytes(v)
+
+  def _update(self, name: str, key: bytes, value: bytes,
+              flags: int = 0) -> int:
+    k = (ctypes.c_ubyte * len(key)).from_buffer_copy(key)
+    v = (ctypes.c_ubyte * len(value)).from_buffer_copy(value)
+    return self._lib.bpf_map_update_elem(self._map_fd(name), k, v, flags)
+
+  def ct(self, src: str, dst: str, sport: int,
+         dport: int) -> l7_abi.CtValue | None:
+    """The flow's conntrack entry, or None."""
+    name, key = ct_key(src, dst, sport, dport)
+    raw = self._lookup(name, key, l7_abi.CT_VALUE_SIZE)
+    return l7_abi.CtValue.unpack(raw) if raw is not None else None
+
+  def ct_put(self, src: str, dst: str, sport: int, dport: int,
+             value: l7_abi.CtValue) -> None:
+    """Write the flow's conntrack entry whole."""
+    name, key = ct_key(src, dst, sport, dport)
+    if self._update(name, key, value.pack()) != 0:
+      raise OSError(ctypes.get_errno(), f"update of {name} failed")
+
+  def verdict(self, src: str, dst: str, sport: int, dport: int,
+              state: int, guard: int = 0, rule: int = 0) -> bool:
+    """What f-l7 writes on a decision: the L7 fields of the existing
+    entry, read, changed and written back with BPF_EXIST so a reaped
+    entry is not made again. False if the entry is gone."""
+    name, key = ct_key(src, dst, sport, dport)
+    raw = self._lookup(name, key, l7_abi.CT_VALUE_SIZE)
+    if raw is None:
+      return False
+    old = l7_abi.CtValue.unpack(raw)
+    new = l7_abi.CtValue(
+      last_seen_ns=old.last_seen_ns, packets=old.packets,
+      l7_base=old.l7_base, state=old.state, l7_state=state,
+      l7_guard=guard, l7_copies=0, l7_rule=rule)
+    return self._update(name, key, new.pack(), _BPF_EXIST) == 0
+
+  def heartbeat(self, ns: int) -> None:
+    """f-l7's heartbeat: the time it last said it was there (0: never)."""
+    key = struct.pack("<I", l7_abi.CFG_HEARTBEAT)
+    if self._update(l7_abi.CFG_MAP, key, struct.pack("<Q", ns)) != 0:
+      raise OSError(ctypes.get_errno(), "heartbeat write failed")
+
+  def stats(self) -> dict[str, int]:
+    """The park's tally since the object was loaded, by slot name."""
+    slots = bpf_runner.read_percpu_slots(
+      self._lib, self._objs[0], l7_abi.STATS_MAP.encode(), len(l7_abi.STATS))
+    return {name: slots.get(i, 0) for i, name in enumerate(l7_abi.STATS)}

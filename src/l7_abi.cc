@@ -1,0 +1,152 @@
+/// @file l7_abi.cc
+/// @brief The Layer 7 park's ABI: decoding copies, writing verdicts.
+
+#include "f/l7_abi.h"
+
+#include <bpf/bpf.h>
+
+#include <cerrno>
+#include <cstring>
+
+namespace f::l7 {
+
+namespace {
+
+auto TupleOf(const RawTuple& raw) -> Tuple {
+  Tuple t;
+  t.family = raw.family;
+  std::memcpy(t.saddr.data(), &raw.saddr[0], t.saddr.size());
+  std::memcpy(t.daddr.data(), &raw.daddr[0], t.daddr.size());
+  t.sport = raw.sport;
+  t.dport = raw.dport;
+  return t;
+}
+
+}  // namespace
+
+auto DecodeErrorName(DecodeError error) -> std::string_view {
+  switch (error) {
+    case DecodeError::kShort:
+      return "shorter than an event header";
+    case DecodeError::kMagic:
+      return "not a copy event (magic)";
+    case DecodeError::kVersion:
+      return "a layout this build does not read (version)";
+    case DecodeError::kKind:
+      return "an unknown kind";
+    case DecodeError::kFamily:
+      return "a family neither 4 nor 6";
+    case DecodeError::kLength:
+      return "a copy length past the record or the bound";
+  }
+  return "unknown";
+}
+
+auto DecodeEvent(std::span<const uint8_t> record)
+    -> std::expected<Event, DecodeError> {
+  if (record.size() < sizeof(RawEvent)) {
+    return std::unexpected(DecodeError::kShort);
+  }
+  RawEvent raw{};
+  std::memcpy(&raw, record.data(), sizeof(raw));
+  if (raw.magic != kEventMagic) {
+    return std::unexpected(DecodeError::kMagic);
+  }
+  if (raw.version != kEventVersion) {
+    return std::unexpected(DecodeError::kVersion);
+  }
+  if (raw.kind != static_cast<uint8_t>(Kind::kPending) &&
+      raw.kind != static_cast<uint8_t>(Kind::kGuard)) {
+    return std::unexpected(DecodeError::kKind);
+  }
+  if (raw.family != kFamilyIpv4 && raw.family != kFamilyIpv6) {
+    return std::unexpected(DecodeError::kFamily);
+  }
+  if (raw.len > kCopyMax || sizeof(RawEvent) + raw.len > record.size()) {
+    return std::unexpected(DecodeError::kLength);
+  }
+  Event ev;
+  ev.kind = static_cast<Kind>(raw.kind);
+  ev.family = raw.family;
+  ev.flags = raw.flags;
+  ev.zone_id = raw.zone_id;
+  ev.base_seq = raw.base_seq;
+  ev.ifindex = raw.ifindex;
+  ev.egress_ifindex = raw.egress_ifindex;
+  ev.l4_off = raw.l4_off;
+  ev.gso_size = raw.gso_size;
+  ev.pkt_len = raw.pkt_len;
+  ev.ts_ns = raw.ts_ns;
+  ev.key = TupleOf(raw.key);
+  ev.wire = TupleOf(raw.wire);
+  ev.data = record.subspan(sizeof(RawEvent), raw.len);
+  return ev;
+}
+
+auto ConnKeyOf(const Tuple& tuple) -> ConnKey {
+  ConnKey k{};
+  std::memcpy(&k.src_addr, tuple.saddr.data(), sizeof(k.src_addr));
+  std::memcpy(&k.dst_addr, tuple.daddr.data(), sizeof(k.dst_addr));
+  k.src_port = tuple.sport;
+  k.dst_port = tuple.dport;
+  k.proto = static_cast<uint8_t>(Proto::kTcp);
+  return k;
+}
+
+auto ConnKey6Of(const Tuple& tuple) -> ConnKey6 {
+  ConnKey6 k{};
+  std::memcpy(&k.src_addr[0], tuple.saddr.data(), sizeof(k.src_addr));
+  std::memcpy(&k.dst_addr[0], tuple.daddr.data(), sizeof(k.dst_addr));
+  k.src_port = tuple.sport;
+  k.dst_port = tuple.dport;
+  k.proto = static_cast<uint8_t>(Proto::kTcp);
+  return k;
+}
+
+auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue {
+  ConnValue v = old;
+  v.l7_state = static_cast<uint8_t>(verdict.state);
+  v.l7_guard = verdict.state == State::kAllow ? verdict.guard : 0;
+  v.l7_copies = 0;
+  v.l7_rule = verdict.rule;
+  return v;
+}
+
+auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
+                  const Verdict& verdict) -> WriteResult {
+  ConnValue old{};
+  if (!map.Lookup(key, &old)) {
+    return WriteResult::kGone;
+  }
+  int err = map.UpdateExisting(key, ApplyVerdict(old, verdict));
+  if (err == 0) {
+    return WriteResult::kWritten;
+  }
+  // Reaped between the read and the write.
+  return err == ENOENT ? WriteResult::kGone : WriteResult::kFailed;
+}
+
+auto WriteHeartbeat(CfgMap& map, uint64_t now_ns) -> bool {
+  return map.Update(kCfgHeartbeat, now_ns) == 0;
+}
+
+auto FdCtMap::Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool {
+  return bpf_map_lookup_elem(fd_, key.data(), out) == 0;
+}
+
+auto FdCtMap::UpdateExisting(std::span<const uint8_t> key,
+                             const ConnValue& value) -> int {
+  if (bpf_map_update_elem(fd_, key.data(), &value, BPF_EXIST) == 0) {
+    return 0;
+  }
+  return errno;
+}
+
+auto FdCfgMap::Update(uint32_t slot, uint64_t value) -> int {
+  if (bpf_map_update_elem(fd_, &slot, &value, BPF_ANY) == 0) {
+    return 0;
+  }
+  return errno;
+}
+
+}  // namespace f::l7

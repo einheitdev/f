@@ -74,11 +74,28 @@ struct ConnKey6 {
 };
 
 /// Connection tracking value.
+///
+/// The `l7_*` half is the Layer 7 park's (`fwl/fwl/l7_abi.py`,
+/// `include/f/l7_abi.h`). `packets` was a u64 whose high half no flow
+/// reached; it is a u32 and that half is `l7_base`, so the value keeps
+/// its 24 bytes and a pinned map an older datapath made is adopted with
+/// every entry's L7 state none. The count wraps at 2^32 packets.
 struct ConnValue {
   uint64_t last_seen_ns;
-  uint64_t packets;
+  uint32_t packets;
+  /// The client's ISN + 1: the first data byte of a held flow.
+  uint32_t l7_base;
   uint8_t state;
-  uint8_t pad[7];
+  /// `f::l7::State`: none, pending, allow, deny.
+  uint8_t l7_state;
+  /// After an allow, the length f-l7 decided on; segments reaching into
+  /// it are copied to f-l7, until the server acknowledges past it.
+  uint16_t l7_guard;
+  /// Copies sent to f-l7, pending and guarded.
+  uint8_t l7_copies;
+  /// The rule f-l7 decided by, `f::l7::kRuleNone` until it has.
+  uint8_t l7_rule;
+  uint8_t pad[2];
 };
 
 // NAT reply-mapping entry in the shared `fwl_nat` map. Byte-compatible

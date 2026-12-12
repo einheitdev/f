@@ -1769,6 +1769,27 @@ auto RunningKernelRelease() -> std::string {
   return u.release;
 }
 
+auto RefuseL7Bundle(const nlohmann::json& manifest)
+    -> std::optional<std::string> {
+  if (!manifest.contains("l7") || manifest["l7"].is_null()) {
+    return std::nullopt;
+  }
+  std::string zones;
+  if (manifest["l7"].is_object() && manifest["l7"].contains("zones") &&
+      manifest["l7"]["zones"].is_object()) {
+    for (const auto& [name, _] : manifest["l7"]["zones"].items()) {
+      zones += (zones.empty() ? "" : ", ") + name;
+    }
+  }
+  return std::format(
+      "this bundle holds flows for f-l7 (Layer 7 rules in zone{} {}), "
+      "and this fwd cannot run f-l7 yet. A held flow with nobody to "
+      "decide it is held until its client gives up, so the bundle is "
+      "refused rather than loaded.",
+      zones.find(',') == std::string::npos ? "" : "s",
+      zones.empty() ? std::string{"?"} : zones);
+}
+
 auto KernelAtLeast(const std::string& release, const std::string& floor)
     -> bool {
   auto parts = [](const std::string& text) {
@@ -2619,6 +2640,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
               floor,
               running.empty() ? "an unreadable version" : running));
     }
+  }
+
+  if (auto why = RefuseL7Bundle(manifest)) {
+    return MakeError(BpfError::kLoadFailed,
+                     std::format("bundle {}: {}", bundle_dir, *why));
   }
 
   // zone name -> resolved ifindexes (egress targets for redirect, and
