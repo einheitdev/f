@@ -88,7 +88,7 @@
             "properties": {
               "rule": {"type": "integer", "minimum": 0},
               "proto": {"const": "tcp"},
-              "ports": {"$ref": "#/$defs/ranges"},
+              "ports": {"description": "The destination ports held, as inclusive ranges; empty when they are held by `port_table` alone.", "type": "array", "items": {"$ref": "#/$defs/range"}},
               "port_table": {"description": "The id of a `port` table the destination port is held by, instead of or beside `ports`.", "type": "integer", "minimum": 0}
             }
           }
@@ -221,15 +221,16 @@
       "type": "object", "additionalProperties": false, "required": ["field", "op", "table"],
       "properties": {"field": {"enum": ["pkt.src_ip", "pkt.dst_ip", "pkt.src_ip6", "pkt.dst_ip6"]}, "op": {"const": "in_table"}, "table": {"type": "integer", "minimum": 0}}
     },
+    "range": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"type": "integer", "minimum": 0, "maximum": 65535}
+    },
     "ranges": {
       "type": "array",
       "minItems": 1,
-      "items": {
-        "type": "array",
-        "minItems": 2,
-        "maxItems": 2,
-        "items": {"type": "integer", "minimum": 0, "maximum": 65535}
-      }
+      "items": {"$ref": "#/$defs/range"}
     }
   }
 }
