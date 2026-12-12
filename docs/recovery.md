@@ -329,7 +329,7 @@ $ einheit-f show zones
 
 Note the asymmetry that trips people up: a restart discards a *policy-scoped* pin whose definition changed, but **adopts** a persistent one (`conntrack`, `fwl_nat`) whose definition still matches. If you want a persistent map genuinely empty, the pin has to go.
 
-Check the `ATTACHED` and `MODE` columns afterwards. A declared interface with no attach shows `(none)`, and `generic` in `MODE` means you are on the software slow path, not at line rate.
+Check the `ATTACHED` and `MODE` columns afterwards. A declared interface with no attach shows `(none)`, and `generic` in `MODE` means you are on the software slow path, not at line rate. The lines under the table say why a port is generic: its driver has no native XDP, or it forwards to a port that cannot take frames from native XDP, where native mode would drop them.
 
 ---
 

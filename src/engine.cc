@@ -1214,6 +1214,9 @@ auto ZonesAnswer(const Engine& e) -> json {
         {"attached", attached},
         {"attached_count", p.ifindexes.size()},
         {"xdp_mode", mode.empty() ? "none" : mode},
+        // Why a port of the zone runs generic XDP, one sentence each
+        // (f/xdp_modes.h); empty when all run native.
+        {"xdp_generic", XdpGenericReasons(e.zone_bundle.xdp_ports, p.zone)},
         // What the zone's program returned, counted (`stats = on`), or
         // `{"enabled": false}`: an older client reads past the key.
         {"stats", VerdictsToJson(ReadVerdictRows(p.verdicts_fd))},
@@ -2261,6 +2264,12 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // — a frame addressed to the wrong MAC is still on the cable — so
   // this section is the only place the difference is written down.
   j["route"] = e.route.GetState();
+  // Each zone port's XDP mode, and why a generic one is generic. A
+  // native port redirecting to a port that cannot take its frames
+  // loses every one without a counter moving, so the box says which
+  // ports it moved to generic for that, and on which driver's account.
+  j["xdp"] = XdpPortsJson(e.zone_bundle.xdp_ports,
+                          e.zone_bundle.xdp_features_known);
   // And whether this box has resolved the next hops it needs. The
   // `route` section above can only say that forwards were lost; a box
   // that has never resolved its next hop looks identical, on every

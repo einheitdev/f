@@ -17,6 +17,10 @@ This is the short list. Each release's full notes, with what an upgrade needs, t
 - **`$EDITOR` and `$VISUAL` choose no editor, over SSH or in the console**, and the per-user `~/.einheit/editor.yaml` is no longer read (`edit` names it when it finds one): `set editor <name>` chooses the editor for the box. Over SSH the editor still runs as you, with your environment and configuration files. The first-use prompt is gone: with no editor configured `edit` says how to choose one, and a configured editor that is not installed is named with its package. `einheit-f --editor-pref` is gone.
 - The f-cli package suggests `vim | neovim | nano | emacs-nox` instead of recommending `nano | editor`.
 
+### Fixed
+
+- **Forwarding from a native-XDP port to one without `ndo_xdp_xmit` no longer drops every frame** ([docs/install.md](docs/install.md), [docs/FWL_V04_SPEC.md](docs/FWL_V04_SPEC.md)). A box with an Intel or Mellanox LAN port and a Realtek r8169 WAN port forwarded nothing from the LAN: the kernel refuses a frame redirected from native XDP to a driver without `ndo_xdp_xmit`, and only the `xdp:xdp_redirect_err` tracepoint said so, while `forwards` counted every frame as routed. `fd` now reads each port's XDP features and runs generic every port whose zone redirects to a port that cannot take frames from native XDP, logs a warning naming both ports and their drivers, and lists each generic port and why in `fctl status` (`xdp[<port>]`) and under `show zones`. Reproduced and checked in a KVM guest with a virtio-net LAN and an e1000 uplink (`deploy/image/xdp_redirect_vm.py`).
+
 ## [0.17.0] - 2026-12-11
 
 ### Added

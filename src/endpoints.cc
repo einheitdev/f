@@ -409,28 +409,8 @@ class RealXdpKernel : public XdpKernel {
     out.driver = opts.attach_mode == XDP_ATTACHED_DRV;
     out.features = opts.feature_flags;
     if (out.id != 0) out.name = ProgName(out.id);
-    out.veth = DriverName(ifindex) == "veth";
+    out.veth = EthtoolDriverName(ifindex) == "veth";
     return out;
-  }
-
-  // ETHTOOL_GDRVINFO's driver name, or "".
-  static auto DriverName(int ifindex) -> std::string {
-    std::array<char, IF_NAMESIZE> name{};
-    if (if_indextoname(static_cast<unsigned>(ifindex), name.data()) ==
-        nullptr) {
-      return {};
-    }
-    int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (sock < 0) return {};
-    struct ethtool_drvinfo info = {};
-    info.cmd = ETHTOOL_GDRVINFO;
-    struct ifreq ifr = {};
-    std::memcpy(ifr.ifr_name, name.data(), IF_NAMESIZE - 1);
-    // The ioctl's argument is untyped by its definition.
-    ifr.ifr_data = reinterpret_cast<char*>(&info);
-    int rc = ::ioctl(sock, SIOCETHTOOL, &ifr);
-    ::close(sock);
-    return rc == 0 ? std::string(info.driver) : std::string{};
   }
 
   auto Attach(int ifindex, int prog_fd, uint32_t replace_id)

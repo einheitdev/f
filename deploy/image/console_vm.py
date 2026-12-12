@@ -122,7 +122,8 @@ users:
 """
 
 def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net="",
-              extra_fwd=()):
+              extra_fwd=(), wan_model="virtio-net-pci", lan_netdev="",
+              extra_nics=()):
   """The QEMU command line: KVM, two NICs, no display.
 
   The first NIC is always QEMU's user-mode network (`wan_net` names
@@ -133,15 +134,24 @@ def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net="",
   loopback, and nothing this machine's network stack routes.
   `extra_fwd` is more (loopback port, guest port) pairs on the uplink,
   for a service the walk moves to another port.
+
+  `wan_model` is the uplink NIC's QEMU device (`e1000` for a driver
+  without native XDP), `lan_netdev` a whole `-netdev` value for the
+  LAN in place of either above (its id must be `lan`), and
+  `extra_nics` more (netdev, device) pairs after the two.
   """
   wan = f"user,id=wan,hostfwd=tcp:127.0.0.1:{ssh_port}-:22"
   for host_port, guest_port in extra_fwd:
     wan += f",hostfwd=tcp:127.0.0.1:{host_port}-:{guest_port}"
   if wan_net:
     wan += f",net={wan_net}"
-  lan = (f"socket,id=lan,{lan_socket}" if lan_socket else
-         f"user,id=lan,restrict=on,net={LAN_NET},"
-         f"hostfwd=tcp:127.0.0.1:{console_port}-{LAN_ADDRESS}:443")
+  lan = (lan_netdev or
+         (f"socket,id=lan,{lan_socket}" if lan_socket else
+          f"user,id=lan,restrict=on,net={LAN_NET},"
+          f"hostfwd=tcp:127.0.0.1:{console_port}-{LAN_ADDRESS}:443"))
+  extra = []
+  for netdev, device in extra_nics:
+    extra += ["-netdev", netdev, "-device", device]
   return [
       "qemu-system-x86_64", "-name", "f-console-vm",
       "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
@@ -153,13 +163,14 @@ def qemu_argv(state, ssh_port, console_port, lan_socket="", wan_net="",
       # The uplink: QEMU's own NAT, and SSH from this machine's
       # loopback.
       "-netdev", wan,
-      "-device", f"virtio-net-pci,netdev=wan,mac={WAN_MAC}",
+      "-device", f"{wan_model},netdev=wan,mac={WAN_MAC}",
       # The LAN: a network with nothing on it but QEMU's DHCP server
       # and, from this machine's loopback, the console's port. What
       # arrives there arrives on the guest's LAN port, as a browser on
       # the LAN would.
       "-netdev", lan,
       "-device", f"virtio-net-pci,netdev=lan,mac={LAN_MAC}",
+      *extra,
   ]
 
 def scope_argv(argv, lifetime=LIFETIME_S):
@@ -249,10 +260,13 @@ def down(state):
     (state / name).unlink(missing_ok=True)
 
 def boot(state, ssh_port, console_port, image=None, lifetime=LIFETIME_S,
-         **network):
+         network_config="", **network):
   """Boot a new guest from the cloud image and wait for its SSH.
-  `network` is `qemu_argv`'s `lan_socket`, `wan_net` and `extra_fwd`;
-  `lifetime` is scope_argv's."""
+  `network` is `qemu_argv`'s `lan_socket`, `wan_net`, `extra_fwd`,
+  `wan_model`, `lan_netdev` and `extra_nics`;
+  `lifetime` is scope_argv's. `network_config` is cloud-init's
+  network-config for the seed, for a guest whose uplink cloud-init's
+  fallback would not pick (it takes the first NIC by name)."""
   image = image or state / IMAGE
   if not image.exists():
     sys.exit(f"no image at {image}: run `console_vm.py fetch` first")
@@ -270,7 +284,11 @@ def boot(state, ssh_port, console_port, image=None, lifetime=LIFETIME_S,
       user_data(key.with_suffix(".pub").read_text().strip()))
   (seed / "meta-data").write_text(
       "instance-id: f-console-vm\nlocal-hostname: f-console-vm\n")
-  run(["cloud-localds", state / "seed.iso", seed / "user-data",
+  config = []
+  if network_config:
+    (seed / "network-config").write_text(network_config)
+    config = ["--network-config", seed / "network-config"]
+  run(["cloud-localds", *config, state / "seed.iso", seed / "user-data",
        seed / "meta-data"])
   run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
        "-b", image, state / "disk.qcow2", "12G"])

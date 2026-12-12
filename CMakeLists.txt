@@ -443,6 +443,7 @@ add_library(libf-engine STATIC
   src/tables.cc
   src/tc_egress.cc
   src/watcher.cc
+  src/xdp_modes.cc
 )
 
 target_include_directories(libf-engine PUBLIC
