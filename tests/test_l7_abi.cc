@@ -52,7 +52,8 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames.front(), "syn");
   EXPECT_EQ(kStatNames[6], "copy");
   EXPECT_EQ(kStatNames[14], "guard_clear");
-  EXPECT_EQ(kStatNames.back(), "pending_pass");
+  EXPECT_EQ(kStatNames[21], "pending_pass");
+  EXPECT_EQ(kStatNames.back(), "unreachable");
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

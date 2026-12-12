@@ -1,0 +1,27 @@
+name: "behind a hop-by-hop header a TLS flow is held and denied by name"
+# LAYER7_PHASE1.md finding 7: the hold predicate reads the prelude's
+# ports, which a block without a park does not read behind an IPv6
+# extension header. A block with a park reads through the chain, so the
+# flow is held as it would be without the header.
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN, behind a hop-by-hop header"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40100, dst_port=443, syn=true, seq=1000, ext="hbh")
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello behind the same header is copied and denied"
+    builder: tls6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40100, sni="www.tiktok.com", ext="hbh")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "its next segment, without the header, is dropped"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40100, dst_port=443, ack=true, seq=1300)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }

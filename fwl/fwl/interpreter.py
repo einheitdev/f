@@ -1119,6 +1119,11 @@ def evaluate_full(
   """
   token = _TRACE.set(trace)
   cpu_token = _CPU.set(cpu)
+  if getattr(program, "l7_park", None) is not None:
+    # A block with a park reads through a second VLAN tag and the IPv6
+    # extension-header chain (FWL_V04_SPEC.md § Layer 7,
+    # "Parse-through"): the frame as `pkt.build_packet` decoded it so.
+    packet = packet.get("_deep", packet)
   if l7 is None and getattr(program, "l7_park", None) is not None:
     l7 = L7Env(fresh=False)
   if l7 is not None:
@@ -1459,7 +1464,10 @@ def _evaluate_policy(
   dispatching = (l7env is not None and park is not None and park.dispatch
                  and program.function is None)
   held = dispatching and _l7_holds(program, packet, ctx)
-  if l7env is not None and not held and _l7_reply(packet, ct, l7env):
+  # The server-facing check parses as a block with a park does, in
+  # every block of the bundle (`fwl_l7_parse`).
+  if l7env is not None and not held and _l7_reply(
+      packet.get("_deep", packet), ct, l7env):
     return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
@@ -1496,6 +1504,16 @@ def _evaluate_policy(
   pending = False
   for idx, rule in enumerate(program.rules):
     ctx.trace_rule = idx
+    if (l7env is not None and park is not None and idx == park.position
+        and _l7_lost(packet)):
+      # Whether the block holds it cannot be read: the park's model
+      # drops it before the hold predicate.
+      out, _ = l7_model.park(
+        None, l7_model.Segment(flags=0, parsed=l7_model.UNREACHABLE),
+        _L7_NOW, l7env.heartbeat(), park.fail_open)
+      l7env.bump(out.stat)
+      return EvalResult(action=XdpAction.DROP, counter_changes=counters,
+                        log_events=log_events, decided_by="l7")
     if held and idx == park.position:
       drop, k = _l7_park_step(program, packet, ctx, l7env)
       if drop:
@@ -2693,16 +2711,38 @@ def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
   return False
 
 
+# What the prelude makes an IPv6 extension header's number of: the
+# protocol of a packet whose chain the walk did not get past.
+_EXT6_PROTOS = frozenset({"ipv6-hopopt", "ipv6-route", "ipv6-frag",
+                          "ipv6-opts"})
+
+
+def _l7_lost(packet: dict[str, Any]) -> bool:
+  """A segment that may be TCP whose TCP header the park's parse cannot
+  reach (`fwl_l4_lost`): an IPv6 chain it did not get past, or TCP with
+  no transport field read that is no later fragment."""
+  proto = packet.get("proto")
+  if proto in _EXT6_PROTOS:
+    return True
+  if proto != "tcp" or "dst_port" in packet:
+    return False
+  return not packet.get("_frag_offset")
+
+
 def _l7_segment(packet: dict[str, Any]) -> l7_model.Segment:
   flags = 0
   for name, bit in (("fin", l7_model.FIN), ("syn", l7_model.SYN),
                     ("rst", l7_model.RST), ("ack", l7_model.ACK)):
     if packet.get(name, False):
       flags |= bit
+  # A first fragment, of either family: the park does not reassemble.
+  first_frag = ("_frag_offset" in packet and not packet["_frag_offset"]
+                and packet.get("_frag_more"))
   return l7_model.Segment(
     flags=flags, seq=int(packet.get("seq", 0)),
     ack_seq=int(packet.get("ack_seq", 0)),
-    paylen=len(packet.get("payload", b"") or b""))
+    paylen=len(packet.get("payload", b"") or b""),
+    parsed=l7_model.FRAG if first_frag else l7_model.TCP)
 
 
 def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",

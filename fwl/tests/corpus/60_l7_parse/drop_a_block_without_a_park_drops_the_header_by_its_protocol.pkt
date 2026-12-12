@@ -1,0 +1,13 @@
+name: "a block without a park admitting by protocol drops an extension header"
+# The control beside the case above: the fixed header's next header is
+# what such a block reads as the protocol, here destination options,
+# which no keyword names, so an allow-list by protocol fails closed.
+source_fw: |
+  @xdp(eth0)
+  allow if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto in [tcp, udp, icmp6]
+  default drop
+test_packet:
+  builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40131, dst_port=22, syn=true, ext="dst")
+expected:
+  compiles: true
+  bpf_action: drop

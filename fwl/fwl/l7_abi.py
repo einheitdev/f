@@ -134,12 +134,16 @@ STATS = (
   "unavailable_bypass",
   # A reply of a denied flow dropped.
   "reply_deny_drop",
-  # A first IPv4 fragment of a held flow dropped.
+  # A first fragment of a held flow dropped, IPv4's or IPv6's.
   "frag_drop",
   # A held segment whose lengths contradict each other, dropped.
   "malformed",
   # A pending flow's segment without data passed (ACK, FIN, RST).
   "pending_pass",
+  # A TCP segment whose header the parse could not reach (an IPv6
+  # extension-header chain past the bound, a header cut short),
+  # dropped where a block holds flows.
+  "unreachable",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
