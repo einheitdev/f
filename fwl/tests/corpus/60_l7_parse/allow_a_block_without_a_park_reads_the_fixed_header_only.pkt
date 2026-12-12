@@ -1,0 +1,17 @@
+name: "a block without a park reads no port behind a hop-by-hop header"
+# The decision of LAYER7_PHASE1.md milestone 6: only a block with a park
+# reads through the chain. Everywhere else the v0.2 rule stands
+# (FWL_V02_SPEC.md "Extension headers"): behind an extension header the
+# transport fields are unreadable, so this deny-list rule, which reads
+# IPv6, does not match. A policy that must not pass such packets admits
+# by protocol and port with `default drop`, which fails closed on them
+# (the case beside this one).
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+test_packet:
+  builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40130, dst_port=22, syn=true, ext="hbh")
+expected:
+  compiles: true
+  bpf_action: allow

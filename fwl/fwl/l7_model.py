@@ -29,6 +29,9 @@ TCP = "tcp"
 FRAG = "frag"
 MALFORMED = "malformed"
 OTHER = "other"
+# A TCP segment whose header the parse could not reach: met before the
+# hold predicate, which cannot be read on it (`parse_through.py`).
+UNREACHABLE = "unreachable"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,7 +91,10 @@ def closed(state: int) -> bool:
 
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool) -> tuple[Outcome, CtValue | None]:
-  """The client-facing side: a segment the hold predicate matched."""
+  """The client-facing side: a segment the hold predicate matched, or
+  one whose header the parse could not reach (UNREACHABLE)."""
+  if seg.parsed == UNREACHABLE:
+    return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
     return Outcome(True, stat="frag_drop"), entry
   if seg.parsed == MALFORMED:

@@ -8,7 +8,8 @@ writes the heartbeat, and reads the park's tally. `fwl/tests/unit/
 test_l7_park.py` drives it packet by packet against `l7_model.py`.
 
 `frame` builds the TCP segments the tests send, with real checksums,
-802.1Q tags, IPv4 options and fragments.
+802.1Q and 802.1ad tags, IPv4 options, IPv6 extension headers and
+fragments of both families.
 
 Needs CAP_BPF; the tests run it as root in a network namespace of its
 own, never against the host's interfaces (BPF_PROG_TEST_RUN touches
@@ -42,16 +43,53 @@ def _csum(data: bytes) -> int:
   return ~total & 0xFFFF
 
 
+# The IPv6 extension headers `frame` writes, by name: next header
+# value and the eight bytes after it (a PadN option filling the header;
+# a routing header of experimental type 253 with no segments left,
+# which a receiver passes over).
+_EXT6 = {
+  "hbh": (0, bytes([0, 1, 4, 0, 0, 0, 0])),
+  "dst": (60, bytes([0, 1, 4, 0, 0, 0, 0])),
+  "rt": (43, bytes([0, 253, 0, 0, 0, 0, 0])),
+}
+
+
+def ext6(names, nh: int, frag: tuple[int, bool] | None = None,
+         ident: int = 0x1234) -> tuple[int, bytes]:
+  """IPv6 extension headers in front of a header `nh`: the first one's
+  number and their bytes. `names` are `_EXT6` keys, each 8 bytes; a
+  name "frag" is a fragment header with `frag` (offset in bytes, M)."""
+  out = b""
+  for name in reversed(list(names)):
+    if name == "frag":
+      off, more = frag or (0, False)
+      out = struct.pack("!BBHI", nh, 0, off | int(more), ident) + out
+      nh = 44
+    else:
+      num, body = _EXT6[name]
+      out = bytes([nh]) + body + out
+      nh = num
+  return nh, out
+
+
 def frame(src: str, dst: str, sport: int, dport: int, *, seq: int = 0,
           ack: int = 0, flags: str = "A", payload: bytes = b"",
           vlan: int | None = None, ip_options: bytes = b"",
           more_fragments: bool = False, frag_offset: int = 0,
-          doff_words: int | None = None) -> bytes:
+          doff_words: int | None = None, outer_tpid: int = 0x8100,
+          inner_vlan: int | None = None, ext: tuple = (),
+          frag6: tuple[int, bool] | None = None,
+          cut: int | None = None) -> bytes:
   """An Ethernet frame carrying one TCP segment, checksums right.
 
   `flags` is a string of S, A, F, R, P. `src` and `dst` decide the
   family. `doff_words` overrides the TCP header length, to make a
-  malformed segment.
+  malformed segment. `vlan` tags the frame with `outer_tpid` (0x88A8
+  for 802.1ad), and `inner_vlan` puts an 802.1Q tag behind it (QinQ).
+  `ext` names IPv6 extension headers (`ext6`) ahead of the segment, a
+  "frag" among them `frag6`'s fragment header (offset in bytes, M; the
+  segment is then the fragment's data as it is). `cut` keeps only the
+  frame's first `cut` bytes.
   """
   bits = {"F": 0x01, "S": 0x02, "R": 0x04, "P": 0x08, "A": 0x10}
   fl = 0
@@ -79,14 +117,19 @@ def frame(src: str, dst: str, sport: int, dport: int, *, seq: int = 0,
     hdr = hdr[:10] + struct.pack("!H", _csum(hdr)) + hdr[12:]
     l3, ethertype = hdr + seg, 0x0800
   else:
-    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(seg), 6, 64,
-                      a.packed, b.packed)
-    l3, ethertype = hdr + seg, 0x86DD
+    nh, hdrs = ext6(ext, 6, frag6)
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(hdrs) + len(seg), nh,
+                      64, a.packed, b.packed)
+    l3, ethertype = hdr + hdrs + seg, 0x86DD
   eth = b"\x02\0\0\0\0\x02" + b"\x02\0\0\0\0\x01"
   if vlan is not None:
-    eth += struct.pack("!HH", 0x8100, vlan)
+    eth += struct.pack("!HH", outer_tpid, vlan)
+  if inner_vlan is not None:
+    eth += struct.pack("!HH", 0x8100, inner_vlan)
   eth += struct.pack("!H", ethertype)
   out = eth + l3
+  if cut is not None:
+    return out[:cut]
   # A wire's minimum frame, padded as a NIC pads it: padding is not
   # data, which is what the park must read lengths from the header for.
   if len(out) < 60:

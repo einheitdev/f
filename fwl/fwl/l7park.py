@@ -139,27 +139,24 @@ struct fwl_l7_pkt {
   __u32 pkt_len;
 };
 
-// Parses an Ethernet frame, one 802.1Q tag as the prelude reads it,
-// down to its TCP header: IPv4 with options, IPv6 with TCP as the next
-// header (an extension header is milestone 6's). A first IPv4 fragment
-// is FWL_L7_P_FRAG: the box does not reassemble, so a held flow's bytes
-// may not arrive in fragments. A segment whose lengths contradict each
-// other is FWL_L7_P_MALFORMED. The lengths come from the IP header, not
-// the frame: a short frame on a wire is padded, and padding is not data.
+// Parses an Ethernet frame down to its TCP header, through what the
+// parse prelude of a block with a park reads through (parse_through.py):
+// an 802.1Q or 802.1ad tag and an 802.1Q tag behind it (`fwl_l3_of`),
+// IPv4 options, and the IPv6 extension-header chain up to
+// FWL_IP6_EXT_MAX headers (`fwl_ip6_chain`). A
+// first fragment, IPv4's or IPv6's, is FWL_L7_P_FRAG: the box does not
+// reassemble, so a held flow's bytes may not arrive in fragments. A
+// segment whose lengths contradict each other is FWL_L7_P_MALFORMED.
+// The lengths come from the IP header, not the frame: a short frame on
+// a wire is padded, and padding is not data.
 static __always_inline int fwl_l7_parse(struct xdp_md *ctx,
                                         struct fwl_l7_pkt *p) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  struct ethhdr *eth = data;
-  if ((void *)(eth + 1) > data_end) return FWL_L7_P_OTHER;
-  __u16 l3_proto = eth->h_proto;
-  void *l3 = (void *)(eth + 1);
-  if (l3_proto == bpf_htons(ETH_P_8021Q)) {
-    struct fwl_vlanhdr *vh = l3;
-    if ((void *)(vh + 1) > data_end) return FWL_L7_P_OTHER;
-    l3_proto = vh->inner_proto;
-    l3 = (void *)(vh + 1);
-  }
+  __u64 l2 = fwl_l3_of(ctx);
+  __u16 l3_proto = (__u16)(l2 >> 16);
+  void *l3 = data + (l2 & 0x1F);
+  asm volatile("" : "+r"(l3));
   struct tcphdr *th;
   __u32 l3_len, l4_off;
   if (l3_proto == bpf_htons(ETH_P_IP)) {
@@ -182,14 +179,22 @@ static __always_inline int fwl_l7_parse(struct xdp_md *ctx,
   } else if (l3_proto == bpf_htons(ETH_P_IPV6)) {
     struct ipv6hdr *ip6 = l3;
     if ((void *)(ip6 + 1) > data_end) return FWL_L7_P_OTHER;
-    if (ip6->nexthdr != IPPROTO_TCP) return FWL_L7_P_OTHER;
-    th = (void *)(ip6 + 1);
+    __u64 ch = fwl_ip6_chain(ctx, (__u32)(l3 - data));
+    __u32 off = ch & 0x3FFF;
+    if ((ch & FWL_IP6_CHAIN_LATER) || ((ch >> 16) & 0xFF) != IPPROTO_TCP)
+      return FWL_L7_P_OTHER;
+    // A fragment header with the M flag, and no later one: a first
+    // fragment.
+    if (ch & FWL_IP6_CHAIN_MORE) return FWL_L7_P_FRAG;
+    th = (void *)ip6 + off;
+    // One pointer, checked and read (see `fwl_ip6_chain`).
+    asm volatile("" : "+r"(th));
     if ((void *)(th + 1) > data_end) return FWL_L7_P_OTHER;
     p->family = 6;
     __builtin_memcpy(p->saddr, &ip6->saddr, 16);
     __builtin_memcpy(p->daddr, &ip6->daddr, 16);
     l3_len = sizeof(struct ipv6hdr) + bpf_ntohs(ip6->payload_len);
-    l4_off = sizeof(struct ipv6hdr);
+    l4_off = off;
   } else {
     return FWL_L7_P_OTHER;
   }
@@ -530,7 +535,8 @@ def pre_call(hold: str | None) -> str:
 def park_call(hold: str, zone_id: int, fail_open: bool,
               dispatch: list[tuple[str, str]] | None = None,
               pending: str = "") -> str:
-  """The park, at its place among the rules.
+  """The park, at its place among the rules, after the drop of a TCP
+  segment the prelude could not read far enough to judge.
 
   Without `dispatch` (a park built without L7 rules) a segment the
   park lets through goes on to the rules after it. With it, the
@@ -540,24 +546,30 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   (`LAYER7_PHASE1.md` finding 2), also ending in a return.
   """
   call = f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, &fwl_l7r)"
+  # A TCP segment whose header the parse could not reach may belong to
+  # a held flow: the hold predicate cannot say (parse_through.py).
+  lost = ("  if (fwl_l4_lost(ctx)) {\n"
+          "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
+          "    return XDP_DROP;\n"
+          "  }\n")
   if dispatch is None:
-    return (f"  if ({hold}) {{\n"
-            f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
-            f"    if ({call})\n"
-            f"      return XDP_DROP;\n"
-            f"  }}\n")
+    return lost + (f"  if ({hold}) {{\n"
+                   f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
+                   f"    if ({call})\n"
+                   f"      return XDP_DROP;\n"
+                   f"  }}\n")
   cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
-  return (f"  if ({hold}) {{\n"
-          f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
-          f"    if ({call})\n"
-          f"      return XDP_DROP;\n"
-          f"    switch (fwl_l7r) {{\n"
-          f"{cases}"
-          f"    default:\n"
-          f"      break;\n"
-          f"    }}\n"
-          f"{pending}"
-          f"  }}\n")
+  return lost + (f"  if ({hold}) {{\n"
+                 f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
+                 f"    if ({call})\n"
+                 f"      return XDP_DROP;\n"
+                 f"    switch (fwl_l7r) {{\n"
+                 f"{cases}"
+                 f"    default:\n"
+                 f"      break;\n"
+                 f"    }}\n"
+                 f"{pending}"
+                 f"  }}\n")
 
 
 def manifest(program) -> dict | None:

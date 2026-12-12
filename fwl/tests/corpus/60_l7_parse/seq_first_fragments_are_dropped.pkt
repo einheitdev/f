@@ -1,0 +1,31 @@
+name: "a first fragment to a held port is dropped, IPv6's as IPv4's"
+# The box does not reassemble, so a held flow's bytes may not arrive in
+# fragments. An IPv6 fragment header behind another extension header is
+# read through too.
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "an IPv4 first fragment"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40120, dst_port=443, ack=true, seq=1001, frag_id=7)
+    expected:
+      bpf_action: drop
+      l7: { stats: { frag_drop: 1 } }
+  - name: "an IPv6 first fragment"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40121, dst_port=443, ack=true, seq=1001, frag_id=8)
+    expected:
+      bpf_action: drop
+      l7: { stats: { frag_drop: 1 } }
+  - name: "an IPv6 first fragment behind a hop-by-hop header"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40122, dst_port=443, ack=true, seq=1001, frag_id=9, ext="hbh")
+    expected:
+      bpf_action: drop
+      l7: { stats: { frag_drop: 1 } }
+  - name: "a later fragment carries no TCP header: nothing to hold it by"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40122, dst_port=443, frag_id=9, frag_offset=24, ext="hbh")
+    expected:
+      bpf_action: allow
+      l7: { stats: {} }

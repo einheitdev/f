@@ -1,0 +1,26 @@
+name: "six extension headers: the TCP header is out of reach, dropped and counted"
+# Whether the block holds the segment cannot be read, and passing it
+# would pass bytes f-l7 never saw: dropped at the park's place, whatever
+# its port.
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "a SYN to the held port behind six headers"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40102, dst_port=443, syn=true, seq=1000, ext="dst,dst,dst,dst,dst,dst")
+    expected:
+      bpf_action: drop
+      l7: { stats: { unreachable: 1 } }
+  - name: "and one to a port no rule holds"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40103, dst_port=22, syn=true, seq=1000, ext="hbh,dst,dst,dst,dst,dst")
+    expected:
+      bpf_action: drop
+      l7: { stats: { unreachable: 1 } }
+  - name: "UDP behind as many is no TCP segment: it takes the rules"
+    builder: udp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40104, dst_port=443, ext="dst,dst,dst,dst,dst")
+    expected:
+      bpf_action: allow
+      l7: { stats: {} }

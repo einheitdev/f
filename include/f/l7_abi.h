@@ -78,7 +78,7 @@ inline constexpr std::string_view kCfgMap = "fwl_l7_cfg";
 inline constexpr std::string_view kStatsMap = "fwl_l7_stats";
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 22> kStatNames = {
+inline constexpr std::array<std::string_view, 23> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -100,7 +100,8 @@ inline constexpr std::array<std::string_view, 22> kStatNames = {
     "reply_deny_drop",
     "frag_drop",
     "malformed",
-    "pending_pass"};
+    "pending_pass",
+    "unreachable"};
 
 /// One tuple of an event as the datapath writes it: addresses as on
 /// the wire (IPv4 in word 0), ports in host order as conntrack keys
