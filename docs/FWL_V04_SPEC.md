@@ -3542,6 +3542,64 @@ Not this. A verdict counter says what the zone did; which **rule** did it is `co
 
 The interpreter says which row from the verdict it reached (after the routing's, with a topology) and the bytes from the case's frame; the BPF oracle reads the object's map before and after each run, in a topology after the run that returns the verdict and before the one that transmits. `fwl/tests/corpus/55_verdict_stats` (23 cases) covers a pass, a rule's and the default's drop, a redirect carried out in a network (and one the routing refused, counted as the drop it became, and one left to the stack, counted as a pass), a frame that leaves before the rules, IPv6, a VLAN tag's bytes, a Tier 2 block, a split block (the verdict from its last stage and from an early one), a rate limit's sequence, both hooks of an endpoints zone, a source-check drop, a zone that counts beside one recording drops, zones without the attribute, and three refusals. `fwl/tests/unit/test_verdict_stats.py` plants the defects (an object or a model that counts nothing, the next row, a packet counted twice, bytes one short or never counted, pass and drop swapped, a redirect not known as one, a pipeline counting at a stage that hands on) and requires red. Not reachable from a test run: two CPUs counting at once (the rows are per-CPU by construction), and `other`.
 
+## Layer 7: names, decided once per flow by f-l7
+
+*Design: `f.planning/LAYER7_REDESIGN.md`.*
+
+### The ruleset f-l7 is given: `l7.json`
+
+A bundle whose policy holds flows for inspection carries `l7.json` beside `manifest.json`; a bundle that holds none has no such file, and its manifest no `l7` section. f-l7 reads it at start and at every reload. The format is `docs/reference/l7-ruleset.schema.json` (JSON Schema, draft 2020-12), version `f-l7-ruleset/1`; `fwl/fwl/l7ruleset.py` writes it, and `fwl/tests/unit/test_l7_ruleset.py` holds every file the compiler writes to the schema. A reader refuses a `schema` value it does not know and an `abi` it does not speak.
+
+What f-l7 does with it, for a held flow:
+
+1. The copy event's `zone_id` names the zone (`zones.<name>.zone_id`, `log_abi.zone_id` of the name).
+2. f-l7 reads the flow's facts from the reassembled opening bytes: a TLS ClientHello gives `tls.present`, `tls.sni`, `tls.alpn` and `tls.ech`; an HTTP/1.x request head gives `http.present` and `http.host`; anything else gives no facts. A field that was not read is **absent**, and every comparison on an absent field is false, `ne` included. `not` is plain negation: `{"not": {"field": "tls.sni", "op": "eq", ...}}` is true for a flow without an SNI.
+3. It evaluates the zone's `rules` in order, each `when` over the facts and the event's `wire` tuple (the packet as the block's rules read it, before any rewrite of the block), and stops at the first that is true. The last entry is the block's default, whose `when` is `{"all": []}`, so one always is.
+4. It writes the verdict into the flow's conntrack entry: `l7_state` ALLOW for a rule whose `verdict` is `allow` and DENY for `deny`, and `l7_rule` the index of the deciding entry in `rules`. The datapath forwards every later segment of an allowed flow by that entry's action (an `allow` passes, a `redirect` forwards to its `to`), which is why the index, not only the verdict, is written. Indices 0xFE (the fail mode's bypass) and 0xFF (undecided) are reserved, so `rules` has at most 253 entries.
+
+A table a rule reads is given by id in `tables`, with its declared name, kind and `source`: f-l7 reads the file in the syntax `fwd` does (§ Tables) and `fwd` tells it of a runtime write. An `fqdn` table covers a name by the name itself, by `*.` and a proper suffix of it, or by `*`; `in_table` on a name is true when some entry covers it. The address and port kinds cover as they do in the datapath.
+
+Packet conditions in `when` are only those f-l7 can answer from the wire tuple: `pkt.proto`, the ports, and the addresses (literals, prefixes and fed tables). The analyzer refuses every other packet field from a block's first L7 rule on, so no ruleset needs more.
+
+An example. For
+
+```fwl
+table blocked_names { kind = fqdn max = 1000 source = "/var/lib/f/tables/blocked_names.txt" }
+
+@xdp(lan)
+masquerade
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+redirect to wan
+```
+
+the compiler writes (the hash and ids shortened):
+
+```json
+{
+  "schema": "f-l7-ruleset/1", "abi": 1, "policy_id": 2735197870, "source_sha256": "a307...",
+  "tables": {"0": {"name": "blocked_names", "kind": "fqdn",
+                   "source": "/var/lib/f/tables/blocked_names.txt", "writable": false}},
+  "zones": {"lan": {
+    "zone_id": 2348902165, "fail": "closed", "names": "drops", "first_rule": 1,
+    "held": [{"rule": 1, "proto": "tcp", "ports": [[443, 443]]}],
+    "rules": [
+      {"rule": 1, "line": 5,
+       "text": "drop if pkt.dst_port == 443 and tls.sni in blocked_names",
+       "action": "drop", "verdict": "deny",
+       "when": {"all": [{"field": "pkt.proto", "op": "eq", "value": 6},
+                        {"field": "pkt.dst_port", "op": "eq", "value": 443},
+                        {"field": "tls.sni", "op": "in_table", "table": 0}]}},
+      {"rule": 2, "line": 6, "text": "redirect to wan", "action": "redirect",
+       "to": "wan", "verdict": "allow", "when": {"all": []}},
+      {"rule": null, "line": 0, "text": "default allow", "action": "allow",
+       "verdict": "allow", "when": {"all": []}}
+    ],
+    "bypass": null}}
+}
+```
+
+A flow to `www.tiktok.com` (with `*.tiktok.com` in the file) is decided by entry 0: DENY, `l7_rule` 0. Any other is decided by entry 1: ALLOW, `l7_rule` 1, and the datapath redirects it to `wan` from then on. The `pkt.proto == tcp` conjunct is the compiler's: a rule that reads an L7 field and names no protocol holds TCP.
+
 ## Compilation
 
 The two constructs activate parse paths the same way v0.2 fields do:
