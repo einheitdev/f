@@ -582,7 +582,7 @@ The four states:
   | `other` | any other protocol | 600 s |
 
   `opening` ends on the opener's segment and not on the other side's answer, because the opener sends a segment without SYN only once its SYN was answered: a SYN to a port nobody answers, a scan, and a flood from addresses nobody is at all stay `opening`, whatever the destination sends back. The datapath checks no sequence numbers, so a sender that forges both a SYN and a later ACK from one address makes an entry read established; the destination's RST for the forged ACK then marks it `reset`. Both marks are set when the entry is made and cleared later, so an entry without them (one a datapath before 0.18 made, in a pinned map that outlived the upgrade) reads as the longer-lived kind, established or a stream: never reaped sooner than it would have been. A translated UDP flow is a stream from its first packet (its anchor is written where no reply is seen), and so is a UDP flow this box originates. A bundle says that its datapath writes the marks (`"ct_marks": 1` in `manifest.json`); for one that does not, `fd` holds `tcp_established` to 300 s, the one timeout every flow had through 0.16, because that datapath cannot tell an established flow from a SYN nobody answered and every SYN let through would hold a slot for a day. A half-closed connection gets `tcp_closing`, as long as every flow got before, since its open half may stay quiet. Above 60% of the table's capacity the GC applies a falling share of every timeout (a third when the table is full; `ConnPressureScale`), because a table at its cap refuses new flows, and a flow that is not tracked is one whose replies a stateful policy drops. `show conntrack` names an entry `reset`, `closed`, `half-closed` or `established`, with `delivered` apart, and beside it its kind, how long it has been idle and the timeout that applies to it now. Corpus `fwl/tests/corpus/56_ct_kinds`; `fwl/tests/unit/test_ct_kinds.py` plants each defect in each oracle. Through 0.11 an entry was made with `0x01`, which was also the opening side's FIN, and the other side's FIN was `0x02`: every entry read half closed from its first packet, the other side's FIN alone made the GC reap the connection after 10 s idle, and a listing named such an entry `invalid`. `conntrack` and `conntrack6` outlive a reload and an upgrade in their pins, so an entry 0.11 made is read by this layout: its `0x01` is `tracked`, as it always was in effect, and its `0x02`, which nothing now sets or reads, can only give it the idle timeout where it might have had the closed one: an entry is never reaped sooner than 0.11 would have, and none reads differently to a packet. Corpus `fwl/tests/corpus/52_ct_state`; `fwl/tests/unit/test_ct_state.py` holds the four places to one layout and plants the defects; `tests/test_conntrack.cc` the GC and the listing per state.
-- **The value's other half.** Beside `last_seen_ns` and `state`, the value carries a packet count, a u32 that wraps at 2^32 packets, and five bytes of Layer 7 state (`l7_base`, `l7_state`, `l7_guard`, `l7_copies`, `l7_rule`) for a flow a block holds for inspection; `fwl/fwl/l7_abi.py` states the layout, `fwl/fwl/l7park.py` is the datapath that writes it. The count was a u64 whose high half no flow reached, and that half is `l7_base` now, so the value is still 24 bytes and a pinned map an older datapath made is adopted with every entry's Layer 7 state none. No policy can hold a flow yet: the park exists in the emitter and is tested there (`fwl/tests/unit/test_l7_park.py`), and `fwd` refuses a bundle whose manifest says it holds flows.
+- **The value's other half.** Beside `last_seen_ns` and `state`, the value carries a packet count, a u32 that wraps at 2^32 packets, and five bytes of Layer 7 state (`l7_base`, `l7_state`, `l7_guard`, `l7_copies`, `l7_rule`) for a flow a block holds for inspection; `fwl/fwl/l7_abi.py` states the layout, `fwl/fwl/l7park.py` is the datapath that writes it. The count was a u64 whose high half no flow reached, and that half is `l7_base` now, so the value is still 24 bytes and a pinned map an older datapath made is adopted with every entry's Layer 7 state none. A block holds flows when it has a rule reading a Layer 7 field (§ Layer 7); the park is tested on its own in `fwl/tests/unit/test_l7_park.py`, and `fwd` refuses a bundle whose manifest says it holds flows until it can run f-l7.
 - **IPv6: in a program that parses it.** A program whose block has the
   IPv6 parse path (it names `pkt.src_ip6`, `pkt.dst_ip6`, an IPv6
   address or prefix, an ICMPv6 field or `icmp6`) tracks IPv6 flows
@@ -3546,6 +3546,72 @@ The interpreter says which row from the verdict it reached (after the routing's,
 
 *Design: `f.planning/LAYER7_REDESIGN.md`.*
 
+A rule that reads a `tls.*` or `http.*` field (an **L7 rule**) is decided once per connection, by the userspace daemon f-l7, on the connection's opening bytes. The datapath never parses them: for a connection an L7 rule could apply to, the zone's `@xdp` program passes the handshake, holds the client's first data segments (the **park**, `fwl/fwl/l7park.py`), copies them to f-l7 and drops them; f-l7 reads the name, decides, writes the verdict into the connection's conntrack entry, and on allow sends the held bytes on itself. Every later segment meets the decision in conntrack. The guide is `docs/fwl/11-layer7.md`.
+
+### Fields and operators
+
+| field | type | value |
+|---|---|---|
+| `tls.present` | bool | a well-formed TLS ClientHello opened the connection |
+| `tls.sni` | name | the ClientHello's first `host_name` server name, normalised as `fqdn` entries are (lowercase, no trailing dot, labels of 1 to 63 of `[a-z0-9_-]`, at most 253 bytes); absent if none, not a valid name, or an IP literal |
+| `tls.alpn` | list of strings | the offered ALPN protocols (the first 32) |
+| `tls.ech` | `present`, `none` | an `encrypted_client_hello` extension was offered (real or GREASE) |
+| `http.present` | bool | the connection opened with an HTTP/1.0 or 1.1 request line |
+| `http.host` | name | the first request's first `Host`, its port removed, normalised; absent if none or not a name |
+
+On a name: `==`, `!=`, `ends_with "<suffix>"` (the suffix starts with a dot, so the match is by whole labels), `in <table>` with a `kind = fqdn` table (an entry covers a name by the name itself, `*.` and a proper suffix of it, or `*`). On `tls.alpn`: `contains "<protocol>"`. On `tls.ech`: `==` and `!=` with `present` or `none`. The bools are read bare: `tls.present`, `not http.present`. A literal name is normalised as the field is, and one that is not a valid name is refused. An absent field makes every comparison on it false, `!=` included; `not` negates the comparison's result.
+
+`quic.version` waits for QUIC (phase 2). `http.path`, `http.method` and every other header and response field are refused, naming `proxy to`: they are per request, a keep-alive connection carries many, and f decides once per connection.
+
+`l7` (a bare word in a rule; still a name everywhere else) is true for a packet of a connection the block holds: the block's hold predicate. `allow if conntrack(pkt).state in [established, related] and not l7` is an established shortcut that leaves held connections to their decision. `l7` in a block without L7 rules is refused.
+
+### The rules the analyzer applies
+
+`fwl/fwl/l7_rules.py`; each refusal names the rule and says what to write.
+
+1. **Flow scope is inferred.** An L7 rule's condition is the conjunction of a packet part (conjuncts over addresses, ports, protocol, `pkt.zone` and fed tables of those) and Layer 7 conjuncts (any `and`, `or`, `not` over L7 fields). An `or` or `not` mixing the two is refused. The packet parts of a block's L7 rules, each with `pkt.proto == tcp` where it names no protocol, joined by `or`, are the block's **hold predicate**.
+2. **No flow state, no L7 field.** Refused in a `@tc_egress` block (the park sits where a connection enters, before the egress translation), in a `@tc_ingress` block (the park at an endpoints zone's ingress is milestone 5 of the plan), in a `def` body and in a shared helper. Every `@xdp` block has conntrack.
+3. **Per-packet and per-flow do not mix.** A TCP flag, `pkt.ttl`, `pkt.vlan_*`, an ICMP field, `flow.ttl`, `conntrack(pkt).state`, `count(...)` and `limited by rate_limit` are refused in an L7 rule.
+4. **L7 rules name their ports.** The packet part bounds `pkt.dst_port` with `==`, a list, a range or a `port` table; otherwise the error says how many TCP ports the rule would hold. `pkt.proto == udp` is refused until QUIC (phase 2).
+5. **What follows the first L7 rule is decided by f-l7 for a held connection.** The rules from the first L7 rule on, and the default, must be `allow`, `drop`, `reject` or `redirect`, without a rate limit, on what f-l7 can read from the connection's tuple: the protocol, the ports, the addresses (literals, prefixes, fed tables of kinds `cidr4`, `cidr6`, `ipv4`, `ipv6`, `port`), `pkt.zone`, and L7 fields. Anything else is refused with "move it above line N". Rules above the first L7 rule decide every packet, held or not. At most 253 rules from the first L7 rule on, the default included (`l7_rule` is a byte).
+6. **The cliff is visible.** `fwl compile` prints, per zone that holds connections, the held protocol and ports by rule, the rules f-l7 decides and the fail mode (`fwl/fwl/l7ruleset.py` `report`).
+7. **Warnings.** A zone with `tls.sni` rules that may pass UDP/443 (QUIC reaches those names uninspected until phase 2; the interim recipe is `drop if pkt.proto == udp and pkt.dst_port == 443`). A forwarding L7 rule on `tls.sni` with no `observe dns_responses` in the unit (Encrypted Client Hello hides the real name). A rule above the first L7 rule that forwards established connections without `and not l7`.
+8. **Rewrites come before L7 rules.** `masquerade`, `snat` and `dnat` after the first L7 rule are refused: the park copies the frame as the block's rewrites left it, and f-l7 never translates.
+
+### Zone attributes
+
+```fwl
+zone lan = [lan0] { l7_unavailable = bypass l7_names = all }
+zone wan = [wan0]
+
+@xdp(lan)
+drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+drop if pkt.proto == udp and pkt.dst_port == 443
+redirect to wan
+```
+
+`l7_unavailable = closed | bypass` (default `closed`): what a held connection's data meets while f-l7's heartbeat is older than a second. `closed` drops it (and counts `unavailable_drop`); `bypass` turns the connection ALLOW and forwards it uninspected. A forwarded connection needs an action, so `bypass` is accepted only where the rules from the first L7 rule on, and the default, forward one way (`allow`, or `redirect to` one zone); with several the error lists them, and with none a bypassed connection is denied by the default. `l7_names = drops | all` (default `drops`): whether f-l7 records the name of a connection it allows as well as of one it drops (the records themselves come with f-l7, milestone 4).
+
+### What the datapath does with a held connection
+
+At the first L7 rule's place among the block's rules, after every rewrite, a packet the hold predicate matches meets the park (§ Conntrack, "The value's other half"; `fwl/fwl/l7park.py`). A segment the park lets through then never reaches the rules after it:
+
+- a segment of a connection f-l7 allowed is forwarded by the action of the rule f-l7 decided it by (`l7_rule`, the index in the zone's ruleset, below): the compiled program is a `switch` over it, with a case for the fail mode's bypass;
+- a segment of a connection nobody has decided (the handshake, a pending connection's ACK, a connection from before the park) takes the rules from the first L7 rule on with every L7 rule that drops left out and every L7 rule that forwards reduced to its packet part: the handshake goes the first way the connection could be allowed. Route by destination address where the rules forward more than one way (`redirect to dmz if pkt.dst_ip in dmz_nets and ...`), so that way is the right one.
+
+A packet the hold predicate does not match takes the rules after the park as written, with every L7 rule false: a connection the block does not hold has no Layer 7 facts, and its L7 rules' packet parts are false for it anyway. A connection held by the park is tracked even where the rule that forwards it (`redirect`) tracks nothing (`LAYER7_PHASE1.md` finding 4): its replies read `established`. `fwd` refuses a bundle with an `l7` section until it can run f-l7.
+
+### What the oracles prove
+
+The interpreter (`fwl/fwl/interpreter.py`, `_l7_holds`, `_l7_park_step`, `_l7_reply`, `l7_decide`) works out which connections a block holds from its rules, runs the park's state machine (`fwl/fwl/l7_model.py`) on its conntrack table, and evaluates the rules f-l7 decides over the facts its own parser (`fwl/fwl/l7_parse.py`) reads from the bytes the case sends. The BPF oracle runs the compiled object segment by segment (`fwl/fwl/l7_bench.py`), hands the copies it puts in the rings to the same stand-in for f-l7 (`fwl/fwl/l7_standin.py`, deciding by the interpreter's evaluation) and writes the decision into the entry before the next segment. `.pkt` builders `tls(sni=, alpn=, ech=, records=, pq=, split_at=, part=)` and `http(host=)` (and `tls6`, `http6`) send real ClientHellos and request heads; a sequence step's `expected.l7` checks the park's tally, the entry's L7 state, the deciding rule and the guard, and `l7_heartbeat: stale` stands f-l7 down. Corpus `fwl/tests/corpus/58_l7` and `59_l7_sequences` (held, decided, established segments following the decision; guarded, server ACK, plain forwarding; deny both ways; bypass and fail closed; dispatch to two redirects; a masquerading gateway; IPv6 and `http.host`); `fwl/tests/unit/test_l7_syntax.py` every refusal; `test_l7_analyzer.py` the hold predicate, the warnings, the emitted dispatch and planted defects in both oracles; `test_l7_parse.py` the parser; `test_l7_ruleset.py` every ruleset against its schema. Not proved here: what f-l7 does with the bytes (re-injection, the guard's resend, RSTs), which milestones 3 and 4 test against a running daemon, and which zone a redirect reached in the BPF oracle (`BPF_PROG_TEST_RUN` aborts a redirect with no device; the interpreter checks the zone and the dispatch's C is checked as text).
+
+### Limits
+
+- **QUIC is not read** until phase 2, so `tls.sni` rules do not see HTTP/3. The interim, and the warning's recipe: `drop if pkt.proto == udp and pkt.dst_port == 443` on a zone with `tls.sni` rules. Chrome and Firefox fall back to TCP within a second.
+- **`http.host` judges the first request only**, and **`tls.sni` cannot see HTTP/2 connection coalescing**: f decides a connection once, by the name it opened with.
+- **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its TLS ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with `observe dns_responses` on the clients' DNS, and keep the clients on a resolver the policy trusts; then f knows the name from the client's own DNS question. f never decrypts anything: if a name is hidden from f, it stays hidden.
+- **Not inspected yet:** IPv6 extension headers and 802.1ad tags (a segment behind them is not held), IPv4 fragments of a held connection (dropped), TCP Fast Open data on a SYN (dropped; the client resends it as ordinary data).
+
 ### The ruleset f-l7 is given: `l7.json`
 
 A bundle whose policy holds flows for inspection carries `l7.json` beside `manifest.json`; a bundle that holds none has no such file, and its manifest no `l7` section. f-l7 reads it at start and at every reload. The format is `docs/reference/l7-ruleset.schema.json` (JSON Schema, draft 2020-12), version `f-l7-ruleset/1`; `fwl/fwl/l7ruleset.py` writes it, and `fwl/tests/unit/test_l7_ruleset.py` holds every file the compiler writes to the schema. A reader refuses a `schema` value it does not know and an `abi` it does not speak.
@@ -3565,6 +3631,8 @@ An example. For
 
 ```fwl
 table blocked_names { kind = fqdn max = 1000 source = "/var/lib/f/tables/blocked_names.txt" }
+zone lan = [lan0]
+zone wan = [wan0]
 
 @xdp(lan)
 masquerade
@@ -3583,13 +3651,13 @@ the compiler writes (the hash and ids shortened):
     "zone_id": 2348902165, "fail": "closed", "names": "drops", "first_rule": 1,
     "held": [{"rule": 1, "proto": "tcp", "ports": [[443, 443]]}],
     "rules": [
-      {"rule": 1, "line": 5,
+      {"rule": 1, "line": 7,
        "text": "drop if pkt.dst_port == 443 and tls.sni in blocked_names",
        "action": "drop", "verdict": "deny",
        "when": {"all": [{"field": "pkt.proto", "op": "eq", "value": 6},
                         {"field": "pkt.dst_port", "op": "eq", "value": 443},
                         {"field": "tls.sni", "op": "in_table", "table": 0}]}},
-      {"rule": 2, "line": 6, "text": "redirect to wan", "action": "redirect",
+      {"rule": 2, "line": 8, "text": "redirect to wan", "action": "redirect",
        "to": "wan", "verdict": "allow", "when": {"all": []}},
       {"rule": null, "line": 0, "text": "default allow", "action": "allow",
        "verdict": "allow", "when": {"all": []}}
