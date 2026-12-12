@@ -1,0 +1,170 @@
+"""The Layer 7 park's state machine, in Python.
+
+`l7park.py` writes it in C for the `@xdp` program; this is the same
+machine stated once more, independently, for the oracles: milestone 1's
+tests hold the BPF to it segment by segment, and milestone 2's
+interpreter models held flows with it. Two functions, one per side of
+the flow; each takes the flow's conntrack entry (or None) and returns
+what the program does with the segment and what the entry is after it.
+
+`LAYER7_REDESIGN.md` § 2.2 to § 2.12, with `LAYER7_PHASE1.md`'s
+findings 3 (no released prefix in the datapath) and 4 (the park makes
+the entry, and marks it).
+"""
+from __future__ import annotations
+
+import dataclasses
+
+from fwl import l7_abi
+from fwl.l7_abi import CtValue
+
+# TCP flag bits.
+FIN = 0x01
+SYN = 0x02
+RST = 0x04
+ACK = 0x10
+
+# What the park's parse found.
+TCP = "tcp"
+FRAG = "frag"
+MALFORMED = "malformed"
+OTHER = "other"
+
+
+@dataclasses.dataclass(frozen=True)
+class Segment:
+  """What the park reads of a segment."""
+  flags: int
+  seq: int = 0
+  ack_seq: int = 0
+  paylen: int = 0
+  parsed: str = TCP
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+  """What the program does with a segment.
+
+  `drop`: the segment goes no further. `copy`: the kind of copy event
+  it puts in a ring (`l7_abi.KIND_*`), or None. `stat`: the
+  `l7_abi.STATS` slot it moves, or None.
+  """
+  drop: bool
+  copy: int | None = None
+  stat: str | None = None
+
+
+def _sub32(a: int, b: int) -> int:
+  """a - b as a signed 32-bit number: TCP's sequence arithmetic."""
+  d = (a - b) & 0xFFFFFFFF
+  return d - (1 << 32) if d & 0x80000000 else d
+
+
+def stale(now: int, heartbeat: int) -> bool:
+  """f-l7 is gone: its heartbeat is older than a second, or absent."""
+  if heartbeat == 0:
+    return True
+  d = (now - heartbeat) & 0xFFFFFFFFFFFFFFFF
+  if d & (1 << 63):
+    d -= 1 << 64
+  return d > l7_abi.HEARTBEAT_STALE_NS
+
+
+def marks(state: int, flags: int) -> int:
+  """The marks of the opener's segment, as on a NAT anchor."""
+  if not flags & SYN:
+    state &= ~0x80
+  if flags & FIN:
+    state |= 0x10
+  if flags & RST:
+    state |= 0x04
+  return state & 0xFF
+
+
+def closed(state: int) -> bool:
+  """Both FINs, or a RST."""
+  return (state & 0x30) == 0x30 or bool(state & 0x04)
+
+
+def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
+         fail_open: bool) -> tuple[Outcome, CtValue | None]:
+  """The client-facing side: a segment the hold predicate matched."""
+  if seg.parsed == FRAG:
+    return Outcome(True, stat="frag_drop"), entry
+  if seg.parsed == MALFORMED:
+    return Outcome(True, stat="malformed"), entry
+  if seg.parsed != TCP:
+    return Outcome(False), entry
+  r = dataclasses.replace
+  if seg.flags & (SYN | ACK) == SYN:
+    if seg.paylen:
+      return Outcome(True, stat="tfo_drop"), entry
+    base = (seg.seq + 1) & 0xFFFFFFFF
+    if entry is not None:
+      e = r(entry, last_seen_ns=now)
+      if e.l7_state == l7_abi.L7_ALLOW and not closed(e.state):
+        return Outcome(False, stat="syn_live"), e
+      state = e.state
+      if e.l7_state != l7_abi.L7_PENDING or closed(e.state):
+        state = 0x81
+      return Outcome(False, stat="syn"), r(
+        e, state=state, l7_base=base, l7_guard=0, l7_copies=0,
+        l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_PENDING)
+    return Outcome(False, stat="syn"), CtValue(
+      last_seen_ns=now, packets=1, state=0x81,
+      l7_state=l7_abi.L7_PENDING, l7_base=base, l7_rule=l7_abi.RULE_NONE)
+  if entry is None:
+    if seg.paylen:
+      return Outcome(True, stat="orphan"), None
+    return Outcome(False), None
+  if entry.l7_state == l7_abi.L7_NONE:
+    return Outcome(False, stat="untracked"), entry
+  e = r(entry, last_seen_ns=now, state=marks(entry.state, seg.flags))
+  if e.l7_state == l7_abi.L7_DENY:
+    return Outcome(True, stat="deny_drop"), e
+  if e.l7_state == l7_abi.L7_ALLOW:
+    if not e.l7_guard or not seg.paylen:
+      return Outcome(False, stat="decided"), e
+    off = _sub32(seg.seq, e.l7_base)
+    if off >= e.l7_guard:
+      return Outcome(False, stat="decided"), e
+    if stale(now, heartbeat):
+      return Outcome(False, stat="guard_stale"), r(e, l7_guard=0)
+    if off + seg.paylen > 0 and e.l7_copies < l7_abi.COPIES_MAX:
+      return (Outcome(True, copy=l7_abi.KIND_GUARD, stat="guard_copy"),
+              r(e, l7_copies=e.l7_copies + 1))
+    return Outcome(True, stat="guard_drop"), e
+  if not seg.paylen:
+    return Outcome(False, stat="pending_pass"), e
+  if stale(now, heartbeat):
+    if fail_open:
+      return Outcome(False, stat="unavailable_bypass"), r(
+        e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
+        l7_state=l7_abi.L7_ALLOW)
+    return Outcome(True, stat="unavailable_drop"), e
+  if e.l7_copies < l7_abi.COPIES_PENDING:
+    return (Outcome(True, copy=l7_abi.KIND_PENDING, stat="copy"),
+            r(e, l7_copies=e.l7_copies + 1))
+  return Outcome(True, stat="copy_cap"), e
+
+
+def reply(entry: CtValue | None, seg: Segment,
+          now: int) -> tuple[Outcome, CtValue | None]:
+  """The server-facing side, on the flow's reverse key."""
+  if seg.parsed != TCP or entry is None:
+    return Outcome(False), entry
+  if entry.l7_state == l7_abi.L7_NONE:
+    return Outcome(False), entry
+  state = entry.state
+  if seg.flags & FIN:
+    state |= 0x20
+  if seg.flags & RST:
+    state |= 0x04
+  e = dataclasses.replace(entry, last_seen_ns=now, state=state)
+  if e.l7_state == l7_abi.L7_DENY:
+    return Outcome(True, stat="reply_deny_drop"), e
+  if (e.l7_state == l7_abi.L7_ALLOW and e.l7_guard and seg.flags & ACK
+      and _sub32(seg.ack_seq, (e.l7_base + e.l7_guard) & 0xFFFFFFFF) >= 0):
+    return (Outcome(False, stat="guard_clear"),
+            dataclasses.replace(e, l7_guard=0))
+  return Outcome(False), e

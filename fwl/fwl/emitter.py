@@ -23,6 +23,8 @@ from . import drop_abi
 from . import verdict_abi
 from . import reject_abi
 from . import flow_abi
+from . import l7_abi
+from . import l7park
 from . import log_abi
 from . import splitter
 from .errors import FwlError, FwlException
@@ -1041,6 +1043,54 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "object"
     ),
   ),
+) + tuple(
+  _MapKind(
+    ring, MapScope.SHARED,
+    "one of the Layer 7 park's copy rings (LAYER7_REDESIGN.md § 2.3). "
+    "A flow's copies go to the ring its tuple hashes to, whichever "
+    "zone held it, and f-l7 drains each ring with one worker: a "
+    "per-zone copy would split one flow's copies between workers",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "f-l7 holds the ring's descriptor across a reload. A new ring "
+      "per policy would leave it draining one no program writes, and "
+      "the copies in flight carry flow tuples and the zone's id, "
+      "nothing a compilation numbers"
+    ),
+  )
+  for ring in l7_abi.RING_MAPS
+) + (
+  _MapKind(
+    l7_abi.CFG_MAP, MapScope.SHARED,
+    "the Layer 7 park's heartbeat, which the one f-l7 writes for every "
+    "zone that holds flows",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "written by f-l7, which holds its descriptor across a reload. A "
+      "map discarded at a reload would leave f-l7 writing its heartbeat "
+      "where no program reads it, and every held flow would meet the "
+      "fail mode"
+    ),
+  ),
+  _MapKind(
+    l7_abi.STATS_MAP, MapScope.SHARED,
+    "what the park did to held flows' segments, per CPU. Slots are "
+    "numbered by `l7_abi.STATS`, not by a policy, and one f-l7 serves "
+    "every zone, so the tally is the bundle's",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "a counter: a reload starts it again, as it starts every other "
+      "tally of what the running programs did"
+    ),
+  ),
+  _MapKind(
+    l7_abi.SCRATCH_MAP, MapScope.PRIVATE,
+    "the copy event being built and the wire tuple remembered before "
+    "the block's rewrites, per CPU, for one packet at a time; never "
+    "pinned, as fwl_scratch is not",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why="never pinned, and holds nothing past one packet",
+  ),
 )
 
 
@@ -1102,7 +1152,8 @@ def persistent_map_names(
                      SOCK_FWD_MAP, SOCK_REV_MAP, SVC6_FWD_MAP,
                      SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP,
                      NAT6_MAP, SVC_AFF_MAP, SVC6_AFF_MAP, SVC_LIFE_MAP,
-                     SVC6_LIFE_MAP, SVC_PORT_MAP, SVC6_PORT_MAP):
+                     SVC6_LIFE_MAP, SVC_PORT_MAP, SVC6_PORT_MAP,
+                     l7_abi.CFG_MAP) or kind.base in l7_abi.RING_MAPS:
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -1128,10 +1179,15 @@ def persistent_map_names(
     if any(_program_uses_flow(u) for u in program.programs):
       names.append("fwl_flow")
     nat6 = any(e.translates6 for e in getattr(program, "endpoints", ()))
-    if nat6 or any(_tracks_v6(u) for u in program.programs):
+    l7 = bundle_holds_l7(program)
+    if nat6 or l7 or any(_tracks_v6(u) for u in program.programs):
       # The IPv6 tc NAT anchors its mappings in conntrack6 even in a
-      # zone whose rules read no conntrack state.
+      # zone whose rules read no conntrack state, and the park holds
+      # IPv6 flows in it whatever the rules read.
       names.append(CONNTRACK6_MAP)
+    if l7:
+      names.extend(l7_abi.RING_MAPS)
+      names.append(l7_abi.CFG_MAP)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
@@ -7453,6 +7509,11 @@ _CT_STATE_TO_INT = {
 # Addresses are network byte order (raw ip->saddr); ports are host byte
 # order (the prelude's bpf_ntohs'd src_port/dst_port). Emitted only when
 # the program reads conntrack(pkt).state.
+#
+# The value's L7 half is the Layer 7 park's (`l7_abi.py`): `packets`
+# was a u64 whose high half no flow reached, and that half is
+# `l7_base` now, so the value keeps its 24 bytes and a pinned map an
+# older datapath made is adopted with every entry reading L7_NONE.
 _CONNTRACK_DECL = """\
 struct fwl_conn_key {
   __u32 src_addr;
@@ -7465,9 +7526,14 @@ struct fwl_conn_key {
 
 struct fwl_conn_value {
   __u64 last_seen_ns;
-  __u64 packets;
+  __u32 packets;
+  __u32 l7_base;
   __u8  state;
-  __u8  pad[7];
+  __u8  l7_state;
+  __u16 l7_guard;
+  __u8  l7_copies;
+  __u8  l7_rule;
+  __u8  pad[2];
 };
 
 struct {
@@ -8802,8 +8868,9 @@ def _referenced_fields(program: ast.Program) -> set[str]:
   """
   fields: set[str] = set()
   has_log = False
-  for rule in program.rules:
-    for n in _walk(rule.condition):
+
+  def read(condition) -> None:
+    for n in _walk(condition):
       if isinstance(n, ast.Comparison):
         if isinstance(n.field, ast.FieldRef):
           fields.add(n.field.name)
@@ -8813,6 +8880,9 @@ def _referenced_fields(program: ast.Program) -> set[str]:
         fields.update(_PAIR_FIELDS)
       elif isinstance(n, ast.BoolField):
         fields.add(n.field.name)
+
+  for rule in program.rules:
+    read(rule.condition)
     if rule.modifier is not None:
       fields.add(_RL_FIELD_TO_AST[rule.modifier.per_field])
     # A remembered key is read from the packet exactly like a compared
@@ -8837,6 +8907,11 @@ def _referenced_fields(program: ast.Program) -> set[str]:
         })
     if rule.action == ast.Action.LOG:
       has_log = True
+  # The hold predicate is read like a rule's condition, twice: before
+  # the rules and at the park.
+  park = getattr(program, "l7_park", None)
+  if park is not None:
+    read(park.hold)
   if program.function is not None:
     log_in_func = _collect_tier2_field_refs(
       program.function.body, fields
@@ -9043,7 +9118,13 @@ def _is_v6_active(program: ast.Program) -> bool:
   preserve strict-superset semantics.
 
   Tier 2: walk the function body's conditions and assignment RHSs.
+
+  A block with a Layer 7 park parses IPv6 whatever its rules name: its
+  hold predicate must see an IPv6 flow to hold it, and a flow it does
+  not see goes on to the rules after the park undecided.
   """
+  if getattr(program, "l7_park", None) is not None:
+    return True
   for rule in program.rules:
     for n in _walk(rule.condition):
       if _node_activates_v6(n):
@@ -12281,6 +12362,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
     endpoints=program.endpoints,
     policy_id=drop_abi.policy_id(program.source_sha256),
     zones=program.zones,
+    l7_reply=bundle_holds_l7(program),
   )
 
 
@@ -12294,6 +12376,7 @@ def _emit_zone_source(
   policy_id: int = 0,
   accel: bool = False,
   zones: list[ast.ZoneDecl] | None = None,
+  l7_reply: bool = False,
 ) -> str:
   """Emit one zone's complete BPF C source.
 
@@ -12344,6 +12427,11 @@ def _emit_zone_source(
   `endpoints` are the unit's endpoints declarations (IV-A3): a tc
   object's redirects are deliveries into them, and how each is
   delivered depends on the destination's own hooks.
+
+  `l7_reply`: some block of the unit holds flows for f-l7
+  (`bundle_holds_l7`), so this `@xdp` object checks every segment
+  against the held flows' entries, as the server-facing side of the
+  park (`l7park.py`). A block with its own `l7_park` holds flows too.
 
   Tier 1: prelude + per-rule blocks + final return.
   Tier 2: prelude + locals declaration + statement-by-statement body.
@@ -12444,6 +12532,28 @@ def _emit_zone_source(
       f"boundaries; each `chain` is a stage the splitter may not merge "
       f"away. Remove some of them, or split the policy across zones."
     )
+  park = getattr(zp, "l7_park", None)
+  if park is not None:
+    # Milestone 1 of LAYER7_PHASE1.md: the park in a single XDP
+    # program of rules. The tc blocks, Tier 2 and split pipelines come
+    # with the milestones that give them a reason to.
+    if target.is_tc or accel:
+      raise _codegen_error(
+        f"zone {zone_name!r}: the Layer 7 park is built for @xdp blocks "
+        f"only so far")
+    if zp.function is not None:
+      raise _codegen_error(
+        f"zone {zone_name!r}: the Layer 7 park is built for blocks of "
+        f"rules only so far, not a `def` body")
+    if plan.split:
+      raise _codegen_error(
+        f"zone {zone_name!r}: the Layer 7 park cannot yet sit in a "
+        f"split pipeline; the policy needs {plan.n_stages} stages")
+    if not 0 <= park.position <= len(zp.rules):
+      raise _codegen_error(
+        f"zone {zone_name!r}: the Layer 7 park is at rule "
+        f"{park.position} of {len(zp.rules)}")
+  l7_active = (park is not None or l7_reply) and not target.is_tc
   reachable = _reachable_helpers(zp, helpers or [])
   # The zone body plus every helper it reaches, each wrapped as a unit
   # so the per-unit collectors (conntrack/NAT/log/rate-limit/counters)
@@ -12545,7 +12655,8 @@ def _emit_zone_source(
   # emitted — even in a program that never reads conntrack(pkt).state.
   conntrack_decl = (
     _maybe_pin(_CONNTRACK_DECL, pinned_shared)
-    if (uses_ct or nat_active or masq_zone is not None) else ""
+    if (uses_ct or nat_active or masq_zone is not None or l7_active)
+    else ""
   )
   # The RELATED classifier is only referenced by the prelude's ct
   # block, so it follows `uses_ct` alone — a NAT-only program declares
@@ -12559,6 +12670,9 @@ def _emit_zone_source(
                        + _CONNTRACK6_HELPERS)
   elif masq_zone is not None and masq_zone.translates6:
     # The IPv6 tc NAT's anchor, in a zone whose rules track no IPv6.
+    conntrack_decl += "\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
+  elif l7_active:
+    # The park holds IPv6 flows whatever the rules parse.
     conntrack_decl += "\n" + _maybe_pin(_CONNTRACK6_DECL, pinned_shared)
   # The per-flow record rides alongside the conntrack declaration
   # rather than inside it: the two are keyed the same way and mean
@@ -12819,6 +12933,15 @@ def _emit_zone_source(
     f"{svc_decl}{tun_decl}{drop_decl}{flow_decl}{verdict_decl}"
     f"{reject_decl}"
   )
+  # The Layer 7 park: its maps, its helpers (after every map they
+  # read), the check before the rules and the park among them.
+  l7_pre = ""
+  if l7_active:
+    maps_block += _maybe_pin(l7park.shared_decls(), pinned_shared)
+    route_helpers += l7park.helpers()
+    hold = (_emit_condition(park.hold, counter_slots, zone_name)
+            if park is not None else None)
+    l7_pre = l7park.pre_call(hold)
 
   if plan.split and accel:
     raise _codegen_error(
@@ -12828,7 +12951,7 @@ def _emit_zone_source(
     # v0.4 § 6.6: N-program tail-call pipeline in one object.
     programs = _emit_split_programs(
       names, zp, plan, counter_slots, ct_create, zone_name,
-      tc_pull + prelude, nat_denat, redirect_create,
+      tc_pull + prelude + l7_pre, nat_denat, redirect_create,
       drop_events=bool(drop_rate), flow_records=bool(flow_rate),
     )
     if route_out is not None:
@@ -12871,13 +12994,17 @@ char _license[] SEC("license") = "GPL";
     # the packet), so it does not create conntrack state.
     final_stmt = "return XDP_PASS;"
   else:
-    body = "".join(
+    rules_text = [
       _record_events(
         _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
                    redirect_create), i,
         bool(drop_rate) and _records_drops(r), bool(flow_rate))
       for i, r in enumerate(zp.rules)
-    )
+    ]
+    if park is not None:
+      rules_text.insert(park.position, l7park.park_call(
+        hold, log_abi.zone_id(zone_name), park.fail_open))
+    body = "".join(rules_text)
     final_stmt = _record_events(_emit_final_stmt(zp, ct_create), None,
                                 bool(drop_rate), bool(flow_rate))
   if route_out is not None:
@@ -12886,7 +13013,7 @@ char _license[] SEC("license") = "GPL";
 
   program_text = f"""SEC("xdp")
 int fwl_prog(struct xdp_md *ctx) {{
-{tc_pull}{prelude}{nat_denat}{body}  {final_stmt}
+{tc_pull}{prelude}{l7_pre}{nat_denat}{body}  {final_stmt}
 }}
 """
   if counted:
@@ -13204,9 +13331,10 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   )
   _check_unit_names(program)
   files: dict[str, str] = {}
+  bundle_l7 = bundle_holds_l7(program)
   for zp in program.programs:
     files[f"{object_stem(zp)}.bpf.c"] = _emit_zone_source(
-      zp, pinned_shared=True, force_nat=bundle_nat,
+      zp, pinned_shared=True, force_nat=bundle_nat, l7_reply=bundle_l7,
       helpers=program.helpers, tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,
@@ -13541,6 +13669,17 @@ def emit_egress_tracker() -> str:
   # — the feature failing in exactly the silent way it exists to close.
   _check_map_scopes(src, MapNames(zone="fwl_egress"))
   return src
+
+
+def bundle_holds_l7(program: ast.Program) -> bool:
+  """True when some `@xdp` block of the unit holds flows for f-l7.
+
+  Every `@xdp` program of such a bundle carries the park's server-side
+  check, since the replies of a held flow arrive on whichever zone the
+  server is behind.
+  """
+  return any(getattr(zp, "l7_park", None) is not None
+             for zp in program.programs)
 
 
 def bundle_needs_egress_tracker(program: ast.Program) -> bool:

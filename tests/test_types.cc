@@ -26,6 +26,20 @@ TEST(TypesTest, ConnValueSize) {
   EXPECT_EQ(sizeof(ConnValue), 24);
 }
 
+TEST(TypesTest, ConnValueFieldOffsets) {
+  // Byte-compatible with the emitter's `struct fwl_conn_value` and with
+  // `l7_abi.CT_VALUE_OFFSETS`. The L7 half sits where `packets`' high
+  // half and the pad were, so a pin an older datapath made is adopted.
+  EXPECT_EQ(offsetof(ConnValue, last_seen_ns), 0);
+  EXPECT_EQ(offsetof(ConnValue, packets), 8);
+  EXPECT_EQ(offsetof(ConnValue, l7_base), 12);
+  EXPECT_EQ(offsetof(ConnValue, state), 16);
+  EXPECT_EQ(offsetof(ConnValue, l7_state), 17);
+  EXPECT_EQ(offsetof(ConnValue, l7_guard), 18);
+  EXPECT_EQ(offsetof(ConnValue, l7_copies), 20);
+  EXPECT_EQ(offsetof(ConnValue, l7_rule), 21);
+}
+
 TEST(TypesTest, ConnKeyFieldOffsets) {
   // Byte-compatible with the emitter's `struct conn_key`. The daemon's
   // conntrack GC deletes by this key, so a disagreement does not fail

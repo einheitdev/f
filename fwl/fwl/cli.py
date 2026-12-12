@@ -25,7 +25,7 @@ import click
 
 from . import (
   accel,
-  __version__, analyzer, ast, emitter, log_abi, parser,
+  __version__, analyzer, ast, emitter, l7park, log_abi, parser,
   pkt, policydir, rulemeta, runner, splitter
 )
 from .errors import FwlException
@@ -825,6 +825,7 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     }
 
   endpoints_meta = _manifest_endpoints(program, compiled_objects)
+  l7_meta = l7park.manifest(program)
   # XDP NodePort acceleration: only where a zone asks, so every other
   # manifest is the one it was.
   accel_meta = accel.manifest(program, compiled_objects)
@@ -873,6 +874,10 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     # see LoadZoneBundle. A bundle compiled before this field existed
     # has no tracker, and fd says so rather than assuming one.
     "egress_tracker": egress_meta,
+    # The Layer 7 park (LAYER7_PHASE1.md milestone 1): which zones hold
+    # flows for f-l7, and the maps f-l7 is handed. Only in a bundle that
+    # holds any, so every other manifest is the one it was.
+    **({"l7": l7_meta} if l7_meta is not None else {}),
     # IV-A4: the tc programs of the `endpoints` zones, which fd loads
     # with the bundle and attaches at runtime (`attach endpoint`) to as
     # many interfaces as it is asked to, one shared program per hook.

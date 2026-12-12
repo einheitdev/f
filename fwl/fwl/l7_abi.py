@@ -1,0 +1,320 @@
+"""The Layer 7 park's ABI, stated once: what the datapath and f-l7 share.
+
+`f.planning/LAYER7_REDESIGN.md` § 2 and `LAYER7_PHASE1.md` milestone 1.
+For a flow a policy holds for inspection, the zone's `@xdp` program
+copies the client's opening data segments into a ring buffer and drops
+them; f-l7 decides and writes the verdict into the flow's conntrack
+entry. Three things cross between the two, and each is laid out here:
+
+- the L7 half of the conntrack value (`struct fwl_conn_value`,
+  `ConnValue` in `include/f/types.h`): the flow's park state, the
+  client's first data sequence number, the guarded length, the copies
+  sent, and the rule f-l7 decided by;
+- the copy event each ring carries (`struct fwl_l7_event`,
+  `include/f/l7_abi.h`), followed by the packet from its IP header on;
+- the slots of `fwl_l7_cfg` (the heartbeat f-l7 writes) and of
+  `fwl_l7_stats` (what the park did, per CPU).
+
+The conntrack value keeps its 24 bytes. `packets` was a u64 whose high
+half a live entry never reached; it is a u32 now and that half is
+`l7_base`, and the L7 bytes take five of the seven pad bytes. So a
+pinned `conntrack` made by an older datapath is adopted as it is, and
+its entries read `L7_NONE`.
+
+`fwl/tests/unit/test_l7_abi.py` holds this module to the C header and
+to the C the emitter writes.
+"""
+from __future__ import annotations
+
+import dataclasses
+import ipaddress
+import struct
+
+# The park state of a conntrack entry (`l7_state`).
+L7_NONE = 0
+L7_PENDING = 1
+L7_ALLOW = 2
+L7_DENY = 3
+STATE_NAMES = {L7_NONE: "none", L7_PENDING: "pending", L7_ALLOW: "allow",
+               L7_DENY: "deny"}
+
+# `l7_rule` of an entry the fail mode turned ALLOW (`bypass`), and of
+# one f-l7 has not decided. Milestone 2 numbers the rules f-l7 decides
+# by from 0.
+RULE_NONE = 0xFF
+RULE_BYPASS = 0xFE
+
+# The conntrack value: last_seen_ns, packets, l7_base, state, l7_state,
+# l7_guard, l7_copies, l7_rule, two bytes reserved.
+CT_VALUE_FORMAT = "<QIIBBHBB2x"
+_CT_VALUE = struct.Struct(CT_VALUE_FORMAT)
+CT_VALUE_SIZE = _CT_VALUE.size
+CT_VALUE_OFFSETS = {
+  "last_seen_ns": 0, "packets": 8, "l7_base": 12, "state": 16,
+  "l7_state": 17, "l7_guard": 18, "l7_copies": 20, "l7_rule": 21,
+}
+
+# The copy event. "FL7E".
+MAGIC = 0x464C3745
+VERSION = 1
+KIND_PENDING = 0
+KIND_GUARD = 1
+KIND_NAMES = {KIND_PENDING: "pending", KIND_GUARD: "guard"}
+# `flags`: the copy holds less of the packet than the packet has.
+FLAG_TRUNCATED = 0x01
+
+# One tuple: both addresses as on the wire (IPv4 in word 0), the ports
+# in host order as conntrack keys them, the family (4 or 6, 0 for none).
+TUPLE_FORMAT = "16s16sHHB3x"
+# magic, version, kind, family, flags, zone_id, base_seq, ifindex,
+# egress_ifindex, l4_off, gso_size, len, pad, pkt_len, pad, ts_ns,
+# key (the routing view), wire (as the client sent it).
+EVENT_FORMAT = "<IBBBBIIIIHHHHIIQ" + TUPLE_FORMAT + TUPLE_FORMAT
+_EVENT = struct.Struct(EVENT_FORMAT)
+EVENT_SIZE = _EVENT.size
+TUPLE_SIZE = struct.calcsize("<" + TUPLE_FORMAT)
+EVENT_OFFSETS = {
+  "magic": 0, "version": 4, "kind": 5, "family": 6, "flags": 7,
+  "zone_id": 8, "base_seq": 12, "ifindex": 16, "egress_ifindex": 20,
+  "l4_off": 24, "gso_size": 26, "len": 28, "pkt_len": 32, "ts_ns": 40,
+  "key": 48, "wire": 88,
+}
+
+# Bounds (LAYER7_REDESIGN.md § 2.3, § 2.7, § 10).
+COPY_MAX = 8192
+COPIES_PENDING = 64
+COPIES_MAX = COPIES_PENDING + 128
+RINGS = 4
+RING_BYTES = 4 << 20
+# A heartbeat older than this is f-l7 gone (§ 2.12).
+HEARTBEAT_STALE_NS = 1_000_000_000
+
+# `fwl_l7_cfg` slots (u64 each).
+CFG_HEARTBEAT = 0
+CFG_SLOTS = 4
+
+# `fwl_l7_stats` slots, per CPU, in order.
+STATS = (
+  # A SYN made or reset an entry PENDING.
+  "syn",
+  # A SYN on a live allowed flow's tuple: not a new connection.
+  "syn_live",
+  # A Fast Open SYN carrying data, dropped until the strip exists.
+  "tfo_drop",
+  # A SYN no entry could be made for: the table is full.
+  "ct_full",
+  # Data on a held port with no entry: evicted, or before the park.
+  "orphan",
+  # A flow whose entry predates the park: passed undecided.
+  "untracked",
+  # A pending flow's data segment copied and held.
+  "copy",
+  # A pending flow's data segment held without a copy (cap reached).
+  "copy_cap",
+  # A copy the ring had no room for.
+  "ring_full",
+  # A copy of less than the packet.
+  "trunc",
+  # A segment of a decided flow passed.
+  "decided",
+  # A segment of a denied flow dropped.
+  "deny_drop",
+  # A segment reaching into the guarded range copied and dropped.
+  "guard_copy",
+  # Such a segment dropped without a copy: the cap is reached, or it
+  # lies wholly before the flow's first data byte.
+  "guard_drop",
+  # The server acknowledged past the guard: plain forwarding.
+  "guard_clear",
+  # A stale heartbeat ended a guard.
+  "guard_stale",
+  # A pending flow's data dropped because f-l7 is gone (closed).
+  "unavailable_drop",
+  # A pending flow allowed uninspected because f-l7 is gone (bypass).
+  "unavailable_bypass",
+  # A reply of a denied flow dropped.
+  "reply_deny_drop",
+  # A first IPv4 fragment of a held flow dropped.
+  "frag_drop",
+  # A held segment whose lengths contradict each other, dropped.
+  "malformed",
+  # A pending flow's segment without data passed (ACK, FIN, RST).
+  "pending_pass",
+)
+STAT = {name: i for i, name in enumerate(STATS)}
+
+# The maps.
+RING_MAPS = tuple(f"fwl_l7_ring{i}" for i in range(RINGS))
+CFG_MAP = "fwl_l7_cfg"
+STATS_MAP = "fwl_l7_stats"
+SCRATCH_MAP = "fwl_l7_scratch"
+
+
+class L7AbiError(RuntimeError):
+  """A record that does not have this layout."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CtValue:
+  """A conntrack value, both halves."""
+  last_seen_ns: int = 0
+  packets: int = 0
+  l7_base: int = 0
+  state: int = 0
+  l7_state: int = L7_NONE
+  l7_guard: int = 0
+  l7_copies: int = 0
+  l7_rule: int = 0
+
+  def pack(self) -> bytes:
+    """The value's 24 bytes."""
+    return _CT_VALUE.pack(
+      self.last_seen_ns, self.packets, self.l7_base, self.state,
+      self.l7_state, self.l7_guard, self.l7_copies, self.l7_rule)
+
+  @classmethod
+  def unpack(cls, raw: bytes) -> "CtValue":
+    """A value from its 24 bytes."""
+    if len(raw) != CT_VALUE_SIZE:
+      raise L7AbiError(
+        f"a conntrack value is {CT_VALUE_SIZE} bytes, not {len(raw)}")
+    return cls(*_CT_VALUE.unpack(raw))
+
+
+@dataclasses.dataclass(frozen=True)
+class Tuple:
+  """A flow's tuple, client to server."""
+  family: int
+  saddr: str
+  daddr: str
+  sport: int
+  dport: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Event:
+  """One copy event, decoded."""
+  kind: int
+  family: int
+  flags: int
+  zone_id: int
+  base_seq: int
+  ifindex: int
+  egress_ifindex: int
+  l4_off: int
+  gso_size: int
+  pkt_len: int
+  ts_ns: int
+  key: Tuple
+  wire: Tuple
+  data: bytes
+
+
+def address(family: int, raw: bytes) -> str:
+  """An address as text from its 16 bytes (IPv4 in the first four)."""
+  if family == 4:
+    return str(ipaddress.IPv4Address(raw[:4]))
+  if family == 6:
+    return str(ipaddress.IPv6Address(raw))
+  return ""
+
+
+def _tuple(saddr: bytes, daddr: bytes, sport: int, dport: int,
+           family: int) -> Tuple:
+  return Tuple(family=family, saddr=address(family, saddr),
+               daddr=address(family, daddr), sport=sport, dport=dport)
+
+
+def decode(raw: bytes) -> Event:
+  """One ring record: the header, then the copied bytes."""
+  if len(raw) < EVENT_SIZE:
+    raise L7AbiError(f"a copy event is at least {EVENT_SIZE} bytes, "
+                     f"this one {len(raw)}")
+  f = _EVENT.unpack_from(raw)
+  (magic, version, kind, family, flags, zone_id, base_seq, ifindex,
+   egress_ifindex, l4_off, gso_size, length, _pad, pkt_len, _pad2,
+   ts_ns) = f[:16]
+  if magic != MAGIC:
+    raise L7AbiError(f"magic 0x{magic:08X}, not 0x{MAGIC:08X}")
+  if version != VERSION:
+    raise L7AbiError(f"version {version}, not {VERSION}")
+  if kind not in KIND_NAMES:
+    raise L7AbiError(f"kind {kind} is none of {sorted(KIND_NAMES)}")
+  if family not in (4, 6):
+    raise L7AbiError(f"family {family} is neither 4 nor 6")
+  if length > COPY_MAX or EVENT_SIZE + length > len(raw):
+    raise L7AbiError(f"{length} bytes copied in a record of {len(raw)}")
+  key = _tuple(*f[16:21])
+  wire = _tuple(*f[21:26])
+  return Event(
+    kind=kind, family=family, flags=flags, zone_id=zone_id,
+    base_seq=base_seq, ifindex=ifindex, egress_ifindex=egress_ifindex,
+    l4_off=l4_off, gso_size=gso_size, pkt_len=pkt_len, ts_ns=ts_ns,
+    key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]))
+
+
+def c_defines() -> str:
+  """The constants, as the C the emitter writes."""
+  lines = [
+    f"#define FWL_L7_NONE {L7_NONE}",
+    f"#define FWL_L7_PENDING {L7_PENDING}",
+    f"#define FWL_L7_ALLOW {L7_ALLOW}",
+    f"#define FWL_L7_DENY {L7_DENY}",
+    f"#define FWL_L7_RULE_NONE 0x{RULE_NONE:02X}",
+    f"#define FWL_L7_RULE_BYPASS 0x{RULE_BYPASS:02X}",
+    f"#define FWL_L7_MAGIC 0x{MAGIC:08X}u",
+    f"#define FWL_L7_VERSION {VERSION}",
+    f"#define FWL_L7_KIND_PENDING {KIND_PENDING}",
+    f"#define FWL_L7_KIND_GUARD {KIND_GUARD}",
+    f"#define FWL_L7_FLAG_TRUNCATED 0x{FLAG_TRUNCATED:02X}",
+    f"#define FWL_L7_COPY_MAX {COPY_MAX}",
+    f"#define FWL_L7_COPIES_PENDING {COPIES_PENDING}",
+    f"#define FWL_L7_COPIES_MAX {COPIES_MAX}",
+    f"#define FWL_L7_RINGS {RINGS}",
+    f"#define FWL_L7_HEARTBEAT_STALE_NS {HEARTBEAT_STALE_NS}ULL",
+    f"#define FWL_L7_CFG_HEARTBEAT {CFG_HEARTBEAT}",
+    f"#define FWL_L7_CFG_SLOTS {CFG_SLOTS}",
+  ]
+  lines += [f"#define FWL_L7_ST_{name.upper()} {i}"
+            for i, name in enumerate(STATS)]
+  lines.append(f"#define FWL_L7_ST_SLOTS {len(STATS)}")
+  return "\n".join(lines) + "\n"
+
+
+C_STRUCTS = """\
+// One tuple of a copy event: the addresses as on the wire (IPv4 in
+// word 0), the ports in host order as conntrack keys them.
+struct fwl_l7_tuple {
+  __u32 saddr[4];
+  __u32 daddr[4];
+  __u16 sport;
+  __u16 dport;
+  __u8  family;
+  __u8  pad[3];
+};
+
+// The header of a copy event; the packet from its IP header on follows.
+// `key` is the flow as the box routes it (after this ingress's
+// rewrites), which is what conntrack keys; `wire` is the flow as the
+// client sent it, which is what a RST to the client comes from.
+struct fwl_l7_event {
+  __u32 magic;
+  __u8  version;
+  __u8  kind;
+  __u8  family;
+  __u8  flags;
+  __u32 zone_id;
+  __u32 base_seq;
+  __u32 ifindex;
+  __u32 egress_ifindex;
+  __u16 l4_off;
+  __u16 gso_size;
+  __u16 len;
+  __u16 pad;
+  __u32 pkt_len;
+  __u32 pad2;
+  __u64 ts_ns;
+  struct fwl_l7_tuple key;
+  struct fwl_l7_tuple wire;
+};
+"""

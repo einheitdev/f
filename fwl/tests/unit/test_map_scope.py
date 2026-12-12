@@ -374,6 +374,10 @@ class TestOmission:
         "@tc_ingress(uplink)\n"
         "allow\n"
       ), "wg")),
+      # The Layer 7 park's rings, heartbeat, tally and scratch exist
+      # only in a unit with a park, which no syntax makes yet
+      # (LAYER7_PHASE1.md milestone 1): one is built from the AST.
+      emitter.emit(_with_l7_park(_analyze("@xdp(lan)\nallow\n"))),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(
@@ -392,6 +396,17 @@ class TestOmission:
         assert kind is not None, decl.name
         matched.add(kind.base)
     assert matched == {k.base for k in emitter._MAP_KINDS}
+
+
+def _with_l7_park(prog):
+  """`prog` with a Layer 7 park before its first block's rules."""
+  import dataclasses
+  from fwl import ast
+  hold = _analyze("@xdp(x)\nallow if pkt.proto == tcp and "
+                  "pkt.dst_port == 443\n").programs[0].rules[0].condition
+  zp = dataclasses.replace(prog.programs[0],
+                           l7_park=ast.L7Park(position=0, hold=hold))
+  return dataclasses.replace(prog, programs=[zp] + prog.programs[1:])
 
 
 # --------------------------------------------------------------------

@@ -1,0 +1,831 @@
+"""The Layer 7 park in an `@xdp` program (LAYER7_PHASE1.md milestone 1).
+
+Three parts. What the emitter writes, read as text: where the park
+sits among a block's rules and rewrites, what every other object of the
+bundle carries, which maps, the manifest; and that a unit without a park
+emits none of it. Then the state machine of `l7_model.py` on its own.
+Then the BPF, loaded and run segment by segment with BPF_PROG_TEST_RUN
+(`l7_bench.py` standing in for f-l7), each step held to the model: the
+verdict, the copies, the tally and the conntrack entry after it. Those
+need CAP_BPF and skip without it; run them as root in a network
+namespace of their own (`sudo unshare -n`): BPF_PROG_TEST_RUN touches
+no interface.
+"""
+import dataclasses
+import json
+import random
+
+import pytest
+
+from fwl import analyzer, ast, bpf_runner, emitter, l7_abi, l7_bench
+from fwl import l7_model, l7park, log_abi, parser
+from fwl.interpreter import XdpAction
+
+_SKIP_NO_BPF = pytest.mark.skipif(
+  not bpf_runner._can_load_bpf(), reason="needs CAP_BPF to run BPF")
+
+HOLD = "pkt.proto == tcp and pkt.dst_port in [80, 443]"
+
+
+def _cond(text: str) -> ast.Condition:
+  prog = analyzer.analyze(parser.parse(f"@xdp(x)\nallow if {text}\n"))
+  return prog.programs[0].rules[0].condition
+
+
+def with_park(source: str, zone: str, position: int, hold: str = HOLD,
+              fail_open: bool = False, first: str | None = None):
+  """`source` analysed, with a park in `zone`'s block at `position`.
+  `first` names the block `emitter.emit` should emit (its first)."""
+  prog = analyzer.analyze(parser.parse(source))
+  park = ast.L7Park(position=position, hold=_cond(hold),
+                    fail_open=fail_open)
+  zps = [dataclasses.replace(zp, l7_park=park) if zp.zone_name == zone
+         else zp for zp in prog.programs]
+  if first is not None:
+    zps.sort(key=lambda zp: zp.zone_name != first)
+  return dataclasses.replace(prog, programs=zps)
+
+
+GATEWAY = """\
+zone wan = [wan0]
+zone lan = [lan0]
+
+@xdp(lan)
+drop if pkt.src_ip in [10.9.0.0/16]
+masquerade
+allow if pkt.proto == tcp and pkt.dst_port == 22
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+
+
+def _main(src: str) -> str:
+  return src[src.index('SEC("xdp")'):]
+
+
+class TestWhereItGoes:
+  def test_after_the_rewrite_and_before_the_rule_it_precedes(self):
+    files = emitter.emit_bundle(with_park(GATEWAY, "lan", 2))
+    body = _main(files["lan.bpf.c"])
+    masq = body.index("fwl_masquerade(ctx)")
+    park = body.index("fwl_l7_park(ctx")
+    ssh = body.index("dst_port == 22)")
+    assert masq < park < ssh
+
+  def test_the_wire_tuple_and_the_reply_check_come_before_the_denat(self):
+    body = _main(emitter.emit_bundle(with_park(GATEWAY, "lan", 2))
+                 ["lan.bpf.c"])
+    denat = body.index("fwl_nat_denat(ctx);")
+    assert body.index("fwl_l7_wire(ctx)") < denat
+    assert body.index("fwl_l7_reply(ctx)") < denat
+
+  def test_every_other_xdp_object_checks_replies(self):
+    body = _main(emitter.emit_bundle(with_park(GATEWAY, "lan", 2))
+                 ["wan.bpf.c"])
+    assert "if (fwl_l7_reply(ctx)) return XDP_DROP;" in body
+    assert "fwl_l7_park(ctx" not in body
+    assert body.index("fwl_l7_reply(ctx)") < body.index("fwl_nat_denat")
+
+  def test_at_the_end_of_the_block(self):
+    src = emitter.emit(with_park(
+      "@xdp(lan)\nallow if pkt.proto == tcp and pkt.dst_port == 22\n",
+      "lan", 1))
+    body = _main(src)
+    assert body.index("dst_port == 22") < body.index("fwl_l7_park(ctx")
+
+  def test_the_zone_id_and_the_fail_mode_are_compiled_in(self):
+    src = emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 0,
+                                 fail_open=True))
+    zid = log_abi.zone_id("lan")
+    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1)" in src
+
+  def test_a_block_with_a_park_parses_ipv6(self):
+    """Its hold predicate must see an IPv6 flow to hold it."""
+    src = emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 0))
+    assert "is_v6_frame = 1" in src
+    assert "ip6->nexthdr" in src or "nexthdr" in _main(src)
+
+
+class TestWhatAUnitWithoutAParkGets:
+  def test_nothing(self):
+    """Every object of a unit without a park is what it was: no map, no
+    helper and no call of the park in it."""
+    prog = analyzer.analyze(parser.parse(GATEWAY))
+    for name, src in emitter.emit_bundle(prog).items():
+      assert "fwl_l7" not in src, name
+    assert emitter.persistent_map_names(prog) == tuple(
+      n for n in emitter.persistent_map_names(prog)
+      if not n.startswith("fwl_l7"))
+    assert l7park.manifest(prog) is None
+
+
+class TestTheMaps:
+  def test_shared_maps_are_pinned_and_the_scratch_is_not(self):
+    files = emitter.emit_bundle(with_park(GATEWAY, "lan", 2))
+    for name in ("lan.bpf.c", "wan.bpf.c"):
+      decls = {d.name: d for d in emitter._scan_map_decls(files[name])}
+      for ring in l7_abi.RING_MAPS:
+        assert decls[ring].pinned
+      assert decls[l7_abi.CFG_MAP].pinned
+      assert decls[l7_abi.STATS_MAP].pinned
+      assert not decls[l7_abi.SCRATCH_MAP].pinned
+      assert decls["conntrack"].pinned and decls["conntrack6"].pinned
+
+  def test_the_rings_and_the_heartbeat_outlive_a_reload(self):
+    """f-l7 holds their descriptors (LAYER7_PHASE1.md finding 8)."""
+    names = emitter.persistent_map_names(with_park(GATEWAY, "lan", 2))
+    for ring in l7_abi.RING_MAPS:
+      assert ring in names
+    assert l7_abi.CFG_MAP in names
+    assert "conntrack6" in names
+    assert l7_abi.STATS_MAP not in names
+
+  def test_the_manifest_section(self):
+    prog = with_park(GATEWAY, "lan", 2, fail_open=True)
+    meta = l7park.manifest(prog)
+    assert meta["abi"] == l7_abi.VERSION
+    assert meta["rings"] == list(l7_abi.RING_MAPS)
+    assert meta["zones"] == {"lan": {
+      "zone_id": log_abi.zone_id("lan"),
+      "fail": "bypass"}}
+    json.dumps(meta)
+
+
+class TestTheBundleDirectory:
+  def test_the_manifest_says_which_zones_hold(self, tmp_path):
+    """What `fwl compile --bundle` writes for a unit with a park: the
+    `l7` section, the persistent maps fwd may carry, and objects that
+    compile; and none of it for a unit without."""
+    from fwl import cli
+    cli._emit_bundle_dir(with_park(GATEWAY, "lan", 2), tmp_path / "with")
+    m = json.loads((tmp_path / "with" / "manifest.json").read_text())
+    assert m["l7"]["zones"] == {"lan": {"zone_id": log_abi.zone_id("lan"),
+                                        "fail": "closed"}}
+    assert set(l7_abi.RING_MAPS) <= set(m["persistent_maps"])
+    if bpf_runner.shutil.which("clang"):
+      assert (tmp_path / "with" / "lan.bpf.o").exists()
+      assert (tmp_path / "with" / "wan.bpf.o").exists()
+    cli._emit_bundle_dir(analyzer.analyze(parser.parse(GATEWAY)),
+                         tmp_path / "without")
+    m = json.loads((tmp_path / "without" / "manifest.json").read_text())
+    assert "l7" not in m
+    assert not set(l7_abi.RING_MAPS) & set(m["persistent_maps"])
+
+
+class TestRefusals:
+  def test_a_def_body(self):
+    src = "@xdp(lan)\ndef f(pkt):\n  allow\n"
+    prog = analyzer.analyze(parser.parse(src))
+    zp = dataclasses.replace(prog.programs[0],
+                             l7_park=ast.L7Park(0, _cond(HOLD)))
+    with pytest.raises(Exception, match="not a `def` body"):
+      emitter.emit(dataclasses.replace(prog, programs=[zp]))
+
+  def test_a_split_pipeline(self):
+    with pytest.raises(Exception, match="split pipeline"):
+      emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 0), split=True)
+
+  def test_a_position_past_the_rules(self):
+    with pytest.raises(Exception, match="rule 2 of 1"):
+      emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 2))
+
+
+class TestTheModel:
+  """`l7_model` on its own, at the edges the BPF tests rely on."""
+
+  def test_sequence_arithmetic_wraps(self):
+    assert l7_model._sub32(5, 0xFFFFFFFE) == 7
+    assert l7_model._sub32(0xFFFFFFFE, 5) == -7
+
+  def test_a_heartbeat_never_written_is_stale(self):
+    assert l7_model.stale(10**12, 0)
+    assert not l7_model.stale(10**12, 10**12 - 999_999_999)
+    assert l7_model.stale(10**12, 10**12 - 1_000_000_001)
+
+  def test_marks_as_an_anchor_makes_them(self):
+    assert l7_model.marks(0x81, l7_model.ACK) == 0x01
+    assert l7_model.marks(0x81, l7_model.SYN) == 0x81
+    assert l7_model.marks(0x01, l7_model.FIN | l7_model.ACK) == 0x11
+    assert l7_model.marks(0x01, l7_model.RST) == 0x05
+
+  def test_a_syn_makes_a_pending_entry(self):
+    out, e = l7_model.park(None, l7_model.Segment(l7_model.SYN, seq=99),
+                           5, 5, False)
+    assert out == l7_model.Outcome(False, stat="syn")
+    assert (e.l7_state, e.l7_base, e.state) == (l7_abi.L7_PENDING, 100,
+                                                0x81)
+
+  def test_the_base_wraps(self):
+    _, e = l7_model.park(None, l7_model.Segment(l7_model.SYN,
+                                                seq=0xFFFFFFFF), 5, 5,
+                         False)
+    assert e.l7_base == 0
+
+
+# --- The BPF, against the model ------------------------------------------
+
+C4, S4 = "10.0.0.2", "198.51.100.7"
+C6, S6 = "2001:db8:1::2", "2001:db8:2::7"
+
+
+def _seg(flags: str, seq: int = 0, ack: int = 0, payload: bytes = b"",
+         parsed: str = l7_model.TCP) -> l7_model.Segment:
+  bits = {"F": 0x01, "S": 0x02, "R": 0x04, "P": 0x08, "A": 0x10}
+  fl = 0
+  for ch in flags:
+    fl |= bits[ch]
+  return l7_model.Segment(flags=fl, seq=seq, ack_seq=ack,
+                          paylen=len(payload), parsed=parsed)
+
+
+class Flow:
+  """One TCP flow through a bench, each segment held to the model.
+
+  `key` is the flow's conntrack key as the park writes it (client to
+  server, after the block's rewrites); `cli` and `srv` are the two ends
+  as the frames carry them on the client's side and the server's.
+  """
+
+  def __init__(self, bench, client, server, cport, sport, *, key=None,
+               reply_from=None, fail_open=False, fwd_obj=0, reply_obj=0):
+    self.b = bench
+    self.client, self.server = client, server
+    self.cport, self.sport = cport, sport
+    self.key = key or (client, server, cport, sport)
+    # Where a reply comes from and goes to, as it arrives at the box.
+    self.reply_from = reply_from or (server, client, sport, cport)
+    self.fail_open = fail_open
+    self.fwd_obj, self.reply_obj = fwd_obj, reply_obj
+    self.heartbeat = 0
+
+  def beat(self, ns: int | None = None) -> None:
+    """f-l7 says it is there (now, or `ns`)."""
+    self.heartbeat = l7_bench_now() if ns is None else ns
+    self.b.heartbeat(self.heartbeat)
+
+  def _step(self, frame, seg, side, obj, **want):
+    before = self.b.ct(*self.key)
+    stats0 = self.b.stats()
+    action, out = self.b.run(frame, obj)
+    after = self.b.ct(*self.key)
+    events = self.b.events()
+    delta = {k: v - stats0[k] for k, v in self.b.stats().items()
+             if v != stats0[k]}
+    now = l7_bench_now()
+    if side == "fwd":
+      outcome, model = l7_model.park(before, seg, now, self.heartbeat,
+                                     self.fail_open)
+    else:
+      outcome, model = l7_model.reply(before, seg, now)
+    assert (action == XdpAction.DROP) == outcome.drop, (side, seg, outcome)
+    assert [e.kind for e in events] == (
+      [outcome.copy] if outcome.copy is not None else []), events
+    assert delta == ({outcome.stat: 1} if outcome.stat else {}), delta
+    # The NAT anchor counts packets and stamps the time beside the park.
+    strip = dict(last_seen_ns=0, packets=0)
+    norm = (lambda v: dataclasses.replace(v, **strip) if v else v)
+    assert norm(after) == norm(model), (after, model)
+    for field, value in want.items():
+      got = {"action": action, "stat": outcome.stat}[field]
+      assert got == value, (field, got)
+    return action, out, events, after
+
+  def send(self, flags, seq=0, ack=0, payload=b"", **kw):
+    """A segment from the client."""
+    frame = l7_bench.frame(self.client, self.server, self.cport, self.sport,
+                           seq=seq, ack=ack, flags=flags, payload=payload)
+    return self._step(frame, _seg(flags, seq, ack, payload), "fwd",
+                      self.fwd_obj, **kw)
+
+  def reply(self, flags, seq=0, ack=0, payload=b"", **kw):
+    """A segment from the server, as it arrives at the box."""
+    s, d, sp, dp = self.reply_from
+    frame = l7_bench.frame(s, d, sp, dp, seq=seq, ack=ack, flags=flags,
+                           payload=payload)
+    return self._step(frame, _seg(flags, seq, ack, payload), "reply",
+                      self.reply_obj, **kw)
+
+  def verdict(self, state, guard=0, rule=0):
+    assert self.b.verdict(*self.key, state, guard=guard, rule=rule)
+
+
+def l7_bench_now():
+  return l7_bench.now_ns()
+
+ROUTED = "@xdp(lan)\nallow\n"
+
+
+@pytest.fixture
+def routed():
+  with l7_bench.L7Bench(emitter.emit(with_park(ROUTED, "lan", 0))) as b:
+    yield b
+
+
+@pytest.fixture
+def routed_open():
+  with l7_bench.L7Bench(emitter.emit(
+      with_park(ROUTED, "lan", 0, fail_open=True))) as b:
+    yield b
+
+
+HELLO = b"\x16\x03\x01" + bytes(range(200))
+
+
+@_SKIP_NO_BPF
+class TestHold:
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_a_syn_pends_and_data_is_copied_and_held(self, routed, client,
+                                                   server):
+    f = Flow(routed, client, server, 40000, 443)
+    f.beat()
+    f.send("S", seq=999, action=XdpAction.PASS, stat="syn")
+    f.reply("SA", seq=5000, ack=1000, action=XdpAction.PASS)
+    f.send("A", seq=1000, ack=5001, stat="pending_pass")
+    _, _, events, entry = f.send("PA", seq=1000, ack=5001, payload=HELLO,
+                                 action=XdpAction.DROP, stat="copy")
+    assert entry.l7_state == l7_abi.L7_PENDING and entry.l7_copies == 1
+    ev = events[0]
+    assert ev.family == (4 if client == C4 else 6)
+    assert ev.key == l7_abi.Tuple(ev.family, client, server, 40000, 443)
+    assert ev.wire == ev.key
+    assert ev.base_seq == 1000
+    l3 = l7_bench.frame(client, server, 40000, 443, seq=1000, ack=5001,
+                        flags="PA", payload=HELLO)[14:]
+    assert ev.data == l3[:ev.pkt_len]
+    assert ev.l4_off == (20 if ev.family == 4 else 40)
+    assert ev.data.endswith(HELLO)
+    assert ev.zone_id == log_abi.zone_id("lan")
+
+  def test_padding_is_not_data(self, routed):
+    """A short segment is padded to 60 bytes on a wire; the copy holds
+    the packet and the park reads its length from the IP header."""
+    f = Flow(routed, C4, S4, 40000, 80)
+    f.beat()
+    f.send("S", seq=1)
+    _, _, events, _ = f.send("PA", seq=2, payload=b"GET", stat="copy")
+    assert events[0].pkt_len == 43 and events[0].data.endswith(b"GET")
+
+  def test_fin_and_rst_pass_while_pending(self, routed):
+    f = Flow(routed, C4, S4, 40001, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.send("FA", seq=2, action=XdpAction.PASS, stat="pending_pass")
+    f.send("RA", seq=2, action=XdpAction.PASS, stat="pending_pass")
+
+  def test_the_copy_cap(self, routed):
+    f = Flow(routed, C4, S4, 40002, 443)
+    f.beat()
+    f.send("S", seq=1)
+    for i in range(l7_abi.COPIES_PENDING):
+      f.send("PA", seq=2, payload=HELLO, stat="copy")
+    f.send("PA", seq=2, payload=HELLO, action=XdpAction.DROP,
+           stat="copy_cap")
+
+  def test_allow_passes_and_deny_drops_both_ways(self, routed):
+    a = Flow(routed, C4, S4, 40003, 443)
+    d = Flow(routed, C4, S4, 40004, 443)
+    a.beat()
+    d.heartbeat = a.heartbeat
+    for f in (a, d):
+      f.send("S", seq=1)
+      f.send("PA", seq=2, payload=HELLO)
+    a.verdict(l7_abi.L7_ALLOW)
+    d.verdict(l7_abi.L7_DENY, rule=1)
+    a.send("PA", seq=2 + len(HELLO), payload=b"x", action=XdpAction.PASS,
+           stat="decided")
+    a.reply("PA", seq=1, ack=3, payload=b"y", action=XdpAction.PASS)
+    d.send("PA", seq=2, payload=HELLO, action=XdpAction.DROP,
+           stat="deny_drop")
+    d.reply("A", seq=1, ack=2, action=XdpAction.DROP,
+            stat="reply_deny_drop")
+
+  def test_a_flow_with_no_entry(self, routed):
+    """Data with no entry is an orphan (evicted, or from before the
+    park): dropped. A pure ACK passes."""
+    f = Flow(routed, C4, S4, 40005, 443)
+    f.beat()
+    f.send("PA", seq=2, payload=b"x", action=XdpAction.DROP, stat="orphan")
+    f.send("A", seq=2, action=XdpAction.PASS)
+
+  def test_an_entry_from_before_the_park_passes(self, routed):
+    """A flow conntrack tracked before the park was loaded was never
+    held: it is not cut at a reload."""
+    routed.ct_put(C4, S4, 40006, 443, l7_abi.CtValue(state=0x01))
+    f = Flow(routed, C4, S4, 40006, 443)
+    f.beat()
+    f.send("PA", seq=2, payload=b"x", action=XdpAction.PASS,
+           stat="untracked")
+
+  def test_a_fast_open_syn_is_dropped(self, routed):
+    f = Flow(routed, C4, S4, 40007, 443)
+    f.beat()
+    f.send("S", seq=1, payload=HELLO, action=XdpAction.DROP,
+           stat="tfo_drop")
+    assert routed.ct(C4, S4, 40007, 443) is None
+
+
+@_SKIP_NO_BPF
+class TestSynOnAnEntry:
+  def test_a_live_allowed_flow_is_not_repended(self, routed):
+    f = Flow(routed, C4, S4, 40010, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.verdict(l7_abi.L7_ALLOW)
+    f.send("S", seq=77777, stat="syn_live", action=XdpAction.PASS)
+    assert routed.ct(*f.key).l7_state == l7_abi.L7_ALLOW
+
+  def test_a_closed_allowed_flow_is(self, routed):
+    f = Flow(routed, C4, S4, 40011, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.verdict(l7_abi.L7_ALLOW)
+    f.send("FA", seq=2)
+    f.reply("FA", seq=9, ack=3)
+    _, _, _, e = f.send("S", seq=50000, stat="syn")
+    assert (e.l7_state, e.l7_base, e.state) == (l7_abi.L7_PENDING, 50001,
+                                                0x81)
+
+  def test_a_denied_flow_is(self, routed):
+    f = Flow(routed, C4, S4, 40012, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.verdict(l7_abi.L7_DENY)
+    f.send("S", seq=9, stat="syn")
+
+  def test_a_retransmitted_syn_keeps_it_pending(self, routed):
+    f = Flow(routed, C4, S4, 40013, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.send("PA", seq=2, payload=b"x")
+    _, _, _, e = f.send("S", seq=1, stat="syn")
+    assert e.l7_copies == 0 and e.l7_base == 2
+
+
+@_SKIP_NO_BPF
+class TestGuard:
+  def _allowed(self, bench, cport, guard=len(HELLO), seq=1):
+    f = Flow(bench, C4, S4, cport, 443)
+    f.beat()
+    f.send("S", seq=seq)
+    f.send("PA", seq=seq + 1, payload=HELLO)
+    f.verdict(l7_abi.L7_ALLOW, guard=guard)
+    return f
+
+  def test_an_overlap_is_copied_and_dropped(self, routed):
+    f = self._allowed(routed, 40020)
+    _, _, events, _ = f.send("PA", seq=2, payload=b"evil" * 10,
+                             action=XdpAction.DROP, stat="guard_copy")
+    assert events[0].kind == l7_abi.KIND_GUARD
+    # Reaching in from after the start.
+    f.send("PA", seq=2 + len(HELLO) - 1, payload=b"zz",
+           action=XdpAction.DROP, stat="guard_copy")
+    # Past the guard: plain forwarding.
+    f.send("PA", seq=2 + len(HELLO), payload=b"ok", action=XdpAction.PASS,
+           stat="decided")
+
+  def test_the_servers_ack_ends_it(self, routed):
+    f = self._allowed(routed, 40021)
+    f.reply("A", seq=7, ack=2 + len(HELLO) - 1)
+    assert routed.ct(*f.key).l7_guard == len(HELLO)
+    f.reply("A", seq=7, ack=2 + len(HELLO), stat="guard_clear")
+    f.send("PA", seq=2, payload=b"late", action=XdpAction.PASS,
+           stat="decided")
+
+  def test_a_segment_wholly_before_the_base_is_not_copied(self, routed):
+    f = self._allowed(routed, 40022)
+    f.send("PA", seq=0xFFFFFF00, payload=b"x" * 16, action=XdpAction.DROP,
+           stat="guard_drop")
+
+  def test_the_guard_cap(self, routed):
+    f = self._allowed(routed, 40023)
+    for _ in range(l7_abi.COPIES_MAX):
+      f.send("PA", seq=2, payload=b"x", stat="guard_copy")
+    f.send("PA", seq=2, payload=b"x", action=XdpAction.DROP,
+           stat="guard_drop")
+
+  def test_it_holds_across_the_sequence_wrap(self, routed):
+    """ISN near 2^32: the base wraps to 0, and the guard's range and the
+    server's ACK are compared modulo 2^32."""
+    f = self._allowed(routed, 40024, seq=0xFFFFFFF0)
+    assert routed.ct(*f.key).l7_base == 0xFFFFFFF1
+    f.send("PA", seq=0xFFFFFFF1 + 5, payload=b"x", stat="guard_copy")
+    end = (0xFFFFFFF1 + len(HELLO)) & 0xFFFFFFFF
+    f.send("PA", seq=end, payload=b"x", stat="decided")
+    f.reply("A", seq=1, ack=end, stat="guard_clear")
+
+  @pytest.mark.parametrize("bench", ["routed", "routed_open"])
+  def test_a_stale_heartbeat_ends_it_in_either_mode(self, bench, request):
+    b = request.getfixturevalue(bench)
+    f = self._allowed(b, 40025)
+    f.fail_open = bench == "routed_open"
+    f.beat(l7_bench_now() - 5_000_000_000)
+    f.send("PA", seq=2, payload=b"x", action=XdpAction.PASS,
+           stat="guard_stale")
+    assert b.ct(*f.key).l7_guard == 0
+
+
+@_SKIP_NO_BPF
+class TestHeartbeat:
+  def test_never_written_closed_drops(self, routed):
+    f = Flow(routed, C4, S4, 40030, 443)
+    f.send("S", seq=1)
+    f.send("PA", seq=2, payload=HELLO, action=XdpAction.DROP,
+           stat="unavailable_drop")
+    assert routed.events() == []
+
+  def test_stale_bypass_allows_uninspected(self, routed_open):
+    f = Flow(routed_open, C4, S4, 40031, 443, fail_open=True)
+    f.beat(l7_bench_now() - 2_000_000_000)
+    f.send("S", seq=1)
+    _, _, _, e = f.send("PA", seq=2, payload=HELLO, action=XdpAction.PASS,
+                        stat="unavailable_bypass")
+    assert (e.l7_state, e.l7_rule) == (l7_abi.L7_ALLOW, l7_abi.RULE_BYPASS)
+    f.send("PA", seq=2 + len(HELLO), payload=b"x", stat="decided")
+
+  def test_back_again_it_holds_at_once(self, routed):
+    f = Flow(routed, C4, S4, 40032, 443)
+    f.beat(l7_bench_now() - 3_000_000_000)
+    f.send("S", seq=1)
+    f.send("PA", seq=2, payload=HELLO, stat="unavailable_drop")
+    f.beat()
+    f.send("PA", seq=2, payload=HELLO, stat="copy")
+
+
+@_SKIP_NO_BPF
+class TestParse:
+  def _held(self, bench, frame, stat, action=XdpAction.DROP):
+    s0 = bench.stats()
+    got, _ = bench.run(frame)
+    delta = {k: v - s0[k] for k, v in bench.stats().items() if v != s0[k]}
+    assert got == action
+    assert delta == {stat: 1}, delta
+    return bench.events()
+
+  def test_a_vlan_tagged_flow(self, routed):
+    routed.heartbeat(l7_bench_now())
+    fr = l7_bench.frame(C4, S4, 40040, 443, flags="S", seq=1, vlan=20)
+    self._held(routed, fr, "syn", XdpAction.PASS)
+    fr = l7_bench.frame(C4, S4, 40040, 443, flags="PA", seq=2,
+                        payload=HELLO, vlan=20)
+    events = self._held(routed, fr, "copy")
+    assert events[0].data.endswith(HELLO)
+
+  def test_ipv4_options(self, routed):
+    routed.heartbeat(l7_bench_now())
+    opts = b"\x01\x01\x01\x00"
+    fr = l7_bench.frame(C4, S4, 40041, 443, flags="S", seq=1,
+                        ip_options=opts)
+    self._held(routed, fr, "syn", XdpAction.PASS)
+    fr = l7_bench.frame(C4, S4, 40041, 443, flags="PA", seq=2,
+                        payload=HELLO, ip_options=opts)
+    events = self._held(routed, fr, "copy")
+    assert events[0].l4_off == 24
+    assert routed.ct(C4, S4, 40041, 443).l7_base == 2
+
+  def test_a_first_fragment_is_dropped(self, routed):
+    fr = l7_bench.frame(C4, S4, 40042, 443, flags="PA", seq=2,
+                        payload=HELLO, more_fragments=True)
+    self._held(routed, fr, "frag_drop")
+
+  def test_a_malformed_segment_is_dropped(self, routed):
+    fr = l7_bench.frame(C4, S4, 40043, 443, flags="PA", seq=2,
+                        payload=b"x", doff_words=15)
+    self._held(routed, fr, "malformed")
+
+  def test_a_port_it_does_not_hold_is_not_touched(self, routed):
+    s0 = routed.stats()
+    got, _ = routed.run(l7_bench.frame(C4, S4, 40044, 22, flags="S"))
+    assert got == XdpAction.PASS
+    assert routed.stats() == s0
+    assert routed.ct(C4, S4, 40044, 22) is None
+
+
+# --- Translations: the park keys and copies what the rewrite left -------
+
+WAN4 = "203.0.113.1"
+
+MASQ = """\
+@xdp(lan)
+masquerade
+allow
+"""
+
+PORT_FORWARD = """\
+@xdp(wan)
+dnat to 10.0.0.5:8443 if pkt.proto == tcp and pkt.dst_port == 443
+allow
+"""
+
+
+@_SKIP_NO_BPF
+class TestTranslations:
+  def test_masquerade(self):
+    with l7_bench.L7Bench(emitter.emit(with_park(MASQ, "lan", 1))) as b:
+      import socket
+      import struct
+      b.map_put("fwl_nat_cfg", struct.pack("<I", 0),
+                socket.inet_aton(WAN4))
+      # The routing view: the masqueraded source, the client's port
+      # (free, so kept). The reply arrives addressed to it.
+      f = Flow(b, C4, S4, 40050, 443, key=(WAN4, S4, 40050, 443),
+               reply_from=(S4, WAN4, 443, 40050))
+      f.beat()
+      _, out, _, e = f.send("S", seq=1, stat="syn")
+      assert out[26:30] == socket.inet_aton(WAN4)
+      assert e.l7_state == l7_abi.L7_PENDING
+      assert b.ct(C4, S4, 40050, 443) is None
+      _, _, events, _ = f.send("PA", seq=2, payload=HELLO, stat="copy")
+      ev = events[0]
+      assert ev.key == l7_abi.Tuple(4, WAN4, S4, 40050, 443)
+      assert ev.wire == l7_abi.Tuple(4, C4, S4, 40050, 443)
+      # The copy is the translated packet: its source is the box's.
+      assert ev.data[12:16] == socket.inet_aton(WAN4)
+      f.verdict(l7_abi.L7_DENY)
+      # A reply is checked on its tuple as it arrives, before de-NAT.
+      f.reply("A", seq=9, ack=2, action=XdpAction.DROP,
+              stat="reply_deny_drop")
+
+  def test_port_forward(self):
+    src = emitter.emit(with_park(PORT_FORWARD, "wan", 1,
+                                 hold="pkt.proto == tcp and "
+                                      "pkt.dst_port == 443"))
+    with l7_bench.L7Bench(src) as b:
+      client = "192.0.2.10"
+      f = Flow(b, client, WAN4, 50000, 443,
+               key=(client, "10.0.0.5", 50000, 8443),
+               reply_from=("10.0.0.5", client, 8443, 50000))
+      f.beat()
+      f.send("S", seq=1, stat="syn")
+      _, _, events, _ = f.send("PA", seq=2, payload=HELLO, stat="copy")
+      ev = events[0]
+      assert ev.key == l7_abi.Tuple(4, client, "10.0.0.5", 50000, 8443)
+      assert ev.wire == l7_abi.Tuple(4, client, WAN4, 50000, 443)
+      f.verdict(l7_abi.L7_ALLOW, guard=len(HELLO))
+      f.reply("A", seq=9, ack=2 + len(HELLO), stat="guard_clear")
+
+
+@_SKIP_NO_BPF
+class TestTwoObjects:
+  def test_the_reply_check_runs_in_the_other_zone(self):
+    """The client's zone holds; the server's zone, with no park of its
+    own, checks the replies against the same entries."""
+    unit = "zone lan = [lan0]\nzone wan = [wan0]\n" \
+           "@xdp(lan)\nallow\n@xdp(wan)\nallow\n"
+    lan = emitter.emit(with_park(unit, "lan", 0, first="lan"))
+    wan = emitter.emit(with_park(unit, "lan", 0, first="wan"))
+    assert "fwl_l7_park(ctx" not in _main(wan)
+    with l7_bench.L7Bench([lan, wan]) as b:
+      f = Flow(b, C4, S4, 40060, 443, fwd_obj=0, reply_obj=1)
+      f.beat()
+      f.send("S", seq=1)
+      f.send("PA", seq=2, payload=HELLO, stat="copy")
+      f.verdict(l7_abi.L7_ALLOW, guard=len(HELLO))
+      f.reply("A", seq=1, ack=2 + len(HELLO), stat="guard_clear")
+      f.verdict(l7_abi.L7_DENY)
+      f.reply("A", seq=1, ack=2, action=XdpAction.DROP,
+              stat="reply_deny_drop")
+
+
+@_SKIP_NO_BPF
+class TestCapacity:
+  def test_a_full_table_refuses_the_syn(self, routed):
+    """No entry, no hold: a flow that cannot be tracked must not reach
+    its data, which would pass undecided. The SYN is dropped."""
+    import struct
+    for i in range(65536):
+      routed.map_put("conntrack", struct.pack("<IIHHB3x", i, 1, 1, 1, 6),
+                     l7_abi.CtValue(state=1).pack())
+    routed.heartbeat(l7_bench_now())
+    s0 = routed.stats()
+    got, _ = routed.run(l7_bench.frame(C4, S4, 40070, 443, flags="S"))
+    assert got == XdpAction.DROP
+    assert routed.stats()["ct_full"] == s0["ct_full"] + 1
+    assert routed.ct(C4, S4, 40070, 443) is None
+
+  def test_a_full_ring_is_counted(self, routed):
+    payload = b"x" * 1400
+    full = 0
+    # Four rings of 4 MiB, a flow to each by its hash: about 170 flows
+    # of 64 copies fill one.
+    for port in range(41000, 41400):
+      routed.heartbeat(l7_bench_now())
+      routed.run(l7_bench.frame(C4, S4, port, 443, flags="S", seq=1))
+      for _ in range(l7_abi.COPIES_PENDING):
+        routed.run(l7_bench.frame(C4, S4, port, 443, flags="PA", seq=2,
+                                  payload=payload))
+      full = routed.stats()["ring_full"]
+      if full:
+        break
+    assert full > 0
+    assert len(routed.events()) > 0
+
+
+@_SKIP_NO_BPF
+class TestRandomSequences:
+  """Random segments and f-l7 actions on a handful of flows, the BPF
+  held to the model at every step. What a list of cases cannot think
+  of, a few thousand steps may."""
+
+  @pytest.mark.parametrize("seed", range(6))
+  def test_against_the_model(self, seed, request):
+    rng = random.Random(seed)
+    bench = request.getfixturevalue("routed_open" if seed % 2
+                                    else "routed")
+    flows = [Flow(bench, C4, S4, 42000 + i, rng.choice([80, 443]),
+                  fail_open=bool(seed % 2))
+             for i in range(3)]
+    flows += [Flow(bench, C6, S6, 42100 + i, 443, fail_open=bool(seed % 2))
+              for i in range(2)]
+    hb = l7_bench_now()
+    for f in flows:
+      f.heartbeat = hb
+    bench.heartbeat(hb)
+    for _ in range(300):
+      f = rng.choice(flows)
+      isn = rng.choice([1, 0xFFFFFFF0, 77777])
+      base = (isn + 1) & 0xFFFFFFFF
+      roll = rng.random()
+      if roll < 0.08:
+        f.send("S", seq=isn)
+      elif roll < 0.5:
+        off = rng.choice([-50, 0, 0, 10, 100, 300, 500])
+        n = rng.choice([0, 1, 40, 200])
+        flags = rng.choice(["PA", "A", "FA", "RA"])
+        f.send(flags, seq=(base + off) & 0xFFFFFFFF, payload=b"q" * n)
+      elif roll < 0.7:
+        ack = (base + rng.choice([0, 100, 200, 400])) & 0xFFFFFFFF
+        f.reply(rng.choice(["A", "PA", "FA"]), seq=5, ack=ack,
+                payload=b"r" * rng.choice([0, 10]))
+      elif roll < 0.85:
+        if bench.ct(*f.key) is not None:
+          f.verdict(rng.choice([l7_abi.L7_ALLOW, l7_abi.L7_DENY]),
+                    guard=rng.choice([0, 200, 400]))
+      else:
+        hb = rng.choice([l7_bench_now(), l7_bench_now() - 3_000_000_000])
+        bench.heartbeat(hb)
+        for g in flows:
+          g.heartbeat = hb
+
+
+def _lifecycle(bench) -> None:
+  """One flow allowed, guarded and cleared; one denied; one held while
+  f-l7 is gone; each step held to the model."""
+  a = Flow(bench, C4, S4, 43000, 443)
+  a.beat()
+  a.send("S", seq=1)
+  a.send("PA", seq=2, payload=HELLO)
+  a.verdict(l7_abi.L7_ALLOW, guard=len(HELLO))
+  a.send("PA", seq=2, payload=b"evil")
+  a.reply("A", seq=1, ack=2 + len(HELLO))
+  a.send("PA", seq=2, payload=b"late")
+  d = Flow(bench, C4, S4, 43001, 443)
+  d.heartbeat = a.heartbeat
+  d.send("S", seq=1)
+  d.verdict(l7_abi.L7_DENY)
+  d.send("PA", seq=2, payload=HELLO)
+  d.reply("A", seq=1, ack=2)
+  g = Flow(bench, C4, S4, 43002, 443)
+  g.beat(l7_bench_now() - 2_000_000_000)
+  g.send("S", seq=1)
+  g.send("PA", seq=2, payload=HELLO)
+
+
+# Each a defect the park could have; the lifecycle must notice every one.
+_DEFECTS = {
+  "guard ignored": ("if (off >= (__s32)v->l7_guard) {", "if (1) {"),
+  "guard never cleared": (
+    "    v->l7_guard = 0;\n    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);",
+    "    fwl_l7_bump(FWL_L7_ST_GUARD_CLEAR);"),
+  "heartbeat read backwards": (
+    "return (__s64)(now - *hb) > (__s64)FWL_L7_HEARTBEAT_STALE_NS;",
+    "return (__s64)(now - *hb) < (__s64)FWL_L7_HEARTBEAT_STALE_NS;"),
+  "no entry made at the SYN": ("if (!fwl_l7_ct_new(&p, now)) {",
+                               "if (1) {"),
+  "a denied flow passes": (
+    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return 1;",
+    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return 0;"),
+  "replies of a denied flow pass": (
+    "    fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);\n    return 1;",
+    "    fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);\n    return 0;"),
+  "the reply check on the forward key": ("fwl_l7_ct(&p, 1)",
+                                         "fwl_l7_ct(&p, 0)"),
+}
+
+
+@_SKIP_NO_BPF
+class TestVacuity:
+  def test_the_lifecycle_passes_as_built(self):
+    with l7_bench.L7Bench(emitter.emit(with_park(ROUTED, "lan", 0))) as b:
+      _lifecycle(b)
+
+  @pytest.mark.parametrize("defect", sorted(_DEFECTS))
+  def test_a_planted_defect_fails_it(self, defect, monkeypatch):
+    old, new = _DEFECTS[defect]
+    assert old in l7park.HELPERS, defect
+    monkeypatch.setattr(l7park, "HELPERS", l7park.HELPERS.replace(old, new))
+    with l7_bench.L7Bench(emitter.emit(with_park(ROUTED, "lan", 0))) as b:
+      with pytest.raises(AssertionError):
+        _lifecycle(b)

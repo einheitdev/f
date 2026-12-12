@@ -1306,6 +1306,23 @@ class TableAlias:
 
 
 @dataclass(frozen=True)
+class L7Park:
+  """Where an `@xdp` block holds flows for f-l7 (LAYER7_REDESIGN.md § 2).
+
+  `position` is the index of the rule the park runs before (the
+  block's first L7 rule; `len(rules)` for the end), which comes after
+  every rewrite of the block. `hold` is the hold predicate: the packet
+  part of the block's L7 rules, flow-stable fields only, which marks a
+  flow PENDING at its SYN. `fail_open` is the zone's
+  `l7_unavailable = bypass`: f-l7 gone, a pending flow is allowed
+  uninspected instead of held.
+  """
+  position: int
+  hold: Condition
+  fail_open: bool = False
+
+
+@dataclass(frozen=True)
 class ZoneProgram:
   """One @xdp(<zone>) block — the policy for a single zone (v0.4 § 6.2).
 
@@ -1329,6 +1346,10 @@ class ZoneProgram:
   # allows, which is what no block at all would have done minus the
   # check. Never set by the parser.
   implied: bool = False
+  # Where this block holds flows for f-l7 (LAYER7_PHASE1.md milestone
+  # 1). Never set by the parser yet: the L7 rules that will produce it
+  # are milestone 2's.
+  l7_park: L7Park | None = None
 
   @property
   def zone_name(self) -> str:
