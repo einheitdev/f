@@ -1,0 +1,262 @@
+"""f-l7's ruleset, `l7.json`, and `fwl compile`'s Layer 7 report.
+
+`LAYER7_PHASE1.md` milestone 2. The format is
+`docs/reference/l7-ruleset.schema.json`; `docs/FWL_V04_SPEC.md`
+§ Layer 7, "The ruleset f-l7 is given", says what f-l7 does with it.
+For every block that holds flows: its zone id, its fail mode, its
+names setting, the rules from its first L7 rule on and its default as
+conditions over the facts and the wire tuple, and the tables they read.
+The index of an entry in `rules` is the `l7_rule` f-l7 writes.
+
+`report` is the analyzer's rule 6 made visible: per zone, the ports
+held, the rules f-l7 decides and the fail mode.
+"""
+from __future__ import annotations
+
+import ipaddress
+
+from . import ast
+from . import drop_abi
+from . import l7_abi
+from . import l7_rules
+from . import log_abi
+
+SCHEMA = "f-l7-ruleset/1"
+FILE_NAME = "l7.json"
+
+_PROTO_NUM = {ast.Proto.TCP: 6, ast.Proto.UDP: 17, ast.Proto.ICMP: 1,
+              ast.Proto.ICMP6: 58}
+_OPS = {"==": "eq", "!=": "ne", "<": "lt", ">": "gt", "<=": "le",
+        ">=": "ge"}
+
+
+def _addr(field: str, value: int) -> str:
+  if field in ast.IP6_FIELDS:
+    return str(ipaddress.IPv6Address(value))
+  return str(ipaddress.IPv4Address(value))
+
+
+def _prefixes(field: str, operand) -> list[str]:
+  wide = 128 if field in ast.IP6_FIELDS else 32
+  items = getattr(operand, "items", [operand])
+  out = []
+  for it in items:
+    if hasattr(it, "bits"):
+      out.append(f"{_addr(field, it.prefix)}/{it.bits}")
+    else:
+      out.append(f"{_addr(field, it.value)}/{wide}")
+  return out
+
+
+def _compare(cmp: ast.Comparison) -> dict:
+  f, o = cmp.field.name, cmp.operand
+  if isinstance(o, ast.TableRef):
+    return {"field": f, "op": "in_table", "table": o.table_id}
+  if f == ast.FIELD_PROTO:
+    if cmp.op == "in":
+      return {"field": f, "op": "in",
+              "values": [_PROTO_NUM[i.proto] for i in o.items]}
+    return {"field": f, "op": _OPS[cmp.op], "value": _PROTO_NUM[o.proto]}
+  if f in ast.PORT_FIELDS:
+    if cmp.op == "in":
+      if isinstance(o, ast.RangeLiteral):
+        ranges = [[o.lo, o.hi]]
+      else:
+        ranges = [[i.value, i.value] for i in o.items]
+      return {"field": f, "op": "in", "ranges": ranges}
+    return {"field": f, "op": _OPS[cmp.op], "value": o.value}
+  if cmp.op == "in":
+    return {"field": f, "op": "in", "prefixes": _prefixes(f, o)}
+  return {"field": f, "op": _OPS[cmp.op], "value": _addr(f, o.value)}
+
+
+def _l7(cmp: ast.L7Compare) -> dict:
+  f = cmp.field
+  if cmp.op == "is":
+    return {"field": f, "op": "true"}
+  if cmp.op == "in":
+    return {"field": f, "op": "in_table", "table": cmp.table.table_id}
+  if f == ast.FIELD_TLS_ALPN:
+    return {"field": f, "op": "contains", "value": cmp.value}
+  if f == ast.FIELD_TLS_ECH:
+    return {"field": f, "op": _OPS[cmp.op], "value": cmp.value}
+  if cmp.op == "ends_with":
+    return {"field": f, "op": "ends_with", "value": cmp.value.lower()}
+  return {"field": f, "op": _OPS[cmp.op],
+          "value": l7_rules.normal_name(cmp.value)}
+
+
+def when(cond, zone: str) -> dict:
+  """A rule's condition as the ruleset's condition tree."""
+  if cond is None:
+    return {"all": []}
+  if isinstance(cond, ast.AndOp):
+    return {"all": [when(c, zone) for c in cond.operands]}
+  if isinstance(cond, ast.OrOp):
+    return {"any": [when(c, zone) for c in cond.operands]}
+  if isinstance(cond, ast.NotOp):
+    return {"not": when(cond.inner, zone)}
+  if isinstance(cond, ast.L7Compare):
+    return _l7(cond)
+  if isinstance(cond, ast.ZoneCompare):
+    hit = zone in cond.zones
+    if cond.op == "!=":
+      hit = not hit
+    return {"all": []} if hit else {"any": []}
+  if isinstance(cond, ast.Comparison):
+    return _compare(cond)
+  raise ValueError(f"no ruleset form for {type(cond).__name__}")
+
+
+def _with_tcp(rule: ast.Rule, zone: str) -> dict:
+  """An L7 rule's condition with the TCP its hold implies, as the
+  datapath holds it: a rule naming no protocol reads TCP flows."""
+  c = when(rule.condition, zone)
+  has_proto = any(isinstance(n, ast.Comparison)
+                  and n.field.name == ast.FIELD_PROTO
+                  for n in l7_rules.packet_part(rule.condition))
+  if has_proto:
+    return c
+  tcp = {"field": ast.FIELD_PROTO, "op": "eq", "value": 6}
+  if "all" in c:
+    return {"all": [tcp] + c["all"]}
+  return {"all": [tcp, c]}
+
+
+def _verdict(action: ast.Action) -> str:
+  return ("allow" if action in (ast.Action.ALLOW, ast.Action.REDIRECT)
+          else "deny")
+
+
+def _text(lines: list[str], line: int, fallback: str) -> str:
+  if 0 < line <= len(lines):
+    return lines[line - 1].split("#", 1)[0].strip() or fallback
+  return fallback
+
+
+def _held(zp: ast.ZoneProgram) -> list[dict]:
+  out = []
+  for i, r in enumerate(zp.rules):
+    if not l7_rules.is_l7_rule(r):
+      continue
+    ports, table = [], None
+    for c in l7_rules.packet_part(r.condition):
+      if not (isinstance(c, ast.Comparison)
+              and c.field.name == ast.FIELD_DST_PORT):
+        continue
+      o = c.operand
+      if isinstance(o, ast.TableRef):
+        table = o.table_id
+      elif isinstance(o, ast.RangeLiteral):
+        ports.append([o.lo, o.hi])
+      elif isinstance(o, ast.ListLiteral):
+        ports.extend([i.value, i.value] for i in o.items)
+      elif isinstance(o, ast.IntLiteral):
+        ports.append([o.value, o.value])
+    entry = {"rule": i, "proto": "tcp", "ports": ports}
+    if table is not None:
+      entry["port_table"] = table
+    out.append(entry)
+  return out
+
+
+def _tables(program: ast.Program, zps: list) -> dict:
+  ids = {}
+  for zp in zps:
+    for r in zp.rules[zp.l7_park.position:]:
+      for c in l7_rules.l7_compares(r.condition):
+        if c.table is not None:
+          ids[c.table.resolved] = c.table.table_id
+      for n in l7_rules.walk(r.condition):
+        if (isinstance(n, ast.Comparison)
+            and isinstance(n.operand, ast.TableRef)):
+          ids[n.operand.resolved] = n.operand.table_id
+  decls = {t.name: t for t in program.tables}
+  return {str(i): {"name": name, "kind": decls[name].kind,
+                   "source": decls[name].source,
+                   "writable": decls[name].writable}
+          for name, i in sorted(ids.items(), key=lambda kv: kv[1])}
+
+
+def ruleset(program: ast.Program, source_text: str | None = None
+            ) -> dict | None:
+  """The `l7.json` of a unit, or None for one that holds no flows."""
+  zps = [zp for zp in program.programs
+         if zp.l7_park is not None and zp.l7_park.dispatch]
+  if not zps:
+    return None
+  lines = (source_text or "").splitlines()
+  zones = {}
+  for zp in zps:
+    park = zp.l7_park
+    decl = next((z for z in program.zones if z.name == zp.zone_name), None)
+    rules = []
+    for i, r in enumerate(zp.rules):
+      if i < park.position:
+        continue
+      entry = {
+        "rule": i, "line": r.span.line,
+        "text": _text(lines, r.span.line, f"rule {i}"),
+        "action": r.action.value, "verdict": _verdict(r.action),
+        "when": (_with_tcp(r, zp.zone_name) if l7_rules.is_l7_rule(r)
+                 else when(r.condition, zp.zone_name)),
+      }
+      if r.action == ast.Action.REDIRECT:
+        entry["to"] = r.redirect_zone
+      rules.append(entry)
+    action = (zp.default.action if zp.default is not None
+              else ast.Action.ALLOW)
+    line = zp.default.span.line if zp.default is not None else 0
+    rules.append({
+      "rule": None, "line": line,
+      "text": _text(lines, line, f"default {action.value}"),
+      "action": action.value, "verdict": _verdict(action),
+      "when": {"all": []},
+    })
+    zones[zp.zone_name] = {
+      "zone_id": log_abi.zone_id(zp.zone_name),
+      "fail": "bypass" if park.fail_open else "closed",
+      "names": "all" if decl is not None and decl.l7_names_all else "drops",
+      "first_rule": park.position,
+      "held": _held(zp),
+      "rules": rules,
+      "bypass": park.bypass,
+    }
+  return {
+    "schema": SCHEMA,
+    "abi": l7_abi.VERSION,
+    "policy_id": drop_abi.policy_id(program.source_sha256),
+    "source_sha256": program.source_sha256,
+    "tables": _tables(program, zps),
+    "zones": zones,
+  }
+
+
+def _ports_text(entry: dict) -> str:
+  parts = [f"{lo}" if lo == hi else f"{lo}-{hi}"
+           for lo, hi in entry["ports"]]
+  if "port_table" in entry:
+    parts.append(f"table {entry['port_table']}")
+  return "tcp/" + ",".join(parts)
+
+
+def report(program: ast.Program) -> list[str]:
+  """One line per zone that holds flows: the held ports, the rules f-l7
+  decides, the fail mode (the analyzer's rule 6)."""
+  rs = ruleset(program)
+  if rs is None:
+    return []
+  out = []
+  for zone, z in rs["zones"].items():
+    held = ", ".join(f"{_ports_text(h)} (rule {h['rule']})"
+                     for h in z["held"])
+    decided = [r["rule"] for r in z["rules"] if r["rule"] is not None]
+    span = (f"rule {decided[0]}" if len(decided) == 1
+            else f"rules {decided[0]}-{decided[-1]}")
+    fail = ("bypass: allowed uninspected while f-l7 is gone"
+            if z["fail"] == "bypass"
+            else "closed: held while f-l7 is gone")
+    out.append(
+      f"l7: zone '{zone}' holds {held} for f-l7; f-l7 decides {span} and "
+      f"the default once per flow; fail {fail}")
+  return out

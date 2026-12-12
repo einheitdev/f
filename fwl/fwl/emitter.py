@@ -25,6 +25,7 @@ from . import reject_abi
 from . import flow_abi
 from . import l7_abi
 from . import l7park
+from . import l7_rules
 from . import log_abi
 from . import splitter
 from .errors import FwlError, FwlException
@@ -12994,19 +12995,32 @@ char _license[] SEC("license") = "GPL";
     # the packet), so it does not create conntrack state.
     final_stmt = "return XDP_PASS;"
   else:
-    rules_text = [
-      _record_events(
+    def rule_text(r: ast.Rule, i: int) -> str:
+      return _record_events(
         _emit_rule(names, r, i, counter_slots, ct_create, zone_name,
                    redirect_create), i,
         bool(drop_rate) and _records_drops(r), bool(flow_rate))
+    final_stmt = _record_events(_emit_final_stmt(zp, ct_create), None,
+                                bool(drop_rate), bool(flow_rate))
+    dispatching = park is not None and park.dispatch
+    rules_text = [
+      # An L7 rule is false for a packet the park does not hold: its
+      # packet part is part of the hold predicate.
+      "" if dispatching and i >= park.position
+      and l7_rules.is_l7_rule(r) else rule_text(r, i)
       for i, r in enumerate(zp.rules)
     ]
-    if park is not None:
+    if dispatching:
+      dispatch, pending = _l7_dispatch(
+        zp, park, names, counter_slots, ct_create, zone_name,
+        redirect_create, rule_text, final_stmt)
+      rules_text.insert(park.position, l7park.park_call(
+        hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
+        pending))
+    elif park is not None:
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open))
     body = "".join(rules_text)
-    final_stmt = _record_events(_emit_final_stmt(zp, ct_create), None,
-                                bool(drop_rate), bool(flow_rate))
   if route_out is not None:
     body = route_out(body)
     final_stmt = route_out(final_stmt)
@@ -13033,6 +13047,44 @@ char _license[] SEC("license") = "GPL";
   src = _retarget(src, target, zone_name)
   _check_map_scopes(src, names)
   return src
+
+
+def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
+                 redirect_create, rule_text, final_stmt):
+  """What a held flow's segment meets after the park lets it through
+  (LAYER7_PHASE1.md finding 2): the action of the rule f-l7 decided it
+  by, by `l7_rule`; and for an undecided flow's handshake, the rules
+  from the park on with every L7 rule that forwards reduced to its
+  packet part and every L7 rule that drops left out, so the handshake
+  goes the first way the flow could be allowed. Both end in a return.
+  """
+  dispatch = []
+  for k, (i, _action, _zone) in enumerate(
+      l7_rules.ruleset_entries(zp, park.position)):
+    if i is None:
+      body = f"      {{\n        {final_stmt}\n      }}\n"
+    else:
+      bare = dataclasses.replace(zp.rules[i], condition=None, modifier=None)
+      body = _emit_rule(names, bare, i, counter_slots, ct_create, zone_name,
+                        redirect_create)
+    dispatch.append((str(k), body))
+    if park.bypass == k:
+      dispatch.append(("FWL_L7_RULE_BYPASS", body))
+  pending = []
+  for i, r in enumerate(zp.rules):
+    if i < park.position:
+      continue
+    if not l7_rules.is_l7_rule(r):
+      pending.append(rule_text(r, i))
+      continue
+    if r.action not in (ast.Action.ALLOW, ast.Action.REDIRECT):
+      continue
+    part = l7_rules.packet_part(r.condition)
+    cond = (None if not part else part[0] if len(part) == 1
+            else ast.AndOp(operands=part, span=r.span))
+    pending.append(rule_text(dataclasses.replace(r, condition=cond), i))
+  pending.append(f"  {final_stmt}\n")
+  return dispatch, "".join(pending)
 
 
 def _emit_final_stmt(zp: ast.ZoneProgram, ct_create: str) -> str:

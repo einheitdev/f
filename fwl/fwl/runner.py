@@ -23,7 +23,7 @@ from . import (
   analyzer, ast, bpf_runner, drop_abi, emitter, endpoint_oracle,
   flow_abi,
   handoff_oracle,
-  interpreter, l7_abi, log_abi,
+  interpreter, l7_abi, l7_bench, l7_standin, log_abi,
   tunnel_oracle,
   netns_oracle,
   parser, pkt, service_lb, table_entries,
@@ -1452,9 +1452,14 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   rejects = interpreter.RejectLimiter()
   # And the flow records' sample and budget.
   flows = interpreter.flow_limiter(program)
+  # Layer 7: f-l7 stood in for, across the steps, deciding by this
+  # interpreter's evaluation of the block's rules.
+  l7env = _l7_env(full, program, tables)
   # Steps are numbered from 1, as a person counts them (`sequence[i]`
   # paths stay the YAML's 0-based index).
   for i, step in enumerate(case.sequence, 1):
+    if l7env is not None:
+      l7env.fresh = step.l7_heartbeat == "fresh"
     want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
     service_lb.age_affinity(svc_state.aff, step.advance)
     service_lb.age_rev(svc_state.rev, step.advance)
@@ -1478,8 +1483,15 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
       table_data=tables, endpoint_ident=endpoint_ident,
       endpoint_addrs=endpoint_addrs, services=svc_state,
       endpoints=endpoints, drops=drops, cpu=step.cpu, flows=flows,
-      rejects=rejects,
+      rejects=rejects, l7=l7env,
     )
+    l7_diff = _check_l7(
+      step.expected, res.l7_stats,
+      ct.l7_value(l7env.last_key) if l7env and l7env.last_key else None,
+      program, "interpreter")
+    if l7_diff:
+      return OracleResult(
+        "interpreter", "fail", f"step {i} ({step.name}): {l7_diff}")
     drop_diff = _check_drops(step.expected, res.drop_events,
                              res.drop_stats, "interpreter")
     if drop_diff:
@@ -1511,6 +1523,14 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
         f"step {i} ({step.name}): expected {_word(want)}, "
         f"got {_word(action)}",
       )
+    if ("redirect_zone" in step.expected and action == want
+        and want == interpreter.XdpAction.REDIRECT
+        and res.redirect_zone != step.expected["redirect_zone"]):
+      return OracleResult(
+        "interpreter", "fail",
+        f"step {i} ({step.name}): expected a redirect to "
+        f"{step.expected['redirect_zone']}, got one to "
+        f"{res.redirect_zone}")
     verdict_diff = _check_verdicts(
       step.expected, _interp_verdicts(
         programs[step.hook or case.hook], action, step.packet.raw),
@@ -1698,6 +1718,8 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       "bpf", "skip", "skipped because compile failed (see interpreter)"
     )
   inp = _seq_bpf_inputs(program, case)
+  if emitter.bundle_holds_l7(inp.program):
+    return _seq_l7_bpf_oracle(case, inp)
   # See _seq_interpreter_oracle: `_seq_bpf_inputs` selects the block
   # with `_zone_program(program, case.ingress_zone, case.hook)`, and
   # `inp.program` is that block.
@@ -1838,6 +1860,197 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
         return OracleResult(
           "bpf", "fail", f"step {i} ({step.name}): {log_diff}"
         )
+  return OracleResult("bpf", "pass", "")
+
+
+def _l7_env(full, program, tables) -> "interpreter.L7Env | None":
+  """f-l7 stood in for, for a sequence of a unit that holds flows: it
+  decides by the interpreter's evaluation of the case's block, which
+  is the block whose park copies. None for a unit without a park."""
+  if not emitter.bundle_holds_l7(full):
+    return None
+  zp = program.programs[0]
+
+  def decide(wire, facts):
+    return interpreter.l7_decide(zp, wire, facts, tables)
+  return interpreter.L7Env(standin=l7_standin.Standin(decide))
+
+
+def _l7_rule_name(value: l7_abi.CtValue, program) -> Any:
+  """`l7_rule` as a case writes it: the rule's index in its block,
+  `default`, `bypass`, or `none`."""
+  if value.l7_rule == l7_abi.RULE_BYPASS:
+    return "bypass"
+  if value.l7_rule == l7_abi.RULE_NONE:
+    return "none"
+  zp = program.programs[0]
+  park = zp.l7_park
+  if park is None:
+    return value.l7_rule
+  k = park.position + value.l7_rule
+  return k if k < len(zp.rules) else "default"
+
+
+def _check_l7(expected: dict, stats: dict, value, program,
+              oracle: str) -> str:
+  """`expected.l7` against what the park did and the flow's entry."""
+  want = expected.get("l7")
+  if not want:
+    return ""
+  if "stats" in want:
+    got = {k: v for k, v in stats.items() if v}
+    if got != dict(want["stats"]):
+      return f"l7 stats: expected {want['stats']}, got {got} ({oracle})"
+  state = (l7_abi.STATE_NAMES[value.l7_state] if value is not None
+           else "none")
+  if "state" in want and want["state"] != state:
+    return f"l7 state: expected {want['state']}, got {state} ({oracle})"
+  if "rule" in want:
+    got_rule = _l7_rule_name(value, program) if value is not None else None
+    if want["rule"] != got_rule:
+      return f"l7 rule: expected {want['rule']}, got {got_rule} ({oracle})"
+  if "guard" in want:
+    got_guard = value.l7_guard if value is not None else None
+    if want["guard"] != got_guard:
+      return (f"l7 guard: expected {want['guard']}, got {got_guard} "
+              f"({oracle})")
+  return ""
+
+
+def _ct_l7_from_bytes(dumps: dict) -> dict:
+  """`conntrack` / `conntrack6` dumps as {interpreter key: CtValue}."""
+  import ipaddress
+  names = {v: k for k, v in pkt._CONNTRACK_PROTO_NUM.items()}
+  names6 = {v: k for k, v in pkt._CONNTRACK6_PROTO_NUM.items()}
+  out = {}
+  for kb, vb in dumps.get("conntrack", {}).items():
+    src, dst = struct.unpack(">II", kb[:8])
+    sport, dport, proto = struct.unpack("<HHB", kb[8:13])
+    out[(names.get(proto, proto), src, dst, sport, dport)] = (
+      l7_abi.CtValue.unpack(vb))
+  for kb, vb in dumps.get("conntrack6", {}).items():
+    sport, dport, proto = struct.unpack("<HHB", kb[32:37])
+    out[(names6.get(proto, proto), ipaddress.IPv6Address(kb[:16]),
+         ipaddress.IPv6Address(kb[16:32]), sport, dport)] = (
+      l7_abi.CtValue.unpack(vb))
+  return out
+
+
+def _l7_wire_fields(t: l7_abi.Tuple) -> dict:
+  """A copy event's wire tuple as a builder's decoded fields."""
+  if t.family == 6:
+    return {"proto": "tcp", "ether_type": 0x86DD, "src_ip6": t.saddr,
+            "dst_ip6": t.daddr, "src_port": t.sport, "dst_port": t.dport}
+  return {"proto": "tcp", "ether_type": 0x0800, "src_ip": t.saddr,
+          "dst_ip": t.daddr, "src_port": t.sport, "dst_port": t.dport}
+
+
+def _l7_feed(bench, standin, events) -> None:
+  """Hand the drained copies to f-l7's stand-in and write what it
+  decides into the flow's entry, as f-l7 would before the next packet."""
+  for ev in events:
+    d = ev.data
+    off = ev.l4_off
+    seq = struct.unpack(">I", d[off + 4:off + 8])[0]
+    doff = (d[off + 12] >> 4) * 4
+    payload = d[off + doff:ev.pkt_len]
+    k = ev.key
+    decision = standin.copy((k.family, k.saddr, k.daddr, k.sport, k.dport),
+                            ev.kind, ev.base_seq, seq, payload,
+                            _l7_wire_fields(ev.wire))
+    if decision is not None:
+      bench.verdict(k.saddr, k.daddr, k.sport, k.dport, decision.state,
+                    guard=decision.guard, rule=decision.rule)
+
+
+_L7_SEQ_UNSUPPORTED = ("table_add", "table_del", "endpoint_ident",
+                       "endpoint_addrs", "hook")
+
+
+def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
+  """A sequence of a unit that holds flows: the object loaded once in
+  `l7_bench`, each step's frame run, the copies it made handed to
+  f-l7's stand-in (deciding by the interpreter's evaluation, as
+  LAYER7_PHASE1.md milestone 2 has it) and the decision written into
+  the entry before the next step. Checks the verdict, `expected.l7`
+  and `expected.conntrack`; a step that asks for anything else this
+  oracle does not read fails rather than passing unread."""
+  if not bpf_runner._can_load_bpf():
+    try:
+      bpf_runner.check_compiles(inp.c_source)
+    except subprocess.CalledProcessError as exc:
+      stderr = exc.stderr.decode("utf-8", "replace")
+      return OracleResult(
+        "bpf", "fail", f"clang failed to compile emitter output:\n{stderr}")
+    return OracleResult(
+      "bpf", "skip", "BPF_PROG_RUN unavailable; clang compile passed")
+  readable = {"bpf_action", "l7", "conntrack", "redirect_zone"}
+  for i, step in enumerate(case.sequence, 1):
+    extra = (set(step.expected) - readable) | {
+      k for k in _L7_SEQ_UNSUPPORTED if getattr(step, k, None)}
+    if extra:
+      return OracleResult(
+        "bpf", "fail",
+        f"step {i} ({step.name}): {sorted(extra)} is not read by the "
+        f"Layer 7 sequence oracle")
+  tables = _canonical_tables(inp.full, case.table_data or {})
+  zp = inp.program.programs[0]
+
+  def decide(wire, facts):
+    return interpreter.l7_decide(zp, wire, facts, tables)
+  standin = l7_standin.Standin(decide)
+  try:
+    bench = l7_bench.L7Bench([inp.c_source] + inp.others)
+  except subprocess.CalledProcessError as exc:
+    stderr = exc.stderr.decode("utf-8", "replace")
+    return OracleResult("bpf", "fail", f"clang failed:\n{stderr}")
+  with bench:
+    for name, entries in inp.map_init.items():
+      for k, v in entries.items():
+        try:
+          bench.map_put(name, k, v)
+        except KeyError:
+          break
+    for i, step in enumerate(case.sequence, 1):
+      bench.heartbeat(l7_bench.now_ns() if step.l7_heartbeat == "fresh"
+                      else 0)
+      before_stats = bench.stats()
+      before = _ct_l7_from_bytes({n: bench.dump(n)
+                                  for n in ("conntrack", "conntrack6")})
+      want = _EXPECTED_TO_XDP[step.expected.get("bpf_action", "allow")]
+      try:
+        action, _out = bench.run(step.packet.raw)
+      except RuntimeError:
+        # A redirect with no devmap entry aborts in BPF_PROG_TEST_RUN
+        # (see _bpf_oracle); the zone it went to is the interpreter's
+        # to check, and the dispatch's C is held to it by
+        # test_l7_analyzer.
+        if want != interpreter.XdpAction.REDIRECT:
+          raise
+        action = interpreter.XdpAction.REDIRECT
+      _l7_feed(bench, standin, bench.events())
+      after_stats = bench.stats()
+      dumps = {n: bench.dump(n) for n in ("conntrack", "conntrack6")}
+      after = _ct_l7_from_bytes(dumps)
+      stats = {k: after_stats[k] - before_stats.get(k, 0)
+               for k in after_stats}
+      touched = [k for k, v in after.items()
+                 if v.l7_state != l7_abi.L7_NONE and before.get(k) != v]
+      if action != want:
+        return OracleResult(
+          "bpf", "fail",
+          f"step {i} ({step.name}): expected {_word(want)}, "
+          f"got {_word(action)}")
+      if len(touched) > 1:
+        return OracleResult(
+          "bpf", "fail", f"step {i} ({step.name}): the packet changed "
+          f"{len(touched)} held flows' entries")
+      value = after[touched[0]] if touched else None
+      diff = (_check_l7(step.expected, stats, value, inp.program, "bpf")
+              or _check_conntrack(step.expected, _ct_from_bytes(dumps),
+                                  "bpf"))
+      if diff:
+        return OracleResult("bpf", "fail", f"step {i} ({step.name}): {diff}")
   return OracleResult("bpf", "pass", "")
 
 

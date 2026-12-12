@@ -25,7 +25,8 @@ import click
 
 from . import (
   accel,
-  __version__, analyzer, ast, emitter, l7park, log_abi, parser,
+  __version__, analyzer, ast, emitter, l7park, l7ruleset, log_abi,
+  parser,
   pkt, policydir, rulemeta, runner, splitter
 )
 from .errors import FwlException
@@ -235,6 +236,10 @@ def compile(source: Path, output: Path | None, bundle_dir: Path | None,
   text, assembled = _read_policy(source)
   program = _analyze(text, assembled)
   _echo_warnings(program, assembled)
+  # Layer 7 (the analyzer's rule 6): what each zone holds for f-l7 and
+  # what f-l7 decides, beside the rule counts, on stderr like a note.
+  for line in l7ruleset.report(program):
+    click.echo(line, err=True)
 
   geoip_data = None
   if geoip_file is not None:
@@ -826,6 +831,11 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 
   endpoints_meta = _manifest_endpoints(program, compiled_objects)
   l7_meta = l7park.manifest(program)
+  l7_rules_json = l7ruleset.ruleset(program, source_text)
+  if l7_meta is not None and l7_rules_json is not None:
+    # What f-l7 decides by, beside the manifest (FWL_V04_SPEC.md §
+    # Layer 7, "The ruleset f-l7 is given").
+    l7_meta["ruleset"] = l7ruleset.FILE_NAME
   # XDP NodePort acceleration: only where a zone asks, so every other
   # manifest is the one it was.
   accel_meta = accel.manifest(program, compiled_objects)
@@ -909,6 +919,9 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
   (bundle_dir / "manifest.json").write_text(
     json.dumps(manifest, indent=2), encoding="utf-8"
   )
+  if l7_rules_json is not None:
+    (bundle_dir / l7ruleset.FILE_NAME).write_text(
+      json.dumps(l7_rules_json, indent=2), encoding="utf-8")
   if geoip_payload is not None:
     (bundle_dir / "geoip.json").write_text(
       json.dumps(geoip_payload, indent=2), encoding="utf-8"

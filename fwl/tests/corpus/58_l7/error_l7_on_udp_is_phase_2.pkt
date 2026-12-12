@@ -1,0 +1,8 @@
+name: "tls.sni on UDP waits for QUIC"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == udp and pkt.dst_port == 443 and tls.sni == "a.example"
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

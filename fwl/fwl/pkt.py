@@ -197,6 +197,9 @@ class PktStep:
   # pod's veth on the same node, sharing its maps. None: as the step
   # before left them (the case's `endpoint_addrs` at first).
   endpoint_addrs: tuple | None = None
+  # Layer 7: whether f-l7's heartbeat is fresh as this packet meets the
+  # park (`l7_heartbeat: stale` is f-l7 gone).
+  l7_heartbeat: str = "fresh"
   # The CPU this step's packet is handled on, counted from 0 among the
   # CPUs the run may use. A `precision=per_cpu` rate_limit keeps one
   # count per CPU, so this is how a sequence tells it from an exact
@@ -207,7 +210,8 @@ class PktStep:
 _BUILDER_RE = re.compile(
   r"""
   ^\s*
-  (?P<proto>icmp6err|icmperr|tcp6|udp6|icmp6|tcp|udp|icmp|eth)
+  (?P<proto>icmp6err|icmperr|tcp6|udp6|icmp6|tls6|http6|tcp|udp|icmp|eth
+  |tls|http)
   \s*\(\s*
   (?P<args>.*?)
   \s*\)\s*$
@@ -271,7 +275,27 @@ def _split_args(args_text: str) -> list[tuple[str, str]]:
 _TCP_BUILDER_FIELDS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port",
   "syn", "ack", "fin", "rst", "psh", "urg", "ece", "cwr",
+  # Layer 7 (FWL_V04_SPEC.md § Layer 7): the sequence and
+  # acknowledgment numbers and the data a segment carries, which the
+  # park places and holds. Absent, a segment is what it always was:
+  # both numbers 0, no data.
+  "seq", "ack_seq", "payload_hex",
 })
+# The Layer 7 builders: a TCP data segment (PSH and ACK unless told)
+# carrying part of a TLS ClientHello (`tls`) or an HTTP request head
+# (`http`), real bytes from `l7_hello`. `isn` is the client's initial
+# sequence number (default 1000, what a SYN with `seq=1000` sent);
+# the segment's sequence number is isn + 1 + the offset of `part`
+# (default 0) of the bytes cut at `split_at` ("700" or "700;1400").
+# `alpn` is "h2;http/1.1". `extra_hex` is data after the hello in the
+# same write.
+_L7_BUILDER_FIELDS = frozenset({
+  "isn", "part", "split_at", "extra_hex",
+})
+_TLS_BUILDER_FIELDS = _L7_BUILDER_FIELDS | {
+  "sni", "alpn", "ech", "records", "grease", "pq", "padding",
+}
+_HTTP_BUILDER_FIELDS = _L7_BUILDER_FIELDS | {"host", "method", "target"}
 # Shared VLAN builder fields: the outer tag (vlan_id/vlan_priority)
 # plus the optional inner tag (inner_vlan_id/inner_vlan_priority) that
 # produces a double-tagged QinQ frame for the outer-only-parse tests.
@@ -399,6 +423,14 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   # `hop_limit` (IV-A3) is the header byte a delivery decrements.
   "tcp6": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | {"hop_limit"}
            | _FRAG_BUILDER_FIELDS),
+  "tls": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | _TLS_BUILDER_FIELDS
+          | {"ttl"}),
+  "tls6": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS | _TLS_BUILDER_FIELDS
+           | {"hop_limit"}),
+  "http": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
+           | _HTTP_BUILDER_FIELDS | {"ttl"}),
+  "http6": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
+            | _HTTP_BUILDER_FIELDS | {"hop_limit"}),
   "udp6": (frozenset({"src_ip", "dst_ip", "src_port",
                       "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS
            | _FRAG_BUILDER_FIELDS | _PAYLOAD_BUILDER_FIELDS),
@@ -442,6 +474,85 @@ def _set_tcp_flag_decoded(decoded: dict[str, Any], fields: dict[str, Any]):
   """Default every TCP flag to False on the decoded-fields dict."""
   for name, _bit in _TCP_FLAG_BITS:
     decoded.setdefault(name, bool(fields.get(name, False)))
+
+
+def _tcp_segment(fields: dict[str, Any], src_port: int, dst_port: int,
+                 flags: int) -> bytes:
+  """A TCP header without options, then the segment's data."""
+  return struct.pack(
+    ">HHIIBBHHH",
+    src_port, dst_port,
+    int(fields.get("seq", 0)) & 0xFFFFFFFF,
+    int(fields.get("ack_seq", 0)) & 0xFFFFFFFF,
+    # data offset = 5 (no options), reserved = 0
+    0x50,
+    flags,
+    8192,                      # window
+    0,                         # checksum, filled by the caller
+    0,                         # urgent
+  ) + _tcp_payload(fields)
+
+
+def _tcp_payload(fields: dict[str, Any]) -> bytes:
+  hexed = fields.get("payload_hex")
+  return bytes.fromhex(str(hexed)) if hexed else b""
+
+
+def _tcp_decoded(decoded: dict[str, Any], fields: dict[str, Any]) -> None:
+  """The numbers and data a TCP segment carries, for the oracles."""
+  decoded["seq"] = int(fields.get("seq", 0)) & 0xFFFFFFFF
+  decoded["ack_seq"] = int(fields.get("ack_seq", 0)) & 0xFFFFFFFF
+  decoded["payload"] = _tcp_payload(fields)
+  decoded.pop("payload_hex", None)
+
+
+def _int_list(raw: Any) -> list[int]:
+  if raw is None or raw == "":
+    return []
+  if isinstance(raw, int):
+    return [raw]
+  return [int(x) for x in str(raw).replace(",", ";").split(";") if x]
+
+
+def l7_segment_fields(proto: str, fields: dict[str, Any]) -> dict[str, Any]:
+  """A `tls(...)` or `http(...)` builder's fields as the `tcp` (or
+  `tcp6`) builder's: the bytes of the part asked for as its data, its
+  sequence number from the ISN and the part's offset."""
+  from . import l7_hello
+  out = {k: v for k, v in fields.items()
+         if k not in _TLS_BUILDER_FIELDS | _HTTP_BUILDER_FIELDS}
+  out["proto"] = "tcp6" if proto.endswith("6") else "tcp"
+  if proto.startswith("tls"):
+    alpn = [a for a in str(fields.get("alpn", "")).split(";") if a]
+    data = l7_hello.client_hello(
+      sni=fields.get("sni", "example.com"), alpn=alpn,
+      ech=bool(fields.get("ech", False)),
+      records=int(fields.get("records", 1)),
+      grease=bool(fields.get("grease", False)),
+      pq=bool(fields.get("pq", False)),
+      padding=int(fields.get("padding", 0)))
+    out.setdefault("dst_port", 443)
+  else:
+    data = l7_hello.http_request(
+      host=fields.get("host", "example.com"),
+      method=str(fields.get("method", "GET")),
+      target=str(fields.get("target", "/")))
+    out.setdefault("dst_port", 80)
+  if fields.get("extra_hex"):
+    data += bytes.fromhex(str(fields["extra_hex"]))
+  cuts = _int_list(fields.get("split_at"))
+  parts = l7_hello.split(data, cuts)
+  part = int(fields.get("part", 0))
+  if not 0 <= part < len(parts):
+    raise ValueError(f"part {part} of {len(parts)}")
+  offset = sum(len(p) for p in parts[:part])
+  isn = int(fields.get("isn", 1000))
+  out.setdefault("seq", (isn + 1 + offset) & 0xFFFFFFFF)
+  out["payload_hex"] = parts[part].hex()
+  if not any(f in fields for f in ("syn", "ack", "fin", "rst", "psh")):
+    out["ack"] = True
+    out["psh"] = True
+  return out
 
 
 def parse_builder(text: str) -> dict[str, Any]:
@@ -858,14 +969,7 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 80)
     flags = _tcp_flags_byte(fields)
-    data_offset_reserved = 0x50
-    l4 = struct.pack(
-      ">HHIIBBHHH",
-      src_port, dst_port,
-      0, 0,
-      data_offset_reserved, flags,
-      8192, 0, 0,
-    )
+    l4 = _tcp_segment(fields, src_port, dst_port, flags)
     decoded = {
       "ether_type": _ETH_P_IPV6,
       "proto": proto_str,
@@ -874,6 +978,7 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
       "src_port": src_port,
       "dst_port": dst_port,
     }
+    _tcp_decoded(decoded, fields)
     _set_tcp_flag_decoded(decoded, fields)
   elif proto == "udp6":
     next_header = _IPPROTO_UDP
@@ -1189,6 +1294,8 @@ def build_packet(fields: dict[str, Any]) -> Packet:
   proto = fields["proto"]
   if proto == "eth":
     return _build_eth_frame(fields)
+  if proto in ("tls", "tls6", "http", "http6"):
+    return build_packet(l7_segment_fields(proto, fields))
   if proto in ("tcp6", "udp6", "icmp6", "icmp6err"):
     return _build_v6_packet(fields)
   src_ip = fields.get("src_ip", "1.1.1.1")
@@ -1200,20 +1307,9 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     src_port = fields.get("src_port", 12345)
     dst_port = fields.get("dst_port", 80)
     flags = _tcp_flags_byte(fields)
-    # data offset = 5 (no options), reserved = 0
-    data_offset_reserved = 0x50
-    l4 = struct.pack(
-      ">HHIIBBHHH",
-      src_port, dst_port,
-      0,                         # seq
-      0,                         # ack_seq
-      data_offset_reserved,
-      flags,
-      8192,                      # window
-      0,                         # checksum (left zero for tests)
-      0,                         # urgent
-    )
+    l4 = _tcp_segment(fields, src_port, dst_port, flags)
     decoded = dict(fields)
+    _tcp_decoded(decoded, fields)
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
     # The builder writes 64 when the .pkt does not say; without
@@ -1542,6 +1638,9 @@ _TOP_LEVEL_KEYS = frozenset({
 _TEST_PACKET_KEYS = frozenset({"builder", "truncate_to"})
 _EXPECTED_KEYS = frozenset({
   "compiles", "bpf_action", "counter_changes", "log_events",
+  # Layer 7 (FWL_V04_SPEC.md § Layer 7): on a sequence step of a block
+  # that holds flows, what the park and f-l7 did (`L7_EXPECTED_KEYS`).
+  "l7",
   "load_action", "load_error_pattern", "loads",
   # Hunt-emitted assertion text. The runner does not consume it
   # today — wiring it through the analyzer is a v0.3 backlog item.
@@ -1654,7 +1753,17 @@ _NAT_MAPPING_KEYS = frozenset({
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
   "endpoint_ident", "advance", "hook", "endpoint_addrs", "cpu",
+  # Layer 7: f-l7's heartbeat as this step's packet meets it, `fresh`
+  # (the default) or `stale` (f-l7 gone).
+  "l7_heartbeat",
 })
+# A step's `expected.l7`: `stats`, the `fwl_l7_stats` slots the packet
+# moved ({name: count}, the complete set); `state`, the L7 state of the
+# flow's conntrack entry after the step, f-l7's decision included
+# (none, pending, allow, deny); `rule`, the rule the flow is decided by
+# (its index in the block, `default`, or `bypass`); `guard`, the
+# guarded length. Each is checked only when given.
+L7_EXPECTED_KEYS = frozenset({"stats", "state", "rule", "guard"})
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto", "state",
 })
@@ -2111,6 +2220,9 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       raw["expected"], _EXPECTED_KEYS, f"sequence[{i}].expected"
     )
     _check_counter_changes_declared(doc, raw["expected"])
+    if "l7" in raw["expected"]:
+      _reject_unknown_keys(raw["expected"]["l7"], L7_EXPECTED_KEYS,
+                           f"sequence[{i}].expected.l7")
     if "conntrack" in raw["expected"]:
       parse_conntrack_expectation(raw["expected"]["conntrack"],
                                   f"sequence[{i}].expected.conntrack")
@@ -2134,6 +2246,8 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
                                        f"sequence[{i}].endpoint_addrs"),
       cpu=_parse_step_cpu(raw.get("cpu"), f"sequence[{i}].cpu"),
+      l7_heartbeat=_parse_l7_heartbeat(raw.get("l7_heartbeat"),
+                                       f"sequence[{i}].l7_heartbeat"),
     ))
   if doc.get("tunnel") is not None or doc.get("carried_ident") is not None:
     # The tunnel oracle sends one packet through real devices; a
@@ -2301,6 +2415,14 @@ def _parse_step_hook(doc: dict, raw, where: str) -> str | None:
 # A sequence names at most this many CPUs: enough to show a budget
 # split or shared, few enough that any test machine has them.
 MAX_STEP_CPUS = 4
+
+
+def _parse_l7_heartbeat(raw, where: str) -> str:
+  if raw is None:
+    return "fresh"
+  if raw not in ("fresh", "stale"):
+    raise ValueError(f"{where}: fresh or stale, not {raw!r}")
+  return raw
 
 
 def _parse_step_cpu(raw, where: str) -> int:

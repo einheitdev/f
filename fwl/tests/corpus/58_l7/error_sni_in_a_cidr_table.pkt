@@ -1,0 +1,9 @@
+name: "tls.sni in a table that is not fqdn"
+source_fw: |
+  table nets { kind = cidr4 max = 4 source = "/x" }
+  @xdp(eth0)
+  drop if pkt.dst_port == 443 and tls.sni in nets
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

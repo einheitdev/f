@@ -1,0 +1,64 @@
+name: "dispatch: two allowed flows forwarded by two different rules"
+# The rules after the first L7 rule forward two ways. f-l7 writes which
+# rule allowed a flow, and the datapath forwards it by that rule's
+# action; a flow's handshake, before the decision, goes the first way
+# its packet part allows, which routes by the destination.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  zone dmz = [dmz0]
+  @xdp(lan)
+  redirect to dmz if pkt.dst_ip in [192.168.50.0/24] and pkt.dst_port == 443 and tls.sni ends_with ".internal"
+  drop if pkt.dst_ip in [192.168.50.0/24]
+  allow if pkt.dst_port == 443 and http.present
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "a flow to the DMZ: its SYN goes to the DMZ"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="192.168.50.5", src_port=40040, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      redirect_zone: dmz
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names an internal host: allowed by the DMZ rule"
+    builder: tls(src_ip="10.0.0.2", dst_ip="192.168.50.5", src_port=40040, sni="git.internal")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 0 }
+  - name: "and its data goes to the DMZ"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="192.168.50.5", src_port=40040, dst_port=443, ack=true, psh=true, seq=1300, payload_hex="17030300")
+    expected:
+      bpf_action: redirect
+      redirect_zone: dmz
+      l7: { stats: { decided: 1 }, state: allow, rule: 0 }
+  - name: "a flow out: its SYN goes to the WAN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40041, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its request is plain HTTP on 443: allowed by the allow rule"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40041, dst_port=443, host="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 2 }
+  - name: "and its data passes"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40041, dst_port=443, ack=true, psh=true, seq=1100, payload_hex="00")
+    expected:
+      bpf_action: pass
+      l7: { stats: { decided: 1 }, state: allow, rule: 2 }
+  - name: "a TLS flow out is allowed by the last rule and redirected"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40042, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40042, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 3 }
+  - name: "its data goes to the WAN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40042, dst_port=443, ack=true, psh=true, seq=1300, payload_hex="00")
+    expected:
+      bpf_action: redirect
+      redirect_zone: wan
+      l7: { stats: { decided: 1 }, state: allow, rule: 3 }

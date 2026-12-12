@@ -1,0 +1,33 @@
+name: "l7_unavailable = bypass: f-l7 gone, a held flow is allowed uninspected"
+# With a stale heartbeat a pending flow's first data segment turns the
+# flow ALLOW by the fail mode, and it is forwarded by the one forwarding
+# action the rules after the first L7 rule have (here `redirect to wan`),
+# as is every later segment. A zone that fails closed is the next case.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  zone lan = [lan0] { l7_unavailable = bypass }
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  redirect to wan
+table_data:
+  blocked: ["*.tiktok.com=1"]
+ingress_zone: lan
+sequence:
+  - name: "the SYN, f-l7 gone"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello to a blocked name passes uninspected"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, sni="www.tiktok.com")
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { unavailable_bypass: 1 }, state: allow, rule: bypass }
+  - name: "f-l7 back: the flow stays allowed by the fail mode"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, dst_port=443, ack=true, psh=true, seq=1260, payload_hex="17030300")
+    expected:
+      bpf_action: redirect
+      l7: { stats: { decided: 1 }, state: allow, rule: bypass }

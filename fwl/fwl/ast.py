@@ -509,9 +509,59 @@ class PairIn:
 READ_OP = "read"
 
 
+# Layer 7 (FWL_V04_SPEC.md § Layer 7): fields f-l7 reads from a held
+# flow's opening bytes, once per flow. `tls.*` from a TLS ClientHello,
+# `http.*` from an HTTP/1.x request head.
+FIELD_TLS_PRESENT = "tls.present"
+FIELD_TLS_SNI = "tls.sni"
+FIELD_TLS_ALPN = "tls.alpn"
+FIELD_TLS_ECH = "tls.ech"
+FIELD_HTTP_PRESENT = "http.present"
+FIELD_HTTP_HOST = "http.host"
+L7_BOOL_FIELDS = frozenset({FIELD_TLS_PRESENT, FIELD_HTTP_PRESENT})
+L7_NAME_FIELDS = frozenset({FIELD_TLS_SNI, FIELD_HTTP_HOST})
+L7_FIELDS = (L7_BOOL_FIELDS | L7_NAME_FIELDS
+             | {FIELD_TLS_ALPN, FIELD_TLS_ECH})
+# `tls.ech`'s two values.
+L7_ECH_VALUES = ("present", "none")
+# The operators of an L7 comparison. `is` is a bool field read bare.
+L7_OPS = ("==", "!=", "ends_with", "contains", "in", "is")
+
+
+@dataclass(frozen=True)
+class L7Compare:
+  """A comparison on a Layer 7 field, e.g. `tls.sni ends_with ".x"`.
+
+  Not a Comparison: no packet holds the value, and every walk over
+  packet fields must not see it as one. `op` is one of `L7_OPS`;
+  `value` is the normalised name, suffix, ALPN string or `tls.ech`
+  word, None for `in` (then `table`) and `is` (a bare bool field). On
+  an absent field every comparison is false, `!=` included.
+  """
+  field: str
+  op: str
+  value: str | None
+  table: "TableRef | None"
+  span: Span
+
+
+@dataclass(frozen=True)
+class L7Held:
+  """`l7`: the block holds this packet's flow for f-l7.
+
+  True when the block's hold predicate matches the packet (the packet
+  part of its L7 rules), which is what `allow if conntrack(pkt).state
+  in [established, related] and not l7` needs to leave held flows to
+  their decision. The parser's only: the analyzer replaces it with the
+  hold predicate itself, so no analysed condition holds one.
+  """
+  span: Span
+
+
 Condition = Union[
   Comparison, BoolField, NotOp, AndOp, OrOp,
   "CountCompare", ConntrackStateCompare, ZoneCompare, PairIn,
+  L7Compare,
 ]
 
 
@@ -1062,6 +1112,14 @@ class ZoneDecl:
   # records nothing and emits nothing.
   drop_events: int = 0
   drop_events_span: "Span | None" = None
+  # Layer 7 (FWL_V04_SPEC.md § Layer 7): `l7_unavailable = closed |
+  # bypass`, what a held flow's data meets while f-l7 is gone, and
+  # `l7_names = drops | all`, whether f-l7 records the names of the
+  # flows it allows as well as of those it drops (decision 3).
+  l7_bypass: bool = False
+  l7_unavailable_span: "Span | None" = None
+  l7_names_all: bool = False
+  l7_names_span: "Span | None" = None
   # Verdict counters (`{ stats = on }`): the zone's program counts the
   # packets and bytes of every verdict it returns in a per-CPU array of
   # its own (`fwl/verdict_abi.py`). Off, the default, emits nothing.
@@ -1320,6 +1378,18 @@ class L7Park:
   position: int
   hold: Condition
   fail_open: bool = False
+  # Set by the analyzer from L7 rules (milestone 2): the program
+  # forwards a flow f-l7 allowed by the action of the rule it decided
+  # by (`l7_rule`, counted from `position`; `len(rules) - position` is
+  # the default), forwards a pending flow's handshake by the first
+  # rule that could allow it, and treats every L7 rule as false for a
+  # packet it does not hold. A park built without L7 rules (the
+  # milestone-1 tests) leaves it False: the rules after the park run
+  # as written.
+  dispatch: bool = False
+  # The `l7_rule` whose action a flow the fail mode bypasses is
+  # forwarded by, or None (`l7_unavailable = closed`).
+  bypass: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1425,3 +1495,8 @@ class Program:
   @property
   def function(self) -> FunctionDef | None:
     return self.programs[0].function
+
+  @property
+  def l7_park(self) -> L7Park | None:
+    """The first block's park (the single-block shape's)."""
+    return self.programs[0].l7_park if self.programs else None

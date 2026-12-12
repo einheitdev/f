@@ -1,0 +1,37 @@
+name: "`and not l7`: an established shortcut before the L7 rules leaves held flows to f-l7"
+# The first rule forwards established flows, except those the block
+# holds: a denied flow's later segments reach the park and are dropped.
+# Without `and not l7` the shortcut would forward them (and the
+# compiler warns).
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40070, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello: denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40070, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "an established segment of it is not shortcut: dropped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40070, dst_port=443, ack=true, seq=1259)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "an established flow on another port is shortcut"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40071, dst_port=22, syn=true)
+    expected:
+      bpf_action: allow
+  - name: "its next segment too"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40071, dst_port=22, ack=true)
+    expected:
+      bpf_action: allow
+      l7: { stats: {}, state: none }

@@ -1,0 +1,44 @@
+name: "guarded, server ACK, plain forwarding"
+# After f-l7 allows a flow it guards the 260 bytes it decided: a client
+# segment reaching into them is copied to f-l7 and dropped (f-l7 sends
+# the decided bytes in its place), whatever it carries. The server's
+# acknowledgment past base + guard ends the guard, and a retransmission
+# of those bytes is then plain forwarding: the server's TCP discards it.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  allow if pkt.dst_port == 443 and tls.sni == "www.example.com"
+  drop
+ingress_zone: lan
+sequence:
+  - name: "the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40010, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello: allowed, 260 bytes guarded"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40010, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 0, guard: 260 }
+  - name: "a retransmission of the hello with another name is copied and dropped"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40010, sni="www.tiktok.co")
+    expected:
+      bpf_action: drop
+      l7: { stats: { guard_copy: 1 }, state: allow, rule: 0, guard: 260 }
+  - name: "the server acknowledges a byte short of the guard: it stays"
+    builder: tcp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=443, dst_port=40010, ack=true, seq=5001, ack_seq=1260)
+    expected:
+      bpf_action: drop
+      l7: { stats: {}, state: allow, guard: 260 }
+  - name: "the server acknowledges past base + guard: the guard ends"
+    builder: tcp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=443, dst_port=40010, ack=true, seq=5001, ack_seq=1261)
+    expected:
+      bpf_action: drop
+      l7: { stats: { guard_clear: 1 }, state: allow, guard: 0 }
+  - name: "a retransmission of the hello is now plain forwarding"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40010, sni="www.example.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 0, guard: 0 }

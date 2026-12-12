@@ -1,0 +1,695 @@
+"""Layer 7 rules: the analyzer's rules 1 to 8 and the hold predicate.
+
+`f.planning/LAYER7_REDESIGN.md` § 6 and `LAYER7_PHASE1.md` milestone 2;
+`docs/FWL_V04_SPEC.md` § Layer 7 is the user-facing statement. A rule
+that reads a `tls.*` or `http.*` field (an L7 rule) is decided once per
+flow, by f-l7, on the flow's opening bytes. This module checks where
+such rules may stand and what may stand beside and after them, and
+gives each block that has any its `ast.L7Park`: the index of its first
+L7 rule, the hold predicate (the packet part of its L7 rules, which
+marks a flow PENDING at its SYN), the fail mode and the bypass rule.
+
+`analyzer.analyze` calls `check_unit` once the tables are resolved and
+the blocks analysed. Every refusal is a semantic error naming the rule.
+"""
+from __future__ import annotations
+
+import dataclasses
+import enum
+
+from . import ast
+from . import table_entries
+from .errors import FwlError, FwlException, FwlWarning, Span
+
+# At most this many entries in a zone's ruleset (the rules from the
+# first L7 rule on and the default): `l7_rule` is a byte, and 0xFE and
+# 0xFF are the fail mode's bypass and "undecided".
+RULESET_MAX = 253
+
+# The packet fields f-l7 can read from the wire tuple of a copy, and so
+# the only ones a rule it decides may compare.
+_TUPLE_FIELDS = frozenset({
+  ast.FIELD_PROTO, ast.FIELD_SRC_IP, ast.FIELD_DST_IP, ast.FIELD_SRC_IP6,
+  ast.FIELD_DST_IP6, ast.FIELD_SRC_PORT, ast.FIELD_DST_PORT,
+})
+# Fed table kinds f-l7 reads from their source files.
+_TUPLE_TABLE_KINDS = frozenset({"cidr4", "cidr6", "ipv4", "ipv6", "port"})
+_FORWARDING = frozenset({ast.Action.ALLOW, ast.Action.REDIRECT})
+_DECIDING = _FORWARDING | {ast.Action.DROP, ast.Action.REJECT}
+# Per-request fields, refused with a pointer to `proxy to`.
+_PER_REQUEST = frozenset({
+  "http.path", "http.method", "http.uri", "http.url", "http.target",
+  "http.header", "http.headers", "http.user_agent", "http.cookie",
+  "http.query", "http.status", "http.version", "http.body",
+})
+
+
+def _err(message: str, span: Span | None) -> FwlException:
+  return FwlException(FwlError(category="semantic", message=message,
+                               span=span))
+
+
+def walk(node):
+  """Every node of a condition, pre-order."""
+  if node is None:
+    return
+  yield node
+  if isinstance(node, ast.NotOp):
+    yield from walk(node.inner)
+  elif isinstance(node, (ast.AndOp, ast.OrOp)):
+    for child in node.operands:
+      yield from walk(child)
+
+
+def l7_compares(node):
+  """Every L7 comparison under `node`."""
+  return [n for n in walk(node) if isinstance(n, ast.L7Compare)]
+
+
+def reads_l7(node) -> bool:
+  """True when `node` compares a Layer 7 field."""
+  return bool(l7_compares(node))
+
+
+def is_l7_rule(rule: ast.Rule) -> bool:
+  """An L7 rule: one whose condition reads a `tls.*` or `http.*` field."""
+  return reads_l7(rule.condition)
+
+
+def _leaves(node):
+  return [n for n in walk(node)
+          if not isinstance(n, (ast.NotOp, ast.AndOp, ast.OrOp))]
+
+
+def conjuncts(cond) -> list:
+  """The top-level `and` operands of `cond` (itself when not an and)."""
+  if cond is None:
+    return []
+  if isinstance(cond, ast.AndOp):
+    out = []
+    for c in cond.operands:
+      out.extend(conjuncts(c))
+    return out
+  return [cond]
+
+
+def packet_part(cond) -> list:
+  """The conjuncts of an L7 rule's condition that read no L7 field."""
+  return [c for c in conjuncts(cond) if not reads_l7(c)]
+
+
+def l7_part(cond) -> list:
+  """The conjuncts of an L7 rule's condition that read L7 fields."""
+  return [c for c in conjuncts(cond) if reads_l7(c)]
+
+
+def normal_name(text: str) -> str:
+  """A name literal as `fqdn` entries are normalised."""
+  return text.strip().lower().rstrip(".")
+
+
+def valid_name(name: str) -> bool:
+  """A name f-l7 can ever see: labels of [a-z0-9_-], at most 253."""
+  if not name or len(name) > 253 or name.startswith("*"):
+    return False
+  try:
+    table_entries.parse_fqdn_key(name)
+  except table_entries.EntryError:
+    return False
+  return True
+
+
+def _check_compare(cmp: ast.L7Compare) -> None:
+  """Field, operator and value of one L7 comparison."""
+  f = cmp.field
+  if f.startswith("quic."):
+    raise _err(
+      f"'{f}' comes with QUIC, which f-l7 does not read yet (phase 2); "
+      f"`tls.*` will cover TLS in QUIC then", cmp.span)
+  if f in _PER_REQUEST or (f.startswith("http.") and f not in ast.L7_FIELDS):
+    raise _err(
+      f"'{f}' is not provided: f decides once per connection, on its "
+      f"first request, and a keep-alive connection carries more; a rule "
+      f"on '{f}' would be bypassed by the second request. Hand such "
+      f"flows to a proxy that sees every request (`proxy to`, a later "
+      f"phase). The HTTP fields are http.present and http.host", cmp.span)
+  if f not in ast.L7_FIELDS:
+    raise _err(
+      f"unknown field '{f}' (the Layer 7 fields are "
+      f"{', '.join(sorted(ast.L7_FIELDS))})", cmp.span)
+  op = cmp.op
+  if f in ast.L7_BOOL_FIELDS:
+    if op != "is":
+      raise _err(f"'{f}' is a bool: write `{f}` or `not {f}`", cmp.span)
+    return
+  if op == "is":
+    raise _err(f"'{f}' is not a bool; compare it", cmp.span)
+  if f in ast.L7_NAME_FIELDS:
+    if op in ("==", "!="):
+      if cmp.value is None or not cmp.value or '"' in cmp.value:
+        raise _err(f"compare '{f}' with a quoted name", cmp.span)
+      if not valid_name(normal_name(cmp.value)):
+        raise _err(
+          f"'{cmp.value}' is not a name '{f}' can hold: labels of 1 to "
+          f"63 letters, digits, '-' or '_', at most 253 characters, as "
+          f"f-l7 normalises it (lowercase, no trailing dot)", cmp.span)
+      return
+    if op == "ends_with":
+      v = cmp.value or ""
+      if not v.startswith("."):
+        raise _err(
+          f"`ends_with \"{v}\"` needs a leading dot: the match is by "
+          f"whole labels, so write \".{v}\" (which matches www.{v} and "
+          f"not not{v}); for the name itself use `== \"{v}\"`", cmp.span)
+      if not valid_name(normal_name(v[1:])):
+        raise _err(f"'{v}' is not a dot and a name", cmp.span)
+      return
+    if op == "in":
+      return
+    raise _err(
+      f"'{f}' compares with ==, !=, ends_with or in <fqdn table>, not "
+      f"'{op}'", cmp.span)
+  if f == ast.FIELD_TLS_ALPN:
+    if op != "contains":
+      raise _err(
+        "'tls.alpn' is a list: write `tls.alpn contains \"h2\"`", cmp.span)
+    if not cmp.value or len(cmp.value.encode("latin-1", "replace")) > 255:
+      raise _err("an ALPN protocol is 1 to 255 bytes", cmp.span)
+    return
+  if f == ast.FIELD_TLS_ECH:
+    if op not in ("==", "!=") or cmp.value not in ast.L7_ECH_VALUES:
+      raise _err(
+        "'tls.ech' is `present` or `none`: write `tls.ech == present`",
+        cmp.span)
+
+
+def _check_table(cmp: ast.L7Compare, decls: dict) -> None:
+  ref = cmp.table
+  decl = decls.get(ref.resolved)
+  if decl is None or decl.kind != ast.TABLE_FQDN_KIND:
+    raise _err(
+      f"`{cmp.field} in {ref.name}` needs a table of kind = fqdn, and "
+      f"'{ref.name}' is {decl.kind if decl else 'not one'}", cmp.span)
+  if decl.source is None:
+    raise _err(f"table '{ref.name}' has no source for f-l7 to read",
+               cmp.span)
+
+
+def _leaf_name(n) -> str:
+  if isinstance(n, ast.Comparison):
+    if n.lookup is not None:
+      return "an identity read"
+    return n.field.name
+  if isinstance(n, ast.BoolField):
+    return n.field.name
+  if isinstance(n, ast.ConntrackStateCompare):
+    return "conntrack(pkt).state"
+  if isinstance(n, ast.CountCompare):
+    return f"count({n.call.counter_name})"
+  if isinstance(n, ast.PairIn):
+    return "a policy table pair"
+  return type(n).__name__
+
+
+def _per_packet(n) -> bool:
+  """A leaf whose value differs between packets of one flow."""
+  if isinstance(n, (ast.BoolField, ast.ConntrackStateCompare,
+                    ast.CountCompare)):
+    return True
+  if isinstance(n, ast.Comparison):
+    if isinstance(n.operand, ast.FlowField):
+      return True
+    return n.field.name in ({ast.FIELD_TTL} | ast.VLAN_FIELDS
+                            | ast.ICMP_FIELDS | ast.ICMP6_FIELDS)
+  return False
+
+
+def _check_tuple_leaf(n, decls: dict, where: str, first: ast.Rule) -> None:
+  """A packet condition f-l7 must answer from the wire tuple."""
+  if isinstance(n, (ast.ZoneCompare, ast.L7Compare, ast.L7Held)):
+    return
+  if _per_packet(n):
+    raise _err(
+      f"per-packet and per-flow do not mix: {_leaf_name(n)} differs "
+      f"between the packets of one flow, and {where} is decided once per "
+      f"flow by f-l7; move the test above the first L7 rule "
+      f"(line {first.span.line})", n.span)
+  ok = (isinstance(n, ast.Comparison) and n.lookup is None
+        and n.field.name in _TUPLE_FIELDS
+        and not isinstance(n.operand, ast.GeoIp))
+  if ok and isinstance(n.operand, ast.TableRef):
+    decl = decls.get(n.operand.resolved)
+    ok = (decl is not None and decl.kind in _TUPLE_TABLE_KINDS
+          and decl.source is not None)
+  if not ok:
+    raise _err(
+      f"f-l7 cannot evaluate {_leaf_name(n)} ({where} is decided by f-l7 "
+      f"from the flow's addresses, ports and protocol, fed tables of "
+      f"those, and its Layer 7 fields); move the test above the first L7 "
+      f"rule (line {first.span.line})", n.span)
+
+
+def _port_count(cmp: ast.Comparison) -> int | None:
+  """How many destination ports a bounding conjunct holds, or None when
+  it does not bound them (an operator other than ==, in)."""
+  o = cmp.operand
+  if cmp.op == "==" and isinstance(o, ast.IntLiteral):
+    return 1
+  if cmp.op == "in":
+    if isinstance(o, ast.ListLiteral):
+      return len({i.value for i in o.items})
+    if isinstance(o, ast.RangeLiteral):
+      return o.hi - o.lo + 1
+    if isinstance(o, ast.TableRef):
+      return 0
+  return None
+
+
+def _held_ports_unbounded(cmp: ast.Comparison) -> int:
+  """Ports a non-bounding dst_port conjunct would hold."""
+  v = getattr(cmp.operand, "value", None)
+  if v is None:
+    return 65536
+  return {"!=": 65535, "<": v, ">": 65535 - v, "<=": v + 1,
+          ">=": 65536 - v}.get(cmp.op, 65536)
+
+
+def _check_hold(rule: ast.Rule, zone: str) -> None:
+  """Rule 4: the packet part bounds pkt.proto and pkt.dst_port."""
+  part = packet_part(rule.condition)
+  protos = [c for c in part if isinstance(c, ast.Comparison)
+            and c.lookup is None and c.field.name == ast.FIELD_PROTO]
+  for c in protos:
+    if not (c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)
+            and c.operand.proto == ast.Proto.TCP):
+      if (c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)
+          and c.operand.proto == ast.Proto.UDP):
+        raise _err(
+          "f-l7 reads TCP flows only; QUIC (UDP) is phase 2. Until then "
+          "drop it on this zone: `drop if pkt.proto == udp and "
+          "pkt.dst_port == 443`", c.span)
+      raise _err("an L7 rule holds TCP: write `pkt.proto == tcp` or "
+                 "leave the protocol out", c.span)
+  ports = [c for c in part if isinstance(c, ast.Comparison)
+           and c.lookup is None and c.field.name == ast.FIELD_DST_PORT]
+  bounded = [c for c in ports if _port_count(c) is not None]
+  if not bounded:
+    held = min((_held_ports_unbounded(c) for c in ports), default=65536)
+    raise _err(
+      f"an L7 rule names its ports: as written this rule would hold "
+      f"{held:,} TCP ports of zone '{zone}' for f-l7, every flow to "
+      f"them parked until its first bytes are read. Bound pkt.dst_port "
+      f"with a literal, a list, a range or a port table: `pkt.dst_port "
+      f"== 443`, `pkt.dst_port in [80, 443]`", rule.span)
+
+
+def _forwarding_key(action: ast.Action, zone: str | None) -> str:
+  return f"redirect to {zone}" if action == ast.Action.REDIRECT else "allow"
+
+
+def ruleset_entries(zp: ast.ZoneProgram, first: int) -> list:
+  """(rule index or None for the default, action, redirect zone) of each
+  entry of the zone's ruleset, in order: the rules from `first` on, then
+  the default (an implicit default allows)."""
+  out = [(i, r.action, r.redirect_zone)
+         for i, r in enumerate(zp.rules) if i >= first]
+  if zp.default is not None:
+    out.append((None, zp.default.action, None))
+  else:
+    out.append((None, ast.Action.ALLOW, None))
+  return out
+
+
+def _bypass_index(zp: ast.ZoneProgram, first: int, span) -> int:
+  """The entry whose action a bypassed flow is forwarded by (finding 2)."""
+  entries = ruleset_entries(zp, first)
+  ways: dict[str, int] = {}
+  for k, (i, action, zone) in enumerate(entries):
+    if action in _FORWARDING:
+      ways.setdefault(_forwarding_key(action, zone), k)
+    # Nothing after an unconditional rule is reached.
+    if i is not None and zp.rules[i].condition is None:
+      break
+  if len(ways) > 1:
+    raise _err(
+      f"zone '{zp.zone_name}': `l7_unavailable = bypass` forwards a "
+      f"flow uninspected while f-l7 is gone, but the rules from its "
+      f"first L7 rule on forward in {len(ways)} ways "
+      f"({', '.join(ways)}), so an uninspected flow has no one action. "
+      f"Make them forward one way, or fail closed", span)
+  if ways:
+    return next(iter(ways.values()))
+  # Nothing forwards: every held flow is denied, and so is a bypassed
+  # one, by the default.
+  return len(entries) - 1
+
+
+def _hold(zp: ast.ZoneProgram, l7_rules: list) -> ast.Condition:
+  """The hold predicate: any L7 rule's packet part, TCP implied."""
+  alts = []
+  for r in l7_rules:
+    part = packet_part(r.condition)
+    has_proto = any(isinstance(c, ast.Comparison) and c.lookup is None
+                    and c.field.name == ast.FIELD_PROTO for c in part)
+    if not has_proto:
+      tcp = ast.Comparison(
+        field=ast.FieldRef(name=ast.FIELD_PROTO, span=r.span), op="==",
+        operand=ast.ProtoLiteral(proto=ast.Proto.TCP, span=r.span),
+        span=r.span)
+      part = [tcp] + part
+    alt = (part[0] if len(part) == 1
+           else ast.AndOp(operands=part, span=r.span))
+    if all(_key(alt) != _key(a) for a in alts):
+      alts.append(alt)
+  if len(alts) == 1:
+    return alts[0]
+  return ast.OrOp(operands=alts, span=l7_rules[0].span)
+
+
+def _key(node):
+  """A digest of an AST subtree without its source positions."""
+  if isinstance(node, enum.Enum):
+    return (type(node).__name__, node.value)
+  if dataclasses.is_dataclass(node) and not isinstance(node, type):
+    return (type(node).__name__,) + tuple(
+      (f.name, _key(getattr(node, f.name)))
+      for f in dataclasses.fields(node) if f.name != "span")
+  if isinstance(node, (list, tuple)):
+    return tuple(_key(x) for x in node)
+  return node
+
+
+def _replace_held(node, hold):
+  """`node` with every `l7` the hold predicate itself."""
+  if isinstance(node, ast.L7Held):
+    return hold
+  if isinstance(node, ast.NotOp):
+    return ast.NotOp(inner=_replace_held(node.inner, hold), span=node.span)
+  if isinstance(node, ast.AndOp):
+    return ast.AndOp(operands=[_replace_held(c, hold)
+                               for c in node.operands], span=node.span)
+  if isinstance(node, ast.OrOp):
+    return ast.OrOp(operands=[_replace_held(c, hold)
+                              for c in node.operands], span=node.span)
+  return node
+
+
+def _has(node, cls) -> bool:
+  return any(isinstance(n, cls) for n in walk(node))
+
+
+def _tri(cond, proto: str, port: int):
+  """Three-valued: does `cond` hold for every (True), no (False) or some
+  (None) packet of `proto` to `port`? Only proto and dst_port known."""
+  if cond is None:
+    return True
+  if isinstance(cond, ast.AndOp):
+    vals = [_tri(c, proto, port) for c in cond.operands]
+    if False in vals:
+      return False
+    return True if all(v is True for v in vals) else None
+  if isinstance(cond, ast.OrOp):
+    vals = [_tri(c, proto, port) for c in cond.operands]
+    if True in vals:
+      return True
+    return False if all(v is False for v in vals) else None
+  if isinstance(cond, ast.NotOp):
+    v = _tri(cond.inner, proto, port)
+    return None if v is None else not v
+  if isinstance(cond, ast.L7Compare):
+    # Not held (UDP): an L7 field is absent.
+    return None
+  if isinstance(cond, ast.ConntrackStateCompare):
+    # A new flow: an established one got through by these rules.
+    new = ast.CtState.NEW in cond.states
+    return not new if cond.op == "!=" else new
+  if isinstance(cond, ast.Comparison) and cond.lookup is None:
+    o = cond.operand
+    if cond.field.name == ast.FIELD_PROTO and isinstance(o, ast.ProtoLiteral):
+      eq = o.proto.value == proto
+      return eq if cond.op == "==" else (not eq if cond.op == "!=" else None)
+    if cond.field.name == ast.FIELD_PROTO and isinstance(o, ast.ListLiteral):
+      return any(getattr(i, "proto", None) and i.proto.value == proto
+                 for i in o.items)
+    if cond.field.name == ast.FIELD_DST_PORT:
+      if isinstance(o, ast.IntLiteral):
+        v = o.value
+        return {"==": port == v, "!=": port != v, "<": port < v,
+                ">": port > v, "<=": port <= v,
+                ">=": port >= v}.get(cond.op)
+      if isinstance(o, ast.ListLiteral):
+        return port in {i.value for i in o.items}
+      if isinstance(o, ast.RangeLiteral):
+        return o.lo <= port <= o.hi
+  return None
+
+
+def _passes_quic(zp: ast.ZoneProgram, l7_rules: list) -> bool:
+  """Whether the block may forward a UDP/443 packet (decision 6)."""
+  for r in zp.rules:
+    if r in l7_rules:
+      continue
+    v = _tri(r.condition, "udp", 443)
+    if r.modifier is not None and v is True:
+      v = None
+    if v is False:
+      continue
+    if r.action in _FORWARDING:
+      return True
+    if r.action in (ast.Action.DROP, ast.Action.REJECT) and v is True:
+      return False
+  return zp.default is None or zp.default.action == ast.Action.ALLOW
+
+
+def _sni_allow_list(l7_rules: list) -> ast.Rule | None:
+  for r in l7_rules:
+    if r.action not in _FORWARDING:
+      continue
+    for c in l7_part(r.condition):
+      if (isinstance(c, ast.L7Compare) and c.field == ast.FIELD_TLS_SNI
+          and c.op in ("==", "ends_with", "in")):
+        return r
+  return None
+
+
+def _warn(program: ast.Program, zp: ast.ZoneProgram, first: int,
+          l7_rules: list) -> None:
+  """Rule 7's warnings, and the established shortcut's."""
+  reads_sni = any(c.field == ast.FIELD_TLS_SNI
+                  for r in l7_rules for c in l7_compares(r.condition))
+  if reads_sni and _passes_quic(zp, l7_rules):
+    program.warnings.append(FwlWarning(
+      message=(
+        f"zone '{zp.zone_name}' has tls.sni rules and passes UDP/443: a "
+        f"browser that speaks QUIC (HTTP/3) reaches those names "
+        f"uninspected until f-l7 reads QUIC (phase 2). Until then drop "
+        f"it, and browsers fall back to TCP within a second: `drop if "
+        f"pkt.proto == udp and pkt.dst_port == 443` above the rules "
+        f"that pass it"),
+      span=l7_rules[0].span))
+  allow = _sni_allow_list(l7_rules)
+  observes = any(r.action == ast.Action.OBSERVE
+                 for p in program.programs for r in p.rules)
+  if allow is not None and not observes:
+    program.warnings.append(FwlWarning(
+      message=(
+        f"zone '{zp.zone_name}' allows by tls.sni with no DNS fallback: "
+        f"a client using Encrypted Client Hello shows f its provider's "
+        f"name (cloudflare-ech.com) instead of the real one, so this "
+        f"rule cannot tell one site on that provider from another. Pair "
+        f"name rules with `observe dns_responses` on the clients' DNS"),
+      span=allow.span))
+  for r in zp.rules[:first]:
+    if r.action not in _FORWARDING:
+      continue
+    est = [n for n in walk(r.condition)
+           if isinstance(n, ast.ConntrackStateCompare)
+           and ast.CtState.ESTABLISHED in n.states and n.op != "!="]
+    if est and not _has(r.condition, ast.L7Held):
+      program.warnings.append(FwlWarning(
+        message=(
+          f"zone '{zp.zone_name}': this rule forwards established flows "
+          f"before the first L7 rule (line {zp.rules[first].span.line}), "
+          f"so a flow f-l7 denied is forwarded by it all the same. Add "
+          f"`and not l7` to leave held flows to their decision"),
+        span=r.span))
+
+
+def _zone_decl(program: ast.Program, name: str) -> ast.ZoneDecl | None:
+  return next((z for z in program.zones if z.name == name), None)
+
+
+def l7_table_refs(program: ast.Program):
+  """Every table an L7 comparison names, in source order."""
+  for zp in program.programs:
+    for rule in zp.rules:
+      for c in l7_compares(rule.condition):
+        if c.table is not None:
+          yield c.table
+
+
+def check_outside_rules(program: ast.Program) -> None:
+  """Refuse an L7 field or `l7` anywhere but an `@xdp` block's rules:
+  a `def` body or a shared helper (rule 2). Runs before the per-block
+  passes, which do not know the L7 nodes."""
+  def stmts(body):
+    for s in body:
+      for cond in _stmt_conds(s):
+        for n in walk(cond):
+          if isinstance(n, ast.L7Compare):
+            raise _err(
+              f"'{n.field}' in a `def` body: f-l7 decides a flow by "
+              f"rules, so an L7 field is read only in a block of rules, "
+              f"not in a shared helper or a def", n.span)
+          if isinstance(n, ast.LocalRead) and n.name == "l7":
+            pass
+      for sub in _stmt_bodies(s):
+        stmts(sub)
+  for zp in program.programs:
+    if zp.function is not None:
+      stmts(zp.function.body)
+  for helper in program.helpers:
+    stmts(helper.body)
+
+
+def _stmt_conds(s):
+  if isinstance(s, ast.IfStmt):
+    yield s.cond
+    for cond, _ in s.elif_branches:
+      yield cond
+  elif isinstance(s, ast.AssignStmt):
+    yield s.rhs
+
+
+def _stmt_bodies(s):
+  if isinstance(s, ast.IfStmt):
+    yield s.body
+    for _, body in s.elif_branches:
+      yield body
+    if s.else_body is not None:
+      yield s.else_body
+
+
+def check_unit(program: ast.Program) -> None:
+  """Rules 1 to 8 over every block; stamps each block's `l7_park`."""
+  decls = {t.name: t for t in program.tables}
+  for k, zp in enumerate(program.programs):
+    new = _check_block(program, zp, decls)
+    if new is not zp:
+      program.programs[k] = new
+  for z in program.zones:
+    held = any(p.l7_park is not None and p.zone_name == z.name
+               for p in program.programs)
+    if not held and (z.l7_unavailable_span or z.l7_names_span):
+      program.warnings.append(FwlWarning(
+        message=(f"zone '{z.name}' sets l7_unavailable or l7_names and "
+                 f"has no L7 rule; the attribute does nothing"),
+        span=z.l7_unavailable_span or z.l7_names_span))
+
+
+def _check_block(program: ast.Program, zp: ast.ZoneProgram,
+                 decls: dict) -> ast.ZoneProgram:
+  l7_idx = [i for i, r in enumerate(zp.rules) if is_l7_rule(r)]
+  held_used = [n for r in zp.rules for n in walk(r.condition)
+               if isinstance(n, ast.L7Held)]
+  if not l7_idx:
+    if held_used:
+      raise _err(
+        "`l7` is true for a flow this block holds for f-l7, and this "
+        "block holds none: no rule of it reads a tls.* or http.* field",
+        held_used[0].span)
+    return zp
+  first = l7_idx[0]
+  first_rule = zp.rules[first]
+  for r in zp.rules:
+    for c in l7_compares(r.condition):
+      _check_compare(c)
+      if c.op == "in":
+        _check_table(c, decls)
+  # Rule 2: where the park can sit.
+  if zp.hook.is_tc:
+    if zp.hook.kind == ast.HOOK_TC_EGRESS:
+      raise _err(
+        "an L7 field in a @tc_egress block: f-l7 must see a flow where "
+        "it enters, before the egress translation, so L7 rules go in "
+        "the client-facing @xdp or @tc_ingress block", first_rule.span)
+    raise _err(
+      "an L7 field in a @tc_ingress block: the park at an endpoints "
+      "zone's ingress is not built yet; L7 rules go in an @xdp block",
+      first_rule.span)
+  if zp.chain_boundaries:
+    raise _err(
+      f"zone '{zp.zone_name}' holds flows for f-l7 and has a `chain`: "
+      f"the park cannot sit in a split pipeline yet", first_rule.span)
+  # Rule 3 and rule 4, rule by rule.
+  for i in l7_idx:
+    r = zp.rules[i]
+    if r.action not in _DECIDING:
+      raise _err(
+        f"an L7 rule decides a flow: allow, drop, reject or redirect, "
+        f"not {r.action.value}", r.span)
+    if r.modifier is not None:
+      raise _err(
+        "per-packet and per-flow do not mix: a rate limit counts "
+        "packets, and an L7 rule is decided once per flow", r.span)
+    for c in conjuncts(r.condition):
+      if not reads_l7(c):
+        continue
+      mixed = [n for n in _leaves(c)
+               if not isinstance(n, ast.L7Compare)]
+      if mixed:
+        raise _err(
+          f"an L7 field and {_leaf_name(mixed[0])} in one `or` or "
+          f"`not`: write the rule as packet conditions `and` Layer 7 "
+          f"conditions, so the packet part can say which flows are held",
+          c.span if hasattr(c, "span") else r.span)
+    for c in packet_part(r.condition):
+      for n in _leaves(c):
+        _check_tuple_leaf(n, decls, "an L7 rule", first_rule)
+    _check_hold(r, zp.zone_name)
+  # Rules 5 and 8: what follows the first L7 rule.
+  for i, r in enumerate(zp.rules):
+    if i <= first or i in l7_idx:
+      continue
+    if r.action in ast.NAT_ACTIONS:
+      raise _err(
+        f"{r.action.value} after the first L7 rule: the park copies the "
+        f"frame as the block's rewrites left it and f-l7 never "
+        f"translates, so which rewrite a flow gets must not depend on "
+        f"f-l7's decision; move it above line {first_rule.span.line}",
+        r.span)
+    if r.action not in _DECIDING:
+      raise _err(
+        f"{r.action.value} after the first L7 rule: the rules from "
+        f"there on are decided once per flow by f-l7 for a held flow; "
+        f"move it above line {first_rule.span.line}", r.span)
+    if r.modifier is not None:
+      raise _err(
+        f"a rate limit after the first L7 rule counts packets, and the "
+        f"rules from there on are decided once per flow; move it above "
+        f"line {first_rule.span.line}", r.span)
+    for n in _leaves(r.condition):
+      _check_tuple_leaf(n, decls, "a rule after the first L7 rule",
+                        first_rule)
+  entries = ruleset_entries(zp, first)
+  if len(entries) > RULESET_MAX:
+    raise _err(
+      f"zone '{zp.zone_name}': {len(entries)} rules from the first L7 "
+      f"rule on, default included, and f-l7 numbers at most "
+      f"{RULESET_MAX}", first_rule.span)
+  decl = _zone_decl(program, zp.zone_name)
+  bypass = None
+  if decl is not None and decl.l7_bypass:
+    bypass = _bypass_index(zp, first, decl.l7_unavailable_span)
+  l7_rules = [zp.rules[i] for i in l7_idx]
+  _warn(program, zp, first, l7_rules)
+  hold = _hold(zp, l7_rules)
+  rules = zp.rules
+  if held_used:
+    rules = [dataclasses.replace(r, condition=_replace_held(r.condition,
+                                                            hold))
+             if r.condition is not None else r for r in zp.rules]
+  park = ast.L7Park(position=first, hold=hold,
+                    fail_open=bypass is not None, dispatch=True,
+                    bypass=bypass)
+  return dataclasses.replace(zp, rules=rules, l7_park=park)

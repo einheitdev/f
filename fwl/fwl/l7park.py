@@ -362,9 +362,12 @@ RING_CASES  }
 
 // The client-facing side, for a segment the hold predicate matched.
 // Returns 1 to drop the segment (held, or refused), 0 to go on with
-// the block's rules.
+// the block's rules. On 0, *rule is the rule f-l7 allowed the flow by
+// (FWL_L7_RULE_BYPASS for the fail mode's), or FWL_L7_RULE_NONE for a
+// segment of a flow nobody has decided: the handshake, a pending
+// flow's ACK, a flow from before the park.
 static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
-                                       int fail_open) {
+                                       int fail_open, __u32 *rule) {
   __u32 ifindex = ctx->ingress_ifindex;
   struct fwl_l7_pkt p = {};
   int r = fwl_l7_parse(ctx, &p);
@@ -432,6 +435,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return 1;
   }
   if (v->l7_state == FWL_L7_ALLOW) {
+    *rule = v->l7_rule;
     if (!v->l7_guard || !p.paylen) {
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return 0;
@@ -466,6 +470,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
       v->l7_guard = 0;
       v->l7_rule = FWL_L7_RULE_BYPASS;
       v->l7_state = FWL_L7_ALLOW;
+      *rule = FWL_L7_RULE_BYPASS;
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
       return 0;
     }
@@ -522,11 +527,36 @@ def pre_call(hold: str | None) -> str:
           f"  else if (fwl_l7_reply(ctx)) return XDP_DROP;\n")
 
 
-def park_call(hold: str, zone_id: int, fail_open: bool) -> str:
-  """The park, at its place among the rules."""
+def park_call(hold: str, zone_id: int, fail_open: bool,
+              dispatch: list[tuple[str, str]] | None = None,
+              pending: str = "") -> str:
+  """The park, at its place among the rules.
+
+  Without `dispatch` (a park built without L7 rules) a segment the
+  park lets through goes on to the rules after it. With it, the
+  segment of a held flow does not leave this block: `dispatch` is
+  (case label, C body) per `l7_rule` value, each body ending in a
+  return, and `pending` the rules for a segment of an undecided flow
+  (`LAYER7_PHASE1.md` finding 2), also ending in a return.
+  """
+  call = f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, &fwl_l7r)"
+  if dispatch is None:
+    return (f"  if ({hold}) {{\n"
+            f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
+            f"    if ({call})\n"
+            f"      return XDP_DROP;\n"
+            f"  }}\n")
+  cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
   return (f"  if ({hold}) {{\n"
-          f"    if (fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}))\n"
+          f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
+          f"    if ({call})\n"
           f"      return XDP_DROP;\n"
+          f"    switch (fwl_l7r) {{\n"
+          f"{cases}"
+          f"    default:\n"
+          f"      break;\n"
+          f"    }}\n"
+          f"{pending}"
           f"  }}\n")
 
 

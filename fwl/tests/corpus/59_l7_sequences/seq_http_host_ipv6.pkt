@@ -1,0 +1,33 @@
+name: "http.host on IPv6: a request to a blocked host is denied, another allowed"
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40050, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a request for ads.bad.example is denied"
+    builder: http6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40050, host="ads.bad.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "a second flow, the SYN"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40051, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a request for bad.example itself is not under it: allowed"
+    builder: http6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40051, host="bad.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "its next segment passes"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40051, dst_port=80, ack=true, seq=1037)
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }

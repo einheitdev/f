@@ -1,0 +1,11 @@
+name: "data on a held port with no conntrack entry is an orphan, dropped"
+# Evicted while held, or opened before the park: its bytes would reach
+# the server undecided.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  allow
+test_packet:
+  builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com")
+expected:
+  bpf_action: drop

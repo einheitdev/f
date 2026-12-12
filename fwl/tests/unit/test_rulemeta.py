@@ -402,6 +402,9 @@ _SAMPLE_CONDITIONS = {
     _TCP + "(pkt.dst_port == 22 or pkt.dst_port == 23)"),
   "ConntrackStateCompare": _zone_src("conntrack(pkt).state == invalid"),
   "ZoneCompare": _zone_src("pkt.zone == e"),
+  # A Layer 7 field, as written.
+  "L7Compare": _zone_src(
+    'pkt.dst_port == 443 and tls.sni ends_with ".example.com"'),
   "CountCompare": (
     "zone e = [v0]\n\n@xdp(e)\ncount seen\ndrop if count(seen) > 5\n"),
   # A pair renders as written: both reads and the table's own name.

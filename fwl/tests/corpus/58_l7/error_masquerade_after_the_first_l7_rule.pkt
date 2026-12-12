@@ -1,0 +1,12 @@
+name: "a rewrite after the first L7 rule is refused"
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni == "a.example"
+  masquerade
+  redirect to wan
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

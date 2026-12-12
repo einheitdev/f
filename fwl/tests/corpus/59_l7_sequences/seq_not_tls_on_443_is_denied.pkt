@@ -1,0 +1,31 @@
+name: "not tls.present: a flow on 443 that opens with no ClientHello is denied"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == tcp and pkt.dst_port == 443 and not tls.present
+  allow
+sequence:
+  - name: "the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40060, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "an HTTP request: no ClientHello, denied"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40060, dst_port=443, host="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "a TLS flow beside it, the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40061, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: allowed by the last rule"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40061, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "a flow to port 22 is not held at all"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40062, dst_port=22, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: {}, state: none }

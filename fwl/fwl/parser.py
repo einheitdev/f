@@ -528,6 +528,25 @@ _CT_STATE_FROM_KEYWORD = {
 _IPV4_MAPPED_BLOCK = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
+def _l7_held(node):
+  """A rule's condition with every bare `l7` a `ast.L7Held`.
+
+  `l7` lexes as an identifier, a Tier 2 local where a `def` body reads
+  one; in a rule it is the Layer 7 hold (FWL_V04_SPEC.md § Layer 7),
+  so the word stays free everywhere else.
+  """
+  if isinstance(node, ast.LocalRead) and node.name == "l7":
+    return ast.L7Held(span=node.span)
+  if isinstance(node, ast.NotOp):
+    return ast.NotOp(inner=_l7_held(node.inner), span=node.span)
+  if isinstance(node, ast.AndOp):
+    return ast.AndOp(operands=[_l7_held(c) for c in node.operands],
+                     span=node.span)
+  if isinstance(node, ast.OrOp):
+    return ast.OrOp(operands=[_l7_held(c) for c in node.operands],
+                    span=node.span)
+  return node
+
 def _parse_int(text: str) -> int:
   """Decimal or hex int literal."""
   if text.startswith("0x") or text.startswith("0X"):
@@ -985,6 +1004,8 @@ class _ToAst(Transformer):
         modifier = child
       else:
         condition = child
+    if condition is not None:
+      condition = _l7_held(condition)
     return ast.Rule(
       action=action,
       condition=condition,
@@ -1138,6 +1159,8 @@ class _ToAst(Transformer):
       iface_toks = iface_toks[:-1]
     drop_events = (0, None)
     stats = (False, None)
+    l7_unavailable = (False, None)
+    l7_names = (False, None)
     seen: set[str] = set()
     for key, value, span in attrs:
       if key in seen:
@@ -1157,12 +1180,34 @@ class _ToAst(Transformer):
             span=span,
           ))
         stats = (value == "on", span)
+      elif key == "l7_unavailable":
+        if value not in ("closed", "bypass"):
+          raise FwlException(FwlError(
+            category="syntax",
+            message=(
+              f"zone '{name}': l7_unavailable is closed (hold a flow's "
+              f"data while f-l7 is gone, the default) or bypass (let it "
+              f"through uninspected), not '{value}'"),
+            span=span,
+          ))
+        l7_unavailable = (value == "bypass", span)
+      elif key == "l7_names":
+        if value not in ("drops", "all"):
+          raise FwlException(FwlError(
+            category="syntax",
+            message=(
+              f"zone '{name}': l7_names is drops (record the name of a "
+              f"flow f-l7 drops, the default) or all (and of every flow "
+              f"it allows), not '{value}'"),
+            span=span,
+          ))
+        l7_names = (value == "all", span)
       else:
         raise FwlException(FwlError(
           category="syntax",
           message=(
             f"zone '{name}': unknown attribute '{key}' (the attributes "
-            f"are drop_events and stats)"
+            f"are drop_events, stats, l7_unavailable and l7_names)"
           ),
           span=span,
         ))
@@ -1172,6 +1217,8 @@ class _ToAst(Transformer):
       span=_span(zone_tok),
       drop_events=drop_events[0], drop_events_span=drop_events[1],
       stats=stats[0], stats_span=stats[1],
+      l7_bypass=l7_unavailable[0], l7_unavailable_span=l7_unavailable[1],
+      l7_names_all=l7_names[0], l7_names_span=l7_names[1],
     )
 
   def zone_attrs(self, children) -> list[tuple[str, str, Span]]:
@@ -1517,6 +1564,45 @@ class _ToAst(Transformer):
     """A bare identifier as a condition primary — a `bool` Tier 2 local."""
     (tok,) = children
     return ast.LocalRead(name=str(tok), span=_span(tok))
+
+  # --- Layer 7 (FWL_V04_SPEC.md § Layer 7) ---
+
+  def L7_FIELD(self, tok): return tok
+  def ENDS_WITH(self, tok): return tok
+  def CONTAINS(self, tok): return tok
+
+  def l7_bool(self, children) -> ast.L7Compare:
+    """A bare L7 field, `tls.present`: the analyzer checks it is a bool."""
+    (tok,) = children
+    return ast.L7Compare(field=str(tok), op="is", value=None, table=None,
+                         span=_span(tok))
+
+  def l7_value(self, children):
+    (tok,) = children
+    return tok
+
+  def l7_compare(self, children) -> ast.L7Compare:
+    """`<l7 field> <op> "<name>" | <word>`."""
+    field_tok, op, value = children
+    return ast.L7Compare(field=str(field_tok), op=op, value=str(value),
+                         table=None, span=_span(field_tok))
+
+  def l7_ends_with(self, children) -> ast.L7Compare:
+    field_tok, _op, value = children
+    return ast.L7Compare(field=str(field_tok), op="ends_with",
+                         value=str(value), table=None,
+                         span=_span(field_tok))
+
+  def l7_contains(self, children) -> ast.L7Compare:
+    field_tok, _op, value = children
+    return ast.L7Compare(field=str(field_tok), op="contains",
+                         value=str(value), table=None,
+                         span=_span(field_tok))
+
+  def l7_in(self, children) -> ast.L7Compare:
+    field_tok, table = children
+    return ast.L7Compare(field=str(field_tok), op="in", value=None,
+                         table=table, span=_span(field_tok))
 
   # --- comparisons + operands ---
 
