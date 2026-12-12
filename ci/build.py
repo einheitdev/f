@@ -31,6 +31,10 @@ rather than by pushing and waiting.
                          release with its CHANGELOG.md section as
                          Artifact Hub's artifacthub.io/changes
   ci/build.py chart-push push dist/'s chart to --chart-repo (a release)
+  ci/build.py fuzz       f-l7's libFuzzer targets under ASan and UBSan
+                         (F_FUZZ, clang, the core's system libraries),
+                         each run --fuzz-seconds over its seed corpus
+                         (tests/fuzz/corpus); a crash fails the step
   ci/build.py all        test, package, deb-smoke, core and image
 
 The frameworks come from the pins in cmake/frameworks.cmake. For a pin
@@ -84,6 +88,9 @@ CORE_SOURCES = (
   "cmd/fwd.cc", "cmd/fctl.cc",
   "src/*.cc", "src/sysconfig/*", "src/policy/*", "src/ssh/files.cc",
   "include/f/*.h", "include/f/sysconfig/*", "include/f/policy/*",
+  # f-l7's core library, its fuzz targets and seed corpus (replayed by
+  # ctest), and the compiled ruleset its tests read.
+  "src/l7/*", "include/f/l7/*", "tests/fuzz/*", "tests/data/l7/*",
   "include/f/ssh/files.h", "include/f/lease/lease.h",
   "tests/CMakeLists.txt", "tests/test_*.cc", "tests/support/*",
   "fwl/*",
@@ -129,6 +136,7 @@ class Options:
   cli_dir: str = ""
   ui_dir: str = ""
   jobs: int = 0
+  fuzz_seconds: int = 120
   ctest_exclude: str = DEFAULT_CTEST_EXCLUDE
   python: str = sys.executable
   image: str = "f"
@@ -574,6 +582,35 @@ def step_core(runner, opts):
               CORE_IMAGE, "sh", "-c", script])
   return opts.dist / "debian"
 
+# f-l7's fuzz targets (tests/fuzz/CMakeLists.txt) and the seed corpus
+# directory each one reads.
+FUZZ_TARGETS = ("tls", "http", "reassembly", "packets", "ruleset")
+
+def step_fuzz(runner, opts):
+  """f-l7's parsers, reassembler and builders under libFuzzer, ASan and
+  UBSan, each for --fuzz-seconds. A crash or a broken invariant makes
+  the target exit nonzero, which fails the step; its input is left in
+  the build directory's crash-<target>/."""
+  build_dir = Path(opts.build_root) / "build-fuzz"
+  jobs = ["-j", str(opts.jobs or os.cpu_count() or 2)]
+  runner.run(["cmake", "-S", REPO, "-B", build_dir, "-G", "Ninja",
+              "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_CXX_COMPILER=clang++",
+              "-DCMAKE_C_COMPILER=clang", "-DF_CORE_ONLY=ON",
+              "-DF_BUILD_TESTS=OFF", "-DF_FUZZ=ON",
+              "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"])
+  runner.run(["cmake", "--build", build_dir, *jobs, "--target",
+              *[f"fuzz_l7_{t}" for t in FUZZ_TARGETS]])
+  for target in FUZZ_TARGETS:
+    work = build_dir / f"corpus-{target}"
+    crash = build_dir / f"crash-{target}"
+    work.mkdir(parents=True, exist_ok=True)
+    crash.mkdir(parents=True, exist_ok=True)
+    runner.run([build_dir / "tests" / "fuzz" / f"fuzz_l7_{target}",
+                f"-max_total_time={opts.fuzz_seconds}", "-max_len=40000",
+                "-rss_limit_mb=2560", f"-artifact_prefix={crash}/",
+                "-print_final_stats=1", work,
+                REPO / "tests" / "fuzz" / "corpus" / target])
+
 def step_tag_check(runner, opts):
   """A release tag must be `v` + VERSION, or the release is refused.
 
@@ -763,7 +800,7 @@ STEPS = {"test": step_test, "package": step_package,
          "deb-smoke": step_deb_smoke, "image": step_image,
          "dist-core": step_dist_core, "core": step_core,
          "tag-check": step_tag_check, "chart": step_chart,
-         "chart-push": step_chart_push}
+         "chart-push": step_chart_push, "fuzz": step_fuzz}
 # What `all` runs. tag-check is only meaningful with --release-tag.
 ALL_STEPS = ("test", "package", "deb-smoke", "core", "image")
 def build_parser():
@@ -785,6 +822,8 @@ def build_parser():
   parser.add_argument("--ui-dir", default="",
                       help="Build against this ui tree, not the pin")
   parser.add_argument("-j", "--jobs", type=int, default=0)
+  parser.add_argument("--fuzz-seconds", type=int, default=120,
+                      help="How long each fuzz target runs (fuzz)")
   parser.add_argument("--ctest-exclude", default=DEFAULT_CTEST_EXCLUDE,
                       help="CTest -E regex ('' runs everything)")
   parser.add_argument("--python", default=sys.executable,
@@ -815,6 +854,7 @@ def main(argv=None, runner=None):
     dist=Path(args.dist).resolve(),
     cli_repo=args.cli_repo, ui_repo=args.ui_repo,
     cli_dir=args.cli_dir, ui_dir=args.ui_dir, jobs=args.jobs,
+    fuzz_seconds=args.fuzz_seconds,
     ctest_exclude=args.ctest_exclude, python=args.python,
     image=args.image, tag=args.tag, platform=args.platform,
     push=args.push, release_tag=args.release_tag,

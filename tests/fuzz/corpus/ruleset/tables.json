@@ -1,0 +1,6 @@
+# a table file
+*.tiktok.com 1
+www.example.com=2
+10.0.0.0/8
+2001:db8::/32 7
+443
