@@ -12,6 +12,8 @@ Every command on this page was run on a real target before the page shipped, and
 | **A VM or server whose network is already configured** (cloud-init, netplan, NetworkManager), which should keep it. This is the usual cloud install. | [The host path](#the-host-path-a-vm-or-server-that-keeps-its-network): install the packages; f filters the ports and leaves their addressing alone. |
 | **A Debian box you already have, which f should take over** as a dedicated appliance. Reachable over the network, possibly with an address you care about. | [The long path](#the-long-path-a-box-you-already-have): install by hand, then provision with `--addressing f`. |
 
+**Hardware.** f needs Linux 6.6 or later. It runs on any network card, and is fastest where the card's driver has native XDP; a port without it runs in generic mode, which works but is slower. The [XDP driver finder](https://einheit.dev/xdp-drivers/) says, for a card or driver and a kernel or distribution, which XDP the driver has and what that means for f.
+
 ---
 
 ## Which packages
