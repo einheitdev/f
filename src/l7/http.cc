@@ -116,6 +116,57 @@ auto HostOf(std::span<const uint8_t> value, std::string* name) -> FieldStatus {
   return FieldStatus::kValid;
 }
 
+/// An absolute-form target's authority: after a scheme (RFC 3986
+/// § 3.1) and `//`, to the first `/`, `?` or `#`. Nullopt for a target
+/// of any other form.
+auto AuthorityOf(std::span<const uint8_t> target)
+    -> std::optional<std::span<const uint8_t>> {
+  auto alpha = [](uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  if (target.empty() || !alpha(target[0])) {
+    return std::nullopt;
+  }
+  size_t i = 1;
+  while (i < target.size() &&
+         (alpha(target[i]) || (target[i] >= '0' && target[i] <= '9') ||
+          target[i] == '+' || target[i] == '.' || target[i] == '-')) {
+    ++i;
+  }
+  if (target.size() < i + 3 || target[i] != ':' || target[i + 1] != '/' ||
+      target[i + 2] != '/') {
+    return std::nullopt;
+  }
+  auto rest = target.subspan(i + 3);
+  auto end = std::ranges::find_if(
+      rest, [](uint8_t c) { return c == '/' || c == '?' || c == '#'; });
+  return rest.first(static_cast<size_t>(end - rest.begin()));
+}
+
+/// A `Host` value or an authority without its port, for comparing:
+/// lowercase, one trailing dot gone; a bracketed literal whole.
+auto HostPart(std::span<const uint8_t> value) -> std::string {
+  std::span<const uint8_t> part;
+  if (!value.empty() && value[0] == '[') {
+    auto close = std::ranges::find(value, ']');
+    part = close == value.end()
+               ? value
+               : value.first(static_cast<size_t>(close - value.begin()) + 1);
+  } else {
+    auto colon = std::ranges::find(value, ':');
+    part = value.first(static_cast<size_t>(colon - value.begin()));
+  }
+  std::string out;
+  out.reserve(part.size());
+  for (uint8_t c : part) {
+    out.push_back(static_cast<char>(Lower(c)));
+  }
+  if (!out.empty() && out.back() == '.') {
+    out.pop_back();
+  }
+  return out;
+}
+
 auto Fail(HttpError error) -> HttpResult {
   HttpResult r;
   r.status = HttpStatus::kNotHttp;
@@ -174,6 +225,13 @@ auto RequestLine(std::span<const uint8_t> line, RequestHead* head)
   if (seen.empty()) {
     return HttpError::kBadVersion;
   }
+  if (auto authority = AuthorityOf(target)) {
+    if (std::ranges::find(*authority, '@') != authority->end()) {
+      return HttpError::kBadTarget;
+    }
+    head->absolute = true;
+    head->authority.assign(authority->begin(), authority->end());
+  }
   head->version_minor = static_cast<uint8_t>(seen.back() - '0');
   head->method.assign(method.begin(), method.end());
   return HttpError::kNone;
@@ -202,6 +260,7 @@ auto ParseRequestHead(std::span<const uint8_t> stream) -> HttpResult {
   auto window = stream.first(std::min(stream.size(), kHttpHeadMax));
   bool request = false;
   bool host_seen = false;
+  std::span<const uint8_t> host_value;
   size_t pos = 0;
   while (true) {
     auto rest = window.subspan(pos);
@@ -239,9 +298,19 @@ auto ParseRequestHead(std::span<const uint8_t> stream) -> HttpResult {
     ++head.headers;
     if (!host_seen && IsHost(name)) {
       host_seen = true;
-      head.host_status =
-          HostOf(Trim(line.subspan(name.size() + 1)), &head.host);
+      host_value = Trim(line.subspan(name.size() + 1));
     }
+  }
+  if (head.absolute) {
+    std::span<const uint8_t> authority(
+        reinterpret_cast<const uint8_t*>(head.authority.data()),
+        head.authority.size());
+    if (host_seen && HostPart(host_value) != HostPart(authority)) {
+      return Fail(HttpError::kHostMismatch);
+    }
+    head.host_status = HostOf(authority, &head.host);
+  } else if (host_seen) {
+    head.host_status = HostOf(host_value, &head.host);
   }
   head.length = pos;
   result.status = HttpStatus::kRequest;
@@ -272,6 +341,10 @@ auto HttpErrorName(HttpError error) -> std::string_view {
       return "bad_header";
     case HttpError::kHeadTooLong:
       return "head_too_long";
+    case HttpError::kBadTarget:
+      return "bad_target";
+    case HttpError::kHostMismatch:
+      return "host_mismatch";
   }
   return "?";
 }

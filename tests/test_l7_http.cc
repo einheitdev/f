@@ -84,12 +84,42 @@ TEST(L7HttpTest, TheFirstHost) {
   EXPECT_EQ(r.head.host, "allowed.example");
 }
 
-// The Host is read, not an absolute-form target's authority.
-TEST(L7HttpTest, AbsoluteFormIsNotRead) {
-  auto abs = Parse(
+// An absolute-form target's authority is the host a server routes by
+// (RFC 9112 § 3.2.2); a Host naming another host is not judged at all.
+TEST(L7HttpTest, AbsoluteFormIsTheHost) {
+  auto mismatch = Parse(
       "GET http://target.example/x HTTP/1.1\r\nHost: other.example\r\n\r\n");
-  ASSERT_EQ(abs.status, HttpStatus::kRequest);
-  EXPECT_EQ(abs.head.host, "other.example");
+  EXPECT_EQ(mismatch.status, HttpStatus::kNotHttp);
+  EXPECT_EQ(mismatch.error, HttpError::kHostMismatch);
+  auto same = Parse(
+      "GET HTTP://Target.Example:8080?q HTTP/1.1\r\nHost: target.example.:80"
+      "\r\n\r\n");
+  ASSERT_EQ(same.status, HttpStatus::kRequest) << HttpErrorName(same.error);
+  EXPECT_TRUE(same.head.absolute);
+  EXPECT_EQ(same.head.authority, "Target.Example:8080");
+  EXPECT_EQ(same.head.host, "target.example");
+  auto alone = Parse("GET http://blocked.example/ HTTP/1.0\r\n\r\n");
+  ASSERT_EQ(alone.status, HttpStatus::kRequest);
+  EXPECT_EQ(alone.head.host_status, FieldStatus::kValid);
+  EXPECT_EQ(alone.head.host, "blocked.example");
+  auto userinfo =
+      Parse("GET http://allowed.example@blocked.example/ HTTP/1.1\r\n\r\n");
+  EXPECT_EQ(userinfo.error, HttpError::kBadTarget);
+  // Decided at the request line, before the head is whole.
+  auto early = Parse("GET http://a@b/ HTTP/1.1\r\n");
+  EXPECT_EQ(early.error, HttpError::kBadTarget);
+  auto literal = Parse(
+      "GET http://[2001:db8::1]/ HTTP/1.1\r\nHost: [2001:DB8::1]:80\r\n\r\n");
+  ASSERT_EQ(literal.status, HttpStatus::kRequest);
+  EXPECT_EQ(literal.head.host_status, FieldStatus::kMalformed);
+  // Not absolute-form: no `//`, or a scheme that is not one.
+  EXPECT_EQ(Parse("GET http:b.example HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                .head.host,
+            "a.example");
+  EXPECT_EQ(Parse("GET 1h://b.example HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                .head.host,
+            "a.example");
+  // CONNECT's authority-form is not read.
   auto conn = Parse("CONNECT tunnel.example:443 HTTP/1.1\r\n\r\n");
   ASSERT_EQ(conn.status, HttpStatus::kRequest);
   EXPECT_EQ(conn.head.host_status, FieldStatus::kAbsent);

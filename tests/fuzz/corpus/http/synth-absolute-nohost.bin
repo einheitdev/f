@@ -1,0 +1,2 @@
+GET http://blocked.example/ HTTP/1.0
+

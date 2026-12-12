@@ -43,6 +43,16 @@ Decisions where the RFCs leave room:
   is `HTTP/1.0` or `HTTP/1.1`. Every header line must be a token, a colon
   and a value (no whitespace before the colon, no obs-fold), since a
   head f-l7 and the server read differently is a bypass.
+- HTTP, an absolute-form target (`GET http://a.example/ HTTP/1.1`): a
+  server takes the host from the target's authority and ignores `Host`
+  (RFC 9112 § 3.2.2), so `host` is the authority's. A request whose
+  `Host` names another host than the authority (ports aside, case and one
+  trailing dot ignored) is invalid (`host_mismatch`): one server reads
+  one name and another server, or a later proxy, the other, and no
+  conforming client sends it (RFC 9112 § 3.2: the Host is the
+  authority). An authority with userinfo (`http://a@b/`) is invalid
+  (`bad_target`): RFC 9110 § 4.2.4 forbids it, and it is the oldest way
+  to show a reader one name and a server another.
 """
 from __future__ import annotations
 
@@ -81,6 +91,8 @@ _METHOD_RE = re.compile(rb"^[A-Z]{1,20}$")
 _TOKEN_RE = re.compile(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _TARGET_RE = re.compile(rb"^[\x21-\x7e]+$")
 _PORT_RE = re.compile(rb"^[0-9]*$")
+# An absolute-form target: a scheme (RFC 3986 § 3.1) and "//".
+_ABSOLUTE_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9+.-]*://")
 _HTTP_VERSIONS = (b"HTTP/1.0", b"HTTP/1.1")
 # Bytes not allowed anywhere in a head line once its CR LF is gone.
 _BAD_LINE_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
@@ -113,15 +125,21 @@ class HttpFacts:
     method: the request method.
     target: the request target, latin-1 decoded.
     version: "HTTP/1.0" or "HTTP/1.1".
-    host: the first Host header, normalised (port stripped, lowercase, no
-      trailing dot); None without one, or when it is not a valid name.
-    host_raw: that header's value as sent, OWS trimmed; None without one.
+    host: the name the server routes by, normalised (port stripped,
+      lowercase, no trailing dot): an absolute-form target's authority,
+      else the first Host header; None without either, or when it is not
+      a valid name.
+    host_raw: the first Host header's value as sent, OWS trimmed; None
+      without one.
+    authority: an absolute-form target's authority as sent; None for any
+      other form.
   """
   method: str
   target: str
   version: str
   host: str | None
   host_raw: bytes | None
+  authority: bytes | None = None
 
 @dataclasses.dataclass(frozen=True)
 class Result:
@@ -389,8 +407,35 @@ def _request_line(line: bytes) -> tuple[str, str, str]:
     raise _Bad("bad_request_line")
   if version not in _HTTP_VERSIONS:
     raise _Bad("bad_version")
+  authority = _authority(target)
+  if authority is not None and b"@" in authority:
+    raise _Bad("bad_target")
   return (method.decode("ascii"), target.decode("latin-1"),
           version.decode("ascii"))
+
+def _authority(target: bytes) -> bytes | None:
+  """An absolute-form target's authority (RFC 3986 § 3.2), or None."""
+  m = _ABSOLUTE_RE.match(target)
+  if m is None:
+    return None
+  rest = target[m.end():]
+  end = len(rest)
+  for stop in b"/?#":
+    i = rest.find(bytes([stop]))
+    if 0 <= i < end:
+      end = i
+  return rest[:end]
+
+def _host_part(value: bytes) -> bytes:
+  """A Host value or an authority without its port, for comparing:
+  lowercase, one trailing dot gone; a bracketed literal whole."""
+  if value.startswith(b"["):
+    close = value.find(b"]")
+    part = value if close < 0 else value[:close + 1]
+  else:
+    part = value.partition(b":")[0]
+  part = part.lower()
+  return part[:-1] if part.endswith(b".") else part
 
 def _header(line: bytes) -> tuple[bytes, bytes]:
   """(lowercase name, OWS-trimmed value) of a header line."""
@@ -414,7 +459,9 @@ def parse_http_head(data: bytes) -> Result:
   """The request line and first Host header of an HTTP/1.x request head.
 
   The head ends at the first empty line; until then the prefix is
-  incomplete, and past 8192 bytes without one it is invalid.
+  incomplete, and past 8192 bytes without one it is invalid. The host is
+  an absolute-form target's authority where there is one, and a Host
+  naming another host than it makes the head invalid.
   """
   data = bytes(data)
   if _method_prefix(data) is None:
@@ -447,9 +494,15 @@ def parse_http_head(data: bytes) -> Result:
   except _Bad as bad:
     return _invalid(bad.reason)
   method, target, version = request
-  host = None if host_raw is None else _host_of(host_raw)
+  authority = _authority(target.encode("latin-1"))
+  if authority is None:
+    host = None if host_raw is None else _host_of(host_raw)
+  else:
+    if host_raw is not None and _host_part(host_raw) != _host_part(authority):
+      return _invalid("host_mismatch")
+    host = _host_of(authority)
   facts = HttpFacts(method=method, target=target, version=version,
-                    host=host, host_raw=host_raw)
+                    host=host, host_raw=host_raw, authority=authority)
   return Result(STATUS_OK, None, http=facts, consumed=pos)
 
 def parse(data: bytes) -> Result:
