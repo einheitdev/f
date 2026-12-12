@@ -1,0 +1,8 @@
+name: "http.path is not provided"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_port == 80 and http.path == "/admin"
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

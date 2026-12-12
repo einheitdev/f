@@ -20,6 +20,8 @@ from . import ast
 from . import dns_model
 from . import drop_abi
 from . import flow_abi
+from . import l7_abi
+from . import l7_model
 from . import reject_abi
 from . import service_lb
 from . import table_entries
@@ -130,6 +132,9 @@ class EvalResult:
   # `drop_rule`: the index a drop event records.
   rule: int | None = None
   decided_by: str = ""
+  # Layer 7: the `fwl_l7_stats` slots the park and the server-facing
+  # check moved for this packet, by name.
+  l7_stats: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -607,6 +612,21 @@ class ConntrackTable:
     entry an older datapath left in a pinned map, say)."""
     self._fwd: dict[tuple, int] = {k: CT_TRACKED for k in entries or ()}
     self._fwd.update(states or {})
+    # Layer 7: each entry's park half (`l7_abi.CtValue`'s L7 fields),
+    # for the entries that have one. An entry without is L7_NONE.
+    self.l7: dict[tuple, l7_abi.CtValue] = {}
+
+  def l7_value(self, key: tuple) -> "l7_abi.CtValue | None":
+    """The entry `key` as the park reads it, or None when absent."""
+    if key not in self._fwd:
+      return None
+    v = self.l7.get(key) or l7_abi.CtValue(l7_rule=0)
+    return dataclasses.replace(v, state=self._fwd[key])
+
+  def l7_put(self, key: tuple, value: "l7_abi.CtValue") -> None:
+    """Write the entry `key` as the park leaves it."""
+    self._fwd[key] = value.state
+    self.l7[key] = value
 
   def entries(self) -> dict[tuple, int]:
     """Every entry's `state` byte, by forward key."""
@@ -1008,6 +1028,11 @@ _TRACE: contextvars.ContextVar = contextvars.ContextVar(
   "fwl_interpreter_trace", default=None)
 
 
+# The Layer 7 park's surroundings for the evaluation in progress (an
+# `L7Env`); see evaluate_full.
+_L7: contextvars.ContextVar = contextvars.ContextVar("fwl_l7", default=None)
+
+
 # The CPU the packet being evaluated is handled on; see evaluate_full.
 # A context variable for the reason `_TRACE` is one: the bucket that
 # reads it sits far below every signature that could carry it.
@@ -1034,8 +1059,17 @@ def evaluate_full(
   cpu: int = 0,
   flows: FlowLimiter | None = None,
   rejects: RejectLimiter | None = None,
+  l7: "L7Env | None" = None,
 ) -> EvalResult:
   """Run `program` against `packet` and return full results.
+
+  Layer 7: `l7` is what the park meets in a bundle that holds flows
+  (`L7Env`: f-l7 stood in for, and whether its heartbeat is fresh),
+  carried across a sequence. Given, every TCP segment the block's park
+  does not hold meets the server-facing check before the rules; a
+  block with a park holds, copies and dispatches (`_l7_park_step`).
+  None in a bundle without a park; a block with one then meets an
+  f-l7 that never wrote a heartbeat.
 
   `rejects` is the program's budget of `reject` answers, carried
   across a sequence's steps as `drops` is; a fresh one when None.
@@ -1085,6 +1119,12 @@ def evaluate_full(
   """
   token = _TRACE.set(trace)
   cpu_token = _CPU.set(cpu)
+  if l7 is None and getattr(program, "l7_park", None) is not None:
+    l7 = L7Env(fresh=False)
+  if l7 is not None:
+    l7.stats = {}
+    l7.last_key = None
+  l7_token = _L7.set(l7)
   # The flow maps, made here when none were given so a flow record can
   # read what the translation left in them.
   services = services if services is not None else ServiceState()
@@ -1094,8 +1134,11 @@ def evaluate_full(
       flow_data, endpoint_ident, endpoint_addrs, services, endpoints,
       carried_ident, tunnel_key)
   finally:
+    _L7.reset(l7_token)
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
+  if l7 is not None:
+    result.l7_stats = dict(l7.stats)
   if result.action is XdpAction.TX:
     # What the entry program does with a block's `reject`
     # (`fwl_reject`): the answer, in the frame that was refused, when
@@ -1408,6 +1451,16 @@ def _evaluate_policy(
   # marked by (`ConntrackTable.anchor`).
   ctx.tcp_flags = {k: bool(packet.get(k, False))
                    for k in ("syn", "fin", "rst")}
+  # Layer 7, before the de-NAT: a segment the park holds remembers its
+  # wire tuple (the packet itself, here); every other one meets the
+  # server-facing check on its reverse key.
+  l7env = _L7.get()
+  park = getattr(program, "l7_park", None)
+  dispatching = (l7env is not None and park is not None and park.dispatch
+                 and program.function is None)
+  held = dispatching and _l7_holds(program, packet, ctx)
+  if l7env is not None and not held and _l7_reply(packet, ct, l7env):
+    return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
   log_events: list[LogEvent] = []
@@ -1436,15 +1489,49 @@ def _evaluate_policy(
       decided_by="function",
     )
   _capture_flow(program, packet, ctx)
+  # Layer 7: a held segment's verdict is the rule f-l7 decided its flow
+  # by (`forced`, a rule index or "default"); an undecided flow's
+  # segment takes the first way it could be allowed (`pending`).
+  forced = None
+  pending = False
   for idx, rule in enumerate(program.rules):
     ctx.trace_rule = idx
-    matched = rule.condition is None or _eval(
-      rule.condition, packet, ctx, counters)
+    if held and idx == park.position:
+      drop, k = _l7_park_step(program, packet, ctx, l7env)
+      if drop:
+        return EvalResult(action=XdpAction.DROP, counter_changes=counters,
+                          log_events=log_events, decided_by="l7")
+      n = len(program.rules) - park.position
+      if k == l7_abi.RULE_BYPASS and park.bypass is not None:
+        k = park.bypass
+      if k is not None and 0 <= k <= n:
+        forced = park.position + k if k < n else "default"
+      else:
+        pending = True
+    if forced is not None:
+      if forced == "default":
+        break
+      if idx != forced:
+        continue
+      matched = True
+    elif (dispatching and idx >= park.position
+          and _l7_reads(rule.condition)):
+      # An L7 rule matches only a flow its block holds; for an
+      # undecided one, a forwarding rule by its packet part alone.
+      if not held or not pending or rule.action not in (
+          ast.Action.ALLOW, ast.Action.REDIRECT):
+        continue
+      matched = all(_eval(c, packet, ctx, counters)
+                    for c in _l7_conjuncts(rule.condition)
+                    if not _l7_reads(c))
+    else:
+      matched = rule.condition is None or _eval(
+        rule.condition, packet, ctx, counters)
     if ctx.trace is not None:
       ctx.trace.append({"kind": "rule", "rule": idx, "matched": matched})
     if not matched:
       continue
-    if rule.modifier is not None:
+    if rule.modifier is not None and forced is None:
       if not _rate_limit_allows(
         rule.modifier, idx, packet, state, counters
       ):
@@ -1872,6 +1959,14 @@ def _gate_v6_packet_for_v01_program(
 
 
 def _program_touches_v6_surface(program: ast.Program) -> bool:
+  """See `_program_touches_v6_surface_rules`; a block with a Layer 7
+  park parses IPv6 whatever its rules name, as the emitter's does."""
+  if getattr(program, "l7_park", None) is not None:
+    return True
+  return _program_touches_v6_surface_rules(program)
+
+
+def _program_touches_v6_surface_rules(program: ast.Program) -> bool:
   """True when the program activates the v6 parse path.
 
   Mirrors emitter._is_v6_active. Kept as an interpreter-private
@@ -2473,6 +2568,10 @@ class _Ctx:
     # being evaluated; None records nothing.
     self.trace: list | None = None
     self.trace_rule: int | None = None
+    # Layer 7: the facts f-l7 read from the flow (`l7_standin.Facts`)
+    # while its rules are decided; None everywhere else, where every
+    # L7 field is absent.
+    self.l7_facts = None
 
 
 _COUNT_OPS = {
@@ -2505,6 +2604,8 @@ def _eval(
     return _eval_ct_state_compare(node, ctx.ct_state)
   if isinstance(node, ast.ZoneCompare):
     return _eval_zone_compare(node, ctx.zone_name)
+  if isinstance(node, ast.L7Compare):
+    return _eval_l7(node, ctx)
   if isinstance(node, ast.BoolField):
     return bool(packet.get(_field_key(node.field.name), False))
   if isinstance(node, ast.NotOp):
@@ -2522,6 +2623,212 @@ def _eval(
   raise NotImplementedError(
     f"interpreter: unsupported node {type(node).__name__}"
   )
+
+
+# --- Layer 7 (FWL_V04_SPEC.md § Layer 7) ---
+
+# The interpreter has no clock: the park's "now", and a fresh heartbeat
+# is this moment.
+_L7_NOW = 10 ** 12
+
+
+@dataclass
+class L7Env:
+  """The Layer 7 park's surroundings, carried across a sequence.
+
+  `standin` is f-l7 (`l7_standin.Standin`), or None for none: copies
+  then go nowhere. `fresh`: f-l7's heartbeat is current; False is
+  f-l7 gone (or never there), which the zone's fail mode answers.
+  `stats` is what the last packet moved, filled by `evaluate_full`.
+  """
+  standin: Any = None
+  fresh: bool = True
+  stats: dict = field(default_factory=dict)
+  # The conntrack key of the entry the last packet's park or
+  # server-facing check acted on, or None.
+  last_key: tuple | None = None
+
+  def heartbeat(self) -> int:
+    """The heartbeat as the cfg map would hold it."""
+    return _L7_NOW if self.fresh else 0
+
+  def bump(self, stat: str | None) -> None:
+    """Count one `fwl_l7_stats` slot."""
+    if stat:
+      self.stats[stat] = self.stats.get(stat, 0) + 1
+
+
+def _l7_reads(node) -> bool:
+  """True when `node` compares a Layer 7 field."""
+  if isinstance(node, ast.L7Compare):
+    return True
+  if isinstance(node, ast.NotOp):
+    return _l7_reads(node.inner)
+  if isinstance(node, (ast.AndOp, ast.OrOp)):
+    return any(_l7_reads(c) for c in node.operands)
+  return False
+
+
+def _l7_conjuncts(node) -> list:
+  if isinstance(node, ast.AndOp):
+    out = []
+    for c in node.operands:
+      out.extend(_l7_conjuncts(c))
+    return out
+  return [] if node is None else [node]
+
+
+def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
+  """Whether the block holds this packet's flow: a TCP packet that the
+  packet part of one of its L7 rules matches. Worked out from the rules
+  here, not read from the analyzer's hold predicate."""
+  if packet.get("proto") != "tcp":
+    return False
+  for rule in program.rules[program.l7_park.position:]:
+    if not _l7_reads(rule.condition):
+      continue
+    if all(_eval(c, packet, ctx) for c in _l7_conjuncts(rule.condition)
+           if not _l7_reads(c)):
+      return True
+  return False
+
+
+def _l7_segment(packet: dict[str, Any]) -> l7_model.Segment:
+  flags = 0
+  for name, bit in (("fin", l7_model.FIN), ("syn", l7_model.SYN),
+                    ("rst", l7_model.RST), ("ack", l7_model.ACK)):
+    if packet.get(name, False):
+      flags |= bit
+  return l7_model.Segment(
+    flags=flags, seq=int(packet.get("seq", 0)),
+    ack_seq=int(packet.get("ack_seq", 0)),
+    paylen=len(packet.get("payload", b"") or b""))
+
+
+def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
+              env: L7Env) -> bool:
+  """The server-facing check (`fwl_l7_reply`) on the packet's reverse
+  key: whether it drops the packet."""
+  key = _ct_key(packet, True)
+  if key is None or key[0] != "tcp":
+    return False
+  proto, src, dst, sport, dport = key
+  rev = (proto, dst, src, dport, sport)
+  out, new = l7_model.reply(ct.l7_value(rev), _l7_segment(packet), _L7_NOW)
+  if new is not None and new.l7_state != l7_abi.L7_NONE:
+    ct.l7_put(rev, new)
+    env.last_key = rev
+  env.bump(out.stat)
+  return out.drop
+
+
+# The park's outcomes after which a held segment leaves with the rule
+# f-l7 decided its flow by: what `fwl_l7_park` returns it for.
+_L7_DECIDED = frozenset({"decided", "guard_stale", "unavailable_bypass"})
+
+
+def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
+                  env: L7Env) -> tuple[bool, int | None]:
+  """The park, for a segment its block holds: (drop, the `l7_rule` the
+  segment leaves by or None for an undecided flow). Keyed by the tuple
+  as the block's rewrites left it; a copy goes to f-l7, whose decision
+  is written into the entry before the next packet."""
+  park = program.l7_park
+  view = {**packet, **{k: v for k, v in ctx.work.items()
+                       if k in ("src_ip", "dst_ip", "src_port",
+                                "dst_port", "src_ip6", "dst_ip6")}}
+  key = _ct_key(view, True)
+  if key is None or key[0] != "tcp":
+    return False, None
+  seg = _l7_segment(packet)
+  out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
+                           env.heartbeat(), park.fail_open)
+  if new is not None:
+    ctx.ct.l7_put(key, new)
+    env.last_key = key
+  env.bump(out.stat)
+  if out.copy is not None and env.standin is not None:
+    d = env.standin.copy(key, out.copy, new.l7_base, seg.seq,
+                         packet.get("payload", b"") or b"", packet)
+    if d is not None:
+      ctx.ct.l7_put(key, dataclasses.replace(
+        ctx.ct.l7_value(key), l7_state=d.state, l7_rule=d.rule,
+        l7_guard=d.guard, l7_copies=0))
+  if out.drop:
+    return True, None
+  if out.stat in _L7_DECIDED:
+    return False, new.l7_rule
+  return False, None
+
+
+def _l7_value(node: ast.L7Compare, facts):
+  if facts is None:
+    return None
+  return {
+    ast.FIELD_TLS_PRESENT: facts.tls_present,
+    ast.FIELD_HTTP_PRESENT: facts.http_present,
+    ast.FIELD_TLS_SNI: facts.sni,
+    ast.FIELD_HTTP_HOST: facts.host,
+    ast.FIELD_TLS_ALPN: facts.alpn,
+    ast.FIELD_TLS_ECH: facts.ech,
+  }[node.field]
+
+
+def _l7_name(text: str) -> str:
+  return text.strip().lower().rstrip(".")
+
+
+def _eval_l7(node: ast.L7Compare, ctx: "_Ctx") -> bool:
+  """An L7 comparison on the facts f-l7 read; false on an absent field,
+  `!=` included."""
+  value = _l7_value(node, ctx.l7_facts)
+  if node.op == "is":
+    return bool(value)
+  if value is None:
+    return False
+  if node.field == ast.FIELD_TLS_ALPN:
+    return node.value in value
+  if node.field == ast.FIELD_TLS_ECH:
+    return (value == node.value) == (node.op == "==")
+  if node.op == "==":
+    return value == _l7_name(node.value)
+  if node.op == "!=":
+    return value != _l7_name(node.value)
+  if node.op == "ends_with":
+    return value.endswith(node.value.lower())
+  if node.op == "in":
+    entries = []
+    for text in ctx.table_data.get(node.table.resolved, ()):
+      try:
+        e = table_entries.parse("fqdn", node.table.value, text)
+      except table_entries.EntryError:
+        e = None
+      if e is not None:
+        entries.append(e)
+    return table_entries.fqdn_match(entries, value) is not None
+  return False
+
+
+def l7_decide(program, wire: dict[str, Any], facts,
+              table_data: dict | None = None) -> tuple[int, int]:
+  """What f-l7 decides for a flow of `program`'s block: (L7_ALLOW or
+  L7_DENY, the index of the deciding entry of its ruleset), from the
+  block's rules from its first L7 rule on, the facts and the wire
+  tuple's fields."""
+  park = program.l7_park
+  ctx = _Ctx(geoip_data={}, zone_name=program.hook.interface,
+             table_data=table_data)
+  ctx.l7_facts = facts
+  rules = program.rules[park.position:]
+  forwarding = (ast.Action.ALLOW, ast.Action.REDIRECT)
+  for k, rule in enumerate(rules):
+    if rule.condition is None or _eval(rule.condition, wire, ctx):
+      return (l7_abi.L7_ALLOW if rule.action in forwarding
+              else l7_abi.L7_DENY, k)
+  action = (program.default.action if program.default is not None
+            else ast.Action.ALLOW)
+  return (l7_abi.L7_ALLOW if action == ast.Action.ALLOW
+          else l7_abi.L7_DENY, len(rules))
 
 
 def _eval_ct_state_compare(

@@ -471,6 +471,32 @@ target_link_libraries(libf-engine PUBLIC
 add_dependencies(libf-engine f-version)
 
 # ============================================================================
+# f-l7's core library (f.planning LAYER7_PHASE1.md milestone 3): the
+# reassembler, the TLS ClientHello and HTTP request-head parsers, the
+# evaluator over l7.json, and the builders of re-injected segments and
+# RSTs. Pure functions over bytes: no sockets, no BPF, nothing fetched
+# (nlohmann-json3-dev is the core's own), so it builds with F_CORE_ONLY.
+# tests/fuzz builds the same sources again under the sanitizers.
+# ============================================================================
+set(F_L7_SOURCES
+  src/l7/eval.cc
+  src/l7/facts.cc
+  src/l7/http.cc
+  src/l7/name.cc
+  src/l7/reassembly.cc
+  src/l7/ruleset.cc
+  src/l7/segments.cc
+  src/l7/tls.cc
+)
+add_library(libf-l7 STATIC ${F_L7_SOURCES})
+target_include_directories(libf-l7 PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+)
+target_link_libraries(libf-l7 PUBLIC
+  nlohmann_json::nlohmann_json
+)
+
+# ============================================================================
 # fwd: the BPF engine daemon, run as fd.service. The program was `fd`
 # until 0.17; Debian's fdclone owns /usr/bin/fd, and the unit keeps its
 # name.
@@ -1045,4 +1071,11 @@ if(F_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
   include(CTest)
+endif()
+
+# libFuzzer targets for f-l7's parsers and reassembler, under ASan and
+# UBSan (tests/fuzz/README.md). Clang only; never part of a package.
+option(F_FUZZ "Build f-l7's libFuzzer targets (clang)" OFF)
+if(F_FUZZ)
+  add_subdirectory(tests/fuzz)
 endif()

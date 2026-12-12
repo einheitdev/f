@@ -1,0 +1,443 @@
+/// @file test_l7_eval.cc
+/// @brief The evaluator over a zone's decided rules, `l7.json`'s
+/// reader, its tables' files, and names.
+///
+/// `tests/data/l7/l7.json` is what `fwl compile --bundle` wrote for
+/// `tests/data/l7/policy.fw` (milestone 2's compiler, f-l7-ruleset/1):
+/// the reader is held to a file the compiler made, not to one written
+/// by hand to fit the reader.
+
+#include "f/l7/eval.h"
+
+#include <gtest/gtest.h>
+
+#include <format>
+#include <map>
+#include <string>
+#include <string_view>
+
+#include "f/l7/name.h"
+#include "f/l7/ruleset.h"
+#include "support/l7_builders.h"
+
+namespace f::l7 {
+namespace {
+
+// Addresses, ports and indices are the subject here.
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
+
+auto CompiledText() -> std::string {
+  return ReadFile(std::string(F_SOURCE_DIR) + "/tests/data/l7/l7.json")
+      .value_or("");
+}
+
+auto SniFacts(std::string_view sni) -> Facts {
+  Facts f;
+  f.tls_present = true;
+  f.sni_status = FieldStatus::kValid;
+  f.sni = std::string(sni);
+  return f;
+}
+
+auto HostFacts(std::string_view host) -> Facts {
+  Facts f;
+  f.http_present = true;
+  f.host_status = FieldStatus::kValid;
+  f.host = std::string(host);
+  return f;
+}
+
+auto Flow(uint16_t dport, uint16_t sport = 51000) -> FlowView {
+  FlowView v;
+  v.wire.family = kFamilyIpv4;
+  v.wire.saddr = testing::V4(192, 168, 1, 20);
+  v.wire.daddr = testing::V4(203, 0, 113, 9);
+  v.wire.sport = sport;
+  v.wire.dport = dport;
+  return v;
+}
+
+/// The compiled ruleset's tables, as files.
+auto Files() -> std::map<std::string, std::string> {
+  return {
+      {"/var/lib/f/tables/blocked_names.txt",
+       "# table blocked_names\n*.tiktok.com 1\ngambling.example=2\n"},
+      {"/var/lib/f/tables/web_ports.txt", "8000\n8081 # a comment\n"},
+      {"/var/lib/f/tables/nets.txt", "192.168.1.0/24\n"},
+  };
+}
+
+auto Reader(const std::map<std::string, std::string>& files) -> FileReader {
+  return [files](const std::string& path) -> std::optional<std::string> {
+    auto it = files.find(path);
+    if (it == files.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  };
+}
+
+class L7CompiledTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto rs = LoadRuleset(CompiledText());
+    ASSERT_TRUE(rs) << rs.error();
+    rs_ = std::move(*rs);
+    auto tables = LoadTables(rs_, Reader(Files()));
+    ASSERT_TRUE(tables) << tables.error();
+    tables_ = std::move(*tables);
+  }
+
+  auto Lan() -> const ZoneRules& { return rs_.zones.begin()->second; }
+
+  auto Decide(const Facts& f, const FlowView& v) -> Decision {
+    return Evaluate(Lan(), f, v, tables_);
+  }
+
+  auto Set() -> const Ruleset& { return rs_; }
+
+ private:
+  Ruleset rs_;
+  MemoryTables tables_;
+};
+
+TEST_F(L7CompiledTest, TheFileReads) {
+  EXPECT_EQ(Set().abi, kEventVersion);
+  EXPECT_EQ(Set().source_sha256.size(), 64U);
+  ASSERT_EQ(Set().zones.size(), 1U);
+  const ZoneRules& z = Lan();
+  EXPECT_EQ(z.name, "lan");
+  EXPECT_EQ(z.fail, FailMode::kClosed);
+  EXPECT_EQ(z.names, Names::kDrops);
+  EXPECT_EQ(z.first_rule, 1U);
+  ASSERT_EQ(z.rules.size(), 7U);
+  EXPECT_EQ(z.rules[0].block_rule, 1U);
+  EXPECT_EQ(z.rules[0].line, 10U);
+  EXPECT_EQ(z.rules[3].action, Action::kRedirect);
+  EXPECT_EQ(z.rules[3].to, "dmz");
+  EXPECT_FALSE(z.rules[6].block_rule.has_value());
+  EXPECT_EQ(z.held.size(), 5U);
+  EXPECT_EQ(z.held[3].port_table, 1U);
+  EXPECT_TRUE(z.held[3].ports.empty());
+  EXPECT_FALSE(z.bypass.has_value());
+  EXPECT_EQ(Set().tables.at(2).kind, TableKind::kCidr4);
+}
+
+// The deciding entry's position is `l7_rule`, not the block's index.
+TEST_F(L7CompiledTest, DecidedByTheFirstThatHolds) {
+  auto deny = Decide(SniFacts("www.tiktok.com"), Flow(443));
+  EXPECT_EQ(deny.state, State::kDeny);
+  EXPECT_EQ(deny.rule, 0);
+  EXPECT_EQ(deny.block_rule, 1U);
+  EXPECT_EQ(deny.name, "www.tiktok.com");
+  // `*.tiktok.com` does not cover tiktok.com itself.
+  EXPECT_EQ(Decide(SniFacts("tiktok.com"), Flow(443)).rule, 5);
+  auto reject = Decide(HostFacts("a.example.com"), Flow(8080));
+  EXPECT_EQ(reject.state, State::kDeny);
+  EXPECT_EQ(reject.rule, 1);
+  EXPECT_EQ(Decide(HostFacts("example.com"), Flow(8080)).rule, 5);
+  // ALPN h2, no ECH, from 192.168.1.0/24 (a cidr4 table): allow.
+  Facts h2 = SniFacts("ok.example");
+  h2.alpn_status = FieldStatus::kValid;
+  h2.alpn = {"h2"};
+  EXPECT_EQ(Decide(h2, Flow(443)).rule, 2);
+  h2.ech = Ech::kPresent;
+  EXPECT_EQ(Decide(h2, Flow(443)).rule, 5);
+  // A port table, and an address compared: redirect to dmz.
+  FlowView dmz = Flow(8081);
+  dmz.wire.daddr = testing::V4(10, 0, 0, 1);
+  auto red = Decide(HostFacts("any.host"), dmz);
+  EXPECT_EQ(red.rule, 3);
+  EXPECT_EQ(red.state, State::kAllow);
+  dmz.wire.dport = 8082;
+  EXPECT_EQ(Decide(HostFacts("any.host"), dmz).rule, 5);
+  // A port compared with gt.
+  EXPECT_EQ(Decide(SniFacts("bad.example"), Flow(443, 1025)).rule, 4);
+  EXPECT_EQ(Decide(SniFacts("bad.example"), Flow(443, 1024)).rule, 5);
+}
+
+TEST_F(L7CompiledTest, AbsentFieldsCompareFalse) {
+  auto none = Decide(Facts{}, Flow(443));
+  EXPECT_EQ(none.rule, 5);
+  EXPECT_EQ(none.state, State::kAllow);
+  EXPECT_EQ(none.name, "");
+  Facts malformed = SniFacts("");
+  malformed.sni_status = FieldStatus::kMalformed;
+  EXPECT_EQ(Decide(malformed, Flow(443)).rule, 5);
+}
+
+// The wire tuple's family decides which address fields are there.
+TEST_F(L7CompiledTest, AnIpv6FlowHasNoIpv4Address) {
+  FlowView v6 = Flow(443);
+  v6.wire.family = kFamilyIpv6;
+  v6.wire.saddr = testing::V6(0xfd00, 1);
+  Facts h2 = SniFacts("ok.example");
+  h2.alpn_status = FieldStatus::kValid;
+  h2.alpn = {"h2"};
+  EXPECT_EQ(Decide(h2, v6).rule, 5);
+}
+
+auto Cmp(Field f, Op op) -> Expr {
+  Expr e;
+  e.kind = Expr::Kind::kCmp;
+  e.field = f;
+  e.op = op;
+  return e;
+}
+
+// `ne` on an absent field is false too; `not` is plain negation.
+TEST(L7EvalCmpTest, NotEqualOnAbsentIsFalse) {
+  Expr ne = Cmp(Field::kTlsSni, Op::kNe);
+  ne.text = "a.example";
+  MemoryTables t;
+  EXPECT_FALSE(Holds(ne, Facts{}, Flow(443), t));
+  EXPECT_TRUE(Holds(ne, SniFacts("b.example"), Flow(443), t));
+  EXPECT_FALSE(Holds(ne, SniFacts("a.example"), Flow(443), t));
+  Expr eq = ne;
+  eq.op = Op::kEq;
+  Expr neg;
+  neg.kind = Expr::Kind::kNot;
+  neg.children.push_back(eq);
+  EXPECT_TRUE(Holds(neg, Facts{}, Flow(443), t));
+  Expr any;
+  any.kind = Expr::Kind::kAny;
+  EXPECT_FALSE(Holds(any, Facts{}, Flow(443), t));
+  Expr all;
+  EXPECT_TRUE(Holds(all, Facts{}, Flow(443), t));
+}
+
+TEST(L7EvalCmpTest, EndsWithIsLabelAligned) {
+  Expr e = Cmp(Field::kTlsSni, Op::kEndsWith);
+  e.text = ".tiktok.com";
+  MemoryTables t;
+  EXPECT_TRUE(Holds(e, SniFacts("www.tiktok.com"), Flow(443), t));
+  EXPECT_TRUE(Holds(e, SniFacts("a.b.tiktok.com"), Flow(443), t));
+  EXPECT_FALSE(Holds(e, SniFacts("nottiktok.com"), Flow(443), t));
+  EXPECT_FALSE(Holds(e, SniFacts("tiktok.com"), Flow(443), t));
+  EXPECT_FALSE(Holds(e, SniFacts("tiktok.com.evil"), Flow(443), t));
+}
+
+TEST(L7EvalCmpTest, EchAndPresence) {
+  MemoryTables t;
+  Expr ech = Cmp(Field::kTlsEch, Op::kEq);
+  ech.flag = false;
+  EXPECT_TRUE(Holds(ech, SniFacts("x"), Flow(443), t));
+  // No ClientHello: `tls.ech` is absent, `none` and `ne` included.
+  EXPECT_FALSE(Holds(ech, Facts{}, Flow(443), t));
+  ech.op = Op::kNe;
+  EXPECT_FALSE(Holds(ech, Facts{}, Flow(443), t));
+  Expr present = Cmp(Field::kHttpPresent, Op::kTrue);
+  EXPECT_TRUE(Holds(present, HostFacts("h"), Flow(80), t));
+  EXPECT_FALSE(Holds(present, SniFacts("h"), Flow(80), t));
+  Expr alpn = Cmp(Field::kTlsAlpn, Op::kContains);
+  alpn.text = "h2";
+  EXPECT_FALSE(Holds(alpn, Facts{}, Flow(443), t));
+}
+
+TEST(L7EvalCmpTest, PortOperators) {
+  MemoryTables t;
+  t.Ports(4).insert(8443);
+
+  struct Case {
+    Op op;
+    bool want;
+  };
+
+  for (auto [op, want] :
+       {Case{.op = Op::kEq, .want = false}, Case{.op = Op::kNe, .want = true},
+        Case{.op = Op::kLt, .want = true}, Case{.op = Op::kLe, .want = true},
+        Case{.op = Op::kGt, .want = false},
+        Case{.op = Op::kGe, .want = false}}) {
+    Expr e = Cmp(Field::kDstPort, op);
+    e.port = 1000;
+    EXPECT_EQ(Holds(e, Facts{}, Flow(443), t), want) << static_cast<int>(op);
+  }
+  Expr in = Cmp(Field::kDstPort, Op::kIn);
+  in.ports = {{.lo = 400, .hi = 500}};
+  EXPECT_TRUE(Holds(in, Facts{}, Flow(443), t));
+  Expr table = Cmp(Field::kDstPort, Op::kInTable);
+  table.table = 4;
+  EXPECT_TRUE(Holds(table, Facts{}, Flow(8443), t));
+  EXPECT_FALSE(Holds(table, Facts{}, Flow(443), t));
+  table.table = 5;
+  EXPECT_FALSE(Holds(table, Facts{}, Flow(8443), t));
+}
+
+TEST(L7FqdnTableTest, MostSpecificWins) {
+  FqdnTable t;
+  ASSERT_TRUE(t.Add("*.example.com", 8));
+  ASSERT_TRUE(t.Add("www.example.com", 7));
+  ASSERT_TRUE(t.Add("*.b.example.com", 9));
+  EXPECT_EQ(t.Lookup("www.example.com"), 7U);
+  EXPECT_EQ(t.Lookup("a.b.example.com"), 9U);
+  EXPECT_EQ(t.Lookup("x.y.example.com"), 8U);
+  EXPECT_EQ(t.Lookup("example.com"), std::nullopt);
+  EXPECT_EQ(t.Lookup("badexample.com"), std::nullopt);
+  ASSERT_TRUE(t.Add("*", 1));
+  EXPECT_EQ(t.Lookup("anything"), 1U);
+  EXPECT_FALSE(t.Add("a..b", 1));
+  EXPECT_FALSE(t.Add("*.", 1));
+  EXPECT_TRUE(t.Add("UPPER.Example.", 3));
+  EXPECT_EQ(t.Lookup("upper.example"), 3U);
+}
+
+auto Info(uint32_t id, TableKind kind) -> TableInfo {
+  TableInfo t;
+  t.id = id;
+  t.name = "t";
+  t.kind = kind;
+  t.source = "f";
+  return t;
+}
+
+TEST(L7TablesTest, FilesInFwdsSyntax) {
+  MemoryTables t;
+  auto cidr6 = Info(1, TableKind::kCidr6);
+  ASSERT_TRUE(ParseTable(cidr6, "2001:db8::/32 7\n\n# c\n", &t));
+  auto addr = testing::V6(0x2001, 1);
+  addr[2] = 0x0d;
+  addr[3] = 0xb8;
+  EXPECT_TRUE(t.AddrIn(1, kFamilyIpv6, addr));
+  addr[3] = 0xb9;
+  EXPECT_FALSE(t.AddrIn(1, kFamilyIpv6, addr));
+  // A feed spells its prefixes out; an exact table takes an address.
+  EXPECT_FALSE(ParseTable(cidr6, "2001:db8::1\n", &t));
+  auto v4 = Info(2, TableKind::kIpv4);
+  EXPECT_TRUE(ParseTable(v4, "10.0.0.1\n10.0.0.2/32\n", &t));
+  EXPECT_FALSE(ParseTable(v4, "10.0.0.0/8\n", &t));
+  EXPECT_FALSE(ParseTable(v4, "2001:db8::1\n", &t));
+  auto ports = Info(3, TableKind::kPort);
+  EXPECT_FALSE(ParseTable(ports, "65536\n", &t));
+  EXPECT_FALSE(ParseTable(ports, "http\n", &t));
+  auto fqdn = Info(4, TableKind::kFqdn);
+  // An fqdn entry has its class, never 0.
+  EXPECT_FALSE(ParseTable(fqdn, "a.example\n", &t));
+  EXPECT_FALSE(ParseTable(fqdn, "a.example=0\n", &t));
+  auto bad = ParseTable(fqdn, "a.example=1\nx y z\n", &t);
+  ASSERT_FALSE(bad);
+  EXPECT_NE(bad.error().find(":2:"), std::string::npos);
+}
+
+TEST(L7TablesTest, MissingFiles) {
+  auto rs = LoadRuleset(CompiledText());
+  ASSERT_TRUE(rs);
+  auto files = Files();
+  files.erase("/var/lib/f/tables/nets.txt");
+  EXPECT_FALSE(LoadTables(*rs, Reader(files)));
+  // A writable table's file is fwd's own: missing is empty.
+  rs->tables.at(2).writable = true;
+  EXPECT_TRUE(LoadTables(*rs, Reader(files)));
+}
+
+TEST(L7NameTest, Normalise) {
+  EXPECT_EQ(NormaliseName(std::string_view("A.B.")), "a.b");
+  EXPECT_FALSE(NormaliseName(std::string_view("a.b..")));
+  EXPECT_FALSE(NormaliseName(std::string_view("")));
+  EXPECT_FALSE(NormaliseName(std::string_view(".")));
+  EXPECT_FALSE(NormaliseName(std::string_view("a b")));
+  EXPECT_TRUE(IsCanonicalName("a-b_c.d1"));
+  EXPECT_FALSE(IsCanonicalName("A.b"));
+  EXPECT_FALSE(IsCanonicalName("a.b."));
+  EXPECT_TRUE(EndsWithLabels("x.a.b", ".a.b"));
+  EXPECT_FALSE(EndsWithLabels("a.b", ".a.b"));
+  EXPECT_FALSE(EndsWithLabels("xa.b", "a.b"));
+  EXPECT_FALSE(EndsWithLabels("x.a.b", "."));
+}
+
+TEST(L7NameTest, AddressLiteralsAreNotNames) {
+  auto host = [](std::string_view s) {
+    return NormaliseHostName(testing::Text(s));
+  };
+  EXPECT_FALSE(host("10.0.0.1"));
+  EXPECT_FALSE(host("10.0.0.1."));
+  EXPECT_FALSE(host("255.255.255.255"));
+  EXPECT_FALSE(host("[::1]"));
+  EXPECT_FALSE(host("01.2.3.4"));
+  // Not a dotted quad, so names: an octet past 255, three digits from
+  // 0, five parts.
+  EXPECT_EQ(host("256.1.1.1"), "256.1.1.1");
+  EXPECT_EQ(host("010.1.1.1"), "010.1.1.1");
+  EXPECT_EQ(host("1.2.3.4.5"), "1.2.3.4.5");
+}
+
+/// The compiled file with one change, refused.
+auto RefusedWith(std::string_view from, std::string_view to) -> bool {
+  std::string text = CompiledText();
+  auto at = text.find(from);
+  EXPECT_NE(at, std::string::npos) << from;
+  if (at == std::string::npos) {
+    return false;
+  }
+  text.replace(at, from.size(), to);
+  return !LoadRuleset(text);
+}
+
+TEST(L7RulesetTest, Refusals) {
+  EXPECT_FALSE(LoadRuleset("not json"));
+  EXPECT_FALSE(LoadRuleset("{}"));
+  EXPECT_TRUE(RefusedWith("f-l7-ruleset/1", "f-l7-ruleset/2"));
+  EXPECT_TRUE(RefusedWith("\"abi\": 1", "\"abi\": 2"));
+  EXPECT_TRUE(RefusedWith("\"schema\"", "\"extra\": 1, \"schema\""));
+  EXPECT_TRUE(RefusedWith("\"verdict\": \"deny\"", "\"verdict\": \"allow\""));
+  EXPECT_TRUE(RefusedWith("\"kind\": \"fqdn\"", "\"kind\": \"dns\""));
+  EXPECT_TRUE(RefusedWith("\"kind\": \"cidr4\"", "\"kind\": \"cidr6\""));
+  EXPECT_TRUE(RefusedWith("\"table\": 0", "\"table\": 9"));
+  EXPECT_TRUE(RefusedWith("\".example.com\"", "\"example.com\""));
+  EXPECT_TRUE(RefusedWith("\"bad.example\"", "\"Bad.example\""));
+  EXPECT_TRUE(RefusedWith("\"value\": \"10.0.0.1\"", "\"value\": \"::1\""));
+  EXPECT_TRUE(RefusedWith("\"op\": \"gt\"", "\"op\": \"contains\""));
+  EXPECT_TRUE(RefusedWith("\"to\": \"dmz\"", "\"to\": \"Dmz\""));
+  EXPECT_TRUE(RefusedWith("\"first_rule\": 1", "\"first_rule\": 2"));
+  EXPECT_TRUE(RefusedWith("\"bypass\": null", "\"bypass\": 0"));
+  EXPECT_TRUE(RefusedWith("\"fail\": \"closed\"", "\"fail\": \"open\""));
+  EXPECT_TRUE(RefusedWith("\"value\": 6", "\"value\": 256"));
+  EXPECT_TRUE(RefusedWith("\"field\": \"tls.sni\"", "\"field\": \"pkt.ttl\""));
+  // The default is last and unconditional.
+  std::string text = CompiledText();
+  auto at = text.rfind("\"rule\": null");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 12, "\"rule\": 9");
+  EXPECT_FALSE(LoadRuleset(text));
+}
+
+TEST(L7RulesetTest, Bypass) {
+  std::string text = CompiledText();
+  auto at = text.find("\"fail\": \"closed\"");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 16, "\"fail\": \"bypass\"");
+  at = text.find("\"bypass\": null");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 14, "\"bypass\": 5");
+  auto rs = LoadRuleset(text);
+  ASSERT_TRUE(rs) << rs.error();
+  EXPECT_EQ(rs->zones.begin()->second.fail, FailMode::kBypass);
+  EXPECT_EQ(rs->zones.begin()->second.bypass, 5U);
+}
+
+TEST(L7RulesetTest, DepthIsBounded) {
+  std::string deep = R"({"field": "tls.present", "op": "true"})";
+  for (size_t i = 0; i <= kExprDepthMax + 1; ++i) {
+    deep = std::format(R"({{"not": {}}})", deep);
+  }
+  std::string text = CompiledText();
+  auto at = text.find(R"("all": [])");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 9, std::format(R"("all": [{}])", deep));
+  EXPECT_FALSE(LoadRuleset(text));
+  // At the bound it is read: the `all`, then 31 `not`s and the
+  // comparison, at depth 32.
+  deep = R"({"field": "tls.present", "op": "true"})";
+  for (size_t i = 0; i + 1 < kExprDepthMax; ++i) {
+    deep = std::format(R"({{"not": {}}})", deep);
+  }
+  text = CompiledText();
+  at = text.find(R"("all": [])");
+  text.replace(at, 9, std::format(R"("all": [{}])", deep));
+  auto rs = LoadRuleset(text);
+  EXPECT_TRUE(rs) << rs.error();
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
+
+}  // namespace
+}  // namespace f::l7

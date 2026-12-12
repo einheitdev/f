@@ -19,6 +19,7 @@ import dataclasses
 from enum import Enum
 
 from . import ast
+from . import l7_rules
 from .errors import FwlError, FwlException, FwlWarning
 from .iso3166 import ALPHA2_CODES
 
@@ -113,6 +114,10 @@ def analyze(program: ast.Program) -> ast.Program:
   # its declaration fixed; the per-zone type-check then only has to
   # confirm that family against the comparison's LHS.
   _resolve_tables(program)
+  # Layer 7 fields are read only in a block's rules (LAYER7_REDESIGN.md
+  # § 6, rule 2); refused elsewhere before the passes that do not know
+  # them.
+  l7_rules.check_outside_rules(program)
   # v0.4 § 6.5 multi-def: validate + type-check the shared helper defs
   # once, returning the set of callable names for the per-zone passes.
   helper_names = _analyze_helpers(program, declared)
@@ -121,6 +126,8 @@ def analyze(program: ast.Program) -> ast.Program:
     _check_hook_constructs(zp, program.helpers, endpoint_zones)
     _analyze_program(zp, helper_names)
   _record_endpoint_hooks(program)
+  # Layer 7: rules 1 to 8, and each holding block's park.
+  l7_rules.check_unit(program)
   # v0.4 § 6.7 rate-limit scope. Both passes are bundle-wide by
   # construction — a global bucket's slot number and the "how many
   # zones does this rule reach" question are properties of the unit,
@@ -3395,6 +3402,26 @@ def _resolve_tables(program: ast.Program) -> None:
       if ref.names is None:
         ref.names = ast.TableRef(name=decl.names, span=decl.span)
 
+  # Layer 7: a table an L7 comparison names is f-l7's to read. It is
+  # resolved like any other and counts as read, but no object holds a
+  # map of it: the datapath never evaluates an L7 field.
+  l7_read: set[str] = set()
+  for ref in l7_rules.l7_table_refs(program):
+    target = aliases.get(ref.name, ref.name)
+    decl = decls.get(target)
+    if decl is None:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=f"unknown table '{ref.name}'",
+        span=ref.span,
+      ))
+    ref.resolved = decl.name
+    ref.table_id = ids[decl.name]
+    ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
+    ref.kind = decl.kind
+    ref.value = decl.value
+    l7_read.add(decl.name)
+
   # `referenced` now includes tables that are only written, because a
   # remember target is a TableRef like any other. Reads are recounted
   # here so that "written and read by nothing" stays distinguishable
@@ -3421,6 +3448,7 @@ def _resolve_tables(program: ast.Program) -> None:
                 e.tunnel6):
       if ref is not None and ref.resolved:
         read.add(ref.resolved)
+  read |= l7_read
   observed = _check_observe_targets(program, decls)
   for decl in program.tables:
     if decl.kind == ast.TABLE_DNS_KIND and decl.name not in observed:
@@ -3941,6 +3969,10 @@ def _check(node: ast.Condition, possible: Possible) -> Possible:
     # is a compile-time constant with no protocol-guard impact.
     return possible
 
+  if isinstance(node, (ast.L7Compare, ast.L7Held)):
+    # Layer 7: checked by `l7_rules.check_unit`, which has the block.
+    return possible
+
   if isinstance(node, ast.BoolField):
     _require_guard(node.field, possible)
     return possible
@@ -3954,6 +3986,11 @@ def _check(node: ast.Condition, possible: Possible) -> Possible:
 
   if isinstance(node, ast.AndOp):
     scope = possible
+    # A conjunction with a Layer 7 field holds TCP flows only (the
+    # compiler adds `pkt.proto == tcp` to its hold predicate), so its
+    # ports need no protocol guard of their own.
+    if any(l7_rules.reads_l7(child) for child in node.operands):
+      scope = _intersect(scope, frozenset({ast.Proto.TCP}))
     for child in node.operands:
       scope = _check(child, scope)
     return scope

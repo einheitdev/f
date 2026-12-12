@@ -57,6 +57,15 @@ FIELD_DOCS = {
     "pkt.zone": "The zone this block runs in.",
     "pkt.endpoint": "The identity of the endpoint the program runs for "
                     "(tc blocks).",
+    "tls.present": "A TLS ClientHello opened the connection (decided "
+                   "once per connection by f-l7).",
+    "tls.sni": "The server name in the ClientHello: ==, !=, ends_with "
+               "\".suffix\" or `in` an fqdn table.",
+    "tls.alpn": "The ALPN protocols offered: `tls.alpn contains \"h2\"`.",
+    "tls.ech": "Encrypted Client Hello offered: present or none.",
+    "http.present": "An HTTP/1.x request opened the connection.",
+    "http.host": "The first request's Host: ==, !=, ends_with "
+                 "\".suffix\" or `in` an fqdn table.",
 }
 
 # Calls the grammar spells as literals; what each is for.
@@ -94,8 +103,13 @@ def field_type(ast, name):
   for attr, kind in sets:
     if name in getattr(ast, attr, ()):
       return kind
+  if name in getattr(ast, "L7_BOOL_FIELDS", ()):
+    return "flag"
+  if name in getattr(ast, "L7_NAME_FIELDS", ()):
+    return "name"
   return {"pkt.proto": "protocol", "conntrack(pkt).state": "state",
-          "pkt.zone": "zone", "pkt.endpoint": "identity"}.get(name, "number")
+          "pkt.zone": "zone", "pkt.endpoint": "identity",
+          "tls.alpn": "list", "tls.ech": "word"}.get(name, "number")
 
 def enum_values(ast, cls):
   """The lowercase values of one of fwl's string enums."""
@@ -122,7 +136,7 @@ def build(fwl_dir):
   # quoted literals, and the terminals written as `/word(?![a-z0-9_])/`.
   words = set(re.findall(r'"(@?[a-z][a-z_0-9]*)"', grammar))
   words |= set(re.findall(
-      r"^[A-Z_]+(?:\.\d+)?\s*:\s*/([a-z]+)\(\?!", grammar, re.M))
+      r"^[A-Z_]+(?:\.\d+)?\s*:\s*/([a-z_]+)\(\?!", grammar, re.M))
   hooks = sorted(w for w in words if w.startswith("@"))
   protos = enum_values(ast, "Proto")
   states = enum_values(ast, "CtState")

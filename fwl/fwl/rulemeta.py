@@ -174,6 +174,16 @@ def render_condition(node: ast.Condition) -> str:
   if isinstance(node, ast.CountCompare):
     return (f"count({node.call.counter_name}) {node.op} "
             f"{render_operand(node.operand)}")
+  if isinstance(node, ast.L7Compare):
+    if node.op == "is":
+      return node.field
+    if node.op == "in":
+      return f"{node.field} in {node.table.name}"
+    if node.field == ast.FIELD_TLS_ECH:
+      return f"{node.field} {node.op} {node.value}"
+    return f'{node.field} {node.op} "{node.value}"'
+  if isinstance(node, ast.L7Held):
+    return "l7"
   raise Unrenderable(node)
 
 

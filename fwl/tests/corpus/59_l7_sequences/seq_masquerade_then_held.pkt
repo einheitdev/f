@@ -1,0 +1,31 @@
+name: "a masquerading gateway: the park holds the translated flow"
+# The park sits after the block's rewrites: the flow is keyed by the
+# tuple as `masquerade` left it, and the server's replies, which arrive
+# to the gateway's address, find it before they are translated back.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+ingress_zone: lan
+sequence:
+  - name: "the SYN, translated and held"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40080, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello: denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40080, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "the next segment is dropped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40080, dst_port=443, ack=true, seq=1259)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }

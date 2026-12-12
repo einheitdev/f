@@ -1,0 +1,18 @@
+table blocked_names { kind = fqdn max = 1000 source = "/var/lib/f/tables/blocked_names.txt" }
+table web_ports { kind = port max = 16 source = "/var/lib/f/tables/web_ports.txt" }
+table nets { kind = cidr4 max = 16 source = "/var/lib/f/tables/nets.txt" }
+zone lan = [lan0]
+zone wan = [wan0]
+zone dmz = [dmz0]
+
+@xdp(lan)
+masquerade
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+reject if pkt.dst_port in [80, 8080] and http.host ends_with ".example.com"
+allow if pkt.dst_port == 443 and tls.alpn contains "h2" and not tls.ech == present and pkt.src_ip in nets
+redirect to dmz if pkt.dst_port in web_ports and http.present and pkt.dst_ip == 10.0.0.1
+drop if pkt.dst_port == 443 and tls.sni == "bad.example" and pkt.src_port > 1024
+redirect to wan
+
+@xdp(wan)
+drop

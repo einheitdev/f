@@ -1,0 +1,62 @@
+name: "held, decided, established packets follow the decision"
+# A flow to 443 is held from its SYN; its ClientHello is copied to f-l7
+# and dropped in two segments; f-l7 allows it by `redirect to wan`, and
+# every later segment of the flow is forwarded by that rule's action.
+# A second flow to a blocked name is denied: its hello and every later
+# segment, both ways, are dropped.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  redirect to wan
+table_data:
+  blocked: ["*.tiktok.com=1"]
+ingress_zone: lan
+sequence:
+  - name: "the SYN: pending, forwarded as the flow could be"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the handshake's ACK passes"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, ack=true, seq=1001, ack_seq=5001)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { pending_pass: 1 }, state: pending }
+  - name: "the hello's first segment is copied and held"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", pq=true, split_at=1000, part=0, ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: pending }
+  - name: "its second completes it: f-l7 allows by the redirect"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", pq=true, split_at=1000, part=1, ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the flow's next segment, past the guard, follows the decision"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, ack=true, psh=true, seq=3000, ack_seq=6000, payload_hex="17030300")
+    expected:
+      bpf_action: redirect
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
+  - name: "a flow to a blocked name: the SYN"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello: f-l7 denies it by the drop"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "its next segment is dropped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, dst_port=443, ack=true, seq=2000)
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "and the server's reply too"
+    builder: tcp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=443, dst_port=40001, ack=true, seq=5001, ack_seq=1200)
+    expected:
+      bpf_action: drop
+      l7: { stats: { reply_deny_drop: 1 }, state: deny }

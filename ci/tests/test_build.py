@@ -408,3 +408,24 @@ def test_deb_smoke_installs_the_core_alone_first(tmp_path):
   assert script.index("fwl compile") > core
   assert script.index("test ! -e /usr/bin/einheit-f") < script.index(
     "/dist/f-cli_1-2_amd64.deb")
+def test_the_fuzz_step_builds_and_runs_every_target(tmp_path):
+  """Each of f-l7's targets is built under F_FUZZ with the core's own
+  libraries, then run for the given time over its seed corpus."""
+  runner = FakeRunner()
+  build.step_fuzz(runner, opts(tmp_path, fuzz_seconds=7))
+  configure = next(c for c in runner.calls if "-DF_FUZZ=ON" in c)
+  assert "-DF_CORE_ONLY=ON" in configure
+  assert "clang++" in configure
+  for target in build.FUZZ_TARGETS:
+    run = next(c for c in runner.calls if f"fuzz_l7_{target} " in c
+               and "-max_total_time=7" in c)
+    assert f"tests/fuzz/corpus/{target}" in run
+  assert "fuzz" in build.STEPS
+def test_f_l7_is_the_cores():
+  """f-l7 ships in f-firewall-core: its library, the fuzz targets and
+  corpus ctest replays, and the ruleset its tests read are in the
+  core's tarball."""
+  tracked = ["src/l7/tls.cc", "include/f/l7/tls.h",
+             "tests/fuzz/fuzz_l7_tls.cc", "tests/fuzz/corpus/tls/curl-1.bin",
+             "tests/data/l7/l7.json", "tests/test_l7_tls.cc"]
+  assert build.core_source_files(tracked) == sorted(tracked)

@@ -20,6 +20,7 @@ Every policy on these pages compiles. If one does not, that is a bug in the page
 | 8 | Share logic between zones: helpers, Tier 2, and what the splitter does | [08-advanced.md](08-advanced.md) |
 | 9 | Allow egress to DNS names by what clients were told: `observe dns_responses` | [09-dns-observed.md](09-dns-observed.md) |
 | 10 | Test a policy before the box runs it: `.pkt` cases and `fwl test --source` | [10-testing.md](10-testing.md) |
+| 11 | Decide connections by the name they ask for: `tls.sni`, `http.host` and their limits | [11-layer7.md](11-layer7.md) |
 
 ## Before you start
 

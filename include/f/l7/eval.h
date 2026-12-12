@@ -1,0 +1,292 @@
+/// @file eval.h
+/// @brief The verdict: a block's rules from its first L7 rule on,
+/// evaluated once with a flow's L7 fields (LAYER7_REDESIGN.md § 2.4,
+/// § 6; docs/FWL_V04_SPEC.md § Layer 7, "The ruleset f-l7 is given").
+///
+/// The rules are f-l7's own representation, which `LoadRuleset`
+/// (ruleset.h) builds from the bundle's `l7.json`. The first rule whose
+/// condition holds decides; its position in the zone's rules is the
+/// `l7_rule` written beside ALLOW or DENY. Conditions read the flow's
+/// facts and the copy event's `wire` tuple (the packet as the block's
+/// rules read it, before the block's rewrites). An absent field
+/// compares false whatever the comparison, `ne` included; `not` is
+/// plain negation; `ends_with` is label-aligned; `in_table` asks the
+/// table (`Tables`).
+
+#ifndef INCLUDE_F_L7_EVAL_H_
+#define INCLUDE_F_L7_EVAL_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "f/l7/facts.h"
+#include "f/l7_abi.h"
+
+namespace f::l7 {
+
+/// What a comparison reads: an L7 field, or a packet field of the wire
+/// tuple. `kSrcIp`/`kDstIp` are IPv4 (false on an IPv6 flow), the `6`
+/// ones IPv6 (false on an IPv4 flow).
+enum class Field : uint8_t {
+  kTlsPresent,
+  kTlsSni,
+  kTlsAlpn,
+  kTlsEch,
+  kHttpPresent,
+  kHttpHost,
+  kProto,
+  kSrcPort,
+  kDstPort,
+  kSrcIp,
+  kDstIp,
+  kSrcIp6,
+  kDstIp6,
+};
+
+enum class Op : uint8_t {
+  /// A flag field is set (`tls.present`, `http.present`).
+  kTrue,
+  kEq,
+  kNe,
+  kLt,
+  kGt,
+  kLe,
+  kGe,
+  /// A name ends with `.suffix`, on a label boundary.
+  kEndsWith,
+  /// A port in ranges, an address in prefixes, a protocol in a set.
+  kIn,
+  /// A name, port or address covered by an entry of a table.
+  kInTable,
+  /// The offered ALPN protocols hold this one.
+  kContains,
+};
+
+struct PortRange {
+  uint16_t lo = 0;
+  uint16_t hi = 0;
+};
+
+/// An address and how many of its leading bits count.
+struct Prefix {
+  uint8_t family = 0;
+  decltype(Tuple::saddr) addr{};
+  uint8_t len = 0;
+};
+
+/// A condition: a tree of `all`, `any`, `not` over comparisons.
+struct Expr {
+  enum class Kind : uint8_t { kAll, kAny, kNot, kCmp };
+  /// `all` of nothing: true, the default rule's condition.
+  Kind kind = Kind::kAll;
+  std::vector<Expr> children;
+
+  // A comparison (kCmp): `field op operand`, the operand in the member
+  // its field's type uses.
+  Field field = Field::kTlsPresent;
+  Op op = Op::kTrue;
+  /// `tls.ech`: `present` is true.
+  bool flag = false;
+  /// A name (canonical), a `.suffix`, or an ALPN protocol's bytes.
+  std::string text;
+  /// `in_table`, by the table's id.
+  uint32_t table = 0;
+  /// A port compared, or the port ranges of `in`.
+  uint16_t port = 0;
+  std::vector<PortRange> ports;
+  /// Protocols: one for `eq`/`ne`, the set of `in`.
+  std::vector<uint8_t> protos;
+  /// Addresses: one full-length prefix for `eq`/`ne`, those of `in`.
+  std::vector<Prefix> prefixes;
+};
+
+/// A rule's action, and what the datapath does with a flow it allows.
+enum class Action : uint8_t {
+  kAllow,
+  kDrop,
+  kReject,
+  kRedirect,
+};
+
+struct Rule {
+  /// The rule's index in its block (what drop events name), or nothing
+  /// for the block's default.
+  std::optional<uint32_t> block_rule;
+  uint32_t line = 0;
+  /// The rule as written, for logs and drop events.
+  std::string text;
+  Action action = Action::kAllow;
+  /// The zone a redirect forwards to.
+  std::string to;
+  /// What f-l7 writes when this rule decides: kAllow or kDeny.
+  State verdict = State::kAllow;
+  Expr when;
+};
+
+/// `l7_unavailable` (decision 1), and `l7_names` (decision 3).
+enum class FailMode : uint8_t {
+  kClosed,
+  kBypass,
+};
+
+enum class Names : uint8_t {
+  kDrops,
+  kAll,
+};
+
+/// What a block holds, for logs: one L7 rule's protocol and ports.
+struct Held {
+  uint32_t rule = 0;
+  std::vector<PortRange> ports;
+  std::optional<uint32_t> port_table;
+};
+
+/// One zone's decided rules: the block's from its first L7 rule on, in
+/// order, the default last.
+struct ZoneRules {
+  std::string name;
+  uint32_t zone_id = 0;
+  FailMode fail = FailMode::kClosed;
+  Names names = Names::kDrops;
+  uint32_t first_rule = 0;
+  std::vector<Held> held;
+  std::vector<Rule> rules;
+  /// The entry of `rules` that forwards a flow the fail mode lets
+  /// through uninspected.
+  std::optional<size_t> bypass;
+};
+
+enum class TableKind : uint8_t {
+  kFqdn,
+  kCidr4,
+  kCidr6,
+  kIpv4,
+  kIpv6,
+  kPort,
+};
+
+struct TableInfo {
+  uint32_t id = 0;
+  std::string name;
+  TableKind kind = TableKind::kFqdn;
+  /// The file the entries are in, in `fwd`'s syntax.
+  std::string source;
+  bool writable = false;
+};
+
+struct Ruleset {
+  /// The copy event's layout version the objects were compiled with.
+  uint32_t abi = 0;
+  uint32_t policy_id = 0;
+  std::string source_sha256;
+  std::map<uint32_t, TableInfo> tables;
+  /// By `zone_id`, as a copy event names the zone.
+  std::map<uint32_t, ZoneRules> zones;
+};
+
+/// What `in_table` asks. The daemon answers from the tables' files and
+/// `fwd`'s runtime writes; tests from memory.
+class Tables {
+ public:
+  Tables() = default;
+  Tables(const Tables&) = default;
+  Tables(Tables&&) = default;
+  auto operator=(const Tables&) -> Tables& = default;
+  auto operator=(Tables&&) -> Tables& = default;
+  virtual ~Tables() = default;
+  /// Some entry of `fqdn` table `id` covers `name`.
+  [[nodiscard]] virtual auto NameIn(uint32_t id, std::string_view name) const
+      -> bool = 0;
+  /// `port` table `id` holds `port`.
+  [[nodiscard]] virtual auto PortIn(uint32_t id, uint16_t port) const
+      -> bool = 0;
+  /// Some prefix of address table `id` covers the address.
+  [[nodiscard]] virtual auto AddrIn(uint32_t id, uint8_t family,
+                                    const decltype(Tuple::saddr)& addr) const
+      -> bool = 0;
+};
+
+/// An `fqdn` table in memory (docs/FWL_V04_SPEC.md § DNS-observed
+/// tables): exact names, `*.` wildcards, `*`. A name is covered by
+/// itself, by `*.` and a proper suffix of it, or by `*`; `Lookup`
+/// gives the most specific entry's class.
+class FqdnTable {
+ public:
+  /// False if `pattern` is not a name, `*.` and a name, or `*`.
+  auto Add(std::string_view pattern, uint32_t cls) -> bool;
+  [[nodiscard]] auto Lookup(std::string_view name) const
+      -> std::optional<uint32_t>;
+
+ private:
+  std::unordered_map<std::string, uint32_t> exact_;
+  /// Keyed by the suffix with its leading dot.
+  std::unordered_map<std::string, uint32_t> wild_;
+  std::optional<uint32_t> any_;
+};
+
+/// Every table of a ruleset, in memory.
+class MemoryTables : public Tables {
+ public:
+  auto Fqdn(uint32_t id) -> FqdnTable& { return fqdn_[id]; }
+
+  auto Ports(uint32_t id) -> std::set<uint16_t>& { return ports_[id]; }
+
+  auto Prefixes(uint32_t id) -> std::vector<Prefix>& { return prefixes_[id]; }
+
+  [[nodiscard]] auto NameIn(uint32_t id, std::string_view name) const
+      -> bool override;
+  [[nodiscard]] auto PortIn(uint32_t id, uint16_t port) const -> bool override;
+  [[nodiscard]] auto AddrIn(uint32_t id, uint8_t family,
+                            const decltype(Tuple::saddr)& addr) const
+      -> bool override;
+
+ private:
+  std::map<uint32_t, FqdnTable> fqdn_;
+  std::map<uint32_t, std::set<uint16_t>> ports_;
+  std::map<uint32_t, std::vector<Prefix>> prefixes_;
+};
+
+/// The prefix covers the address of `family`.
+auto PrefixCovers(const Prefix& p, uint8_t family,
+                  const decltype(Tuple::saddr)& addr) -> bool;
+
+/// IPPROTO_TCP: phase 1 holds TCP alone.
+inline constexpr uint8_t kIpProtoTcp = 6;
+
+/// The packet part's view of a held flow: the copy event's wire tuple.
+struct FlowView {
+  uint8_t proto = kIpProtoTcp;
+  Tuple wire;
+};
+
+struct Decision {
+  State state = State::kPending;
+  /// `l7_rule`: the deciding entry's position in `ZoneRules::rules`.
+  uint8_t rule = kRuleNone;
+  /// The same position, and the deciding rule's index in its block.
+  size_t position = 0;
+  std::optional<uint32_t> block_rule;
+  /// The name a drop carries: the SNI, else the Host, if valid.
+  std::string name;
+};
+
+/// Evaluates a zone's rules for a flow: the first whose condition holds
+/// decides. A zone whose rules all fail (never, from a loaded ruleset:
+/// the default is unconditional) is left pending.
+auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
+              const Tables& tables) -> Decision;
+
+/// One condition, for tests and `explain`.
+auto Holds(const Expr& expr, const Facts& facts, const FlowView& flow,
+           const Tables& tables) -> bool;
+
+}  // namespace f::l7
+
+#endif  // INCLUDE_F_L7_EVAL_H_

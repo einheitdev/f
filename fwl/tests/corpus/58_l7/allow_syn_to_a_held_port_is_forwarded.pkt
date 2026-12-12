@@ -1,0 +1,9 @@
+name: "a SYN to a held port is held PENDING and forwarded"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  allow
+test_packet:
+  builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true, seq=1000)
+expected:
+  bpf_action: allow

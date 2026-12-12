@@ -1,0 +1,271 @@
+{
+ "schema": "f-l7-ruleset/1",
+ "abi": 1,
+ "policy_id": 3973205893,
+ "source_sha256": "ecd24f85eb4355d4dcfd78e75ba637842192b2feab43136f389484da4a8de6a2",
+ "tables": {
+  "0": {
+   "name": "blocked_names",
+   "kind": "fqdn",
+   "source": "/var/lib/f/tables/blocked_names.txt",
+   "writable": false
+  },
+  "1": {
+   "name": "web_ports",
+   "kind": "port",
+   "source": "/var/lib/f/tables/web_ports.txt",
+   "writable": false
+  },
+  "2": {
+   "name": "nets",
+   "kind": "cidr4",
+   "source": "/var/lib/f/tables/nets.txt",
+   "writable": false
+  }
+ },
+ "zones": {
+  "lan": {
+   "zone_id": 1449164816,
+   "fail": "bypass",
+   "names": "drops",
+   "first_rule": 1,
+   "held": [
+    {
+     "rule": 1,
+     "proto": "tcp",
+     "ports": [
+      [
+       443,
+       443
+      ]
+     ]
+    },
+    {
+     "rule": 2,
+     "proto": "tcp",
+     "ports": [
+      [
+       80,
+       80
+      ],
+      [
+       8080,
+       8080
+      ]
+     ]
+    },
+    {
+     "rule": 3,
+     "proto": "tcp",
+     "ports": [
+      [
+       443,
+       443
+      ]
+     ]
+    },
+    {
+     "rule": 4,
+     "proto": "tcp",
+     "ports": [],
+     "port_table": 1
+    },
+    {
+     "rule": 5,
+     "proto": "tcp",
+     "ports": [
+      [
+       443,
+       443
+      ]
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "rule": 1,
+     "line": 10,
+     "text": "drop if pkt.dst_port == 443 and tls.sni in blocked_names",
+     "action": "drop",
+     "verdict": "deny",
+     "when": {
+      "all": [
+       {
+        "field": "pkt.proto",
+        "op": "eq",
+        "value": 6
+       },
+       {
+        "field": "pkt.dst_port",
+        "op": "eq",
+        "value": 443
+       },
+       {
+        "field": "tls.sni",
+        "op": "in_table",
+        "table": 0
+       }
+      ]
+     }
+    },
+    {
+     "rule": 2,
+     "line": 11,
+     "text": "reject if pkt.dst_port in [80, 8080] and http.host ends_with \".example.com\"",
+     "action": "reject",
+     "verdict": "deny",
+     "when": {
+      "all": [
+       {
+        "field": "pkt.proto",
+        "op": "eq",
+        "value": 6
+       },
+       {
+        "field": "pkt.dst_port",
+        "op": "in",
+        "ranges": [
+         [
+          80,
+          80
+         ],
+         [
+          8080,
+          8080
+         ]
+        ]
+       },
+       {
+        "field": "http.host",
+        "op": "ends_with",
+        "value": ".example.com"
+       }
+      ]
+     }
+    },
+    {
+     "rule": 3,
+     "line": 12,
+     "text": "allow if pkt.dst_port == 443 and tls.alpn contains \"h2\" and not tls.ech == present and pkt.src_ip in nets",
+     "action": "allow",
+     "verdict": "allow",
+     "when": {
+      "all": [
+       {
+        "field": "pkt.proto",
+        "op": "eq",
+        "value": 6
+       },
+       {
+        "field": "pkt.dst_port",
+        "op": "eq",
+        "value": 443
+       },
+       {
+        "field": "tls.alpn",
+        "op": "contains",
+        "value": "h2"
+       },
+       {
+        "not": {
+         "field": "tls.ech",
+         "op": "eq",
+         "value": "present"
+        }
+       },
+       {
+        "field": "pkt.src_ip",
+        "op": "in_table",
+        "table": 2
+       }
+      ]
+     }
+    },
+    {
+     "rule": 4,
+     "line": 13,
+     "text": "redirect to dmz if pkt.dst_port in web_ports and http.present and pkt.dst_ip == 10.0.0.1",
+     "action": "redirect",
+     "verdict": "allow",
+     "when": {
+      "all": [
+       {
+        "field": "pkt.proto",
+        "op": "eq",
+        "value": 6
+       },
+       {
+        "field": "pkt.dst_port",
+        "op": "in_table",
+        "table": 1
+       },
+       {
+        "field": "http.present",
+        "op": "true"
+       },
+       {
+        "field": "pkt.dst_ip",
+        "op": "eq",
+        "value": "10.0.0.1"
+       }
+      ]
+     },
+     "to": "dmz"
+    },
+    {
+     "rule": 5,
+     "line": 14,
+     "text": "drop if pkt.dst_port == 443 and tls.sni == \"bad.example\" and pkt.src_port > 1024",
+     "action": "drop",
+     "verdict": "deny",
+     "when": {
+      "all": [
+       {
+        "field": "pkt.proto",
+        "op": "eq",
+        "value": 6
+       },
+       {
+        "field": "pkt.dst_port",
+        "op": "eq",
+        "value": 443
+       },
+       {
+        "field": "tls.sni",
+        "op": "eq",
+        "value": "bad.example"
+       },
+       {
+        "field": "pkt.src_port",
+        "op": "gt",
+        "value": 1024
+       }
+      ]
+     }
+    },
+    {
+     "rule": 6,
+     "line": 15,
+     "text": "redirect to wan",
+     "action": "redirect",
+     "verdict": "allow",
+     "when": {
+      "all": []
+     },
+     "to": "wan"
+    },
+    {
+     "rule": null,
+     "line": 0,
+     "text": "default allow",
+     "action": "allow",
+     "verdict": "allow",
+     "when": {
+      "all": []
+     }
+    }
+   ],
+   "bypass": 6
+  }
+ }
+}

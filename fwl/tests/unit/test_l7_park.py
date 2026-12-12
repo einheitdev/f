@@ -100,7 +100,7 @@ class TestWhereItGoes:
     src = emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 0,
                                  fail_open=True))
     zid = log_abi.zone_id("lan")
-    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1)" in src
+    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, &fwl_l7r)" in src
 
   def test_a_block_with_a_park_parses_ipv6(self):
     """Its hold predicate must see an IPv6 flow to hold it."""

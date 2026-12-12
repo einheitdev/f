@@ -30,6 +30,12 @@ foreach(test_source ${test_sources})
       einheit_ui_adapter_fw_views
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_l7_(eval|facts|http|reassembly|segments|tls)$")
+    # f-l7's core library alone: no engine, no BPF.
+    target_link_libraries(${test_name} PRIVATE
+      libf-l7
+      GTest::gtest_main
+    )
   elseif(test_name MATCHES "^test_sysconfig")
     target_link_libraries(${test_name} PRIVATE
       libf-sysconfig
@@ -297,4 +303,44 @@ if(Python3_FOUND AND NOT CMAKE_CROSSCOMPILING
   set_tests_properties(PtyShell PtyEditor PtyEditorSandbox PtyCommitAuto
                        PtyLog
                        PROPERTIES ENVIRONMENT "F_CLI_DIR=${F_CLI_SOURCE_DIR}")
+endif()
+
+# f-l7's fuzz targets without libFuzzer: each runs once over its seed
+# corpus (tests/fuzz/corpus/<target>), so every build replays every
+# seed and every crash ever found and kept there. The libFuzzer build
+# itself is F_FUZZ (tests/fuzz/CMakeLists.txt).
+foreach(target tls http reassembly packets ruleset)
+  add_executable(l7_fuzz_replay_${target}
+    ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_l7_${target}.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/replay_main.cc)
+  target_include_directories(l7_fuzz_replay_${target} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
+  target_link_libraries(l7_fuzz_replay_${target} PRIVATE libf-l7)
+  add_test(NAME L7FuzzCorpus.${target}
+    COMMAND l7_fuzz_replay_${target}
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${target})
+endforeach()
+
+# What the parsers make of a file, as JSON: the C++ side of the
+# differential test against fwl's own parser (tests/fuzz/differential.py).
+add_executable(l7_dump ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/l7_dump.cc)
+target_link_libraries(l7_dump PRIVATE libf-l7)
+if(Python3_FOUND)
+  # The C++ parsers against fwl/fwl/l7_parse.py over the seed corpus;
+  # skipped (77) until that parser exists (milestone 2).
+  add_test(NAME L7Differential
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/differential.py
+            --dump $<TARGET_FILE:l7_dump> --repo ${PROJECT_SOURCE_DIR})
+  set_tests_properties(L7Differential PROPERTIES SKIP_RETURN_CODE 77)
+  # The compiled l7.json test_l7_eval reads is what fwl writes.
+  add_test(NAME L7RulesetFixture
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/check_ruleset_fixture.py
+            ${PROJECT_SOURCE_DIR})
+  set_tests_properties(L7RulesetFixture PROPERTIES SKIP_RETURN_CODE 77)
+  # The corpus tools' framing, splitting and program encoding.
+  add_test(NAME L7CorpusTools
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/test_corpus_tools.py)
 endif()

@@ -113,8 +113,8 @@ class TestTheLanguage:
 
   def test_an_unknown_attribute_is_refused_by_name(self):
     with pytest.raises(FwlException,
-                       match="unknown attribute 'services'.*drop_events "
-                             "and stats"):
+                       match="unknown attribute 'services'.*drop_events, "
+                             "stats"):
       parser.parse("zone wan = [wan0] { services = t }\n@xdp(wan)\nallow\n")
 
   def test_a_repeat_is_refused(self):

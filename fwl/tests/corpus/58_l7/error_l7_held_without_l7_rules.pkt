@@ -1,0 +1,9 @@
+name: "l7 in a block that holds nothing"
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state in [established] and not l7
+  drop
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

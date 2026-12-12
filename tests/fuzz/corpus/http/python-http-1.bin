@@ -1,0 +1,6 @@
+GET /py HTTP/1.1
+Accept-Encoding: identity
+Host: 127.0.0.1:8080
+User-Agent: Python-urllib/3.13
+Connection: close
+

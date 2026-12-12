@@ -1,0 +1,97 @@
+# 11. Names: `tls.sni` and `http.host`
+
+A rule can decide a connection by the name its client asks for: the server name in a TLS ClientHello, or the `Host` of an HTTP request. `drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"` is a whole rule. The [specification](../FWL_V04_SPEC.md#layer-7-names-decided-once-per-flow-by-f-l7) has every detail; this page is the working shape and the limits you must know before you rely on it.
+
+## How it works, in one paragraph
+
+XDP never parses a ClientHello. For a connection a Layer 7 rule could apply to, the datapath lets the TCP handshake through, then holds the client's first data segments and copies them to a small daemon, **f-l7**. f-l7 reads the name, evaluates your rules once, and writes the verdict into the connection's conntrack entry. Allowed, it sends the held bytes on, in the client's own segments, and every later packet of the connection is plain forwarding at XDP speed. Denied, both ends get a RST. Nothing is decrypted and nothing is terminated: the handshake is the client's and the server's.
+
+## A gateway that blocks names
+
+```fwl
+table blocked_names {
+  kind = fqdn
+  max = 100000
+  source = "/var/lib/f/tables/blocked_names.txt"
+  writable = true
+}
+
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if conntrack(pkt).state in [established, related] and not l7
+masquerade
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+drop if pkt.dst_port == 80 and http.host in blocked_names
+drop if pkt.proto == udp and pkt.dst_port == 443
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+```
+
+`blocked_names.txt` is an `fqdn` table: one entry a line, a name or `*.` and a name, each with a class (`*.tiktok.com=1`). `*.tiktok.com` covers `www.tiktok.com` and `a.b.tiktok.com`, not `tiktok.com` itself; list both if you mean both. The table is writable, so `einheit-f table add blocked_names '*.example.net=1'` adds a name without a recompile.
+
+`fwl compile` says what this holds:
+
+```
+l7: zone 'lan' holds tcp/443 (rule 2), tcp/80 (rule 3) for f-l7; f-l7 decides rules 2-5 and the default once per flow; fail closed: held while f-l7 is gone
+```
+
+## The fields
+
+| field | value |
+|---|---|
+| `tls.present` | a well-formed TLS ClientHello opened the connection |
+| `tls.sni` | the server name in it, lowercase, no trailing dot; absent if none or not a valid name |
+| `tls.alpn` | the protocols it offers (`h2`, `http/1.1`) |
+| `tls.ech` | `present` if it offers Encrypted Client Hello (real or GREASE), else `none` |
+| `http.present` | the connection opened with an HTTP/1.x request line |
+| `http.host` | the first request's `Host`, without its port |
+
+Operators: on a name `==`, `!=`, `ends_with ".suffix"` (the leading dot is required, so the match is by whole labels: `.tiktok.com` matches `www.tiktok.com` and never `nottiktok.com`) and `in <fqdn table>`; on `tls.alpn`, `contains "h2"`; `tls.present` and `http.present` are read bare (`not tls.present`).
+
+A field f-l7 did not read is **absent**, and every comparison on it is false, `!=` included: `drop if pkt.dst_port == 443 and tls.sni != "a.example"` does not drop a connection without a server name. To drop what is not TLS on 443, say so: `drop if pkt.dst_port == 443 and not tls.present`.
+
+## What the compiler asks of you
+
+- **Name the ports.** A rule with a Layer 7 field must bound `pkt.dst_port` (a port, a list, a range or a `port` table). Without it, every TCP connection of the zone would be held, and the error says how many ports that is. A rule names TCP or no protocol (it holds TCP either way); `pkt.proto == udp` is refused until QUIC is read (phase 2).
+- **Packet conditions `and` name conditions.** `drop if pkt.dst_port == 443 and (tls.sni == "a.example" or pkt.src_port == 5)` is refused: the packet part of the rule must say which connections are held.
+- **No per-packet fields beside a name.** TCP flags, `pkt.ttl`, `conntrack(pkt).state`, `count(...)` and rate limits differ between the packets of one connection; a name is decided once. Put such tests above the first Layer 7 rule.
+- **What follows the first Layer 7 rule is decided once per connection, by f-l7, for a held connection.** So the rules after it may be only `allow`, `drop`, `reject` and `redirect`, on addresses, ports, protocol, fed tables of those, and names. A `log`, a `count` or a rewrite there is refused with "move it above".
+- **Rewrites come first.** `masquerade`, `snat` and `dnat` go above the first Layer 7 rule: f-l7 sees the connection as the rewrites left it and never translates.
+- **Rules above the first Layer 7 rule still decide every packet**, held or not: a ban there still cuts an inspected connection.
+
+## `and not l7`
+
+`l7` is true for a packet of a connection the block holds (its protocol and ports match a Layer 7 rule). An "allow established" shortcut above the Layer 7 rules needs `and not l7`, or a connection f-l7 denied would be let through by the shortcut; the compiler warns when it is missing.
+
+## When f-l7 is not there
+
+f-l7 writes a heartbeat ten times a second. If it is older than a second, the zone's `l7_unavailable` decides:
+
+```fwl
+zone lan = [lan0] { l7_unavailable = bypass }
+zone wan = [wan0]
+
+@xdp(lan)
+drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+drop if pkt.proto == udp and pkt.dst_port == 443
+redirect to wan
+```
+
+`closed` (the default) holds a new connection's data until f-l7 is back; `bypass` lets it through uninspected, by the one way the rules after the first Layer 7 rule forward (here `redirect to wan`). If those rules forward more than one way, `bypass` is refused: an uninspected connection would have no single action. Connections already decided are not affected either way.
+
+`l7_names = all` asks f-l7 to record the name of every connection it allows as well as of every one it drops (the default, `drops`, records names on drops only).
+
+## The limits
+
+- **QUIC (HTTP/3) is not read yet.** A browser that speaks it reaches a name over UDP/443 uninspected. Until phase 2, drop UDP/443 on a zone with `tls.sni` rules, as the example does; Chrome and Firefox fall back to TCP within a second. The compiler warns about a zone with `tls.sni` rules that passes UDP/443.
+- **`http.host` judges the first request only.** A keep-alive connection carries more requests, to whatever `Host` they name; f decides the connection once. Rules on paths, methods or other headers are refused for that reason: they need a proxy that sees every request.
+- **`tls.sni` cannot see HTTP/2 connection coalescing.** A browser may send requests for several names over one connection opened for the first; f sees only that one.
+- **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with DNS observation on the clients' DNS, and keep the clients on a resolver the policy trusts. f never decrypts anything: if a name is hidden from f, it stays hidden. The compiler warns about an allow-list by `tls.sni`, where this matters most.
+- **Not inspected yet:** IPv6 extension headers, double VLAN tags, IP fragments of a held connection (dropped), TCP Fast Open (the data on the SYN is dropped and the client sends it again).
+
+In this version `fwd` refuses a bundle that holds connections, because f-l7 itself is not packaged yet; the compiler, its checks and the oracles are complete.

@@ -1,0 +1,12 @@
+name: "bypass needs one forwarding action"
+source_fw: |
+  zone lan = [lan0] { l7_unavailable = bypass }
+  zone wan = [wan0]
+  zone dmz = [dmz0]
+  @xdp(lan)
+  redirect to dmz if pkt.dst_port == 443 and tls.sni == "a.internal"
+  redirect to wan
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

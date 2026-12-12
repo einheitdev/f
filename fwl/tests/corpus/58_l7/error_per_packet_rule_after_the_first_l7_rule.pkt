@@ -1,0 +1,10 @@
+name: "a per-packet rule after the first L7 rule is refused"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_port == 443 and tls.sni == "a.example"
+  drop if pkt.ttl < 5
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

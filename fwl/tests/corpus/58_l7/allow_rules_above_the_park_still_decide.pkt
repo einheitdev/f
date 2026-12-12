@@ -1,0 +1,10 @@
+name: "rules above the first L7 rule decide every packet, held or not"
+source_fw: |
+  @xdp(eth0)
+  allow if pkt.src_ip in [10.9.0.0/16]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  drop
+test_packet:
+  builder: tls(src_ip="10.9.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.tiktok.com")
+expected:
+  bpf_action: allow

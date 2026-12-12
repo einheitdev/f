@@ -199,6 +199,14 @@ class L7Bench:
     if self._update(name, key, value) != 0:
       raise OSError(ctypes.get_errno(), f"update of {name} failed")
 
+  def dump(self, name: str) -> dict[bytes, bytes]:
+    """Every entry of a hash map the objects hold (empty when none)."""
+    for obj in self._objs:
+      out = bpf_runner.dump_map(self._lib, obj, name.encode())
+      if out is not None:
+        return out
+    return {}
+
   def events(self) -> list[l7_abi.Event]:
     """Every copy waiting in the rings, decoded, in ring order."""
     self._raw.clear()

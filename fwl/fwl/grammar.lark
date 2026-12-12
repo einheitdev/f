@@ -240,6 +240,7 @@ primary       : comparison
 bare_field    : value_field
 
 bool_primary  : TCP_FLAG_FIELD                -> bool_flag
+              | L7_FIELD                      -> l7_bool
               | IDENTIFIER                    -> bool_local
 
 // All comparisons share one production. The analyzer enforces type
@@ -261,6 +262,15 @@ comparison    : lvalue comp_op rvalue          -> value_compare
               | ENDPOINT_FIELD comp_op rvalue             -> endpoint_compare
               | ENDPOINT_FIELD "in" set_or_range          -> endpoint_in
               | "(" pair_read "," pair_read ")" "in" table_ref -> pair_in
+              | L7_FIELD comp_op l7_value                 -> l7_compare
+              | L7_FIELD ENDS_WITH STRING                 -> l7_ends_with
+              | L7_FIELD CONTAINS STRING                  -> l7_contains
+              | L7_FIELD "in" table_ref                   -> l7_in
+
+// Layer 7 (FWL_V04_SPEC.md § Layer 7): the right side of an L7 field's
+// comparison is a quoted name or a word (`tls.ech == present`). The
+// analyzer checks which goes with which field.
+l7_value      : STRING | IDENTIFIER
 
 // `(<local>, <peer>) in <policy table>` (FWL_V04_SPEC.md § Policy over
 // identities at scale): two identity reads, judged together with the
@@ -393,6 +403,15 @@ ZONE_FIELD.13      : /pkt\.zone(?![a-z0-9_])/
 // terminal for the reason pkt.zone has one: it is a property of the
 // hook, not a header field, and compares only as an identity does.
 ENDPOINT_FIELD.13  : /pkt\.endpoint(?![a-z0-9_])/
+
+// Layer 7: `tls.<name>`, `http.<name>`, `quic.<name>`, decided once
+// per flow by f-l7. One terminal for every such name, so a field that
+// does not exist (`http.path`) reaches the analyzer, which says why it
+// does not, rather than failing as a bare syntax error. The words
+// before the dot stay identifiers elsewhere.
+L7_FIELD.12        : /(tls|http|quic)\.[a-z_][a-z0-9_]*/
+ENDS_WITH.10       : /ends_with(?![a-z0-9_])/
+CONTAINS.10        : /contains(?![a-z0-9_])/
 
 // IV-A4 hook tokens. `@xdp` stays an anonymous literal, as it always
 // was, so nothing about an XDP block's parse changes.
