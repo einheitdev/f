@@ -2203,6 +2203,27 @@ TEST_F(BpfLoaderResolverTest, ReconcileOnAnAbsentPinRootIsQuiet) {
 // naming an opcode -- true, useless, and indistinguishable from a
 // policy the verifier disliked on its merits.
 
+// A bundle that holds flows for f-l7 fails closed with nobody to decide
+// them, and f-l7 is LAYER7_PHASE1.md milestone 4: until then fwd says
+// so and loads nothing.
+TEST(RefuseL7BundleTest, ABundleThatHoldsNothingLoads) {
+  EXPECT_FALSE(RefuseL7Bundle(nlohmann::json::object()).has_value());
+  EXPECT_FALSE(
+      RefuseL7Bundle(nlohmann::json{{"l7", nullptr}}).has_value());
+}
+
+TEST(RefuseL7BundleTest, ABundleThatHoldsFlowsIsRefusedByZone) {
+  nlohmann::json manifest = {
+      {"l7",
+       {{"abi", 1},
+        {"zones",
+         {{"lan", {{"fail", "closed"}}}, {"guest", {{"fail", "bypass"}}}}}}}};
+  auto why = RefuseL7Bundle(manifest);
+  ASSERT_TRUE(why.has_value());
+  EXPECT_NE(why->find("zones guest, lan"), std::string::npos) << *why;
+  EXPECT_NE(why->find("f-l7"), std::string::npos);
+}
+
 TEST(KernelAtLeastTest, ComparesTheNumericPartsInOrder) {
   EXPECT_TRUE(KernelAtLeast("6.6.0", "6.6"));
   EXPECT_TRUE(KernelAtLeast("6.18.43", "6.6"));

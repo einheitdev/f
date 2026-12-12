@@ -1,0 +1,274 @@
+/// @file l7_abi.h
+/// @brief The Layer 7 park's ABI: copy events, verdicts, the heartbeat.
+///
+/// f.planning/LAYER7_REDESIGN.md § 2; LAYER7_PHASE1.md milestone 1. For
+/// a flow a policy holds for inspection, a zone's `@xdp` program copies
+/// the client's opening data segments into one of `kRings` ring buffers
+/// and drops them; f-l7 reads the copies, decides, and writes the
+/// verdict into the flow's conntrack entry (the `l7_*` half of
+/// `ConnValue`, include/f/types.h). This header is that ABI for the C++
+/// side, f-l7's and fwd's: the event layout and its decoder, the
+/// verdict write, and the heartbeat write.
+///
+/// The layout is `fwl/fwl/l7_abi.py`'s. `tests/test_l7_abi.cc` pins the
+/// offsets here, and `fwl/tests/unit/test_l7_abi.py` holds the Python
+/// and the C the emitter writes to these same numbers.
+
+#ifndef INCLUDE_F_L7_ABI_H_
+#define INCLUDE_F_L7_ABI_H_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string_view>
+
+#include "f/types.h"
+
+namespace f::l7 {
+
+/// "FL7E": the first four bytes of every copy event.
+inline constexpr uint32_t kEventMagic = 0x464C3745u;
+inline constexpr uint8_t kEventVersion = 1;
+
+/// A conntrack entry's `l7_state`.
+enum class State : uint8_t {
+  kNone = 0,
+  kPending = 1,
+  kAllow = 2,
+  kDeny = 3,
+};
+
+/// `l7_rule` of an entry f-l7 has not decided, and of one the fail mode
+/// allowed uninspected.
+inline constexpr uint8_t kRuleNone = 0xFF;
+inline constexpr uint8_t kRuleBypass = 0xFE;
+
+/// Why a segment was copied: the flow is pending, or the segment
+/// reaches into an allowed flow's guarded range.
+enum class Kind : uint8_t {
+  kPending = 0,
+  kGuard = 1,
+};
+
+/// A tuple's and an event's `family`.
+inline constexpr uint8_t kFamilyIpv4 = 4;
+inline constexpr uint8_t kFamilyIpv6 = 6;
+
+/// An event's `flags`: the copy holds less of the packet than it has.
+inline constexpr uint8_t kFlagTruncated = 0x01;
+
+/// Bounds (LAYER7_REDESIGN.md § 2.3, § 2.7, § 10).
+inline constexpr size_t kCopyMax = 8192;
+inline constexpr uint8_t kCopiesPending = 64;
+inline constexpr uint8_t kCopiesMax = 192;
+inline constexpr size_t kRings = 4;
+inline constexpr size_t kRingBytes = size_t{4} << 20;
+inline constexpr uint64_t kHeartbeatStaleNs = 1'000'000'000;
+
+/// `fwl_l7_cfg` slots.
+inline constexpr uint32_t kCfgHeartbeat = 0;
+inline constexpr uint32_t kCfgSlots = 4;
+
+/// The pinned maps, by name.
+inline constexpr std::array<std::string_view, kRings> kRingMaps = {
+    "fwl_l7_ring0", "fwl_l7_ring1", "fwl_l7_ring2", "fwl_l7_ring3"};
+inline constexpr std::string_view kCfgMap = "fwl_l7_cfg";
+inline constexpr std::string_view kStatsMap = "fwl_l7_stats";
+
+/// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
+inline constexpr std::array<std::string_view, 22> kStatNames = {
+    "syn",
+    "syn_live",
+    "tfo_drop",
+    "ct_full",
+    "orphan",
+    "untracked",
+    "copy",
+    "copy_cap",
+    "ring_full",
+    "trunc",
+    "decided",
+    "deny_drop",
+    "guard_copy",
+    "guard_drop",
+    "guard_clear",
+    "guard_stale",
+    "unavailable_drop",
+    "unavailable_bypass",
+    "reply_deny_drop",
+    "frag_drop",
+    "malformed",
+    "pending_pass"};
+
+/// One tuple of an event as the datapath writes it: addresses as on
+/// the wire (IPv4 in word 0), ports in host order as conntrack keys
+/// them, the family 4 or 6.
+struct RawTuple {
+  uint32_t saddr[4];
+  uint32_t daddr[4];
+  uint16_t sport;
+  uint16_t dport;
+  uint8_t family;
+  uint8_t pad[3];
+};
+
+static_assert(sizeof(RawTuple) == 40);
+
+/// An event's header as the datapath writes it; the packet from its IP
+/// header on follows, `len` bytes of it.
+struct RawEvent {
+  uint32_t magic;
+  uint8_t version;
+  uint8_t kind;
+  uint8_t family;
+  uint8_t flags;
+  uint32_t zone_id;
+  uint32_t base_seq;
+  uint32_t ifindex;
+  uint32_t egress_ifindex;
+  uint16_t l4_off;
+  uint16_t gso_size;
+  uint16_t len;
+  uint16_t pad;
+  uint32_t pkt_len;
+  uint32_t pad2;
+  uint64_t ts_ns;
+  RawTuple key;
+  RawTuple wire;
+};
+
+static_assert(sizeof(RawEvent) == 128);
+
+/// A tuple, decoded.
+struct Tuple {
+  uint8_t family = 0;
+  std::array<uint8_t, 16> saddr{};
+  std::array<uint8_t, 16> daddr{};
+  uint16_t sport = 0;
+  uint16_t dport = 0;
+};
+
+/// One copy event, decoded. `data` points into the record it was
+/// decoded from, which must outlive it.
+struct Event {
+  Kind kind = Kind::kPending;
+  uint8_t family = 0;
+  uint8_t flags = 0;
+  uint32_t zone_id = 0;
+  uint32_t base_seq = 0;
+  uint32_t ifindex = 0;
+  uint32_t egress_ifindex = 0;
+  uint16_t l4_off = 0;
+  uint16_t gso_size = 0;
+  uint32_t pkt_len = 0;
+  uint64_t ts_ns = 0;
+  /// The flow as the box routes it: what conntrack keys.
+  Tuple key;
+  /// The flow as the client sent it: what a RST to the client is from.
+  Tuple wire;
+  std::span<const uint8_t> data;
+};
+
+enum class DecodeError {
+  kShort,
+  kMagic,
+  kVersion,
+  kKind,
+  kFamily,
+  kLength,
+};
+
+/// What a record is wrong by, for a log line.
+auto DecodeErrorName(DecodeError error) -> std::string_view;
+
+/// Decodes one ring record. Refuses a record that does not say this
+/// layout, because a changed layout read as this one is plausible
+/// wrong data.
+auto DecodeEvent(std::span<const uint8_t> record)
+    -> std::expected<Event, DecodeError>;
+
+/// The conntrack key of a tuple of family 4, and of family 6.
+auto ConnKeyOf(const Tuple& tuple) -> ConnKey;
+auto ConnKey6Of(const Tuple& tuple) -> ConnKey6;
+
+/// A decision as f-l7 writes it.
+struct Verdict {
+  State state = State::kPending;
+  /// After an allow: the length decided on, guarded until the server
+  /// acknowledges past it.
+  uint16_t guard = 0;
+  uint8_t rule = kRuleNone;
+};
+
+/// The entry `old` with `verdict` written into its L7 half. The copy
+/// count restarts, since guarded copies have a budget of their own.
+auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue;
+
+/// One conntrack map (`conntrack` or `conntrack6`), by its key bytes.
+/// An interface so the verdict write is testable without a kernel.
+class CtMap {
+ public:
+  virtual ~CtMap() = default;
+  /// False if the key has no entry.
+  virtual auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool = 0;
+  /// Replaces an existing entry only (BPF_EXIST); errno on failure.
+  virtual auto UpdateExisting(std::span<const uint8_t> key,
+                              const ConnValue& value) -> int = 0;
+};
+
+enum class WriteResult {
+  kWritten,
+  /// The entry is gone (reaped or evicted): nothing is written, and an
+  /// entry is not made again for a flow conntrack no longer tracks.
+  kGone,
+  kFailed,
+};
+
+/// Writes `verdict` into the flow's entry: read, change the L7 half,
+/// write back. The datapath may change the entry between the read and
+/// the write; what it changes there (the packet count, a mark) is lost,
+/// which costs at most a longer idle timeout (LAYER7_PHASE1.md,
+/// finding 9).
+auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
+                  const Verdict& verdict) -> WriteResult;
+
+/// The heartbeat map (`fwl_l7_cfg`). An interface for the same reason.
+class CfgMap {
+ public:
+  virtual ~CfgMap() = default;
+  /// errno on failure.
+  virtual auto Update(uint32_t slot, uint64_t value) -> int = 0;
+};
+
+/// f-l7 saying it is there, at `now_ns` on CLOCK_MONOTONIC (what
+/// `bpf_ktime_get_ns` reads). False if the write failed.
+auto WriteHeartbeat(CfgMap& map, uint64_t now_ns) -> bool;
+
+/// `CtMap` and `CfgMap` over map file descriptors.
+class FdCtMap : public CtMap {
+ public:
+  explicit FdCtMap(int fd) : fd_(fd) {}
+
+  auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool override;
+  auto UpdateExisting(std::span<const uint8_t> key, const ConnValue& value)
+      -> int override;
+
+ private:
+  int fd_;
+};
+
+class FdCfgMap : public CfgMap {
+ public:
+  explicit FdCfgMap(int fd) : fd_(fd) {}
+
+  auto Update(uint32_t slot, uint64_t value) -> int override;
+
+ private:
+  int fd_;
+};
+
+}  // namespace f::l7
+
+#endif  // INCLUDE_F_L7_ABI_H_
