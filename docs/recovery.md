@@ -333,6 +333,69 @@ Check the `ATTACHED` and `MODE` columns afterwards. A declared interface with no
 
 ---
 
+## `fd` will not start: a port "already runs XDP program ... which fd did not attach"
+
+**Symptom:** `fd` does not come up, the box does not forward (it fails closed), and the journal says:
+
+```
+Init failed: LoadZoneBundle: zone 'lan': interface enp0s3 (ifindex 3) already runs XDP program id 3118 '?', which fd did not attach; refusing to replace it.
+```
+
+`fd` will not replace an XDP program it cannot prove is its own. On a Kubernetes node that program is usually the CNI's, and evicting it would cut every pod off. `fd.service` gives `fd` no `CAP_SYS_ADMIN`, so `fd` cannot read another program's name by its id: it shows `'?'`. What tells `fd` a program is its own is the record it pins when it attaches one, `/sys/fs/bpf/f/attached/xdp-<ifindex>`.
+
+**How a box got here on its own.** Until 0.18, `fd`'s stop detached each port without saying which XDP mode the program ran in. On a NIC whose driver has native XDP (virtio_net, ixgbe, i40e, mlx5) the kernel takes that to mean the native slot. A port running *generic* XDP (`MODE generic` in `show zones`) kept its program, the kernel reported success, and `fd` removed the record. The next start found an unrecorded program and refused the port. On a box whose LAN port ran generic after a cold start, a plain `systemctl restart fd`, or the restart in `einheit-f update apply`, was enough.
+
+**What f does about it now:**
+
+- The stop detaches each program in the mode it runs in, only if it is still `fd`'s own, and asks the kernel afterwards. The record goes only once the port is confirmed bare. A detach that fails keeps the record, and the next start adopts the program instead of refusing it.
+- Before `fd` starts, `fd.service` runs `fwd reclaim-xdp` with full privileges. On each zone port of the `current` and `last-known-good` bundles it reads the program that is there. It records it as `fd`'s only when the name is one fwl gives its programs (`fwl_prog`, `fwl_stage_N`) **and** the program uses a map pinned under `/sys/fs/bpf/f`. A name is a string anyone can choose; `fd`'s pinned maps are its own files. It never detaches anything. The journal says what it recorded (`reclaim-xdp: enp0s3: program id 3118 'fwl_prog' was left on the port by an fd that did not detach it ...`) and what it left alone, and why.
+- The refusal is no longer counted by the bundle guard. Somebody else's program on a port is a fact about the box, not about the bundle, and two refused starts used to quarantine a policy that had never failed.
+
+**Recovery, when the refusal stands.** It stands when the program really is not `fd`'s, or when `reclaim-xdp` could not tell (its journal lines under `fd` say which). Look at the program as root:
+
+```
+$ sudo ip -d link show dev enp0s3
+3: enp0s3: <...> mtu 1500 xdpgeneric qdisc fq_codel state UP ...
+    prog/xdp id 3118 name fwl_prog tag 4d94b7d5fa715dc8 jited
+```
+
+If it is not f's, find out what put it there before you remove it. If it is meant to go, detach it **in the mode it runs in**. The refusal names the command. Plain `xdp off` reaches only the native slot: on a port showing `xdpgeneric` it returns success and changes nothing.
+
+```
+$ sudo ip link set dev enp0s3 xdpgeneric off    # xdpgeneric in ip link
+$ sudo ip link set dev enp0s3 xdpdrv off        # xdp in ip link
+$ sudo systemctl reset-failed fd
+$ sudo systemctl start fd
+```
+
+A box that ran a version before 0.18 may also have its bundle quarantined by the refused starts (`fctl status` shows the bundle guard's `last_error`). After the port is clean, remove the guard's record so the bundle gets its attempts back:
+
+```
+$ sudo rm /var/lib/f/compiled/.load-attempt.json
+$ sudo systemctl start fd
+```
+
+---
+
+## An update rolled back and the box still did not come up (`rollback-failed`)
+
+**Symptom:** Settings, Updates (or `einheit-f update check`) shows the last update as `rollback-failed`, the previous version is installed again, and `fd` does not run.
+
+The bundle guard counts every start of a bundle that does not reach "attached", and after two it quarantines the bundle. An update does not change the bundle: the new version's `fwd` and the old one load the same `current`. Until 0.18, a new version whose `fwd` failed twice left the guard's record behind, and the old `fwd` put back by the rollback found its own bundle quarantined and refused to start. The rollback was doomed by the forward attempt's failures.
+
+Since 0.18 the rollback removes the guard's record, `/var/lib/f/compiled/.load-attempt.json`, before it starts the old `fwd`, when every start the record counts was made after the update began. The f-update journal says so (`cleared fd's bundle guard record: 2 failed start(s) of bundle ...`). A record from before the update is the box's own and is left alone.
+
+**Recovery, on a box whose updater is older.** Read why the new version failed in `journalctl -u fd`, deal with that first (the entry above, for a port that "already runs XDP program"), then:
+
+```
+$ sudo rm /var/lib/f/compiled/.load-attempt.json
+$ sudo systemctl reset-failed fd
+$ sudo systemctl start fd
+$ einheit-f show zones
+```
+
+---
+
 ## NAT stops working for new flows
 
 **Symptom:** existing connections through the box keep working; new ones go out and nothing comes back. Typically after a long soak or a scan, with many short-lived flows.
@@ -469,6 +532,8 @@ fd[412]: forwarding: net.ipv4.ip_forward 1 -> 0 (fd is stopping: XDP is
 | `/var/lib/f/dnsmasq.leases` | dnsmasq's lease database. Read-only to us. | dnsmasq |
 | `/var/lib/f/devices.json` | Device history: when each MAC first appeared. | whatever runs `show leases` |
 | `/sys/fs/bpf/f/` | Pinned BPF maps: conntrack and NAT state. | `fd` |
+| `/sys/fs/bpf/f/attached/` | The record of each XDP program `fd` attached, one per port: what lets the next `fd` adopt it. Removed only once a detach is confirmed. | `fd`, and `fwd reclaim-xdp` before it starts |
+| `/var/lib/f/compiled/.load-attempt.json` | The bundle guard's count of starts that never attached. Absent on a healthy box. | `fd`; removed by an update's rollback when the new version made it |
 
 `devices.json` is the only file here that records something nothing else knows. Delete it and every device on the segment reverts to "found, not watched": ages become `>=` bounds and nothing is marked `NEW` until the next arrival. That is a loss of information, not a fault, and the view says so the first time it runs afterwards.
 

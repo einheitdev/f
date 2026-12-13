@@ -447,6 +447,7 @@ add_library(libf-engine STATIC
   src/tc_egress.cc
   src/watcher.cc
   src/xdp_modes.cc
+  src/xdp_ownership.cc
 )
 
 target_include_directories(libf-engine PUBLIC

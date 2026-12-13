@@ -48,3 +48,12 @@ def test_fd_service_hands_its_failure_to_the_retry():
   unit = (pathlib.Path(__file__).resolve().parents[1] / "systemd" /
           "fd.service").read_text()
   assert "OnFailure=f-fd-retry.service" in unit
+
+def test_fd_service_reclaims_a_leftover_before_fd_starts():
+  unit = (pathlib.Path(__file__).resolve().parents[1] / "systemd" /
+          "fd.service").read_text()
+  # With full privileges ('+'), and never holding up the start ('-').
+  pre = [line for line in unit.splitlines()
+         if line.startswith("ExecStartPre=")]
+  assert pre == ["ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp"]
+  assert unit.index("ExecStartPre=") < unit.index("ExecStart=/usr/bin/fwd")

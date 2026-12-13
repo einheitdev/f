@@ -1543,6 +1543,38 @@ class Updater:
     who = req.get("by", "") or "root"
     return self.rollback(st, f"{who} asked for it", req.get("by", ""))
 
+  def clear_failed_attempts(self, since_s):
+    """Remove fd's bundle-guard record (`.load-attempt.json`) when every
+    start it counts was made since `since_s`, the moment the update
+    began; whether it was removed.
+
+    Those starts were the new version's. The guard quarantines a bundle
+    that a fwd started twice without attaching, and the version going
+    back loads the same bundle: left in place, the record from the
+    failed forward attempt made the rollback fail too, on a bundle the
+    old version had run until minutes before. A record older than the
+    update is the box's own and is left alone."""
+    path = os.path.join(self.paths.compiled, ".load-attempt.json")
+    try:
+      with open(path, encoding="utf-8") as f:
+        rec = json.load(f)
+    except (OSError, ValueError):
+      return False
+    first = rec.get("first_s") if isinstance(rec, dict) else None
+    if not isinstance(first, int) or first < int(since_s or 0):
+      return False
+    try:
+      os.unlink(path)
+    except OSError as e:
+      self.log(f"fd's bundle guard record could not be removed: {e}")
+      return False
+    self.log(
+      f"cleared fd's bundle guard record: {rec.get('attempts', 0)} failed "
+      f"start(s) of bundle {rec.get('version', '?')} during the update "
+      f"({rec.get('last_error') or 'no reason recorded'}); the version "
+      "going back gets its own")
+    return True
+
   def rollback(self, st, reason, by=""):
     """Put back the version the box had and the configuration it had,
     and check the box against how it was before."""
@@ -1579,6 +1611,9 @@ class Updater:
       restart_fd = True
     if "/etc/f/fd.yaml" in changed:
       restart_fd = True
+    # Before fd is started again: the version going back must not
+    # find its bundle quarantined by what the new one did.
+    self.clear_failed_attempts(pending.get("applied_s", 0))
     for unit in reversed(stopped):
       self.sys.run(["systemctl", "start", unit], timeout=120)
     self.restart_stale()

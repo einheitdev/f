@@ -87,6 +87,22 @@ these may never do to this machine: they keep to it).
       OLD installed and provisioned, f's source pointing at URL, an
       admin with FILE's password, nothing checked or pending, and no
       lifetime (`console_vm.py down --state STATE` stops it).
+
+  console_vm_scenarios.py leftover --deb OLD --new-debs NEW --pool DIR
+                          --repo DIR --repo-url URL --key-state DIR
+                          --apt-repo-tool SITE/tools/apt_repo.py
+      The owner's box of 2026-12-13: two single-queue virtio-net ports,
+      the LAN one running generic XDP after a cold start. OLD is a
+      version whose stop left the LAN's generic program on the port
+      and removed its record, so the next fwd refused the port. Install
+      OLD, then `einheit-f update apply` NEW (repacked above it) over
+      it: NEW's start must reclaim and adopt what OLD's stop left, and
+      the box come up healthy. Then NEW's own stop must leave both
+      ports bare, and a forced failed update from NEW (its fwd's starts
+      counted by the bundle guard until the bundle is quarantined) must
+      roll back to NEW healthy, the guard's record of the failed starts
+      cleared. The firewall's time off the LAN port is measured as the
+      update walk measures it.
 """
 
 import argparse
@@ -847,6 +863,183 @@ def update(state, args, ssh_port, console_port):
   c.that("rolled back" in journal, "and so does the journal")
   results["journal_lines"] = len(journal.splitlines())
   print(f"results: {json.dumps(results)}")
+  print(f"{c.passed} checks passed, {len(c.failed)} failed")
+  for what in c.failed:
+    print(f"  failed: {what}")
+  return 0 if not c.failed else 1
+
+def xdp_modes(links):
+  """Each port's XDP attachment from `ip -o link` output: `xdp` (native),
+  `xdpgeneric`, `xdpoffload` or `xdpmulti`; ports without one absent."""
+  out = {}
+  for line in links.splitlines():
+    m = re.match(r"\d+:\s+([^:@]+)[^>]*>\s.*?\b(xdp(?:generic|offload|"
+                 r"multi)?)\b", line)
+    if m:
+      out[m.group(1)] = m.group(2)
+  return out
+
+def leftover(state, args, ssh_port, console_port):
+  """The owner's box of 2026-12-13, and the update that broke it; 0 when
+  every check held."""
+  def sh(script, check=True, stdin=None):
+    return console_vm.guest(state, ssh_port, script, check=check,
+                            stdin=stdin)
+  c = walk.Checks()
+  sys.path.insert(0, str(HERE))
+  import update_test_repo as utr  # pylint: disable=import-outside-toplevel
+  old = utr.run(["dpkg-deb", "-f", meta_package(args.deb),
+                 "Version"]).stdout.strip()
+  new, broken, _ = walk_versions(old)
+  pool = pathlib.Path(args.pool)
+  pool.mkdir(parents=True, exist_ok=True)
+  for deb in pool.glob("*.deb"):
+    deb.unlink()
+  utr.run(["cp", *console_vm.package_files(args.deb), pool])
+  fixed = console_vm.package_files(args.new_debs)
+  utr.repack_set(fixed, new, pool,
+                 "### Fixed\n\n- fwd reclaims the XDP program an earlier "
+                 "stop left on a generic port")
+  utr.repack_set(fixed, broken, pool, trip_guard=True)
+  utr.build(pool, args.repo, args.key_state, args.apt_repo_tool)
+
+  # console_vm's own NIC shape is the owner's: two virtio-net ports of
+  # one queue each on a guest of two vCPUs.
+  console_vm.boot(state, ssh_port, console_port)
+  console_vm.install(state, ssh_port, args.deb, "old.deb")
+  wan, lan = console_vm.port_names(sh("ip -br link").stdout)
+  done = sh("/usr/share/f/firstboot.py --non-interactive --provision -",
+            check=False, stdin=console_vm.provision_document(wan, lan))
+  c.that(done.returncode == 0, f"{old} is installed and provisioned",
+         done.stdout[-300:])
+  key = pathlib.Path(args.key_state) / "repo-key" / "key.asc"
+  sh("cat > /usr/share/keyrings/einheit-archive-keyring.asc",
+     stdin=key.read_text())
+  sh(f"printf 'repository: {args.repo_url}\\n' > /etc/f/update.yaml")
+  channels = sh(f"ethtool -l {lan} | grep -A4 '^Current' | "
+                "awk '/Combined/ {print $2}'", check=False).stdout.strip()
+  c.that(channels == "1", f"the LAN port {lan} has a single queue",
+         channels)
+
+  def cold_start(leaky=False):
+    # What fd runs after an upgrade or a boot: a hot reload moves the
+    # LAN port to native, and its stop then never showed the fault.
+    # OLD's own stop would leave the program it is about to be tested
+    # on (`leaky`): it is taken off by hand, in its mode, first. The
+    # walk starts fd more often than fd.service's start limit allows
+    # (three in five minutes), and only the walk does: reset it first.
+    if leaky:
+      sh(f"systemctl stop fd; ip link set dev {lan} xdpgeneric off; "
+         f"ip link set dev {wan} xdpgeneric off; systemctl reset-failed "
+         "fd; systemctl start fd; sleep 3", check=False)
+    else:
+      sh("systemctl reset-failed fd; systemctl restart fd; sleep 3",
+         check=False)
+    return xdp_modes(sh("ip -o link show").stdout)
+
+  modes = cold_start(leaky=True)
+  c.that(modes.get(lan) == "xdpgeneric" and modes.get(wan) == "xdp",
+         f"cold, {lan} runs generic XDP and {wan} native: the incident's "
+         "shape", str(modes))
+  out = sh("einheit-f --width 200 update check 2>&1", check=False)
+  c.that(out.returncode == 0 and broken in out.stdout,
+         f"`update check` reaches the repository and finds {broken}",
+         out.stdout[-300:])
+
+  print(f"{old} to {new}: the old stop leaves the generic program")
+  since = sh("date +%s").stdout.strip()
+  _watch(sh, lan, "f-lo-watch1")
+  out = sh(f"einheit-f update apply {new} 2>&1", check=False)
+  c.that(out.returncode == 0, "`update apply` starts it", out.stdout[-300:])
+  st = _wait_phase(sh, ("confirming", "idle"), 900)
+  time.sleep(3)
+  gap, off, rows, unfiltered = _gap(sh, "f-lo-watch1")
+  print(f"       the firewall was off the LAN port for about {gap:.1f} s "
+        f"({off} of {rows} samples)")
+  c.that(st.get("phase") == "confirming",
+         f"{new} is installed, checked, and waits to be confirmed",
+         str(st.get("last"))[:400])
+  fd_log = sh(f"journalctl -t fd --since @{since} --no-pager",
+              check=False).stdout
+  c.that(re.search(rf"reclaim-xdp: {lan}: program id \d+ 'fwl_prog'",
+                   fd_log) is not None,
+         f"the old fwd's stop left fwl_prog on {lan} unrecorded, and the "
+         "new fwd's reclaim recorded it",
+         "\n".join(fd_log.splitlines()[-15:]))
+  c.that("adopting program id" in fd_log,
+         "and the new fwd adopted it instead of refusing the port")
+  c.that("refusing to replace it" not in fd_log,
+         "no start refused the port")
+  c.that(sh("systemctl is-active fd f-confd einheit-f-ui",
+            check=False).stdout.split() == ["active"] * 3,
+         "fd, f-confd and the console run")
+  modes = xdp_modes(sh("ip -o link show").stdout)
+  c.that(lan in modes and wan in modes, "the policy is on both ports",
+         str(modes))
+  c.that(sh("test -e /var/lib/f/compiled/.load-attempt.json && echo yes "
+            "|| echo no", check=False).stdout.strip() == "no",
+         "the bundle guard counts no failed start")
+  c.that(not unfiltered, "the box never forwarded unfiltered",
+         str(unfiltered[:3]))
+  out = sh("einheit-f update confirm 2>&1", check=False)
+  st = _wait_phase(sh, ("idle",), 180)
+  c.that((st.get("last") or {}).get("outcome") == "confirmed",
+         f"{new} is confirmed", str(st.get("last"))[:300])
+
+  print(f"{new}'s own stop, with {lan} generic")
+  modes = cold_start()
+  c.that(modes.get(lan) == "xdpgeneric", f"{lan} runs generic again",
+         str(modes))
+  sh("systemctl stop fd", check=False)
+  bare = xdp_modes(sh("ip -o link show").stdout)
+  c.that(not bare, "a stop leaves both ports bare", str(bare))
+  records = sh("ls /sys/fs/bpf/f/attached 2>/dev/null", check=False).stdout
+  c.that(not records.split(), "and no record of an attachment",
+         records)
+  sh("systemctl reset-failed fd; systemctl start fd; sleep 3", check=False)
+  c.that(sh("systemctl is-active fd", check=False).stdout.strip() ==
+         "active" and len(xdp_modes(sh("ip -o link show").stdout)) == 2,
+         "fd starts again, the policy on both ports")
+
+  print(f"{broken}: a forced failed update, its starts counted by the "
+        "bundle guard")
+  cold_start()
+  sh("einheit-f update check >/dev/null 2>&1", check=False)
+  before_policy = _policy(sh)
+  since = sh("date +%s").stdout.strip()
+  _watch(sh, lan, "f-lo-watch2")
+  out = sh(f"einheit-f update apply {broken} 2>&1", check=False)
+  c.that(out.returncode == 0, "`update apply` starts it", out.stdout[-300:])
+  st = _wait_phase(sh, ("idle", "confirming"), 900)
+  time.sleep(3)
+  gap, off, rows, unfiltered = _gap(sh, "f-lo-watch2")
+  print(f"       the firewall was off the LAN port for about {gap:.1f} s at "
+        f"its longest ({off} of {rows} samples)")
+  last = st.get("last") or {}
+  c.that(last.get("outcome") == "rolled-back",
+         "the box rolled itself back, healthy", str(last)[:500])
+  c.that(sh("dpkg-query -W -f '${Version}' f-firewall").stdout == new,
+         f"{new} is installed again")
+  c.that(sh("systemctl is-active fd f-confd einheit-f-ui",
+            check=False).stdout.split() == ["active"] * 3 and
+         _policy(sh) == before_policy,
+         "fd, f-confd and the console run, the same policy on both ports",
+         f"{_policy(sh)} vs {before_policy}")
+  c.that(sh("test -e /var/lib/f/compiled/.load-attempt.json && echo yes "
+            "|| echo no", check=False).stdout.strip() == "no",
+         "the guard's record of the failed starts is gone")
+  upd_log = sh(f"journalctl -t f-update --since @{since} --no-pager",
+               check=False).stdout
+  c.that("cleared fd's bundle guard record" in upd_log,
+         "f-update says it cleared it", "\n".join(upd_log.splitlines()[-10:]))
+  fd_log = sh(f"journalctl -t fd --since @{since} --no-pager",
+              check=False).stdout
+  c.that("recorded as fd's" not in fd_log and
+         "refusing to replace it" not in fd_log,
+         f"{new}'s stop left nothing to reclaim",
+         "\n".join(fd_log.splitlines()[-15:]))
+  c.that(not unfiltered, "the box never forwarded unfiltered",
+         str(unfiltered[:3]))
   print(f"{c.passed} checks passed, {len(c.failed)} failed")
   for what in c.failed:
     print(f"  failed: {what}")
@@ -1637,7 +1830,7 @@ def main():
   ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
   ap.add_argument("what", choices=["upgrade", "factory", "clash", "update",
                                    "owner", "backups", "history",
-                                   "policydir", "ssh"])
+                                   "policydir", "ssh", "leftover"])
   ap.add_argument("--state", type=pathlib.Path,
                   default=console_vm.default_state())
   ap.add_argument("--deb", type=pathlib.Path, required=True)
@@ -1688,6 +1881,10 @@ def main():
       return backups(args.state, args, args.ssh_port, args.console_port)
     if args.what == "update":
       return update(args.state, args, args.ssh_port, args.console_port)
+    if args.what == "leftover":
+      if not args.new_debs:
+        sys.exit("--new-debs is required: the fixed version's packages")
+      return leftover(args.state, args, args.ssh_port, args.console_port)
     if args.what == "ssh":
       if not args.alt_port:
         sys.exit("--alt-port is required")

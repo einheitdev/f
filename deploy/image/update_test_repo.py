@@ -9,6 +9,7 @@ way einheit.dev/repo is built and signed with a throwaway key.
 
   update_test_repo.py repack --deb A.deb [--deb B.deb]... --version V
                              --out DIR [--changes TEXT] [--break-fd]
+                             [--trip-guard]
       The packages at another version, as one set: each control file's
       Version, the relations between them (`(= old)` and the core's
       range of upstream versions) moved to V, and a section for V in
@@ -16,7 +17,10 @@ way einheit.dev/repo is built and signed with a throwaway key.
       `Changes` field has something to say. Replaces and Breaks stay:
       they name the past. --break-fd replaces the daemon (/usr/bin/fwd,
       or /usr/bin/fd before 0.17) with a program that exits 1: a new
-      version whose datapath does not start.
+      version whose datapath does not start. --trip-guard replaces it
+      with one whose every start is also counted by fd's bundle guard,
+      as a load the kernel refuses is: two starts quarantine the bundle
+      the version going back loads too.
 
   update_test_repo.py build --pool DIR --out REPO --state DIR
                             --apt-repo-tool SITE/tools/apt_repo.py
@@ -44,6 +48,37 @@ SIGNER = "test@f-update.invalid"
 BROKEN_FD = ("#!/bin/sh\n"
              "echo 'fwd: broken on purpose by the update walk' >&2\n"
              "exit 1\n")
+# A daemon whose `run` fails as a refused load does, counted in the
+# record fd's bundle guard keeps (src/bundle_guard.cc); its other
+# subcommands (fd.service's ExecStartPre and ExecStopPost) do nothing.
+TRIP_GUARD_FD = '''#!/usr/bin/python3
+"""fwd, broken on purpose by the update walk: its load is refused."""
+import json
+import os
+import sys
+import time
+if "run" not in sys.argv[1:]:
+  sys.exit(0)
+d = os.environ.get("F_WALK_COMPILED", "/var/lib/f/compiled")
+v = os.path.basename(os.readlink(os.path.join(d, "current")))
+path = os.path.join(d, ".load-attempt.json")
+try:
+  with open(path, encoding="utf-8") as f:
+    rec = json.load(f)
+except (OSError, ValueError):
+  rec = {}
+now = int(time.time())
+if rec.get("version") != v:
+  rec = {"version": v, "attempts": 0, "first_s": now}
+rec.update(attempts=rec["attempts"] + 1, last_s=now,
+           last_error="fwd broken on purpose by the update walk: its "
+           "load is refused")
+with open(path, "w", encoding="utf-8") as f:
+  json.dump(rec, f, indent=2)
+print("fwd: broken on purpose by the update walk (load refused)",
+      file=sys.stderr)
+sys.exit(1)
+'''
 # The daemon's program, by its name since 0.17 and before.
 DAEMONS = ("usr/bin/fwd", "usr/bin/fd")
 # The control fields whose relations name the set's own version.
@@ -110,20 +145,25 @@ def move_relations(text, old, new):
     out.append(line)
   return "\n".join(out) + "\n"
 
-def repack(debs, version, out_dir, changes="", break_fd=False):
+def repack(debs, version, out_dir, changes="", break_fd=False,
+           trip_guard=False):
   """The packages `debs` (one path, or a list of a set's) as
   `version`; the new .debs' paths, or the one path for one path."""
   if isinstance(debs, (str, pathlib.Path)):
-    return repack_set([debs], version, out_dir, changes, break_fd)[0]
-  return repack_set(debs, version, out_dir, changes, break_fd)
+    return repack_set([debs], version, out_dir, changes, break_fd,
+                      trip_guard)[0]
+  return repack_set(debs, version, out_dir, changes, break_fd, trip_guard)
 
-def repack_set(debs, version, out_dir, changes="", break_fd=False):
+def repack_set(debs, version, out_dir, changes="", break_fd=False,
+               trip_guard=False):
   """Each of `debs` as `version`; the new paths, in the same order."""
-  return [repack_one(deb, version, out_dir, changes, break_fd)
+  return [repack_one(deb, version, out_dir, changes, break_fd, trip_guard)
           for deb in debs]
 
-def repack_one(deb, version, out_dir, changes="", break_fd=False):
-  """One package of a set as `version`; the new .deb's path."""
+def repack_one(deb, version, out_dir, changes="", break_fd=False,
+               trip_guard=False):
+  """One package of a set as `version`; the new .deb's path. With
+  `trip_guard` the daemon is TRIP_GUARD_FD, with `break_fd` BROKEN_FD."""
   out_dir = pathlib.Path(out_dir)
   out_dir.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(prefix="f-repack-") as tmp:
@@ -144,8 +184,8 @@ def repack_one(deb, version, out_dir, changes="", break_fd=False):
       changed.append(log)
     for daemon in DAEMONS:
       fd = tree / daemon
-      if break_fd and fd.exists():
-        fd.write_text(BROKEN_FD)
+      if (break_fd or trip_guard) and fd.exists():
+        fd.write_text(TRIP_GUARD_FD if trip_guard else BROKEN_FD)
         fd.chmod(0o755)
         changed.append(fd)
     sums = tree / "DEBIAN" / "md5sums"
@@ -199,6 +239,7 @@ def main(argv=None):
   r.add_argument("--out", required=True)
   r.add_argument("--changes", default="")
   r.add_argument("--break-fd", action="store_true")
+  r.add_argument("--trip-guard", action="store_true")
   b = sub.add_parser("build")
   b.add_argument("--pool", required=True)
   b.add_argument("--out", required=True)
@@ -210,7 +251,7 @@ def main(argv=None):
     print(make_key(args.state))
   elif args.what == "repack":
     for path in repack_set(args.deb, args.version, args.out, args.changes,
-                           args.break_fd):
+                           args.break_fd, args.trip_guard):
       print(path)
   else:
     debs, archs = build(args.pool, args.out, args.state,

@@ -190,6 +190,10 @@ class FakeBox(fu.System):
     # The bundle a started fd falls back to, '' when it loads `current`.
     self.fd_falls_back_to = ""
     self.fd_degraded = False
+    # A broken fd that fails the way a refused load does: its starts are
+    # counted by the bundle guard, which then quarantines the bundle,
+    # and an fd started with the bundle quarantined does not come up.
+    self.trips_guard = False
 
   def now(self):
     return self.t
@@ -260,7 +264,13 @@ class FakeBox(fu.System):
     if argv[:2] == ["systemctl", "restart"]:
       self.exe[argv[2]] = "new" if argv[2] in self.exe else ""
       if argv[2] == "fd.service":
-        self.fd_failed = not self.healthy()
+        guard = self.at("/var/lib/f/compiled/.load-attempt.json")
+        if self.trips_guard and not self.healthy():
+          with open(guard, "w", encoding="utf-8") as f:
+            json.dump({"version": "v-1", "attempts": 2,
+                       "first_s": int(self.t), "last_s": int(self.t),
+                       "last_error": "LoadZoneBundle: refused"}, f)
+        self.fd_failed = not self.healthy() or os.path.exists(guard)
         # A started fd says what it loaded.
         self.fd_says = self.fd_falls_back_to or None
         self.fd_degraded = bool(self.fd_falls_back_to)
@@ -893,3 +903,35 @@ def test_going_back_restarts_fd_onto_the_old_name(box, monkeypatch):
   fake.exe["fd.service"] = "fwd, deleted"
   fake.exe["f-confd.service"] = fake.exe["einheit-f-ui.service"] = "new"
   assert up.restart_stale() == ["fd.service"]
+
+def test_a_rollback_is_not_doomed_by_the_new_versions_failed_starts(box):
+  fake, up, root = box
+  fake.broken.add("0.17.1-1")
+  fake.trips_guard = True
+  ask(up, "check")
+  res = ask(up, "apply")
+  # The new fwd's two refused starts quarantined the bundle both
+  # versions load; the old one, put back, would have refused it too.
+  assert res["outcome"] == "rolled-back", res
+  assert fake.installed == "0.17.0-1"
+  assert not fake.fd_failed
+  assert not (root / "var/lib/f/compiled/.load-attempt.json").exists()
+
+def test_a_guard_record_from_before_the_update_is_left_alone(box):
+  fake, up, root = box
+  record = root / "var/lib/f/compiled/.load-attempt.json"
+  record.write_text(json.dumps({"version": "v-1", "attempts": 2,
+                                "first_s": int(fake.t) - 3600}))
+  assert not up.clear_failed_attempts(int(fake.t))
+  assert record.exists()
+  # Nor one that cannot be read, or says nothing of when.
+  record.write_text("{not json")
+  assert not up.clear_failed_attempts(0)
+  record.write_text(json.dumps({"version": "v-1", "attempts": 2}))
+  assert not up.clear_failed_attempts(0)
+  assert record.exists()
+  record.write_text(json.dumps({"version": "v-1", "attempts": 1,
+                                "first_s": int(fake.t)}))
+  assert up.clear_failed_attempts(int(fake.t))
+  assert not record.exists()
+  assert not up.clear_failed_attempts(int(fake.t))
