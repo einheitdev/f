@@ -118,11 +118,46 @@ Two rules, not one, and for the same reason as before: `dnat` rewrites and falls
 
 Note that the `redirect` rule tests the *original* port. Conditions after a rewrite still read the pre-NAT fields (the emitter captures them up front), so `pkt.dst_port == 80` is still true on the line below the `dnat`.
 
+## Reaching a forward from inside, by the public address
+
+Clients inside often reach a forwarded service by the name that resolves to the public address. From another segment (the LAN reaching a server in the DMZ) the forward is written again in that segment's block, and the server sees the client's own address:
+
+```fwl
+zone wan = [wan0]
+zone lan = [lan0]
+zone dmz = [dmz0]
+
+@xdp(lan)
+dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+  and pkt.dst_port == 443
+redirect to dmz if pkt.dst_ip == 203.0.113.1
+masquerade
+redirect to wan
+```
+
+From the server's **own** segment (a DMZ host reaching the DMZ's forward) that is not enough. The server would answer the client directly, from its own address, and the client, which connected to the public address, would throw the answer away. Translate the source too, to the box's address on that segment, so that the server answers the box:
+
+```fwl
+zone wan = [wan0]
+zone dmz = [dmz0]
+
+@xdp(dmz)
+dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+  and pkt.dst_port == 443
+snat to 10.0.2.1 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+  and pkt.dst_port == 443
+redirect to dmz if pkt.dst_ip in [203.0.113.1/32, 10.0.2.0/24]
+masquerade
+redirect to wan
+```
+
+The `snat` carries the forward's own guard: conditions read the packet as it arrived, so the order of the two rewrites does not matter. The reply needs no rule. It comes back to `10.0.2.1`, and the de-NAT pass undoes both translations, the source NAT's and then the forward's, so the client gets it from `203.0.113.1:443`; the `redirect to dmz` above sends it back in. The server sees the box's address for these connections, which is the price of a hairpin anywhere. Nothing does this for you: f cannot tell from the policy which addresses are on which segment, and whether a server sees its clients' addresses is yours to decide. `einheit-f show nat` lists both mappings of such a connection. [The spec](../FWL_V04_SPEC.md#a-port-forward-from-its-own-segment-hairpin) has the details.
+
 ## Things to know before you rely on it
 
 - **`snat` and `masquerade` are port-preserving.** The translated source port equals the original. Ephemeral-port reallocation on collision is not in this version, so two inside hosts using the same source port to the same destination collide.
 - **IPv4 only.** A v6 frame is never rewritten and creates no mapping.
-- **ICMP is not rewritten.** ICMP-error NAT is not in this version.
+- **ICMP.** A source NAT translates a ping and its reply by address. `dnat` leaves ICMP alone. An ICMP error about a translated connection is translated off the datagram it carries, back through both translations of a hairpin ([FWL_V04_SPEC.md § ICMP-error translation](../FWL_V04_SPEC.md#icmp-error-translation-rfc-5508--42)).
 - **Through tags and options.** A packet is translated where the rules read it: behind an 802.1Q or 802.1ad tag and an 802.1Q tag behind it, and past IPv4 options ([FWL_V04_SPEC.md § Parse-through](../FWL_V04_SPEC.md#parse-through-what-every-prelude-reads-past)).
 - **UDP checksum 0 stays 0.** A computed checksum that folds to zero is stored as `0xffff`, per the RFC.
 - **The NAT map is a fixed-size hash and it is pinned.** When it fills, new mappings cannot be installed and return packets have nothing to translate against: existing connections keep working, new ones go out and nothing comes back. Restarting the daemon does *not* clear it. See [recovery.md](../recovery.md#nat-stops-working-for-new-flows).
