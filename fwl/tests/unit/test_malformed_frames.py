@@ -235,9 +235,9 @@ class TestNonIpEarlyOut:
     source = (
       "@xdp(eth0)\ndrop if pkt.vlan_id == 10\ndefault allow\n"
     )
-    # Double-tagged: the inner tag hides L3, so only the outer VLAN
-    # fields decode — v4_ok and v6_ok are both 0.
-    packet = _build('tcp(vlan_id=10, inner_vlan_id=20, dst_port=80)')
+    # A tagged ARP frame: only the VLAN fields decode — v4_ok and v6_ok
+    # are both 0.
+    packet = _build('eth(ethertype=0x0806, vlan_id=10)')
     assert "proto" not in packet.fields
     result = _evaluate(source, packet)
     assert result.action is interpreter.XdpAction.DROP
@@ -256,12 +256,20 @@ class TestNatDeclinesMalformedFrames:
 
   SNAT = "@xdp(lan)\nsnat to 203.0.113.1 if pkt.proto == tcp\nallow\n"
 
-  def test_ip_options_are_not_translated(self):
-    """`ip->ihl != 5` — an options packet crosses untranslated."""
+  def test_a_header_length_below_20_is_not_translated(self):
+    """`hl < sizeof(struct iphdr)`: crosses untranslated."""
+    result = _evaluate(self.SNAT, _build(
+      'tcp(src_ip="10.0.0.5", dst_ip="8.8.8.8", dst_port=80, ihl=4)'
+    ))
+    assert result.output_packet is None
+
+  def test_ip_options_are_translated(self):
+    """Read past, as every prelude reads (§ Parse-through)."""
     result = _evaluate(self.SNAT, _build(
       'tcp(src_ip="10.0.0.5", dst_ip="8.8.8.8", dst_port=80, ihl=6)'
     ))
-    assert result.output_packet is None
+    assert result.output_packet["src_ip"] == "203.0.113.1"
+    assert result.output_packet["ihl"] == 6
 
   def test_a_plain_frame_is_translated(self):
     result = _evaluate(self.SNAT, _build(

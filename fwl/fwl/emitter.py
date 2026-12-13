@@ -1738,11 +1738,12 @@ def _retarget(src: str, target: Target, zone: str) -> str:
 
 
 # The bytes a tc program asks to have in the linear part of the skb
-# before it parses: Ethernet (14) + one 802.1Q tag (4) + the largest
-# IPv4 header (60) + an ICMP header (8) + the embedded datagram an ICMP
-# error carries, itself up to 60 + 8. Every header FWL reads lies
-# inside it, so after the pull `data`..`data_end` covers whatever the
-# parse prelude can reach.
+# before it parses: Ethernet (14) + two tags (8) + the largest IPv4
+# header (60) + an ICMP header (8) + the embedded datagram an ICMP error
+# carries, itself up to 60 + 8. Every IPv4 header FWL reads lies inside
+# it, and an IPv6 chain of five headers of 8 bytes and the transport
+# header, so after the pull `data`..`data_end` covers what the parse
+# prelude reaches; a longer chain past it reads as cut short.
 TC_PULL_LEN = 160
 
 # IV-A4, emitted into every tc object after the common header.
@@ -7694,9 +7695,10 @@ struct {
 # routers never fragment, so path-MTU discovery is how a flow survives
 # a smaller link at all.
 _CONNTRACK6_HELPERS = """\
+// The ICMPv6 header at `l4`, where the prelude's chain walk ended.
 static __always_inline int fwl_ct6_icmp_related(
-    struct ipv6hdr *ip6, void *data_end) {
-  struct fwl_icmp_err *ic = (void *)(ip6 + 1);
+    void *l4, void *data_end) {
+  struct fwl_icmp_err *ic = l4;
   if ((void *)(ic + 1) > data_end) return 0;
   if (ic->type < 1 || ic->type > 4) return 0;
   struct ipv6hdr *in6 = (void *)(ic + 1);
@@ -7912,9 +7914,13 @@ struct {{
 
 # NAT rewrite + checksum helpers. XDP has no bpf_l3/l4_csum_replace (skb
 # only), so checksums are updated with bpf_csum_diff: the IP header is
-# recomputed over its fixed 20 bytes; L4 checksums are updated
-# incrementally (RFC 1624) for the changed pseudo-header fields. Only
-# the no-IP-options common case (ihl == 5) is rewritten.
+# recomputed over its fixed 20 bytes, or updated incrementally (RFC
+# 1624) when it carries options; L4 checksums are updated incrementally
+# for the changed pseudo-header fields. The packet is found as every
+# prelude finds it (FWL_V04_SPEC.md § Parse-through): through an 802.1Q
+# or 802.1ad tag and an 802.1Q tag behind it, and past IPv4 options, so
+# what the rules matched is what is translated. Only an ICMP error's
+# embedded header must have no options.
 _NAT_HELPERS = """\
 static __always_inline __u16 fwl_csum_fold(__u64 sum) {
   sum = (sum & 0xffffffff) + (sum >> 32);
@@ -7923,25 +7929,27 @@ static __always_inline __u16 fwl_csum_fold(__u64 sum) {
   return (__u16)sum;
 }
 
+// The IPv4 header a translation reads and rewrites, and in `*l4` where
+// its transport header starts: through an 802.1Q or 802.1ad tag and an
+// 802.1Q tag behind it (`fwl_l3_of`, as every prelude reads), and past
+// IPv4 options. A header length below 20 is not translated.
 static __always_inline struct iphdr *fwl_find_ipv4(
-    struct xdp_md *ctx, __u32 *ip_off) {
+    struct xdp_md *ctx, void **l4) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  struct ethhdr *eth = data;
-  if ((void *)(eth + 1) > data_end) return 0;
-  __u16 h_proto = eth->h_proto;
-  __u32 off = sizeof(*eth);
-  if (h_proto == bpf_htons(ETH_P_8021Q)) {
-    struct fwl_vlanhdr *vh = (void *)(eth + 1);
-    if ((void *)(vh + 1) > data_end) return 0;
-    h_proto = vh->inner_proto;
-    off += sizeof(*vh);
-  }
-  if (h_proto != bpf_htons(ETH_P_IP)) return 0;
-  struct iphdr *ip = (void *)((__u8 *)data + off);
+  __u64 l2 = fwl_l3_of(ctx);
+  if ((__u16)(l2 >> 16) != bpf_htons(ETH_P_IP)) return 0;
+  // One pointer, checked and read, and the offset masked where it is
+  // added (the verifier of Linux 6.6 does not carry a bound across a
+  // spill).
+  struct iphdr *ip = data + (l2 & 0x1F);
+  asm volatile("" : "+r"(ip));
   if ((void *)(ip + 1) > data_end) return 0;
-  if (ip->ihl != 5) return 0;
-  *ip_off = off;
+  __u32 hl = ip->ihl * 4;
+  if (hl < sizeof(struct iphdr)) return 0;
+  void *p = (void *)ip + hl;
+  asm volatile("" : "+r"(p));
+  *l4 = p;
   return ip;
 }
 
@@ -7999,6 +8007,19 @@ static __always_inline __u16 fwl_csum_apply(__u16 check, __u32 delta) {
   sum = (sum & 0xffff) + (sum >> 16);
   sum = (sum & 0xffff) + (sum >> 16);
   return ~sum;
+}
+
+// The IPv4 header checksum after its address `from` became `to`:
+// recomputed over the fixed header when there are no options, as it
+// always was, and updated by the difference (RFC 1624) when there are,
+// whose length is not one the checksum helper can be handed.
+static __always_inline void fwl_fix_ip_csum4(struct iphdr *ip, __be32 from,
+                                             __be32 to) {
+  if (ip->ihl == 5) {
+    fwl_fix_ip_csum(ip);
+    return;
+  }
+  ip->check = fwl_csum_apply(ip->check, fwl_csum_delta32(from, to));
 }
 
 static __always_inline void fwl_nat_stat(__u32 slot) {
@@ -8152,26 +8173,24 @@ static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
 // is no third outcome — a translated packet always has a mapping.
 static __always_inline int fwl_snat_egress(
     struct xdp_md *ctx, __be32 new_saddr) {
-  __u32 ip_off;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &ip_off);
+  void *l4 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
   if (!ip) return 0;
   __be32 old_saddr = ip->saddr;
   if (old_saddr == new_saddr) return 0;
   __be32 daddr = ip->daddr;
   __u8 proto = ip->protocol;
-  void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, dport = 0;
   int has_ports = 0;
   __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+    struct tcphdr *t = l4;
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; dport = t->dest; has_ports = 1;
     tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
-    struct udphdr *u = (void *)((__u8 *)data + l4_off);
+    struct udphdr *u = l4;
     if ((void *)(u + 1) > data_end) return 0;
     sport = u->source; dport = u->dest; has_ports = 1;
   }
@@ -8219,16 +8238,16 @@ static __always_inline int fwl_snat_egress(
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
   ip->saddr = new_saddr;
-  fwl_fix_ip_csum(ip);
+  fwl_fix_ip_csum4(ip, old_saddr, new_saddr);
   if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+    struct tcphdr *t = l4;
     if ((void *)(t + 1) <= data_end) {
       t->check = fwl_l4_fix(t->check, old_saddr, new_saddr,
                             sport, new_sport);
       t->source = new_sport;
     }
   } else if (proto == IPPROTO_UDP) {
-    struct udphdr *u = (void *)((__u8 *)data + l4_off);
+    struct udphdr *u = l4;
     if ((void *)(u + 1) <= data_end) {
       if (u->check != 0) {
         __u16 c = fwl_l4_fix(u->check, old_saddr, new_saddr,
@@ -8257,24 +8276,22 @@ static __always_inline int fwl_masquerade(struct xdp_md *ctx) {
 // leaves the frame untouched) when no mapping could be claimed.
 static __always_inline int fwl_dnat_ingress(
     struct xdp_md *ctx, __be32 new_daddr, __be16 new_dport) {
-  __u32 ip_off;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &ip_off);
+  void *l4 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
   if (!ip) return 0;
   __be32 old_daddr = ip->daddr;
   __be32 saddr = ip->saddr;
   __u8 proto = ip->protocol;
-  void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, old_dport = 0;
   __u8 tcp_fl = 0;
   if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+    struct tcphdr *t = l4;
     if ((void *)(t + 1) > data_end) return 0;
     sport = t->source; old_dport = t->dest;
     tcp_fl = ((__u8 *)t)[13];
   } else if (proto == IPPROTO_UDP) {
-    struct udphdr *u = (void *)((__u8 *)data + l4_off);
+    struct udphdr *u = l4;
     if ((void *)(u + 1) > data_end) return 0;
     sport = u->source; old_dport = u->dest;
   } else {
@@ -8319,16 +8336,16 @@ static __always_inline int fwl_dnat_ingress(
     bpf_map_update_elem(&conntrack, &_ct_nk, &_ct_nv, BPF_NOEXIST);
   }
   ip->daddr = new_daddr;
-  fwl_fix_ip_csum(ip);
+  fwl_fix_ip_csum4(ip, old_daddr, new_daddr);
   if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+    struct tcphdr *t = l4;
     if ((void *)(t + 1) <= data_end) {
       t->check = fwl_l4_fix(t->check, old_daddr, new_daddr,
                             old_dport, new_dport);
       t->dest = new_dport;
     }
   } else if (proto == IPPROTO_UDP) {
-    struct udphdr *u = (void *)((__u8 *)data + l4_off);
+    struct udphdr *u = l4;
     if ((void *)(u + 1) <= data_end) {
       if (u->check != 0) {
         __u16 c = fwl_l4_fix(u->check, old_daddr, new_daddr,
@@ -8369,19 +8386,15 @@ static __always_inline int fwl_dnat_ingress(
 // account. Linux's nf_nat skips it for the same reason — for TCP the
 // checksum field is not even among the 8 bytes.
 static __always_inline int fwl_nat_denat_icmp_error(
-    struct xdp_md *ctx, __u32 ip_off) {
-  void *data = (void *)(long)ctx->data;
+    struct xdp_md *ctx, struct iphdr *ip, void *l4) {
   void *data_end = (void *)(long)ctx->data_end;
-  struct iphdr *ip = (void *)((__u8 *)data + ip_off);
-  if ((void *)(ip + 1) > data_end) return 0;
-  struct fwl_icmp_err *ic =
-      (void *)((__u8 *)data + ip_off + sizeof(struct iphdr));
+  struct fwl_icmp_err *ic = l4;
   if ((void *)(ic + 1) > data_end) return 0;
   if (!FWL_ICMP_IS_ERROR(ic->type)) return 0;
   struct iphdr *in_ip = (void *)(ic + 1);
   if ((void *)(in_ip + 1) > data_end) return 0;
-  // Same restriction the outer parse takes: an embedded header with
-  // options would move the ports, and nothing here would find them.
+  // An embedded header with options would move the ports, and nothing
+  // here would find them (the outer header may have options).
   if (in_ip->ihl != 5) return 0;
   struct fwl_inner_l4 *in_l4 = (void *)(in_ip + 1);
   if ((void *)(in_l4 + 1) > data_end) return 0;
@@ -8427,8 +8440,9 @@ static __always_inline int fwl_nat_denat_icmp_error(
     // checksum, so its change folds in too.
     d += fwl_csum_delta16(old_ck, in_ip->check);
     ic->check = fwl_csum_apply(ic->check, d);
+    __be32 old_out = ip->daddr;
     ip->daddr = new_a;
-    fwl_fix_ip_csum(ip);
+    fwl_fix_ip_csum4(ip, old_out, new_a);
   } else if (v->nat_type == FWL_NAT_SNAT) {
     // The error is heading out to a client of a port forward: the
     // embedded packet is the one the CLIENT sent, so its destination
@@ -8450,8 +8464,9 @@ static __always_inline int fwl_nat_denat_icmp_error(
     // the client can only accept one address as the peer it is
     // talking to — sending it any other leaks an internal address and
     // is discarded at the far end anyway.
+    __be32 old_out = ip->saddr;
     ip->saddr = new_a;
-    fwl_fix_ip_csum(ip);
+    fwl_fix_ip_csum4(ip, old_out, new_a);
   }
   return 1;
 }
@@ -8460,13 +8475,11 @@ static __always_inline int fwl_nat_denat_icmp_error(
 // installed reply mapping, rewrite the recorded side back to the
 // original endpoint.
 static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
-  __u32 ip_off;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &ip_off);
+  void *l4 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
   if (!ip) return;
   __u8 proto = ip->protocol;
-  void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  __u32 l4_off = ip_off + sizeof(struct iphdr);
   __be16 sport = 0, dport = 0;
   // An ICMP error is tried against its EMBEDDED datagram first. It has
   // no ports of its own, so the outer key below reads (router,
@@ -8475,7 +8488,7 @@ static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
   // header identifies the flow is not a preference: for an error it is
   // the inner one, and only when there is no mapping for it does the
   // outer tuple (a plain echo reply) get its turn.
-  if (proto == IPPROTO_ICMP && fwl_nat_denat_icmp_error(ctx, ip_off))
+  if (proto == IPPROTO_ICMP && fwl_nat_denat_icmp_error(ctx, ip, l4))
     return;
   // A frame with no L4 ports still has a mapping — fwl_snat_egress
   // installs one keyed on ports 0 — and de-NAT used to return here
@@ -8486,11 +8499,11 @@ static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
   // ICMP's checksum does not cover the IP header, so nothing else has
   // to change.
   if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+    struct tcphdr *t = l4;
     if ((void *)(t + 1) > data_end) return;
     sport = t->source; dport = t->dest;
   } else if (proto == IPPROTO_UDP) {
-    struct udphdr *u = (void *)((__u8 *)data + l4_off);
+    struct udphdr *u = l4;
     if ((void *)(u + 1) > data_end) return;
     sport = u->source; dport = u->dest;
   }
@@ -8511,15 +8524,15 @@ static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
   if (v->nat_type == FWL_NAT_DNAT) {
     __be32 old_d = ip->daddr;
     ip->daddr = v->new_addr;
-    fwl_fix_ip_csum(ip);
+    fwl_fix_ip_csum4(ip, old_d, v->new_addr);
     if (proto == IPPROTO_TCP) {
-      struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+      struct tcphdr *t = l4;
       if ((void *)(t + 1) <= data_end) {
         t->check = fwl_l4_fix(t->check, old_d, v->new_addr, dport, new_p);
         t->dest = new_p;
       }
     } else if (proto == IPPROTO_UDP) {
-      struct udphdr *u = (void *)((__u8 *)data + l4_off);
+      struct udphdr *u = l4;
       if ((void *)(u + 1) <= data_end) {
         if (u->check != 0) {
           __u16 c = fwl_l4_fix(u->check, old_d, v->new_addr, dport, new_p);
@@ -8531,15 +8544,15 @@ static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
   } else if (v->nat_type == FWL_NAT_SNAT) {
     __be32 old_s = ip->saddr;
     ip->saddr = v->new_addr;
-    fwl_fix_ip_csum(ip);
+    fwl_fix_ip_csum4(ip, old_s, v->new_addr);
     if (proto == IPPROTO_TCP) {
-      struct tcphdr *t = (void *)((__u8 *)data + l4_off);
+      struct tcphdr *t = l4;
       if ((void *)(t + 1) <= data_end) {
         t->check = fwl_l4_fix(t->check, old_s, v->new_addr, sport, new_p);
         t->source = new_p;
       }
     } else if (proto == IPPROTO_UDP) {
-      struct udphdr *u = (void *)((__u8 *)data + l4_off);
+      struct udphdr *u = l4;
       if ((void *)(u + 1) <= data_end) {
         if (u->check != 0) {
           __u16 c = fwl_l4_fix(u->check, old_s, v->new_addr, sport, new_p);
@@ -8709,6 +8722,13 @@ static __always_inline int fwl_zone_slot(void *devmap, __u32 nslots,
 static __always_inline int fwl_route_l2_v6(struct xdp_md *ctx,
                                            void *devmap, __u32 nslots,
                                            __u32 *slot) {
+  // The protocol the FIB is asked about is the one the extension-header
+  // walk ends on (parse_through.py), as the rules read it, and as the
+  // kernel's own forwarding dissects it for a rule that selects by
+  // protocol (`ip -6 rule ... ipproto`); the first next header would be
+  // a hop-by-hop or routing header's. Asked before any packet pointer
+  // is taken.
+  __u64 fwl_rch = fwl_ip6_chain(ctx, sizeof(struct ethhdr));
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -8718,7 +8738,7 @@ static __always_inline int fwl_route_l2_v6(struct xdp_md *ctx,
   struct bpf_fib_lookup fib = {};
   fib.family = 10;
   fib.flowinfo = *(__be32 *)ip6 & bpf_htonl(0x0FFFFFFF);
-  fib.l4_protocol = ip6->nexthdr;
+  fib.l4_protocol = (fwl_rch >> 16) & 0xFF;
   fib.tot_len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
   __builtin_memcpy(fib.ipv6_src, &ip6->saddr, 16);
   __builtin_memcpy(fib.ipv6_dst, &ip6->daddr, 16);
@@ -9410,7 +9430,6 @@ def _frag_rules_reads(fields: set[str], proto: str, indent: str,
 def _emit_parse_prelude(
   program: ast.Program, early_out: str = "XDP_PASS",
   ct6: bool | None = None, frag_rules: bool = False,
-  deep: bool | None = None,
 ) -> str:
   """Emit the packet-parsing prelude.
 
@@ -9444,14 +9463,11 @@ def _emit_parse_prelude(
   header. The object then declares the table and `_FRAG_RULES_HELPERS`
   whenever this prelude parses a transport header.
 
-  `deep`: parse through a second VLAN tag and the IPv6 extension-header
-  chain (`parse_through.py`). None derives it from `program`: a block
-  with a Layer 7 park, and no other, so every other block's C is what
-  it was.
+  Every prelude parses through an 802.1Q or 802.1ad tag and an 802.1Q
+  tag behind it, IPv4 options, and the IPv6 extension-header chain
+  (`parse_through.py`, FWL_V04_SPEC.md § Parse-through).
   """
   fields = _referenced_fields(program)
-  if deep is None:
-    deep = getattr(program, "l7_park", None) is not None
   if not fields:
     # No referenced fields still gets the non-IP early-out. FWL has
     # no L2 fields, so no construct can meaningfully act on ARP, STP,
@@ -9461,11 +9477,9 @@ def _emit_parse_prelude(
     # another port, which real switch fabric answers by blocking the
     # port (loop protection). Found on the EX2300 by the hardware
     # storm_shield test; veth-based tests cannot see it.
-    inner = ""
-    outer = "fwl_l3p == bpf_htons(ETH_P_8021Q)"
-    if deep:
-      outer += f" ||\n        fwl_l3p == bpf_htons(0x{pt.ETH_P_8021AD:04X})"
-      inner = f"""
+    outer = (f"fwl_l3p == bpf_htons(ETH_P_8021Q) ||\n"
+             f"        fwl_l3p == bpf_htons(0x{pt.ETH_P_8021AD:04X})")
+    inner = f"""
       if (fwl_l3p == bpf_htons(ETH_P_8021Q)) {{
         struct fwl_vlanhdr *vi = (void *)(vh + 1);
         if ((void *)(vi + 1) > data_end) return {early_out};
@@ -9849,14 +9863,15 @@ def _emit_parse_prelude(
   if v6_active:
     v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6,
                                 ct6=ct6 and uses_ct, frag_rules=frag_rules,
-                                delivers=delivers, deep=deep)
+                                delivers=delivers)
 
-  # v0.4 VLAN dispatch. Emitted in EVERY prelude (not just programs
-  # that read vlan fields) so an existing IPv4/IPv6 rule still matches
-  # a tagged frame: when the outer EtherType is 0x8100 we bounds-check
-  # the 4-byte tag, advance the L3 pointer past it (offset 14 -> 18),
-  # and re-read the *real* EtherType from the tag. The vlan-field
-  # reads + vlan_ok are emitted only when a vlan field is referenced.
+  # The tag dispatch, emitted in EVERY prelude (not just programs that
+  # read vlan fields) so an IPv4/IPv6 rule matches a tagged frame:
+  # through an 802.1Q or 802.1ad outer tag and an 802.1Q tag behind it.
+  # Where L3 starts and its EtherType come from `fwl_l3_of`: one unknown
+  # offset for the verifier, not one walk of the rest per tag count. The
+  # VLAN fields are the outer tag's, read where it is; vlan_ok and the
+  # reads are emitted only when a vlan field is referenced.
   vlan_reads: list[str] = []
   if needs_vlan:
     vlan_reads.append("        vlan_ok = 1;")
@@ -9871,29 +9886,15 @@ def _emit_parse_prelude(
   vlan_read_block = "\n".join(vlan_reads)
   if vlan_read_block:
     vlan_read_block += "\n"
-  vlan_block = f"""
-    if (l3_proto == bpf_htons(ETH_P_8021Q)) {{
-      struct fwl_vlanhdr *vh = (void *)(eth + 1);
-      if ((void *)(vh + 1) <= data_end) {{
-{vlan_read_block}        l3_proto = vh->inner_proto;
-        l3 = (void *)(vh + 1);
-      }}
-    }}"""
-  if deep:
-    # Deep (a block with a park): through an 802.1Q or 802.1ad outer
-    # tag and an 802.1Q tag behind it. Where L3 starts and its
-    # EtherType come from `fwl_l3_of`: one unknown offset for the
-    # verifier, not one walk of the rest per tag count. The VLAN fields
-    # are the outer tag's, read where it is.
-    tag = ""
-    if vlan_read_block:
-      tag = f"""
+  tag = ""
+  if vlan_read_block:
+    tag = f"""
     if ((fwl_l2 & 0x1F) > sizeof(struct ethhdr)) {{
       struct fwl_vlanhdr *vh = (void *)(eth + 1);
       if ((void *)(vh + 1) <= data_end) {{
 {vlan_read_block}      }}
     }}"""
-    vlan_block = f"""
+  vlan_block = f"""
     __u64 fwl_l2 = fwl_l3_of(ctx);{tag}
     l3_proto = (__u16)(fwl_l2 >> 16);
     l3 = data + (fwl_l2 & 0x1F);
@@ -9951,9 +9952,11 @@ def _emit_ct6_block(delivers: bool = False) -> str:
   Same classification (a hit either way is ESTABLISHED, a SYN-less TCP
   miss INVALID, an ICMPv6 error naming a tracked flow RELATED), same
   refresh and teardown marks, so the daemon's GC reads both maps with
-  one rule. The ports are the L4 parse's, read at the fixed offset: a
-  frame behind an extension header keys with ports 0 and its own next
-  header, and so never matches a TCP or UDP flow.
+  one rule. The protocol and ports are the L4 parse's, where the chain
+  walk ended (`parse_through.py`): a frame behind a chain the walk did
+  not get past keys with ports 0 and the header it stopped at, and so
+  never matches a TCP or UDP flow. An ICMPv6 error is read there too,
+  and never in a later fragment.
 
   `delivers`: a @tc_egress block, which reads an undelivered forward
   entry as new (`_ct_delivers`).
@@ -10007,8 +10010,8 @@ def _emit_ct6_block(delivers: bool = False) -> str:
             if (tcp_rst)
               _ct6_v->state |= 0x04;
           }
-        } else if (proto == IPPROTO_ICMPV6) {
-          ct_state = fwl_ct6_icmp_related(ip6, data_end) ? 2 : 0;
+        } else if (proto == IPPROTO_ICMPV6 && !fwl_later) {
+          ct_state = fwl_ct6_icmp_related(fwl_l4p, data_end) ? 2 : 0;
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
           ct_state = 3;
         }"""
@@ -10022,32 +10025,27 @@ def _emit_ct6_block(delivers: bool = False) -> str:
 def _emit_v6_branch(
   fields: set[str], needs_l4: bool, needs_tcp: bool,
   needs_icmp6: bool = False, ct6: bool = False, frag_rules: bool = False,
-  delivers: bool = False, deep: bool = False,
+  delivers: bool = False,
 ) -> str:
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
 
-  `deep` (a block with a Layer 7 park): the extension-header chain is
-  walked first (`fwl_ip6_chain`, `parse_through.py`), the protocol is
-  what it ends on and the transport header is read where it ends; a
-  later fragment reads none.
-
-  Reads the 40-byte fixed header at offset 14, populates the
-  src_ip6_hi/lo and dst_ip6_hi/lo locals, then parses TCP/UDP at
-  the fixed offset (no extension-header chasing per FWL_V02_SPEC.md).
-  v0.4 adds an ICMPv6 sub-branch reading type/code at the same fixed
-  offset when next_header == IPPROTO_ICMPV6. Other next_header values
-  (extension headers) leave the L4/ICMP fields at zero so rules
-  touching them fall through.
+  Reads the 40-byte fixed header where the tags end, populates the
+  src_ip6_hi/lo and dst_ip6_hi/lo locals, then walks the
+  extension-header chain (`fwl_ip6_chain`, `parse_through.py`): the
+  protocol is what it ends on and the transport header (TCP, UDP or
+  ICMPv6) is read where it ends; a later fragment reads none. A chain
+  the walk does not get past leaves the protocol at the header it
+  stopped at and the L4/ICMP fields at zero, so rules touching them
+  fall through.
 
   `ct6`: the object tracks IPv6 flows, so the branch probes `conntrack6`
   exactly as the IPv4 branch probes `conntrack` (`_emit_ct6_block`);
   `delivers` as there.
 
-  `frag_rules` (a tc block): a fragment header straight after the fixed
-  header of an untagged frame is read through. The protocol is its next
-  header; a first fragment's transport header is parsed behind it, and a
-  later fragment is given its first fragment's fields when that was
-  admitted here (`fwl_frag_rules6`), and reads none otherwise.
+  `frag_rules` (a tc block): a later fragment whose fragment header
+  follows the fixed header of an untagged frame is given its first
+  fragment's fields when that was admitted here (`fwl_frag_rules6`),
+  and reads none otherwise.
   """
   reads: list[str] = []
   if ast.FIELD_SRC_IP6 in fields:
@@ -10072,12 +10070,8 @@ def _emit_v6_branch(
   if read_block:
     read_block = "\n" + read_block
 
-  # IPv6 L4 parse: fixed offset, TCP/UDP only. Extension headers
-  # (next_header in {0, 43, 44, ...}) leave L4 fields at zero -- except,
-  # in a tc block, a fragment header (`frag_rules`).
-  l4_at = "(void *)fwl_l4" if frag_rules else "(void *)(ip6 + 1)"
-  if deep:
-    l4_at = "fwl_l4p"
+  # IPv6 L4 parse: where the chain walk ended.
+  l4_at = "fwl_l4p"
   l4_block = ""
   if needs_l4:
     port_tcp: list[str] = []
@@ -10117,9 +10111,7 @@ def _emit_v6_branch(
         }}"""
     l4_block = tcp_block + udp_block
 
-  # ICMPv6 type/code parse at the fixed offset (no ext-header chasing).
-  # `icmp6` derives from `ip6` (== `l3`), so it lands at the correct
-  # VLAN-shifted offset on tagged frames.
+  # ICMPv6 type/code, where the chain walk ended.
   icmp6_block = ""
   if needs_icmp6:
     icmp6_reads = []
@@ -10137,23 +10129,21 @@ def _emit_v6_branch(
           }}
         }}"""
   l4_block = l4_block + icmp6_block
-  frag_head = ""
-  if deep:
-    # The chain walked; a later fragment reads nothing behind its
-    # fragment header but, in a tc block, its first fragment's fields
-    # when that header follows the fixed header of an untagged frame
-    # (where `fwl_frag_note` notes first fragments).
-    later = ""
-    if frag_rules:
-      lines = []
-      if needs_l4:
-        lines += _frag_rules_reads(fields, "tcp", "          ")
-        lines += _frag_rules_reads(fields, "udp", "          ")
-      if needs_icmp6:
-        lines += _frag_rules_reads(fields, "icmp", "          ", v6=True)
-      if lines:
-        later = "\n".join(lines)
-        later = f"""
+  # The chain walked; a later fragment reads nothing behind its
+  # fragment header but, in a tc block, its first fragment's fields
+  # when that header follows the fixed header of an untagged frame
+  # (where `fwl_frag_note` notes first fragments).
+  later = ""
+  if frag_rules:
+    lines = []
+    if needs_l4:
+      lines += _frag_rules_reads(fields, "tcp", "          ")
+      lines += _frag_rules_reads(fields, "udp", "          ")
+    if needs_icmp6:
+      lines += _frag_rules_reads(fields, "icmp", "          ", v6=True)
+    if lines:
+      later = "\n".join(lines)
+      later = f"""
         if (fwl_later && fwl_l4o == sizeof(struct ipv6hdr) &&
             l3 == (void *)(eth + 1) &&
             (void *)((__u8 *)(ip6 + 1) + 8) <= data_end) {{
@@ -10163,7 +10153,7 @@ def _emit_v6_branch(
 {later}
           }}
         }}"""
-    frag_head = f"""
+  frag_head = f"""
         __u64 fwl_ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));
         proto = (fwl_ch >> 16) & 0xFF;
         __u8 fwl_later = (fwl_ch & FWL_IP6_CHAIN_LATER) != 0;
@@ -10172,52 +10162,17 @@ def _emit_v6_branch(
         // `fwl_ip6_chain`).
         void *fwl_l4p = (void *)ip6 + fwl_l4o;
         asm volatile("" : "+r"(fwl_l4p));"""
-    if l4_block:
-      l4_block = f"""
-        if (!fwl_later) {{{l4_block}
-        }}"""
-  elif frag_rules and l4_block:
-    # A fragment header: its next header is the protocol; a first
-    # fragment's transport header follows it, a later fragment has none
-    # and reads its first fragment's, if that was admitted here.
-    lines = []
-    if needs_l4:
-      lines += _frag_rules_reads(fields, "tcp", "              ")
-      lines += _frag_rules_reads(fields, "udp", "              ")
-    if needs_icmp6:
-      lines += _frag_rules_reads(fields, "icmp", "              ", v6=True)
-    later = "\n".join(lines)
-    frag_head = f"""
-        __u8 *fwl_l4 = (void *)(ip6 + 1);
-        __u8 fwl_later = 0;
-        if (proto == 44 && l3 == (void *)(eth + 1) &&
-            (void *)(fwl_l4 + 8) <= data_end) {{
-          proto = fwl_l4[0];
-          fwl_later = ((((__u16)fwl_l4[2] << 8) | fwl_l4[3]) & 0xFFF8) != 0;
-          if (fwl_later) {{
-            struct fwl_frag_l4 *fwl_fr = fwl_frag_rules6(ip6, fwl_l4);
-            if (fwl_fr) {{
-{later}
-            }}
-          }}
-          fwl_l4 += 8;
-        }}"""
+  if l4_block:
     l4_block = f"""
         if (!fwl_later) {{{l4_block}
         }}"""
-  elif frag_rules:
-    # Nothing behind it is read; the protocol still is.
-    frag_head = """
-        if (proto == 44 && l3 == (void *)(eth + 1) &&
-            (void *)((__u8 *)(ip6 + 1) + 8) <= data_end)
-          proto = *(__u8 *)(ip6 + 1);"""
   l4_block = frag_head + l4_block
   if ct6:
     l4_block += _emit_ct6_block(delivers)
 
   # `l3` / `l3_proto` are the VLAN-aware L3 pointer + EtherType the
-  # prelude computes once (offset 14 untagged, 18 tagged); deriving
-  # ip6 from `l3` keeps the v6 path correct on tagged frames.
+  # prelude computes once (`fwl_l3_of`: 14 untagged, 18 or 22 tagged);
+  # deriving ip6 from `l3` keeps the v6 path correct on tagged frames.
   return f""" else if (l3_proto == bpf_htons(ETH_P_IPV6)) {{
       struct ipv6hdr *ip6 = l3;
       if ((void *)(ip6 + 1) <= data_end) {{
@@ -13246,11 +13201,6 @@ def _emit_zone_source(
   # The Layer 7 park: its maps, its helpers (after every map they
   # read), the check before the rules and the park among them.
   l7_pre = ""
-  # The IPv6 chain walk, for a prelude that reads through
-  # (`parse_through.py`) and for the park's parse.
-  if (l7_active or l7_egress_reply
-      or "fwl_l3_of(" in prelude + helper_defs):
-    route_helpers += pt.HELPERS
   if l7_active or l7_egress_reply:
     maps_block += _maybe_pin(l7park.shared_decls(), pinned_shared)
     # A Fast Open SYN's redirect says where it goes before it goes, so
@@ -13310,10 +13260,14 @@ def _emit_zone_source(
     prog_array = _PROG_ARRAY_DECL_TEMPLATE.format(
       n=plan.n_stages, name=names.qualified("fwl_stages")
     )
+    # The walks every prelude, the XDP NAT and the park read through
+    # (`parse_through.py`), ahead of every helper that calls them.
+    pt_helpers = pt.helpers_for(
+      nat_helpers + route_helpers + helper_defs + programs)
     src = f"""{_HEADER}{tc_decl}
 {scratch_struct}
 {maps_block}{scratch_map}{prog_array}
-{nat_helpers}{route_helpers}
+{pt_helpers}{nat_helpers}{route_helpers}
 {helper_protos}{helper_defs}{programs}
 char _license[] SEC("license") = "GPL";
 {counter_table}"""
@@ -13373,9 +13327,11 @@ int fwl_prog(struct xdp_md *ctx) {{
     # Last: a Fast Open SYN the rules forwarded goes up to the tc
     # companion, after the counter and a reject have seen it.
     program_text = l7park.wrap(program_text)
+  pt_helpers = pt.helpers_for(
+    nat_helpers + route_helpers + helper_defs + program_text)
   src = f"""{_HEADER}{tc_decl}
 {maps_block}
-{nat_helpers}{route_helpers}
+{pt_helpers}{nat_helpers}{route_helpers}
 {helper_protos}{helper_defs}{program_text}
 char _license[] SEC("license") = "GPL";
 {counter_table}"""

@@ -1,0 +1,16 @@
+name: "a header length below 20 is not translated"
+# Its transport header is not read by the prelude either (ihl=4): the
+# NAT leaves the frame as it is, as it always has, which shows here as
+# the absence of a rewrite.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.proto == tcp
+  allow
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+test_packet:
+  builder: tcp(src_ip="10.0.0.7", dst_ip="93.184.216.34", src_port=40002, dst_port=443, syn=true, ihl=4, vlan_id=100, outer_tpid=0x88a8)
+expected:
+  compiles: true
+  bpf_action: allow

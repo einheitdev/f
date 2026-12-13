@@ -1,0 +1,17 @@
+name: "masquerade translates a tagged segment with IP options"
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.proto == tcp
+  allow
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+test_packet:
+  builder: tcp(src_ip="10.0.0.7", dst_ip="93.184.216.34", src_port=40001, dst_port=443, syn=true, ihl=7, vlan_id=42)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "198.51.100.9"
+    src_port: 40001
+    ihl: 7

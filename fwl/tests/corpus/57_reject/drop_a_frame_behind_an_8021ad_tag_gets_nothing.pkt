@@ -1,0 +1,14 @@
+name: "a frame behind an 802.1ad tag is not answered"
+# The rules read through it (FWL_V04_SPEC.md § Parse-through) and the
+# rule matches; the answer is not built behind it, so the reject is a
+# drop (§ Reject, "What is never answered").
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.proto == tcp and pkt.dst_port == 23
+  default allow
+
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="192.0.2.10", src_port=40006, dst_port=23, syn=true, vlan_id=100, outer_tpid=0x88a8)
+
+expected:
+  bpf_action: drop

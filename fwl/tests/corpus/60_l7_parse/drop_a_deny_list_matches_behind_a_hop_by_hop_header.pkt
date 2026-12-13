@@ -1,0 +1,16 @@
+name: "a deny-list by port matches behind a hop-by-hop header"
+# FWL_V04_SPEC.md § Parse-through: every prelude walks the IPv6
+# extension-header chain, so the transport fields behind a hop-by-hop
+# header are read and this deny-list rule matches. Until it did, only a
+# block with a park read through, and this packet passed the deny-list
+# (the fixed header's next header was the protocol, and no port was
+# read).
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+test_packet:
+  builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40130, dst_port=22, syn=true, ext="hbh")
+expected:
+  compiles: true
+  bpf_action: drop

@@ -123,7 +123,7 @@ Note that the `redirect` rule tests the *original* port. Conditions after a rewr
 - **`snat` and `masquerade` are port-preserving.** The translated source port equals the original. Ephemeral-port reallocation on collision is not in this version, so two inside hosts using the same source port to the same destination collide.
 - **IPv4 only.** A v6 frame is never rewritten and creates no mapping.
 - **ICMP is not rewritten.** ICMP-error NAT is not in this version.
-- **No IP options.** Only the common `ihl == 5` case is rewritten.
+- **Through tags and options.** A packet is translated where the rules read it: behind an 802.1Q or 802.1ad tag and an 802.1Q tag behind it, and past IPv4 options ([FWL_V04_SPEC.md § Parse-through](../FWL_V04_SPEC.md#parse-through-what-every-prelude-reads-past)).
 - **UDP checksum 0 stays 0.** A computed checksum that folds to zero is stored as `0xffff`, per the RFC.
 - **The NAT map is a fixed-size hash and it is pinned.** When it fills, new mappings cannot be installed and return packets have nothing to translate against: existing connections keep working, new ones go out and nothing comes back. Restarting the daemon does *not* clear it. See [recovery.md](../recovery.md#nat-stops-working-for-new-flows).
 

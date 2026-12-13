@@ -1,0 +1,18 @@
+name: "a port forward translates a datagram with IP options"
+# The ports are found behind 12 bytes of options (ihl=8) and the header
+# checksum is updated by the difference (RFC 1624), since a header with
+# options is not one the XDP checksum helper is given whole.
+source_fw: |
+  @xdp(wan)
+  dnat to 10.0.0.5:53 if pkt.proto == udp and pkt.dst_port == 5353
+  allow
+test_packet:
+  builder: udp(src_ip="93.184.216.34", dst_ip="198.51.100.9", src_port=40000, dst_port=5353, ihl=8)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    dst_ip: "10.0.0.5"
+    src_port: 40000
+    dst_port: 53
+    ihl: 8

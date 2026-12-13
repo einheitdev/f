@@ -1,0 +1,20 @@
+name: "a drop behind an 802.1ad tag and an 802.1Q tag records the packet behind them"
+# The record's helper reads the frame as the prelude does
+# (FWL_V04_SPEC.md § Parse-through): through both tags, so the record
+# names the addresses and ports the rule matched.
+source_fw: |
+  zone wan = [wan0] { drop_events = on }
+
+  @xdp(wan)
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  default allow
+
+ingress_zone: wan
+test_packet:
+  builder: tcp(src_ip="203.0.113.7", dst_ip="198.51.100.1", src_port=40000, dst_port=22, syn=true, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+
+expected:
+  bpf_action: drop
+  drop_events:
+    - {zone: wan, hook: xdp, rule: 0, family: 4, proto: tcp, src: "203.0.113.7", dst: "198.51.100.1", src_port: 40000, dst_port: 22, tcp_flags: "syn"}
+  drop_stats: {recorded: 1}

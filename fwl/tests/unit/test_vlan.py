@@ -183,13 +183,11 @@ class TestBuilder:
     assert len(packet.raw) == 62
     assert packet.raw[12:14] == bytes([0x81, 0x00])  # outer TPID
     assert packet.raw[16:18] == bytes([0x81, 0x00])  # inner TPID
-    # only outer VLAN is exposed; L3/L4 unreachable for v0.4
-    deep = packet.fields.pop("_deep")
-    # The EtherType the prelude stops at is the inner tag's TPID.
-    assert packet.fields == {"vlan_id": 100, "vlan_priority": 0,
-                             "ether_type": 0x8100}
-    # A block with a Layer 7 park reads through both tags.
-    assert deep["vlan_id"] == 100 and deep["dst_port"] == 80
+    # Every prelude reads through both tags (FWL_V04_SPEC.md §
+    # Parse-through); the VLAN fields are the outer tag's.
+    f = packet.fields
+    assert (f["vlan_id"], f["vlan_priority"]) == (100, 0)
+    assert f["proto"] == "tcp" and f["dst_port"] == 80
 
   def test_vid_out_of_range_rejected(self):
     with pytest.raises(ValueError, match="vlan_id out of range"):

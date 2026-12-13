@@ -1,0 +1,15 @@
+name: "a port forward translates a segment behind an 802.1ad tag"
+source_fw: |
+  @xdp(wan)
+  dnat to 10.0.0.5:8080 if pkt.proto == tcp and pkt.dst_port == 443
+  allow
+test_packet:
+  builder: tcp(src_ip="93.184.216.34", dst_ip="198.51.100.9", src_port=40000, dst_port=443, syn=true, vlan_id=7, outer_tpid=0x88a8)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "93.184.216.34"
+    dst_ip: "10.0.0.5"
+    src_port: 40000
+    dst_port: 8080

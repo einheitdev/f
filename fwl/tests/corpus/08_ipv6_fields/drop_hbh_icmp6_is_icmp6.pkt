@@ -1,0 +1,18 @@
+name: "an ICMPv6 message behind a hop-by-hop header is pkt.proto == icmp6"
+# An MLDv2 report (RFC 3810) carries a router alert in a hop-by-hop
+# options header. The prelude walks the extension-header chain
+# (FWL_V04_SPEC.md § Parse-through), so the packet's protocol is the
+# ICMPv6 behind it. Until every prelude read through, it was the fixed
+# header's next header, 0, which no keyword names, and this rule did not
+# match.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == icmp6
+  default allow
+
+test_packet:
+  builder: icmp6(src_ip="fe80::1", dst_ip="ff02::16", type=143, hbh=true)
+
+expected:
+  compiles: true
+  bpf_action: drop
