@@ -34,9 +34,16 @@ Scenarios, each with its control (`--only` picks):
   loss      10% loss, reordering and duplication on the client's link
             and 10% loss after the box: every connection completes, and
             the guard answers retransmissions of the decided bytes.
-  failmode  f-l7 stopped: a held flow's data is dropped (closed); f-l7
-            back: flows decided again at once; killed with a flow
-            pending, restarted, the flow completes on its retransmission.
+  fastopen  TCP Fast Open with curl (the client's namespace sends data
+            in its SYN): the box's tc companion takes the data off the
+            SYN, the client sends it again, and it is held and decided;
+            no SYN with data reaches the server.
+  failmode  f-l7 stopped (closed): a held flow's data does not reach
+            the server, and both ends are reset at once (the tc
+            companion), so clients fail at once and no server socket is
+            left established; f-l7 back: flows decided again at once;
+            killed with a flow pending, restarted, the flow completes on
+            its retransmission.
   bypass    a zone with `l7_unavailable = bypass` forwards uninspected
             while f-l7 is stopped.
   caps      the per-source cap refuses at once with RSTs; the deadline
@@ -48,6 +55,7 @@ Run as root; it puts itself in a network and mount namespace of its own
 Exits 0 when every check passes, 1 otherwise, 77 when not root.
 """
 import argparse
+import ctypes
 import json
 import os
 import shutil
@@ -59,6 +67,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PEERS = os.path.join(HERE, "l7", "l7_peers.py")
+# fwd pins the park's tally here, by name (fd.yaml `pin_path`).
+STATS_PIN = "/sys/fs/bpf/f/fwl_l7_stats"
 PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
 ATTACK = os.path.join(HERE, "l7", "attack.py")
 # The evasion client's source: on no interface of the client's
@@ -163,6 +173,7 @@ class Bench:
     self.fwd = None
     self.l7 = None
     self.srv = None
+    self.bundle = None
     self.pin = "/sys/fs/bpf"
     self.sock = f"ipc://{self.work}/fd.sock"
     self.stats = "/run/f-l7/stats.json"
@@ -267,6 +278,7 @@ class Bench:
   def start_fwd(self, bundle, l7=True):
     """fwd on `bundle`, f-l7's handoff on /run/f/l7.sock."""
     self.stop_fwd()
+    self.bundle = bundle
     root = os.path.join(self.work, "fdroot")
     os.makedirs(root, exist_ok=True)
     link = os.path.join(root, "current")
@@ -311,6 +323,9 @@ class Bench:
     self.fwd = None
     for dev in ("lan0", "wan0"):
       sh(f"ip link set dev {dev} xdp off")
+      # The tc companion and the egress tracker, should fwd have died
+      # without taking them off.
+      sh(f"tc qdisc del dev {dev} clsact")
     shutil.rmtree(os.path.join(self.pin, "f"), ignore_errors=True)
 
   def start_l7(self, *extra):
@@ -401,14 +416,39 @@ class Bench:
 
   # --- clients ----------------------------------------------------------
 
-  def curl(self, url, name, port, addr=SERVER4, timeout=5):
+  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts=""):
     """curl from the client: (exit code, body, seconds)."""
     t0 = time.monotonic()
     host = f"[{addr}]" if ":" in addr else addr
     r = self.client.run(
-        f"curl -sk --max-time {timeout} --resolve {name}:{port}:{host} "
-        f"{url}")
+        f"curl -sk {opts} --max-time {timeout} "
+        f"--resolve {name}:{port}:{host} {url}")
     return r.returncode, r.stdout, time.monotonic() - t0
+
+  def park_stats(self):
+    """The park's tally (`fwl_l7_stats`, which the tc companion counts
+    into too), summed over CPUs, by the names the bundle's manifest
+    gives its slots."""
+    with open(os.path.join(self.bundle, "manifest.json"),
+              encoding="utf-8") as f:
+      names = json.load(f)["l7"]["stat_names"]
+    lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+    fd = lib.bpf_obj_get(STATS_PIN.encode())
+    if fd < 0:
+      return {}
+    with open("/sys/devices/system/cpu/possible", encoding="ascii") as f:
+      ncpu = 0
+      for part in f.read().strip().split(","):
+        lo, _, hi = part.partition("-")
+        ncpu += int(hi or lo) - int(lo) + 1
+    out = {}
+    for slot, name in enumerate(names):
+      key = ctypes.c_uint32(slot)
+      vals = (ctypes.c_uint64 * ncpu)()
+      if lib.bpf_map_lookup_elem(fd, ctypes.byref(key), vals) == 0:
+        out[name] = sum(vals)
+    os.close(fd)
+    return out
 
   def peer(self, *argv):
     """A client of l7_peers.py; its JSON line."""
@@ -663,15 +703,43 @@ def scenario_attack(b):
 
 
 def scenario_failmode(b):
-  """f-l7 gone: fail closed; back: decided again; killed mid-flow."""
+  """f-l7 gone: fail closed, both ends reset; back: decided again;
+  killed mid-flow."""
   print("failmode: closed while f-l7 is gone, decided again on its return")
   b.stop_l7()
   time.sleep(1.3)
+  before = b.park_stats()
   res = b.peer("hello", SERVER4, "8443", "www.good.example", "--hold 2")
   recs = [r for r in b.server_records() if r.get("svc") == "sink"]
   check("f-l7 stopped: a held flow's data does not reach the server",
-        res.get("end") in ("silence", "reset", "eof") and not any(
-            r.get("sha256") == res.get("sha256") for r in recs), res)
+        not any(r.get("sha256") == res.get("sha256") for r in recs), res)
+  check("and the client is reset at once, not left to its own timeout",
+        res.get("end") == "reset" and res.get("ms", 9e9) < 1000, res)
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("curl over TLS fails at once (a RST, curl 35)",
+        rc in (35, 56) and took < 1.0, f"curl {rc} in {took:.3f}s")
+  rc, _, took = b.curl("http://ok.example/", "ok.example", 80)
+  check("curl over HTTP fails at once (curl 52 or 56)",
+        rc in (52, 56) and took < 1.0, f"curl {rc} in {took:.3f}s")
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6)
+  check("IPv6: curl fails at once", rc in (35, 56) and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  time.sleep(0.3)
+  left = (b.established_on_server(443) + b.established_on_server(80) +
+          b.established_on_server(8443))
+  check("no server socket is left established (the server was reset too)",
+        not left, left)
+  after = b.park_stats()
+
+  def grew(name):
+    return after.get(name, 0) - before.get(name, 0)
+
+  check("the tc companion sent a RST to each side of each flow",
+        grew("reset_up") >= 4 and grew("tc_rst_server") >= 4 and
+        grew("tc_rst_client") >= 4 and grew("tc_fail") == 0,
+        {k: grew(k) for k in ("reset_up", "reset_tx", "tc_rst_server",
+                              "tc_rst_client", "tc_fail")})
   check("f-l7 restarted and handed off", b.start_l7())
   rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
   check("decided again at once", rc == 0, f"curl {rc}")
@@ -697,6 +765,87 @@ def scenario_failmode(b):
   check("a flow pending across the kill completes (its retransmission, or "
         "the deadline where its head was released)",
         any(r.get("sha256") == res.get("sha256") for r in recs), res)
+
+
+def scenario_fastopen(b):
+  """TCP Fast Open: the data comes off the SYN at the box, and the
+  client's own retransmission of it is held and decided."""
+  print("fastopen: a SYN's data is taken off at the box, then decided")
+  # Data in the SYN with no cookie needed (the client bit and the
+  # no-cookie bit), in the client's namespace only.
+  b.client.run("echo 5 > /proc/sys/net/ipv4/tcp_fastopen", check_rc=True)
+  caps = {}
+  procs = []
+  for ns, dev in ((b.client, "cl0"), (b.server, "sv0")):
+    caps[dev] = os.path.join(b.work, f"tfo-{dev}.pcap")
+    p = ns.popen([sys.executable, PKTCMP, "capture", dev, caps[dev]],
+                 stdout=subprocess.PIPE, text=True)
+    p.stdout.readline()
+    procs.append(p)
+  before = b.park_stats()
+  try:
+    tfo = "--tcp-fastopen"
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, opts=tfo)
+    check("an allowed name over Fast Open gets its answer",
+          rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         opts=tfo)
+    check("a denied name over Fast Open fails at once (curl 35)",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+    rc, body, _ = b.curl("http://ok.example/", "ok.example", 80, opts=tfo)
+    check("an allowed Host over Fast Open gets its answer",
+          rc == 0 and "host=ok.example" in body, f"curl {rc} {body!r}")
+    rc, _, took = b.curl("http://www.bad.example/", "www.bad.example", 80,
+                         opts=tfo)
+    check("a denied Host over Fast Open fails at once",
+          rc in (52, 56) and took < 1.0, f"curl {rc} in {took:.3f}s")
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, addr=SERVER6, opts=tfo)
+    check("IPv6: an allowed name over Fast Open gets its answer",
+          rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=SERVER6, opts=tfo)
+    check("IPv6: a denied name over Fast Open fails at once",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+    time.sleep(0.3)
+  finally:
+    b.client.run("echo 1 > /proc/sys/net/ipv4/tcp_fastopen")
+    for p in procs:
+      p.send_signal(signal.SIGTERM)
+      p.wait(timeout=5)
+  after = b.park_stats()
+
+  def grew(name):
+    return after.get(name, 0) - before.get(name, 0)
+
+  def syns(path):
+    """SYNs without ACK in a capture: how many, with data, and with a
+    checksum a receiver refuses."""
+    sys.path.insert(0, os.path.dirname(PKTCMP))
+    import pktcmp  # noqa: E402 pylint: disable=import-outside-toplevel
+    n = with_data = bad = 0
+    for fr in pktcmp.packets(path):
+      p = pktcmp.parse(fr) if len(fr) > 54 else None
+      if p and p["flags"] & 0x12 == 0x02:
+        n += 1
+        with_data += bool(p["payload"])
+        bad += not p["tcp_csum_ok"]
+    return n, with_data, bad
+
+  sent, sent_data, _ = syns(caps["cl0"])
+  got, got_data, got_bad = syns(caps["sv0"])
+  check("the client sent its data in its SYNs", sent_data >= 6,
+        (sent, sent_data))
+  check("no SYN with data reached the server", got >= 6 and got_data == 0,
+        (got, got_data))
+  check("and every SYN it got has a checksum it accepts", got_bad == 0,
+        got_bad)
+  check("the box passed each up and the tc companion took the data off",
+        grew("tfo_strip") >= 6 and grew("tc_strip") >= 6 and
+        grew("tc_fail") == 0 and grew("tfo_drop") == 0,
+        {k: grew(k) for k in ("tfo_strip", "tc_strip", "tc_fail",
+                              "tfo_drop")})
 
 
 def scenario_bypass(b):
@@ -785,6 +934,7 @@ SCENARIOS = {
     "tracker": scenario_tracker,
     "loss": scenario_loss,
     "attack": scenario_attack,
+    "fastopen": scenario_fastopen,
     "failmode": scenario_failmode,
     "bypass": scenario_bypass,
     "caps": scenario_caps,
