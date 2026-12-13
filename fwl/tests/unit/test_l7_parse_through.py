@@ -153,6 +153,37 @@ class TestTheInterpreter:
     assert not interpreter._l7_lost({"proto": "udp"})
 
 
+class TestRouting:
+  """The routed forward of a redirect (`fwl_route_l2`)."""
+
+  _SRC = ("zone lan = [eth0]\nzone wan = [eth1]\n@xdp(lan)\n"
+          "redirect to wan if pkt.dst_ip6 in 2001:db8::/32\n"
+          "default drop\n@xdp(wan)\ndefault drop\n")
+
+  def _helper(self, name):
+    from fwl import analyzer, parser
+    src = emitter.emit_bundle(analyzer.analyze(parser.parse(self._SRC)))
+    text = src["lan.bpf.c"]
+    start = text.index(f"static __always_inline int {name}(")
+    return text, text[start:text.index("\n}\n", start)]
+
+  def test_ipv6_asks_the_fib_about_the_protocol_behind_the_chain(self):
+    text, v6 = self._helper("fwl_route_l2_v6")
+    assert "fwl_ip6_chain(ctx, sizeof(struct ethhdr))" in v6
+    assert "fib.l4_protocol = (fwl_rch >> 16) & 0xFF;" in v6
+    assert "ip6->nexthdr" not in v6
+    # The walk is in the object, ahead of the helper that calls it.
+    assert text.index("fwl_ip6_chain(struct xdp_md") < text.index(
+      "static __always_inline int fwl_route_l2_v6(")
+
+  def test_a_tagged_frame_is_bridged(self):
+    """Its next hop is its VLAN's: routed untagged only."""
+    _, v4 = self._helper("fwl_route_l2")
+    bridge = ("if (eth->h_proto != bpf_htons(ETH_P_IP)) "
+              "return FWL_ROUTE_BRIDGE;")
+    assert bridge in v4
+
+
 # Each a defect in the interpreter, and the cases it must turn red there.
 def _no_chain_walk(monkeypatch):
   monkeypatch.setattr(pkt, "EXT6_MAX", 0)

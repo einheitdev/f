@@ -8719,6 +8719,13 @@ static __always_inline int fwl_zone_slot(void *devmap, __u32 nslots,
 static __always_inline int fwl_route_l2_v6(struct xdp_md *ctx,
                                            void *devmap, __u32 nslots,
                                            __u32 *slot) {
+  // The protocol the FIB is asked about is the one the extension-header
+  // walk ends on (parse_through.py), as the rules read it, and as the
+  // kernel's own forwarding dissects it for a rule that selects by
+  // protocol (`ip -6 rule ... ipproto`); the first next header would be
+  // a hop-by-hop or routing header's. Asked before any packet pointer
+  // is taken.
+  __u64 fwl_rch = fwl_ip6_chain(ctx, sizeof(struct ethhdr));
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -8728,7 +8735,7 @@ static __always_inline int fwl_route_l2_v6(struct xdp_md *ctx,
   struct bpf_fib_lookup fib = {};
   fib.family = 10;
   fib.flowinfo = *(__be32 *)ip6 & bpf_htonl(0x0FFFFFFF);
-  fib.l4_protocol = ip6->nexthdr;
+  fib.l4_protocol = (fwl_rch >> 16) & 0xFF;
   fib.tot_len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
   __builtin_memcpy(fib.ipv6_src, &ip6->saddr, 16);
   __builtin_memcpy(fib.ipv6_dst, &ip6->daddr, 16);
