@@ -476,7 +476,7 @@ scrape_configs:
 
 ### Dashboard and alerts
 
-[`deploy/monitoring/f-appliance-dashboard.json`](../deploy/monitoring/f-appliance-dashboard.json) is a Grafana dashboard (uid `f-appliance`) over one box or several: health at a glance (fd and f-confd answering, ports down, changes waiting to be confirmed, the clock, updates), throughput by port and verdicts by zone, errors and the drop-event tally, conntrack by kind and the tables' use, DHCP, DNS and the clock, changes, memory and CPU. [`deploy/monitoring/f-appliance-rules.yaml`](../deploy/monitoring/f-appliance-rules.yaml) is a Prometheus rule file (`rule_files:`) with the recording rules `instance:f_box_conntrack_use:ratio`, `instance:f_box_nat_use:ratio`, `instance:f_box_table_use:ratio`, `zone:f_dhcp_pool_use:ratio`, `zone:f_zone_dropped:rate5m` and the alerts below. `deploy/tests/test_monitoring_appliance.py` holds both to f-metrics' catalogue and, with `promtool`, checks the rules, parses every query and unit tests three alerts.
+[`deploy/monitoring/f-appliance-dashboard.json`](../deploy/monitoring/f-appliance-dashboard.json) is a Grafana dashboard (uid `f-appliance`) over one box or several: health at a glance (fd and f-confd answering, ports down, changes waiting to be confirmed, the clock, updates), throughput by port and verdicts by zone, errors and the drop-event tally, conntrack by kind and the tables' use, DHCP, DNS and the clock, changes, memory and CPU, and names (*since 0.18*: f-l7 deciding or not, decisions by name, connections waiting for their name, the park's and the tc companion's drops and resets, allowed names recorded and runtime table updates). [`deploy/monitoring/f-appliance-rules.yaml`](../deploy/monitoring/f-appliance-rules.yaml) is a Prometheus rule file (`rule_files:`) with the recording rules `instance:f_box_conntrack_use:ratio`, `instance:f_box_nat_use:ratio`, `instance:f_box_table_use:ratio`, `zone:f_dhcp_pool_use:ratio`, `zone:f_zone_dropped:rate5m` and the alerts below. `deploy/tests/test_monitoring_appliance.py` holds both to f-metrics' catalogue and, with `promtool`, checks the rules, parses every query and unit tests three alerts.
 
 ### The appliance's metrics
 
@@ -494,6 +494,18 @@ The names it shares with f-agent mean what the tables above say: `f_fd_up`, `f_f
 | `f_zone_counting` | gauge | `zone` | 1 for a zone with `stats = on`, whose verdicts are counted; 0 otherwise, and its `f_zone_*` series are then absent, not zero |
 | `f_zone_packets_total` | counter | `zone`, `verdict` (`allowed`, `dropped`) | what the zone's program decided; a reject is counted as the drop it is (the counters do not tell the two apart) |
 | `f_zone_bytes_total` | counter | `zone`, `verdict` | the bytes of those packets |
+| `f_l7_state` | gauge | `state` (`off`, `idle`, `up`, `waiting`, `stale`) | always 1; what f-l7 is, as `show l7` says it: off, on with no zone holding connections, deciding, never heard from, or gone (the fail mode decides) |
+| `f_l7_up` | gauge | | 1 when the policy holds connections for f-l7 and its heartbeat is under a second old |
+| `f_l7_heartbeat_age_seconds` | gauge | | how old f-l7's heartbeat is; absent before the first |
+| `f_l7_decisions_total` | counter | `verdict` (`allowed`, `denied`) | connections f-l7 decided by name; absent until f-l7 reports |
+| `f_l7_pending_flows` | gauge | | connections waiting for their name |
+| `f_l7_pending_cap` | gauge | `cap` (`per_source`, `global`) | the most pending connections f-l7 takes from one client, and in all |
+| `f_l7_guarded_flows` | gauge | | allowed connections whose first bytes f-l7 keeps for a resend |
+| `f_l7_resets_total` | counter | `reason` (`rule`, `per_source_cap`, `global_cap`, `no_rules`) | connections f-l7 refused with resets |
+| `f_l7_allowed_names_total` | counter | `result` (`recorded`, `suppressed`) | names of allowed connections in a zone with `l7_names = all`: kept as flow records, and left out past f-l7's rate (100 a second a zone) |
+| `f_l7_table_updates_total` | counter | `result` (`taken`, `refused`) | runtime writes to tables f-l7 reads that fwd told it of |
+| `f_l7_counter_total` | counter | `counter` | every one of f-l7's own counters, as `show l7`'s raw counters (`allowed`, `denied`, `deadline`, `guard_resends`, `rsts`, ...); its levels are the gauges above |
+| `f_l7_datapath_total` | counter | `counter` | the park's and the tc companion's tally (`fwl_l7_stats`): `syn`, `copy`, `ring_full`, `deny_drop`, `unavailable_drop`, `tc_strip`, `tc_rst_server`, `tc_rst_client`, `tc_fail`, ...; restarts with the policy |
 | `f_conntrack_capacity` | gauge | `family` | the table's size |
 | `f_conntrack_pressure_ratio` | gauge | | what fd's sweep scales every idle timeout by: 1 below 60% full, less above |
 | `f_conntrack_kind_entries` | gauge | `kind` | flows at fd's last sweep by kind: `tcp_established`, `tcp_opening`, `tcp_closing`, `tcp_closed`, `udp`, `udp_stream`, `icmp`, `other`; absent before the first sweep |
@@ -594,7 +606,7 @@ The bounds: journal 32 to 8192 MiB, 1 to 3650 days, a change log of 1 to 256 MiB
 
 ### Filtering by name
 
-Where the policy decides connections by name (`tls.sni`, `http.host`; [filter-by-name](howto/filter-by-name.md)), f-l7 reads each held connection's name and `fwd` says what it is doing. Every number below is in `einheit-f show l7`, in the console's Policy, Names, in `fctl l7` and under `l7` in `fctl status`, all from one answer (`kGetL7`, `src/l7_status.cc`). They are not exported by `f-metrics` yet.
+Where the policy decides connections by name (`tls.sni`, `http.host`; [filter-by-name](howto/filter-by-name.md)), f-l7 reads each held connection's name and `fwd` says what it is doing. Every number below is in `einheit-f show l7`, in the console's Policy, Names, in `fctl l7` and under `l7` in `fctl status`, all from one answer (`kGetL7`, `src/l7_status.cc`). *Since 0.18* f-metrics exports them too: the `f_l7_*` families of [the appliance's metrics](#the-appliances-metrics), and the appliance dashboard's Names row.
 
 | what | where it comes from | what it says |
 |---|---|---|
@@ -608,9 +620,11 @@ Where the policy decides connections by name (`tls.sni`, `http.host`; [filter-by
 | dropped by reason | `fwl_l7_stats`, summed over the CPUs | fragment, orphan (no entry), copy cap, guard cap, ring full, a denied connection's later segments, fail closed, Fast Open data, conntrack full, malformed, a segment the tc companion could not answer |
 | reset while f-l7 was gone; Fast Open data stripped | `fwl_l7_stats`, the tc companion's slots | a held connection meeting a stale heartbeat in a `closed` zone, reset at both ends by the companion (or the client alone, by `XDP_TX`, where the driver keeps no XDP metadata); a Fast Open SYN whose data the companion took off |
 | let through uninspected | `fwl_l7_stats` | connections a `bypass` zone let through while f-l7 was gone |
+| allowed names recorded, left out by the rate | f-l7's report | in a zone with `l7_names = all`, names of allowed connections kept as flow records, and those past f-l7's rate (100 a second a zone, `f-l7 --names-per-s`) counted instead |
+| tables written at runtime | f-l7's report | updates `fwd` sent after a `table add`, `del`, `replace`, `reload` or `batch` to a table the rules by name read, taken and refused |
 | to the box itself | `fwl_l7_stats` (`local`), `to_the_box` in the answer | segments a rule by name would have held that were for one of the box's own addresses (its console, SSH): never held, never decided by name ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#what-the-datapath-does-with-a-held-connection)) |
 
-`einheit-f show l7 flows [--name <pattern>]` (Policy, Names, Connections) lists the conntrack entries f-l7 holds or decided: pending, allowed, denied or bypassed, the rule, and the name where it is kept. `show drops` names the name of every connection f-l7 refused, and the console's Drops explains one as decided on the connection's first bytes. f-l7 logs to the journal (`journalctl -u f-l7`): the handoffs it takes, and why it refused one.
+`einheit-f show l7 flows [--name <pattern>]` (Policy, Names, Connections) lists the conntrack entries f-l7 holds or decided: pending, allowed, denied or bypassed, the rule, and the name where it is kept. In a zone with `l7_names = all` each allowed name is also a flow record: `fwd`'s `flows` (control opcode 30) gives it with hook `l7`, the rule f-l7 decided by, the client's addresses and ports as it sent them, and `name`; f-events writes it as an `f-flows` line (`flow zone=lan proto=tcp src=... name=www.example.com rule="..."`) where the `flows` stream is on, so `show log`, the console's Logs and a collector see it. `show drops` names the name of every connection f-l7 refused, and the console's Drops explains one as decided on the connection's first bytes. f-l7 logs to the journal (`journalctl -u f-l7`): the handoffs it takes, and why it refused one.
 
 A connection to a held port that stalls is the thing to look at first: `show l7` saying anything but `up` means the fail mode is deciding, and `systemctl status f-l7` says why f-l7 is not.
 
@@ -689,6 +703,10 @@ The configuration's history has not reached its remote for an hour (`f_history_l
 #### FBoxUpdateAvailable
 
 A newer release has been available on the box's channel for a day. Settings › Updates, or `einheit-f show update`.
+
+#### FBoxNamesNotDecided
+
+The policy holds connections for f-l7 (rules by `tls.sni` or `http.host`) and f-l7 has not written its heartbeat for two minutes (`f_l7_state` is `stale`, or `waiting`: it never connected). Every connection a zone holds meets its fail mode: with `l7_unavailable = closed`, the default, both ends are reset and nothing by name gets through; with `bypass`, it passes uninspected. Look: `einheit-f show l7`, `systemctl status f-l7`, `journalctl -u f-l7 -n 50` (a seccomp kill says `SIGSYS`; a refused handoff names what was missing).
 
 #### FBoxUpdateCheckFailing
 

@@ -149,6 +149,10 @@ auto CounterValues(const Counters& c)
       {"verdict_failed", v(c.verdict_failed)},
       {"unknown_zone", v(c.unknown_zone)},
       {"retain_timeout", v(c.retain_timeout)},
+      {"names_recorded", v(c.names_recorded)},
+      {"names_suppressed", v(c.names_suppressed)},
+      {"table_updates", v(c.table_updates)},
+      {"table_update_errors", v(c.table_update_errors)},
       {"pending", c.pending.load(std::memory_order_relaxed)},
       {"retained", c.retained.load(std::memory_order_relaxed)},
   };
@@ -162,6 +166,34 @@ auto Shared::GetPolicy() const -> std::shared_ptr<const Policy> {
 void Shared::SetPolicy(std::shared_ptr<const Policy> policy) {
   std::lock_guard lock(mu_);
   policy_ = std::move(policy);
+}
+
+auto Shared::TakeName(uint32_t zone_id, uint64_t now_ns) -> bool {
+  std::lock_guard lock(mu_);
+  return names_.Take(zone_id, now_ns);
+}
+
+auto NameBudget::Take(uint32_t zone_id, uint64_t now_ns) -> bool {
+  if (per_s_ == 0) {
+    return false;
+  }
+  constexpr double kNsPerSecond = 1e9;
+  auto& b = buckets_[zone_id];
+  const auto cap = static_cast<double>(per_s_);
+  if (!b.seen) {
+    b.tokens = cap;
+    b.at_ns = now_ns;
+    b.seen = true;
+  } else if (now_ns > b.at_ns) {
+    b.tokens = std::min(cap, b.tokens + (static_cast<double>(now_ns - b.at_ns) *
+                                         cap / kNsPerSecond));
+    b.at_ns = now_ns;
+  }
+  if (b.tokens < 1.0) {
+    return false;
+  }
+  b.tokens -= 1.0;
+  return true;
 }
 
 auto Shared::TryPend(uint8_t family, const decltype(Tuple::saddr)& source)
@@ -485,12 +517,20 @@ void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
   // the verdict acts, since Allow and Deny may free the flow.
   bool tell = !d.name.empty() &&
                     (d.state != State::kAllow || zone->names == Names::kAll);
+  // An allowed name is a flow record at fwd: at most so many a second
+  // a zone. A denied one is a drop and always said.
+  if (tell && d.state == State::kAllow) {
+    tell = shared_->TakeName(flow.zone_id, now_ns);
+    Bump(tell ? c.names_recorded : c.names_suppressed);
+  }
   if (tell && drops_ != nullptr) {
     NameNotice named;
     named.ts_ns = now_ns;
     named.allowed = d.state == State::kAllow;
     named.zone_id = flow.zone_id;
     named.rule = d.rule;
+    named.block_rule = d.block_rule;
+    named.ifindex = flow.ingress_ifindex;
     named.policy_id = notice.policy_id;
     named.key = flow.key;
     named.wire = flow.wire;

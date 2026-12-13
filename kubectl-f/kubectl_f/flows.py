@@ -158,8 +158,9 @@ def format_flow(f, width=16):
              else "?")
     how = ", NodePort" if s.get("node_port") else ""
     svc = f" via svc {named} ({s['address']}{how})"
+  named = f" name {f['name']}" if f.get("name") else ""
   return (f"{f['node']:<{width}} {when}  {_end(f['src'])} -> "
-          f"{_end(f['dst'])}{port}/{f.get('proto', '')}{svc}  allowed: "
+          f"{_end(f['dst'])}{port}/{f.get('proto', '')}{svc}{named}  allowed: "
           f"{_allowed(f.get('policies'), f.get('check'))}  "
           f"({where(f)}: rule {f.get('rule_id', '')})")
 

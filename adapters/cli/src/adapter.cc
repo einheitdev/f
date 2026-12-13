@@ -5251,6 +5251,28 @@ auto RenderShowL7(const Response& resp, Renderer& renderer) -> void {
                                 {"per_source_cap", "per-client cap"},
                                 {"global_cap", "global cap"},
                                 {"no_rules", "no rules"}}));
+    const bool records = std::ranges::any_of(
+        j.value("zones", json::array()), [](const json& z) {
+          return z.value("names", std::string()) == "all";
+        });
+    if (records && j.contains("allowed_names") &&
+        j["allowed_names"].is_object()) {
+      row("allowed names",
+          std::format("{} kept as flow records, {} left out by the rate "
+                      "({} a second a zone)",
+                      L7Num(j, "allowed_names", "recorded"),
+                      L7Num(j, "allowed_names", "suppressed"),
+                      L7Num(j, "allowed_names", "per_s")));
+    }
+    if (j.contains("table_updates") && j["table_updates"].is_object() &&
+        j["table_updates"].value("taken", int64_t{0}) +
+                j["table_updates"].value("refused", int64_t{0}) >
+            0) {
+      row("tables written at runtime",
+          std::format("{} updates taken, {} refused",
+                      L7Num(j, "table_updates", "taken"),
+                      L7Num(j, "table_updates", "refused")));
+    }
   } else if (on && j.value("holds", false)) {
     row("decisions", "f-l7 has not reported yet", Semantic::Dim);
   }

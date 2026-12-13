@@ -58,6 +58,11 @@ inline constexpr uint32_t kPerSourcePendingCap = 64;
 inline constexpr uint32_t kGlobalPendingCap = 8192;
 inline constexpr uint32_t kStallReleaseMs = 30;
 inline constexpr uint32_t kHeartbeatPeriodMs = 100;
+/// Flow records of allowed names (`l7_names = all`), a second per
+/// zone at most, and the burst a zone may spend at once: a busy zone
+/// does not flood fwd's flow log with them. The names of denied flows
+/// are not counted against it.
+inline constexpr uint32_t kAllowedNamesPerSecond = 100;
 
 static_assert(kPendingCopiesMax + kGuardCopiesMax == kCopiesMax,
               "the datapath's copy cap is the pending and guard caps");

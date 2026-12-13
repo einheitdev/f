@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,104 @@ TEST(L7OfferTest, NoRulesetNoOffer) {
   ZoneBundleHandles bundle;
   bundle.l7_manifest = {{"abi", 1}};
   EXPECT_TRUE(L7OfferDocument(bundle, "/b", 1, Reader({})).is_null());
+}
+
+TEST(L7TablesTest, TheTablesARulesetReads) {
+  auto names = L7TableNamesOf(nlohmann::json::parse(kRuleset));
+  EXPECT_EQ(names, (std::set<std::string>{"a", "b"}));
+  EXPECT_TRUE(L7TableNamesOf(nlohmann::json::object()).empty());
+  EXPECT_TRUE(L7TableNamesOf(nullptr).empty());
+}
+
+// After a runtime write: the tables whose files changed go to f-l7,
+// and into the offer the next f-l7 to connect is handed.
+TEST(L7TablesTest, AnUpdateCarriesTheTablesThatChanged) {
+  ZoneBundleHandles bundle;
+  bundle.l7_manifest = {{"abi", 1}};
+  std::map<std::string, std::string> files = {
+      {"/b/l7.json", kRuleset},
+      {"/t/a.txt", "*.x.example = 1\n"},
+      {"/t/b.txt", "443\n"}};
+  auto offer = L7OfferDocument(bundle, "/b", 1, Reader(files));
+  ASSERT_TRUE(offer.is_object());
+  // Nothing written: nothing to say.
+  EXPECT_TRUE(L7TableUpdate(&offer, Reader(files)).is_null());
+  files["/t/b.txt"] = "443\n8443\n";
+  auto update = L7TableUpdate(&offer, Reader(files));
+  ASSERT_TRUE(update.is_object());
+  EXPECT_TRUE(l7::IsTableUpdate(update));
+  EXPECT_EQ(update["tables"].size(), 1U);
+  EXPECT_EQ(update["tables"]["/t/b.txt"], "443\n8443\n");
+  EXPECT_EQ(offer["tables"]["/t/b.txt"], "443\n8443\n");
+  // Said once.
+  EXPECT_TRUE(L7TableUpdate(&offer, Reader(files)).is_null());
+  // A file that cannot be read is left as the offer has it.
+  files.erase("/t/a.txt");
+  EXPECT_TRUE(L7TableUpdate(&offer, Reader(files)).is_null());
+  EXPECT_EQ(offer["tables"]["/t/a.txt"], "*.x.example = 1\n");
+  nlohmann::json none;
+  EXPECT_TRUE(L7TableUpdate(&none, Reader(files)).is_null());
+  EXPECT_TRUE(L7TableUpdate(nullptr, Reader(files)).is_null());
+}
+
+// An allowed name is a flow record; a denied one is a drop, not this.
+TEST(L7TablesTest, AnAllowedNameIsAFlowRecord) {
+  nlohmann::json notice = {
+      {"v", 1}, {"ts_ns", 123}, {"verdict", "allow"}, {"zone_id", 7},
+      {"rule", 2}, {"block_rule", 3}, {"ifindex", 4}, {"policy_id", 9},
+      {"name", "www.good.example"},
+      {"key", {{"family", 4}, {"src", "203.0.113.1"},
+               {"dst", "198.51.100.9"}, {"sport", 61000}, {"dport", 443}}},
+      {"wire", {{"family", 4}, {"src", "10.0.0.2"},
+                {"dst", "198.51.100.9"}, {"sport", 40000}, {"dport", 443}}}};
+  auto rec = L7FlowRecordOf(notice);
+  ASSERT_TRUE(rec.has_value());
+  EXPECT_EQ(rec->hook, kFlowHookL7);
+  EXPECT_EQ(rec->timestamp_ns, 123U);
+  EXPECT_EQ(rec->zone_id, 7U);
+  EXPECT_EQ(rec->rule_index, 3U);
+  EXPECT_EQ(rec->ifindex, 4U);
+  EXPECT_EQ(rec->policy_id, 9U);
+  EXPECT_EQ(rec->family, 4);
+  EXPECT_EQ(rec->proto, 6);
+  EXPECT_EQ(rec->src[0], 10);
+  EXPECT_EQ(rec->src[3], 2);
+  EXPECT_EQ(rec->src_port, 40000);
+  EXPECT_EQ(rec->dst_port, 443);
+  EXPECT_EQ(rec->name, "www.good.example");
+  notice["block_rule"] = nullptr;
+  EXPECT_EQ(L7FlowRecordOf(notice)->rule_index, kFlowRuleDefault);
+  notice["wire"] = {{"family", 6}, {"src", "fd00:a::2"},
+                    {"dst", "fd00:b::2"}, {"sport", 1}, {"dport", 443}};
+  auto six = L7FlowRecordOf(notice);
+  ASSERT_TRUE(six.has_value());
+  EXPECT_EQ(six->family, 6);
+  EXPECT_EQ(six->src[0], 0xfd);
+  notice["verdict"] = "deny";
+  EXPECT_FALSE(L7FlowRecordOf(notice).has_value());
+  EXPECT_FALSE(L7FlowRecordOf(nlohmann::json::object()).has_value());
+}
+
+// Through the host: a name datagram from f-l7 is kept for `show l7
+// flows`, and an allowed one handed on as a flow record.
+TEST(L7TablesTest, TheHostHandsOnAllowedNamesAsFlowRecords) {
+  L7Host host;
+  nlohmann::json notice = {
+      {"v", 1}, {"verdict", "allow"}, {"zone_id", 7}, {"name", "a.example"},
+      {"key", {{"family", 4}, {"src", "203.0.113.1"},
+               {"dst", "198.51.100.9"}, {"sport", 1}, {"dport", 443}}},
+      {"wire", {{"family", 4}, {"src", "10.0.0.2"},
+                {"dst", "198.51.100.9"}, {"sport", 2}, {"dport", 443}}}};
+  ASSERT_TRUE(host.TakeDatagram(l7::EncodeTagged(l7::kNameTag, notice), 0));
+  notice["verdict"] = "deny";
+  notice["key"]["sport"] = 5;
+  ASSERT_TRUE(host.TakeDatagram(l7::EncodeTagged(l7::kNameTag, notice), 0));
+  EXPECT_EQ(host.Names().size(), 2U);
+  auto recs = host.TakeFlowRecords();
+  ASSERT_EQ(recs.size(), 1U);
+  EXPECT_EQ(recs[0].name, "a.example");
+  EXPECT_TRUE(host.TakeFlowRecords().empty());
+  EXPECT_FALSE(host.RecordsNames());
 }
 
 TEST(L7HostTest, OffDoesNothing) {

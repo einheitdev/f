@@ -530,6 +530,66 @@ TEST_F(TableWriteTest, ATableNoRuleReadsHasNothingToWrite) {
             std::string::npos);
 }
 
+// A table only f-l7 reads (a name table, `tls.sni in <t>`) has no map,
+// and takes runtime writes all the same: a map in memory, filled from
+// its file, and the file written through as for any table.
+TEST_F(TableWriteTest, ATableOnlyFl7ReadsTakesWritesThroughItsFile) {
+  AddTable("names", 10, /*writable=*/true);
+  Table("names").map.reset();
+  AddTable("unread", 10, /*writable=*/true);
+  Table("unread").map.reset();
+  int reads = 0;
+  auto read = [&reads](const TableSpec& spec)
+      -> std::expected<std::vector<f::TableRow>, std::string> {
+    ++reads;
+    auto key = f::ParseTableKey("192.0.2.1", spec);
+    if (!key) return std::unexpected(key.error());
+    return std::vector<f::TableRow>{{*key, 0}};
+  };
+  auto n = f::AdoptL7Tables(store_, {"names", "badhosts"}, read);
+  // badhosts has its kernel map already: marked, not given another.
+  EXPECT_EQ(n, 1u);
+  EXPECT_EQ(reads, 1);
+  EXPECT_TRUE(Table("names").l7);
+  EXPECT_TRUE(Table("badhosts").l7);
+  EXPECT_EQ(Table("badhosts").map.get(), fakes_["badhosts"]);
+  EXPECT_FALSE(Table("unread").l7);
+  EXPECT_EQ(Table("unread").map, nullptr);
+  ASSERT_NE(Table("names").map, nullptr);
+  EXPECT_EQ(Table("names").entries.size(), 1u);
+  auto r = f::TableAdd(store_, Req("names", {"10.0.0.2"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(r["count"], 2);
+  auto lines = FileEntries("names");
+  std::sort(lines.begin(), lines.end());
+  EXPECT_EQ(lines, (std::vector<std::string>{"10.0.0.2/32", "192.0.2.1/32"}));
+  auto rows = Table("names").map->Read();
+  ASSERT_TRUE(rows.has_value());
+  EXPECT_EQ(rows->size(), 2u);
+  r = f::TableDel(store_, Req("names", {"192.0.2.1"}));
+  ASSERT_FALSE(r.contains("error")) << r.dump();
+  EXPECT_EQ(FileEntries("names"), (std::vector<std::string>{"10.0.0.2/32"}));
+  EXPECT_EQ(f::TableList(store_, "names")["l7"], true);
+  // Still refused where no rule of either kind reads it.
+  r = f::TableAdd(store_, Req("unread", {"10.0.0.1"}));
+  EXPECT_TRUE(r.contains("error"));
+}
+
+TEST_F(TableWriteTest, AnL7TableWhoseFileCannotBeReadStaysUnwritable) {
+  AddTable("names", 10, /*writable=*/true);
+  Table("names").map.reset();
+  auto n = f::AdoptL7Tables(
+      store_, {"names"},
+      [](const TableSpec&)
+          -> std::expected<std::vector<f::TableRow>, std::string> {
+        return std::unexpected(std::string("unreadable"));
+      });
+  EXPECT_EQ(n, 0u);
+  EXPECT_EQ(Table("names").map, nullptr);
+  EXPECT_TRUE(f::TableAdd(store_, Req("names", {"10.0.0.1"}))
+                  .contains("error"));
+}
+
 TEST_F(TableWriteTest, AFileThatCannotBeWrittenChangesNothing) {
   store_.persist = [](const std::string&, const std::string&,
                       const std::vector<std::string>&) {

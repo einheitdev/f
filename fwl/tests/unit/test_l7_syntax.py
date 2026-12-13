@@ -281,3 +281,99 @@ class TestRefused:
     body = 'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n' + (
       "drop if pkt.proto == tcp and pkt.dst_port == 9\n" * 253)
     assert "at most 253" in _refused(body)
+
+
+_NAME_RULE = 'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
+
+
+class TestEstablishedShortcut:
+  """Rule 9: an established shortcut above the L7 rules that would
+  forward a held flow's packets past f-l7's decision is refused."""
+
+  @pytest.mark.parametrize("shortcut", [
+    "allow if conntrack(pkt).state in [established, related]",
+    "allow if conntrack(pkt).state == established",
+    "allow if conntrack(pkt).state != new",
+    "redirect to wan if conntrack(pkt).state in [established]",
+    "allow if conntrack(pkt).state == established and pkt.proto == tcp",
+    "allow if conntrack(pkt).state == established and "
+    "pkt.proto == tcp and pkt.dst_port in [80, 443]",
+    "allow if conntrack(pkt).state == established and "
+    "pkt.src_ip == 10.0.0.1",
+    "allow if conntrack(pkt).state == established or l7",
+    "allow if conntrack(pkt).state == established or "
+    "(pkt.proto == tcp and pkt.dst_port == 22)",
+    # The park passes the handshake and holds the first data, which is
+    # established: forwarding the SYN too does not keep the flow out.
+    "allow if conntrack(pkt).state in [new, established]",
+  ])
+  def test_refused(self, shortcut):
+    msg = _refused(f"{shortcut}\n{_NAME_RULE}allow\n")
+    # ZONES and the block's header are lines 1 to 4.
+    assert "the rule on line 5 forwards established connections" in msg
+    assert "first L7 rule (line 6)" in msg
+    assert "Add `and not l7` to line 5" in msg
+
+  def test_the_error_points_at_the_shortcut(self):
+    with pytest.raises(FwlException) as exc:
+      _compile("allow if conntrack(pkt).state == established\n"
+               f"{_NAME_RULE}allow\n")
+    assert exc.value.error.span.line == 5
+
+  def test_held_by_a_port_table(self):
+    tables = 'table web { kind = port max = 4 source = "/p" }\n'
+    body = ("allow if conntrack(pkt).state == established and "
+            "pkt.proto == tcp and pkt.dst_port == 22\n"
+            "drop if pkt.dst_port in web and tls.sni == \"a.example\"\n"
+            "allow\n")
+    assert "Add `and not l7`" in _refused(body, tables=tables)
+
+  @pytest.mark.parametrize("port,refused", [(22, False), (8000, True),
+                                            (8080, True), (8081, False)])
+  def test_held_by_a_range(self, port, refused):
+    body = ("allow if conntrack(pkt).state == established and "
+            f"pkt.proto == tcp and pkt.dst_port == {port}\n"
+            "drop if pkt.dst_port in 8000..8080 and http.host == "
+            "\"a.example\"\nallow\n")
+    if refused:
+      assert "Add `and not l7`" in _refused(body)
+    else:
+      _compile(body)
+
+  @pytest.mark.parametrize("shortcut", [
+    "allow if conntrack(pkt).state in [established, related] and not l7",
+    "allow if not l7 and conntrack(pkt).state == established",
+    "allow if conntrack(pkt).state == established and "
+    "(not l7 or pkt.proto == udp)",
+    "redirect to wan if conntrack(pkt).state in [established] and not l7",
+    # Disjoint from what the block holds (TCP to 443).
+    "allow if conntrack(pkt).state == established and pkt.proto == udp",
+    "allow if conntrack(pkt).state == established and pkt.proto == tcp "
+    "and pkt.dst_port == 22",
+    "allow if conntrack(pkt).state == established and "
+    "pkt.proto == tcp and pkt.dst_port in [22, 25]",
+    # Not established.
+    "allow if conntrack(pkt).state == related",
+    "allow if conntrack(pkt).state == new and pkt.proto == tcp and "
+    "pkt.dst_port == 22",
+    # Does not forward.
+    "drop if conntrack(pkt).state == invalid",
+    "drop if conntrack(pkt).state == established and pkt.proto == tcp "
+    "and pkt.dst_port == 23",
+  ])
+  def test_accepted(self, shortcut):
+    _compile(f"{shortcut}\n{_NAME_RULE}allow\n")
+
+  def test_below_the_first_l7_rule_is_not_a_shortcut(self):
+    # Rule 5 decides it: ct state is refused after the first L7 rule.
+    msg = _refused(f"{_NAME_RULE}allow if conntrack(pkt).state == "
+                   "established\nallow\n")
+    assert "Add `and not l7`" not in msg
+
+  def test_a_block_without_l7_rules_keeps_its_shortcut(self):
+    _compile("allow if conntrack(pkt).state in [established, related]\n"
+             "drop if pkt.proto == tcp and pkt.dst_port == 23\nallow\n")
+
+  def test_another_blocks_shortcut_is_its_own(self):
+    _compile(f"{_NAME_RULE}allow\n@xdp(wan)\nredirect to lan if "
+             "conntrack(pkt).state in [established, related]\ndrop\n")

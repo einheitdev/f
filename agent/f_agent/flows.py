@@ -286,6 +286,8 @@ def explain(event, directory):
     "rule_id": drops.rule_id(hook, index),
     "rule": event.get("rule", ""),
     "line": event.get("line", 0),
+    # The name f-l7 allowed the flow by, on a record of hook `l7`.
+    "name": event.get("name", ""),
     "check": sentence,
     "kind": kind,
     "policies": policies,
@@ -346,8 +348,9 @@ def format_flow(ev):
   other = (f" [policy 0x{ev.get('policy_id', 0):08x}, not the running "
            "one: rule not named]"
            if ev.get("policy_match") == "differs" else "")
-  return (f"{when}  {_end(ev['src'])} -> {dst}{port}/{ev['proto']}{svc}  "
-          f"allowed: {allowed}  "
+  named = f" name {ev['name']}" if ev.get("name") else ""
+  return (f"{when}  {_end(ev['src'])} -> {dst}{port}/{ev['proto']}{svc}"
+          f"{named}  allowed: {allowed}  "
           f"({ev['where']}: {ev['zone']} {ev['hook']} rule {rule}{line})"
           f"{other}")
 
@@ -405,6 +408,7 @@ def otlp_record(ev, observed_ns):
   a.add("f.rule.id", ev.get("rule_id"))
   a.add("f.rule", ev.get("rule"))
   a.add("f.rule.line", ev.get("line") or None)
+  a.add("f.name", ev.get("name") or None)
   a.add("f.check", ev.get("check"))
   for d, v in (ev.get("policies") or {}).items():
     if v is None:

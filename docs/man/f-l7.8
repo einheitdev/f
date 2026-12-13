@@ -15,8 +15,12 @@ f-l7 \- decide the connections an f policy holds for Layer 7 rules
 .IR n ]
 .RB [ \-\-stall\-ms
 .IR ms ]
+.RB [ \-\-names\-per\-s
+.IR n ]
 .RB [ \-\-stats
 .IR path ]
+.RB [ \-\-seccomp
+.BR enforce | log ]
 .SH DESCRIPTION
 A policy rule on
 .B tls.sni
@@ -38,7 +42,19 @@ the ruleset of every bundle it loads (fd.yaml
 .BR l7: ).
 It writes a heartbeat every 100 ms; while it is gone the policy's
 .B l7_unavailable
-decides.
+decides. A runtime write to a table the rules read
+(\fBtable add\fR, \fBdel\fR, \fBreplace\fR, \fBreload\fR) reaches it from
+.B fwd
+at once, and the next connection is decided by it.
+.PP
+Before it reads anything it installs a seccomp filter of its own:
+.BR bpf (2)
+only for map lookups and updates and the ring buffers' object
+information (any other command answers EPERM),
+.BR socket (2)
+only for AF_UNIX, threads but no process, and every other system call
+off an allow-list kills it with SIGSYS. Without the filter it does not
+start.
 .SH OPTIONS
 .TP
 .BI \-\-socket " path"
@@ -59,8 +75,25 @@ Connections waiting for a decision, from one client address and in all
 A beginning that has not grown this long is sent on ahead of the
 decision (default 30).
 .TP
+.BI \-\-names\-per\-s " n"
+In a zone with
+.BR "l7_names = all" ,
+the names of allowed connections sent to
+.B fwd
+as flow records, at most this many a second per zone (default 100; 0
+sends none). The rest are counted. Denied names are never held back.
+.TP
 .BI \-\-stats " path"
 Write the counters there as JSON, once a second.
+.TP
+.BR \-\-seccomp " enforce" | log
+.B enforce
+(the default): a system call off the filter's list kills f-l7.
+.BR log :
+the kernel logs it instead, for finding one a new platform needs; a
+forbidden
+.BR bpf (2)
+command still answers EPERM.
 .SH SEE ALSO
 .BR fwd (1),
 .BR fwl (1)

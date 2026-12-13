@@ -82,10 +82,11 @@ auto HeldPortsText(std::string_view statement) -> std::string;
 /// (FWL_V04_SPEC.md § Layer 7, `and not l7`). With a rule by name, an
 /// `allow` or `redirect` of established flows above it would let a
 /// held connection's first bytes through before f-l7 reads them, so
-/// ` and not l7` is added to each such one-line statement (one with an
-/// `or` or a comment on its line is left, and the compiler's warning
-/// says so). With none left, ` and not l7` is taken off again, since
-/// the compiler refuses `l7` in a block that holds nothing. Returns the
+/// ` and not l7` is added to each such one-line statement, before a
+/// comment on its line (one with an `or`, or over several lines, is
+/// left, and the compiler refuses it, naming its line). With none
+/// left, ` and not l7` is taken off again, since the compiler refuses
+/// `l7` in a block that holds nothing. Returns the
 /// document, unchanged when there is nothing to do, and a sentence for
 /// the change's summary, empty then.
 auto SettleNameShortcut(std::string_view document, const std::string& zone)

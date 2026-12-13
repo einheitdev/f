@@ -99,6 +99,35 @@ OWN = {
                            "reject is counted as the drop it is)."),
   "f_zone_bytes_total": (COUNTER, "Bytes of the packets a zone's program "
                          "decided, by zone and verdict."),
+  # -- f-l7 (names) ----------------------------------------------------------
+  "f_l7_state": (GAUGE, "Always 1; the label says what f-l7 is: off, idle "
+                 "(the policy holds nothing), up, waiting (it never "
+                 "wrote a heartbeat) or stale (the fail mode decides)."),
+  "f_l7_up": (GAUGE, "1 when the policy holds connections for f-l7 and its "
+              "heartbeat is under a second old, else 0."),
+  "f_l7_heartbeat_age_seconds": (GAUGE, "How old f-l7's last heartbeat is; "
+                                 "absent before the first."),
+  "f_l7_decisions_total": (COUNTER, "Connections f-l7 decided by name, by "
+                           "verdict: allowed, denied."),
+  "f_l7_pending_flows": (GAUGE, "Connections waiting for their name now."),
+  "f_l7_pending_cap": (GAUGE, "The most pending connections f-l7 takes, by "
+                       "cap: per_source (one client), global."),
+  "f_l7_guarded_flows": (GAUGE, "Allowed connections whose first bytes "
+                         "f-l7 still keeps for a resend."),
+  "f_l7_resets_total": (COUNTER, "Connections f-l7 refused with resets, by "
+                        "reason: rule, per_source_cap, global_cap, "
+                        "no_rules."),
+  "f_l7_allowed_names_total": (COUNTER, "Names of allowed connections "
+                               "(l7_names = all), by result: recorded as a "
+                               "flow record, suppressed by the rate."),
+  "f_l7_table_updates_total": (COUNTER, "Runtime table writes f-l7 was "
+                               "told of, by result: taken, refused."),
+  "f_l7_counter_total": (COUNTER, "Every one of f-l7's own counters, by "
+                         "counter (show l7's raw counters)."),
+  "f_l7_datapath_total": (COUNTER, "The park's and the tc companion's "
+                          "tally (fwl_l7_stats), by counter: copies, "
+                          "drops by reason, fail-mode resets, Fast Open "
+                          "strips."),
   # -- conntrack -------------------------------------------------------------
   "f_conntrack_capacity": (GAUGE, "The conntrack table's size, by family."),
   "f_conntrack_pressure_ratio": (GAUGE, "What fd's sweep scales every idle "
@@ -259,6 +288,7 @@ def fd_samples(fd, errors, timeout=5.0):
                     version=st.get("fd_version", ""),
                     git_sha=st.get("fd_git_sha", "")))
   out += conntrack_samples(st.get("conntrack"))
+  out += l7_samples(st.get("l7"))
   out += confirm_policy_samples(st)
   for op, convert in (("endpoint_list", metrics.fd_endpoint_samples),
                       ("table_list", metrics.fd_table_samples),
@@ -298,6 +328,63 @@ def conntrack_samples(ct):
   if isinstance(kinds, dict):
     for kind, n in sorted(kinds.items()):
       out.append(Sample("f_conntrack_kind_entries", num(n), kind=kind))
+  return out
+
+# f-l7's counters that are levels, not counts: the gauges say them.
+L7_LEVELS = ("pending", "retained")
+L7_STATES = ("off", "idle", "up", "waiting", "stale")
+
+def l7_samples(l7):
+  """f-l7 (`show l7`), from status' `l7`: its state, its decisions, its
+  own counters and the datapath's (the park's and the tc companion's).
+  Nothing from an fd too old to say."""
+  if not isinstance(l7, dict) or l7.get("state") not in L7_STATES:
+    return []
+  num = expo.num
+  out = [Sample("f_l7_state", 1, state=l7["state"]),
+         Sample("f_l7_up", 1 if l7.get("up") else 0)]
+  if isinstance(l7.get("heartbeat_age_ms"), (int, float)):
+    out.append(Sample("f_l7_heartbeat_age_seconds",
+                      l7["heartbeat_age_ms"] / 1000.0))
+  decided = l7.get("decided")
+  if isinstance(decided, dict):
+    for verdict in ("allowed", "denied"):
+      out.append(Sample("f_l7_decisions_total", num(decided.get(verdict)),
+                        verdict=verdict))
+  pending = l7.get("pending")
+  if isinstance(pending, dict):
+    out.append(Sample("f_l7_pending_flows", num(pending.get("now"))))
+    for cap in ("per_source", "global"):
+      if isinstance(pending.get(f"{cap}_cap"), int):
+        out.append(Sample("f_l7_pending_cap", pending[f"{cap}_cap"],
+                          cap=cap))
+  if isinstance(l7.get("guarded"), int):
+    out.append(Sample("f_l7_guarded_flows", l7["guarded"]))
+  resets = l7.get("resets")
+  if isinstance(resets, dict):
+    for reason in ("rule", "per_source_cap", "global_cap", "no_rules"):
+      out.append(Sample("f_l7_resets_total", num(resets.get(reason)),
+                        reason=reason))
+  names = l7.get("allowed_names")
+  if isinstance(names, dict):
+    for result in ("recorded", "suppressed"):
+      out.append(Sample("f_l7_allowed_names_total",
+                        num(names.get(result)), result=result))
+  updates = l7.get("table_updates")
+  if isinstance(updates, dict):
+    for result in ("taken", "refused"):
+      out.append(Sample("f_l7_table_updates_total",
+                        num(updates.get(result)), result=result))
+  counters = l7.get("counters")
+  if isinstance(counters, dict):
+    for name, n in sorted(counters.items()):
+      if name not in L7_LEVELS and isinstance(n, int):
+        out.append(Sample("f_l7_counter_total", n, counter=name))
+  datapath = l7.get("datapath")
+  if isinstance(datapath, dict):
+    for name, n in sorted(datapath.items()):
+      if isinstance(n, int):
+        out.append(Sample("f_l7_datapath_total", n, counter=name))
   return out
 
 def confirm_policy_samples(st):

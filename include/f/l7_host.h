@@ -20,6 +20,7 @@
 #include <expected>
 #include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@
 
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
+#include "f/flow_events.h"
 #include "f/l7_status.h"
 
 namespace f {
@@ -53,6 +55,28 @@ using L7FileReader =
 auto L7OfferDocument(const ZoneBundleHandles& bundle,
                      const std::string& bundle_dir, uint32_t mark,
                      const L7FileReader& read) -> nlohmann::json;
+
+/// The names of the tables a ruleset (`l7.json`, parsed) reads: what
+/// f-l7 must be told of when they are written at runtime. Empty for
+/// one that is not a ruleset.
+auto L7TableNamesOf(const nlohmann::json& ruleset) -> std::set<std::string>;
+
+/// The table update a runtime write calls for (f/l7/handoff.h): every
+/// table of `offer`'s ruleset read again with `read`, and those whose
+/// text differs from what `offer` holds put into `offer` (so the next
+/// f-l7 to connect is handed them too) and into the update. Null when
+/// none differs, or there is no offer. A table that cannot be read is
+/// left as the offer has it: a runtime write always writes the file.
+auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read)
+    -> nlohmann::json;
+
+/// The flow record of an allowed name notice (f/l7/report.h: verdict
+/// `allow`), as the datapath's flow records are kept: the zone, the
+/// deciding rule's block index, the interface, the client's tuple as
+/// it sent it, the name. Nothing for a denied one (that is a drop
+/// event), or one that cannot be read.
+auto L7FlowRecordOf(const nlohmann::json& notice)
+    -> std::optional<FlowRecord>;
 
 /// The heartbeat f-l7 last wrote (`fwl_l7_cfg` slot 0, CLOCK_MONOTONIC
 /// nanoseconds; 0 when never), or nullopt with no map.
@@ -103,6 +127,25 @@ class L7Host {
   /// For status: connected or not, handoffs sent, the last error.
   [[nodiscard]] auto Status() const -> nlohmann::json;
 
+  /// A table may have been written at runtime: the tables the offered
+  /// ruleset reads are read again, and those that changed are sent to
+  /// a connected f-l7 at once (`L7TableUpdate`) and kept for the next.
+  /// Returns how many tables changed.
+  auto TablesChanged() -> size_t;
+  /// The tables the offered ruleset reads, by name.
+  [[nodiscard]] auto TableNames() const -> const std::set<std::string>& {
+    return table_names_;
+  }
+  /// Some zone of the offered ruleset records allowed names
+  /// (`l7_names = all`), so `flows` has records to give.
+  [[nodiscard]] auto RecordsNames() const -> bool;
+  /// The flow records of allowed names received since the last call.
+  auto TakeFlowRecords() -> std::vector<FlowRecord>;
+  /// Flow records let go because fwd did not take them in time.
+  [[nodiscard]] auto FlowRecordsDropped() const -> uint64_t {
+    return flows_dropped_;
+  }
+
   /// f-l7's last report and the one before, for `show l7`.
   [[nodiscard]] auto LastReport() const -> const std::optional<L7Sample>& {
     return last_;
@@ -127,6 +170,8 @@ class L7Host {
   auto TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns) -> bool;
 
   static constexpr size_t kNamesKept = 4096;
+  /// Flow records held between two of fwd's turns, at most.
+  static constexpr size_t kFlowsPending = 4096;
 
  private:
   void SendOffer();
@@ -150,6 +195,10 @@ class L7Host {
   std::deque<std::string> name_order_;
   nlohmann::json zones_ = nlohmann::json::array();
   uint64_t unreadable_ = 0;
+  std::set<std::string> table_names_;
+  uint64_t table_updates_ = 0;
+  std::vector<FlowRecord> flows_;
+  uint64_t flows_dropped_ = 0;
 };
 
 }  // namespace f

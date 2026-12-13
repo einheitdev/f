@@ -196,6 +196,52 @@ TEST(NameFlowRecord, ARecordOfAnotherCompilationIsNotNamedFromThisOne) {
   EXPECT_EQ(ev.line, 0);
 }
 
+// A record of a name f-l7 allowed (`l7_names = all`), made by fwd from
+// f-l7's notice: the zone is an @xdp zone's, the rule its block's.
+TEST(NameFlowRecord, AnL7RecordNamesItsZoneItsRuleAndItsName) {
+  ZoneBundleHandles bundle;
+  bundle.zone_ids["lan"] = 0x55u;
+  ZoneProgramHandle lan;
+  lan.zone = "lan";
+  LoadedRule redirect;
+  redirect.log_rule_index = 3;
+  redirect.line = 9;
+  redirect.text = "redirect to wan";
+  lan.rules.rules = {redirect};
+  lan.rules.default_action.action = "drop";
+  lan.rules.default_action.line = 0;
+  bundle.programs.push_back(lan);
+  EndpointMgr endpoints;
+  FlowRecord rec;
+  rec.zone_id = 0x55u;
+  rec.rule_index = 3;
+  rec.hook = kFlowHookL7;
+  rec.family = 4;
+  rec.proto = 6;
+  rec.src[0] = 10;
+  rec.src[3] = 2;
+  rec.dst[0] = 203;
+  rec.dst[2] = 113;
+  rec.dst[3] = 2;
+  rec.src_port = 40000;
+  rec.dst_port = 443;
+  rec.name = "www.good.example";
+  auto ev = NameFlowRecord(rec, bundle, endpoints, 0);
+  EXPECT_EQ(ev.zone, "lan");
+  EXPECT_EQ(ev.hook, "l7");
+  EXPECT_EQ(ev.rule, "redirect to wan");
+  EXPECT_EQ(ev.line, 9);
+  EXPECT_EQ(ev.name, "www.good.example");
+  EXPECT_EQ(ev.src, "10.0.0.2");
+  EXPECT_EQ(ev.dst_port, 443);
+  EXPECT_EQ(FlowEventToJson(ev)["name"], "www.good.example");
+  rec.rule_index = kFlowRuleDefault;
+  ev = NameFlowRecord(rec, bundle, endpoints, 0);
+  EXPECT_EQ(ev.rule, "default drop");
+  // A datapath record has no name.
+  EXPECT_EQ(FlowEventToJson(FlowEvent{})["name"], "");
+}
+
 TEST(NameFlowRecord, WhatCannotBeNamedIsSaidPlainly) {
   ZoneBundleHandles bundle;
   EndpointMgr endpoints;
