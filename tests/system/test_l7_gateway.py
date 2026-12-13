@@ -106,6 +106,7 @@ Exits 0 when every check passes, 1 otherwise, 77 when not root.
 """
 import argparse
 import ctypes
+import errno
 import json
 import os
 import shutil
@@ -130,6 +131,9 @@ XDP_PASS = os.path.join(HERE, "lib", "xdp_pass.bpf.c")
 PASS = 0
 FAIL = 0
 
+# fd.yaml `l7.link_mark` as the bench sets it: the packet socket's
+# second bit.
+LINK_MARK = 0x20000000
 SERVER4 = "203.0.113.2"
 SERVER6 = "fd00:b::2"
 MARK = 0x10000000
@@ -499,7 +503,8 @@ class Bench:
       f.write(f"pin_path: {self.pin}/f\nsocket: {self.sock}\n"
               "log_level: debug\nwatch:\n  enabled: false\n"
               f"l7:\n  enabled: {'true' if l7 else 'false'}\n"
-              f"  mark: {MARK}\n  socket: /run/f/l7.sock\n"
+              f"  mark: {MARK}\n  link_mark: {LINK_MARK}\n"
+              "  socket: /run/f/l7.sock\n"
               "  group: nogroup\n")
     self.fwd_log = os.path.join(self.work, "fwd.log")
     log = open(self.fwd_log, "a", encoding="utf-8")
@@ -1537,6 +1542,158 @@ def multiwan_iif(b):
     sh(f"ip neigh replace {ISP2} lladdr {mac} dev wan1")
 
 
+def hop_tuples():
+  """The tuples `fwl_l7_hop` holds a link for, as (family, src, dst,
+  sport, dport, ifindex, dmac, smac)."""
+  lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+  fd = lib.bpf_obj_get(os.path.join(os.path.dirname(STATS_PIN),
+                                    "fwl_l7_hop").encode())
+  out = []
+  if fd < 0:
+    return out
+  key = None
+  nxt = (ctypes.c_ubyte * 40)()
+  val = (ctypes.c_ubyte * 16)()
+  while lib.bpf_map_get_next_key(fd, key, nxt) == 0:
+    k = bytes(nxt)
+    if lib.bpf_map_lookup_elem(fd, nxt, val) == 0:
+      v = bytes(val)
+      fam = k[36]
+      n = 4 if fam == 4 else 16
+      out.append((fam, socket.inet_ntop(
+          socket.AF_INET if fam == 4 else socket.AF_INET6, k[:n]),
+                  socket.inet_ntop(socket.AF_INET if fam == 4
+                                   else socket.AF_INET6, k[16:16 + n]),
+                  int.from_bytes(k[32:34], "little"),
+                  int.from_bytes(k[34:36], "little"),
+                  int.from_bytes(v[:4], "little"), v[4:10], v[10:16]))
+    key = (ctypes.c_ubyte * 40).from_buffer_copy(k)
+  os.close(fd)
+  return out
+
+
+def tcp_frame(dmac, smac, src, dst, sport, dport, flags=0x10, payload=b""):
+  """An Ethernet frame of one IPv4 TCP segment, checksums right."""
+  def csum(data):
+    if len(data) % 2:
+      data += b"\0"
+    s = sum(int.from_bytes(data[i:i + 2], "big")
+            for i in range(0, len(data), 2))
+    while s >> 16:
+      s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+  sa, da = socket.inet_aton(src), socket.inet_aton(dst)
+  tcp = (sport.to_bytes(2, "big") + dport.to_bytes(2, "big") +
+         (1).to_bytes(4, "big") + (1).to_bytes(4, "big") +
+         bytes([0x50, flags]) + (65535).to_bytes(2, "big") + bytes(4) +
+         payload)
+  ck = csum(sa + da + bytes([0, 6]) + len(tcp).to_bytes(2, "big") + tcp)
+  tcp = tcp[:16] + ck.to_bytes(2, "big") + tcp[18:]
+  ip = (bytes([0x45, 0]) + (20 + len(tcp)).to_bytes(2, "big") +
+        bytes([0x12, 0x34, 0x40, 0, 64, 6, 0, 0]) + sa + da)
+  ip = ip[:10] + csum(ip).to_bytes(2, "big") + ip[12:]
+  return dmac + smac + b"\x08\x00" + ip + tcp
+
+
+def scenario_linkguard(b):
+  """What f-l7's packet socket may send: a socket marked as fwd marks
+  that one (both bits, which f-l7 cannot change) sends what a
+  compromised f-l7 could, and the link guard at every interface's
+  egress drops all but a held flow's segment on its recorded link."""
+  print("linkguard: f-l7's packet socket sends held flows' frames only")
+  if not use_policy(b, COMPAT_POLICY, "compat"):
+    return
+  guard = b.control(36).get("handoff", {}).get("link_guard", {})
+  check("the link guard stands at every interface's egress",
+        guard.get("active") and guard.get("interfaces", 0) >= 5 and
+        not guard.get("unguarded"), guard)
+  # A held flow, to have a link on record.
+  b.peer("hello", INTERNET, "8443", "g.good.example", "--extra 500",
+         f"--source {CLIENT_B}")
+  held = [h for h in hop_tuples() if h[0] == 4 and h[2] == INTERNET]
+  check("a held flow's link is on record", bool(held), hop_tuples())
+  if not held:
+    return
+  _, src, dst, sport, dport, ifindex, dmac, smac = held[-1]
+  check("on the second uplink", ifindex == socket.if_nametoindex("wan1"),
+        held[-1])
+  s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, MARK | LINK_MARK)
+  isp2_mac = bytes.fromhex(mac_of(b.isp2, "sv1"))
+  wan1_mac = bytes.fromhex(mac_of(None, "wan1"))
+  # An ARP reply in the box's name: ISP2's address is wan1's MAC.
+  arp = (isp2_mac + wan1_mac + b"\x08\x06" +
+         bytes.fromhex("0001080006040002") + wan1_mac +
+         socket.inet_aton(ISP2) + isp2_mac + socket.inet_aton(ISP2))
+  forged = {
+    "not_ip": ("wan1", arp),
+    "no_link": ("wan1", tcp_frame(isp2_mac, wan1_mac, WAN2, INTERNET,
+                                  55555, 443, 0x02)),
+    "other_macs": ("wan1", tcp_frame(dmac, bytes.fromhex("02deadbeef01"),
+                                     src, dst, sport, dport)),
+    "group_destination": ("wan1", tcp_frame(b"\xff" * 6, smac, src, dst,
+                                            sport, dport)),
+  }
+
+  def send(fr, dev):
+    """True if the kernel took the frame; a drop at the egress is
+    ENOBUFS to the sender."""
+    try:
+      s.sendto(fr, (dev, 0))
+      return True
+    except OSError as e:
+      if e.errno != errno.ENOBUFS:
+        raise
+      return False
+
+  before = b.park_stats().get("link_refused", 0)
+  caps = b.capture([(b.isp2, "sv1")])
+  try:
+    taken = [send(fr, dev) for dev, fr in forged.values()]
+    # The control: the held flow's own segment, as f-l7 would send it.
+    control = send(tcp_frame(dmac, smac, src, dst, sport, dport, 0x10),
+                   "wan1")
+    time.sleep(0.3)
+  finally:
+    (srv,) = b.stop_capture(caps)
+  after = b.park_stats().get("link_refused", 0)
+  check("a forged ARP reply, a tuple nobody holds, a foreign source MAC "
+        "and a broadcast are each dropped and counted (link_refused)",
+        after - before == len(forged) and not any(taken),
+        (before, after, taken))
+  odd = [p for p in frame_macs(srv, src, dport)
+         if p[0] == "ff" * 6 or p[1] == "02deadbeef01"]
+  check("none of them reached the provider",
+        not odd and not frame_macs(srv, WAN2, 443),
+        (odd, frame_macs(srv, WAN2, 443)))
+  got = frame_macs(srv, src, dport)
+  check("the held flow's own segment on its link went through",
+        control and got.get((dmac.hex(), smac.hex()), [0])[0] >= 1,
+        (control, got))
+  time.sleep(0.3)
+  evs = [e for e in b.drops() if str(e.get("name", "")).startswith(
+      "link guard: ")]
+  check("each refusal is a drop event that says why (the last of a burst)",
+        any(e.get("name") in {f"link guard: {r}" for r in forged}
+            for e in evs), evs[-3:])
+  # An interface made after fwd attached the guard everywhere.
+  sh("ip link add lg0 type dummy", check_rc=True)
+  sh("ip link set lg0 up")
+  time.sleep(0.5)
+  before = b.park_stats().get("link_refused", 0)
+  taken = send(tcp_frame(dmac, smac, src, dst, sport, dport), "lg0")
+  time.sleep(0.2)
+  after = b.park_stats().get("link_refused", 0)
+  sh("ip link del lg0")
+  check("an interface that appears later is guarded too (the held "
+        "flow's own segment, on a link it was not forwarded by)",
+        after - before == 1 and not taken, (before, after, taken))
+  s.close()
+  c = b.counters()
+  check("f-l7 itself had nothing refused",
+        c.get("send_errors", 1) == 0, c)
+
+
 def scenario_portfwd(b):
   """A port forward on each uplink with names judged on it: the park
   after the destination NAT, the server reached, the deny's RSTs from
@@ -2048,6 +2205,7 @@ SCENARIOS = {
     "caps": scenario_caps,
     "tobox": scenario_tobox,
     "multiwan": scenario_multiwan,
+    "linkguard": scenario_linkguard,
     "portfwd": scenario_portfwd,
     "hairpin": scenario_hairpin,
     "ipv6route": scenario_ipv6route,
