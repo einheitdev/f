@@ -1229,8 +1229,11 @@ auto ZonesAnswer(const Engine& e) -> json {
 }
 
 auto ServiceDropEvents(Engine& e) -> size_t {
-  if (!e.drop_reader.Bind(e.zone_bundle.drop_events_fd)) return 0;
-  e.drop_reader.Drain();
+  // f-l7's, which come over its datagram socket rather than the ring.
+  e.drop_reader.decode_errors += e.l7.DrainDrops(&e.drop_reader.pending);
+  if (e.drop_reader.Bind(e.zone_bundle.drop_events_fd)) {
+    e.drop_reader.Drain();
+  }
   if (e.drop_reader.pending.empty()) return 0;
   // The records' stamps are CLOCK_MONOTONIC; the offset to the wall
   // clock, taken once per drain, puts them on the wall.
@@ -1593,7 +1596,20 @@ auto EngineInit(Engine& e,
           "the adopted table.",
           pins.conntrack_swept, e.conntrack.timeouts.Longest());
     }
-    auto zb = LoadZoneBundle(current_dir, e.pin_path);
+    // f-l7's handoff, before the bundle: one with Layer 7 rules is
+    // loaded only where f-l7 can be handed its park. A handoff that
+    // cannot start is f-l7 off, said, and such a bundle refused.
+    if (e.l7_settings.enabled && !e.l7.Enabled()) {
+      if (auto started = e.l7.Start(e.l7_settings); !started) {
+        spdlog::error("f-l7: {}; a bundle with Layer 7 rules is refused",
+                      started.error());
+        e.l7.Stop();
+        e.l7_settings.enabled = false;
+        (void)e.l7.Start(e.l7_settings);
+      }
+    }
+    auto zb = LoadZoneBundle(current_dir, e.pin_path, nullptr,
+                             e.l7.Enabled());
     if (!zb) {
       if (zb.error().code == BpfError::kFeedUnavailable) {
         // A table's feed could not be read. That is a fact about the
@@ -1675,6 +1691,7 @@ auto EngineInit(Engine& e,
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
     AttachTables(e);
+    e.l7.Offer(e.zone_bundle, current_dir);
     // Endpoints a previous fd left attached -- it was killed, so it never
     // detached them -- are adopted onto this bundle's programs, or taken
     // off when they cannot be.
@@ -1960,16 +1977,24 @@ auto EngineRun(Engine& e, std::stop_token stop)
     try {
       // The link watch beside the control socket: a deleted veth is
       // handled within one turn of the loop, not on the next sweep.
+      // f-l7's handoff socket, its connection and its drop events
+      // after them; a descriptor of -1 is polled as nothing.
       zmq::pollitem_t items[] = {
           {static_cast<void*>(*e.ctrl_socket),
            0, ZMQ_POLLIN, 0},
-          {nullptr, e.links.Fd(), ZMQ_POLLIN, 0}};
-      const int n_items = e.links.Fd() >= 0 ? 2 : 1;
-      zmq::poll(items, n_items,
-                std::chrono::milliseconds(100));
+          {nullptr, e.links.Fd(), ZMQ_POLLIN, 0},
+          {nullptr, e.l7.ListenFd(), ZMQ_POLLIN, 0},
+          {nullptr, e.l7.PeerFd(), ZMQ_POLLIN, 0}};
+      // A -1 is never ready, and the items keep their places.
+      zmq::poll(items, 4, std::chrono::milliseconds(100));
       LinkDrain drain;
-      if (n_items == 2 && (items[1].revents & ZMQ_POLLIN)) {
+      if (e.links.Fd() >= 0 && (items[1].revents & ZMQ_POLLIN)) {
         drain = e.links.Drain();
+      }
+      if (e.l7.ListenFd() >= 0 && (items[2].revents & ZMQ_POLLIN)) {
+        e.l7.OnListen();
+      } else if (e.l7.PeerFd() >= 0 && (items[3].revents & ZMQ_POLLIN)) {
+        e.l7.OnPeer();
       }
       ServiceLinkEvents(e, drain,
                         static_cast<std::int64_t>(CurrentTimeS()));
@@ -2101,6 +2126,7 @@ auto EngineRun(Engine& e, std::stop_token stop)
 auto EngineStop(Engine& e) -> void {
   WatcherStop(e.watcher);
   e.links.Close();
+  e.l7.Stop();
   bool uninstall = false;
   if (!e.uninstall_marker_path.empty()) {
     std::error_code ec;
@@ -2198,6 +2224,11 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // confirm it is still raised.
   j["log_level"] = e.log_level;
   j["log_level_persisted_to"] = e.config_path;
+  // f-l7 beside this fwd: the handoff's state (milestone 8 adds f-l7's
+  // own counters).
+  if (e.l7.Enabled()) {
+    j["l7"] = e.l7.Status();
+  }
   // Whether this box recompiles and hot-swaps the policy when the
   // source file changes. Worth reporting for the same reason the
   // log level is: an operator editing /etc/f/rules.fw needs to

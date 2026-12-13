@@ -73,6 +73,20 @@ components:
       0.17). Without it nothing is filtered and nothing is forwarded
       between zones.
 
+  - id: f-l7
+    group: binaries
+    kind: binary
+    source: f-l7
+    dest: "{prefix}/bin/f-l7"
+    mode: "0755"
+    requirement: required
+    needed_by: f-l7.service
+    why: >-
+      Decides the connections a policy's Layer 7 rules hold (by TLS
+      server name, by HTTP Host). Without it fwd refuses a policy with
+      Layer 7 rules, and a running one fails as its zones say: closed
+      by default, holding every inspected connection's first bytes.
+
   - id: fctl
     group: binaries
     kind: binary
@@ -341,6 +355,19 @@ components:
     needed_by: fd.service
     why: Starts the datapath and holds network.target until XDP is on.
 
+  - id: unit-f-l7
+    group: units
+    kind: file
+    source: deploy/systemd/f-l7.service
+    dest: /usr/lib/systemd/system/f-l7.service
+    mode: "0644"
+    requirement: required
+    needed_by: f-l7.service
+    why: >-
+      Runs f-l7 with no privilege at all, in the group fwd hands the
+      park to. Without it nothing starts f-l7, and a policy with Layer
+      7 rules holds its connections for nobody.
+
   - id: unit-f-confd
     group: units
     kind: file
@@ -587,6 +614,17 @@ components:
       one the dashboard's unit joins. Without it the unit cannot start
       at all (status 216/GROUP), and fd keeps its socket owner-only, so
       nothing but root reaches the firewall.
+
+  - id: group-f-l7
+    group: accounts
+    kind: group
+    dest: "group:f-l7"
+    requirement: required
+    needed_by: f-l7.service
+    why: >-
+      The group fwd gives f-l7's handoff socket to, and the one
+      f-l7.service runs in. Without it the unit cannot start (status
+      216/GROUP), and fwd keeps the socket root's alone.
 
   - id: sysusers-f
     group: accounts

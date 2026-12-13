@@ -45,9 +45,10 @@ def test_a_daemon_that_grants_its_socket_can_chown_it(unit, key):
   assert "CAP_CHOWN" in _values(unit, key)
 
 def test_fd_gained_nothing_else():
-  """The set is the four the datapath needs, and the one for chown."""
+  """The set is the four the datapath needs, the one for chown, and
+  CAP_NET_RAW for the raw sockets fwd makes for f-l7."""
   assert sorted(_values("fd.service", "CapabilityBoundingSet")) == [
-    "CAP_BPF", "CAP_CHOWN", "CAP_NET_ADMIN", "CAP_PERFMON",
+    "CAP_BPF", "CAP_CHOWN", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_PERFMON",
     "CAP_SYS_RESOURCE"]
   assert (_values("fd.service", "CapabilityBoundingSet") ==
           _values("fd.service", "AmbientCapabilities"))

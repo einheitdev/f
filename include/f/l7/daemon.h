@@ -1,0 +1,280 @@
+/// @file daemon.h
+/// @brief f-l7's flow state machine: copies in, verdicts, re-injected
+/// segments and RSTs out (LAYER7_REDESIGN.md § 2.4 to § 2.13;
+/// LAYER7_PHASE1.md milestone 4).
+///
+/// One `Worker` per thread drains its rings (worker i takes rings i,
+/// i + N, ...); the datapath picks a flow's ring by its tuple, so a
+/// flow's copies stay in order on one worker and a worker's flow table
+/// needs no lock. Everything outside the process is behind an
+/// interface: the conntrack maps (`CtMap`), the raw sockets (`Sender`),
+/// the drop events (`DropSink`) and the clock (the `now_ns` every call
+/// is given), so the whole machine runs in a test.
+///
+/// A pending flow's copies are reassembled against `l7_base`; when the
+/// contiguous prefix is a whole ClientHello or request head (or cannot
+/// become one), the zone's rules decide. The verdict is written before
+/// anything is sent. Allow: the held bytes go out in the client's own
+/// segments, through the raw socket on the egress interface the park's
+/// FIB lookup named, and the decided bytes stay here until the server
+/// acknowledges past them, for the guard's resend. Deny: a RST to each
+/// side and a drop event. A prefix that has not grown for the stall
+/// time is released (sent, and frozen); the deadline decides with
+/// whatever the bytes say by then; the per-source and global caps
+/// refuse a flow at once, with RSTs.
+
+#ifndef INCLUDE_F_L7_DAEMON_H_
+#define INCLUDE_F_L7_DAEMON_H_
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "f/l7/bounds.h"
+#include "f/l7/eval.h"
+#include "f/l7/reassembly.h"
+#include "f/l7/segments.h"
+#include "f/l7_abi.h"
+
+namespace f::l7 {
+
+/// What f-l7 decides by: a bundle's ruleset and its tables' entries.
+struct Policy {
+  Ruleset ruleset;
+  MemoryTables tables;
+};
+
+/// § 2.12's bounds and timers, in nanoseconds where they are times.
+struct Limits {
+  uint64_t hello_timeout_ns = uint64_t{kHelloTimeoutMs} * 1'000'000;
+  uint32_t per_source = kPerSourcePendingCap;
+  uint32_t global = kGlobalPendingCap;
+  uint64_t stall_release_ns = uint64_t{kStallReleaseMs} * 1'000'000;
+  /// How long decided bytes are kept for the guard at most: a server
+  /// that has not acknowledged them by then is not answering.
+  uint64_t retain_ns = 10'000'000'000;
+  /// How often a retained flow's entry is read, to let it go once the
+  /// datapath cleared its guard.
+  uint64_t retain_check_ns = 100'000'000;
+};
+
+/// Where packets leave: the raw sockets, or a test's list. A packet is
+/// whole from its IP header on, its family the header's version.
+class Sender {
+ public:
+  Sender() = default;
+  Sender(const Sender&) = delete;
+  Sender(Sender&&) = delete;
+  auto operator=(const Sender&) -> Sender& = delete;
+  auto operator=(Sender&&) -> Sender& = delete;
+  virtual ~Sender() = default;
+  /// Sends `packet` out of interface `ifindex` (0: where the route
+  /// says). False if it was not sent.
+  virtual auto Send(std::span<const uint8_t> packet, uint32_t ifindex)
+      -> bool = 0;
+};
+
+/// A held flow f-l7 denied, for fwd's drop events (decision 3: names
+/// are recorded on drops).
+struct DropNotice {
+  uint64_t ts_ns = 0;
+  uint32_t zone_id = 0;
+  /// The deciding rule's index in its block; nullopt for the block's
+  /// default, and for a flow refused by a cap or with no rules.
+  std::optional<uint32_t> block_rule;
+  /// True when no rule decided: a cap, or a zone the ruleset lacks.
+  bool refused = false;
+  uint32_t policy_id = 0;
+  /// The packet as the client sent it.
+  Tuple wire;
+  uint32_t ifindex = 0;
+  /// The SNI, else the Host, when valid; empty otherwise.
+  std::string name;
+};
+
+class DropSink {
+ public:
+  DropSink() = default;
+  DropSink(const DropSink&) = delete;
+  DropSink(DropSink&&) = delete;
+  auto operator=(const DropSink&) -> DropSink& = delete;
+  auto operator=(DropSink&&) -> DropSink& = delete;
+  virtual ~DropSink() = default;
+  virtual void Dropped(const DropNotice& notice) = 0;
+};
+
+/// f-l7's own counters, every worker's together.
+struct Counters {
+  /// Ring records, and those refused by the decoder or unreadable.
+  std::atomic<uint64_t> events{0};
+  std::atomic<uint64_t> bad_events{0};
+  std::atomic<uint64_t> guard_events{0};
+  /// IPv6 copies behind extension headers, read past them.
+  std::atomic<uint64_t> ext_headers{0};
+  /// Flows that became pending here.
+  std::atomic<uint64_t> flows{0};
+  std::atomic<uint64_t> allowed{0};
+  std::atomic<uint64_t> denied{0};
+  /// Decided with no L7 fields (neither TLS nor HTTP).
+  std::atomic<uint64_t> absent{0};
+  std::atomic<uint64_t> deadline{0};
+  std::atomic<uint64_t> cap_source{0};
+  std::atomic<uint64_t> cap_global{0};
+  std::atomic<uint64_t> released{0};
+  /// Guarded (or late) copies answered with the decided bytes.
+  std::atomic<uint64_t> guard_resends{0};
+  /// Copies reaching into a released prefix, answered with it.
+  std::atomic<uint64_t> frozen_resends{0};
+  /// A guarded copy of a flow this f-l7 does not hold (a restart),
+  /// decided again as if pending (decision 5).
+  std::atomic<uint64_t> redecided{0};
+  /// Copies of flows decided and let go: re-injected as they are
+  /// (allowed, guard over), or dropped (denied, or gone).
+  std::atomic<uint64_t> late_reinjected{0};
+  std::atomic<uint64_t> late_dropped{0};
+  std::atomic<uint64_t> packets_sent{0};
+  std::atomic<uint64_t> send_errors{0};
+  std::atomic<uint64_t> rsts{0};
+  std::atomic<uint64_t> build_errors{0};
+  /// The verdict found no entry (reaped), or the write failed.
+  std::atomic<uint64_t> verdict_gone{0};
+  std::atomic<uint64_t> verdict_failed{0};
+  /// A copy whose zone the ruleset does not have.
+  std::atomic<uint64_t> unknown_zone{0};
+  std::atomic<uint64_t> retain_timeout{0};
+  /// Flows pending now, and decided ones kept for the guard.
+  std::atomic<int64_t> pending{0};
+  std::atomic<int64_t> retained{0};
+};
+
+/// The counters as (name, value), in a fixed order, for status.
+auto CounterValues(const Counters& c)
+    -> std::vector<std::pair<std::string_view, int64_t>>;
+
+/// What every worker shares: the policy, the caps, the counters.
+class Shared {
+ public:
+  explicit Shared(Limits limits) : limits_(limits) {}
+
+  [[nodiscard]] auto GetLimits() const -> const Limits& { return limits_; }
+
+  /// The policy in force; null until the first handoff.
+  [[nodiscard]] auto GetPolicy() const -> std::shared_ptr<const Policy>;
+  void SetPolicy(std::shared_ptr<const Policy> policy);
+
+  enum class Pend : uint8_t { kOk, kSourceCap, kGlobalCap };
+
+  /// Counts a new pending flow from `source` (the client's address,
+  /// as it sent it), or refuses it by a cap.
+  auto TryPend(uint8_t family, const decltype(Tuple::saddr)& source)
+      -> Pend;
+  void Unpend(uint8_t family, const decltype(Tuple::saddr)& source);
+
+  Counters counters;
+
+ private:
+  Limits limits_;
+  mutable std::mutex mu_;
+  std::shared_ptr<const Policy> policy_;
+  /// By the family and the address.
+  std::map<std::array<uint8_t, 1 + 16>, uint32_t> per_source_;
+  uint64_t global_ = 0;
+};
+
+/// The conntrack maps, by family; `ct6` may be null (no IPv6 flow is
+/// held then).
+struct CtMaps {
+  CtMap* ct4 = nullptr;
+  CtMap* ct6 = nullptr;
+};
+
+class Worker {
+ public:
+  Worker(Shared* shared, CtMaps maps, Sender* sender, DropSink* drops);
+
+  /// One ring record, at `now_ns` (CLOCK_MONOTONIC).
+  void OnRecord(std::span<const uint8_t> record, uint64_t now_ns);
+  /// Deadlines, stall releases, and decided flows whose guard is over.
+  void Sweep(uint64_t now_ns);
+  /// New maps and sockets (a handoff after fwd restarted), the flows
+  /// kept. Only while nothing else calls this worker.
+  void Rebind(CtMaps maps, Sender* sender, DropSink* drops);
+
+  [[nodiscard]] auto Pending() const -> size_t;
+  [[nodiscard]] auto Retained() const -> size_t;
+  [[nodiscard]] auto Flows() const -> size_t { return flows_.size(); }
+
+ private:
+  using FlowId = std::array<uint8_t, 37>;
+
+  struct FlowIdHash {
+    auto operator()(const FlowId& id) const -> size_t;
+  };
+
+  struct Flow {
+    explicit Flow(uint32_t base) : re(base) {}
+    Reassembler re;
+    Tuple key;
+    Tuple wire;
+    uint32_t zone_id = 0;
+    uint32_t ingress_ifindex = 0;
+    uint32_t egress_ifindex = 0;
+    uint32_t client_ack = 0;
+    uint64_t created_ns = 0;
+    uint64_t progress_ns = 0;
+    uint64_t deadline_ns = 0;
+    /// Decided and allowed: kept for the guard's resend.
+    bool decided = false;
+    uint64_t decided_ns = 0;
+    uint64_t checked_ns = 0;
+    /// Counted against the caps.
+    bool counted = false;
+  };
+
+  /// One copy, read.
+  struct Copy {
+    std::span<const uint8_t> header;
+    std::span<const uint8_t> payload;
+    uint32_t seq = 0;
+    uint32_t ack = 0;
+    bool has_ack = false;
+    uint16_t gso_size = 0;
+  };
+
+  static auto IdOf(const Tuple& key) -> FlowId;
+  [[nodiscard]] auto MapOf(uint8_t family) const -> CtMap*;
+  auto LookupEntry(const Tuple& key, ConnValue* out) const -> bool;
+
+  void OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns);
+  void Place(Flow& flow, const Copy& copy, uint64_t now_ns);
+  void Decide(Flow& flow, const Facts& facts, uint64_t now_ns);
+  void Allow(Flow& flow, uint8_t rule, uint64_t now_ns);
+  void Deny(Flow& flow, uint8_t rule, const DropNotice& notice);
+  void Release(Flow& flow, uint64_t now_ns);
+  void Resend(const Flow& flow, size_t upto, const Copy& copy,
+              std::atomic<uint64_t>* counter);
+  void Send(std::span<const uint8_t> packet, uint32_t ifindex);
+  void Free(const FlowId& id);
+  void Uncount(Flow& flow);
+
+  Shared* shared_;
+  CtMaps maps_;
+  Sender* sender_;
+  DropSink* drops_;
+  std::unordered_map<FlowId, Flow, FlowIdHash> flows_;
+};
+
+}  // namespace f::l7
+
+#endif  // INCLUDE_F_L7_DAEMON_H_

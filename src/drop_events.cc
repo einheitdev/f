@@ -113,6 +113,15 @@ auto DecodeDropRecord(std::span<const uint8_t> raw)
   std::memcpy(r.dst, p + 52, 16);
   // Version 1 padded these four bytes with zeros.
   r.policy_id = version >= 2 ? ReadU32(p + 68) : 0;
+  // f-l7's records carry the name after the record: a length byte and
+  // that many bytes.
+  if (r.hook == kDropHookL7 && raw.size() > kDropEventSize) {
+    const size_t n = std::min<size_t>(p[kDropEventSize], kDropNameMax);
+    if (kDropEventSize + 1 + n > raw.size()) {
+      return std::unexpected("f-l7 drop event: a name past the record");
+    }
+    r.name.assign(reinterpret_cast<const char*>(p + kDropEventSize + 1), n);
+  }
   return r;
 }
 
@@ -171,11 +180,16 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   for (const auto& [name, id] : bundle.zone_ids) {
     if (id == rec.zone_id) ev.zone = name;
   }
-  const bool xdp = rec.hook == kDropHookXdp;
+  const bool l7 = rec.hook == kDropHookL7;
+  // An f-l7 record names a rule of the zone's XDP block, as the XDP
+  // program's own records do.
+  const bool xdp = rec.hook == kDropHookXdp || l7;
   ev.hook = rec.hook == kDropHookTcIngress  ? "tc_ingress"
             : rec.hook == kDropHookTcEgress ? "tc_egress"
+            : l7                            ? "l7"
             : xdp                           ? "xdp"
                                             : std::to_string(rec.hook);
+  ev.name = rec.name;
   const bool is_default = rec.rule_index == kDropRuleDefault;
   ev.rule_index = is_default ? int64_t{-1}
                              : static_cast<int64_t>(rec.rule_index);
@@ -211,7 +225,12 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
   // record's, one of the zone's program on that hook.
   for (const auto& p : bundle.programs) {
     if (other || !xdp) break;
+    if (l7 && rec.rule_index == kDropRuleL7Refused) break;
     if (p.zone == ev.zone) name_rule(p.rules);
+  }
+  if (l7 && rec.rule_index == kDropRuleL7Refused) {
+    ev.rule_index = -2;
+    ev.rule = "refused by f-l7: a pending cap, or no rules for the zone";
   }
   for (const auto& p : bundle.endpoint_programs) {
     if (other || xdp) break;
@@ -269,6 +288,9 @@ auto DropEventToJson(const DropEvent& ev) -> nlohmann::json {
     out["tcp_flags"] = ev.tcp_flags;
   } else {
     out["tcp_flags"] = nullptr;
+  }
+  if (ev.hook == "l7") {
+    out["name"] = ev.name;
   }
   return out;
 }

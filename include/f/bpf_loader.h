@@ -538,6 +538,14 @@ struct ZoneBundleHandles {
   /// (`fwl_flow_stats`), or -1 when no endpoints zone records flows.
   int flow_events_fd = -1;
   int flow_stats_fd = -1;
+  /// The Layer 7 park (f/l7_abi.h): the copy rings, the heartbeat and
+  /// mark map, the park's tally, all pinned and adopted across reloads;
+  /// -1 in a bundle that holds no flows. And the manifest's `l7`
+  /// section, null then.
+  std::array<int, 4> l7_ring_fds{-1, -1, -1, -1};
+  int l7_cfg_fd = -1;
+  int l7_stats_fd = -1;
+  nlohmann::json l7_manifest;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone
   /// its policy named.
@@ -605,13 +613,14 @@ auto KernelAtLeast(const std::string& release, const std::string& floor)
     -> bool;
 
 /// Why this fwd will not load a bundle that holds flows for f-l7 (its
-/// manifest has an `l7` section), or nullopt for one that holds none.
+/// manifest has an `l7` section), or nullopt for one it can run.
 ///
 /// A zone that holds flows fails closed by default: with nobody to
 /// decide, every inspected flow's data is held until its client gives
-/// up. f-l7 is LAYER7_PHASE1.md milestone 4; until fwd can start it and
-/// hand it the rings, loading such a bundle would be that outage.
-auto RefuseL7Bundle(const nlohmann::json& manifest)
+/// up. So a bundle with an `l7` section is loaded only when fd.yaml
+/// says f-l7 runs beside fwd (`l7.enabled`, LAYER7_PHASE1.md finding
+/// 10), and only when its copy events are the layout this build reads.
+auto RefuseL7Bundle(const nlohmann::json& manifest, bool l7_enabled = false)
     -> std::optional<std::string>;
 
 /// Load every zone program in a `fwl compile --bundle` directory.
@@ -654,7 +663,8 @@ auto RefuseL7Bundle(const nlohmann::json& manifest)
 /// out empty to know the firewall is not up.
 auto LoadZoneBundle(std::string_view bundle_dir,
                     std::string_view pin_root,
-                    const ZoneBundleHandles* replace = nullptr)
+                    const ZoneBundleHandles* replace = nullptr,
+                    bool l7_enabled = false)
     -> std::expected<ZoneBundleHandles, Error<BpfError>>;
 
 /// Close every bpf_object a LoadZoneBundle call opened for `handles`.

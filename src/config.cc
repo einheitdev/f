@@ -158,6 +158,45 @@ auto ParseConfigString(std::string_view yaml)
     }
   }
 
+  // f-l7.
+  if (auto l7 = doc["l7"]; l7 && l7.IsMap()) {
+    if (auto n = l7["enabled"]; n) {
+      try {
+        cfg.l7_enabled = n.as<bool>();
+      } catch (const YAML::Exception&) {
+        problem("l7.enabled: not true or false; f-l7 off, and a bundle "
+                "with Layer 7 rules is refused");
+      }
+    }
+    if (auto n = l7["mark"]; n) {
+      uint32_t mark = 0;
+      try {
+        mark = n.as<uint32_t>();
+      } catch (const YAML::Exception&) {
+        mark = 0;
+      }
+      if (mark == 0) {
+        problem(std::format("l7.mark: not a non-zero 32-bit number; using "
+                            "0x{:x}",
+                            cfg.l7_mark));
+      } else {
+        cfg.l7_mark = mark;
+      }
+    }
+    if (auto n = l7["socket"]; n) {
+      std::string path;
+      text(n, "l7.socket", path);
+      if (path.starts_with("/")) {
+        cfg.l7_socket = path;
+      } else {
+        problem(std::format("l7.socket: '{}' is not an absolute path; using "
+                            "{}",
+                            path, cfg.l7_socket));
+      }
+    }
+    if (auto n = l7["group"]; n) text(n, "l7.group", cfg.l7_group);
+  }
+
   // Anti-lockout section.
   if (auto b = doc["bundle"]; b && b.IsMap()) {
     if (auto n = b["on_load_failure"]; n) {

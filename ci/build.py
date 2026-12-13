@@ -85,7 +85,7 @@ CORE_SOURCES = (
   "cmake/StampVersion.cmake", "cmake/package.cmake",
   "cmake/package_names.cmake", "cmake/package_refuse.cmake",
   "cmake/system_deps.cmake",
-  "cmd/fwd.cc", "cmd/fctl.cc",
+  "cmd/fwd.cc", "cmd/fctl.cc", "cmd/f_l7.cc",
   "src/*.cc", "src/sysconfig/*", "src/policy/*", "src/ssh/files.cc",
   "include/f/*.h", "include/f/sysconfig/*", "include/f/policy/*",
   # f-l7's core library, its fuzz targets and seed corpus (replayed by
@@ -98,6 +98,7 @@ CORE_SOURCES = (
   "deploy/f_datapath_tune.py", "deploy/fd.yaml", "deploy/datapath.yaml",
   "deploy/systemd/fd.service", "deploy/systemd/f-fd-retry.service",
   "deploy/systemd/f-datapath-tune.service", "deploy/sysusers/f.conf",
+  "deploy/systemd/f-l7.service",
   "deploy/debian/core/*", "docs/man/*",
   # FWL's guide and its specification: fwl's documentation, whose
   # policies fwl's tests compile (fwl/tests/unit/test_docs.py).

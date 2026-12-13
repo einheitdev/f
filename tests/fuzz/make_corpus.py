@@ -57,6 +57,16 @@ HTTP_HEADS = {
                b"\r\n",
   "absolute": b"GET http://target.example/x HTTP/1.1\r\nHost: o.example\r\n"
               b"\r\n",
+  "absolute-same": b"GET http://A.Example:8080/x HTTP/1.1\r\n"
+                   b"Host: a.example.\r\n\r\n",
+  "absolute-nohost": b"GET http://blocked.example/ HTTP/1.0\r\n\r\n",
+  "absolute-userinfo": b"GET http://ok.example@blocked.example/ HTTP/1.1"
+                       b"\r\nHost: ok.example\r\n\r\n",
+  "absolute-empty": b"GET http:///x HTTP/1.1\r\nHost: a.example\r\n\r\n",
+  "absolute-literal": b"GET https://[2001:db8::1]:443/ HTTP/1.1\r\n"
+                      b"Host: [2001:DB8::1]\r\n\r\n",
+  "absolute-query": b"GET http://a.example?x=http://b.example/ HTTP/1.1\r\n"
+                    b"Host: a.example\r\n\r\n",
   "connect": b"CONNECT tunnel.example:443 HTTP/1.1\r\n\r\n",
   "options-star": b"OPTIONS * HTTP/1.1\r\nHost: h.example\r\n\r\n",
   "http10-nohost": b"GET / HTTP/1.0\r\n\r\n",

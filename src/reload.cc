@@ -344,7 +344,8 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
                  pins.adopted.size(), pins.discarded.size());
     const ZoneBundleHandles* old =
         e.zone_bundle.programs.empty() ? nullptr : &e.zone_bundle;
-    auto loaded = LoadZoneBundle(dir.string(), e.pin_path, old);
+    auto loaded = LoadZoneBundle(dir.string(), e.pin_path, old,
+                                 e.l7.Enabled());
     if (!loaded) {
       // The old bundle is still attached and intact.
       return MakeError(ReloadError::kApplyFailed,
@@ -427,6 +428,9 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     // re-read every fed table from its file, and every runtime write
     // is already in that file, so the rebuilt store loses nothing.
     AttachTables(e);
+    // f-l7's ruleset is this bundle's from now on; the rings and
+    // conntrack are the pinned ones it has.
+    e.l7.Offer(e.zone_bundle, dir.string());
     // Re-derive the tracked interface list from the bundle that is
     // now attached. Leaving it stale made `fctl status` describe the
     // boot-time topology forever, and gave EngineStop the wrong set

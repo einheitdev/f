@@ -83,6 +83,12 @@ auto RunEngine(const std::string& sock_addr,
   // the default and the sweep would run at the configured value.
   // Before EngineInit, which binds and secures the control socket.
   engine.control_group = cfg.control_group;
+  // Before EngineInit, which starts the handoff before the bundle
+  // loads: a bundle with Layer 7 rules loads only beside f-l7.
+  engine.l7_settings.enabled = cfg.l7_enabled;
+  engine.l7_settings.mark = cfg.l7_mark;
+  engine.l7_settings.socket = cfg.l7_socket;
+  engine.l7_settings.group = cfg.l7_group;
   engine.conntrack.timeouts = cfg.conntrack_timeouts;
   engine.conntrack.gc_interval_s = cfg.conntrack_gc_interval_s;
   auto res = f::EngineInit(

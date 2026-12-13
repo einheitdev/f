@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "f/l7_abi.h"
 #include "f/services.h"
 #include "f/types.h"
 
@@ -1750,6 +1751,10 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.drop_stats_fd = -1;
   handles.flow_events_fd = -1;
   handles.flow_stats_fd = -1;
+  handles.l7_ring_fds.fill(-1);
+  handles.l7_cfg_fd = -1;
+  handles.l7_stats_fd = -1;
+  handles.l7_manifest = nullptr;
   handles.endpoint_zone_ids.clear();
   handles.zone_ids.clear();
   handles.endpoint_nat_cfg.clear();
@@ -1769,9 +1774,24 @@ auto RunningKernelRelease() -> std::string {
   return u.release;
 }
 
-auto RefuseL7Bundle(const nlohmann::json& manifest)
+auto RefuseL7Bundle(const nlohmann::json& manifest, bool l7_enabled)
     -> std::optional<std::string> {
   if (!manifest.contains("l7") || manifest["l7"].is_null()) {
+    return std::nullopt;
+  }
+  const auto& l7 = manifest["l7"];
+  if (l7_enabled) {
+    const auto abi = l7.is_object() && l7.contains("abi") &&
+                             l7["abi"].is_number_integer()
+                         ? l7["abi"].get<int64_t>()
+                         : int64_t{0};
+    if (abi != l7::kEventVersion) {
+      return std::format(
+          "this bundle's park writes copy events of layout {}, and this "
+          "fwd and its f-l7 read layout {}. Recompile the policy with "
+          "the fwl of this release.",
+          abi, l7::kEventVersion);
+    }
     return std::nullopt;
   }
   std::string zones;
@@ -1783,9 +1803,10 @@ auto RefuseL7Bundle(const nlohmann::json& manifest)
   }
   return std::format(
       "this bundle holds flows for f-l7 (Layer 7 rules in zone{} {}), "
-      "and this fwd cannot run f-l7 yet. A held flow with nobody to "
-      "decide it is held until its client gives up, so the bundle is "
-      "refused rather than loaded.",
+      "and f-l7 is not enabled (fd.yaml `l7: enabled: true`, and "
+      "f-l7.service running). A held flow with nobody to decide it is "
+      "held until its client gives up, so the bundle is refused rather "
+      "than loaded.",
       zones.find(',') == std::string::npos ? "" : "s",
       zones.empty() ? std::string{"?"} : zones);
 }
@@ -2521,7 +2542,7 @@ auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
 
 auto LoadZoneBundle(std::string_view bundle_dir,
                     std::string_view pin_root,
-                    const ZoneBundleHandles* replace)
+                    const ZoneBundleHandles* replace, bool l7_enabled)
     -> std::expected<ZoneBundleHandles, Error<BpfError>> {
   using nlohmann::json;
   std::filesystem::path dir(bundle_dir);
@@ -2642,7 +2663,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
   }
 
-  if (auto why = RefuseL7Bundle(manifest)) {
+  if (auto why = RefuseL7Bundle(manifest, l7_enabled)) {
     return MakeError(BpfError::kLoadFailed,
                      std::format("bundle {}: {}", bundle_dir, *why));
   }
@@ -2772,6 +2793,10 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // compiled, against which a consumer weighs the digest of what is on
   // disk now.
   handles.policy_source = ParsePolicySource(manifest);
+  // What fwd hands f-l7 with the maps (f/l7_host.h).
+  if (manifest.contains("l7") && manifest["l7"].is_object()) {
+    handles.l7_manifest = manifest["l7"];
+  }
   // Every zone's id, for naming the zone of a drop event.
   if (manifest.contains("zone_ids") && manifest["zone_ids"].is_object()) {
     for (const auto& [name, id] : manifest["zone_ids"].items()) {
@@ -2934,6 +2959,20 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
     if (handles.drop_stats_fd < 0) {
       handles.drop_stats_fd = FindMap(obj, "fwl_drop_stats");
+    }
+    // The Layer 7 park's maps: pinned, so every zone object of the
+    // bundle holds the same ones; taken from the first that has them.
+    for (size_t r = 0; r < l7::kRingMaps.size(); ++r) {
+      if (handles.l7_ring_fds.at(r) < 0) {
+        handles.l7_ring_fds.at(r) =
+            FindMap(obj, std::string(l7::kRingMaps.at(r)).c_str());
+      }
+    }
+    if (handles.l7_cfg_fd < 0) {
+      handles.l7_cfg_fd = FindMap(obj, std::string(l7::kCfgMap).c_str());
+    }
+    if (handles.l7_stats_fd < 0) {
+      handles.l7_stats_fd = FindMap(obj, std::string(l7::kStatsMap).c_str());
     }
 
     // Capture the shared NAT reply-mapping fd; `show nat` reads the

@@ -91,6 +91,9 @@ HEARTBEAT_STALE_NS = 1_000_000_000
 
 # `fwl_l7_cfg` slots (u64 each).
 CFG_HEARTBEAT = 0
+# The SO_MARK bit of f-l7's raw sockets, written by fwd (fd.yaml
+# `l7.mark`): what an egress program reads as "judged already".
+CFG_MARK = 1
 CFG_SLOTS = 4
 
 # `fwl_l7_stats` slots, per CPU, in order.
@@ -277,6 +280,7 @@ def c_defines() -> str:
     f"#define FWL_L7_RINGS {RINGS}",
     f"#define FWL_L7_HEARTBEAT_STALE_NS {HEARTBEAT_STALE_NS}ULL",
     f"#define FWL_L7_CFG_HEARTBEAT {CFG_HEARTBEAT}",
+    f"#define FWL_L7_CFG_MARK {CFG_MARK}",
     f"#define FWL_L7_CFG_SLOTS {CFG_SLOTS}",
   ]
   lines += [f"#define FWL_L7_ST_{name.upper()} {i}"

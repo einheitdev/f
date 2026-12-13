@@ -50,6 +50,13 @@ inline constexpr uint16_t kDropEventVersionTcpFlags = 3;
 inline constexpr uint8_t kDropHookTcIngress = 1;
 inline constexpr uint8_t kDropHookTcEgress = 2;
 inline constexpr uint8_t kDropHookXdp = 3;
+/// f-l7 refused a held flow: the record comes over f-l7's datagram
+/// socket (f/l7/handoff.h), with the name after it.
+inline constexpr uint8_t kDropHookL7 = 4;
+/// An f-l7 record no rule decided: a pending cap, or no rules.
+inline constexpr uint32_t kDropRuleL7Refused = 0xFFFFFFFEu;
+/// The longest name an f-l7 record carries.
+inline constexpr size_t kDropNameMax = 253;
 inline constexpr uint16_t kDropEventVersionOldest = 1;
 inline constexpr size_t kDropEventSize = 72;
 inline constexpr uint32_t kDropRuleDefault = 0xFFFFFFFFu;
@@ -75,6 +82,8 @@ struct DropRecord {
   /// The first 32 bits of the SHA-256 of the policy text the dropping
   /// object was compiled from (`drop_abi.policy_id`); 0 when unknown.
   uint32_t policy_id = 0;
+  /// An f-l7 record's name: the SNI, else the Host; empty otherwise.
+  std::string name;
 };
 
 /// `drop_abi.policy_id`: the first 32 bits of a hex SHA-256, 0 for one
@@ -98,8 +107,11 @@ struct DropEvent {
   /// the wall clock when it was read).
   int64_t time_ns = 0;
   std::string zone;
-  /// `xdp`, `tc_ingress` or `tc_egress`.
+  /// `xdp`, `tc_ingress`, `tc_egress` or `l7`.
   std::string hook;
+  /// For an `l7` record, the name the flow opened with (the SNI, else
+  /// the Host), when it was a valid one.
+  std::string name;
   /// The rule's index in its block, or -1 for the block's default.
   int64_t rule_index = 0;
   /// The rule as the policy wrote it (`default drop` for the default),

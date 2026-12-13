@@ -1,0 +1,108 @@
+/// @file handoff.h
+/// @brief What `fwd` hands f-l7, and how (LAYER7_REDESIGN.md § 10;
+/// LAYER7_PHASE1.md milestone 4).
+///
+/// f-l7 runs with no capability at all: `fwd` opens the copy rings,
+/// `conntrack`, `conntrack6`, `fwl_l7_cfg` and `fwl_l7_stats`, makes the
+/// IPv4 and IPv6 raw sockets with `SO_MARK` set, and a datagram socket
+/// pair for the drop events, and passes the descriptors over a Unix
+/// stream socket with `SCM_RIGHTS`, beside a JSON document with the
+/// bundle's ruleset (`l7.json`), its tables' entries and the mark.
+/// `fwd` listens; f-l7 connects at its start, and again whenever the
+/// connection drops (fwd restarted). `fwd` sends a handoff when f-l7
+/// connects and after every load of a bundle that holds flows.
+///
+/// A handoff on the wire: a header of three u32 in host order (magic,
+/// version, the document's length), the descriptors attached to it,
+/// then the document. The document's `fds` names the descriptors in
+/// the order they were attached.
+///
+/// The drop events f-l7 sends back are `fwl_drop_events` records
+/// (`fwl/fwl/drop_abi.py`, include/f/drop_events.h) with the hook
+/// `l7`, followed by the name the flow was refused by: one length byte
+/// and at most 253 bytes.
+
+#ifndef INCLUDE_F_L7_HANDOFF_H_
+#define INCLUDE_F_L7_HANDOFF_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "f/l7/daemon.h"
+
+namespace f::l7 {
+
+/// "FL7H".
+inline constexpr uint32_t kHandoffMagic = 0x464C3748u;
+inline constexpr uint32_t kHandoffVersion = 1;
+/// The document's largest size: a ruleset and every table's entries.
+inline constexpr size_t kHandoffMax = size_t{64} << 20;
+/// Descriptors in one handoff, at most.
+inline constexpr size_t kHandoffFdsMax = 16;
+
+/// Where fwd listens, unless fd.yaml says otherwise.
+inline constexpr std::string_view kHandoffSocket = "/run/f/l7.sock";
+
+/// The names of the descriptors a handoff carries.
+inline constexpr std::string_view kFdConntrack = "conntrack";
+inline constexpr std::string_view kFdConntrack6 = "conntrack6";
+inline constexpr std::string_view kFdCfg = "cfg";
+inline constexpr std::string_view kFdStats = "stats";
+inline constexpr std::string_view kFdRaw4 = "raw4";
+inline constexpr std::string_view kFdRaw6 = "raw6";
+inline constexpr std::string_view kFdDrops = "drops";
+
+/// A descriptor and its name. Who owns it is the caller's business:
+/// `SendHandoff` only lends them to the kernel, `RecvHandoff` returns
+/// descriptors the receiver owns.
+struct NamedFd {
+  std::string name;
+  int fd = -1;
+};
+
+struct Handoff {
+  /// The document, `fds` included.
+  nlohmann::json doc;
+  std::vector<NamedFd> fds;
+
+  /// The descriptor named `name`, or -1.
+  [[nodiscard]] auto Fd(std::string_view name) const -> int;
+  /// Closes every descriptor it holds.
+  void CloseAll();
+};
+
+/// Sends `doc` (its `fds` set here) and `fds` on stream socket `sock`.
+auto SendHandoff(int sock, nlohmann::json doc, std::span<const NamedFd> fds)
+    -> std::expected<void, std::string>;
+
+/// Receives one handoff. An end of stream before the header is
+/// "closed"; any other error closes whatever descriptors came.
+auto RecvHandoff(int sock) -> std::expected<Handoff, std::string>;
+
+/// The ruleset and tables a handoff's document holds, read: `l7.json`
+/// by `LoadRuleset` and each table's entries by `LoadTables`, reading
+/// the document's `tables` (the files' text, by path) for the files.
+auto PolicyOf(const nlohmann::json& doc)
+    -> std::expected<Policy, std::string>;
+
+/// The drop-event hook of an f-l7 record, and the rule index of a flow
+/// no rule refused (a cap, or a zone the ruleset lacks).
+inline constexpr uint8_t kDropHookL7 = 4;
+inline constexpr uint32_t kDropRuleRefused = 0xFFFFFFFEu;
+inline constexpr uint32_t kDropRuleDefaultL7 = 0xFFFFFFFFu;
+/// A drop-event record: the bytes before the name.
+inline constexpr size_t kDropRecordSize = 72;
+
+/// A notice as the datagram f-l7 sends `fwd`.
+auto EncodeDropNotice(const DropNotice& notice) -> std::vector<uint8_t>;
+
+}  // namespace f::l7
+
+#endif  // INCLUDE_F_L7_HANDOFF_H_

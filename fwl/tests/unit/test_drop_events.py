@@ -258,6 +258,17 @@ class TestTheAbi:
                   "dst": "10.0.0.2", "policy_id": 0xABCD1234,
                   "tcp_flags": 0x12}
 
+  def test_an_l7_record_carries_its_name(self):
+    """f-l7's records (hook 4) come with the name after the record."""
+    raw = bytearray(self._record())
+    raw[28] = drop_abi.HOOK_L7
+    ev = drop_abi.decode(bytes(raw) + bytes([5]) + b"a.bad")
+    assert ev["hook"] == drop_abi.HOOK_L7 and ev["name"] == "a.bad"
+    assert drop_abi.decode(bytes(raw))["name"] == ""
+    with pytest.raises(drop_abi.DropAbiError):
+      drop_abi.decode(bytes(raw) + bytes([9]) + b"short")
+    assert "name" not in drop_abi.decode(self._record())
+
   def test_a_version_1_record_has_no_policy_id(self):
     # Version 1 wrote zeros where version 2 writes the policy id; a
     # reader must not take whatever is there for one.

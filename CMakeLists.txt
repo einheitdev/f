@@ -428,7 +428,7 @@ add_library(libf-engine STATIC
   src/flow_events.cc
   src/engine.cc
   src/health.cc
-  src/l7_abi.cc
+  src/l7_host.cc
   src/libbpf_log.cc
   src/reload.cc
   src/components.cc
@@ -453,6 +453,7 @@ target_include_directories(libf-engine PUBLIC
 )
 
 target_link_libraries(libf-engine PUBLIC
+  libf-l7d
   libf-control-socket
   libf-policy-confirm
   libf-counters
@@ -496,6 +497,26 @@ target_link_libraries(libf-l7 PUBLIC
   nlohmann_json::nlohmann_json
 )
 
+# f-l7 the daemon's pieces (milestone 4): the flow state machine, the
+# handoff from fwd, the raw sockets, and the park's ABI over map
+# descriptors. fwd links it for the ABI, the handoff and the sockets
+# it makes; f-l7 for all of it. System libraries alone (libbpf).
+add_library(libf-l7d STATIC
+  src/l7_abi.cc
+  src/l7/daemon.cc
+  src/l7/handoff.cc
+  src/l7/raw_socket.cc
+)
+target_include_directories(libf-l7d PUBLIC
+  ${PROJECT_SOURCE_DIR}/include
+  ${BPF_INCLUDE_DIR}
+)
+target_link_libraries(libf-l7d PUBLIC
+  libf-l7
+  ${BPF_LIB}
+  pthread
+)
+
 # ============================================================================
 # fwd: the BPF engine daemon, run as fd.service. The program was `fd`
 # until 0.17; Debian's fdclone owns /usr/bin/fd, and the unit keeps its
@@ -504,6 +525,14 @@ target_link_libraries(libf-l7 PUBLIC
 add_executable(fwd cmd/fwd.cc)
 target_link_libraries(fwd PRIVATE
   libf-engine CLI11::CLI11 yaml-cpp::yaml-cpp)
+
+# ============================================================================
+# f-l7: decides the flows a policy holds for Layer 7 rules, with what
+# fwd hands it and no capability of its own (deploy/systemd/f-l7.service).
+# ============================================================================
+add_executable(f-l7 cmd/f_l7.cc)
+target_link_libraries(f-l7 PRIVATE
+  libf-l7d CLI11::CLI11 spdlog::spdlog nlohmann_json::nlohmann_json)
 
 # ============================================================================
 # fctl: engine control CLI
@@ -782,7 +811,7 @@ set(CMAKE_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
   WORLD_READ WORLD_EXECUTE)
 
 # ----- core: f-firewall-core -------------------------------------------------
-install(TARGETS fwd fctl
+install(TARGETS fwd fctl f-l7
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   COMPONENT core
 )
@@ -810,6 +839,7 @@ install(FILES deploy/fd.yaml deploy/datapath.yaml
   DESTINATION ${F_SHARE} COMPONENT core)
 install(FILES
   deploy/systemd/fd.service
+  deploy/systemd/f-l7.service
   deploy/systemd/f-fd-retry.service
   deploy/systemd/f-datapath-tune.service
   DESTINATION ${F_UNIT_DIR}
@@ -821,7 +851,7 @@ install(FILES deploy/sysusers/f.conf
   DESTINATION lib/sysusers.d COMPONENT core)
 # The manual pages, compressed here because a CPack package has no
 # dh_compress (docs/man/).
-foreach(_page fwd.1 fctl.1 fwl.1 f-fd-retry.8 f-datapath-tune.8)
+foreach(_page fwd.1 fctl.1 fwl.1 f-l7.8 f-fd-retry.8 f-datapath-tune.8)
   string(REGEX REPLACE ".*\\." "" _section "${_page}")
   add_custom_command(
     OUTPUT ${CMAKE_BINARY_DIR}/man/${_page}.gz

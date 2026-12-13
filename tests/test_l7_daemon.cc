@@ -1,0 +1,662 @@
+/// @file test_l7_daemon.cc
+/// @brief f-l7's flow state machine with a fake ring, fake conntrack
+/// maps and a fake raw socket (LAYER7_REDESIGN.md § 2.4 to § 2.13,
+/// § 11): pending, decide, re-inject, late copies, the guard and its
+/// resend, the stall release, the deadline, both caps, deny, and a
+/// restart's re-decision.
+
+#include "f/l7/daemon.h"
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "f/l7/handoff.h"
+#include "f/l7/ruleset.h"
+#include "support/l7_builders.h"
+
+namespace f::l7 {
+namespace {
+
+// Packets, sequence numbers and times are the subject here, so their
+// numbers are literals.
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
+
+using testing::Bytes;
+using testing::PacketSpec;
+
+constexpr uint32_t kZone = 7;
+constexpr uint32_t kBase = 1000;
+constexpr uint32_t kLanIf = 3;
+constexpr uint32_t kWanIf = 5;
+constexpr uint64_t kMs = 1'000'000;
+
+class FakeCt : public CtMap {
+ public:
+  auto Lookup(std::span<const uint8_t> key, ConnValue* out) -> bool override {
+    auto it = entries.find(Bytes(key.begin(), key.end()));
+    if (it == entries.end()) {
+      return false;
+    }
+    *out = it->second;
+    return true;
+  }
+
+  auto UpdateExisting(std::span<const uint8_t> key, const ConnValue& value)
+      -> int override {
+    auto it = entries.find(Bytes(key.begin(), key.end()));
+    if (it == entries.end()) {
+      return ENOENT;
+    }
+    it->second = value;
+    ++writes;
+    return 0;
+  }
+
+  std::map<Bytes, ConnValue> entries;
+  int writes = 0;
+};
+
+struct Sent {
+  Bytes packet;
+  uint32_t ifindex = 0;
+};
+
+class FakeSender : public Sender {
+ public:
+  auto Send(std::span<const uint8_t> packet, uint32_t ifindex)
+      -> bool override {
+    sent.push_back({Bytes(packet.begin(), packet.end()), ifindex});
+    return true;
+  }
+
+  std::vector<Sent> sent;
+};
+
+class FakeDrops : public DropSink {
+ public:
+  void Dropped(const DropNotice& notice) override { notices.push_back(notice); }
+
+  std::vector<DropNotice> notices;
+};
+
+auto Ruleset() -> std::string {
+  return R"({
+    "schema": "f-l7-ruleset/1", "abi": 1, "policy_id": 42,
+    "source_sha256": "",
+    "tables": {},
+    "zones": {"lan": {
+      "zone_id": 7, "fail": "closed", "names": "drops", "first_rule": 0,
+      "bypass": null,
+      "held": [{"rule": 0, "proto": "tcp", "ports": [[443, 443], [80, 80]]}],
+      "rules": [
+        {"rule": 0, "line": 3,
+         "text": "drop if pkt.dst_port == 443 and tls.sni ends_with \".bad.example\"",
+         "action": "drop", "verdict": "deny",
+         "when": {"all": [
+           {"field": "pkt.dst_port", "op": "eq", "value": 443},
+           {"field": "tls.sni", "op": "ends_with", "value": ".bad.example"}]}},
+        {"rule": 1, "line": 4,
+         "text": "drop if pkt.dst_port == 80 and http.host == \"bad.example\"",
+         "action": "drop", "verdict": "deny",
+         "when": {"all": [
+           {"field": "pkt.dst_port", "op": "eq", "value": 80},
+           {"field": "http.host", "op": "eq", "value": "bad.example"}]}},
+        {"rule": 2, "line": 5, "text": "redirect to wan",
+         "action": "redirect", "verdict": "allow", "when": {"all": []},
+         "to": "wan"},
+        {"rule": null, "line": 0, "text": "default drop", "action": "drop",
+         "verdict": "deny", "when": {"all": []}}
+      ]}}})";
+}
+
+auto MakeTuple(std::array<uint8_t, 16> s, std::array<uint8_t, 16> d,
+               uint16_t sport, uint16_t dport, uint8_t family = 4) -> Tuple {
+  Tuple t;
+  t.family = family;
+  t.saddr = s;
+  t.daddr = d;
+  t.sport = sport;
+  t.dport = dport;
+  return t;
+}
+
+/// The routing view (after masquerade) and the client's own.
+auto KeyTuple(uint16_t sport = 61000, uint16_t dport = 443) -> Tuple {
+  return MakeTuple(testing::V4(203, 0, 113, 1), testing::V4(198, 51, 100, 9),
+                   sport, dport);
+}
+
+auto WireTuple(uint16_t sport = 40000, uint16_t dport = 443,
+               uint8_t host = 2) -> Tuple {
+  return MakeTuple(testing::V4(10, 0, 0, host), testing::V4(198, 51, 100, 9),
+                   sport, dport);
+}
+
+auto KeyOf(const Tuple& t) -> Bytes {
+  ConnKey k = ConnKeyOf(t);
+  Bytes b(sizeof(k));
+  std::memcpy(b.data(), &k, sizeof(k));
+  return b;
+}
+
+void PutRaw(RawTuple* raw, const Tuple& t) {
+  std::memset(raw, 0, sizeof(*raw));
+  std::memcpy(&raw->saddr[0], t.saddr.data(), 16);
+  std::memcpy(&raw->daddr[0], t.daddr.data(), 16);
+  raw->sport = t.sport;
+  raw->dport = t.dport;
+  raw->family = t.family;
+}
+
+struct CopySpec {
+  Kind kind = Kind::kPending;
+  Tuple key = KeyTuple();
+  Tuple wire = WireTuple();
+  uint32_t base = kBase;
+  uint32_t seq = kBase;
+  uint32_t ack = 5555;
+  std::string payload;
+  uint32_t egress = kWanIf;
+  uint16_t id = 0x100;
+};
+
+/// A ring record: the event header, then the packet from its IP header.
+auto Record(const CopySpec& c) -> Bytes {
+  PacketSpec p;
+  p.src = c.key.saddr;
+  p.dst = c.key.daddr;
+  p.sport = c.key.sport;
+  p.dport = c.key.dport;
+  p.seq = c.seq;
+  p.ack = c.ack;
+  p.id = c.id;
+  Bytes pkt = testing::Headers(p, c.payload.size());
+  testing::Append(&pkt, c.payload);
+  RawEvent ev{};
+  ev.magic = kEventMagic;
+  ev.version = kEventVersion;
+  ev.kind = static_cast<uint8_t>(c.kind);
+  ev.family = c.key.family;
+  ev.zone_id = kZone;
+  ev.base_seq = c.base;
+  ev.ifindex = kLanIf;
+  ev.egress_ifindex = c.egress;
+  ev.l4_off = 20;
+  ev.len = static_cast<uint16_t>(pkt.size());
+  ev.pkt_len = static_cast<uint32_t>(pkt.size());
+  PutRaw(&ev.key, c.key);
+  PutRaw(&ev.wire, c.wire);
+  Bytes out(sizeof(ev));
+  std::memcpy(out.data(), &ev, sizeof(ev));
+  testing::Append(&out, pkt);
+  return out;
+}
+
+auto PayloadOf(const Bytes& packet) -> std::string {
+  auto info = ReadHeader(packet).value();
+  return {packet.begin() + static_cast<std::ptrdiff_t>(info.len), packet.end()};
+}
+
+auto SeqOfPacket(const Bytes& packet) -> uint32_t {
+  return SeqOf(packet).value();
+}
+
+auto FlagsOf(const Bytes& packet) -> uint8_t {
+  return packet[ReadHeader(packet).value().l3_len + 13];
+}
+
+auto Str(const Bytes& b) -> std::string { return {b.begin(), b.end()}; }
+
+class DaemonTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    Limits limits;
+    limits.per_source = 3;
+    limits.global = 5;
+    Reset(limits);
+  }
+
+  void Reset(Limits limits) {
+    shared = std::make_unique<Shared>(limits);
+    auto rs = LoadRuleset(Ruleset());
+    ASSERT_TRUE(rs.has_value()) << rs.error();
+    auto policy = std::make_shared<Policy>();
+    policy->ruleset = std::move(*rs);
+    shared->SetPolicy(policy);
+    worker = std::make_unique<Worker>(shared.get(), CtMaps{&ct, nullptr},
+                                      &sender, &drops);
+  }
+
+  /// The datapath's entry for a flow: pending from `base`.
+  void Pend(const Tuple& key, uint32_t base = kBase) {
+    ConnValue v{};
+    v.state = 0x01;
+    v.l7_state = static_cast<uint8_t>(State::kPending);
+    v.l7_base = base;
+    v.l7_rule = kRuleNone;
+    ct.entries[KeyOf(key)] = v;
+  }
+
+  auto Entry(const Tuple& key) -> ConnValue { return ct.entries[KeyOf(key)]; }
+
+  void Feed(const CopySpec& c, uint64_t now = 0) {
+    worker->OnRecord(Record(c), now);
+  }
+
+  /// Packets sent, of `ifindex`, and their payloads.
+  auto Payloads(uint32_t ifindex) -> std::string {
+    std::string out;
+    for (const auto& s : sender.sent) {
+      if (s.ifindex == ifindex && (FlagsOf(s.packet) & 0x04) == 0) {
+        out += PayloadOf(s.packet);
+      }
+    }
+    return out;
+  }
+
+  auto Rsts() -> std::vector<Sent> {
+    std::vector<Sent> out;
+    for (const auto& s : sender.sent) {
+      if ((FlagsOf(s.packet) & 0x04) != 0) {
+        out.push_back(s);
+      }
+    }
+    return out;
+  }
+
+  FakeCt ct;
+  FakeSender sender;
+  FakeDrops drops;
+  std::unique_ptr<Shared> shared;
+  std::unique_ptr<Worker> worker;
+};
+
+TEST_F(DaemonTest, AllowedHelloIsReinjectedAfterTheVerdict) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello});
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_guard, hello.size());
+  // The redirect's position in the zone's rules.
+  EXPECT_EQ(v.l7_rule, 2);
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(sender.sent[0].ifindex, kWanIf);
+  EXPECT_EQ(PayloadOf(sender.sent[0].packet), hello);
+  EXPECT_EQ(SeqOfPacket(sender.sent[0].packet), kBase);
+  EXPECT_TRUE(ChecksumsOk(sender.sent[0].packet));
+  EXPECT_EQ(worker->Retained(), 1U);
+  EXPECT_EQ(shared->counters.allowed.load(), 1U);
+  EXPECT_TRUE(drops.notices.empty());
+}
+
+TEST_F(DaemonTest, HelloInThreeSegmentsOutOfOrder) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  const size_t a = 50;
+  const size_t b = 120;
+  Feed({.seq = kBase + static_cast<uint32_t>(b), .payload = hello.substr(b)});
+  Feed({.seq = kBase, .payload = hello.substr(0, a)});
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(worker->Pending(), 1U);
+  Feed({.seq = kBase + static_cast<uint32_t>(a),
+        .payload = hello.substr(a, b - a)});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  // In the client's own segments: three, each from where it began.
+  ASSERT_EQ(sender.sent.size(), 3U);
+  EXPECT_EQ(Payloads(kWanIf), hello);
+}
+
+TEST_F(DaemonTest, DataPastTheHelloInTheSameWrite) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello + "early data"});
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_guard, hello.size() + 10);
+  EXPECT_EQ(Payloads(kWanIf), hello + "early data");
+}
+
+TEST_F(DaemonTest, DeniedSniResetsBothSidesAndNamesIt) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("x.bad.example"));
+  Feed({.ack = 777, .payload = hello});
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(v.l7_rule, 0);
+  EXPECT_EQ(Payloads(kWanIf), "");
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 2U);
+  // To the server, from the routing view, at the first data byte.
+  EXPECT_EQ(rsts[0].ifindex, kWanIf);
+  EXPECT_EQ(SeqOfPacket(rsts[0].packet), kBase);
+  EXPECT_EQ(std::memcmp(rsts[0].packet.data() + 12, KeyTuple().saddr.data(), 4),
+            0);
+  // To the client, from the tuple it sent to, at its own ACK.
+  EXPECT_EQ(rsts[1].ifindex, kLanIf);
+  EXPECT_EQ(SeqOfPacket(rsts[1].packet), 777U);
+  EXPECT_EQ(
+      std::memcmp(rsts[1].packet.data() + 16, WireTuple().saddr.data(), 4),
+      0);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_EQ(drops.notices[0].name, "x.bad.example");
+  EXPECT_EQ(drops.notices[0].block_rule, 0U);
+  EXPECT_EQ(drops.notices[0].policy_id, 42U);
+  EXPECT_EQ(worker->Flows(), 0U);
+}
+
+TEST_F(DaemonTest, HttpHostDecides) {
+  auto key = KeyTuple(61001, 80);
+  Pend(key);
+  Feed({.key = key,
+        .wire = WireTuple(40001, 80),
+        .payload = "GET / HTTP/1.1\r\nHost: bad.example\r\n\r\n"});
+  EXPECT_EQ(Entry(key).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(drops.notices.at(0).name, "bad.example");
+  auto key2 = KeyTuple(61002, 80);
+  Pend(key2);
+  Feed({.key = key2,
+        .wire = WireTuple(40002, 80),
+        .payload = "GET / HTTP/1.1\r\nHost: ok.example\r\n\r\n"});
+  EXPECT_EQ(Entry(key2).l7_state, static_cast<uint8_t>(State::kAllow));
+}
+
+TEST_F(DaemonTest, GuardedCopyIsAnsweredWithTheDecidedBytes) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello});
+  sender.sent.clear();
+  // The client "retransmits" with other bytes: the server gets the
+  // decided ones, in this copy's headers, and the copy's tail.
+  std::string other(hello.size(), 'X');
+  Feed({.kind = Kind::kGuard, .payload = other + "tail", .id = 0x200});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(PayloadOf(sender.sent[0].packet), hello + "tail");
+  EXPECT_EQ(sender.sent[0].ifindex, kWanIf);
+  EXPECT_EQ(shared->counters.guard_resends.load(), 1U);
+}
+
+TEST_F(DaemonTest, RetainedBytesGoOnceTheGuardIsCleared) {
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))}, 0);
+  worker->Sweep(50 * kMs);
+  EXPECT_EQ(worker->Retained(), 0U + 1U);
+  // The server's ACK went past the guard: the datapath cleared it.
+  ct.entries[KeyOf(KeyTuple())].l7_guard = 0;
+  worker->Sweep(200 * kMs);
+  EXPECT_EQ(worker->Flows(), 0U);
+  EXPECT_EQ(shared->counters.retained.load(), 0);
+}
+
+TEST_F(DaemonTest, LateCopyAfterTheGuardIsReinjectedAsItIs) {
+  Pend(KeyTuple());
+  ConnValue& v = ct.entries[KeyOf(KeyTuple())];
+  v.l7_state = static_cast<uint8_t>(State::kAllow);
+  v.l7_guard = 0;
+  Feed({.seq = kBase + 500, .payload = "late bytes"});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(PayloadOf(sender.sent[0].packet), "late bytes");
+  EXPECT_EQ(shared->counters.late_reinjected.load(), 1U);
+}
+
+TEST_F(DaemonTest, CopiesOfADeniedOrGoneFlowAreDropped) {
+  Pend(KeyTuple());
+  ct.entries[KeyOf(KeyTuple())].l7_state = static_cast<uint8_t>(State::kDeny);
+  Feed({.payload = "x"});
+  ct.entries.clear();
+  Feed({.payload = "y"});
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(shared->counters.late_dropped.load(), 2U);
+}
+
+TEST_F(DaemonTest, GuardCopyAfterARestartIsDecidedAgain) {
+  // An entry the previous f-l7 allowed and guarded; this one has no
+  // flow for it.
+  Pend(KeyTuple());
+  ConnValue& v = ct.entries[KeyOf(KeyTuple())];
+  v.l7_state = static_cast<uint8_t>(State::kAllow);
+  v.l7_guard = 300;
+  std::string hello = Str(testing::TypicalHello("x.bad.example"));
+  Feed({.kind = Kind::kGuard, .payload = hello});
+  EXPECT_EQ(shared->counters.redecided.load(), 1U);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kDeny));
+}
+
+TEST_F(DaemonTest, StalledPrefixIsReleasedAndFrozen) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 100)}, 0);
+  worker->Sweep(10 * kMs);
+  EXPECT_TRUE(sender.sent.empty());
+  worker->Sweep(31 * kMs);
+  EXPECT_EQ(shared->counters.released.load(), 1U);
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(0, 100));
+  sender.sent.clear();
+  // A retransmission reaching into the released prefix with other
+  // bytes: the frozen ones go out again, the rest is held.
+  std::string changed = std::string(100, 'Z') + hello.substr(100, 20);
+  Feed({.payload = changed}, 40 * kMs);
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(0, 100));
+  EXPECT_EQ(shared->counters.frozen_resends.load(), 1U);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kPending));
+  sender.sent.clear();
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 50 * kMs);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  // Only what had not gone yet.
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(100));
+}
+
+TEST_F(DaemonTest, ReleasedThenDeniedResetsAtBothSequenceNumbers) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("x.bad.example"));
+  Feed({.payload = hello.substr(0, 64)}, 0);
+  worker->Sweep(40 * kMs);
+  Feed({.seq = kBase + 64, .payload = hello.substr(64)}, 50 * kMs);
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 3U);
+  EXPECT_EQ(SeqOfPacket(rsts[0].packet), kBase);
+  EXPECT_EQ(SeqOfPacket(rsts[1].packet), kBase + 64);
+}
+
+TEST_F(DaemonTest, DeadlineDecidesWithWhatIsThere) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  // A partial hello and nothing more: decided at the deadline with
+  // tls.sni absent, so the drop by name is false and the redirect
+  // decides; what was held goes on.
+  Limits l;
+  l.stall_release_ns = 100 * 1'000 * kMs;
+  l.hello_timeout_ns = 5'000 * kMs;
+  Reset(l);
+  Pend(KeyTuple());
+  Feed({.payload = hello.substr(0, 30)}, 0);
+  worker->Sweep(4'999 * kMs);
+  EXPECT_EQ(worker->Pending(), 1U);
+  worker->Sweep(5'000 * kMs);
+  EXPECT_EQ(shared->counters.deadline.load(), 1U);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(0, 30));
+  EXPECT_TRUE(Rsts().empty());
+}
+
+TEST_F(DaemonTest, NotTlsIsDecidedAtOnceWithoutFields) {
+  Pend(KeyTuple());
+  Feed({.payload = "SSH-2.0-OpenSSH_9.9\r\n"});
+  // No rule matches on port 443 without an SNI: the redirect does.
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(shared->counters.absent.load(), 1U);
+}
+
+TEST_F(DaemonTest, PerSourceCapRefusesWithRsts) {
+  for (uint16_t i = 0; i < 4; ++i) {
+    auto key = KeyTuple(static_cast<uint16_t>(62000 + i));
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(static_cast<uint16_t>(41000 + i)),
+          .payload = "\x16\x03\x01"});
+  }
+  EXPECT_EQ(shared->counters.cap_source.load(), 1U);
+  EXPECT_EQ(worker->Pending(), 3U);
+  EXPECT_EQ(Entry(KeyTuple(62003)).l7_state,
+            static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(Rsts().size(), 2U);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_TRUE(drops.notices[0].refused);
+  // Another client is not refused by the first one's share.
+  auto other = KeyTuple(62010);
+  Pend(other);
+  Feed({.key = other, .wire = WireTuple(41010, 443, 3),
+        .payload = "\x16\x03\x01"});
+  EXPECT_EQ(worker->Pending(), 4U);
+}
+
+TEST_F(DaemonTest, GlobalCapRefuses) {
+  for (uint8_t host = 2; host < 9; ++host) {
+    auto key = KeyTuple(static_cast<uint16_t>(63000 + host));
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(41000, 443, host),
+          .payload = "\x16\x03\x01"});
+  }
+  EXPECT_EQ(worker->Pending(), 5U);
+  EXPECT_EQ(shared->counters.cap_global.load(), 2U);
+  // A decided flow frees its place.
+  auto key = KeyTuple(63002);
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.key = key, .wire = WireTuple(41000, 443, 2), .seq = kBase,
+        .payload = hello});
+  EXPECT_EQ(worker->Pending(), 4U);
+}
+
+TEST_F(DaemonTest, NewConnectionOnTheTupleStartsAgain) {
+  Pend(KeyTuple());
+  Feed({.payload = "\x16\x03\x01\x00"});
+  Pend(KeyTuple(), 9000);
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.base = 9000, .seq = 9000, .payload = hello});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(SeqOfPacket(sender.sent.at(0).packet), 9000U);
+  EXPECT_EQ(shared->counters.pending.load(), 0);
+}
+
+TEST_F(DaemonTest, ReapedEntryWritesNothing) {
+  Pend(KeyTuple());
+  Feed({.payload = "\x16\x03\x01"});
+  ct.entries.clear();
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.seq = kBase + 3, .payload = hello.substr(3)});
+  EXPECT_EQ(shared->counters.verdict_gone.load(), 1U);
+  EXPECT_TRUE(ct.entries.empty());
+  EXPECT_TRUE(sender.sent.empty());
+}
+
+TEST_F(DaemonTest, UnknownZoneFailsClosed) {
+  auto policy = std::make_shared<Policy>();
+  shared->SetPolicy(policy);
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(shared->counters.unknown_zone.load(), 1U);
+}
+
+// A copy behind IPv6 extension headers (the park parses through them):
+// read past them at `l4_off`, held and re-injected as fixed header and
+// TCP.
+TEST_F(DaemonTest, Ipv6BehindAHopByHopHeader) {
+  FakeCt ct6;
+  worker = std::make_unique<Worker>(shared.get(), CtMaps{&ct, &ct6},
+                                    &sender, &drops);
+  Tuple key = MakeTuple(testing::V6(0xfd00, 2), testing::V6(0xfd00, 9),
+                        41000, 443, 6);
+  ConnKey6 k = ConnKey6Of(key);
+  Bytes kb(sizeof(k));
+  std::memcpy(kb.data(), &k, sizeof(k));
+  ConnValue v{};
+  v.l7_state = static_cast<uint8_t>(State::kPending);
+  v.l7_base = kBase;
+  ct6.entries[kb] = v;
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  PacketSpec p;
+  p.family = 6;
+  p.src = key.saddr;
+  p.dst = key.daddr;
+  p.sport = key.sport;
+  p.dport = key.dport;
+  p.seq = kBase;
+  Bytes plain = testing::Headers(p, hello.size());
+  // Hop-by-hop (next header TCP, length 0: 8 bytes, a PadN).
+  Bytes hbh = {6, 0, 1, 4, 0, 0, 0, 0};
+  Bytes pkt(plain.begin(), plain.begin() + 40);
+  pkt[6] = 0;
+  const size_t plen = plain.size() - 40 + hbh.size() + hello.size();
+  pkt[4] = static_cast<uint8_t>(plen >> 8);
+  pkt[5] = static_cast<uint8_t>(plen);
+  testing::Append(&pkt, hbh);
+  pkt.insert(pkt.end(), plain.begin() + 40, plain.end());
+  testing::Append(&pkt, hello);
+  RawEvent ev{};
+  ev.magic = kEventMagic;
+  ev.version = kEventVersion;
+  ev.kind = 0;
+  ev.family = 6;
+  ev.zone_id = kZone;
+  ev.base_seq = kBase;
+  ev.ifindex = kLanIf;
+  ev.egress_ifindex = kWanIf;
+  ev.l4_off = 48;
+  ev.len = static_cast<uint16_t>(pkt.size());
+  ev.pkt_len = static_cast<uint32_t>(pkt.size());
+  PutRaw(&ev.key, key);
+  PutRaw(&ev.wire, key);
+  Bytes rec(sizeof(ev));
+  std::memcpy(rec.data(), &ev, sizeof(ev));
+  testing::Append(&rec, pkt);
+  worker->OnRecord(rec, 0);
+  EXPECT_EQ(shared->counters.ext_headers.load(), 1U);
+  EXPECT_EQ(ct6.entries[kb].l7_state, static_cast<uint8_t>(State::kAllow));
+  ASSERT_EQ(sender.sent.size(), 1U);
+  const auto& out = sender.sent[0].packet;
+  EXPECT_EQ(out[6], 6);
+  EXPECT_EQ(PayloadOf(out), hello);
+  EXPECT_TRUE(ChecksumsOk(out));
+}
+
+TEST_F(DaemonTest, BadRecordsAreCounted) {
+  worker->OnRecord(Bytes(10, 0), 0);
+  Bytes r = Record({.payload = "x"});
+  r[0] ^= 0xFF;
+  worker->OnRecord(r, 0);
+  EXPECT_EQ(shared->counters.bad_events.load(), 2U);
+}
+
+TEST_F(DaemonTest, DropNoticeEncodesAsADropRecordWithItsName) {
+  DropNotice n;
+  n.ts_ns = 99;
+  n.zone_id = kZone;
+  n.block_rule = 4;
+  n.wire = WireTuple();
+  n.ifindex = kLanIf;
+  n.name = "x.bad.example";
+  n.policy_id = 0xABCD;
+  auto b = EncodeDropNotice(n);
+  ASSERT_EQ(b.size(), kDropRecordSize + 1 + n.name.size());
+  uint32_t rule = 0;
+  std::memcpy(&rule, b.data() + 20, 4);
+  EXPECT_EQ(rule, 4U);
+  EXPECT_EQ(b[28], kDropHookL7);
+  EXPECT_EQ(b[kDropRecordSize], n.name.size());
+  n.block_rule.reset();
+  n.refused = true;
+  n.name = std::string(300, 'a');
+  b = EncodeDropNotice(n);
+  std::memcpy(&rule, b.data() + 20, 4);
+  EXPECT_EQ(rule, kDropRuleRefused);
+  EXPECT_EQ(b[kDropRecordSize], 253);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
+
+}  // namespace
+}  // namespace f::l7

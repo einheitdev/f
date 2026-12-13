@@ -276,6 +276,55 @@ auto FakeIfName(uint32_t ifindex) -> std::string {
   return ifindex == 42 ? "wan0" : "";
 }
 
+// f-l7's records (hook l7) come over its datagram socket with the name
+// after the record, and name a rule of the zone's XDP block.
+auto L7Record(uint32_t rule, const std::string& name)
+    -> std::vector<uint8_t> {
+  auto b = Record(rule, kDropHookL7, 4, kDropEventMagic, 3);
+  b.push_back(static_cast<uint8_t>(name.size()));
+  b.insert(b.end(), name.begin(), name.end());
+  return b;
+}
+
+TEST(NameDropRecord, AnL7RecordCarriesItsNameAndTheBlocksRule) {
+  ZoneFixture f;
+  auto r = DecodeDropRecord(L7Record(1, "x.bad.example"));
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(r->name, "x.bad.example");
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.hook, "l7");
+  EXPECT_EQ(ev.zone, "wan");
+  EXPECT_EQ(ev.rule, "drop if pkt.proto == tcp and pkt.dst_port == 22");
+  EXPECT_TRUE(ev.endpoint.empty());
+  const auto j = DropEventToJson(ev);
+  EXPECT_EQ(j["hook"], "l7");
+  EXPECT_EQ(j["name"], "x.bad.example");
+}
+
+TEST(NameDropRecord, AnL7RecordWithoutANameOrARule) {
+  ZoneFixture f;
+  auto r = DecodeDropRecord(Record(kDropRuleL7Refused, kDropHookL7, 4,
+                                   kDropEventMagic, 3));
+  ASSERT_TRUE(r.has_value());
+  EXPECT_TRUE(r->name.empty());
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.rule_index, -2);
+  EXPECT_NE(ev.rule.find("refused by f-l7"), std::string::npos);
+  // A name that runs past the datagram is refused, not read.
+  auto cut = L7Record(1, "abc");
+  cut.pop_back();
+  EXPECT_FALSE(DecodeDropRecord(cut).has_value());
+  // Another hook's record carries no name, whatever follows it.
+  auto xdp = Record(1, kDropHookXdp, 4, kDropEventMagic, 3);
+  xdp.push_back(3);
+  xdp.insert(xdp.end(), {'a', 'b', 'c'});
+  auto x = DecodeDropRecord(xdp);
+  ASSERT_TRUE(x.has_value());
+  EXPECT_TRUE(x->name.empty());
+  EXPECT_FALSE(DropEventToJson(NameDropRecord(*x, f.bundle, f.endpoints, 0))
+                   .contains("name"));
+}
+
 TEST(NameDropRecord, AnXdpRecordIsNamedFromItsZonesProgram) {
   ZoneFixture f;
   auto r = DecodeDropRecord(

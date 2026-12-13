@@ -1,0 +1,56 @@
+[Unit]
+Description=f-l7 — decides the flows f's policy holds for Layer 7 rules
+Documentation=https://github.com/einheitdev/f
+# fwd hands f-l7 everything it works with over /run/f/l7.sock: the copy
+# rings, conntrack, the heartbeat map and raw sockets fwd made. f-l7
+# waits for that socket and connects again whenever fwd restarts, so it
+# needs fwd neither started first nor running; ordered after it only so
+# a boot connects at once.
+After=fd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/f-l7 --socket /run/f/l7.sock --stats /run/f-l7/stats.json
+Restart=always
+RestartSec=1s
+
+# f-l7 reads attacker-chosen bytes, so it runs with nothing
+# (f.planning LAYER7_REDESIGN.md § 10). Every privilege it would need is
+# fwd's: the maps and the raw sockets come as descriptors, and
+# operations on a descriptor somebody else opened need no capability.
+# The group is the one fwd gives /run/f/l7.sock to.
+DynamicUser=yes
+SupplementaryGroups=f-l7
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @module @raw-io
+# bpf(2) alone of @privileged: the map reads and writes on the handed
+# descriptors (lookup, update, the ring buffer's info). It can load
+# nothing: a program load needs CAP_BPF, which this unit cannot have.
+SystemCallFilter=bpf
+RuntimeDirectory=f-l7
+# A held flow is at most some 18 KB here; the caps (8,192 pending)
+# bound the rest. Killed by this, f-l7 fails as the policy's fail mode
+# says, and Restart= brings it back.
+MemoryMax=256M
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=f-l7
+
+[Install]
+WantedBy=multi-user.target

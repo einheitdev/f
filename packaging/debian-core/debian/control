@@ -43,14 +43,16 @@ Depends:
  ${shlibs:Depends},
 Suggests:
  bpftool,
-Description: eBPF/XDP firewall: the daemon fwd, fctl and the compiler fwl
+Description: eBPF/XDP firewall: the daemon fwd, f-l7, fctl and the compiler fwl
  f is a stateful firewall whose policy is written in its own language,
  FWL, and compiled to eBPF programs that the kernel runs at the
  interfaces with XDP and tc: zones, connection tracking, NAT, rate
  limits and named tables.
  .
  This package is the firewall alone: fwd, the daemon (run as
- fd.service), fctl to control and probe it, and fwl, the compiler that
+ fd.service), f-l7, which decides connections by their TLS server name
+ or HTTP Host for the policy's Layer 7 rules (run as f-l7.service, with
+ no privilege), fctl to control and probe it, and fwl, the compiler that
  checks a policy and turns it into the programs fwd loads. fwl compiles
  with clang at policy time, which is why clang and the BPF headers are
  dependencies.

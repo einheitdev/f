@@ -122,6 +122,20 @@ struct DaemonConfig {
   // start adopts it, so pods keep their network across a restart.
   bool on_stop_keep = false;
 
+  // ---- f-l7, from the `l7:` block (LAYER7_PHASE1.md milestone 4) ----
+  //
+  // `enabled`: f-l7 runs beside fwd, so a bundle with Layer 7 rules may
+  // load; without it such a bundle is refused, since its held flows
+  // would wait for nobody. `mark`: the SO_MARK bit fwd sets on f-l7's
+  // raw sockets, which the egress programs read as "judged already";
+  // pick a bit nothing else on the box marks with. `socket`: where fwd
+  // hands f-l7 its descriptors. `group`: who may connect there (the
+  // f-l7 unit's group); owner-only when the box has no such group.
+  bool l7_enabled = false;
+  uint32_t l7_mark = 0x10000000;
+  std::string l7_socket = "/run/f/l7.sock";
+  std::string l7_group = "f-l7";
+
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;
   GuardPolicy bundle_policy = GuardPolicy::kFallback;

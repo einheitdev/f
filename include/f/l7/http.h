@@ -10,6 +10,12 @@
 /// `HTTP/1.0` or `HTTP/1.1`; every header line a token, a colon and a
 /// value (no whitespace before the colon, no obs-fold), since a head
 /// f-l7 and the server read differently is a bypass.
+///
+/// An absolute-form target (`GET http://a.example/ HTTP/1.1`) names the
+/// host a server uses, which ignores `Host` then (RFC 9112 § 3.2.2):
+/// the host is the target's authority, a `Host` naming another host
+/// (ports aside, case and one trailing dot ignored) makes the head
+/// `host_mismatch`, and an authority with userinfo is `bad_target`.
 
 #ifndef INCLUDE_F_L7_HTTP_H_
 #define INCLUDE_F_L7_HTTP_H_
@@ -41,6 +47,10 @@ enum class HttpError : uint8_t {
   kBadVersion,
   kBadHeader,
   kHeadTooLong,
+  /// An absolute-form target whose authority has userinfo.
+  kBadTarget,
+  /// A `Host` naming another host than the absolute-form target.
+  kHostMismatch,
 };
 
 struct RequestHead {
@@ -50,12 +60,15 @@ struct RequestHead {
   /// Bytes of the head, its blank line included.
   size_t length = 0;
   size_t headers = 0;
-  /// The first `Host`, its port stripped, canonical (name.h): absent
-  /// without one, malformed when it is not a name (an address literal
-  /// included). A later `Host` is not read, and neither is an
-  /// absolute-form target's authority.
+  /// The host the server routes by, its port stripped, canonical
+  /// (name.h): an absolute-form target's authority, else the first
+  /// `Host`; absent without either, malformed when it is not a name (an
+  /// address literal included). A later `Host` is not read.
   FieldStatus host_status = FieldStatus::kAbsent;
   std::string host;
+  /// The target was absolute-form, and its authority as sent.
+  bool absolute = false;
+  std::string authority;
 };
 
 struct HttpResult {

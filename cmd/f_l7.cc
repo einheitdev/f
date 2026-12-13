@@ -1,0 +1,415 @@
+/// @file f_l7.cc
+/// @brief f-l7: decides the flows a policy holds for Layer 7 inspection
+/// (f.planning LAYER7_REDESIGN.md § 3; LAYER7_PHASE1.md milestone 4).
+///
+/// It connects to fwd's handoff socket and is handed everything it
+/// works with (f/l7/handoff.h): it opens nothing itself and needs no
+/// capability. N workers drain the copy rings, worker i rings i, i + N,
+/// ...; a heartbeat thread writes into `fwl_l7_cfg` every 100 ms while
+/// every worker is turning, so a stuck f-l7 is a gone one to the
+/// datapath (§ 2.12). A handoff after a reload replaces the ruleset;
+/// one after fwd restarted replaces the maps and sockets too, and the
+/// flows in hand are kept.
+
+#include <bpf/libbpf.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <csignal>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <CLI/CLI.hpp>
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+#include "f/l7/daemon.h"
+#include "f/l7/handoff.h"
+#include "f/l7/raw_socket.h"
+#include "f/l7_abi.h"
+
+namespace {
+
+using f::l7::kRingMaps;
+
+// Set by SIGTERM and SIGINT: a signal handler has nowhere else to say it.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> g_stop{false};
+constexpr int kPollMs = 500;
+constexpr uint64_t kNsPerSec = 1'000'000'000;
+constexpr uint64_t kNsPerMs = 1'000'000;
+constexpr auto kHeartbeatPeriod =
+    std::chrono::milliseconds(f::l7::kHeartbeatPeriodMs);
+constexpr auto kReconnect = std::chrono::milliseconds(500);
+// The counters are written every this many heartbeats (once a second).
+constexpr uint64_t kStatsEvery = 10;
+
+void OnSignal(int /*sig*/) { g_stop.store(true); }
+
+auto NowNs() -> uint64_t {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * kNsPerSec) +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/// Drop events to fwd, over the datagram socket it handed over. A full
+/// socket loses the event: fwd's log is a log, not an account.
+class DgramDrops : public f::l7::DropSink {
+ public:
+  void SetFd(int fd) { fd_.store(fd); }
+
+  void Dropped(const f::l7::DropNotice& notice) override {
+    int fd = fd_.load();
+    if (fd < 0) {
+      return;
+    }
+    auto bytes = f::l7::EncodeDropNotice(notice);
+    ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
+
+ private:
+  std::atomic<int> fd_{-1};
+};
+
+/// The descriptors of the handoff in force, owned.
+struct Held {
+  f::l7::Handoff handoff;
+  std::unique_ptr<f::l7::FdCtMap> ct4;
+  std::unique_ptr<f::l7::FdCtMap> ct6;
+  std::unique_ptr<f::l7::RawSender> sender;
+};
+
+class Service {
+ public:
+  Service(f::l7::Limits limits, size_t workers, std::string stats_path)
+      : shared_(limits), stats_path_(std::move(stats_path)) {
+    for (size_t i = 0; i < workers; ++i) {
+      workers_.push_back(std::make_unique<Slot>(&shared_));
+    }
+  }
+
+  Service(const Service&) = delete;
+  auto operator=(const Service&) -> Service& = delete;
+  Service(Service&&) = delete;
+  auto operator=(Service&&) -> Service& = delete;
+  ~Service() { StopWorkers(); }
+
+  /// Takes a handoff: the policy, and the maps and sockets.
+  auto Take(f::l7::Handoff handoff) -> bool {
+    auto policy = f::l7::PolicyOf(handoff.doc);
+    if (!policy) {
+      spdlog::error("handoff refused: {}; the previous ruleset stays",
+                    policy.error());
+      handoff.CloseAll();
+      return false;
+    }
+    for (auto name : kRingMaps) {
+      if (handoff.Fd(name) < 0) {
+        spdlog::error("handoff refused: no {}", name);
+        handoff.CloseAll();
+        return false;
+      }
+    }
+    if (handoff.Fd(f::l7::kFdConntrack) < 0 ||
+        handoff.Fd(f::l7::kFdCfg) < 0 || handoff.Fd(f::l7::kFdRaw4) < 0) {
+      spdlog::error("handoff refused: conntrack, cfg and raw4 are needed");
+      handoff.CloseAll();
+      return false;
+    }
+    auto zones = policy->ruleset.zones.size();
+    shared_.SetPolicy(std::make_shared<const f::l7::Policy>(
+        std::move(*policy)));
+    StopWorkers();
+    auto next = std::make_unique<Held>();
+    next->handoff = std::move(handoff);
+    const auto& h = next->handoff;
+    next->ct4 = std::make_unique<f::l7::FdCtMap>(h.Fd(f::l7::kFdConntrack));
+    if (h.Fd(f::l7::kFdConntrack6) >= 0) {
+      next->ct6 =
+          std::make_unique<f::l7::FdCtMap>(h.Fd(f::l7::kFdConntrack6));
+    }
+    next->sender = std::make_unique<f::l7::RawSender>(
+        h.Fd(f::l7::kFdRaw4), h.Fd(f::l7::kFdRaw6));
+    drops_.SetFd(h.Fd(f::l7::kFdDrops));
+    f::l7::CtMaps maps{.ct4 = next->ct4.get(), .ct6 = next->ct6.get()};
+    for (auto& w : workers_) {
+      w->worker.Rebind(maps, next->sender.get(), &drops_);
+    }
+    {
+      std::lock_guard lock(cfg_mu_);
+      cfg_fd_ = h.Fd(f::l7::kFdCfg);
+    }
+    auto old = std::move(held_);
+    held_ = std::move(next);
+    if (old) {
+      old->handoff.CloseAll();
+    }
+    if (!StartWorkers()) {
+      return false;
+    }
+    spdlog::info(
+        "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
+        "mark 0x{:x}",
+        zones, shared_.GetPolicy()->ruleset.policy_id, workers_.size(),
+        held_->handoff.doc.value("mark", 0U));
+    return true;
+  }
+
+  /// Writes the heartbeat while every worker turns; and the stats.
+  void Heartbeat() {
+    uint64_t now = NowNs();
+    bool live = !workers_.empty();
+    for (const auto& w : workers_) {
+      if (!w->running.load() || now - w->seen.load() > kStuckNs) {
+        live = false;
+      }
+    }
+    std::lock_guard lock(cfg_mu_);
+    if (live && cfg_fd_ >= 0) {
+      f::l7::FdCfgMap cfg(cfg_fd_);
+      if (!f::l7::WriteHeartbeat(cfg, now) && !hb_failed_) {
+        spdlog::warn("heartbeat write failed: {}", std::strerror(errno));
+        hb_failed_ = true;
+      }
+    }
+  }
+
+  void WriteStats() {
+    if (stats_path_.empty()) {
+      return;
+    }
+    nlohmann::json j;
+    for (const auto& [name, value] : f::l7::CounterValues(shared_.counters)) {
+      j[std::string(name)] = value;
+    }
+    j["workers"] = workers_.size();
+    std::string tmp = stats_path_ + ".tmp";
+    {
+      std::ofstream out(tmp, std::ios::trunc);
+      out << j.dump() << "\n";
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, stats_path_, ec);
+  }
+
+  [[nodiscard]] auto Counters() const -> const f::l7::Counters& {
+    return shared_.counters;
+  }
+
+ private:
+  static constexpr uint64_t kStuckNs = 1'000'000'000;
+  static constexpr int kBusyPollMs = 5;
+  static constexpr int kIdlePollMs = 50;
+  static constexpr uint64_t kBusySweepNs = 5'000'000;
+  static constexpr uint64_t kIdleSweepNs = 50'000'000;
+
+  struct Slot {
+    explicit Slot(f::l7::Shared* shared)
+        : worker(shared, {}, nullptr, nullptr) {}
+    f::l7::Worker worker;
+    ring_buffer* rb = nullptr;
+    std::thread thread;
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> seen{0};
+  };
+
+  // libbpf's ring_buffer_sample_fn.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  static auto OnRing(void* ctx, void* data, size_t size) -> int {
+    auto* slot = static_cast<Slot*>(ctx);
+    slot->worker.OnRecord(
+        std::span<const uint8_t>(static_cast<const uint8_t*>(data), size),
+        NowNs());
+    return 0;
+  }
+
+  auto StartWorkers() -> bool {
+    stopping_.store(false);
+    for (size_t i = 0; i < workers_.size(); ++i) {
+      Slot& s = *workers_[i];
+      for (size_t r = i; r < kRingMaps.size(); r += workers_.size()) {
+        std::string_view ring = kRingMaps.at(r);
+        int fd = held_->handoff.Fd(ring);
+        if (s.rb == nullptr) {
+          s.rb = ring_buffer__new(fd, &Service::OnRing, &s, nullptr);
+          if (s.rb == nullptr) {
+            spdlog::error("ring {}: {}", ring, std::strerror(errno));
+            return false;
+          }
+        } else if (ring_buffer__add(s.rb, fd, &Service::OnRing, &s) != 0) {
+          spdlog::error("ring {}: {}", ring, std::strerror(errno));
+          return false;
+        }
+      }
+      s.seen.store(NowNs());
+      s.running.store(true);
+      s.thread = std::thread([this, &s] { Run(s); });
+    }
+    return true;
+  }
+
+  void StopWorkers() {
+    stopping_.store(true);
+    for (auto& w : workers_) {
+      if (w->thread.joinable()) {
+        w->thread.join();
+      }
+      w->running.store(false);
+      if (w->rb != nullptr) {
+        ring_buffer__free(w->rb);
+        w->rb = nullptr;
+      }
+    }
+  }
+
+  void Run(Slot& s) {
+    uint64_t last_sweep = NowNs();
+    while (!stopping_.load() && !g_stop.load()) {
+      bool busy = s.worker.Flows() > 0;
+      ring_buffer__poll(s.rb, busy ? kBusyPollMs : kIdlePollMs);
+      uint64_t now = NowNs();
+      if (now - last_sweep >= (busy ? kBusySweepNs : kIdleSweepNs)) {
+        s.worker.Sweep(now);
+        last_sweep = now;
+      }
+      s.seen.store(now);
+    }
+    s.running.store(false);
+  }
+
+  f::l7::Shared shared_;
+  std::string stats_path_;
+  std::vector<std::unique_ptr<Slot>> workers_;
+  std::atomic<bool> stopping_{false};
+  DgramDrops drops_;
+  std::unique_ptr<Held> held_;
+  std::mutex cfg_mu_;
+  int cfg_fd_ = -1;
+  bool hb_failed_ = false;
+};
+
+auto Connect(const std::string& path) -> int {
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(addr.sun_path)) {
+    ::close(fd);
+    return -1;
+  }
+  std::ranges::copy(path, std::begin(addr.sun_path));
+  // connect(2) takes the generic address.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+}  // namespace
+
+// CLI11 reports a bad option by exception, which CLI11_PARSE catches;
+// nothing else here throws.
+// NOLINTNEXTLINE(bugprone-exception-escape)
+auto main(int argc, char** argv) -> int {
+  CLI::App app{"f-l7: decides the flows f's policy holds for Layer 7 rules"};
+  std::string socket_path(f::l7::kHandoffSocket);
+  size_t workers = 2;
+  uint32_t hello_timeout_ms = f::l7::kHelloTimeoutMs;
+  uint32_t per_source = f::l7::kPerSourcePendingCap;
+  uint32_t global = f::l7::kGlobalPendingCap;
+  uint32_t stall_ms = f::l7::kStallReleaseMs;
+  std::string stats_path;
+  std::string log_level = "info";
+  app.add_option("-s,--socket", socket_path, "fwd's handoff socket");
+  app.add_option("-w,--workers", workers, "worker threads (1 to 4)")
+      ->check(CLI::Range(1, static_cast<int>(f::l7::kRings)));
+  app.add_option("--hello-timeout-ms", hello_timeout_ms,
+                 "time a client has to send its whole hello or head");
+  app.add_option("--per-source", per_source,
+                 "pending flows one client address may have");
+  app.add_option("--global", global, "pending flows in all");
+  app.add_option("--stall-ms", stall_ms,
+                 "a prefix that has not grown this long is released");
+  app.add_option("--stats", stats_path,
+                 "write the counters here as JSON, once a second");
+  app.add_option("--log-level", log_level, "trace, debug, info, warn, error");
+  CLI11_PARSE(app, argc, argv);
+  spdlog::set_level(spdlog::level::from_str(log_level));
+  spdlog::set_pattern("%l %v");
+
+  struct sigaction sa{};
+  sa.sa_handler = OnSignal;
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGINT, &sa, nullptr);
+  std::signal(SIGPIPE, SIG_IGN);
+
+  f::l7::Limits limits;
+  limits.hello_timeout_ns = uint64_t{hello_timeout_ms} * kNsPerMs;
+  limits.per_source = per_source;
+  limits.global = global;
+  limits.stall_release_ns = uint64_t{stall_ms} * kNsPerMs;
+  Service service(limits, workers, stats_path);
+
+  std::thread heartbeat([&service] {
+    uint64_t ticks = 0;
+    while (!g_stop.load()) {
+      service.Heartbeat();
+      if (++ticks % kStatsEvery == 0) {
+        service.WriteStats();
+      }
+      std::this_thread::sleep_for(kHeartbeatPeriod);
+    }
+  });
+
+  spdlog::info("f-l7 starting: {} worker(s), handoff at {}", workers,
+               socket_path);
+  bool said_waiting = false;
+  while (!g_stop.load()) {
+    int sock = Connect(socket_path);
+    if (sock < 0) {
+      if (!said_waiting) {
+        spdlog::info("waiting for fwd at {}: {}", socket_path,
+                     std::strerror(errno));
+        said_waiting = true;
+      }
+      std::this_thread::sleep_for(kReconnect);
+      continue;
+    }
+    said_waiting = false;
+    spdlog::info("connected to fwd");
+    while (!g_stop.load()) {
+      pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, kPollMs) <= 0) {
+        continue;
+      }
+      auto h = f::l7::RecvHandoff(sock);
+      if (!h) {
+        spdlog::warn("handoff connection: {}; reconnecting", h.error());
+        break;
+      }
+      service.Take(std::move(*h));
+    }
+    ::close(sock);
+  }
+  heartbeat.join();
+  service.WriteStats();
+  spdlog::info("f-l7 stopping");
+  return 0;
+}

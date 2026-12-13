@@ -586,7 +586,8 @@ def _no_such_group(_name):
 def _group_item(manifest):
   """The control group's manifest entry."""
   items = [i for i in manifest.components if i.kind == "group"]
-  assert [f_install.group_name(i) for i in items] == ["f-control"]
+  # f-control, and f-l7's (the handoff socket's), made the same way.
+  assert [f_install.group_name(i) for i in items] == ["f-control", "f-l7"]
   return items[0]
 
 def test_the_control_group_is_in_the_set_with_its_sysusers_file(manifest):
