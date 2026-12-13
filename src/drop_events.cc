@@ -228,6 +228,14 @@ auto NameDropRecord(const DropRecord& rec, const ZoneBundleHandles& bundle,
     if (l7 && rec.rule_index == kDropRuleL7Refused) break;
     if (p.zone == ev.zone) name_rule(p.rules);
   }
+  // An f-l7 record of an endpoints zone names a rule of its @tc_ingress
+  // block, where the park is (as flow_events.cc names a flow's).
+  for (const auto& p : bundle.endpoint_programs) {
+    if (other || !l7 || rec.rule_index == kDropRuleL7Refused) break;
+    if (p.zone == ev.zone && p.hook == TcHook::kIngress) {
+      name_rule(p.rules);
+    }
+  }
   if (l7 && rec.rule_index == kDropRuleL7Refused) {
     ev.rule_index = -2;
     ev.rule = "refused by f-l7: a pending cap, or no rules for the zone";

@@ -215,6 +215,15 @@ def test_firewall_and_fqdn_policies_are_counted_per_node():
   assert status._fqdn(agent_doc("c")) == "?"
   assert status._firewall(agent_doc("c")) == "-"
 
+def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
+  doc = agent_doc("a", firewall={"policies": 3, "enforced": ["x"],
+                                 "refused": [
+    {"name": "y", "in_force": "all of it but its rules by name"},
+    {"name": "z", "in_force": "none"}]})
+  assert status._firewall(doc) == "1 in force, 1 PARTIAL, 1 REFUSED"
+  # The agent's words (f_agent.firewall.facts, test_firewall_l7.py).
+  assert status.PARTIAL == "all of it but its rules by name"
+
 def test_an_agent_of_another_release_is_noted():
   docs = {"f-a": agent_doc("a"), "f-b": agent_doc("b")}
   k = cluster(docs, pods=[f_pod("a", image_tag="0.11.0"),

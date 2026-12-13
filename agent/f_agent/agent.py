@@ -123,6 +123,12 @@ def l7_enabled(config_dir):
   l7 = doc.get("l7") if isinstance(doc, dict) else None
   return isinstance(l7, dict) and l7.get("enabled") is True
 
+def _by_name(resolution):
+  """Whether a FirewallPolicy in force has rules by name: their tables
+  hold this node's pods' addresses, so every pass is a full one."""
+  return any(getattr(p, "by_name", list)()
+             for p in resolution.in_force())
+
 # The informer kind of kube-system/f-identities (identity_informer).
 IDENTITIES = "identities"
 
@@ -595,10 +601,12 @@ class Agent:
     keys = changes.keys if changes is not None else {}
     self.report_dropped(cluster, plan)
     skipped = getattr(plan, "firewall_skipped", None) or {}
+    partial = getattr(plan, "firewall_partial", None) or {}
     self.firewall_health.observe(fw, skipped, uids={
       n: getattr(p, "uid", "") for n, p in
-      (getattr(cluster, "firewall_policies", None) or {}).items()})
-    self.state.set("firewall", firewall.facts(fw, skipped))
+      (getattr(cluster, "firewall_policies", None) or {}).items()},
+      partial=partial)
+    self.state.set("firewall", firewall.facts(fw, skipped, partial))
     self.state.set("fqdn", fqdn.facts(cluster, plan))
     # IPv6 NodePorts and masquerade: the node's IPv6 InternalIP is the
     # uplink's too, and the source both translate an IPv6 packet to.
@@ -685,6 +693,13 @@ class Agent:
       engine.live = False
       self._fallback("fqdn", "FQDNPolicies are translated whole")
       return None
+    if _by_name(fw):
+      # The same for a FirewallPolicy's rules by name, whose tables hold
+      # this node's pods' addresses (translate._firewall_partial).
+      engine.live = False
+      self._fallback("firewall", "FirewallPolicies with rules by name "
+                     "are translated whole")
+      return None
     if changes is None or not engine.live or (
         self.engine_seq is None or changes.seq != self.engine_seq + 1):
       engine.live = False
@@ -738,7 +753,7 @@ class Agent:
     with it on the way, so that the next pass can be incremental."""
     engine = self.engine
     usable = engine is not None and changes is not None and not getattr(
-      cluster, "fqdn_policies", None)
+      cluster, "fqdn_policies", None) and not _by_name(fw)
     inc_plan = None
     if usable and engine.live and self.engine_seq is not None and (
         changes.seq == self.engine_seq + 1):

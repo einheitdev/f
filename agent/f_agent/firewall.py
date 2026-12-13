@@ -56,6 +56,25 @@ Every name a policy declares -- its tables and counters -- is
 prefixed with the policy's own (`prefix_for`), so two policies never
 share state, and a ban survives any other policy's change: a learned
 table keeps its name, and fd adopts it across a reload.
+
+**Rules by name** (docs/kubernetes.md, "Dropping by name"). A rule of
+`@tc_ingress(pods)` may read a Layer 7 field (`tls.sni`, `http.host`,
+...): a drop of what the selected pods send, decided once per
+connection by f-l7 on its first bytes. Such a block's rules from its
+first rule by name on (its tail) are all drops by name; each becomes a
+rule of the node's L7 section, at the end of the pods' @tc_ingress
+after every per-packet check (fwl's rule 5: what follows the first L7
+rule reads only what f-l7 reads). Its selector there is the selected
+pods' addresses on the node, in tables f-l7 alone reads (`l7_only`,
+`<prefix>_l7src`, `<prefix>_l7src6`), so a policy by name costs the
+hook no map; an allow above the tail is carried into it as `not (A)`
+when f-l7 can read A, and left out when A says `and not l7` (it never
+exempts a held connection). `l7` in the policy's own rules is its own
+hold predicate, written out. A node without Layer 7, or whose pods'
+@tc_ingress already holds connections for an FQDNPolicy's `tls` (one
+park, whose admission reads what f-l7 cannot), leaves the tails out and
+says so (`translate.Plan.firewall_partial`, `Health`): the rest of the
+policy is in force, its drops by name are not.
 """
 
 import argparse
@@ -92,7 +111,19 @@ HOOKS = ("tc_ingress", "tc_egress")
 # own `remember`; a fed one holds the spec's `tables` entries, written
 # by the agent as fd's runtime writes (no compile when they change).
 LEARNED_KINDS = ("ipv4", "ipv6")
-FED_KINDS = ("cidr4", "cidr6", "ipv4", "ipv6", "port")
+FED_KINDS = ("cidr4", "cidr6", "ipv4", "ipv6", "port", "fqdn")
+# A fed table of names (`tls.sni in <table>`): each entry a name, `*.`
+# and a name, or `*`, as fwl's fqdn kind takes them, written with the
+# one class every entry has (a rule by name reads membership alone).
+NAMES_KIND = "fqdn"
+NAME_CLASS = 1
+# The tables f-l7 alone reads that hold the selected pods' addresses on
+# a node, for the policy's rules by name.
+L7_SRC = "l7src"
+L7_SRC6 = "l7src6"
+# Where rules by name may stand: the park sits at the pods' @tc_ingress,
+# what a selected pod sends.
+L7_BLOCK = (POD_ZONE, "tc_ingress")
 
 # Tokens a policy may not use, and why (the node's policy owns them).
 _REFUSED = {
@@ -180,6 +211,8 @@ class TableSpec:
   @property
   def role(self):
     """The reconciler's role for a fed table's entries."""
+    if self.kind == NAMES_KIND:
+      return "names"
     return "fw_port" if self.kind == "port" else "fw_addr"
 
 @dataclasses.dataclass(frozen=True)
@@ -188,12 +221,19 @@ class Rule:
 
   `emitted` is None for a rule that is not a rule of its own in the
   node's policy: an allow (it becomes a negated guard of the rules
-  after it) or a `default allow`.
+  after it) or a `default allow`. `by_name`: a drop by name, which
+  goes to the node's L7 section; its `emitted` starts with `drop if
+  <SRC_GUARD>`, the selected pods' addresses (`Embedded.l7_lines`).
   """
   index: int
   line: int
   text: str
   emitted: str | None
+  by_name: bool = False
+
+# Where a rule by name's selector goes, filled in per node (the tables
+# it names depend on the node's families).
+SRC_GUARD = "@SRC@"
 
 @dataclasses.dataclass(frozen=True)
 class Embedded:
@@ -209,6 +249,9 @@ class Embedded:
   tables: tuple = ()
   # (passed, total) of its own tests.
   tests: tuple = (0, 0)
+  # The tables only its rules by name read (by the policy's names): a
+  # node that leaves those rules out declares none of them.
+  by_name_tables: frozenset = frozenset()
 
   def zones(self):
     """The zones the policy has blocks for."""
@@ -235,21 +278,56 @@ class Embedded:
     """The policy's text for one hook of the node's policy: a comment
     naming the policy and the rule before each embedded rule (which
     `f-agent explain` reads back), nothing for a hook it has no block
-    for."""
+    for. Its rules by name are `l7_lines`'."""
     out = []
     for r in self.rules(zone, hook):
-      if r.emitted is None:
+      if r.emitted is None or r.by_name:
         continue
       out.append(comment(self.name, r))
       out.append(r.emitted)
     return out
 
-  def declarations(self, table_dir, selector_max):
+  def by_name(self):
+    """The policy's rules by name, every block's, in order."""
+    return [r for _zh, rules in self.blocks for r in rules if r.by_name]
+
+  def l7_src(self, family=4):
+    """The node's name of the table of the selected pods' addresses its
+    rules by name read (f-l7's alone)."""
+    return f"{self.prefix}_{L7_SRC if family == 4 else L7_SRC6}"
+
+  def l7_lines(self, zone, hook, dual=False):
+    """The policy's rules by name for the node's L7 section of one
+    hook, each after its comment, selecting the pods by their addresses
+    (`l7_src`; with `dual`, either family's)."""
+    guard = f"pkt.src_ip in {self.l7_src(4)}"
+    if dual:
+      guard = f"({guard} or pkt.src_ip6 in {self.l7_src(6)})"
+    out = []
+    for r in self.rules(zone, hook):
+      if not r.by_name:
+        continue
+      out.append(comment(self.name, r))
+      out.append(r.emitted.replace(SRC_GUARD, guard, 1))
+    return out
+
+  def declarations(self, table_dir, selector_max, dual=False, l7=False):
     """The table declarations the policy adds to the node's policy:
-    its selector, then its own tables under their node names."""
+    its selector, then its own tables under their node names, and with
+    `l7` (its rules by name are in force on the node) the tables of the
+    selected pods' addresses they read, which f-l7 alone reads."""
     out = [_decl(self.prefix, "ident", selector_max,
                  source=f"{table_dir}/{self.prefix}.txt")]
+    if l7 and self.by_name():
+      families = (4, 6) if dual else (4,)
+      for f in families:
+        name = self.l7_src(f)
+        out.append(_decl(name, "cidr4" if f == 4 else "cidr6",
+                         selector_max, source=f"{table_dir}/{name}.txt",
+                         l7_only=True))
     for t in self.tables:
+      if t.name in self.by_name_tables and not l7:
+        continue
       name = self.table_name(t.name)
       if t.learned:
         out.append(_decl(name, t.kind, t.max_entries, ttl=t.ttl))
@@ -258,12 +336,14 @@ class Embedded:
                          source=f"{table_dir}/{name}.txt"))
     return out
 
-def _decl(name, kind, max_entries, source=None, ttl=None):
+def _decl(name, kind, max_entries, source=None, ttl=None, l7_only=False):
   body = f"table {name} {{\n  kind = {kind}\n  max = {max_entries}\n"
   if ttl is not None:
     body += f"  ttl = {ttl}\n"
   else:
     body += f"  source = \"{source}\"\n  writable = true\n"
+  if l7_only:
+    body += "  l7_only = true\n"
   return body + "}\n"
 
 # The comment the agent writes above each embedded rule.
@@ -307,11 +387,12 @@ def policies_in(lines):
 def load_fwl():
   """fwl's modules this needs, imported only when a policy exists."""
   from fwl import analyzer, parser, pkt, runner  # noqa: PLC0415
-  from fwl import table_entries  # noqa: PLC0415
+  from fwl import ast, l7_rules, table_entries  # noqa: PLC0415
   from fwl.errors import FwlException  # noqa: PLC0415
   return type("Fwl", (), {
     "analyzer": analyzer, "parser": parser, "pkt": pkt, "runner": runner,
-    "table_entries": table_entries, "FwlException": FwlException})
+    "table_entries": table_entries, "FwlException": FwlException,
+    "ast": ast, "l7_rules": l7_rules})
 
 def _selector(spec, field, where):
   sel = spec.get(field)
@@ -331,6 +412,157 @@ def _one_line(exc):
 def _pos(tok):
   return (tok.line, tok.column)
 
+def _first_by_name(zp, fwl):
+  """The index of a block's first rule by name, None without one."""
+  return next((i for i, r in enumerate(zp.rules)
+               if fwl.l7_rules.is_l7_rule(r)), None)
+
+def _says_not_held(cond, fwl):
+  """Whether a condition has `not l7` as one of its `and` operands: it
+  is false for every connection the block holds."""
+  return any(isinstance(c, fwl.ast.NotOp)
+             and isinstance(c.inner, fwl.ast.L7Held)
+             for c in fwl.l7_rules.conjuncts(cond))
+
+def _f_l7_reads(cond, decls, fwl):
+  """Whether f-l7 can answer `cond` from a connection's tuple: its
+  addresses, ports and protocol, against literals or fed tables of
+  those (fwl's rule 5, `l7_rules._check_tuple_leaf`)."""
+  a = fwl.ast
+  for n in fwl.l7_rules.walk(cond):
+    if isinstance(n, (a.AndOp, a.OrOp, a.NotOp)):
+      continue
+    if not (isinstance(n, a.Comparison) and n.lookup is None
+            and n.field.name in fwl.l7_rules._TUPLE_FIELDS
+            and not isinstance(n.operand, a.GeoIp)):
+      return False
+    if isinstance(n.operand, a.TableRef):
+      d = decls.get(n.operand.name)
+      if (d is None or d.source is None or d.ttl_s is not None
+          or d.kind not in fwl.l7_rules._TUPLE_TABLE_KINDS):
+        return False
+  return True
+
+def _check_by_name_blocks(parsed, where, fwl):
+  """Where a policy's rules by name may stand, and what may stand
+  beside them (module docstring, "Rules by name"). {block index:
+  (index of its first rule by name, {index of an allow above it: True
+  when the tail carries it as `not (A)`, False when it says `and not
+  l7`})} of the blocks with any."""
+  decls = {t.name: t for t in parsed.tables}
+  out = {}
+  for b, zp in enumerate(parsed.programs):
+    first = _first_by_name(zp, fwl)
+    if first is None:
+      continue
+    r0 = zp.rules[first]
+    line = r0.span.line
+    if (zp.zone_name, zp.hook.kind) != L7_BLOCK:
+      if zp.zone_name == HOST_ZONE:
+        why = ("the node's uplink is where the pods' masqueraded replies "
+               "and NodePort connections arrive, translated at its "
+               "@tc_ingress, where f-l7 cannot hold a connection, and "
+               "the node's own connections leave through its @tc_egress, "
+               "where no connection is held")
+      else:
+        why = ("a connection is held where it enters, and what is "
+               "delivered to a pod entered at its client's veth, the "
+               "node's uplink or the tunnel")
+      raise PolicyError(
+        f"{where}: line {line}: a rule by name in "
+        f"@{zp.hook.kind}({zp.zone_name}): {why}. Rules by name go in "
+        f"@tc_ingress({POD_ZONE}), what the selected pods send")
+    for i, r in enumerate(zp.rules[first:], first):
+      if not fwl.l7_rules.is_l7_rule(r):
+        raise PolicyError(
+          f"{where}: line {r.span.line}: a rule after the first rule by "
+          f"name (line {line}) is decided by f-l7 once per connection; "
+          "in a FirewallPolicy every rule from there on is a drop by "
+          "name. Move it above line "
+          f"{line}")
+      if r.action != fwl.ast.Action.DROP:
+        raise PolicyError(
+          f"{where}: line {r.span.line}: a rule by name in a "
+          "FirewallPolicy drops (a FirewallPolicy only takes traffic "
+          f"away), not {r.action.value}")
+      held = [n for n in fwl.l7_rules.walk(r.condition)
+              if isinstance(n, fwl.ast.L7Held)]
+      if held:
+        raise PolicyError(
+          f"{where}: line {r.span.line}: `l7` in a rule by name; it "
+          "belongs to a rule above the first rule by name")
+    if (zp.default is not None
+        and zp.default.action == fwl.ast.Action.DROP):
+      raise PolicyError(
+        f"{where}: line {zp.default.span.line}: `default drop` in a block "
+        "with rules by name would be decided by f-l7 for every held "
+        "connection; write the drops it means as rules above line "
+        f"{line}")
+    carry = {}
+    for i, r in enumerate(zp.rules[:first]):
+      if r.action != fwl.ast.Action.ALLOW or r.condition is None:
+        continue
+      if _says_not_held(r.condition, fwl):
+        carry[i] = False
+      elif _f_l7_reads(r.condition, decls, fwl):
+        carry[i] = True
+      else:
+        raise PolicyError(
+          f"{where}: line {r.span.line}: this allow comes before the "
+          f"rules by name (line {line}), which f-l7 decides once per "
+          "connection from its addresses, ports and protocol and fed "
+          "tables of those; write it with those alone, or add `and not "
+          "l7` to leave held connections to the rules by name")
+    out[b] = (first, carry)
+  return out
+
+def _cond_tokens(rt):
+  """The tokens of a rule's condition: after `if`, up to `limited`."""
+  types = [t.type for t in rt]
+  if "IF" not in types:
+    return []
+  start = types.index("IF") + 1
+  end = types.index("LIMITED") if "LIMITED" in types else len(rt)
+  return rt[start:end]
+
+def _top_conjuncts(tokens):
+  """A condition's tokens split at its top-level `and`s; one part when
+  it has a top-level `or`."""
+  depth = 0
+  parts, cur = [], []
+  for t in tokens:
+    if t.type in ("LPAR", "LSQB"):
+      depth += 1
+    elif t.type in ("RPAR", "RSQB"):
+      depth -= 1
+    elif t.type == "OR" and depth == 0:
+      return [list(tokens)]
+    if t.type == "AND" and depth == 0:
+      parts.append(cur)
+      cur = []
+      continue
+    cur.append(t)
+  parts.append(cur)
+  return [p for p in parts if p]
+
+def _hold_text(tails, renames):
+  """The block's hold predicate as fwl derives it (`l7_rules._hold`):
+  each rule by name's packet part, TCP when it names no protocol, any
+  of them. What `l7` means in the policy's own program."""
+  alts = []
+  for rt in tails:
+    part = [c for c in _top_conjuncts(_cond_tokens(rt))
+            if not any(t.type == "L7_FIELD" for t in c)]
+    texts = [_join(c, renames) for c in part]
+    if not any(c[0].type == "PROTO_FIELD" for c in part):
+      texts.insert(0, "pkt.proto == tcp")
+    alt = " and ".join(texts)
+    if alt not in alts:
+      alts.append(alt)
+  if len(alts) == 1:
+    return alts[0]
+  return " or ".join(f"({a})" for a in alts)
+
 def compile_policy(policy, fwl=None):
   """The Embedded form of `policy`, its tests not run; PolicyError
   when the spec, the program or what the node can embed refuses it."""
@@ -343,6 +575,11 @@ def compile_policy(policy, fwl=None):
                       "missing")
   try:
     parsed = fwl.parser.parse(text)
+  except fwl.FwlException as exc:
+    raise PolicyError(f"{where}: the program does not compile: "
+                      f"{_one_line(exc)}") from exc
+  by_name = _check_by_name_blocks(parsed, where, fwl)
+  try:
     fwl.analyzer.analyze(fwl.parser.parse(text))
   except fwl.FwlException as exc:
     raise PolicyError(f"{where}: the program does not compile: "
@@ -416,21 +653,30 @@ def compile_policy(policy, fwl=None):
   renames = {n: f"{prefix_for(policy.name)}_{n}"
              for n in table_names | counters}
   blocks = []
-  for zp, rules in per_block:
+  for b, (zp, rules) in enumerate(per_block):
     blocks.append(((zp.zone_name, zp.hook.kind),
                    tuple(_embed_block(zp, rules, renames, learned,
-                                      prefix_for(policy.name), where))))
-  read = set()
-  for _zp, rules in per_block:
-    for _i, _p, rt in rules:
-      read |= {t.value for t in rt if t.type == "IDENTIFIER"}
+                                      prefix_for(policy.name), where,
+                                      by_name.get(b)))))
+  read, read_by_name = set(), set()
+  for b, (_zp, rules) in enumerate(per_block):
+    first = by_name.get(b, (None,))[0]
+    for i, _p, rt in rules:
+      names = {t.value for t in rt if t.type == "IDENTIFIER"}
+      if first is not None and isinstance(i, int) and i >= first:
+        read_by_name |= names
+      else:
+        read |= names
   for t in tables:
-    if not t.learned and t.name not in read:
+    if not t.learned and t.name not in read | read_by_name:
       raise PolicyError(f"{where}: table {t.name} is read by no rule")
   return Embedded(name=policy.name, digest=digest(spec),
                   prefix=prefix_for(policy.name), pod_selector=pod_selector,
                   ns_selector=ns_selector, node_selector=node_selector,
-                  blocks=tuple(blocks), tables=tuple(tables))
+                  blocks=tuple(blocks), tables=tuple(tables),
+                  by_name_tables=frozenset(
+                    t.name for t in tables
+                    if t.name in read_by_name and t.name not in read))
 
 def _tables(parsed, spec, where, fwl):
   data = spec.get("tables") or {}
@@ -441,6 +687,14 @@ def _tables(parsed, spec, where, fwl):
   declared = {}
   for t in parsed.tables:
     declared[t.name] = t
+    if t.name in (L7_SRC, L7_SRC6):
+      raise PolicyError(f"{where}: table {t.name}: the name is the "
+                        "agent's (the selected pods' addresses its rules "
+                        "by name read); name it otherwise")
+    if getattr(t, "l7_only", False):
+      raise PolicyError(f"{where}: table {t.name}: l7_only is the "
+                        "agent's; a FirewallPolicy's tables are read as "
+                        "written")
     if t.ttl_s is not None:
       if t.kind not in LEARNED_KINDS:
         raise PolicyError(f"{where}: table {t.name}: a learned table is "
@@ -450,7 +704,9 @@ def _tables(parsed, spec, where, fwl):
                           "rules write it, and spec.tables may not")
       out.append(TableSpec(t.name, t.kind, t.max_entries, ttl=t.ttl_s))
       continue
-    if t.kind not in FED_KINDS or t.value is not None:
+    # A table of names carries its class, as fwl's fqdn kind always does.
+    valued = t.value is not None and t.kind != NAMES_KIND
+    if t.kind not in FED_KINDS or valued:
       raise PolicyError(
         f"{where}: table {t.name}: kind {t.kind}"
         + (f" with value = {t.value}" if t.value else "")
@@ -460,8 +716,12 @@ def _tables(parsed, spec, where, fwl):
       raise PolicyError(f"{where}: spec.tables.{t.name} is not a list")
     norm = set()
     for e in entries:
+      if t.kind == NAMES_KIND and "=" in str(e):
+        raise PolicyError(f"{where}: spec.tables.{t.name}: {e!r}: a "
+                          "table of names holds names, with no class")
       try:
-        parsed_e = fwl.table_entries.parse(t.kind, None, str(e))
+        parsed_e = fwl.table_entries.parse(t.kind, None,
+                                           _entry_text(t.kind, e))
       except fwl.table_entries.EntryError as exc:
         raise PolicyError(f"{where}: spec.tables.{t.name}: {e!r}: "
                           f"{_one_line(exc)}") from exc
@@ -480,13 +740,26 @@ def _tables(parsed, spec, where, fwl):
                       "which the program does not declare")
   return out
 
+def _entry_text(kind, entry):
+  """A spec.tables entry as fwl's table entries spell it: a name of a
+  table of names with its class."""
+  text = str(entry).strip()
+  if kind == NAMES_KIND and "=" not in text:
+    return f"{text}={NAME_CLASS}"
+  return text
+
 def _norm_entry(kind, text):
   """An entry as the agent writes it and fd prints it."""
   if kind == "port":
     return str(int(text.strip(), 0))
+  if kind == NAMES_KIND:
+    return f"{text.strip().lower().rstrip('.')}={NAME_CLASS}"
   return str(ipaddress.ip_network(text.strip(), strict=False))
 
-def _join(tokens, renames):
+def _join(tokens, renames, held=None):
+  """Tokens as the node's text writes them: the policy's names renamed,
+  and with `held` (the block's hold predicate, `_hold_text`) `l7`
+  written out as it, since the node's own `l7` holds more."""
   out = []
   for i, t in enumerate(tokens):
     value = str(t)
@@ -499,6 +772,8 @@ def _join(tokens, renames):
                         and tokens[i + 1].type == "EQUAL")
     if t.type == "IDENTIFIER" and value in renames and not option:
       value = renames[value]
+    elif t.type == "IDENTIFIER" and value == "l7" and held is not None:
+      value = f"({held})"
     out.append(value)
   return " ".join(out)
 
@@ -526,11 +801,22 @@ def _check_allow(cond, later, learned, where, line):
                       f"{', '.join(clash)}, which a later rule remembers "
                       "into")
 
-def _embed_block(zp, rules, renames, learned, guard_table, where):
+def _embed_block(zp, rules, renames, learned, guard_table, where,
+                 by_name=None):
   """The block's rules as the node's policy writes them (module
-  docstring, "How it composes")."""
+  docstring, "How it composes" and "Rules by name"). `by_name`: (index
+  of the first rule by name, {allow above it: carried into the tail})
+  of a block with rules by name (`_check_by_name_blocks`)."""
   guard = f"pkt.endpoint in {guard_table}"
+  first, carry = by_name if by_name is not None else (None, {})
+  held = None
+  if first is not None:
+    held = _hold_text([rt for i, _p, rt in rules
+                       if isinstance(i, int) and i >= first], renames)
   allows = []
+  # The allows above the tail that f-l7 reads too, as the tail reads
+  # them.
+  tail_allows = []
   out = []
   stopped = False
   for n, (index, _pos_, rt) in enumerate(rules):
@@ -538,6 +824,13 @@ def _embed_block(zp, rules, renames, learned, guard_table, where):
     text = " ".join(str(t) for t in rt)
     if stopped:
       out.append(Rule(index, line, text, None))
+      continue
+    if first is not None and isinstance(index, int) and index >= first:
+      cond = _cond_tokens(rt)
+      parts = [SRC_GUARD] + [f"not ({a})" for a in tail_allows]
+      parts.append(f"({_join(cond, renames)})")
+      out.append(Rule(index, line, text, "drop if " + " and ".join(parts),
+                      by_name=True))
       continue
     if rt[0].type == "DEFAULT":
       if rt[1].type == "DROP":
@@ -572,15 +865,17 @@ def _embed_block(zp, rules, renames, learned, guard_table, where):
         continue
       _check_allow(cond, [r for _i, _p, r in rules[n + 1:]], learned,
                    where, line)
-      allows.append(_join(cond, renames))
+      allows.append(_join(cond, renames, held))
+      if carry.get(index):
+        tail_allows.append(_join(cond, renames))
       out.append(Rule(index, line, text, None))
       continue
     parts = [guard] + [f"not ({a})" for a in allows]
     if cond:
-      parts.append(f"({_join(cond, renames)})")
-    emitted = f"{_join(action, renames)} if {' and '.join(parts)}"
+      parts.append(f"({_join(cond, renames, held)})")
+    emitted = f"{_join(action, renames, held)} if {' and '.join(parts)}"
     if mod:
-      emitted += f" {_join(mod, renames)}"
+      emitted += f" {_join(mod, renames, held)}"
     out.append(Rule(index, line, text, emitted))
   return out
 
@@ -618,6 +913,15 @@ def run_tests(policy, fwl=None, bpf=False):
     raise PolicyError(f"{where}: spec.tests is not a list of .pkt cases")
   source = _test_source(spec.get("policy") or "", fwl)
   data = spec.get("tables") or {}
+  try:
+    kinds = {t.name: t.kind
+             for t in fwl.parser.parse(spec.get("policy") or "").tables}
+  except fwl.FwlException:
+    kinds = {}
+
+  def entries(name, values):
+    # A table of names' entries carry the class the agent writes.
+    return [_entry_text(kinds.get(name), v) for v in values]
   out = []
   with tempfile.TemporaryDirectory(prefix="f-fwpol-") as d:
     for i, case in enumerate(cases):
@@ -633,8 +937,14 @@ def run_tests(policy, fwl=None, bpf=False):
       doc = dict(case)
       doc["name"] = name
       doc["source_fw"] = source
-      tdata = {k: list(v) for k, v in data.items()}
-      tdata.update(doc.get("table_data") or {})
+      tdata = {k: entries(k, v) for k, v in data.items()}
+      own = doc.get("table_data") or {}
+      if not isinstance(own, dict):
+        out.append(TestResult(name, False, "table_data is not a map of "
+                              "table name to entries"))
+        continue
+      tdata.update({k: entries(k, v) if isinstance(v, list) else v
+                    for k, v in own.items()})
       if tdata:
         doc["table_data"] = tdata
       path = os.path.join(d, f"{i:03d}.pkt")
@@ -852,23 +1162,39 @@ class Health:
     # (name, digest, reason) said.
     self.said = set()
 
-  def observe(self, resolution, skipped=None, uids=None):
+  def observe(self, resolution, skipped=None, uids=None, partial=None):
     """One pass. `skipped`: {name: why} of the policies in force that
     this node's policy left out (translate.Plan.firewall_skipped);
-    `uids`: {name: the object's uid}, for the Event's reference."""
+    `partial`: {name: why} of those whose rules by name it left out
+    (translate.Plan.firewall_partial); `uids`: {name: the object's uid},
+    for the Event's reference."""
     skipped = skipped or {}
+    partial = partial or {}
     uids = uids or {}
-    counts = {"enforced": 0, "previous": 0, "refused": 0, "skipped": 0}
+    counts = {"enforced": 0, "previous": 0, "refused": 0, "skipped": 0,
+              "partial": 0}
     for name, st in sorted(resolution.status.items()):
-      state = "skipped" if name in skipped else st.state
+      state = st.state
+      if name in skipped:
+        state = "skipped"
+      elif name in partial and st.state == "enforced":
+        state = "partial"
       counts[state] += 1
       if state == "enforced":
         continue
-      why = skipped.get(name) or st.reason
+      why = skipped.get(name) or (partial.get(name) if state == "partial"
+                                  else st.reason)
       mark = (name, st.digest, why)
       if mark in self.said:
         continue
       self.said.add(mark)
+      if state == "partial":
+        LOG.warning("firewall: FirewallPolicy %s on node %s: %s", name,
+                    self.node_name, why)
+        self._event(name, "Warning", "FirewallPolicyPartlyEnforced",
+                    f"f-agent on node {self.node_name}: {why}.",
+                    uid=uids.get(name, ""))
+        continue
       if state == "previous":
         tail = (f"the version that last passed (digest {st.in_force}) "
                 "stays in force")
@@ -908,15 +1234,21 @@ class Health:
     except Exception as exc:  # noqa: BLE001 - an Event never fails a pass
       LOG.warning("firewall: cannot post the %s Event: %s", reason, exc)
 
-def facts(resolution, skipped=None):
-  """The `firewall` fact of /status."""
+def facts(resolution, skipped=None, partial=None):
+  """The `firewall` fact of /status. A policy whose rules by name are
+  not in force on the node (`partial`) is not in force as written, and
+  is listed with the refused, with what of it is."""
   skipped = skipped or {}
+  partial = partial or {}
   out = {"policies": len(resolution.status), "enforced": [],
          "refused": []}
   for name, st in sorted(resolution.status.items()):
     if name in skipped:
       out["refused"].append({"name": name, "reason": skipped[name],
                              "in_force": "none on this node"})
+    elif name in partial and st.state == "enforced":
+      out["refused"].append({"name": name, "reason": partial[name],
+                             "in_force": "all of it but its rules by name"})
     elif st.state == "enforced":
       out["enforced"].append(name)
     else:
@@ -962,8 +1294,11 @@ def format_check(c):
   elif c.embedded is not None:
     for (zone, hook), rules in c.embedded.blocks:
       n = sum(1 for r in rules if r.emitted is not None)
+      m = sum(1 for r in rules if getattr(r, "by_name", False))
       lines.append(f"  @{hook}({zone}): {n} rule{'' if n == 1 else 's'} "
-                   "in the node's policy")
+                   "in the node's policy"
+                   + (f", {m} by name (decided by f-l7, where the node "
+                      "has Layer 7)" if m else ""))
   return "\n".join(lines)
 
 def test_cli(argv=None, out=None, err=None, stdin=None, checker=check):

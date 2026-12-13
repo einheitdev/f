@@ -37,6 +37,16 @@ chain the model predicted, the kernels' verifiers agreed with: on
 6.12 the 13 objects of these shapes over 512 were refused for their
 stack and the others loaded, and each program's "stack depth" was the
 model's; on 6.6.164 likewise.
+
+A FirewallPolicy's rules by name (`fwl7`: FW_L7, a head the node reads
+per packet with an allow carried into four rules by name of every
+form) measured on 2026-12-13: the widest pods' @tc_ingress at 480 /
+464 (416 and `fwl_l7_tc_sum`'s 40), within the 32 bytes kept for phase
+4; without the carried allow's fed table, 448 / 432, as one rule by
+name. Each object is also held to the verifier's 64 maps a program
+(`maps_used`): the widest pods' @tc_ingress uses 61 with FW_L7, as
+with eight FQDNPolicy name sets, and 59 with one rule by name; its
+rules by name read no map, its head its selector and fed table.
 """
 
 import concurrent.futures
@@ -46,10 +56,13 @@ import itertools
 import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
+import textwrap
 
 import pytest
 
+from f_agent import firewall
 from f_agent import translate
 from fwl import analyzer, bpf_runner, emitter, parser
 from fwl import stack_budget as sb
@@ -107,20 +120,61 @@ _RENDER = ("dual", "origins", "affinity", "blocks_in", "blocks_eg",
 # rules by name it writes, whose source tables f-l7 alone reads.
 SNI_SLOTS = 8
 
-def render(shape, sni_slots=0):
+# The widest FirewallPolicy by name (firewall.py, "Rules by name"): a
+# head the node reads per packet (its selector, a fed table, the
+# policy's own hold predicate for `l7`) and rules by name of each form
+# (an exact name, a suffix, a table of names, an HTTP Host), with an
+# allow f-l7 reads carried into each.
+FW_L7 = textwrap.dedent("""\
+  table blocked {
+    kind = fqdn
+    max = 100000
+    source = "/x"
+  }
+  table ours {
+    kind = cidr4
+    max = 1024
+    source = "/y"
+  }
+  endpoints pods
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_ip in ours
+  drop if pkt.proto == udp and pkt.dst_port == 443
+  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
+    and tls.sni == "www.tiktok.com"
+  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
+    and tls.sni ends_with ".tiktok.com"
+  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
+    and tls.sni in blocked
+  drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
+  """)
+
+def fw_l7():
+  """FW_L7, checked: what the node embeds."""
+  c = firewall.check(firewall.FirewallPolicy("by-name", {
+    "podSelector": {}, "policy": FW_L7,
+    "tables": {"blocked": ["*.tiktok.com"], "ours": ["10.0.0.0/8"]}}))
+  assert c.ok, firewall.format_check(c)
+  return c.embedded
+
+def render(shape, sni_slots=0, fw=()):
   """The agent's policy text for one shape ({option: setting}); with
   `sni_slots`, as FQDNPolicies with tls make it (`sni_slots` sets of
-  names)."""
+  names); with `fw`, the FirewallPolicies (firewall.Embedded) whose
+  rules by name the node holds for f-l7."""
   cfg = {k: v for k, v in shape.items()
          if k not in _RENDER and k != "flow"}
   cfg["flow_records"], cfg["flow_sample"] = shape["flow"]
-  config = translate.Config(node_name="n1", l7=bool(sni_slots), **cfg)
+  config = translate.Config(node_name="n1", l7=bool(sni_slots or fw),
+                            **cfg)
   blocks = tuple(sorted(set(shape["blocks_in"]) | set(shape["blocks_eg"])))
   return translate.render(
       config, dual=shape["dual"], origins=shape["origins"],
       affinity=shape["affinity"], blocks=blocks,
       blocks_in=shape["blocks_in"], blocks_eg=shape["blocks_eg"],
-      fqdn_on=shape["fqdn_on"], sni_slots=sni_slots)
+      fqdn_on=shape["fqdn_on"], sni_slots=sni_slots, firewall=list(fw),
+      fw_l7=[e.name for e in fw])
 
 def widest():
   """(name, shape) of the widest of each routing, encryption and FQDN
@@ -173,24 +227,50 @@ def all_shapes():
     yield f"{name}-l7-bypass", with_l7(text, "bypass")
     if shape["fqdn_on"]:
       yield f"{name}-sni", render(shape, SNI_SLOTS)
+    yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
   for name, shape in covering():
     yield name, render(shape)
 
 @dataclasses.dataclass
 class Measured:
   """{shape: {object: {kernel: {program: chain}}}} of every shape, and
-  how many distinct C sources that took."""
+  how many distinct C sources that took; `maps`, {shape: {object: how
+  many maps its programs use}}."""
   shapes: dict
   compiled: int
+  maps: dict = dataclasses.field(default_factory=dict)
+
+# The verifier's bound on the maps one program uses (MAX_USED_MAPS in
+# include/linux/bpf_verifier.h, the same on 6.6 and 6.12).
+MAPS_MAX = 64
+
+def maps_used(obj_path):
+  """How many maps the object's code reads: the `.maps` symbols its
+  instructions are relocated against. Each tc object holds one program
+  and its subprograms, so this is what the verifier counts for it."""
+  dump = subprocess.run(["llvm-objdump", "-t", "-r", str(obj_path)],
+                        capture_output=True, text=True, check=True).stdout
+  maps = set()
+  for line in dump.splitlines():
+    if " .maps" in line and not line.startswith(" "):
+      maps.add(line.split()[-1])
+  used = set()
+  for line in dump.splitlines():
+    parts = line.split()
+    if len(parts) >= 3 and parts[1].startswith("R_BPF") and (
+        parts[-1] in maps):
+      used.add(parts[-1])
+  return len(used)
 
 def _compile(key, src, headers, work):
-  """{kernel: {program: chain}} of one C source beside its headers."""
+  """({kernel: {program: chain}}, maps used) of one C source beside its
+  headers."""
   one = work / key
   one.mkdir()
   for name, text in headers.items():
     (one / name).write_text(text)
   with bpf_runner.compile_c(src, work_dir=one) as c:
-    return sb.measure(c.obj_path)
+    return sb.measure(c.obj_path), maps_used(c.obj_path)
 
 def measure(named_texts, work, jobs=None):
   """Measures every object of every (name, policy text), each distinct
@@ -215,8 +295,10 @@ def measure(named_texts, work, jobs=None):
     futures = {k: pool.submit(_compile, k, s, h, work)
                for k, (s, h) in sources.items()}
     done = {k: f.result() for k, f in futures.items()}
-  return Measured({name: {o: done[k] for o, k in objs.items()}
-                   for name, objs in plan.items()}, len(sources))
+  return Measured({name: {o: done[k][0] for o, k in objs.items()}
+                   for name, objs in plan.items()}, len(sources),
+                  {name: {o: done[k][1] for o, k in objs.items()}
+                   for name, objs in plan.items()})
 
 def _need_tools():
   if shutil.which("llvm-objdump") is None or shutil.which("clang") is None:
@@ -253,7 +335,8 @@ def test_every_shape_fits_the_stack_on_every_kernel(measured):
 def test_the_widest_pods_hooks_keep_a_margin(measured):
   # Room for what phase 4 adds to the pods' hooks: 32 bytes, the
   # granule of the tighter count, 6.6's.
-  names = {n for w, _ in widest() for n in (w, f"{w}-l7", f"{w}-sni")}
+  names = {n for w, _ in widest()
+           for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
       assert chain.bytes <= LIMIT - 32, (shape, obj, kernel, str(chain))
@@ -359,3 +442,37 @@ def test_the_sni_shapes_hold_by_the_ports_alone():
         assert f"fwl_tbl_{ids[t]} " not in src, (name, t)
     for t in ("sni_ports", "pol_sni"):
       assert f"fwl_tbl_{ids[t]}" in src, (name, t)
+
+def test_every_shape_uses_at_most_64_maps_a_program(measured):
+  over = []
+  for shape, objs in measured.maps.items():
+    for obj, n in objs.items():
+      if n > MAPS_MAX:
+        over.append(f"{shape} {obj}: {n} maps")
+  assert not over, "over the verifier's 64 maps:\n" + "\n".join(over)
+  # And the counts are real: the widest pods' @tc_ingress uses dozens.
+  assert max(objs["pods.tc_ingress"] for objs in measured.maps.values()
+             if "pods.tc_ingress" in objs) > 40
+
+def test_a_policy_by_name_costs_only_the_maps_its_head_reads(measured):
+  # Its selector and its fed table, which its head reads; its rules by
+  # name read tables f-l7 alone reads (the sources, `l7_only`) and a
+  # table of names, no map of either. The park's own maps are what one
+  # rule by name costs (`-l7`).
+  for name, _ in widest():
+    plain = measured.maps[f"{name}-l7"]["pods.tc_ingress"]
+    fw = measured.maps[f"{name}-fwl7"]["pods.tc_ingress"]
+    assert fw <= plain + 2, (name, plain, fw)
+
+def test_the_firewall_shape_holds_by_name_in_the_pods_ingress():
+  e = fw_l7()
+  for name, shape in widest():
+    text = render(shape, fw=[e])
+    prog = analyzer.analyze(parser.parse(text))
+    ids = analyzer.table_map_id(prog)
+    src = emitter.emit_bundle(prog)["pods.tc_ingress.bpf.c"]
+    assert "fwl_l7" in src, name
+    for t in (e.l7_src(4), e.l7_src(6), e.table_name("blocked")):
+      if t in ids:
+        assert f"fwl_tbl_{ids[t]} " not in src, (name, t)
+    assert len(e.by_name()) == 4

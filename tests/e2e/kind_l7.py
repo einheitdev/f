@@ -46,6 +46,23 @@ transcript:
       status`' check of the pod names it; back to the chart's profile,
       Ready again.
 
+Then a FirewallPolicy that drops by name (docs/kubernetes.md, "Dropping
+by name"), `no-evil`, selecting the `plain` pods: evil.allowed.test by
+TLS SNI on 443 and by HTTP Host on 80 (the web servers answer a plain
+HTTP request head on 80 with its SHA-256 too):
+
+  L12. beside the FQDNPolicy with tls, every node says its rules by name
+      are not enforced (`/status`: in force all of it but its rules by
+      name; a FirewallPolicyPartlyEnforced Event), and evil.allowed.test
+      still reaches the web server from a plain pod;
+  L13. with the FQDNPolicy gone, it is in force on every node: from a
+      plain pod on each node, both families, www.allowed.test reaches the
+      web server and evil.allowed.test is reset within a second, by SNI
+      and by Host; a tls pod, which it does not select, reaches it with
+      either name;
+  L14. its drops by name reach `f-agent drops` and `kubectl f drops`'
+      line naming the FirewallPolicy, its rule and the name.
+
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
 L9 are set inside the node containers. `--delete` removes the cluster
@@ -85,55 +102,74 @@ POLICY = {
     "egress": [{"names": ["www.allowed.test", "in.allowed.test"],
                 "ports": [{"protocol": "TCP", "port": PORT}]}]}}
 
-# The servers: the first TLS record's SHA-256, then close. Both
-# families on one socket.
+# The servers: the first TLS record's SHA-256 (or a plain HTTP request
+# head's), then close. Both families on one socket, on 443 and on 80.
 SERVER = r"""
 import hashlib, socket, threading
+def need(buf):
+  if buf[:4] == b"GET ":
+    i = buf.find(b"\r\n\r\n")
+    return i + 4 if i >= 0 else 0
+  if len(buf) < 5:
+    return 0
+  n = 5 + int.from_bytes(buf[3:5], "big")
+  return n if len(buf) >= n else 0
 def serve(c):
   try:
     c.settimeout(5)
     buf = b""
-    while len(buf) < 5 or len(buf) < 5 + int.from_bytes(buf[3:5], "big"):
+    while not need(buf):
       d = c.recv(65536)
       if not d:
         return
       buf += d
-    rec = buf[:5 + int.from_bytes(buf[3:5], "big")]
+    rec = buf[:need(buf)]
     c.sendall(hashlib.sha256(rec).hexdigest().encode() + b"\n")
   except OSError:
     pass
   finally:
     c.close()
-s = socket.socket(socket.AF_INET6)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-s.bind(("::", 443))
-s.listen(128)
-while True:
-  c, _ = s.accept()
-  threading.Thread(target=serve, args=(c,), daemon=True).start()
+def listen(port):
+  s = socket.socket(socket.AF_INET6)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  s.bind(("::", port))
+  s.listen(128)
+  while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=listen, args=(80,), daemon=True).start()
+listen(443)
 """
 
 # The client: argv host (a name, resolved by the pod's resolver, or an
-# address), family (4 or 6), SNI. Prints OK (the server's hash is the
-# hello's), RST, TIMEOUT, NOCONN, EOF or BAD, and the seconds it took.
+# address), family (4 or 6), SNI (`http:<host>`: a plain HTTP request
+# head with that Host, to port 80, instead of a ClientHello to 443).
+# Prints OK (the server's hash is the hello's), RST, TIMEOUT, NOCONN,
+# EOF or BAD, and the seconds it took.
 CLIENT = r"""
 import hashlib, socket, ssl, sys, time
 host, fam, sni = sys.argv[1], sys.argv[2], sys.argv[3]
 af = socket.AF_INET6 if fam == "6" else socket.AF_INET
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
-inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
-o = ctx.wrap_bio(inb, outb, server_hostname=sni)
-try:
-  o.do_handshake()
-except ssl.SSLWantReadError:
-  pass
-hello = outb.read()
+port = 443
+if sni.startswith("http:"):
+  port = 80
+  hello = ("GET / HTTP/1.1\r\nHost: " + sni[5:]
+           + "\r\nUser-Agent: kind_l7\r\n\r\n").encode()
+else:
+  ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+  ctx.check_hostname = False
+  ctx.verify_mode = ssl.CERT_NONE
+  inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+  o = ctx.wrap_bio(inb, outb, server_hostname=sni)
+  try:
+    o.do_handshake()
+  except ssl.SSLWantReadError:
+    pass
+  hello = outb.read()
 t0 = time.monotonic()
 try:
-  addr = socket.getaddrinfo(host, 443, af, socket.SOCK_STREAM)[0][4]
+  addr = socket.getaddrinfo(host, port, af, socket.SOCK_STREAM)[0][4]
   s = socket.socket(af)
   s.settimeout(3)
   s.connect(addr)
@@ -151,6 +187,61 @@ except socket.timeout:
   word = "TIMEOUT"
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
+
+# The FirewallPolicy of L12 to L14: the plain pods, by TLS SNI and by
+# HTTP Host, with its own tests of both (run by every node's agent
+# before it is in force).
+FIREWALL = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+  "metadata": {"name": "no-evil"},
+  "spec": {
+    "namespaceSelector": {"matchLabels": {
+      "kubernetes.io/metadata.name": "demo"}},
+    "podSelector": {"matchLabels": {"role": "plain"}},
+    "tables": {"evil": ["evil.allowed.test"]},
+    "policy": (
+      "table evil {\n  kind = fqdn\n  max = 64\n"
+      "  source = \"/etc/f/evil.txt\"\n}\n"
+      "endpoints pods\n"
+      "@tc_ingress(pods)\n"
+      "allow if conntrack(pkt).state in [established, related] and not l7\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in "
+      "evil\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host "
+      "ends_with \".evil.test\"\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host == "
+      "\"evil.allowed.test\"\n"),
+    "tests": [
+      {"name": "evil by SNI", "hook": "tc_ingress", "sequence": [
+        {"name": "syn", "builder": (
+          'tcp(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40000, '
+          'dst_port=443, syn=true, seq=1000)'),
+         "expected": {"bpf_action": "allow", "l7": {"state": "pending"}}},
+        {"name": "hello", "builder": (
+          'tls(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40000, '
+          'sni="evil.allowed.test")'),
+         "expected": {"bpf_action": "drop",
+                      "l7": {"state": "deny", "rule": 1}}}]},
+      {"name": "evil by Host", "hook": "tc_ingress", "sequence": [
+        {"name": "syn", "builder": (
+          'tcp(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40001, '
+          'dst_port=80, syn=true, seq=1000)'),
+         "expected": {"bpf_action": "allow", "l7": {"state": "pending"}}},
+        {"name": "request", "builder": (
+          'http(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40001, '
+          'host="evil.allowed.test")'),
+         "expected": {"bpf_action": "drop",
+                      "l7": {"state": "deny", "rule": 3}}}]},
+      {"name": "www by SNI", "hook": "tc_ingress", "sequence": [
+        {"name": "syn", "builder": (
+          'tcp(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40002, '
+          'dst_port=443, syn=true, seq=1000)'),
+         "expected": {"bpf_action": "allow", "l7": {"state": "pending"}}},
+        {"name": "hello", "builder": (
+          'tls(src_ip="10.244.1.5", dst_ip="172.18.0.9", src_port=40002, '
+          'sni="www.allowed.test")'),
+         "expected": {"bpf_action": "drop",
+                      "l7": {"state": "allow"}}}]}]}}
 
 
 def manifest(args, api_host=""):
@@ -456,6 +547,96 @@ def scenario(run, results, docker, web, nodes, has6):
     + results["L10. f-l7 killed comes back and decides"][1])
 
 
+def agent_status(run):
+  """{node: the agent's /status document}."""
+  out = {}
+  for node, p in f_pods(run).items():
+    text = run.k("exec", "-n", "kube-system", p["metadata"]["name"], "-c",
+                 "agent", "--", "f-agent", "status", "--json", check=False,
+                 quiet=True)
+    try:
+      out[node] = json.loads(text)
+    except ValueError:
+      out[node] = {}
+  return out
+
+def firewall_state(doc, name):
+  """`enforced`, `partial` (in force but for its rules by name), another
+  refusal's in-force words, or `absent`, of FirewallPolicy `name` in an
+  agent's /status document."""
+  fw = doc.get("firewall") or {}
+  if name in (fw.get("enforced") or ()):
+    return "enforced"
+  for r in fw.get("refused") or ():
+    if r.get("name") == name:
+      return ("partial" if r.get("in_force")
+              == "all of it but its rules by name" else r.get("in_force"))
+  return "absent"
+
+def firewall_scenario(run, results, nodes, has6):
+  """L12-L14: a FirewallPolicy dropping by name."""
+  fams = (4, 6) if has6 else (4,)
+  run.k("apply", "-f", "-", stdin=json.dumps(FIREWALL))
+  base.wait("no-evil decided on every node", lambda: all(
+    firewall_state(d, "no-evil") != "absent"
+    for d in agent_status(run).values()), timeout=300, every=3)
+  time.sleep(3)
+  states = {n: firewall_state(d, "no-evil")
+            for n, d in agent_status(run).items()}
+  events = run.kj("get", "events", "-n", "default", "--field-selector",
+                  "involvedObject.kind=FirewallPolicy")["items"]
+  partly = sorted({e.get("source", {}).get("host", "") for e in events
+                   if e.get("reason") == "FirewallPolicyPartlyEnforced"})
+  word = hello(run, "plain-0", "www.allowed.test", 4, "evil.allowed.test")
+  results["L12. beside an FQDNPolicy's tls its rules by name are not "
+          "enforced, and every node says so"] = (
+    all(s == "partial" for s in states.values()) and len(states) >= 2
+    and set(partly) == set(nodes) and word[0] == "OK",
+    f"states {states}; FirewallPolicyPartlyEnforced from {partly}; "
+    f"plain-0 evil {word}")
+
+  run.k("delete", "fqdnpolicy", "-n", "demo", "tls-out")
+  base.wait("no-evil in force on every node", lambda: all(
+    firewall_state(d, "no-evil") == "enforced"
+    for d in agent_status(run).values()), timeout=300, every=3)
+  time.sleep(3)
+  cases = []
+  for i in range(len(nodes)):
+    pod = f"plain-{i}"
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} www", hello(run, pod, "www.allowed.test", f,
+                                    "www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} evil", hello(run, pod, "www.allowed.test", f,
+                                     "evil.allowed.test"), "RST"),
+        (f"{pod} IPv{f} Host www", hello(run, pod, "www.allowed.test", f,
+                                         "http:www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} Host evil", hello(run, pod, "www.allowed.test", f,
+                                          "http:evil.allowed.test"), "RST"),
+      ]
+  for f in fams:
+    cases += [
+      (f"tls-0 IPv{f} evil", hello(run, "tls-0", "www.allowed.test", f,
+                                   "evil.allowed.test"), "OK"),
+      (f"tls-0 IPv{f} Host evil", hello(run, "tls-0", "www.allowed.test",
+                                        f, "http:evil.allowed.test"), "OK"),
+    ]
+  judge(results, "L13. in force: the selected pods' evil name reset by SNI "
+        "and Host, both nodes and families; others untouched", cases)
+
+  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  dropped = [d for d in agent_json(run, pod_a, "drops")
+             if d.get("hook") == "l7" and d.get("firewall")]
+  lines = [kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped]
+  names = sorted({d.get("name", "") for d in dropped})
+  results["L14. drops by name name the FirewallPolicy, its rule and the "
+          "name"] = (
+    bool(dropped) and names == ["evil.allowed.test"]
+    and all(d["firewall"]["policy"] == "no-evil" for d in dropped)
+    and all("FirewallPolicy no-evil rule" in ln
+            and "name evil.allowed.test" in ln for ln in lines),
+    f"names {names}; lines {lines[:3]}")
+
 def l7_ready(run):
   """node -> whether its f pod's l7 container is ready, every pod
   rolled to the DaemonSet's current template."""
@@ -582,6 +763,7 @@ def main():
     corefile(run, web, (srv.get("4"), srv.get("6")))
     scenario(run, results, args.docker, web, nodes, has6)
     seccomp_check(run, results)
+    firewall_scenario(run, results, nodes, has6)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -592,7 +774,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 11
+  ok = len(results) == 14
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed
