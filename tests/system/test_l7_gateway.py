@@ -833,11 +833,17 @@ def scenario_ipv6(b):
                        addr=SERVER6)
   check("IPv6: a denied name is reset", rc == 35 and took < 1.0,
         f"curl {rc} in {took:.3f}s")
+  c0 = b.counters()
   res = b.peer("hello", SERVER6, "8443", "www.good.example", "--segments 3",
                "--extra 1000")
   recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
   check("IPv6: a hello in 3 segments and data past it arrive whole",
         recs and recs[-1].get("sha256") == res.get("sha256"), (res, recs[-1:]))
+  c = b.counters()
+  check("IPv6 `allow`ed to the kernel's forwarding: f-l7 sent by the raw "
+        "socket, as the kernel forwards (no link recorded)",
+        c.get("link_sent", 1) == c0.get("link_sent", 0) and
+        c.get("packets_sent", 0) > c0.get("packets_sent", 0), (c0, c))
 
 
 def scenario_tracker(b):
@@ -1388,6 +1394,147 @@ def scenario_multiwan(b):
   c = b.counters()
   check("f-l7 sent every packet (no send error)",
         c.get("send_errors", 1) == 0 and c.get("allowed", 0) >= 8, c)
+  check("and sent them as frames on the link the flows were forwarded by",
+        c.get("link_sent", 0) > 0 and c.get("link_fallback", 1) == 0, c)
+  multiwan_iif(b)
+
+
+def frame_macs(path, src, dport):
+  """The (destination, source) MAC pairs of a capture's frames from
+  `src` to port `dport`, with how many carried data."""
+  sys.path.insert(0, os.path.dirname(PKTCMP))
+  import pktcmp  # noqa: E402 pylint: disable=import-outside-toplevel
+  want = socket.inet_aton(src).hex()
+  pairs = {}
+  for fr in pktcmp.packets(path):
+    p = pktcmp.parse(fr) if len(fr) >= 54 else None
+    if p and p["src"] == want and p["dport"] == dport:
+      pair = (fr[0:6].hex(), fr[6:12].hex())
+      seen = pairs.setdefault(pair, [0, 0])
+      seen[0] += 1
+      seen[1] += 1 if p.get("payload") else 0
+  return pairs
+
+
+def mac_of(ns, dev):
+  """An interface's MAC as hex, in `ns` (None: the box)."""
+  r = ns.run(f"ip -j link show {dev}") if ns else sh(
+      f"ip -j link show {dev}")
+  return json.loads(r.stdout)[0]["address"].replace(":", "")
+
+
+def multiwan_iif(b):
+  """The second uplink chosen by the interface a connection came in on
+  (`ip rule iif lan0`), not by its source: the route the forwarded
+  segments took is one the box's own output never finds, so f-l7 sends
+  the held bytes as frames on the link they were forwarded by."""
+  print("multiwan: the second uplink by an input-interface policy route")
+  sh(f"ip rule del from {WAN2} lookup 100 pref 100")
+  sh("ip rule add iif lan0 lookup 100 pref 100", check_rc=True)
+  # A provider's router answers ARP for its own addresses, not for a
+  # host on the internet behind it: the box's own output, which finds
+  # no route out of the second uplink and takes the destination to be
+  # on that link, gets no answer (LAYER7_REDESIGN.md § 2.6).
+  b.isp2.run("sysctl -qw net.ipv4.conf.sv1.arp_ignore=1", check_rc=True)
+  sh(f"ip neigh del {INTERNET} dev wan1")
+  try:
+    c0 = b.counters()
+    isp1 = len(b.server_records())
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, addr=INTERNET, opts=f"--interface {CLIENT_B}")
+    got = new_records(b, b.isp2_log, isp2)
+    check("iif: an allowed name leaves by the second uplink, as its address",
+          rc == 0 and "sni=www.good.example" in body and got and
+          got[-1].get("peer") == WAN2 and len(b.server_records()) == isp1,
+          (rc, body, got))
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, addr=INTERNET)
+    got = new_records(b, b.isp2_log, isp2)
+    check("iif: so does the first network (the rule is the LAN's, not a "
+          "source's), as the first uplink's address",
+          rc == 0 and "sni=www.good.example" in body and got and
+          got[-1].get("peer") == WAN1 and len(b.server_records()) == isp1,
+          (rc, body, got))
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=INTERNET, opts=f"--interface {CLIENT_B}")
+    check("iif: a denied name is reset at once (curl 35)",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+    time.sleep(0.3)
+    seen = b.server_records(b.isp2_log)[isp2:] + b.server_records()[isp1:]
+    check("iif: neither provider's server read the denied hello",
+          not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+    check("iif: and the second provider's server holds no socket of it "
+          "(its RST went by the second uplink too)",
+          not b.established_on_server(443, b.isp2),
+          b.established_on_server(443, b.isp2))
+    before = len(b.server_records(b.isp2_log))
+    sent = []
+
+    def hellos():
+      for i in range(6):
+        sent.append(b.peer("hello", INTERNET, "8443", f"i{i}.good.example",
+                           f"--segments {1 + i % 3}", "--extra 2000",
+                           f"--source {CLIENT_B}"))
+
+    caps = b.capture([(b.client, "cl0"), (b.isp2, "sv1")])
+    try:
+      hellos()
+    finally:
+      cli, srv = b.stop_capture(caps)
+    r = sh([sys.executable, PKTCMP, cli, srv, "8443"])
+    try:
+      res = json.loads(r.stdout)
+    except ValueError:
+      res = {"error": r.stdout + r.stderr}
+    recs = [r for r in new_records(b, b.isp2_log, before, 6)
+            if r.get("svc") == "sink"]
+    check("iif: hellos in 1 to 3 segments with data past them arrive whole "
+          "at the second provider, from its address",
+          len(recs) == 6 and {r.get("sha256") for r in recs} ==
+          {x.get("sha256") for x in sent} and
+          all(r.get("peer") == WAN2 for r in recs), (sent, recs))
+    check("iif: what the server got is what the client sent, translated "
+          "once: field for field, TTL one less, checksums right",
+          res.get("flows_matched") == 6 and
+          res.get("translations", {}).get("translated") == 6 and
+          res.get("matched", 0) > 0 and res.get("unmatched") == 0 and
+          res.get("exact") == res.get("matched") and
+          res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
+          res)
+    macs = frame_macs(srv, WAN2, 8443)
+    want = (mac_of(b.isp2, "sv1"), mac_of(None, "wan1"))
+    check("iif: every frame of them, forwarded or re-injected, went from "
+          "the second uplink's MAC to its provider's",
+          list(macs) == [want] and macs[want][1] > 0, (macs, want))
+    c = b.counters()
+    check("iif: f-l7 sent them as frames on that link, none by the raw "
+          "socket and no send error",
+          c.get("link_sent", 0) - c0.get("link_sent", 0) >= 6 and
+          c.get("link_fallback", 1) == c0.get("link_fallback", 0) and
+          c.get("send_errors", 1) == 0, (c0, c))
+    # The provider's neighbour entry gone: the handshake goes through
+    # the kernel, which resolves it; the held bytes go on the link once
+    # a forwarded segment of the flow has found it, else by the raw
+    # socket.
+    sh(f"ip neigh del {ISP2} dev wan1")
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, addr=INTERNET, opts=f"--interface {CLIENT_B}",
+                         timeout=10)
+    got = new_records(b, b.isp2_log, isp2)
+    check("iif: with the provider's neighbour not yet resolved, an allowed "
+          "name still gets its answer by the second uplink",
+          rc == 0 and "sni=www.good.example" in body and got and
+          got[-1].get("peer") == WAN2, (rc, body, got))
+  finally:
+    b.isp2.run("sysctl -qw net.ipv4.conf.sv1.arp_ignore=0")
+    sh("ip rule del iif lan0 lookup 100 pref 100")
+    sh(f"ip rule add from {WAN2} lookup 100 pref 100")
+    mac = mac_of(b.isp2, "sv1")
+    sh(f"ip neigh replace {ISP2} lladdr {mac} dev wan1")
 
 
 def scenario_portfwd(b):
@@ -1554,6 +1701,7 @@ def scenario_ipv6route(b):
       b.curl("https://www.good.example/", "www.good.example", 443,
              addr=SERVER6)
 
+  c0 = b.counters()
   res = compare(b, [(b.client, "cl0"), (b.server, "sv0")], gets, 443)
   check("every segment the server got, re-injected or redirected, is the "
         "client's with the hop limit one less",
@@ -1561,6 +1709,10 @@ def scenario_ipv6route(b):
         res.get("unmatched") == 0 and res.get("exact") == res.get("matched")
         and res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
         res)
+  c = b.counters()
+  check("f-l7 sent the held bytes as frames on the link the redirect used",
+        c.get("link_sent", 0) - c0.get("link_sent", 0) >= 3 and
+        c.get("link_fallback", 1) == c0.get("link_fallback", 0), (c0, c))
 
 
 def scenario_synflood(b):
