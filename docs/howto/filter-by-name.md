@@ -100,6 +100,8 @@ To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to
 
 f-l7 is the small program that reads the names. If it stops, new connections to the held ports are reset (the default, `closed`), so a blocked name is never let through by accident, and the browser says so at once instead of waiting. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
 
+If f-l7 crashes and comes straight back, connections it was holding are decided again from what the clients send next. One kind cannot be: a connection whose first bytes f-l7 had already passed on to the server (it does that when a client stalls mid-message) before it crashed. The new f-l7 never saw those bytes and the client never sends them again, so it treats that connection as if f-l7 had been gone: reset in a `closed` zone, let through unread in a `bypass` one, at once. `show l7` counts them (`head_lost`).
+
 ## Turn it off
 
 Take the rules by name out first (`einheit-f no rule lan <position>`, then commit and confirm), then `einheit-f set l7 off`. It refuses while the running policy still has rules by name: those connections would wait for nobody.

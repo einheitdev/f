@@ -7639,7 +7639,7 @@ struct fwl_conn_value {
   __u16 l7_guard;
   __u8  l7_copies;
   __u8  l7_rule;
-  __u8  pad[2];
+  __u16 l7_released;
 };
 
 struct {

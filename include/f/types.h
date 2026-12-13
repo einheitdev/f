@@ -95,7 +95,12 @@ struct ConnValue {
   uint8_t l7_copies;
   /// The rule f-l7 decided by, `f::l7::kRuleNone` until it has.
   uint8_t l7_rule;
-  uint8_t pad[2];
+  /// A pending flow's prefix f-l7 released (sent on before a verdict,
+  /// LAYER7_REDESIGN.md § 2.8), in bytes from `l7_base`. f-l7 writes
+  /// it, the SYN of a new connection on the tuple clears it, and an
+  /// f-l7 that starts after the release reads it: those bytes reached
+  /// the server and will not come again.
+  uint16_t l7_released;
 };
 
 // NAT reply-mapping entry in the shared `fwl_nat` map. Byte-compatible

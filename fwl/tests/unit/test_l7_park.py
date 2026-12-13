@@ -513,6 +513,24 @@ class TestSynOnAnEntry:
     _, _, _, e = f.send("S", seq=1, stat="syn")
     assert e.l7_copies == 0 and e.l7_base == 2
 
+  def test_a_new_connection_forgets_a_released_head(self, routed):
+    """f-l7 writes what it released into the entry, for an f-l7 that
+    starts after it; the datapath copies on as before, and the next
+    connection on the tuple starts with nothing released."""
+    f = Flow(routed, C4, S4, 40014, 443)
+    f.beat()
+    f.send("S", seq=1)
+    f.send("PA", seq=2, payload=b"x" * 40)
+    e = routed.ct(*f.key)
+    routed.ct_put(*f.key, dataclasses.replace(e, l7_released=40))
+    _, _, events, e = f.send("PA", seq=42, payload=b"y" * 10, stat="copy")
+    assert len(events) == 1 and e.l7_released == 40
+    f.send("FA", seq=52)
+    f.reply("FA", seq=9, ack=53)
+    _, _, _, e = f.send("S", seq=70000, stat="syn")
+    assert (e.l7_state, e.l7_base, e.l7_released) == (l7_abi.L7_PENDING,
+                                                      70001, 0)
+
 
 @_SKIP_NO_BPF
 class TestGuard:
