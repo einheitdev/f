@@ -608,6 +608,7 @@ Where the policy decides connections by name (`tls.sni`, `http.host`; [filter-by
 | dropped by reason | `fwl_l7_stats`, summed over the CPUs | fragment, orphan (no entry), copy cap, guard cap, ring full, a denied connection's later segments, fail closed, Fast Open data, conntrack full, malformed, a segment the tc companion could not answer |
 | reset while f-l7 was gone; Fast Open data stripped | `fwl_l7_stats`, the tc companion's slots | a held connection meeting a stale heartbeat in a `closed` zone, reset at both ends by the companion (or the client alone, by `XDP_TX`, where the driver keeps no XDP metadata); a Fast Open SYN whose data the companion took off |
 | let through uninspected | `fwl_l7_stats` | connections a `bypass` zone let through while f-l7 was gone |
+| to the box itself | `fwl_l7_stats` (`local`), `to_the_box` in the answer | segments a rule by name would have held that were for one of the box's own addresses (its console, SSH): never held, never decided by name ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#what-the-datapath-does-with-a-held-connection)) |
 
 `einheit-f show l7 flows [--name <pattern>]` (Policy, Names, Connections) lists the conntrack entries f-l7 holds or decided: pending, allowed, denied or bypassed, the rule, and the name where it is kept. `show drops` names the name of every connection f-l7 refused, and the console's Drops explains one as decided on the connection's first bytes. f-l7 logs to the journal (`journalctl -u f-l7`): the handoffs it takes, and why it refused one.
 

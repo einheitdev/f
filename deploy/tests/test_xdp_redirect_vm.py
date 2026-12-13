@@ -71,3 +71,34 @@ def test_cloud_init_addresses_the_uplink_by_its_mac():
 def test_the_state_is_its_own():
   assert vm.default_state().name == "f-xdp-redirect-vm"
   assert vm.default_state() != console_vm.default_state()
+
+def test_the_owners_shape_is_two_virtio_ports():
+  argv = _argv(**vm.network((4001, 4002), wan_model="virtio-net-pci"))
+  devices = [argv[i + 1] for i, a in enumerate(argv) if a == "-device"]
+  assert devices[0].startswith("virtio-net-pci,netdev=wan,")
+  assert devices[1].startswith("virtio-net-pci,netdev=lan,")
+  assert vm.WAN_MODELS == ("e1000", "virtio-net-pci")
+
+def test_the_modes_are_read_from_ip_json():
+  text = (
+      '[{"ifname":"lo"},'
+      '{"ifname":"enp1s0","xdp":{"mode":1,"prog":{"id":7}}},'
+      '{"ifname":"enp2s0","xdp":{"mode":2,"prog":{"id":8}}}]')
+  assert vm.xdp_modes(text) == {"lo": "none", "enp1s0": "native",
+                                "enp2s0": "generic"}
+  assert vm.xdp_modes("") == {}
+
+def test_the_verdict_needs_the_mode_and_no_drop_when_asked():
+  assert vm.verdict(3, 0, "native", None) == 0
+  assert vm.verdict(0, 0, "native", None) == 1
+  assert vm.verdict(3, 0, "native", "native") == 0
+  assert vm.verdict(3, 0, "generic", "native") == 1
+  assert vm.verdict(3, 2, "native", "native") == 1
+  assert vm.verdict(3, 0, "generic", "generic") == 0
+
+def test_wiring_the_client_again_is_harmless():
+  # A reboot loses the namespace; a second wiring without one does not
+  # fail on the first's.
+  script = vm.wire_client_script()
+  guard = script.index(f"ip netns list | grep -qw {vm.CLIENT_NS}")
+  assert guard < script.index(f"ip netns add {vm.CLIENT_NS}")

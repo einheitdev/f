@@ -176,6 +176,9 @@ class TestTheCppHeader:
     assert re.findall(r'"(\w+)"', m.group(1)) == list(l7_abi.RING_MAPS)
     assert f'kCfgMap = "{l7_abi.CFG_MAP}"' in header
     assert f'kStatsMap = "{l7_abi.STATS_MAP}"' in header
+    assert f'kLocalMap4 = "{l7_abi.LOCAL_MAPS[0]}"' in header
+    assert f'kLocalMap6 = "{l7_abi.LOCAL_MAPS[1]}"' in header
+    assert f"kLocalMax = {l7_abi.LOCAL_MAX};" in header
 
 
 class TestTheEmittersDefines:

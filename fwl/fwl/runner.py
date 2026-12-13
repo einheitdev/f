@@ -1454,7 +1454,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   flows = interpreter.flow_limiter(program)
   # Layer 7: f-l7 stood in for, across the steps, deciding by this
   # interpreter's evaluation of the block's rules.
-  l7env = _l7_env(full, program, tables)
+  l7env = _l7_env(full, program, tables, case.l7_local)
   # Steps are numbered from 1, as a person counts them (`sequence[i]`
   # paths stay the YAML's 0-based index).
   for i, step in enumerate(case.sequence, 1):
@@ -1863,10 +1863,12 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
   return OracleResult("bpf", "pass", "")
 
 
-def _l7_env(full, program, tables) -> "interpreter.L7Env | None":
+def _l7_env(full, program, tables,
+            local: tuple = ()) -> "interpreter.L7Env | None":
   """f-l7 stood in for, for a sequence of a unit that holds flows: it
   decides by the interpreter's evaluation of the case's block, which
-  is the block whose park copies. None for a unit without a park."""
+  is the block whose park copies. `local` is the box's own addresses
+  (the case's `l7_local`). None for a unit without a park."""
   if not emitter.bundle_holds_l7(full):
     return None
   zp = program.programs[0]
@@ -1874,7 +1876,19 @@ def _l7_env(full, program, tables) -> "interpreter.L7Env | None":
   def decide(wire, facts):
     return interpreter.l7_decide(zp, wire, facts, tables)
   return interpreter.L7Env(standin=l7_standin.Standin(decide),
-                           tc_holders=emitter.tc_holding_zones(full))
+                           tc_holders=emitter.tc_holding_zones(full),
+                           local=frozenset(local))
+
+
+def l7_local_entries(local: tuple) -> dict[str, dict[bytes, bytes]]:
+  """The box's own addresses as fwd writes them into
+  `l7_abi.LOCAL_MAPS`: {map: {key: value}}, the IPv4 key the address in
+  network order, the IPv6 key its 16 bytes, the value 1."""
+  v4, v6 = l7_abi.LOCAL_MAPS
+  out: dict[str, dict[bytes, bytes]] = {v4: {}, v6: {}}
+  for a in local:
+    out[v4 if a.version == 4 else v6][a.packed] = b"\x01"
+  return out
 
 
 def _l7_rule_name(value: l7_abi.CtValue, program) -> Any:
@@ -2012,6 +2026,9 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
           bench.map_put(name, k, v)
         except KeyError:
           break
+    for name, entries in l7_local_entries(case.l7_local).items():
+      for k, v in entries.items():
+        bench.map_put(name, k, v)
     for i, step in enumerate(case.sequence, 1):
       bench.heartbeat(l7_bench.now_ns() if step.l7_heartbeat == "fresh"
                       else 0)

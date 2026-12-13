@@ -24,8 +24,20 @@ auto Port(int ifindex, const std::string& name, const std::string& driver,
   c.ifname = name;
   c.driver = driver;
   c.native = native;
+  // A native port's features were read with its program on it.
+  c.runs_native = native;
   c.features_known = known;
   c.features = features;
+  return c;
+}
+
+// A virtio_net port: native XDP, and ndo_xdp_xmit advertised only while
+// a native program runs on it (`attached`).
+auto Virtio(int ifindex, const std::string& name, bool attached)
+    -> XdpPortCaps {
+  XdpPortCaps c = Port(ifindex, name, "virtio_net", true, true,
+                       attached ? kCapable : kXdpActBasic);
+  c.runs_native = attached;
   return c;
 }
 
@@ -83,7 +95,7 @@ TEST(XdpModesTest, NativeLanToRealtekWanGoesGeneric) {
   EXPECT_EQ(why.target_ifindex, 3);
   EXPECT_EQ(why.target_ifname, "enp2s0");
   EXPECT_EQ(why.target_driver, "r8169");
-  EXPECT_TRUE(why.target_lacks_xmit);
+  EXPECT_EQ(why.cause, XdpTargetCause::kNoNativeXdp);
 }
 
 TEST(XdpModesTest, GenericIngressToNativeTargetNeedsNothing) {
@@ -117,9 +129,9 @@ TEST(XdpModesTest, NativeWithoutXmitTargetDemotesTheSender) {
   };
   auto plan = PlanGenericPorts(HomeBox(), caps);
   ASSERT_EQ(plan.size(), 2u);
-  EXPECT_TRUE(plan.at(2).target_lacks_xmit);
+  EXPECT_EQ(plan.at(2).cause, XdpTargetCause::kNoNdoXmit);
   EXPECT_EQ(plan.at(3).target_ifindex, 2);
-  EXPECT_FALSE(plan.at(3).target_lacks_xmit);
+  EXPECT_EQ(plan.at(3).cause, XdpTargetCause::kMadeGeneric);
 }
 
 TEST(XdpModesTest, DemotionPropagatesAlongTheRedirects) {
@@ -215,11 +227,125 @@ TEST(XdpModesTest, ReasonForAPortMadeGenericByThePlan) {
   why.dest_zone = "lan";
   why.target_ifindex = 2;
   why.target_ifname = "enp1s0";
-  why.target_lacks_xmit = false;
+  why.cause = XdpTargetCause::kMadeGeneric;
   const auto text = DescribeGenericReason(
       Port(3, "enp2s0", "nicvf", true, true, kXdpActBasic), why);
   EXPECT_NE(text.find("runs generic XDP itself"), std::string::npos)
       << text;
+}
+
+TEST(XdpModesTest, VirtioTargetWithoutItsProgramLooksIncapable) {
+  // Cold start on the owner's box: two virtio_net ports, LAN to WAN,
+  // nothing attached yet. Read now, the WAN port has no ndo_xdp_xmit,
+  // so a plan made before its attach sends the LAN port generic, and
+  // says why in those words.
+  std::vector<XdpZoneEdges> zones = {Zone("lan", {2}, {"wan"}),
+                                     Zone("wan", {3}, {})};
+  std::map<int, XdpPortCaps> caps = {{2, Virtio(2, "enp2s0", false)},
+                                     {3, Virtio(3, "enp1s0", false)}};
+  auto plan = PlanGenericPorts(zones, caps);
+  ASSERT_TRUE(plan.contains(2));
+  EXPECT_EQ(plan.at(2).cause, XdpTargetCause::kNoXmitWithoutNativeProgram);
+  const auto text = DescribeGenericReason(caps.at(2), plan.at(2));
+  EXPECT_NE(text.find("while no native XDP program runs on it"),
+            std::string::npos)
+      << text;
+  EXPECT_EQ(text.find("has no native XDP"), std::string::npos) << text;
+}
+
+TEST(XdpModesTest, VirtioTargetAttachedFirstKeepsTheSenderNative) {
+  // The same box with the WAN zone attached first: its features, read
+  // with its program on it, take redirects, and the LAN port stays
+  // native.
+  std::vector<XdpZoneEdges> zones = {Zone("lan", {2}, {"wan"}),
+                                     Zone("wan", {3}, {})};
+  ASSERT_EQ(XdpAttachOrder(zones),
+            (std::vector<std::string>{"wan", "lan"}));
+  std::map<int, XdpPortCaps> caps = {{2, Virtio(2, "enp2s0", false)},
+                                     {3, Virtio(3, "enp1s0", true)}};
+  EXPECT_TRUE(PlanGenericPorts(zones, caps).empty());
+}
+
+TEST(XdpModesTest, VirtioCycleStaysGeneric) {
+  // a to b and b to a, both virtio_net: whichever went native first
+  // would redirect into a port with no native program.
+  std::vector<XdpZoneEdges> zones = {Zone("a", {1}, {"b"}),
+                                     Zone("b", {2}, {"a"})};
+  std::map<int, XdpPortCaps> caps = {{1, Virtio(1, "a0", false)},
+                                     {2, Virtio(2, "b0", false)}};
+  auto plan = PlanGenericPorts(zones, caps);
+  EXPECT_EQ(plan.size(), 2u);
+  EXPECT_TRUE(XdpPortsToPromote({1, 2}, plan, caps).empty());
+}
+
+TEST(XdpModesTest, AttachOrderPutsTargetsFirst) {
+  std::vector<XdpZoneEdges> zones = {Zone("a", {1}, {"b"}),
+                                     Zone("b", {2}, {"c"}),
+                                     Zone("c", {3}, {}),
+                                     Zone("d", {4}, {})};
+  EXPECT_EQ(XdpAttachOrder(zones),
+            (std::vector<std::string>{"c", "b", "a", "d"}));
+}
+
+TEST(XdpModesTest, AttachOrderKeepsManifestOrderWhenFree) {
+  std::vector<XdpZoneEdges> zones = {Zone("wan", {3}, {}),
+                                     Zone("lan", {2}, {"wan"}),
+                                     Zone("dmz", {4}, {"wan"})};
+  EXPECT_EQ(XdpAttachOrder(zones),
+            (std::vector<std::string>{"wan", "lan", "dmz"}));
+}
+
+TEST(XdpModesTest, AttachOrderBreaksACycleAndListsEachZoneOnce) {
+  std::vector<XdpZoneEdges> zones = {Zone("lan", {2}, {"wan", "lan"}),
+                                     Zone("wan", {3}, {"lan"}),
+                                     Zone("x", {4}, {"nowhere"})};
+  EXPECT_EQ(XdpAttachOrder(zones),
+            (std::vector<std::string>{"wan", "lan", "x"}));
+}
+
+TEST(XdpModesTest, PromotesAPlannedPortWhoseTargetsNowTake) {
+  // Planned generic before the WAN port's attach; after it, the plan
+  // from the features read then lists nothing, and the LAN port, which
+  // runs generic and may run native, is the one to move.
+  std::vector<XdpZoneEdges> zones = {Zone("lan", {2}, {"wan"}),
+                                     Zone("wan", {3}, {})};
+  XdpPortCaps lan = Virtio(2, "enp2s0", false);
+  std::map<int, XdpPortCaps> caps = {{2, lan},
+                                     {3, Virtio(3, "enp1s0", true)}};
+  auto plan = PlanGenericPorts(zones, caps);
+  EXPECT_EQ(XdpPortsToPromote({2}, plan, caps), (std::vector<int>{2}));
+  // Not a port the plan did not send generic, nor one already native,
+  // nor one whose native attach was refused.
+  EXPECT_TRUE(XdpPortsToPromote({}, plan, caps).empty());
+  caps[2].runs_native = true;
+  EXPECT_TRUE(XdpPortsToPromote({2}, plan, caps).empty());
+  caps[2].runs_native = false;
+  caps[2].native = false;
+  EXPECT_TRUE(XdpPortsToPromote({2}, plan, caps).empty());
+}
+
+TEST(XdpModesTest, NoPromotionWhileATargetStillRefuses) {
+  // The e1000 box: the uplink has no native XDP at all, so the LAN
+  // port planned generic stays so.
+  std::vector<XdpZoneEdges> zones = {Zone("lan", {2}, {"wan"}),
+                                     Zone("wan", {3}, {})};
+  std::map<int, XdpPortCaps> caps = {
+      {2, Virtio(2, "enp2s0", false)},
+      {3, Port(3, "enp1s0", "e1000", false, true, 0)}};
+  auto plan = PlanGenericPorts(zones, caps);
+  ASSERT_TRUE(plan.contains(2));
+  EXPECT_EQ(plan.at(2).cause, XdpTargetCause::kNoNativeXdp);
+  EXPECT_TRUE(XdpPortsToPromote({2}, plan, caps).empty());
+}
+
+TEST(XdpModesTest, NoNativeXdpSentenceSaysWhich) {
+  const auto caps = Port(3, "enp1s0", "e1000", false, true, 0);
+  EXPECT_NE(DescribeNoNativeXdp(caps, false).find("enp1s0 (e1000) has no "
+                                                  "native XDP"),
+            std::string::npos);
+  EXPECT_NE(DescribeNoNativeXdp(caps, true).find("refused a native XDP "
+                                                 "attach"),
+            std::string::npos);
 }
 
 TEST(XdpModesTest, ReasonWithoutNamesFallsBackToIfindex) {

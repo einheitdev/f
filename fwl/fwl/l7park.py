@@ -62,6 +62,10 @@ _PARSE_DEFS = """\
 // What `fwl_l7_park` returns for a segment the block's rules go on
 // with; every other value is the XDP action the segment ends with.
 #define FWL_L7_GO (-1)
+// ... and for a segment of a flow to one of the box's own addresses,
+// which it does not hold: the block's rules go on with every L7 rule
+// false for it.
+#define FWL_L7_LOCAL (-2)
 """
 
 
@@ -135,10 +139,34 @@ static __always_inline void fwl_l7_note(void *devmap, __u32 slot,
 """
 
 
+# The box's own addresses, which fwd writes (`l7_abi.LOCAL_MAPS`).
+LOCAL_DECL = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, {l7_abi.LOCAL_MAX});
+  __type(key, __u32);
+  __type(value, __u8);
+}} {l7_abi.LOCAL_MAPS[0]} SEC(".maps");
+"""
+
+LOCAL6_DECL = f"""\
+struct fwl_l7_addr6 {{
+  __u32 addr[4];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, {l7_abi.LOCAL_MAX});
+  __type(key, struct fwl_l7_addr6);
+  __type(value, __u8);
+}} {l7_abi.LOCAL_MAPS[1]} SEC(".maps");
+"""
+
+
 def shared_decls() -> str:
   """The pinnable maps, each its own block for `_maybe_pin`."""
   blocks = [ring_decl(i) for i in range(l7_abi.RINGS)]
-  blocks += [CFG_DECL, STATS_DECL]
+  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL]
   return "\n".join(blocks)
 
 
@@ -327,6 +355,18 @@ static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
   __builtin_memcpy(k6.dst_addr, p->daddr, 16);
   bpf_map_update_elem(&conntrack6, &k6, &nv, BPF_NOEXIST);
   return bpf_map_lookup_elem(&conntrack6, &k6);
+}
+
+// The segment is to one of the box's own addresses, as fwd lists them:
+// a connection to the box itself (its console, its SSH), which the
+// park does not hold. A rule by name is about forwarded connections,
+// and the box's answers never pass an XDP program, so a held one's
+// guard would never see the server's acknowledgment. The key is read
+// where the parse put the address: no stack of its own.
+static __always_inline int fwl_l7_to_box(struct fwl_l7_pkt *p) {
+  if (p->family == 4)
+    return bpf_map_lookup_elem(&fwl_l7_local4, &p->daddr[0]) != 0;
+  return bpf_map_lookup_elem(&fwl_l7_local6, p->daddr) != 0;
 }
 
 // f-l7's heartbeat is older than a second, or was never written.
@@ -607,7 +647,9 @@ static __always_inline void fwl_l7_mark_tfo(void) {
 // Returns the XDP action the segment ends with (XDP_DROP when it is
 // held or refused; XDP_PASS when it is passed up to the tc companion,
 // XDP_TX when the client's RST goes back in its place), or
-// FWL_L7_GO to go on with the block's rules. On FWL_L7_GO, *rule is the
+// FWL_L7_GO to go on with the block's rules, or FWL_L7_LOCAL for a
+// segment to one of the box's own addresses, which it does not hold
+// (`fwl_l7_to_box`). On FWL_L7_GO, *rule is the
 // rule f-l7 allowed the flow by (FWL_L7_RULE_BYPASS for the fail
 // mode's), or FWL_L7_RULE_NONE for a segment of a flow nobody has
 // decided: the handshake, a pending flow's ACK, a flow from before the
@@ -626,6 +668,10 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return XDP_DROP;
   }
   if (r != FWL_L7_P_TCP) return FWL_L7_GO;
+  if (fwl_l7_to_box(&p)) {
+    fwl_l7_bump(FWL_L7_ST_LOCAL);
+    return FWL_L7_LOCAL;
+  }
   __u64 now = bpf_ktime_get_ns();
   struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
   if ((p.flags & 0x12) == 0x02) {
@@ -1317,21 +1363,26 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
           "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
           "    return XDP_DROP;\n"
           "  }\n")
+  # A segment to the box itself (FWL_L7_LOCAL) is not held: it leaves
+  # the park's block and meets the rules after it, where every L7 rule
+  # is false for it.
   head = (f"  if ({hold}) {{\n"
           f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
           f"    int fwl_l7a = {call};\n"
-          f"    if (fwl_l7a != FWL_L7_GO)\n"
+          f"    if (fwl_l7a != FWL_L7_GO && fwl_l7a != FWL_L7_LOCAL)\n"
           f"      return fwl_l7a;\n")
   if dispatch is None:
     return lost + head + "  }\n"
   cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
   return lost + (f"{head}"
+                 f"    if (fwl_l7a == FWL_L7_GO) {{\n"
                  f"    switch (fwl_l7r) {{\n"
                  f"{cases}"
                  f"    default:\n"
                  f"      break;\n"
                  f"    }}\n"
                  f"{pending}"
+                 f"    }}\n"
                  f"  }}\n")
 
 

@@ -1,0 +1,43 @@
+name: "a pod's flow to one of the node's own addresses is not held"
+# The park at an endpoints zone's @tc_ingress holds no flow to one of
+# the node's own addresses (`l7_local`, which fwd writes from the
+# kernel's address list), as the @xdp park does not: a rule by name is
+# about what leaves the node. The flow meets the rules after the park
+# with every L7 rule false for it. A flow elsewhere on 443 is held.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+hook: tc_ingress
+l7_local: ["192.168.1.10", "fd00:1::10"]
+sequence:
+  - name: "the SYN to the node's address: not held"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="192.168.1.10", src_port=40030, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "its hello with a blocked name passes: no L7 rule is true for it"
+    builder: tls(src_ip="10.244.0.10", dst_ip="192.168.1.10", src_port=40030, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "the node's IPv6 address: not held either"
+    builder: tls6(src_ip="fd00:2::10", dst_ip="fd00:1::10", src_port=40031, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "a flow elsewhere on 443: the SYN is held"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40032, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and its hello to a blocked name denied"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40032, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }

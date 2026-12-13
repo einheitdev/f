@@ -51,12 +51,29 @@
 /// (docs/FWL_V04_SPEC.md, beside the devmap's size). f's supported
 /// floor is 6.6 (docs/install.md, "Hardware"), so this is the answer
 /// only on a kernel it does not support.
+///
+/// ## Drivers that offer `ndo_xdp_xmit` only to a native program
+///
+/// virtio_net (and the drivers that, like it, set up their XDP transmit
+/// queues only when a native program is attached) advertise
+/// `NETDEV_XDP_ACT_NDO_XMIT` only while one runs. Read before anything
+/// is attached, such a port looks like one without `ndo_xdp_xmit`, and
+/// every port redirecting into it would go generic at each cold start.
+/// So the loader attaches the zones a zone redirects to before the
+/// zone itself (`XdpAttachOrder`) and plans each zone's ports from the
+/// features read then; after the attach, a port the plan made generic
+/// whose targets now take native redirects is moved to native
+/// (`XdpPortsToPromote`). A cycle of such ports (a to b and b to a,
+/// both virtio_net) stays generic: whichever went native first would
+/// redirect into a port without a native program, and those frames
+/// would be dropped.
 
 #ifndef INCLUDE_F_XDP_MODES_H_
 #define INCLUDE_F_XDP_MODES_H_
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -83,6 +100,10 @@ struct XdpPortCaps {
   uint64_t features = 0;
   /// The program on this port runs (or will run) in native mode.
   bool native = false;
+  /// A native XDP program ran on the port when `features` was read.
+  /// Some drivers (virtio_net) advertise `NETDEV_XDP_ACT_NDO_XMIT` only
+  /// while one does.
+  bool runs_native = false;
 };
 
 /// One zone program: the ports it is attached to and the zones it can
@@ -91,6 +112,19 @@ struct XdpZoneEdges {
   std::string zone;
   std::vector<int> ifindexes;
   std::vector<std::string> redirects_to;
+};
+
+/// Why a redirect target cannot take a frame from native XDP.
+enum class XdpTargetCause {
+  /// The target has no native XDP: its driver lacks it or refused it.
+  kNoNativeXdp,
+  /// The target runs native XDP, and its driver has no `ndo_xdp_xmit`.
+  kNoNdoXmit,
+  /// The target has native XDP, runs no native program, and advertises
+  /// no `ndo_xdp_xmit` without one (virtio_net).
+  kNoXmitWithoutNativeProgram,
+  /// The target is a port this plan itself made generic.
+  kMadeGeneric,
 };
 
 /// Why one port must run generic XDP.
@@ -103,9 +137,7 @@ struct XdpGenericReason {
   int target_ifindex = 0;
   std::string target_ifname;
   std::string target_driver;
-  /// True when the target lacks `ndo_xdp_xmit` (or native XDP), false
-  /// when it is a port this plan itself made generic.
-  bool target_lacks_xmit = true;
+  XdpTargetCause cause = XdpTargetCause::kNoNativeXdp;
 };
 
 /// One zone port's XDP mode as loaded, for the log and `fctl status`.
@@ -136,10 +168,32 @@ auto PlanGenericPorts(const std::vector<XdpZoneEdges>& zones,
                       const std::map<int, XdpPortCaps>& caps)
     -> std::map<int, XdpGenericReason>;
 
+/// The order to attach zone programs in: each zone after the zones it
+/// redirects to, so that a target's XDP features are read with its own
+/// program on it. Manifest order where the redirects leave it free; a
+/// cycle is broken where the walk meets it.
+auto XdpAttachOrder(const std::vector<XdpZoneEdges>& zones)
+    -> std::vector<std::string>;
+
+/// After the attach: the ports `planned` sent to generic XDP that may
+/// run native now. A candidate runs no native program, may run one
+/// (`native`), and `generic`, the plan from the features read after the
+/// attach, no longer lists it. Ascending ifindex.
+auto XdpPortsToPromote(const std::set<int>& planned,
+                       const std::map<int, XdpGenericReason>& generic,
+                       const std::map<int, XdpPortCaps>& caps)
+    -> std::vector<int>;
+
 /// The operator-facing sentence for one generic port: names the port,
 /// its driver, the target port and its driver.
 auto DescribeGenericReason(const XdpPortCaps& port,
                            const XdpGenericReason& why) -> std::string;
+
+/// The sentence for a port that runs generic XDP because native was
+/// not to be had on it: its driver has no native XDP, or (`refused`)
+/// refused the native attach.
+auto DescribeNoNativeXdp(const XdpPortCaps& port, bool refused)
+    -> std::string;
 
 /// `fctl status`'s `xdp` section: whether the kernel reports XDP
 /// features, and every zone port with its mode, driver and (when

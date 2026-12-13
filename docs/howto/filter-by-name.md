@@ -110,3 +110,4 @@ Take the rules by name out first (`einheit-f no rule lan <position>`, then commi
 - **QUIC** (HTTP/3) is not read yet: drop UDP/443, as above.
 - **One name per connection.** A browser may reuse one connection for several sites on the same provider (HTTP/2 coalescing), and an HTTP connection may carry later requests for other hosts; f decides by the name the connection opened with.
 - **Paths, pages and anything inside the connection** are out of reach by design: that takes a proxy that terminates TLS, which f is not.
+- **Connections to the box itself** are never decided by name. A rule by name is about what the box forwards: a client opening the console on the box's LAN address, or SSH to it, is not held and not read, whatever name it sends. Keep a client off the box's own services with a rule by address and port.

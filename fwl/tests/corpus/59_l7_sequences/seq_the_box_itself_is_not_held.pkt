@@ -1,0 +1,56 @@
+name: "a flow to one of the box's own addresses is not held"
+# The box's console on 443 at its LAN address, beside a rule by name on
+# 443 for what the LAN reaches through the box. The park holds no flow
+# to one of the box's own addresses (`l7_local`, which fwd writes from
+# the kernel's address list): its segments meet the rules after the
+# park with every L7 rule false for them, so the console is reached by
+# the rule that admits it, whatever name its client sends. The box's
+# answers never pass an XDP program, so a held one would keep its guard
+# until f-l7's retain timeout. A flow to another address on 443 is
+# held and decided as before.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow if pkt.dst_ip == 10.9.8.15
+  allow if pkt.dst_ip6 == fd00::15
+  redirect to wan
+l7_local: ["10.9.8.15", "127.0.0.1", "fd00::15"]
+ingress_zone: lan
+sequence:
+  - name: "the console's SYN: not held, admitted by its rule"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "its hello, with a name the rule by name drops, is not held"
+    builder: tls(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "its next segment passes as plainly"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, dst_port=443, ack=true, psh=true, seq=2000, ack_seq=6000, payload_hex="17030300")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "a flow through the box on 443: the SYN is held"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="203.0.113.9", src_port=40101, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "and its hello denied by the rule by name"
+    builder: tls(src_ip="10.9.8.50", dst_ip="203.0.113.9", src_port=40101, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "the box's IPv6 address: not held either"
+    builder: tls6(src_ip="fd00::50", dst_ip="fd00::15", src_port=40102, sni="www.tiktok.com")
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "another IPv6 address on 443 is held: its hello without a SYN is an orphan"
+    builder: tls6(src_ip="fd00::50", dst_ip="fd00::99", src_port=40103, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { orphan: 1 }, state: none }

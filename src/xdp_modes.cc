@@ -7,6 +7,7 @@
 
 #include <format>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,29 @@ auto AcceptsNativeRedirect(const XdpPortCaps& port) -> bool {
   if (!port.features_known) return true;
   return (port.features & kXdpActNdoXmit) != 0;
 }
+
+namespace {
+
+// Why `target` takes no frame from native XDP; `made_generic` when this
+// plan made it generic.
+auto TargetCause(const XdpPortCaps& target, bool made_generic)
+    -> XdpTargetCause {
+  if (made_generic) return XdpTargetCause::kMadeGeneric;
+  if (!target.native) return XdpTargetCause::kNoNativeXdp;
+  if (!target.runs_native) {
+    return XdpTargetCause::kNoXmitWithoutNativeProgram;
+  }
+  return XdpTargetCause::kNoNdoXmit;
+}
+
+auto PortName(const std::string& ifname, int ifindex,
+              const std::string& driver) -> std::string {
+  std::string n =
+      ifname.empty() ? std::format("ifindex {}", ifindex) : ifname;
+  return driver.empty() ? n : std::format("{} ({})", n, driver);
+}
+
+}  // namespace
 
 auto PlanGenericPorts(const std::vector<XdpZoneEdges>& zones,
                       const std::map<int, XdpPortCaps>& caps)
@@ -68,7 +92,9 @@ auto PlanGenericPorts(const std::vector<XdpZoneEdges>& zones,
               why.target_ifname = cit->second.ifname;
               why.target_driver = cit->second.driver;
             }
-            why.target_lacks_xmit = !out.contains(target);
+            why.cause = TargetCause(cit == caps.end() ? XdpPortCaps{}
+                                                      : cit->second,
+                                    out.contains(target));
             out.emplace(port, why);
             changed = true;
           }
@@ -79,31 +105,93 @@ auto PlanGenericPorts(const std::vector<XdpZoneEdges>& zones,
   return out;
 }
 
+auto XdpAttachOrder(const std::vector<XdpZoneEdges>& zones)
+    -> std::vector<std::string> {
+  std::map<std::string, std::vector<std::string>> dests;
+  for (const auto& z : zones) {
+    auto& d = dests[z.zone];
+    d.insert(d.end(), z.redirects_to.begin(), z.redirects_to.end());
+  }
+  std::vector<std::string> order;
+  // 0 unseen, 1 on the walk's path (a cycle), 2 placed.
+  std::map<std::string, int> state;
+  // Depth first, each zone placed after its destinations. The depth is
+  // the number of zones at most, a handful.
+  auto place = [&](auto&& self, const std::string& zone) -> void {
+    if (state[zone] != 0) return;
+    state[zone] = 1;
+    for (const auto& d : dests[zone]) {
+      if (dests.contains(d)) self(self, d);
+    }
+    state[zone] = 2;
+    order.push_back(zone);
+  };
+  for (const auto& z : zones) place(place, z.zone);
+  return order;
+}
+
+auto XdpPortsToPromote(const std::set<int>& planned,
+                       const std::map<int, XdpGenericReason>& generic,
+                       const std::map<int, XdpPortCaps>& caps)
+    -> std::vector<int> {
+  std::vector<int> out;
+  for (int idx : planned) {
+    auto it = caps.find(idx);
+    if (it == caps.end() || generic.contains(idx)) continue;
+    if (it->second.native && !it->second.runs_native) out.push_back(idx);
+  }
+  return out;
+}
+
 auto DescribeGenericReason(const XdpPortCaps& port,
                            const XdpGenericReason& why) -> std::string {
-  auto name = [](const std::string& ifname, int ifindex,
-                 const std::string& driver) {
-    std::string n = ifname.empty() ? std::format("ifindex {}", ifindex)
-                                   : ifname;
-    return driver.empty() ? n : std::format("{} ({})", n, driver);
-  };
   const std::string target =
-      name(why.target_ifname, why.target_ifindex, why.target_driver);
-  const std::string cause =
-      why.target_lacks_xmit
-          ? std::format("{} cannot take frames redirected from native "
-                        "XDP (its driver has no ndo_xdp_xmit, or no "
-                        "native XDP)",
-                        target)
-          : std::format("{} runs generic XDP itself, and a frame "
-                        "redirected from native XDP is not taken there",
-                        target);
+      PortName(why.target_ifname, why.target_ifindex, why.target_driver);
+  std::string cause;
+  switch (why.cause) {
+    case XdpTargetCause::kNoNativeXdp:
+      cause = std::format("{} has no native XDP, and with it no "
+                          "ndo_xdp_xmit to take frames redirected from "
+                          "native XDP",
+                          target);
+      break;
+    case XdpTargetCause::kNoNdoXmit:
+      cause = std::format("{} runs native XDP, but its driver has no "
+                          "ndo_xdp_xmit to take frames redirected from "
+                          "native XDP",
+                          target);
+      break;
+    case XdpTargetCause::kNoXmitWithoutNativeProgram:
+      cause = std::format("{} offers no ndo_xdp_xmit while no native XDP "
+                          "program runs on it (its driver sets one up "
+                          "only for such a program), and it runs none: a "
+                          "port goes native only once every port it "
+                          "redirects to takes frames from native XDP, so "
+                          "two such ports redirecting into each other "
+                          "both stay generic",
+                          target);
+      break;
+    case XdpTargetCause::kMadeGeneric:
+      cause = std::format("{} runs generic XDP itself, and a frame "
+                          "redirected from native XDP is not taken there",
+                          target);
+      break;
+  }
   return std::format(
       "{} in zone '{}' runs generic XDP: it redirects to zone '{}', and "
       "{}. In native mode every frame forwarded that way would be "
       "dropped; generic is slower and delivers them",
-      name(port.ifname, port.ifindex, port.driver), why.zone,
+      PortName(port.ifname, port.ifindex, port.driver), why.zone,
       why.dest_zone, cause);
+}
+
+auto DescribeNoNativeXdp(const XdpPortCaps& port, bool refused)
+    -> std::string {
+  return std::format(
+      "{} {}: it runs generic XDP, which is slower and delivers every "
+      "redirect",
+      PortName(port.ifname, port.ifindex, port.driver),
+      refused ? "refused a native XDP attach" : "has no native XDP");
 }
 
 auto XdpPortsJson(const std::vector<XdpPortReport>& ports,

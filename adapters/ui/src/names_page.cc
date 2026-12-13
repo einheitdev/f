@@ -341,8 +341,10 @@ auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,
          {"via", client == src ? std::string() : src},
          {"dst", Endpoint(f.value("dst", std::string()), f.value("dport", 0))},
          {"name", f["name"].is_string() ? f["name"].get<std::string>() : ""},
-         {"rule", f["rule"].is_number() ? std::to_string(f["rule"].get<int>())
-                                        : std::string()},
+         // Where the deciding rule is in the policy, as the drop
+         // inspector names it (`rules.fw:56`), and the rule itself.
+         {"rule", f.value("rule_at", std::string())},
+         {"rule_text", f.value("rule_text", std::string())},
          {"idle", std::format("{}s", f.value("idle_s", 0))},
          {"client", client}});
   }
