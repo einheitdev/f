@@ -235,12 +235,32 @@ static __always_inline __u32 fwl_ctx_mark(struct xdp_md *ctx) {
 // is a constant once inlined. FWL_XA_REACH bounds the offset for the
 // verifier.
 #define FWL_XA_REACH 256
+// FWL_XA_REACH's bit and every bit below it: masking an offset no
+// greater than FWL_XA_REACH with it leaves the offset as it is.
+#define FWL_XA_MASK 0x1ff
+
+// The offset `off`, already checked against FWL_XA_REACH, masked in the
+// register the access adds to the frame's start. The check alone does
+// not satisfy Linux 6.6's verifier: clang spills `off` to the stack,
+// checks one fill of it and adds another, and 6.6 gives a spilled
+// scalar no id, so the bound the check learns stays in the register it
+// checked (6.12 carries it to the slot and the other fill); the
+// pointer's offset is unbounded and no data_end check gives it a range
+// ("R1 offset is outside of the packet"). The mask is opaque to clang,
+// which cannot fold it into the check, and bounds the very value the
+// access adds, through any spill.
+static __always_inline __u64 fwl_xa_bound(__u32 off) {
+  __u64 o = off;
+  asm volatile("%0 &= %1" : "+r"(o) : "i"(FWL_XA_MASK));
+  return o;
+}
+
 static __always_inline long fwl_xa_load(struct xdp_md *ctx, __u32 off,
                                         void *to, __u32 len) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   if (off > FWL_XA_REACH) return -1;
-  __u8 *p = (__u8 *)data + off;
+  __u8 *p = (__u8 *)data + fwl_xa_bound(off);
   if ((void *)(p + len) > data_end) return -1;
   __builtin_memcpy(to, p, len);
   return 0;
@@ -252,7 +272,7 @@ static __always_inline long fwl_xa_store(struct xdp_md *ctx, __u32 off,
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   if (off > FWL_XA_REACH) return -1;
-  __u8 *p = (__u8 *)data + off;
+  __u8 *p = (__u8 *)data + fwl_xa_bound(off);
   if ((void *)(p + len) > data_end) return -1;
   __builtin_memcpy(p, from, len);
   return 0;
@@ -271,7 +291,7 @@ static __always_inline long fwl_xa_csum(struct xdp_md *ctx, __u32 off,
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   if (off > FWL_XA_REACH) return -1;
-  __u16 *field = (void *)((__u8 *)data + off);
+  __u16 *field = (void *)((__u8 *)data + fwl_xa_bound(off));
   if ((void *)(field + 1) > data_end) return -1;
   __u16 c = *field;
   int mangled = (flags & BPF_F_MARK_MANGLED_0) != 0;
