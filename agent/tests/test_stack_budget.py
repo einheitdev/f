@@ -227,6 +227,7 @@ def all_shapes():
     yield f"{name}-l7-bypass", with_l7(text, "bypass")
     if shape["fqdn_on"]:
       yield f"{name}-sni", render(shape, SNI_SLOTS)
+      yield f"{name}-sni-fwl7", render(shape, SNI_SLOTS, fw=[fw_l7()])
     yield f"{name}-fwl7", render(shape, fw=[fw_l7()])
   for name, shape in covering():
     yield name, render(shape)
@@ -336,7 +337,8 @@ def test_the_widest_pods_hooks_keep_a_margin(measured):
   # Room for what phase 4 adds to the pods' hooks: 32 bytes, the
   # granule of the tighter count, 6.6's.
   names = {n for w, _ in widest()
-           for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7")}
+           for n in (w, f"{w}-l7", f"{w}-sni", f"{w}-fwl7",
+                     f"{w}-sni-fwl7")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
       assert chain.bytes <= LIMIT - 32, (shape, obj, kernel, str(chain))
@@ -476,3 +478,20 @@ def test_the_firewall_shape_holds_by_name_in_the_pods_ingress():
       if t in ids:
         assert f"fwl_tbl_{ids[t]} " not in src, (name, t)
     assert len(e.by_name()) == 4
+
+def test_by_name_beside_tls_costs_what_its_head_reads(measured):
+  # A FirewallPolicy by name beside an FQDNPolicy's tls: one park, its
+  # rules by name before the sets of names, what the sender's policy
+  # admits otherwise in the datapath tail (fwl's rule 10), whose maps
+  # the hook reads already. Its head's selector and fed table are what
+  # it adds.
+  for name, shape in widest():
+    if not shape["fqdn_on"]:
+      continue
+    sni = measured.maps[f"{name}-sni"]["pods.tc_ingress"]
+    both = measured.maps[f"{name}-sni-fwl7"]["pods.tc_ingress"]
+    assert both <= sni + 2, (name, sni, both)
+    text = render(shape, SNI_SLOTS, fw=[fw_l7()])
+    src = emitter.emit_bundle(analyzer.analyze(parser.parse(text)))[
+      "pods.tc_ingress.bpf.c"]
+    assert "__u32 fwl_l7t = " in src, name

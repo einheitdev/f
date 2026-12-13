@@ -784,7 +784,7 @@ def _pairs(site, families, blocks):
               if "cidrcache" not in peer or f in blocks]
   return pairs
 
-def _sni_lines(admit, families, blocks, extra, slots):
+def _sni_lines(admit, families, blocks, extra, slots, fw_lines=()):
   """The pods' egress check when an FQDNPolicy's `tls` holds connections
   for f-l7 (fqdn.py, "The name the connection says"), after the
   destination's ingress check.
@@ -799,16 +799,31 @@ def _sni_lines(admit, families, blocks, extra, slots):
   its SNI is one of the names of a set its pod is in; the rules from
   the first by name on read only what f-l7 reads (fwl's rule 5), which
   is why the check that needs `pkt.endpoint` comes before them. The
-  established shortcut above says `and not l7` (rule 9)."""
+  established shortcut above says `and not l7` (rule 9).
+
+  With `fw_lines`, the FirewallPolicies' rules by name
+  (`_firewall_l7_lines`), both are decided at the one park: what
+  nothing admits is dropped before it; then the FirewallPolicies' drops
+  by name and the sets of names, which f-l7 decides; then what the
+  sender's policy admits by anything but `pol_sni`, which f-l7 cannot
+  read and the park reads for it (fwl's rule 10, the datapath tail),
+  and the drop. So a FirewallPolicy drops a connection by its name
+  whatever admitted it, and takes nothing else away."""
   other = _pairs("egress", families, blocks) + list(extra)
-  out = [f"{admit} if not (pkt.endpoint in iso_eg)"]
-  out += [f"    or {c}" for c in other]
   sni = [f"(pkt.endpoint, ident({a}, fqdn_resolved)) in pol_sni"
          for f, a in ((4, "pkt.dst_ip"), (6, "pkt.dst_ip6"))
          if f in families]
-  out += _drop_unless_pairs("pkt.endpoint in iso_eg", sni)
+  admitted = [f"{admit} if not (pkt.endpoint in iso_eg)"]
+  admitted += [f"    or {c}" for c in other]
+  if fw_lines:
+    out = _drop_unless_pairs("pkt.endpoint in iso_eg", other + sni)
+    out += list(fw_lines)
+  else:
+    out = list(admitted)
+    out += _drop_unless_pairs("pkt.endpoint in iso_eg", sni)
   out += [
-    "# Admitted only by a policy that reads the SNI: f-l7 decides by",
+    "# Admitted " + ("" if fw_lines else "only ")
+    + "by a policy that reads the SNI: f-l7 decides by",
     "# the name the connection says, once per connection.",
   ]
   for k in range(slots):
@@ -817,6 +832,11 @@ def _sni_lines(admit, families, blocks, extra, slots):
       src = f"({src} or pkt.src_ip6 in sni_src6_{k})"
     out.append(f"{admit} if pkt.dst_port in sni_ports and {src} and "
                f"tls.sni in sni_names{k}")
+  if fw_lines:
+    out += [
+      "# Admitted by the sender's policy otherwise: read by the park",
+      "# for f-l7, which reads no identity.",
+    ] + admitted
   out.append("drop")
   return out
 
@@ -923,11 +943,12 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   `fw_l7`: the names of the FirewallPolicies of `firewall` whose rules
   by name are in force on this node (`_firewall_partial`): they close
   the pods' @tc_ingress, after every per-packet check, where f-l7
-  decides them (`_firewall_l7_lines`); never with `sni_slots`.
+  decides them (`_firewall_l7_lines`); with `sni_slots`, before the
+  sets of names, at the same park (`_sni_lines`).
   """
   sizes = sizes or {}
   sni_slots = sni_slots if fqdn_on else 0
-  fw_l7 = () if sni_slots else tuple(fw_l7)
+  fw_l7 = tuple(fw_l7)
   fw_l7_lines = _firewall_l7_lines(firewall, fw_l7, dual)
 
   def size(name):
@@ -1182,7 +1203,8 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     out += _drop_unless("ident(pkt.dst_ip6, ipcache6) in iso_in",
                         "ingress_at_sender", (6,), blocks_in)
   if sni_slots:
-    out += _sni_lines(admit, families, blocks_eg, extra_eg, sni_slots)
+    out += _sni_lines(admit, families, blocks_eg, extra_eg, sni_slots,
+                      fw_l7_lines)
   else:
     out += fw_l7_lines
     out.append(admit)
@@ -1506,20 +1528,17 @@ def _pod_addresses(config, dual, by_ip, pod_keys, extra6, selects):
         v6.add(f"{addr}/128")
   return v4, v6
 
-def _firewall_partial(config, dual, fw_here, sni_slots, by_ip, pod_keys,
-                      extra6, tables, roles):
+def _firewall_partial(config, dual, fw_here, by_ip, pod_keys, extra6,
+                      tables, roles):
   """(names of the FirewallPolicies whose rules by name are in force on
   this node, {name: why} of those whose rules by name are not).
 
   Rules by name need Layer 7 on the node (fd refuses a bundle that
-  holds connections without it), and the pods' @tc_ingress has one
-  park: while an FQDNPolicy's `tls` holds connections there, what its
-  admission lets through before the park (by `pkt.endpoint`, which
-  f-l7 cannot read) would pass a FirewallPolicy's drops by name
-  unread, so they are left out rather than enforced on some
-  connections. The rest of such a policy is in force. For those in
-  force, the selected pods' addresses on this node go into `tables`
-  (`<prefix>_l7src`, `<prefix>_l7src6`), which f-l7 alone reads."""
+  holds connections without it); without it the rest of such a policy
+  is in force. Beside an FQDNPolicy's `tls` they are decided at the
+  same park (`_sni_lines`). For those in force, the selected pods'
+  addresses on this node go into `tables` (`<prefix>_l7src`,
+  `<prefix>_l7src6`), which f-l7 alone reads."""
   on, partial = [], {}
   for fw in fw_here:
     rules = fw.by_name()
@@ -1532,11 +1551,6 @@ def _firewall_partial(config, dual, fw_here, sni_slots, by_ip, pod_keys,
       partial[fw.name] = what + (
         "it has no Layer 7 (the chart's l7.enabled, kubectl f install "
         "--l7); the rest of the policy is in force")
-    elif sni_slots:
-      partial[fw.name] = what + (
-        "an FQDNPolicy's tls holds the pods' connections here, and a "
-        "node's pods have one place where f-l7 holds connections; the "
-        "rest of the policy is in force")
     if fw.name in partial:
       # Nor the tables only those rules read: the text declares none.
       for t in fw.by_name_tables:
@@ -1817,8 +1831,7 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                     by_ip, pod_keys, extra_pod_ips6, tables, roles,
                     warnings)
   fw_l7, fw_partial = _firewall_partial(
-    config, dual, fw_here, len(sni.slots) if fqdn_on else 0, by_ip,
-    pod_keys, extra_pod_ips6, tables, roles)
+    config, dual, fw_here, by_ip, pod_keys, extra_pod_ips6, tables, roles)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(

@@ -70,11 +70,13 @@ pods' addresses on the node, in tables f-l7 alone reads (`l7_only`,
 hook no map; an allow above the tail is carried into it as `not (A)`
 when f-l7 can read A, and left out when A says `and not l7` (it never
 exempts a held connection). `l7` in the policy's own rules is its own
-hold predicate, written out. A node without Layer 7, or whose pods'
-@tc_ingress already holds connections for an FQDNPolicy's `tls` (one
-park, whose admission reads what f-l7 cannot), leaves the tails out and
-says so (`translate.Plan.firewall_partial`, `Health`): the rest of the
-policy is in force, its drops by name are not.
+hold predicate, written out. Beside an FQDNPolicy's `tls` the tails go
+before its sets of names at the same park, and what the sender's policy
+admits otherwise after them, which the park reads for f-l7 (fwl's rule
+10, the datapath tail; `translate._sni_lines`). A node without Layer 7
+leaves the tails out and says so (`translate.Plan.firewall_partial`,
+`Health`): the rest of the policy is in force, its drops by name are
+not.
 """
 
 import argparse
