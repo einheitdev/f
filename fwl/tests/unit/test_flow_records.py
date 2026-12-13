@@ -126,7 +126,7 @@ class TestTheLanguage:
                    "@tc_ingress(pods)\nallow\n")
 
   def test_the_unknown_attribute_message_names_them(self):
-    with pytest.raises(FwlException, match="flow_records and flow_sample"):
+    with pytest.raises(FwlException, match="flow_records, flow_sample"):
       parser.parse("endpoints pods { flows = on }\n"
                    "@tc_ingress(pods)\nallow\n")
 

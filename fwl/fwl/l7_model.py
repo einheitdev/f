@@ -10,7 +10,9 @@ what the program does with the segment and what the entry is after it.
 `LAYER7_REDESIGN.md` § 2.2 to § 2.12, with `LAYER7_PHASE1.md`'s
 findings 3 (no released prefix in the datapath), 4 (the park makes
 the entry, and marks it) and 6 (milestone 7: what goes up to the tc
-companion).
+companion). Milestone 5's park at an endpoints zone's @tc_ingress
+(`tc`) is the same machine but for one thing: nothing goes up to a
+companion; a fail-closed segment's RSTs are sent from the park itself.
 """
 from __future__ import annotations
 
@@ -100,9 +102,14 @@ def closed(state: int) -> bool:
 
 
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
-         fail_open: bool) -> tuple[Outcome, CtValue | None]:
+         fail_open: bool,
+         tc: bool = False) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
-  one whose header the parse could not reach (UNREACHABLE)."""
+  one whose header the parse could not reach (UNREACHABLE). `tc`: the
+  park at an endpoints zone's @tc_ingress, which resets both ends of a
+  fail-closed flow itself (the RSTs' own tally, which depends on the
+  routes the FIB finds, is not modelled) and strips a Fast Open SYN
+  where it stands (`up` is STRIP all the same: the rules decide)."""
   if seg.parsed == UNREACHABLE:
     return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
@@ -157,6 +164,8 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       return Outcome(False, stat="unavailable_bypass"), r(
         e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
         l7_state=l7_abi.L7_ALLOW)
+    if tc:
+      return Outcome(True, stat="unavailable_drop"), e
     if seg.plain:
       return Outcome(True, stat="unavailable_drop",
                      up=l7_abi.META_RESET), e

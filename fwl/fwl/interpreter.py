@@ -1144,7 +1144,7 @@ def evaluate_full(
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
   if l7 is not None:
-    _l7_after(result, l7)
+    _l7_after(result, l7, program.hook.is_tc)
     result.l7_stats = dict(l7.stats)
   if result.action is XdpAction.TX and result.decided_by != "l7":
     # What the entry program does with a block's `reject`
@@ -1466,9 +1466,19 @@ def _evaluate_policy(
   dispatching = (l7env is not None and park is not None and park.dispatch
                  and program.function is None)
   held = dispatching and _l7_holds(program, packet, ctx)
+  # f-l7's own segments skip every @tc_egress policy; the zone's
+  # translation (`_evaluate_egress`) still applies to them.
+  egress = program.hook.kind == ast.HOOK_TC_EGRESS
+  if l7env is not None and egress and l7env.marked:
+    return EvalResult(action=XdpAction.PASS, decided_by="l7_mark")
   # The server-facing check parses as a block with a park does, in
-  # every block of the bundle (`fwl_l7_parse`).
-  if l7env is not None and not held and _l7_reply(
+  # every @xdp block of the bundle (`fwl_l7_parse`), in a @tc_ingress
+  # block with a park, and in the @tc_egress block of a zone whose
+  # @tc_ingress holds flows.
+  checks = l7env is not None and (
+    not program.hook.is_tc or park is not None
+    or (egress and program.hook.interface in l7env.tc_holders))
+  if checks and not held and _l7_reply(
       packet.get("_deep", packet), ct, l7env):
     return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
@@ -2670,6 +2680,13 @@ class L7Env:
   # The last packet is a Fast Open SYN the park let through
   # (`l7park.fwl_l7_mark_tfo`), settled by `_l7_after`.
   tfo: bool = False
+  # The endpoints zones whose @tc_ingress block holds flows
+  # (`emitter.tc_holding_zones`): their @tc_egress block runs the
+  # server-facing check.
+  tc_holders: frozenset = frozenset()
+  # The packet carries f-l7's mark (fd.yaml `l7.mark`): one f-l7 or a
+  # tc park sent, which no @tc_egress policy judges (`fwl_l7_marked`).
+  marked: bool = False
 
   def heartbeat(self) -> int:
     """The heartbeat as the cfg map would hold it."""
@@ -2793,7 +2810,8 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
     return None, None
   seg = _l7_segment(packet)
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
-                           env.heartbeat(), park.fail_open)
+                           env.heartbeat(), park.fail_open,
+                           tc=program.hook.is_tc)
   if new is not None:
     ctx.ct.l7_put(key, new)
     env.last_key = key
@@ -2819,21 +2837,24 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   return None, None
 
 
-def _l7_after(result: "EvalResult", env: L7Env) -> None:
+def _l7_after(result: "EvalResult", env: L7Env, tc: bool = False) -> None:
   """`fwl_l7_after`: a Fast Open SYN the park let through and the
   rules forwarded goes up to the tc companion (XDP_PASS, tagged) to have
   its data taken off; whatever else the rules did stands. Modelled for a
   redirect into a zone of one interface: into one of several, the
   bridged frame's flood cannot be handed over and the program drops the
   SYN (`tfo_drop`), which needs the destination's interface count the
-  interpreter is not given."""
+  interpreter is not given. At an endpoints zone's @tc_ingress (`tc`)
+  the park takes the data off itself, and the SYN goes where the rules
+  sent it."""
   if not env.tfo:
     return
   env.tfo = False
   if result.action in (XdpAction.PASS, XdpAction.REDIRECT):
     env.bump("tfo_strip")
-    result.action = XdpAction.PASS
-    result.redirect_zone = None
+    if not tc:
+      result.action = XdpAction.PASS
+      result.redirect_zone = None
 
 
 def _l7_value(node: ast.L7Compare, facts):

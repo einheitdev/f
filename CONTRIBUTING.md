@@ -50,11 +50,15 @@ A change to the language, the compiler or the interpreter comes with corpus case
 
 ### Tests that need root
 
-Without the privilege, the BPF oracle and the tests that build network namespaces are **skipped, not failed**, which is what happens in CI's unprivileged container. A pull request that touches the compiler, the emitter or the datapath has to run them with it. Run fwl's suite as root:
+Without the privilege, the BPF oracle and the tests that build network namespaces are **skipped, not failed**, which is what happens in CI's unprivileged container. A pull request that touches the compiler, the emitter or the datapath has to run them with it. Run fwl's suite as root, in network, mount and pid namespaces of its own with a private bpffs:
 
 ```bash
-cd fwl && sudo ~/.venvs/f/bin/python -m pytest -q
+cd fwl && sudo unshare -n -m -p --fork --kill-child --mount-proc \
+  sh -c 'mount --make-rprivate / && mount -t bpf bpf /sys/fs/bpf &&
+         ip link set lo up && exec ~/.venvs/f/bin/python -m pytest -q'
 ```
+
+Each part is there for a reason. `-n` gives the tests a network namespace with nothing in it but `lo`, so no oracle can reach your machine's interfaces, routes or sysctls. `-m` with `--make-rprivate` and a bpffs mounted over `/sys/fs/bpf` keeps every pin the tests make (the park's rings, `conntrack`, the shared maps) out of the host's bpffs, where a running `fwd` would adopt them. `-p --fork --kill-child` ends every process a test starts when the run ends, however it ends. **`--mount-proc` is not optional with `-p`:** without it `/proc` is still the host's, so `/proc/<pid>` names the host's process with that number, and `setns(2)` on its `ns/net` enters the host's network namespace. The benches enter the namespaces they hold by pidfd (`os.pidfd_open`, then `setns` on it, Linux 5.8), never by a `/proc/<pid>` path, and `fwl/tests/unit/test_netns_by_pidfd.py` fails if that pattern comes back; `nsenter -t <pid>` opens the same path, so a script that uses it checks that `/proc/self` is its own pid first.
 
 The BPF oracle loads each program and runs it with `BPF_PROG_TEST_RUN`, which attaches nothing; the oracles that need an interface create a private network namespace and their veths inside it, so nothing is attached to your machine's own interfaces.
 

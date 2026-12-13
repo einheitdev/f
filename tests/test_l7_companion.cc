@@ -110,6 +110,28 @@ TEST(L7CompanionSpecTest, OneThatDidNotCompileIsRefused) {
   EXPECT_NE(c.error().find("did not compile"), std::string::npos);
 }
 
+TEST(L7CompanionSpecTest, AParkAtTcIngressHasNone) {
+  // An endpoints zone's park strips and resets itself: no companion is
+  // asked of it, and one beside an XDP park still is.
+  auto c = ParseL7Companions(Manifest(R"({"l7":{
+      "zones":{"pods":{"zone_id":1,"hook":"tc_ingress"},
+               "lan":{"zone_id":2}},
+      "companions":{"lan":{"object":"lan.l7tc.bpf.o"}}}})"));
+  ASSERT_TRUE(c.has_value()) << c.error();
+  EXPECT_EQ(c->size(), 1U);
+  EXPECT_TRUE(c->contains("lan"));
+  EXPECT_FALSE(c->contains("pods"));
+}
+
+TEST(L7CompanionSpecTest, AnXdpParkStillNeedsOne) {
+  auto c = ParseL7Companions(Manifest(R"({"l7":{
+      "zones":{"pods":{"zone_id":1,"hook":"tc_ingress"},
+               "lan":{"zone_id":2,"hook":"xdp"}},
+      "companions":{}}})"));
+  ASSERT_FALSE(c.has_value());
+  EXPECT_NE(c.error().find("'lan'"), std::string::npos) << c.error();
+}
+
 TEST(L7CompanionSpecTest, ASectionOfAnotherShapeIsRefused) {
   EXPECT_FALSE(ParseL7Companions(Manifest(
       R"({"l7":{"zones":{},"companions":[]}})")).has_value());

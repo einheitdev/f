@@ -189,7 +189,10 @@ def ruleset(program: ast.Program, source_text: str | None = None
   zones = {}
   for zp in zps:
     park = zp.l7_park
-    decl = next((z for z in program.zones if z.name == zp.zone_name), None)
+    # An endpoints zone's L7 attributes are on its `endpoints`
+    # declaration.
+    decls = program.endpoints if zp.hook.is_tc else program.zones
+    decl = next((z for z in decls if z.name == zp.zone_name), None)
     rules = []
     for i, r in enumerate(zp.rules):
       if i < park.position:

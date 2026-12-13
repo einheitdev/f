@@ -1873,7 +1873,8 @@ def _l7_env(full, program, tables) -> "interpreter.L7Env | None":
 
   def decide(wire, facts):
     return interpreter.l7_decide(zp, wire, facts, tables)
-  return interpreter.L7Env(standin=l7_standin.Standin(decide))
+  return interpreter.L7Env(standin=l7_standin.Standin(decide),
+                           tc_holders=emitter.tc_holding_zones(full))
 
 
 def _l7_rule_name(value: l7_abi.CtValue, program) -> Any:

@@ -1936,6 +1936,21 @@ auto SyncObjectMaps(
     int ct6 = FindMap(obj, "conntrack6");
     if (ct6 >= 0) handles.conntrack6_fd = ct6;
   }
+  // The Layer 7 park's maps: pinned, so every object of the bundle holds
+  // the same ones; taken from the first that has them, a zone's @xdp
+  // object or an endpoints zone's @tc_ingress one (fwl's milestone 5).
+  for (size_t r = 0; r < l7::kRingMaps.size(); ++r) {
+    if (handles.l7_ring_fds.at(r) < 0) {
+      handles.l7_ring_fds.at(r) =
+          FindMap(obj, std::string(l7::kRingMaps.at(r)).c_str());
+    }
+  }
+  if (handles.l7_cfg_fd < 0) {
+    handles.l7_cfg_fd = FindMap(obj, std::string(l7::kCfgMap).c_str());
+  }
+  if (handles.l7_stats_fd < 0) {
+    handles.l7_stats_fd = FindMap(obj, std::string(l7::kStatsMap).c_str());
+  }
 
   // Populate this object's geoip LPM tries from the bundle's
   // geoip.json (no-op for bundles without geoip() calls).
@@ -3092,21 +3107,6 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     if (handles.drop_stats_fd < 0) {
       handles.drop_stats_fd = FindMap(obj, "fwl_drop_stats");
     }
-    // The Layer 7 park's maps: pinned, so every zone object of the
-    // bundle holds the same ones; taken from the first that has them.
-    for (size_t r = 0; r < l7::kRingMaps.size(); ++r) {
-      if (handles.l7_ring_fds.at(r) < 0) {
-        handles.l7_ring_fds.at(r) =
-            FindMap(obj, std::string(l7::kRingMaps.at(r)).c_str());
-      }
-    }
-    if (handles.l7_cfg_fd < 0) {
-      handles.l7_cfg_fd = FindMap(obj, std::string(l7::kCfgMap).c_str());
-    }
-    if (handles.l7_stats_fd < 0) {
-      handles.l7_stats_fd = FindMap(obj, std::string(l7::kStatsMap).c_str());
-    }
-
     // Capture the shared NAT reply-mapping fd; `show nat` reads the
     // live translations out of it, and NatMgr sweeps it.
     if (handles.nat_fd < 0) {

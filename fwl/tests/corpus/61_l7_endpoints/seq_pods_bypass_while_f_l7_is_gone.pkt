@@ -1,0 +1,24 @@
+name: "l7_unavailable = bypass on an endpoints zone: f-l7 gone, a pod's flow passes uninspected"
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  endpoints pods { source_check = off l7_unavailable = bypass }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow
+table_data:
+  blocked: ["*.tiktok.com=1"]
+hook: tc_ingress
+sequence:
+  - name: "the SYN, f-l7 gone"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40020, dst_port=443, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello to a blocked name passes uninspected"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40020, sni="www.tiktok.com")
+    l7_heartbeat: stale
+    expected:
+      bpf_action: allow
+      l7: { stats: { unavailable_bypass: 1 }, state: allow, rule: bypass }

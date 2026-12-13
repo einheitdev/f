@@ -206,26 +206,35 @@ class _Pod:
     os.read(ready_r, 1)
     os.close(ready_r)
     self.pid = pid
+    # The holder is named by a pidfd, never by /proc/<pid>: in a pid
+    # namespace of its own with the host's /proc still mounted, that
+    # path is the host's process of the same number, and setns(2) on
+    # its ns/net enters the host's network namespace. The child cannot
+    # be reaped before close(), so the pid is still the holder's here.
+    self._pidfd = os.pidfd_open(pid)
     self._hold = hold_w
 
   def enter(self, fn):
-    """Run `fn()` inside this namespace and return its result."""
-    own = os.open("/proc/self/ns/net", os.O_RDONLY)
-    target = os.open(f"/proc/{self.pid}/ns/net", os.O_RDONLY)
+    """Run `fn()` inside this namespace and return its result.
+
+    setns(2) on a pidfd needs Linux 5.8. It moves the calling thread
+    only, so the way back is the thread's own namespace.
+    """
+    own = os.open("/proc/thread-self/ns/net", os.O_RDONLY)
     try:
-      os.setns(target, os.CLONE_NEWNET)
+      os.setns(self._pidfd, os.CLONE_NEWNET)
       try:
         return fn()
       finally:
         os.setns(own, os.CLONE_NEWNET)
     finally:
       os.close(own)
-      os.close(target)
 
   def close(self):
     """Let the holder exit, and reap it."""
     os.close(self._hold)
     os.waitpid(self.pid, 0)
+    os.close(self._pidfd)
 
 
 def _veth_into(pod: _Pod, host: str, host_mac: str, peer: str,

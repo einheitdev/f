@@ -1056,6 +1056,13 @@ class EndpointsDecl:
   flow_records_span: "Span | None" = None
   flow_sample: int = 1
   flow_sample_span: "Span | None" = None
+  # Layer 7 (FWL_V04_SPEC.md § Layer 7), as a `zone` has them: what a
+  # flow the zone's @tc_ingress block holds meets while f-l7 is gone,
+  # and whether the names of the flows it allows are recorded too.
+  l7_bypass: bool = False
+  l7_unavailable_span: "Span | None" = None
+  l7_names_all: bool = False
+  l7_names_span: "Span | None" = None
 
   @property
   def is_tunnel(self) -> bool:
