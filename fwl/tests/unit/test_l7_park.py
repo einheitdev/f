@@ -12,13 +12,16 @@ namespace of their own (`sudo unshare -n`): BPF_PROG_TEST_RUN touches
 no interface.
 """
 import dataclasses
+import ipaddress
 import json
 import random
+import struct
 
 import pytest
 
 from fwl import analyzer, ast, bpf_runner, emitter, l7_abi, l7_bench
 from fwl import l7_model, l7park, log_abi, parser
+from fwl import parse_through as pt
 from fwl.interpreter import XdpAction
 
 _SKIP_NO_BPF = pytest.mark.skipif(
@@ -250,8 +253,12 @@ class Flow:
   """
 
   def __init__(self, bench, client, server, cport, sport, *, key=None,
-               reply_from=None, fail_open=False, fwd_obj=0, reply_obj=0):
+               reply_from=None, fail_open=False, fwd_obj=0, reply_obj=0,
+               frame_kw=None):
     self.b = bench
+    # What else every frame of the flow carries (`l7_bench.frame`'s
+    # tags and extension headers), both ways.
+    self.frame_kw = frame_kw or {}
     self.client, self.server = client, server
     self.cport, self.sport = cport, sport
     self.key = key or (client, server, cport, sport)
@@ -296,7 +303,8 @@ class Flow:
   def send(self, flags, seq=0, ack=0, payload=b"", **kw):
     """A segment from the client."""
     frame = l7_bench.frame(self.client, self.server, self.cport, self.sport,
-                           seq=seq, ack=ack, flags=flags, payload=payload)
+                           seq=seq, ack=ack, flags=flags, payload=payload,
+                           **self.frame_kw)
     return self._step(frame, _seg(flags, seq, ack, payload), "fwd",
                       self.fwd_obj, **kw)
 
@@ -304,7 +312,7 @@ class Flow:
     """A segment from the server, as it arrives at the box."""
     s, d, sp, dp = self.reply_from
     frame = l7_bench.frame(s, d, sp, dp, seq=seq, ack=ack, flags=flags,
-                           payload=payload)
+                           payload=payload, **self.frame_kw)
     return self._step(frame, _seg(flags, seq, ack, payload), "reply",
                       self.reply_obj, **kw)
 
@@ -601,6 +609,248 @@ class TestParse:
     assert got == XdpAction.PASS
     assert routed.stats() == s0
     assert routed.ct(C4, S4, 40044, 22) is None
+
+
+# --- Parse-through (milestone 6): what the park and the prelude read past
+
+# Frames the park must read through to hold their flow: (name, family,
+# `l7_bench.frame` arguments, the TCP header's offset from the IP header).
+THROUGH = [
+  ("802.1ad", 4, dict(vlan=100, outer_tpid=0x88A8), 20),
+  ("802.1ad+802.1Q", 4, dict(vlan=100, outer_tpid=0x88A8,
+                             inner_vlan=20), 20),
+  ("802.1Q+802.1Q", 6, dict(vlan=100, inner_vlan=20), 40),
+  ("hop-by-hop", 6, dict(ext=("hbh",)), 48),
+  ("destination options", 6, dict(ext=("dst",)), 48),
+  ("routing", 6, dict(ext=("rt",)), 48),
+  ("the whole recommended chain", 6,
+   dict(ext=("hbh", "dst", "rt", "dst", "dst")), 80),
+  ("an atomic fragment", 6, dict(ext=("hbh", "frag"), frag6=(0, False)), 56),
+  ("QinQ and a chain", 6, dict(vlan=7, outer_tpid=0x88A8, inner_vlan=8,
+                               ext=("hbh", "dst")), 56),
+]
+
+
+def _through(bench, family, kw, l4_off, cport=44000):
+  """One flow behind `kw`'s headers: held, copied with the TCP header
+  where it is, allowed, then a second flow denied with its reply dropped
+  behind the same headers; every step held to the model."""
+  client, server = (C4, S4) if family == 4 else (C6, S6)
+  f = Flow(bench, client, server, cport, 443, frame_kw=kw)
+  f.beat()
+  f.send("S", seq=1, stat="syn", action=XdpAction.PASS)
+  _, _, events, _ = f.send("PA", seq=2, payload=HELLO, stat="copy")
+  assert events[0].l4_off == l4_off, events[0]
+  assert events[0].data.endswith(HELLO)
+  f.verdict(l7_abi.L7_ALLOW)
+  f.send("PA", seq=2 + len(HELLO), payload=b"more", stat="decided")
+  d = Flow(bench, client, server, cport + 1, 443, frame_kw=kw)
+  d.heartbeat = f.heartbeat
+  d.send("S", seq=1, stat="syn")
+  d.verdict(l7_abi.L7_DENY)
+  d.reply("SA", seq=9, ack=2, stat="reply_deny_drop")
+
+
+def _dropped(bench, fr, stat):
+  """`fr` dropped, counted once in `stat`, and no entry or copy made."""
+  s0 = bench.stats()
+  got, _ = bench.run(fr)
+  delta = {k: v - s0[k] for k, v in bench.stats().items() if v != s0[k]}
+  assert got == XdpAction.DROP
+  assert delta == {stat: 1}, delta
+  assert bench.events() == []
+
+
+def _udp6(ext=()) -> bytes:
+  """A UDP datagram to port 443 behind IPv6 extension headers."""
+  a, b = (ipaddress.ip_address(x) for x in (C6, S6))
+  nh, hdrs = l7_bench.ext6(ext, 17)
+  udp = struct.pack("!HHHH", 5000, 443, 12, 0) + b"quic"
+  ip6 = struct.pack("!IHBB16s16s", 0x60000000, len(hdrs) + len(udp), nh,
+                    64, a.packed, b.packed)
+  return (b"\x02\0\0\0\0\x02\x02\0\0\0\0\x01\x86\xdd" + ip6 + hdrs
+          + udp)
+
+
+class TestParseThroughText:
+  def test_a_block_with_a_park_reads_through(self):
+    full = emitter.emit(with_park(ROUTED, "lan", 0))
+    src = _main(full)
+    assert "fwl_l3_of(ctx)" in src
+    assert "fwl_ip6_chain(ctx, " in src
+    assert f"#define FWL_IP6_EXT_MAX {pt.EXT_MAX}\n" in full
+    # The drop comes before the hold predicate is read.
+    assert src.index("if (fwl_l4_lost(ctx)) {") < src.index(
+      "fwl_l7_park(ctx")
+
+  def test_the_park_reads_through_in_every_object_of_its_bundle(self):
+    """The reply check reads a reply behind the same headers."""
+    prog = with_park(GATEWAY, "lan", 2)
+    xdp = {n: s for n, s in emitter.emit_bundle(prog).items()
+           if 'SEC("xdp")' in s and "fwl_l7_reply" in s}
+    assert sorted(xdp) == ["lan.bpf.c", "wan.bpf.c"]
+    for name, src in xdp.items():
+      helpers = src[:src.index('SEC("xdp")')]
+      assert "FWL_ETH_P_8021AD" in helpers, name
+      assert "fwl_ip6_chain(ctx, (__u32)(l3 - data))" in helpers, name
+
+  def test_a_block_without_a_park_reads_as_it_did(self):
+    """Its prelude stops at the fixed header and the first tag, in a
+    bundle with a park too (the wan block here)."""
+    prog = with_park(GATEWAY, "lan", 2)
+    wan = _main(emitter.emit_bundle(prog)["wan.bpf.c"])
+    prelude = wan[:wan.index("fwl_l7_reply")]
+    for text in ("fwl_l3_of", "fwl_ip6_chain", "fwl_l4_lost"):
+      assert text not in prelude, text
+
+
+@_SKIP_NO_BPF
+class TestParseThrough:
+  @pytest.mark.parametrize("name,family,kw,l4_off", THROUGH,
+                           ids=[t[0] for t in THROUGH])
+  def test_held_through(self, routed, name, family, kw, l4_off):
+    _through(routed, family, kw, l4_off)
+
+  def test_a_chain_past_the_bound_is_dropped_and_counted(self, routed):
+    """Six headers: the TCP header is out of reach, so whether the flow
+    is held cannot be read; dropped, whatever its port."""
+    for port in (443, 22):
+      fr = l7_bench.frame(C6, S6, 44100, port, flags="S", seq=1,
+                          ext=("dst",) * (pt.EXT_MAX + 1))
+      _dropped(routed, fr, "unreachable")
+    assert routed.ct(C6, S6, 44100, 443) is None
+
+  @pytest.mark.parametrize("kw", [
+    dict(ext=("hbh", "dst"), cut=14 + 40 + 12),
+    dict(ext=("hbh",), cut=14 + 40 + 8 + 10),
+  ], ids=["inside the chain", "inside the TCP header"])
+  def test_a_chain_cut_short_is_dropped(self, routed, kw):
+    fr = l7_bench.frame(C6, S6, 44101, 443, flags="S", seq=1, **kw)
+    _dropped(routed, fr, "unreachable")
+
+  def test_an_ipv4_tcp_header_cut_short_is_dropped(self, routed):
+    fr = l7_bench.frame(C4, S4, 44102, 443, flags="S", seq=1,
+                        ip_options=b"\x01" * 40, cut=14 + 60 + 10)
+    _dropped(routed, fr, "unreachable")
+
+  @pytest.mark.parametrize("ext", [("frag",), ("hbh", "dst", "frag")],
+                           ids=["alone", "behind two headers"])
+  def test_an_ipv6_first_fragment_is_dropped(self, routed, ext):
+    """As an IPv4 first fragment is: the box does not reassemble."""
+    routed.heartbeat(l7_bench_now())
+    fr = l7_bench.frame(C6, S6, 44103, 443, flags="PA", seq=2,
+                        payload=HELLO, ext=ext, frag6=(0, True))
+    _dropped(routed, fr, "frag_drop")
+
+  @pytest.mark.parametrize("family", [4, 6])
+  def test_a_later_fragment_is_not_held(self, routed, family):
+    """It carries no TCP header: nothing to hold it by, and its datagram
+    cannot be put together without the first fragment, which is
+    dropped."""
+    if family == 4:
+      fr = l7_bench.frame(C4, S4, 44104, 443, flags="PA", payload=HELLO,
+                          frag_offset=3)
+    else:
+      fr = l7_bench.frame(C6, S6, 44104, 443, flags="PA", payload=HELLO,
+                          ext=("hbh", "frag"), frag6=(24, False))
+    s0 = routed.stats()
+    got, _ = routed.run(fr)
+    assert got == XdpAction.PASS
+    assert routed.stats() == s0
+
+  def test_udp_behind_a_chain_is_neither_held_nor_lost(self, routed):
+    for ext in ((), ("hbh", "dst")):
+      s0 = routed.stats()
+      got, _ = routed.run(_udp6(ext))
+      assert got == XdpAction.PASS
+      assert routed.stats() == s0
+
+
+def _shallow_prelude(monkeypatch):
+  real = emitter._emit_parse_prelude
+
+  def shallow(program, *a, **kw):
+    kw["deep"] = False
+    return real(program, *a, **kw)
+  monkeypatch.setattr(emitter, "_emit_parse_prelude", shallow)
+  # The park's drop reads the flag the shallow prelude does not declare.
+  real_call = l7park.park_call
+  monkeypatch.setattr(
+    l7park, "park_call",
+    lambda *a, **kw: real_call(*a, **kw).replace(
+      "if (fwl_l4_lost(ctx)) {", "if (0) {"))
+
+
+def _park_reads_no_chain(monkeypatch):
+  old = "__u64 ch = fwl_ip6_chain(ctx, (__u32)(l3 - data));"
+  assert old in l7park.HELPERS
+  monkeypatch.setattr(l7park, "HELPERS", l7park.HELPERS.replace(
+    old, "__u64 ch = ((__u64)ip6->nexthdr << 16) | 40;"))
+
+
+def _walk_stops_at_a_fragment_header(monkeypatch):
+  old = "if (h[3] & 1) flags |= FWL_IP6_CHAIN_MORE;\n      off += 8;"
+  assert old in pt.HELPERS
+  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+    old, "if (h[3] & 1) flags |= FWL_IP6_CHAIN_MORE;\n      break;"))
+
+
+def _walk_reads_one_header(monkeypatch):
+  old = "#define FWL_IP6_EXT_MAX 5\n"
+  assert old in pt.HELPERS
+  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+    old, "#define FWL_IP6_EXT_MAX 1\n"))
+
+
+def _reads_one_tag(monkeypatch):
+  old = ("    if (l3_proto == bpf_htons(ETH_P_8021Q)) {\n"
+         "      struct fwl_vlanhdr *vi")
+  assert old in pt.HELPERS
+  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+    old, "    if (0) {\n      struct fwl_vlanhdr *vi"))
+
+
+# Each a way the evasion could come back; `_through` must notice every
+# one on the frames it names.
+_PARSE_DEFECTS = {
+  "the prelude reads the fixed header only": (
+    _shallow_prelude, ("hop-by-hop", "802.1ad+802.1Q")),
+  "the park reads the fixed header only": (
+    _park_reads_no_chain, ("hop-by-hop", "the whole recommended chain")),
+  "the parse reads one tag": (_reads_one_tag, ("802.1Q+802.1Q",)),
+  "the walk stops at a fragment header": (
+    _walk_stops_at_a_fragment_header, ("an atomic fragment",)),
+  "the walk reads one header": (
+    _walk_reads_one_header, ("the whole recommended chain",
+                             "QinQ and a chain")),
+}
+
+
+@_SKIP_NO_BPF
+class TestParseThroughVacuity:
+  @pytest.mark.parametrize("defect", sorted(_PARSE_DEFECTS))
+  def test_a_planted_defect_fails_it(self, defect, monkeypatch):
+    plant, frames = _PARSE_DEFECTS[defect]
+    plant(monkeypatch)
+    with l7_bench.L7Bench(emitter.emit(with_park(ROUTED, "lan", 0))) as b:
+      for name, family, kw, l4_off in THROUGH:
+        if name not in frames:
+          continue
+        with pytest.raises(AssertionError):
+          _through(b, family, kw, l4_off, cport=45000 + 10 * len(name))
+
+  def test_the_lost_drop_is_what_drops_a_long_chain(self, monkeypatch):
+    """Without it, the segment past the bound reaches the rules."""
+    real_call = l7park.park_call
+    monkeypatch.setattr(
+      l7park, "park_call",
+      lambda *a, **kw: real_call(*a, **kw).replace(
+        "if (fwl_l4_lost(ctx)) {", "if (0) {"))
+    with l7_bench.L7Bench(emitter.emit(with_park(ROUTED, "lan", 0))) as b:
+      fr = l7_bench.frame(C6, S6, 44200, 443, flags="S", seq=1,
+                          ext=("dst",) * (pt.EXT_MAX + 1))
+      got, _ = b.run(fr)
+      assert got == XdpAction.PASS
 
 
 # --- Translations: the park keys and copies what the rewrite left -------

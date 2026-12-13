@@ -1,0 +1,18 @@
+name: "an 802.1ad service tag over an 802.1Q tag: the flow is held and denied"
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN, double-tagged"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40110, dst_port=443, syn=true, seq=1000, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello is copied and denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40110, sni="www.tiktok.com", vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }

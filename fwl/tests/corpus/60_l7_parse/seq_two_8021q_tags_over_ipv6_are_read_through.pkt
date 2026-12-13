@@ -1,0 +1,18 @@
+name: "two 802.1Q tags over IPv6: the flow is held, and allowed by name"
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40111, dst_port=443, syn=true, seq=1000, vlan_id=100, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello is copied and the flow allowed"
+    builder: tls6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40111, sni="example.org", vlan_id=100, inner_vlan_id=20)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }

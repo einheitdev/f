@@ -207,7 +207,9 @@ flags).
   gated by an `icmp6_ok` flag. No extension-header chasing: an ICMPv6
   packet behind a Hop-by-Hop or any other extension header has no
   readable `pkt.icmp6.*` (the field reads fall through), identical to
-  the v0.2 rule for L4 fields behind extension headers.
+  the v0.2 rule for L4 fields behind extension headers. A block with
+  a Layer 7 park reads them behind up to five extension headers
+  (§ Layer 7, "Parse-through").
 - A read on the wrong family does not match: `pkt.icmp.type` never
   matches an IPv6 frame (the v4 ICMP parse runs only on EtherType
   `0x0800`), and `pkt.icmp6.type` never matches an IPv4 frame.
@@ -353,15 +355,25 @@ bounds check succeeds, the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
   normally. No regression for any pre-v0.4 program.
 - **Double-tagged (QinQ).** A frame whose outer EtherType is
   `0x88A8` (or a second `0x8100` after the first tag) is a stacked
-  VLAN. v0.4 parses the **outer tag only**: for an `0x8100` outer
-  tag, the outer VID/PCP are exposed and L3 is parsed after the
-  single 4-byte tag; if the real frame carried a second tag, the
-  bytes the parser reads as the real EtherType are actually the
-  inner tag's TPID, so an IP rule will not match (the inner tag is
-  not skipped). For an `0x88A8` outer TPID, v0.4 does not recognize
-  the tag at all (only `0x8100` triggers VLAN parsing); the frame is
-  treated as non-IP and falls through. QinQ inner-tag parsing is
-  deferred to a later version.
+  VLAN. A block without a Layer 7 park parses the **outer tag only**:
+  for an `0x8100` outer tag, the outer VID/PCP are exposed and L3 is
+  parsed after the single 4-byte tag; if the real frame carried a
+  second tag, the bytes the parser reads as the real EtherType are
+  actually the inner tag's TPID, so an IP rule will not match (the
+  inner tag is not skipped). For an `0x88A8` outer TPID, such a block
+  does not recognize the tag at all (only `0x8100` triggers VLAN
+  parsing); the frame is treated as non-IP and falls through.
+- **Stacked tags in a block with a Layer 7 park.** A block that holds
+  flows for inspection (§ Layer 7) reads through what it would
+  otherwise not: an outer tag with TPID `0x8100` or `0x88A8` (802.1ad),
+  and an `0x8100` tag behind it, two tags at most. `pkt.vlan_id` and
+  `pkt.vlan_priority` are the outer tag's, whatever its TPID; L3 is
+  parsed after the last tag. Its hold predicate reads the ports of a
+  double-tagged segment as it reads an untagged one's, so such a
+  segment is held, not passed to the rules after the park undecided
+  (`f.planning/LAYER7_PHASE1.md` finding 7). A third tag is not read
+  through: the frame is not IP to the block. Why only these blocks:
+  § Layer 7, "Parse-through".
 - **Native VLAN (VID = 0).** A priority-tagged frame (tag present,
   VID = 0) is a valid tagged frame: `pkt.vlan_id == 0` matches,
   `pkt.vlan_priority` carries the PCP. This is distinct from an
@@ -374,7 +386,9 @@ bounds check succeeds, the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
 - **Tagged + IPv6 + extension header.** The VLAN shift composes with
   the v0.2 IPv6 rules: L3 starts at offset 18, the IPv6 fixed header
   is read there, and a non-TCP/UDP next-header (extension header)
-  leaves the L4 fields at zero, exactly as in the untagged v6 path.
+  leaves the L4 fields at zero, exactly as in the untagged v6 path. A
+  block with a Layer 7 park walks the extension-header chain behind
+  the tags as it does untagged (§ Layer 7, "Parse-through").
 
 ### Compile errors
 
@@ -415,6 +429,16 @@ fields dict gains `vlan_id` and `vlan_priority` keys so the
 interpreter oracle reads the same values the BPF parser sees. A
 builder call with neither parameter produces an untagged frame
 (unchanged from v0.2).
+
+`inner_vlan_id` and `inner_vlan_priority` add an `0x8100` tag behind
+the outer one, and `outer_tpid=0x88a8` makes the outer tag an 802.1ad
+service tag (the default is `0x8100`; nothing else is accepted, and it
+needs a tag). The decoded fields are what a block without a park reads
+(only the outer VLAN fields and `ether_type`, the TPID it stops at, for
+a frame whose L3 it cannot reach); what a block with a park reads of the
+same bytes is carried under `_deep`, which the interpreter evaluates
+such a block on (§ Layer 7, "Parse-through"). `truncate_to` is refused
+on a frame whose two readings differ.
 
 A seventh builder, `icmperr()`, produces an ICMP **error**: the 8-byte
 ICMP header (whose "unused" word carries the RFC 1191 next-hop MTU for
@@ -593,7 +617,9 @@ The four states:
   are the rules above. The ports are the L4 parse's at the fixed offset
   after the IPv6 header: a frame behind an extension header keys with
   ports 0 and its own next header, so it never matches a TCP or UDP
-  flow. `related` is an ICMPv6 error, types 1 to 4 (destination
+  flow. In a block with a Layer 7 park the ports are read behind the
+  extension-header chain (§ Layer 7, "Parse-through"), so such a frame
+  keys with its own flow's tuple. `related` is an ICMPv6 error, types 1 to 4 (destination
   unreachable, packet too big, time exceeded, parameter problem),
   whose embedded IPv6 header and first 8 transport bytes name a tracked
   flow; packet too big is the one IPv6 cannot do without, since routers
@@ -3603,6 +3629,23 @@ At the first L7 rule's place among the block's rules, after every rewrite, a pac
 
 A packet the hold predicate does not match takes the rules after the park as written, with every L7 rule false: a connection the block does not hold has no Layer 7 facts, and its L7 rules' packet parts are false for it anyway. A connection held by the park is tracked even where the rule that forwards it (`redirect`) tracks nothing (`LAYER7_PHASE1.md` finding 4): its replies read `established`. `fwd` refuses a bundle with an `l7` section until it can run f-l7.
 
+### Parse-through: what a block with a park reads past
+
+The hold predicate is read on the parse prelude's fields, so a segment whose ports the prelude does not read is not held: it goes on to the rules after the park undecided, and its bytes reach the server uninspected. A block with a park therefore reads past what every other block stops at (`fwl/fwl/parse_through.py`), in its prelude and in the park's own parse alike:
+
+- **Two VLAN tags**: an outer tag with TPID `0x8100` or `0x88A8` (802.1ad) and an `0x8100` tag behind it (§ VLAN 802.1Q, "Stacked tags in a block with a Layer 7 park").
+- **IPv4 options**, by the header length, as every block's prelude reads them.
+- **The IPv6 extension-header chain**: hop-by-hop options (0), routing (43), destination options (60) and fragment (44) headers, **five at most**: every chain RFC 8200 § 4.1 recommends of these four (hop-by-hop, destination options, routing, fragment, destination options). The protocol is the next header the walk ends on, the ports are read where it ends, and `conntrack6` keys the flow by them. Other headers end the walk and are the protocol: authentication (51) and ESP (50), which no receiver gets past without a security association, and anything else.
+- **Fragments.** A first fragment (offset 0, the M flag set), IPv4's or IPv6's wherever its fragment header sits in the chain, is read through to its transport header, so a held port's is held, and the park drops it and counts `frag_drop`: the box does not reassemble, and overlapping fragments are the other classic evasion. A later fragment carries no transport header, so nothing holds it; its datagram cannot be put together without the first fragment. An IPv6 atomic fragment (offset 0, no M flag) is a whole segment and is held as one.
+
+At the park's place among the rules, before the hold predicate is read, a segment that may be TCP and whose TCP header this parse cannot reach is **dropped and counted `unreachable`**: an IPv6 chain longer than five headers or cut short by the frame, a TCP header past the end of the frame, an IPv4 header length below 20. Whether the block holds it cannot be read, and passing it would pass bytes f-l7 never saw. That is every such segment, whatever its port; an honest client sends none. A rule before the park still decides such a segment as it is written.
+
+The walks are global BPF functions (`fwl_l3_of`, `fwl_ip6_chain`, `fwl_l4_lost`), each verified once: the verifier then sees one unknown offset where it would otherwise walk the rest of the program once per tag count and per chain length.
+
+**Why only a block with a park.** A block without one reads as it always has: the outer `0x8100` tag only, and the IPv6 fixed header only (FWL_V02_SPEC.md "Extension headers"). Its rules on ports and TCP flags therefore do not match an IPv6 packet behind an extension header, and an `0x88A8` or doubly tagged frame is not IP to it. A deny-list (`drop if pkt.proto == tcp and pkt.dst_port == 22` over `default allow`) passes such a packet; an allow-list by protocol and port with `default drop` drops it. That was decided for this milestone and not changed with it: reading through changes what every existing policy does with those packets (an IPv6 MLD report behind its hop-by-hop header becomes `icmp6` to a rule, a doubly tagged frame meets the rules and their forwarding where it used to go to the stack, which the NAT and the translations do not read through either), so it is a change of its own to every policy, with its own release note. Measured over the corpus with it forced on in every block, the cost would be small (`LAYER7_PHASE1.md`, milestone 6).
+
+The oracles: `fwl/tests/corpus/60_l7_parse` (a TLS flow held and denied behind a hop-by-hop header, behind five headers and decided, double-tagged with 802.1ad and with two 802.1Q tags; a chain of six dropped as `unreachable`, UDP behind five not; first fragments of both families dropped, a later one not held; and a block without a park reading the fixed header only, as the deny-list and the allow-list above), each through all three oracles. The builders' `ext="hbh,dst,rt"` on the IPv6 builders and `outer_tpid=0x88a8` (§ VLAN 802.1Q, "Builder additions") make the frames; their decoded fields are what a block without a park reads, and `_deep` what a block with one reads, which the interpreter evaluates such a block on. `fwl/tests/unit/test_l7_parse_through.py` plants a defect in each oracle and turns each case red; `fwl/tests/unit/test_l7_park.py` holds the BPF to the park's model segment by segment through every header above, both families, and plants five defects in the parse.
+
 ### What the oracles prove
 
 The interpreter (`fwl/fwl/interpreter.py`, `_l7_holds`, `_l7_park_step`, `_l7_reply`, `l7_decide`) works out which connections a block holds from its rules, runs the park's state machine (`fwl/fwl/l7_model.py`) on its conntrack table, and evaluates the rules f-l7 decides over the facts its own parser (`fwl/fwl/l7_parse.py`) reads from the bytes the case sends. The BPF oracle runs the compiled object segment by segment (`fwl/fwl/l7_bench.py`), hands the copies it puts in the rings to the same stand-in for f-l7 (`fwl/fwl/l7_standin.py`, deciding by the interpreter's evaluation) and writes the decision into the entry before the next segment. `.pkt` builders `tls(sni=, alpn=, ech=, records=, pq=, split_at=, part=)` and `http(host=)` (and `tls6`, `http6`) send real ClientHellos and request heads; a sequence step's `expected.l7` checks the park's tally, the entry's L7 state, the deciding rule and the guard, and `l7_heartbeat: stale` stands f-l7 down. Corpus `fwl/tests/corpus/58_l7` and `59_l7_sequences` (held, decided, established segments following the decision; guarded, server ACK, plain forwarding; deny both ways; bypass and fail closed; dispatch to two redirects; a masquerading gateway; IPv6 and `http.host`); `fwl/tests/unit/test_l7_syntax.py` every refusal; `test_l7_analyzer.py` the hold predicate, the warnings, the emitted dispatch and planted defects in both oracles; `test_l7_parse.py` the parser; `test_l7_ruleset.py` every ruleset against its schema. Not proved here: what f-l7 does with the bytes (re-injection, the guard's resend, RSTs), which milestones 3 and 4 test against a running daemon, and which zone a redirect reached in the BPF oracle (`BPF_PROG_TEST_RUN` aborts a redirect with no device; the interpreter checks the zone and the dispatch's C is checked as text).
@@ -3612,7 +3655,7 @@ The interpreter (`fwl/fwl/interpreter.py`, `_l7_holds`, `_l7_park_step`, `_l7_re
 - **QUIC is not read** until phase 2, so `tls.sni` rules do not see HTTP/3. The interim, and the warning's recipe: `drop if pkt.proto == udp and pkt.dst_port == 443` on a zone with `tls.sni` rules. Chrome and Firefox fall back to TCP within a second.
 - **`http.host` judges the first request only**, and **`tls.sni` cannot see HTTP/2 connection coalescing**: f decides a connection once, by the name it opened with.
 - **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its TLS ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with `observe dns_responses` on the clients' DNS, and keep the clients on a resolver the policy trusts; then f knows the name from the client's own DNS question. f never decrypts anything: if a name is hidden from f, it stays hidden.
-- **Not inspected yet:** IPv6 extension headers and 802.1ad tags (a segment behind them is not held), IPv4 fragments of a held connection (dropped), TCP Fast Open data on a SYN (dropped; the client resends it as ordinary data).
+- **Not inspected:** fragments of a held connection, IPv4's and IPv6's (the first is dropped), a TCP segment behind more than five IPv6 extension headers or a third VLAN tag (dropped as `unreachable`, or not IP to the block), a segment behind an authentication or ESP header (not TCP to the block), TCP Fast Open data on a SYN (dropped; the client resends it as ordinary data).
 
 ### The ruleset f-l7 is given: `l7.json`
 
@@ -3720,7 +3763,7 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
   v0.4 matches on the numeric byte only. Named constants are a future
   ergonomics item.
 - No ICMP `id`/`sequence` field matching; only `type` and `code`.
-- No extension-header chasing for ICMPv6: a packet behind an extension header has no readable `pkt.icmp6.*` (same conservatism as v0.2 L4 fields), except, in a tc block, a lone fragment header (§ IP fragments, "The rules").
+- No extension-header chasing for ICMPv6: a packet behind an extension header has no readable `pkt.icmp6.*` (same conservatism as v0.2 L4 fields), except, in a tc block, a lone fragment header (§ IP fragments, "The rules"), and in a block with a Layer 7 park, the chain up to five headers (§ Layer 7, "Parse-through").
 - No `per=` rate-limit bucket keyed on ICMP type/code.
 - QinQ inner-tag parsing (only the outer tag is exposed).
 - The DEI bit as a readable field.

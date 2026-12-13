@@ -27,6 +27,7 @@ from . import l7_abi
 from . import l7park
 from . import l7_rules
 from . import log_abi
+from . import parse_through as pt
 from . import splitter
 from .errors import FwlError, FwlException
 
@@ -9228,6 +9229,7 @@ def _frag_rules_reads(fields: set[str], proto: str, indent: str,
 def _emit_parse_prelude(
   program: ast.Program, early_out: str = "XDP_PASS",
   ct6: bool | None = None, frag_rules: bool = False,
+  deep: bool | None = None,
 ) -> str:
   """Emit the packet-parsing prelude.
 
@@ -9260,8 +9262,15 @@ def _emit_parse_prelude(
   admitted here, and an IPv6 fragment is read through its fragment
   header. The object then declares the table and `_FRAG_RULES_HELPERS`
   whenever this prelude parses a transport header.
+
+  `deep`: parse through a second VLAN tag and the IPv6 extension-header
+  chain (`parse_through.py`). None derives it from `program`: a block
+  with a Layer 7 park, and no other, so every other block's C is what
+  it was.
   """
   fields = _referenced_fields(program)
+  if deep is None:
+    deep = getattr(program, "l7_park", None) is not None
   if not fields:
     # No referenced fields still gets the non-IP early-out. FWL has
     # no L2 fields, so no construct can meaningfully act on ARP, STP,
@@ -9271,6 +9280,16 @@ def _emit_parse_prelude(
     # another port, which real switch fabric answers by blocking the
     # port (loop protection). Found on the EX2300 by the hardware
     # storm_shield test; veth-based tests cannot see it.
+    inner = ""
+    outer = "fwl_l3p == bpf_htons(ETH_P_8021Q)"
+    if deep:
+      outer += f" ||\n        fwl_l3p == bpf_htons(0x{pt.ETH_P_8021AD:04X})"
+      inner = f"""
+      if (fwl_l3p == bpf_htons(ETH_P_8021Q)) {{
+        struct fwl_vlanhdr *vi = (void *)(vh + 1);
+        if ((void *)(vi + 1) > data_end) return {early_out};
+        fwl_l3p = vi->inner_proto;
+      }}"""
     return f"""\
   {{
     void *data = (void *)(long)ctx->data;
@@ -9278,10 +9297,10 @@ def _emit_parse_prelude(
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end) return {early_out};
     __u16 fwl_l3p = eth->h_proto;
-    if (fwl_l3p == bpf_htons(ETH_P_8021Q)) {{
+    if ({outer}) {{
       struct fwl_vlanhdr *vh = (void *)(eth + 1);
       if ((void *)(vh + 1) > data_end) return {early_out};
-      fwl_l3p = vh->inner_proto;
+      fwl_l3p = vh->inner_proto;{inner}
     }}
     if (fwl_l3p != bpf_htons(ETH_P_IP) &&
         fwl_l3p != bpf_htons(ETH_P_IPV6)) return {early_out};
@@ -9649,7 +9668,7 @@ def _emit_parse_prelude(
   if v6_active:
     v6_branch = _emit_v6_branch(fields, needs_l4, needs_tcp, needs_icmp6,
                                 ct6=ct6 and uses_ct, frag_rules=frag_rules,
-                                delivers=delivers)
+                                delivers=delivers, deep=deep)
 
   # v0.4 VLAN dispatch. Emitted in EVERY prelude (not just programs
   # that read vlan fields) so an existing IPv4/IPv6 rule still matches
@@ -9679,6 +9698,25 @@ def _emit_parse_prelude(
         l3 = (void *)(vh + 1);
       }}
     }}"""
+  if deep:
+    # Deep (a block with a park): through an 802.1Q or 802.1ad outer
+    # tag and an 802.1Q tag behind it. Where L3 starts and its
+    # EtherType come from `fwl_l3_of`: one unknown offset for the
+    # verifier, not one walk of the rest per tag count. The VLAN fields
+    # are the outer tag's, read where it is.
+    tag = ""
+    if vlan_read_block:
+      tag = f"""
+    if ((fwl_l2 & 0x1F) > sizeof(struct ethhdr)) {{
+      struct fwl_vlanhdr *vh = (void *)(eth + 1);
+      if ((void *)(vh + 1) <= data_end) {{
+{vlan_read_block}      }}
+    }}"""
+    vlan_block = f"""
+    __u64 fwl_l2 = fwl_l3_of(ctx);{tag}
+    l3_proto = (__u16)(fwl_l2 >> 16);
+    l3 = data + (fwl_l2 & 0x1F);
+    asm volatile("" : "+r"(l3));"""
 
   # Non-IP frame early-out. Any program that references an IP-aware
   # field (and therefore generates this prelude) cannot meaningfully
@@ -9798,9 +9836,14 @@ def _emit_ct6_block(delivers: bool = False) -> str:
 def _emit_v6_branch(
   fields: set[str], needs_l4: bool, needs_tcp: bool,
   needs_icmp6: bool = False, ct6: bool = False, frag_rules: bool = False,
-  delivers: bool = False,
+  delivers: bool = False, deep: bool = False,
 ) -> str:
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
+
+  `deep` (a block with a Layer 7 park): the extension-header chain is
+  walked first (`fwl_ip6_chain`, `parse_through.py`), the protocol is what it ends
+  on and the transport header is read where it ends; a later fragment
+  reads none.
 
   Reads the 40-byte fixed header at offset 14, populates the
   src_ip6_hi/lo and dst_ip6_hi/lo locals, then parses TCP/UDP at
@@ -9847,6 +9890,8 @@ def _emit_v6_branch(
   # (next_header in {0, 43, 44, ...}) leave L4 fields at zero -- except,
   # in a tc block, a fragment header (`frag_rules`).
   l4_at = "(void *)fwl_l4" if frag_rules else "(void *)(ip6 + 1)"
+  if deep:
+    l4_at = "fwl_l4p"
   l4_block = ""
   if needs_l4:
     port_tcp: list[str] = []
@@ -9907,7 +9952,45 @@ def _emit_v6_branch(
         }}"""
   l4_block = l4_block + icmp6_block
   frag_head = ""
-  if frag_rules and l4_block:
+  if deep:
+    # The chain walked; a later fragment reads nothing behind its
+    # fragment header but, in a tc block, its first fragment's fields
+    # when that header follows the fixed header of an untagged frame
+    # (where `fwl_frag_note` notes first fragments).
+    later = ""
+    if frag_rules:
+      lines = []
+      if needs_l4:
+        lines += _frag_rules_reads(fields, "tcp", "          ")
+        lines += _frag_rules_reads(fields, "udp", "          ")
+      if needs_icmp6:
+        lines += _frag_rules_reads(fields, "icmp", "          ", v6=True)
+      if lines:
+        later = "\n".join(lines)
+        later = f"""
+        if (fwl_later && fwl_l4o == sizeof(struct ipv6hdr) &&
+            l3 == (void *)(eth + 1) &&
+            (void *)((__u8 *)(ip6 + 1) + 8) <= data_end) {{
+          struct fwl_frag_l4 *fwl_fr =
+              fwl_frag_rules6(ip6, (__u8 *)(ip6 + 1));
+          if (fwl_fr) {{
+{later}
+          }}
+        }}"""
+    frag_head = f"""
+        __u64 fwl_ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));
+        proto = (fwl_ch >> 16) & 0xFF;
+        __u8 fwl_later = (fwl_ch & FWL_IP6_CHAIN_LATER) != 0;
+        __u32 fwl_l4o = fwl_ch & 0x3FFF;{later}
+        // One pointer for the transport header, checked and read (see
+        // `fwl_ip6_chain`).
+        void *fwl_l4p = (void *)ip6 + fwl_l4o;
+        asm volatile("" : "+r"(fwl_l4p));"""
+    if l4_block:
+      l4_block = f"""
+        if (!fwl_later) {{{l4_block}
+        }}"""
+  elif frag_rules and l4_block:
     # A fragment header: its next header is the protocol; a first
     # fragment's transport header follows it, a later fragment has none
     # and reads its first fragment's, if that was admitted here.
@@ -12937,6 +13020,10 @@ def _emit_zone_source(
   # The Layer 7 park: its maps, its helpers (after every map they
   # read), the check before the rules and the park among them.
   l7_pre = ""
+  # The IPv6 chain walk, for a prelude that reads through
+  # (`parse_through.py`) and for the park's parse.
+  if l7_active or "fwl_l3_of(" in prelude + helper_defs:
+    route_helpers += pt.HELPERS
   if l7_active:
     maps_block += _maybe_pin(l7park.shared_decls(), pinned_shared)
     route_helpers += l7park.helpers()

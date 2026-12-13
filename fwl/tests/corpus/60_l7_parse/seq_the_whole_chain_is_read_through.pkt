@@ -1,0 +1,25 @@
+name: "five extension headers, the most read through, and the flow is decided"
+# Hop-by-hop, destination options, routing, and destination options
+# twice: the bound (FWL_V04_SPEC.md § IPv6, "Extension headers").
+source_fw: |
+  zone lan = [lan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN behind five headers"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40101, dst_port=443, syn=true, seq=1000, ext="hbh,dst,rt,dst,dst")
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "an allowed name: the hello is copied and the flow allowed"
+    builder: tls6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40101, sni="example.org", ext="hbh,dst,rt,dst,dst")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "the next segment behind the chain passes"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40101, dst_port=443, ack=true, seq=1300, ext="hbh,dst,rt,dst,dst")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
