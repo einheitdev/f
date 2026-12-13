@@ -592,6 +592,26 @@ einheit-f set log retention journal 400 days 30 files 8 keep 10 history 128 snap
 
 The bounds: journal 32 to 8192 MiB, 1 to 3650 days, a change log of 1 to 256 MiB with 1 to 50 kept, a history of 0 (memory only) to 4096 MiB, 10 to 100,000 snapshots. A limit is part of `system.yaml` and goes through the candidate and the confirm window; journald is restarted with new caps, the console reads its change log's at every entry and its history's at its next start.
 
+### Filtering by name
+
+Where the policy decides connections by name (`tls.sni`, `http.host`; [filter-by-name](howto/filter-by-name.md)), f-l7 reads each held connection's name and `fwd` says what it is doing. Every number below is in `einheit-f show l7`, in the console's Policy, Names, in `fctl l7` and under `l7` in `fctl status`, all from one answer (`kGetL7`, `src/l7_status.cc`). They are not exported by `f-metrics` yet.
+
+| what | where it comes from | what it says |
+|---|---|---|
+| state: `off`, `on` (`idle`: nothing held), `up`, `waiting`, `stale` | fd.yaml `l7.enabled`, the running bundle, the heartbeat in `fwl_l7_cfg` | `up` is the only state in which held connections are decided; `waiting` (never a heartbeat) and `stale` (older than a second) mean each zone's `l7_unavailable` decides |
+| heartbeat age | `fwl_l7_cfg` slot 0, against the clock the datapath uses | f-l7 writes it every 100 ms while every worker turns |
+| what each zone holds | the running bundle's `l7.json` | the ports in `fwl compile`'s words (`tcp/443`), the fail mode, whether names of allowed connections are kept |
+| decisions a second; allowed, denied | f-l7's report, once a second | a rate from the last two reports |
+| waiting for a name, against the caps | f-l7's report | connections pending now; at most 64 a client and 8,192 in all, reset at once past either |
+| guarded; stall releases; late re-injections; resends | f-l7's report | the guard's bytes kept until the server acknowledges them; a prefix sent on after 30 ms without growing; segments of a decided connection that came after it was let go; copies answered with the decided or released bytes |
+| resets by reason | f-l7's report | by a rule, the per-client cap, the global cap, a zone the ruleset lacks |
+| dropped by reason | `fwl_l7_stats`, summed over the CPUs | fragment, orphan (no entry), copy cap, guard cap, ring full, a denied connection's later segments, fail closed, Fast Open data, conntrack full, malformed |
+| let through uninspected | `fwl_l7_stats` | connections a `bypass` zone let through while f-l7 was gone |
+
+`einheit-f show l7 flows [--name <pattern>]` (Policy, Names, Connections) lists the conntrack entries f-l7 holds or decided: pending, allowed, denied or bypassed, the rule, and the name where it is kept. `show drops` names the name of every connection f-l7 refused, and the console's Drops explains one as decided on the connection's first bytes. f-l7 logs to the journal (`journalctl -u f-l7`): the handoffs it takes, and why it refused one.
+
+A connection to a held port that stalls is the thing to look at first: `show l7` saying anything but `up` means the fail mode is deciding, and `systemctl status f-l7` says why f-l7 is not.
+
 ### Appliance alert runbooks
 
 One per alert of `f-appliance-rules.yaml`. `instance` is the box as Prometheus scrapes it. The first look is almost always `einheit-f show status` on the box, or the console's Overview.

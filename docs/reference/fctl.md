@@ -15,6 +15,7 @@ fctl [-s <endpoint>] <command>
 | `fctl status` | Prints `fd`'s whole status: version, uptime, the attached interfaces, tables, endpoints, reload counts, and a pending change with its author (`policy_unconfirmed`, `policy_pending_by`, `policy_revert_in_s`). | 0 when `fd` answered, 2 when it did not. |
 | `fctl health [-q]` | One line: whether the datapath is armed. `-q` prints nothing. For a liveness or readiness probe. | 0 healthy, 1 `fd` answers but is not filtering, 2 `fd` does not answer. |
 | `fctl load <version>` | Loads a bundle that is already compiled, by its directory name under the compiled directory, and makes it current. No compile. Refused while a change is waiting to be confirmed. | 0 loaded, 1 refused. |
+| `fctl l7 [--flows] [--name <pattern>]` | Prints what `fd` says of f-l7 (filtering by name): on or off, whether f-l7 is deciding and how old its heartbeat is, what each zone holds, its counters and the datapath's; with `--flows`, the connections held or decided by name, and with `--name` those whose name matches. `fctl status` carries the same under `l7`. | 0 when `fd` answered, 1 when it said an error. |
 | `fctl stop` | Asks `fd` to stop and waits for the process to exit. | 0 stopped. |
 
 ## When fd does not answer

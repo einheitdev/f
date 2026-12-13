@@ -1,0 +1,112 @@
+# Filtering by name
+
+Nobody on the home network should reach TikTok, or a list of ad servers, whatever address they resolve to today. f can decide a connection by the name it asks for: the server name in a TLS connection's first message, or the `Host` of an HTTP request. This page turns it on, blocks a name, blocks a list of names, and shows what was blocked.
+
+What it is not: f never decrypts anything and never sees a page or a path. It reads the one name the client sends in the clear when it opens a connection, once, and decides the whole connection by it. The [limits](#what-it-cannot-see) are at the end, and they are worth reading before you rely on it.
+
+## Turn it on
+
+```
+$ einheit-f set l7 on
+filtering by name is on
+  written to fd.yaml (`l7: enabled: true`): it stays on after a restart
+  a policy with tls.sni or http.host rules can be applied now; `show l7` says what f-l7 is doing
+```
+
+In the console: Policy, Names, Turn on. Nothing changes for any connection yet: it only lets a policy with rules by name be applied. Until it is on, such a policy is refused, and the refusal says so.
+
+## Block a name
+
+```
+$ einheit-f configure
+$ einheit-f set rule lan drop tls.sni ends_with .tiktok.com
+$ einheit-f commit confirmed
+$ einheit-f confirm
+```
+
+`ends_with .tiktok.com` matches `www.tiktok.com` and `m.tiktok.com`, never `nottiktok.com`: the leading dot is required, so the match is by whole labels. `is www.example.com` matches one name exactly. The rule holds TCP port 443 (HTTPS) unless you name other ports; `http.host` instead of `tls.sni` is the same for plain HTTP on port 80.
+
+In the console: Policy, Rules, your LAN zone, Add rule, Action `drop`, By name `TLS server name`, Match `ends with`, Name `.tiktok.com`. The FWL under the form is what will be written:
+
+```
+drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+```
+
+The rule's row carries a `by name` tag, and the zone's header says what it holds: `holds tcp/443 for f-l7`.
+
+Two things happen with the first rule by name in a zone, and both are on purpose:
+
+- **Your rule to let established connections through gets `and not l7`.** A connection is held from its first data until f-l7 has read the name; a rule above it that lets every established connection through would let the held ones through before that. The form and `set rule` add it for you and say so; removing the last rule by name takes it off again.
+- **Connections to port 443 wait a moment.** The client's first message goes to f-l7 and comes back out once the name is decided, once per connection. Everything after that is forwarded as before.
+
+## Block a list of names
+
+A table of names is the way to block many, and to change the list without changing the policy. Declare it in the editor (Policy, Editor), with the rule that reads it:
+
+```fwl
+table blocked_names {
+  kind = fqdn
+  max = 10000
+  source = "/var/lib/f/tables/blocked_names.txt"
+  writable = true
+}
+
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if conntrack(pkt).state in [established, related] and not l7
+masquerade
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+drop if pkt.proto == udp and pkt.dst_port == 443
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+```
+
+Then add names at any time, without a commit:
+
+```
+$ einheit-f table add blocked_names '*.tiktok.com=1'
+$ einheit-f table add blocked_names '*.doubleclick.net=1'
+```
+
+`*.tiktok.com` covers every name under `tiktok.com`, not `tiktok.com` itself; add both if you mean both. Policy, Tables in the console edits the same list.
+
+The `drop if pkt.proto == udp and pkt.dst_port == 443` line matters: browsers also reach websites over QUIC (HTTP/3), which f does not read yet. Without that line a browser that speaks QUIC goes around your rule; with it, Chrome and Firefox fall back to an ordinary connection within a second, and that one is read. The compiler warns about a zone with rules on `tls.sni` that lets UDP/443 through.
+
+## See what it does
+
+```
+$ einheit-f show l7
+ filtering by name    │ on
+ f-l7                 │ up, heartbeat 68 ms ago (pid 6405, 2 workers)
+ zone lan             │ holds tcp/443 for f-l7; fail closed; names of drops only
+ decisions            │ 0.4 a second; 812 allowed, 23 denied, 0 at the deadline, 1 without a name
+ ...
+$ einheit-f show l7 flows --name '*.tiktok.com'
+$ einheit-f show drops zone lan
+```
+
+`show drops` lists each blocked connection with the rule and the name it asked for (`... tls.sni ends_with ".tiktok.com" (line 12): www.tiktok.com`). In the console, Policy, Names says the same and lists the connections; Traffic, Drops explains each one.
+
+Names are kept for blocked connections only. f does not keep a record of which sites your household visits unless you ask it to, per zone, with `l7_names = all` in the zone's declaration.
+
+To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:443 sni www.tiktok.com` names the rule that would decide it.
+
+## When f-l7 is not running
+
+f-l7 is the small program that reads the names. If it stops, connections to the held ports wait (the default, `closed`), so a blocked name is never let through by accident. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
+
+## Turn it off
+
+Take the rules by name out first (`einheit-f no rule lan <position>`, then commit and confirm), then `einheit-f set l7 off`. It refuses while the running policy still has rules by name: those connections would wait for nobody.
+
+## What it cannot see
+
+- **Encrypted Client Hello.** Chrome and Firefox hide the real name for sites that publish an ECH key, which today means most sites on Cloudflare: the name f sees is then the provider's, `cloudflare-ech.com`, and a rule on it cannot tell one site on that provider from another. f never decrypts anything, so a hidden name stays hidden. Blocking by the answers of a DNS server the household uses is the fallback, and is not available on a gateway's zones yet.
+- **QUIC** (HTTP/3) is not read yet: drop UDP/443, as above.
+- **One name per connection.** A browser may reuse one connection for several sites on the same provider (HTTP/2 coalescing), and an HTTP connection may carry later requests for other hosts; f decides by the name the connection opened with.
+- **Paths, pages and anything inside the connection** are out of reach by design: that takes a proxy that terminates TLS, which f is not.
