@@ -2246,7 +2246,9 @@ def main(argv=None):
   if config.drop_events:
     agent.drops = drop_events.DropWatcher(
       fd, source=functools.partial(drop_events.running_text,
-                                   args.compiled_dir, args.state_dir))
+                                   args.compiled_dir, args.state_dir),
+      source_of=functools.partial(drop_events.text_of_policy,
+                                  args.compiled_dir, args.state_dir))
     agent.drops.start()
   if config.flow_records:
     otlp = None

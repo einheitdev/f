@@ -54,14 +54,25 @@ and the learned tables the rule reads (a ban's), and its subject is the
 pod whose veth dropped it. A FirewallPolicy's drop by name (hook `l7`)
 is named the same way (fd names f-l7's rule from the pods'
 @tc_ingress, where the comment is), and carries the name too.
+
+**Which text.** The line is read in the text of the compilation the
+record names (its `policy_id`, the first 32 bits of the text's
+SHA-256), not in whatever `current` names when the watcher polls: fd
+runs a new bundle before it moves `current` to it, and a record of the
+last bundle can be polled after `current` moved on, so in either window
+the line would be read in another text and the FirewallPolicy's drop
+left unnamed. The watcher keeps the texts it has read by policy id and
+looks a missing one up among the kept bundles (`text_of_policy`).
 """
 
 import argparse
 import collections
 import datetime
+import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -84,6 +95,9 @@ LOG = logging.getLogger("f-agent")
 
 # How many explained events the agent keeps for `/drops`.
 KEEP = 2000
+# The policy texts a DropWatcher keeps by id: the running one and those
+# just before it, whose records can still be polled.
+TEXTS_KEPT = 4
 
 # The checks whose subject is the pod whose veth dropped the packet.
 _ENDPOINT_CHECKS = ("drop if pkt.endpoint in iso_eg",
@@ -415,12 +429,18 @@ class DropWatcher:
   """Follows fd's drop events, explains and counts them."""
 
   def __init__(self, fd, interval=1.0, keep=KEEP,
-               clock=time.monotonic, source=None):
+               clock=time.monotonic, source=None, source_of=None):
     self.fd = fd
     # () -> (bundle version, policy text) of what fd runs, or None:
     # how a FirewallPolicy's drop is named (`firewall_of`).
     self.source = source
+    # policy id -> the text of that compilation, or None: a record of a
+    # bundle other than the one `source` reads (module doc, "Which
+    # text").
+    self.source_of = source_of
     self._lines = (None, None)
+    # policy id -> lines, the texts read, most recent last.
+    self._by_id = collections.OrderedDict()
     self.interval = interval
     self._lock = threading.Lock()
     self._directory = Directory()
@@ -464,7 +484,32 @@ class DropWatcher:
       return None
     if self._lines[0] != version:
       self._lines = (version, text.split("\n"))
+      self._keep(policy_id_of(text), self._lines[1])
     return self._lines[1]
+
+  def _keep(self, policy_id, lines):
+    self._by_id[policy_id] = lines
+    self._by_id.move_to_end(policy_id)
+    while len(self._by_id) > TEXTS_KEPT:
+      self._by_id.popitem(last=False)
+
+  def _text_for(self, event, running):
+    """The lines of the text `event`'s record was written by: `running`
+    (the text `current` names now) when that is it or the record says
+    no id, else the text of its id, read once; `running` when there is
+    none to find."""
+    pid = event.get("policy_id") or 0
+    if not pid or pid not in self._by_id and self.source_of is None:
+      return running
+    if pid not in self._by_id:
+      try:
+        text = self.source_of(pid)
+      except (OSError, ValueError):
+        text = None
+      if text is None:
+        return running
+      self._keep(pid, text.split("\n"))
+    return self._by_id[pid]
 
   def poll(self):
     """Ask fd once; the number of new events."""
@@ -474,7 +519,9 @@ class DropWatcher:
     events = reply.get("events") or ()
     directory = self._current() if events else None
     lines = self._text() if events else None
-    explained = [explain(e, directory, lines) for e in events]
+    explained = [explain(e, directory, self._text_for(e, lines)
+                         if lines is not None else None)
+                 for e in events]
     with self._lock:
       self.enabled = bool(reply.get("enabled"))
       self._tally = dict(reply.get("stats") or {})
@@ -543,6 +590,44 @@ class DropWatcher:
     self.stop.set()
     if self._thread is not None:
       self._thread.join(timeout=5)
+
+def policy_id_of(text):
+  """The policy id of policy text `text`: the first 32 bits of its
+  SHA-256, as fwl stamps a compilation (drop_abi.policy_id_of)."""
+  return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:8], 16)
+
+def text_of_policy(compiled_dir, state_dir, policy_id):
+  """The policy text of the kept bundle compiled with id `policy_id`,
+  or None: each bundle's manifest says its source's SHA-256 and where
+  it was (else the agent's `<state_dir>/policy/<version>.fw`), and the
+  text read must still have that id."""
+  try:
+    versions = sorted(os.listdir(compiled_dir))
+  except OSError:
+    return None
+  for version in versions:
+    path = os.path.join(compiled_dir, version)
+    if version.startswith(".") or os.path.islink(path):
+      continue
+    try:
+      with open(os.path.join(path, "manifest.json"),
+                encoding="utf-8") as fh:
+        src = json.load(fh).get("policy_source") or {}
+    except (OSError, ValueError, AttributeError):
+      continue
+    digest = src.get("sha256") or ""
+    if not digest or int(digest[:8], 16) != policy_id:
+      continue
+    for source in (src.get("path"),
+                   os.path.join(state_dir, "policy", f"{version}.fw")):
+      try:
+        with open(source or "", encoding="utf-8") as fh:
+          text = fh.read()
+      except OSError:
+        continue
+      if policy_id_of(text) == policy_id:
+        return text
+  return None
 
 def running_text(compiled_dir, state_dir):
   """(version, policy text) of the bundle fd runs (explain's
