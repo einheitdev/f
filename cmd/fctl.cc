@@ -102,6 +102,17 @@ int main(int argc, char** argv) {
       "not filtering, 2 if fd does not answer");
   bool quiet = false;
   health->add_flag("-q,--quiet", quiet, "Print nothing; exit status only");
+  auto* l7 = app.add_subcommand(
+      "l7", "f-l7, which decides connections by name: whether it is up, "
+            "its heartbeat, what each zone holds, its counters "
+            "(`status` carries the same under `l7`)");
+  bool l7_flows = false;
+  std::string l7_name;
+  l7->add_flag("--flows", l7_flows,
+               "The flows held or decided by name instead");
+  l7->add_option("--name", l7_name,
+                 "With --flows: only those whose name matches "
+                 "(*.example.com, or part of a name)");
   app.add_subcommand("stop", "Stop engine");
   auto* load = app.add_subcommand(
       "load", "Load an already-compiled bundle under the compiled "
@@ -125,6 +136,17 @@ int main(int argc, char** argv) {
     return h.code == f::HealthCode::kUnreachable
                ? static_cast<int>(f::HealthCode::kUnreachable)
                : 0;
+  }
+
+  if (name == "l7") {
+    nlohmann::json ask = nlohmann::json::object();
+    if (l7_flows || !l7_name.empty()) {
+      ask = {{"flows", true}, {"name", l7_name}};
+    }
+    const std::string reply = SendCmd(
+        socket_addr, f::Cmd::kGetL7, ask.empty() ? "" : ask.dump());
+    std::println("{}", reply);
+    return reply.find("\"error\"") == std::string::npos ? 0 : 1;
   }
 
   if (name == "health") {

@@ -465,6 +465,23 @@ void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
   FlowView view;
   view.wire = flow.wire;
   auto d = Evaluate(*zone, facts, view, policy->tables);
+  // The name, for `show l7 flows`: a denied flow's always, an allowed
+  // one's only where the zone asks for it (decision 3). Said before
+  // the verdict acts, since Allow and Deny may free the flow.
+  bool tell = !d.name.empty() &&
+                    (d.state != State::kAllow || zone->names == Names::kAll);
+  if (tell && drops_ != nullptr) {
+    NameNotice named;
+    named.ts_ns = now_ns;
+    named.allowed = d.state == State::kAllow;
+    named.zone_id = flow.zone_id;
+    named.rule = d.rule;
+    named.policy_id = notice.policy_id;
+    named.key = flow.key;
+    named.wire = flow.wire;
+    named.name = d.name;
+    drops_->Named(named);
+  }
   if (d.state == State::kAllow) {
     Allow(flow, d.rule, now_ns);
     return;

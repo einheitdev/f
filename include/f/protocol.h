@@ -220,6 +220,24 @@ enum class Cmd : uint8_t {
   /// mapping behind a forgotten flow is freed by the NAT collector
   /// as for any ended flow.
   kConntrackDelete = 35,
+
+  /// Layer 7 (f/l7_status.h): an empty payload is f-l7's status, the
+  /// state of the handoff, the heartbeat's age, what each zone holds,
+  /// f-l7's counters with decisions a second, and the datapath's own;
+  /// `GetStatus` carries the same under `l7`. `{"flows": true, "name":
+  /// "<pattern>", "max": N}` lists the flows conntrack holds an L7
+  /// state for, with the name f-l7 decided each by where it is kept
+  /// (every denied flow's; an allowed one's in a zone with `l7_names =
+  /// all`), only those whose name matches the pattern when one is
+  /// given (`*.example.com`, or a part of a name).
+  kGetL7 = 36,
+  /// Turn f-l7's handoff on or off: `{"enabled": true|false, "who":
+  /// "<caller>"}`. In force at once and written to fd.yaml (`l7:
+  /// enabled:`), as `kSetConntrack` is. Turning it off is refused while
+  /// the running policy holds flows for f-l7: a held flow would wait for
+  /// nobody. Answers `{"ok": true, "enabled": ..., "persisted": ...}`
+  /// with the status as `kGetL7` gives it.
+  kSetL7 = 37,
 };
 
 /// What this daemon's control socket understands, as one number in
@@ -247,6 +265,9 @@ enum class Cmd : uint8_t {
 ///    `kReloadProg` take `source`, the policy source from then on (a
 ///    file split into the directory, or joined back), which a revert
 ///    and the deadline switch back; `GetStatus` says `policy_form`.
+///
+/// 0.18 also added `kGetL7` and `kSetL7`, and `l7` in `GetStatus`,
+/// which an older fd answers `unknown command` and leaves out.
 ///
 /// 0.18 also added `kConntrackDelete`, a kind of flow as
 /// `kSetConntrack`'s field, and `kind`, `idle_s` and `timeout_s` in a

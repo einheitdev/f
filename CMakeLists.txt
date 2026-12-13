@@ -430,6 +430,7 @@ add_library(libf-engine STATIC
   src/health.cc
   src/l7_companion.cc
   src/l7_host.cc
+  src/l7_status.cc
   src/libbpf_log.cc
   src/reload.cc
   src/components.cc
@@ -507,6 +508,7 @@ add_library(libf-l7d STATIC
   src/l7/daemon.cc
   src/l7/handoff.cc
   src/l7/raw_socket.cc
+  src/l7/report.cc
 )
 target_include_directories(libf-l7d PUBLIC
   ${PROJECT_SOURCE_DIR}/include

@@ -145,7 +145,7 @@ TEST(Shell, SixSectionsWithTheirLiveCounts) {
     policy.push_back(i["label"]);
   }
   EXPECT_EQ(policy, (std::vector<std::string>{"Rules", "Forwards",
-                                              "Tables", "Editor",
+                                              "Tables", "Names", "Editor",
                                               "Loaded", "Counters"}));
   EXPECT_EQ(shell["sections"][2]["href"], "/policy/rules");
   const auto& traffic = shell["sections"][1]["items"];

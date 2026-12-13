@@ -347,7 +347,12 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     auto loaded = LoadZoneBundle(dir.string(), e.pin_path, old,
                                  e.l7.Enabled());
     if (!loaded) {
-      // The old bundle is still attached and intact.
+      // The old bundle is still attached and intact. Filtering by name
+      // being off is said as the loader says it: it is the operator's
+      // sentence, not a loader's failure.
+      if (loaded.error().code == BpfError::kL7Off) {
+        return MakeError(ReloadError::kApplyFailed, loaded.error().message);
+      }
       return MakeError(ReloadError::kApplyFailed,
                        std::format("LoadZoneBundle: {}",
                                    loaded.error().message));

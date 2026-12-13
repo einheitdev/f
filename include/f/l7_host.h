@@ -16,9 +16,11 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +29,7 @@
 
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
+#include "f/l7_status.h"
 
 namespace f {
 
@@ -51,6 +54,14 @@ auto L7OfferDocument(const ZoneBundleHandles& bundle,
                      const std::string& bundle_dir, uint32_t mark,
                      const L7FileReader& read) -> nlohmann::json;
 
+/// The heartbeat f-l7 last wrote (`fwl_l7_cfg` slot 0, CLOCK_MONOTONIC
+/// nanoseconds; 0 when never), or nullopt with no map.
+auto ReadL7Heartbeat(int cfg_fd) -> std::optional<uint64_t>;
+
+/// `fwl_l7_stats` summed over the CPUs, in `l7::kStatNames` order;
+/// empty with no map or when it cannot be read.
+auto ReadL7Datapath(int stats_fd) -> std::vector<uint64_t>;
+
 class L7Host {
  public:
   L7Host() = default;
@@ -64,6 +75,8 @@ class L7Host {
   auto Start(const L7Settings& settings) -> std::expected<void, std::string>;
   /// Closes everything.
   void Stop();
+  /// Stops and turns off: what `set l7 off` does at runtime.
+  void Disable();
 
   [[nodiscard]] auto Enabled() const -> bool { return settings_.enabled; }
 
@@ -81,11 +94,39 @@ class L7Host {
   void OnListen();
   /// The peer's socket is readable: f-l7 went away (it never writes).
   void OnPeer();
-  /// Every drop event waiting, decoded; the count refused.
-  auto DrainDrops(std::vector<DropRecord>* out) const -> size_t;
+  /// Every datagram waiting (f/l7/report.h): drop events decoded into
+  /// `out`, f-l7's report and the names of decided flows kept here.
+  /// `now_ns` (CLOCK_MONOTONIC) is when a report counts as received.
+  /// Returns the count of datagrams refused.
+  auto DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns) -> size_t;
 
   /// For status: connected or not, handoffs sent, the last error.
   [[nodiscard]] auto Status() const -> nlohmann::json;
+
+  /// f-l7's last report and the one before, for `show l7`.
+  [[nodiscard]] auto LastReport() const -> const std::optional<L7Sample>& {
+    return last_;
+  }
+  [[nodiscard]] auto ReportBefore() const
+      -> const std::optional<L7Sample>& {
+    return before_;
+  }
+  /// The names of decided flows, `{<L7FlowKey>: <notice>}`, the most
+  /// recent `kNamesKept` of them.
+  [[nodiscard]] auto Names() const -> const nlohmann::json& {
+    return names_;
+  }
+  /// `L7ZonesOf` the ruleset last offered; empty when it held nothing.
+  [[nodiscard]] auto Zones() const -> const nlohmann::json& {
+    return zones_;
+  }
+  [[nodiscard]] auto Unreadable() const -> uint64_t { return unreadable_; }
+
+  /// Takes one datagram from f-l7 that is not a drop event: a report
+  /// or a name. False when it is neither, or cannot be read.
+  auto TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns) -> bool;
+
+  static constexpr size_t kNamesKept = 4096;
 
  private:
   void SendOffer();
@@ -103,6 +144,12 @@ class L7Host {
   uint64_t handoffs_ = 0;
   uint64_t connections_ = 0;
   std::string last_error_;
+  std::optional<L7Sample> last_;
+  std::optional<L7Sample> before_;
+  nlohmann::json names_ = nlohmann::json::object();
+  std::deque<std::string> name_order_;
+  nlohmann::json zones_ = nlohmann::json::array();
+  uint64_t unreadable_ = 0;
 };
 
 }  // namespace f

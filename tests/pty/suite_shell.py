@@ -259,7 +259,7 @@ def help_with_a_command_shows_its_page(s):
     out = "\n".join(page)
     s.check("`help set rule` starts with the usage line",
             bool(page) and page[0].startswith(
-                "set rule <zone> allow|drop|count"), out)
+                "set rule <zone> allow|drop|reject|count"), out)
     s.check("names each argument with its help",
             "Arguments" in out and "Zone whose block to edit" in out, out)
     s.check("gives an example that can be typed",

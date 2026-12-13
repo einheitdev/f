@@ -38,6 +38,7 @@
 #include "f/l7/daemon.h"
 #include "f/l7/handoff.h"
 #include "f/l7/raw_socket.h"
+#include "f/l7/report.h"
 #include "f/l7_abi.h"
 
 namespace {
@@ -77,6 +78,20 @@ class DgramDrops : public f::l7::DropSink {
       return;
     }
     auto bytes = f::l7::EncodeDropNotice(notice);
+    ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+  }
+
+  void Named(const f::l7::NameNotice& notice) override {
+    Send(f::l7::EncodeTagged(f::l7::kNameTag,
+                             f::l7::NameNoticeJson(notice)));
+  }
+
+  /// One tagged datagram (f/l7/report.h); lost when the socket is full.
+  void Send(const std::vector<uint8_t>& bytes) {
+    int fd = fd_.load();
+    if (fd < 0 || bytes.size() > f::l7::kDatagramMax) {
+      return;
+    }
     ::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
   }
 
@@ -187,14 +202,33 @@ class Service {
     }
   }
 
+  /// The counters to fwd, for `show l7` (f/l7/report.h), and to the
+  /// `--stats` file when there is one.
   void WriteStats() {
+    nlohmann::json counters = nlohmann::json::object();
+    for (const auto& [name, value] : f::l7::CounterValues(shared_.counters)) {
+      counters[std::string(name)] = value;
+    }
+    const auto& limits = shared_.GetLimits();
+    auto policy = shared_.GetPolicy();
+    nlohmann::json report = {
+        {"v", f::l7::kReportVersion},
+        {"ts_ns", NowNs()},
+        {"pid", ::getpid()},
+        {"workers", workers_.size()},
+        {"policy_id", policy ? policy->ruleset.policy_id : 0},
+        {"zones", policy ? policy->ruleset.zones.size() : 0},
+        {"counters", counters},
+        {"limits",
+         {{"per_source", limits.per_source},
+          {"global", limits.global},
+          {"hello_timeout_ms", limits.hello_timeout_ns / kNsPerMs},
+          {"stall_ms", limits.stall_release_ns / kNsPerMs}}}};
+    drops_.Send(f::l7::EncodeTagged(f::l7::kReportTag, report));
     if (stats_path_.empty()) {
       return;
     }
-    nlohmann::json j;
-    for (const auto& [name, value] : f::l7::CounterValues(shared_.counters)) {
-      j[std::string(name)] = value;
-    }
+    nlohmann::json j = counters;
     j["workers"] = workers_.size();
     std::string tmp = stats_path_ + ".tmp";
     {

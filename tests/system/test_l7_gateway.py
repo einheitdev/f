@@ -46,6 +46,8 @@ Scenarios, each with its control (`--only` picks):
             its retransmission.
   bypass    a zone with `l7_unavailable = bypass` forwards uninspected
             while f-l7 is stopped.
+  status    what fwd says of f-l7: `show l7`, the flows with their
+            names, a pattern, and the switch refused while holding.
   caps      the per-source cap refuses at once with RSTs; the deadline
             decides a hello that never ends.
 
@@ -925,9 +927,56 @@ def scenario_debug(b):
                                            "route", "nat")}, indent=1))
 
 
+def scenario_status(b):
+  """What fwd says of f-l7 (milestone 8): `show l7`'s answer, the flows
+  and their names, and the switch refused while connections are held."""
+  print("status: kGetL7, the flows by name, the switch")
+  b.curl("https://www.good.example/", "www.good.example", 443)
+  b.curl("https://y.bad.example/", "y.bad.example", 443)
+  # Two reports, a second apart, make a rate.
+  time.sleep(2.2)
+  st = b.control(36)
+  check("f-l7 is up, its heartbeat under a second old",
+        st.get("state") == "up" and st.get("up") is True and
+        0 <= (st.get("heartbeat_age_ms") or -1) < 1000, st)
+  lan = next((z for z in st.get("zones", []) if z.get("zone") == "lan"), {})
+  check("zone lan holds 443 and 80, in fwl compile's words",
+        "tcp/443" in lan.get("held", []) and
+        any(h.startswith("tcp/80") for h in lan.get("held", [])), lan)
+  check("f-l7 reported its counters and limits",
+        (st.get("f_l7") or {}).get("pid", 0) > 0 and
+        st.get("decided", {}).get("denied", 0) >= 1 and
+        st.get("pending", {}).get("per_source_cap") == 64, st)
+  check("decisions a second is a number",
+        isinstance(st.get("decisions_per_s"), (int, float)), st)
+  check("the datapath's counters are read",
+        st.get("datapath", {}).get("syn", 0) >= 2, st.get("datapath"))
+  check("GetStatus carries the same", b.status().get("l7", {}).get(
+      "state") == "up")
+  flows = b.control(36, json.dumps({"flows": True}).encode())
+  named = [f for f in flows.get("flows", []) if f.get("name")]
+  check("the denied connection is listed with its name",
+        any(f.get("name") == "y.bad.example" and f.get("state") == "denied"
+            and (f.get("client") or {}).get("src") == "10.0.0.2"
+            for f in named), flows)
+  check("an allowed name is not kept (l7_names = drops)",
+        not any(f.get("name") == "www.good.example" for f in named), named)
+  only = b.control(36, json.dumps({"flows": True,
+                                   "name": "*.bad.example"}).encode())
+  check("a pattern lists only the names that match",
+        only.get("flows") and all(
+            f.get("name", "").endswith(".bad.example")
+            for f in only["flows"]), only)
+  off = b.control(37, json.dumps({"enabled": False}).encode())
+  check("it is not turned off while the policy holds connections",
+        "decides connections by name" in off.get("error", "") and
+        b.control(36).get("state") == "up", off)
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
+    "status": scenario_status,
     "shapes": scenario_shapes,
     "compare": scenario_compare,
     "ipv6": scenario_ipv6,

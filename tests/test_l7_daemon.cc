@@ -80,8 +80,10 @@ class FakeSender : public Sender {
 class FakeDrops : public DropSink {
  public:
   void Dropped(const DropNotice& notice) override { notices.push_back(notice); }
+  void Named(const NameNotice& notice) override { named.push_back(notice); }
 
   std::vector<DropNotice> notices;
+  std::vector<NameNotice> named;
 };
 
 auto Ruleset() -> std::string {
@@ -221,9 +223,9 @@ class DaemonTest : public ::testing::Test {
     Reset(limits);
   }
 
-  void Reset(Limits limits) {
+  void Reset(Limits limits, const std::string& ruleset = Ruleset()) {
     shared = std::make_unique<Shared>(limits);
-    auto rs = LoadRuleset(Ruleset());
+    auto rs = LoadRuleset(ruleset);
     ASSERT_TRUE(rs.has_value()) << rs.error();
     auto policy = std::make_shared<Policy>();
     policy->ruleset = std::move(*rs);
@@ -347,6 +349,59 @@ TEST_F(DaemonTest, DeniedSniResetsBothSidesAndNamesIt) {
   EXPECT_EQ(drops.notices[0].block_rule, 0U);
   EXPECT_EQ(drops.notices[0].policy_id, 42U);
   EXPECT_EQ(worker->Flows(), 0U);
+}
+
+// `show l7 flows` names a flow by its conntrack key: a denied flow's
+// name is told with both tuples (decision 3: names are kept on drops).
+TEST_F(DaemonTest, ADeniedFlowsNameIsToldByItsKey) {
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("x.bad.example"))}, 9 * kMs);
+  ASSERT_EQ(drops.named.size(), 1U);
+  const auto& n = drops.named[0];
+  EXPECT_FALSE(n.allowed);
+  EXPECT_EQ(n.name, "x.bad.example");
+  EXPECT_EQ(n.rule, 0);
+  EXPECT_EQ(n.zone_id, kZone);
+  EXPECT_EQ(n.policy_id, 42U);
+  EXPECT_EQ(n.ts_ns, 9 * kMs);
+  EXPECT_EQ(n.key.sport, KeyTuple().sport);
+  EXPECT_EQ(n.wire.sport, WireTuple().sport);
+  auto doc = NameNoticeJson(n);
+  EXPECT_EQ(doc["verdict"], "deny");
+  EXPECT_EQ(doc["key"]["src"], "203.0.113.1");
+  EXPECT_EQ(doc["wire"]["src"], "10.0.0.2");
+  EXPECT_EQ(doc["key"]["dport"], 443);
+}
+
+// An allowed flow's name stays in f-l7 unless the zone asks for it.
+TEST_F(DaemonTest, AnAllowedNameIsToldOnlyWhereTheZoneKeepsAllNames) {
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_TRUE(drops.named.empty());
+
+  std::string all = Ruleset();
+  const auto at = all.find(R"("names": "drops")");
+  ASSERT_NE(at, std::string::npos);
+  all.replace(at, 16, R"("names": "all"  )");
+  Limits limits;
+  Reset(limits, all);
+  auto key = KeyTuple(61003);
+  Pend(key);
+  Feed({.key = key, .wire = WireTuple(40003),
+        .payload = Str(testing::TypicalHello("www.good.example"))});
+  ASSERT_EQ(drops.named.size(), 1U);
+  EXPECT_TRUE(drops.named[0].allowed);
+  EXPECT_EQ(drops.named[0].name, "www.good.example");
+  EXPECT_EQ(drops.named[0].rule, 2);
+  EXPECT_EQ(NameNoticeJson(drops.named[0])["verdict"], "allow");
+}
+
+// A flow decided with no name (not TLS, not HTTP) tells nothing.
+TEST_F(DaemonTest, NoNameIsToldForAFlowWithout) {
+  Pend(KeyTuple());
+  Feed({.payload = "SSH-2.0-OpenSSH_9.9\r\n"});
+  EXPECT_TRUE(drops.named.empty());
 }
 
 TEST_F(DaemonTest, HttpHostDecides) {

@@ -23,3 +23,53 @@
   cursor: not-allowed;
 }
 #rule-mode-note { margin: 0; }
+
+/* A rule decided by name (LAYER7_REDESIGN.md § 7): a quiet tag after
+ * its action, in the text's colours. Red is the brand's and an
+ * action's edge, never a tag's. */
+.c-l7-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--c-border-strong);
+  border-radius: 4px;
+  color: var(--c-muted);
+  font-family: var(--c-mono);
+  font-size: var(--c-fs-xs);
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+.c-zone-held { color: var(--c-muted); white-space: nowrap; }
+
+/* Policy, Names (names.html.inja): the state in a sentence, the facts
+ * under it, then the zones. The state's colour is in its word in the
+ * toolbar and on the edge here; the sentence stays in the text's. */
+.c-names-head {
+  padding: var(--c-pad);
+  border-bottom: 1px solid var(--c-border);
+  box-shadow: inset 3px 0 0 var(--c-names-edge, var(--c-border-strong));
+  font-size: var(--c-fs-sm);
+}
+.c-names-head[data-state="good"] { --c-names-edge: var(--c-green); }
+.c-names-head[data-state="bad"] { --c-names-edge: var(--c-red-text); }
+.c-names-head strong { display: block; margin-bottom: 4px; }
+.c-names-head p { margin: 0; color: var(--c-text2); }
+.c-names-head .c-hint { margin-top: 6px; }
+.c-names-facts { padding: 6px var(--c-pad); }
+.c-names-facts + .c-names-facts { border-top: 1px solid var(--c-border); }
+.c-names-facts .c-kv dd[data-state="bad"] { color: var(--c-red-text); }
+.c-names-facts .c-kv dd[data-state="warn"] { color: var(--c-amber); }
+.c-names-zones .c-kv dd { font-family: inherit; }
+.c-names-filter { margin-left: auto; display: flex; align-items: center; }
+.c-names-filter .c-input {
+  width: 220px;
+  max-width: 40vw;
+  height: 28px;
+  font-size: var(--c-fs-sm);
+}
+.c-names-table td { white-space: nowrap; }
+@media (max-width: 640px) {
+  .c-names-filter .c-input { width: 150px; }
+}

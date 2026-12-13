@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <chrono>
@@ -30,6 +31,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <type_traits>
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -251,6 +253,145 @@ auto SwitchSource(Engine& e, const std::string& path) -> std::string {
   return {};
 }
 
+// CLOCK_MONOTONIC, which the datapath's timestamps are on.
+auto MonoNowNs() -> uint64_t {
+  struct timespec mono = {};
+  clock_gettime(CLOCK_MONOTONIC, &mono);
+  return static_cast<uint64_t>(mono.tv_sec) * 1'000'000'000ULL +
+         static_cast<uint64_t>(mono.tv_nsec);
+}
+
+// f-l7 as `show l7` and `GetStatus` say it (f/l7_status.h).
+auto L7StatusOf(const Engine& e) -> json {
+  L7StatusInput in;
+  in.enabled = e.l7.Enabled();
+  in.connected = e.l7.PeerFd() >= 0;
+  in.holds = !e.zone_bundle.l7_manifest.is_null();
+  in.zones = e.l7.Zones();
+  in.heartbeat_ns = ReadL7Heartbeat(e.zone_bundle.l7_cfg_fd);
+  in.now_ns = MonoNowNs();
+  in.datapath = ReadL7Datapath(e.zone_bundle.l7_stats_fd);
+  in.last = e.l7.LastReport();
+  in.before = e.l7.ReportBefore();
+  in.unreadable = e.l7.Unreadable();
+  auto j = L7StatusJson(in);
+  j["handoff"] = e.l7.Status();
+  return j;
+}
+
+// The conntrack entries of one family with an L7 state.
+template <typename Key, typename Str>
+void CollectL7Flows(int fd, uint64_t now_ns, Str addr,
+                    std::vector<L7FlowEntry>* out) {
+  if (fd < 0) return;
+  Key key{}, next{};
+  ConnValue val{};
+  bool has = bpf_map_get_next_key(fd, nullptr, &next) == 0;
+  while (has && out->size() < kMaxDumpEntries) {
+    if (bpf_map_lookup_elem(fd, &next, &val) == 0 && val.l7_state != 0) {
+      out->push_back(L7FlowEntry{
+          .family = static_cast<uint8_t>(
+              std::is_same_v<Key, ConnKey6> ? 6 : 4),
+          .src = addr(next.src_addr),
+          .dst = addr(next.dst_addr),
+          .sport = next.src_port,
+          .dport = next.dst_port,
+          .state = val.l7_state,
+          .rule = val.l7_rule,
+          .guard = val.l7_guard,
+          .idle_s = now_ns > val.last_seen_ns
+                        ? (now_ns - val.last_seen_ns) / 1'000'000'000ULL
+                        : 0,
+      });
+    }
+    key = next;
+    has = bpf_map_get_next_key(fd, &key, &next) == 0;
+  }
+}
+
+// `kGetL7`: the status, or the flows a payload asks for.
+auto GetL7(const Engine& e, const std::string& payload) -> std::string {
+  json q = payload.empty() ? json::object()
+                           : json::parse(payload, nullptr, false);
+  if (!q.is_object()) {
+    return R"({"error":"expected nothing, or {\"flows\": true}"})";
+  }
+  if (!q.value("flows", false)) return L7StatusOf(e).dump();
+  std::vector<L7FlowEntry> entries;
+  const uint64_t now = MonoNowNs();
+  CollectL7Flows<ConnKey>(e.conntrack.map_fd, now,
+                          [](uint32_t a) { return Ipv4Str(a); }, &entries);
+  CollectL7Flows<ConnKey6>(e.conntrack.map6_fd, now,
+                           [](const uint32_t* a) { return Ipv6Str(a); },
+                           &entries);
+  const auto max = std::clamp<int64_t>(q.value("max", int64_t{200}), 1,
+                                       static_cast<int64_t>(kMaxDumpEntries));
+  auto j = L7FlowsJson(entries, e.l7.Names(), q.value("name", std::string()),
+                       static_cast<size_t>(max));
+  j["zones"] = e.l7.Zones();
+  j["enabled"] = e.l7.Enabled();
+  return j.dump();
+}
+
+// `kSetL7`: f-l7's handoff on or off, now and in fd.yaml.
+auto SetL7(Engine& e, const std::string& payload) -> std::string {
+  const json q = json::parse(payload, nullptr, false);
+  if (!q.is_object() || !q.contains("enabled") ||
+      !q["enabled"].is_boolean()) {
+    return R"({"error":"expected {\"enabled\": true} or false"})";
+  }
+  const bool want = q["enabled"].get<bool>();
+  const auto who = q.value("who", std::string());
+  const bool was = e.l7.Enabled();
+  if (!want && was && !e.zone_bundle.l7_manifest.is_null()) {
+    std::string zones;
+    for (const auto& z : e.l7.Zones()) {
+      zones += (zones.empty() ? "" : ", ") + z.value("zone", std::string());
+    }
+    return json{{"error",
+                 std::format(
+                     "the running policy decides connections by name in "
+                     "zone{} {}: with name filtering off, those "
+                     "connections would wait for nobody. Take the name "
+                     "rules out of the policy and apply it first. "
+                     "Nothing was changed",
+                     zones.find(',') == std::string::npos ? "" : "s",
+                     zones.empty() ? std::string("?") : zones)}}
+        .dump();
+  }
+  if (want && !was) {
+    e.l7_settings.enabled = true;
+    if (auto started = e.l7.Start(e.l7_settings); !started) {
+      e.l7.Disable();
+      e.l7_settings.enabled = false;
+      return json{{"error", std::format("name filtering could not start: "
+                                        "{}. Nothing was changed",
+                                        started.error())}}
+          .dump();
+    }
+  } else if (!want && was) {
+    e.l7.Disable();
+    e.l7_settings.enabled = false;
+  }
+  spdlog::warn("name filtering (f-l7) is now {}{}", want ? "on" : "off",
+               who.empty() ? std::string() : " by " + who);
+  json out = {{"ok", true}, {"enabled", want}, {"changed", want != was}};
+  if (e.config_path.empty()) {
+    out["persisted"] = false;
+    out["note"] = "no config file to persist to; this lasts until fd "
+                  "restarts";
+  } else if (auto err = PersistBlockKey(e.config_path, "l7", "enabled",
+                                        want ? "true" : "false")) {
+    out["persisted"] = false;
+    out["note"] = std::format("applied, but {}: it reverts when fd "
+                              "restarts", *err);
+  } else {
+    out["persisted"] = true;
+  }
+  out["status"] = L7StatusOf(e);
+  return out.dump();
+}
+
 // `kConntrackDelete`: forget every flow, or the one a 5-tuple names.
 auto ConntrackDelete(Engine& e, const std::string& payload)
     -> std::string {
@@ -443,6 +584,10 @@ auto HandleRequest(Engine& e, const std::string& req_str)
     case Cmd::kGetStatus: {
       return GetFullState(e).dump();
     }
+    case Cmd::kGetL7:
+      return GetL7(e, req_str.substr(1));
+    case Cmd::kSetL7:
+      return SetL7(e, req_str.substr(1));
     case Cmd::kSetLogLevel: {
       const std::string level = req_str.substr(1);
       if (!ApplyLogLevel(level)) {
@@ -1230,7 +1375,8 @@ auto ZonesAnswer(const Engine& e) -> json {
 
 auto ServiceDropEvents(Engine& e) -> size_t {
   // f-l7's, which come over its datagram socket rather than the ring.
-  e.drop_reader.decode_errors += e.l7.DrainDrops(&e.drop_reader.pending);
+  e.drop_reader.decode_errors +=
+      e.l7.DrainDrops(&e.drop_reader.pending, MonoNowNs());
   if (e.drop_reader.Bind(e.zone_bundle.drop_events_fd)) {
     e.drop_reader.Drain();
   }
@@ -1611,15 +1757,18 @@ auto EngineInit(Engine& e,
     auto zb = LoadZoneBundle(current_dir, e.pin_path, nullptr,
                              e.l7.Enabled());
     if (!zb) {
-      if (zb.error().code == BpfError::kFeedUnavailable) {
-        // A table's feed could not be read. That is a fact about the
-        // filesystem at this moment, not about the bundle — the same
-        // policy loaded yesterday and will load again when the file
-        // comes back. Counting it would let a transient NFS blip or a
-        // permissions mistake quarantine a bundle that has never
-        // failed, and quarantine is permanent.
+      if (zb.error().code == BpfError::kFeedUnavailable ||
+          zb.error().code == BpfError::kL7Off) {
+        // A table's feed could not be read, or the box has filtering
+        // by name off for a bundle that holds flows for it. That is a
+        // fact about the box at this moment, not about the bundle —
+        // the same policy loaded yesterday and will load again when
+        // the file comes back or `set l7 on` is said. Counting it
+        // would let a transient NFS blip, a permissions mistake or a
+        // setting quarantine a bundle that has never failed, and
+        // quarantine is permanent.
         //
-        // Safe because the feeds are read before a single bpf() call:
+        // Safe because both are refused before a single bpf() call:
         // reaching this branch means nothing was attached and nothing
         // can have wedged the board, which is exactly the property the
         // attempt count exists to detect.
@@ -2224,11 +2373,9 @@ auto GetFullState(const Engine& e) -> nlohmann::json {
   // confirm it is still raised.
   j["log_level"] = e.log_level;
   j["log_level_persisted_to"] = e.config_path;
-  // f-l7 beside this fwd: the handoff's state (milestone 8 adds f-l7's
-  // own counters).
-  if (e.l7.Enabled()) {
-    j["l7"] = e.l7.Status();
-  }
+  // f-l7 beside this fwd: whether it is on, up and deciding, and its
+  // counters (f/l7_status.h); `show l7` reads the same.
+  j["l7"] = L7StatusOf(e);
   // Whether this box recompiles and hot-swaps the policy when the
   // source file changes. Worth reporting for the same reason the
   // log level is: an operator editing /etc/f/rules.fw needs to

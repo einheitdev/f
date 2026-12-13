@@ -25,8 +25,8 @@ import click
 
 from . import (
   accel,
-  __version__, analyzer, ast, emitter, l7park, l7ruleset, log_abi,
-  parser,
+  __version__, analyzer, ast, emitter, l7_explain, l7park, l7ruleset,
+  log_abi, parser,
   pkt, policydir, rulemeta, runner, splitter
 )
 from .errors import FwlException
@@ -1015,11 +1015,27 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
 @main.command()
 @click.argument("source", type=click.Path(exists=True, path_type=Path))
 @click.argument("pkt_file", type=click.Path(exists=True, path_type=Path))
-def interpret(source: Path, pkt_file: Path) -> None:
+@click.option("--sni", default=None,
+              help="The server name the client's TLS ClientHello carries.")
+@click.option("--host", "http_host", default=None,
+              help="The Host of the client's first HTTP request.")
+@click.option("--alpn", multiple=True,
+              help="A protocol the ClientHello offers (repeatable).")
+@click.option("--ech", is_flag=True, default=False,
+              help="The ClientHello offers Encrypted Client Hello.")
+def interpret(source: Path, pkt_file: Path, sni: str | None,
+              http_host: str | None, alpn: tuple[str, ...],
+              ech: bool) -> None:
   """Run SOURCE against the packet in PKT_FILE via the AST interpreter.
 
   Prints the verdict and what decided it. The case's own `source_fw:`,
   if it has one, is ignored: SOURCE is the policy.
+
+  When the packet opens a connection its block holds for f-l7 (a Layer
+  7 rule's ports), a second line `l7: {...}` says so in JSON: the rules
+  whose answer depends on the name and what decides otherwise; with
+  `--sni`, `--host`, `--alpn` or `--ech`, the rule f-l7 decides by,
+  which is then the verdict on the first line.
   """
   text, assembled = _read_policy(source)
   _analyze(text, assembled)
@@ -1040,8 +1056,23 @@ def interpret(source: Path, pkt_file: Path) -> None:
   except ValueError as exc:
     click.echo(f"error: {pkt_file}: {exc}", err=True)
     sys.exit(1)
-  click.echo(f"{result.action.value} "
-             f"({decided_label(block, result, assembled)})")
+  given = l7_explain.facts(sni=sni, host=http_host, alpn=alpn, ech=ech)
+  l7_out = l7_explain.explain(
+    block, case.packet.fields, result, text, given,
+    table_data=case.table_data or None,
+    locate=assembled.locate if assembled is not None else None)
+  if l7_out is not None and l7_out["decision"] is not None:
+    click.echo(l7_explain.verdict_line(l7_out))
+  else:
+    click.echo(f"{result.action.value} "
+               f"({decided_label(block, result, assembled)})")
+  if l7_out is not None:
+    import json
+    click.echo("l7: " + json.dumps(l7_out, sort_keys=True))
+  elif given is not None:
+    # Asked about a name, and nothing here reads one: said, so a
+    # verdict is not taken for a decision by name.
+    click.echo("l7: " + '{"held": false}')
 
 
 def decided_label(program: ast.Program, result, assembled=None) -> str:

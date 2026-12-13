@@ -730,6 +730,43 @@ def test_cli_text_and_json(tmp_path):
                    out=io.StringIO(), err=err, gather_fn=gather)
   assert rc == 2 and "no pod x/zz" in err.getvalue()
 
+def test_a_name_is_said_to_change_nothing_on_a_cluster_path(tmp_path):
+  # LAYER7_REDESIGN.md § 7: `explain --sni`. No endpoints zone holds a
+  # connection for f-l7, so on a cluster's path the name decides
+  # nothing; the answer says so instead of keeping silent about it.
+  c = _cluster()
+  views = explain.model_views(c, translate.Config())
+  out = io.StringIO()
+  rc = explain.cli(["--from", "pod", "x/a", "--to", "pod", "y/b:80/tcp",
+                    "--sni", "www.example.org"], out=out,
+                   gather_fn=lambda _a: (c, views))
+  assert rc == 0
+  assert ("name: no policy on these nodes decides a connection by its "
+          "name: tls.sni www.example.org changes nothing here") in (
+            out.getvalue())
+  out = io.StringIO()
+  explain.cli(["--from", "x/a", "--to", "y/b:80/tcp", "--host", "a.example"],
+              out=out, gather_fn=lambda _a: (c, views))
+  assert "http.host a.example changes nothing here" in out.getvalue()
+  # Without a name there is nothing to say.
+  out = io.StringIO()
+  explain.cli(["--from", "x/a", "--to", "y/b:80/tcp"], out=out,
+              gather_fn=lambda _a: (c, views))
+  assert "name:" not in out.getvalue()
+  note = explain.name_note(views, "a.example", "http.host")
+  assert note["field"] == "http.host" and note["read_by"] == []
+
+def test_a_node_whose_policy_reads_names_is_named():
+  views = {"n1": explain.NodeView(name="n1", config=None, text="allow",
+                                  tables={}, pod_idents={}),
+           "n2": explain.NodeView(
+             name="n2", config=None,
+             text='drop if pkt.dst_port == 443 and tls.sni == "a.example"',
+             tables={}, pod_idents={})}
+  note = explain.name_note(views, "a.example", "tls.sni")
+  assert note["read_by"] == ["n2"]
+  assert note["text"].startswith("the policy of n2 reads names")
+
 def test_the_agent_dispatches_explain(monkeypatch):
   from f_agent import agent
   seen = {}

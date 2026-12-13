@@ -165,6 +165,10 @@ enum : uint8_t {
   kRevertProg = 32,
   kExtendConfirm = 33,
   kChangeRules = 34,
+  // f-l7, which decides connections by name (f/l7_status.h): its
+  // status and flows, and turning it on or off.
+  kGetL7 = 36,
+  kSetL7 = 37,
 };
 }  // namespace fd_cmd
 
@@ -857,6 +861,17 @@ class FLocalTransport final
     if (req.command == "show_conntrack_settings") {
       return HandleShowConntrackSettings(req);
     }
+    if (req.command == "show_l7") {
+      if (auto err = RequireFd(req.id)) return *err;
+      auto reply = AskFd(fd_cmd::kGetL7);
+      if (!reply.ok) {
+        return MakeErr(req.id, "fd_error", reply.error,
+                       "an fd older than 0.18 has no `show l7`");
+      }
+      return MakeOk(req.id, reply.body);
+    }
+    if (req.command == "show_l7_flows") return HandleShowL7Flows(req);
+    if (req.command == "l7_set") return HandleSetL7(req);
     if (req.command == "conntrack_clear") {
       return HandleClearConntrack(req);
     }
@@ -1356,9 +1371,11 @@ class FLocalTransport final
         }
       }
     }
-    auto [rc, out] = RunSubprocess(
-        {cfg_.fwl_path, "interpret", SourceIsDir() ? SourcePath() : *file,
-         pkt});
+    std::vector<std::string> argv = {
+        cfg_.fwl_path, "interpret", SourceIsDir() ? SourcePath() : *file,
+        pkt};
+    for (auto& a : VerdictNameArgs(*query)) argv.push_back(std::move(a));
+    auto [rc, out] = RunSubprocess(argv);
     fs::remove_all(dir, ec);
     auto verdict = ParseVerdict(out, text, segments);
     if (rc != 0 || !verdict.value("ok", false)) {
@@ -1378,6 +1395,8 @@ class FLocalTransport final
         query->src_port ? ":" + std::to_string(query->src_port) : "",
         query->dst,
         query->dst_port ? ":" + std::to_string(query->dst_port) : "");
+    if (!query->sni.empty()) verdict["sni"] = query->sni;
+    if (!query->host.empty()) verdict["host"] = query->host;
     verdict["tables"] = fd_up ? "live" : "empty";
     verdict["tables_missed"] = missed;
     verdict["candidate"] = candidate_.active;
@@ -1983,6 +2002,68 @@ class FLocalTransport final
     auto reply = AskFd(fd_cmd::kSetAutoreload, "off");
     if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
     return MakeOk(req.id, reply.body);
+  }
+
+  /// `show l7 flows [--name <pattern>]`: the flows conntrack holds an
+  /// L7 state for, with their names where they are kept.
+  auto HandleShowL7Flows(const proto::Request& req) -> proto::Response {
+    std::string pattern;
+    for (size_t i = 0; i < req.args.size(); ++i) {
+      const auto& w = req.args[i];
+      if ((w == "--name" || w == "name") && i + 1 < req.args.size()) {
+        pattern = req.args[++i];
+      } else if (w.starts_with("--name=")) {
+        pattern = w.substr(7);
+      } else {
+        return MakeErr(req.id, "bad_argument",
+            std::format("'{}' is not a filter of `show l7 flows`", w),
+            "show l7 flows [--name <pattern>], a pattern being part of a "
+            "name or one with `*` (`*.example.com`)");
+      }
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kGetL7,
+                       json{{"flows", true}, {"name", pattern}}.dump());
+    if (!reply.ok) return MakeErr(req.id, "fd_error", reply.error);
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// `set l7 on|off`: name filtering, now and in fd.yaml.
+  auto HandleSetL7(const proto::Request& req) -> proto::Response {
+    const std::string usage = "set l7 on|off";
+    if (req.args.size() != 1 ||
+        (req.args[0] != "on" && req.args[0] != "off")) {
+      return MakeErr(req.id, "bad_argument",
+                     req.args.empty() ? std::string("on or off?")
+                                      : std::format("'{}' is not on or off",
+                                                    req.args[0]),
+                     usage);
+    }
+    if (auto err = RequireFd(req.id)) return *err;
+    auto reply = AskFd(fd_cmd::kSetL7,
+                       json{{"enabled", req.args[0] == "on"},
+                            {"who", req.user}}
+                           .dump());
+    if (!reply.ok) {
+      return MakeErr(req.id, "fd_error", reply.error,
+                     "`show l7` says what is held and by which zones");
+    }
+    return MakeOk(req.id, reply.body);
+  }
+
+  /// Said beside a rule that reads a name, when name filtering is off:
+  /// the policy would be refused at commit, and the one command that
+  /// turns it on. Empty when it is on, or fd does not say.
+  auto NameFilteringOff() -> std::string {
+    if (!FdSocketPresent()) return {};
+    auto reply = AskFd(fd_cmd::kGetL7);
+    if (!reply.ok || !reply.body.is_object() ||
+        reply.body.value("enabled", true)) {
+      return {};
+    }
+    return "filtering by name is off on this box: a policy with this "
+           "rule is refused when it is applied. `set l7 on` turns it "
+           "on (it starts at once and stays on), then commit";
   }
 
   auto HandleSetConntrack(const proto::Request& req)
@@ -5776,6 +5857,17 @@ class FLocalTransport final
       }
       json j = {{"zone", zone}, {"action", action}};
       j["statement"] = RenderRule(words->rule).value_or(edit->summary);
+      if (!words->rule.name_field.empty()) {
+        // What the edit did to the established shortcut, then whether
+        // filtering by name is on.
+        const auto at = edit->summary.find("; ");
+        std::string note =
+            at == std::string::npos ? "" : edit->summary.substr(at + 2);
+        if (auto off = NameFilteringOff(); !off.empty()) {
+          note += (note.empty() ? "" : ". ") + off;
+        }
+        if (!note.empty()) j["note"] = note;
+      }
       if (auto fail =
               InstallPolicyDocument(req, *file, edit->document, &j)) {
         return *fail;
@@ -6262,6 +6354,12 @@ class FLocalTransport final
     j["action"] = "remove rule";
     j["statement"] =
         edited->removed.empty() ? "" : edited->removed.front();
+    // The last rule by name gone: `and not l7` would be refused.
+    if (!edited->removed.empty() && ReadsName(edited->removed.front())) {
+      auto [settled, note] = SettleNameShortcut(edited->document, zone);
+      edited->document = std::move(settled);
+      if (!note.empty()) j["note"] = note;
+    }
     if (auto fail =
             InstallPolicyDocument(req, *file, edited->document, &j)) {
       return *fail;

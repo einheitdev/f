@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -55,9 +56,44 @@ struct BuilderRule {
   std::vector<int> ports;
   /// `limited by rate_limit(<limit>, per=src_ip)`; 0 for none.
   int limit = 0;
+  /// "By name": the connection's name, which f-l7 reads once from the
+  /// client's first bytes (LAYER7_REDESIGN.md § 7). `tls.sni` or
+  /// `http.host`; empty for none. Needs tcp and its ports.
+  std::string name_field;
+  /// `==` (the name is), `ends_with` (it ends with a suffix that
+  /// starts with a dot) or `in` (it is in an fqdn table).
+  std::string name_op;
+  /// The name, the suffix, or the table's name.
+  std::string name_value;
 
   auto operator==(const BuilderRule&) const -> bool = default;
 };
+
+/// Whether FWL `statement` reads a name (a `tls.*` or `http.*` field):
+/// a rule f-l7 decides once per connection.
+auto ReadsName(std::string_view statement) -> bool;
+
+/// The ports a name rule holds for f-l7, as `fwl compile` writes them
+/// (`tcp/443`, `tcp/80,8080`, `tcp/8000-8080`, `tcp/table web`); empty
+/// when its FWL names them some way this cannot read.
+auto HeldPortsText(std::string_view statement) -> std::string;
+
+/// Keep `zone`'s established shortcut in step with its rules by name
+/// (FWL_V04_SPEC.md § Layer 7, `and not l7`). With a rule by name, an
+/// `allow` or `redirect` of established flows above it would let a
+/// held connection's first bytes through before f-l7 reads them, so
+/// ` and not l7` is added to each such one-line statement (one with an
+/// `or` or a comment on its line is left, and the compiler's warning
+/// says so). With none left, ` and not l7` is taken off again, since
+/// the compiler refuses `l7` in a block that holds nothing. Returns the
+/// document, unchanged when there is nothing to do, and a sentence for
+/// the change's summary, empty then.
+auto SettleNameShortcut(std::string_view document, const std::string& zone)
+    -> std::pair<std::string, std::string>;
+
+/// The protocol word the form's "by name" field defaults its ports by:
+/// 443 for `tls.sni`, 80 for `http.host`; 0 otherwise.
+auto DefaultNamePort(std::string_view field) -> int;
 
 /// Why `rule` cannot be written, or empty.
 auto RuleRefusal(const BuilderRule& rule) -> std::string;
@@ -98,11 +134,15 @@ auto ReadForForm(std::string_view text)
     -> std::expected<FormRead, std::string>;
 
 /// `rule` as the form's fields: `{action, counter, proto, src_kind,
-/// src, dst_kind, dst, ports, limit}`, the names `RuleFromForm` reads.
+/// src, dst_kind, dst, ports, limit, name_field, name_op, name}`, the
+/// names `RuleFromForm` reads.
 auto FormFields(const BuilderRule& rule) -> nlohmann::json;
 
 /// A `BuilderRule` from a submitted form (`action`, `counter`,
-/// `proto`, `src_kind`, `src`, `dst`, `ports`, `limit`).
+/// `proto`, `src_kind`, `src`, `dst`, `ports`, `limit`, and for a rule
+/// by name `name_field` (`none`, `tls.sni`, `http.host`), `name_op`
+/// and `name`). A rule by name with no ports and no protocol gets
+/// tcp and its field's port.
 auto RuleFromForm(const nlohmann::json& form)
     -> std::expected<BuilderRule, std::string>;
 
@@ -240,11 +280,13 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.
-/// @returns `{zones: [{zone, rows: [{index, line, text, source, verb,
-///   editable, rule, comment, counter, can_up, can_down, form_why}]}],
-///   other_blocks: [...]}`, `source` being `StatementSource`'s text
-///   and `form_why` what `ReadForForm` says of it (empty: the form
-///   can take it).
+/// @returns `{zones: [{zone, held, rows: [{index, line, text, source,
+///   verb, editable, rule, comment, counter, can_up, can_down, form_why,
+///   by_name}]}], other_blocks: [...]}`, `source` being
+///   `StatementSource`'s text, `form_why` what `ReadForForm` says of it
+///   (empty: the form can take it), `by_name` whether f-l7 decides it
+///   once per connection, and `held` the zone's ports held for f-l7 by
+///   its name rules (`HeldPortsText`, each once).
 auto BuilderView(std::string_view document) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw
