@@ -51,6 +51,7 @@ import re
 
 from fwl import l7_abi
 from fwl import l7_companion
+from fwl import l7_guard
 from fwl import log_abi
 
 # What `fwl_l7_parse` found.
@@ -656,11 +657,14 @@ static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
 
 // Marks a segment of a held flow the park lets through, for
 // `fwl_l7_after` to record the link the rules forward it by
-// (`l7_abi.HOP_MAP`): the handshake, a pending flow's ACK, a guarded
-// flow's segment. While a flow is held these come and go through the
-// rules as any flow's do, so the record is what forwarding did a
-// moment ago, after every route lookup it made (an `ip rule iif`
-// included), with the MACs it wrote for the next hop.
+// (`l7_abi.HOP_MAP`): a pending flow's ACK (the handshake's last the
+// first), a guarded flow's segment. Not the SYN: a spoofed SYN flood
+// would churn the map and evict real flows' records. A client whose
+// first data rides on the handshake's ACK has no record until it sends
+// another, and f-l7 sends by the raw socket meanwhile. These segments
+// go through the rules as any flow's do, so the record is what
+// forwarding did a moment ago, after every route lookup it made (an
+// `ip rule iif` included), with the MACs it wrote for the next hop.
 static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
@@ -717,7 +721,6 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     // it on (`fwl_l7_after`). The client then sends the data again as
     // ordinary segments, which are held (LAYER7_REDESIGN.md § 2.11).
     if (p.paylen) fwl_l7_mark_tfo();
-    fwl_l7_want_hop(&p);
     if (v) {
       v->last_seen_ns = now;
       if (v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state)) {
@@ -1470,6 +1473,15 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
                  f"  }}\n")
 
 
+def records_links(program) -> bool:
+  """Whether some zone's `@xdp` program holds flows, and so records the
+  links they leave by (`l7_abi.HOP_MAP`): where fwd may hand f-l7 its
+  packet socket, behind the link guard (`l7_guard.py`). An endpoints
+  zone's tc park records none."""
+  return any(getattr(zp, "l7_park", None) is not None and not zp.hook.is_tc
+             for zp in program.programs)
+
+
 def manifest(program) -> dict | None:
   """The bundle manifest's `l7` section, or None for a unit that holds
   no flows (whose manifest then has no `l7` key at all).
@@ -1513,4 +1525,9 @@ def manifest(program) -> dict | None:
              "program": l7_companion.PROGRAM}
       for zone in held if zone not in at_tc
     },
+    # What may leave by f-l7's packet socket (l7_guard.py), which fwd
+    # attaches at every interface's egress before it hands the socket;
+    # absent where no XDP park records links, and then fwd hands none.
+    **({"link_guard": l7_guard.manifest()} if records_links(program)
+       else {}),
   }

@@ -96,6 +96,12 @@ CFG_HEARTBEAT = 0
 # The SO_MARK bit of f-l7's raw sockets, written by fwd (fd.yaml
 # `l7.mark`): what an egress program reads as "judged already".
 CFG_MARK = 1
+# The second bit of f-l7's packet socket (fd.yaml `l7.link_mark`),
+# written by fwd when it hands the socket: a frame carrying both marks
+# came from that socket, and the link guard (`l7_guard.py`) lets it
+# leave only as a held flow's frame on its recorded link. 0: no packet
+# socket was handed.
+CFG_LINK_MARK = 2
 CFG_SLOTS = 4
 
 # `fwl_l7_stats` slots, per CPU, in order.
@@ -173,6 +179,10 @@ STATS = (
   # own addresses (`LOCAL_MAPS`): not held, the block's rules go on
   # with every L7 rule false for it.
   "local",
+  # A frame from f-l7's packet socket that is not a held flow's TCP
+  # segment on the link the flow was forwarded by, dropped at the port's
+  # egress by the link guard (`l7_guard.py`).
+  "link_refused",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -225,9 +235,9 @@ LOCAL_MAX = 1024
 # fwl_l7_tuple`, as an event's `key`), the value the interface an XDP
 # redirect of one of the flow's segments went out of and the MACs that
 # segment left with. The client-facing XDP program writes it whenever
-# it forwards a segment of a held flow (the handshake, a pending flow's
-# ACK, a guarded flow's segment past the guard) and takes it out when
-# the flow's segment goes anywhere else (to the stack, a tagged frame).
+# it forwards a segment of a held flow (a pending flow's ACK, the
+# handshake's first; a guarded flow's segment past the guard) and takes
+# it out when one goes anywhere else (to the stack, a tagged frame).
 # f-l7 sends the flow's segments as whole frames on that link (an
 # AF_PACKET socket fwd hands it), so they leave as the forwarded ones
 # did, routed by the lookup forwarding made (an `ip rule iif` one
@@ -239,10 +249,59 @@ HOP_FORMAT = "<I6s6s"
 _HOP = struct.Struct(HOP_FORMAT)
 HOP_SIZE = _HOP.size
 HOP_OFFSETS = {"ifindex": 0, "dmac": 4, "smac": 10}
+# The last frame the link guard refused (one slot), for fwd to name in
+# its log and as a drop event; how many it refused is the
+# `link_refused` slot of the tally.
+REFUSAL_MAP = "fwl_l7_refusal"
+# ts_ns, ifindex, reason, ethertype (host order), family, pad, dmac,
+# smac, saddr, daddr (as on the wire), sport, dport (host order), pad.
+REFUSAL_FORMAT = "<QIIHBx6s6s16s16sHHI"
+_REFUSAL = struct.Struct(REFUSAL_FORMAT)
+REFUSAL_SIZE = _REFUSAL.size
+# Why a frame was refused.
+REFUSAL_REASONS = {
+  1: "not_ip",
+  2: "group_destination",
+  3: "not_tcp",
+  4: "no_link",
+  5: "other_macs",
+  6: "not_held",
+}
+REASON = {name: value for value, name in REFUSAL_REASONS.items()}
 
 
 class L7AbiError(RuntimeError):
   """A record that does not have this layout."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Refusal:
+  """The last frame the link guard refused, decoded."""
+  ts_ns: int
+  ifindex: int
+  reason: str
+  ethertype: int
+  family: int
+  dmac: bytes
+  smac: bytes
+  saddr: str
+  daddr: str
+  sport: int
+  dport: int
+
+  @classmethod
+  def unpack(cls, raw: bytes) -> "Refusal":
+    """A slot's 72 bytes."""
+    if len(raw) != REFUSAL_SIZE:
+      raise L7AbiError(
+        f"a refusal is {REFUSAL_SIZE} bytes, not {len(raw)}")
+    (ts, ifindex, reason, etype, family, dmac, smac, sa, da, sp, dp,
+     _pad) = _REFUSAL.unpack(raw)
+    return cls(ts_ns=ts, ifindex=ifindex,
+               reason=REFUSAL_REASONS.get(reason, str(reason)),
+               ethertype=etype, family=family, dmac=dmac, smac=smac,
+               saddr=address(family, sa), daddr=address(family, da),
+               sport=sp, dport=dp)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -443,7 +502,10 @@ def c_defines() -> str:
     f"#define FWL_L7_RST_TTL {RST_TTL}",
     f"#define FWL_L7_LOCAL_MAX {LOCAL_MAX}",
     f"#define FWL_L7_HOP_MAX {HOP_MAX}",
+    f"#define FWL_L7_CFG_LINK_MARK {CFG_LINK_MARK}",
   ]
+  lines += [f"#define FWL_L7_REFUSE_{name.upper()} {value}"
+            for value, name in REFUSAL_REASONS.items()]
   lines += [f"#define FWL_L7_ST_{name.upper()} {i}"
             for i, name in enumerate(STATS)]
   lines.append(f"#define FWL_L7_ST_SLOTS {len(STATS)}")
@@ -485,6 +547,23 @@ struct fwl_l7_event {
   __u64 ts_ns;
   struct fwl_l7_tuple key;
   struct fwl_l7_tuple wire;
+};
+
+// The last frame the link guard refused (l7_abi.REFUSAL_*).
+struct fwl_l7_refusal {
+  __u64 ts_ns;
+  __u32 ifindex;
+  __u32 reason;
+  __u16 ethertype;
+  __u8  family;
+  __u8  pad;
+  __u8  dmac[6];
+  __u8  smac[6];
+  __u32 saddr[4];
+  __u32 daddr[4];
+  __u16 sport;
+  __u16 dport;
+  __u32 pad2;
 };
 
 // A `fwl_l7_hop` value (l7_abi.HOP_*): the interface a held flow's

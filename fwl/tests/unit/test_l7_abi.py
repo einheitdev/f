@@ -157,6 +157,7 @@ class TestTheCppHeader:
     assert num("kCfgHeartbeat") == l7_abi.CFG_HEARTBEAT
     assert num("kCfgMark") == l7_abi.CFG_MARK
     assert num("kCfgSlots") == l7_abi.CFG_SLOTS
+    assert num("kCfgLinkMark") == l7_abi.CFG_LINK_MARK
 
   def test_states_and_kinds(self, header):
     for name, value in (("kNone", l7_abi.L7_NONE),
@@ -181,6 +182,16 @@ class TestTheCppHeader:
     assert f'kLocalMap4 = "{l7_abi.LOCAL_MAPS[0]}"' in header
     assert f'kLocalMap6 = "{l7_abi.LOCAL_MAPS[1]}"' in header
     assert f"kLocalMax = {l7_abi.LOCAL_MAX};" in header
+    assert f'kHopMap = "{l7_abi.HOP_MAP}"' in header
+    assert f'kRefusalMap = "{l7_abi.REFUSAL_MAP}"' in header
+
+  def test_refusal_reasons(self, header):
+    m = re.search(r"kRefusalReasons = \{(.*?)\};", header, re.S)
+    names = re.findall(r'"(\w+)"', m.group(1))
+    assert names[0] == "unknown"
+    assert {i: n for i, n in enumerate(names) if i} == l7_abi.REFUSAL_REASONS
+    want = f"static_assert(sizeof(RawRefusal) == {l7_abi.REFUSAL_SIZE});"
+    assert want in header
 
 
 class TestTheEmittersDefines:

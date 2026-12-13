@@ -81,11 +81,12 @@ class TestWhereItIsWritten:
     src = _src()
     park = src[src.index("static __always_inline int fwl_l7_park("):]
     park = park[:park.index("\n}\n")]
-    # The SYN, a pending flow's ACK, and a guarded flow's segments
-    # past the guard or without data.
-    assert park.count("fwl_l7_want_hop(&p);") == 4
+    # A pending flow's ACK, and a guarded flow's segments past the
+    # guard or without data; not the SYN, which a spoofed flood sends
+    # by the thousand.
+    assert park.count("fwl_l7_want_hop(&p);") == 3
     syn = park[park.index("// A SYN."):park.index("if (!v) {\n    // Evicted")]
-    assert "fwl_l7_want_hop(&p);" in syn
+    assert "fwl_l7_want_hop" not in syn
     pend = park[park.index("if (!p.paylen) {\n    fwl_l7_want_hop"):]
     assert pend.index("fwl_l7_want_hop") < pend.index("return FWL_L7_GO;")
 
@@ -193,18 +194,23 @@ def _hop(b, c, s, cport, sport=443):
 @_SKIP_NO_NETNS
 class TestRecorded:
   @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
-  def test_a_routed_syn_records_the_iif_rules_link(self, client, server):
+  def test_a_routed_ack_records_the_iif_rules_link(self, client, server):
     """The main table sends the server's network out of d0; the rule
     for what comes in on lo sends it out of d1, and that is the link
-    the SYN left by, with the next hop's MAC the FIB gave."""
+    the handshake's ACK left by, with the next hop's MAC the FIB gave.
+    The SYN records nothing: a spoofed flood would churn the map."""
     def run():
       with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
         _uplinks(b)
-        act, out = b.run(l7_bench.frame(client, server, 40000, 443, seq=1,
-                                        flags="S"))
-        return (act, out[:12].hex(), _hop(b, client, server, 40000),
-                socket.if_nametoindex("d1"))
-    act, macs, hop, d1 = _in_netns(run)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(client, server, 40000, 443, seq=1, flags="S"))
+        after_syn = _hop(b, client, server, 40000)
+        act, out = b.run(l7_bench.frame(client, server, 40000, 443, seq=2,
+                                        ack=9, flags="A"))
+        return (after_syn, act, out[:12].hex(),
+                _hop(b, client, server, 40000), socket.if_nametoindex("d1"))
+    after_syn, act, macs, hop, d1 = _in_netns(run)
+    assert after_syn is None
     assert act == XdpAction.REDIRECT
     assert hop == (d1, NEXT_HOP_1, "02:bb:00:00:00:02")
     # What was recorded is what the frame left with.
@@ -216,6 +222,7 @@ class TestRecorded:
         _uplinks(b)
         b.heartbeat(l7_bench.now_ns())
         b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
         first = _hop(b, C4, S4, 40000)
         key = l7_abi.tuple_key(4, C4, S4, 40000, 443)
         b._lib.bpf_map_delete_elem(b._map_fd(l7_abi.HOP_MAP), key)
@@ -238,6 +245,7 @@ class TestRecorded:
         _uplinks(b)
         b.heartbeat(l7_bench.now_ns())
         b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
         b.verdict(C4, S4, 40000, 443, l7_abi.L7_ALLOW, guard=len(HELLO))
         first = _hop(b, C4, S4, 40000)
         act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
@@ -252,7 +260,10 @@ class TestRecorded:
     f-l7 sends through the output path as the kernel does."""
     def run():
       with l7_bench.L7Bench(_src(ROUTED)) as b:
-        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                      flags="A"))
         return act, _hop(b, C4, S4, 40000)
     assert _in_netns(run) == (XdpAction.PASS, None)
 
@@ -262,8 +273,10 @@ class TestRecorded:
         b.map_put("fwl_devmap_wan", struct.pack("<I", 0),
                   struct.pack("<I", socket.if_nametoindex("d0")))
         # A destination no table routes: bridged, flooded to the zone.
-        act, _ = b.run(l7_bench.frame(C4, "100.64.0.1", 40000, 443, seq=1,
-                                      flags="S"))
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, "100.64.0.1", 40000, 443, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, "100.64.0.1", 40000, 443, seq=2,
+                                      ack=9, flags="A"))
         return act, _hop(b, C4, "100.64.0.1", 40000)
     act, hop = _in_netns(run)
     assert hop is None
@@ -274,9 +287,11 @@ class TestRecorded:
     def run():
       with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
         _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
         b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
         first = _hop(b, C4, S4, 40000)
-        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=3, ack=9,
                                       flags="A", vlan=7))
         return first, act, _hop(b, C4, S4, 40000)
     first, act, after = _in_netns(run)
@@ -287,6 +302,8 @@ class TestRecorded:
     def run():
       with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
         _uplinks(b)
-        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 22, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 22, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 22, seq=2, ack=9,
+                                      flags="A"))
         return act, _hop(b, C4, S4, 40000, 22)
     assert _in_netns(run) == (XdpAction.REDIRECT, None)
