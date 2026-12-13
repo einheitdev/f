@@ -66,7 +66,10 @@ spec:
                     The FWL program: `endpoints pods` (the selected
                     pods) and/or `endpoints uplink` (the node's uplink),
                     the tables it declares, and Tier 1 rules in their
-                    @tc_ingress / @tc_egress blocks.
+                    @tc_ingress / @tc_egress blocks. Its
+                    @tc_ingress(pods) may end in drops by name (tls.sni,
+                    http.host, ...), which f-l7 decides once per
+                    connection on nodes with Layer 7 (l7.enabled).
                   type: string
                   minLength: 1
                 podSelector:
@@ -90,7 +93,9 @@ spec:
                 tables:
                   description: >-
                     The entries of the program's fed tables, by table
-                    name. A change is table writes, not a compile.
+                    name: addresses, ports, or names for a table of
+                    kind fqdn (`www.example.com`, `*.example.com`). A
+                    change is table writes, not a compile.
                   type: object
                   additionalProperties:
                     type: array

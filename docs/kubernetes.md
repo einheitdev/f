@@ -67,7 +67,7 @@ $ kubectl f connectivity test
 |---|---|
 | `--platform kind\|gke\|eks` | the platform; decides the defaults ([kind](quickstart-kind.md), [gke.md](gke.md), [eks.md](eks.md)) |
 | `--encryption wireguard` | [encryption between nodes](#encryption-between-nodes) |
-| `--l7` | f-l7 beside fd on every node, which reads the name a TLS connection says: what an FQDNPolicy's [`tls`](#names-in-tls) needs (*since 0.18*); Helm's `l7.enabled` |
+| `--l7` | f-l7 beside fd on every node, which reads the name a TLS or HTTP connection says: what an FQDNPolicy's [`tls`](#names-in-tls) and a FirewallPolicy's [drops by name](#dropping-by-name-tls-sni-and-http-host) need (*since 0.18*); Helm's `l7.enabled` |
 | `--set KEY=VALUE` | any [`f-cni-config` key](#settings-f-cni-config); repeatable |
 | `--image`, `--compiler-image` | other images (on kind, `kind load docker-image` them first) |
 | `--dry-run` | print the objects, the cloud's steps and the equivalent `helm` command; change nothing |
@@ -542,8 +542,8 @@ Each family needs saying. FWL makes a comparison on an address the packet does n
 ### The program
 
 - **Zones.** It names [endpoints zones](glossary.md#endpoints-zone): `endpoints pods` (the pods the selectors select), `endpoints uplink` (the node's uplink) or both, with no attributes: the zones' translations and source check are the agent's. `@tc_ingress(pods)` is what a selected pod **sends**, `@tc_egress(pods)` what is **delivered to** it; `@tc_ingress(uplink)` is what arrives at the node from the wire, `@tc_egress(uplink)` what leaves it.
-- **Rules.** [Tier 1](glossary.md#tier-1-and-tier-2) only: `allow`, `drop`, `log`, `count`, `remember`, `default allow|drop`, conditions over the packet (`pkt.*`, `flow.ttl`, `conntrack(pkt).state`, sets and the policy's own tables) and `limited by rate_limit(...)`. Refused, with the reason, before anything else: `geoip()` (the agent's bundle has no GeoIP database), `ident()` and `pkt.endpoint` (identities are the agent's numbering; select with the selectors), `pkt.zone`, `observe`, `redirect`, NAT, `def` (Tier 2 and helpers), `chain`, listed zones and table aliases.
-- **Tables.** Learned (`ttl`: `ipv4` or `ipv6`, written by the policy's own `remember`) or fed (`source`: `cidr4`, `cidr6`, `ipv4`, `ipv6` or `port`, no `value`), whose entries are `spec.tables`. A fed table's `source` is ignored on a node: the agent writes the entries itself. Every name the policy declares (its tables and counters) is prefixed with the policy's own (`fwp_<name>_<4 hex>_...`), so two policies never share state.
+- **Rules.** [Tier 1](glossary.md#tier-1-and-tier-2) only: `allow`, `drop`, `log`, `count`, `remember`, `default allow|drop`, conditions over the packet (`pkt.*`, `flow.ttl`, `conntrack(pkt).state`, sets and the policy's own tables) and `limited by rate_limit(...)`; and *since 0.18*, at the end of `@tc_ingress(pods)`, drops by the name a connection says (`tls.sni`, `http.host` and FWL's other Layer 7 fields: [Dropping by name](#dropping-by-name-tls-sni-and-http-host)). Refused, with the reason, before anything else: `geoip()` (the agent's bundle has no GeoIP database), `ident()` and `pkt.endpoint` (identities are the agent's numbering; select with the selectors), `pkt.zone`, `observe`, `redirect`, NAT, `def` (Tier 2 and helpers), `chain`, listed zones and table aliases.
+- **Tables.** Learned (`ttl`: `ipv4` or `ipv6`, written by the policy's own `remember`) or fed (`source`: `cidr4`, `cidr6`, `ipv4`, `ipv6` or `port`, no `value`; or `fqdn`, a table of names for `tls.sni in` and `http.host in`, whose entries are names, `*.` and a name, or `*`), whose entries are `spec.tables`. A fed table's `source` is ignored on a node: the agent writes the entries itself. Every name the policy declares (its tables and counters) is prefixed with the policy's own (`fwp_<name>_<4 hex>_...`), so two policies never share state.
 - **Selection.** `podSelector` (required with `pods` blocks; `{}` is every pod) within the namespaces `namespaceSelector` selects (absent: every namespace); `nodeSelector` (absent: every node) says which nodes put the policy in their text at all. Each policy has a selector table holding the identities of the pods it selects (and the node's own, for its uplink blocks), so a pod coming, going or relabelled is a table write.
 - **Tests** are `.pkt` cases ([PKT_V02_SPEC.md](PKT_V02_SPEC.md), FWL_V04_SPEC.md for the tc keys) without `source_fw`: the program is their source. A case's `table_data` defaults to `spec.tables`. They run with the zones' source check off (the tests judge the policy's rules; the source check is the node's and runs before them), so a `@tc_ingress(pods)` case needs no `endpoint_addrs`.
 
@@ -571,6 +571,116 @@ The comment is what `f-agent explain` and `f-agent simulate` read back to name t
 
 **Why cluster-scoped.** A FirewallPolicy is code compiled into each selected node's one policy: its rules share the hook's verifier budget, its maps the node's memory, and its compile every pod on the node. A program that the node cannot load stops every other policy change on that node until it is fixed (below). And its uplink blocks police the node itself. Writing one is a cluster administrator's act, like installing a CRD; a namespace's owner asks for one, as for a node pool. Its `namespaceSelector` is how one policy covers one namespace, several, or all.
 
+### Dropping by name: TLS SNI and HTTP Host
+
+*Since 0.18.* A FirewallPolicy may drop what the selected pods send by the name the connection says: the server name of its TLS ClientHello (`tls.sni`), or the `Host` of the first request of a plain HTTP connection (`http.host`). f-l7 on the node reads the connection's first bytes, without a proxy, and decides once per connection, as for an FQDNPolicy's [`tls`](#names-in-tls). A FirewallPolicy only takes traffic away, so a rule by name in one is a drop:
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: no-tiktok
+spec:
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: shop}
+  podSelector: {}
+  tables:
+    blocked: ["tiktok.com", "*.tiktok.com", "*.tiktokcdn.com"]
+  policy: |
+    table blocked {
+      kind = fqdn
+      max = 10000
+      source = "/etc/f/blocked.txt"
+    }
+    endpoints pods
+
+    # What the selected pods send.
+    @tc_ingress(pods)
+    allow if conntrack(pkt).state in [established, related] and not l7
+    # QUIC carries the same names, and f-l7 reads TCP: refused, and
+    # browsers fall back to TCP.
+    drop if pkt.proto == udp and pkt.dst_port == 443
+    drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked
+    drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
+  tests:
+    - name: a name in the table is refused
+      hook: tc_ingress
+      sequence:
+        - name: the SYN is held
+          builder: >-
+            tcp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41000,
+            dst_port=443, syn=true, seq=1000)
+          expected: {bpf_action: allow, l7: {state: pending}}
+        - name: its hello names www.tiktok.com
+          builder: >-
+            tls(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41000,
+            sni="www.tiktok.com")
+          expected: {bpf_action: drop, l7: {state: deny, rule: 2}}
+    - name: another name is not
+      hook: tc_ingress
+      sequence:
+        - name: the SYN is held
+          builder: >-
+            tcp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41001,
+            dst_port=443, syn=true, seq=1000)
+          expected: {bpf_action: allow, l7: {state: pending}}
+        - name: its hello names www.example.com
+          builder: >-
+            tls(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41001,
+            sni="www.example.com")
+          expected: {bpf_action: drop, l7: {state: allow}}
+    - name: plain HTTP by its Host
+      hook: tc_ingress
+      sequence:
+        - name: the SYN is held
+          builder: >-
+            tcp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41002,
+            dst_port=80, syn=true, seq=1000)
+          expected: {bpf_action: allow, l7: {state: pending}}
+        - name: its request says Host tiktok.com
+          builder: >-
+            http(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41002,
+            host="tiktok.com")
+          expected: {bpf_action: drop, l7: {state: deny, rule: 3}}
+    - name: QUIC
+      hook: tc_ingress
+      test_packet:
+        builder: >-
+          udp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41003,
+          dst_port=443)
+      expected: {bpf_action: drop}
+```
+
+```
+$ kubectl f policy test no-tiktok.yaml
+PASS  FirewallPolicy no-tiktok
+  pass  a name in the table is refused
+  pass  another name is not
+  pass  plain HTTP by its Host
+  pass  QUIC
+  @tc_ingress(pods): 3 rules in the node's policy, 2 by name (decided by f-l7, where the node has Layer 7)
+```
+
+- **The forms** are FWL's ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#layer-7-names-decided-once-per-flow-by-f-l7)): `tls.sni == "www.example.com"` (one name), `tls.sni ends_with ".example.com"` (every name under it, label by label: not `notexample.com`), and `tls.sni in <table>` with a table of kind `fqdn`, whose entries are `spec.tables` (a name, `*.` and a name for every name under it, `*` for every name; a change is table writes on every node, not a compile). The same for `http.host`; `tls.present`, `http.present`, `tls.alpn` and `tls.ech` are there too (`drop if pkt.proto == tcp and pkt.dst_port == 443 and not tls.present` refuses what is not TLS). Names are compared lowercase, without a trailing dot.
+- **Where.** Only in `@tc_ingress(pods)`, what a selected pod sends, where f-l7 holds a connection. Refused, saying why: in `@tc_egress(pods)` (what is delivered to a pod entered at its client's veth, the node's uplink or the tunnel, not here) and in the uplink's blocks (`@tc_ingress(uplink)` is where the pods' masqueraded replies and NodePort connections arrive, translated there, where no connection can be held; the node's own connections leave through `@tc_egress(uplink)`, and from no pod's veth). So a FirewallPolicy cannot drop by name what the node itself or a hostNetwork pod sends, nor what comes from outside the cluster.
+- **The shape of the block.** Its rules by name come last: every rule from the first one on is a drop by name, and the rules above it decide every packet as before (fwl's rule that what follows the first L7 rule is decided once per connection). An `allow` above them must either say `and not l7` (the established shortcut, which fwl requires to: it then exempts no held connection) or read only what f-l7 reads (addresses, ports, protocol, and fed tables of those), since a connection's verdict is f-l7's; `default drop` and a non-name rule after them are refused. Each rule by name names its ports (`pkt.dst_port == 443`, a list, a range or a port table), and holds TCP. `l7` in the rules above is this policy's own: the connections its rules by name hold.
+- **The tests** can say what a name does: the `tls(...)` and `http(...)` builders send a ClientHello or a request head with the name given, and `expected.l7` says the connection's state after it (`pending` after the SYN, `deny` or `allow` after the hello, `rule` the block's rule that decided, counted from 0). The hello's `bpf_action` is `drop` either way: the park copies the segment to f-l7 and drops it, and f-l7 sends it on when it allows. The agent runs them on every node before the policy is in force, as for any policy.
+
+**It needs Layer 7 on the node** (`kubectl f install --l7`, or the chart's `l7.enabled: true`; [Names in TLS](#names-in-tls) says what that runs). On a node without it, the rest of the policy is in force and its rules by name are not, and the agent says so: a Warning Event `FirewallPolicyPartlyEnforced` on the FirewallPolicy from that node (`its rules by name (lines 14, 15) are not enforced on this node: it has no Layer 7 ...; the rest of the policy is in force`), `f_agent_firewall_policies{state="partial"}`, and in `kubectl f status` the node lists the policy as not in force as written, with `in force: all of it but its rules by name`. The same holds on a node where an FQDNPolicy's `tls` holds the pods' connections: a node's pods have one place where f-l7 holds a connection, and an FQDNPolicy's admission there lets through, before it, connections f-l7 never sees; rather than drop by name on some connections and not others, the node leaves the rules by name out and says why. Nothing is dropped or allowed by a name without the agent saying which.
+
+**When f-l7 is not there** (restarting, killed by its memory limit, its container not Ready) a held connection fails closed, which is f's default for a zone with rules by name ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#layer-7-names-decided-once-per-flow-by-f-l7)): its data is not forwarded and both ends are reset, whatever its name. In a cluster that is the only mode: the pods' zone is the agent's, and a policy cannot set `l7_unavailable = bypass` on it. Connections already decided go on. The datapath holds by the ports the rules by name name, for **every pod on the node**, not only the selected ones (which pods a rule selects is f-l7's to read, so that no number of policies costs the pods' program a map): while f-l7 is gone, every pod's new connections to those ports on that node fail, and an unselected pod's connection to them is held until f-l7 lets it through. Name the ports a policy needs and no more.
+
+**Seeing it.** A connection dropped by name is a drop event of hook `l7` with the name: `kubectl f drops` names the FirewallPolicy, its rule as written and the name, with `drop-events` on:
+
+```
+$ kubectl f drops --in shop
+kind-worker  2026-12-13T14:02:11Z  firewall shop/web -> 203.0.113.9:443/tcp name www.tiktok.com  FirewallPolicy no-tiktok rule 2 (drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked)  (sent by shop/web: pods l7 rule 9, line 161)
+```
+
+`kubectl exec -n kube-system ds/f -c fd -- fctl l7` says whether f-l7 is up and what it decided.
+
+**Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read; a hostNetwork pod's connections are not held.
+
 ### Checked before it is in force
 
 Each node's agent checks every FirewallPolicy before writing it into the node's text (`agent/f_agent/firewall.py`, `check`):
@@ -590,7 +700,7 @@ A policy that fails is not put in force, and **the version that last passed stay
 - One ERROR line per version and node (and again from each new agent pod, after a restart or an upgrade, while the version stays refused): `firewall: FirewallPolicy <name> is refused on node <n>: <reason>; the version that last passed (digest <d>) stays in force` (or `nothing of it is in force`).
 - A Warning Event `FirewallPolicyRefused` on the FirewallPolicy, one from each node that checks it. *Since 0.15* `kubectl describe firewallpolicy <name>` shows them under Events (through 0.14 the Events carried no uid, which `describe` matches on, so it showed `<none>`; they are in the namespace `default`, as for any cluster-scoped object: `kubectl -n default get events --field-selector involvedObject.kind=FirewallPolicy`). The same holds for the `...NotEnforced` Events on NetworkPolicies and FQDNPolicies and `NetworkPolicyStale` on the Node.
 - `kubectl get firewallpolicy` shows each one's `VERSION` (its generation, which every change to the spec raises) and age; `-o wide` adds the pod and node selectors. Whether each node has it in force is `kubectl f status`, not the object: FirewallPolicy has no `status` yet.
-- `f_agent_firewall_policies{state=...}`: `enforced`, `previous` (refused; the version that last passed is in force), `refused` (nothing of it in force), `skipped` (left out of this node's policy). Alert on anything but `enforced`.
+- `f_agent_firewall_policies{state=...}`: `enforced`, `previous` (refused; the version that last passed is in force), `refused` (nothing of it in force), `skipped` (left out of this node's policy), `partial` (*since 0.18*: in force but for its [rules by name](#dropping-by-name-tls-sni-and-http-host), which this node cannot enforce; Event `FirewallPolicyPartlyEnforced`). Alert on anything but `enforced`.
 - `/status` and `kubectl f status`: the node is not healthy while one is refused, and says which, why and what is in force instead.
 
 A policy with `uplink` blocks needs the node's uplink zone, which the node has whenever `masquerade`, `nodeports` or WireGuard is on, and masquerade is on by default. On a node with all three off the policy is left out whole (`skipped`, with the reason) rather than enforced in part. A text the compiler or the verifier refuses whole (a program that passed its checks and still does not load) is [a policy that cannot be enforced](#when-a-policy-cannot-be-enforced): the node keeps what it runs, `f_agent_policy_stale` is 1, and every NetworkPolicy, FQDNPolicy and FirewallPolicy changed since gets its `...NotEnforced` Event, until the text changes.
@@ -625,6 +735,7 @@ lifted 10.244.1.5 from web-guard's banned on node kind-worker2
 - **A rate limit is exact unless it says otherwise**: `limited by rate_limit(N, ...)` fires once the node has counted `N` in the second, whichever of its CPUs the packets arrived on. `precision=per_cpu` counts on each CPU instead, `N` per CPU, which is cheaper only against one source flooding every CPU at once ([07-rate-limiting.md](fwl/07-rate-limiting.md#precision-one-budget-or-one-per-cpu)). Through 0.10 every limit was per CPU.
 - **The agent runs the tests on the interpreter**, which agrees with the BPF objects on the fwl corpus and on the agent's own text with a policy embedded (`agent/tests/test_firewall.py`, as root); `kubectl f policy test` adds the BPF oracle where it can load programs.
 - **No status on the object.** Whether a policy is in force is per node, in Events, metrics and `/status`; the FirewallPolicy's own `status` is not written.
+- **Drops by name** ([above](#dropping-by-name-tls-sni-and-http-host)) only in `@tc_ingress(pods)`; only on nodes with Layer 7 where no FQDNPolicy's `tls` holds the pods' connections (elsewhere the rest of the policy is in force and the agent says so); failing closed while f-l7 is gone, for every pod's connections to the ports they name.
 - **One Event per node** for a refused version, and one more from each new agent pod on it: a policy every node refuses is reported by every node, and again after each rollout of f.
 
 ## Operating
@@ -809,7 +920,7 @@ There is no automatic translation. Most policies map one to one:
 | `ingressDeny`, `egressDeny` | a [FirewallPolicy](#firewallpolicy-policy-written-in-fwl) with `drop` rules |
 | a CiliumClusterwideNetworkPolicy | a NetworkPolicy in each namespace, or a FirewallPolicy (cluster-scoped, `namespaceSelector`) for what it drops |
 | host policies (`nodeSelector`) | a FirewallPolicy with `endpoints uplink` and `nodeSelector` |
-| L7 rules (`toPorts.rules.http`, `dns`, `kafka`) | not supported: f has no per-request policy. A connection's TLS name is: [Names in TLS](#names-in-tls) |
+| L7 rules (`toPorts.rules.http`, `dns`, `kafka`) | not supported: f has no per-request policy. A connection's TLS name is: [Names in TLS](#names-in-tls), and a FirewallPolicy [drops by name](#dropping-by-name-tls-sni-and-http-host) |
 | `fromEntities: [host]`, `remote-node` | nothing to write: [a node's traffic to its own pods is always allowed](#what-is-not-enforced) |
 
 The policies of the measurement above, for example. The CNP limits `client`'s egress to `web` and to DNS:
@@ -894,7 +1005,7 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **Tunnel:** no IPv6 underlay (so no tunnel on an IPv6-only cluster) and no GENEVE.
 - **NodePorts:** XDP acceleration (*since 0.15*) is experimental and off by default, unmeasured on a real NIC, and leaves IPv6, ClientIP affinity and veth uplinks (kind) to the tc hooks ([XDP NodePort acceleration](#xdp-nodeport-acceleration)). Direct server return (*since 0.12*) is IPv4, native routing, without encryption.
 - **Encryption:** with `encryption: wireguard`, pods' traffic between nodes is encrypted, but traffic between the nodes' own addresses is not (the kubelet to the API server, a host-network pod to another node), as with Cilium's default. The nodes must reach each other's addresses directly, on UDP 51871: there is no relay for nodes behind NAT ([Encryption between nodes](#encryption-between-nodes)).
-- **FirewallPolicy:** no GeoIP, no admission webhook (run `kubectl f policy test` in CI), no `status` on the object, Tier 1 only.
+- **FirewallPolicy:** no GeoIP, no admission webhook (run `kubectl f policy test` in CI), no `status` on the object, Tier 1 only; drops by name only of what pods send (not in the uplink's blocks or `@tc_egress(pods)`), and not on a node where an FQDNPolicy's `tls` holds connections.
 - **Observability:** flow records are *since 0.12*; no Hubble-grade export yet; no exact per-namespace drop counts past the drop-event rate.
 - **LoadBalancer addresses** (*since 0.16*; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.

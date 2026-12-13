@@ -158,7 +158,9 @@ CATALOGUE = {
                                 "previous (refused; the version that last "
                                 "passed its checks is in force), refused "
                                 "(nothing of it in force), skipped (left "
-                                "out of this node's policy)."),
+                                "out of this node's policy), partial (in "
+                                "force but for its rules by name, which "
+                                "this node cannot enforce)."),
   "f_agent_services": (GAUGE, "Services in the cluster."),
   "f_agent_service_frontends": (GAUGE, "Service frontends (an address and "
                                 "port each) in fd's tables, by family."),

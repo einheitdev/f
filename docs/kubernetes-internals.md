@@ -511,6 +511,32 @@ The user's side is [kubernetes.md § FirewallPolicy](kubernetes.md#firewallpolic
 
 **The stack.** A policy in all four hooks of the widest dual-stack shape (both ipBlock families, NodePorts, origins, affinity, drop events, FQDNPolicy, either routing and encryption) leaves the pods' `@tc_ingress` at the verifier's 512 bytes and their `@tc_egress` at 448, unchanged; the uplink's `@tc_ingress` goes from 384 to 432 (`agent/tests/test_firewall.py`).
 
+### Rules by name
+
+A block with rules by name ([kubernetes.md § Dropping by name](kubernetes.md#dropping-by-name-tls-sni-and-http-host)) is two parts (`agent/f_agent/firewall.py`, "Rules by name"). Its head, the rules above the first rule by name, is embedded at the top of the pods' `@tc_ingress` as any block is, with `l7` written out as the policy's own hold predicate (the packet part of its rules by name, TCP where they name no protocol), since the node's `l7` holds more. Its tail, the drops by name, goes to the end of the same hook, after the NetworkPolicy and FQDNPolicy checks and before the admission, where fwl's rule 5 lets only what f-l7 reads follow the first L7 rule; the established shortcut then says `and not l7`:
+
+```
+@tc_ingress(pods)
+# FirewallPolicy no-tiktok rule 1 (line 13): drop if pkt.proto == udp and pkt.dst_port == 443
+drop if pkt.endpoint in fwp_no_tiktok_5b6d and not (conntrack(pkt).state in [ established , related ] and not ((pkt.proto == tcp and pkt.dst_port == 443) or (pkt.proto == tcp and pkt.dst_port == 80))) and (pkt.proto == udp and pkt.dst_port == 443)
+allow if conntrack(pkt).state in [established, related] and not l7
+drop if pkt.endpoint in iso_eg and not (...)
+drop if ident(pkt.dst_ip, ipcache) in iso_in and not (...)
+# FirewallPolicy no-tiktok: its rules by name, decided by f-l7 once per connection
+# FirewallPolicy no-tiktok rule 2 (line 14): drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked
+drop if pkt.src_ip in fwp_no_tiktok_5b6d_l7src and (pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in fwp_no_tiktok_5b6d_blocked)
+...
+allow
+```
+
+Its selector there cannot be `pkt.endpoint`, which f-l7 does not read: it is the addresses of the node's pods the policy selects, in `<prefix>_l7src` (and `<prefix>_l7src6` on a dual-stack node), tables f-l7 alone reads ([`l7_only`](FWL_V04_SPEC.md#tables-f-l7-alone-reads-l7_only)), so the datapath holds every pod's connections to the ports the rules name and f-l7 tells the pods apart. An `allow` of the head that f-l7 can read is carried into each rule by name as `not (A)`; one that says `and not l7` is left out (it exempts no held connection); any other is refused by the check. A table only the tail reads (a table of names) is declared only where the tail is. The source tables hold this node's pods, so a pod coming or going is a table write and every pass is a full translation while such a policy is in force, as for FQDNPolicy (`incremental.NeedFull`, reason `firewall`).
+
+A node leaves the tail out (`translate._firewall_partial`, `Plan.firewall_partial`) without Layer 7, and while an FQDNPolicy's `tls` holds connections: that admission (`allow if not (pkt.endpoint in iso_eg) or ...`) forwards, before the park, what a NetworkPolicy or a name without `tls` admits, reading `pkt.endpoint`, which nothing after the first L7 rule may read; a drop by name placed after it would never see those connections, and placed before it would put a `pkt.endpoint` read after the first L7 rule. One park per hook is the limit, and the node says so rather than enforce the drops on some connections.
+
+**Drops by name.** f-l7 reports a deny with the rule's index in the block; `fd` names it from the pods' `@tc_ingress` (through 0.17 only from an `@xdp` zone's rules, so a pods drop by name carried no rule), the comment above it names the FirewallPolicy, and `f-agent drops` keeps the name.
+
+**The stack and the maps.** The widest shape with a policy by name (a head reading its selector and a fed table, an allow carried into four rules by name of every form: `agent/tests/test_stack_budget.py`, `fwl7`) leaves the pods' `@tc_ingress` at 480 bytes on 6.6 and 464 on 6.12 (416 and `fwl_l7_tc_sum`'s 40), and at 61 maps of the 64 a program may use, as with eight FQDNPolicy name sets; the rules by name read no map, the head its selector and its tables. Without the carried fed table, 448 / 432, as one rule by name.
+
 ## The translation oracle
 
 The three oracles of fwl prove that a compiled policy, given its tables, does what its text says. They cannot prove that the agent wrote the right text and the right contents for a cluster's NetworkPolicies. `agent/f_agent/oracle.py` is that proof's other half:

@@ -124,7 +124,8 @@ flowRecords:
 
 # Layer 7 (docs/kubernetes.md, "Names in TLS"): f-l7 in every f pod,
 # deciding the connections an FQDNPolicy's `tls` holds by the name
-# their TLS ClientHello says. fwd hands it the datapath over
+# their TLS ClientHello says, and a FirewallPolicy's drops by name
+# (TLS SNI, HTTP Host; "Dropping by name"). fwd hands it the datapath over
 # /run/f/l7.sock; it runs as an unprivileged user with no capability.
 # `kubectl f install --l7` is the same.
 l7:
