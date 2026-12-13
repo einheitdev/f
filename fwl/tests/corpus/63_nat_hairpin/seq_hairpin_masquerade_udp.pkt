@@ -1,0 +1,30 @@
+name: "a UDP hairpin through masquerade, both checksums right both ways"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+source_fw: |
+  @xdp(dmz)
+  dnat to 10.0.2.5:53 if pkt.proto == udp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 5353
+  masquerade if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  allow
+state:
+  nat:
+    masq_ip: "10.0.2.1"
+sequence:
+  - name: the query, to the public address and port
+    builder: udp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=33000, dst_port=5353)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+        src_port: 33000
+        dst_port: 53
+  - name: the answer, from the public address and port
+    builder: udp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=53, dst_port=33000)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"
+        src_port: 5353
+        dst_port: 33000

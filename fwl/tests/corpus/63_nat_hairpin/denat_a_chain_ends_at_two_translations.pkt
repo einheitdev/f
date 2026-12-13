@@ -1,0 +1,28 @@
+name: "a chain is undone through two translations at most"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# Three mappings, each of the first two chained: the reply is undone
+# through the first two and stops, as one packet carries at most a
+# destination and a source NAT that a reply needs undone.
+source_fw: |
+  @xdp(dmz)
+  # The block translates (a rule that never fires for TCP), so it
+  # carries the de-NAT pass.
+  snat to 10.0.2.1 if pkt.proto == udp
+  allow
+state:
+  nat:
+    mappings:
+      - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40006, new_ip: "10.0.2.6", new_port: 40006, nat_type: dnat, chain: true }
+      - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.6", src_port: 443, dst_port: 40006, new_ip: "203.0.113.1", new_port: 443, nat_type: snat, chain: true }
+      - { proto: tcp, src_ip: "203.0.113.1", dst_ip: "10.0.2.6", src_port: 443, dst_port: 40006, new_ip: "192.0.2.77", new_port: 8443, nat_type: snat }
+test_packet:
+  builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=443, dst_port=40006, ack=true)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "203.0.113.1"
+    dst_ip: "10.0.2.6"
+    src_port: 443
+    dst_port: 40006

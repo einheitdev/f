@@ -752,8 +752,15 @@ class NatState:
   `('snat', new_addr, new_port)` rewrites the source (the reply of an
   inbound DNAT). Addresses are stored as 32-bit ints (the
   `_ipv4_to_int` convention); ports as ints.
+
+  `chained` holds the keys of the mappings marked FWL_NAT_F_CHAIN: one a
+  packet installed after another translation had rewritten it (a port
+  forward reached from its own segment, a destination and a source NAT
+  on one connection). Its reply is undone through it and then through
+  the mapping the result names.
   """
-  def __init__(self, masq_ip=None, mappings=None, masq_ip6=None):
+  def __init__(self, masq_ip=None, mappings=None, masq_ip6=None,
+               chained=None):
     self.masq_ip = masq_ip
     # The zone's IPv6 address (`state.nat.masq_ip6`, the slot of
     # `fwl_nat6_cfg`), an `ipaddress.IPv6Address`, or None. An IPv6
@@ -762,6 +769,16 @@ class NatState:
     # conntrack.
     self.masq_ip6 = masq_ip6
     self._reply: dict[tuple, tuple] = dict(mappings or {})
+    self.chained: set[tuple] = set(chained or ())
+
+  def is_chained(self, key: tuple) -> bool:
+    """Whether the mapping under `key` is chained (FWL_NAT_F_CHAIN)."""
+    return key in self.chained
+
+  def view(self) -> dict[tuple, tuple]:
+    """Every mapping as `(kind, new_addr, new_port, chained)`, as the
+    BPF oracle's dump of `fwl_nat` reads."""
+    return {k: (*v, k in self.chained) for k, v in self._reply.items()}
 
   def denat(self, packet: dict[str, Any]) -> tuple | None:
     """Return the rewrite to apply to a return packet, or None.
@@ -795,7 +812,8 @@ class NatState:
     return self._reply.get((proto, dst, src, dport, sport))
 
   def _claim(
-    self, key: tuple, value: tuple, may_realloc: bool
+    self, key: tuple, value: tuple, may_realloc: bool,
+    came_as: tuple | None = None,
   ) -> int | None:
     """Claim `key` for `value`, or return None when refused.
 
@@ -810,11 +828,18 @@ class NatState:
     "some free port": both oracles assert the translated port that
     appears on the wire, so a different-but-valid choice here would read
     as a divergence.
+
+    `came_as` is the reverse of the tuple the packet has as it is
+    translated. A mapping this claim installs is chained when one is
+    held under it: another translation rewrote the packet first
+    (`fwl_nat_mark_chain`). A claim that finds the flow's own mapping
+    changes nothing.
     """
     proto, k_src, k_dst, k_sport, want = key
     held = self._reply.get(key)
     if held is None:
       self._reply[key] = value
+      self._mark_chain(key, came_as)
       return want
     if held == value:
       return want  # the same flow, already mapped
@@ -829,6 +854,7 @@ class NatState:
       cand_held = self._reply.get(cand_key)
       if cand_held is None:
         self._reply[cand_key] = value
+        self._mark_chain(cand_key, came_as)
         return cand
       # Our own earlier reallocation: a later packet of a moved flow
       # must land back on the port it was given, or one collision costs
@@ -836,6 +862,12 @@ class NatState:
       if cand_held == value:
         return cand
     return None
+
+  def _mark_chain(self, key: tuple, came_as: tuple | None) -> None:
+    """Mark the mapping just installed under `key` chained when the
+    packet's reverse tuple `came_as` names a mapping."""
+    if came_as is not None and came_as in self._reply:
+      self.chained.add(key)
 
   def install_egress_reply(
     self, packet: dict[str, Any], new_saddr: int
@@ -873,6 +905,7 @@ class NatState:
       (proto, daddr, new_saddr, dport, sport),
       ("dnat", old_saddr, sport),
       may_realloc,
+      came_as=(proto, daddr, old_saddr, dport, sport),
     )
 
   def install_ingress_reply(
@@ -902,6 +935,7 @@ class NatState:
       (proto, new_daddr, saddr, reply_sport, sport),
       ("snat", old_daddr, old_dport),
       False,
+      came_as=(proto, old_daddr, saddr, old_dport, sport),
     )
     return got is not None
 
@@ -3106,26 +3140,41 @@ def _apply_ingress_denat(packet: dict[str, Any], ctx: "_Ctx") -> None:
 
   A reply to an egress SNAT/masquerade arrives addressed to the
   translated tuple; the seeded reply mapping restores the original
-  internal destination. Mirrors the BPF program's pre-rule de-NAT."""
+  internal destination. Mirrors the BPF program's pre-rule de-NAT.
+
+  A chained mapping's reply (a port forward reached from its own
+  segment) is looked up once more by the tuple the first rewrite left
+  and undone through that mapping too: two translations at most, as
+  `fwl_nat_denat` undoes."""
   if ctx.nat is None:
     return
   if not _nat_can_parse(packet):
     return
   if _apply_icmp_error_denat(packet, ctx):
     return
-  hit = ctx.nat.denat(packet)
-  if hit is None:
-    return
-  kind, new_addr, new_port = hit
-  if kind == "dnat":
-    ctx.work["dst_ip"] = _int_to_ipv4(new_addr)
-    if new_port is not None:
-      ctx.work["dst_port"] = new_port
-  elif kind == "snat":
-    ctx.work["src_ip"] = _int_to_ipv4(new_addr)
-    if new_port is not None:
-      ctx.work["src_port"] = new_port
-  ctx.nat_fired = True
+  view = packet
+  for _ in range(2):
+    key = _ct_key(view)
+    hit = ctx.nat.denat(view)
+    if hit is None:
+      return
+    kind, new_addr, new_port = hit
+    if kind == "dnat":
+      ctx.work["dst_ip"] = _int_to_ipv4(new_addr)
+      if new_port is not None:
+        ctx.work["dst_port"] = new_port
+    elif kind == "snat":
+      ctx.work["src_ip"] = _int_to_ipv4(new_addr)
+      if new_port is not None:
+        ctx.work["src_port"] = new_port
+    else:
+      return
+    ctx.nat_fired = True
+    if not ctx.nat.is_chained(key):
+      return
+    view = {**packet, **{k: ctx.work[k] for k in
+                         ("src_ip", "dst_ip", "src_port", "dst_port")
+                         if k in ctx.work}}
 
 
 def _apply_icmp_error_denat(packet: dict[str, Any], ctx: "_Ctx") -> bool:
@@ -3138,32 +3187,48 @@ def _apply_icmp_error_denat(packet: dict[str, Any], ctx: "_Ctx") -> bool:
   describing a connection it never opened is discarded by its own
   stack, which is the same black hole as never delivering it.
 
+  A chained mapping (a port forward reached from its own segment) is
+  undone and the embedded tuple it leaves looked up once more, so both
+  translations are undone, outer and embedded.
+
   The embedded transport checksum is not modelled because the emitter
   does not rewrite it: only 8 bytes of that header travel, so its
   checksum covers a payload the error does not carry.
   """
-  hit = ctx.nat.denat_icmp_error(packet)
-  if hit is None:
-    return False
-  kind, new_addr, new_port = hit
-  addr = _int_to_ipv4(new_addr)
   # An embedded ICMP datagram has no ports, and its mapping is keyed on
   # ports 0 — there is nothing to put back.
   has_ports = packet.get("_inner_proto") in ("tcp", "udp")
-  if kind == "dnat":
-    ctx.work["dst_ip"] = addr
-    ctx.work["inner_src_ip"] = addr
-    if has_ports and new_port is not None:
-      ctx.work["inner_src_port"] = new_port
-  elif kind == "snat":
-    ctx.work["src_ip"] = addr
-    ctx.work["inner_dst_ip"] = addr
-    if has_ports and new_port is not None:
-      ctx.work["inner_dst_port"] = new_port
-  else:
-    return False
-  ctx.nat_fired = True
-  return True
+  view = packet
+  done = False
+  for _ in range(2):
+    inner = _icmp_inner_key(view)
+    hit = ctx.nat.denat_icmp_error(view)
+    if hit is None:
+      break
+    kind, new_addr, new_port = hit
+    addr = _int_to_ipv4(new_addr)
+    if kind == "dnat":
+      ctx.work["dst_ip"] = addr
+      ctx.work["inner_src_ip"] = addr
+      if has_ports and new_port is not None:
+        ctx.work["inner_src_port"] = new_port
+    elif kind == "snat":
+      ctx.work["src_ip"] = addr
+      ctx.work["inner_dst_ip"] = addr
+      if has_ports and new_port is not None:
+        ctx.work["inner_dst_port"] = new_port
+    else:
+      break
+    ctx.nat_fired = True
+    done = True
+    proto, src, dst, sport, dport = inner
+    if not ctx.nat.is_chained((proto, dst, src, dport, sport)):
+      break
+    view = {**packet}
+    for k in ("src_ip", "dst_ip", "src_port", "dst_port"):
+      if f"inner_{k}" in ctx.work:
+        view[f"_inner_{k}"] = ctx.work[f"inner_{k}"]
+  return done
 
 
 # `fwl_snat_egress` has TWO side effects on the maps, and the next two

@@ -7852,12 +7852,19 @@ struct fwl_nat_key {
   __u8  pad[3];
 };
 
+// `flags`: FWL_NAT_F_CHAIN marks a mapping a packet that another
+// translation had already rewritten installed (a port forward reached
+// from its own segment: a destination and a source NAT on one
+// connection). A reply undone through it is looked up once more, by
+// the tuple it now has, and undone through the first translation too.
+#define FWL_NAT_F_CHAIN 1
+
 struct fwl_nat_value {
   __u64 last_seen_ns;
   __u32 new_addr;
   __u16 new_port;
   __u8  nat_type;
-  __u8  pad;
+  __u8  flags;
 };
 
 struct {
@@ -7926,16 +7933,14 @@ static __always_inline __u16 fwl_csum_fold(__u64 sum) {
   return (__u16)sum;
 }
 
-// The IPv4 header a translation reads and rewrites, and in `*l4` where
-// its transport header starts: through an 802.1Q or 802.1ad tag and an
-// 802.1Q tag behind it (`fwl_l3_of`, as every prelude reads), and past
-// IPv4 options. A header length below 20 is not translated.
-static __always_inline struct iphdr *fwl_find_ipv4(
-    struct xdp_md *ctx, void **l4) {
+// The IPv4 header `l2 & 0x1F` bytes into the frame, and in `*l4` where
+// its transport header starts, past IPv4 options; 0 when the frame is
+// too short or the header length below 20, which is not translated.
+// Read from `ctx` again after a helper call rather than kept across it.
+static __always_inline struct iphdr *fwl_ipv4_at(
+    struct xdp_md *ctx, __u64 l2, void **l4) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
-  __u64 l2 = fwl_l3_of(ctx);
-  if ((__u16)(l2 >> 16) != bpf_htons(ETH_P_IP)) return 0;
   // One pointer, checked and read, and the offset masked where it is
   // added (the verifier of Linux 6.6 does not carry a bound across a
   // spill).
@@ -7948,6 +7953,19 @@ static __always_inline struct iphdr *fwl_find_ipv4(
   asm volatile("" : "+r"(p));
   *l4 = p;
   return ip;
+}
+
+// The IPv4 header a translation reads and rewrites, and in `*l4` where
+// its transport header starts: through an 802.1Q or 802.1ad tag and an
+// 802.1Q tag behind it (`fwl_l3_of`, as every prelude reads), and past
+// IPv4 options. A header length below 20 is not translated. `*l3` is
+// where the header starts, for `fwl_ipv4_at`.
+static __always_inline struct iphdr *fwl_find_ipv4(
+    struct xdp_md *ctx, void **l4, __u32 *l3) {
+  __u64 l2 = fwl_l3_of(ctx);
+  if ((__u16)(l2 >> 16) != bpf_htons(ETH_P_IP)) return 0;
+  *l3 = (__u32)(l2 & 0x1F);
+  return fwl_ipv4_at(ctx, l2, l4);
 }
 
 static __always_inline void fwl_fix_ip_csum(struct iphdr *ip) {
@@ -8050,9 +8068,10 @@ static __always_inline __u32 fwl_nat_hash(
 // `rk` carries the mapping key with the PREFERRED translated port
 // already in `dst_port`; `rv` the value a reply must be rewritten to.
 // On success the port actually claimed is written to `*got` (host
-// order) and 0 is returned; on refusal nothing is installed and -1 is
-// returned so the caller can drop the packet instead of translating it
-// into someone else's mapping.
+// order) and 1 is returned when this packet installed the mapping, 0
+// when the flow's own was already there; on refusal nothing is
+// installed and -1 is returned so the caller can drop the packet
+// instead of translating it into someone else's mapping.
 //
 // v0.4 installed with BPF_ANY and ignored the result, which made a
 // collision an OVERWRITE: two guests picking the same ephemeral port
@@ -8069,7 +8088,7 @@ static __always_inline int fwl_nat_claim(
   if (rc == 0) {
     *got = want;
     fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
-    return 0;
+    return 1;
   }
   if (rc == -7) {  // -E2BIG: the table is at max_entries
     fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
@@ -8103,7 +8122,7 @@ static __always_inline int fwl_nat_claim(
         *got = cand;
         fwl_nat_stat(FWL_NAT_STAT_INSTALLED);
         fwl_nat_stat(FWL_NAT_STAT_REALLOC);
-        return 0;
+        return 1;
       }
       if (rc == -7) {
         fwl_nat_stat(FWL_NAT_STAT_TABLE_FULL);
@@ -8130,6 +8149,28 @@ static __always_inline int fwl_nat_claim(
   rk->dst_port = want;
   fwl_nat_stat(FWL_NAT_STAT_REFUSED);
   return -1;
+}
+
+// Mark the mapping a packet has just installed chained
+// (FWL_NAT_F_CHAIN) when another translation rewrote the packet before
+// this one: that translation left a mapping keyed by the reverse of
+// the tuple the packet has now, which is how it is known here, in
+// whichever helper or rule the first one ran. Only a port forward
+// reached from its own segment does that (a `dnat` and a `snat` or
+// `masquerade` on one packet, in either order). Any other packet's
+// reverse tuple names no mapping: a flow that held one would be this
+// packet's own tuple on the wire, from another connection.
+static __always_inline void fwl_nat_mark_chain(
+    struct fwl_nat_key *rk, __be32 saddr, __be32 daddr,
+    __be16 sport, __be16 dport, __u8 proto) {
+  struct fwl_nat_key back = {
+    .src_addr = daddr, .dst_addr = saddr,
+    .src_port = bpf_ntohs(dport), .dst_port = bpf_ntohs(sport),
+    .proto = proto,
+  };
+  if (!bpf_map_lookup_elem(&fwl_nat, &back)) return;
+  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, rk);
+  if (v) v->flags |= FWL_NAT_F_CHAIN;
 }
 
 // The `state` byte of a NAT anchor, which no rule's conntrack probe
@@ -8171,7 +8212,8 @@ static __always_inline __u8 fwl_ct_anchor_new(__u8 proto, __u8 tcp_fl) {
 static __always_inline int fwl_snat_egress(
     struct xdp_md *ctx, __be32 new_saddr) {
   void *l4 = 0;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
+  __u32 l3 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4, &l3);
   if (!ip) return 0;
   __be32 old_saddr = ip->saddr;
   if (old_saddr == new_saddr) return 0;
@@ -8206,7 +8248,9 @@ static __always_inline int fwl_snat_egress(
   // A frame with no L4 ports (ICMP, anything else) has no port to
   // reallocate: its mapping is keyed on ports 0 and the only honest
   // answer to a collision is to refuse it.
-  if (fwl_nat_claim(&rk, &rv, has_ports, &got) != 0) return -1;
+  int claimed = fwl_nat_claim(&rk, &rv, has_ports, &got);
+  if (claimed < 0) return -1;
+  if (claimed) fwl_nat_mark_chain(&rk, old_saddr, daddr, sport, dport, proto);
   __be16 new_sport = has_ports ? bpf_htons(got) : sport;
   // Track the flow: insert the post-NAT forward 5-tuple so the reply
   // (its reverse 5-tuple) reads `established`, letting a stateful WAN
@@ -8274,7 +8318,8 @@ static __always_inline int fwl_masquerade(struct xdp_md *ctx) {
 static __always_inline int fwl_dnat_ingress(
     struct xdp_md *ctx, __be32 new_daddr, __be16 new_dport) {
   void *l4 = 0;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
+  __u32 l3 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4, &l3);
   if (!ip) return 0;
   __be32 old_daddr = ip->daddr;
   __be32 saddr = ip->saddr;
@@ -8308,7 +8353,10 @@ static __always_inline int fwl_dnat_ingress(
   __u16 got = 0;
   // No reallocation for a destination NAT: the key's free field is the
   // CLIENT's source port, which belongs to the client, not to us.
-  if (fwl_nat_claim(&rk, &rv, 0, &got) != 0) return -1;
+  int claimed = fwl_nat_claim(&rk, &rv, 0, &got);
+  if (claimed < 0) return -1;
+  if (claimed)
+    fwl_nat_mark_chain(&rk, saddr, old_daddr, sport, old_dport, proto);
   // Track the post-NAT forward tuple, exactly as the source-NAT side
   // does, so the internal server's reply reads `established` on the way
   // back out. Without it a stateful inside zone drops every reply to a
@@ -8355,11 +8403,10 @@ static __always_inline int fwl_dnat_ingress(
   return 0;
 }
 
-// RFC 5508 § 4.2: translate an ICMP error off the datagram embedded in
-// it. Returns 1 when the frame was translated, 0 when it was not an
-// ICMP error, was truncated below the embedded datagram, or named a
-// flow this NAT holds no mapping for — the caller then falls through
-// to the ordinary lookup.
+// RFC 5508 § 4.2: an ICMP error is translated off the datagram embedded
+// in it (`fwl_nat_icmp_find`, `fwl_nat_icmp_undo`). When it is not an
+// ICMP error, is truncated below the embedded datagram, or names a flow
+// this NAT holds no mapping for, the ordinary lookup has its turn.
 //
 // An ICMP error carries no ports of its own, so its flow identity is
 // the header of the packet that provoked it. For a translated flow
@@ -8382,8 +8429,16 @@ static __always_inline int fwl_dnat_ingress(
 // an oracle. A rewrite nothing can check is a rewrite nothing holds to
 // account. Linux's nf_nat skips it for the same reason — for TCP the
 // checksum field is not even among the 8 bytes.
-static __always_inline int fwl_nat_denat_icmp_error(
-    struct xdp_md *ctx, struct iphdr *ip, void *l4) {
+//
+// The mapping an ICMP error's embedded datagram names: its tuple
+// reversed, which is how the mapping is keyed. 0 when the frame at `l3`
+// is not an ICMP error, is cut short of the embedded datagram, or names
+// no flow this NAT translated.
+static __always_inline struct fwl_nat_value *fwl_nat_icmp_find(
+    struct xdp_md *ctx, __u32 l3) {
+  void *l4 = 0;
+  struct iphdr *ip = fwl_ipv4_at(ctx, l3, &l4);
+  if (!ip) return 0;
   void *data_end = (void *)(long)ctx->data_end;
   struct fwl_icmp_err *ic = l4;
   if ((void *)(ic + 1) > data_end) return 0;
@@ -8396,112 +8451,84 @@ static __always_inline int fwl_nat_denat_icmp_error(
   struct fwl_inner_l4 *in_l4 = (void *)(in_ip + 1);
   if ((void *)(in_l4 + 1) > data_end) return 0;
   __u8 in_proto = in_ip->protocol;
-  __be16 in_sport = 0, in_dport = 0;
-  int in_has_ports = 0;
-  if (in_proto == IPPROTO_TCP || in_proto == IPPROTO_UDP) {
-    in_sport = in_l4->source;
-    in_dport = in_l4->dest;
-    in_has_ports = 1;
-  }
-  // The embedded tuple, reversed: what the reply to that flow looks
-  // like, which is exactly how the mapping is keyed.
+  int ports = in_proto == IPPROTO_TCP || in_proto == IPPROTO_UDP;
   struct fwl_nat_key k = {
     .src_addr = in_ip->daddr, .dst_addr = in_ip->saddr,
-    .src_port = bpf_ntohs(in_dport), .dst_port = bpf_ntohs(in_sport),
+    .src_port = ports ? bpf_ntohs(in_l4->dest) : 0,
+    .dst_port = ports ? bpf_ntohs(in_l4->source) : 0,
     .proto = in_proto,
   };
-  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, &k);
-  if (!v) return 0;
-  // Every datapath touch of a mapping stamps it — this is the de-NAT
-  // of a reply like any other, and a flow whose errors are arriving is
-  // a flow that has not gone idle.
-  v->last_seen_ns = bpf_ktime_get_ns();
-  fwl_nat_stat(FWL_NAT_STAT_DENAT);
-  fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
-  __be32 new_a = v->new_addr;
-  __be16 new_p = bpf_htons(v->new_port);
-  __u32 d = 0;
-  if (v->nat_type == FWL_NAT_DNAT) {
-    // The error is coming back to a masqueraded host: the embedded
-    // packet is the one it SENT, so its source is the translated one.
-    __be32 old_in = in_ip->saddr;
-    in_ip->saddr = new_a;
-    d += fwl_csum_delta32(old_in, new_a);
-    if (in_has_ports) {
-      d += fwl_csum_delta16(in_l4->source, new_p);
-      in_l4->source = new_p;
-    }
-    __be16 old_ck = in_ip->check;
-    in_ip->check = fwl_csum_apply(old_ck, fwl_csum_delta32(old_in, new_a));
-    // The embedded IP header's checksum is itself inside the ICMP
-    // checksum, so its change folds in too.
-    d += fwl_csum_delta16(old_ck, in_ip->check);
-    ic->check = fwl_csum_apply(ic->check, d);
-    __be32 old_out = ip->daddr;
-    ip->daddr = new_a;
-    fwl_fix_ip_csum4(ip, old_out, new_a);
-  } else if (v->nat_type == FWL_NAT_SNAT) {
-    // The error is heading out to a client of a port forward: the
-    // embedded packet is the one the CLIENT sent, so its destination
-    // is the translated one.
-    __be32 old_in = in_ip->daddr;
-    in_ip->daddr = new_a;
-    d += fwl_csum_delta32(old_in, new_a);
-    if (in_has_ports) {
-      d += fwl_csum_delta16(in_l4->dest, new_p);
-      in_l4->dest = new_p;
-    }
-    __be16 old_ck = in_ip->check;
-    in_ip->check = fwl_csum_apply(old_ck, fwl_csum_delta32(old_in, new_a));
-    d += fwl_csum_delta16(old_ck, in_ip->check);
-    ic->check = fwl_csum_apply(ic->check, d);
-    // The outer source is rewritten to the mapping's public address
-    // whatever it was. An error about a forwarded connection may come
-    // from the server itself or from a router inside the network, and
-    // the client can only accept one address as the peer it is
-    // talking to — sending it any other leaks an internal address and
-    // is discarded at the far end anyway.
-    __be32 old_out = ip->saddr;
-    ip->saddr = new_a;
-    fwl_fix_ip_csum4(ip, old_out, new_a);
-  }
-  return 1;
+  return bpf_map_lookup_elem(&fwl_nat, &k);
 }
 
-// Return-traffic de-NAT, run before any rule: if this packet matches an
-// installed reply mapping, rewrite the recorded side back to the
-// original endpoint.
-static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
+// Undo one translation on the ICMP error at `l3`, in both places.
+// FWL_NAT_DNAT (`back`): the error is coming back to a masqueraded
+// host, and the embedded packet is the one it SENT, so its source is
+// the translated one; the outer destination is re-addressed to it.
+// FWL_NAT_SNAT: the error is heading out to a client of a port forward,
+// and the embedded packet is the one the CLIENT sent, so its
+// destination is the translated one; the outer source becomes the
+// mapping's public address whatever it was (an error about a forwarded
+// connection may come from the server or from a router inside, and the
+// client can only accept the peer it is talking to: any other address
+// leaks an inside one and is discarded at the far end anyway).
+static __always_inline void fwl_nat_icmp_undo(
+    struct xdp_md *ctx, __u32 l3, __be32 new_a, __be16 new_p, int back) {
   void *l4 = 0;
-  struct iphdr *ip = fwl_find_ipv4(ctx, &l4);
+  struct iphdr *ip = fwl_ipv4_at(ctx, l3, &l4);
   if (!ip) return;
-  __u8 proto = ip->protocol;
   void *data_end = (void *)(long)ctx->data_end;
+  struct fwl_icmp_err *ic = l4;
+  if ((void *)(ic + 1) > data_end) return;
+  struct iphdr *in_ip = (void *)(ic + 1);
+  if ((void *)(in_ip + 1) > data_end) return;
+  struct fwl_inner_l4 *in_l4 = (void *)(in_ip + 1);
+  if ((void *)(in_l4 + 1) > data_end) return;
+  __u8 in_proto = in_ip->protocol;
+  int ports = in_proto == IPPROTO_TCP || in_proto == IPPROTO_UDP;
+  __be32 old_in = back ? in_ip->saddr : in_ip->daddr;
+  if (back)
+    in_ip->saddr = new_a;
+  else
+    in_ip->daddr = new_a;
+  __u32 d = fwl_csum_delta32(old_in, new_a);
+  if (ports && back) {
+    d += fwl_csum_delta16(in_l4->source, new_p);
+    in_l4->source = new_p;
+  } else if (ports) {
+    d += fwl_csum_delta16(in_l4->dest, new_p);
+    in_l4->dest = new_p;
+  }
+  __be16 old_ck = in_ip->check;
+  in_ip->check = fwl_csum_apply(old_ck, fwl_csum_delta32(old_in, new_a));
+  // The embedded IP header's checksum is itself inside the ICMP
+  // checksum, so its change folds in too.
+  d += fwl_csum_delta16(old_ck, in_ip->check);
+  ic->check = fwl_csum_apply(ic->check, d);
+  __be32 old_out = back ? ip->daddr : ip->saddr;
+  if (back)
+    ip->daddr = new_a;
+  else
+    ip->saddr = new_a;
+  fwl_fix_ip_csum4(ip, old_out, new_a);
+}
+
+// The mapping the frame at `l3` is the reply of, by its own tuple. A
+// frame with no L4 ports still has a mapping — fwl_snat_egress installs
+// one keyed on ports 0 — and its reply (an echo reply) is translated
+// by address alone.
+static __always_inline struct fwl_nat_value *fwl_nat_find(
+    struct xdp_md *ctx, __u32 l3) {
+  void *l4 = 0;
+  struct iphdr *ip = fwl_ipv4_at(ctx, l3, &l4);
+  if (!ip) return 0;
+  void *data_end = (void *)(long)ctx->data_end;
+  __u8 proto = ip->protocol;
   __be16 sport = 0, dport = 0;
-  // An ICMP error is tried against its EMBEDDED datagram first. It has
-  // no ports of its own, so the outer key below reads (router,
-  // firewall, 0, 0, icmp) — a key belonging to a ping the guest may
-  // have sent to the router, not to the flow the error is about. Which
-  // header identifies the flow is not a preference: for an error it is
-  // the inner one, and only when there is no mapping for it does the
-  // outer tuple (a plain echo reply) get its turn.
-  if (proto == IPPROTO_ICMP && fwl_nat_denat_icmp_error(ctx, ip, l4))
-    return;
-  // A frame with no L4 ports still has a mapping — fwl_snat_egress
-  // installs one keyed on ports 0 — and de-NAT used to return here
-  // without consuming it. That combination is incoherent: the egress
-  // half translated an ICMP echo and the return half left the reply
-  // addressed to the firewall, so a masqueraded host could ping out and
-  // never hear back. Ports stay 0 and only the address is rewritten;
-  // ICMP's checksum does not cover the IP header, so nothing else has
-  // to change.
-  if (proto == IPPROTO_TCP) {
-    struct tcphdr *t = l4;
-    if ((void *)(t + 1) > data_end) return;
-    sport = t->source; dport = t->dest;
-  } else if (proto == IPPROTO_UDP) {
+  if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
+    // The ports sit at the same offsets in both.
     struct udphdr *u = l4;
-    if ((void *)(u + 1) > data_end) return;
+    if ((void *)(u + 1) > data_end) return 0;
     sport = u->source; dport = u->dest;
   }
   struct fwl_nat_key k = {
@@ -8509,56 +8536,135 @@ static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
     .src_port = bpf_ntohs(sport), .dst_port = bpf_ntohs(dport),
     .proto = proto,
   };
-  struct fwl_nat_value *v = bpf_map_lookup_elem(&fwl_nat, &k);
-  if (!v) return;
-  // The reply half of a live flow. Stamping here is what makes the
-  // daemon's sweep an IDLE timeout rather than a lifetime cap: a flow
-  // that is still carrying traffic keeps its mapping, and one that
-  // stopped loses it at `timeout_s`.
+  return bpf_map_lookup_elem(&fwl_nat, &k);
+}
+
+// Undo one translation on the frame at `l3`: the destination back for
+// FWL_NAT_DNAT (`back`, the reply of a source NAT), the source for
+// FWL_NAT_SNAT (the reply of a port forward), with both checksums. Only
+// the address of a frame without ports; ICMP's checksum does not cover
+// the IP header, so nothing else has to change.
+static __always_inline void fwl_nat_undo(
+    struct xdp_md *ctx, __u32 l3, __be32 new_a, __be16 new_p, int back) {
+  void *l4 = 0;
+  struct iphdr *ip = fwl_ipv4_at(ctx, l3, &l4);
+  if (!ip) return;
+  void *data_end = (void *)(long)ctx->data_end;
+  __u8 proto = ip->protocol;
+  __be32 old_a = back ? ip->daddr : ip->saddr;
+  if (back)
+    ip->daddr = new_a;
+  else
+    ip->saddr = new_a;
+  fwl_fix_ip_csum4(ip, old_a, new_a);
+  if (proto == IPPROTO_TCP) {
+    struct tcphdr *t = l4;
+    if ((void *)(t + 1) > data_end) return;
+    __be16 old_p = back ? t->dest : t->source;
+    t->check = fwl_l4_fix(t->check, old_a, new_a, old_p, new_p);
+    if (back)
+      t->dest = new_p;
+    else
+      t->source = new_p;
+  } else if (proto == IPPROTO_UDP) {
+    struct udphdr *u = l4;
+    if ((void *)(u + 1) > data_end) return;
+    __be16 old_p = back ? u->dest : u->source;
+    if (u->check != 0) {
+      __u16 c = fwl_l4_fix(u->check, old_a, new_a, old_p, new_p);
+      u->check = c ? c : 0xffff;
+    }
+    if (back)
+      u->dest = new_p;
+    else
+      u->source = new_p;
+  }
+}
+
+// One translation undone on the frame at `l3`: off the ICMP error's
+// embedded datagram when `icmp`, off the frame's own tuple otherwise.
+// 0 when no mapping applies, 1 when one was undone, 2 when it was
+// chained (FWL_NAT_F_CHAIN), so another is to be undone after it.
+//
+// Every datapath touch of a mapping stamps it. Stamping a reply is what
+// makes the daemon's sweep an IDLE timeout rather than a lifetime cap:
+// a flow that is still carrying traffic keeps its mapping, and one that
+// stopped loses it at `timeout_s`; a flow whose errors are arriving has
+// not gone idle either. A chained reply stamps both of its mappings, so
+// the two age, and are reclaimed, together.
+//
+// The header is found again from `ctx` after each helper call, and
+// nothing but `ctx`, `l3` and the mapping is kept across one, so the
+// function needs little stack wherever it is.
+static __always_inline int fwl_nat_step(struct xdp_md *ctx, __u32 l3,
+                                        int icmp) {
+  struct fwl_nat_value *v =
+      icmp ? fwl_nat_icmp_find(ctx, l3) : fwl_nat_find(ctx, l3);
+  if (!v) return 0;
+  if (v->nat_type != FWL_NAT_DNAT && v->nat_type != FWL_NAT_SNAT) return 0;
   v->last_seen_ns = bpf_ktime_get_ns();
   fwl_nat_stat(FWL_NAT_STAT_DENAT);
+  __be32 new_a = v->new_addr;
   __be16 new_p = bpf_htons(v->new_port);
-  if (v->nat_type == FWL_NAT_DNAT) {
-    __be32 old_d = ip->daddr;
-    ip->daddr = v->new_addr;
-    fwl_fix_ip_csum4(ip, old_d, v->new_addr);
-    if (proto == IPPROTO_TCP) {
-      struct tcphdr *t = l4;
-      if ((void *)(t + 1) <= data_end) {
-        t->check = fwl_l4_fix(t->check, old_d, v->new_addr, dport, new_p);
-        t->dest = new_p;
-      }
-    } else if (proto == IPPROTO_UDP) {
-      struct udphdr *u = l4;
-      if ((void *)(u + 1) <= data_end) {
-        if (u->check != 0) {
-          __u16 c = fwl_l4_fix(u->check, old_d, v->new_addr, dport, new_p);
-          u->check = c ? c : 0xffff;
-        }
-        u->dest = new_p;
-      }
-    }
-  } else if (v->nat_type == FWL_NAT_SNAT) {
-    __be32 old_s = ip->saddr;
-    ip->saddr = v->new_addr;
-    fwl_fix_ip_csum4(ip, old_s, v->new_addr);
-    if (proto == IPPROTO_TCP) {
-      struct tcphdr *t = l4;
-      if ((void *)(t + 1) <= data_end) {
-        t->check = fwl_l4_fix(t->check, old_s, v->new_addr, sport, new_p);
-        t->source = new_p;
-      }
-    } else if (proto == IPPROTO_UDP) {
-      struct udphdr *u = l4;
-      if ((void *)(u + 1) <= data_end) {
-        if (u->check != 0) {
-          __u16 c = fwl_l4_fix(u->check, old_s, v->new_addr, sport, new_p);
-          u->check = c ? c : 0xffff;
-        }
-        u->source = new_p;
-      }
+  int back = v->nat_type == FWL_NAT_DNAT;
+  int chained = v->flags & FWL_NAT_F_CHAIN;
+  if (icmp)
+    fwl_nat_icmp_undo(ctx, l3, new_a, new_p, back);
+  else
+    fwl_nat_undo(ctx, l3, new_a, new_p, back);
+  return chained ? 2 : 1;
+}
+
+// The second translation of a chained reply (FWL_NAT_F_CHAIN: a port
+// forward reached from its own segment, a destination and a source NAT
+// on one connection): looked up by the tuple the first undoing left,
+// and undone. Two at most; a chained mapping met here is not followed.
+//
+// A function of its own (global, so the verifier walks it once), not
+// inlined into every program: the second lookup inlined after the
+// first doubled the ways out of the de-NAT, and the verifier walked the
+// rules after it once for each, raising the instructions a NAT program
+// verified by two thirds (the median, Linux 6.12). It reads the header
+// from `ctx` and `l3` and calls no function, so its frame is the only
+// one it adds to a program's chain, no deeper than `fwl_l3_of`'s.
+__attribute__((noinline)) int fwl_nat_chain(struct xdp_md *ctx, __u32 l3,
+                                            __u32 icmp) {
+  if (icmp)
+    fwl_nat_step(ctx, l3, 1);
+  else
+    fwl_nat_step(ctx, l3, 0);
+  return 0;
+}
+
+// Return-traffic de-NAT, run before any rule: if this packet matches an
+// installed reply mapping, rewrite the recorded side back to the
+// original endpoint. A chained mapping's reply is undone through the
+// other translation too (`fwl_nat_chain`): the server's reply to the
+// box's address goes back to the client, from the public address the
+// client connected to.
+static __always_inline void fwl_nat_denat(struct xdp_md *ctx) {
+  void *l4 = 0;
+  __u32 l3 = 0;
+  struct iphdr *ip = fwl_find_ipv4(ctx, &l4, &l3);
+  if (!ip) return;
+  // An ICMP error is tried against its EMBEDDED datagram first. It has
+  // no ports of its own, so the outer key reads (router, firewall, 0,
+  // 0, icmp) — a key belonging to a ping the guest may have sent to the
+  // router, not to the flow the error is about. Which header identifies
+  // the flow is not a preference: for an error it is the inner one, and
+  // only when there is no mapping for it does the outer tuple (a plain
+  // echo reply) get its turn.
+  __u32 icmp = 0;
+  int done = 0;
+  if (ip->protocol == IPPROTO_ICMP) {
+    done = fwl_nat_step(ctx, l3, 1);
+    if (done) {
+      icmp = 1;
+      fwl_nat_stat(FWL_NAT_STAT_ICMPERR);
     }
   }
+  if (!done) done = fwl_nat_step(ctx, l3, 0);
+  if (done == 2) fwl_nat_chain(ctx, l3, icmp);
 }
 """
 

@@ -337,14 +337,16 @@ class TestEmission:
   def test_the_error_translation_is_emitted_with_nat(self):
     c = _emit(H + "masquerade if pkt.src_ip in [10.0.0.0/8]\n"
               "default allow\n")
-    assert "fwl_nat_denat_icmp_error" in c
+    assert "fwl_nat_icmp_find" in c and "fwl_nat_icmp_undo" in c
 
   def test_it_is_consulted_before_the_outer_tuple(self):
     c = _emit(H + "masquerade if pkt.src_ip in [10.0.0.0/8]\n"
               "default allow\n")
     body = c[c.index("void fwl_nat_denat(struct xdp_md *ctx)"):]
-    inner = body.index("fwl_nat_denat_icmp_error")
-    outer = body.index("bpf_map_lookup_elem(&fwl_nat, &k)")
+    # The step off the embedded datagram (1), then off the frame's own
+    # tuple (0).
+    inner = body.index("fwl_nat_step(ctx, l3, 1)")
+    outer = body.index("fwl_nat_step(ctx, l3, 0)")
     assert inner < outer
 
   def test_related_encodes_to_2(self):
