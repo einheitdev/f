@@ -51,6 +51,8 @@ auto Report(int64_t allowed, int64_t denied) -> json {
             {"late_reinjected", 6},
             {"guard_resends", 7},
             {"frozen_resends", 8},
+            {"link_sent", 11},
+            {"link_fallback", 12},
             {"rsts", 20},
             {"deadline", 9},
             {"absent", 11},
@@ -157,6 +159,8 @@ TEST(L7StatusTest, DecisionsASecondFromTwoReports) {
   EXPECT_EQ(j["late_reinjections"], 6);
   EXPECT_EQ(j["resends"]["guard"], 7);
   EXPECT_EQ(j["resends"]["released"], 8);
+  EXPECT_EQ(j["link"]["sent"], 11);
+  EXPECT_EQ(j["link"]["fallback"], 12);
   EXPECT_EQ(j["decided"]["at_deadline"], 9);
   EXPECT_EQ(j["decided"]["no_name"], 11);
   // Resets by reason: the caps are denies no rule made.

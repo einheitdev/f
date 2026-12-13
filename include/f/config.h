@@ -131,10 +131,15 @@ struct DaemonConfig {
   // pick a bit nothing else on the box marks with. `socket`: where fwd
   // hands f-l7 its descriptors. `group`: who may connect there (the
   // f-l7 unit's group); owner-only when the box has no such group.
+  // `link`: f-l7 is also handed a packet socket and sends a held
+  // flow's bytes as frames on the link the datapath forwarded the
+  // flow's own segments by (so `ip rule iif` routes apply to them);
+  // off, every send goes through the raw sockets and the output path.
   bool l7_enabled = false;
   uint32_t l7_mark = 0x10000000;
   std::string l7_socket = "/run/f/l7.sock";
   std::string l7_group = "f-l7";
+  bool l7_link = true;
 
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;

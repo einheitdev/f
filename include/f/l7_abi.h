@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -88,6 +89,13 @@ inline constexpr std::string_view kStatsMap = "fwl_l7_stats";
 inline constexpr std::string_view kLocalMap4 = "fwl_l7_local4";
 inline constexpr std::string_view kLocalMap6 = "fwl_l7_local6";
 inline constexpr uint32_t kLocalMax = 1024;
+/// The link each held flow's segments last left by (`l7_abi.HOP_MAP`):
+/// keyed by the flow's tuple as the box routes it (a `RawTuple`, as an
+/// event's `key`), the interface an XDP redirect of one of its segments
+/// went out of and the MACs that segment left with. The client-facing
+/// program writes it on each forwarded segment of a held flow, and
+/// takes it out when one goes anywhere else.
+inline constexpr std::string_view kHopMap = "fwl_l7_hop";
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
 inline constexpr std::array<std::string_view, 31> kStatNames = {
@@ -166,6 +174,15 @@ struct RawEvent {
 
 static_assert(sizeof(RawEvent) == 128);
 
+/// A `fwl_l7_hop` value as the datapath writes it.
+struct RawHop {
+  uint32_t ifindex;
+  uint8_t dmac[6];
+  uint8_t smac[6];
+};
+
+static_assert(sizeof(RawHop) == 16);
+
 /// A tuple, decoded.
 struct Tuple {
   uint8_t family = 0;
@@ -173,6 +190,43 @@ struct Tuple {
   std::array<uint8_t, 16> daddr{};
   uint16_t sport = 0;
   uint16_t dport = 0;
+};
+
+/// The `RawTuple` of a tuple: a `fwl_l7_hop` key.
+auto RawTupleOf(const Tuple& tuple) -> RawTuple;
+
+/// The link a held flow's segments left by, decoded: the interface,
+/// and the destination and source MACs of the frame forwarding sent.
+struct LinkHop {
+  uint32_t ifindex = 0;
+  std::array<uint8_t, 6> dmac{};
+  std::array<uint8_t, 6> smac{};
+};
+
+/// `fwl_l7_hop`, by the flow's tuple. An interface so the send path
+/// is testable without a kernel.
+class HopMap {
+ public:
+  HopMap() = default;
+  HopMap(const HopMap&) = delete;
+  HopMap(HopMap&&) = delete;
+  auto operator=(const HopMap&) -> HopMap& = delete;
+  auto operator=(HopMap&&) -> HopMap& = delete;
+  virtual ~HopMap() = default;
+  /// The flow's link, or nullopt: no entry (its segments went to the
+  /// stack, or none was forwarded yet), or one that names no interface.
+  virtual auto Lookup(const Tuple& key) -> std::optional<LinkHop> = 0;
+};
+
+/// A `HopMap` over the map's descriptor.
+class FdHopMap : public HopMap {
+ public:
+  explicit FdHopMap(int fd) : fd_(fd) {}
+
+  auto Lookup(const Tuple& key) -> std::optional<LinkHop> override;
+
+ private:
+  int fd_;
 };
 
 /// One copy event, decoded. `data` points into the record it was

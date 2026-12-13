@@ -195,6 +195,14 @@ auto ParseConfigString(std::string_view yaml)
       }
     }
     if (auto n = l7["group"]; n) text(n, "l7.group", cfg.l7_group);
+    if (auto n = l7["link"]; n) {
+      try {
+        cfg.l7_link = n.as<bool>();
+      } catch (const YAML::Exception&) {
+        problem(std::format("l7.link: not true or false; using {}",
+                            cfg.l7_link));
+      }
+    }
   }
 
   // Anti-lockout section.

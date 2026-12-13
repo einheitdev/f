@@ -256,6 +256,16 @@ auto L7Host::Start(const L7Settings& settings)
   }
   raw4_ = raw->first;
   raw6_ = raw->second;
+  if (settings_.link) {
+    // Without it f-l7 sends everything by the raw sockets, as before
+    // there was one: a box whose kernel has no AF_PACKET still works.
+    if (auto link = l7::MakeLinkSocket(settings_.mark)) {
+      link_ = *link;
+    } else {
+      spdlog::warn("f-l7: {}; held flows are sent by the raw sockets alone",
+                   link.error());
+    }
+  }
   std::filesystem::path path(settings_.socket);
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
@@ -307,6 +317,7 @@ void L7Host::Stop() {
   }
   CloseFd(&raw4_);
   CloseFd(&raw6_);
+  CloseFd(&link_);
 }
 
 void L7Host::Disable() {
@@ -363,6 +374,12 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   offer_fds_.emplace_back(std::string(l7::kFdStats), bundle.l7_stats_fd);
   offer_fds_.emplace_back(std::string(l7::kFdRaw4), raw4_);
   offer_fds_.emplace_back(std::string(l7::kFdRaw6), raw6_);
+  // The link each held flow's segments left by, and the socket to
+  // send on it: both, or neither (an older bundle has no hop map).
+  if (link_ >= 0 && bundle.l7_hop_fd >= 0) {
+    offer_fds_.emplace_back(std::string(l7::kFdLink), link_);
+    offer_fds_.emplace_back(std::string(l7::kFdHop), bundle.l7_hop_fd);
+  }
   SendOffer();
 }
 
@@ -556,6 +573,7 @@ auto L7Host::Status() const -> nlohmann::json {
           {"tables", table_names_},
           {"flow_records_dropped", flows_dropped_},
           {"mark", settings_.mark},
+          {"link", link_ >= 0},
           {"socket", settings_.socket},
           {"last_error", last_error_}};
 }

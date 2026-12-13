@@ -57,6 +57,9 @@ inline constexpr std::string_view kFdCfg = "cfg";
 inline constexpr std::string_view kFdStats = "stats";
 inline constexpr std::string_view kFdRaw4 = "raw4";
 inline constexpr std::string_view kFdRaw6 = "raw6";
+/// The packet socket, and `fwl_l7_hop`: handed together, or neither.
+inline constexpr std::string_view kFdLink = "link";
+inline constexpr std::string_view kFdHop = "hop";
 inline constexpr std::string_view kFdDrops = "drops";
 
 /// A descriptor and its name. Who owns it is the caller's business:

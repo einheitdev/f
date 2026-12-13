@@ -213,6 +213,7 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   bundle.l7_manifest = {{"abi", 1}, {"zones", nlohmann::json::object()}};
   bundle.l7_ring_fds = {p[0], p[0], p[0], p[0]};
   bundle.conntrack_fd = p[0];
+  // A bundle compiled before `fwl_l7_hop`: no link to send on.
   int client = Connect(sock);
   ASSERT_GE(client, 0);
   host.OnListen();
@@ -231,6 +232,17 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   EXPECT_GE(h->Fd(l7::kFdConntrack), 0);
   EXPECT_EQ(h->Fd(l7::kFdConntrack6), -1);
   EXPECT_GE(h->Fd(l7::kFdRaw4), 0);
+  EXPECT_EQ(h->Fd(l7::kFdLink), -1);
+  EXPECT_EQ(h->Fd(l7::kFdHop), -1);
+  EXPECT_TRUE(host.Status()["link"]);
+  h->CloseAll();
+  // With it, the packet socket and the map go together.
+  bundle.l7_hop_fd = p[0];
+  host.Offer(bundle, dir.string());
+  h = l7::RecvHandoff(client);
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_GE(h->Fd(l7::kFdLink), 0);
+  EXPECT_GE(h->Fd(l7::kFdHop), 0);
   ASSERT_GE(h->Fd(l7::kFdDrops), 0);
   l7::DropNotice n;
   n.zone_id = 7;
@@ -269,7 +281,7 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   host.OnListen();
   auto h2 = l7::RecvHandoff(again);
   ASSERT_TRUE(h2.has_value()) << h2.error();
-  EXPECT_EQ(host.Status()["handoffs"], 2);
+  EXPECT_EQ(host.Status()["handoffs"], 3);
   h2->CloseAll();
   ::close(again);
   host.Stop();

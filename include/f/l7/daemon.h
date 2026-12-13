@@ -91,8 +91,28 @@ class NameBudget {
   std::map<uint32_t, Bucket> buckets_;
 };
 
-/// Where packets leave: the raw sockets, or a test's list. A packet is
-/// whole from its IP header on, its family the header's version.
+/// Where a packet goes. `ifindex` is the interface the output path
+/// sends it out of (0: where the route says), by the raw socket. With
+/// `link`, it goes as a whole frame on that link instead, as the
+/// datapath forwarded the flow's own segments (`fwl_l7_hop`), and by
+/// the raw socket only if that send fails.
+struct Hop {
+  uint32_t ifindex = 0;
+  std::optional<LinkHop> link;
+};
+
+/// How a packet left, or that it did not.
+enum class SendResult : uint8_t {
+  kFailed,
+  /// By the raw socket, through the output path.
+  kRoute,
+  /// As a frame on the link forwarding used.
+  kLink,
+};
+
+/// Where packets leave: the raw and packet sockets, or a test's list.
+/// A packet is whole from its IP header on, its family the header's
+/// version.
 class Sender {
  public:
   Sender() = default;
@@ -101,10 +121,9 @@ class Sender {
   auto operator=(const Sender&) -> Sender& = delete;
   auto operator=(Sender&&) -> Sender& = delete;
   virtual ~Sender() = default;
-  /// Sends `packet` out of interface `ifindex` (0: where the route
-  /// says). False if it was not sent.
-  virtual auto Send(std::span<const uint8_t> packet, uint32_t ifindex)
-      -> bool = 0;
+  /// Sends `packet` by `hop`.
+  virtual auto Send(std::span<const uint8_t> packet, const Hop& hop)
+      -> SendResult = 0;
 };
 
 /// A held flow f-l7 denied, for fwd's drop events (decision 3: names
@@ -175,6 +194,10 @@ struct Counters {
   std::atomic<uint64_t> late_reinjected{0};
   std::atomic<uint64_t> late_dropped{0};
   std::atomic<uint64_t> packets_sent{0};
+  /// Of those, sent as frames on the link forwarding used; and sends
+  /// on the link the kernel refused, sent by the raw socket instead.
+  std::atomic<uint64_t> link_sent{0};
+  std::atomic<uint64_t> link_fallback{0};
   std::atomic<uint64_t> send_errors{0};
   std::atomic<uint64_t> rsts{0};
   std::atomic<uint64_t> build_errors{0};
@@ -235,10 +258,13 @@ class Shared {
 };
 
 /// The conntrack maps, by family; `ct6` may be null (no IPv6 flow is
-/// held then).
+/// held then). `hops` is the datapath's `fwl_l7_hop`, null where fwd
+/// handed none (an older bundle): every packet then goes by the raw
+/// socket.
 struct CtMaps {
   CtMap* ct4 = nullptr;
   CtMap* ct6 = nullptr;
+  HopMap* hops = nullptr;
 };
 
 class Worker {
@@ -310,7 +336,9 @@ class Worker {
   void LostHead(Flow& flow, uint64_t now_ns);
   void Resend(const Flow& flow, size_t upto, const Copy& copy,
               std::atomic<uint64_t>* counter);
-  void Send(std::span<const uint8_t> packet, uint32_t ifindex);
+  /// Where a flow's packets to the server go: the link its forwarded
+  /// segments left by, else the interface the park's FIB lookup named.
+  [[nodiscard]] auto ServerHop(const Flow& flow) const -> Hop;
   void Free(const FlowId& id);
   void Uncount(Flow& flow);
 

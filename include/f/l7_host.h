@@ -41,6 +41,8 @@ struct L7Settings {
   std::string socket;
   /// The group allowed to connect; empty or unknown: owner only.
   std::string group;
+  /// Hand f-l7 a packet socket too (fd.yaml `l7.link`).
+  bool link = true;
 };
 
 /// Reads a file whole (the table files the ruleset names), or nothing.
@@ -184,6 +186,7 @@ class L7Host {
   int peer_drops_fd_ = -1;
   int raw4_ = -1;
   int raw6_ = -1;
+  int link_ = -1;
   nlohmann::json offer_;
   std::vector<std::pair<std::string, int>> offer_fds_;
   uint64_t handoffs_ = 0;

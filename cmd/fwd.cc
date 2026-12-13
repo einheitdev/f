@@ -90,6 +90,7 @@ auto RunEngine(const std::string& sock_addr,
   engine.l7_settings.mark = cfg.l7_mark;
   engine.l7_settings.socket = cfg.l7_socket;
   engine.l7_settings.group = cfg.l7_group;
+  engine.l7_settings.link = cfg.l7_link;
   engine.conntrack.timeouts = cfg.conntrack_timeouts;
   engine.conntrack.gc_interval_s = cfg.conntrack_gc_interval_s;
   auto res = f::EngineInit(

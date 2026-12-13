@@ -605,15 +605,25 @@ TEST(ConfigTest, L7IsOffUnlessSaid) {
   EXPECT_EQ(none->l7_mark, 0x10000000u);
   EXPECT_EQ(none->l7_socket, "/run/f/l7.sock");
   EXPECT_EQ(none->l7_group, "f-l7");
+  EXPECT_TRUE(none->l7_link);
   auto on = ParseConfigString(
       "l7:\n  enabled: true\n  mark: 0x20000\n  socket: /run/x/l7.sock\n"
-      "  group: wheel\n");
+      "  group: wheel\n  link: false\n");
   ASSERT_TRUE(on);
   EXPECT_TRUE(on->l7_enabled);
   EXPECT_EQ(on->l7_mark, 0x20000u);
   EXPECT_EQ(on->l7_socket, "/run/x/l7.sock");
   EXPECT_EQ(on->l7_group, "wheel");
+  EXPECT_FALSE(on->l7_link);
   EXPECT_TRUE(on->problems.empty());
+}
+
+TEST(ConfigTest, L7LinkNotABooleanKeepsItOn) {
+  auto bad = ParseConfigString("l7:\n  link: sometimes\n");
+  ASSERT_TRUE(bad);
+  EXPECT_TRUE(bad->l7_link);
+  ASSERT_EQ(bad->problems.size(), 1u);
+  EXPECT_NE(bad->problems[0].find("l7.link"), std::string::npos);
 }
 
 TEST(ConfigTest, L7BadValuesAreNamedAndDefaulted) {
