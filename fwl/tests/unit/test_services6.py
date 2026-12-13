@@ -396,13 +396,13 @@ class TestTheCorpusIsNotVacuous:
     # The hairpin's source left as the pod's own address.
     ("pass_hairpin6_hands_the_packet_back_from_the_service",
      "    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, "
-     "f.saddr, f.daddr,",
+     "f->saddr, f->daddr,",
      "    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, "
-     "f.saddr, f.saddr,"),
+     "f->saddr, f->saddr,"),
     # The hairpin reply's port left as the backend's.
     ("pass_hairpin6_reply_returns_from_the_frontend",
-     "                         FWL_SVC6_SPORT, f.sport, vport) ||",
-     "                         FWL_SVC6_SPORT, f.sport, f.sport) ||"),
+     "                         FWL_SVC6_SPORT, f->sport, vport) ||",
+     "                         FWL_SVC6_SPORT, f->sport, f->sport) ||"),
     # The L4 checksum left alone for an address change: caught only by
     # the oracle's recomputation over the IPv6 pseudo-header.
     ("pass_clusterip6_translates_to_its_backend",
@@ -416,14 +416,19 @@ class TestTheCorpusIsNotVacuous:
   ])
   def test_a_broken_translation_fails_on_bpf(self, monkeypatch, stem, cut,
                                              paste):
-    which = next(n for n in ("_SVC6_SELECT_TEMPLATE",
-                             "_SVC6_HELPERS_TEMPLATE",
-                             "_SVC6_XLATE_TEMPLATE", "_SVC6_OUT_TEMPLATE")
-                 if cut.replace("{", "{{").replace("}", "}}")
-                 in getattr(emitter, n))
+    # The refusal is C as it is (`_SVC6_REJECT`, put into the template
+    # whole); the templates are format strings, with braces doubled.
+    if cut in emitter._SVC6_REJECT:
+      which, cut_t, paste_t = "_SVC6_REJECT", cut, paste
+    else:
+      which = next(n for n in ("_SVC6_SELECT_TEMPLATE",
+                               "_SVC6_HELPERS_TEMPLATE",
+                               "_SVC6_XLATE_TEMPLATE", "_SVC6_OUT_TEMPLATE")
+                   if cut.replace("{", "{{").replace("}", "}}")
+                   in getattr(emitter, n))
+      cut_t = cut.replace("{", "{{").replace("}", "}}")
+      paste_t = paste.replace("{", "{{").replace("}", "}}")
     text = getattr(emitter, which)
-    cut_t = cut.replace("{", "{{").replace("}", "}}")
-    paste_t = paste.replace("{", "{{").replace("}", "}}")
     assert text.count(cut_t) == 1, (which, cut_t)
     monkeypatch.setattr(emitter, which, text.replace(cut_t, paste_t))
     if which == "_SVC6_SELECT_TEMPLATE":
