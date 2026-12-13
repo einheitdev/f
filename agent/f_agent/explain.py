@@ -586,10 +586,14 @@ class Report:
   # pod holds a DNS answer for its destination: the verdict then rests
   # on what DNS told the pod, which explain cannot see.
   depends_on_dns: list = dataclasses.field(default_factory=list)
+  # `--sni` / `--host`: the name asked about and what it changes here
+  # (`name_note`), or None when no name was given.
+  name: dict | None = None
 
   def to_json(self):
     """The report as `--json` gives it."""
     return {
+      "name": self.name,
       "from": dataclasses.asdict(self.src),
       "to": dataclasses.asdict(self.dst),
       "proto": self.proto, "port": self.port, "verdict": self.verdict,
@@ -1552,6 +1556,31 @@ def _leg_line(leg):
     return f"{leg.name}: {leg.outcome.upper()} at {hop.node}, {hop.where}"
   return f"{leg.name}: {leg.outcome.upper()} -- {leg.detail}"
 
+# A rule that reads a name: one of the Layer 7 fields (FWL_V04_SPEC.md
+# § Layer 7).
+_L7_FIELD = re.compile(r"\b(?:tls\.(?:sni|alpn|ech|present)|"
+                       r"http\.(?:host|present))\b")
+
+def name_note(views, name, field):
+  """What a name (`--sni` or `--host`) changes on the nodes of this
+  answer: `{field, name, read_by: [nodes], text}`. A connection is
+  decided by name only where a policy holds it for f-l7, which in this
+  release is a gateway zone's @xdp block; no endpoints zone's hook
+  holds one, so on a cluster's path the name changes nothing. A node
+  whose policy reads a name anyway is named, and the answer is said to
+  stop short of it."""
+  read_by = sorted(n for n, v in views.items()
+                   if _L7_FIELD.search(v.text or ""))
+  if not read_by:
+    text = (f"no policy on these nodes decides a connection by its name: "
+            f"{field} {name} changes nothing here (f decides by name in a "
+            f"gateway zone's @xdp block, through f-l7)")
+  else:
+    text = (f"the policy of {', '.join(read_by)} reads names; this answer "
+            f"is the connection's opening, before f-l7 reads {field} "
+            f"{name}, and does not say what f-l7 decides")
+  return {"field": field, "name": name, "read_by": read_by, "text": text}
+
 def format_report(rep, verbose=False):
   """The report as text: the headline, then one hook to a block. With
   `verbose` each hook's packet and rule, the nodes, and what the answer
@@ -1559,6 +1588,8 @@ def format_report(rep, verbose=False):
   lines = [rep.headline or f"verdict: {rep.verdict.upper()}",
            f"{rep.src.label()} ({rep.src.address}) -> {rep.dst.label()} "
            f"({_addr_port(rep.dst.address, rep.port)}/{rep.proto})", ""]
+  if rep.name:
+    lines.insert(2, f"name: {rep.name['text']}")
   if rep.dst.resolved:
     lines.insert(2, f"({rep.dst.resolved})")
   if not verbose:
@@ -1807,6 +1838,14 @@ def build_parser():
                   "the answer rests on")
   ap.add_argument("--model-only", action="store_true",
                   help="model this node too, rather than read it")
+  name = ap.add_mutually_exclusive_group()
+  name.add_argument("--sni", default=None, metavar="NAME",
+                    help="the server name the client's TLS ClientHello "
+                    "carries: says whether a policy on the path decides "
+                    "by it")
+  name.add_argument("--host", default=None, metavar="NAME",
+                    help="the Host of the client's first HTTP request, "
+                    "as --sni")
   return ap
 
 def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
@@ -1828,6 +1867,9 @@ def cli(argv=None, out=sys.stdout, err=sys.stderr, gather_fn=gather,
       where=f"by node {local}'s resolver" if local else "here")
     report = Explainer(cluster, views, fwl, local=local).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
+    if args.sni or args.host:
+      report.name = name_note(
+        views, args.sni or args.host, "tls.sni" if args.sni else "http.host")
   except ExplainError as exc:
     print(f"f-agent explain: {exc}", file=err)
     return 2
@@ -2026,6 +2068,9 @@ def simulate_cli(argv=None, out=None, err=None, gather_fn=gather,
       where=f"by node {local}'s resolver" if local else "here")
     report = Explainer(cluster, views, fwl, local=local).explain(
       src, dst, sport=args.sport, reply=not args.no_reply)
+    if args.sni or args.host:
+      report.name = name_note(
+        views, args.sni or args.host, "tls.sni" if args.sni else "http.host")
   except ExplainError as exc:
     print(f"f-agent simulate: {exc}", file=err)
     return 2

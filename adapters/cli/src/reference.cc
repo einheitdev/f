@@ -115,7 +115,7 @@ auto PipelineOf(const CommandSpec& spec) -> std::string {
       "endpoint_detach",
       "log_level_set", "autoreload_set", "autoreload_off",
       "change_rule_set",
-      "conntrack_set", "conntrack_clear", "iface_set_mtu",
+      "conntrack_set", "conntrack_clear", "l7_set", "iface_set_mtu",
       "iface_set_state",
       "ui_user_set", "ui_user_delete", "ui_certificate_set",
       "save_config",

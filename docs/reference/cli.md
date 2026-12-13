@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-169 commands, and 26 of the shell's own.
+172 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -284,6 +284,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set history remote <url> [branch <name>...]` | admin | history | immediate, not through the pipeline | Push the history to a git server over SSH after every commit: git@host:path.git or ssh://git@host:port/path.git, to the branch named after the box unless `branch <name>`. |
 | `set hostname <name>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Name this box. |
 | `set interface zone <interface> <zone>` | operator | zones | system: staged in `configure`; outside it, applied with a confirm window | Put an interface in a zone, declaring the interface (pinned to its MAC) if the configuration does not mention it yet. |
+| `set l7 <state>` | admin | - | immediate, not through the pipeline | Turn filtering by name on or off: whether fd hands the connections a policy holds for a name to f-l7. |
 | `set link <interface> <state>` | operator | interfaces | immediate, not through the pipeline | Bring an interface administratively up or down on the live link, now. |
 | `set log level <level>` | admin | - | immediate, not through the pipeline | How much the daemon logs. |
 | `set log remote <host> [<spec>...]` | operator | log-forwarding | system: staged in `configure`; outside it, applied with a confirm window | Copy this box's log to a collector. |
@@ -330,6 +331,8 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `show install` | any | - | reads | What this box has of the deployable set, and what it is missing |
 | `show interfaces` | any | - | reads | Network interfaces, addresses, counters |
 | `show ipv6` | any | zones / interfaces | reads | Per-zone IPv6 stance: advertisements refused, and whether anything autoconfigured anyway |
+| `show l7` | any | - | reads | Filtering by name: whether it is on, whether f-l7 (the small daemon that reads a connection's name) is up and how old its heartbeat is, what each zone holds for it and what happens while it is gone, decisions a second, connections waiting for a name against their caps, guarded connections, releases, re-injections, resends, and resets and drops by reason. |
+| `show l7 flows [<filter>...]` | any | - | reads | The connections held for f-l7 or decided by it: pending (waiting for their name), allowed, denied or bypassed (let through while f-l7 was gone), each with the rule that decided and its name where it is kept: every denied connection's, and an allowed one's in a zone that says `l7_names = all`. |
 | `show leases [<filter>]` | any | dhcp | reads | Devices that have taken a DHCP address: what they are, when they appeared, when they were last seen. |
 | `show log [<filter>...]` | operator | - | reads | The journal of f's units, the lines the console's Settings, Logs shows for the same filter: oldest first, so the newest is just above the prompt; times in the box's time zone. |
 | `show metrics` | any | metrics | reads | The metrics endpoint: on or off, where it listens and why, its URL, and a scrape configuration for Prometheus. |

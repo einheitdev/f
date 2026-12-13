@@ -49,7 +49,9 @@ auto Topics() -> const std::map<std::string, Topic>& {
          "watch show drops"}}},
       {"show verdict",
        {kLook, 4, "What the policy does to one packet, and why",
-        {"show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22"}}},
+        {"show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22",
+         "show verdict lan tcp from 10.9.0.20 to 203.0.113.9:443 sni "
+         "www.tiktok.com"}}},
 
       {"configure",
        {kPolicy, 1, "Open a candidate: several edits, one commit",
@@ -58,7 +60,8 @@ auto Topics() -> const std::map<std::string, Topic>& {
        {kPolicy, 2, "Add a rule to a zone, or replace one",
         {"set rule lan allow tcp 9443",
          "set rule wan allow tcp 80 443 from 203.0.113.0/24",
-         "set rule wan drop from table blocklist at 1"}}},
+         "set rule wan drop from table blocklist at 1",
+         "set rule lan drop tls.sni ends_with .tiktok.com"}}},
       {"set forward",
        {kPolicy, 3, "Forward a port to a machine inside",
         {"set forward wan tcp 8443 10.9.0.2:443",

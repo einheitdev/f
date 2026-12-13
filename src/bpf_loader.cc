@@ -1812,12 +1812,17 @@ auto RefuseL7Bundle(const nlohmann::json& manifest, bool l7_enabled)
       zones += (zones.empty() ? "" : ", ") + name;
     }
   }
+  // Said for the person who just wrote a rule on a name: what is off,
+  // how to turn it on, and that nothing changed meanwhile.
   return std::format(
-      "this bundle holds flows for f-l7 (Layer 7 rules in zone{} {}), "
-      "and f-l7 is not enabled (fd.yaml `l7: enabled: true`, and "
-      "f-l7.service running). A held flow with nobody to decide it is "
-      "held until its client gives up, so the bundle is refused rather "
-      "than loaded.",
+      "filtering by name is off on this box, and this policy decides "
+      "connections by name (tls.sni or http.host rules in zone{} {}). "
+      "Nothing was changed: the policy that was running still is. Turn "
+      "name filtering on with `einheit-f set l7 on` (or Policy, Names in "
+      "the console; fd.yaml `l7: enabled: true`), then apply the policy "
+      "again. A connection held for a name with nobody to decide it "
+      "would wait until its client gave up, which is why the policy is "
+      "refused rather than loaded.",
       zones.find(',') == std::string::npos ? "" : "s",
       zones.empty() ? std::string{"?"} : zones);
 }
@@ -2724,8 +2729,8 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   }
 
   if (auto why = RefuseL7Bundle(manifest, l7_enabled)) {
-    return MakeError(BpfError::kLoadFailed,
-                     std::format("bundle {}: {}", bundle_dir, *why));
+    spdlog::error("bundle {} refused: {}", bundle_dir, *why);
+    return MakeError(BpfError::kL7Off, *why);
   }
 
   // zone name -> resolved ifindexes (egress targets for redirect, and

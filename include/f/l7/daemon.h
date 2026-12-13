@@ -44,6 +44,7 @@
 #include "f/l7/bounds.h"
 #include "f/l7/eval.h"
 #include "f/l7/reassembly.h"
+#include "f/l7/report.h"
 #include "f/l7/segments.h"
 #include "f/l7_abi.h"
 
@@ -112,6 +113,9 @@ class DropSink {
   auto operator=(DropSink&&) -> DropSink& = delete;
   virtual ~DropSink() = default;
   virtual void Dropped(const DropNotice& notice) = 0;
+  /// A decided flow's name: every denied one that has a name, and an
+  /// allowed one where its zone records names (`l7_names = all`).
+  virtual void Named(const NameNotice& /*notice*/) {}
 };
 
 /// f-l7's own counters, every worker's together.

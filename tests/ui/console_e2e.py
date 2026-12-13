@@ -1019,6 +1019,7 @@ PAGES = [
     ("/policy/rules", "Rules", "#rules-table"),
     ("/policy/forwards", "Forwards", "#forwards-list"),
     ("/policy/tables", "Tables", "#tables-list"),
+    ("/policy/names", "Names", "#names-status"),
     ("/policy/editor", "Editor", "#fwl-editor .cm-content"),
     ("/changes/pending", "Pending", "#chg-list"),
     ("/changes/history", "History", "#chg-hlist"),
@@ -10319,7 +10320,7 @@ def main():
                        "updates, ssh, account, access, paste, policydir, "
                        "rules, backups, "
                        "history, "
-                       "settings-look, as --user, who is an admin")
+                       "settings-look, names, as --user, who is an admin")
   ap.add_argument("--box", default="",
                   help="the container the console under --url runs in "
                        "(devbox.py's): the settings checks run einheit-f "
@@ -10432,6 +10433,10 @@ def main():
       run_policy_files(c, args, url, password, only)
     if "ssh" in only:
       run_ssh(c, args, url, password)
+    # Filtering by name (tests/ui/e2e_names.py).
+    if "names" in only:
+      import e2e_names  # pylint: disable=import-outside-toplevel
+      e2e_names.run(c, args, url, password, sys.modules[__name__])
     # The time range picker (tests/ui/e2e_timerange.py).
     if "timerange" in only:
       import e2e_timerange  # pylint: disable=import-outside-toplevel

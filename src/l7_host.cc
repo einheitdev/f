@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <bpf/bpf.h>
+#include <bpf/libbpf.h>
 #include <spdlog/spdlog.h>
 
 #include <cerrno>
@@ -22,6 +23,7 @@
 
 #include "f/l7/handoff.h"
 #include "f/l7/raw_socket.h"
+#include "f/l7/report.h"
 #include "f/l7_abi.h"
 
 namespace f {
@@ -52,6 +54,40 @@ void CloseFd(int* fd) {
 }
 
 }  // namespace
+
+auto ReadL7Heartbeat(int cfg_fd) -> std::optional<uint64_t> {
+  if (cfg_fd < 0) {
+    return std::nullopt;
+  }
+  uint32_t slot = l7::kCfgHeartbeat;
+  uint64_t value = 0;
+  if (bpf_map_lookup_elem(cfg_fd, &slot, &value) != 0) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+auto ReadL7Datapath(int stats_fd) -> std::vector<uint64_t> {
+  if (stats_fd < 0) {
+    return {};
+  }
+  int cpus = libbpf_num_possible_cpus();
+  if (cpus <= 0) {
+    return {};
+  }
+  std::vector<uint64_t> per_cpu(static_cast<size_t>(cpus));
+  std::vector<uint64_t> out(l7::kStatNames.size(), 0);
+  for (uint32_t slot = 0; slot < out.size(); ++slot) {
+    if (bpf_map_lookup_elem(stats_fd, &slot, per_cpu.data()) != 0) {
+      // A map of an older layout has fewer slots: the rest stay 0.
+      continue;
+    }
+    for (auto v : per_cpu) {
+      out[slot] += v;
+    }
+  }
+  return out;
+}
 
 auto L7OfferDocument(const ZoneBundleHandles& bundle,
                      const std::string& bundle_dir, uint32_t mark,
@@ -160,6 +196,16 @@ void L7Host::Stop() {
   CloseFd(&raw6_);
 }
 
+void L7Host::Disable() {
+  Stop();
+  settings_.enabled = false;
+  offer_ = nullptr;
+  offer_fds_.clear();
+  zones_ = nlohmann::json::array();
+  last_.reset();
+  before_.reset();
+}
+
 void L7Host::DropPeer() {
   CloseFd(&peer_fd_);
   CloseFd(&drops_fd_);
@@ -173,9 +219,12 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   }
   offer_ = L7OfferDocument(bundle, bundle_dir, settings_.mark, ReadWhole);
   offer_fds_.clear();
+  zones_ = nlohmann::json::array();
   if (offer_.is_null()) {
     return;
   }
+  zones_ = L7ZonesOf(nlohmann::json::parse(
+      offer_.value("ruleset", std::string{}), nullptr, false));
   // The mark the egress programs skip, beside the heartbeat.
   if (bundle.l7_cfg_fd >= 0) {
     uint32_t slot = l7::kCfgMark;
@@ -268,19 +317,61 @@ void L7Host::OnPeer() {
   }
 }
 
-auto L7Host::DrainDrops(std::vector<DropRecord>* out) const -> size_t {
+auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
+    -> bool {
+  auto kind = l7::DatagramOf(bytes);
+  if (kind != l7::Datagram::kReport && kind != l7::Datagram::kName) {
+    return false;
+  }
+  auto doc = l7::DecodeTagged(bytes);
+  if (!doc) {
+    return false;
+  }
+  if (kind == l7::Datagram::kReport) {
+    before_ = std::move(last_);
+    last_ = L7Sample{.at_ns = now_ns, .doc = std::move(*doc)};
+    return true;
+  }
+  const auto& key = (*doc)["key"];
+  if (!key.is_object()) {
+    return false;
+  }
+  auto id = L7FlowKey(key.value("src", std::string{}),
+                      key.value("sport", uint16_t{0}),
+                      key.value("dst", std::string{}),
+                      key.value("dport", uint16_t{0}));
+  if (!names_.contains(id)) {
+    name_order_.push_back(id);
+  }
+  names_[id] = std::move(*doc);
+  while (name_order_.size() > kNamesKept) {
+    names_.erase(name_order_.front());
+    name_order_.pop_front();
+  }
+  return true;
+}
+
+auto L7Host::DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns)
+    -> size_t {
   size_t refused = 0;
   if (drops_fd_ < 0) {
     return 0;
   }
-  std::array<uint8_t, kDropEventSize + 1 + kDropNameMax> buf{};
+  std::array<uint8_t, l7::kDatagramMax> buf{};
   while (true) {
     ssize_t r = ::recv(drops_fd_, buf.data(), buf.size(), MSG_DONTWAIT);
     if (r <= 0) {
       break;
     }
-    auto rec = DecodeDropRecord(
-        std::span<const uint8_t>(buf.data(), static_cast<size_t>(r)));
+    std::span<const uint8_t> bytes(buf.data(), static_cast<size_t>(r));
+    if (l7::DatagramOf(bytes) != l7::Datagram::kDrop) {
+      if (!TakeDatagram(bytes, now_ns)) {
+        ++unreadable_;
+        ++refused;
+      }
+      continue;
+    }
+    auto rec = DecodeDropRecord(bytes);
     if (rec && rec->hook == kDropHookL7) {
       out->push_back(std::move(*rec));
     } else {

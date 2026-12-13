@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "f/l7/handoff.h"
+#include "f/l7/report.h"
 #include "f/l7_abi.h"
 
 namespace f {
@@ -140,8 +141,22 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   auto bytes = l7::EncodeDropNotice(n);
   ASSERT_EQ(::send(h->Fd(l7::kFdDrops), bytes.data(), bytes.size(), 0),
             static_cast<ssize_t>(bytes.size()));
+  // The report and a name come the same way, and are not drops.
+  auto report = l7::EncodeTagged(
+      l7::kReportTag, {{"v", 1}, {"counters", {{"allowed", 3}}}});
+  ASSERT_EQ(::send(h->Fd(l7::kFdDrops), report.data(), report.size(), 0),
+            static_cast<ssize_t>(report.size()));
+  l7::NameNotice named;
+  named.key.family = 4;
+  named.name = "x.bad.example";
+  auto name = l7::EncodeTagged(l7::kNameTag, l7::NameNoticeJson(named));
+  ASSERT_EQ(::send(h->Fd(l7::kFdDrops), name.data(), name.size(), 0),
+            static_cast<ssize_t>(name.size()));
   std::vector<DropRecord> drops;
-  EXPECT_EQ(host.DrainDrops(&drops), 0U);
+  EXPECT_EQ(host.DrainDrops(&drops, 123), 0U);
+  ASSERT_TRUE(host.LastReport().has_value());
+  EXPECT_EQ(host.LastReport()->at_ns, 123U);
+  EXPECT_EQ(host.Names().size(), 1U);
   ASSERT_EQ(drops.size(), 1U);
   EXPECT_EQ(drops[0].name, "x.bad.example");
   EXPECT_EQ(drops[0].rule_index, 2U);

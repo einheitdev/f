@@ -36,7 +36,7 @@ foreach(test_source ${test_sources})
       libf-l7
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(daemon|handoff)$")
+  elseif(test_name MATCHES "^test_l7_(daemon|handoff|report)$")
     # f-l7 the daemon: its state machine and the handoff, with fakes.
     target_link_libraries(${test_name} PRIVATE
       libf-l7d
@@ -167,6 +167,16 @@ if(TARGET test_ui_pages)
 endif()
 
 # The Changes area's page, rendered for each scene.
+# Filtering by name (test_ui_l7.cc): the Names page and the Rules
+# template, rendered.
+if(TARGET test_ui_l7)
+  target_link_libraries(test_ui_l7 PRIVATE ui_render)
+  target_compile_definitions(test_ui_l7 PRIVATE
+    FW_TEMPLATES_DIR="${PROJECT_SOURCE_DIR}/adapters/ui/templates"
+    FW_FRAMEWORK_TEMPLATES_DIR="${F_UI_SOURCE_DIR}/templates"
+  )
+endif()
+
 if(TARGET test_ui_changes_pages)
   target_link_libraries(test_ui_changes_pages PRIVATE ui_render)
   target_compile_definitions(test_ui_changes_pages PRIVATE
