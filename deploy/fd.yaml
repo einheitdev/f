@@ -126,12 +126,17 @@ bundle:
 # while f-l7 is gone the zone's `l7_unavailable` decides (closed by
 # default). `mark` is the bit fwd sets on f-l7's raw sockets and the
 # egress programs read as "judged already": a bit nothing else on this
-# box marks packets with. f-l7 connects to `socket`, as `group`.
+# box marks packets with. f-l7 connects to `socket`, as `group`. `link`
+# hands f-l7 a packet socket too, so it sends a held connection's bytes
+# as frames on the link the datapath forwarded the connection by, where
+# a policy route by input interface (`ip rule iif`) sent it; false, it
+# sends everything through the box's own output (the raw sockets).
 l7:
   enabled: false
   mark: 0x10000000
   socket: /run/f/l7.sock
   group: f-l7
+  link: true
 
 # What a clean stop (`systemctl stop fd`, SIGTERM) does to the datapath.
 #

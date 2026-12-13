@@ -37,7 +37,7 @@ segments, or resets both ends.
 .B f-l7
 opens nothing itself and runs with no capability:
 .BR fwd (1)
-listens on the handoff socket and hands it the maps, the raw sockets and
+listens on the handoff socket and hands it the maps, the raw and packet sockets and
 the ruleset of every bundle it loads (fd.yaml
 .BR l7: ).
 It writes a heartbeat every 100 ms; while it is gone the policy's
