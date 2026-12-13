@@ -301,6 +301,31 @@ TEST(NameDropRecord, AnL7RecordCarriesItsNameAndTheBlocksRule) {
   EXPECT_EQ(j["name"], "x.bad.example");
 }
 
+TEST(NameDropRecord, AnL7RecordOfAnEndpointsZoneNamesItsIngressRule) {
+  // The pods' park is in their @tc_ingress: f-l7's record names a rule
+  // of that block (a FirewallPolicy's drop by name), never @tc_egress's.
+  Fixture f;
+  auto r = DecodeDropRecord(L7Record(1, "www.tiktok.com"));
+  ASSERT_TRUE(r.has_value()) << r.error();
+  const auto ev = NameDropRecord(*r, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(ev.hook, "l7");
+  EXPECT_EQ(ev.zone, "pods");
+  EXPECT_EQ(ev.rule, "drop if pkt.endpoint in iso_eg and not (...)");
+  EXPECT_EQ(ev.line, 8);
+  EXPECT_EQ(DropEventToJson(ev)["name"], "www.tiktok.com");
+  // Its block's default, named as for any other hook; a record of
+  // another compilation, not at all.
+  auto d = DecodeDropRecord(L7Record(kDropRuleDefault, "x.example"));
+  ASSERT_TRUE(d.has_value());
+  const auto dev = NameDropRecord(*d, f.bundle, f.endpoints, 0, FakeIfName);
+  EXPECT_EQ(dev.rule, "default drop");
+  EXPECT_EQ(dev.line, 12);
+  f.bundle.policy_source.sha256 = std::string(64, '1');
+  const auto other = NameDropRecord(*r, f.bundle, f.endpoints, 0);
+  EXPECT_EQ(other.policy_match, "differs");
+  EXPECT_TRUE(other.rule.empty());
+}
+
 TEST(NameDropRecord, AnL7RecordWithoutANameOrARule) {
   ZoneFixture f;
   auto r = DecodeDropRecord(Record(kDropRuleL7Refused, kDropHookL7, 4,
