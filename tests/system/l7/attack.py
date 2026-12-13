@@ -38,6 +38,7 @@ first segment, which carries the SNI):
 """
 
 import json
+import os
 import random
 import socket
 import socketserver
@@ -165,7 +166,8 @@ def client(dst, port, allowed_file, denied_file, attack, n, src):
   tx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
   rx = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
                      socket.htons(ETH_P_IP))
-  rx.bind(('c0', 0))
+  # f's copy: the interface from ATTACK_IF (test_l7_gateway.py's cl0).
+  rx.bind((os.environ.get('ATTACK_IF', 'c0'), 0))
   out = {'attack': attack, 'n': n, 'handshake_failed': 0, 'rst_seen': 0,
          'acked_hello': 0, 'ports': []}
   delays = [0, 5, 10, 20, 40, 80, 160]

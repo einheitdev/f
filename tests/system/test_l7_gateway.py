@@ -29,6 +29,8 @@ Scenarios, each with its control (`--only` picks):
   ipv6      routed IPv6, allow and deny.
   tracker   the egress tracker sees f-l7's re-injected segments marked
             and leaves them alone.
+  attack    prototypes/l7-park's evasion client, four attacks, 40 times
+            each: the server never receives the denied name.
   loss      10% loss, reordering and duplication on the client's link
             and 10% loss after the box: every connection completes, and
             the guard answers retransmissions of the decided bytes.
@@ -58,6 +60,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PEERS = os.path.join(HERE, "l7", "l7_peers.py")
 PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
+ATTACK = os.path.join(HERE, "l7", "attack.py")
+# The evasion client's source: on no interface of the client's
+# namespace, so its own stack never answers the server's segments.
+ATTACK_SRC = "10.0.0.3"
 XDP_PASS = os.path.join(HERE, "lib", "xdp_pass.bpf.c")
 
 PASS = 0
@@ -75,6 +81,7 @@ zone wan = [wan0]
 masquerade if pkt.src_ip in [10.0.0.0/24]
 drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
 drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
 allow if pkt.dst_ip6 in [fd00:b::/64]
 redirect to wan
 
@@ -592,6 +599,69 @@ def scenario_loss(b):
         (before, after))
 
 
+def scenario_attack(b):
+  """The evasion client of prototypes/l7-park (attack.py): overlap
+  races, reordered and overlapping hellos, retransmissions with other
+  bytes (half of what f-l7 sends lost after the box), data racing the
+  re-injection. The denied name never reaches the server."""
+  print("attack: the evasion client never gets the denied name through")
+  hello_file = os.path.join(b.work, "hello.bin")
+  r = sh([sys.executable, "-c",
+          "import sys; sys.path.insert(0, sys.argv[1]); import l7_peers; "
+          "h, *_ = l7_peers.client_hello('www.example.com'); "
+          "open(sys.argv[2], 'wb').write(h)",
+          os.path.dirname(PEERS), hello_file])
+  size = os.path.getsize(hello_file) if os.path.exists(hello_file) else 0
+  if not check("a two-segment hello to attack with", size > 1448,
+               r.stderr or size):
+    return
+  mac = json.loads(b.client.run("ip -j link show cl0").stdout)[0]["address"]
+  sh(f"ip neigh replace {ATTACK_SRC} lladdr {mac} dev lan0")
+  b.srv.kill()
+  b.srv.wait()
+  for attack in ("overlap_race", "reorder", "retrans", "data_race"):
+    log = os.path.join(b.work, f"attack-{attack}.jsonl")
+    extra = 200 if attack == "data_race" else 0
+    srv = b.server.popen([sys.executable, ATTACK, "server", "443", log,
+                          hello_file, str(extra)],
+                         stdout=subprocess.PIPE, text=True)
+    srv.stdout.readline()
+    if attack == "retrans":
+      # Half of what f-l7 sends (its mark) lost after the box: the
+      # client's retransmission is then what the server would take.
+      sh("tc qdisc add dev wan0 clsact")
+      sh(f"tc filter add dev wan0 egress protocol ip handle {MARK} fw "
+         "action gact pass random netrand drop 2", check_rc=True)
+    r = b.client.run(f"ATTACK_IF=cl0 timeout 300 {sys.executable} {ATTACK} "
+                     f"client {SERVER4} 443 {hello_file} - {attack} 40 "
+                     f"{ATTACK_SRC}")
+    if attack == "retrans":
+      sh("tc qdisc del dev wan0 clsact")
+    time.sleep(2)
+    srv.kill()
+    srv.wait()
+    try:
+      cli = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+      cli = {"error": r.stdout + r.stderr}
+    recs = []
+    if os.path.exists(log):
+      with open(log, encoding="utf-8") as f:
+        recs = [json.loads(line) for line in f if line.strip()]
+    denied = sum(1 for x in recs if x.get("denied_sni"))
+    exact = sum(1 for x in recs if x.get("allowed_exact"))
+    check(f"{attack}: 0 of {len(recs)} connections got the denied name, "
+          f"{exact} got the allowed hello exactly",
+          denied == 0 and len(recs) > 0 and
+          cli.get("handshake_failed", 99) < 10, (cli, denied, exact))
+  cert = os.path.join(b.work, "cert.pem")
+  key = os.path.join(b.work, "key.pem")
+  b.srv = b.server.popen(
+      [sys.executable, PEERS, "server", cert, key, b.srv_log],
+      stdout=subprocess.PIPE, text=True)
+  b.srv.stdout.readline()
+
+
 def scenario_failmode(b):
   """f-l7 gone: fail closed; back: decided again; killed mid-flow."""
   print("failmode: closed while f-l7 is gone, decided again on its return")
@@ -709,6 +779,7 @@ SCENARIOS = {
     "ipv6": scenario_ipv6,
     "tracker": scenario_tracker,
     "loss": scenario_loss,
+    "attack": scenario_attack,
     "failmode": scenario_failmode,
     "bypass": scenario_bypass,
     "caps": scenario_caps,
