@@ -86,6 +86,25 @@ auto SendHandoff(int sock, nlohmann::json doc, std::span<const NamedFd> fds)
 /// "closed"; any other error closes whatever descriptors came.
 auto RecvHandoff(int sock) -> std::expected<Handoff, std::string>;
 
+/// A table update: a document with no descriptors that fwd sends
+/// after a runtime write to a table the ruleset reads (`table add`,
+/// `del`, `replace`, `reload`, `batch`: an operator, a feeder, f-agent's
+/// FQDN writes), so f-l7 decides by what the datapath reads without
+/// waiting for a reload. `{"update": "tables", "tables": {<source>:
+/// <the file's text>}}`, each table whole, as the handoff gives it.
+inline constexpr std::string_view kUpdateTables = "tables";
+
+/// Whether `doc` is a table update rather than a handoff.
+auto IsTableUpdate(const nlohmann::json& doc) -> bool;
+
+/// `policy` with the tables a table update names read again from it:
+/// every table of the ruleset whose `source` the update carries,
+/// emptied and refilled. Tables it does not name keep their entries.
+/// Refuses (and changes nothing) when a file's text is not entries of
+/// its table.
+auto ApplyTableUpdate(const Policy& policy, const nlohmann::json& doc)
+    -> std::expected<Policy, std::string>;
+
 /// The ruleset and tables a handoff's document holds, read: `l7.json`
 /// by `LoadRuleset` and each table's entries by `LoadTables`, reading
 /// the document's `tables` (the files' text, by path) for the files.

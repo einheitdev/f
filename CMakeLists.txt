@@ -511,6 +511,7 @@ add_library(libf-l7d STATIC
   src/l7/handoff.cc
   src/l7/raw_socket.cc
   src/l7/report.cc
+  src/l7/seccomp.cc
 )
 target_include_directories(libf-l7d PUBLIC
   ${PROJECT_SOURCE_DIR}/include

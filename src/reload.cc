@@ -446,7 +446,7 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     AttachTables(e);
     // f-l7's ruleset is this bundle's from now on; the rings and
     // conntrack are the pinned ones it has.
-    e.l7.Offer(e.zone_bundle, dir.string());
+    OfferL7(e, dir.string());
     // Re-derive the tracked interface list from the bundle that is
     // now attached. Leaving it stale made `fctl status` describe the
     // boot-time topology forever, and gave EngineStop the wrong set

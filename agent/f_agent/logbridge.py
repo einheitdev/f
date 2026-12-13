@@ -95,8 +95,10 @@ def drop_line(e):
 def flow_line(e):
   """One flow record as a line."""
   keys = ("zone", "proto", "src", "src_port", "dst", "dst_port", "packets",
-          "bytes", "rule")
-  return "flow " + " ".join(f"{k}={e[k]}" for k in keys if k in e)
+          "bytes", "name", "rule")
+  # `name` is f-l7's, on a flow it allowed by name (`l7_names = all`).
+  return "flow " + " ".join(f"{k}={e[k]}" for k in keys
+                            if k in e and (k != "name" or e[k]))
 
 def lease_line(kind, mac, addr, expiry):
   """One lease change as a line."""

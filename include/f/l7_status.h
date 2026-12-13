@@ -71,8 +71,9 @@ struct L7StatusInput {
 /// wrote a heartbeat), `stale` (holding, the heartbeat is older than a
 /// second: the fail mode is deciding). Grouped as the console and the
 /// CLI show it (decisions, pending against the caps, guarded flows,
-/// releases, late re-injections, resends, resets and drops by reason),
-/// with every raw counter beside the groups.
+/// releases, late re-injections, resends, resets and drops by reason,
+/// allowed names recorded and left out by the rate, runtime table
+/// updates taken), with every raw counter beside the groups.
 auto L7StatusJson(const L7StatusInput& in) -> nlohmann::json;
 
 /// One conntrack entry with an L7 state, for `show l7 flows`.

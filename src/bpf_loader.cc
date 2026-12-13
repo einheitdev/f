@@ -689,6 +689,31 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     return MakeError(BpfError::kLoadFailed,
         "manifest.json 'tables' is not an object");
   }
+  // cidr4/cidr6 are prefix tries fed from a file. ipv4/ipv6 are
+  // exact hashes on an address, either fed or written by the
+  // datapath (a ttl, lifetime "learned"). ident and port are exact
+  // hashes on a u32 identity and a u16 port. They differ in map type,
+  // key layout, in whether a feed exists, and in whether the contents
+  // may be adopted across a reload, so the kind is not cosmetic.
+  static const std::map<std::string, std::pair<TableKeyShape, bool>>
+      kKinds = {
+          {"cidr4", {TableKeyShape::kPrefix, false}},
+          {"cidr6", {TableKeyShape::kPrefix, true}},
+          {"ipv4", {TableKeyShape::kAddress, false}},
+          {"ipv6", {TableKeyShape::kAddress, true}},
+          {"ident", {TableKeyShape::kIdent, false}},
+          {"port", {TableKeyShape::kPort, false}},
+          {"service", {TableKeyShape::kService, false}},
+          {"backend", {TableKeyShape::kBackend, false}},
+          {"service6", {TableKeyShape::kService, true}},
+          {"backend6", {TableKeyShape::kBackend, true}},
+          {"origin", {TableKeyShape::kOrigin, false}},
+          {"origin6", {TableKeyShape::kOrigin, true}},
+          {"affinity", {TableKeyShape::kAffinity, false}},
+          {"policy", {TableKeyShape::kPolicy, false}},
+          {"fqdn", {TableKeyShape::kFqdn, false}},
+          {"dns", {TableKeyShape::kDns, false}},
+      };
   for (const auto& [name, row] : manifest["tables"].items()) {
     if (!row.is_object()) {
       return MakeError(BpfError::kLoadFailed,
@@ -698,9 +723,28 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     spec.name = name;
     spec.referenced = row.value("referenced", true);
     if (!spec.referenced) {
-      // No rule reads it, so no object declares its map. Recorded so
-      // `show` can say the table is declared and unused, but never
-      // looked for in bpffs.
+      // No rule of an object reads it, so no object declares its map.
+      // Recorded so `show` can say the table is declared and unused,
+      // and never looked for in bpffs. Its kind, capacity and file are
+      // kept where the manifest gives them: f-l7 may read it (`tls.sni
+      // in <t>`), and then it takes runtime writes through its file
+      // (AdoptL7Tables).
+      spec.id = row.value("id", 0u);
+      if (auto k = kKinds.find(row.value("kind", std::string("cidr4")));
+          k != kKinds.end()) {
+        spec.shape = k->second.first;
+        spec.v6 = k->second.second;
+      }
+      spec.learned = row.value("lifetime", std::string()) == "learned";
+      spec.valued = row.contains("value") && row["value"].is_string() &&
+                    row["value"].get<std::string>() == "ident";
+      spec.max_entries = row.value("max", 0u);
+      if (row.contains("source") && row["source"].is_string()) {
+        spec.source = row["source"].get<std::string>();
+      }
+      spec.writable = row.contains("writable") &&
+                      row["writable"].is_boolean() &&
+                      row["writable"].get<bool>() && !spec.source.empty();
       specs.push_back(spec);
       continue;
     }
@@ -711,31 +755,6 @@ auto ParseTableSpecs(std::string_view bundle_dir)
     spec.map_name = row["map"].get<std::string>();
     spec.id = row.value("id", 0u);
     std::string kind = row.value("kind", std::string("cidr4"));
-    // cidr4/cidr6 are prefix tries fed from a file. ipv4/ipv6 are
-    // exact hashes on an address, either fed or written by the
-    // datapath (a ttl, lifetime "learned"). ident and port are exact
-    // hashes on a u32 identity and a u16 port. They differ in map type,
-    // key layout, in whether a feed exists, and in whether the contents
-    // may be adopted across a reload, so the kind is not cosmetic.
-    static const std::map<std::string, std::pair<TableKeyShape, bool>>
-        kKinds = {
-            {"cidr4", {TableKeyShape::kPrefix, false}},
-            {"cidr6", {TableKeyShape::kPrefix, true}},
-            {"ipv4", {TableKeyShape::kAddress, false}},
-            {"ipv6", {TableKeyShape::kAddress, true}},
-            {"ident", {TableKeyShape::kIdent, false}},
-            {"port", {TableKeyShape::kPort, false}},
-            {"service", {TableKeyShape::kService, false}},
-            {"backend", {TableKeyShape::kBackend, false}},
-            {"service6", {TableKeyShape::kService, true}},
-            {"backend6", {TableKeyShape::kBackend, true}},
-            {"origin", {TableKeyShape::kOrigin, false}},
-            {"origin6", {TableKeyShape::kOrigin, true}},
-            {"affinity", {TableKeyShape::kAffinity, false}},
-            {"policy", {TableKeyShape::kPolicy, false}},
-            {"fqdn", {TableKeyShape::kFqdn, false}},
-            {"dns", {TableKeyShape::kDns, false}},
-        };
     auto known = kKinds.find(kind);
     if (known == kKinds.end()) {
       return MakeError(BpfError::kLoadFailed,
