@@ -36,7 +36,7 @@ The rule's row carries a `by name` tag, and the zone's header says what it holds
 
 Two things happen with the first rule by name in a zone, and both are on purpose:
 
-- **Your rule to let established connections through gets `and not l7`.** A connection is held from its first data until f-l7 has read the name; a rule above it that lets every established connection through would let the held ones through before that. The form and `set rule` add it for you and say so; removing the last rule by name takes it off again.
+- **Your rule to let established connections through gets `and not l7`.** A connection is held from its first data until f-l7 has read the name; a rule above it that lets every established connection through would let the held ones through before that. The form and `set rule` add it for you and say so; removing the last rule by name takes it off again. A shortcut the form cannot rewrite (one with an `or`, or written over several lines) makes the policy refused, with the line to add `and not l7` to.
 - **Connections to port 443 wait a moment.** The client's first message goes to f-l7 and comes back out once the name is decided, once per connection. Everything after that is forwarded as before.
 
 ## Block a list of names

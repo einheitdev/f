@@ -1491,6 +1491,21 @@ auto FormFields(const BuilderRule& rule) -> json {
   };
 }
 
+namespace {
+
+/// Where a `#` comment starts on `line`, outside a quoted string; npos
+/// when it has none.
+auto CommentStart(const std::string& line) -> std::size_t {
+  bool quoted = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    if (line[i] == '"') quoted = !quoted;
+    if (line[i] == '#' && !quoted) return i;
+  }
+  return std::string::npos;
+}
+
+}  // namespace
+
 auto SettleNameShortcut(std::string_view document, const std::string& zone)
     -> std::pair<std::string, std::string> {
   auto where = Locate(document, zone);
@@ -1511,11 +1526,14 @@ auto SettleNameShortcut(std::string_view document, const std::string& zone)
     if (first_name != nullptr && s->line >= first_name->line) break;
     if (s->lines != 1) continue;
     auto& line = lines[static_cast<size_t>(s->line) - 1];
+    // The statement's end: where a comment on its line starts, if any.
+    const auto comment = CommentStart(line);
     if (first_name == nullptr) {
       // Nothing is held: `l7` would be refused.
-      const auto at = line.rfind(kNotL7);
+      const auto code = line.substr(0, comment);
+      const auto at = code.rfind(kNotL7);
       if (at != std::string::npos &&
-          Trim(line.substr(at + kNotL7.size())).empty()) {
+          Trim(code.substr(at + kNotL7.size())).empty()) {
         line.erase(at, kNotL7.size());
         changed.push_back(s->line);
       }
@@ -1525,14 +1543,14 @@ auto SettleNameShortcut(std::string_view document, const std::string& zone)
                           s->text.starts_with("redirect ");
     if (!forwards || !std::regex_search(s->text, kEstablished) ||
         s->text.find(" not l7") != std::string::npos ||
-        s->text.find(" or ") != std::string::npos ||
-        line.find('#') != std::string::npos) {
+        s->text.find(" or ") != std::string::npos) {
       continue;
     }
-    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
-      line.pop_back();
+    auto end = std::min(comment, line.size());
+    while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t')) {
+      --end;
     }
-    line += kNotL7;
+    line.insert(end, kNotL7);
     changed.push_back(s->line);
   }
   if (changed.empty()) return {std::string(document), {}};

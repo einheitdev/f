@@ -1,4 +1,4 @@
-"""Layer 7 rules: the analyzer's rules 1 to 8 and the hold predicate.
+"""Layer 7 rules: the analyzer's rules 1 to 9 and the hold predicate.
 
 `f.planning/LAYER7_REDESIGN.md` § 6 and `LAYER7_PHASE1.md` milestone 2;
 `docs/FWL_V04_SPEC.md` § Layer 7 is the user-facing statement. A rule
@@ -398,31 +398,35 @@ def _has(node, cls) -> bool:
   return any(isinstance(n, cls) for n in walk(node))
 
 
-def _tri(cond, proto: str, port: int):
+def _tri(cond, proto: str, port: int | None,
+         state: ast.CtState = ast.CtState.NEW, held: bool | None = None):
   """Three-valued: does `cond` hold for every (True), no (False) or some
-  (None) packet of `proto` to `port`? Only proto and dst_port known."""
+  (None) packet of `proto` to `port` in conntrack state `state`? Only
+  proto, dst_port (None: unknown), the state and, when `held` is not
+  None, `l7` are known."""
   if cond is None:
     return True
   if isinstance(cond, ast.AndOp):
-    vals = [_tri(c, proto, port) for c in cond.operands]
+    vals = [_tri(c, proto, port, state, held) for c in cond.operands]
     if False in vals:
       return False
     return True if all(v is True for v in vals) else None
   if isinstance(cond, ast.OrOp):
-    vals = [_tri(c, proto, port) for c in cond.operands]
+    vals = [_tri(c, proto, port, state, held) for c in cond.operands]
     if True in vals:
       return True
     return False if all(v is False for v in vals) else None
   if isinstance(cond, ast.NotOp):
-    v = _tri(cond.inner, proto, port)
+    v = _tri(cond.inner, proto, port, state, held)
     return None if v is None else not v
+  if isinstance(cond, ast.L7Held):
+    return held
   if isinstance(cond, ast.L7Compare):
     # Not held (UDP): an L7 field is absent.
     return None
   if isinstance(cond, ast.ConntrackStateCompare):
-    # A new flow: an established one got through by these rules.
-    new = ast.CtState.NEW in cond.states
-    return not new if cond.op == "!=" else new
+    hit = state in cond.states
+    return not hit if cond.op == "!=" else hit
   if isinstance(cond, ast.Comparison) and cond.lookup is None:
     o = cond.operand
     if cond.field.name == ast.FIELD_PROTO and isinstance(o, ast.ProtoLiteral):
@@ -431,7 +435,7 @@ def _tri(cond, proto: str, port: int):
     if cond.field.name == ast.FIELD_PROTO and isinstance(o, ast.ListLiteral):
       return any(getattr(i, "proto", None) and i.proto.value == proto
                  for i in o.items)
-    if cond.field.name == ast.FIELD_DST_PORT:
+    if cond.field.name == ast.FIELD_DST_PORT and port is not None:
       if isinstance(o, ast.IntLiteral):
         v = o.value
         return {"==": port == v, "!=": port != v, "<": port < v,
@@ -442,6 +446,72 @@ def _tri(cond, proto: str, port: int):
       if isinstance(o, ast.RangeLiteral):
         return o.lo <= port <= o.hi
   return None
+
+
+# Held ports beyond this many are not enumerated: the shortcut check
+# then reads every pkt.dst_port test as unknown.
+_HELD_PORTS_MAX = 4096
+
+
+def _rule_ports(rule: ast.Rule) -> set | None:
+  """The destination ports an L7 rule's packet part holds, or None when
+  a port table names them (or there are too many to list)."""
+  ports = None
+  for c in packet_part(rule.condition):
+    if not (isinstance(c, ast.Comparison) and c.lookup is None
+            and c.field.name == ast.FIELD_DST_PORT):
+      continue
+    o = c.operand
+    if c.op == "==" and isinstance(o, ast.IntLiteral):
+      these = {o.value}
+    elif c.op == "in" and isinstance(o, ast.ListLiteral):
+      these = {i.value for i in o.items}
+    elif c.op == "in" and isinstance(o, ast.RangeLiteral):
+      if o.hi - o.lo + 1 > _HELD_PORTS_MAX:
+        return None
+      these = set(range(o.lo, o.hi + 1))
+    else:
+      # A port table, or an operator that does not bound the ports.
+      return None
+    ports = these if ports is None else ports & these
+  return ports
+
+
+def held_ports(l7_rules: list) -> list:
+  """The destination ports a block holds, sorted, or [None] when they
+  cannot be listed (a port table): None is an unknown port to `_tri`."""
+  out: set = set()
+  for r in l7_rules:
+    ports = _rule_ports(r)
+    if ports is None:
+      return [None]
+    out |= ports
+  if len(out) > _HELD_PORTS_MAX:
+    return [None]
+  return sorted(out)
+
+
+def bypasses_l7(rule: ast.Rule, ports: list) -> bool:
+  """Whether `rule`, above a block's first L7 rule, forwards the
+  established packets of a flow the block holds for f-l7 (the
+  established shortcut without `and not l7`).
+
+  The park passes a held flow's handshake and holds its first data,
+  which is established, as is every later segment; a forwarding rule
+  above the park that matches them lets them through whatever f-l7
+  decides. So: the rule forwards, tests the conntrack state (a rule
+  that does not forwards the flow whatever its state, and it is never
+  held at all), and for some held port may match a held packet in the
+  established state (`l7` true). Tests this cannot decide (addresses,
+  tables, a port table's ports) are read as possibly true."""
+  if rule.action not in _FORWARDING:
+    return False
+  if not _has(rule.condition, ast.ConntrackStateCompare):
+    return False
+  return any(
+    _tri(rule.condition, "tcp", port, ast.CtState.ESTABLISHED,
+         True) is not False
+    for port in ports)
 
 
 def _passes_quic(zp: ast.ZoneProgram, l7_rules: list) -> bool:
@@ -472,9 +542,9 @@ def _sni_allow_list(l7_rules: list) -> ast.Rule | None:
   return None
 
 
-def _warn(program: ast.Program, zp: ast.ZoneProgram, first: int,
+def _warn(program: ast.Program, zp: ast.ZoneProgram,
           l7_rules: list) -> None:
-  """Rule 7's warnings, and the established shortcut's."""
+  """Rule 7's warnings."""
   reads_sni = any(c.field == ast.FIELD_TLS_SNI
                   for r in l7_rules for c in l7_compares(r.condition))
   if reads_sni and _passes_quic(zp, l7_rules):
@@ -499,20 +569,28 @@ def _warn(program: ast.Program, zp: ast.ZoneProgram, first: int,
         f"rule cannot tell one site on that provider from another. Pair "
         f"name rules with `observe dns_responses` on the clients' DNS"),
       span=allow.span))
+
+
+def _check_shortcuts(zp: ast.ZoneProgram, first: int,
+                     l7_rules: list) -> None:
+  """Rule 9: no established shortcut above the L7 rules lets a held
+  flow's packets past f-l7's decision. Refused at compile and check
+  only: fwd loads a bundle compiled before this rule as it was."""
+  ports = held_ports(l7_rules)
+  first_line = zp.rules[first].span.line
   for r in zp.rules[:first]:
-    if r.action not in _FORWARDING:
+    if not bypasses_l7(r, ports):
       continue
-    est = [n for n in walk(r.condition)
-           if isinstance(n, ast.ConntrackStateCompare)
-           and ast.CtState.ESTABLISHED in n.states and n.op != "!="]
-    if est and not _has(r.condition, ast.L7Held):
-      program.warnings.append(FwlWarning(
-        message=(
-          f"zone '{zp.zone_name}': this rule forwards established flows "
-          f"before the first L7 rule (line {zp.rules[first].span.line}), "
-          f"so a flow f-l7 denied is forwarded by it all the same. Add "
-          f"`and not l7` to leave held flows to their decision"),
-        span=r.span))
+    raise _err(
+      f"zone '{zp.zone_name}': the rule on line {r.span.line} forwards "
+      f"established connections above the first L7 rule (line "
+      f"{first_line}): "
+      f"the packets of a connection f-l7 holds would be forwarded by "
+      f"it before f-l7 decides, and a connection f-l7 denies would get "
+      f"through all the same. Add `and not l7` to line {r.span.line}, "
+      f"as in `allow if conntrack(pkt).state in [established, related] "
+      f"and not l7`, to leave held connections to their decision",
+      r.span)
 
 
 def _zone_decl(program: ast.Program, zp: ast.ZoneProgram):
@@ -615,7 +693,7 @@ def _stmt_bodies(s):
 
 
 def check_unit(program: ast.Program) -> None:
-  """Rules 1 to 8 over every block; stamps each block's `l7_park`."""
+  """Rules 1 to 9 over every block; stamps each block's `l7_park`."""
   decls = {t.name: t for t in program.tables}
   for k, zp in enumerate(program.programs):
     new = _check_block(program, zp, decls)
@@ -725,7 +803,8 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
   if decl is not None and decl.l7_bypass:
     bypass = _bypass_index(zp, first, decl.l7_unavailable_span)
   l7_rules = [zp.rules[i] for i in l7_idx]
-  _warn(program, zp, first, l7_rules)
+  _check_shortcuts(zp, first, l7_rules)
+  _warn(program, zp, l7_rules)
   hold = _hold(zp, l7_rules)
   rules = zp.rules
   if held_used:
