@@ -868,6 +868,12 @@ def _load_and_run_seq(
           dump = dump_map(libbpf, obj, name)
           if dump is not None:
             nat_maps[name.decode()] = dump
+      else:
+        # The XDP NAT's mappings, for a case that asserts them.
+        dump = dump_map(libbpf, _holder(libbpf, obj, objs, "fwl_nat"),
+                        b"fwl_nat")
+        if dump is not None:
+          nat_maps["fwl_nat"] = dump
       ct_maps = {}
       for name in (b"conntrack", b"conntrack6"):
         dump = dump_map(

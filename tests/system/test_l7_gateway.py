@@ -74,7 +74,10 @@ Scenarios, each with its control (`--only` picks):
             the public address to the client and from the client to the
             DMZ server, the reply by the uplink it came in by.
   hairpin   the LAN reaches the forward by the public address (NAT
-            reflection), decided by name.
+            reflection), decided by name; and the DMZ reaches its own
+            segment's forward by the public address (a destination and
+            a source NAT on one connection, the reply undone through
+            both), decided by name; both mappings listed by fwd.
   ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
             hop limit one less on every segment), decided by name.
   synflood  20,000 spoofed SYNs beside real clients: a pending entry
@@ -142,6 +145,8 @@ INTERNET = "192.0.2.10"
 CLIENT_B = "10.0.1.2"
 # The server a port forward reaches.
 DMZ_SERVER = "10.0.2.5"
+# The box's address on the DMZ.
+DMZ_BOX = "10.0.2.1"
 # The client's addresses the cap flood comes from.
 FLOOD_SOURCES = [f"10.0.0.{i}" for i in range(10, 16)]
 
@@ -243,6 +248,25 @@ drop
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 redirect to wan
 """
+
+# The DMZ reaching its own segment's forward by the public address: the
+# destination translated to the server and the source to the box's DMZ
+# address, so the server answers through the box (FWL_V04_SPEC.md
+# § NAT, "A port forward from its own segment"). Both rewrites come
+# before the rule by name, as a park requires.
+HAIRPIN_POLICY = COMPAT_POLICY.replace(
+    """@xdp(dmz)
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""", f"""@xdp(dmz)
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+snat to {DMZ_BOX} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+drop if pkt.dst_port == 443 and tls.sni ends_with ".bad.example"
+redirect to dmz if pkt.dst_ip in [{WAN1}/32, 10.0.2.0/24]
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""")
+assert HAIRPIN_POLICY != COMPAT_POLICY
 
 # IPv6 by the XDP redirect, both ways, rather than the kernel's
 # forwarding: routed by the FIB (the hop limit one less, the next hop's
@@ -353,7 +377,7 @@ class Bench:
     # The second uplink, its own provider behind it, and the DMZ a port
     # forward reaches.
     self.link(self.isp2, "wan1", "sv1", (WAN2, ISP2))
-    self.link(self.dmz, "dmz0", "dz0", ("10.0.2.1", DMZ_SERVER))
+    self.link(self.dmz, "dmz0", "dz0", (DMZ_BOX, DMZ_SERVER))
     # The client's second network, which leaves by the second uplink,
     # and the addresses the cap flood comes from.
     sh("ip addr add 10.0.1.1/24 dev lan0")
@@ -1460,6 +1484,49 @@ def scenario_hairpin(b):
   check("its drop event names the LAN zone and the client",
         any(e.get("name") == "x.bad.example" and e.get("zone") == "lan" and
             e.get("src") == "10.0.0.2" for e in evs), evs)
+  scenario_hairpin_dmz(b)
+
+
+def scenario_hairpin_dmz(b):
+  """The DMZ host reaches its own segment's forward by the public address:
+  the destination and the source translated at the DMZ's ingress, the
+  reply undone through both, decided by name."""
+  print("hairpin: the DMZ reaches its own forward by the public address")
+  if not use_policy(b, HAIRPIN_POLICY, "hairpin"):
+    return
+  before = len(b.server_records(b.dmz_log))
+  denat = (b.status().get("nat") or {}).get("denat") or 0
+  rc, body, took = b.curl("https://www.good.example/", "www.good.example",
+                          443, addr=WAN1, ns=b.dmz)
+  got = new_records(b, b.dmz_log, before)
+  check("the DMZ host gets its own server's answer by the public address",
+        rc == 0 and "sni=www.good.example" in body, (rc, body, took))
+  check("the server saw the box's DMZ address, so it answered through the "
+        "box", got and got[-1].get("peer") == DMZ_BOX, got)
+  nat = b.status().get("nat") or {}
+  check("the box translated the replies back (fwl_nat_stats `denat`)",
+        (nat.get("denat") or 0) - denat >= 4, (denat, nat))
+  before = len(b.server_records(b.dmz_log))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=WAN1, ns=b.dmz)
+  check("a denied name is reset at once", rc == 35 and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  seen = b.server_records(b.dmz_log)[before:]
+  check("and never reaches the server",
+        not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the DMZ zone and the client",
+        any(e.get("name") == "x.bad.example" and e.get("zone") == "dmz" and
+            e.get("src") == DMZ_SERVER for e in evs), evs)
+  # fwd's NAT table (opcode 10): the connection's two reply mappings,
+  # the forward's (the server to the client) and the source NAT's (the
+  # server to the box), both still there until the sweep.
+  ts = b.control(10).get("translations", [])
+  pairs = {(t.get("orig_src"), t.get("orig_dst"), t.get("type"))
+           for t in ts if t.get("orig_src_port") == 443}
+  check("a hairpinned connection holds both mappings",
+        (DMZ_SERVER, DMZ_SERVER, "dnat") in pairs and
+        (DMZ_SERVER, DMZ_BOX, "snat") in pairs, ts)
 
 
 def scenario_ipv6route(b):

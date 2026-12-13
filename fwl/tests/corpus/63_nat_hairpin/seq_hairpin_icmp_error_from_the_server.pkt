@@ -1,0 +1,33 @@
+name: "an ICMP error about a hairpinned flow reaches the client from the public address, about the flow it opened"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# The server's port unreachable about a hairpinned UDP query is
+# addressed to the box and carries the packet the box sent it. Both
+# translations are undone on both headers (RFC 5508 § 4.2): the outer
+# from the public address to the client, the embedded the client's own
+# query to the public address and port.
+source_fw: |
+  @xdp(dmz)
+  dnat to 10.0.2.5:53 if pkt.proto == udp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 5353
+  snat to 10.0.2.1 if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  allow
+sequence:
+  - name: the query
+    builder: udp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=33001, dst_port=5353)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+        dst_port: 53
+  - name: the server's port unreachable, to the box
+    builder: icmperr(src_ip="10.0.2.5", dst_ip="10.0.2.1", type=3, code=3, inner_proto="udp", inner_src_ip="10.0.2.1", inner_dst_ip="10.0.2.5", inner_src_port=33001, inner_dst_port=53)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"
+        inner_src_ip: "10.0.2.6"
+        inner_dst_ip: "203.0.113.1"
+        inner_src_port: 33001
+        inner_dst_port: 5353

@@ -508,6 +508,38 @@ def _nat_from_bytes(dump: dict[bytes, bytes],
   return out
 
 
+def _xdp_nat_from_bytes(dump: dict[bytes, bytes]) -> dict:
+  """`fwl_nat` as the BPF oracle dumped it, as `NatState.view` reads:
+  `(kind, new_addr, new_port, chained)` by key. `chained` is the value's
+  FWL_NAT_F_CHAIN bit (its last byte)."""
+  chains = {}
+  for key, value in dump.items():
+    src, dst = struct.unpack_from(">II", key, 0)
+    sport, dport, proto = struct.unpack_from("<HHB", key, 8)
+    chains[(_PROTO_NAME.get(proto, str(proto)), src, dst, sport, dport)] = (
+      bool(value[15] & _NAT_F_CHAIN))
+  return {k: (*v, chains[k]) for k, v in _nat_from_bytes(dump).items()}
+
+
+def _check_xdp_nat(expected: dict, mappings: dict | None,
+                   oracle: str) -> str | None:
+  """Compare `nat_mappings` with the XDP NAT's `fwl_nat`, a complete
+  set, the chain bit included (the tc NAT's are `_check_masq`'s)."""
+  if "nat_mappings" not in expected or mappings is None:
+    return None
+  _, seeded = pkt._parse_nat_state({"mappings": expected["nat_mappings"]})
+  want = {m[:5]: (m[7], m[5], m[6], m[8]) for m in seeded}
+  if want == dict(mappings):
+    return None
+
+  def show(maps):
+    return _describe_nat({k: v[:3] for k, v in maps.items()}) + (
+      " chained " + _describe_nat({k: v[:3] for k, v in maps.items()
+                                   if v[3]}))
+  return (f"nat_mappings: expected {show(want)}, got "
+          f"{show(dict(mappings))} ({oracle})")
+
+
 def _describe_nat(mappings: dict) -> str:
   """Reply mappings, sorted, as `proto src:sp > dst:dp -> kind new:np`."""
   def ip(v):
@@ -716,7 +748,8 @@ def _interpret(case: pkt.PktCase, program: ast.Program, trace=None):
   svc_state = _service_state(case)
   masq = _masq_zone(program)
   nat_state = _build_nat_state(case)
-  if masq is not None and nat_state is None:
+  if nat_state is None and (masq is not None
+                            or "nat_mappings" in case.expected):
     nat_state = interpreter.NatState()
   result = interpreter.evaluate_full(
     program, case.packet.fields, _private_rl_state(case, program),
@@ -809,6 +842,12 @@ def _interpreter_oracle(
     dsr=result.dsr_stats)
   if masq_diff:
     return OracleResult("interpreter", "fail", masq_diff)
+  if masq is None:
+    nat_diff = _check_xdp_nat(
+      case.expected, nat_state.view() if nat_state else None,
+      "interpreter")
+    if nat_diff:
+      return OracleResult("interpreter", "fail", nat_diff)
   spoof_diff = _check_spoof(
     case.expected,
     {result.guard_drop: 1} if result.guard_drop else {}, "interpreter")
@@ -1158,6 +1197,12 @@ def _bpf_oracle(
       dsr=_dsr_named(c_source, result.dsr_deltas))
     if masq_diff:
       return OracleResult("bpf", "fail", masq_diff)
+  elif "fwl_nat" in getattr(result, "nat_maps", {}):
+    nat_diff = _check_xdp_nat(
+      case.expected, _xdp_nat_from_bytes(result.nat_maps["fwl_nat"]),
+      "bpf")
+    if nat_diff:
+      return OracleResult("bpf", "fail", nat_diff)
 
   want_op = case.expected.get("output_packet")
   if want_op is not None:
@@ -1515,6 +1560,11 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     if masq_diff:
       return OracleResult(
         "interpreter", "fail", f"step {i} ({step.name}): {masq_diff}")
+    if _masq_zone(program) is None:
+      nat_diff = _check_xdp_nat(step.expected, nat.view(), "interpreter")
+      if nat_diff:
+        return OracleResult(
+          "interpreter", "fail", f"step {i} ({step.name}): {nat_diff}")
     dlv = _interpreter_deliver(program, endpoints, res, step.packet.fields)
     action = dlv.action if dlv is not None else res.action
     if action != want:
@@ -1788,6 +1838,12 @@ def _seq_bpf_oracle(case: pkt.PktCase) -> OracleResult:
       if masq_diff:
         return OracleResult(
           "bpf", "fail", f"step {i} ({step.name}): {masq_diff}")
+    elif "fwl_nat" in getattr(res, "nat_maps", {}):
+      nat_diff = _check_xdp_nat(
+        step.expected, _xdp_nat_from_bytes(res.nat_maps["fwl_nat"]), "bpf")
+      if nat_diff:
+        return OracleResult(
+          "bpf", "fail", f"step {i} ({step.name}): {nat_diff}")
     want_op = step.expected.get("output_packet")
     if want_op is not None:
       op_diff = _check_output_packet(
@@ -2356,6 +2412,8 @@ def _check_conntrack(expected: dict, table: dict, oracle: str) -> str:
 
 
 _NAT_TYPE_NUM = {"snat": 1, "dnat": 2}
+# `struct fwl_nat_value`'s `flags`: the emitter's FWL_NAT_F_CHAIN.
+_NAT_F_CHAIN = 1
 
 
 def _private_rl_state(case: pkt.PktCase, program=None) -> dict:
@@ -2402,10 +2460,14 @@ def _build_nat_state(case: pkt.PktCase):
       and not case.nat_mappings):
     return None  # no state.nat block: interpreter runs without NAT seed
   reply = {}
-  for proto, src, dst, sport, dport, new, new_port, kind in case.nat_mappings:
+  chained = set()
+  for (proto, src, dst, sport, dport, new, new_port, kind,
+       chain) in case.nat_mappings:
     reply[(proto, src, dst, sport, dport)] = (kind, new, new_port)
+    if chain:
+      chained.add((proto, src, dst, sport, dport))
   return interpreter.NatState(masq_ip=case.nat_masq_ip, mappings=reply,
-                              masq_ip6=case.nat_masq_ip6)
+                              masq_ip6=case.nat_masq_ip6, chained=chained)
 
 
 def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
@@ -2425,7 +2487,7 @@ def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
     # struct fwl_nat6_key (40 bytes) / fwl_nat6_value (32), stamped now
     # as an IPv4 seed is.
     entries6: dict[bytes, bytes] = {}
-    for proto, src, dst, sport, dport, new, new_port, kind in v6:
+    for proto, src, dst, sport, dport, new, new_port, kind, _ in v6:
       key = (src.packed + dst.packed + struct.pack("<HHB", sport, dport,
              pkt._CONNTRACK6_PROTO_NUM[proto]) + b"\x00" * 3)
       value = (struct.pack("<Q", time.monotonic_ns()) + new.packed
@@ -2437,7 +2499,7 @@ def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
         if not isinstance(m[1], ipaddress.IPv6Address)]
   if v4:
     entries: dict[bytes, bytes] = {}
-    for proto, src, dst, sport, dport, new, new_port, kind in v4:
+    for proto, src, dst, sport, dport, new, new_port, kind, chain in v4:
       proto_num = pkt._CONNTRACK_PROTO_NUM[proto]
       key = (struct.pack(">I", src) + struct.pack(">I", dst)
              + struct.pack("<H", sport) + struct.pack("<H", dport)
@@ -2447,7 +2509,8 @@ def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
       # the daemon's sweep is what ages it, and no oracle runs one.
       value = (struct.pack("<Q", time.monotonic_ns())
                + struct.pack(">I", new) + struct.pack("<H", new_port)
-               + struct.pack("<B", _NAT_TYPE_NUM[kind]) + b"\x00")
+               + struct.pack("<B", _NAT_TYPE_NUM[kind])
+               + struct.pack("<B", _NAT_F_CHAIN if chain else 0))
       entries[key] = value
     out["fwl_nat"] = entries
   return out

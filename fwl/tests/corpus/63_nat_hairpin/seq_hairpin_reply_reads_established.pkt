@@ -1,0 +1,25 @@
+name: "a stateful segment admits the reply of its own hairpin as established"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# The SYN is admitted as new and its entry is the tuple the rules read
+# (the client to the public address); the reply, undone through both
+# translations, is that entry's reverse.
+source_fw: |
+  @xdp(dmz)
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 443
+  snat to 10.0.2.1 if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  allow if pkt.proto == tcp and pkt.tcp.syn and not pkt.tcp.ack
+  allow if conntrack(pkt).state == established
+  default drop
+sequence:
+  - name: the SYN
+    builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40003, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+  - name: the SYN-ACK, established
+    builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=443, dst_port=40003, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"

@@ -1,0 +1,25 @@
+name: "NAT reflection from another segment translates once and installs one mapping, not chained"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+source_fw: |
+  @xdp(lan)
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 443
+  snat to 203.0.113.1 if pkt.src_ip in [10.0.0.0/24] and not pkt.dst_ip in [203.0.113.1/32]
+  allow
+sequence:
+  - name: the LAN client's SYN to the public address
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.1", src_port=40007, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.0.2"
+        dst_ip: "10.0.2.5"
+      nat_mappings:
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.0.2", src_port: 443, dst_port: 40007, new_ip: "203.0.113.1", new_port: 443, nat_type: snat }
+  - name: the server's reply, undone once
+    builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.0.2", src_port=443, dst_port=40007, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.0.2"

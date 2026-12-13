@@ -1843,6 +1843,9 @@ _NAT_STATE_KEYS = frozenset({"masq_ip", "masq_ip6", "mappings"})
 _NAT_MAPPING_KEYS = frozenset({
   "proto", "src_ip", "dst_ip", "src_port", "dst_port",
   "new_ip", "new_port", "nat_type",
+  # FWL_NAT_F_CHAIN: the mapping's reply is undone through the mapping
+  # the result names too (a port forward reached from its own segment).
+  "chain",
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
@@ -1911,8 +1914,10 @@ def _parse_nat_state(raw: Any) -> tuple:
   the forward 5-tuple the return packet presents (proto/src_ip/dst_ip/
   src_port/dst_port), the address+port to restore (new_ip/new_port), and
   the direction `nat_type` ('snat' rewrites source, 'dnat' rewrites
-  destination). Returned mappings are
-  `(proto, src_u32, dst_u32, sport, dport, new_u32, new_port, kind)`.
+  destination), and optionally `chain: true` (FWL_NAT_F_CHAIN, IPv4
+  only). Returned mappings are
+  `(proto, src_u32, dst_u32, sport, dport, new_u32, new_port, kind,
+  chain)`.
   """
   if raw is None:
     return (None, ())
@@ -1944,6 +1949,11 @@ def _parse_nat_state(raw: Any) -> tuple:
     addr = _ipv6_mapping_addr if v6 else _ipv4_str_to_int
     if v6 and proto == "icmp" or not v6 and proto == "icmp6":
       raise ValueError(f"{w}.proto {proto} is not of its addresses' family")
+    chain = m.get("chain", False)
+    if not isinstance(chain, bool):
+      raise ValueError(f"{w}.chain must be true or false")
+    if chain and v6:
+      raise ValueError(f"{w}.chain: an IPv6 mapping is never chained")
     out.append((
       proto,
       addr(m["src_ip"], f"{w}.src_ip"),
@@ -1953,6 +1963,7 @@ def _parse_nat_state(raw: Any) -> tuple:
       addr(m["new_ip"], f"{w}.new_ip"),
       int(m.get("new_port", 0)),
       kind,
+      chain,
     ))
   return (masq_ip, tuple(out))
 
