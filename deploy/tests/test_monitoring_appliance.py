@@ -97,7 +97,8 @@ def test_the_dashboard_covers_ports_zones_state_and_services():
                "f_conntrack_kind_entries", "f_nat_entries",
                "f_table_entries", "f_dhcp_leases", "f_dns_queries_total",
                "f_ntp_offset_seconds", "f_confirm_window_open",
-               "f_update_available", "f_process_resident_memory_bytes"):
+               "f_update_available", "f_process_resident_memory_bytes",
+               "f_l7_decisions_total", "f_l7_datapath_total"):
     assert name in text, name
 
 def test_every_alert_says_how_long_how_bad_and_where_to_look():
