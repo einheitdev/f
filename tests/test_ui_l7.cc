@@ -129,7 +129,7 @@ TEST(NamesView, UpSaysWhatIsHeldAndTheConnections) {
   const auto page = Render(v);
   EXPECT_TRUE(Has(page, "f-l7 is deciding")) << page;
   EXPECT_TRUE(Has(page, "tcp/443, tcp/80")) << page;
-  EXPECT_TRUE(Has(page, "held while f-l7 is gone")) << page;
+  EXPECT_TRUE(Has(page, "reset while f-l7 is gone")) << page;
   EXPECT_TRUE(Has(page, "1 234")) << page;
   EXPECT_TRUE(Has(page, "8.2/s")) << page;
   EXPECT_TRUE(Has(page, "2 now, at most 64 a client and 8 192 in all"))

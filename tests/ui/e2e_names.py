@@ -239,7 +239,12 @@ def live_checks(b, c, url, box_name):
   # The LAN console is plain HTTP on 443: TLS fails there after f-l7
   # let it through, which is not a reset.
   connect(box_name, "console.lab.test")
-  st = json.loads(box(box_name, "fctl l7"))
+  # f-l7 reports its counters once a second.
+  for _ in range(8):
+    st = json.loads(box(box_name, "fctl l7"))
+    if st.get("decided", {}).get("allowed", 0) >= 1:
+      break
+    time.sleep(0.5)
   c.that(st.get("decided", {}).get("allowed", 0) >= 1,
          f"another name is let through ({st.get('decided')})")
   time.sleep(1.2)
@@ -264,7 +269,7 @@ def live_checks(b, c, url, box_name):
   c.that("Heartbeat" in facts and "ms ago" in facts,
          "with the heartbeat's age")
   zones = b.js("document.querySelector('#names-zones').textContent")
-  c.that("tcp/443" in zones and "held while f-l7 is gone" in zones,
+  c.that("tcp/443" in zones and "reset while f-l7 is gone" in zones,
          f"what lan holds and its fail mode ({zones.strip()[:120]})")
   rows = b.js("[...document.querySelectorAll('#names-flows tbody tr')]"
               ".map(r => r.textContent)")
@@ -314,6 +319,8 @@ def shots(b, c, url, out, e2e, stage):
                ".textContent && document.querySelector('[data-inspector-"
                "body]').textContent.includes('Dropped by name')",
                "the inspector")
+        # On a phone the inspector is under the list.
+        b.js("document.querySelector('[data-inspector]').scrollIntoView()")
         b.pump(0.6)
         b.shot(out / f"drop-by-name-{theme}-{width}.png")
   e2e._set_pref(b, url, "theme", "dark")  # pylint: disable=W0212

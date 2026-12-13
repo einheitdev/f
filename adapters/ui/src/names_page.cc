@@ -278,7 +278,7 @@ auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,
          {"held", held},
          {"fail", bypass ? "bypass" : "closed"},
          {"fail_text", bypass ? "let through uninspected while f-l7 is gone"
-                              : "held while f-l7 is gone"},
+                              : "reset while f-l7 is gone"},
          {"names_text", z.value("names", std::string()) == "all"
                             ? "kept for every connection"
                             : "kept for drops only"}});

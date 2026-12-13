@@ -79,7 +79,7 @@
           </div>
 {% else %}
           <table class="c-table c-names-table" style="min-width: 700px">
-            <colgroup><col style="width: 86px"><col><col style="width: 25%"><col style="width: 21%"><col style="width: 56px"><col style="width: 64px"></colgroup>
+            <colgroup><col style="width: 86px"><col><col style="width: 25%"><col style="width: 21%"><col style="width: 56px"><col style="width: 80px"></colgroup>
             <thead><tr><th>State</th><th>Name</th><th>Client</th><th>Destination</th><th>Rule</th><th>Idle</th></tr></thead>
             <tbody>
 {% for f in flows %}
