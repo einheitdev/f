@@ -102,6 +102,13 @@ def test_judge_drops():
   ok, detail = l7c.judge_drops(
     {"n0": dict(both, **{"demo/": 4})}, "fqdn")
   assert not ok and '"demo/": 4' in detail
+  # Unless fd read them while running another compilation: as many as
+  # the agent kept with policy_match differs.
+  delta = {"n0": dict(both, **{"demo/": 1}), "n1": both}
+  unnamed = {"n0": [{"policy_match": "differs"}], "n1": []}
+  assert l7c.judge_drops(delta, "fqdn", unnamed)[0]
+  unnamed = {"n0": [{"policy_match": "match"}]}
+  assert not l7c.judge_drops(delta, "fqdn", unnamed)[0]
 
 def test_expected_with_the_firewall_side():
   on = l7c.expected("firewall", True)

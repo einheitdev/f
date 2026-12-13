@@ -324,19 +324,27 @@ def unnamed_l7_drops(run):
                  if d.get("hook") == "l7" and not d.get("policies")]
   return out
 
-def judge_drops(delta, side):
+def judge_drops(delta, side, unnamed=None):
   """(ok, detail): each side policy's drops by name grew on every node,
   every one named a policy, and nothing outside `demo` was dropped by
-  name."""
+  name. `unnamed` (unnamed_l7_drops) excuses those of another
+  compilation than the one fd ran when it read them (`policy_match`
+  `differs`), whose rule fd does not name (docs/observability.md)."""
   want = {"fqdn": ("demo/no-evil", "demo/FQDNPolicy tls-out"),
           "firewall": ("demo/no-evil",)}.get(side, ())
-  stray = {n: {k: v for k, v in d.items()
-               if not k.startswith("demo/") or k.endswith("/")}
-           for n, d in delta.items()}
+  other = {n: sum(1 for d in (unnamed or {}).get(n, ())
+                  if d.get("policy_match") == "differs") for n in delta}
+  stray = {}
+  for n, d in delta.items():
+    s = {k: v for k, v in d.items() if not k.startswith("demo/")}
+    if d.get("demo/", 0) > other[n]:
+      s["demo/"] = d["demo/"] - other[n]
+    stray[n] = s
   ok = bool(delta) and all(
     all(d.get(k, 0) > 0 for k in want) for d in delta.values()) and not any(
     stray.values())
-  return ok, (f"{json.dumps(delta)}; outside demo or naming no policy "
+  return ok, (f"{json.dumps(delta)}; of another compilation "
+              f"{json.dumps(other)}; outside demo or naming no policy "
               f"{json.dumps(stray)}")
 
 def main():
@@ -444,7 +452,8 @@ def main():
       report["drops_by_name"] = delta
       report["unnamed_l7_drops"] = unnamed_l7_drops(run)
       results["drops by name of each policy on every node, none outside "
-              "demo"] = judge_drops(delta, args.side)
+              "demo"] = judge_drops(
+        delta, args.side, report["unnamed_l7_drops"])
     checks, differs = release_check.incremental_differs(
       release_check.agent_metrics(run.kubeconfig, args.kubectl,
                                   args.docker))
