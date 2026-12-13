@@ -160,6 +160,23 @@ class TestWhereItGoes:
       assert f" {fn}(" in src, fn
     assert "fwl_l7_tc_find" not in src
 
+  def test_the_parks_structs_are_in_the_scratch(self):
+    """An endpoints zone's @tc_ingress is the agent's widest program,
+    at the verifier's 512 bytes with no park (agent/tests/
+    test_stack_budget.py): what the park parses, the keys it looks up,
+    the entry it makes and the FIB's parameters live in the per-CPU
+    scratch, not on the stack."""
+    src = emitter._COMMENT_RE.sub("", _emit(_pods(), "pods", "tc_ingress"))
+    for on_stack in ("struct fwl_l7_pkt p = {};",
+                     "struct bpf_fib_lookup fib = {};",
+                     "struct fwl_conn_key k = {", "struct fwl_conn_key6 k6 = {",
+                     "struct fwl_conn_value nv = {",
+                     "struct fwl_l7_seg g = {};", "__u8 macs[12];\n  if"):
+      assert on_stack not in src, on_stack
+    for slot in ("fwl_l7_pkt_slot()", "fwl_l7_fib_slot()",
+                 "fwl_l7_seg_slot()", "fwl_l7_macs_slot()", "&s->k6"):
+      assert slot in src, slot
+
   def test_the_zone_id_and_the_fail_mode(self):
     src = _emit(_pods(attrs=" l7_unavailable = bypass"), "pods",
                 "tc_ingress")
@@ -746,8 +763,9 @@ def _no_mark_on_resets(monkeypatch):
 
 
 def _no_strip(monkeypatch):
+  assert "if (fwl_l7_tc_cut(ctx, g, g->doff))" in l7park.TC_HELPERS
   monkeypatch.setattr(l7park, "TC_HELPERS", l7park.TC_HELPERS.replace(
-    "if (fwl_l7_tc_cut(ctx, &g, g.doff))", "if (0)"))
+    "if (fwl_l7_tc_cut(ctx, g, g->doff))", "if (0)"))
 
 
 def _no_egress_reply(monkeypatch):

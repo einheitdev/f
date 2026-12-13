@@ -921,8 +921,8 @@ static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
   fwl_l7_seg_of(p, &g);
   __u16 sport = bpf_htons(p->sport), dport = bpf_htons(p->dport);
   // The client's MACs, before the server's RST takes the FIB's.
-  __u8 macs[12];
-  if (bpf_skb_load_bytes(ctx, 0, macs, 12)) return XDP_DROP;
+  __u8 *macs = fwl_l7_macs_slot();
+  if (!macs || bpf_skb_load_bytes(ctx, 0, macs, 12)) return XDP_DROP;
   fwl_l7_tc_mark(ctx);
   if (fwl_l7_tc_cut(ctx, &g, 20)) {
     fwl_l7_bump(FWL_L7_ST_TC_FAIL);
@@ -980,6 +980,8 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 
 # The XDP park's functions the tc park replaces (None: has no use for).
 _TC_SWAP = {
+  "fwl_l7_ct": None,
+  "fwl_l7_ct_new": None,
   "fwl_l7_egress": _TC_EGRESS,
   "fwl_l7_copy": _TC_COPY,
   "fwl_l7_tag": None,
@@ -999,7 +1001,7 @@ _FUNC_RE = re.compile(
 def _swap_functions(text: str, swap: dict) -> str:
   """`text` with each function named in `swap` replaced by its value,
   or taken out for None."""
-  missing = [n for n in swap if f" {n}(" not in text]
+  missing = [n for n in swap if not re.search(rf"\b{n}\(", text)]
   if missing:
     raise ValueError(f"no function {missing} in the park's helpers")
 
@@ -1012,11 +1014,177 @@ def _swap_functions(text: str, swap: dict) -> str:
   return re.sub(r"\n\n\n+", "\n\n", _FUNC_RE.sub(one, text))
 
 
-# The tc park's helpers: the companion's segment code (cut, RST, send
-# to the server, mark), then the park's own, swapped where tc differs.
-TC_HELPERS = (l7_companion.SEGMENT_STRUCT + "\n" + l7_companion.SEGMENT_C
-              + l7_companion.MARK_C + "\n"
-              + _swap_functions(HELPERS, _TC_SWAP))
+# The tc park's scratch: the XDP park's, and what the park would
+# otherwise hold on its stack.
+_TC_SCRATCH_DECL = SCRATCH_DECL.replace(
+  "  __u32 redir;\n};",
+  "  __u32 redir;\n"
+  "  struct fwl_l7_pkt pkt;\n"
+  "  struct bpf_fib_lookup fib;\n"
+  "  struct fwl_conn_key k;\n"
+  "  struct fwl_conn_key6 k6;\n"
+  "  struct fwl_conn_value nv;\n"
+  "  struct fwl_l7_seg seg;\n"
+  "  __u8 macs[12];\n"
+  "};")
+
+_TC_SLOTS = """\
+// The segment's parse and a FIB lookup's parameters, in the scratch
+// rather than on the stack.
+static __always_inline struct fwl_l7_pkt *fwl_l7_pkt_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return 0;
+  __builtin_memset(&s->pkt, 0, sizeof(s->pkt));
+  return &s->pkt;
+}
+
+static __always_inline struct bpf_fib_lookup *fwl_l7_fib_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return 0;
+  __builtin_memset(&s->fib, 0, sizeof(s->fib));
+  return &s->fib;
+}
+
+static __always_inline struct fwl_l7_seg *fwl_l7_seg_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return 0;
+  __builtin_memset(&s->seg, 0, sizeof(s->seg));
+  return &s->seg;
+}
+
+static __always_inline __u8 *fwl_l7_macs_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  return s ? s->macs : 0;
+}
+"""
+
+_TC_CT = """\
+// The flow's conntrack entry: its own key (rev 0, the client's
+// segment) or the reverse (rev 1, the server's). The key is built in
+// the scratch.
+static __always_inline struct fwl_conn_value *fwl_l7_ct(
+    const struct fwl_l7_pkt *p, int rev) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return 0;
+  if (p->family == 4) {
+    struct fwl_conn_key *k = &s->k;
+    __builtin_memset(k, 0, sizeof(*k));
+    k->src_addr = rev ? p->daddr[0] : p->saddr[0];
+    k->dst_addr = rev ? p->saddr[0] : p->daddr[0];
+    k->src_port = rev ? p->dport : p->sport;
+    k->dst_port = rev ? p->sport : p->dport;
+    k->proto = IPPROTO_TCP;
+    return bpf_map_lookup_elem(&conntrack, k);
+  }
+  struct fwl_conn_key6 *k6 = &s->k6;
+  __builtin_memset(k6, 0, sizeof(*k6));
+  k6->src_port = rev ? p->dport : p->sport;
+  k6->dst_port = rev ? p->sport : p->dport;
+  k6->proto = IPPROTO_TCP;
+  __builtin_memcpy(k6->src_addr, rev ? p->daddr : p->saddr, 16);
+  __builtin_memcpy(k6->dst_addr, rev ? p->saddr : p->daddr, 16);
+  return bpf_map_lookup_elem(&conntrack6, k6);
+}
+"""
+
+_TC_CT_NEW = """\
+// A new entry for a SYN no block rewrite has tracked: `tracked` and
+// `opening`, PENDING from the client's first data byte. Built in the
+// scratch, as the key is.
+static __always_inline struct fwl_conn_value *fwl_l7_ct_new(
+    const struct fwl_l7_pkt *p, __u64 now) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return 0;
+  struct fwl_conn_value *nv = &s->nv;
+  __builtin_memset(nv, 0, sizeof(*nv));
+  nv->last_seen_ns = now;
+  nv->packets = 1;
+  nv->state = 0x81;
+  nv->l7_state = FWL_L7_PENDING;
+  nv->l7_base = p->seq + 1;
+  nv->l7_rule = FWL_L7_RULE_NONE;
+  if (p->family == 4) {
+    struct fwl_conn_key *k = &s->k;
+    __builtin_memset(k, 0, sizeof(*k));
+    k->src_addr = p->saddr[0];
+    k->dst_addr = p->daddr[0];
+    k->src_port = p->sport;
+    k->dst_port = p->dport;
+    k->proto = IPPROTO_TCP;
+    bpf_map_update_elem(&conntrack, k, nv, BPF_NOEXIST);
+    return bpf_map_lookup_elem(&conntrack, k);
+  }
+  struct fwl_conn_key6 *k6 = &s->k6;
+  __builtin_memset(k6, 0, sizeof(*k6));
+  k6->src_port = p->sport;
+  k6->dst_port = p->dport;
+  k6->proto = IPPROTO_TCP;
+  __builtin_memcpy(k6->src_addr, p->saddr, 16);
+  __builtin_memcpy(k6->dst_addr, p->daddr, 16);
+  bpf_map_update_elem(&conntrack6, k6, nv, BPF_NOEXIST);
+  return bpf_map_lookup_elem(&conntrack6, k6);
+}
+"""
+
+# What a function that keeps a struct in the scratch returns when the
+# scratch is not there (it always is: a one-slot per-CPU array).
+_SLOT_MISS = {"fwl_l7_wire": "", "fwl_l7_park": "FWL_L7_GO",
+              "fwl_l7_after": "act", "fwl_l7_reply": "0",
+              "fwl_l7_egress": "0", "fwl_l7_tc_to_server": "-1",
+              "fwl_l7_reset": "XDP_DROP"}
+
+# (the declaration on the stack, the variable, the slot it moves to)
+_SLOTTED = (("struct fwl_l7_pkt p = {};", "p", "fwl_l7_pkt_slot"),
+            ("struct bpf_fib_lookup fib = {};", "fib", "fwl_l7_fib_slot"),
+            ("struct fwl_l7_seg g = {};", "g", "fwl_l7_seg_slot"))
+
+
+def _in_scratch(text: str) -> str:
+  """`text` with each function's `struct fwl_l7_pkt p` and `struct
+  bpf_fib_lookup fib` a pointer into the scratch (`_TC_SLOTS`)."""
+  def one(m):
+    body = m.group(0)
+    for decl, var, slot in _SLOTTED:
+      if decl not in body:
+        continue
+      miss = _SLOT_MISS[m.group(1)]
+      ret = f"return {miss};" if miss else "return;"
+      typ = decl.split(f" {var} ")[0]
+      body = body.replace(
+        decl, f"{typ} *{var} = {slot}();\n  if (!{var}) {ret}")
+      body = re.sub(rf"sizeof\({var}\)", f"sizeof(*{var})", body)
+      body = re.sub(rf"&{var}\b", var, body)
+      body = re.sub(rf"\b{var}\.", f"{var}->", body)
+    return body
+  return _FUNC_RE.sub(one, text)
+
+
+def _pkt_struct(text: str) -> tuple[str, str]:
+  """(`struct fwl_l7_pkt`'s definition with its comment, `text`
+  without it)."""
+  at = text.index("// A TCP segment as the park reads it")
+  end = text.index("};\n", text.index("struct fwl_l7_pkt {", at)) + 3
+  return text[at:end], text[:at] + text[end:].lstrip("\n")
+
+
+# The tc park's helpers: the segment struct and the scratch that holds
+# it, the companion's segment code (cut, RST, send to the server, mark),
+# then the park's own, swapped where tc differs. An endpoints zone's
+# @tc_ingress program is the agent's widest, at the verifier's 512 bytes
+# of stack with no park in it (agent/tests/test_stack_budget.py): what
+# the park would otherwise hold on its stack is in the scratch.
+_PKT_STRUCT, _TC_PARK = _pkt_struct(_swap_functions(HELPERS, _TC_SWAP))
+TC_HELPERS = _in_scratch(
+  _PKT_STRUCT + "\n" + l7_companion.SEGMENT_STRUCT + "\n"
+  + _TC_SCRATCH_DECL + "\n" + _TC_SLOTS + "\n" + l7_companion.SEGMENT_C
+  + l7_companion.MARK_C + "\n" + _TC_CT + "\n" + _TC_CT_NEW + "\n"
+  + _TC_PARK)
 
 
 def early(tc: bool = False) -> str:
@@ -1025,9 +1193,10 @@ def early(tc: bool = False) -> str:
   object has no devmap redirect to note; it has the companion's
   buffer, for the code it shares with it."""
   if tc:
+    # The scratch is declared with the helpers, after the struct it
+    # holds (`TC_HELPERS`).
     return (l7_abi.c_defines() + _PARSE_DEFS + _TC_DEFS + "\n"
-            + l7_abi.C_STRUCTS + "\n" + SCRATCH_DECL + "\n"
-            + l7_companion.SCRATCH_DECL)
+            + l7_abi.C_STRUCTS + "\n" + l7_companion.SCRATCH_DECL)
   return (l7_abi.c_defines() + _PARSE_DEFS + "\n" + l7_abi.C_STRUCTS + "\n"
           + SCRATCH_DECL + "\n" + NOTE_HELPER)
 
