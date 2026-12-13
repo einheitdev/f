@@ -182,12 +182,21 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             # fd.yaml's l7: a policy that holds connections for f-l7 is
-            # not kept for an fd that will not run it.
+            # not kept for an fd that will not run it. And the node's
+            # settings: where `current` is replaced, the cluster's
+            # policy is listed from the API (the service account's
+            # token, the agent's RBAC) and translated as the agent's
+            # first pass will, from f-cni-config's keys read here.
             - name: config
               mountPath: /etc/f-cni-config
               readOnly: true
             - name: state
               mountPath: /var/lib/f
+            # f-cni's records: the addresses of pods the API does not
+            # report yet.
+            - name: run
+              mountPath: /run/f
+              readOnly: true
             - name: tmp
               mountPath: /tmp
           {{- with .Values.resources.init }}
