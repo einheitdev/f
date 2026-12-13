@@ -1683,6 +1683,7 @@ outside that range is a compile error.
   endpoint, fixing checksums. In a bundle, **every** zone program emits
   this de-NAT pass and the shared `fwl_nat` map, so the egress zone
   installs the mapping and the ingress zone consumes it.
+- **Two translations on one packet.** A packet that a `dnat` and a `snat` or `masquerade` both translate (a port forward reached from its own segment, § A port forward from its own segment) installs two mappings, and its reply is undone through both, the last translation first. The second mapping is marked chained (`FWL_NAT_F_CHAIN`, bit 0 of the value's `flags` byte); a reply undone through a chained mapping is looked up once more by the tuple it then has. Two at most: a third translation on one packet is not undone.
 - **Mapping lifetime.** A mapping lives exactly as long as its flow.
   Every translated flow gets a conntrack entry carrying its **post-NAT**
   5-tuple (see § Conntrack, entry creation), and that entry is the
@@ -1696,10 +1697,12 @@ outside that range is a compile error.
   mapping that is carrying traffic is never freed whatever conntrack
   says. Nothing evicts a live mapping to make room: at the cap, new
   allocations are refused and logged.
+  A hairpinned connection's two mappings have an anchor each (the client to the server, the box to the server), written by the same packets, and its replies stamp both, so the two are reclaimed in the same sweep.
 - **Occupancy is observable.** `fctl status` carries a `nat` section:
   live mappings, the cap, occupancy percentage, high-water mark, total
   reclaimed, and the datapath's own tally (`installed`,
-  `port_reallocated`, `refused`, `table_full`, `denat`,
+  `port_reallocated`, `refused`, `table_full`, `denat` (each
+  translation undone: two for a hairpinned reply),
   `icmp_error`). `fd` logs a
   warning as the table crosses 80 % and an error naming the count
   whenever refusals move.
@@ -1773,6 +1776,46 @@ that de-NATs a flow's replies de-NATs the errors about it.
   gateway carrying return traffic and translating no ICMP errors is a
   path-MTU black hole, and that failure produces no drop, no log, and
   no other counter movement.
+- **Through two translations.** An error about a hairpinned connection (§ A port forward from its own segment) names the box's address in its embedded datagram; undone through that chained mapping, the embedded tuple names the forward's, and it is undone through that too: the outer header goes from the public address to the client, and the embedded datagram is the client's own, to the public address and port. `icmp_error` counts the error once, `denat` each translation.
+- **The reply direction only.** An error a host behind the NAT sends about a reply it got (a client's port unreachable for a server's late datagram) is translated as any ICMP frame its block's rules translate, by its outer header; its embedded datagram is left as the host wrote it, hairpin or not.
+
+### A port forward from its own segment (hairpin)
+
+A host reaching a port forward by the box's public address, when the forward's server is on the host's own segment (a DMZ host reaching the DMZ's web server by the name that resolves to the public address), needs two translations on one connection: the destination to the server, as for any forward, and the source to an address of the box, so that the server answers through the box and not straight back to the host beside it, which would drop a reply from an address it never connected to. From another segment (NAT reflection: the LAN reaching the DMZ's forward) the destination alone is enough, and the server sees the client's own address.
+
+**How a policy says it.** With the rules that already exist, in the block of the server's segment:
+
+```
+zone wan = [wan0]
+zone dmz = [dmz0]
+
+@xdp(dmz)
+# The forward, reached from the DMZ by the public address...
+dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+  and pkt.dst_port == 443
+# ...and from the box's DMZ address, so the server answers the box.
+snat to 10.0.2.1 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+  and pkt.dst_port == 443
+# Back into the DMZ: the forwarded packet, and the server's reply,
+# which the de-NAT pass has given the client's address.
+redirect to dmz if pkt.dst_ip in [203.0.113.1/32, 10.0.2.0/24]
+masquerade
+redirect to wan
+```
+
+Conditions read the packet as it arrived (§ Semantics), so the `snat` repeats the forward's own guard, and the two can be written in either order. `masquerade` serves too where the zone's masquerade address routes back to the box (it is the address of the first zone the block redirects to, usually the uplink's, which a server whose default route is the box sends to the box). The source NAT is written, not implied, for three reasons. Zones name interfaces, not subnets, so the compiler cannot tell that a target is on the segment a packet arrived from, and the datapath could only find out per packet from the FIB. An automatic source NAT would take the client's address from the server for every connection from its own segment, which is a decision about what the server logs and filters on, and the policy's to make. And every NAT action is already explicit, non-terminal and guarded by the packet as it arrived, so two of them compose with no new syntax and no field to match a translated flow by; `einheit-f show nat` lists both mappings.
+
+**What the datapath does.** The forward's mapping is installed as for any forward. The source NAT's helper finds, before it claims its own, a mapping keyed by the reverse of the tuple the packet has when it is reached (the forward's, which that translation just installed), and marks its own mapping chained (`FWL_NAT_F_CHAIN`). It looks only when it installs a mapping, on a flow's first packet, not on every packet of it. A mapping under that reverse tuple exists only when another translation rewrote this packet first: any other flow holding it would be this packet's own tuple on the wire, from another connection. The server's reply, to the box's address, meets the chained mapping in the de-NAT pass and is undone through it (the destination back to the client); since the mapping is chained, the tuple it then has is looked up once more and undone through the forward's (the source back to the public address and port). The client gets the reply from the address it connected to. A reply under a mapping that is not chained is looked up once, as before: a client that reached the server by its own address, behind a masquerade, gets the server's address back, whatever other mapping that tuple would name. The second lookup is a function of its own (`fwl_nat_chain`), called only for a chained reply. Through tags and IPv4 options as any translation (§ Parse-through).
+
+**Conntrack and lifetime.** The rules see the reply as the client will get it, from the public address, so a stateful block reads it `established` by the entry its admission made of the client's first packet. Each mapping has its anchor (§ Semantics, mapping lifetime), the two are written by the same packets, and each reply stamps both mappings, so they are reclaimed in the same sweep. ICMP errors are undone through both (§ ICMP-error translation).
+
+**Layer 7.** A rule by name decides a hairpinned connection as any other: both rewrites come before the first L7 rule (rule 8 of § Layer 7), the park holds the connection on the tuple after both (the box to the server), and the server's replies meet `fwl_l7_reply` on that tuple before the de-NAT pass. f-l7 re-injects from the box's address it was translated to.
+
+**IPv6.** The XDP NAT translates IPv4 only, and an IPv6 server is reached by its own global address, from its segment or any other, so there is nothing to hairpin. The tc NAT of an endpoints zone (`masquerade6`) translates sources only.
+
+**What it costs.** Measured over the corpus, the examples and the agent's shapes (2,221 policies, 1,136 objects, 1,284 programs) against the release before it: every program loads on Linux 6.6.164 and 6.12. The instructions verified of the programs whose C changed fall by 8% in total on 6.12 and by 5% on 6.6 (the de-NAT pass's ends now meet at one place, so the rules after it are verified fewer times), the median program's unchanged on both; the most up rises by 853 on 6.12 (a small program, +28%) and by 5,249 on 6.6 (`59_l7_sequences/seq_masquerade_then_held`, +19%). The largest NAT program, the new `seq_hairpin_reply_reads_established` (a forward, its source NAT and conntrack in one block), verifies 121,547 on 6.6 and 116,133 on 6.12, where the release before verified the same policy in 137,570 on 6.12. A program with the NAT has a frame more (`fwl_nat_chain`, 48 bytes): its deepest chain grows by 32 or 64 bytes on 6.6 and by 16 to 64 on 6.12, to at most 384 on 6.6 and 352 on 6.12 in the corpus; no program without the NAT changes, and the agent's widest stacks are unchanged. Per packet, by `BPF_PROG_TEST_RUN` on one CPU of an i5-13600KF: a packet no mapping names 18 ns and a reply undone once 46 to 47 ns, as before (18 and 45 to 51); a reply undone twice 86 ns.
+
+**The oracles.** Corpus `63_nat_hairpin`: a hairpin both ways over TCP (the second mapping chained, a later packet changing nothing), with the source NAT written first, through `masquerade` over UDP, an ICMP error from the server, behind two tags with IP options, a stateful block reading the reply `established`; a chained seeded mapping undone twice, an unchained one undone once though the result names a mapping, a chain ending at two; NAT reflection from another segment translating once, unchained; the example above, its forwarded SYN and its reply redirected back into the DMZ and the DMZ's other traffic masqueraded out (the BPF oracle loads a redirecting program and leaves where it goes to the system tests). A case's `state.nat.mappings` entry may say `chain: true`, and `expected.nat_mappings` is now checked for the XDP NAT too, chain bits included. `fwl/tests/unit/test_nat_hairpin.py` plants defects in each oracle (no chain, a chain after every reply, the mark never set, an error undone once) and turns the cases red. `tests/system/test_nat_parse_through.py` check 3 connects a host to its own forward over the six paths, both ways, and its control without the chain times out on every one, as the gateway did; `tests/system/test_l7_gateway.py` `hairpin` reaches the DMZ's forward from the DMZ through a real `fwd` and `f-l7`, allowed and denied by name.
 
 ### Edge cases
 
@@ -3786,7 +3829,6 @@ A rule by name added by the console's form or `einheit-f set rule` (`adapters/co
 - **`http.host` judges the first request only**, and **`tls.sni` cannot see HTTP/2 connection coalescing**: f decides a connection once, by the name it opened with.
 - **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its TLS ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with `observe dns_responses` on the clients' DNS, and keep the clients on a resolver the policy trusts; then f knows the name from the client's own DNS question. f never decrypts anything: if a name is hidden from f, it stays hidden. `observe dns_responses` is allowed only in an endpoints zone's `@tc_egress` today; on a gateway's ordinary zones it is phase 1b, so there the fallback is not available yet.
 - **Policy routes by input interface.** f-l7 sends a held connection's bytes out of the interface the park's FIB lookup chose and from the packet's own source, but its send is the box's own output: a policy rule that selects by input interface (`ip rule iif lan0 lookup 100`) matched the forwarded packet and does not match it, the main table has no route out of that interface, and the kernel then takes the destination to be on that link. Route a second uplink by source (`ip rule from <that uplink's address> lookup 100`, with `snat to` that address for the clients that leave by it), as `tests/system/test_l7_gateway.py` `multiwan` does.
-- **No hairpin to the same segment.** The gateway's NAT reverses one translation on a reply, so a client reaching a port forward by the public address from the forward's own segment (a destination and a source NAT on one connection) is not supported, Layer 7 or not; from another segment (NAT reflection) it is, and is decided by name like any other.
 - **A connection to the box itself is not held** ("What the datapath does with a held connection", above): a rule by name never decides a connection to one of the box's own addresses, and a `tls.sni` rule cannot keep a client off the box's console by name. Rules by address and port do.
 - **Not inspected:** fragments of a held connection, IPv4's and IPv6's (the first is dropped), a TCP segment behind more than five IPv6 extension headers or a third VLAN tag (dropped as `unreachable`, or not IP to the block), a segment behind an authentication or ESP header (not TCP to the block), TCP Fast Open data on a SYN (taken off it by the tc companion; the client sends it again as ordinary data, which is held).
 

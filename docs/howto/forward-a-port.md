@@ -93,6 +93,21 @@ The `redirect` rule tests `pkt.dst_port == 80`, the **original** port, even thou
 
 The return path needs no rule at all. The reply mapping installed by the `dnat` restores the original public destination before any of the `wan` block's rules run.
 
+## Reaching it from inside, by the public address
+
+`set forward` writes the forward for the zone it arrives on. A client on another inside segment that uses the public address (because that is what the name resolves to) needs the same `dnat` in its own zone's block; the server then sees the client's own address. A client on the server's **own** segment needs a source NAT to the box's address on that segment as well, or the server answers it directly and the client throws the answer away:
+
+```
+@xdp(lan)
+dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9
+  and pkt.dst_port == 80
+snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == 198.51.100.9
+  and pkt.dst_port == 80
+redirect to lan if pkt.dst_ip in [198.51.100.9/32, 10.10.0.0/24]
+```
+
+Put these above the block's `masquerade`. The reply is translated back through both, so the client sees it come from `198.51.100.9:80`; the rig sees `10.10.0.1`. [6. NAT](../fwl/06-nat.md#reaching-a-forward-from-inside-by-the-public-address) explains it.
+
 ## Check it
 
 ```
@@ -105,7 +120,7 @@ From the office side, connect. From this side, watch the translation appear.
 
 ## Before you rely on it
 
-- **IPv4 only.** A v6 frame is never rewritten.
+- **IPv4 only.** A v6 frame is never rewritten; an IPv6 server is reached by its own address, from inside or out.
 - **The port range is 1–65535**; anything else is a compile error.
 - **One port to one port.** `dnat to <address>:<port>` names a single target port. A rule can match a range of ports (`pkt.dst_port in 8000..8010`), but every port of it would land on that one target port, so a range cannot be forwarded port for port. `set forward` and the console's form take one port; forward each port you need.
 - **The NAT map is finite and shared.** Both directions of translation live in it. See [recovery.md](../recovery.md#nat-stops-working-for-new-flows).

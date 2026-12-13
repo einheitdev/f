@@ -1,0 +1,46 @@
+name: "a DMZ host reaches its own segment's forward by the public address, and the reply comes back through both translations"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# A port forward reached from its own segment: a destination NAT to the
+# server and a source NAT to the box's DMZ address on one packet, so
+# the server answers the box. The second mapping is chained (the packet
+# had been translated once already), and the reply is undone through
+# it and then through the forward's: from the public address to the
+# client.
+source_fw: |
+  @xdp(dmz)
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 443
+  snat to 10.0.2.1 if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  allow
+sequence:
+  - name: the client's SYN, to the public address
+    builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40000, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+        src_port: 40000
+        dst_port: 443
+      nat_mappings:
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.6", src_port: 443, dst_port: 40000, new_ip: "203.0.113.1", new_port: 443, nat_type: snat }
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40000, new_ip: "10.0.2.6", new_port: 40000, nat_type: dnat, chain: true }
+  - name: the server's SYN-ACK to the box, undone twice
+    builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=443, dst_port=40000, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"
+        src_port: 443
+        dst_port: 40000
+  - name: the client's ACK finds both mappings, makes none and moves no chain
+    builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40000, dst_port=443, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+      nat_mappings:
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.6", src_port: 443, dst_port: 40000, new_ip: "203.0.113.1", new_port: 443, nat_type: snat }
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40000, new_ip: "10.0.2.6", new_port: 40000, nat_type: dnat, chain: true }

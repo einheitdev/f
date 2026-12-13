@@ -1,0 +1,35 @@
+name: "a hairpin whose source NAT is written above the forward is undone the same way"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# The rules read the packet as it arrived, so the order of the two
+# rewrites is the policy's choice. Here the source NAT runs first: its
+# mapping is keyed by the public address, the forward's by the server,
+# and the forward's is the chained one. The reply meets the forward's
+# first and the source NAT's second.
+source_fw: |
+  @xdp(dmz)
+  snat to 10.0.2.1 if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 443
+  allow
+sequence:
+  - name: the client's SYN
+    builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40001, dst_port=443, syn=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+        src_port: 40001
+        dst_port: 443
+      nat_mappings:
+        - { proto: tcp, src_ip: "203.0.113.1", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40001, new_ip: "10.0.2.6", new_port: 40001, nat_type: dnat }
+        - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40001, new_ip: "203.0.113.1", new_port: 443, nat_type: snat, chain: true }
+  - name: the server's SYN-ACK
+    builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=443, dst_port=40001, syn=true, ack=true)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"
+        src_port: 443
+        dst_port: 40001

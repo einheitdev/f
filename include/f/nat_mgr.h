@@ -11,6 +11,12 @@
 
 namespace f {
 
+/// `FwlNatValue::flags`: the emitter's FWL_NAT_F_CHAIN. The mapping was
+/// installed by a packet another translation had rewritten (a port
+/// forward reached from its own segment), and its reply is undone
+/// through the mapping the result names too.
+inline constexpr uint8_t kFwlNatChain = 1;
+
 /// The shared `fwl_nat` reply-mapping table, from the daemon's side.
 ///
 /// ## Why this exists

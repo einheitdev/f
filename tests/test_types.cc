@@ -80,6 +80,9 @@ TEST(TypesTest, FwlNatValueFieldOffsets) {
   EXPECT_EQ(offsetof(FwlNatValue, new_addr), 8);
   EXPECT_EQ(offsetof(FwlNatValue, new_port), 12);
   EXPECT_EQ(offsetof(FwlNatValue, nat_type), 14);
+  // The emitter's `flags` (FWL_NAT_F_CHAIN), the value's last byte.
+  EXPECT_EQ(offsetof(FwlNatValue, flags), 15);
+  EXPECT_EQ(sizeof(FwlNatValue), 16);
 }
 
 TEST(TypesTest, FwlNat6KeyFieldOffsets) {

@@ -1,0 +1,28 @@
+name: "a hairpin behind two tags with IP options, translated and undone through both"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+source_fw: |
+  @xdp(dmz)
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1 and pkt.dst_port == 443
+  snat to 10.0.2.1 if pkt.dst_ip == 203.0.113.1 and pkt.src_ip in [10.0.2.0/24]
+  allow
+sequence:
+  - name: the client's SYN behind an 802.1ad and an 802.1Q tag
+    builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40002, dst_port=443, syn=true, ihl=6, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "10.0.2.1"
+        dst_ip: "10.0.2.5"
+        dst_port: 443
+        ihl: 6
+  - name: the server's SYN-ACK, tagged and with options
+    builder: tcp(src_ip="10.0.2.5", dst_ip="10.0.2.1", src_port=443, dst_port=40002, syn=true, ack=true, ihl=6, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.1"
+        dst_ip: "10.0.2.6"
+        src_port: 443
+        dst_port: 40002
+        ihl: 6

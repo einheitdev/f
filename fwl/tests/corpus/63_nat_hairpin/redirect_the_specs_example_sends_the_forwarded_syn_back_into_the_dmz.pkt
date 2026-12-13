@@ -1,0 +1,37 @@
+name: "the spec's example: a DMZ host's SYN to the public address is translated twice and goes back into the DMZ"
+# Agent-written for the same-segment hairpin; awaiting the owner's
+# review before it joins the corpus (CONTRIBUTING.md, "The .pkt corpus").
+# FWL_V04_SPEC.md § NAT, "A port forward from its own segment", as
+# written there. The BPF oracle loads a redirecting program and leaves
+# where it goes to the system tests (tests/system/test_l7_gateway.py
+# `hairpin` redirects both ways back into the DMZ).
+source_fw: |
+  zone wan = [wan0]
+  zone dmz = [dmz0]
+
+  @xdp(dmz)
+  dnat to 10.0.2.5:443 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+    and pkt.dst_port == 443
+  snat to 10.0.2.1 if pkt.proto == tcp and pkt.dst_ip == 203.0.113.1
+    and pkt.dst_port == 443
+  redirect to dmz if pkt.dst_ip in [203.0.113.1/32, 10.0.2.0/24]
+  masquerade
+  redirect to wan
+ingress_zone: dmz
+state:
+  nat:
+    masq_ip: "203.0.113.1"
+test_packet:
+  builder: tcp(src_ip="10.0.2.6", dst_ip="203.0.113.1", src_port=40010, dst_port=443, syn=true)
+expected:
+  compiles: true
+  bpf_action: redirect
+  redirect_zone: dmz
+  output_packet:
+    src_ip: "10.0.2.1"
+    dst_ip: "10.0.2.5"
+    src_port: 40010
+    dst_port: 443
+  nat_mappings:
+    - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.6", src_port: 443, dst_port: 40010, new_ip: "203.0.113.1", new_port: 443, nat_type: snat }
+    - { proto: tcp, src_ip: "10.0.2.5", dst_ip: "10.0.2.1", src_port: 443, dst_port: 40010, new_ip: "10.0.2.6", new_port: 40010, nat_type: dnat, chain: true }

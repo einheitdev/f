@@ -21,10 +21,20 @@ ways, is one its receiver accepts. Checks:
      to a forwarded address (10.62.0.9, a port per path) translated to
      an inside server behind the path's tags; the server's replies
      arrive tagged and are translated back there (`fwl_nat_denat`);
-  3. the control: the same object with the NAT reading as it read
+  3. hairpin, on every path: an inside host connects to a forward
+     (10.70.0.10, a port per path) whose server is on its own path,
+     itself; the router translates the destination to the server and
+     the source to 10.70.0.11, so the server answers through the
+     router, which undoes both translations on the reply
+     (FWL_V04_SPEC.md § NAT, "A port forward from its own segment"),
+     behind the path's tags and options;
+  4. the controls: the same object with the NAT reading as it read
      before parse-through (one 802.1Q tag, no options) fails every
      path it no longer reads, while its rules still match there, which
-     is what checks 1 and 2 would miss were the NAT's read-through gone.
+     is what checks 1 to 3 would miss were the NAT's read-through gone;
+     and the object with a reply undone through one translation only
+     (no chain) fails every hairpin, as f's NAT did before it, while
+     checks 1 and 2 pass.
 
 Needs root, the veth and 8021q modules, and a kernel that runs XDP on a
 veth (5.9+). It creates the namespaces it uses and attaches to nothing
@@ -61,6 +71,12 @@ _OUT_VIP = "10.70.0.9"
 _OUT_PORT = 8443
 _IN_VIP = "10.62.0.9"
 _IN_PORT0 = 9000
+# The hairpin forwards (check 3), a port per path, and the source they
+# are given: an address the inside routes to the router and the router
+# does not own.
+_HP_VIP = "10.70.0.10"
+_HP_PORT0 = 9100
+_HP_SRC = "10.70.0.11"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,7 +109,7 @@ def sh(cmd: str, check: bool = True) -> str:
 
 
 def policy() -> str:
-  """The router's object: the two forwards of checks 1 and 2."""
+  """The router's object: the forwards of checks 1 to 3."""
   lines = ["@xdp(lan)",
            f"dnat to 10.62.0.2:443 if pkt.proto == tcp and "
            f"pkt.dst_ip == {_OUT_VIP} and pkt.dst_port == {_OUT_PORT}"]
@@ -101,20 +117,34 @@ def policy() -> str:
     lines.append(f"dnat to 10.61.{p.net}.2:443 if pkt.proto == tcp and "
                  f"pkt.dst_ip == {_IN_VIP} and "
                  f"pkt.dst_port == {_IN_PORT0 + p.net}")
+    lines.append(f"dnat to 10.61.{p.net}.2:443 if pkt.proto == tcp and "
+                 f"pkt.dst_ip == {_HP_VIP} and "
+                 f"pkt.dst_port == {_HP_PORT0 + p.net}")
+  # The hairpin's source NAT, after its forward: the server answers the
+  # router, not the client beside it.
+  lines.append(f"snat to {_HP_SRC} if pkt.proto == tcp and "
+               f"pkt.dst_ip == {_HP_VIP}")
   lines.append("allow")
   return "\n".join(lines) + "\n"
 
 
-def source(shallow: bool = False) -> str:
-  """The object's C. `shallow` is the control: the NAT finds its header
+def source(shallow: bool = False, no_chain: bool = False) -> str:
+  """The object's C. `shallow` is a control: the NAT finds its header
   as it did before parse-through, after one 802.1Q tag at most and with
-  no options, while the rules still read through."""
+  no options, while the rules still read through. `no_chain` is the
+  other: a reply is undone through one translation only."""
   src = emitter.emit(analyzer.analyze(parser.parse(policy())))
+  if no_chain:
+    old = "if (done == 2) fwl_nat_chain(ctx, l3, icmp);"
+    assert src.count(old) == 1, old
+    return src.replace(old, "")
   if not shallow:
     return src
   for old, new in (
       ("  if ((__u16)(l2 >> 16) != bpf_htons(ETH_P_IP)) return 0;\n",
        "  if ((__u16)(l2 >> 16) != bpf_htons(ETH_P_IP)) return 0;\n"
+       "  void *data = (void *)(long)ctx->data;\n"
+       "  void *data_end = (void *)(long)ctx->data_end;\n"
        "  if ((l2 & 0x1F) > 18) return 0;\n"
        "  if ((l2 & 0x1F) == 18) {\n"
        "    if ((void *)((__u8 *)data + 14) > data_end) return 0;\n"
@@ -286,12 +316,22 @@ def seen(log: pathlib.Path, data: bytes) -> list[str]:
 
 def run(topo: Topology, src: str, run_name: str, logs, timeout: float,
         check, expect_ok) -> None:
-  """Checks 1 and 2 with the object `src`; `expect_ok(path)` says
-  whether a path's connections should complete."""
+  """Checks 1 to 3 with the object `src`; `expect_ok(path, check)` says
+  whether a path's connections of that check ("out", "in", "hairpin")
+  should complete."""
   router = Router(topo, src)
   try:
     for p in PATHS:
-      want = expect_ok(p)
+      want = expect_ok(p, "hairpin")
+      data = payload(f"{run_name} {p.name} hairpin")
+      got = connect(topo, topo.ins, f"10.61.{p.net}.2", _HP_VIP,
+                    _HP_PORT0 + p.net, p.ipopt, data, timeout)
+      peers = seen(logs["ins"], data)
+      ok = got == "ok" and peers == [_HP_SRC]
+      check(f"hairpin {p.name}: "
+            f"{'translated twice both ways' if want else 'not'}",
+            ok == want, f"(client {got}, server saw {peers})")
+      want = expect_ok(p, "out")
       data = payload(f"{run_name} {p.name} out")
       got = connect(topo, topo.ins, f"10.61.{p.net}.2", _OUT_VIP,
                     _OUT_PORT, p.ipopt, data, timeout)
@@ -301,6 +341,7 @@ def run(topo: Topology, src: str, run_name: str, logs, timeout: float,
             ok == want, f"(client {got}, server saw {peers})")
       if p.ipopt:
         continue
+      want = expect_ok(p, "in")
       data = payload(f"{run_name} {p.name} in")
       got = connect(topo, topo.out, "-", _IN_VIP, _IN_PORT0 + p.net,
                     False, data, timeout)
@@ -339,15 +380,20 @@ def main() -> int:
         ["ip", "netns", "exec", ns, "python3", "-c", _SERVER,
          str(logs[name])]))
     time.sleep(0.5)
-    # 1 and 2.
+    # 1 to 3.
     run(topo, source(), "main", logs, args.timeout, check,
-        lambda p: True)
-    # 3: before parse-through the NAT read one 802.1Q tag and no
+        lambda p, kind: True)
+    # 4: before parse-through the NAT read one 802.1Q tag and no
     # options; every other path's connections fail.
     shallow_ok = {"untagged", "802.1Q"}
     run(topo, source(shallow=True), "control", logs, args.timeout,
         lambda name, ok, detail="": check(f"control {name}", ok, detail),
-        lambda p: p.name in shallow_ok)
+        lambda p, kind: p.name in shallow_ok)
+    # ...and before the chain a hairpin's reply was undone once: it
+    # reached the client from the server's own address, and failed.
+    run(topo, source(no_chain=True), "nochain", logs, args.timeout,
+        lambda name, ok, detail="": check(f"no chain {name}", ok, detail),
+        lambda p, kind: kind != "hairpin")
   finally:
     for s in servers:
       s.kill()

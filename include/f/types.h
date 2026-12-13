@@ -126,7 +126,10 @@ struct FwlNatValue {
   uint32_t new_addr;
   uint16_t new_port;
   uint8_t nat_type;
-  uint8_t pad;
+  /// kFwlNatChain (nat_mgr.h): a packet another translation had rewritten installed
+  /// this mapping (a port forward reached from its own segment), and
+  /// its reply is undone through the mapping the result names as well.
+  uint8_t flags;
 };
 
 /// IPv6 NAT reply-mapping entry in the shared `fwl_nat6` map (the tc
