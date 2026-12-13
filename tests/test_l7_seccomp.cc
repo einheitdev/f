@@ -121,6 +121,12 @@ TEST(L7Seccomp, ForbiddenBpfCommandsAnswerEperm) {
 TEST(L7Seccomp, MapCommandsReachTheKernel) {
   // On a descriptor that is no map the kernel answers EBADF: the call
   // got past the filter.
+  // A container's own seccomp profile (Docker's default, as in the
+  // Debian core build) may answer bpf(2) with EPERM before ours is
+  // installed; then there is nothing of ours to see.
+  if (Bpf(BPF_MAP_LOOKUP_ELEM) == -1 && errno == EPERM) {
+    GTEST_SKIP() << "bpf(2) is refused here without our filter";
+  }
   auto end = UnderFilter(SeccompMode::kEnforce, [] {
     int i = 1;
     for (int cmd : {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM}) {
