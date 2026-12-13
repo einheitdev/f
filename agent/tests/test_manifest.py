@@ -165,6 +165,20 @@ def test_the_agent_sees_the_configmap_whole():
   assert volumes[mount["name"]]["configMap"]["name"] == "f-cni-config"
   assert mount.get("readOnly") is True
 
+def test_bootstrap_reads_whether_layer7_is_on():
+  # reconcile.Reconciler.bootstrap keeps no bundle that holds connections
+  # for f-l7 when fd.yaml has Layer 7 off: it reads fd.yaml where the
+  # agent does.
+  spec = daemonset()["spec"]["template"]["spec"]
+  volumes = {v["name"]: v for v in spec["volumes"]}
+  b = next(c for c in spec["initContainers"] if c["name"] == "bootstrap")
+  assert "--bootstrap" in b["command"]
+  mount = next(m for m in b["volumeMounts"]
+               if m["mountPath"] == agent.build_parser().parse_args(
+                 []).config_dir)
+  assert volumes[mount["name"]]["configMap"]["name"] == "f-cni-config"
+  assert mount.get("readOnly") is True
+
 def test_log_level_reaches_the_agent_and_fd():
   spec = daemonset()["spec"]["template"]["spec"]
   for c in spec["containers"]:

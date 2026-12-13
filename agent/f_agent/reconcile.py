@@ -248,6 +248,12 @@ def start_attempts(compiled_dir, version):
   except (OSError, ValueError, AttributeError, TypeError):
     return 0
 
+def bundle_holds(bundle):
+  """Whether the compiled bundle at `bundle` holds connections for f-l7:
+  fwl writes its `l7.json` (f-l7's ruleset) only for a policy that
+  does, and fd with Layer 7 off refuses such a bundle."""
+  return os.path.exists(os.path.join(bundle, "l7.json"))
+
 def failed_start(compiled_dir, version):
   """Whether fd's attempt record names `version`: fd began to start it
   and never armed it (failed, was killed, or is quarantining it)."""
@@ -422,17 +428,39 @@ class Reconciler:
     attempts = (start_attempts(self.paths.compiled_dir,
                                self.loaded["version"])
                 if self.loaded is not None else 0)
+    # A bundle that holds connections for f-l7 (it has an l7.json) on a
+    # node whose fd has Layer 7 off: fd refuses it at start, and does not
+    # count that as a failed start, so keeping it crash-loops fd until
+    # the pod is deleted. That is every node that turns Layer 7 off (the
+    # chart's l7.enabled, kubectl f install without --l7) while an
+    # FQDNPolicy's tls or a FirewallPolicy's rules by name are in force.
+    # The empty policy is what a new node boots on, and no better for a
+    # node with pods: until the agent's first pass, a few seconds, their
+    # connections across nodes break and their NetworkPolicies are not
+    # enforced. Taking the rules by name out before Layer 7 leaves no
+    # bundle that holds, and the node keeps its policy.
+    holds = (self.loaded is not None and not self.config.l7
+             and bundle_holds(current))
     # An armed bundle fd failed to start once more is kept: fd tries it
     # again. One it has quarantined is not, even if it once ran -- a
     # cause outside it (another CNI's socket load balancer, since
     # removed) would otherwise hold the node down for good, every new
     # f pod included.
-    if self.loaded is not None and (
+    if self.loaded is not None and not holds and (
         not attempts or (armed and attempts < GUARD_ATTEMPTS)):
       LOG.info("bootstrap: %s is current and fd has not failed to start "
                "it; nothing to do", self.loaded["version"])
       return False
-    if self.loaded is not None:
+    if holds:
+      LOG.warning("bootstrap: %s is current and holds connections for "
+                  "f-l7, which this node no longer runs (Layer 7 is off), "
+                  "so fd would refuse it; staging the empty policy until "
+                  "the agent's first pass, and until then this node's "
+                  "pods' connections to other nodes may break and their "
+                  "NetworkPolicies are not enforced (docs/kubernetes.md, "
+                  "\"Turning Layer 7 off\": take tls and rules by name "
+                  "out first)", self.loaded["version"])
+    elif self.loaded is not None:
       LOG.info("bootstrap: %s is current but fd failed to start it; "
                "staging the empty policy under a new name",
                self.loaded["version"])

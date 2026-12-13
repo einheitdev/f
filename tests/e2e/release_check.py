@@ -258,15 +258,11 @@ def incremental_differs(metrics):
         differs += n
   return checks, differs
 
-def incremental(argv):
-  """The `incremental` subcommand: exit 1 if any comparison differed or
-  none was made."""
-  ap = argparse.ArgumentParser(prog="release_check.py incremental")
-  ap.add_argument("--kubeconfig", required=True)
-  ap.add_argument("--kubectl", required=True)
-  args = ap.parse_args(argv)
+def agent_metrics(kubeconfig, kubectl, docker="docker"):
+  """Every node's agent /metrics text, read inside the node container
+  (the agents listen on the node's address, port 9890)."""
   nodes = json.loads(subprocess.run(
-    [args.kubectl, "--kubeconfig", args.kubeconfig, "get", "nodes", "-o",
+    [kubectl, "--kubeconfig", str(kubeconfig), "get", "nodes", "-o",
      "json"], capture_output=True, text=True, check=True).stdout)["items"]
   texts = []
   for n in nodes:
@@ -274,12 +270,22 @@ def incremental(argv):
               if a["type"] == "InternalIP")
     host = f"[{ip}]" if ":" in ip else ip
     texts.append(subprocess.run(
-      ["docker", "exec", n["metadata"]["name"], "curl", "-s", "-m", "10",
+      [docker, "exec", n["metadata"]["name"], "curl", "-s", "-m", "10",
        f"http://{host}:9890/metrics"], capture_output=True, text=True,
       check=False).stdout)
+  return texts
+
+def incremental(argv):
+  """The `incremental` subcommand: exit 1 if any comparison differed or
+  none was made."""
+  ap = argparse.ArgumentParser(prog="release_check.py incremental")
+  ap.add_argument("--kubeconfig", required=True)
+  ap.add_argument("--kubectl", required=True)
+  args = ap.parse_args(argv)
+  texts = agent_metrics(args.kubeconfig, args.kubectl)
   checks, differs = incremental_differs(texts)
   print(f"{checks} incremental passes compared with a full translation "
-        f"on {len(nodes)} nodes, {differs} differed")
+        f"on {len(texts)} nodes, {differs} differed")
   return 0 if checks and not differs else 1
 
 def main(argv=None):
