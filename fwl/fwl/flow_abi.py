@@ -343,8 +343,12 @@ static __noinline int fwl_flow_sampled(struct __sk_buff *ctx) {{
   __u32 proto = 0;
   __u8 *l4 = 0;
   if ((void *)(eth + 1) <= data_end) {{
-    if (eth->h_proto == bpf_htons(ETH_P_IP)) {{
-      struct iphdr *ip = (void *)(eth + 1);
+    __u64 fwl_l2 = fwl_l3_of(ctx);
+    __u16 l3_proto = (__u16)(fwl_l2 >> 16);
+    void *l3 = data + (fwl_l2 & 0x1F);
+    asm volatile("" : "+r"(l3));
+    if (l3_proto == bpf_htons(ETH_P_IP)) {{
+      struct iphdr *ip = l3;
       if ((void *)(ip + 1) <= data_end) {{
         proto = ip->protocol;
         h = fwl_flow_fmix(h ^ ip->saddr);
@@ -354,10 +358,9 @@ static __noinline int fwl_flow_sampled(struct __sk_buff *ctx) {{
             ihl <= 60)
           l4 = (__u8 *)ip + ihl;
       }}
-    }} else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {{
-      struct ipv6hdr *ip6 = (void *)(eth + 1);
+    }} else if (l3_proto == bpf_htons(ETH_P_IPV6)) {{
+      struct ipv6hdr *ip6 = l3;
       if ((void *)(ip6 + 1) <= data_end) {{
-        proto = ip6->nexthdr;
         __u32 *a = (__u32 *)&ip6->saddr;
         h = fwl_flow_fmix(h ^ a[0]);
         h = fwl_flow_fmix(h ^ a[1]);
@@ -367,7 +370,14 @@ static __noinline int fwl_flow_sampled(struct __sk_buff *ctx) {{
         h = fwl_flow_fmix(h ^ a[5]);
         h = fwl_flow_fmix(h ^ a[6]);
         h = fwl_flow_fmix(h ^ a[7]);
-        l4 = (__u8 *)(ip6 + 1);
+        // Where the prelude's walk of the extension-header chain ends
+        // (parse_through.py); a later fragment has no ports.
+        __u64 ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));
+        proto = (ch >> 16) & 0xFF;
+        if (!(ch & FWL_IP6_CHAIN_LATER)) {{
+          l4 = (__u8 *)ip6 + (ch & 0x3FFF);
+          asm volatile("" : "+r"(l4));
+        }}
       }}
     }}
   }}
@@ -406,8 +416,12 @@ static __always_inline __u32 fwl_flow_submit(struct __sk_buff *ctx,
   struct ethhdr *eth = data;
   __u8 *l4 = 0;
   if ((void *)(eth + 1) <= data_end) {{
-    if (eth->h_proto == bpf_htons(ETH_P_IP)) {{
-      struct iphdr *ip = (void *)(eth + 1);
+    __u64 fwl_l2 = fwl_l3_of(ctx);
+    __u16 l3_proto = (__u16)(fwl_l2 >> 16);
+    void *l3 = data + (fwl_l2 & 0x1F);
+    asm volatile("" : "+r"(l3));
+    if (l3_proto == bpf_htons(ETH_P_IP)) {{
+      struct iphdr *ip = l3;
       if ((void *)(ip + 1) <= data_end) {{
         ev->family = 4;
         ev->proto = ip->protocol;
@@ -418,14 +432,21 @@ static __always_inline __u32 fwl_flow_submit(struct __sk_buff *ctx,
             ihl <= 60)
           l4 = (__u8 *)ip + ihl;
       }}
-    }} else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {{
-      struct ipv6hdr *ip6 = (void *)(eth + 1);
+    }} else if (l3_proto == bpf_htons(ETH_P_IPV6)) {{
+      struct ipv6hdr *ip6 = l3;
       if ((void *)(ip6 + 1) <= data_end) {{
         ev->family = 6;
-        ev->proto = ip6->nexthdr;
         __builtin_memcpy(ev->src, &ip6->saddr, 16);
         __builtin_memcpy(ev->dst, &ip6->daddr, 16);
-        l4 = (__u8 *)(ip6 + 1);
+        // The protocol and the transport header where the prelude's
+        // walk of the extension-header chain ends (parse_through.py);
+        // a later fragment has none.
+        __u64 ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));
+        ev->proto = (ch >> 16) & 0xFF;
+        if (!(ch & FWL_IP6_CHAIN_LATER)) {{
+          l4 = (__u8 *)ip6 + (ch & 0x3FFF);
+          asm volatile("" : "+r"(l4));
+        }}
       }}
     }}
   }}

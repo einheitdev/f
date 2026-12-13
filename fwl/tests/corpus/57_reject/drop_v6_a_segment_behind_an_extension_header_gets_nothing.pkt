@@ -1,0 +1,14 @@
+name: "an IPv6 segment behind an extension header is not answered"
+# The rules read through it (FWL_V04_SPEC.md § Parse-through) and the
+# rule matches; the answer is not built behind it, so the reject is a
+# drop (§ Reject, "What is never answered").
+source_fw: |
+  @xdp(eth0)
+  reject if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto == tcp and pkt.dst_port == 23
+  default allow
+
+test_packet:
+  builder: tcp6(src_ip="2001:db8::7", dst_ip="2001:db8:1::10", src_port=40007, dst_port=23, syn=true, ext="hbh")
+
+expected:
+  bpf_action: drop

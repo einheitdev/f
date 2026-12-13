@@ -206,8 +206,8 @@ struct fwl_l7_pkt {
   __u32 pkt_len;
 };
 
-// Parses an Ethernet frame down to its TCP header, through what the
-// parse prelude of a block with a park reads through (parse_through.py):
+// Parses an Ethernet frame down to its TCP header, through what every
+// parse prelude reads through (parse_through.py):
 // an 802.1Q or 802.1ad tag and an 802.1Q tag behind it (`fwl_l3_of`),
 // IPv4 options, and the IPv6 extension-header chain up to
 // FWL_IP6_EXT_MAX headers (`fwl_ip6_chain`). A

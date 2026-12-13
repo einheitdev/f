@@ -1,0 +1,23 @@
+name: "masquerade translates a segment behind an 802.1ad tag and an 802.1Q tag"
+# FWL_V04_SPEC.md § Parse-through: the XDP NAT finds the IPv4 header as
+# the prelude does, through both tags, so the segment the rules matched
+# leaves with the zone's address, its checksums valid, its tags as they
+# were. Before parse-through such a frame was not IP to the rules and
+# went to the stack.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.proto == tcp
+  allow
+state:
+  nat:
+    masq_ip: "198.51.100.9"
+test_packet:
+  builder: tcp(src_ip="10.0.0.7", dst_ip="93.184.216.34", src_port=40000, dst_port=443, syn=true, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "198.51.100.9"
+    dst_ip: "93.184.216.34"
+    src_port: 40000
+    dst_port: 443

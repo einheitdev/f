@@ -305,6 +305,8 @@ def test_the_probe_scope_takes_the_icmp_keys_frame_back(tmp_path):
   except bpf_runner.BpfUnavailable as exc:
     pytest.skip(str(exc))
   prog = next(f for f in funcs if f.name == "fwl_tc_ingress")
-  # 280 with the probe's keys alive across the ICMPv6 error's, 232
-  # without (clang 19, 2026-12-13): a 40-byte slot fewer at least.
-  assert prog.depth <= 280 - 40, prog.depth
+  # 304 with the probe's keys alive across the ICMPv6 error's, 256
+  # without (clang 19, 2026-12-13, the prelude reading through tags and
+  # extension headers; 280 and 232 before it did): a 40-byte slot fewer
+  # at least.
+  assert prog.depth <= 304 - 40, prog.depth

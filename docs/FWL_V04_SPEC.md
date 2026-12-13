@@ -204,12 +204,12 @@ flags).
   compiler emits an ICMPv6 branch in the IPv6 path: at the fixed offset
   after the 40-byte IPv6 header, if `next_header == IPPROTO_ICMPV6`
   (58) and the two bytes are in-bounds, `type` and `code` are read,
-  gated by an `icmp6_ok` flag. No extension-header chasing: an ICMPv6
-  packet behind a Hop-by-Hop or any other extension header has no
-  readable `pkt.icmp6.*` (the field reads fall through), identical to
-  the v0.2 rule for L4 fields behind extension headers. A block with
-  a Layer 7 park reads them behind up to five extension headers
-  (§ Layer 7, "Parse-through").
+  gated by an `icmp6_ok` flag. The header is read where the prelude's
+  walk of the extension-header chain ends (§ Parse-through), so an
+  ICMPv6 message behind a hop-by-hop header (an MLD report) is
+  `icmp6` with its type and code read; behind a chain the walk does
+  not get past, `pkt.icmp6.*` is unreadable (the field reads fall
+  through).
 - A read on the wrong family does not match: `pkt.icmp.type` never
   matches an IPv6 frame (the v4 ICMP parse runs only on EtherType
   `0x0800`), and `pkt.icmp6.type` never matches an IPv4 frame.
@@ -353,27 +353,19 @@ bounds check succeeds, the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
 - **Untagged frames.** `pkt.vlan_id` / `pkt.vlan_priority` are not
   readable; rules using them do not match. IP rules still match
   normally. No regression for any pre-v0.4 program.
-- **Double-tagged (QinQ).** A frame whose outer EtherType is
-  `0x88A8` (or a second `0x8100` after the first tag) is a stacked
-  VLAN. A block without a Layer 7 park parses the **outer tag only**:
-  for an `0x8100` outer tag, the outer VID/PCP are exposed and L3 is
-  parsed after the single 4-byte tag; if the real frame carried a
-  second tag, the bytes the parser reads as the real EtherType are
-  actually the inner tag's TPID, so an IP rule will not match (the
-  inner tag is not skipped). For an `0x88A8` outer TPID, such a block
-  does not recognize the tag at all (only `0x8100` triggers VLAN
-  parsing); the frame is treated as non-IP and falls through.
-- **Stacked tags in a block with a Layer 7 park.** A block that holds
-  flows for inspection (§ Layer 7) reads through what it would
-  otherwise not: an outer tag with TPID `0x8100` or `0x88A8` (802.1ad),
-  and an `0x8100` tag behind it, two tags at most. `pkt.vlan_id` and
+- **Stacked tags (802.1ad, QinQ).** Every block reads through an outer
+  tag with TPID `0x8100` or `0x88A8` (802.1ad) and an `0x8100` tag
+  behind it, two tags at most (§ Parse-through). `pkt.vlan_id` and
   `pkt.vlan_priority` are the outer tag's, whatever its TPID; L3 is
-  parsed after the last tag. Its hold predicate reads the ports of a
-  double-tagged segment as it reads an untagged one's, so such a
-  segment is held, not passed to the rules after the park undecided
-  (`f.planning/LAYER7_PHASE1.md` finding 7). A third tag is not read
-  through: the frame is not IP to the block. Why only these blocks:
-  § Layer 7, "Parse-through".
+  parsed after the last tag, so an IP rule matches a doubly tagged
+  frame as it matches an untagged one, and the NAT translates it. A
+  third tag, or the legacy `0x9100` TPID, is not read through: the
+  frame is not IP to the block and takes the non-IP early out. Until
+  parse-through held for every block, only a block with a Layer 7
+  park read stacked tags; every other block read an `0x8100` outer tag
+  only, took a second tag's TPID for the EtherType and an `0x88A8` tag
+  for no tag at all, and passed such a frame to the stack as non-IP
+  whatever its rules said.
 - **Native VLAN (VID = 0).** A priority-tagged frame (tag present,
   VID = 0) is a valid tagged frame: `pkt.vlan_id == 0` matches,
   `pkt.vlan_priority` carries the PCP. This is distinct from an
@@ -383,12 +375,10 @@ bounds check succeeds, the same pattern as `v4_ok`/`v6_ok`/`l4_ok`.
   or after the tag but before the L3 header fits, leaves the
   affected fields unreadable (VLAN, then L3, then L4 gates fall in
   that order).
-- **Tagged + IPv6 + extension header.** The VLAN shift composes with
-  the v0.2 IPv6 rules: L3 starts at offset 18, the IPv6 fixed header
-  is read there, and a non-TCP/UDP next-header (extension header)
-  leaves the L4 fields at zero, exactly as in the untagged v6 path. A
-  block with a Layer 7 park walks the extension-header chain behind
-  the tags as it does untagged (§ Layer 7, "Parse-through").
+- **Tagged + IPv6 + extension header.** The tags compose with the IPv6
+  rules: the IPv6 fixed header is read where the tags end, and the
+  extension-header chain is walked behind them as it is untagged
+  (§ Parse-through).
 
 ### Compile errors
 
@@ -433,12 +423,10 @@ builder call with neither parameter produces an untagged frame
 `inner_vlan_id` and `inner_vlan_priority` add an `0x8100` tag behind
 the outer one, and `outer_tpid=0x88a8` makes the outer tag an 802.1ad
 service tag (the default is `0x8100`; nothing else is accepted, and it
-needs a tag). The decoded fields are what a block without a park reads
-(only the outer VLAN fields and `ether_type`, the TPID it stops at, for
-a frame whose L3 it cannot reach); what a block with a park reads of the
-same bytes is carried under `_deep`, which the interpreter evaluates
-such a block on (§ Layer 7, "Parse-through"). `truncate_to` is refused
-on a frame whose two readings differ.
+needs a tag). The decoded fields are what every prelude reads, through
+both tags (§ Parse-through): the outer tag's VLAN fields and the
+packet's own. `truncate_to` is refused on a frame read through a
+second tag, an 802.1ad tag or an IPv6 extension or fragment header.
 
 A seventh builder, `icmperr()`, produces an ICMP **error**: the 8-byte
 ICMP header (whose "unused" word carries the RFC 1191 next-hop MTU for
@@ -477,6 +465,32 @@ All ICMP frames the builder produces now carry a **correct** checksum
 (they carried a zero placeholder until ICMP-error NAT existed), and the
 BPF oracle validates the ICMP and embedded-IP checksums of every
 asserted `output_packet` alongside the outer IP and L4 ones.
+
+## Parse-through: what every prelude reads past
+
+Every block's parse prelude reads past the same headers to the packet's transport header (`fwl/fwl/parse_through.py`), and so do the XDP NAT that translates what the rules matched and a Layer 7 park's own parse:
+
+- **Two VLAN tags**: an outer tag with TPID `0x8100` or `0x88A8` (802.1ad) and an `0x8100` tag behind it (§ VLAN 802.1Q, "Stacked tags"). `pkt.vlan_id` and `pkt.vlan_priority` are the outer tag's. A third tag, or the legacy `0x9100` TPID, is not read through: the frame is not IP to the rules.
+- **IPv4 options**, by the header length. A header length below 20 leaves the transport fields unread.
+- **The IPv6 extension-header chain**: hop-by-hop options (0), routing (43), destination options (60) and fragment (44) headers, **five at most**: every chain RFC 8200 § 4.1 recommends of these four (hop-by-hop, destination options, routing, fragment, destination options). The protocol is the next header the walk ends on, the ports, TCP flags and ICMPv6 type and code are read where it ends, and `conntrack6` keys the flow by them. Other headers end the walk and are the protocol: authentication (51) and ESP (50), which no receiver gets past without a security association, and anything else. A chain longer than five, or cut short by the frame, leaves the protocol at the header the walk stopped at and the transport fields unread.
+- **Fragments.** An IPv6 fragment's protocol is its upper layer's, wherever its fragment header sits in the chain, and a first fragment's transport fields are read behind it, as an IPv4 first fragment's are. A later fragment of either family carries no transport header and reads none (a tc block gives one its first fragment's fields, § IP fragments, "The rules", when its fragment header follows the fixed header of an untagged frame).
+
+**The XDP NAT** (§ NAT) finds the IPv4 header it translates the same way: `masquerade`, `snat`, `dnat`, the translation of their replies and of ICMP errors read and rewrite through both tags, which stay as they were, and past IPv4 options, behind which the ports are found. A header with options has its checksum updated by the difference (RFC 1624), one without recomputed as before. An ICMP error's embedded header must still have none.
+
+**Records and answers.** A drop event and a flow record name the tuple the rules read, through the tags and the chain. A `reject` is a `drop` for a frame behind two tags or an 802.1ad tag, as for IPv4 options and now an IPv6 extension header (§ Reject): its answer is not built behind them.
+
+**What does not read through.** The tc translations of an endpoints zone (Services and their reverse, `masquerade` and `masquerade6`, `snat_remote`, direct server return, the handoff) read an untagged IPv4 header without options, and IPv6 without extension headers or with a fragment header alone, as they always have; anything else is left untranslated and meets the policy as it is (§ Services, § Masquerade, "Not translated"). At a tc ingress hook the kernel has already taken a frame's outer tag off into the skb, so a tag in the frame there is a second one. The difference parse-through makes there is only that a rule by port now matches such a packet. The egress tracker (§ 6.9) reads one tag. The routed forward of a redirect (§ 6.3) routes untagged IPv4 and IPv6 and bridges a tagged frame, whose next hop is its VLAN's, as before; it asks the FIB about an IPv6 packet's protocol behind the extension-header chain, as the kernel's own forwarding does for a rule that selects by protocol.
+
+**What changed.** Until this release only a block with a Layer 7 park read through; every other block read an `0x8100` outer tag only and the IPv6 fixed header only (FWL_V02_SPEC.md "Extension headers"), and the XDP NAT read one `0x8100` tag at most and no options. So:
+
+- a doubly tagged frame, or one with an 802.1ad tag, was not IP to the rules: it took the non-IP early out and went to the stack whatever the policy said, `default drop` included. Now it meets the rules, conntrack, the NAT and the forwarding by the packet behind the tags.
+- an IPv6 packet behind an extension header had that header for its protocol and no transport field: a deny-list by port (`drop if pkt.proto == tcp and pkt.dst_port == 22` over `default allow`) passed it, an allow-list by protocol and port with `default drop` dropped it, an MLD report (ICMPv6 behind a hop-by-hop header) was not `icmp6`, and `conntrack6` keyed it on ports 0. Now each is read as the packet behind the chain.
+- an IPv6 fragment's protocol was `ipv6-frag` in an `@xdp` block, with no ports; now it is its upper layer's, with a first fragment's ports, and a later fragment of a TCP datagram reads `invalid` to conntrack (TCP without SYN), as an IPv4 later fragment always has.
+- a packet with IPv4 options, or behind two tags, that a NAT rule matched crossed untranslated (a masquerade sent it out with the inside address, a port forward delivered it to the box), and an ICMP error with options in its outer header stopped at the box's own address. Now they are translated.
+
+**What it costs.** Measured over the corpus, the examples and the agent's shapes (2,210 policies, 1,126 objects, 1,274 programs): every program loads on Linux 6.6.164 and 6.12; the instructions verified fall 18% in total on 6.6 and 15% on 6.12, the median program's unchanged (the prelude no longer branches on a tag: the verifier walks the rest of a program once, with one unknown offset, where it walked it once per tag count; a small program verifies the walks besides, about 750 instructions more); the largest program verifies 205,450 (+1.5%). The stack of the agent's widest programs is unchanged (480 bytes on 6.6, 448 on 6.12); among its other shapes it grows by 32 bytes at most on 6.6 (an uplink's `@tc_ingress`, to 416). Per packet, by `BPF_PROG_TEST_RUN` on one CPU of an i5-13600KF: 1 to 6 ns more for an untagged or singly tagged frame (the call of the walk); a doubly tagged frame or one with options through a port forward costs what any frame there does (24 to 25 ns) where it used to cost 6 to 9 ns, untranslated.
+
+**The oracles.** The builders decode a frame as every prelude reads it. Corpus `62_nat_parse_through` (`masquerade`, `snat` and port forwards through both tags and past options, a reply translated back through both, a header length below 20 left alone, the tc translations leaving a segment behind an extension header alone) and the cases of `60_l7_parse` that read through without a park, every one through all three oracles; `fwl/tests/unit/test_l7_parse_through.py` plants defects in each oracle (a walk that reads no extension header, a parse or a NAT that reads one tag, a NAT that reads no options, sums 20 bytes of a header with options, or reads the ports 20 bytes in) and turns cases red. `tests/system/test_nat_parse_through.py` connects through port forwards on veths in network namespaces over six paths (untagged, 802.1Q, 802.1ad, 802.1ad and 802.1Q, two 802.1Q tags, IPv4 options), both ways, the kernels' own stacks checking every checksum the NAT rewrote; its control, the NAT reading as it did before, fails the four paths it does not read while the rules still match there.
 
 ## Conntrack: `conntrack(pkt).state`
 
@@ -614,12 +628,11 @@ The four states:
   the 5-tuple with the two 16-byte addresses as on the wire (`struct
   ConnKey6` in `include/f/types.h`, 40 bytes), the value the IPv4 map's,
   and lookup, refresh, classification, teardown marks and entry creation
-  are the rules above. The ports are the L4 parse's at the fixed offset
-  after the IPv6 header: a frame behind an extension header keys with
-  ports 0 and its own next header, so it never matches a TCP or UDP
-  flow. In a block with a Layer 7 park the ports are read behind the
-  extension-header chain (§ Layer 7, "Parse-through"), so such a frame
-  keys with its own flow's tuple. `related` is an ICMPv6 error, types 1 to 4 (destination
+  are the rules above. The protocol and ports are the L4 parse's, where
+  the walk of the extension-header chain ends (§ Parse-through), so a
+  frame behind extension headers keys with its own flow's tuple; one
+  behind a chain the walk does not get past keys with ports 0 and the
+  header the walk stopped at, and never matches a TCP or UDP flow. `related` is an ICMPv6 error, types 1 to 4 (destination
   unreachable, packet too big, time exceeded, parameter problem),
   whose embedded IPv6 header and first 8 transport bytes name a tracked
   flow; packet too big is the one IPv6 cannot do without, since routers
@@ -1016,7 +1029,7 @@ The answer's source is the address the packet was sent to, its TTL or hop limit 
 
 - a TCP RST, an ICMP message other than an echo request (an error is never answered with an error; RFC 1122 § 3.2.2), an ICMPv6 message other than an echo request (neighbour discovery and multicast listener reports among them);
 - a frame whose Ethernet destination is a group or the broadcast address; an IPv4 source or destination in `0.0.0.0/8` or from `224.0.0.0` up (multicast, the reserved block, the limited broadcast); an IPv6 multicast source or destination, and the unspecified source;
-- a fragment other than the first, an IPv4 header with options, an IPv6 fragment;
+- a fragment other than the first, an IPv4 header with options, an IPv6 packet behind an extension header (a fragment header included), a frame behind two tags or an 802.1ad tag: the rules read through all of these (§ Parse-through), the answer is not built behind them;
 - a packet too short to quote (an IP datagram of less than 28 bytes, an IPv6 payload of less than 8).
 
 **The budget.** A program answers at most 100 packets a second (`reject_abi.RATE`; the window is the program's own map, `fwl_reject_rl_<zone>`). Past that a `reject` is `drop` until the next second. An answer is 54 or 70 bytes on the wire (74 or 110 for IPv6) whatever the size of the packet it answers, so the most a flood with forged sources can aim at anybody through one zone is 100 such packets a second: 11 kB.
@@ -1702,8 +1715,18 @@ outside that range is a compile error.
   emitter captures them into locals up front, and the interpreter
   mirrors this).
 - **IPv4 only.** v0.4 NAT translates IPv4 only (the `fwl_nat` key is
-  32-bit). An IPv6 frame is never rewritten and creates no mapping. Only the no-IP-options common case (`ihl == 5`) is
-  rewritten.
+  32-bit). An IPv6 frame is never rewritten and creates no mapping.
+- **Through tags and options.** The IPv4 header is found as every
+  prelude finds it (§ Parse-through): through an 802.1Q or 802.1ad tag
+  and an 802.1Q tag behind it, which stay as they were, and past IPv4
+  options, behind which the ports are read and rewritten. The header
+  checksum is recomputed over the 20 bytes of a header without options,
+  and updated by the difference (RFC 1624) for one with them. A header
+  length below 20 is not translated (its transport header is not read
+  either). Until parse-through, every NAT rewrite declined a header
+  with options and read one `0x8100` tag at most, so such a packet,
+  which the rules matched, crossed untranslated: a masquerade sent it
+  out with the inside address.
 
 ### ICMP-error translation (RFC 5508 § 4.2)
 
@@ -1730,7 +1753,8 @@ that de-NATs a flow's replies de-NATs the errors about it.
 - **Three checksums.** The embedded IP header's checksum is updated for
   its changed address; the ICMP checksum, which covers the embedded
   datagram, is updated for every word changed inside it (including that
-  embedded checksum); the outer IP checksum is recomputed. Note that
+  embedded checksum); the outer IP checksum is recomputed (updated by
+  the difference when the outer header carries options). Note that
   the embedded IP checksum absorbs an address change **exactly**, so an
   address-only translation leaves the ICMP checksum unmoved; only a
   changed embedded PORT makes that update observable.
@@ -1741,8 +1765,9 @@ that de-NATs a flow's replies de-NATs the errors about it.
   whichever host last pinged the sender.
 - **Bounds.** The whole 8-byte ICMP header, 20-byte embedded IP header
   and 8 embedded transport bytes must be present, and the embedded
-  header must have `ihl == 5`. Anything less names no flow: the error
-  is neither `related` nor translated.
+  header must have `ihl == 5` (the outer one may carry options, and
+  tags, as any translated packet). Anything less names no flow: the
+  error is neither `related` nor translated.
 - **Counted.** `icmp_error` in the `nat` section of `fctl status`, a
   subset of `denat`. It is reported even at zero: a masquerading
   gateway carrying return traffic and translating no ICMP errors is a
@@ -2958,9 +2983,9 @@ A UDP datagram larger than the path's MTU leaves its sender as fragments, and so
 
 ### The rules
 
-The rules of an `@xdp` block read a fragment as the parse prelude always has: a later IPv4 fragment has no port, TCP flag or ICMP field, and an IPv6 fragment's protocol is next header 44, behind which nothing is read (FWL_V01_SPEC's tiny-fragment rule). A tc block's rules (a pod's NetworkPolicy) read one as its datagram:
+The rules of an `@xdp` block read a fragment as the parse prelude does (§ Parse-through): a first fragment's transport header is read, a later fragment has no port, TCP flag or ICMP field (FWL_V01_SPEC's tiny-fragment rule), and an IPv6 fragment's protocol is its upper layer's, wherever its fragment header sits in the chain. A tc block's rules (a pod's NetworkPolicy) read one as its datagram:
 
-- **An IPv6 fragment** of an untagged frame, with a fragment header straight after the fixed header, has the upper layer's protocol: `pkt.proto == udp` holds for every fragment of a UDP datagram, as it does in IPv4. A first fragment's transport header is read behind the fragment header (ports, TCP flags, ICMPv6 type and code), as an unfragmented packet's is.
+- **An IPv6 fragment** has the upper layer's protocol: `pkt.proto == udp` holds for every fragment of a UDP datagram, as it does in IPv4. A first fragment's transport header is read behind the fragment header (ports, TCP flags, ICMPv6 type and code), as an unfragmented packet's is.
 - **A first fragment that is admitted** (by an `allow`, a delivery (`redirect to` an endpoints zone), the default, or a Tier 2 `allow`: whatever would create conntrack state) is remembered for its datagram's later fragments, when it is untagged, IPv4 with no options or IPv6 as above, and its transport header is whole (TCP's 20 bytes; at least the four bytes of ports, or ICMP type and code, of UDP, ICMP and ICMPv6). What is remembered is what the rules read: the first four transport bytes and the TCP flags, under the addresses the rules read the fragment with; behind the Services translation, the backend's.
 - **A later fragment** of a datagram whose first fragment was remembered is read with its ports, TCP flags or ICMP type and code, so it meets the rules (and conntrack, whose flow its ports now name) as its first fragment did. A rule that admits by port admits it; a large DNS answer to a pod isolated for ingress is established in every fragment.
 - **Anything else** is read as before: a later fragment whose first was not seen, was dropped, was cut short (a TCP first fragment too short for its flags) or arrived after a reload has no transport field, and a rule that admits by port drops it. So the tiny-fragment rule holds for every fragment the rules could not judge by its first: what it carries cannot choose the ports it is read with, which come only from a first fragment these rules admitted. A fragment can overlap no port: the ports are in the first eight bytes of the datagram, and a later fragment starts at eight or more.
@@ -2971,7 +2996,7 @@ Judging a later fragment by its first fragment's fields is what reassembly would
 
 ### `.pkt` additions
 
-The `tcp`, `udp`, `icmp`, `tcp6`, `udp6` and `icmp6` builders take `frag_id` (the identification: making the frame a fragment), `frag_offset` (bytes, a multiple of 8; 0, the default, is the first fragment) and `more_fragments` (set by default on a first fragment, clear on a later one). The datagram is the transport header and zeros, 40 bytes in all (`pkt.FRAG_DATAGRAM_LEN`), with the whole datagram's length and checksum in its header; a first fragment carries the first 24, a later one 16 zeros. The decoded fields are what an `@xdp` prelude reads (no ports in a later fragment, protocol `ipv6-frag` (next header 44) for an IPv6 one) and, underscored for the translations and a tc block's rules, `_frag_id`, `_frag_offset`, `_frag_more`, the upper-layer `_frag_proto`, a first fragment's `_frag_l4` (source port, destination port, ICMP type) and its `_frag_fields`, every transport field the prelude reads of a whole header. The interpreter reads a tc block's fragment through `frag_rules_view`, never through the decoded fields alone. The BPF oracle reads no ports in a later fragment and reads them after an IPv6 fragment header; it checks a first fragment's transport checksum over the pseudo-header for the 40-byte datagram, and that a later fragment's payload is still zeros, so a translation that wrote a port or a checksum into a later fragment is caught.
+The `tcp`, `udp`, `icmp`, `tcp6`, `udp6` and `icmp6` builders take `frag_id` (the identification: making the frame a fragment), `frag_offset` (bytes, a multiple of 8; 0, the default, is the first fragment) and `more_fragments` (set by default on a first fragment, clear on a later one). The datagram is the transport header and zeros, 40 bytes in all (`pkt.FRAG_DATAGRAM_LEN`), with the whole datagram's length and checksum in its header; a first fragment carries the first 24, a later one 16 zeros. The decoded fields are what an `@xdp` prelude reads (no ports in a later fragment, an IPv6 one's protocol its upper layer's) and, underscored for the translations and a tc block's rules, `_frag_id`, `_frag_offset`, `_frag_more`, the upper-layer `_frag_proto`, a first fragment's `_frag_l4` (source port, destination port, ICMP type) and its `_frag_fields`, every transport field the prelude reads of a whole header. The interpreter reads a tc block's fragment through `frag_rules_view`, never through the decoded fields alone. The BPF oracle reads no ports in a later fragment and reads them after an IPv6 fragment header; it checks a first fragment's transport checksum over the pseudo-header for the 40-byte datagram, and that a later fragment's payload is still zeros, so a translation that wrote a port or a checksum into a later fragment is caught.
 
 ### What the oracles prove, and what they do not
 
@@ -3687,22 +3712,16 @@ allow
 
 Not in this release: the Kubernetes surface (FirewallPolicy's L7 fields, FQDNPolicy's `requireSNIMatch` and `sniSuffices`, `kubectl f drops` by name); the policies the agent writes hold no connection yet. Checks: `fwl/tests/unit/test_l7_tc.py` (the text; the BPF segment by segment against the model with the skb's mark, ingress interface and GSO size; on veths, a client stack's TSO segments, both RSTs through a `@tc_egress` policy that drops them unmarked, a client's Fast Open SYN; planted defects), corpus `61_l7_endpoints`, and `tests/system/test_l7_endpoints.py` (a real `fwd` and `f-l7` on a node whose uplink masquerades).
 
-### Parse-through: what a block with a park reads past
+### Parse-through in a block with a park
 
-The hold predicate is read on the parse prelude's fields, so a segment whose ports the prelude does not read is not held: it goes on to the rules after the park undecided, and its bytes reach the server uninspected. A block with a park therefore reads past what every other block stops at (`fwl/fwl/parse_through.py`), in its prelude and in the park's own parse alike:
+The hold predicate is read on the parse prelude's fields, which read past two tags, IPv4 options and the IPv6 extension-header chain (§ Parse-through), and the park's own parse reads past the same, so a segment behind them is held as an untagged one is. Two things only a block with a park does:
 
-- **Two VLAN tags**: an outer tag with TPID `0x8100` or `0x88A8` (802.1ad) and an `0x8100` tag behind it (§ VLAN 802.1Q, "Stacked tags in a block with a Layer 7 park").
-- **IPv4 options**, by the header length, as every block's prelude reads them.
-- **The IPv6 extension-header chain**: hop-by-hop options (0), routing (43), destination options (60) and fragment (44) headers, **five at most**: every chain RFC 8200 § 4.1 recommends of these four (hop-by-hop, destination options, routing, fragment, destination options). The protocol is the next header the walk ends on, the ports are read where it ends, and `conntrack6` keys the flow by them. Other headers end the walk and are the protocol: authentication (51) and ESP (50), which no receiver gets past without a security association, and anything else.
-- **Fragments.** A first fragment (offset 0, the M flag set), IPv4's or IPv6's wherever its fragment header sits in the chain, is read through to its transport header, so a held port's is held, and the park drops it and counts `frag_drop`: the box does not reassemble, and overlapping fragments are the other classic evasion. A later fragment carries no transport header, so nothing holds it; its datagram cannot be put together without the first fragment. An IPv6 atomic fragment (offset 0, no M flag) is a whole segment and is held as one.
+- **A first fragment is dropped.** A first fragment (offset 0, the M flag set), IPv4's or IPv6's wherever its fragment header sits in the chain, is read through to its transport header, so a held port's is held, and the park drops it and counts `frag_drop`: the box does not reassemble, and overlapping fragments are the other classic evasion. A later fragment carries no transport header, so nothing holds it; its datagram cannot be put together without the first fragment. An IPv6 atomic fragment (offset 0, no M flag) is a whole segment and is held as one.
+- **What the parse cannot reach is dropped.** At the park's place among the rules, before the hold predicate is read, a segment that may be TCP and whose TCP header the parse cannot reach is **dropped and counted `unreachable`**: an IPv6 chain longer than five headers or cut short by the frame, a TCP header past the end of the frame, an IPv4 header length below 20. Whether the block holds it cannot be read, and passing it would pass bytes f-l7 never saw. That is every such segment, whatever its port; an honest client sends none. A rule before the park still decides such a segment as it is written.
 
-At the park's place among the rules, before the hold predicate is read, a segment that may be TCP and whose TCP header this parse cannot reach is **dropped and counted `unreachable`**: an IPv6 chain longer than five headers or cut short by the frame, a TCP header past the end of the frame, an IPv4 header length below 20. Whether the block holds it cannot be read, and passing it would pass bytes f-l7 never saw. That is every such segment, whatever its port; an honest client sends none. A rule before the park still decides such a segment as it is written.
+The walks are global BPF functions (`fwl_l3_of`, `fwl_ip6_chain`, `fwl_l4_lost`), each verified once: the verifier then sees one unknown offset where it would otherwise walk the rest of the program once per tag count and per chain length. An object carries the ones it calls.
 
-The walks are global BPF functions (`fwl_l3_of`, `fwl_ip6_chain`, `fwl_l4_lost`), each verified once: the verifier then sees one unknown offset where it would otherwise walk the rest of the program once per tag count and per chain length.
-
-**Why only a block with a park.** A block without one reads as it always has: the outer `0x8100` tag only, and the IPv6 fixed header only (FWL_V02_SPEC.md "Extension headers"). Its rules on ports and TCP flags therefore do not match an IPv6 packet behind an extension header, and an `0x88A8` or doubly tagged frame is not IP to it. A deny-list (`drop if pkt.proto == tcp and pkt.dst_port == 22` over `default allow`) passes such a packet; an allow-list by protocol and port with `default drop` drops it. That was decided for this milestone and not changed with it: reading through changes what every existing policy does with those packets (an IPv6 MLD report behind its hop-by-hop header becomes `icmp6` to a rule, a doubly tagged frame meets the rules and their forwarding where it used to go to the stack, which the NAT and the translations do not read through either), so it is a change of its own to every policy, with its own release note. Measured over the corpus with it forced on in every block, the cost would be small (`LAYER7_PHASE1.md`, milestone 6).
-
-The oracles: `fwl/tests/corpus/60_l7_parse` (a TLS flow held and denied behind a hop-by-hop header, behind five headers and decided, double-tagged with 802.1ad and with two 802.1Q tags; a chain of six dropped as `unreachable`, UDP behind five not; first fragments of both families dropped, a later one not held; and a block without a park reading the fixed header only, as the deny-list and the allow-list above), each through all three oracles. The builders' `ext="hbh,dst,rt"` on the IPv6 builders and `outer_tpid=0x88a8` (§ VLAN 802.1Q, "Builder additions") make the frames; their decoded fields are what a block without a park reads, and `_deep` what a block with one reads, which the interpreter evaluates such a block on. `fwl/tests/unit/test_l7_parse_through.py` plants a defect in each oracle and turns each case red; `fwl/tests/unit/test_l7_park.py` holds the BPF to the park's model segment by segment through every header above, both families, and plants five defects in the parse.
+The oracles: `fwl/tests/corpus/60_l7_parse` (a TLS flow held and denied behind a hop-by-hop header, behind five headers and decided, double-tagged with 802.1ad and with two 802.1Q tags; a chain of six dropped as `unreachable`, UDP behind five not; first fragments of both families dropped, a later one not held; and a block without a park reading through, as a deny-list and an allow-list), each through all three oracles. The builders' `ext="hbh,dst,rt"` on the IPv6 builders and `outer_tpid=0x88a8` (§ VLAN 802.1Q, "Builder additions") make the frames. `fwl/tests/unit/test_l7_parse_through.py` plants a defect in each oracle and turns each case red; `fwl/tests/unit/test_l7_park.py` holds the BPF to the park's model segment by segment through every header above, both families, and plants five defects in the parse.
 
 ### What the oracles prove
 
@@ -3857,12 +3876,12 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
   v0.4 matches on the numeric byte only. Named constants are a future
   ergonomics item.
 - No ICMP `id`/`sequence` field matching; only `type` and `code`.
-- No extension-header chasing for ICMPv6: a packet behind an extension header has no readable `pkt.icmp6.*` (same conservatism as v0.2 L4 fields), except, in a tc block, a lone fragment header (§ IP fragments, "The rules"), and in a block with a Layer 7 park, the chain up to five headers (§ Layer 7, "Parse-through").
+- ICMPv6 behind more than five extension headers, an authentication or ESP header: `pkt.icmp6.*` is unreadable there (§ Parse-through).
 - No `per=` rate-limit bucket keyed on ICMP type/code.
-- QinQ inner-tag parsing (only the outer tag is exposed).
+- The inner tag's fields: a doubly tagged frame exposes the outer tag's VID and PCP (§ Parse-through).
 - The DEI bit as a readable field.
 - VLAN rewriting / pushing / popping (read-only matching only).
-- `0x88A8` TPID recognition (only `0x8100` triggers VLAN parsing).
+- A third tag, and the legacy `0x9100` TPID: such a frame is not IP to the rules (§ Parse-through).
 - **IPv6 conntrack in a program that does not parse IPv6**: such a
   program's IPv6 packets read `new` and create no entry; one that
   parses IPv6 tracks it in `conntrack6` (§ Conntrack). There is no
@@ -3878,8 +3897,7 @@ What is not defensible is leaving it undecided in the emitter and undocumented h
   payload the error does not carry: no receiver can validate it and no
   oracle can check it, and for TCP the checksum field is not even among
   the 8 bytes. Linux's `nf_nat` skips it for the same reason.
-- **Errors about a flow whose outer header carries IP options.** Every
-  NAT rewrite in v0.4 bails on `ihl != 5`; an ICMP error is no
-  exception. It is still classified `related` (classification walks a
-  variable IHL) and so is admitted, but it stops at the firewall's own
-  address.
+- **Errors whose embedded header carries IP options.** The ports
+  would sit behind them, and nothing reads them there; such an error
+  names no flow and is neither `related` nor translated. (One whose
+  outer header carries options is translated, § NAT.)

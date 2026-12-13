@@ -19,7 +19,6 @@ agent-generated code would be a security and correctness footgun for
 zero gain — the mini-language is ~80 lines of straightforward parsing.
 """
 from __future__ import annotations
-import contextvars
 import ipaddress
 import re
 import struct
@@ -388,19 +387,20 @@ FRAG_LATER_LEN = FRAG_DATAGRAM_LEN - FRAG_FIRST_LEN
 # What an IPv6 fragment's decoded `proto` is: the parse prelude reads the
 # fixed header's next header, 44, which is no protocol a rule can name.
 FRAG6_PROTO = "ipv6-frag"
-# What an IPv6 packet's decoded `proto` is behind a hop-by-hop options
-# header (`icmp6(..., hbh=true)`): the fixed header's next header, 0,
-# behind which the prelude reads nothing either.
+# What an IPv6 packet's decoded `proto` is when the walk stops at a
+# hop-by-hop options header (`EXT6_PROTO`). A packet behind one
+# (`icmp6(..., hbh=true)`, an MLD report) is read through to its own.
 HBH6_PROTO = "ipv6-hopopt"
 # IPv6 extension headers ahead of the transport header (`ext="hbh,dst"`
 # on an IPv6 builder), each 8 bytes, before a fragment header when the
 # builder makes a fragment: `hbh` hop-by-hop options and `dst`
 # destination options (a PadN option filling each), `rt` a routing
 # header of type 253 (RFC 4727, experimental) with no segments left,
-# which a receiver passes over. The parse prelude reads the fixed
-# header's next header, so such a packet's decoded `proto` is the first
-# extension header's (`EXT6_PROTO`) and it has no transport field;
-# `_deep` is what a block with a Layer 7 park reads (`build_packet`).
+# which a receiver passes over. The parse prelude walks the chain to
+# the transport header, up to EXT6_MAX headers, so such a
+# packet's decoded `proto` is its transport protocol; past the bound it
+# is the header the walk stopped at (`EXT6_PROTO`), with no transport
+# field (FWL_V04_SPEC.md § Parse-through).
 _EXT6_BUILDER_FIELDS = frozenset({"ext"})
 _EXT6 = {
   "hbh": (0, bytes([0, 1, 4, 0, 0, 0, 0])),
@@ -409,7 +409,7 @@ _EXT6 = {
 }
 EXT6_PROTO = {0: HBH6_PROTO, 43: "ipv6-route", 44: FRAG6_PROTO,
               60: "ipv6-opts"}
-# The most extension headers a block with a park reads past
+# The most extension headers a prelude reads past
 # (FWL_V04_SPEC.md § IPv6, "Extension headers"); a TCP segment behind
 # more is out of its reach. Stated here as the spec states it, not
 # imported from the emitter (`fwl/tests/unit/test_l7_parse_through.py`
@@ -417,11 +417,6 @@ EXT6_PROTO = {0: HBH6_PROTO, 43: "ipv6-route", 44: FRAG6_PROTO,
 EXT6_MAX = 5
 # The 802.1ad service tag's TPID (`outer_tpid`).
 ETH_P_8021AD = 0x88A8
-# Set while `build_packet` decodes a frame a second time as a block with
-# a park reads it: through both tags of a QinQ frame, an 802.1ad tag,
-# and up to EXT6_MAX extension headers.
-_DEEP: contextvars.ContextVar = contextvars.ContextVar(
-  "fwl_pkt_deep", default=False)
 # A UDP datagram's payload (FWL_V04_SPEC.md § DNS-observed tables):
 # `payload_hex`, any bytes, or a DNS message from its parts --
 #   dns_name     the question's name (default "www.example.com");
@@ -684,25 +679,23 @@ def _eth_header(
   inner_vlan_id: Any = None,
   inner_vlan_priority: Any = None,
   outer_tpid: Any = None,
-) -> tuple[bytes, dict[str, int], bool]:
+) -> tuple[bytes, dict[str, int]]:
   """Build the Ethernet header, inserting 802.1Q tag(s) if requested.
 
-  Returns (header_bytes, vlan_decoded, is_qinq). When either vlan_id
-  or vlan_priority is supplied, a 4-byte tag (TPID 0x8100 + TCI) is
-  inserted after the source MAC and `vlan_decoded` carries the
-  outer vlan_id/vlan_priority keys; otherwise the tag is absent and
-  `vlan_decoded` is empty (an untagged frame, unchanged from
-  pre-v0.4). When an inner tag is also supplied (QinQ), a second
-  0x8100 tag follows the outer one and `is_qinq` is True — v0.4
-  parses the outer tag only, so the caller drops the (now
-  unreachable) L3/L4 decoded fields. `ether_type` is always the real
-  L3 type (0x0800/0x86DD) and follows the tag stack.
+  Returns (header_bytes, vlan_decoded). When either vlan_id or
+  vlan_priority is supplied, a 4-byte tag (TPID 0x8100 + TCI) is
+  inserted after the source MAC and `vlan_decoded` carries the outer
+  vlan_id/vlan_priority keys; otherwise the tag is absent and
+  `vlan_decoded` is empty (an untagged frame, unchanged from pre-v0.4).
+  When an inner tag is also supplied (QinQ), a second 0x8100 tag follows
+  the outer one. `ether_type` is always the real L3 type
+  (0x0800/0x86DD) and follows the tag stack.
 
-  `outer_tpid` 0x88A8 makes the outer tag an 802.1ad service tag, which
-  the prelude does not recognise: L3 is unreachable (`is_qinq`) and no
-  VLAN field is read. Decoded as a block with a Layer 7 park reads it
-  (`_DEEP`), any outer tag and an 802.1Q tag behind it are read through:
-  the VLAN fields are the outer tag's and `is_qinq` is False.
+  `outer_tpid` 0x88A8 makes the outer tag an 802.1ad service tag. The
+  prelude reads through either outer tag and an 802.1Q tag behind it
+  (FWL_V04_SPEC.md § Parse-through): the VLAN fields are the outer
+  tag's, and L3 is reached. Anything but a lone 802.1Q tag also sets
+  `_stacked`.
   """
   has_outer = vlan_id is not None or vlan_priority is not None
   has_inner = inner_vlan_id is not None or inner_vlan_priority is not None
@@ -717,23 +710,15 @@ def _eth_header(
     vid, pcp = _validated_vlan(vlan_id, vlan_priority)
     header += struct.pack(">HH", tpid, _vlan_tci(vid, pcp))
     vlan_decoded = {"vlan_id": vid, "vlan_priority": pcp}
+    if has_inner or tpid != _ETH_P_8021Q:
+      # Not a lone 802.1Q tag: what a `reject` answer is not built
+      # behind (`reject_abi.answer`). Underscored: no rule names it.
+      vlan_decoded["_stacked"] = True
     if has_inner:
       ivid, ipcp = _validated_vlan(inner_vlan_id, inner_vlan_priority)
       header += struct.pack(">HH", _ETH_P_8021Q, _vlan_tci(ivid, ipcp))
   header += struct.pack(">H", ether_type)
-  if _DEEP.get():
-    return header, vlan_decoded, False
-  if tpid != _ETH_P_8021Q:
-    return header, {}, True
-  return header, vlan_decoded, has_inner
-
-
-def _qinq_resolved(fields: dict[str, Any]) -> int:
-  """The EtherType the prelude of a block without a park stops at in a
-  frame whose L3 it cannot reach (`_eth_header`'s `is_qinq`): an
-  802.1ad outer TPID, or the TPID of an inner 802.1Q tag."""
-  return ETH_P_8021AD if fields.get("outer_tpid") == ETH_P_8021AD else (
-    _ETH_P_8021Q)
+  return header, vlan_decoded
 
 
 def _ipv4_to_bytes(addr: Any, field: str = "ip") -> bytes:
@@ -1115,7 +1100,7 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     + _ipv6_to_bytes(src, "src_ip")
     + _ipv6_to_bytes(dst, "dst_ip")
   )
-  eth, vlan_decoded, is_qinq = _eth_header(
+  eth, vlan_decoded = _eth_header(
     _ETH_P_IPV6, fields.get("vlan_id"), fields.get("vlan_priority"),
     fields.get("inner_vlan_id"), fields.get("inner_vlan_priority"),
     fields.get("outer_tpid"),
@@ -1135,10 +1120,8 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
     nxt = numbers[i + 1] if i + 1 < len(numbers) else next_header
     l4 = bytes([nxt]) + chain[i][1] + l4
   raw = eth + ipv6_header + l4
-  if not is_qinq:
-    decoded = _ext6_decoded(decoded, numbers, frag, proto_str)
-  decoded = ({**vlan_decoded, "ether_type": _qinq_resolved(fields)}
-             if is_qinq else {**decoded, **vlan_decoded})
+  decoded = _ext6_decoded(decoded, numbers, frag, proto_str)
+  decoded = {**decoded, **vlan_decoded}
   return Packet(raw=raw, fields=decoded)
 
 
@@ -1163,37 +1146,34 @@ def _ext6_decoded(decoded: dict[str, Any], numbers: list[int],
   """What the prelude reads of an IPv6 packet behind the extension
   headers `numbers` (the fragment header last, when `frag`).
 
-  As every block reads it: the fixed header's next header is the
-  protocol, and behind an extension header nothing is read; a lone
-  fragment header is `_frag_decoded`'s. As a block with a Layer 7 park
-  reads it (`_DEEP`): the chain is walked, up to EXT6_MAX headers. A
-  first fragment's transport fields are read, as an IPv4 first
-  fragment's are, a later one has none, and its protocol is the
-  fragment header's next header; past the bound the protocol is the
+  The chain is walked, up to EXT6_MAX headers (FWL_V04_SPEC.md §
+  Parse-through). A first fragment's transport fields are read, as an
+  IPv4 first fragment's are, a later one has none, and its protocol is
+  the fragment header's next header; past the bound the protocol is the
   header the walk stopped at, and no transport field is read.
+
+  `_ext6` counts the headers other than a fragment header: a segment
+  behind them is not one the park's tc companion rewrites
+  (`l7_model.Segment.plain`), nor one the tc translations read, which
+  read a fragment header alone. Underscored as `_ihl` is: no rule can
+  name it.
   """
   if not numbers:
     return decoded
   gated = _L4_GATED_KEYS + _ICMP_GATED_KEYS
-  if not _DEEP.get():
-    if numbers == [_IPPROTO_FRAGMENT]:
-      return _frag_decoded(decoded, frag, proto, True)
-    out = {k: v for k, v in decoded.items() if k not in gated}
-    out["proto"] = EXT6_PROTO[numbers[0]]
-    return out
   if len(numbers) > EXT6_MAX:
     out = {k: v for k, v in decoded.items() if k not in gated}
     out["proto"] = EXT6_PROTO[numbers[EXT6_MAX]]
     return out
+  others = len(numbers) - (frag is not None)
   if frag is None:
-    # How many there are: a segment behind them is not one the park's
-    # tc companion rewrites (`l7_model.Segment.plain`). Underscored as
-    # `_ihl` is: no rule can name it.
-    return {**decoded, "_ext6": len(numbers)}
+    return {**decoded, "_ext6": others}
   out = _frag_decoded(decoded, frag, proto, True)
   out["proto"] = proto
   if frag[1] == 0:
     out.update({k: decoded[k] for k in gated if k in decoded})
+  if others:
+    out["_ext6"] = others
   return out
 
 
@@ -1294,19 +1274,15 @@ def _build_eth_frame(fields: dict[str, Any]) -> Packet:
   """
   ether_type = _validated_ethertype(fields.get("ethertype"))
   payload = _eth_payload(fields)
-  eth, vlan_decoded, is_qinq = _eth_header(
+  eth, vlan_decoded = _eth_header(
     ether_type, fields.get("vlan_id"), fields.get("vlan_priority"),
     fields.get("inner_vlan_id"), fields.get("inner_vlan_priority"),
     fields.get("outer_tpid"),
   )
-  # `ether_type` here means "what the emitted parser RESOLVES to",
-  # not "what the frame ultimately carries". v0.4 parses the outer tag
-  # only, so behind a second tag the value it lands on is the inner
-  # TPID — 0x8100, which is neither ETH_P_IP nor ETH_P_IPV6. That is
-  # not a technicality: double-tagged frames are one of the things a
-  # badly-segmented corporate LAN actually emits, and 802.1Q stacking
-  # is only expressible as a non-IP frame because of it.
-  resolved = _qinq_resolved(fields) if is_qinq else ether_type
+  # What the emitted parser resolves to: the EtherType behind the tags
+  # it reads through (an outer 802.1Q or 802.1ad tag and an 802.1Q tag
+  # behind it).
+  resolved = ether_type
   decoded: dict[str, Any] = {"ether_type": resolved}
   decoded.update(vlan_decoded)
   # An Ethernet / IPv4 ARP body's sender address, for the endpoint
@@ -1397,36 +1373,6 @@ def _udp_payload(fields: dict[str, Any], frag) -> bytes:
 
 
 def build_packet(fields: dict[str, Any]) -> Packet:
-  """Build a Packet from a decoded-fields dict (`_build_packet`).
-
-  A frame a block with a Layer 7 park reads differently from every
-  other block (a second VLAN tag, an 802.1ad tag, IPv6 extension
-  headers: FWL_V04_SPEC.md § IPv6 and § VLAN 802.1Q) carries that
-  reading too, under `_deep`: the decoded fields of the same bytes,
-  read through. The interpreter evaluates a block with a park on it.
-  """
-  packet = _build_packet(fields)
-  if _DEEP.get() or not (
-      fields.get("ext") or fields.get("hbh") or "outer_tpid" in fields
-      or fields.get("inner_vlan_id") is not None
-      or fields.get("inner_vlan_priority") is not None
-      or (str(fields.get("proto", "")).endswith("6")
-          and "frag_id" in fields)):
-    return packet
-  token = _DEEP.set(True)
-  try:
-    deep = _build_packet(fields)
-  finally:
-    _DEEP.reset(token)
-  if deep.raw != packet.raw:
-    raise AssertionError("a frame decoded twice was built twice")
-  if deep.fields == packet.fields:
-    return packet
-  return Packet(raw=packet.raw, fields={**packet.fields,
-                                        "_deep": deep.fields})
-
-
-def _build_packet(fields: dict[str, Any]) -> Packet:
   """Build a Packet from a decoded-fields dict.
 
   Sensible defaults are filled in for missing fields so corpus
@@ -1586,24 +1532,22 @@ def _build_packet(fields: dict[str, Any]) -> Packet:
       c = _l4_checksum(src4, dst4, proto_num, l4) or 0xFFFF
     l4 = l4[:6] + struct.pack(">H", c) + l4[8:]
 
-  eth, vlan_decoded, is_qinq = _eth_header(
+  eth, vlan_decoded = _eth_header(
     _ETH_P_IP, fields.get("vlan_id"), fields.get("vlan_priority"),
     fields.get("inner_vlan_id"), fields.get("inner_vlan_priority"),
     fields.get("outer_tpid"),
   )
-  # v0.4 parses the outer tag only: behind a second tag the L3/L4
-  # headers are unreachable, so the decoded dict exposes just the
-  # outer VLAN fields (mirrors the emitter leaving v4_ok/l4_ok at 0).
-  decoded = ({**vlan_decoded, "ether_type": _qinq_resolved(fields)}
-             if is_qinq else {**decoded, **vlan_decoded})
-  decoded = _apply_ihl_to_decoded(decoded, ihl, is_qinq)
+  # Read through both tags of a QinQ frame and an 802.1ad tag, as every
+  # prelude reads (FWL_V04_SPEC.md § Parse-through): the VLAN fields
+  # are the outer tag's.
+  decoded = {**decoded, **vlan_decoded}
+  decoded = _apply_ihl_to_decoded(decoded, ihl)
   decoded.pop("dsr", None)
-  if dsr is not None and not is_qinq:
+  if dsr is not None:
     decoded["_dsr"] = decode_dsr_option(options)
   if frag is not None:
     l4 = _frag_wire(l4, frag)
-    if not is_qinq:
-      decoded = _frag_decoded(decoded, frag, decoded.get("proto"), False)
+    decoded = _frag_decoded(decoded, frag, decoded.get("proto"), False)
   raw = eth + ip_header + options + l4
   return Packet(raw=raw, fields=decoded)
 
@@ -1729,7 +1673,7 @@ def _validated_ihl(raw: Any) -> int:
 
 
 def _apply_ihl_to_decoded(
-  decoded: dict[str, Any], ihl: int, is_qinq: bool
+  decoded: dict[str, Any], ihl: int
 ) -> dict[str, Any]:
   """Mirror the emitter's IHL guard on the decoded-fields dict.
 
@@ -1740,18 +1684,14 @@ def _apply_ihl_to_decoded(
   consumes this dict, so it has to lose the same fields or the two
   oracles disagree on a frame neither of them is wrong about.
 
-  `_ihl` is recorded (never stripped) because the NAT helpers bail on
-  `ip->ihl != 5` — the interpreter's NAT model reads it to mirror that
+  `_ihl` is recorded (never stripped) because the tc translations bail
+  on `ip->ihl != 5` — the interpreter's models read it to mirror that
   bail-out. The leading underscore keeps it out of the FWL field
   namespace.
   """
   out = dict(decoded)
   for key in _NON_FIELD_BUILDER_KEYS:
     out.pop(key, None)
-  if is_qinq:
-    # A double-tagged frame exposes no L3/L4 fields at all; the IHL of
-    # an unreachable header is not a property anything can observe.
-    return out
   out["_ihl"] = ihl
   if ihl >= 5:
     return out
@@ -2161,6 +2101,17 @@ def _reject_unknown_keys(
       raise ValueError(f"unknown field {key!r} at {where}")
 
 
+def _reads_through(fields: dict[str, Any]) -> bool:
+  """Whether the prelude reads past a second tag, an 802.1ad tag or an
+  IPv6 extension or fragment header to reach this frame's fields."""
+  return bool(
+    fields.get("ext") or fields.get("hbh") or "outer_tpid" in fields
+    or fields.get("inner_vlan_id") is not None
+    or fields.get("inner_vlan_priority") is not None
+    or (str(fields.get("proto", "")).endswith("6")
+        and "frag_id" in fields))
+
+
 def _build_from_spec(builder_text: str, truncate_to: Any) -> Packet:
   """Build a Packet from a builder string + optional truncate_to.
 
@@ -2174,8 +2125,8 @@ def _build_from_spec(builder_text: str, truncate_to: Any) -> Packet:
   if truncate_to is not None:
     if not isinstance(truncate_to, int) or truncate_to < 0:
       raise ValueError("truncate_to must be ≥ 0")
-    if "_deep" in packet.fields and truncate_to < len(packet.raw):
-      # What a block with a park reads of a cut frame is not modelled.
+    if _reads_through(fields) and truncate_to < len(packet.raw):
+      # What the prelude reads of such a cut frame is not modelled.
       raise ValueError(
         "truncate_to is not modelled behind a second tag, an 802.1ad "
         "tag or an IPv6 extension header")

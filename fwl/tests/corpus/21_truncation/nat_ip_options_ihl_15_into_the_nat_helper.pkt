@@ -7,9 +7,12 @@ source_fw: |
 state:
   nat:
     masq_ip: "198.51.100.9"
-# ihl=15 reaches `ip->ihl != 5` in fwl_find_ipv4. The helper declines, so an options-bearing packet crosses a masquerading firewall with its ORIGINAL source address — visible here as the absence of a rewrite.
+# ihl=15 carries 40 bytes of options, which fwl_find_ipv4 reads past as the prelude does (FWL_V04_SPEC.md § Parse-through): the source is translated, the header checksum updated by the difference, and the ports and TCP checksum are found behind the options. Before parse-through every NAT helper declined such a packet, which crossed a masquerading firewall with its original source address.
 test_packet:
   builder: tcp(src_ip="172.16.3.1", dst_ip="1.1.1.1", dst_port=443, ihl=15, syn=true)
 expected:
   compiles: true
   bpf_action: allow
+  output_packet:
+    src_ip: "198.51.100.9"
+    ihl: 15

@@ -1119,11 +1119,6 @@ def evaluate_full(
   """
   token = _TRACE.set(trace)
   cpu_token = _CPU.set(cpu)
-  if getattr(program, "l7_park", None) is not None:
-    # A block with a park reads through a second VLAN tag and the IPv6
-    # extension-header chain (FWL_V04_SPEC.md § Layer 7,
-    # "Parse-through"): the frame as `pkt.build_packet` decoded it so.
-    packet = packet.get("_deep", packet)
   if l7 is None and getattr(program, "l7_park", None) is not None:
     l7 = L7Env(fresh=False)
   if l7 is not None:
@@ -1471,15 +1466,14 @@ def _evaluate_policy(
   egress = program.hook.kind == ast.HOOK_TC_EGRESS
   if l7env is not None and egress and l7env.marked:
     return EvalResult(action=XdpAction.PASS, decided_by="l7_mark")
-  # The server-facing check parses as a block with a park does, in
+  # The server-facing check parses as every prelude does, in
   # every @xdp block of the bundle (`fwl_l7_parse`), in a @tc_ingress
   # block with a park, and in the @tc_egress block of a zone whose
   # @tc_ingress holds flows.
   checks = l7env is not None and (
     not program.hook.is_tc or park is not None
     or (egress and program.hook.interface in l7env.tc_holders))
-  if checks and not held and _l7_reply(
-      packet.get("_deep", packet), ct, l7env):
+  if checks and not held and _l7_reply(packet, ct, l7env):
     return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
@@ -3091,20 +3085,20 @@ def _nat_work_init(packet: dict[str, Any]) -> dict[str, Any]:
 
 
 def _nat_can_parse(packet: dict[str, Any]) -> bool:
-  """Mirror `fwl_find_ipv4`: which frames the NAT helpers will touch.
+  """Mirror `fwl_find_ipv4`: which frames the XDP NAT helpers touch.
 
-  The emitted helper bails on a non-IPv4 EtherType, on a frame too
-  short for the fixed header, and — the case nothing modelled — on
-  `ip->ihl != 5`. An IP-options packet therefore passes through every
-  NAT rule completely untranslated. Without this the interpreter
-  rewrote a frame the compiled program leaves alone, and the
-  divergence would have been reported as a compiler defect.
+  IPv4, read as every prelude reads it (through an 802.1Q or 802.1ad tag
+  and an 802.1Q tag behind it, and past IPv4 options: the decoded
+  fields are already that reading). The helper bails on a non-IPv4
+  EtherType, on a frame too short for the fixed header, and on a header
+  length below 20, whose transport header the prelude does not read
+  either.
   """
   if packet.get("ether_type") not in (None, 0x0800):
     return False
   if "proto" not in packet:
     return False
-  return packet.get("_ihl", 5) == 5
+  return packet.get("_ihl", 5) >= 5
 
 
 def _apply_ingress_denat(packet: dict[str, Any], ctx: "_Ctx") -> None:
@@ -4271,6 +4265,10 @@ def frag_view(packet: dict[str, Any],
   proto = packet.get("_frag_proto")
   if fid is None or "vlan_id" in packet or proto not in _FRAG_PROTOS:
     return packet, False
+  if packet.get("_ext6"):
+    # The translations read a fragment header straight after the fixed
+    # header, and no other extension header (`fwl_frag6`).
+    return packet, False
   v6 = packet.get("ether_type") == 0x86DD
   if v6:
     src, dst = (_ipv6_to_int(packet["src_ip6"]),
@@ -4315,18 +4313,16 @@ def frag_result(work: dict[str, Any], view: dict[str, Any], later: bool,
 
   For anything that is no fragment, the translation's own `packet` and
   `rewrite`. A later fragment has no ports to rewrite. And the rules
-  read a fragment as `work` with the rewritten addresses: an IPv6
-  fragment or a later one shows them no ports, whatever the
-  translation wrote in the first fragment.
+  read a fragment as `work` with the rewritten addresses, and a first
+  fragment, of either family, with the rewritten ports (the prelude
+  reads through an IPv6 fragment header, FWL_V04_SPEC.md §
+  Parse-through).
   """
   if view is work:
     return packet, rewrite
   if later:
     rewrite = {k: v for k, v in rewrite.items() if k not in _PORT_KEYS}
-  hidden = later or work.get("ether_type") == 0x86DD
-  seen = {k: v for k, v in rewrite.items()
-          if not (hidden and k in _PORT_KEYS)}
-  out = {**work, **seen}
+  out = {**work, **rewrite}
   if not later and work.get("_frag_l4") is not None:
     # The first fragment's header now carries the rewritten ports, which
     # is what the next step reads there.
@@ -4373,6 +4369,11 @@ def frag_rules_view(packet: dict[str, Any],
   fid = packet.get("_frag_id")
   proto = packet.get("_frag_proto")
   if fid is None or "vlan_id" in packet or "proto" not in packet:
+    return packet, None
+  if packet.get("_ext6"):
+    # Noted and looked up only behind a fragment header straight after
+    # the fixed header (`fwl_frag_note`, `fwl_frag_rules6`); the prelude
+    # reads a first fragment's transport header itself.
     return packet, None
   v6 = packet.get("ether_type") == 0x86DD
   if v6:
@@ -4443,6 +4444,10 @@ def _svc6_flow(packet: dict[str, Any]) -> tuple | None:
   IPv6 whose next header is TCP or UDP, with both ports. Addresses are
   `ipaddress.IPv6Address`, as `service_lb` keys an IPv6 flow."""
   if "vlan_id" in packet or packet.get("ether_type") != 0x86DD:
+    return None
+  if packet.get("_ext6"):
+    # An extension header other than a lone fragment header: the
+    # translation does not read past it (`fwl_frag6`).
     return None
   proto = service_lb.PROTOS.get(packet.get("proto"))
   if proto is None:
@@ -5462,6 +5467,10 @@ def _masq6_flow(packet: dict[str, Any]) -> tuple | None:
   ICMPv6 (ports 0), addresses as `ipaddress.IPv6Address`. None for
   anything else."""
   if "vlan_id" in packet or packet.get("ether_type") != 0x86DD:
+    return None
+  if packet.get("_ext6"):
+    # Not past an extension header other than a lone fragment header
+    # (`fwl_frag6`).
     return None
   if packet.get("src_ip6") is None or packet.get("dst_ip6") is None:
     return None
