@@ -1228,7 +1228,7 @@ def test_the_documented_policies_pass_their_own_tests():
               "  pass  the blocklist\n"
               "  @tc_egress(pods): 4 rules in the node's policy") in section
       assert firewall.format_check(c) in section
-  assert names == ["ssh-guard", "node-ssh"]
+  assert names == ["ssh-guard", "node-ssh", "no-tiktok"]
 
 def test_the_documented_ban_is_one_budget_for_the_node():
   """The page's ssh-guard counts the four SYNs on four CPUs as one

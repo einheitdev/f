@@ -33,7 +33,9 @@ other nodes.
 and diffs every table, as before, and builds the engine again): any
 FQDNPolicy in the cluster (fqdn.py's tables read the DNS Service's
 backends and every pod's address; not worth the machinery while they
-are rare); a change to the FirewallPolicies in force on this node; this
+are rare); a change to the FirewallPolicies in force on this node, or
+one of them with rules by name (whose tables hold this node's pods'
+addresses, as FQDNPolicy's tls does); this
 node's own Node object changing; the cluster's address families
 changing (a first IPv6 podCIDR); a Services table too small for what
 the cluster wants (services.Planner._fit). None of those is churn.
@@ -759,6 +761,11 @@ class Engine:
     if self.built and fw_sig != self.fw_sig:
       raise NeedFull("the FirewallPolicies in force changed",
                      "firewall")
+    if any(fw.by_name() for fw in fw_here):
+      # Their source tables hold this node's pods' addresses
+      # (translate._firewall_partial), as an FQDNPolicy's tls does.
+      raise NeedFull("FirewallPolicies with rules by name are translated "
+                     "whole", "firewall")
     # From here the engine changes: an exception leaves it not live.
     self.live = False
     first = not self.built

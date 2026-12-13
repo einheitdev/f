@@ -94,7 +94,9 @@ spec:
               {{ $labels.instance }}, not enforced as written.
             description: >-
               kubectl describe firewallpolicy shows the
-              FirewallPolicyRefused Event with the reason.
+              FirewallPolicyRefused Event with the reason
+              (FirewallPolicyPartlyEnforced for state partial: its
+              drops by name are not enforced on the node).
             runbook_url: https://github.com/einheitdev/f/blob/master/docs/observability.md#ffirewallpolicynotenforced
         - alert: FLoadBalancerPending
           expr: f_agent_lb_services_pending > 0

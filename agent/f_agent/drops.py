@@ -51,7 +51,9 @@ naming the policy and its rule above every rule it embeds
 bundle's text (`firewall_of`), as `f-agent explain` reads it. Such a
 drop is direction `firewall`, names the policy, its rule as written
 and the learned tables the rule reads (a ban's), and its subject is the
-pod whose veth dropped it.
+pod whose veth dropped it. A FirewallPolicy's drop by name (hook `l7`)
+is named the same way (fd names f-l7's rule from the pods'
+@tc_ingress, where the comment is), and carries the name too.
 """
 
 import argparse
@@ -246,7 +248,8 @@ def explain(event, directory, lines=None):
   """
   src = directory.who(event.get("src", ""))
   dst = directory.who(event.get("dst", ""))
-  by_name = event.get("hook") == "l7"
+  l7 = event.get("hook") == "l7"
+  by_name = l7
   direction = "egress" if by_name else direction_of(event.get("rule", ""))
   fw = None
   if (lines and event.get("line")
@@ -255,7 +258,8 @@ def explain(event, directory, lines=None):
   if fw is not None:
     direction = ""
     by_name = False
-  if direction == "egress":
+  if direction == "egress" or (fw is not None and l7):
+    # A drop by name is of what the sending pod sent, whoever's rule.
     subject = src
   elif direction == "ingress":
     subject = dst
@@ -324,7 +328,7 @@ def explain(event, directory, lines=None):
     "policy_id": event.get("policy_id", 0),
     "policy_match": event.get("policy_match", "unknown"),
   }
-  if by_name:
+  if l7:
     # The name the connection said ("" for none), as fd's event has it.
     ev["name"] = event.get("name", "") or ""
   if fw is not None:

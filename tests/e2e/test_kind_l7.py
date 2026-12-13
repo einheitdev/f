@@ -52,3 +52,23 @@ def test_a_reset_must_come_within_a_second():
   assert not results["y"][0]
   kind_l7.judge(results, "z", [("a", ("TIMEOUT", "1.2.3.4", 3.0), "RST")])
   assert not results["z"][0]
+
+def test_the_firewall_policy_passes_the_agents_check():
+  # What every node's agent runs before it is in force: its own tests of
+  # a name by SNI and by Host.
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall  # noqa: PLC0415
+  c = firewall.check(firewall.FirewallPolicy.from_api(kind_l7.FIREWALL))
+  assert c.ok, firewall.format_check(c)
+  assert len(c.results) == 3
+  assert [r.index for r in c.embedded.by_name()] == [1, 2, 3]
+
+def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
+  fw = {"firewall": {"enforced": ["a"], "refused": [
+    {"name": "b", "in_force": "all of it but its rules by name"},
+    {"name": "c", "in_force": "none"}]}}
+  assert kind_l7.firewall_state(fw, "a") == "enforced"
+  assert kind_l7.firewall_state(fw, "b") == "partial"
+  assert kind_l7.firewall_state(fw, "c") == "none"
+  assert kind_l7.firewall_state({}, "a") == "absent"
