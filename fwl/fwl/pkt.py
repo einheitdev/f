@@ -694,7 +694,8 @@ def _eth_header(
   `outer_tpid` 0x88A8 makes the outer tag an 802.1ad service tag. The
   prelude reads through either outer tag and an 802.1Q tag behind it
   (FWL_V04_SPEC.md § Parse-through): the VLAN fields are the outer
-  tag's, and L3 is reached.
+  tag's, and L3 is reached. Anything but a lone 802.1Q tag also sets
+  `_stacked`.
   """
   has_outer = vlan_id is not None or vlan_priority is not None
   has_inner = inner_vlan_id is not None or inner_vlan_priority is not None
@@ -709,6 +710,10 @@ def _eth_header(
     vid, pcp = _validated_vlan(vlan_id, vlan_priority)
     header += struct.pack(">HH", tpid, _vlan_tci(vid, pcp))
     vlan_decoded = {"vlan_id": vid, "vlan_priority": pcp}
+    if has_inner or tpid != _ETH_P_8021Q:
+      # Not a lone 802.1Q tag: what a `reject` answer is not built
+      # behind (`reject_abi.answer`). Underscored: no rule names it.
+      vlan_decoded["_stacked"] = True
     if has_inner:
       ivid, ipcp = _validated_vlan(inner_vlan_id, inner_vlan_priority)
       header += struct.pack(">HH", _ETH_P_8021Q, _vlan_tci(ivid, ipcp))

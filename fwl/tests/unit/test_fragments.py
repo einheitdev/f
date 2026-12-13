@@ -629,20 +629,24 @@ class TestTheRulesCorpusIsNotVacuous:
   @pytest.mark.parametrize("stem,cut,paste", [
     # A later IPv6 fragment's payload parsed as its transport header.
     ("seq_policy_udp6_port_admits_every_fragment",
-     "fwl_later = ((", "fwl_later = 0 & (("),
+     "__u8 fwl_later = (fwl_ch & FWL_IP6_CHAIN_LATER) != 0;",
+     "__u8 fwl_later = 0;"),
     # An IPv6 fragment's protocol read as the fragment header.
     ("seq_policy_udp6_port_admits_every_fragment",
-     "          proto = fwl_l4[0];\n", ""),
+     "proto = (fwl_ch >> 16) & 0xFF;", "proto = ip6->nexthdr;"),
   ])
   def test_a_broken_prelude_fails_on_bpf(self, monkeypatch, stem, cut,
                                          paste):
     real = emitter._emit_parse_prelude
+    planted = []
 
     def broken(*args, **kwargs):
       text = real(*args, **kwargs)
+      planted.append(cut in text)
       return text.replace(cut, paste)
     monkeypatch.setattr(emitter, "_emit_parse_prelude", broken)
     statuses = _statuses(fwl_runner.run_case(pkt.load(_policy(stem))))
+    assert any(planted), cut
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses
 

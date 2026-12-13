@@ -260,6 +260,10 @@ static __always_inline int fwl_reject6(struct xdp_md *ctx, __u32 l3_off) {
   if (!(from[0] | from[1] | from[2] | from[3])) return XDP_DROP;
   __u32 plen = bpf_ntohs(ip6->payload_len);
   __u8 nh = ip6->nexthdr;
+  // Behind an extension header the transport header is somewhere else,
+  // and a fragment's datagram is its first fragment's to be answered
+  // by: neither is answered, as IPv4 with options is not.
+  if (nh == 0 || nh == 43 || nh == 44 || nh == 60) return XDP_DROP;
   if (nh == IPPROTO_TCP) {
     struct tcphdr *t = (void *)(ip6 + 1);
     if ((void *)(t + 1) > data_end) return XDP_DROP;
@@ -314,9 +318,6 @@ static __always_inline int fwl_reject6(struct xdp_md *ctx, __u32 l3_off) {
     // discovery or a multicast listener says.
     __u8 *type = (void *)(ip6 + 1);
     if ((void *)(type + 1) > data_end || *type != 128) return XDP_DROP;
-  } else if (nh == 44) {
-    // A fragment: its first one is the datagram's to be answered by.
-    return XDP_DROP;
   }
   // The error quotes the IPv6 header and the eight bytes behind it.
   if (plen < 8 || data + l3_off + 48 > data_end) return XDP_DROP;
@@ -350,7 +351,10 @@ static __always_inline int fwl_reject6(struct xdp_md *ctx, __u32 l3_off) {
 
 // Answer the packet a `reject` refused, in its own frame, and send the
 // answer back out of the port it came in by. XDP_DROP when it is not a
-// packet from one host to one host, or the second's answers are spent.
+// packet from one host to one host, or the second's answers are spent,
+// and for a frame behind two tags or an 802.1ad tag, which the rules
+// read through (parse_through.py) and this answers no more than IPv4
+// options or an IPv6 extension header.
 static __noinline int fwl_reject(struct xdp_md *ctx) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
@@ -413,9 +417,15 @@ def answer(packet: dict[str, Any]) -> dict[str, Any] | None:
 
   `packet` is a decoded frame (`pkt.py`): `ether_type`, `proto`, the
   addresses and ports, the TCP flags, `icmp_type` / `icmp6_type`, and
-  what makes it a fragment or one with IP options.
+  what makes it a fragment, one with IP options or IPv6 extension
+  headers, or one behind stacked tags (each as the decoder spells it,
+  underscored, or as a builder does).
   """
   if int(str(packet.get("eth_dst", "00"))[:2] or "0", 16) & 1:
+    return None
+  # Two tags, or an 802.1ad one: the rules read through them, the
+  # answer is not built behind them.
+  if packet.get("_stacked"):
     return None
   proto = packet.get("proto")
   if packet.get("ether_type") == 0x86DD:
@@ -425,7 +435,8 @@ def answer(packet: dict[str, Any]) -> dict[str, Any] | None:
     s, d = ipaddress.IPv6Address(src), ipaddress.IPv6Address(dst)
     if s.is_multicast or d.is_multicast or s.is_unspecified:
       return None
-    if packet.get("frag_id") is not None:
+    if (packet.get("frag_id") is not None
+        or packet.get("_frag_id") is not None or packet.get("_ext6")):
       return None
     out: dict[str, Any] = {"src_ip6": str(d), "dst_ip6": str(s),
                            "hop_limit": 64}
@@ -442,7 +453,8 @@ def answer(packet: dict[str, Any]) -> dict[str, Any] | None:
     return None
   if _no_host4(src) or _no_host4(dst):
     return None
-  if packet.get("frag_offset") or packet.get("ihl", 5) != 5:
+  if (packet.get("frag_offset") or packet.get("_frag_offset")
+      or packet.get("ihl", packet.get("_ihl", 5)) != 5):
     return None
   out = {"src_ip": dst, "dst_ip": src, "ttl": 64}
   if proto == "tcp":

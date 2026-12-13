@@ -185,14 +185,16 @@ class TestTheEmitter:
     assert (f"ev->policy_id = 0x{drop_abi.policy_id_of(_POLICY):08X}u;"
             in src)
 
-  def test_it_steps_over_a_vlan_tag_and_a_tc_helper_does_not(self):
+  def test_it_reads_through_tags_and_headers_as_the_rules_do(self):
+    """FWL_V04_SPEC.md § Parse-through, in an XDP and a tc helper."""
     xdp = _bundle(_POLICY)["wan.bpf.c"]
     helper = xdp[xdp.index("fwl_drop_submit("):xdp.index("fwl_drop_event(")]
-    assert "ETH_P_8021Q" in helper
+    assert "__u64 fwl_l2 = fwl_l3_of(ctx);" in helper
     tc = _bundle("endpoints pods { drop_events = on }\n"
                  "@tc_ingress(pods)\ndefault drop\n")["pods.tc_ingress.bpf.c"]
     helper = tc[tc.index("fwl_drop_submit("):tc.index("fwl_drop_event(")]
-    assert "ETH_P_8021Q" not in helper
+    assert "__u64 fwl_l2 = fwl_l3_of(ctx);" in helper
+    assert "fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data))" in helper
     assert "ev->ifindex = ctx->ifindex;" in helper
 
   def test_only_the_asking_zones_object_changes(self):
@@ -466,9 +468,28 @@ class TestTheCorpusIsNotVacuous:
     assert statuses["bpf"] == "fail", statuses
 
   @_SKIP_NO_BPF
-  def test_a_helper_blind_to_the_vlan_tag_goes_red(self, monkeypatch):
-    monkeypatch.setattr(drop_abi, "_L3_XDP", drop_abi._L3_TC)
-    path = _DIR / "pass_a_vlan_tagged_drop_is_recorded_with_its_addresses.pkt"
+  @pytest.mark.parametrize("stem", [
+    "pass_a_vlan_tagged_drop_is_recorded_with_its_addresses",
+    "pass_a_drop_behind_two_tags_records_the_packet_behind_them"])
+  def test_a_helper_blind_to_the_vlan_tag_goes_red(self, monkeypatch, stem):
+    monkeypatch.setattr(drop_abi, "_L3", (
+      "    __u16 l3_proto = eth->h_proto;\n"
+      "    void *l3 = (void *)(eth + 1);\n"))
+    statuses = _statuses(fwl_runner.run_case(pkt.load(_DIR / f"{stem}.pkt")))
+    assert statuses["interpreter"] == "pass", statuses
+    assert statuses["bpf"] == "fail", statuses
+
+  @_SKIP_NO_BPF
+  def test_a_helper_blind_to_the_chain_goes_red(self, monkeypatch):
+    """The record of a drop behind IPv6 extension headers reads where the
+    chain walk ends (FWL_V04_SPEC.md § Parse-through)."""
+    cut = "__u64 ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));"
+    assert drop_abi.HELPER_TEMPLATE.count(cut) == 1
+    monkeypatch.setattr(drop_abi, "HELPER_TEMPLATE",
+                        drop_abi.HELPER_TEMPLATE.replace(
+                          cut, "__u64 ch = ((__u64)ip6->nexthdr << 16) | 40;"))
+    path = (_DIR.parent / "42_drop_events" /
+            "pass_an_ipv6_drop_behind_extension_headers_records_its_ports.pkt")
     statuses = _statuses(fwl_runner.run_case(pkt.load(path)))
     assert statuses["interpreter"] == "pass", statuses
     assert statuses["bpf"] == "fail", statuses

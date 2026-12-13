@@ -287,10 +287,17 @@ static __always_inline __u32 fwl_drop_submit({ctx_type} *ctx,
       struct ipv6hdr *ip6 = l3;
       if ((void *)(ip6 + 1) <= data_end) {{
         ev->family = 6;
-        ev->proto = ip6->nexthdr;
         __builtin_memcpy(ev->src, &ip6->saddr, 16);
         __builtin_memcpy(ev->dst, &ip6->daddr, 16);
-        l4 = (__u8 *)(ip6 + 1);
+        // The protocol and the transport header where the prelude's
+        // walk of the extension-header chain ends (parse_through.py);
+        // a later fragment has none.
+        __u64 ch = fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data));
+        ev->proto = (ch >> 16) & 0xFF;
+        if (!(ch & FWL_IP6_CHAIN_LATER)) {{
+          l4 = (__u8 *)ip6 + (ch & 0x3FFF);
+          asm volatile("" : "+r"(l4));
+        }}
       }}
     }}
   }}
@@ -335,24 +342,16 @@ def c_decl(rate: int) -> str:
                                 ring=RING_BYTES)
 
 
-# Where the helper finds the network header. A tc program is handed the
-# frame with any VLAN tag already taken off it; an XDP program sees the
-# tag, and steps over one as the zone's own parse does, so a tagged
-# packet is recorded with its addresses and not as "not IP".
-_L3_TC = """\
-    __u16 l3_proto = eth->h_proto;
-    void *l3 = (void *)(eth + 1);
-"""
-_L3_XDP = """\
-    __u16 l3_proto = eth->h_proto;
-    void *l3 = (void *)(eth + 1);
-    if (l3_proto == bpf_htons(ETH_P_8021Q)) {
-      struct fwl_vlanhdr *vh = l3;
-      if ((void *)(vh + 1) <= data_end) {
-        l3_proto = vh->inner_proto;
-        l3 = (void *)(vh + 1);
-      }
-    }
+# Where the helper finds the network header: as the zone's own parse
+# does (`parse_through.py`), through an 802.1Q or 802.1ad tag and an
+# 802.1Q tag behind it, so a tagged packet is recorded with its
+# addresses and not as "not IP". A tc program is handed the frame with
+# its outer tag already taken off it, and steps over one left in it.
+_L3 = """\
+    __u64 fwl_l2 = fwl_l3_of(ctx);
+    __u16 l3_proto = (__u16)(fwl_l2 >> 16);
+    void *l3 = data + (fwl_l2 & 0x1F);
+    asm volatile("" : "+r"(l3));
 """
 
 
@@ -367,4 +366,4 @@ def helper(zone_name: str, hook: int, policy: int = 0) -> str:
     policy_id=policy,
     ctx_type="struct xdp_md" if xdp else "struct __sk_buff",
     ifindex="ingress_ifindex" if xdp else "ifindex",
-    l3=_L3_XDP if xdp else _L3_TC)
+    l3=_L3)
