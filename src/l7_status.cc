@@ -1,0 +1,387 @@
+/// @file l7_status.cc
+/// @brief What `show l7` says; see f/l7_status.h.
+
+#include "f/l7_status.h"
+
+#include <algorithm>
+#include <cctype>
+#include <format>
+#include <map>
+#include <string>
+
+#include "f/l7_abi.h"
+
+namespace f {
+
+namespace {
+
+using json = nlohmann::json;
+
+constexpr uint64_t kNsPerMs = 1'000'000;
+constexpr double kNsPerS = 1e9;
+
+auto Lower(std::string_view s) -> std::string {
+  std::string out(s);
+  std::ranges::transform(out, out.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return out;
+}
+
+// One counter of a report, 0 when the report has none.
+auto Counter(const json& doc, const char* name) -> int64_t {
+  if (!doc.is_object() || !doc.contains("counters")) {
+    return 0;
+  }
+  const auto& c = doc["counters"];
+  return c.is_object() && c.contains(name) && c[name].is_number()
+             ? c[name].get<int64_t>()
+             : 0;
+}
+
+auto Limit(const json& doc, const char* name) -> json {
+  if (!doc.is_object() || !doc.contains("limits") ||
+      !doc["limits"].is_object() || !doc["limits"].contains(name)) {
+    return nullptr;
+  }
+  return doc["limits"][name];
+}
+
+// The state and the rule are an entry's two bytes, named at every call.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto StateName(uint8_t state, uint8_t rule) -> std::string {
+  switch (static_cast<l7::State>(state)) {
+    case l7::State::kPending:
+      return "pending";
+    case l7::State::kAllow:
+      return rule == l7::kRuleBypass ? "bypassed" : "allowed";
+    case l7::State::kDeny:
+      return "denied";
+    case l7::State::kNone:
+      break;
+  }
+  return "none";
+}
+
+// Glob with `*` only, over the lowercased strings.
+auto Glob(std::string_view p, std::string_view s) -> bool {
+  size_t pi = 0;
+  size_t si = 0;
+  size_t star = std::string_view::npos;
+  size_t mark = 0;
+  while (si < s.size()) {
+    if (pi < p.size() && p[pi] == '*') {
+      star = pi++;
+      mark = si;
+    } else if (pi < p.size() && p[pi] == s[si]) {
+      ++pi;
+      ++si;
+    } else if (star != std::string_view::npos) {
+      pi = star + 1;
+      si = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.size() && p[pi] == '*') {
+    ++pi;
+  }
+  return pi == p.size();
+}
+
+}  // namespace
+
+auto L7HeldText(const json& held) -> std::string {
+  std::string parts;
+  auto add = [&parts](const std::string& part) {
+    parts += (parts.empty() ? "" : ",") + part;
+  };
+  if (held.contains("ports") && held["ports"].is_array()) {
+    for (const auto& r : held["ports"]) {
+      if (!r.is_array() || r.size() != 2) {
+        continue;
+      }
+      auto lo = r[0].get<int64_t>();
+      auto hi = r[1].get<int64_t>();
+      add(lo == hi ? std::to_string(lo) : std::format("{}-{}", lo, hi));
+    }
+  }
+  if (held.contains("port_table")) {
+    const auto& t = held["port_table"];
+    add(t.is_string() ? "table " + t.get<std::string>()
+                      : std::format("table {}", t.dump()));
+  }
+  return "tcp/" + parts;
+}
+
+auto L7ZonesOf(const json& ruleset) -> json {
+  json out = json::array();
+  if (!ruleset.is_object() || !ruleset.contains("zones") ||
+      !ruleset["zones"].is_object()) {
+    return out;
+  }
+  // A port table's name, which is what an operator wrote.
+  std::map<std::string, std::string> table_names;
+  if (ruleset.contains("tables") && ruleset["tables"].is_object()) {
+    for (const auto& [id, t] : ruleset["tables"].items()) {
+      if (t.is_object()) {
+        table_names[id] = t.value("name", id);
+      }
+    }
+  }
+  for (const auto& [name, z] : ruleset["zones"].items()) {
+    if (!z.is_object()) {
+      continue;
+    }
+    json held = json::array();
+    for (auto h : z.value("held", json::array())) {
+      if (!h.is_object()) {
+        continue;
+      }
+      if (h.contains("port_table")) {
+        auto id = h["port_table"].dump();
+        if (auto it = table_names.find(id); it != table_names.end()) {
+          h["port_table"] = it->second;
+        }
+      }
+      auto text = L7HeldText(h);
+      if (std::ranges::find(held, json(text)) == held.end()) {
+        held.push_back(text);
+      }
+    }
+    json rules = json::array();
+    for (const auto& r : z.value("rules", json::array())) {
+      if (!r.is_object()) {
+        continue;
+      }
+      rules.push_back({{"rule", r.value("rule", json(nullptr))},
+                       {"line", r.value("line", 0)},
+                       {"text", r.value("text", std::string{})},
+                       {"action", r.value("action", std::string{})}});
+    }
+    out.push_back({{"zone", name},
+                   {"zone_id", z.value("zone_id", 0)},
+                   {"fail", z.value("fail", std::string("closed"))},
+                   {"names", z.value("names", std::string("drops"))},
+                   {"held", held},
+                   {"rules", rules}});
+  }
+  return out;
+}
+
+auto L7StatusJson(const L7StatusInput& in) -> json {
+  json j;
+  j["enabled"] = in.enabled;
+  j["connected"] = in.connected;
+  j["holds"] = in.holds;
+  j["zones"] = in.zones;
+  j["unreadable"] = in.unreadable;
+  json hb_age = nullptr;
+  bool fresh = false;
+  if (in.heartbeat_ns && *in.heartbeat_ns != 0) {
+    uint64_t age =
+        in.now_ns > *in.heartbeat_ns ? in.now_ns - *in.heartbeat_ns : 0;
+    hb_age = age / kNsPerMs;
+    fresh = age <= l7::kHeartbeatStaleNs;
+  }
+  j["heartbeat_age_ms"] = hb_age;
+  j["up"] = in.connected && fresh;
+  std::string state;
+  if (!in.enabled) {
+    state = "off";
+  } else if (!in.holds) {
+    state = "idle";
+  } else if (fresh) {
+    state = "up";
+  } else if (hb_age.is_null()) {
+    state = "waiting";
+  } else {
+    state = "stale";
+  }
+  j["state"] = state;
+
+  // f-l7's own view, from its last report.
+  json last = in.last ? in.last->doc : json(nullptr);
+  if (in.last) {
+    j["report_age_ms"] =
+        in.now_ns > in.last->at_ns ? (in.now_ns - in.last->at_ns) / kNsPerMs
+                                   : 0;
+    j["f_l7"] = {{"pid", last.value("pid", 0)},
+                 {"workers", last.value("workers", 0)},
+                 {"policy_id", last.value("policy_id", 0)},
+                 {"zones", last.value("zones", 0)}};
+  } else {
+    j["report_age_ms"] = nullptr;
+    j["f_l7"] = nullptr;
+  }
+  json rate = nullptr;
+  if (in.last && in.before && in.last->at_ns > in.before->at_ns) {
+    auto decided = [](const json& d) {
+      return Counter(d, "allowed") + Counter(d, "denied");
+    };
+    double dt =
+        static_cast<double>(in.last->at_ns - in.before->at_ns) / kNsPerS;
+    auto delta = decided(last) - decided(in.before->doc);
+    rate = delta < 0 ? 0.0 : static_cast<double>(delta) / dt;
+  }
+  j["decisions_per_s"] = rate;
+  if (in.last) {
+    j["decided"] = {{"allowed", Counter(last, "allowed")},
+                    {"denied", Counter(last, "denied")},
+                    {"no_name", Counter(last, "absent")},
+                    {"at_deadline", Counter(last, "deadline")},
+                    {"again_after_restart", Counter(last, "redecided")}};
+    j["pending"] = {{"now", Counter(last, "pending")},
+                    {"per_source_cap", Limit(last, "per_source")},
+                    {"global_cap", Limit(last, "global")},
+                    {"hello_timeout_ms", Limit(last, "hello_timeout_ms")}};
+    j["guarded"] = Counter(last, "retained");
+    j["releases"] = Counter(last, "released");
+    j["late_reinjections"] = Counter(last, "late_reinjected");
+    j["resends"] = {{"guard", Counter(last, "guard_resends")},
+                    {"released", Counter(last, "frozen_resends")}};
+    // Every deny is two resets; the caps and a zone the ruleset lacks
+    // are denies no rule made.
+    auto cap_source = Counter(last, "cap_source");
+    auto cap_global = Counter(last, "cap_global");
+    auto no_rules = Counter(last, "unknown_zone");
+    j["resets"] = {
+        {"rule", std::max<int64_t>(0, Counter(last, "denied") - cap_source -
+                                          cap_global - no_rules)},
+        {"per_source_cap", cap_source},
+        {"global_cap", cap_global},
+        {"no_rules", no_rules},
+        {"sent", Counter(last, "rsts")}};
+    j["errors"] = {{"send", Counter(last, "send_errors")},
+                   {"build", Counter(last, "build_errors")},
+                   {"verdict", Counter(last, "verdict_failed")},
+                   {"bad_events", Counter(last, "bad_events")}};
+    j["counters"] = last.value("counters", json::object());
+  } else {
+    for (const char* k :
+         {"decided", "pending", "guarded", "releases", "late_reinjections",
+          "resends", "resets", "errors"}) {
+      j[k] = nullptr;
+    }
+    j["counters"] = json::object();
+  }
+
+  // The datapath's own counters: what it dropped, and why.
+  json datapath = json::object();
+  for (size_t i = 0; i < in.datapath.size() && i < l7::kStatNames.size();
+       ++i) {
+    datapath[std::string(l7::kStatNames.at(i))] = in.datapath[i];
+  }
+  j["datapath"] = datapath;
+  if (!in.datapath.empty()) {
+    auto at = [&datapath](const char* name) -> uint64_t {
+      return datapath.contains(name) ? datapath[name].get<uint64_t>() : 0;
+    };
+    j["held"] = {{"flows", at("syn")}, {"copies", at("copy")}};
+    j["drops"] = {{"fragment", at("frag_drop")},
+                  {"orphan", at("orphan")},
+                  {"copy_cap", at("copy_cap")},
+                  {"guard_cap", at("guard_drop")},
+                  {"ring_full", at("ring_full")},
+                  {"denied_flow", at("deny_drop") + at("reply_deny_drop")},
+                  {"fail_closed", at("unavailable_drop")},
+                  {"fast_open", at("tfo_drop")},
+                  {"conntrack_full", at("ct_full")},
+                  {"malformed", at("malformed") + at("unreachable")}};
+    j["bypassed"] = at("unavailable_bypass");
+  } else {
+    j["held"] = nullptr;
+    j["drops"] = nullptr;
+    j["bypassed"] = nullptr;
+  }
+  return j;
+}
+
+auto L7FlowKey(std::string_view src, uint16_t sport, std::string_view dst,
+               uint16_t dport) -> std::string {
+  return std::format("{} {} {} {}", src, sport, dst, dport);
+}
+
+// The pattern first, as `grep` has it.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto L7NameMatches(std::string_view pattern, std::string_view name) -> bool {
+  auto p = Lower(pattern);
+  auto n = Lower(name);
+  if (p.find('*') == std::string::npos) {
+    return n.find(p) != std::string::npos;
+  }
+  return Glob(p, n);
+}
+
+auto L7FlowsJson(const std::vector<L7FlowEntry>& entries, const json& names,
+                 std::string_view pattern, size_t max) -> json {
+  json flows = json::array();
+  std::map<std::string, uint64_t> by_state;
+  size_t named = 0;
+  size_t matched = 0;
+  // The most recently active first: the connection someone asks about
+  // is usually the one just made.
+  std::vector<const L7FlowEntry*> order;
+  order.reserve(entries.size());
+  for (const auto& e : entries) {
+    order.push_back(&e);
+  }
+  std::ranges::stable_sort(order, {}, &L7FlowEntry::idle_s);
+  for (const auto* ep : order) {
+    const auto& e = *ep;
+    auto state = StateName(e.state, e.rule);
+    if (state == "none") {
+      continue;
+    }
+    ++by_state[state];
+    auto key = L7FlowKey(e.src, e.sport, e.dst, e.dport);
+    const json* notice = names.is_object() && names.contains(key)
+                             ? &names[key]
+                             : nullptr;
+    std::string name =
+        notice != nullptr ? notice->value("name", std::string{}) : "";
+    if (!name.empty()) {
+      ++named;
+    }
+    if (!pattern.empty() && (name.empty() || !L7NameMatches(pattern, name))) {
+      continue;
+    }
+    ++matched;
+    if (flows.size() >= max) {
+      continue;
+    }
+    json f = {{"proto", "tcp"},
+              {"family", e.family},
+              {"src", e.src},
+              {"sport", e.sport},
+              {"dst", e.dst},
+              {"dport", e.dport},
+              {"state", state},
+              {"rule", e.rule == l7::kRuleNone || e.rule == l7::kRuleBypass
+                           ? json(nullptr)
+                           : json(e.rule)},
+              {"guard", e.guard},
+              {"idle_s", e.idle_s},
+              {"name", name.empty() ? json(nullptr) : json(name)}};
+    if (notice != nullptr) {
+      f["zone_id"] = notice->value("zone_id", 0);
+      if (notice->contains("wire")) {
+        f["client"] = (*notice)["wire"];
+      }
+    }
+    flows.push_back(std::move(f));
+  }
+  json states = json::object();
+  for (const auto& [k, v] : by_state) {
+    states[k] = v;
+  }
+  return {{"flows", flows},
+          {"total", entries.size()},
+          {"matched", matched},
+          {"shown", flows.size()},
+          {"named", named},
+          {"by_state", states},
+          {"pattern", std::string(pattern)}};
+}
+
+}  // namespace f

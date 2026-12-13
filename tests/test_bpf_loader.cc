@@ -2222,6 +2222,11 @@ TEST(RefuseL7BundleTest, ABundleThatHoldsFlowsIsRefusedByZone) {
   ASSERT_TRUE(why.has_value());
   EXPECT_NE(why->find("zones guest, lan"), std::string::npos) << *why;
   EXPECT_NE(why->find("l7: enabled: true"), std::string::npos) << *why;
+  // Readable by whoever wrote the rule: what is off, the one command
+  // that turns it on, and that nothing changed.
+  EXPECT_TRUE(why->starts_with("filtering by name is off")) << *why;
+  EXPECT_NE(why->find("einheit-f set l7 on"), std::string::npos) << *why;
+  EXPECT_NE(why->find("Nothing was changed"), std::string::npos) << *why;
   EXPECT_FALSE(RefuseL7Bundle(manifest, true).has_value());
 }
 

@@ -32,6 +32,13 @@ enum class BpfError : uint8_t {
   /// not reach its data just now", or a transient quarantines a good
   /// policy.
   kFeedUnavailable,
+  /// The bundle holds flows for f-l7 and this box has filtering by
+  /// name off (fd.yaml `l7: enabled: false`), or its copy events are of
+  /// another layout. Like kFeedUnavailable, a fact about the box and
+  /// not the artifact: refused before a single bpf() call, and the
+  /// message is the whole sentence an operator reads, with no
+  /// loader's prefix.
+  kL7Off,
 };
 
 }  // namespace f
