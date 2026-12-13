@@ -1,0 +1,77 @@
+name: "the datapath tail: what no rule by name decides, the park's reading of the rules after them does"
+# docs/FWL_V04_SPEC.md § Layer 7, "The datapath tail" (rule 10). The
+# rule after the last L7 rule reads an identity by lookup, which f-l7
+# cannot: the park reads it on each segment it copies and passes the
+# entry it picks in the copy event's `tail`, and f-l7 decides by that
+# entry when the drop by name does not match. What the Kubernetes agent
+# writes for a FirewallPolicy's drops by name beside an FQDNPolicy's
+# tls (agent/f_agent/translate.py, `_sni_lines`).
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  table ipc { kind = cidr4 value = ident max = 16 source = "/var/lib/f/tables/ipc.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  allow if pkt.dst_port == 443 and tls.sni == "www.good.example"
+  allow if ident(pkt.dst_ip, ipc) == 7
+  drop
+table_data:
+  blocked: ["*.tiktok.com=1"]
+  ipc: ["203.0.113.0/24=7"]
+hook: tc_ingress
+sequence:
+  - name: "a SYN to an address the tail admits: pending"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names no blocked name: the tail's allow decides"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42000, sni="www.example.com", ack_seq=5001)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 3 }
+  - name: "the flow's next segment follows the decision"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42000, dst_port=443, ack=true, psh=true, seq=3000, ack_seq=6000, payload_hex="17030300")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 3 }
+  - name: "a SYN to the same address"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names a blocked name: dropped by name, whatever the tail admits"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42001, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }
+  - name: "a SYN to an address the tail does not admit: held, and its handshake passed by the allow by name"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names no blocked name: the tail's drop decides"
+    builder: tls(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42002, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 4 }
+  - name: "another SYN there"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42005, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello names the name the rule by name allows: allowed by it"
+    builder: tls(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42005, sni="www.good.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 2 }
+  - name: "a flow the block does not hold meets the tail per packet: admitted"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=42003, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+  - name: "and refused"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="198.51.100.7", src_port=42004, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: drop

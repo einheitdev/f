@@ -1929,8 +1929,8 @@ def _l7_env(full, program, tables,
     return None
   zp = program.programs[0]
 
-  def decide(wire, facts):
-    return interpreter.l7_decide(zp, wire, facts, tables)
+  def decide(wire, facts, tail):
+    return interpreter.l7_decide(zp, wire, facts, tables, tail=tail)
   return interpreter.L7Env(standin=l7_standin.Standin(decide),
                            tc_holders=emitter.tc_holding_zones(full),
                            local=frozenset(local))
@@ -2028,7 +2028,7 @@ def _l7_feed(bench, standin, events) -> None:
     k = ev.key
     decision = standin.copy((k.family, k.saddr, k.daddr, k.sport, k.dport),
                             ev.kind, ev.base_seq, seq, payload,
-                            _l7_wire_fields(ev.wire))
+                            _l7_wire_fields(ev.wire), tail=ev.tail)
     if decision is not None:
       bench.verdict(k.saddr, k.daddr, k.sport, k.dport, decision.state,
                     guard=decision.guard, rule=decision.rule)
@@ -2067,8 +2067,8 @@ def _seq_l7_bpf_oracle(case: pkt.PktCase, inp) -> OracleResult:
   tables = _canonical_tables(inp.full, case.table_data or {})
   zp = inp.program.programs[0]
 
-  def decide(wire, facts):
-    return interpreter.l7_decide(zp, wire, facts, tables)
+  def decide(wire, facts, tail):
+    return interpreter.l7_decide(zp, wire, facts, tables, tail=tail)
   standin = l7_standin.Standin(decide)
   try:
     bench = l7_bench.L7Bench([inp.c_source] + inp.others)

@@ -24,8 +24,10 @@ from fwl import l7_abi
 from fwl import l7_parse
 
 # What a decision gives: the l7_abi state (L7_ALLOW or L7_DENY) and the
-# index of the deciding entry of the zone's ruleset.
-Decide = Callable[[dict, "Facts"], tuple[int, int]]
+# index of the deciding entry of the zone's ruleset. Its third argument
+# is the copy event's `tail`: the entry of the zone's datapath tail the
+# park picked, plus one (0 for none).
+Decide = Callable[[dict, "Facts", int], tuple[int, int]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +69,8 @@ class _Flow:
   base: int
   data: dict[int, int] = dataclasses.field(default_factory=dict)
   decision: Decision | None = None
+  # The `tail` of the flow's latest copy event.
+  tail: int = 0
 
   def place(self, seq: int, payload: bytes) -> None:
     off = (seq - self.base) & 0xFFFFFFFF
@@ -86,9 +90,10 @@ class _Flow:
 class Standin:
   """One f-l7 for one sequence: its flows by key, the decisions made.
 
-  `decide(wire, facts)` evaluates the zone's rules for a flow whose
-  wire tuple is `wire` (the packet as the block's rules read it, as a
-  builder's decoded fields) and returns (state, ruleset index).
+  `decide(wire, facts, tail)` evaluates the zone's rules for a flow
+  whose wire tuple is `wire` (the packet as the block's rules read it,
+  as a builder's decoded fields), with the `tail` of its latest copy
+  event, and returns (state, ruleset index).
   """
 
   def __init__(self, decide: Decide):
@@ -97,7 +102,7 @@ class Standin:
     self.decisions: list[tuple[tuple, Decision]] = []
 
   def copy(self, key: tuple, kind: int, base: int, seq: int,
-           payload: bytes, wire: dict) -> Decision | None:
+           payload: bytes, wire: dict, tail: int = 0) -> Decision | None:
     """One copy event; the decision it completed, if any.
 
     A guard copy of a flow already decided is answered by resending the
@@ -110,6 +115,7 @@ class Standin:
     if flow.decision is not None:
       return None
     del kind
+    flow.tail = tail
     flow.place(seq, payload)
     prefix = flow.prefix()
     result = l7_parse.parse(prefix)
@@ -117,7 +123,7 @@ class Standin:
         and len(prefix) < l7_parse.MAX_REASSEMBLY):
       return None
     facts = facts_of(result)
-    state, rule = self._decide(wire, facts)
+    state, rule = self._decide(wire, facts, flow.tail)
     decided = len(prefix)
     if result.status == l7_parse.STATUS_OK and result.consumed:
       decided = max(decided, result.consumed)

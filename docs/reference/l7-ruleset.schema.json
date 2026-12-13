@@ -104,6 +104,12 @@
           "description": "The entry of `rules` whose action forwards a flow the fail mode lets through uninspected (`l7_unavailable = bypass`), or null for a zone that fails closed.",
           "type": ["integer", "null"],
           "minimum": 0
+        },
+        "tail": {
+          "description": "Since 0.18: the entry of `rules` the datapath tail starts at, present only when the rules after the block's last L7 rule read what f-l7 cannot (an identity, a policy pair, a table with no source). f-l7 does not evaluate the entries from there on (their `when` is written `{\"any\": []}`, the default's as always): a flow no earlier entry decides is decided by the entry the copy event's `tail` names (that entry plus one), which the park read on the segment it copied, and denied by no rule if it names none of them. Only in a zone that fails closed (`bypass` null).",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 252
         }
       }
     },
