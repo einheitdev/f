@@ -122,6 +122,32 @@ flowRecords:
   sample: null
   otlpEndpoint: null
 
+# Layer 7 (docs/kubernetes.md, "Names in TLS"): f-l7 in every f pod,
+# deciding the connections an FQDNPolicy's `tls` holds by the name
+# their TLS ClientHello says. fwd hands it the datapath over
+# /run/f/l7.sock; it runs as an unprivileged user with no capability.
+# `kubectl f install --l7` is the same.
+l7:
+  enabled: false
+  # The runtime's seccomp profile for f-l7. f-l7 installs a filter of
+  # its own before it reads a byte (bpf(2) for map reads alone, and a
+  # short list besides), narrower than any runtime's, and does not
+  # start without it; the runtime's default profile (RuntimeDefault)
+  # refuses bpf(2) to a container without CAP_BPF, so f-l7 could not
+  # read its maps under it. A Localhost profile that allows bpf(2) is
+  # the other choice.
+  seccompProfile:
+    type: Unconfined
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    # f-l7's own bound, as f-l7.service's MemoryMax on a firewall:
+    # killed by it, held connections fail as the zone's fail mode
+    # says, and the container restarts.
+    limits:
+      memory: 256Mi
+
 # Where the node's container runtime finds CNI plugins. GKE:
 # /home/kubernetes/bin (Container-Optimized OS mounts /opt read-only).
 cniBinDir: /opt/cni/bin

@@ -98,6 +98,79 @@ def packet_part(cond) -> list:
   return [c for c in conjuncts(cond) if not reads_l7(c)]
 
 
+def reads_l7_only(node) -> bool:
+  """Whether a condition reads a table f-l7 alone reads (`l7_only`)."""
+  return any(_l7_only_ref(n) for n in walk(node))
+
+
+def _l7_only_ref(n) -> bool:
+  return (isinstance(n, ast.Comparison)
+          and isinstance(n.operand, ast.TableRef) and n.operand.l7_only)
+
+
+def datapath_part(cond) -> list:
+  """The packet part the datapath reads: every conjunct but those on a
+  table f-l7 alone reads, which the datapath takes as true. So the
+  datapath holds, and forwards the handshake of, a connection such a
+  rule may decide; f-l7 reads the whole rule when it decides."""
+  return [c for c in packet_part(cond) if not reads_l7_only(c)]
+
+
+def check_l7_only(program: ast.Program) -> None:
+  """Where a table f-l7 alone reads may be read: as `in`, in a conjunct
+  of an L7 rule's packet part that reads such tables alone, joined by
+  `or` (the datapath takes the conjunct as true, which a `not` or a
+  mix would turn into a wrong answer). Anywhere else it would need a
+  map no object has."""
+  def refuse(n, where):
+    raise _err(
+      f"table '{n.operand.resolved or n.operand.name}' is l7_only: "
+      f"f-l7 alone reads it, so it is read only by `in` in the packet "
+      f"part of an L7 rule, {where}", n.span)
+  for zp in program.programs:
+    for rule in zp.rules:
+      bad = [n for n in walk(rule.condition) if _l7_only_ref(n)]
+      if not bad and not _reads_l7_only_ident(rule.condition):
+        continue
+      if _reads_l7_only_ident(rule.condition):
+        raise _err(
+          "an l7_only table holds no identity, and the datapath has no "
+          "map of it to read one from", rule.span)
+      if not is_l7_rule(rule):
+        refuse(bad[0], "and this rule reads no tls.* or http.* field")
+      for c in packet_part(rule.condition):
+        if not reads_l7_only(c):
+          continue
+        for n in walk(c):
+          if isinstance(n, ast.OrOp):
+            continue
+          if not _l7_only_ref(n) or n.op != "in":
+            refuse(bad[0], "in a conjunct of its own (alone, or with "
+                   "others like it joined by `or`)")
+    if zp.function is not None:
+      for operand in _function_l7_only(zp.function.body):
+        refuse(operand, "never in a function body")
+  for helper in program.helpers:
+    for operand in _function_l7_only(helper.body):
+      refuse(operand, "never in a `def`")
+
+
+def _reads_l7_only_ident(cond) -> bool:
+  return any(isinstance(n, ast.Comparison)
+             and isinstance(n.lookup, ast.TableRef) and n.lookup.l7_only
+             for n in walk(cond))
+
+
+def _function_l7_only(body):
+  for s in body:
+    for cond in _stmt_conds(s):
+      for n in walk(cond):
+        if _l7_only_ref(n):
+          yield n
+    for sub in _stmt_bodies(s):
+      yield from _function_l7_only(sub)
+
+
 def l7_part(cond) -> list:
   """The conjuncts of an L7 rule's condition that read L7 fields."""
   return [c for c in conjuncts(cond) if reads_l7(c)]
@@ -275,8 +348,10 @@ def _held_ports_unbounded(cmp: ast.Comparison) -> int:
 
 
 def _check_hold(rule: ast.Rule, zone: str) -> None:
-  """Rule 4: the packet part bounds pkt.proto and pkt.dst_port."""
-  part = packet_part(rule.condition)
+  """Rule 4: the packet part bounds pkt.proto and pkt.dst_port, where
+  the datapath reads it (an `l7_only` table does not bound what the
+  datapath holds)."""
+  part = datapath_part(rule.condition)
   protos = [c for c in part if isinstance(c, ast.Comparison)
             and c.lookup is None and c.field.name == ast.FIELD_PROTO]
   for c in protos:
@@ -348,7 +423,7 @@ def _hold(zp: ast.ZoneProgram, l7_rules: list) -> ast.Condition:
   """The hold predicate: any L7 rule's packet part, TCP implied."""
   alts = []
   for r in l7_rules:
-    part = packet_part(r.condition)
+    part = datapath_part(r.condition)
     has_proto = any(isinstance(c, ast.Comparison) and c.lookup is None
                     and c.field.name == ast.FIELD_PROTO for c in part)
     if not has_proto:
@@ -457,7 +532,7 @@ def _rule_ports(rule: ast.Rule) -> set | None:
   """The destination ports an L7 rule's packet part holds, or None when
   a port table names them (or there are too many to list)."""
   ports = None
-  for c in packet_part(rule.condition):
+  for c in datapath_part(rule.condition):
     if not (isinstance(c, ast.Comparison) and c.lookup is None
             and c.field.name == ast.FIELD_DST_PORT):
       continue

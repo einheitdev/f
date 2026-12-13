@@ -168,6 +168,36 @@ def test_an_fqdn_policy_isolating_the_source_is_named():
                            hook="tc_egress"), d)
   assert ev["policies"] == ["all", "allow-be"]
 
+def test_a_drop_by_name_is_the_tls_policies_and_says_the_name():
+  # f-l7's drop (hook l7): the sender's, the FQDNPolicies with tls that
+  # select it, and the name the connection said.
+  c = cluster()
+  c.fqdn_policies["web/to-example"] = fqdn.FQDNPolicy(
+    "web", "to-example", {"podSelector": {"matchLabels": {"app": "fe"}},
+                          "tls": {"requireSNIMatch": True},
+                          "egress": [{"names": ["example.com"]}]})
+  c.fqdn_policies["web/plain"] = fqdn.FQDNPolicy(
+    "web", "plain", {"podSelector": {"matchLabels": {"app": "fe"}},
+                     "egress": [{"names": ["example.org"]}]})
+  d = drops.Directory(c, RECORDS)
+  ev = drops.explain(event("drop", "10.244.1.10", "192.0.2.1",
+                           hook="l7", rule_index=7, dst_port=443,
+                           name="evil.example"), d)
+  assert ev["direction"] == "egress"
+  assert ev["namespace"] == "web" and ev["pod"] == "fe"
+  assert ev["policies"] == ["FQDNPolicy to-example"]
+  assert ev["check"] == drops.SNI_CHECK
+  assert ev["name"] == "evil.example"
+  line = drops.format_event(ev)
+  assert "192.0.2.1:443/tcp name evil.example  policy web/FQDNPolicy " \
+    "to-example" in line
+  ev = drops.explain(event("drop", "10.244.1.10", "192.0.2.1", hook="l7",
+                           name=""), d)
+  assert " no name " in drops.format_event(ev)
+  # Any other drop has no name.
+  ev = drops.explain(event(EGRESS_RULE, "10.244.1.10", "192.0.2.1"), d)
+  assert "name" not in ev and " name " not in drops.format_event(ev)
+
 def test_a_pod_only_fqdn_policy_isolates_is_not_policy_dash():
   # Before: `policy web/-`, as if nothing isolated it.
   c = cluster()

@@ -10,6 +10,7 @@ holds:
     letters E and C);
   * the agent's, `2026-12-05 07:17:12,123 ERROR f-agent: ...` (ERROR
     and CRITICAL);
+  * f-l7's, `error ring fwl_l7_ring0: ...` (error and critical);
   * the last line of a Python traceback, `ValueError: ...`, which is
     how an agent that dies before it logs anything ends.
 
@@ -33,6 +34,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _FD = re.compile(r"^\[[^\]]*\] \[([EC])\] (.*)$")
 _AGENT = re.compile(
   r"^\d{4}-\d\d-\d\d[ T][\d:,.]+ (ERROR|CRITICAL) [^:]+: (.*)$")
+_F_L7 = re.compile(r"^(error|critical) (.*)$")
 _EXCEPTION = re.compile(
   r"^([A-Za-z_][\w.]*(?:Error|Exception|Exit)): (.+)$")
 
@@ -45,6 +47,9 @@ def last_error(text):
     if m:
       return m.group(2)
     m = _AGENT.match(line)
+    if m:
+      return m.group(2)
+    m = _F_L7.match(line)
     if m:
       return m.group(2)
     if _EXCEPTION.match(line):

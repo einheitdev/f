@@ -2,8 +2,9 @@
 #
 # f as OCI images. Two targets from one build:
 #
-#   runtime   (the default) fwd, fctl, f-confd, f-sysconf, einheit-f and
-#             einheit-f-ui under tini. No compiler: this is the image
+#   runtime   (the default) fwd, fctl, f-confd, f-sysconf, einheit-f,
+#             einheit-f-ui and f-l7 under tini. No compiler: this is the
+#             image
 #             that runs privileged, and several hundred MB of clang
 #             have no business in it (RELEASE_GAP_MAP I-B3).
 #   compiler  fwl, clang and the BPF headers, unprivileged. It writes
@@ -114,12 +115,18 @@ RUN apt-get update \
 COPY --from=builder /out/usr/bin/fwd /out/usr/bin/fctl \
      /out/usr/bin/f-confd /out/usr/bin/f-sysconf \
      /out/usr/bin/einheit-f /out/usr/bin/einheit-f-ui \
-     /out/usr/bin/f-cni /usr/bin/
+     /out/usr/bin/f-cni /out/usr/bin/f-l7 /usr/bin/
 COPY --from=cni-plugins /usr/lib/cni/loopback /usr/lib/f/cni/loopback
 COPY --from=builder /out/usr/share/f /usr/share/f
 COPY --from=builder /out/usr/share/einheit-ui /usr/share/einheit-ui
-RUN mkdir -p /etc/f /var/lib/f/compiled /run/f \
+# f-l7's group: fwd gives /run/f/l7.sock to fd.yaml's `l7.group`, by
+# name, and the f-l7 container runs as this group's number with no
+# capability (deploy/k8s/f-cni.yaml's `l7` container, the chart's
+# l7.enabled). The number is fixed so the two containers agree on it.
+RUN groupadd --system --gid 65532 f-l7 \
+ && mkdir -p /etc/f /var/lib/f/compiled /run/f \
  && fctl --help >/dev/null && einheit-f --help >/dev/null \
+ && f-l7 --help >/dev/null \
  && CNI_COMMAND=VERSION f-cni </dev/null >/dev/null
 
 # The three directories f writes (include/f/paths.h). The host's bpffs

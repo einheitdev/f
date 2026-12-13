@@ -126,8 +126,10 @@ def analyze(program: ast.Program) -> ast.Program:
     _check_hook_constructs(zp, program.helpers, endpoint_zones)
     _analyze_program(zp, helper_names)
   _record_endpoint_hooks(program)
-  # Layer 7: rules 1 to 8, and each holding block's park.
+  # Layer 7: rules 1 to 8, and each holding block's park; then where
+  # a table f-l7 alone reads may be read.
   l7_rules.check_unit(program)
+  l7_rules.check_l7_only(program)
   # v0.4 § 6.7 rate-limit scope. Both passes are bundle-wide by
   # construction — a global bucket's slot number and the "how many
   # zones does this rule reach" question are properties of the unit,
@@ -3409,6 +3411,7 @@ def _resolve_tables(program: ast.Program) -> None:
     ref.family = ast.TABLE_KIND_FAMILY[decl.kind]
     ref.kind = decl.kind
     ref.value = decl.value
+    ref.l7_only = decl.l7_only
     referenced.add(decl.name)
     if decl.kind == ast.TABLE_DNS_KIND:
       ref.ttl = (decl.ttl_min_s, decl.ttl_s)

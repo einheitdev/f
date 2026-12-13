@@ -352,6 +352,24 @@
         }
       }
     },
+    "l7": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "seccompProfile": {
+          "type": "object"
+        },
+        "resources": {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      }
+    },
     "cniBinDir": {
       "type": "string",
       "minLength": 1

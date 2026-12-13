@@ -295,6 +295,9 @@ def plans():
     "metrics-port": "9999", "metrics-address": "node"})))
   out.append(("metrics-off", platforms.plan("kind", kind, config={
     "metrics-port": "0"})))
+  l7 = platforms.plan("kind", kind, image="f:dev")
+  l7.settings.l7 = True
+  out.append(("kind-l7", l7))
   return out
 
 @needs_helm
@@ -577,7 +580,7 @@ def test_the_schema_names_every_value_and_configmap_key():
   assert tuple(props["config"]["properties"]) == render.CONFIG_KEYS
   for key in ("image", "compilerImage", "updateStrategy", "resources",
               "extraEnv", "extraArgs", "extraVolumeMounts", "monitoring",
-              "serviceAccount", "flowRecords", "config"):
+              "serviceAccount", "flowRecords", "config", "l7"):
     assert props[key]["additionalProperties"] is False, key
     assert set(values[key]) <= set(props[key]["properties"]), key
 
@@ -609,3 +612,62 @@ def test_the_schema_takes_the_documented_values():
     "--set-string", "monitoring.labels.release=prom",
     "--set", "config.mtu=1450", check=False)
   assert rc == 0, err
+
+@needs_helm
+def test_l7_is_off_by_default_and_on_is_one_value():
+  _rc, out, _err = template()
+  objs = by_identity(yaml.safe_load_all(out))
+  ds = objs[("DaemonSet", "kube-system", "f")]["spec"]["template"]["spec"]
+  cm = objs[("ConfigMap", "kube-system", "f-cni-config")]["data"]
+  assert [c["name"] for c in ds["containers"]] == ["fd", "agent"]
+  assert "l7:" not in cm["fd.yaml"]
+  _rc, out, _err = template("--set", "l7.enabled=true")
+  objs = by_identity(yaml.safe_load_all(out))
+  ds = objs[("DaemonSet", "kube-system", "f")]["spec"]["template"]["spec"]
+  cm = objs[("ConfigMap", "kube-system", "f-cni-config")]["data"]
+  assert [c["name"] for c in ds["containers"]] == ["fd", "agent", "l7"]
+  fd_yaml = yaml.safe_load(cm["fd.yaml"])
+  assert fd_yaml["l7"] == {"enabled": True, "mark": 0x1000,
+                           "socket": "/run/f/l7.sock", "group": "f-l7"}
+
+def test_f_l7_runs_with_nothing():
+  """The l7 container: no root, no capability, no way to gain one, a
+  read-only root and the handoff socket's directory read-only; the
+  runtime's seccomp profile left to f-l7's own filter (values.yaml)."""
+  c = render.l7_container("f:dev", "IfNotPresent")
+  sc = c["securityContext"]
+  assert sc["runAsUser"] == 65532 and sc["runAsGroup"] == 65532
+  assert sc["runAsNonRoot"] and not sc["allowPrivilegeEscalation"]
+  assert sc["readOnlyRootFilesystem"]
+  assert sc["capabilities"] == {"drop": ["ALL"]}
+  assert "privileged" not in sc
+  run = next(m for m in c["volumeMounts"] if m["name"] == "run")
+  assert run["mountPath"] == "/run/f" and run["readOnly"]
+
+def test_the_tunnel_stamp_and_kube_proxy_leave_the_l7_mark_alone():
+  """fwd's f-l7 mark must be a bit no other writer of skb->mark sets:
+  every @tc_egress skips its policy for a packet carrying it. The
+  tunnel's stamp (fwl emitter.tunnel_mark) writes bits 0-11 and 16-31,
+  kube-proxy 0x4000 and 0x8000."""
+  mark = yaml.safe_load(render.L7_FD_YAML)["l7"]["mark"]
+  assert mark and mark & (mark - 1) == 0
+  assert mark & 0xFFFF0FFF == 0
+  assert mark & 0xC000 == 0
+
+def test_f_l7_is_ready_only_while_it_can_work():
+  """The l7 container's probes judge f-l7's own state file (f-l7
+  --probe, f/l7/health.h): ready while it is connected to fd and has
+  read what fd handed over, alive while it writes the file. Both read
+  the file f-l7 is told to write (--health)."""
+  c = render.l7_container("f:dev", "IfNotPresent")
+  stats = c["args"][c["args"].index("--health") + 1]
+  ready = c["readinessProbe"]["exec"]["command"]
+  alive = c["livenessProbe"]["exec"]["command"]
+  assert ready == ["/usr/bin/f-l7", "--probe", "ready", "--health", stats]
+  assert alive == ["/usr/bin/f-l7", "--probe", "alive", "--health", stats]
+  # A hung f-l7 is restarted; one that cannot read its maps is not
+  # restarted into the same failure (it stays alive and not ready).
+  assert c["livenessProbe"]["failureThreshold"] * c["livenessProbe"][
+    "periodSeconds"] >= 30
+  mount = next(m for m in c["volumeMounts"] if m["name"] == "l7-run")
+  assert stats.startswith(mount["mountPath"] + "/")

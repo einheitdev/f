@@ -371,7 +371,8 @@ def _referenced_tables(program: ast.Program) -> list[ast.TableDecl]:
   out: list[ast.TableDecl] = []
   seen: set[str] = set()
   for ref in analyzer.table_refs(program):
-    if ref.resolved in seen:
+    # f-l7 alone reads it: no object holds a map of it.
+    if ref.resolved in seen or by_name[ref.resolved].l7_only:
       continue
     seen.add(ref.resolved)
     out.append(by_name[ref.resolved])

@@ -103,18 +103,24 @@ OPTIONS = {
 _RENDER = ("dual", "origins", "affinity", "blocks_in", "blocks_eg",
            "fqdn_on")
 
-def render(shape):
-  """The agent's policy text for one shape ({option: setting})."""
+# How many sets of names an FQDNPolicy's tls shape holds (fqdn.py): the
+# rules by name it writes, whose source tables f-l7 alone reads.
+SNI_SLOTS = 8
+
+def render(shape, sni_slots=0):
+  """The agent's policy text for one shape ({option: setting}); with
+  `sni_slots`, as FQDNPolicies with tls make it (`sni_slots` sets of
+  names)."""
   cfg = {k: v for k, v in shape.items()
          if k not in _RENDER and k != "flow"}
   cfg["flow_records"], cfg["flow_sample"] = shape["flow"]
-  config = translate.Config(node_name="n1", **cfg)
+  config = translate.Config(node_name="n1", l7=bool(sni_slots), **cfg)
   blocks = tuple(sorted(set(shape["blocks_in"]) | set(shape["blocks_eg"])))
   return translate.render(
       config, dual=shape["dual"], origins=shape["origins"],
       affinity=shape["affinity"], blocks=blocks,
       blocks_in=shape["blocks_in"], blocks_eg=shape["blocks_eg"],
-      fqdn_on=shape["fqdn_on"])
+      fqdn_on=shape["fqdn_on"], sni_slots=sni_slots)
 
 def widest():
   """(name, shape) of the widest of each routing, encryption and FQDN
@@ -165,6 +171,8 @@ def all_shapes():
     yield name, text
     yield f"{name}-l7", with_l7(text)
     yield f"{name}-l7-bypass", with_l7(text, "bypass")
+    if shape["fqdn_on"]:
+      yield f"{name}-sni", render(shape, SNI_SLOTS)
   for name, shape in covering():
     yield name, render(shape)
 
@@ -245,7 +253,7 @@ def test_every_shape_fits_the_stack_on_every_kernel(measured):
 def test_the_widest_pods_hooks_keep_a_margin(measured):
   # Room for what phase 4 adds to the pods' hooks: 32 bytes, the
   # granule of the tighter count, 6.6's.
-  names = {n for w, _ in widest() for n in (w, f"{w}-l7")}
+  names = {n for w, _ in widest() for n in (w, f"{w}-l7", f"{w}-sni")}
   for shape, obj, kernel, prog, chain in _chains(measured, names):
     if obj.startswith("pods."):
       assert chain.bytes <= LIMIT - 32, (shape, obj, kernel, str(chain))
@@ -334,3 +342,20 @@ char LICENSE[] SEC("license") = "GPL";
   assert got["6.12"]["prog"].bytes == 208 + 112
   assert got["6.6"]["bare"].bytes == 64
   assert got["6.12"]["bare"].bytes == 0
+
+def test_the_sni_shapes_hold_by_the_ports_alone():
+  # The sets' source tables are f-l7's alone (`l7_only`): the pods'
+  # @tc_ingress reads `sni_ports` and `pol_sni`, and no map of a set,
+  # so eight sets cost what one does.
+  for name, shape in widest():
+    if not shape["fqdn_on"]:
+      continue
+    text = render(shape, SNI_SLOTS)
+    prog = analyzer.analyze(parser.parse(text))
+    ids = analyzer.table_map_id(prog)
+    src = emitter.emit_bundle(prog)["pods.tc_ingress.bpf.c"]
+    for k in range(SNI_SLOTS):
+      for t in (f"sni_src{k}", f"sni_src6_{k}", f"sni_names{k}"):
+        assert f"fwl_tbl_{ids[t]} " not in src, (name, t)
+    for t in ("sni_ports", "pol_sni"):
+      assert f"fwl_tbl_{ids[t]}" in src, (name, t)

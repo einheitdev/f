@@ -54,6 +54,27 @@ spec:
                     a NetworkPolicy's podSelector ({} is every pod).
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                tls:
+                  description: >-
+                    Read the name a TCP connection says in its TLS
+                    ClientHello (SNI) as well, with f-l7 on the node (the
+                    chart's l7.enabled). Applies to the TCP ports its
+                    egress rules name.
+                  type: object
+                  properties:
+                    requireSNIMatch:
+                      description: >-
+                        A connection the names admit must also say one
+                        of the names of the FQDNPolicies with tls that
+                        select its pod; the others are refused.
+                      type: boolean
+                    sniSuffices:
+                      description: >-
+                        A connection whose SNI is one of those names is
+                        admitted to any address, with no DNS answer
+                        observed. Off by default: an SNI is the client's
+                        claim.
+                      type: boolean
                 egress:
                   type: array
                   items:

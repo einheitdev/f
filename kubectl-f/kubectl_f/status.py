@@ -63,6 +63,11 @@ def pod_problems(pod):
     if "waiting" in state:
       w = state["waiting"]
       out.append(f"container {c['name']} waits: {w.get('reason', '?')}")
+    elif not c.get("ready") and c["name"] == render.L7_CONTAINER:
+      # f-l7 runs and cannot work (its probe: f-l7 --probe ready).
+      out.append("container l7 is not ready: f-l7 decides no "
+                 "connection by name on this node, and every connection "
+                 "an FQDNPolicy's tls holds there is reset")
     elif not c.get("ready"):
       out.append(f"container {c['name']} is not ready")
   if not out and st.get("phase") != "Running":

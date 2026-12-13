@@ -45,6 +45,10 @@ datapath is still on this node (https://x/docs/kubernetes.md#from-cilium)
   (AGENT_LOG, "another CNI's leftovers"),
   ("[07:17:11 +00:00] [\x1b[31mC\x1b[m] boom\n", "boom"),
   ("2026-12-05 07:17:12,001 CRITICAL f-agent: gone\n", "gone"),
+  # f-l7's, under a runtime profile that refuses bpf(2).
+  ("info connected to fwd\nerror ring fwl_l7_ring0: Operation not "
+   "permitted; bpf(2) is refused to f-l7\n",
+   "ring fwl_l7_ring0: Operation not permitted"),
   ("all is well\n[07:17:10 +00:00] [I] fine\n", None),
   ("", None),
   (None, None),

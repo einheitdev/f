@@ -79,6 +79,16 @@ def test_a_drop_of_a_pod_not_yet_labelled_says_init():
   # An agent before 0.14 says nothing of init: its line is as it was.
   assert drops.refused_by(drop(1, 100.0)) == "policy demo/web-only"
 
+def test_a_drop_by_name_says_the_name():
+  ev = drop(1, 100.0, direction="egress", hook="l7",
+            policies=["FQDNPolicy tls-out"], name="evil.example",
+            node="n1")
+  line = drops.format_drop(ev)
+  assert "/tcp name evil.example  policy demo/FQDNPolicy tls-out" in line
+  assert " no name " in drops.format_drop({**ev, "name": ""})
+  # A drop not by name, or an agent before 0.18: as it was.
+  assert " name " not in drops.format_drop(drop(1, 100.0, node="n1"))
+
 def test_drops_off_says_how_with_the_running_release():
   k = cluster(answering({}, code=1, err="f-agent drops: drop events are "
                         "off on this node; set drop-events\n"))
