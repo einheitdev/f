@@ -140,6 +140,10 @@ struct DaemonConfig {
   std::string l7_socket = "/run/f/l7.sock";
   std::string l7_group = "f-l7";
   bool l7_link = true;
+  // `link_mark`: the packet socket's second mark bit; a frame with both
+  // came from it, and the link guard lets it leave only as a held
+  // flow's segment on its recorded link. Not one of `mark`'s bits.
+  uint32_t l7_link_mark = 0x20000000;
 
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;

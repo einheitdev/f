@@ -2181,9 +2181,14 @@ auto EngineRun(Engine& e, std::stop_token stop)
            0, ZMQ_POLLIN, 0},
           {nullptr, e.links.Fd(), ZMQ_POLLIN, 0},
           {nullptr, e.l7.ListenFd(), ZMQ_POLLIN, 0},
-          {nullptr, e.l7.PeerFd(), ZMQ_POLLIN, 0}};
+          {nullptr, e.l7.PeerFd(), ZMQ_POLLIN, 0},
+          {nullptr, e.l7.GuardLinkFd(), ZMQ_POLLIN, 0}};
       // A -1 is never ready, and the items keep their places.
-      zmq::poll(items, 4, std::chrono::milliseconds(100));
+      zmq::poll(items, 5, std::chrono::milliseconds(100));
+      // A new interface gets the link guard before anything else.
+      if (e.l7.GuardLinkFd() >= 0 && (items[4].revents & ZMQ_POLLIN)) {
+        e.l7.OnGuardLinks();
+      }
       LinkDrain drain;
       if (e.links.Fd() >= 0 && (items[1].revents & ZMQ_POLLIN)) {
         drain = e.links.Drain();

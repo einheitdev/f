@@ -203,6 +203,29 @@ auto ParseConfigString(std::string_view yaml)
                             cfg.l7_link));
       }
     }
+    if (auto n = l7["link_mark"]; n) {
+      uint32_t mark = 0;
+      try {
+        mark = n.as<uint32_t>();
+      } catch (const YAML::Exception&) {
+        mark = 0;
+      }
+      if (mark == 0) {
+        problem(std::format("l7.link_mark: not a non-zero 32-bit number; "
+                            "using 0x{:x}",
+                            cfg.l7_link_mark));
+      } else {
+        cfg.l7_link_mark = mark;
+      }
+    }
+    if ((cfg.l7_link_mark & cfg.l7_mark) != 0) {
+      // The guard tells the packet socket's frames by the second bit;
+      // one the raw sockets carry too would tell nothing.
+      problem(std::format("l7.link_mark 0x{:x} shares a bit with l7.mark "
+                          "0x{:x}; f-l7 is handed no packet socket",
+                          cfg.l7_link_mark, cfg.l7_mark));
+      cfg.l7_link = false;
+    }
   }
 
   // Anti-lockout section.

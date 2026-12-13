@@ -31,7 +31,9 @@
 #include "f/bpf_loader.h"
 #include "f/drop_events.h"
 #include "f/flow_events.h"
+#include "f/l7_guard.h"
 #include "f/l7_status.h"
+#include "f/link_watch.h"
 
 namespace f {
 
@@ -41,9 +43,20 @@ struct L7Settings {
   std::string socket;
   /// The group allowed to connect; empty or unknown: owner only.
   std::string group;
-  /// Hand f-l7 a packet socket too (fd.yaml `l7.link`).
+  /// Hand f-l7 a packet socket too (fd.yaml `l7.link`), marked with
+  /// `mark | link_mark` (`l7.link_mark`), and only behind the bundle's
+  /// link guard (f/l7_guard.h), whose pins go under `pin_root`.
   bool link = true;
+  uint32_t link_mark = 0x20000000;
+  std::string pin_root = "/sys/fs/bpf/f";
 };
+
+/// Makes the link guard's attacher for a bundle's guard object (the
+/// real one: `MakeBpfGuardAttacher`; a test's fake).
+using GuardAttacherFactory = std::function<
+    std::expected<std::unique_ptr<GuardAttacher>, std::string>(
+        const std::string& object_path, const std::string& program,
+        const std::string& pin_root)>;
 
 /// Reads a file whole (the table files the ruleset names), or nothing.
 using L7FileReader =
@@ -175,9 +188,26 @@ class L7Host {
   /// Flow records held between two of fwd's turns, at most.
   static constexpr size_t kFlowsPending = 4096;
 
+  /// The link guard's interface watch, for poll(2); -1 when none.
+  [[nodiscard]] auto GuardLinkFd() const -> int { return links_.Fd(); }
+  /// Interfaces that appeared or went: the guard follows them.
+  void OnGuardLinks();
+  /// The link guard's attacher factory (tests).
+  void SetGuardAttacherFactory(GuardAttacherFactory factory) {
+    guard_factory_ = std::move(factory);
+  }
+
  private:
   void SendOffer();
   void DropPeer();
+  /// Loads the bundle's link guard; true when f-l7 may be handed the
+  /// packet socket.
+  auto LoadGuard(const ZoneBundleHandles& bundle,
+                 const std::string& bundle_dir) -> bool;
+
+  L7LinkGuard guard_;
+  LinkWatch links_;
+  GuardAttacherFactory guard_factory_ = MakeBpfGuardAttacher;
 
   L7Settings settings_;
   int listen_fd_ = -1;

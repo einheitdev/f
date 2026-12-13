@@ -259,7 +259,8 @@ auto L7Host::Start(const L7Settings& settings)
   if (settings_.link) {
     // Without it f-l7 sends everything by the raw sockets, as before
     // there was one: a box whose kernel has no AF_PACKET still works.
-    if (auto link = l7::MakeLinkSocket(settings_.mark)) {
+    if (auto link =
+            l7::MakeLinkSocket(settings_.mark | settings_.link_mark)) {
       link_ = *link;
     } else {
       spdlog::warn("f-l7: {}; held flows are sent by the raw sockets alone",
@@ -318,6 +319,9 @@ void L7Host::Stop() {
   CloseFd(&raw4_);
   CloseFd(&raw6_);
   CloseFd(&link_);
+  // The guard's attachments stay pinned: an f-l7 may hold the socket.
+  guard_.Close();
+  links_.Close();
 }
 
 void L7Host::Disable() {
@@ -354,12 +358,21 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
                                        nullptr, false);
   zones_ = L7ZonesOf(ruleset);
   table_names_ = L7TableNamesOf(ruleset);
-  // The mark the egress programs skip, beside the heartbeat.
+  // The mark the egress programs skip, beside the heartbeat; and the
+  // packet socket's second bit, which the link guard checks every frame
+  // with both for. Written whenever the socket exists, handed or not:
+  // an f-l7 handed it under an earlier bundle may hold it still.
   if (bundle.l7_cfg_fd >= 0) {
     uint32_t slot = l7::kCfgMark;
     uint64_t value = settings_.mark;
     if (bpf_map_update_elem(bundle.l7_cfg_fd, &slot, &value, BPF_ANY) != 0) {
       spdlog::warn("f-l7: writing the mark into {}: {}", l7::kCfgMap,
+                   std::strerror(errno));
+    }
+    slot = l7::kCfgLinkMark;
+    value = link_ >= 0 ? settings_.link_mark : 0;
+    if (bpf_map_update_elem(bundle.l7_cfg_fd, &slot, &value, BPF_ANY) != 0) {
+      spdlog::warn("f-l7: writing the link mark into {}: {}", l7::kCfgMap,
                    std::strerror(errno));
     }
   }
@@ -375,12 +388,68 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   offer_fds_.emplace_back(std::string(l7::kFdRaw4), raw4_);
   offer_fds_.emplace_back(std::string(l7::kFdRaw6), raw6_);
   // The link each held flow's segments left by, and the socket to
-  // send on it: both, or neither (an older bundle has no hop map).
-  if (link_ >= 0 && bundle.l7_hop_fd >= 0) {
+  // send on it: both, or neither (an older bundle has no hop map), and
+  // only while the link guard stands at every interface's egress.
+  if (link_ >= 0 && bundle.l7_hop_fd >= 0 &&
+      LoadGuard(bundle, bundle_dir)) {
     offer_fds_.emplace_back(std::string(l7::kFdLink), link_);
     offer_fds_.emplace_back(std::string(l7::kFdHop), bundle.l7_hop_fd);
   }
   SendOffer();
+}
+
+auto L7Host::LoadGuard(const ZoneBundleHandles& bundle,
+                       const std::string& bundle_dir) -> bool {
+  auto guard = bundle.l7_manifest.value("link_guard", nlohmann::json());
+  if (!guard.is_object() ||
+      !guard.value("object", nlohmann::json()).is_string()) {
+    guard_.Close();
+    links_.Close();
+    spdlog::info("f-l7: the bundle has no link guard; held flows are sent "
+                 "by the raw sockets alone");
+    return false;
+  }
+  auto path = (std::filesystem::path(bundle_dir) /
+               guard["object"].get<std::string>())
+                  .string();
+  auto program = guard.value("program", std::string(l7::kLinkGuardProgram));
+  auto attacher = guard_factory_(path, program, settings_.pin_root);
+  std::expected<void, std::string> loaded =
+      attacher ? guard_.Load(std::move(*attacher))
+               : std::unexpected(attacher.error());
+  if (!loaded) {
+    guard_.Close();
+    links_.Close();
+    last_error_ = loaded.error();
+    spdlog::error("f-l7: the link guard did not load ({}); f-l7 is not "
+                  "handed the packet socket and sends by the raw sockets",
+                  loaded.error());
+    return false;
+  }
+  if (links_.Fd() < 0) {
+    std::string why;
+    if (!links_.Open(&why)) {
+      guard_.Close();
+      spdlog::error("f-l7: cannot watch for new interfaces ({}); f-l7 is "
+                    "not handed the packet socket",
+                    why);
+      return false;
+    }
+  }
+  return guard_.Active();
+}
+
+void L7Host::OnGuardLinks() {
+  auto drain = links_.Drain();
+  for (const auto& ev : drain.events) {
+    guard_.OnLink(ev.ifindex, ev.deleted);
+  }
+  if (drain.overflowed) {
+    // Events were lost: every interface there is now, again.
+    for (int ifindex : guard_.Interfaces()) {
+      guard_.OnLink(ifindex, false);
+    }
+  }
 }
 
 void L7Host::SendOffer() {
@@ -498,6 +567,8 @@ auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
 auto L7Host::DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns)
     -> size_t {
   size_t refused = 0;
+  // What the link guard dropped of f-l7's frames, as drop events.
+  guard_.DrainRefusals(out);
   if (drops_fd_ < 0) {
     return 0;
   }
@@ -574,6 +645,7 @@ auto L7Host::Status() const -> nlohmann::json {
           {"flow_records_dropped", flows_dropped_},
           {"mark", settings_.mark},
           {"link", link_ >= 0},
+          {"link_guard", guard_.Status()},
           {"socket", settings_.socket},
           {"last_error", last_error_}};
 }

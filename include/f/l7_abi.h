@@ -73,7 +73,13 @@ inline constexpr uint32_t kCfgHeartbeat = 0;
 /// The SO_MARK bit of f-l7's raw sockets, which fwd writes (fd.yaml
 /// `l7.mark`) and the egress tracker reads as "judged by f-l7".
 inline constexpr uint32_t kCfgMark = 1;
+/// The packet socket's second mark bit (fd.yaml `l7.link_mark`), which
+/// fwd writes when it hands the socket and the link guard reads; 0 when
+/// none was handed.
+inline constexpr uint32_t kCfgLinkMark = 2;
 inline constexpr uint32_t kCfgSlots = 4;
+/// fd.yaml `l7.link_mark`'s default: the bit above `kDefaultMark`.
+inline constexpr uint32_t kDefaultLinkMark = 0x20000000u;
 /// fd.yaml `l7.mark`'s default: one bit of the skb mark.
 inline constexpr uint32_t kDefaultMark = 0x10000000u;
 
@@ -96,9 +102,17 @@ inline constexpr uint32_t kLocalMax = 1024;
 /// program writes it on each forwarded segment of a held flow, and
 /// takes it out when one goes anywhere else.
 inline constexpr std::string_view kHopMap = "fwl_l7_hop";
+/// The last frame the link guard refused (`l7_abi.REFUSAL_MAP`), and
+/// the guard's program (`l7_guard.PROGRAM`).
+inline constexpr std::string_view kRefusalMap = "fwl_l7_refusal";
+inline constexpr std::string_view kLinkGuardProgram = "fwl_l7_link_guard";
+/// Why the guard refused a frame (`l7_abi.REFUSAL_REASONS`), by value.
+inline constexpr std::array<std::string_view, 7> kRefusalReasons = {
+    "unknown", "not_ip", "group_destination", "not_tcp",
+    "no_link", "other_macs", "not_held"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 31> kStatNames = {
+inline constexpr std::array<std::string_view, 32> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -129,7 +143,8 @@ inline constexpr std::array<std::string_view, 31> kStatNames = {
     "tc_rst_server",
     "tc_rst_client",
     "tc_fail",
-    "local"};
+    "local",
+    "link_refused"};
 
 /// The program name of a zone's tc ingress companion (LAYER7_PHASE1.md
 /// milestone 7): what fwd attaches beside the zone's XDP program.
@@ -182,6 +197,25 @@ struct RawHop {
 };
 
 static_assert(sizeof(RawHop) == 16);
+
+/// The link guard's last refusal as it writes it (`fwl_l7_refusal`).
+struct RawRefusal {
+  uint64_t ts_ns;
+  uint32_t ifindex;
+  uint32_t reason;
+  uint16_t ethertype;
+  uint8_t family;
+  uint8_t pad;
+  uint8_t dmac[6];
+  uint8_t smac[6];
+  uint32_t saddr[4];
+  uint32_t daddr[4];
+  uint16_t sport;
+  uint16_t dport;
+  uint32_t pad2;
+};
+
+static_assert(sizeof(RawRefusal) == 72);
 
 /// A tuple, decoded.
 struct Tuple {
