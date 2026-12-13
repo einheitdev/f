@@ -1,0 +1,653 @@
+/// @file daemon.cc
+/// @brief f-l7's flow state machine (daemon.h).
+
+#include "f/l7/daemon.h"
+
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
+#include "f/l7/bytes.h"
+#include "f/l7/facts.h"
+
+namespace f::l7 {
+
+namespace {
+
+constexpr uint8_t kTcpAck = 0x10;
+constexpr size_t kTcpFlagsAt = 13;
+constexpr size_t kAddrBytes = 16;
+constexpr size_t kGuardMax = 0xFFFF;
+constexpr size_t kIpv6Fixed = 40;
+// Where a packet's destination address starts, by family.
+constexpr size_t kIpv4DstAt = 16;
+constexpr size_t kIpv6DstAt = 24;
+constexpr size_t kIpv4AddrBytes = 4;
+// A per-source key: the family, then the address.
+constexpr size_t kSourceKeyBytes = 1 + 16;
+// FNV-1a, 64 bits.
+constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
+constexpr uint64_t kFnvPrime = 1099511628211ULL;
+// A flow id: the family, both addresses, both ports.
+constexpr size_t kIdSport = 1 + (2 * 16);
+constexpr size_t kIdDport = kIdSport + 2;
+constexpr size_t kIpv6PayloadLen = 4;
+constexpr size_t kIpv6NextHeader = 6;
+
+/// Packets to one interface.
+class IfSink : public PacketSink {
+ public:
+  IfSink(Sender* sender, uint32_t ifindex, Counters* counters)
+      : sender_(sender), ifindex_(ifindex), counters_(counters) {}
+
+  void Send(std::span<const uint8_t> packet) override {
+    if (sender_->Send(packet, ifindex_)) {
+      counters_->packets_sent.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      counters_->send_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  Sender* sender_;
+  uint32_t ifindex_;
+  Counters* counters_;
+};
+
+/// A deny's RSTs: the one to the client out of the interface it came
+/// in by, the others out of the egress interface.
+class RstSink : public PacketSink {
+ public:
+  /// The interfaces, toward the client and toward the server.
+  struct Ifs {
+    uint32_t client = 0;
+    uint32_t server = 0;
+  };
+
+  RstSink(Sender* sender, const Tuple& wire, Ifs ifs, Counters* counters)
+      : sender_(sender),
+        wire_(wire),
+        client_if_(ifs.client),
+        server_if_(ifs.server),
+        counters_(counters) {}
+
+  void Send(std::span<const uint8_t> packet) override {
+    auto info = ReadHeader(packet);
+    uint32_t ifindex = server_if_;
+    if (info) {
+      size_t at = info->family == kFamilyIpv4 ? kIpv4DstAt : kIpv6DstAt;
+      size_t n = info->family == kFamilyIpv4 ? kIpv4AddrBytes : kAddrBytes;
+      if (std::equal(packet.begin() + static_cast<std::ptrdiff_t>(at),
+                     packet.begin() + static_cast<std::ptrdiff_t>(at + n),
+                     wire_.saddr.begin())) {
+        ifindex = client_if_;
+      }
+    }
+    if (sender_->Send(packet, ifindex)) {
+      counters_->rsts.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      counters_->send_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  Sender* sender_;
+  Tuple wire_;
+  uint32_t client_if_;
+  uint32_t server_if_;
+  Counters* counters_;
+};
+
+auto KeyBytes(const Tuple& key, std::array<uint8_t, sizeof(ConnKey6)>* out)
+    -> std::span<const uint8_t> {
+  if (key.family == kFamilyIpv4) {
+    ConnKey k = ConnKeyOf(key);
+    std::memcpy(out->data(), &k, sizeof(k));
+    return {out->data(), sizeof(k)};
+  }
+  ConnKey6 k = ConnKey6Of(key);
+  std::memcpy(out->data(), &k, sizeof(k));
+  return {out->data(), sizeof(k)};
+}
+
+void Bump(std::atomic<uint64_t>& c) {
+  c.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+auto CounterValues(const Counters& c)
+    -> std::vector<std::pair<std::string_view, int64_t>> {
+  auto v = [](const std::atomic<uint64_t>& a) {
+    return static_cast<int64_t>(a.load(std::memory_order_relaxed));
+  };
+  return {
+      {"events", v(c.events)},
+      {"bad_events", v(c.bad_events)},
+      {"guard_events", v(c.guard_events)},
+      {"ext_headers", v(c.ext_headers)},
+      {"flows", v(c.flows)},
+      {"allowed", v(c.allowed)},
+      {"denied", v(c.denied)},
+      {"absent", v(c.absent)},
+      {"deadline", v(c.deadline)},
+      {"cap_source", v(c.cap_source)},
+      {"cap_global", v(c.cap_global)},
+      {"released", v(c.released)},
+      {"guard_resends", v(c.guard_resends)},
+      {"frozen_resends", v(c.frozen_resends)},
+      {"redecided", v(c.redecided)},
+      {"late_reinjected", v(c.late_reinjected)},
+      {"late_dropped", v(c.late_dropped)},
+      {"packets_sent", v(c.packets_sent)},
+      {"send_errors", v(c.send_errors)},
+      {"rsts", v(c.rsts)},
+      {"build_errors", v(c.build_errors)},
+      {"verdict_gone", v(c.verdict_gone)},
+      {"verdict_failed", v(c.verdict_failed)},
+      {"unknown_zone", v(c.unknown_zone)},
+      {"retain_timeout", v(c.retain_timeout)},
+      {"pending", c.pending.load(std::memory_order_relaxed)},
+      {"retained", c.retained.load(std::memory_order_relaxed)},
+  };
+}
+
+auto Shared::GetPolicy() const -> std::shared_ptr<const Policy> {
+  std::lock_guard lock(mu_);
+  return policy_;
+}
+
+void Shared::SetPolicy(std::shared_ptr<const Policy> policy) {
+  std::lock_guard lock(mu_);
+  policy_ = std::move(policy);
+}
+
+auto Shared::TryPend(uint8_t family, const decltype(Tuple::saddr)& source)
+    -> Pend {
+  std::array<uint8_t, kSourceKeyBytes> key{};
+  key[0] = family;
+  std::ranges::copy(source, key.begin() + 1);
+  std::lock_guard lock(mu_);
+  if (global_ >= limits_.global) {
+    return Pend::kGlobalCap;
+  }
+  auto& n = per_source_[key];
+  if (n >= limits_.per_source) {
+    if (n == 0) {
+      per_source_.erase(key);
+    }
+    return Pend::kSourceCap;
+  }
+  ++n;
+  ++global_;
+  return Pend::kOk;
+}
+
+void Shared::Unpend(uint8_t family, const decltype(Tuple::saddr)& source) {
+  std::array<uint8_t, kSourceKeyBytes> key{};
+  key[0] = family;
+  std::ranges::copy(source, key.begin() + 1);
+  std::lock_guard lock(mu_);
+  auto it = per_source_.find(key);
+  if (it != per_source_.end() && --it->second == 0) {
+    per_source_.erase(it);
+  }
+  if (global_ > 0) {
+    --global_;
+  }
+}
+
+auto Worker::FlowIdHash::operator()(const FlowId& id) const -> size_t {
+  // FNV-1a: the tuple is attacker-chosen, but the table is per worker
+  // and bounded by the caps, so a collision costs a probe, not memory.
+  uint64_t h = kFnvOffset;
+  for (uint8_t b : id) {
+    h = (h ^ b) * kFnvPrime;
+  }
+  return static_cast<size_t>(h);
+}
+
+Worker::Worker(Shared* shared, CtMaps maps, Sender* sender, DropSink* drops)
+    : shared_(shared), maps_(maps), sender_(sender), drops_(drops) {}
+
+void Worker::Rebind(CtMaps maps, Sender* sender, DropSink* drops) {
+  maps_ = maps;
+  sender_ = sender;
+  drops_ = drops;
+}
+
+auto Worker::IdOf(const Tuple& key) -> FlowId {
+  FlowId id{};
+  id[0] = key.family;
+  std::ranges::copy(key.saddr, id.begin() + 1);
+  std::ranges::copy(key.daddr, id.begin() + 1 + kAddrBytes);
+  id[kIdSport] = static_cast<uint8_t>(key.sport >> kByteBits);
+  id[kIdSport + 1] = static_cast<uint8_t>(key.sport);
+  id[kIdDport] = static_cast<uint8_t>(key.dport >> kByteBits);
+  id[kIdDport + 1] = static_cast<uint8_t>(key.dport);
+  return id;
+}
+
+auto Worker::MapOf(uint8_t family) const -> CtMap* {
+  return family == kFamilyIpv4 ? maps_.ct4 : maps_.ct6;
+}
+
+auto Worker::LookupEntry(const Tuple& key, ConnValue* out) const -> bool {
+  CtMap* map = MapOf(key.family);
+  if (map == nullptr) {
+    return false;
+  }
+  std::array<uint8_t, sizeof(ConnKey6)> buf{};
+  return map->Lookup(KeyBytes(key, &buf), out);
+}
+
+auto Worker::Pending() const -> size_t {
+  return static_cast<size_t>(std::ranges::count_if(
+      flows_, [](const auto& kv) { return !kv.second.decided; }));
+}
+
+auto Worker::Retained() const -> size_t {
+  return flows_.size() - Pending();
+}
+
+void Worker::Send(std::span<const uint8_t> packet, uint32_t ifindex) {
+  IfSink sink(sender_, ifindex, &shared_->counters);
+  sink.Send(packet);
+}
+
+void Worker::Uncount(Flow& flow) {
+  if (flow.counted) {
+    shared_->Unpend(flow.wire.family, flow.wire.saddr);
+    shared_->counters.pending.fetch_sub(1, std::memory_order_relaxed);
+    flow.counted = false;
+  }
+}
+
+void Worker::Free(const FlowId& id) {
+  auto it = flows_.find(id);
+  if (it == flows_.end()) {
+    return;
+  }
+  Uncount(it->second);
+  if (it->second.decided) {
+    shared_->counters.retained.fetch_sub(1, std::memory_order_relaxed);
+  }
+  flows_.erase(it);
+}
+
+void Worker::OnRecord(std::span<const uint8_t> record, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  Bump(c.events);
+  auto ev = DecodeEvent(record);
+  if (!ev) {
+    Bump(c.bad_events);
+    return;
+  }
+  // An IPv6 segment behind extension headers (the park parses through
+  // them, milestone 6): its TCP header is at `l4_off`. The headers
+  // between are not carried on; the bytes held, placed and re-injected
+  // are the fixed header's and TCP's, the next header made TCP.
+  std::vector<uint8_t> flat;
+  if (ev->family == kFamilyIpv6 && ev->l4_off > kIpv6Fixed &&
+      ev->l4_off < ev->data.size() && ev->l4_off <= ev->pkt_len) {
+    size_t cut = ev->l4_off - kIpv6Fixed;
+    flat.assign(ev->data.begin(), ev->data.begin() + kIpv6Fixed);
+    flat.insert(flat.end(), ev->data.begin() + ev->l4_off, ev->data.end());
+    flat[kIpv6NextHeader] = kIpProtoTcp;
+    size_t payload =
+        std::min<size_t>(ev->pkt_len, ev->data.size()) - ev->l4_off;
+    flat[kIpv6PayloadLen] = static_cast<uint8_t>(payload >> kByteBits);
+    flat[kIpv6PayloadLen + 1] = static_cast<uint8_t>(payload);
+    ev->data = flat;
+    ev->pkt_len -= static_cast<uint32_t>(cut);
+    ev->l4_off = kIpv6Fixed;
+    Bump(c.ext_headers);
+  }
+  auto info = ReadHeader(ev->data);
+  size_t avail = std::min<size_t>(ev->data.size(), ev->pkt_len);
+  if (!info || info->len > avail || ev->key.family != ev->family) {
+    Bump(c.bad_events);
+    return;
+  }
+  if (ev->kind == Kind::kGuard) {
+    Bump(c.guard_events);
+  }
+  Copy copy;
+  copy.header = ev->data.first(info->len);
+  copy.payload = ev->data.subspan(info->len, avail - info->len);
+  copy.seq = SeqOf(copy.header).value_or(0);
+  copy.ack = AckOf(copy.header).value_or(0);
+  copy.has_ack = (copy.header[info->l3_len + kTcpFlagsAt] & kTcpAck) != 0;
+  copy.gso_size = ev->gso_size;
+
+  FlowId id = IdOf(ev->key);
+  auto it = flows_.find(id);
+  if (it != flows_.end() && it->second.re.Base() != ev->base_seq) {
+    // Another connection on the tuple: the datapath made the entry
+    // pending again at its SYN.
+    Free(id);
+    it = flows_.end();
+  }
+  if (it == flows_.end()) {
+    OnUnknown(*ev, copy, now_ns);
+    return;
+  }
+  Flow& flow = it->second;
+  if (flow.decided) {
+    // A guarded copy, or a pending one queued before the verdict: the
+    // decided bytes go out in its place, its own bytes past them.
+    Resend(flow, flow.re.Frozen(), copy, &c.guard_resends);
+    return;
+  }
+  if (ev->egress_ifindex != 0) {
+    flow.egress_ifindex = ev->egress_ifindex;
+  }
+  flow.ingress_ifindex = ev->ifindex;
+  Place(flow, copy, now_ns);
+}
+
+void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  ConnValue entry{};
+  if (!LookupEntry(ev.key, &entry)) {
+    // Reaped or evicted: the datapath drops the flow's data as an
+    // orphan from now on, and so does this.
+    Bump(c.late_dropped);
+    return;
+  }
+  auto state = static_cast<State>(entry.l7_state);
+  if (state == State::kDeny || state == State::kNone) {
+    Bump(c.late_dropped);
+    return;
+  }
+  if (state == State::kAllow && entry.l7_guard == 0) {
+    // Decided, the guard over, and let go here: the copy was in the
+    // ring before the verdict reached the datapath. Its bytes go on as
+    // they are; the server has acknowledged the decided ones, so it
+    // discards any other version of them.
+    Flow late(ev.base_seq);
+    late.egress_ifindex = ev.egress_ifindex;
+    Resend(late, 0, copy, &c.late_reinjected);
+    return;
+  }
+  if (state == State::kAllow) {
+    // Guarded, and its bytes not here: this f-l7 started after the
+    // verdict. Decided again from the client's retransmissions, as a
+    // pending flow is (decision 5).
+    Bump(c.redecided);
+  }
+  auto policy = shared_->GetPolicy();
+  FlowId id = IdOf(ev.key);
+  Flow& flow = flows_.try_emplace(id, ev.base_seq).first->second;
+  flow.key = ev.key;
+  flow.wire = ev.wire.family != 0 ? ev.wire : ev.key;
+  flow.zone_id = ev.zone_id;
+  flow.ingress_ifindex = ev.ifindex;
+  flow.egress_ifindex = ev.egress_ifindex;
+  flow.created_ns = now_ns;
+  flow.progress_ns = now_ns;
+  flow.deadline_ns = now_ns + shared_->GetLimits().hello_timeout_ns;
+  flow.client_ack = copy.ack;
+  Bump(c.flows);
+  auto pend = shared_->TryPend(flow.wire.family, flow.wire.saddr);
+  switch (pend) {
+    case Shared::Pend::kOk:
+      flow.counted = true;
+      c.pending.fetch_add(1, std::memory_order_relaxed);
+      break;
+    case Shared::Pend::kSourceCap:
+    case Shared::Pend::kGlobalCap: {
+      Bump(pend == Shared::Pend::kGlobalCap ? c.cap_global : c.cap_source);
+      DropNotice notice;
+      notice.ts_ns = now_ns;
+      notice.zone_id = flow.zone_id;
+      notice.refused = true;
+      notice.policy_id = policy ? policy->ruleset.policy_id : 0;
+      notice.wire = flow.wire;
+      notice.ifindex = flow.ingress_ifindex;
+      Deny(flow, kRuleNone, notice);
+      return;
+    }
+  }
+  Place(flow, copy, now_ns);
+}
+
+void Worker::Place(Flow& flow, const Copy& copy, uint64_t now_ns) {
+  if (copy.has_ack) {
+    flow.client_ack = copy.ack;
+  }
+  auto placed =
+      flow.re.Place(copy.seq, copy.payload, copy.header, copy.gso_size);
+  if (placed.frozen_hits > 0) {
+    // The client resends bytes the server was sent already (a
+    // released prefix): they go out again as sent, never in its new
+    // version.
+    Resend(flow, flow.re.Frozen(), copy, &shared_->counters.frozen_resends);
+  }
+  if (!placed.grew) {
+    return;
+  }
+  flow.progress_ns = now_ns;
+  auto facts = ExtractFacts(flow.re.Prefix());
+  if (facts.status == Extraction::kNeedMore) {
+    return;
+  }
+  Decide(flow, facts.facts, now_ns);
+}
+
+void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  if (!facts.tls_present && !facts.http_present) {
+    Bump(c.absent);
+  }
+  auto policy = shared_->GetPolicy();
+  DropNotice notice;
+  notice.ts_ns = now_ns;
+  notice.zone_id = flow.zone_id;
+  notice.wire = flow.wire;
+  notice.ifindex = flow.ingress_ifindex;
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    notice.policy_id = policy->ruleset.policy_id;
+    auto z = policy->ruleset.zones.find(flow.zone_id);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone == nullptr) {
+    // A held flow with no rules to decide it: the bundle and the
+    // ruleset disagree, or no ruleset came yet. Fail closed.
+    Bump(c.unknown_zone);
+    notice.refused = true;
+    Deny(flow, kRuleNone, notice);
+    return;
+  }
+  FlowView view;
+  view.wire = flow.wire;
+  auto d = Evaluate(*zone, facts, view, policy->tables);
+  if (d.state == State::kAllow) {
+    Allow(flow, d.rule, now_ns);
+    return;
+  }
+  notice.block_rule = d.block_rule;
+  notice.name = d.name;
+  if (d.state != State::kDeny) {
+    notice.refused = true;
+  }
+  Deny(flow, d.rule, notice);
+}
+
+// The rule is a byte and the time a u64: not swapped by mistake.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+void Worker::Allow(Flow& flow, uint8_t rule, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  FlowId id = IdOf(flow.key);
+  size_t decided = std::min(flow.re.Contiguous(), kGuardMax);
+  std::array<uint8_t, sizeof(ConnKey6)> buf{};
+  CtMap* map = MapOf(flow.key.family);
+  Verdict verdict;
+  verdict.state = State::kAllow;
+  verdict.guard = static_cast<uint16_t>(decided);
+  verdict.rule = rule;
+  // The verdict before the bytes: a server's answer may come back
+  // before the last send returns, and must meet an allowed flow.
+  auto written = map == nullptr ? WriteResult::kGone
+                                : WriteVerdict(*map, KeyBytes(flow.key, &buf),
+                                               verdict);
+  if (written != WriteResult::kWritten) {
+    Bump(written == WriteResult::kGone ? c.verdict_gone : c.verdict_failed);
+    Free(id);
+    return;
+  }
+  IfSink sink(sender_, flow.egress_ifindex, &c);
+  auto sent = BuildSegments(
+      flow.re, {.from = flow.re.Frozen(), .to = decided}, sink);
+  if (sent.error != BuildError::kNone) {
+    Bump(c.build_errors);
+  }
+  // Bytes past a gap after the decided ones: allowed, and sent too,
+  // rather than left for the client's retransmission timer.
+  if (flow.re.Top() > decided) {
+    BuildSegments(flow.re, {.from = decided, .to = flow.re.Top()}, sink);
+  }
+  flow.re.Freeze(decided);
+  Bump(c.allowed);
+  Uncount(flow);
+  flow.decided = true;
+  flow.decided_ns = now_ns;
+  flow.checked_ns = now_ns;
+  c.retained.fetch_add(1, std::memory_order_relaxed);
+  if (decided == 0) {
+    // Nothing to guard: the datapath has no guard to clear.
+    Free(id);
+  }
+}
+
+void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
+  Counters& c = shared_->counters;
+  FlowId id = IdOf(flow.key);
+  std::array<uint8_t, sizeof(ConnKey6)> buf{};
+  CtMap* map = MapOf(flow.key.family);
+  Verdict verdict;
+  verdict.state = State::kDeny;
+  verdict.rule = rule;
+  if (map != nullptr) {
+    auto written = WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);
+    if (written == WriteResult::kGone) {
+      Bump(c.verdict_gone);
+    } else if (written == WriteResult::kFailed) {
+      Bump(c.verdict_failed);
+    }
+  }
+  // A RST to each side, each at the sequence number its receiver
+  // expects (§ 2.9): the server has a real socket since the handshake
+  // passed, and the client is waiting for an answer.
+  DenyRsts rsts;
+  rsts.key = flow.key;
+  rsts.wire = flow.wire;
+  rsts.base = flow.re.Base();
+  rsts.frozen = flow.re.Frozen();
+  rsts.client_ack = flow.client_ack;
+  RstSink sink(sender_, flow.wire,
+               {.client = flow.ingress_ifindex, .server = flow.egress_ifindex},
+               &c);
+  BuildDenyRsts(rsts, sink);
+  Bump(c.denied);
+  if (drops_ != nullptr) {
+    drops_->Dropped(notice);
+  }
+  Free(id);
+}
+
+void Worker::Release(Flow& flow, uint64_t now_ns) {
+  // The client resends only its first unacknowledged segment after a
+  // timeout: a held head with a lost tail would never be completed.
+  // The prefix goes on (it is inert: no server acts on part of a
+  // record or of a head) and is frozen from now on (§ 2.8).
+  IfSink sink(sender_, flow.egress_ifindex, &shared_->counters);
+  BuildSegments(flow.re,
+                {.from = flow.re.Frozen(), .to = flow.re.Contiguous()}, sink);
+  flow.re.Freeze(flow.re.Contiguous());
+  flow.progress_ns = now_ns;
+  Bump(shared_->counters.released);
+}
+
+void Worker::Resend(const Flow& flow, size_t upto, const Copy& copy,
+                    std::atomic<uint64_t>* counter) {
+  Counters& c = shared_->counters;
+  HeldCopy held;
+  held.header = copy.header;
+  held.seq = copy.seq;
+  held.payload = copy.payload;
+  held.gso_size = copy.gso_size;
+  std::span<const uint8_t> decided = flow.re.Bytes().first(
+      std::min(upto, flow.re.Bytes().size()));
+  if (!flow.decided && upto > 0) {
+    // Pending: only the frozen part goes out; the rest of the copy is
+    // held like any other byte of an undecided flow.
+    auto off = static_cast<int32_t>(copy.seq - flow.re.Base());
+    int64_t keep =
+        std::clamp<int64_t>(static_cast<int64_t>(upto) - off, 0,
+                            static_cast<int64_t>(copy.payload.size()));
+    held.payload = copy.payload.first(static_cast<size_t>(keep));
+  }
+  uint32_t ifindex = flow.egress_ifindex;
+  IfSink sink(sender_, ifindex, &c);
+  auto r = BuildResend(flow.re.Base(), decided, held, sink);
+  if (r.error != BuildError::kNone) {
+    Bump(c.build_errors);
+  }
+  if (r.packets > 0) {
+    Bump(*counter);
+  }
+}
+
+void Worker::Sweep(uint64_t now_ns) {
+  const Limits& limits = shared_->GetLimits();
+  std::vector<FlowId> done;
+  std::vector<FlowId> due;
+  for (auto& [id, flow] : flows_) {
+    if (flow.decided) {
+      if (now_ns - flow.decided_ns > limits.retain_ns) {
+        Bump(shared_->counters.retain_timeout);
+        done.push_back(id);
+        continue;
+      }
+      if (now_ns - flow.checked_ns < limits.retain_check_ns) {
+        continue;
+      }
+      flow.checked_ns = now_ns;
+      ConnValue entry{};
+      if (!LookupEntry(flow.key, &entry) ||
+          static_cast<State>(entry.l7_state) != State::kAllow ||
+          entry.l7_guard == 0 || entry.l7_base != flow.re.Base()) {
+        done.push_back(id);
+      }
+      continue;
+    }
+    if (now_ns >= flow.deadline_ns) {
+      due.push_back(id);
+      continue;
+    }
+    if (flow.re.Contiguous() > flow.re.Frozen() &&
+        now_ns - flow.progress_ns >= limits.stall_release_ns) {
+      Release(flow, now_ns);
+    }
+  }
+  for (const auto& id : done) {
+    Free(id);
+  }
+  for (const auto& id : due) {
+    auto it = flows_.find(id);
+    if (it == flows_.end()) {
+      continue;
+    }
+    // The hello or head never became whole: decided by what the bytes
+    // say now, the fields they cannot give absent (§ 2.12).
+    Bump(shared_->counters.deadline);
+    auto facts = FinalFacts(it->second.re.Prefix());
+    Decide(it->second, facts.facts, now_ns);
+  }
+}
+
+}  // namespace f::l7

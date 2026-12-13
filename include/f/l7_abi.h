@@ -69,7 +69,12 @@ inline constexpr uint64_t kHeartbeatStaleNs = 1'000'000'000;
 
 /// `fwl_l7_cfg` slots.
 inline constexpr uint32_t kCfgHeartbeat = 0;
+/// The SO_MARK bit of f-l7's raw sockets, which fwd writes (fd.yaml
+/// `l7.mark`) and the egress tracker reads as "judged by f-l7".
+inline constexpr uint32_t kCfgMark = 1;
 inline constexpr uint32_t kCfgSlots = 4;
+/// fd.yaml `l7.mark`'s default: one bit of the skb mark.
+inline constexpr uint32_t kDefaultMark = 0x10000000u;
 
 /// The pinned maps, by name.
 inline constexpr std::array<std::string_view, kRings> kRingMaps = {

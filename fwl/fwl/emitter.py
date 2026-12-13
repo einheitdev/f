@@ -13416,7 +13416,8 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"conntrack tracker, which is emitted as "
         f"'{EGRESS_TRACKER_SOURCE}' (v0.4 § 6.9). Rename the zone."
       )
-    files[EGRESS_TRACKER_SOURCE] = emit_egress_tracker()
+    files[EGRESS_TRACKER_SOURCE] = emit_egress_tracker(
+      l7=bundle_holds_l7(program))
   # Socket-level Services: one object for the node's sockets, sharing
   # the Services maps with the per-packet translation.
   sock_src = emit_socket_object(program)
@@ -13560,7 +13561,7 @@ int fwl_egress_ct(struct __sk_buff *skb) {
     fwl_egress_bump(FWL_EGRESS_STAT_NOT_LOCAL);
     return FWL_TC_ACT_OK;
   }
-
+L7_MARK_CHECK
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
   struct ethhdr *eth = data;
@@ -13694,7 +13695,24 @@ char _license[] SEC("license") = "GPL";
 """
 
 
-def emit_egress_tracker() -> str:
+# A bundle that holds flows for f-l7: its raw sockets carry a socket
+# too, so a segment it re-injects (or a RST it sends) would read as the
+# box's own flow and be tracked. fwd writes the mark it set on those
+# sockets into `fwl_l7_cfg` (fd.yaml `l7.mark`); a packet carrying it is
+# forwarded traffic, judged already, and neither tracked nor refreshed.
+_EGRESS_L7_MARK_CHECK = """\
+  {
+    __u32 k = FWL_L7_CFG_MARK;
+    __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+    if (m && *m && (skb->mark & (__u32)*m) == (__u32)*m) {
+      fwl_egress_bump(FWL_EGRESS_STAT_NOT_LOCAL);
+      return FWL_TC_ACT_OK;
+    }
+  }
+"""
+
+
+def emit_egress_tracker(l7: bool = False) -> str:
   """The bundle's TC clsact egress conntrack tracker (v0.4 § 6.9).
 
   One object per bundle, attached by `fd` to every interface the
@@ -13708,11 +13726,18 @@ def emit_egress_tracker() -> str:
   with -EINVAL and no detail. Two hand-written declarations of the same
   map is precisely the drift this shares its way out of.
   """
+  body = _EGRESS_TRACKER_BODY.replace(
+    "L7_MARK_CHECK\n", _EGRESS_L7_MARK_CHECK if l7 else "")
+  l7_decl = ""
+  if l7:
+    l7_decl = (f"#define FWL_L7_CFG_MARK {l7_abi.CFG_MARK}\n"
+               f"{_maybe_pin(l7park.CFG_DECL, True)}\n")
   src = (
     f"{_HEADER}\n"
     f"{_maybe_pin(_CONNTRACK_DECL, True)}\n"
     f"{_EGRESS_STATS_DECL}\n"
-    f"{_EGRESS_TRACKER_BODY}"
+    f"{l7_decl}"
+    f"{body}"
   )
   # The same invariant every zone source runs, on the one object that is
   # not a zone: each map here must have a row in `_MAP_KINDS` and must

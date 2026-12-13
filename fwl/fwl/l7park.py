@@ -307,6 +307,33 @@ static __always_inline void fwl_l7_wire(struct xdp_md *ctx) {
   fwl_l7_tuple_of(&p, &s->ev.wire);
 }
 
+// The interface forwarding would leave by: the FIB's answer for the
+// packet as it stands, asked as from the interface it came in on, so a
+// box's policy routes choose it (LAYER7_REDESIGN.md § 2.6). f-l7 sends
+// the flow's segments out of it. 0 when the FIB has no route.
+static __always_inline __u32 fwl_l7_egress(struct xdp_md *ctx,
+                                           const struct fwl_l7_pkt *p) {
+  struct bpf_fib_lookup fib = {};
+  fib.ifindex = ctx->ingress_ifindex;
+  fib.l4_protocol = IPPROTO_TCP;
+  fib.sport = bpf_htons(p->sport);
+  fib.dport = bpf_htons(p->dport);
+  fib.tot_len = (__u16)p->pkt_len;
+  if (p->family == 4) {
+    fib.family = 2;
+    fib.ipv4_src = p->saddr[0];
+    fib.ipv4_dst = p->daddr[0];
+  } else {
+    fib.family = 10;
+    __builtin_memcpy(fib.ipv6_src, p->saddr, 16);
+    __builtin_memcpy(fib.ipv6_dst, p->daddr, 16);
+  }
+  long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+  if (rc == BPF_FIB_LKUP_RET_SUCCESS || rc == BPF_FIB_LKUP_RET_NO_NEIGH)
+    return fib.ifindex;
+  return 0;
+}
+
 // Copies the packet as it stands, from its IP header on, into the
 // flow's ring. The ring is chosen by the flow's tuple, so one flow's
 // copies stay in order on one f-l7 worker.
@@ -341,7 +368,7 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.zone_id = zone_id;
   s->ev.base_seq = base;
   s->ev.ifindex = ifindex;
-  s->ev.egress_ifindex = 0;
+  s->ev.egress_ifindex = fwl_l7_egress(ctx, p);
   s->ev.l4_off = p->l4_off;
   s->ev.gso_size = 0;
   s->ev.len = (__u16)len;

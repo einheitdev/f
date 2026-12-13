@@ -60,10 +60,14 @@ ExecStopPost=-/usr/bin/fwd close-forwarding
 # it may only give a file to a group root is itself in, so the chown
 # failed with EPERM under this unit -- a named control_group refused
 # the start, and the default one could never be applied.
+#
+# CAP_NET_RAW is for f-l7's two raw sockets, which fwd makes (and marks,
+# with CAP_NET_ADMIN) so that f-l7 needs no capability of its own; only
+# with fd.yaml `l7: enabled: true`.
 CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE \
-  CAP_CHOWN
+  CAP_CHOWN CAP_NET_RAW
 AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_RESOURCE \
-  CAP_CHOWN
+  CAP_CHOWN CAP_NET_RAW
 
 NoNewPrivileges=true
 ProtectSystem=strict

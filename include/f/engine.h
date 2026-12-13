@@ -29,6 +29,7 @@
 #include "f/sockets.h"
 #include "f/error.h"
 #include "f/iface_mgr.h"
+#include "f/l7_host.h"
 #include "f/link_watch.h"
 #include "f/nat_mgr.h"
 #include "f/neigh_mgr.h"
@@ -197,6 +198,13 @@ struct Engine {
   /// `flows`.
   FlowReader flow_reader;
   FlowEventLog flow_log;
+
+  /// f-l7 (f/l7_host.h): fd.yaml's `l7:` block, and the handoff socket,
+  /// the raw sockets and the drop events of the f-l7 beside this fwd.
+  /// Started by EngineInit before the bundle loads, since a bundle with
+  /// Layer 7 rules is loaded only where f-l7 can be handed its park.
+  L7Settings l7_settings;
+  L7Host l7;
 };
 
 // PID lock. Under /run/f, never /tmp: a root daemon writing a

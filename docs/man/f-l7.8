@@ -1,0 +1,66 @@
+.TH F-L7 8 "December 2026" "f" "System Administration"
+.SH NAME
+f-l7 \- decide the connections an f policy holds for Layer 7 rules
+.SH SYNOPSIS
+.B f-l7
+.RB [ \-\-socket
+.IR path ]
+.RB [ \-\-workers
+.IR n ]
+.RB [ \-\-hello\-timeout\-ms
+.IR ms ]
+.RB [ \-\-per\-source
+.IR n ]
+.RB [ \-\-global
+.IR n ]
+.RB [ \-\-stall\-ms
+.IR ms ]
+.RB [ \-\-stats
+.IR path ]
+.SH DESCRIPTION
+A policy rule on
+.B tls.sni
+or
+.B http.host
+holds a connection's first bytes in the datapath. The datapath copies
+them to
+.BR f-l7 ,
+which reads the TLS ClientHello or the HTTP request head, decides by the
+policy's rules, writes the decision into the connection's conntrack
+entry, and sends the held bytes on to the server in the client's own
+segments, or resets both ends.
+.PP
+.B f-l7
+opens nothing itself and runs with no capability:
+.BR fwd (1)
+listens on the handoff socket and hands it the maps, the raw sockets and
+the ruleset of every bundle it loads (fd.yaml
+.BR l7: ).
+It writes a heartbeat every 100 ms; while it is gone the policy's
+.B l7_unavailable
+decides.
+.SH OPTIONS
+.TP
+.BI \-\-socket " path"
+fwd's handoff socket (default /run/f/l7.sock).
+.TP
+.BI \-\-workers " n"
+Worker threads, 1 to 4 (default 2).
+.TP
+.BI \-\-hello\-timeout\-ms " ms"
+How long a client has to send its whole hello or request head; then the
+rules decide with what it sent (default 5000).
+.TP
+.BI \-\-per\-source " n" "\fR, \fP\-\-global " n
+Connections waiting for a decision, from one client address and in all
+(defaults 64 and 8192); one more is reset at once.
+.TP
+.BI \-\-stall\-ms " ms"
+A beginning that has not grown this long is sent on ahead of the
+decision (default 30).
+.TP
+.BI \-\-stats " path"
+Write the counters there as JSON, once a second.
+.SH SEE ALSO
+.BR fwd (1),
+.BR fwl (1)

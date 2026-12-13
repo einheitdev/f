@@ -98,9 +98,10 @@ def test_a_first_install_creates_the_group(tmp_path):
   SSH accounts are kept in."""
   box = Box(tmp_path)
   assert box.run("configure").returncode == 0
-  assert box.called("groupadd") == [f"groupadd --system {GROUP}"]
+  assert box.called("groupadd") == [f"groupadd --system {GROUP}",
+                                    "groupadd --system f-l7"]
   assert box.run("configure", script=CLI).returncode == 0
-  groups = [GROUP, "f-admin", "f-operator"]
+  groups = [GROUP, "f-l7", "f-admin", "f-operator"]
   assert box.called("getent") == [f"getent group {g}" for g in groups]
   assert box.called("groupadd") == [f"groupadd --system {g}"
                                     for g in groups]
@@ -233,6 +234,7 @@ echo "$(basename "$0") $*" >> "$F_STUB_LOG"
 case "$(basename "$0") $*" in
   "systemctl show -p MainPID --value fd.service") echo 4242;;
   "systemctl is-active --quiet fd.service") exit ${F_FD_ACTIVE:-0};;
+  "systemctl is-active --quiet f-l7.service") exit ${F_L7_ACTIVE:-1};;
   "systemctl is-enabled --quiet fd.service") exit ${F_FD_ENABLED:-0};;
   "systemctl is-enabled --quiet f-terminal.socket") exit ${F_TERM_ENABLED:-1};;
   "fctl status") echo "{\\"policy_unconfirmed\\": ${F_WINDOW:-false}}";;
@@ -322,6 +324,13 @@ def test_an_fd_that_runs_the_old_program_is_restarted(tmp_path, exe):
       F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
   assert ran == ["systemctl try-restart fd.service"]
   assert "so that it runs /usr/bin/fwd" in said
+
+
+def test_a_running_f_l7_is_restarted_onto_the_new_program(tmp_path):
+  """f-l7 loses only what its clients send again; fd is not touched."""
+  ran, _ = _upgrade(tmp_path, scripts=(POSTINST,), F_L7_ACTIVE="0",
+                    F_FD_PATHS="/sys/fs/bpf /var/lib/f /var/log/f /etc/f")
+  assert ran == ["systemctl try-restart f-l7.service"]
 
 
 def test_an_upgraded_fwd_is_not_restarted_for_its_name(tmp_path):

@@ -36,6 +36,12 @@ foreach(test_source ${test_sources})
       libf-l7
       GTest::gtest_main
     )
+  elseif(test_name MATCHES "^test_l7_(daemon|handoff)$")
+    # f-l7 the daemon: its state machine and the handoff, with fakes.
+    target_link_libraries(${test_name} PRIVATE
+      libf-l7d
+      GTest::gtest_main
+    )
   elseif(test_name MATCHES "^test_sysconfig")
     target_link_libraries(${test_name} PRIVATE
       libf-sysconfig

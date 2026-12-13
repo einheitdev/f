@@ -2204,8 +2204,8 @@ TEST_F(BpfLoaderResolverTest, ReconcileOnAnAbsentPinRootIsQuiet) {
 // policy the verifier disliked on its merits.
 
 // A bundle that holds flows for f-l7 fails closed with nobody to decide
-// them, and f-l7 is LAYER7_PHASE1.md milestone 4: until then fwd says
-// so and loads nothing.
+// them: fwd loads it only when fd.yaml says f-l7 runs beside it
+// (LAYER7_PHASE1.md finding 10), and only with copy events it reads.
 TEST(RefuseL7BundleTest, ABundleThatHoldsNothingLoads) {
   EXPECT_FALSE(RefuseL7Bundle(nlohmann::json::object()).has_value());
   EXPECT_FALSE(
@@ -2221,7 +2221,16 @@ TEST(RefuseL7BundleTest, ABundleThatHoldsFlowsIsRefusedByZone) {
   auto why = RefuseL7Bundle(manifest);
   ASSERT_TRUE(why.has_value());
   EXPECT_NE(why->find("zones guest, lan"), std::string::npos) << *why;
-  EXPECT_NE(why->find("f-l7"), std::string::npos);
+  EXPECT_NE(why->find("l7: enabled: true"), std::string::npos) << *why;
+  EXPECT_FALSE(RefuseL7Bundle(manifest, true).has_value());
+}
+
+TEST(RefuseL7BundleTest, AnotherCopyEventLayoutIsRefusedEvenWhenEnabled) {
+  nlohmann::json manifest = {{"l7", {{"abi", 2}, {"zones", {{"lan", {}}}}}}};
+  auto why = RefuseL7Bundle(manifest, true);
+  ASSERT_TRUE(why.has_value());
+  EXPECT_NE(why->find("layout 2"), std::string::npos) << *why;
+  EXPECT_TRUE(RefuseL7Bundle({{"l7", {{"zones", {}}}}}, true).has_value());
 }
 
 TEST(KernelAtLeastTest, ComparesTheNumericPartsInOrder) {

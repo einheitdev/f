@@ -153,6 +153,7 @@ class TestTheCppHeader:
     assert num("kRingBytes") == l7_abi.RING_BYTES
     assert num("kHeartbeatStaleNs") == l7_abi.HEARTBEAT_STALE_NS
     assert num("kCfgHeartbeat") == l7_abi.CFG_HEARTBEAT
+    assert num("kCfgMark") == l7_abi.CFG_MARK
     assert num("kCfgSlots") == l7_abi.CFG_SLOTS
 
   def test_states_and_kinds(self, header):

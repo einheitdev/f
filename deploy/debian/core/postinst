@@ -22,6 +22,10 @@ if [ "$1" = "configure" ]; then
   if ! getent group "$GROUP" >/dev/null 2>&1; then
     groupadd --system "$GROUP"
   fi
+  # f-l7's: fwd gives it /run/f/l7.sock, f-l7.service runs in it.
+  if ! getent group f-l7 >/dev/null 2>&1; then
+    groupadd --system f-l7
+  fi
   # The template, once. An operator's fd.yaml is never overwritten.
   if [ ! -e "$root/etc/f/fd.yaml" ]; then
     cp "$root/usr/share/f/fd.yaml" "$root/etc/f/fd.yaml"
@@ -104,6 +108,12 @@ if [ "$1" = "configure" ]; then
           "$systemctl" try-restart fd.service || true
         fi
       fi
+    fi
+    # f-l7 holds nothing a restart loses but the first bytes of the
+    # connections it is deciding, which their clients send again: an
+    # upgrade restarts a running one onto the new program.
+    if "$systemctl" is-active --quiet f-l7.service; then
+      "$systemctl" try-restart f-l7.service || true
     fi
   fi
 fi

@@ -195,9 +195,10 @@ auto ThreeParts(std::span<const uint8_t> line)
   return parts;
 }
 
-/// The request line, its line end gone.
-auto RequestLine(std::span<const uint8_t> line, RequestHead* head)
-    -> HttpError {
+/// The request line, its line end gone; an absolute-form target's
+/// authority into `authority`, a view of `line`.
+auto RequestLine(std::span<const uint8_t> line, RequestHead* head,
+                 std::span<const uint8_t>* authority_out) -> HttpError {
   auto parts = ThreeParts(line);
   if (!parts || HasBadByte(line)) {
     return HttpError::kBadRequestLine;
@@ -231,6 +232,7 @@ auto RequestLine(std::span<const uint8_t> line, RequestHead* head)
     }
     head->absolute = true;
     head->authority.assign(authority->begin(), authority->end());
+    *authority_out = *authority;
   }
   head->version_minor = static_cast<uint8_t>(seen.back() - '0');
   head->method.assign(method.begin(), method.end());
@@ -261,6 +263,7 @@ auto ParseRequestHead(std::span<const uint8_t> stream) -> HttpResult {
   bool request = false;
   bool host_seen = false;
   std::span<const uint8_t> host_value;
+  std::span<const uint8_t> authority;
   size_t pos = 0;
   while (true) {
     auto rest = window.subspan(pos);
@@ -277,7 +280,8 @@ auto ParseRequestHead(std::span<const uint8_t> stream) -> HttpResult {
       line = line.first(line.size() - 1);
     }
     if (!request) {
-      if (auto e = RequestLine(line, &head); e != HttpError::kNone) {
+      if (auto e = RequestLine(line, &head, &authority);
+          e != HttpError::kNone) {
         return Fail(e);
       }
       request = true;
@@ -302,9 +306,6 @@ auto ParseRequestHead(std::span<const uint8_t> stream) -> HttpResult {
     }
   }
   if (head.absolute) {
-    std::span<const uint8_t> authority(
-        reinterpret_cast<const uint8_t*>(head.authority.data()),
-        head.authority.size());
     if (host_seen && HostPart(host_value) != HostPart(authority)) {
       return Fail(HttpError::kHostMismatch);
     }

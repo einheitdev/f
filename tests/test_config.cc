@@ -598,6 +598,37 @@ TEST(ConntrackConfigTest, TheWatchBlockIsUntouchedByAConntrackWrite) {
   std::filesystem::remove(path);
 }
 
+TEST(ConfigTest, L7IsOffUnlessSaid) {
+  auto none = ParseConfigString("");
+  ASSERT_TRUE(none);
+  EXPECT_FALSE(none->l7_enabled);
+  EXPECT_EQ(none->l7_mark, 0x10000000u);
+  EXPECT_EQ(none->l7_socket, "/run/f/l7.sock");
+  EXPECT_EQ(none->l7_group, "f-l7");
+  auto on = ParseConfigString(
+      "l7:\n  enabled: true\n  mark: 0x20000\n  socket: /run/x/l7.sock\n"
+      "  group: wheel\n");
+  ASSERT_TRUE(on);
+  EXPECT_TRUE(on->l7_enabled);
+  EXPECT_EQ(on->l7_mark, 0x20000u);
+  EXPECT_EQ(on->l7_socket, "/run/x/l7.sock");
+  EXPECT_EQ(on->l7_group, "wheel");
+  EXPECT_TRUE(on->problems.empty());
+}
+
+TEST(ConfigTest, L7BadValuesAreNamedAndDefaulted) {
+  auto bad = ParseConfigString(
+      "l7:\n  enabled: maybe\n  mark: 0\n  socket: relative.sock\n");
+  ASSERT_TRUE(bad);
+  EXPECT_FALSE(bad->l7_enabled);
+  EXPECT_EQ(bad->l7_mark, 0x10000000u);
+  EXPECT_EQ(bad->l7_socket, "/run/f/l7.sock");
+  ASSERT_EQ(bad->problems.size(), 3u);
+  EXPECT_NE(bad->problems[0].find("l7.enabled"), std::string::npos);
+  EXPECT_NE(bad->problems[1].find("l7.mark"), std::string::npos);
+  EXPECT_NE(bad->problems[2].find("l7.socket"), std::string::npos);
+}
+
 TEST(ConfigTest, XdpOnVethIsOffUnlessSaid) {
   auto none = ParseConfigString("");
   ASSERT_TRUE(none);

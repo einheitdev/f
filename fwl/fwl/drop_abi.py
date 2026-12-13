@@ -59,8 +59,16 @@ RULE_DEFAULT = 0xFFFFFFFF
 HOOK_TC_INGRESS = 1
 HOOK_TC_EGRESS = 2
 HOOK_XDP = 3
+# f-l7 refused a held flow (LAYER7_PHASE1.md milestone 4). Its records
+# come to fd over f-l7's datagram socket, not the ring, and carry the
+# name the flow opened with after the record: a length byte and at most
+# NAME_MAX bytes.
+HOOK_L7 = 4
 HOOK_NAMES = {HOOK_TC_INGRESS: "tc_ingress", HOOK_TC_EGRESS: "tc_egress",
               HOOK_XDP: "xdp"}
+# An f-l7 record no rule decided: a pending cap, or no rules.
+RULE_L7_REFUSED = 0xFFFFFFFE
+NAME_MAX = 253
 # The policy's hook kind (`ast.HOOK_*`) -> the record's hook.
 HOOKS = {name: value for value, name in HOOK_NAMES.items()}
 # The TCP header's flags byte, bit by bit, lowest first: the names a
@@ -149,7 +157,18 @@ def decode(raw: bytes) -> dict:
     "policy_id": pid if version >= 2 else 0,
     # Versions 1 and 2 padded the byte: the flags were not recorded.
     "tcp_flags": flags if version >= 3 else None,
+    "name": _l7_name(raw) if hook == HOOK_L7 else None,
   }
+
+
+def _l7_name(raw: bytes) -> str:
+  """The name after an f-l7 record (empty when it carries none)."""
+  if len(raw) <= SIZE:
+    return ""
+  n = min(raw[SIZE], NAME_MAX)
+  if SIZE + 1 + n > len(raw):
+    raise DropAbiError("f-l7 drop event: a name past the record")
+  return raw[SIZE + 1:SIZE + 1 + n].decode("ascii", "replace")
 
 
 C_DECL_TEMPLATE = """\
