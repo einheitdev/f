@@ -326,15 +326,18 @@ def unnamed_l7_drops(run):
 
 def judge_drops(delta, side):
   """(ok, detail): each side policy's drops by name grew on every node,
-  and nothing outside `demo` was dropped by name."""
+  every one named a policy, and nothing outside `demo` was dropped by
+  name."""
   want = {"fqdn": ("demo/no-evil", "demo/FQDNPolicy tls-out"),
           "firewall": ("demo/no-evil",)}.get(side, ())
-  stray = {n: {k: v for k, v in d.items() if not k.startswith("demo/")}
+  stray = {n: {k: v for k, v in d.items()
+               if not k.startswith("demo/") or k.endswith("/")}
            for n, d in delta.items()}
   ok = bool(delta) and all(
     all(d.get(k, 0) > 0 for k in want) for d in delta.values()) and not any(
     stray.values())
-  return ok, f"{json.dumps(delta)}; outside demo {json.dumps(stray)}"
+  return ok, (f"{json.dumps(delta)}; outside demo or naming no policy "
+              f"{json.dumps(stray)}")
 
 def main():
   """Create, install, put the side, run the suites with the prober,

@@ -98,6 +98,10 @@ def test_judge_drops():
     {"n0": dict(both, **{"netpol-1/FQDNPolicy z": 1})}, "fqdn")
   assert not ok and "netpol-1" in detail
   assert not l7c.judge_drops({}, "fqdn")[0]
+  # A drop by name in demo that names no policy.
+  ok, detail = l7c.judge_drops(
+    {"n0": dict(both, **{"demo/": 4})}, "fqdn")
+  assert not ok and '"demo/": 4' in detail
 
 def test_expected_with_the_firewall_side():
   on = l7c.expected("firewall", True)
