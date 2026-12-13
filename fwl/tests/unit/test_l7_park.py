@@ -743,14 +743,14 @@ class TestParseThroughText:
       assert "FWL_ETH_P_8021AD" in helpers, name
       assert "fwl_ip6_chain(ctx, (__u32)(l3 - data))" in helpers, name
 
-  def test_a_block_without_a_park_reads_as_it_did(self):
-    """Its prelude stops at the fixed header and the first tag, in a
-    bundle with a park too (the wan block here)."""
+  def test_a_block_without_a_park_reads_through_and_drops_nothing(self):
+    """Every prelude reads through (FWL_V04_SPEC.md § Parse-through);
+    only a park drops what it cannot reach (the wan block here)."""
     prog = with_park(GATEWAY, "lan", 2)
     wan = _main(emitter.emit_bundle(prog)["wan.bpf.c"])
     prelude = wan[:wan.index("fwl_l7_reply")]
-    for text in ("fwl_l3_of", "fwl_ip6_chain", "fwl_l4_lost"):
-      assert text not in prelude, text
+    assert "fwl_l3_of(ctx)" in prelude
+    assert "fwl_l4_lost(ctx)" not in wan
 
 
 @_SKIP_NO_BPF
@@ -816,11 +816,21 @@ class TestParseThrough:
 
 
 def _shallow_prelude(monkeypatch):
+  """The prelude as it read before parse-through: the IPv6 fixed header
+  only, and a second tag not IP."""
   real = emitter._emit_parse_prelude
 
   def shallow(program, *a, **kw):
-    kw["deep"] = False
-    return real(program, *a, **kw)
+    text = real(program, *a, **kw)
+    for old, new in (
+        ("fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data))",
+         "(((__u64)ip6->nexthdr << 16) | 40)"),
+        ("__u64 fwl_l2 = fwl_l3_of(ctx);",
+         "__u64 fwl_l2 = fwl_l3_of(ctx);\n"
+         "    if ((fwl_l2 & 0x1F) > 18) fwl_l2 = 0;")):
+      assert old in text, old
+      text = text.replace(old, new)
+    return text
   monkeypatch.setattr(emitter, "_emit_parse_prelude", shallow)
   # The park's drop reads the flag the shallow prelude does not declare.
   real_call = l7park.park_call
@@ -839,23 +849,23 @@ def _park_reads_no_chain(monkeypatch):
 
 def _walk_stops_at_a_fragment_header(monkeypatch):
   old = "if (h[3] & 1) flags |= FWL_IP6_CHAIN_MORE;\n      off += 8;"
-  assert old in pt.HELPERS
-  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+  assert old in pt.IP6_CHAIN
+  monkeypatch.setattr(pt, "IP6_CHAIN", pt.IP6_CHAIN.replace(
     old, "if (h[3] & 1) flags |= FWL_IP6_CHAIN_MORE;\n      break;"))
 
 
 def _walk_reads_one_header(monkeypatch):
   old = "#define FWL_IP6_EXT_MAX 5\n"
-  assert old in pt.HELPERS
-  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+  assert old in pt.DEFINES
+  monkeypatch.setattr(pt, "DEFINES", pt.DEFINES.replace(
     old, "#define FWL_IP6_EXT_MAX 1\n"))
 
 
 def _reads_one_tag(monkeypatch):
   old = ("    if (l3_proto == bpf_htons(ETH_P_8021Q)) {\n"
          "      struct fwl_vlanhdr *vi")
-  assert old in pt.HELPERS
-  monkeypatch.setattr(pt, "HELPERS", pt.HELPERS.replace(
+  assert old in pt.L3_OF
+  monkeypatch.setattr(pt, "L3_OF", pt.L3_OF.replace(
     old, "    if (0) {\n      struct fwl_vlanhdr *vi"))
 
 

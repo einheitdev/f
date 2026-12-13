@@ -23,8 +23,9 @@ IPv6 hop-by-hop and destination options headers (`IPV6_HOPOPTS`,
   3. first fragments to the held port, IPv4's and IPv6's (one behind a
      hop-by-hop header), sent as raw frames, are dropped and counted;
      a segment behind six extension headers is dropped as unreachable;
-  4. the control: the same object with the prelude of a block without
-     a park lets the blocked name through behind a hop-by-hop header and
+  4. the control: the same object with a prelude that reads as every
+     block read before parse-through (the IPv6 fixed header, no second
+     tag) lets the blocked name through behind a hop-by-hop header and
      two tags, which is what checks 1 and 2 would miss were parse-through
      gone.
 
@@ -267,7 +268,9 @@ class StandIn:
 
 def park_source(deep: bool = True) -> str:
   """The router's object: one block holding TCP/443, allowing the rest.
-  `deep=False` is the control: the prelude of a block without a park."""
+  `deep=False` is the control: a prelude that reads the IPv6 fixed
+  header only and no second tag, as every block without a park read
+  before parse-through held for every block, and no unreachable drop."""
   prog = analyzer.analyze(parser.parse(f"@xdp(lan)\nallow if {_HOLD}\n"))
   hold = prog.programs[0].rules[0].condition
   prog = analyzer.analyze(parser.parse("@xdp(lan)\nallow\n"))
@@ -277,9 +280,19 @@ def park_source(deep: bool = True) -> str:
   if deep:
     return emitter.emit(prog)
   real = emitter._emit_parse_prelude
+
+  def shallow(program, *a, **kw):
+    text = real(program, *a, **kw)
+    for old, new in (
+        ("fwl_ip6_chain(ctx, (__u32)((void *)ip6 - data))",
+         "(((__u64)ip6->nexthdr << 16) | 40)"),
+        ("__u64 fwl_l2 = fwl_l3_of(ctx);",
+         "__u64 fwl_l2 = fwl_l3_of(ctx);\n"
+         "    if ((fwl_l2 & 0x1F) > 18) fwl_l2 = 0;")):
+      text = text.replace(old, new)
+    return text
   try:
-    emitter._emit_parse_prelude = (
-      lambda program, *a, **kw: real(program, *a, **{**kw, "deep": False}))
+    emitter._emit_parse_prelude = shallow
     src = emitter.emit(prog)
   finally:
     emitter._emit_parse_prelude = real

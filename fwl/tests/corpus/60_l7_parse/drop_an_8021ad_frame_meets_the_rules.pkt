@@ -1,0 +1,13 @@
+name: "an 802.1ad-tagged frame meets the rules of a block without a park"
+# FWL_V04_SPEC.md § Parse-through: every prelude reads through an 802.1Q
+# or 802.1ad outer tag and an 802.1Q tag behind it. Until it did, a block
+# without a park read an 0x8100 outer tag only, and an 0x88A8 frame took
+# the non-IP early out before the rules, whatever the default.
+source_fw: |
+  @xdp(eth0)
+  default drop
+test_packet:
+  builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", dst_port=443, vlan_id=100, outer_tpid=0x88a8)
+expected:
+  compiles: true
+  bpf_action: drop

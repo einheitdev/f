@@ -298,18 +298,21 @@ class TestInterpreterTranslation:
     assert got.output_packet["dst_ip"] == GUEST
     assert got.output_packet["inner_src_ip"] == GUEST
 
-  def test_ip_options_are_declined_as_everywhere_else(self):
-    # `fwl_find_ipv4` bails on ihl != 5 for every NAT rewrite; the
-    # classification walks a variable IHL and still finds the flow, so
-    # the frame is admitted and left untranslated.
+  def test_an_outer_header_with_options_is_translated(self):
+    # `fwl_find_ipv4` reads past the outer header's options as every
+    # prelude does (FWL_V04_SPEC.md § Parse-through), and the
+    # classification walks a variable IHL too, so the error is admitted
+    # and both headers are translated, the options kept.
     got = interpreter.evaluate_full(
       _analyze(self.PROG), _frag_needed(ihl=6), {},
       conntrack=ConntrackTable([TRACKED]),
       nat=self._nat_with_the_flow_open(),
     )
     assert got.action == interpreter.XdpAction.PASS
-    assert got.output_packet is None
-
+    op = got.output_packet
+    assert op["dst_ip"] == GUEST and op["ihl"] == 6
+    assert op["inner_src_ip"] == GUEST
+    assert op["inner_src_port"] == SPORT
 
 class TestEmission:
   def test_the_classifier_is_emitted_with_the_conntrack_read(self):

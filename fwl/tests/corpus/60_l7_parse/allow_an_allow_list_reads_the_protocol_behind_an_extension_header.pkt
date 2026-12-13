@@ -1,0 +1,14 @@
+name: "an allow-list by protocol reads the protocol behind an extension header"
+# The control beside the case above: the protocol is the one the chain
+# walk ends on, TCP here, so an allow-list by protocol admits the packet.
+# Until every prelude read through, the destination options header was
+# the protocol, which no keyword names, and this packet was dropped.
+source_fw: |
+  @xdp(eth0)
+  allow if pkt.dst_ip6 in 2001:db8::/32 and pkt.proto in [tcp, udp, icmp6]
+  default drop
+test_packet:
+  builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40131, dst_port=22, syn=true, ext="dst")
+expected:
+  compiles: true
+  bpf_action: allow

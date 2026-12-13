@@ -1,0 +1,32 @@
+name: "a masqueraded flow goes out and comes back behind two tags"
+# One zone translating both ways, as a WAN zone whose return traffic
+# lands on it: the SYN leaves with the zone's address, and the SYN-ACK,
+# behind the same two tags and with IP options this time, is given the
+# host's address back before the rules (fwl_nat_denat), where conntrack
+# reads it established.
+source_fw: |
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/8]
+  allow if pkt.proto == tcp and pkt.tcp.syn and not pkt.tcp.ack
+  allow if conntrack(pkt).state == established
+  default drop
+state:
+  nat:
+    masq_ip: "203.0.113.5"
+sequence:
+  - name: out
+    builder: tcp(src_ip="10.0.0.7", dst_ip="8.8.8.8", src_port=40000, dst_port=443, syn=true, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "203.0.113.5"
+        src_port: 40000
+  - name: back
+    builder: tcp(src_ip="8.8.8.8", dst_ip="203.0.113.5", src_port=443, dst_port=40000, syn=true, ack=true, ihl=6, vlan_id=100, outer_tpid=0x88a8, inner_vlan_id=20)
+    expected:
+      bpf_action: allow
+      output_packet:
+        src_ip: "8.8.8.8"
+        dst_ip: "10.0.0.7"
+        dst_port: 40000
+        ihl: 6

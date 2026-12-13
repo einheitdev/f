@@ -98,9 +98,10 @@ class TestBuilders:
               + bytes([0, 0, 0, 17]))
     assert _ones_sum(pseudo + seg) == 0xFFFF
     f = p.fields
-    # The prelude reads next header 44 and nothing behind it.
-    assert f["proto"] == pkt.FRAG6_PROTO
-    assert "src_port" not in f
+    # The prelude reads through the fragment header to a first
+    # fragment's transport header (FWL_V04_SPEC.md § Parse-through).
+    assert f["proto"] == "udp"
+    assert (f["src_port"], f["dst_port"]) == (1000, 53)
     assert f["_frag_proto"] == "udp"
     assert f["_frag_l4"] == (1000, 53, None)
 
@@ -470,7 +471,7 @@ class TestRulesModel:
   def test_an_ipv6_fragment_is_read_through_its_header(self):
     first = _build('tcp6(src_ip="fd00::1", dst_ip="fd00::2", src_port=9, '
                    'dst_port=80, syn=true, frag_id=5)').fields
-    assert first["proto"] == pkt.FRAG6_PROTO and "dst_port" not in first
+    assert first["proto"] == "tcp" and first["dst_port"] == 80
     view, note = interpreter.frag_rules_view(first, {})
     assert view["proto"] == "tcp" and view["dst_port"] == 80
     assert view["syn"] is True and note is not None
@@ -532,7 +533,7 @@ class TestRulesEmitter:
     text = files["pods.tc_ingress.bpf.c"]
     assert "fwl_frag" not in text
     # It still reads an IPv6 fragment's protocol through the header.
-    assert "proto = *(__u8 *)(ip6 + 1);" in text
+    assert "proto = (fwl_ch >> 16) & 0xFF;" in text
 
 
 class TestTheRulesCorpusIsNotVacuous:

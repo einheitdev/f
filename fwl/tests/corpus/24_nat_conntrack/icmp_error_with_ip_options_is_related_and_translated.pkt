@@ -1,4 +1,4 @@
-name: "an icmp error with IP options reads RELATED, and the NAT still declines it"
+name: "an icmp error with IP options reads RELATED and is translated back"
 source_fw: |
   @xdp(lan)
   masquerade if pkt.src_ip in [10.0.0.0/8]
@@ -16,7 +16,12 @@ sequence:
       output_packet:
         src_ip: "203.0.113.5"
         src_port: 40000
-  - name: the same error with an IP-options header. The two halves part company here on purpose - classification walks a variable IHL, so the embedded tuple is found and the packet is RELATED, while every NAT helper bails on ihl != 5 and leaves the frame alone. It is admitted and stops at the firewall's own address rather than being dropped, which is the same answer this NAT gives an options frame anywhere else
+  - name: the same error with an IP-options header. Classification walks a variable IHL, so the embedded tuple is found and the packet is RELATED, and the NAT reads the ICMP header behind the options too (FWL_V04_SPEC.md § Parse-through), so the error reaches the host behind the masquerade describing the flow it opened. Before parse-through every NAT helper bailed on ihl != 5 and the error stopped at the firewall's own address
     builder: icmperr(src_ip="192.0.2.1", dst_ip="203.0.113.5", type=3, code=4, mtu=1400, ihl=6, inner_src_ip="203.0.113.5", inner_dst_ip="8.8.8.8", inner_src_port=40000, inner_dst_port=443)
     expected:
       bpf_action: allow
+      output_packet:
+        dst_ip: "10.0.0.7"
+        ihl: 6
+        inner_src_ip: "10.0.0.7"
+        inner_src_port: 40000

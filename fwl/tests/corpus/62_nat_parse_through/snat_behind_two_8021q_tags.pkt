@@ -1,0 +1,15 @@
+name: "snat translates a datagram behind two 802.1Q tags"
+source_fw: |
+  @xdp(lan)
+  snat to 203.0.113.1 if pkt.proto == udp
+  allow
+test_packet:
+  builder: udp(src_ip="10.0.0.5", dst_ip="9.9.9.9", src_port=5353, dst_port=53, vlan_id=10, inner_vlan_id=20)
+expected:
+  compiles: true
+  bpf_action: allow
+  output_packet:
+    src_ip: "203.0.113.1"
+    dst_ip: "9.9.9.9"
+    src_port: 5353
+    dst_port: 53

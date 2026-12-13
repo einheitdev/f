@@ -1,10 +1,11 @@
-"""Parse-through: the headers a block with a Layer 7 park reads past.
+"""Parse-through: the headers every prelude reads past.
 
-`f.planning/LAYER7_PHASE1.md` milestone 6 (finding 7). A park's hold
-predicate reads the parse prelude's ports, so a segment whose transport
-header the prelude does not reach is not held: it goes on to the rules
-after the park undecided. In a block with a park the prelude and the
-park's own parse (`l7park.fwl_l7_parse`) therefore read past
+`f.planning/LAYER7_PHASE1.md` milestone 6 (finding 7) built it for a
+block with a Layer 7 park, whose hold predicate reads the parse
+prelude's ports: a segment whose transport header the prelude does not
+reach is not held. Every prelude, the park's own parse
+(`l7park.fwl_l7_parse`) and the XDP NAT (`emitter._NAT_HELPERS`,
+`fwl_find_ipv4`) now read past
 
 - a second VLAN tag: an 802.1ad (0x88A8) or 802.1Q outer tag, and an
   802.1Q tag behind it (QinQ);
@@ -15,18 +16,16 @@ park's own parse (`l7park.fwl_l7_parse`) therefore read past
   header, and the park drops it as it drops a first IPv4 fragment; a
   later fragment has no transport header to read.
 
-A TCP segment whose header the walk cannot reach (a chain longer than
-the bound, a header cut short by the frame, an IPv4 header length too
-small) is dropped at the park's place and counted `unreachable`
-(`fwl_l4_lost`): it may belong to a held flow, and passing it would
-pass bytes f-l7 never saw. `docs/FWL_V04_SPEC.md` § IPv6 and § VLAN
-802.1Q say the same.
+In a block with a park, a TCP segment whose header the walk cannot
+reach (a chain longer than the bound, a header cut short by the frame,
+an IPv4 header length too small) is dropped at the park's place and
+counted `unreachable` (`fwl_l4_lost`): it may belong to a held flow, and
+passing it would pass bytes f-l7 never saw. `docs/FWL_V04_SPEC.md` §
+Parse-through says the same.
 
-A block without a park parses as it did (`emitter._emit_parse_prelude`,
-`deep`): fixed header only, one tag.
-
-The walks are global BPF functions (`HELPERS`), each verified once on
-its own; the prelude and the park call them.
+The walks are global BPF functions, each verified once on its own; the
+prelude, the NAT and the park call them. An object carries the ones it
+calls (`helpers_for`).
 """
 from __future__ import annotations
 
@@ -65,16 +64,18 @@ CHAIN_MORE = 1 << 25
 # program was verified once per way (a park program's count grew five
 # to nine times). The offset is masked by the caller, which bounds the
 # pointer it makes from it.
-HELPERS = f"""\
+DEFINES = f"""\
 #define FWL_ETH_P_8021AD 0x{ETH_P_8021AD:04X}
 #define FWL_IP6_EXT_MAX {EXT_MAX}
 #define FWL_IP6_CHAIN_LATER (1ULL << 24)
 #define FWL_IP6_CHAIN_MORE (1ULL << 25)
+"""
 
+L3_OF = """
 // Where the frame's L3 header starts, and its EtherType (network
 // order, bits 16-31): after an 802.1Q or 802.1ad tag and an 802.1Q tag
 // behind it. EtherType 0 for a frame too short to say.
-__attribute__((noinline)) __u64 fwl_l3_of(struct xdp_md *ctx) {{
+__attribute__((noinline)) __u64 fwl_l3_of(struct xdp_md *ctx) {
   void *data = (void *)(long)ctx->data;
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
@@ -82,21 +83,23 @@ __attribute__((noinline)) __u64 fwl_l3_of(struct xdp_md *ctx) {{
   __u16 l3_proto = eth->h_proto;
   __u32 off = sizeof(struct ethhdr);
   if (l3_proto == bpf_htons(ETH_P_8021Q) ||
-      l3_proto == bpf_htons(FWL_ETH_P_8021AD)) {{
+      l3_proto == bpf_htons(FWL_ETH_P_8021AD)) {
     struct fwl_vlanhdr *vh = (void *)(eth + 1);
     if ((void *)(vh + 1) > data_end) return 0;
     l3_proto = vh->inner_proto;
     off += sizeof(struct fwl_vlanhdr);
-    if (l3_proto == bpf_htons(ETH_P_8021Q)) {{
+    if (l3_proto == bpf_htons(ETH_P_8021Q)) {
       struct fwl_vlanhdr *vi = (void *)(vh + 1);
       if ((void *)(vi + 1) > data_end) return 0;
       l3_proto = vi->inner_proto;
       off += sizeof(struct fwl_vlanhdr);
-    }}
-  }}
+    }
+  }
   return ((__u64)l3_proto << 16) | off;
-}}
+}
+"""
 
+IP6_CHAIN = f"""
 // Walks the extension-header chain of the IPv6 header `l3off` bytes
 // into the frame, at most FWL_IP6_EXT_MAX headers: hop-by-hop options,
 // routing, destination options and fragment headers. Returns the
@@ -138,7 +141,9 @@ __attribute__((noinline)) __u64 fwl_ip6_chain(struct xdp_md *ctx,
   }}
   return flags | ((__u64)nh << 16) | off;
 }}
+"""
 
+L4_LOST = f"""
 // 1 for a segment that may be TCP and whose TCP header the parse cannot
 // reach: an IPv6 chain longer than the bound or cut short, a TCP header
 // past the frame, an IPv4 header length too small for the header. A
@@ -172,3 +177,16 @@ __attribute__((noinline)) int fwl_l4_lost(struct xdp_md *ctx) {{
   return 0;
 }}
 """
+
+HELPERS = DEFINES + L3_OF + IP6_CHAIN + L4_LOST
+
+
+def helpers_for(text: str) -> str:
+  """The walks `text` calls, each after the ones it calls, or ""."""
+  lost = "fwl_l4_lost(" in text
+  chain = lost or "fwl_ip6_chain(" in text
+  l3 = lost or "fwl_l3_of(" in text
+  if not (l3 or chain):
+    return ""
+  return (DEFINES + (L3_OF if l3 else "") + (IP6_CHAIN if chain else "")
+          + (L4_LOST if lost else ""))

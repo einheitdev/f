@@ -2453,11 +2453,27 @@ def _build_nat_map_init(case: pkt.PktCase) -> dict[str, dict[bytes, bytes]]:
   return out
 
 
-def _l3_offset(raw: bytes) -> int | None:
-  """Offset of the IPv4 header (plain frame or one 802.1Q tag)."""
+def _l2_end(raw: bytes) -> tuple[int, int]:
+  """(where L3 starts, its EtherType), as every prelude reads a frame
+  (`fwl_l3_of`): through an 802.1Q or 802.1ad tag and an 802.1Q tag
+  behind it. EtherType 0 for a frame too short to say."""
   if len(raw) < 14:
+    return 14, 0
+  off = 12
+  et = (raw[12] << 8) | raw[13]
+  for tpids in ((0x8100, 0x88A8), (0x8100,)):
+    if et not in tpids or len(raw) < off + 6:
+      break
+    off += 4
+    et = (raw[off] << 8) | raw[off + 1]
+  return off + 2, et
+
+
+def _l3_offset(raw: bytes) -> int | None:
+  """Offset of the IPv4 header (plain frame or tagged, `_l2_end`)."""
+  off, et = _l2_end(raw)
+  if et == 0x86DD:
     return None
-  off = 18 if ((raw[12] << 8) | raw[13]) == 0x8100 and len(raw) >= 18 else 14
   return off if len(raw) >= off + 20 else None
 
 
@@ -2469,8 +2485,8 @@ def _tcp_flag_names(flags: int) -> str:
 
 
 def _decode_output_packet(raw: bytes) -> dict[str, Any]:
-  """Decode an output frame's NAT-relevant fields (IPv4, plain or one
-  802.1Q tag). Returns {eth_dst, eth_src, ttl, src_ip, dst_ip, src_port,
+  """Decode an output frame's NAT-relevant fields (IPv4, plain or
+  tagged, `_l2_end`). Returns {eth_dst, eth_src, ttl, src_ip, dst_ip, src_port,
   dst_port}, plus the inner_* tuple when the frame is an ICMP error
   carrying an embedded datagram — a case whose whole point is that the
   translation happens in two headers, so a decoder that only reads the
@@ -2680,7 +2696,7 @@ def _ones_sum(data: bytes) -> int:
 
 def _checksum_diag(raw: bytes) -> str | None:
   """Validate the IPv4 header checksum and the TCP/UDP checksum of an
-  output frame (plain or one 802.1Q tag). Returns a diagnostic string on
+  output frame (plain or tagged, `_l2_end`). Returns a diagnostic string on
   any invalid checksum, or None when all are valid / not applicable.
 
   This is the automatic guard behind the `checksum_verify` story: a NAT
@@ -2691,9 +2707,7 @@ def _checksum_diag(raw: bytes) -> str | None:
     return None  # not even an Ethernet header
   if ((raw[12] << 8) | raw[13]) == 0x86DD:
     return _checksum_diag6(raw)
-  off = 14
-  if ((raw[12] << 8) | raw[13]) == 0x8100 and len(raw) >= 18:
-    off = 18
+  off, _ = _l2_end(raw)
   if len(raw) < off + 20:
     return None  # no IPv4 header to check
   ihl = (raw[off] & 0x0F) * 4

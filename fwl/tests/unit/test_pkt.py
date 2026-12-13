@@ -164,9 +164,10 @@ class TestV04Builders:
     without = pkt.build_packet(pkt.parse_builder(
       'icmp6(src_ip="fe80::1", dst_ip="ff02::16", type=143)')).raw
     assert raw[62:] == without[54:]
-    # The prelude reads no ICMPv6 field behind it.
-    assert packet.fields["proto"] == pkt.HBH6_PROTO
-    assert "icmp6_type" not in packet.fields
+    # The prelude reads through it to the ICMPv6 message
+    # (FWL_V04_SPEC.md § Parse-through).
+    assert packet.fields["proto"] == "icmp6"
+    assert packet.fields["icmp6_type"] == 143
     assert packet.fields["dst_ip6"] == "ff02::16"
 
   def test_hop_by_hop_and_a_fragment_are_refused(self):
