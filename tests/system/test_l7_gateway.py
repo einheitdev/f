@@ -965,6 +965,12 @@ def main():
          "--pid", "--fork", "--kill-child", "--mount-proc", "--",
          sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:],
         env=env)
+  # Ns enters its namespaces with `nsenter -t <pid>`, which opens
+  # /proc/<pid>/ns/net: only this pid namespace's own /proc makes that
+  # path the holder's and not the host's process of the same number.
+  if os.readlink("/proc/self") != str(os.getpid()):
+    print("FAIL: /proc is not this pid namespace's (--mount-proc)")
+    return 1
   for name in ("fwd", "f_l7", "fwl_root"):
     setattr(args, name, os.path.abspath(getattr(args, name)))
   b = Bench(args)
