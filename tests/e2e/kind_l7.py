@@ -69,8 +69,9 @@ their FQDNPolicy admits:
       web server and evil.allowed.test is reset within a second, by SNI
       and by Host; a tls pod, which it does not select, reaches it with
       either name;
-  L14. its drops by name reach `f-agent drops` and `kubectl f drops`'
-      line naming the FirewallPolicy, its rule and the name.
+  L14. its drops by name, and `no-www`'s of L12, reach `f-agent drops`
+      and `kubectl f drops`' line naming the FirewallPolicy, its rule and
+      the name.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -680,14 +681,16 @@ def firewall_scenario(run, results, nodes, has6):
   dropped = [d for d in agent_json(run, pod_a, "drops")
              if d.get("hook") == "l7" and d.get("firewall")]
   lines = [kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped]
-  names = sorted({d.get("name", "") for d in dropped})
+  # no-evil's names, and no-www's from L12 (each policy its own name).
+  want = {"no-evil": "evil.allowed.test", "no-www": "www.allowed.test"}
+  names = {p: sorted({d.get("name", "") for d in dropped
+                      if d["firewall"]["policy"] == p}) for p in want}
   results["L14. drops by name name the FirewallPolicy, its rule and the "
           "name"] = (
-    bool(dropped) and names == ["evil.allowed.test"]
-    and all(d["firewall"]["policy"] == "no-evil" for d in dropped)
-    and all("FirewallPolicy no-evil rule" in ln
-            and "name evil.allowed.test" in ln for ln in lines),
-    f"names {names}; lines {lines[:3]}")
+    bool(dropped) and names == {p: [n] for p, n in want.items()}
+    and all(any(f"FirewallPolicy {p} rule" in ln and f"name {n}" in ln
+                for p, n in want.items()) for ln in lines),
+    f"names {names}; lines {lines[:4]}")
 
 def l7_ready(run):
   """node -> whether its f pod's l7 container is ready, every pod
