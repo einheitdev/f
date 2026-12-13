@@ -196,11 +196,15 @@ struct {{
 """
 
 
-def shared_decls() -> str:
-  """The pinnable maps, each its own block for `_maybe_pin`."""
+def shared_decls(tc: bool = False) -> str:
+  """The pinnable maps, each its own block for `_maybe_pin`. A tc
+  object has no use for the native ports (`INJECT_DECL`), which only
+  an `@xdp` park reads, and an endpoints zone's @tc_ingress program is
+  at the verifier's 64 maps without it."""
   blocks = [ring_decl(i) for i in range(l7_abi.RINGS)]
-  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL,
-             INJECT_DECL]
+  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL]
+  if not tc:
+    blocks.append(INJECT_DECL)
   return "\n".join(blocks)
 
 

@@ -155,6 +155,9 @@ class TestWhereItIsWritten:
                if k.endswith(".bpf.c") and "fwl_l7_park(" in v
                and 'SEC("tc")' in v)
     assert "fwl_l7_hop_of" not in src
+    # Nor does it declare the native ports: only an @xdp park reads
+    # them, and the program is at the verifier's 64 maps without.
+    assert l7_abi.INJECT_MAP not in src
     want = src[src.index("static __always_inline void fwl_l7_want_hop("):]
     want = want[:want.index("\n}\n")]
     assert "bpf_map" not in want

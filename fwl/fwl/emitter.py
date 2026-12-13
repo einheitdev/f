@@ -1265,7 +1265,9 @@ def persistent_map_names(
       names.append(l7_abi.CFG_MAP)
       names.extend(l7_abi.LOCAL_MAPS)
       names.append(l7_abi.HOP_MAP)
-      names.append(l7_abi.INJECT_MAP)
+      # Declared by the @xdp objects alone (`l7park.shared_decls`).
+      if any(not zp.hook.is_tc for zp in program.programs):
+        names.append(l7_abi.INJECT_MAP)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
@@ -13348,7 +13350,8 @@ def _emit_zone_source(
   # read), the check before the rules and the park among them.
   l7_pre = ""
   if l7_active or l7_egress_reply:
-    maps_block += _maybe_pin(l7park.shared_decls(), pinned_shared)
+    maps_block += _maybe_pin(l7park.shared_decls(target.is_tc),
+                             pinned_shared)
     # A Fast Open SYN's redirect says where it goes before it goes, so
     # the tc companion can send it there once the data is off. A tc
     # park strips the SYN itself (`l7park.TC_HELPERS`).
