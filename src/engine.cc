@@ -1758,9 +1758,11 @@ auto EngineInit(Engine& e,
                              e.l7.Enabled());
     if (!zb) {
       if (zb.error().code == BpfError::kFeedUnavailable ||
-          zb.error().code == BpfError::kL7Off) {
-        // A table's feed could not be read, or the box has filtering
-        // by name off for a bundle that holds flows for it. That is a
+          zb.error().code == BpfError::kL7Off ||
+          zb.error().code == BpfError::kForeignXdp) {
+        // A table's feed could not be read, the box has filtering by
+        // name off for a bundle that holds flows for it, or a port runs
+        // an XDP program fd will not replace. That is a
         // fact about the box at this moment, not about the bundle —
         // the same policy loaded yesterday and will load again when
         // the file comes back or `set l7 on` is said. Counting it
@@ -1768,8 +1770,9 @@ auto EngineInit(Engine& e,
         // setting quarantine a bundle that has never failed, and
         // quarantine is permanent.
         //
-        // Safe because both are refused before a single bpf() call:
-        // reaching this branch means nothing was attached and nothing
+        // Safe because all three are refused before any object is
+        // loaded: reaching this branch means nothing was attached and
+        // nothing
         // can have wedged the board, which is exactly the property the
         // attempt count exists to detect.
         auto rewound = BundleGuardAbandon(e.guard);

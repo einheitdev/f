@@ -29,6 +29,7 @@
 #include "f/libbpf_log.h"
 #include "f/paths.h"
 #include "f/route_mgr.h"
+#include "f/xdp_ownership.h"
 
 namespace {
 
@@ -229,6 +230,12 @@ int main(int argc, char** argv) {
       "Set net.ipv4.ip_forward=0 and exit. Run by fd.service's "
       "ExecStopPost so that a SIGKILLed or crashed daemon still "
       "leaves the box non-routing.");
+  app.add_subcommand(
+      "reclaim-xdp",
+      "Record an XDP program a previous fd left on a zone port without "
+      "its record, so that the start adopts it instead of refusing the "
+      "port. Run by fd.service's ExecStartPre with full privileges; it "
+      "never detaches or replaces anything.");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -368,6 +375,30 @@ int main(int argc, char** argv) {
     }
     std::println("{}", report->summary);
     return report->ok ? 0 : 1;
+  }
+
+  // Before fd starts, with the privileges fd does not have: reading a
+  // program by its id needs CAP_SYS_ADMIN (f/xdp_ownership.h). Always
+  // exits 0, as a best effort that must never hold up the start: what
+  // it cannot record, the start refuses with the reason.
+  if (sub->get_name() == "reclaim-xdp") {
+    std::vector<std::string> dirs;
+    for (const auto& v : {f::CurrentVersion(bundle_dir),
+                          f::LastKnownGood(bundle_dir)}) {
+      if (!v.empty()) dirs.push_back(bundle_dir + "/" + v);
+    }
+    const auto report = f::ReclaimLeftoverXdp(pin_path, dirs);
+    for (const auto& r : report.reclaimed) {
+      spdlog::warn(
+          "reclaim-xdp: {} was left on the port by an fd that did not "
+          "detach it; it uses fd's pinned maps and is recorded as fd's, "
+          "so this start adopts it",
+          r);
+    }
+    for (const auto& l : report.left) {
+      spdlog::info("reclaim-xdp: left alone: {}", l);
+    }
+    return 0;
   }
 
   int holder = -1;

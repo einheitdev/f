@@ -38,6 +38,16 @@ OnFailure=f-fd-retry.service
 # rather than merely until the process has been exec'd.
 Type=notify
 NotifyAccess=main
+
+# An XDP program a previous fd left on a zone port without its record
+# (the stop of an earlier fwd detached a generic program in the wrong
+# mode, said it had, and removed the record) is one fd cannot name:
+# reading
+# it by its id needs CAP_SYS_ADMIN, which fd is not given. This step
+# has it ('+': full privileges, for this command alone), records such
+# a program as fd's when it uses fd's own pinned maps, and never
+# detaches anything. '-': it must never hold up the start.
+ExecStartPre=-+/usr/bin/fwd -c /etc/f/fd.yaml reclaim-xdp
 ExecStart=/usr/bin/fwd -c /etc/f/fd.yaml run
 
 # Fail closed on the path fd cannot cover from inside itself.

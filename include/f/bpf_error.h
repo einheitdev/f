@@ -39,6 +39,12 @@ enum class BpfError : uint8_t {
   /// message is the whole sentence an operator reads, with no
   /// loader's prefix.
   kL7Off,
+  /// A port the bundle attaches to runs an XDP program fd cannot call
+  /// its own, and fd will not replace it. A fact about the box and not
+  /// the artifact, found before any object is loaded: the bundle guard
+  /// must not count it, or two starts beside somebody else's program
+  /// quarantine a policy that has never failed.
+  kForeignXdp,
 };
 
 }  // namespace f

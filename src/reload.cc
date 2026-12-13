@@ -25,6 +25,7 @@
 
 #include "f/bundle_guard.h"
 #include "f/engine.h"
+#include "f/xdp_ownership.h"
 
 extern char** environ;
 
@@ -366,7 +367,17 @@ auto ApplyBundle(Engine& e, std::string_view bundle_dir)
     for (const auto& op : e.zone_bundle.programs) {
       for (int idx : op.ifindexes) {
         if (!covered.contains(idx)) {
-          if (DetachXdp(idx)) ForgetAttachedXdp(e.pin_path, idx);
+          // The record goes only once the port is confirmed bare, as at
+          // a stop (f/xdp_ownership.h).
+          const auto off = DetachOwnXdp(KernelXdpPorts(), idx,
+                                        ProgramIdOf(op.prog_fd), op.prog_fd);
+          if (off.outcome == XdpDetachOutcome::kFailed) {
+            spdlog::error("reload: zone '{}' could not be detached from "
+                          "ifindex {}: {}", op.zone, idx, off.detail);
+          }
+          if (MayForgetAttachedXdp(off.outcome)) {
+            ForgetAttachedXdp(e.pin_path, idx);
+          }
           // Both attach points come off together. The new tracker was
           // attached to the interfaces the new bundle covers, so this
           // one still carries the OLD bundle's filter — a tracker with

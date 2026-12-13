@@ -37,6 +37,7 @@
 #include "f/l7_abi.h"
 #include "f/services.h"
 #include "f/types.h"
+#include "f/xdp_ownership.h"
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -378,6 +379,57 @@ auto ResolveZoneEntryProgram(struct bpf_object* obj,
                  n_stages);
   }
   return entry;
+}
+
+// The refusal of a port that runs an XDP program fd cannot call its
+// own, with the command that takes it off in the mode it runs in: plain
+// `xdp off` reaches only the native slot of a NIC with native XDP, and
+// returns success with a generic program still there.
+auto ForeignXdpRefusal(const std::string& zone, int ifindex,
+                       const IncumbentXdp& inc) -> std::string {
+  char ifname[IF_NAMESIZE] = {};
+  if_indextoname(static_cast<unsigned>(ifindex), ifname);
+  return std::format(
+      "zone '{}': interface {} (ifindex {}) already runs XDP program id "
+      "{} '{}', which fd did not attach; refusing to replace it. Detach "
+      "it first if it is meant to go: {}. A program f itself left behind "
+      "is recorded again by fd.service before fd starts; docs/recovery.md "
+      "says what to do when it is not",
+      zone, ifname, ifindex, inc.id, inc.name.empty() ? "?" : inc.name,
+      XdpOffCommand(ifname, CurrentXdpModeFlag(ifindex)));
+}
+
+// Somebody else's XDP program on a port this bundle would attach to,
+// asked before anything is opened or loaded; the refusal, or nothing.
+// The attach loop asks again (a program may appear in between), but a
+// refusal there comes after every object was loaded, which the bundle
+// guard counts against the bundle: two starts beside a program the
+// bundle has nothing to do with quarantined a good policy, and the
+// rollback that put the previous version back found it quarantined
+// too. The ports a hot reload replaces run the running bundle's own.
+auto RefuseForeignXdp(
+    const std::vector<std::string>& zones,
+    const std::map<std::string, std::vector<int>>& zone_ifindexes,
+    const ZoneBundleHandles* replace, std::string_view pin_root)
+    -> std::optional<std::string> {
+  std::set<int> replacing;
+  if (replace != nullptr) {
+    for (const auto& prev : replace->programs) {
+      replacing.insert(prev.ifindexes.begin(), prev.ifindexes.end());
+    }
+  }
+  for (const auto& zone : zones) {
+    auto it = zone_ifindexes.find(zone);
+    if (it == zone_ifindexes.end()) continue;
+    for (int ifindex : it->second) {
+      if (replacing.contains(ifindex)) continue;
+      const IncumbentXdp inc = QueryIncumbentXdp(ifindex, pin_root);
+      if (inc.id != 0 && !IsFwlXdpProgramName(inc.name)) {
+        return ForeignXdpRefusal(zone, ifindex, inc);
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 // Resolve a zone's interface names to ifindexes. Absent interfaces
@@ -2805,6 +2857,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                     bundle_dir, attachable.size(), Join(wanted)));
   }
 
+  if (auto why = RefuseForeignXdp(attachable, zone_ifindexes, replace,
+                                  pin_root)) {
+    return MakeError(BpfError::kForeignXdp, *why);
+  }
+
   // Common pin root so LIBBPF_PIN_BY_NAME maps (conntrack, fwl_nat,
   // the tallies) resolve to one kernel map across every zone object.
   // NOT the devmaps: a devmap cannot be reused from a pin at all (the
@@ -3332,16 +3389,8 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                        zone, ifindex, inc.id);
         }
         if (inc.id != 0 && !IsFwlXdpProgramName(inc.name)) {
-          char ifname[IF_NAMESIZE] = {};
-          if_indextoname(static_cast<unsigned>(ifindex), ifname);
           return bail(BpfError::kAttachFailed,
-              std::format("zone '{}': interface {} (ifindex {}) already "
-                          "runs XDP program id {} '{}', which fd did not "
-                          "attach; refusing to replace it. Detach it "
-                          "first if it is meant to go: ip link set dev {} "
-                          "xdp off",
-                          zone, ifname, ifindex, inc.id,
-                          inc.name.empty() ? "?" : inc.name, ifname));
+                      ForeignXdpRefusal(zone, ifindex, inc));
         }
         const __u32 extra =
             inc.id == 0 ? XDP_FLAGS_UPDATE_IF_NOEXIST : 0;
@@ -3610,13 +3659,28 @@ auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {
   // egress filter left behind the same way would keep writing conntrack
   // entries that nothing ages.
   DetachEgressTracker(handles.egress);
+  // In the mode each program runs in, and the record kept until the
+  // kernel confirms the port is bare (f/xdp_ownership.h). A detach with
+  // no mode flag reached only the native slot, returned success with a
+  // generic program still on the port, and the record went: the next
+  // start found a program it could not name and refused the port.
   for (const auto& prog : handles.programs) {
+    const uint32_t our_id = ProgramIdOf(prog.prog_fd);
     for (int ifindex : prog.ifindexes) {
-      int err = bpf_xdp_detach(ifindex, 0, nullptr);
-      if (err) {
-        spdlog::warn("detach zone '{}' from ifindex {} failed: {}",
-                     prog.zone, ifindex, std::strerror(-err));
-      } else {
+      const auto r =
+          DetachOwnXdp(KernelXdpPorts(), ifindex, our_id, prog.prog_fd);
+      if (r.outcome == XdpDetachOutcome::kFailed) {
+        spdlog::error(
+            "zone '{}' could not be detached from ifindex {}: {}. The "
+            "program stays on the port with no fd behind it; its record "
+            "{} is kept, so the next fd adopts it",
+            prog.zone, ifindex, r.detail,
+            AttachedXdpPin(handles.pin_root, ifindex));
+      } else if (r.outcome == XdpDetachOutcome::kNotOurs) {
+        spdlog::warn("zone '{}' on ifindex {}: {}; left as it is",
+                     prog.zone, ifindex, r.detail);
+      }
+      if (MayForgetAttachedXdp(r.outcome)) {
         ForgetAttachedXdp(handles.pin_root, ifindex);
       }
     }
