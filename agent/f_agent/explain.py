@@ -101,6 +101,13 @@ def meaning(text):
       f"== {ids.HOST}"):
     return ("host", "from this node itself, always allowed (kubelet "
             "probes)")
+  if (t.startswith("allow if not (pkt.endpoint in iso_eg)")
+      or t.startswith("redirect to pods if not (pkt.endpoint in iso_eg)")):
+    return ("admit", "the sender's egress policy admits it, not only by "
+            "a name an FQDNPolicy reads the SNI of")
+  if " in sni_ports and " in t and " tls.sni in sni_names" in t:
+    return ("sni", "an FQDNPolicy with tls: the connection's TLS SNI is "
+            "one of its names")
   if t in ("allow", "default allow") or t.startswith("redirect to"):
     return ("admit", "no check above refused it")
   return ("rule", t)
@@ -1746,7 +1753,10 @@ def _fill_idents(view, cluster):
 
 def config_from_args(args):
   """translate.Config from the agent's own options (agent.main's)."""
+  from f_agent import agent  # noqa: PLC0415
+  config_dir = getattr(args, "config_dir", None)
   return translate.Config(
+    l7=bool(config_dir) and agent.l7_enabled(config_dir),
     node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
     deliver=args.deliver, nodeports=args.nodeports,
     nodeport_mode=getattr(args, "nodeport_mode", "snat"),

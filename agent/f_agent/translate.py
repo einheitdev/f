@@ -198,6 +198,12 @@ NODES_MAX = 1 << 16
 FQDN_NAMES_MAX = 4096
 FQDN_RESOLVED_MAX = 65536
 DNS_SERVERS_MAX = 256
+# FQDNPolicy's `tls` (fqdn.py, "The name the connection says"): what is
+# admitted only to be held for its SNI (a policy table, as `pol_eg`);
+# per set of names, the pods of this node held to it (one table a
+# family) and the names; the TCP ports held.
+SNI_SRC_MAX = 4096
+SNI_NAMES_MAX = FQDN_NAMES_MAX
 
 @dataclasses.dataclass
 class Config:
@@ -283,6 +289,11 @@ class Config:
   # stub resolver) still opens connections to it for a while.
   fqdn_ttl_min: int = 60
   fqdn_ttl_max: int = 86400
+  # Layer 7 on the node: fd hands f-l7 the datapath (fd.yaml `l7:
+  # enabled: true`, which the chart's `l7.enabled` writes). Only then
+  # does an FQDNPolicy's `tls` put rules by name in the text: fd
+  # refuses a bundle that holds connections without it.
+  l7: bool = False
 
   @property
   def wireguard(self):
@@ -756,13 +767,58 @@ def _drop_unless(guard, site, families=(4,), blocks=(), extra=()):
   between fitting and not in the 512 bytes of stack a dual-stack,
   tunnelled pod hook with NodePorts has (docs/kubernetes.md, "Scale").
   """
+  return _drop_unless_pairs(guard,
+                            _pairs(site, families, blocks) + list(extra))
+
+def _pairs(site, families, blocks):
+  """The policy table reads of one check (`_SITES`), one per (family,
+  peer read)."""
   table, reads = _SITES[site]
   pairs = []
   for f in families:
     local, peers = reads[f]
     pairs += [f"({local}, {peer}) in {table}" for peer in peers
               if "cidrcache" not in peer or f in blocks]
-  pairs += list(extra)
+  return pairs
+
+def _sni_lines(admit, families, blocks, extra, slots):
+  """The pods' egress check when an FQDNPolicy's `tls` holds connections
+  for f-l7 (fqdn.py, "The name the connection says"), after the
+  destination's ingress check.
+
+  What the sender's egress policy admits by anything but `pol_sni` --
+  not isolated, a NetworkPolicy, a name of a policy that reads no SNI,
+  the link -- is admitted here, never held. What nothing admits is
+  dropped, as the plain egress check drops it (the same guard, so a
+  drop event names the egress check). What is left was admitted by
+  `pol_sni` alone: a name of a policy that requires the SNI, or any
+  address where the SNI suffices. It is held, and f-l7 admits it when
+  its SNI is one of the names of a set its pod is in; the rules from
+  the first by name on read only what f-l7 reads (fwl's rule 5), which
+  is why the check that needs `pkt.endpoint` comes before them. The
+  established shortcut above says `and not l7` (rule 9)."""
+  other = _pairs("egress", families, blocks) + list(extra)
+  out = [f"{admit} if not (pkt.endpoint in iso_eg)"]
+  out += [f"    or {c}" for c in other]
+  sni = [f"(pkt.endpoint, ident({a}, fqdn_resolved)) in pol_sni"
+         for f, a in ((4, "pkt.dst_ip"), (6, "pkt.dst_ip6"))
+         if f in families]
+  out += _drop_unless_pairs("pkt.endpoint in iso_eg", sni)
+  out += [
+    "# Admitted only by a policy that reads the SNI: f-l7 decides by",
+    "# the name the connection says, once per connection.",
+  ]
+  for k in range(slots):
+    src = f"pkt.src_ip in sni_src{k}"
+    if 6 in families:
+      src = f"({src} or pkt.src_ip6 in sni_src6_{k})"
+    out.append(f"{admit} if pkt.dst_port in sni_ports and {src} and "
+               f"tls.sni in sni_names{k}")
+  out.append("drop")
+  return out
+
+def _drop_unless_pairs(guard, pairs):
+  """`drop if <guard> and not (<pairs>)`, as `_drop_unless` writes it."""
   lines = [f"drop if {guard} and not ("]
   for i, c in enumerate(pairs):
     lines.append(f"    {'or ' if i else ''}{c}")
@@ -827,7 +883,7 @@ def _table(name, kind, max_entries, table_dir, valued=False, extra=""):
 
 def render(config, dual=False, origins=False, affinity=False, blocks=(),
            blocks_in=None, blocks_eg=None, sizes=None, fqdn_on=False,
-           firewall=()):
+           firewall=(), sni_slots=0):
   """The policy text. Deterministic: the same inputs, the same bytes.
 
   No NetworkPolicy appears in it: what they allow is the contents of
@@ -857,8 +913,13 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   force on this node (firewall.Embedded, in order of name), whose rules
   open each hook they have a block for, before everything else the hook
   checks; without any the text is what it was before they existed.
+  `sni_slots`: how many sets of names an FQDNPolicy's `tls` holds the
+  pods' connections to (fqdn.sni_plan; only with `fqdn_on`): the pods'
+  @tc_ingress then holds what only such a policy admits for f-l7
+  (`_sni_lines`); 0 leaves the text as it was before `tls` existed.
   """
   sizes = sizes or {}
+  sni_slots = sni_slots if fqdn_on else 0
 
   def size(name):
     return sizes.get(name) or svcs.floor_of(name)
@@ -922,6 +983,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     pod_attrs += f" flow_records = {config.flow_records}"
     if config.flow_sample > 1:
       pod_attrs += f" flow_sample = {config.flow_sample}"
+    # And f-l7 records the name of each connection it admits as well
+    # as of each it refuses.
+    if sni_slots:
+      pod_attrs += " l7_names = all"
   if config.masquerade:
     out.append(_table("cluster", "cidr4", CLUSTER_MAX, config.table_dir))
   if dual and config.masq6:
@@ -952,6 +1017,21 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
                       config.table_dir))
     if dual:
       out.append(_table("dns_servers6", "cidr6", DNS_SERVERS_MAX,
+                        config.table_dir))
+  if sni_slots:
+    out.append(_table("pol_sni", "policy", POLICY_MAX, config.table_dir))
+    out.append(_table("sni_ports", "port", fqdn.SNI_PORTS_MAX,
+                      config.table_dir))
+    # f-l7 alone reads which pods each set of names holds (`l7_only`):
+    # the datapath holds by `sni_ports` and has no map of them, so any
+    # number of sets costs the pods' hook no map.
+    for k in range(sni_slots):
+      out.append(_table(f"sni_src{k}", "cidr4", SNI_SRC_MAX,
+                        config.table_dir, extra="  l7_only = true\n"))
+      if dual:
+        out.append(_table(f"sni_src6_{k}", "cidr6", SNI_SRC_MAX,
+                          config.table_dir, extra="  l7_only = true\n"))
+      out.append(_table(f"sni_names{k}", "fqdn", SNI_NAMES_MAX,
                         config.table_dir))
   for fw in firewall:
     out += fw.declarations(config.table_dir, SELECTOR_MAX)
@@ -1066,8 +1146,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     f"@tc_ingress({config.zone})",
   ]
   out += _firewall_lines(firewall, fwpol.POD_ZONE, "tc_ingress")
+  # A connection held for its name is established before f-l7 decides
+  # it: the shortcut leaves it to the decision (fwl's rule 9).
   out += [
-    "allow if conntrack(pkt).state in [established, related]",
+    "allow if conntrack(pkt).state in [established, related]"
+    + (" and not l7" if sni_slots else ""),
   ]
   # An FQDNPolicy's names: the class of what the pod was told about the
   # destination.
@@ -1077,9 +1160,10 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
   # And what a pod says to its node on the link, which no policy
   # refuses (LINK_FROM_POD).
   extra_eg = list(learned) + list(_link("from_pod", families))
-  out += _drop_unless("pkt.endpoint in iso_eg", "egress", families,
-                      blocks_eg,
-                      **({"extra": extra_eg} if extra_eg else {}))
+  if not sni_slots:
+    out += _drop_unless("pkt.endpoint in iso_eg", "egress", families,
+                        blocks_eg,
+                        **({"extra": extra_eg} if extra_eg else {}))
   out += _drop_unless("ident(pkt.dst_ip, ipcache) in iso_in",
                       "ingress_at_sender", (4,), blocks_in)
   if dual:
@@ -1087,8 +1171,11 @@ def render(config, dual=False, origins=False, affinity=False, blocks=(),
     # track IPv6 flows in conntrack6.
     out += _drop_unless("ident(pkt.dst_ip6, ipcache6) in iso_in",
                         "ingress_at_sender", (6,), blocks_in)
+  if sni_slots:
+    out += _sni_lines(admit, families, blocks_eg, extra_eg, sni_slots)
+  else:
+    out.append(admit)
   out += [
-    admit,
     "",
     "# What is delivered to a pod: its ingress policy, for every flow",
     "# new to it -- from a pod on this node (whose hook opened the flow",
@@ -1332,6 +1419,48 @@ def _fqdn_tables(cluster, config, dual, terms, subjects, classes, members,
   out |= fqdn.dns_entries(sorted(isolated), sorted(dns_ids))
   return out
 
+def _sni_tables(config, dual, terms, classes, members, by_ip, pod_keys,
+                extra6, tables, roles, warnings):
+  """An FQDNPolicy's `tls` (fqdn.py, "The name the connection says"):
+  `pol_sni`, `sni_ports`, and per set of names the pods of this node
+  held to it (`sni_src<k>`, `sni_src6_<k>`) and its names, each with
+  its class (`sni_names<k>`), into `tables` / `roles`. The SniPlan;
+  an empty one, and no table, when no policy reads the SNI."""
+  if not any(t.by_name for t in terms):
+    return fqdn.SniPlan([], set())
+  local = [(pod_keys[ip], p) for ip, p in sorted(by_ip.items())
+           if p.node == config.node_name]
+
+  def addresses(sel):
+    v4, v6 = set(), set()
+    for key, pod in local:
+      if not sel.matches(key):
+        continue
+      for a in (pod.ip, pod.ip6 or (extra6 or {}).get(pod.key, "")):
+        try:
+          addr = ipaddress.ip_address(a)
+        except ValueError:
+          continue
+        if addr.version == 4:
+          v4.add(f"{addr}/32")
+        elif dual:
+          v6.add(f"{addr}/128")
+    return v4, v6
+  plan = fqdn.sni_plan(terms, addresses, warnings)
+  tables["pol_sni"] = fqdn.sni_entries(terms, members, classes, _port_texts)
+  roles["pol_sni"] = "policy"
+  tables["sni_ports"] = {str(p) for p in plan.ports}
+  roles["sni_ports"] = "fw_port"
+  for k, slot in enumerate(plan.slots):
+    tables[f"sni_src{k}"] = set(slot.src4)
+    roles[f"sni_src{k}"] = "fw_addr"
+    if dual:
+      tables[f"sni_src6_{k}"] = set(slot.src6)
+      roles[f"sni_src6_{k}"] = "fw_addr"
+    tables[f"sni_names{k}"] = {f"{p}={classes[p]}" for p in slot.patterns}
+    roles[f"sni_names{k}"] = "names"
+  return plan
+
 def _node_firewall(cluster, config, dual, firewall):
   """(policies for this node's text, {name: why} of those left out).
 
@@ -1411,7 +1540,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
     subject = PodSel.make(policy.namespace, spec.get("podSelector") or {})
     subjects["Egress"].append(subject)
     fqdn_subjects.append(subject)
-    fqdn_terms += fqdn.terms_for(policy, PodSel.make, warnings)
+    fqdn_terms += fqdn.terms_for(policy, PodSel.make, warnings,
+                                 l7=config.l7)
 
   pod_sels, block_sels = {}, {}
   for sel in fqdn_subjects:
@@ -1590,6 +1720,9 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
         f"{name}: the NetworkPolicies admit {len(tables[name])} (local, "
         f"peer, port) entries and the table holds {POLICY_MAX}; fd will "
         f"refuse the write and the node keeps enforcing what it had")
+  sni = _sni_tables(config, dual, fqdn_terms, name_classes, members,
+                    by_ip, pod_keys, extra_pod_ips6, tables, roles,
+                    warnings)
 
   def families_of(terms):
     return tuple(f for f in (4, 6) if any(
@@ -1598,7 +1731,8 @@ def translate(cluster, allocator, config, extra_pod_ips=None,
                 affinity="svc_affinity" in svc_tables, blocks=blocks,
                 blocks_in=families_of(ingress_terms),
                 blocks_eg=families_of(egress_terms), sizes=planner.sizes,
-                fqdn_on=fqdn_on, firewall=fw_here)
+                fqdn_on=fqdn_on, firewall=fw_here,
+                sni_slots=len(sni.slots))
   return Plan(text=text, tables=tables, roles=roles,
               selectors={n: s.describe() for n, s in selectors.items()},
               pod_idents=pod_idents, warnings=warnings,

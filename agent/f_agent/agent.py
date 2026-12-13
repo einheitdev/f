@@ -108,6 +108,21 @@ CONFIG_KEYS = configspec.KEYS
 # What else f-cni-config holds: fd's own configuration.
 CONFIG_FILES = ("fd.yaml",)
 
+def l7_enabled(config_dir):
+  """Whether fd on this node hands f-l7 the datapath: fd.yaml's `l7:
+  enabled: true` in f-cni-config (the chart's `l7.enabled`, kubectl f
+  install --l7). fd refuses a bundle that holds connections without
+  it, so the agent writes rules by name only then. False when the file
+  cannot be read or says nothing."""
+  import yaml  # noqa: PLC0415
+  try:
+    with open(os.path.join(config_dir, "fd.yaml"), encoding="utf-8") as fh:
+      doc = yaml.safe_load(fh) or {}
+  except (OSError, yaml.YAMLError):
+    return False
+  l7 = doc.get("l7") if isinstance(doc, dict) else None
+  return isinstance(l7, dict) and l7.get("enabled") is True
+
 # The informer kind of kube-system/f-identities (identity_informer).
 IDENTITIES = "identities"
 
@@ -1920,7 +1935,8 @@ def main(argv=None):
     dns_service=args.dns_service,
     dns_upstream=tuple(c.strip() for c in args.dns_upstream.split(",")
                        if c.strip()),
-    fqdn_ttl_min=args.fqdn_ttl_min, fqdn_ttl_max=args.fqdn_ttl_max)
+    fqdn_ttl_min=args.fqdn_ttl_min, fqdn_ttl_max=args.fqdn_ttl_max,
+    l7=l7_enabled(args.config_dir))
   if not 0 < args.fqdn_ttl_min <= args.fqdn_ttl_max:
     LOG.error("fqdn-ttl-min %d, fqdn-ttl-max %d: an answer is believed "
               "for between the two, at least a second",
