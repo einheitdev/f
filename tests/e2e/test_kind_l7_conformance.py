@@ -128,3 +128,23 @@ def test_the_stream_scripts_are_python():
 def test_window():
   evs = [{"t": 1}, {"t": 5}, {"t": 9}]
   assert upl7.window(evs, 2, 9) == [{"t": 5}, {"t": 9}]
+
+def _stream(lines=10, gap=0.1, drops=0):
+  return {"lines": lines, "longest_gap": gap, "drops": [{}] * drops,
+          "gap_at": 1.0, "probes": 0, "probes_failed": 0}
+
+def test_streams_back_allows_drops_not_long_gaps():
+  ok, detail = upl7.streams_back({"a": _stream(drops=2), "b": _stream()},
+                                 10.0)
+  assert ok and "'a': 2" in detail
+  ok, detail = upl7.streams_back({"a": _stream(gap=12.0)}, 10.0)
+  assert not ok and "not back: a" in detail
+  ok, _ = upl7.streams_back({"a": _stream(lines=0, gap=None)}, 10.0)
+  assert not ok
+  assert not upl7.streams_back({}, 10.0)[0]
+
+def test_preloading_imports_amd64_alone():
+  argv = upl7.import_argv("docker", "n1")
+  assert argv[:4] == ["docker", "exec", "-i", "n1"]
+  assert "--platform" in argv and "linux/amd64" in argv
+  assert "--all-platforms" not in argv

@@ -36,17 +36,23 @@ Then:
       nodes and families;
   U6. l7-stream reconnected under the policy with `tls` (held, decided
       by f-l7, sent on) and streaming;
-  U7. `helm upgrade` with `l7.enabled: false`: the roll timed; no f pod
-      runs f-l7 and fd says Layer 7 is off;
+  U7. `helm upgrade` with `l7.enabled: false`, by `--off`:
+      `policy-first` (the way docs/kubernetes.md says) takes `tls` off
+      the FQDNPolicy first, so no node's policy holds a connection when
+      Layer 7 goes; `direct` leaves it on, and each node's new f pod
+      boots on the empty policy (its bundle held connections, which fd
+      without Layer 7 refuses) until its agent's first pass. The roll
+      timed; no f pod runs f-l7 and fd says Layer 7 is off;
   U8. through that roll no stream lost its connection or paused longer
       than --max-gap (l7-stream's connection, decided by f-l7 before
-      it, included), every new connection was answered, the role=other
-      pod still refused;
-  U9. holds gone: a plain pod's ClientHello with any name goes through,
-      and the FQDNPolicy's requireSNIMatch, which needs Layer 7, admits
-      nothing by its names (docs/kubernetes.md, "Names in TLS"); with
-      `tls` taken off the policy, the tls pods reach www.allowed.test
-      with any SNI.
+      it, included) and every new connection was answered; with
+      `direct`, every stream answered again within --max-gap-direct
+      (the gap and the drops reported); the role=other pod still
+      refused;
+  U9. holds gone: a plain pod's ClientHello with any name goes through;
+      without `tls` the names admit the tls pods with any SNI, and with
+      it, which needs Layer 7, they admit nothing (docs/kubernetes.md,
+      "Names in TLS").
 
 Each check prints PASS or FAIL; <work>/summary.json holds the analysis.
 Never touches the machine's own network: everything runs inside kind's
@@ -262,9 +268,13 @@ def logs(run, args):
     + run.sh(args.docker, "logs", f"{args.name}-outside", quiet=True)
     + run.k("-n", "demo", "logs", "l7-stream", quiet=True))
 
-def roll_checks(run, args, results, summary, key, t_start, t_end, tag):
+def roll_checks(run, args, results, summary, key, t_start, t_end, tag,
+                max_gap=None, every_answered=True):
   """U2/U3 or U8: the streams, the new connections and the refused
-  pod from `lead` before the roll to --settle after it."""
+  pod from `lead` before the roll to --settle after it; the longest gap
+  allowed is `max_gap` (--max-gap), and with `every_answered` false the
+  new connections that failed are reported, not judged."""
+  max_gap = args.max_gap if max_gap is None else max_gap
   rest = args.settle - (time.time() - t_end)
   if rest > 0:
     time.sleep(rest)
@@ -272,16 +282,57 @@ def roll_checks(run, args, results, summary, key, t_start, t_end, tag):
   evs = logs(run, args)
   report = up.stream_report(evs, t_start, now)
   summary[f"streams_{key}"] = report
-  ok, detail = up.streams_unbroken(report, args.max_gap)
+  if every_answered:
+    ok, detail = up.streams_unbroken(report, max_gap)
+    name = (f"{tag} no stream lost its connection or paused longer than "
+            f"{max_gap} s; every new connection answered")
+  else:
+    ok, detail = streams_back(report, max_gap)
+    name = (f"{tag} every stream answered again within {max_gap} s "
+            "(gaps, drops and failed new connections reported)")
   missing = sorted(STREAMS - set(report))
   if missing:
     ok, detail = False, f"{detail}; no lines at all from {missing}"
   ok2, detail2 = up.probes_answered(report)
-  results[f"{tag} no stream lost its connection or paused longer than "
-          f"{args.max_gap} s; every new connection answered"] = (
-    ok and ok2, f"{detail}; {detail2}")
+  results[name] = (ok and (ok2 or not every_answered), f"{detail}; {detail2}")
   denied = up.events(run.k("-n", up.NS, "logs", "denied", quiet=True))
   return window(denied, t_start - 30, now)
+
+def streams_back(report, max_gap):
+  """(ok, detail): every stream has lines and none paused longer than
+  `max_gap`, drops allowed (a stream reconnects after one)."""
+  bad = {k: v for k, v in report.items()
+         if v["lines"] == 0 or v["longest_gap"] is None
+         or v["longest_gap"] > max_gap}
+  worst = max((v["longest_gap"] or 0 for v in report.values()), default=0)
+  drops = {k: len(v["drops"]) for k, v in report.items() if v["drops"]}
+  detail = (f"{len(report)} streams, longest gap {worst} s, drops "
+            f"{drops or 'none'}")
+  if bad:
+    detail += "; not back: " + ", ".join(sorted(bad))
+  return bool(report) and not bad, detail
+
+def import_argv(docker, node_name):
+  """The command that imports a `docker save` stream into a kind
+  node's containerd for amd64 alone: `kind load` imports every
+  platform, and fails on a released image's attestations."""
+  return [docker, "exec", "-i", node_name, "ctr", "--namespace=k8s.io",
+          "images", "import", "--platform", "linux/amd64", "--digests",
+          "--snapshotter=overlayfs", "-"]
+
+def preload(args, image, node_names):
+  """`image`, pulled by docker, into every node's containerd."""
+  for n in node_names:
+    argv = import_argv(args.docker, n)
+    print(f"$ {args.docker} save {image} | {' '.join(argv)}", flush=True)
+    save = subprocess.Popen([args.docker, "save", image],
+                            stdout=subprocess.PIPE)
+    load = subprocess.run(argv, stdin=save.stdout,
+                          capture_output=True, text=True, check=False)
+    save.stdout.close()
+    if save.wait() or load.returncode:
+      raise RuntimeError(f"loading {image} into {n}: "
+                         f"{load.stderr.strip()[-400:]}")
 
 def scenario(run, args, work, results, summary):
   """Everything from the cluster to the analysis, into `results`."""
@@ -289,6 +340,12 @@ def scenario(run, args, work, results, summary):
   up.create(run, args, work, dual_stack=True)
   cp, wk = up.node(args, "control-plane"), up.node(args, "worker")
   api = up.addresses(run, cp)[4]
+  if args.preload:
+    # docker on the host pulls them; the nodes' own pulls from ghcr.io
+    # took over 15 minutes on this host.
+    for image in (old_image, old_compiler):
+      run.sh(args.docker, "pull", "-q", "--platform", "linux/amd64", image)
+      preload(args, image, [cp, wk])
   helm(run, args, "install", "f", *old_chart(args, work), "-f",
        values_file(work, "old", api, args, None),
        *l7c.image_values(old_image, old_compiler))
@@ -352,6 +409,8 @@ def scenario(run, args, work, results, summary):
   denied = roll_checks(run, args, results, summary, "on", t1,
                        t1 + secs, "U2.")
   admitted = [e for e in denied if e.get("ev") == "probe" and e.get("ok")]
+  summary["admitted_on"] = [dict(e, at=round(e["t"] - t1, 2))
+                            for e in admitted]
   results["U3. the role=other pod refused through the roll"] = (
     bool(denied) and not admitted,
     f"{len(denied)} probes, {len(admitted)} admitted")
@@ -382,30 +441,43 @@ def scenario(run, args, work, results, summary):
   time.sleep(35)
 
   # U7: Layer 7 off.
+  if args.off == "policy-first":
+    apply_policy(run, plain_policy(), "the FQDNPolicy without tls in force")
+    time.sleep(35)
   secs, t2 = roll(run, args, REPO / "deploy" / "helm" / "f",
                   values_file(work, "l7off", api, args, False), new_images)
   summary["roll_off_s"] = round(secs, 1)
   ready = l7_containers(run)
   states = fd_states(run)
-  results["U7. helm upgrade with l7.enabled false: no f-l7, fd says "
-          "Layer 7 is off"] = (
+  results[f"U7. helm upgrade with l7.enabled false ({args.off}): no f-l7, "
+          "fd says Layer 7 is off"] = (
     all(r == (False, False) for r in ready.values())
     and all(s not in ("up", "idle") for s in states.values()),
     f"roll {summary['roll_off_s']} s; l7 {ready}; fd {states}")
+  gap = args.max_gap if args.off == "policy-first" else args.max_gap_direct
   denied = roll_checks(run, args, results, summary, "off", t2,
-                       t2 + secs, "U8.")
+                       t2 + secs, "U8.", gap, args.off == "policy-first")
   admitted = [e for e in denied if e.get("ev") == "probe" and e.get("ok")]
+  summary["admitted_off"] = [dict(e, at=round(e["t"] - t2, 2))
+                             for e in admitted]
+  summary["bootstrap_off"] = run.k(
+    "-n", "kube-system", "logs", "-l", "app.kubernetes.io/name=f", "-c",
+    "bootstrap", "--prefix", check=False, quiet=True)
   results["U8. the role=other pod refused through the roll"] = (
     bool(denied) and not admitted,
     f"{len(denied)} probes, {len(admitted)} admitted")
-  gone = hellos(run, matrix(nodes, fams, "plain", EVIL, "OK")
-                + matrix(nodes, fams, "tls", WWW, "NOCONN"))
-  apply_policy(run, plain_policy(), "the FQDNPolicy without tls in force")
+  gone = hellos(run, matrix(nodes, fams, "plain", EVIL, "OK"))
+  if args.off == "direct":
+    gone += hellos(run, matrix(nodes, fams, "tls", WWW, "NOCONN"))
+    apply_policy(run, plain_policy(), "the FQDNPolicy without tls in force")
   gone += hellos(run, matrix(nodes, fams, "tls", WWW, "OK")
                  + matrix(nodes, fams, "tls", EVIL, "OK"))
+  if args.off == "policy-first":
+    apply_policy(run, tls_policy(), "the FQDNPolicy with tls in force")
+    gone += hellos(run, matrix(nodes, fams, "tls", WWW, "NOCONN"))
   kind_l7.judge(results, "U9. holds gone: any SNI goes through; "
-                "requireSNIMatch without Layer 7 admits nothing; "
-                "without tls the names admit any SNI", gone)
+                "without tls the names admit any SNI; requireSNIMatch "
+                "without Layer 7 admits nothing", gone)
 
 def main():
   """Create, install the old release, turn Layer 7 on, off, report."""
@@ -436,9 +508,19 @@ def main():
                   default="native")
   ap.add_argument("--encryption", choices=("none", "wireguard"),
                   default="none")
+  ap.add_argument("--preload", action="store_true",
+                  help="pull the released images with docker and load them "
+                  "into the nodes, rather than have the nodes pull them")
   ap.add_argument("--settle", type=int, default=60,
                   help="seconds of streams after each roll")
   ap.add_argument("--max-gap", type=float, default=1.0)
+  ap.add_argument("--off", choices=("policy-first", "direct"),
+                  default="policy-first",
+                  help="how Layer 7 is turned off (U7): tls taken off the "
+                  "FQDNPolicy first, or with it in force")
+  ap.add_argument("--max-gap-direct", type=float, default=10.0,
+                  help="with --off direct, the longest a stream may be "
+                  "without lines across the roll")
   ap.add_argument("--delete", action="store_true")
   args = ap.parse_args()
   args.kubectl = str(pathlib.Path(args.kubectl).resolve())

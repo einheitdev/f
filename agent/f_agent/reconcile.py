@@ -434,6 +434,11 @@ class Reconciler:
     # the pod is deleted. That is every node that turns Layer 7 off (the
     # chart's l7.enabled, kubectl f install without --l7) while an
     # FQDNPolicy's tls or a FirewallPolicy's rules by name are in force.
+    # The empty policy is what a new node boots on, and no better for a
+    # node with pods: until the agent's first pass, a few seconds, their
+    # connections across nodes break and their NetworkPolicies are not
+    # enforced. Taking the rules by name out before Layer 7 leaves no
+    # bundle that holds, and the node keeps its policy.
     holds = (self.loaded is not None and not self.config.l7
              and bundle_holds(current))
     # An armed bundle fd failed to start once more is kept: fd tries it
@@ -450,7 +455,11 @@ class Reconciler:
       LOG.warning("bootstrap: %s is current and holds connections for "
                   "f-l7, which this node no longer runs (Layer 7 is off), "
                   "so fd would refuse it; staging the empty policy until "
-                  "the agent's first pass", self.loaded["version"])
+                  "the agent's first pass, and until then this node's "
+                  "pods' connections to other nodes may break and their "
+                  "NetworkPolicies are not enforced (docs/kubernetes.md, "
+                  "\"Turning Layer 7 off\": take tls and rules by name "
+                  "out first)", self.loaded["version"])
     elif self.loaded is not None:
       LOG.info("bootstrap: %s is current but fd failed to start it; "
                "staging the empty policy under a new name",
