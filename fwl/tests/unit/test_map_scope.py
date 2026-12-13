@@ -380,6 +380,8 @@ class TestOmission:
       emitter.emit(_with_l7_park(_analyze("@xdp(lan)\nallow\n"))),
       # And its tc ingress companion's buffer (milestone 7).
       emitter.emit_l7_companion("lan", pinned=False),
+      # And the link guard's last refusal.
+      emitter.emit_l7_guard(pinned=False),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(

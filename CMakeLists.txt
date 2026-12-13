@@ -430,6 +430,7 @@ add_library(libf-engine STATIC
   src/health.cc
   src/l7_companion.cc
   src/l7_host.cc
+  src/l7_guard.cc
   src/l7_local.cc
   src/l7_status.cc
   src/libbpf_log.cc

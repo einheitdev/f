@@ -556,6 +556,9 @@ struct ZoneBundleHandles {
   /// (f/l7_local.h), and what fwd last wrote into them.
   int l7_local4_fd = -1;
   int l7_local6_fd = -1;
+  /// The link each held flow's segments last left by (`fwl_l7_hop`),
+  /// which f-l7 reads; -1 in a bundle compiled before it.
+  int l7_hop_fd = -1;
   std::set<LocalAddress> l7_local_written;
   nlohmann::json l7_manifest;
   /// The manifest's `zone_ids` for the endpoints zones: the id an

@@ -236,7 +236,7 @@ def ct_key(src: str, dst: str, sport: int, dport: int) -> tuple[str, bytes]:
 # The maps a bundle's pins make one across its objects.
 SHARED_MAPS = frozenset(
   ("conntrack", "conntrack6", "fwl_nat", "fwl_nat_stats",
-   l7_abi.CFG_MAP, l7_abi.STATS_MAP) + l7_abi.RING_MAPS)
+   l7_abi.CFG_MAP, l7_abi.STATS_MAP, l7_abi.HOP_MAP) + l7_abi.RING_MAPS)
 
 _SAMPLE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                               ctypes.c_size_t)
@@ -440,6 +440,15 @@ class L7Bench:
       l7_base=old.l7_base, state=old.state, l7_state=state,
       l7_guard=guard, l7_copies=0, l7_rule=rule)
     return self._update(name, key, new.pack(), _BPF_EXIST) == 0
+
+  def hop(self, src: str, dst: str, sport: int,
+          dport: int) -> l7_abi.Hop | None:
+    """The link the flow's segments last left by (`fwl_l7_hop`), or
+    None."""
+    family = ipaddress.ip_address(src).version
+    key = l7_abi.tuple_key(family, src, dst, sport, dport)
+    raw = self._lookup(l7_abi.HOP_MAP, key, l7_abi.HOP_SIZE)
+    return l7_abi.Hop.unpack(raw) if raw is not None else None
 
   def heartbeat(self, ns: int) -> None:
     """f-l7's heartbeat: the time it last said it was there (0: never)."""

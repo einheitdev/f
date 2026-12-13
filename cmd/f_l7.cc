@@ -109,6 +109,7 @@ struct Held {
   f::l7::Handoff handoff;
   std::unique_ptr<f::l7::FdCtMap> ct4;
   std::unique_ptr<f::l7::FdCtMap> ct6;
+  std::unique_ptr<f::l7::FdHopMap> hops;
   std::unique_ptr<f::l7::RawSender> sender;
 };
 
@@ -167,10 +168,18 @@ class Service {
       next->ct6 =
           std::make_unique<f::l7::FdCtMap>(h.Fd(f::l7::kFdConntrack6));
     }
+    // The link-layer send wants both the socket and the map.
+    int link = -1;
+    if (h.Fd(f::l7::kFdLink) >= 0 && h.Fd(f::l7::kFdHop) >= 0) {
+      link = h.Fd(f::l7::kFdLink);
+      next->hops = std::make_unique<f::l7::FdHopMap>(h.Fd(f::l7::kFdHop));
+    }
     next->sender = std::make_unique<f::l7::RawSender>(
-        h.Fd(f::l7::kFdRaw4), h.Fd(f::l7::kFdRaw6));
+        h.Fd(f::l7::kFdRaw4), h.Fd(f::l7::kFdRaw6), link);
     drops_.SetFd(h.Fd(f::l7::kFdDrops));
-    f::l7::CtMaps maps{.ct4 = next->ct4.get(), .ct6 = next->ct6.get()};
+    f::l7::CtMaps maps{.ct4 = next->ct4.get(),
+                       .ct6 = next->ct6.get(),
+                       .hops = next->hops.get()};
     for (auto& w : workers_) {
       w->worker.Rebind(maps, next->sender.get(), &drops_);
     }
@@ -191,9 +200,11 @@ class Service {
     taken_.store(true);
     spdlog::info(
         "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
-        "mark 0x{:x}",
+        "mark 0x{:x}, {}",
         zones, shared_.GetPolicy()->ruleset.policy_id, workers_.size(),
-        held_->handoff.doc.value("mark", 0U));
+        held_->handoff.doc.value("mark", 0U),
+        held_->hops ? "sent on the forwarded link where there is one"
+                    : "sent by the raw sockets");
     return true;
   }
 

@@ -83,6 +83,29 @@ auto DecodeEvent(std::span<const uint8_t> record)
   return ev;
 }
 
+auto RawTupleOf(const Tuple& tuple) -> RawTuple {
+  RawTuple raw{};
+  std::memcpy(&raw.saddr[0], tuple.saddr.data(), sizeof(raw.saddr));
+  std::memcpy(&raw.daddr[0], tuple.daddr.data(), sizeof(raw.daddr));
+  raw.sport = tuple.sport;
+  raw.dport = tuple.dport;
+  raw.family = tuple.family;
+  return raw;
+}
+
+auto FdHopMap::Lookup(const Tuple& key) -> std::optional<LinkHop> {
+  RawTuple k = RawTupleOf(key);
+  RawHop v{};
+  if (fd_ < 0 || bpf_map_lookup_elem(fd_, &k, &v) != 0 || v.ifindex == 0) {
+    return std::nullopt;
+  }
+  LinkHop hop;
+  hop.ifindex = v.ifindex;
+  std::memcpy(hop.dmac.data(), &v.dmac[0], hop.dmac.size());
+  std::memcpy(hop.smac.data(), &v.smac[0], hop.smac.size());
+  return hop;
+}
+
 auto ConnKeyOf(const Tuple& tuple) -> ConnKey {
   ConnKey k{};
   std::memcpy(&k.src_addr, tuple.saddr.data(), sizeof(k.src_addr));

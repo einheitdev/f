@@ -605,15 +605,46 @@ TEST(ConfigTest, L7IsOffUnlessSaid) {
   EXPECT_EQ(none->l7_mark, 0x10000000u);
   EXPECT_EQ(none->l7_socket, "/run/f/l7.sock");
   EXPECT_EQ(none->l7_group, "f-l7");
+  EXPECT_TRUE(none->l7_link);
   auto on = ParseConfigString(
       "l7:\n  enabled: true\n  mark: 0x20000\n  socket: /run/x/l7.sock\n"
-      "  group: wheel\n");
+      "  group: wheel\n  link: false\n");
   ASSERT_TRUE(on);
   EXPECT_TRUE(on->l7_enabled);
   EXPECT_EQ(on->l7_mark, 0x20000u);
   EXPECT_EQ(on->l7_socket, "/run/x/l7.sock");
   EXPECT_EQ(on->l7_group, "wheel");
+  EXPECT_FALSE(on->l7_link);
   EXPECT_TRUE(on->problems.empty());
+}
+
+TEST(ConfigTest, L7LinkMarkIsItsOwnBit) {
+  auto none = ParseConfigString("");
+  ASSERT_TRUE(none);
+  EXPECT_EQ(none->l7_link_mark, 0x20000000u);
+  auto set = ParseConfigString("l7:\n  mark: 0x1000\n  link_mark: 0x2000\n");
+  ASSERT_TRUE(set);
+  EXPECT_EQ(set->l7_link_mark, 0x2000u);
+  EXPECT_TRUE(set->l7_link);
+  EXPECT_TRUE(set->problems.empty());
+  // A bit the raw sockets carry too tells nothing: no packet socket.
+  auto shared = ParseConfigString("l7:\n  mark: 0x3000\n  link_mark: 0x2000\n");
+  ASSERT_TRUE(shared);
+  EXPECT_FALSE(shared->l7_link);
+  ASSERT_EQ(shared->problems.size(), 1u);
+  EXPECT_NE(shared->problems[0].find("l7.link_mark"), std::string::npos);
+  auto zero = ParseConfigString("l7:\n  link_mark: 0\n");
+  ASSERT_TRUE(zero);
+  EXPECT_EQ(zero->l7_link_mark, 0x20000000u);
+  EXPECT_EQ(zero->problems.size(), 1u);
+}
+
+TEST(ConfigTest, L7LinkNotABooleanKeepsItOn) {
+  auto bad = ParseConfigString("l7:\n  link: sometimes\n");
+  ASSERT_TRUE(bad);
+  EXPECT_TRUE(bad->l7_link);
+  ASSERT_EQ(bad->problems.size(), 1u);
+  EXPECT_NE(bad->problems[0].find("l7.link"), std::string::npos);
 }
 
 TEST(ConfigTest, L7BadValuesAreNamedAndDefaulted) {

@@ -34,67 +34,76 @@ constexpr size_t kIdDport = kIdSport + 2;
 constexpr size_t kIpv6PayloadLen = 4;
 constexpr size_t kIpv6NextHeader = 6;
 
-/// Packets to one interface.
+/// Sends `packet` by `hop`, counting how it left. True if it did.
+auto SendCounted(Sender* sender, std::span<const uint8_t> packet,
+                 const Hop& hop, Counters* counters) -> bool {
+  auto result = sender->Send(packet, hop);
+  if (result == SendResult::kLink) {
+    counters->link_sent.fetch_add(1, std::memory_order_relaxed);
+  } else if (result == SendResult::kRoute && hop.link) {
+    counters->link_fallback.fetch_add(1, std::memory_order_relaxed);
+  } else if (result == SendResult::kFailed) {
+    counters->send_errors.fetch_add(1, std::memory_order_relaxed);
+  }
+  return result != SendResult::kFailed;
+}
+
+/// Packets to the server, by one hop.
 class IfSink : public PacketSink {
  public:
-  IfSink(Sender* sender, uint32_t ifindex, Counters* counters)
-      : sender_(sender), ifindex_(ifindex), counters_(counters) {}
+  IfSink(Sender* sender, Hop hop, Counters* counters)
+      : sender_(sender), hop_(hop), counters_(counters) {}
 
   void Send(std::span<const uint8_t> packet) override {
-    if (sender_->Send(packet, ifindex_)) {
+    if (SendCounted(sender_, packet, hop_, counters_)) {
       counters_->packets_sent.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      counters_->send_errors.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
  private:
   Sender* sender_;
-  uint32_t ifindex_;
+  Hop hop_;
   Counters* counters_;
 };
 
 /// A deny's RSTs: the one to the client out of the interface it came
-/// in by, the others out of the egress interface.
+/// in by, through the output path; the others by the server's hop, as
+/// the held bytes would have gone.
 class RstSink : public PacketSink {
  public:
-  /// The interfaces, toward the client and toward the server.
-  struct Ifs {
-    uint32_t client = 0;
-    uint32_t server = 0;
+  /// The hops, toward the client and toward the server.
+  struct Hops {
+    Hop client;
+    Hop server;
   };
 
-  RstSink(Sender* sender, const Tuple& wire, Ifs ifs, Counters* counters)
+  RstSink(Sender* sender, const Tuple& wire, Hops hops, Counters* counters)
       : sender_(sender),
         wire_(wire),
-        client_if_(ifs.client),
-        server_if_(ifs.server),
+        hops_(hops),
         counters_(counters) {}
 
   void Send(std::span<const uint8_t> packet) override {
     auto info = ReadHeader(packet);
-    uint32_t ifindex = server_if_;
+    const Hop* hop = &hops_.server;
     if (info) {
       size_t at = info->family == kFamilyIpv4 ? kIpv4DstAt : kIpv6DstAt;
       size_t n = info->family == kFamilyIpv4 ? kIpv4AddrBytes : kAddrBytes;
       if (std::equal(packet.begin() + static_cast<std::ptrdiff_t>(at),
                      packet.begin() + static_cast<std::ptrdiff_t>(at + n),
                      wire_.saddr.begin())) {
-        ifindex = client_if_;
+        hop = &hops_.client;
       }
     }
-    if (sender_->Send(packet, ifindex)) {
+    if (SendCounted(sender_, packet, *hop, counters_)) {
       counters_->rsts.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      counters_->send_errors.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
  private:
   Sender* sender_;
   Tuple wire_;
-  uint32_t client_if_;
-  uint32_t server_if_;
+  Hops hops_;
   Counters* counters_;
 };
 
@@ -142,6 +151,8 @@ auto CounterValues(const Counters& c)
       {"late_reinjected", v(c.late_reinjected)},
       {"late_dropped", v(c.late_dropped)},
       {"packets_sent", v(c.packets_sent)},
+      {"link_sent", v(c.link_sent)},
+      {"link_fallback", v(c.link_fallback)},
       {"send_errors", v(c.send_errors)},
       {"rsts", v(c.rsts)},
       {"build_errors", v(c.build_errors)},
@@ -284,9 +295,12 @@ auto Worker::Retained() const -> size_t {
   return flows_.size() - Pending();
 }
 
-void Worker::Send(std::span<const uint8_t> packet, uint32_t ifindex) {
-  IfSink sink(sender_, ifindex, &shared_->counters);
-  sink.Send(packet);
+auto Worker::ServerHop(const Flow& flow) const -> Hop {
+  Hop hop{.ifindex = flow.egress_ifindex};
+  if (maps_.hops != nullptr) {
+    hop.link = maps_.hops->Lookup(flow.key);
+  }
+  return hop;
 }
 
 void Worker::Uncount(Flow& flow) {
@@ -400,6 +414,7 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
     // they are; the server has acknowledged the decided ones, so it
     // discards any other version of them.
     Flow late(ev.base_seq);
+    late.key = ev.key;
     late.egress_ifindex = ev.egress_ifindex;
     Resend(late, 0, copy, &c.late_reinjected);
     return;
@@ -571,7 +586,7 @@ void Worker::Allow(Flow& flow, uint8_t rule, uint64_t now_ns) {
     Free(id);
     return;
   }
-  IfSink sink(sender_, flow.egress_ifindex, &c);
+  IfSink sink(sender_, ServerHop(flow), &c);
   auto sent = BuildSegments(
       flow.re, {.from = flow.re.Frozen(), .to = decided}, sink);
   if (sent.error != BuildError::kNone) {
@@ -623,7 +638,8 @@ void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
   rsts.frozen = std::max(flow.re.Frozen(), flow.lost);
   rsts.client_ack = flow.client_ack;
   RstSink sink(sender_, flow.wire,
-               {.client = flow.ingress_ifindex, .server = flow.egress_ifindex},
+               {.client = Hop{.ifindex = flow.ingress_ifindex},
+                .server = ServerHop(flow)},
                &c);
   BuildDenyRsts(rsts, sink);
   Bump(c.denied);
@@ -638,7 +654,7 @@ void Worker::Release(Flow& flow, uint64_t now_ns) {
   // timeout: a held head with a lost tail would never be completed.
   // The prefix goes on (it is inert: no server acts on part of a
   // record or of a head) and is frozen from now on (§ 2.8).
-  IfSink sink(sender_, flow.egress_ifindex, &shared_->counters);
+  IfSink sink(sender_, ServerHop(flow), &shared_->counters);
   BuildSegments(flow.re,
                 {.from = flow.re.Frozen(), .to = flow.re.Contiguous()}, sink);
   flow.re.Freeze(flow.re.Contiguous());
@@ -681,7 +697,7 @@ void Worker::LostHead(Flow& flow, uint64_t now_ns) {
     }
     // What is held past the released head goes on; a byte of the head
     // itself is the server's already.
-    IfSink sink(sender_, flow.egress_ifindex, &c);
+    IfSink sink(sender_, ServerHop(flow), &c);
     BuildSegments(flow.re, {.from = flow.lost, .to = flow.re.Top()}, sink);
     Bump(c.lost_head_bypass);
     Free(id);
@@ -719,8 +735,7 @@ void Worker::Resend(const Flow& flow, size_t upto, const Copy& copy,
                             static_cast<int64_t>(copy.payload.size()));
     held.payload = copy.payload.first(static_cast<size_t>(keep));
   }
-  uint32_t ifindex = flow.egress_ifindex;
-  IfSink sink(sender_, ifindex, &c);
+  IfSink sink(sender_, ServerHop(flow), &c);
   auto r = BuildResend(flow.re.Base(), decided, held, sink);
   if (r.error != BuildError::kNone) {
     Bump(c.build_errors);

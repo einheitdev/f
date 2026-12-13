@@ -2,10 +2,10 @@
 Description=f-l7 — decides the flows f's policy holds for Layer 7 rules
 Documentation=https://github.com/einheitdev/f
 # fwd hands f-l7 everything it works with over /run/f/l7.sock: the copy
-# rings, conntrack, the heartbeat map and raw sockets fwd made. f-l7
-# waits for that socket and connects again whenever fwd restarts, so it
-# needs fwd neither started first nor running; ordered after it only so
-# a boot connects at once.
+# rings, conntrack, the heartbeat map and the raw and packet sockets fwd
+# made. f-l7 waits for that socket and connects again whenever fwd
+# restarts, so it needs fwd neither started first nor running; ordered
+# after it only so a boot connects at once.
 After=fd.service
 
 [Service]
@@ -16,7 +16,7 @@ RestartSec=1s
 
 # f-l7 reads attacker-chosen bytes, so it runs with nothing
 # (f.planning LAYER7_REDESIGN.md § 10). Every privilege it would need is
-# fwd's: the maps and the raw sockets come as descriptors, and
+# fwd's: the maps and the sockets come as descriptors, and
 # operations on a descriptor somebody else opened need no capability.
 # The group is the one fwd gives /run/f/l7.sock to.
 DynamicUser=yes
