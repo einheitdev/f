@@ -315,6 +315,36 @@ TEST(L7AbiTest, WriteVerdictReportsAFailedWrite) {
       WriteResult::kFailed);
 }
 
+TEST(L7AbiTest, WriteReleasedRecordsThePrefixOfAPendingFlow) {
+  FakeCtMap map;
+  auto key = KeyBytes(ConnKey{});
+  map.Entries()[key] = Pending();
+  EXPECT_EQ(WriteReleased(map, key, kBase, 100), WriteResult::kWritten);
+  EXPECT_EQ(map.Entries()[key].l7_released, 100);
+  EXPECT_EQ(map.Entries()[key].l7_copies, kCopies);
+  // Never shrinks.
+  EXPECT_EQ(WriteReleased(map, key, kBase, 50), WriteResult::kWritten);
+  EXPECT_EQ(map.Entries()[key].l7_released, 100);
+  // A verdict clears it.
+  map.Entries()[key] = ApplyVerdict(
+      map.Entries()[key], {.state = State::kAllow, .guard = 0, .rule = 0});
+  EXPECT_EQ(map.Entries()[key].l7_released, 0);
+}
+
+TEST(L7AbiTest, WriteReleasedLeavesAnotherConnectionAlone) {
+  FakeCtMap map;
+  auto key = KeyBytes(ConnKey{});
+  EXPECT_EQ(WriteReleased(map, key, kBase, 100), WriteResult::kGone);
+  EXPECT_TRUE(map.Entries().empty());
+  // A new SYN on the tuple: another base.
+  map.Entries()[key] = Pending();
+  EXPECT_EQ(WriteReleased(map, key, kBase + 1, 100), WriteResult::kGone);
+  // Decided already.
+  map.Entries()[key].l7_state = static_cast<uint8_t>(State::kDeny);
+  EXPECT_EQ(WriteReleased(map, key, kBase, 100), WriteResult::kGone);
+  EXPECT_EQ(map.Entries()[key].l7_released, 0);
+}
+
 class FakeCfgMap : public CfgMap {
  public:
   auto Update(uint32_t slot, uint64_t value) -> int override {

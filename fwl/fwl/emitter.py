@@ -7639,7 +7639,7 @@ struct fwl_conn_value {
   __u16 l7_guard;
   __u8  l7_copies;
   __u8  l7_rule;
-  __u8  pad[2];
+  __u16 l7_released;
 };
 
 struct {
@@ -8689,6 +8689,79 @@ static __always_inline int fwl_zone_slot(void *devmap, __u32 nslots,
   return -1;
 }
 
+// `fwl_route_l2` for an untagged IPv6 frame: the FIB's IPv6 answer, the
+// hop limit one less (no checksum covers it), the hop's MACs. Without
+// this an IPv6 frame was bridged: it left with the MACs it came with,
+// so a next hop on another segment discarded it as not its own, and
+// the hop limit stayed as it was.
+//
+// What the stack does better is the stack's: a next hop with no
+// neighbour entry yet (the kernel solicits it while forwarding this
+// frame; IPv6 here is never translated, so its source is not one of
+// ours and nothing discards it as a martian), a hop limit that would
+// expire (time exceeded) and a frame too big for the route (packet too
+// big), all XDP_PASS. The three a routing table answers no to drop, as
+// for IPv4. Anything else (forwarding off, no route) is not routed by
+// this box and goes on bridged, as before.
+static __always_inline int fwl_route_l2_v6(struct xdp_md *ctx,
+                                           void *devmap, __u32 nslots,
+                                           __u32 *slot) {
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  struct ipv6hdr *ip6 = (void *)(eth + 1);
+  if ((void *)(ip6 + 1) > data_end) return FWL_ROUTE_BRIDGE;
+
+  struct bpf_fib_lookup fib = {};
+  fib.family = 10;
+  fib.flowinfo = *(__be32 *)ip6 & bpf_htonl(0x0FFFFFFF);
+  fib.l4_protocol = ip6->nexthdr;
+  fib.tot_len = bpf_ntohs(ip6->payload_len) + sizeof(struct ipv6hdr);
+  __builtin_memcpy(fib.ipv6_src, &ip6->saddr, 16);
+  __builtin_memcpy(fib.ipv6_dst, &ip6->daddr, 16);
+  fib.ifindex = ctx->ingress_ifindex;
+
+  long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+  if (rc != BPF_FIB_LKUP_RET_SUCCESS) {
+    if (rc == BPF_FIB_LKUP_RET_BLACKHOLE ||
+        rc == BPF_FIB_LKUP_RET_UNREACHABLE ||
+        rc == BPF_FIB_LKUP_RET_PROHIBIT) {
+      fwl_route_stat(FWL_ROUTE_STAT_NO_ROUTE);
+      return XDP_DROP;
+    }
+    if (rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
+      fwl_route_stat(FWL_ROUTE_STAT_NO_NEIGH);
+      return XDP_PASS;
+    }
+    if (rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+      fwl_route_stat(FWL_ROUTE_STAT_NO_ROUTE);
+      return XDP_PASS;
+    }
+    return FWL_ROUTE_BRIDGE;
+  }
+
+  int s = fwl_zone_slot(devmap, nslots, fib.ifindex);
+  if (s < 0) {
+    fwl_route_stat(FWL_ROUTE_STAT_OFF_ZONE);
+    return FWL_ROUTE_BRIDGE;
+  }
+  *slot = (__u32)s;
+
+  data = (void *)(long)ctx->data;
+  data_end = (void *)(long)ctx->data_end;
+  eth = data;
+  ip6 = (void *)(eth + 1);
+  if ((void *)(ip6 + 1) > data_end) return FWL_ROUTE_BRIDGE;
+  if (ip6->hop_limit <= 1) {
+    fwl_route_stat(FWL_ROUTE_STAT_TTL);
+    return XDP_PASS;
+  }
+  ip6->hop_limit--;
+  __builtin_memcpy(eth->h_dest, fib.dmac, ETH_ALEN);
+  __builtin_memcpy(eth->h_source, fib.smac, ETH_ALEN);
+  return XDP_REDIRECT;
+}
+
 // Resolve the next hop for an IPv4 frame and address the frame to it.
 //
 // `devmap` is the destination zone's devmap and `nslots` the number of
@@ -8713,9 +8786,10 @@ static __always_inline int fwl_route_l2(struct xdp_md *ctx, void *devmap,
   if ((void *)(eth + 1) > data_end) return FWL_ROUTE_BRIDGE;
   // A tagged frame's next hop is a property of its VLAN, and rewriting
   // the MACs without touching the tag addresses the right host on the
-  // wrong segment. v0.4 routes untagged IPv4 only; everything else
-  // keeps the L2-adjacent behaviour. (IPv6 has no conntrack and no NAT
-  // here either — same version boundary, stated once.)
+  // wrong segment. Untagged IPv4 and IPv6 are routed; everything else
+  // keeps the L2-adjacent behaviour.
+  if (eth->h_proto == bpf_htons(ETH_P_IPV6))
+    return fwl_route_l2_v6(ctx, devmap, nslots, slot);
   if (eth->h_proto != bpf_htons(ETH_P_IP)) return FWL_ROUTE_BRIDGE;
   struct iphdr *ip = (void *)(eth + 1);
   if ((void *)(ip + 1) > data_end) return FWL_ROUTE_BRIDGE;

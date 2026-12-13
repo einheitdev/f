@@ -230,7 +230,8 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                     {"denied", Counter(last, "denied")},
                     {"no_name", Counter(last, "absent")},
                     {"at_deadline", Counter(last, "deadline")},
-                    {"again_after_restart", Counter(last, "redecided")}};
+                    {"again_after_restart", Counter(last, "redecided")},
+                    {"head_lost_bypassed", Counter(last, "lost_head_bypass")}};
     j["pending"] = {{"now", Counter(last, "pending")},
                     {"per_source_cap", Limit(last, "per_source")},
                     {"global_cap", Limit(last, "global")},
@@ -245,12 +246,16 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     auto cap_source = Counter(last, "cap_source");
     auto cap_global = Counter(last, "cap_global");
     auto no_rules = Counter(last, "unknown_zone");
+    // A pending flow whose head the f-l7 before a restart had released
+    // (it cannot be decided by name), reset by the zone's fail mode.
+    auto head_lost = Counter(last, "lost_head_reset");
     j["resets"] = {
         {"rule", std::max<int64_t>(0, Counter(last, "denied") - cap_source -
-                                          cap_global - no_rules)},
+                                          cap_global - no_rules - head_lost)},
         {"per_source_cap", cap_source},
         {"global_cap", cap_global},
         {"no_rules", no_rules},
+        {"head_lost", head_lost},
         {"sent", Counter(last, "rsts")}};
     j["errors"] = {{"send", Counter(last, "send_errors")},
                    {"build", Counter(last, "build_errors")},

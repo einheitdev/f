@@ -643,6 +643,104 @@ TEST_F(DaemonTest, ReleasedThenDeniedResetsAtBothSequenceNumbers) {
   EXPECT_EQ(SeqOfPacket(rsts[1].packet), kBase + 64);
 }
 
+TEST_F(DaemonTest, AReleaseIsWrittenIntoTheEntry) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 100)}, 0);
+  worker->Sweep(40 * kMs);
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_released, 100);
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kPending));
+  // The verdict clears it.
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 50 * kMs);
+  v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_released, 0);
+}
+
+TEST_F(DaemonTest, AReleaseIsNotWrittenIntoAnotherConnection) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 100)}, 0);
+  // A new SYN on the tuple before the stall: another base.
+  ct.entries[KeyOf(KeyTuple())].l7_base = kBase + 5000;
+  worker->Sweep(40 * kMs);
+  EXPECT_EQ(Entry(KeyTuple()).l7_released, 0);
+}
+
+/// An entry a killed f-l7 had released 100 bytes of, and a new worker
+/// that never saw them.
+class LostHeadTest : public DaemonTest {
+ protected:
+  void Lost() {
+    Pend(KeyTuple());
+    ct.entries[KeyOf(KeyTuple())].l7_released = 100;
+    hello = Str(testing::TypicalHello("www.good.example"));
+  }
+
+  std::string hello;
+};
+
+TEST_F(LostHeadTest, ClosedResetsBothEndsAtOnce) {
+  Lost();
+  // The tail: the client will never send the head again.
+  Feed({.seq = kBase + 100, .ack = 4321, .payload = hello.substr(100)}, 0);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 1U);
+  EXPECT_EQ(worker->Flows(), 0U);
+  // Not the allowed name, and none of the tail: the server is reset at
+  // the byte it expects next, past what was released, and the client
+  // at what it acknowledged.
+  EXPECT_TRUE(Payloads(kWanIf).empty());
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 3U);
+  EXPECT_EQ(SeqOfPacket(rsts[1].packet), kBase + 100);
+  EXPECT_EQ(rsts[1].ifindex, kWanIf);
+  EXPECT_EQ(SeqOfPacket(rsts[2].packet), 4321U);
+  EXPECT_EQ(rsts[2].ifindex, kLanIf);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_TRUE(drops.notices[0].refused);
+}
+
+TEST_F(LostHeadTest, ARetransmittedHeadIsNotDecidedByName) {
+  Lost();
+  // The whole hello again, naming a denied name or an allowed one: the
+  // server has the first 100 bytes as they were, not these.
+  Feed({.payload = Str(testing::TypicalHello("x.bad.example"))}, 0);
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 1U);
+  EXPECT_EQ(shared->counters.denied.load(), 1U);
+  EXPECT_TRUE(drops.named.empty());
+}
+
+TEST_F(LostHeadTest, BypassForwardsWhatIsHeldPastTheHead) {
+  std::string rs = Ruleset();
+  rs.replace(rs.find("\"fail\": \"closed\""), 16, "\"fail\": \"bypass\"");
+  rs.replace(rs.find("\"bypass\": null"), 14, "\"bypass\": 2");
+  Reset(Limits{}, rs);
+  Lost();
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 0);
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_rule, kRuleBypass);
+  EXPECT_EQ(v.l7_guard, 0);
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(100));
+  EXPECT_TRUE(Rsts().empty());
+  EXPECT_EQ(shared->counters.lost_head_bypass.load(), 1U);
+  EXPECT_EQ(worker->Flows(), 0U);
+}
+
+TEST_F(LostHeadTest, NoReleaseMeansTheHeadIsAwaited) {
+  // A pending entry with nothing released: the new f-l7 waits for the
+  // client's retransmission of the head, as before.
+  Pend(KeyTuple());
+  hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 0);
+  EXPECT_EQ(worker->Pending(), 1U);
+  Feed({.payload = hello.substr(0, 100)}, kMs);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 0U);
+}
+
 TEST_F(DaemonTest, DeadlineDecidesWithWhatIsThere) {
   Pend(KeyTuple());
   std::string hello = Str(testing::TypicalHello("www.good.example"));

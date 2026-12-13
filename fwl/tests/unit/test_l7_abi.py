@@ -43,7 +43,8 @@ class TestConntrackValue:
   def test_round_trip(self):
     v = l7_abi.CtValue(last_seen_ns=1 << 40, packets=7, l7_base=0xFFFFFFFF,
                        state=0x81, l7_state=l7_abi.L7_ALLOW, l7_guard=1517,
-                       l7_copies=192, l7_rule=l7_abi.RULE_BYPASS)
+                       l7_copies=192, l7_rule=l7_abi.RULE_BYPASS,
+                       l7_released=16389)
     assert l7_abi.CtValue.unpack(v.pack()) == v
 
   def test_an_older_entry_reads_none(self):
@@ -53,7 +54,8 @@ class TestConntrackValue:
     v = l7_abi.CtValue.unpack(old)
     assert (v.packets, v.l7_base, v.state) == (99, 0, 0x01)
     assert v.l7_state == l7_abi.L7_NONE
-    assert (v.l7_guard, v.l7_copies, v.l7_rule) == (0, 0, 0)
+    assert (v.l7_guard, v.l7_copies, v.l7_rule, v.l7_released) == (
+      0, 0, 0, 0)
 
   def test_the_offsets_are_the_emitters(self):
     _compile(emitter._HEADER + emitter._CONNTRACK_DECL

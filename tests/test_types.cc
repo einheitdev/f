@@ -38,6 +38,8 @@ TEST(TypesTest, ConnValueFieldOffsets) {
   EXPECT_EQ(offsetof(ConnValue, l7_guard), 18);
   EXPECT_EQ(offsetof(ConnValue, l7_copies), 20);
   EXPECT_EQ(offsetof(ConnValue, l7_rule), 21);
+  EXPECT_EQ(offsetof(ConnValue, l7_released), 22);
+  EXPECT_EQ(sizeof(ConnValue), 24);
 }
 
 TEST(TypesTest, ConnKeyFieldOffsets) {

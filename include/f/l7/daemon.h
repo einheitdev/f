@@ -164,6 +164,12 @@ struct Counters {
   /// A guarded copy of a flow this f-l7 does not hold (a restart),
   /// decided again as if pending (decision 5).
   std::atomic<uint64_t> redecided{0};
+  /// A pending flow met after a restart whose head the f-l7 before
+  /// had released: those bytes reached the server and will not come
+  /// again, so the flow cannot be decided by name. Reset (closed) or
+  /// allowed uninspected (bypass), by the zone's fail mode, at once.
+  std::atomic<uint64_t> lost_head_reset{0};
+  std::atomic<uint64_t> lost_head_bypass{0};
   /// Copies of flows decided and let go: re-injected as they are
   /// (allowed, guard over), or dropped (denied, or gone).
   std::atomic<uint64_t> late_reinjected{0};
@@ -276,6 +282,9 @@ class Worker {
     uint64_t checked_ns = 0;
     /// Counted against the caps.
     bool counted = false;
+    /// Bytes from the base an earlier f-l7 released (the entry's
+    /// `l7_released`), which this one never held.
+    size_t lost = 0;
   };
 
   /// One copy, read.
@@ -298,6 +307,7 @@ class Worker {
   void Allow(Flow& flow, uint8_t rule, uint64_t now_ns);
   void Deny(Flow& flow, uint8_t rule, const DropNotice& notice);
   void Release(Flow& flow, uint64_t now_ns);
+  void LostHead(Flow& flow, uint64_t now_ns);
   void Resend(const Flow& flow, size_t upto, const Copy& copy,
               std::atomic<uint64_t>* counter);
   void Send(std::span<const uint8_t> packet, uint32_t ifindex);

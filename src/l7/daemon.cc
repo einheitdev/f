@@ -137,6 +137,8 @@ auto CounterValues(const Counters& c)
       {"guard_resends", v(c.guard_resends)},
       {"frozen_resends", v(c.frozen_resends)},
       {"redecided", v(c.redecided)},
+      {"lost_head_reset", v(c.lost_head_reset)},
+      {"lost_head_bypass", v(c.lost_head_bypass)},
       {"late_reinjected", v(c.late_reinjected)},
       {"late_dropped", v(c.late_dropped)},
       {"packets_sent", v(c.packets_sent)},
@@ -421,6 +423,19 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
   flow.deadline_ns = now_ns + shared_->GetLimits().hello_timeout_ns;
   flow.client_ack = copy.ack;
   Bump(c.flows);
+  if (state == State::kPending && entry.l7_released > 0) {
+    // An f-l7 before this one released the head, and the server has
+    // it: the client will not send it again, and what it may send in
+    // its place is not what the server got. Not decided by name, and
+    // not left to the deadline: the zone's fail mode, now.
+    flow.lost = entry.l7_released;
+    if (copy.has_ack) {
+      flow.client_ack = copy.ack;
+    }
+    flow.re.Place(copy.seq, copy.payload, copy.header, copy.gso_size);
+    LostHead(flow, now_ns);
+    return;
+  }
   auto pend = shared_->TryPend(flow.wire.family, flow.wire.saddr);
   switch (pend) {
     case Shared::Pend::kOk:
@@ -603,7 +618,9 @@ void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
   rsts.key = flow.key;
   rsts.wire = flow.wire;
   rsts.base = flow.re.Base();
-  rsts.frozen = flow.re.Frozen();
+  // Where the server's next byte is: past what this f-l7 released,
+  // or what an earlier one did.
+  rsts.frozen = std::max(flow.re.Frozen(), flow.lost);
   rsts.client_ack = flow.client_ack;
   RstSink sink(sender_, flow.wire,
                {.client = flow.ingress_ifindex, .server = flow.egress_ifindex},
@@ -627,6 +644,60 @@ void Worker::Release(Flow& flow, uint64_t now_ns) {
   flow.re.Freeze(flow.re.Contiguous());
   flow.progress_ns = now_ns;
   Bump(shared_->counters.released);
+  // Said in the entry, for an f-l7 that starts before the verdict: the
+  // server has these bytes, and the client will not send them again.
+  if (CtMap* map = MapOf(flow.key.family); map != nullptr) {
+    std::array<uint8_t, sizeof(ConnKey6)> buf{};
+    WriteReleased(*map, KeyBytes(flow.key, &buf), flow.re.Base(),
+                  static_cast<uint16_t>(std::min(flow.re.Frozen(), kGuardMax)));
+  }
+}
+
+void Worker::LostHead(Flow& flow, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  auto policy = shared_->GetPolicy();
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    auto z = policy->ruleset.zones.find(flow.zone_id);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone != nullptr && zone->fail == FailMode::kBypass) {
+    // As the datapath's bypass: allowed uninspected, nothing guarded.
+    FlowId id = IdOf(flow.key);
+    std::array<uint8_t, sizeof(ConnKey6)> buf{};
+    CtMap* map = MapOf(flow.key.family);
+    Verdict verdict;
+    verdict.state = State::kAllow;
+    verdict.rule = kRuleBypass;
+    auto written = map == nullptr
+                       ? WriteResult::kGone
+                       : WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);
+    if (written != WriteResult::kWritten) {
+      Bump(written == WriteResult::kGone ? c.verdict_gone : c.verdict_failed);
+      Free(id);
+      return;
+    }
+    // What is held past the released head goes on; a byte of the head
+    // itself is the server's already.
+    IfSink sink(sender_, flow.egress_ifindex, &c);
+    BuildSegments(flow.re, {.from = flow.lost, .to = flow.re.Top()}, sink);
+    Bump(c.lost_head_bypass);
+    Free(id);
+    return;
+  }
+  // Closed (or no rules for the zone): both ends reset, refused as a
+  // cap refuses, at the sequence numbers each expects.
+  DropNotice notice;
+  notice.ts_ns = now_ns;
+  notice.zone_id = flow.zone_id;
+  notice.refused = true;
+  notice.policy_id = policy ? policy->ruleset.policy_id : 0;
+  notice.wire = flow.wire;
+  notice.ifindex = flow.ingress_ifindex;
+  Bump(c.lost_head_reset);
+  Deny(flow, kRuleNone, notice);
 }
 
 void Worker::Resend(const Flow& flow, size_t upto, const Copy& copy,

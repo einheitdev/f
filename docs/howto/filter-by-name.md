@@ -102,6 +102,8 @@ To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to
 
 f-l7 is the small program that reads the names. If it stops, new connections to the held ports are reset (the default, `closed`), so a blocked name is never let through by accident, and the browser says so at once instead of waiting. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
 
+If f-l7 crashes and comes straight back, connections it was holding are decided again from what the clients send next. One kind cannot be: a connection whose first bytes f-l7 had already passed on to the server (it does that when a client stalls mid-message) before it crashed. The new f-l7 never saw those bytes and the client never sends them again, so it treats that connection as if f-l7 had been gone: reset in a `closed` zone, let through unread in a `bypass` one, at once. `show l7` counts them (`head_lost`).
+
 ## Turn it off
 
 Take the rules by name out first (`einheit-f no rule lan <position>`, then commit and confirm), then `einheit-f set l7 off`. It refuses while the running policy still has rules by name: those connections would wait for nobody.
@@ -112,4 +114,5 @@ Take the rules by name out first (`einheit-f no rule lan <position>`, then commi
 - **QUIC** (HTTP/3) is not read yet: drop UDP/443, as above.
 - **One name per connection.** A browser may reuse one connection for several sites on the same provider (HTTP/2 coalescing), and an HTTP connection may carry later requests for other hosts; f decides by the name the connection opened with.
 - **Paths, pages and anything inside the connection** are out of reach by design: that takes a proxy that terminates TLS, which f is not.
+- **Two uplinks routed by the interface a connection came in on.** f-l7 sends the bytes it held out of the uplink forwarding would use, but routing rules that pick an uplink by the LAN interface (`ip rule iif lan0 ...`) do not apply to what it sends. Pick the uplink by source address instead (`ip rule from <the uplink's address> ...`, with the clients that use it translated to that address), which is the usual way to run two uplinks anyway.
 - **Connections to the box itself** are never decided by name. A rule by name is about what the box forwards: a client opening the console on the box's LAN address, or SSH to it, is not held and not read, whatever name it sends. Keep a client off the box's own services with a rule by address and port.

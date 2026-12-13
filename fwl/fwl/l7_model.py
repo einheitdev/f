@@ -138,8 +138,8 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       if e.l7_state != l7_abi.L7_PENDING or closed(e.state):
         state = 0x81
       return Outcome(False, stat="syn", up=up), r(
-        e, state=state, l7_base=base, l7_guard=0, l7_copies=0,
-        l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_PENDING)
+        e, state=state, l7_base=base, l7_guard=0, l7_released=0,
+        l7_copies=0, l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_PENDING)
     return Outcome(False, stat="syn", up=up), CtValue(
       last_seen_ns=now, packets=1, state=0x81,
       l7_state=l7_abi.L7_PENDING, l7_base=base, l7_rule=l7_abi.RULE_NONE)
