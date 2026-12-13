@@ -977,6 +977,15 @@ def scenario_status(b):
             for f in named), flows)
   check("an allowed name is not kept (l7_names = drops)",
         not any(f.get("name") == "www.good.example" for f in named), named)
+  # The rule by where it is in the policy, as a drop event names it.
+  line = 1 + POLICY.splitlines().index(
+      'drop if pkt.dst_port in [443, 8443] and tls.sni ends_with '
+      '".bad.example"')
+  denied = next((f for f in named if f.get("name") == "y.bad.example"), {})
+  check("the denied connection's rule is named by file and line",
+        denied.get("rule_at") == f"bundle.fw:{line}" and
+        denied.get("rule_index") == SNI_RULE and denied.get("zone") == "lan"
+        and "tls.sni" in denied.get("rule_text", ""), denied)
   only = b.control(36, json.dumps({"flows": True,
                                    "name": "*.bad.example"}).encode())
   check("a pattern lists only the names that match",

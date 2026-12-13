@@ -396,4 +396,66 @@ auto L7FlowsJson(const std::vector<L7FlowEntry>& entries, const json& names,
           {"pattern", std::string(pattern)}};
 }
 
+auto PlaceL7FlowRules(json* answer, const json& zones,
+                      const std::map<std::string, const ZoneRules*>& rules,
+                      std::string_view source_name) -> void {
+  if (answer == nullptr || !answer->contains("flows") || !zones.is_array()) {
+    return;
+  }
+  auto zone_of = [&zones](const json& f) -> const json* {
+    if (f.contains("zone_id")) {
+      for (const auto& z : zones) {
+        if (z.value("zone_id", int64_t{-1}) ==
+            f.value("zone_id", int64_t{-2})) {
+          return &z;
+        }
+      }
+      return nullptr;
+    }
+    return zones.size() == 1 ? &zones[0] : nullptr;
+  };
+  for (auto& f : (*answer)["flows"]) {
+    if (!f.contains("rule") || !f["rule"].is_number_integer()) continue;
+    const json* z = zone_of(f);
+    if (z == nullptr) continue;
+    const auto& entries = (*z)["rules"];
+    const auto at = f["rule"].get<int64_t>();
+    if (!entries.is_array() || at < 0 ||
+        at >= static_cast<int64_t>(entries.size())) {
+      continue;
+    }
+    const auto& entry = entries[static_cast<size_t>(at)];
+    const auto zone = z->value("zone", std::string{});
+    int line = entry.value("line", 0);
+    std::string file;
+    std::string text = entry.value("text", std::string{});
+    // The rule table says the file and the line in it; the ruleset's
+    // line is the assembled source's, which is a directory's no file.
+    if (auto it = rules.find(zone); it != rules.end() && it->second != nullptr) {
+      const ZoneRules& zr = *it->second;
+      if (entry["rule"].is_number_integer()) {
+        const int index = entry["rule"].get<int>();
+        f["rule_index"] = index;
+        for (const auto& r : zr.rules) {
+          if (r.log_rule_index == index) {
+            line = r.line;
+            file = r.file;
+            text = r.text;
+          }
+        }
+      } else {
+        line = zr.default_action.line;
+        file = zr.default_action.file;
+      }
+    }
+    if (file.empty()) file = std::string(source_name);
+    f["zone"] = zone;
+    f["rule_line"] = line;
+    f["rule_file"] = file;
+    f["rule_text"] = text;
+    f["rule_at"] = file.empty() ? std::format("line {}", line)
+                                : std::format("{}:{}", file, line);
+  }
+}
+
 }  // namespace f

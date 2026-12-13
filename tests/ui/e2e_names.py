@@ -334,6 +334,15 @@ def live_checks(b, c, url, box_name):
               ".map(r => r.textContent)")
   c.that(any("www.tiktok.com" in r and "denied" in r for r in rows),
          "the connection to the blocked name is listed, denied, by name")
+  # Its rule by where it is in the policy, as the drop inspector says
+  # it: rules.fw and the line, not f-l7's own numbering.
+  rule = b.js("[...document.querySelectorAll('#names-flows tbody tr')]"
+              ".filter(r => r.textContent.includes('www.tiktok.com'))"
+              ".map(r => r.children[4].textContent)[0] || ''")
+  line = 1 + policy(LAN_WITH_NAMES).splitlines().index(
+      'drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"')
+  c.that(rule == f"rules.fw:{line}",
+         f"the rule is named by its file and line ({rule!r}, line {line})")
   names_page(b, url, "?name=*.facebook.com")
   rows = b.js("[...document.querySelectorAll('#names-flows tbody tr')]"
               ".map(r => r.textContent)")

@@ -83,6 +83,8 @@ auto Flows() -> json {
              {"dport", 443},
              {"name", "www.tiktok.com"},
              {"rule", 0},
+             {"rule_at", "rules.fw:56"},
+             {"rule_text", "drop if pkt.dst_port == 443 and tls.sni in b"},
              {"idle_s", 2},
              {"client", {{"src", "10.9.0.2"}, {"sport", 40000}}}},
             {{"state", "allowed"},
@@ -139,6 +141,12 @@ TEST(NamesView, UpSaysWhatIsHeldAndTheConnections) {
   EXPECT_TRUE(Has(page, "2 while f-l7 was gone")) << page;
   EXPECT_TRUE(Has(page, "www.tiktok.com")) << page;
   EXPECT_TRUE(Has(page, "10.9.0.2:40000")) << page;
+  // The rule by where it is in the policy, as the drop inspector names
+  // it, never by f-l7's place in its ruleset.
+  EXPECT_TRUE(Has(page, ">rules.fw:56</td>")) << page;
+  EXPECT_TRUE(Has(page, "title=\"drop if pkt.dst_port == 443 and tls.sni in "
+                        "b\">rules.fw:56")) << page;
+  EXPECT_FALSE(Has(page, "<td>0</td>")) << page;
   EXPECT_TRUE(Has(page, "2 shown of 2 held or decided: 1 allowed, 1 denied"))
       << page;
   EXPECT_FALSE(Has(page, "names-toggle")) << page;

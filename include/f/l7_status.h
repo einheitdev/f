@@ -13,12 +13,15 @@
 #define INCLUDE_F_L7_STATUS_H_
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "f/rules.h"
 
 namespace f {
 
@@ -105,6 +108,23 @@ auto L7NameMatches(std::string_view pattern, std::string_view name) -> bool;
 auto L7FlowsJson(const std::vector<L7FlowEntry>& entries,
                  const nlohmann::json& names, std::string_view pattern,
                  size_t max) -> nlohmann::json;
+
+/// Where in the policy each flow of `answer` (`L7FlowsJson`'s) was
+/// decided: the rule as the drop events name it, by the running
+/// bundle's rule tables, which say each rule's file and line in it.
+/// Adds to a flow f-l7 decided by a rule `zone`, `rule_at` (`rules.fw:56`,
+/// `zones/lan.fw:12` in a policy directory), `rule_line`, `rule_file`
+/// and `rule_text`. A flow's `rule` is its place in the zone's `l7.json`
+/// rules (`zones`, `L7ZonesOf`), counted from the zone's first rule by
+/// name, which `rule_index`, its index in the zone's block, translates;
+/// the block's default where that place is the ruleset's last. The
+/// zone is the one the flow's name notice says, else the only zone that
+/// holds flows; a flow neither names is left as it was. `rules` is each
+/// zone's rule table by zone; `source_name` the policy's file name, for
+/// a one-file policy whose rules name no file.
+auto PlaceL7FlowRules(nlohmann::json* answer, const nlohmann::json& zones,
+                      const std::map<std::string, const ZoneRules*>& rules,
+                      std::string_view source_name) -> void;
 
 }  // namespace f
 

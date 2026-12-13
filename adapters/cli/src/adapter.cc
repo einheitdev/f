@@ -5356,8 +5356,9 @@ auto RenderShowL7Flows(const Response& resp, Renderer& renderer) -> void {
           Cell{end("dst", "dport")},
           Cell{f["name"].is_string() ? f["name"].get<std::string>()
                                      : std::string("-")},
-          Cell{f["rule"].is_number() ? std::to_string(f["rule"].get<int>())
-                                     : std::string("-")},
+          // Where the deciding rule is in the policy, as `show drops`
+          // names it: `rules.fw:56`.
+          Cell{f.value("rule_at", std::string("-"))},
           Cell{std::format("{}s", f.value("idle_s", 0))},
           Cell{client},
       });
@@ -7352,7 +7353,9 @@ class FwAdapter final : public cli::ProductAdapter {
     c.help = "The connections held for f-l7 or decided by it: pending "
              "(waiting for their name), allowed, denied or bypassed "
              "(let through while f-l7 was gone), each with the rule "
-             "that decided and its name where it is kept: every denied "
+             "that decided, by its file and line as `show drops` names "
+             "it (`rules.fw:56`), and its name where it is kept: every "
+             "denied "
              "connection's, and an allowed one's in a zone that says "
              "`l7_names = all`. `--name <pattern>` shows those whose "
              "name matches: part of a name, or a pattern with `*` "

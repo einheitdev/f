@@ -280,6 +280,105 @@ TEST(L7FlowsTest, StatesNamesAndThePattern) {
   EXPECT_EQ(capped["matched"], 4);
 }
 
+// Two zones' rulesets as `L7ZonesOf` gives them: lan's rules by name
+// start at its block's rule 3, dmz's at 0.
+auto TwoZones() -> json {
+  return json::array(
+      {{{"zone", "lan"},
+        {"zone_id", 7},
+        {"rules",
+         {{{"rule", 3}, {"line", 40}, {"text", "drop if tls ..."}},
+          {{"rule", 4}, {"line", 41}, {"text", "redirect to wan"}},
+          {{"rule", nullptr}, {"line", 43}, {"text", "default drop"}}}}},
+       {{"zone", "dmz"},
+        {"zone_id", 9},
+        {"rules", {{{"rule", 0}, {"line", 50}, {"text", "allow if ..."}}}}}});
+}
+
+auto LanRules() -> ZoneRules {
+  ZoneRules z;
+  z.zone = "lan";
+  LoadedRule r3;
+  r3.log_rule_index = 3;
+  r3.line = 12;
+  r3.file = "zones/lan.fw";
+  r3.text = "drop if pkt.dst_port == 443 and tls.sni in blocked";
+  LoadedRule r4;
+  r4.log_rule_index = 4;
+  r4.line = 13;
+  r4.file = "zones/lan.fw";
+  r4.text = "redirect to wan";
+  z.rules = {r3, r4};
+  z.default_action.line = 15;
+  z.default_action.file = "zones/lan.fw";
+  return z;
+}
+
+TEST(L7FlowRulesTest, ARuleIsNamedByItsFileAndLineNotItsPlace) {
+  const auto lan = LanRules();
+  json answer = {{"flows",
+                  {{{"state", "denied"}, {"rule", 0}, {"zone_id", 7}},
+                   {{"state", "allowed"}, {"rule", 1}, {"zone_id", 7}},
+                   {{"state", "denied"}, {"rule", 2}, {"zone_id", 7}}}}};
+  PlaceL7FlowRules(&answer, TwoZones(), {{"lan", &lan}}, "");
+  const auto& f = answer["flows"];
+  EXPECT_EQ(f[0]["rule_at"], "zones/lan.fw:12");
+  EXPECT_EQ(f[0]["rule_index"], 3);
+  EXPECT_EQ(f[0]["zone"], "lan");
+  EXPECT_EQ(f[0]["rule_text"],
+            "drop if pkt.dst_port == 443 and tls.sni in blocked");
+  EXPECT_EQ(f[1]["rule_at"], "zones/lan.fw:13");
+  // The ruleset's last entry is the block's default.
+  EXPECT_EQ(f[2]["rule_at"], "zones/lan.fw:15");
+  EXPECT_FALSE(f[2].contains("rule_index"));
+  // f-l7's own numbering stays where it was.
+  EXPECT_EQ(f[0]["rule"], 0);
+}
+
+TEST(L7FlowRulesTest, AOneFilePolicyIsNamedByItsFile) {
+  auto lan = LanRules();
+  for (auto& r : lan.rules) r.file.clear();
+  lan.rules[0].line = 56;
+  json answer = {{"flows", {{{"state", "denied"}, {"rule", 0},
+                             {"zone_id", 7}}}}};
+  PlaceL7FlowRules(&answer, TwoZones(), {{"lan", &lan}}, "rules.fw");
+  EXPECT_EQ(answer["flows"][0]["rule_at"], "rules.fw:56");
+  EXPECT_EQ(answer["flows"][0]["rule_file"], "rules.fw");
+  EXPECT_EQ(answer["flows"][0]["rule_line"], 56);
+}
+
+TEST(L7FlowRulesTest, TheZoneIsTheNoticesOrTheOnlyOne) {
+  const auto lan = LanRules();
+  // No notice (an allowed flow whose name is not kept): with two zones
+  // holding flows, nothing says which.
+  json two = {{"flows", {{{"state", "allowed"}, {"rule", 0}}}}};
+  PlaceL7FlowRules(&two, TwoZones(), {{"lan", &lan}}, "rules.fw");
+  EXPECT_FALSE(two["flows"][0].contains("rule_at"));
+  // With one, that one.
+  json one = two;
+  json zones = json::array({TwoZones()[0]});
+  PlaceL7FlowRules(&one, zones, {{"lan", &lan}}, "rules.fw");
+  EXPECT_EQ(one["flows"][0]["rule_at"], "zones/lan.fw:12");
+  // The notice names dmz, whose rule table is missing: the ruleset's
+  // own line, in the policy's one file.
+  json dmz = {{"flows", {{{"state", "allowed"}, {"rule", 0},
+                          {"zone_id", 9}}}}};
+  PlaceL7FlowRules(&dmz, TwoZones(), {{"lan", &lan}}, "rules.fw");
+  EXPECT_EQ(dmz["flows"][0]["rule_at"], "rules.fw:50");
+}
+
+TEST(L7FlowRulesTest, UndecidedAndBypassedFlowsNameNoRule) {
+  const auto lan = LanRules();
+  json answer = {{"flows",
+                  {{{"state", "pending"}, {"rule", nullptr}},
+                   {{"state", "bypassed"}, {"rule", nullptr}},
+                   {{"state", "denied"}, {"rule", 9}, {"zone_id", 7}}}}};
+  PlaceL7FlowRules(&answer, TwoZones(), {{"lan", &lan}}, "rules.fw");
+  for (const auto& f : answer["flows"]) {
+    EXPECT_FALSE(f.contains("rule_at")) << f.dump();
+  }
+}
+
 TEST(L7HostTest, ReportsAreKeptTwoDeepAndNamesByKey) {
   L7Host host;
   auto report = l7::EncodeTagged(l7::kReportTag, Report(1, 0));

@@ -444,6 +444,7 @@ TEST_F(L7Screens, FlowsWithNamesAndWithout) {
          {"dport", 443},
          {"name", "www.tiktok.com"},
          {"rule", 0},
+         {"rule_at", "zones/lan.fw:12"},
          {"idle_s", 3},
          {"client", {{"src", "10.9.0.20"}, {"sport", 40000}}}},
         {{"state", "pending"},
@@ -458,6 +459,8 @@ TEST_F(L7Screens, FlowsWithNamesAndWithout) {
   EXPECT_TRUE(Has(out, "www.tiktok.com")) << out;
   EXPECT_TRUE(Has(out, "10.9.0.20:40000")) << out;
   EXPECT_TRUE(Has(out, "[2001:db8::1]:40001")) << out;
+  // The rule as `show drops` names it.
+  EXPECT_TRUE(Has(out, "zones/lan.fw:12")) << out;
   EXPECT_TRUE(Has(out, "2 held or decided now: 1 denied, 1 pending")) << out;
   const auto none = Render("show l7 flows", {{"enabled", true},
                                              {"pattern", "*.x.example"},

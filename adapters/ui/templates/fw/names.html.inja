@@ -79,11 +79,11 @@
           </div>
 {% else %}
           <table class="c-table c-names-table" style="min-width: 700px">
-            <colgroup><col style="width: 86px"><col><col style="width: 25%"><col style="width: 21%"><col style="width: 56px"><col style="width: 80px"></colgroup>
+            <colgroup><col style="width: 86px"><col><col style="width: 20%"><col style="width: 18%"><col style="width: 128px"><col style="width: 68px"></colgroup>
             <thead><tr><th>State</th><th>Name</th><th>Client</th><th>Destination</th><th>Rule</th><th>Idle</th></tr></thead>
             <tbody>
 {% for f in flows %}
-              <tr data-state="{{ f.state }}"><td><span class="c-word" data-state="{{ f.tone }}">{{ f.state }}</span></td><td class="c-mono" title="{{ f.name }}">{{ f.name }}</td><td class="c-mono"{% if f.via != "" %} title="after the zone's rewrites: {{ f.via }}"{% endif %}>{{ f.client }}</td><td class="c-mono">{{ f.dst }}</td><td>{{ f.rule }}</td><td>{{ f.idle }}</td></tr>
+              <tr data-state="{{ f.state }}"><td><span class="c-word" data-state="{{ f.tone }}">{{ f.state }}</span></td><td class="c-mono" title="{{ f.name }}">{{ f.name }}</td><td class="c-mono"{% if f.via != "" %} title="after the zone's rewrites: {{ f.via }}"{% endif %}>{{ f.client }}</td><td class="c-mono">{{ f.dst }}</td><td class="c-mono"{% if f.rule_text != "" %} title="{{ f.rule_text }}"{% endif %}>{{ f.rule }}</td><td>{{ f.idle }}</td></tr>
 {% endfor %}
             </tbody>
           </table>
