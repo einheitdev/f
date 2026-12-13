@@ -31,25 +31,34 @@ Then:
   U3. the NetworkPolicy refused the role=other pod throughout;
   U4. the FQDNPolicy as it was: tls pods reach www.allowed.test from
       both nodes, both families; an address DNS never gave is refused;
-  U5. the FQDNPolicy given `tls: {requireSNIMatch: true}`: the allowed
-      name is held and sent on, another SNI reset within a second, both
-      nodes and families;
+  U5. the FQDNPolicy given `tls: {requireSNIMatch: true}`, and beside
+      it kind_l7.py's FirewallPolicy `no-evil` dropping
+      evil.allowed.test by SNI and by Host for the `plain` pods, both in
+      force on every node (docs/kubernetes-internals.md, "FirewallPolicy
+      by name beside `tls`"): the tls pods' allowed name is held and
+      sent on, another SNI reset within a second; the plain pods'
+      www.allowed.test answered, evil.allowed.test reset by SNI and by
+      Host; both nodes and families;
   U6. l7-stream reconnected under the policy with `tls` (held, decided
       by f-l7, sent on) and streaming;
   U7. `helm upgrade` with `l7.enabled: false`, by `--off`:
       `policy-first` (the way docs/kubernetes.md says) takes `tls` off
-      the FQDNPolicy first, so no node's policy holds a connection when
-      Layer 7 goes; `direct` leaves it on, and each node's new f pod
-      boots on the empty policy (its bundle held connections, which fd
+      the FQDNPolicy and deletes `no-evil` first, so no node's policy
+      holds a connection when Layer 7 goes; `direct` leaves both in
+      force, and each node's bootstrap stages the cluster's policy
+      without the rules by name (its bundle held connections, which fd
       without Layer 7 refuses) until its agent's first pass. The roll
-      timed; no f pod runs f-l7 and fd says Layer 7 is off;
+      timed; no f pod runs f-l7 and fd says Layer 7 is off; with
+      `direct`, `no-evil` in force on every node but for its rules by
+      name;
   U8. through that roll no stream lost its connection or paused longer
       than --max-gap (l7-stream's connection, decided by f-l7 before
       it, included) and every new connection was answered; with
       `direct`, every stream answered again within --max-gap-direct
       (the gap and the drops reported); the role=other pod still
       refused;
-  U9. holds gone: a plain pod's ClientHello with any name goes through;
+  U9. holds gone: a plain pod's ClientHello (and HTTP Host) with any
+      name goes through;
       without `tls` the names admit the tls pods with any SNI, and with
       it, which needs Layer 7, they admit nothing (docs/kubernetes.md,
       "Names in TLS").
@@ -221,6 +230,11 @@ def values_file(work, name, api, args, l7):
   path = work / f"values-{name}.json"
   path.write_text(json.dumps(values, indent=1))
   return path
+
+def firewall_states(run):
+  """{node: FirewallPolicy no-evil's state} (kind_l7.firewall_state)."""
+  return {n: kind_l7.firewall_state(d, "no-evil")
+          for n, d in kind_l7.agent_status(run).items()}
 
 def l7_containers(run):
   """{node: whether its f pod runs an l7 container, and Ready}."""
@@ -418,10 +432,22 @@ def scenario(run, args, work, results, summary):
                 "release with Layer 7", hellos(run, fqdn_cases))
 
   apply_policy(run, tls_policy(), "the FQDNPolicy with tls in force")
-  kind_l7.judge(results, "U5. with tls: the allowed name held and sent "
-                "on, another reset", hellos(
+  run.k("apply", "-f", "-", stdin=json.dumps(kind_l7.FIREWALL))
+  fw_on = base.wait("no-evil in force on every node", lambda: (
+    lambda s: s if all(v == "enforced" for v in s.values()) else None)(
+      firewall_states(run)), timeout=300, every=3)
+  time.sleep(3)
+  kind_l7.judge(results, "U5. with tls and no-evil: the allowed name held "
+                "and sent on, another reset; the plain pods' evil name "
+                "reset by SNI and Host", hellos(
                   run, matrix(nodes, fams, "tls", WWW, "OK")
-                  + matrix(nodes, fams, "tls", EVIL, "RST")))
+                  + matrix(nodes, fams, "tls", EVIL, "RST")
+                  + matrix(nodes, fams, "plain", WWW, "OK")
+                  + matrix(nodes, fams, "plain", EVIL, "RST")
+                  + matrix(nodes, fams, "plain", "http:" + EVIL, "RST")))
+  name = next(k for k in results if k.startswith("U5."))
+  ok, detail = results[name]
+  results[name] = (ok, f"no-evil {fw_on}; {detail}")
   t_re = time.time()
   run.k("-n", "demo", "exec", "l7-stream", "--", "touch",
         "/tmp/reconnect")
@@ -443,17 +469,30 @@ def scenario(run, args, work, results, summary):
   # U7: Layer 7 off.
   if args.off == "policy-first":
     apply_policy(run, plain_policy(), "the FQDNPolicy without tls in force")
+    run.k("delete", "firewallpolicy", "no-evil")
+    base.wait("no-evil gone from every node", lambda: all(
+      v == "absent" for v in firewall_states(run).values()), timeout=300,
+      every=3)
     time.sleep(35)
   secs, t2 = roll(run, args, REPO / "deploy" / "helm" / "f",
                   values_file(work, "l7off", api, args, False), new_images)
   summary["roll_off_s"] = round(secs, 1)
   ready = l7_containers(run)
   states = fd_states(run)
+  fw_want = "partial" if args.off == "direct" else "absent"
+  try:
+    fw_off = base.wait(f"no-evil {fw_want} on every node", lambda: (
+      lambda s: s if all(v == fw_want for v in s.values()) else None)(
+        firewall_states(run)), timeout=120, every=3)
+  except RuntimeError:
+    fw_off = None
   results[f"U7. helm upgrade with l7.enabled false ({args.off}): no f-l7, "
-          "fd says Layer 7 is off"] = (
+          f"fd says Layer 7 is off, no-evil {fw_want}"] = (
     all(r == (False, False) for r in ready.values())
-    and all(s not in ("up", "idle") for s in states.values()),
-    f"roll {summary['roll_off_s']} s; l7 {ready}; fd {states}")
+    and all(s not in ("up", "idle") for s in states.values())
+    and bool(fw_off),
+    f"roll {summary['roll_off_s']} s; l7 {ready}; fd {states}; "
+    f"no-evil {fw_off or firewall_states(run)}")
   gap = args.max_gap if args.off == "policy-first" else args.max_gap_direct
   denied = roll_checks(run, args, results, summary, "off", t2,
                        t2 + secs, "U8.", gap, args.off == "policy-first")
@@ -466,7 +505,8 @@ def scenario(run, args, work, results, summary):
   results["U8. the role=other pod refused through the roll"] = (
     bool(denied) and not admitted,
     f"{len(denied)} probes, {len(admitted)} admitted")
-  gone = hellos(run, matrix(nodes, fams, "plain", EVIL, "OK"))
+  gone = hellos(run, matrix(nodes, fams, "plain", EVIL, "OK")
+                + matrix(nodes, fams, "plain", "http:" + EVIL, "OK"))
   if args.off == "direct":
     gone += hellos(run, matrix(nodes, fams, "tls", WWW, "NOCONN"))
     apply_policy(run, plain_policy(), "the FQDNPolicy without tls in force")
