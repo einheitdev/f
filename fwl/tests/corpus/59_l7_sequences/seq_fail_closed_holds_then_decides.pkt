@@ -1,4 +1,8 @@
 name: "fail closed: f-l7 gone, a held flow's data is dropped until it is back"
+# Dropped, and passed up (tagged) to the zone's tc companion, which
+# resets both ends (LAYER7_PHASE1.md milestone 7): XDP's verdict is
+# XDP_PASS, and the poisoned length keeps the segment from the server
+# where no companion answers it.
 source_fw: |
   table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
   zone lan = [lan0]
@@ -15,12 +19,12 @@ sequence:
     expected:
       bpf_action: redirect
       l7: { stats: { syn: 1 }, state: pending }
-  - name: "f-l7 gone: the hello is dropped, nothing copied"
+  - name: "f-l7 gone: the hello goes up for a RST to each side, nothing copied"
     builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40030, sni="www.tiktok.com")
     l7_heartbeat: stale
     expected:
-      bpf_action: drop
-      l7: { stats: { unavailable_drop: 1 }, state: pending }
+      bpf_action: pass
+      l7: { stats: { unavailable_drop: 1, reset_up: 1 }, state: pending }
   - name: "f-l7 back: the retransmitted hello is copied and denied"
     builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40030, sni="www.tiktok.com")
     expected:

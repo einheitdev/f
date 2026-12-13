@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from fwl import analyzer, ast, bpf_runner, emitter, interpreter
-from fwl import l7_rules, l7_standin, parser, pkt, runner
+from fwl import l7_rules, l7_standin, l7park, parser, pkt, runner
 
 _CORPUS = Path(__file__).resolve().parents[1] / "corpus"
 _SEQ = sorted((_CORPUS / "59_l7_sequences").glob("*.pkt"))
@@ -48,7 +48,10 @@ def _analyze(text: str) -> ast.Program:
 
 
 def _main(src: str) -> str:
-  return src[src.index('SEC("xdp")'):]
+  """The entry program's body: in a block with a park, the function
+  `l7park.wrap` made of it (milestone 7)."""
+  wrapped = src.find(f"int fwl_prog{l7park.BODY_SUFFIX}(struct xdp_md")
+  return src[wrapped if wrapped >= 0 else src.index('SEC("xdp")'):]
 
 
 class TestThePark:

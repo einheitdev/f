@@ -428,6 +428,7 @@ add_library(libf-engine STATIC
   src/flow_events.cc
   src/engine.cc
   src/health.cc
+  src/l7_companion.cc
   src/l7_host.cc
   src/libbpf_log.cc
   src/reload.cc

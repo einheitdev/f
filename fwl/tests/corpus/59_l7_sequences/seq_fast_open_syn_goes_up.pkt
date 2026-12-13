@@ -1,0 +1,31 @@
+name: "Fast Open: a SYN with data pends as a SYN, and its forward goes up to have the data taken off"
+# LAYER7_REDESIGN.md § 2.11, LAYER7_PHASE1.md milestone 7. The rules
+# forward the SYN; the forward is handed to the zone's tc companion
+# (XDP_PASS, tagged), which strips the data and sends the SYN on. The
+# client sends the data again as an ordinary segment, which is held and
+# decided. Forwarded by `allow` here: the oracles' devmaps are empty, so
+# a redirect aborts in BPF_PROG_TEST_RUN; the hand-over of a redirect is
+# fwl/tests/unit/test_l7_companion.py's, on real interfaces.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+ingress_zone: lan
+sequence:
+  - name: "the SYN with data: pending, and passed up to be stripped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40040, dst_port=443, syn=true, seq=1000, payload_hex="16030100040102030405")
+    expected:
+      bpf_action: pass
+      l7: { stats: { syn: 1, tfo_strip: 1 }, state: pending }
+  - name: "its data again, as an ordinary segment: held and denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40040, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
+  - name: "a plain SYN is passed as it always was, untagged"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40041, dst_port=443, syn=true, seq=5000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { syn: 1 }, state: pending }

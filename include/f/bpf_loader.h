@@ -19,6 +19,7 @@
 #include "f/bpf_error.h"
 #include "f/counters.h"
 #include "f/error.h"
+#include "f/l7_companion.h"
 #include "f/rules.h"
 #include "f/tc_egress.h"
 #include "f/xdp_modes.h"
@@ -479,6 +480,10 @@ struct ZoneBundleHandles {
   /// tracker existed. See f/tc_egress.h for why the second attach point
   /// exists and why it is at the qdisc layer.
   EgressTracker egress;
+  /// The holding zones' tc ingress companions (f/l7_companion.h): on
+  /// the same ports as their zones' XDP programs, attached before them.
+  /// Empty for a bundle that holds no flows.
+  L7Companions l7_companions;
   /// The identity of the policy TEXT this bundle was compiled from,
   /// taken from the same manifest read as everything else above. It is
   /// what lets a box answer "is the `.fw` on disk the one I am
@@ -794,6 +799,14 @@ struct BundleAttachPlan {
   /// disagreement — and is a different thing from a host that is
   /// missing a NIC the manifest did name.
   std::vector<std::string> zones_without_interfaces;
+  /// Each zone that holds flows for f-l7: its tc ingress companion
+  /// (f/l7_companion.h), attached to the zone's interfaces before the
+  /// zone's XDP program and taken off with it.
+  std::map<std::string, L7CompanionSpec> l7_companions;
+  /// Why the manifest's companions cannot be attached (a holding zone
+  /// without one, or one that did not compile), or empty. The load is
+  /// refused then.
+  std::string l7_companion_error;
 };
 
 /// Derive the attach plan from `<bundle_dir>/manifest.json`.

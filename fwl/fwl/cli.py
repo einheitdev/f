@@ -836,6 +836,15 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
     # What f-l7 decides by, beside the manifest (FWL_V04_SPEC.md §
     # Layer 7, "The ruleset f-l7 is given").
     l7_meta["ruleset"] = l7ruleset.FILE_NAME
+  if l7_meta is not None:
+    # Each holding zone's tc companion, built and reported as the egress
+    # tracker is: fwd refuses a `null` rather than load a park whose
+    # Fast Open SYNs and fail-closed resets nothing would answer.
+    for zone, comp in l7_meta["companions"].items():
+      built = _compile_one(files[comp["source"]], bundle_dir,
+                           comp["object"], isa)
+      if not built:
+        comp["object"] = None
   # XDP NodePort acceleration: only where a zone asks, so every other
   # manifest is the one it was.
   accel_meta = accel.manifest(program, compiled_objects)

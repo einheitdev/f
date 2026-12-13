@@ -102,7 +102,10 @@ STATS = (
   "syn",
   # A SYN on a live allowed flow's tuple: not a new connection.
   "syn_live",
-  # A Fast Open SYN carrying data, dropped until the strip exists.
+  # A Fast Open SYN carrying data, dropped: the companion could not be
+  # told (no XDP metadata), or the forward cannot be handed to it (a
+  # bridged frame flooded to several ports). The client sends a plain
+  # SYN on its timer.
   "tfo_drop",
   # A SYN no entry could be made for: the table is full.
   "ct_full",
@@ -147,14 +150,64 @@ STATS = (
   # extension-header chain past the bound, a header cut short),
   # dropped where a block holds flows.
   "unreachable",
+  # A Fast Open SYN the rules forwarded, passed up to the zone's tc
+  # companion to have its data stripped (LAYER7_REDESIGN.md § 2.11).
+  "tfo_strip",
+  # A pending flow's data segment met while f-l7 is gone (closed),
+  # passed up to the companion for a RST to each side (§ 2.12).
+  "reset_up",
+  # Such a segment answered by a RST to the client alone, sent back by
+  # XDP_TX: the driver keeps no XDP metadata, or the segment has IPv4
+  # options or IPv6 extension headers.
+  "reset_tx",
+  # The companion stripped a Fast Open SYN's data.
+  "tc_strip",
+  # The companion sent a RST to the server, and one to the client.
+  "tc_rst_server",
+  "tc_rst_client",
+  # A segment passed up that the companion could not answer: dropped.
+  "tc_fail",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
+
+# The tag XDP leaves in front of a segment it passes up to the zone's
+# tc ingress companion (`bpf_xdp_adjust_meta`): 32 bytes, the most
+# XDP metadata may hold. "FL7M". `kind` says what the companion does:
+# strip a Fast Open SYN's data and send it on (`ifindex`, or to the
+# stack when 0), or answer a pending segment with a RST to each side
+# (the server's at `base`, the client's from the `wire_*` tuple, which
+# is the packet's own when zero: always so for IPv6, which the XDP NAT
+# never translates). `l3_len` is the IP header's length field as the
+# segment had it: XDP overwrites the field with 0xFFFF, so the stack
+# drops a tagged segment no companion answered instead of forwarding
+# its data unseen, and the companion puts it back.
+META_MAGIC = 0x464C374D
+META_STRIP = 1
+META_RESET = 2
+META_KIND_NAMES = {META_STRIP: "strip", META_RESET: "reset"}
+META_POISON = 0xFFFF
+# magic, kind, family, l3_len (network order), l4_off, pad, ifindex,
+# base, wire_saddr, wire_daddr (as on the wire), wire_sport, wire_dport
+# (network order).
+META_FORMAT = "<IBBHHHII4s4sHH"
+_META = struct.Struct(META_FORMAT)
+META_SIZE = _META.size
+META_OFFSETS = {
+  "magic": 0, "kind": 4, "family": 5, "l3_len": 6, "l4_off": 8,
+  "ifindex": 12, "base": 16, "wire_saddr": 20, "wire_daddr": 24,
+  "wire_sport": 28, "wire_dport": 30,
+}
+# The TTL and hop limit of the companion's RSTs, as f-l7's
+# (`src/l7/segments.cc` kRstTtl).
+RST_TTL = 64
 
 # The maps.
 RING_MAPS = tuple(f"fwl_l7_ring{i}" for i in range(RINGS))
 CFG_MAP = "fwl_l7_cfg"
 STATS_MAP = "fwl_l7_stats"
 SCRATCH_MAP = "fwl_l7_scratch"
+# The tc companion's per-CPU buffer for the bytes it cuts off.
+TC_SCRATCH_MAP = "fwl_l7_tcbuf"
 
 
 class L7AbiError(RuntimeError):
@@ -260,6 +313,47 @@ def decode(raw: bytes) -> Event:
     key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]))
 
 
+@dataclasses.dataclass(frozen=True)
+class Meta:
+  """The tag in front of a segment XDP passed up, decoded. `l3_len`
+  is the IP length field the segment had, in host order; the wire
+  tuple is None when the tag names none (the packet's own)."""
+  kind: int
+  family: int
+  l3_len: int
+  l4_off: int
+  ifindex: int
+  base: int
+  wire_saddr: str | None
+  wire_daddr: str | None
+  wire_sport: int
+  wire_dport: int
+
+
+def _net16(raw: int) -> int:
+  """A 16-bit field read little-endian off bytes in network order."""
+  return struct.unpack("!H", struct.pack("<H", raw))[0]
+
+
+def decode_meta(raw: bytes) -> Meta:
+  """A tag's 32 bytes."""
+  if len(raw) != META_SIZE:
+    raise L7AbiError(f"a tag is {META_SIZE} bytes, not {len(raw)}")
+  (magic, kind, family, l3_len, l4_off, _pad, ifindex, base, wsa, wda,
+   wsp, wdp) = _META.unpack(raw)
+  if magic != META_MAGIC:
+    raise L7AbiError(f"magic 0x{magic:08X}, not 0x{META_MAGIC:08X}")
+  if kind not in META_KIND_NAMES:
+    raise L7AbiError(f"kind {kind} is none of {sorted(META_KIND_NAMES)}")
+  named = wsa != bytes(4) or wda != bytes(4)
+  return Meta(
+    kind=kind, family=family, l3_len=_net16(l3_len), l4_off=l4_off,
+    ifindex=ifindex, base=base,
+    wire_saddr=str(ipaddress.IPv4Address(wsa)) if named else None,
+    wire_daddr=str(ipaddress.IPv4Address(wda)) if named else None,
+    wire_sport=_net16(wsp), wire_dport=_net16(wdp))
+
+
 def c_defines() -> str:
   """The constants, as the C the emitter writes."""
   lines = [
@@ -282,6 +376,11 @@ def c_defines() -> str:
     f"#define FWL_L7_CFG_HEARTBEAT {CFG_HEARTBEAT}",
     f"#define FWL_L7_CFG_MARK {CFG_MARK}",
     f"#define FWL_L7_CFG_SLOTS {CFG_SLOTS}",
+    f"#define FWL_L7_META_MAGIC 0x{META_MAGIC:08X}u",
+    f"#define FWL_L7_META_STRIP {META_STRIP}",
+    f"#define FWL_L7_META_RESET {META_RESET}",
+    f"#define FWL_L7_META_POISON 0x{META_POISON:04X}",
+    f"#define FWL_L7_RST_TTL {RST_TTL}",
   ]
   lines += [f"#define FWL_L7_ST_{name.upper()} {i}"
             for i, name in enumerate(STATS)]
@@ -324,5 +423,24 @@ struct fwl_l7_event {
   __u64 ts_ns;
   struct fwl_l7_tuple key;
   struct fwl_l7_tuple wire;
+};
+
+// The tag in front of a segment passed up to the zone's tc companion
+// (l7_abi.META_*): 32 bytes, the most XDP metadata holds. The lengths,
+// ports and addresses as on the wire, but `l4_off`, `ifindex` and
+// `base`.
+struct fwl_l7_meta {
+  __u32 magic;
+  __u8  kind;
+  __u8  family;
+  __u16 l3_len;
+  __u16 l4_off;
+  __u16 pad;
+  __u32 ifindex;
+  __u32 base;
+  __u32 wire_saddr;
+  __u32 wire_daddr;
+  __u16 wire_sport;
+  __u16 wire_dport;
 };
 """

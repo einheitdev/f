@@ -28,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -1294,6 +1295,13 @@ auto PlanFromManifest(const nlohmann::json& manifest)
       plan.zones_without_interfaces.push_back(zone);
     }
   }
+  // Milestone 7 of LAYER7_PHASE1.md: each holding zone's tc companion,
+  // which goes on the zone's ports with its XDP program.
+  if (auto comps = ParseL7Companions(manifest)) {
+    plan.l7_companions = std::move(*comps);
+  } else {
+    plan.l7_companion_error = comps.error();
+  }
   return plan;
 }
 
@@ -1716,6 +1724,9 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   // would tear down the NEW one and leave the box's own flows
   // untracked with a load that said "ok".
   CloseEgressTracker(handles.egress);
+  // Closed and not detached, for the same reason.
+  CloseL7Companions(handles.l7_companions);
+  handles.l7_companions = {};
   handles.egress.ifindexes.clear();
   handles.egress.interfaces.clear();
   handles.egress.created_qdisc.clear();
@@ -2538,6 +2549,55 @@ auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
   }
 }
 
+// A zone that holds flows for f-l7: its tc ingress companion on every
+// one of its ports, BEFORE its XDP program (f/l7_companion.h), so that
+// no segment XDP passes up for it arrives at a port without one; on a
+// reload it replaces the previous one in place. Any XDP mode: the
+// hand-over is the XDP metadata, which generic XDP keeps and a native
+// driver keeps or refuses, and where it refuses, the park answers
+// without the companion (fwl/fwl/l7park.py). Nothing for a zone that
+// holds no flows, or has no port on this host. The error is for
+// `bail`.
+auto AttachZoneCompanion(const BundleAttachPlan& plan,
+                         const std::string& zone,
+                         const std::filesystem::path& dir,
+                         const std::string& pin_root,
+                         const std::vector<int>& ifindexes,
+                         const L7Companions* previous, L7Companions& now)
+    -> std::optional<std::pair<BpfError, std::string>> {
+  auto it = plan.l7_companions.find(zone);
+  if (it == plan.l7_companions.end() || ifindexes.empty()) {
+    return std::nullopt;
+  }
+  auto comp = LoadL7Companion((dir / it->second.object).string(), pin_root,
+                              it->second.program);
+  if (!comp) {
+    return std::pair{BpfError::kLoadFailed,
+                     std::format("zone '{}': {}", zone, comp.error())};
+  }
+  now.objs.push_back(comp->obj);
+  if (auto failed = AttachL7Companion(KernelTcIngress(), ifindexes,
+                                      comp->prog_fd, previous, now)) {
+    return std::pair{BpfError::kAttachFailed,
+                     std::format("zone '{}': {}", zone, *failed)};
+  }
+  spdlog::info("zone '{}': the Layer 7 tc companion is on {} interface(s)",
+               zone, ifindexes.size());
+  return std::nullopt;
+}
+
+// After a reload that succeeded: the previous bundle's companions off
+// the ports the new one has none on (f/l7_companion.h).
+auto RetireZoneCompanions(const ZoneBundleHandles& previous,
+                          ZoneBundleHandles& now) -> void {
+  std::set<int> covered;
+  for (const auto& p : now.programs) {
+    covered.insert(p.ifindexes.begin(), p.ifindexes.end());
+  }
+  RetireL7Companions(KernelTcIngress(), previous.l7_companions, covered,
+                     now.l7_companions);
+}
+
 }  // namespace
 
 auto LoadZoneBundle(std::string_view bundle_dir,
@@ -2692,6 +2752,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                     "cannot enforce anything",
                     bundle_dir, Join(plan.zones_without_interfaces)));
   }
+  if (!plan.l7_companion_error.empty()) {
+    return MakeError(BpfError::kLoadFailed,
+        std::format("bundle {}: {}", bundle_dir,
+                    plan.l7_companion_error));
+  }
   std::map<std::string, std::vector<int>> zone_ifindexes;
   std::map<std::string, std::vector<std::string>> zone_ifnames;
   for (const auto& [zname, ifaces] : plan.zone_interfaces) {
@@ -2832,6 +2897,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
       bpf_xdp_detach(idx, CurrentXdpModeFlag(idx), nullptr);
       ForgetAttachedXdp(pin_root_str, idx);
     }
+    // The companions after the XDP programs, as at a stop: a tagged
+    // segment then still finds one, or is dropped by the stack.
+    RollbackL7Companions(
+        KernelTcIngress(), handles.l7_companions,
+        replace != nullptr ? &replace->l7_companions : nullptr);
     CloseZoneBundle(handles);
     return MakeError(code, std::move(message));
   };
@@ -3187,6 +3257,14 @@ auto LoadZoneBundle(std::string_view bundle_dir,
       }
     }
 
+    // A zone that holds flows for f-l7: its tc companion first.
+    if (auto failed = AttachZoneCompanion(
+            plan, zone, dir, pin_root_str, zone_ifindexes[zone],
+            replace != nullptr ? &replace->l7_companions : nullptr,
+            handles.l7_companions)) {
+      return bail(failed->first, failed->second);
+    }
+
     // Attach the program to every interface in its own zone. On a
     // hot reload the interface already runs the previous bundle's
     // program: swap atomically (no detach, no NIC reset, no
@@ -3485,6 +3563,11 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
   }
 
+  // The previous bundle's companions off the ports this one has none
+  // on: last, once nothing can fail and roll the load back.
+  if (replace != nullptr) {
+    RetireZoneCompanions(*replace, handles);
+  }
   return handles;
 }
 
@@ -3533,6 +3616,8 @@ auto DetachZoneBundle(const ZoneBundleHandles& handles) -> void {
       }
     }
   }
+  // After the XDP programs: nothing is passed up to them any more.
+  DetachL7Companions(KernelTcIngress(), handles.l7_companions);
 }
 
 }  // namespace f

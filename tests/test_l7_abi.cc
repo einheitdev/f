@@ -53,7 +53,11 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[6], "copy");
   EXPECT_EQ(kStatNames[14], "guard_clear");
   EXPECT_EQ(kStatNames[21], "pending_pass");
-  EXPECT_EQ(kStatNames.back(), "unreachable");
+  EXPECT_EQ(kStatNames[22], "unreachable");
+  // Milestone 7's, after every older slot so their numbers stay.
+  EXPECT_EQ(kStatNames[23], "tfo_strip");
+  EXPECT_EQ(kStatNames[24], "reset_up");
+  EXPECT_EQ(kStatNames.back(), "tc_fail");
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
