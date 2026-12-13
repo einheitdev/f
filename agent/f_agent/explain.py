@@ -1564,17 +1564,19 @@ _L7_FIELD = re.compile(r"\b(?:tls\.(?:sni|alpn|ech|present)|"
 def name_note(views, name, field):
   """What a name (`--sni` or `--host`) changes on the nodes of this
   answer: `{field, name, read_by: [nodes], text}`. A connection is
-  decided by name only where a policy holds it for f-l7, which in this
-  release is a gateway zone's @xdp block; no endpoints zone's hook
-  holds one, so on a cluster's path the name changes nothing. A node
-  whose policy reads a name anyway is named, and the answer is said to
-  stop short of it."""
+  decided by name only where a policy holds it for f-l7: a gateway
+  zone's @xdp block, or an endpoints zone's @tc_ingress block (the
+  pods' veths). The policies the agent writes hold none yet, so on a
+  cluster's path the name changes nothing unless a node's policy reads
+  one; such a node is named, and the answer is said to stop short of
+  it."""
   read_by = sorted(n for n, v in views.items()
                    if _L7_FIELD.search(v.text or ""))
   if not read_by:
     text = (f"no policy on these nodes decides a connection by its name: "
-            f"{field} {name} changes nothing here (f decides by name in a "
-            f"gateway zone's @xdp block, through f-l7)")
+            f"{field} {name} changes nothing here (f decides by name "
+            f"where a policy holds a connection for f-l7: a gateway "
+            f"zone's @xdp block or an endpoints zone's @tc_ingress)")
   else:
     text = (f"the policy of {', '.join(read_by)} reads names; this answer "
             f"is the connection's opening, before f-l7 reads {field} "

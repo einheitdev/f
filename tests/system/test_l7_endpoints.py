@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Layer 7 filtering at a pod's veth: a real fwd, a real f-l7, a node.
+
+LAYER7_PHASE1.md milestone 5. A policy with L7 rules in an endpoints
+zone's @tc_ingress is compiled with the in-tree fwl; a real `fwd` loads
+it onto a node whose pod is attached to the `pods` zone and whose
+uplink masquerades (`masquerade` and `masquerade6`), and hands the park
+to a real `f-l7`, which runs as `nobody` with no capability at all. The
+server sits on the uplink's link and routes nothing back to the pods:
+a reply reaches the pod only through the masquerade.
+
+  pod 10.244.0.10 fd00:244::10 --eth0==vpa-- node --up0==eth0-- server
+                                 (pods)         (uplink,    192.0.2.7
+                                                 masquerade) fc00:2::7
+
+Scenarios (`--only` picks):
+
+  sni       curl over TLS from the pod: an allowed name gets its answer
+            through the masquerade (the server saw the node's address),
+            a denied one fails at once with a RST and leaves no server
+            socket established; a drop event names the zone, the rule
+            and the name.
+  http      the same by Host.
+  ipv6      the same over IPv6, through `masquerade6`.
+  compare   what the server received of the pod's held flows, field by
+            field, against what the pod sent (l7/pktcmp.py): re-injected
+            segments and the forwarded ones after them alike, every one
+            translated by the uplink's masquerade, TTL one less.
+  egress    the @tc_egress policies beside them: the uplink's drops the
+            pod's tcp/9, and the pods' drops what comes from tcp/7,
+            while f-l7's segments, which carry its mark, skip both.
+  gso       the pod's own stack with TSO on: a hello and 60,000 bytes
+            past it in one write arrive whole.
+  fastopen  a Fast Open SYN from the pod: the park takes its data off at
+            the veth, and the flow is decided as any.
+  failmode  f-l7 stopped (closed): the park resets both ends of a held
+            flow at once, from the veth; f-l7 back, decided again.
+
+Run as root; it puts itself in network, mount and pid namespaces of its
+own with a private /run, /sys and bpffs (nothing of the host's is
+touched):
+  sudo tests/system/test_l7_endpoints.py --fwd build/fwd --f-l7 build/f-l7
+Exits 0 when every check passes, 1 otherwise, 77 when not root.
+"""
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+# pylint: disable=wrong-import-position
+import test_l7_gateway as gw  # noqa: E402
+
+PEERS = gw.PEERS
+PKTCMP = gw.PKTCMP
+MARK = gw.MARK
+
+POD4, POD6 = "10.244.0.10", "fd00:244::10"
+GATEWAY4, GATEWAY6 = "10.244.0.1", "fe80::1"
+NODE4, NODE6 = "192.0.2.1", "fc00:2::1"
+SERVER4, SERVER6 = "192.0.2.7", "fc00:2::7"
+POD_IDENT = 1234
+
+POLICY = """\
+table cluster {
+  kind = cidr4
+  max = 64
+  source = "/run/f/tables/cluster.txt"
+  writable = true
+}
+
+table cluster6 {
+  kind = cidr6
+  max = 64
+  source = "/run/f/tables/cluster6.txt"
+  writable = true
+}
+
+endpoints pods
+endpoints uplink { source_check = off masquerade = cluster \
+masquerade6 = cluster6 }
+
+@tc_ingress(pods)
+drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+allow
+
+@tc_egress(pods)
+drop if pkt.proto == tcp and pkt.src_port == 7
+allow
+
+@tc_ingress(uplink)
+allow
+
+@tc_egress(uplink)
+drop if pkt.proto == tcp and pkt.dst_port == 9
+allow
+"""
+# The deny rules' index in the pods block, as drop events name them.
+SNI_RULE = 0
+HOST_RULE = 1
+
+check = gw.check
+
+
+def sh(cmd, check_rc=False, **kw):
+  """Runs a command line, its output captured."""
+  return gw.sh(cmd, check_rc=check_rc, **kw)
+
+
+class Bench(gw.Bench):
+  """The node: this process's namespace. The gateway bench's fwd, f-l7,
+  control and peers, on an endpoints topology."""
+
+  def up(self):
+    """Private /run, /sys and bpffs, the pod, the server, the links."""
+    sh("mount -t tmpfs tmpfs /run", check_rc=True)
+    sh("mount -t sysfs sysfs /sys", check_rc=True)
+    sh("mount -t bpf bpf /sys/fs/bpf", check_rc=True)
+    for d in ("/run/f", "/run/f/tables", "/run/f-l7"):
+      os.makedirs(d, mode=0o755, exist_ok=True)
+    os.chown("/run/f-l7", 65534, 65534)
+    sh("ip link set lo up")
+    for knob, value in (("net/ipv4/ip_forward", "1"),
+                        ("net/ipv6/conf/all/forwarding", "1"),
+                        ("net/ipv4/conf/all/rp_filter", "0"),
+                        ("net/ipv4/conf/default/rp_filter", "0"),
+                        ("net/ipv6/conf/default/accept_dad", "0")):
+      with open(f"/proc/sys/{knob}", "w", encoding="ascii") as f:
+        f.write(value + "\n")
+    self.client = gw.Ns("pod")
+    self.server = gw.Ns("server")
+    # The pod: a /32 and a /128, the node's side as its gateway.
+    sh("ip link add vpa type veth peer name eth0", check_rc=True)
+    sh(f"ip link set eth0 netns {self.client.proc.pid}", check_rc=True)
+    sh(f"ip addr add {GATEWAY4}/32 dev vpa")
+    sh("ip link set vpa up")
+    self.client.run(
+        f"ip link set lo up; ip addr add {POD4}/32 dev eth0; "
+        f"ip addr add {POD6}/128 dev eth0 nodad; ip link set eth0 up; "
+        f"ip route add {GATEWAY4} dev eth0; "
+        f"ip route add default via {GATEWAY4} dev eth0; "
+        f"ip -6 route add {GATEWAY6} dev eth0; "
+        f"ip -6 route add default via {GATEWAY6} dev eth0", check_rc=True)
+    self.pod_mac = self._mac(self.client, "eth0")
+    self.vpa_mac = self._mac(None, "vpa")
+    sh(f"ip route replace {POD4}/32 dev vpa")
+    sh(f"ip -6 route replace {POD6}/128 dev vpa")
+    sh(f"ip neigh replace {POD4} lladdr {self.pod_mac} dev vpa "
+       "nud permanent")
+    sh(f"ip -6 neigh replace {POD6} lladdr {self.pod_mac} dev vpa "
+       "nud permanent")
+    self.client.run(
+        f"ip neigh replace {GATEWAY4} lladdr {self.vpa_mac} dev eth0 "
+        f"nud permanent; ip -6 neigh replace {GATEWAY6} lladdr "
+        f"{self.vpa_mac} dev eth0 nud permanent", check_rc=True)
+    # The server: on the uplink's link, no route to the pods.
+    sh("ip link add up0 type veth peer name eth0", check_rc=True)
+    sh(f"ip link set eth0 netns {self.server.proc.pid}", check_rc=True)
+    sh(f"ip addr add {NODE4}/24 dev up0")
+    sh(f"ip addr add {NODE6}/64 dev up0 nodad")
+    sh("ip link set up0 up")
+    self.server.run(
+        f"ip link set lo up; ip addr add {SERVER4}/24 dev eth0; "
+        f"ip addr add {SERVER6}/64 dev eth0 nodad; ip link set eth0 up",
+        check_rc=True)
+    self.up_mac = self._mac(None, "up0")
+    srv_mac = self._mac(self.server, "eth0")
+    sh(f"ip neigh replace {SERVER4} lladdr {srv_mac} dev up0")
+    sh(f"ip -6 neigh replace {SERVER6} lladdr {srv_mac} dev up0")
+    self.server.run(
+        f"ip neigh replace {NODE4} lladdr {self.up_mac} dev eth0; "
+        f"ip -6 neigh replace {NODE6} lladdr {self.up_mac} dev eth0")
+    # Checksums in software where the captures are taken, so what the
+    # server's capture holds is what the wire would; the pod sends
+    # wire-sized segments (`gso` turns its offloads back on).
+    self.pod_offload(False)
+    sh("ethtool -K up0 tx off tso off gso off")
+    self.server.run("ethtool -K eth0 tx off tso off gso off")
+    cert = os.path.join(self.work, "cert.pem")
+    key = os.path.join(self.work, "key.pem")
+    sh(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:P-256", "-nodes", "-days", "2", "-subj",
+        "/CN=f-l7-test", "-keyout", key, "-out", cert], check_rc=True)
+    self.srv_log = os.path.join(self.work, "server.jsonl")
+    self.srv = self.server.popen(
+        [sys.executable, PEERS, "server", cert, key, self.srv_log],
+        stdout=subprocess.PIPE, text=True)
+    self.srv.stdout.readline()
+
+  @staticmethod
+  def _mac(ns, dev):
+    run = ns.run if ns is not None else sh
+    return json.loads(run(f"ip -j link show {dev}").stdout)[0]["address"]
+
+  def pod_offload(self, on):
+    """The pod's TSO and checksum offload, on or off."""
+    v = "on" if on else "off"
+    self.client.run(f"ethtool -K eth0 tx {v} tso {v} gso {v}")
+
+  def down(self):
+    """Everything this bench started."""
+    self.stop_l7()
+    self.stop_fwd()
+    if self.srv is not None and self.srv.poll() is None:
+      self.srv.kill()
+    for ns in (self.client, self.server):
+      if ns is not None:
+        ns.close()
+    for dev in ("vpa", "up0"):
+      sh(f"ip link del {dev}")
+    if not self.args.keep:
+      shutil.rmtree(self.work, ignore_errors=True)
+
+  def stop_fwd(self):
+    """fwd gone, its programs and pins with it."""
+    if self.fwd is not None and self.fwd.poll() is None:
+      self.fwd.terminate()
+      try:
+        self.fwd.wait(timeout=10)
+      except subprocess.TimeoutExpired:
+        self.fwd.kill()
+    self.fwd = None
+    for dev in ("vpa", "up0"):
+      sh(f"tc qdisc del dev {dev} clsact")
+    shutil.rmtree(os.path.join(self.pin, "f"), ignore_errors=True)
+
+  def attach(self):
+    """The pod and the uplink attached; the cluster's ranges written."""
+    pod = self.control(25, json.dumps({
+        "ifname": "vpa", "ident": POD_IDENT, "zone": "pods",
+        "addrs": [POD4, POD6], "mac": self.pod_mac}).encode())
+    up = self.control(25, json.dumps({
+        "ifname": "up0", "ident": 1, "zone": "uplink",
+        "addrs": [NODE4, NODE6], "mac": self.up_mac}).encode())
+    tables = self.control(24, json.dumps({"ops": [
+        {"op": "add", "table": "cluster",
+         "entries": ["10.244.0.0/16", f"{NODE4}/32"]},
+        {"op": "add", "table": "cluster6",
+         "entries": ["fd00:244::/32", f"{NODE6}/128"]}]}).encode())
+    return pod, up, tables
+
+  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts=""):
+    """curl from the pod: (exit code, body, seconds)."""
+    return super().curl(url, name, port, addr=addr, timeout=timeout,
+                        opts=opts)
+
+  def server_peers(self, svc):
+    """The addresses the server saw connections of `svc` from."""
+    return {r.get("peer") for r in self.server_records()
+            if r.get("svc") == svc}
+
+
+def scenario_sni(b):
+  """Allow and deny by SNI, through the masquerade."""
+  print("sni: allow and deny by the TLS server name, at the pod's veth")
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("an allowed name gets its answer", rc == 0 and
+        "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  check("the server saw the node's address (the uplink masqueraded)",
+        b.server_peers("tls") == {NODE4}, b.server_peers("tls"))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
+  check("a denied name fails at once (curl 35, a RST)", rc == 35 and
+        took < 1.0, f"curl {rc} in {took:.3f}s")
+  time.sleep(0.3)
+  check("no server socket is left established", not
+        b.established_on_server(443), b.established_on_server(443))
+  recs = [r for r in b.server_records() if r.get("svc") == "tls"]
+  check("the server never read the denied hello",
+        not any(r.get("sni") == "x.bad.example" for r in recs), recs)
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("a drop event names the zone, the rule and the name",
+        any(e.get("name") == "x.bad.example" and
+            e.get("rule_index") == SNI_RULE and e.get("zone") == "pods" and
+            e.get("src") == POD4 for e in evs), evs)
+  c = b.counters()
+  check("f-l7 allowed one and denied one", c.get("allowed", 0) >= 1 and
+        c.get("denied", 0) >= 1, c)
+
+
+def scenario_http(b):
+  """Allow and deny by Host."""
+  print("http: allow and deny by the request's Host")
+  rc, body, _ = b.curl("http://ok.example/", "ok.example", 80)
+  check("an allowed Host gets its answer", rc == 0 and
+        "host=ok.example" in body, f"curl {rc} {body!r}")
+  rc, _, took = b.curl("http://www.bad.example/", "www.bad.example", 80)
+  check("a denied Host fails at once (curl 52 or 56)", rc in (52, 56) and
+        took < 1.0, f"curl {rc} in {took:.3f}s")
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the Host rule", any(
+      e.get("name") == "www.bad.example" and e.get("rule_index") == HOST_RULE
+      for e in evs), evs)
+
+
+def scenario_ipv6(b):
+  """The same over IPv6, through masquerade6."""
+  print("ipv6: allow and deny, through masquerade6")
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6)
+  check("IPv6: an allowed name gets its answer",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  check("IPv6: the server saw the node's address",
+        NODE6 in b.server_peers("tls"), b.server_peers("tls"))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=SERVER6)
+  check("IPv6: a denied name is reset", rc == 35 and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  res = b.peer("hello", SERVER6, "8443", "www.good.example", "--segments 3",
+               "--extra 1000")
+  recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
+  check("IPv6: a hello in 3 segments and data past it arrive whole",
+        recs and recs[-1].get("sha256") == res.get("sha256"),
+        (res, recs[-1:]))
+
+
+def _compare(b, dst, n):
+  """`n` held flows to `dst`:8443 captured on both sides and compared."""
+  cap_c = os.path.join(b.work, f"pod-{dst}.pcap")
+  cap_s = os.path.join(b.work, f"server-{dst}.pcap")
+  pc = b.client.popen([sys.executable, PKTCMP, "capture", "eth0", cap_c],
+                      stdout=subprocess.PIPE, text=True)
+  ps = b.server.popen([sys.executable, PKTCMP, "capture", "eth0", cap_s],
+                      stdout=subprocess.PIPE, text=True)
+  pc.stdout.readline()
+  ps.stdout.readline()
+  for i in range(n):
+    b.peer("hello", dst, "8443", f"www{i}.good.example",
+           f"--segments {1 + i % 3}", "--extra 2000")
+  time.sleep(0.5)
+  for p in (pc, ps):
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=5)
+  r = sh([sys.executable, PKTCMP, cap_c, cap_s, "8443"])
+  try:
+    return json.loads(r.stdout)
+  except ValueError:
+    return {"error": r.stdout + r.stderr}
+
+
+def scenario_compare(b):
+  """Re-injected and forwarded segments against what the pod sent."""
+  print("compare: the server gets the pod's segments, masqueraded")
+  before = b.counters()
+  for dst, fam in ((SERVER4, "IPv4"), (SERVER6, "IPv6")):
+    res = _compare(b, dst, 10)
+    check(f"{fam}: every flow matched, translated by the uplink",
+          res.get("flows_matched") == 10 and
+          res.get("translations", {}).get("translated") == 10, res)
+    check(f"{fam}: every data segment the server got is one the pod sent",
+          res.get("matched", 0) > 0 and res.get("unmatched") == 0, res)
+    check(f"{fam}: field for field (ack, flags, window, options, payload, "
+          "TOS, DF, IP ID, flow label; TTL one less)",
+          res.get("exact") == res.get("matched") and not res.get("mismatch")
+          and res.get("ttl_not_minus_1") == 0, res)
+    check(f"{fam}: with checksums the server accepts",
+          res.get("bad_checksum") == 0, res)
+    print(f"    {fam}: {res.get('matched')} data segments compared, "
+          f"{res.get('exact')} exact")
+  after = b.counters()
+  check("the segments compared include f-l7's re-injected ones",
+        after.get("packets_sent", 0) - before.get("packets_sent", 0) >= 20,
+        {k: after.get(k, 0) - before.get(k, 0) for k in after})
+
+
+def scenario_egress(b):
+  """The @tc_egress policies beside the park."""
+  print("egress: the @tc_egress policies judge the rest, not f-l7's")
+  r = b.client.run(f"timeout 3 nc -w 2 -z {SERVER4} 9; echo rc=$?")
+  check("the uplink's @tc_egress policy drops the pod's tcp/9",
+        "rc=0" not in r.stdout, r.stdout)
+  r = b.client.run(f"timeout 3 nc -w 2 -z {SERVER4} 80; echo rc=$?")
+  check("and passes the rest (control)", "rc=0" in r.stdout, r.stdout)
+  stats = b.park_stats()
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("a held flow passes both @tc_egress objects, masqueraded",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc}")
+  after = b.park_stats()
+  check("the park held it before f-l7 let it through",
+        after.get("copy", 0) > stats.get("copy", 0), (stats, after))
+
+
+def scenario_gso(b):
+  """The pod's own TSO segments."""
+  print("gso: the pod's stack with TSO on")
+  b.pod_offload(True)
+  try:
+    before = b.park_stats()
+    ok = 0
+    for i in range(5):
+      res = b.peer("hello", SERVER4, "8443", f"g{i}.good.example",
+                   "--extra 60000")
+      recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
+      ok += bool(recs and recs[-1].get("sha256") == res.get("sha256") and
+                 recs[-1].get("bytes") == res.get("sent"))
+    check("a hello and 60,000 bytes in one write arrive whole, 5 of 5",
+          ok == 5, ok)
+    after = b.park_stats()
+    check("the park copied them", after.get("copy", 0) >
+          before.get("copy", 0), (before, after))
+  finally:
+    b.pod_offload(False)
+
+
+def scenario_fastopen(b):
+  """A Fast Open SYN from the pod."""
+  print("fastopen: the park takes a SYN's data off at the veth")
+  b.client.run("echo 5 > /proc/sys/net/ipv4/tcp_fastopen", check_rc=True)
+  before = b.park_stats()
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       opts="--tcp-fastopen")
+  check("an allowed name over Fast Open gets its answer",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       opts="--tcp-fastopen")
+  check("a denied name over Fast Open fails at once (curl 35)",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  after = b.park_stats()
+  check("the park stripped the SYNs itself, with no companion",
+        after.get("tfo_strip", 0) - before.get("tfo_strip", 0) >= 2 and
+        after.get("tfo_drop", 0) == before.get("tfo_drop", 0),
+        (before, after))
+  b.client.run("echo 1 > /proc/sys/net/ipv4/tcp_fastopen")
+
+
+def scenario_failmode(b):
+  """f-l7 gone: the park resets both ends from the veth."""
+  print("failmode: closed while f-l7 is gone, both ends reset at once")
+  b.stop_l7()
+  time.sleep(1.3)
+  before = b.park_stats()
+  res = b.peer("hello", SERVER4, "8443", "www.good.example", "--hold 2")
+  check("a held flow's client is reset at once",
+        res.get("end") == "reset" and res.get("ms", 9e9) < 1000, res)
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("curl over TLS fails at once", rc in (35, 56) and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6)
+  check("IPv6: curl fails at once", rc in (35, 56) and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  time.sleep(0.3)
+  left = b.established_on_server(443) + b.established_on_server(8443)
+  check("no server socket is left established (its RST went through the "
+        "masquerade)", not left, left)
+  after = b.park_stats()
+
+  def grew(name):
+    return after.get(name, 0) - before.get(name, 0)
+
+  check("the park sent a RST to each side of each flow",
+        grew("unavailable_drop") >= 3 and grew("tc_rst_server") >= 3 and
+        grew("tc_rst_client") >= 3 and grew("tc_fail") == 0,
+        {k: grew(k) for k in ("unavailable_drop", "tc_rst_server",
+                              "tc_rst_client", "tc_fail")})
+  check("f-l7 restarted and handed off", b.start_l7())
+  rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("decided again at once", rc == 0, f"curl {rc}")
+
+
+SCENARIOS = {
+    "sni": scenario_sni,
+    "http": scenario_http,
+    "ipv6": scenario_ipv6,
+    "compare": scenario_compare,
+    "egress": scenario_egress,
+    "gso": scenario_gso,
+    "fastopen": scenario_fastopen,
+    "failmode": scenario_failmode,
+}
+
+
+def main():
+  """Isolates itself, then runs the scenarios."""
+  ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+  ap.add_argument("--fwd", default=os.path.join(HERE, "../../build/fwd"))
+  ap.add_argument("--f-l7", dest="f_l7",
+                  default=os.path.join(HERE, "../../build/f-l7"))
+  ap.add_argument("--fwl-root", default=os.path.join(HERE, "../../fwl"))
+  ap.add_argument("--only", nargs="*", default=None)
+  ap.add_argument("--keep", action="store_true",
+                  help="keep the work directory (logs, captures)")
+  args = ap.parse_args()
+  if os.geteuid() != 0:
+    print("SKIP: needs root (it runs in namespaces of its own)")
+    return 77
+  if os.environ.get("F_L7_ISOLATED") != "1":
+    env = dict(os.environ, F_L7_ISOLATED="1")
+    return subprocess.call(
+        ["unshare", "--net", "--mount", "--propagation", "private",
+         "--pid", "--fork", "--kill-child", "--mount-proc", "--",
+         sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:],
+        env=env)
+  # gw.Ns enters namespaces with `nsenter -t <pid>`: only this pid
+  # namespace's own /proc makes /proc/<pid> the holder's.
+  if os.readlink("/proc/self") != str(os.getpid()):
+    print("FAIL: /proc is not this pid namespace's (--mount-proc)")
+    return 1
+  for name in ("fwd", "f_l7", "fwl_root"):
+    setattr(args, name, os.path.abspath(getattr(args, name)))
+  b = Bench(args)
+  try:
+    b.up()
+    r = sh("ping -c 1 -W 1 " + SERVER4, check_rc=False)
+    before = b.client.run(f"timeout 3 nc -w 2 -z {SERVER4} 443; echo rc=$?")
+    check("before f: the server cannot answer the pod (no route back)",
+          "rc=0" not in before.stdout and r.returncode == 0, before.stdout)
+    bundle = b.compile(POLICY)
+    with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as f:
+      l7 = json.load(f)["l7"]
+    check("the bundle holds at the pods' @tc_ingress, with no companion",
+          l7["zones"]["pods"].get("hook") == "tc_ingress" and
+          not l7["companions"], l7)
+    check("fwd loads a policy with L7 rules in an endpoints zone",
+          b.start_fwd(bundle), b.fwd_text()[-2000:])
+    pod, up, tables = b.attach()
+    check("the pod and the uplink attached, the cluster written",
+          pod.get("ok") is True and up.get("ok") is True and
+          tables.get("ok") is True, (pod, up, tables))
+    check("f-l7, as nobody with no capability, is handed the park",
+          b.start_l7(), b.l7_text()[-2000:])
+    for name, fn in SCENARIOS.items():
+      if args.only and name not in args.only:
+        continue
+      fn(b)
+    if args.keep:
+      print(f"work directory: {b.work}")
+  finally:
+    b.down()
+  # `check` counts in the gateway module.
+  print(f"{gw.PASS} passed, {gw.FAIL} failed")
+  return 0 if gw.FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

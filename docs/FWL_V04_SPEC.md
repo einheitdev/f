@@ -3598,7 +3598,7 @@ On a name: `==`, `!=`, `ends_with "<suffix>"` (the suffix starts with a dot, so 
 `fwl/fwl/l7_rules.py`; each refusal names the rule and says what to write.
 
 1. **Flow scope is inferred.** An L7 rule's condition is the conjunction of a packet part (conjuncts over addresses, ports, protocol, `pkt.zone` and fed tables of those) and Layer 7 conjuncts (any `and`, `or`, `not` over L7 fields). An `or` or `not` mixing the two is refused. The packet parts of a block's L7 rules, each with `pkt.proto == tcp` where it names no protocol, joined by `or`, are the block's **hold predicate**.
-2. **No flow state, no L7 field.** Refused in a `@tc_egress` block (the park sits where a connection enters, before the egress translation), in a `@tc_ingress` block (the park at an endpoints zone's ingress is milestone 5 of the plan), in a `def` body and in a shared helper. Every `@xdp` block has conntrack.
+2. **No flow state, no L7 field.** Refused in a `@tc_egress` block (the park sits where a connection enters, before the egress translation), in the `@tc_ingress` block of an endpoints zone that is a tunnel's, a handoff's, an uplink that masquerades, one with `snat_remote` or one accelerated in XDP (each with its reason: what such a zone does to a packet after its rules, a re-injected segment would not meet; § "Endpoints zones" below), in a `def` body and in a shared helper. Every `@xdp` block has conntrack, and so has every tc block.
 3. **Per-packet and per-flow do not mix.** A TCP flag, `pkt.ttl`, `pkt.vlan_*`, an ICMP field, `flow.ttl`, `conntrack(pkt).state`, `count(...)` and `limited by rate_limit` are refused in an L7 rule.
 4. **L7 rules name their ports.** The packet part bounds `pkt.dst_port` with `==`, a list, a range or a `port` table; otherwise the error says how many TCP ports the rule would hold. `pkt.proto == udp` is refused until QUIC (phase 2).
 5. **What follows the first L7 rule is decided by f-l7 for a held connection.** The rules from the first L7 rule on, and the default, must be `allow`, `drop`, `reject` or `redirect`, without a rate limit, on what f-l7 can read from the connection's tuple: the protocol, the ports, the addresses (literals, prefixes, fed tables of kinds `cidr4`, `cidr6`, `ipv4`, `ipv6`, `port`), `pkt.zone`, and L7 fields. Anything else is refused with "move it above line N". Rules above the first L7 rule decide every packet, held or not. At most 253 rules from the first L7 rule on, the default included (`l7_rule` is a byte).
@@ -3617,6 +3617,8 @@ drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
 drop if pkt.proto == udp and pkt.dst_port == 443
 redirect to wan
 ```
+
+An endpoints zone takes the same two attributes on its declaration (`endpoints pods { l7_unavailable = bypass }`).
 
 `l7_unavailable = closed | bypass` (default `closed`): what a held connection's data meets while f-l7's heartbeat is older than a second. `closed` drops it (and counts `unavailable_drop`) and resets both ends (§ "The tc companion" below); `bypass` turns the connection ALLOW and forwards it uninspected. A forwarded connection needs an action, so `bypass` is accepted only where the rules from the first L7 rule on, and the default, forward one way (`allow`, or `redirect to` one zone); with several the error lists them, and with none a bypassed connection is denied by the default. `l7_names = drops | all` (default `drops`): whether f-l7 records the name of a connection it allows as well as of one it drops (f-l7 sends `fwd` a drop event, hook `l7`, for every connection it refuses, with the name; the flow records of allowed names are not written yet).
 
@@ -3637,6 +3639,49 @@ Two things the park needs cannot be done in XDP: XDP has no checksum helpers to 
 - **Resets while f-l7 is gone.** In a zone that fails closed, a pending connection's data segment met while the heartbeat is stale is dropped (`unavailable_drop`) and goes up to the companion, which sends a RST to the server and one to the client with `bpf_clone_redirect`. The server's comes from the tuple as the box routes it, at the client's first data byte (what the server expects: no byte of a pending connection has reached it), and leaves by the port and next hop `bpf_fib_lookup` names; the client's comes from the tuple the client sent to, at the sequence number the client acknowledged, back out of the port the segment came in by. Both are built as f-l7 builds its RSTs: RST alone, no options, a window of 0, a TTL or hop limit of 64. A client therefore fails at once instead of waiting out its own timeout, and the server keeps no established socket. Where the driver keeps no XDP metadata, or the segment carries IPv4 options or IPv6 extension headers, XDP sends the client's RST alone by `XDP_TX` (`reset_tx`); a segment that came with a VLAN tag the kernel left in the frame (the inner tag of a doubly tagged one) gets the client's RST alone.
 
 The tally counts both halves (`tfo_strip`, `reset_up`, `reset_tx`, `tc_strip`, `tc_rst_server`, `tc_rst_client`, `tc_fail`). Checks: `fwl/tests/unit/test_l7_park.py` (the tag, against the model), `fwl/tests/unit/test_l7_companion.py` (both halves on real interfaces in network namespaces, native and generic XDP: the strip's checksums in both families, from raw frames and from a client's own stack, to the stack, by a redirect and through a masquerade; both RSTs' tuples and sequence numbers; a tagged segment with no companion; planted defects), `tests/test_l7_companion.cc` (the attach's lifecycle), and `tests/system/test_l7_gateway.py` (`fastopen`, with curl; `failmode`).
+
+### Endpoints zones: the park at a pod's veth
+
+L7 rules in an endpoints zone's `@tc_ingress` block hold the zone's endpoints' connections where they enter the node: at the host side of each pod's veth (`LAYER7_REDESIGN.md` § 2.1 and § 8). The zone is given both hooks, an empty `allow` block on the one its policy writes none for.
+
+```fwl
+table services {
+  kind = service
+  max = 4096
+  backends = svc_backends
+  source = "/var/lib/f/tables/services.txt"
+  writable = true
+}
+
+table svc_backends {
+  kind = backend
+  max = 65536
+  source = "/var/lib/f/tables/svc_backends.txt"
+  writable = true
+}
+
+table cluster {
+  kind = cidr4
+  max = 4096
+  source = "/var/lib/f/tables/cluster.txt"
+  writable = true
+}
+
+endpoints pods { services = services l7_unavailable = closed }
+endpoints uplink { source_check = off masquerade = cluster }
+
+@tc_ingress(pods)
+drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+allow
+```
+
+- **Where.** After the source check and the Services translation, before the rules after the first L7 rule: a connection to a ClusterIP is held, copied and decided on its backend's tuple, and the hold predicate reads the backend's port. f-l7 re-injects into the node's output path, which meets what a forwarded packet meets after the pod's veth: the route, the uplink's `@tc_egress` and its masquerade, a destination pod's veth and the Services reverse there. The flow's key is the tuple between the two translations, as at a gateway.
+- **GSO.** A pod's stack sends TSO segments of several MSS through its veth, and GRO may merge what a NIC received. Such an skb is one copy, with the size its segments are cut to in the copy event (`gso_size`), and is dropped whole; f-l7 re-injects what it holds of it in segments of that size. At most `COPY_MAX` bytes of it are copied (marked truncated); the client sends the rest again, as it sends any segment the park dropped.
+- **No companion.** A tc program can rewrite and send, so the park does what the companion does behind an XDP park, with the same code: a Fast Open SYN the rules forward loses its data where it stands (`tfo_strip`) and goes where the rules sent it; a fail-closed connection's data is dropped (`unavailable_drop`) and both ends are reset from the park (`tc_rst_server`, `tc_rst_client`): the server's by the FIB, the client's back out of its veth, where the zone's `@tc_egress` gives a Service connection's RST its frontend as it gives any reply. A segment with IPv4 options or IPv6 extension headers is dropped without RSTs. The manifest says `"hook": "tc_ingress"` for such a zone in `l7.zones` and names no companion for it; `fwd` attaches nothing beside the zone's two objects.
+- **f-l7's mark at `@tc_egress`.** Every `@tc_egress` object of a bundle with a park, at a gateway or at a pod's veth, skips its policy for a packet carrying f-l7's mark (fd.yaml `l7.mark`, which `fwd` writes into `fwl_l7_cfg`): f-l7's re-injected segments and RSTs, and the RSTs of a park at `@tc_ingress`. The connection they belong to was judged where it entered. What the hook translates it still translates: the Services reverse and the masquerade (`fwl_zone_out`) run for a marked packet as for any packet the policy passes. A bundle without a park emits the `@tc_egress` objects it did.
+- **The server-facing check** runs in the holding zone's `@tc_egress`, after the mark's skip: every reply to one of the zone's endpoints passes there last, after the uplink's reverse translation and before the Services reverse, so on the tuple the park keyed the connection by. A reply from a server pod on the same node also meets it in that pod's own veth's `@tc_ingress`, before the hold predicate, as at a gateway.
+
+Not in this release: the Kubernetes surface (FirewallPolicy's L7 fields, FQDNPolicy's `requireSNIMatch` and `sniSuffices`, `kubectl f drops` by name); the policies the agent writes hold no connection yet. Checks: `fwl/tests/unit/test_l7_tc.py` (the text; the BPF segment by segment against the model with the skb's mark, ingress interface and GSO size; on veths, a client stack's TSO segments, both RSTs through a `@tc_egress` policy that drops them unmarked, a client's Fast Open SYN; planted defects), corpus `61_l7_endpoints`, and `tests/system/test_l7_endpoints.py` (a real `fwd` and `f-l7` on a node whose uplink masquerades).
 
 ### Parse-through: what a block with a park reads past
 
