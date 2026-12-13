@@ -517,6 +517,7 @@ A block with rules by name ([kubernetes.md § Dropping by name](kubernetes.md#dr
 
 ```
 @tc_ingress(pods)
+# FirewallPolicy no-tiktok: @tc_ingress(pods), before the checks below
 # FirewallPolicy no-tiktok rule 1 (line 13): drop if pkt.proto == udp and pkt.dst_port == 443
 drop if pkt.endpoint in fwp_no_tiktok_5b6d and not (conntrack(pkt).state in [ established , related ] and not ((pkt.proto == tcp and pkt.dst_port == 443) or (pkt.proto == tcp and pkt.dst_port == 80))) and (pkt.proto == udp and pkt.dst_port == 443)
 allow if conntrack(pkt).state in [established, related] and not l7

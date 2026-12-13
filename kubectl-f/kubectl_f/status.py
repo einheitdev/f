@@ -276,11 +276,20 @@ def _firewall(doc):
     return "?"
   fw = doc.get("firewall") or {}
   enforced = len(fw.get("enforced") or ())
-  refused = len(fw.get("refused") or ())
-  if not enforced and not refused:
+  rows = fw.get("refused") or ()
+  # In force but for its rules by name (agents since 0.18): not as
+  # written, and not refused either.
+  partial = sum(1 for r in rows if r.get("in_force") == PARTIAL)
+  refused = len(rows) - partial
+  if not enforced and not rows:
     return "-"
-  return f"{enforced} in force" + (f", {refused} REFUSED" if refused
-                                   else "")
+  return (f"{enforced} in force"
+          + (f", {partial} PARTIAL" if partial else "")
+          + (f", {refused} REFUSED" if refused else ""))
+
+# What an agent's /status says is in force of a FirewallPolicy whose
+# rules by name its node does not enforce (f_agent.firewall.facts).
+PARTIAL = "all of it but its rules by name"
 
 def _fqdn(doc):
   if doc is None:

@@ -292,12 +292,18 @@ def policy_counts(doc):
   FQDNPolicy`: what the node's policy holds."""
   policy = doc.get("policy") or {}
   fw = doc.get("firewall") or {}
-  refused = len(fw.get("refused") or ())
+  rows = fw.get("refused") or ()
+  # In force but for its rules by name (firewall.facts).
+  partial = sum(1 for r in rows
+                if r.get("in_force") == "all of it but its rules by name")
+  refused = len(rows) - partial
   fq = (doc.get("fqdn") or {}).get("policies", 0)
   return (_count(policy.get("network_policies", 0), "NetworkPolicy",
                  "NetworkPolicies")
           + ", " + _count(len(fw.get("enforced") or ()), "FirewallPolicy",
                           "FirewallPolicies") + " in force"
+          + (f", {partial} in force but for their rules by name"
+             if partial else "")
           + (f" and {refused} refused" if refused else "")
           + ", " + _count(fq, "FQDNPolicy", "FQDNPolicies"))
 

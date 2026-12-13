@@ -408,6 +408,10 @@ class TestSayingSo:
            "cni": {"configured": True}, "firewall": facts}
     assert any("no-tiktok (no Layer 7; in force: all of it but its rules "
                "by name)" in p for p in status.problems(doc))
+    doc["policy"] = {"network_policies": 0}
+    assert status.policy_counts(doc) == (
+      "0 NetworkPolicies, 0 FirewallPolicies in force, 1 in force but for "
+      "their rules by name, 0 FQDNPolicies")
 
 # --- The node's text, through fwl's oracles ---------------------------------
 
