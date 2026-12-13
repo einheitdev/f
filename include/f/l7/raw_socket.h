@@ -13,6 +13,18 @@
 /// interface (a multi-WAN box's policy routes), and the source
 /// address (`ip rule from ...`). Neither needs a capability on a
 /// socket somebody else made.
+///
+/// That is the box's output path, not its forwarding path: a policy
+/// rule that selects by input interface (`ip rule iif lan0 ...`) does
+/// not see it. So where the datapath forwarded a held flow's own
+/// segments by an XDP redirect, it records the link they left by
+/// (`fwl_l7_hop`: the interface and the frame's MACs), and f-l7 sends
+/// the flow's packets as whole frames on that link through an
+/// `AF_PACKET` socket fwd makes (protocol 0, so it receives nothing;
+/// `SO_MARK` as the raw sockets). The frame then leaves as the
+/// forwarded ones did, after the route lookup forwarding made, and
+/// meets the interface's tc egress as the raw socket's packets do. A
+/// send the kernel refuses on the link goes by the raw socket.
 
 #ifndef INCLUDE_F_L7_RAW_SOCKET_H_
 #define INCLUDE_F_L7_RAW_SOCKET_H_
@@ -34,13 +46,26 @@ namespace f::l7 {
 auto MakeRawSockets(uint32_t mark) -> std::expected<std::pair<int, int>,
                                                     std::string>;
 
-/// A `Sender` over the two sockets, which it does not own.
+/// Makes the packet socket with `mark`: `AF_PACKET`, `SOCK_RAW`,
+/// protocol 0 (it sends, and receives nothing). Needs CAP_NET_RAW.
+auto MakeLinkSocket(uint32_t mark) -> std::expected<int, std::string>;
+
+/// The frame `packet` leaves as on `hop`'s link: the next hop's and
+/// the interface's MACs, the EtherType of the packet's version, then
+/// the packet. Empty for a packet that is neither IPv4 nor IPv6, or
+/// longer than `out`.
+auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
+                std::span<uint8_t> out) -> std::span<const uint8_t>;
+
+/// A `Sender` over the sockets, which it does not own. `link` is the
+/// packet socket, -1 for none: every packet then goes by the raw ones.
 class RawSender : public Sender {
  public:
-  RawSender(int fd4, int fd6) : fd4_(fd4), fd6_(fd6) {}
+  RawSender(int fd4, int fd6, int link = -1)
+      : fd4_(fd4), fd6_(fd6), link_(link) {}
 
-  auto Send(std::span<const uint8_t> packet, uint32_t ifindex)
-      -> bool override;
+  auto Send(std::span<const uint8_t> packet, const Hop& hop)
+      -> SendResult override;
 
   /// errno of the last failed send, for a log line.
   [[nodiscard]] auto LastError() const -> int {
@@ -48,8 +73,14 @@ class RawSender : public Sender {
   }
 
  private:
+  /// By the raw socket, out of `ifindex` (0: where the route says).
+  auto SendRoute(std::span<const uint8_t> packet, uint32_t ifindex) -> bool;
+  /// As a frame on `hop`'s link.
+  auto SendLink(std::span<const uint8_t> packet, const LinkHop& hop) -> bool;
+
   int fd4_;
   int fd6_;
+  int link_;
   /// Set once the kernel refused a source in IPV6_PKTINFO: from then
   /// on the interface alone is named.
   std::atomic<bool> v6_no_source_{false};

@@ -3,6 +3,8 @@
 
 #include "f/l7/raw_socket.h"
 
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -11,6 +13,7 @@
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <vector>
 
 namespace f::l7 {
 
@@ -27,6 +30,14 @@ constexpr size_t kIpv4AddrBytes = 4;
 constexpr size_t kIpv6AddrBytes = 16;
 constexpr uint8_t kVersion4 = 4;
 constexpr uint8_t kVersion6 = 6;
+constexpr size_t kMacBytes = 6;
+constexpr size_t kEtherHeader = 14;
+constexpr size_t kEtherTypeAt = 12;
+constexpr unsigned kTypeShift = 8;
+constexpr unsigned kTypeLow = 0xFF;
+// The largest frame f-l7 builds: a segment of at most 64 KiB, as any
+// buffer the segment builder fills, and the Ethernet header.
+constexpr size_t kFrameMax = kEtherHeader + 0xFFFF;
 
 auto SetMark(int fd, uint32_t mark) -> int {
   if (::setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
@@ -65,7 +76,83 @@ auto MakeRawSockets(uint32_t mark)
   return std::pair{fd4, fd6};
 }
 
-auto RawSender::Send(std::span<const uint8_t> packet, uint32_t ifindex)
+auto MakeLinkSocket(uint32_t mark) -> std::expected<int, std::string> {
+  // Protocol 0: no packet type is registered for it, so the socket is
+  // handed nothing the box receives; it only sends.
+  int fd = ::socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return std::unexpected(
+        std::format("packet socket: {}", std::strerror(errno)));
+  }
+  if (int err = SetMark(fd, mark)) {
+    ::close(fd);
+    return std::unexpected(
+        std::format("SO_MARK on the packet socket: {}", std::strerror(err)));
+  }
+  return fd;
+}
+
+auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
+                std::span<uint8_t> out) -> std::span<const uint8_t> {
+  if (packet.empty() || packet.size() + kEtherHeader > out.size()) {
+    return {};
+  }
+  uint16_t type = 0;
+  uint8_t version = packet[0] >> kVersionShift;
+  if (version == kVersion4 && packet.size() >= kIpv4Min) {
+    type = ETH_P_IP;
+  } else if (version == kVersion6 && packet.size() >= kIpv6Len) {
+    type = ETH_P_IPV6;
+  } else {
+    return {};
+  }
+  std::memcpy(out.data(), hop.dmac.data(), kMacBytes);
+  std::memcpy(out.data() + kMacBytes, hop.smac.data(), kMacBytes);
+  out[kEtherTypeAt] = static_cast<uint8_t>(type >> kTypeShift);
+  out[kEtherTypeAt + 1] = static_cast<uint8_t>(type & kTypeLow);
+  std::memcpy(out.data() + kEtherHeader, packet.data(), packet.size());
+  return out.first(kEtherHeader + packet.size());
+}
+
+auto RawSender::Send(std::span<const uint8_t> packet, const Hop& hop)
+    -> SendResult {
+  if (hop.link && link_ >= 0 && SendLink(packet, *hop.link)) {
+    return SendResult::kLink;
+  }
+  return SendRoute(packet, hop.ifindex) ? SendResult::kRoute
+                                        : SendResult::kFailed;
+}
+
+auto RawSender::SendLink(std::span<const uint8_t> packet, const LinkHop& hop)
+    -> bool {
+  // One buffer a thread: workers send at once, and a frame is too big
+  // for the stack.
+  thread_local std::vector<uint8_t> buf(kFrameMax);
+  auto frame = BuildFrame(packet, hop, buf);
+  if (frame.empty()) {
+    return false;
+  }
+  sockaddr_ll to{};
+  to.sll_family = AF_PACKET;
+  // In network order, as the frame carries it.
+  std::memcpy(&to.sll_protocol, frame.data() + kEtherTypeAt,
+              sizeof(to.sll_protocol));
+  to.sll_ifindex = static_cast<int>(hop.ifindex);
+  to.sll_halen = kMacBytes;
+  std::memcpy(&to.sll_addr[0], hop.dmac.data(), kMacBytes);
+  // sendto(2) takes the generic address.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  const auto* addr = reinterpret_cast<const sockaddr*>(&to);
+  ssize_t w = ::sendto(link_, frame.data(), frame.size(),
+                       MSG_DONTWAIT | MSG_NOSIGNAL, addr, sizeof(to));
+  if (w != static_cast<ssize_t>(frame.size())) {
+    last_error_.store(w < 0 ? errno : EMSGSIZE, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
+}
+
+auto RawSender::SendRoute(std::span<const uint8_t> packet, uint32_t ifindex)
     -> bool {
   if (packet.empty()) {
     return false;

@@ -59,7 +59,11 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   EXPECT_EQ(kStatNames[24], "reset_up");
   EXPECT_EQ(kStatNames[29], "tc_fail");
   // A flow to the box itself, after every older slot.
-  EXPECT_EQ(kStatNames.back(), "local");
+  EXPECT_EQ(kStatNames[30], "local");
+  // The link guard's refusals, after every older slot.
+  EXPECT_EQ(kStatNames.back(), "link_refused");
+  EXPECT_EQ(kCfgLinkMark, 2U);
+  EXPECT_EQ(kRefusalReasons.at(4), "no_link");
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

@@ -241,6 +241,10 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     j["late_reinjections"] = Counter(last, "late_reinjected");
     j["resends"] = {{"guard", Counter(last, "guard_resends")},
                     {"released", Counter(last, "frozen_resends")}};
+    // Packets sent as frames on the link the flow was forwarded by,
+    // and sends on it the kernel refused (sent by the raw socket).
+    j["link"] = {{"sent", Counter(last, "link_sent")},
+                 {"fallback", Counter(last, "link_fallback")}};
     // Every deny is two resets; the caps and a zone the ruleset lacks
     // are denies no rule made.
     auto cap_source = Counter(last, "cap_source");

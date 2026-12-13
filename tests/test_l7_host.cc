@@ -190,6 +190,21 @@ auto Connect(const std::string& path) -> int {
   return fd;
 }
 
+/// An attacher that attaches anywhere, and has refused nothing.
+class AllAttach : public GuardAttacher {
+ public:
+  auto Interfaces() -> std::vector<int> override { return {1, 2}; }
+  auto Attach(int /*ifindex*/) -> std::expected<void, std::string> override {
+    return {};
+  }
+  void Detach(int /*ifindex*/) override {}
+  void Sweep(const std::set<int>& /*keep*/) override {}
+  auto Refusals(uint64_t* /*count*/, DropRecord* /*last*/, int* /*reason*/)
+      -> bool override {
+    return false;
+  }
+};
+
 // Root only: the raw sockets need CAP_NET_RAW.
 TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   const auto dir = std::filesystem::temp_directory_path() /
@@ -213,6 +228,7 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   bundle.l7_manifest = {{"abi", 1}, {"zones", nlohmann::json::object()}};
   bundle.l7_ring_fds = {p[0], p[0], p[0], p[0]};
   bundle.conntrack_fd = p[0];
+  // A bundle compiled before `fwl_l7_hop`: no link to send on.
   int client = Connect(sock);
   ASSERT_GE(client, 0);
   host.OnListen();
@@ -231,6 +247,37 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   EXPECT_GE(h->Fd(l7::kFdConntrack), 0);
   EXPECT_EQ(h->Fd(l7::kFdConntrack6), -1);
   EXPECT_GE(h->Fd(l7::kFdRaw4), 0);
+  EXPECT_EQ(h->Fd(l7::kFdLink), -1);
+  EXPECT_EQ(h->Fd(l7::kFdHop), -1);
+  EXPECT_TRUE(host.Status()["link"]);
+  h->CloseAll();
+  // With it but no link guard in the bundle: still none.
+  bundle.l7_hop_fd = p[0];
+  host.Offer(bundle, dir.string());
+  h = l7::RecvHandoff(client);
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_EQ(h->Fd(l7::kFdLink), -1);
+  h->CloseAll();
+  // With the guard standing at every interface, the packet socket and
+  // the map go together.
+  bundle.l7_manifest["link_guard"] = {{"object", "fwl_l7_guard.bpf.o"},
+                                      {"program", "fwl_l7_link_guard"}};
+  std::string asked;
+  host.SetGuardAttacherFactory(
+      [&asked](const std::string& path, const std::string& program,
+               const std::string& /*pin_root*/)
+          -> std::expected<std::unique_ptr<GuardAttacher>, std::string> {
+        asked = path + " " + program;
+        return std::make_unique<AllAttach>();
+      });
+  host.Offer(bundle, dir.string());
+  h = l7::RecvHandoff(client);
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_EQ(asked, (dir / "fwl_l7_guard.bpf.o").string() +
+                       " fwl_l7_link_guard");
+  EXPECT_TRUE(host.Status()["link_guard"]["active"]);
+  EXPECT_GE(h->Fd(l7::kFdLink), 0);
+  EXPECT_GE(h->Fd(l7::kFdHop), 0);
   ASSERT_GE(h->Fd(l7::kFdDrops), 0);
   l7::DropNotice n;
   n.zone_id = 7;
@@ -269,7 +316,7 @@ TEST(L7HostTest, AClientIsHandedTheParkAndSendsDropsBack) {
   host.OnListen();
   auto h2 = l7::RecvHandoff(again);
   ASSERT_TRUE(h2.has_value()) << h2.error();
-  EXPECT_EQ(host.Status()["handoffs"], 2);
+  EXPECT_EQ(host.Status()["handoffs"], 4);
   h2->CloseAll();
   ::close(again);
   host.Stop();

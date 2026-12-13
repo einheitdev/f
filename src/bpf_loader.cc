@@ -1853,6 +1853,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.l7_stats_fd = -1;
   handles.l7_local4_fd = -1;
   handles.l7_local6_fd = -1;
+  handles.l7_hop_fd = -1;
   handles.l7_local_written.clear();
   handles.l7_manifest = nullptr;
   handles.endpoint_zone_ids.clear();
@@ -1995,6 +1996,9 @@ auto SyncObjectMaps(
   if (handles.l7_local6_fd < 0) {
     handles.l7_local6_fd =
         FindMap(obj, std::string(l7::kLocalMap6).c_str());
+  }
+  if (handles.l7_hop_fd < 0) {
+    handles.l7_hop_fd = FindMap(obj, std::string(l7::kHopMap).c_str());
   }
 
   // Populate this object's geoip LPM tries from the bundle's

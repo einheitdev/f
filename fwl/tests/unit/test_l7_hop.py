@@ -1,0 +1,309 @@
+"""The link a held flow's segments leave by (`l7_abi.HOP_MAP`).
+
+`LAYER7_REDESIGN.md` § 2.6. f-l7's raw sockets send through the box's
+output path, whose route lookup has no input interface: a policy rule
+that selects by it (`ip rule iif lan0 lookup 100`) matches the
+forwarded segments of a flow and not the bytes f-l7 sends for it. So
+the client-facing XDP program records, for each segment of a held flow
+it lets through and the rules redirect to one port, that port and the
+MACs the segment left with (`fwl_l7_hop`), and f-l7 sends the flow's
+bytes as frames on that link. Anything else (the stack, a flood, a
+tagged frame) takes the record out, and f-l7 sends by the raw socket.
+
+Text first: the map, its sharing and lifetime, where the park marks a
+segment and where the wrapper records it, and nothing of it in an
+endpoints zone's tc park. Then the BPF with BPF_PROG_TEST_RUN, in a
+network namespace of its own where the FIB has a route by an input
+interface rule and a next hop whose MAC it knows (root: CAP_BPF,
+CAP_SYS_ADMIN, CAP_NET_ADMIN; skipped without).
+"""
+import socket
+import struct
+
+import pytest
+
+from fwl import bpf_runner, emitter, l7_abi, l7_bench, l7park
+from fwl.interpreter import XdpAction
+from tests.unit.test_l7_companion import FLOOD, REDIRECT, ROUTED, with_park
+from tests.unit.test_l7_tc import _pods
+
+_SKIP_NO_NETNS = pytest.mark.skipif(
+  not (bpf_runner._can_load_bpf() and bpf_runner.can_build_netns()),
+  reason="needs CAP_BPF, CAP_SYS_ADMIN and CAP_NET_ADMIN")
+
+C4, S4 = "10.0.0.2", "198.51.100.7"
+C6, S6 = "2001:db8:1::2", "2001:db8:2::7"
+HELLO = b"\x16\x03\x01" + bytes(range(200))
+
+
+def _src(text=REDIRECT, zone="lan", position=0) -> str:
+  return emitter.emit(with_park(text, zone, position))
+
+
+class TestTheMap:
+  def test_shared_pinned_and_kept_across_a_reload(self):
+    kind = emitter._map_kind(l7_abi.HOP_MAP)
+    assert kind.scope is emitter.MapScope.SHARED
+    assert kind.lifetime is emitter.MapLifetime.FLOW
+    files = emitter.emit_bundle(with_park(REDIRECT, "lan", 0))
+    assert emitter._maybe_pin(l7park.HOP_DECL, True) in files["lan.bpf.c"]
+    names = emitter.persistent_map_names(with_park(REDIRECT, "lan", 0))
+    assert l7_abi.HOP_MAP in names
+
+  def test_a_bundle_without_a_park_has_none(self):
+    from fwl import analyzer, parser  # pylint: disable=import-outside-toplevel
+    prog = analyzer.analyze(parser.parse(REDIRECT))
+    assert l7_abi.HOP_MAP not in emitter.persistent_map_names(prog)
+    assert l7_abi.HOP_MAP not in emitter.emit(prog)
+
+  def test_keyed_by_the_events_tuple_valued_as_the_abi_says(self):
+    src = _src()
+    decl = src[src.index("BPF_MAP_TYPE_LRU_HASH);\n  __uint(max_entries, "
+                         f"{l7_abi.HOP_MAX});"):]
+    decl = decl[:decl.index(f"{l7_abi.HOP_MAP} SEC")]
+    assert "__type(key, struct fwl_l7_tuple);" in decl
+    assert "__type(value, struct fwl_l7_hop);" in decl
+    assert l7_abi.HOP_SIZE == 16
+    assert l7_abi.HOP_OFFSETS == {"ifindex": 0, "dmac": 4, "smac": 10}
+    key = l7_abi.tuple_key(4, C4, S4, 40000, 443)
+    assert len(key) == l7_abi.TUPLE_SIZE == 40
+    assert key[:4] == socket.inet_aton(C4) and key[16:20] == (
+      socket.inet_aton(S4))
+    assert struct.unpack_from("<HHB", key, 32) == (40000, 443, 4)
+    hop = l7_abi.Hop(7, b"\x02" * 6, b"\x04" * 6)
+    assert l7_abi.Hop.unpack(hop.pack()) == hop
+    with pytest.raises(l7_abi.L7AbiError):
+      l7_abi.Hop.unpack(b"\0" * 15)
+
+
+class TestWhereItIsWritten:
+  def test_the_park_marks_what_it_lets_through_of_a_held_flow(self):
+    src = _src()
+    park = src[src.index("static __always_inline int fwl_l7_park("):]
+    park = park[:park.index("\n}\n")]
+    # A pending flow's ACK, and a guarded flow's segments past the
+    # guard or without data; not the SYN, which a spoofed flood sends
+    # by the thousand.
+    assert park.count("fwl_l7_want_hop(&p);") == 3
+    syn = park[park.index("// A SYN."):park.index("if (!v) {\n    // Evicted")]
+    assert "fwl_l7_want_hop" not in syn
+    pend = park[park.index("if (!p.paylen) {\n    fwl_l7_want_hop"):]
+    assert pend.index("fwl_l7_want_hop") < pend.index("return FWL_L7_GO;")
+
+  def test_nothing_dropped_is_marked(self):
+    """A held copy is dropped, and so is a guarded one: were either
+    marked, the drop would take the flow's record out just when f-l7
+    needs it."""
+    src = _src()
+    park = src[src.index("static __always_inline int fwl_l7_park("):]
+    park = park[:park.index("\n}\n")]
+    for block in park.split("return XDP_DROP;")[:-1]:
+      tail = block[block.rfind("return "):] if "return " in block else block
+      assert "fwl_l7_want_hop" not in tail.split("\n", 1)[-1]
+
+  def test_the_wrapper_records_a_redirect_to_one_port(self):
+    src = _src()
+    hop_of = src[src.index("static __always_inline void fwl_l7_hop_of("):]
+    hop_of = hop_of[:hop_of.index("\n}\n")]
+    assert "act == XDP_REDIRECT" in hop_of
+    assert "ifindex != 0xFFFFFFFFu" in hop_of
+    assert "eth->h_proto == bpf_htons(ETH_P_IP)" in hop_of
+    assert "bpf_map_update_elem(&fwl_l7_hop" in hop_of
+    assert "bpf_map_delete_elem(&fwl_l7_hop" in hop_of
+    after = src[src.index("static __always_inline int fwl_l7_after("):]
+    assert "if (s->hop) fwl_l7_hop_of(ctx, s, act);" in after
+    note = src[src.index("static __always_inline void fwl_l7_note("):]
+    assert "if (!s || !(s->tfo || s->hop)) return;" in note
+
+  def test_an_endpoints_zones_park_records_nothing(self):
+    files = emitter.emit_bundle(_pods())
+    src = next(v for k, v in files.items()
+               if k.endswith(".bpf.c") and "fwl_l7_park(" in v
+               and 'SEC("tc")' in v)
+    assert "fwl_l7_hop_of" not in src
+    want = src[src.index("static __always_inline void fwl_l7_want_hop("):]
+    want = want[:want.index("\n}\n")]
+    assert "bpf_map" not in want
+
+
+# --- The BPF, in a namespace of its own ---------------------------------
+
+# The box: lo is where BPF_PROG_TEST_RUN says a frame came in, d0 the
+# uplink the main table routes the server's network by, d1 the one an
+# input-interface rule picks for what comes in on lo.
+NEXT_HOP_0 = "02:aa:00:00:00:01"
+NEXT_HOP_1 = "02:aa:00:00:00:02"
+SETUP = [
+  ["ip", "link", "set", "lo", "up"],
+  ["sysctl", "-qw", "net.ipv4.ip_forward=1"],
+  ["sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"],
+  ["ip", "link", "add", "d0", "address", "02:bb:00:00:00:01", "type",
+   "dummy"],
+  ["ip", "link", "add", "d1", "address", "02:bb:00:00:00:02", "type",
+   "dummy"],
+  ["ip", "link", "set", "d0", "up"],
+  ["ip", "link", "set", "d1", "up"],
+  ["ip", "addr", "add", "192.0.2.1/24", "dev", "d0"],
+  ["ip", "addr", "add", "203.0.113.1/24", "dev", "d1"],
+  ["ip", "-6", "addr", "add", "2001:db8:f0::1/64", "dev", "d1", "nodad"],
+  ["ip", "neigh", "replace", "192.0.2.9", "lladdr", NEXT_HOP_0, "dev",
+   "d0", "nud", "permanent"],
+  ["ip", "neigh", "replace", "203.0.113.9", "lladdr", NEXT_HOP_1, "dev",
+   "d1", "nud", "permanent"],
+  ["ip", "-6", "neigh", "replace", "2001:db8:f0::9", "lladdr", NEXT_HOP_1,
+   "dev", "d1", "nud", "permanent"],
+  ["ip", "route", "add", "198.51.100.0/24", "via", "192.0.2.9", "dev",
+   "d0"],
+  ["ip", "route", "add", "default", "via", "203.0.113.9", "dev", "d1",
+   "table", "100"],
+  ["ip", "-6", "route", "add", "default", "via", "2001:db8:f0::9", "dev",
+   "d1", "table", "100"],
+  ["ip", "rule", "add", "iif", "lo", "lookup", "100", "pref", "100"],
+  ["ip", "-6", "rule", "add", "iif", "lo", "lookup", "100", "pref", "100"],
+]
+
+TWO_UPLINKS = """\
+zone lan = [lan]
+zone wan = [d0, d1]
+
+@xdp(lan)
+redirect to wan
+"""
+
+
+def _mac(text: str) -> bytes:
+  return bytes(int(x, 16) for x in text.split(":"))
+
+
+def _in_netns(fn):
+  return bpf_runner.in_private_netns(fn, (), SETUP)
+
+
+def _uplinks(b) -> None:
+  """The wan zone's devmap as fwd fills it: d0, d1."""
+  for slot, dev in enumerate(("d0", "d1")):
+    b.map_put("fwl_devmap_wan", struct.pack("<I", slot),
+              struct.pack("<I", socket.if_nametoindex(dev)))
+
+
+def _hop(b, c, s, cport, sport=443):
+  h = b.hop(c, s, cport, sport)
+  return None if h is None else (h.ifindex, h.dmac.hex(":"), h.smac.hex(":"))
+
+
+@_SKIP_NO_NETNS
+class TestRecorded:
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_a_routed_ack_records_the_iif_rules_link(self, client, server):
+    """The main table sends the server's network out of d0; the rule
+    for what comes in on lo sends it out of d1, and that is the link
+    the handshake's ACK left by, with the next hop's MAC the FIB gave.
+    The SYN records nothing: a spoofed flood would churn the map."""
+    def run():
+      with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(client, server, 40000, 443, seq=1, flags="S"))
+        after_syn = _hop(b, client, server, 40000)
+        act, out = b.run(l7_bench.frame(client, server, 40000, 443, seq=2,
+                                        ack=9, flags="A"))
+        return (after_syn, act, out[:12].hex(),
+                _hop(b, client, server, 40000), socket.if_nametoindex("d1"))
+    after_syn, act, macs, hop, d1 = _in_netns(run)
+    assert after_syn is None
+    assert act == XdpAction.REDIRECT
+    assert hop == (d1, NEXT_HOP_1, "02:bb:00:00:00:02")
+    # What was recorded is what the frame left with.
+    assert macs == (_mac(NEXT_HOP_1) + _mac("02:bb:00:00:00:02")).hex()
+
+  def test_a_pending_flows_ack_writes_it_again_and_its_data_does_not(self):
+    def run():
+      with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
+        first = _hop(b, C4, S4, 40000)
+        key = l7_abi.tuple_key(4, C4, S4, 40000, 443)
+        b._lib.bpf_map_delete_elem(b._map_fd(l7_abi.HOP_MAP), key)
+        gone = _hop(b, C4, S4, 40000)
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                      flags="A"))
+        again = _hop(b, C4, S4, 40000)
+        hold, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                       flags="PA", payload=HELLO))
+        return first, gone, act, again, hold, _hop(b, C4, S4, 40000)
+    first, gone, act, again, hold, after = _in_netns(run)
+    assert first is not None and gone is None
+    assert act == XdpAction.REDIRECT and again == first
+    # The held copy is dropped, and the record stays for f-l7's send.
+    assert hold == XdpAction.DROP and after == first
+
+  def test_a_guarded_copy_leaves_the_record(self):
+    def run():
+      with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
+        b.verdict(C4, S4, 40000, 443, l7_abi.L7_ALLOW, guard=len(HELLO))
+        first = _hop(b, C4, S4, 40000)
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                      flags="PA", payload=HELLO))
+        return first, act, _hop(b, C4, S4, 40000)
+    first, act, after = _in_netns(run)
+    assert first is not None
+    assert act == XdpAction.DROP and after == first
+
+  def test_a_flow_handed_to_the_stack_has_none(self):
+    """The rules pass the SYN up: the kernel forwards the flow, and
+    f-l7 sends through the output path as the kernel does."""
+    def run():
+      with l7_bench.L7Bench(_src(ROUTED)) as b:
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                      flags="A"))
+        return act, _hop(b, C4, S4, 40000)
+    assert _in_netns(run) == (XdpAction.PASS, None)
+
+  def test_a_flood_has_none(self):
+    def run():
+      with l7_bench.L7Bench(_src(FLOOD)) as b:
+        b.map_put("fwl_devmap_wan", struct.pack("<I", 0),
+                  struct.pack("<I", socket.if_nametoindex("d0")))
+        # A destination no table routes: bridged, flooded to the zone.
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, "100.64.0.1", 40000, 443, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, "100.64.0.1", 40000, 443, seq=2,
+                                      ack=9, flags="A"))
+        return act, _hop(b, C4, "100.64.0.1", 40000)
+    act, hop = _in_netns(run)
+    assert hop is None
+
+  def test_a_tagged_frame_has_none_and_takes_an_old_one_out(self):
+    """A tagged frame is bridged with its tag (`fwl_route_l2`); a frame
+    without it on that link would be on another segment."""
+    def run():
+      with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
+        first = _hop(b, C4, S4, 40000)
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=3, ack=9,
+                                      flags="A", vlan=7))
+        return first, act, _hop(b, C4, S4, 40000)
+    first, act, after = _in_netns(run)
+    assert first is not None
+    assert act == XdpAction.REDIRECT and after is None
+
+  def test_a_flow_not_held_is_not_recorded(self):
+    def run():
+      with l7_bench.L7Bench(_src(TWO_UPLINKS)) as b:
+        _uplinks(b)
+        b.run(l7_bench.frame(C4, S4, 40000, 22, seq=1, flags="S"))
+        act, _ = b.run(l7_bench.frame(C4, S4, 40000, 22, seq=2, ack=9,
+                                      flags="A"))
+        return act, _hop(b, C4, S4, 40000, 22)
+    assert _in_netns(run) == (XdpAction.REDIRECT, None)

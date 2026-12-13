@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <map>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,17 +65,46 @@ class FakeCt : public CtMap {
 struct Sent {
   Bytes packet;
   uint32_t ifindex = 0;
+  std::optional<LinkHop> link;
 };
 
 class FakeSender : public Sender {
  public:
-  auto Send(std::span<const uint8_t> packet, uint32_t ifindex)
-      -> bool override {
-    sent.push_back({Bytes(packet.begin(), packet.end()), ifindex});
-    return true;
+  auto Send(std::span<const uint8_t> packet, const Hop& hop)
+      -> SendResult override {
+    sent.push_back({Bytes(packet.begin(), packet.end()), hop.ifindex,
+                    hop.link});
+    if (hop.link && !refuse_link) {
+      return SendResult::kLink;
+    }
+    return SendResult::kRoute;
   }
 
   std::vector<Sent> sent;
+  /// The kernel refusing every send on a link: the raw socket's then.
+  bool refuse_link = false;
+};
+
+class FakeHops : public HopMap {
+ public:
+  auto Lookup(const Tuple& key) -> std::optional<LinkHop> override {
+    ++lookups;
+    auto it = hops.find(KeyBytesOf(key));
+    if (it == hops.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  static auto KeyBytesOf(const Tuple& key) -> Bytes {
+    RawTuple raw = RawTupleOf(key);
+    Bytes b(sizeof(raw));
+    std::memcpy(b.data(), &raw, sizeof(raw));
+    return b;
+  }
+
+  std::map<Bytes, LinkHop> hops;
+  int lookups = 0;
 };
 
 class FakeDrops : public DropSink {
@@ -349,6 +379,120 @@ TEST_F(DaemonTest, DeniedSniResetsBothSidesAndNamesIt) {
   EXPECT_EQ(drops.notices[0].block_rule, 0U);
   EXPECT_EQ(drops.notices[0].policy_id, 42U);
   EXPECT_EQ(worker->Flows(), 0U);
+}
+
+/// The link the datapath recorded for the flow (`fwl_l7_hop`).
+auto Link(uint32_t ifindex, uint8_t tag) -> LinkHop {
+  LinkHop hop;
+  hop.ifindex = ifindex;
+  hop.dmac = {0x02, 0, 0, 0, 0, tag};
+  hop.smac = {0x02, 0, 0, 0, 1, tag};
+  return hop;
+}
+
+class LinkTest : public DaemonTest {
+ protected:
+  void SetUp() override {
+    DaemonTest::SetUp();
+    worker->Rebind(CtMaps{.ct4 = &ct, .ct6 = nullptr, .hops = &hops}, &sender,
+                   &drops);
+  }
+
+  FakeHops hops;
+};
+
+constexpr uint32_t kUplink2 = 9;
+
+TEST_F(LinkTest, AllowedBytesGoOnTheLinkTheFlowWasForwardedBy) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  ASSERT_TRUE(sender.sent[0].link.has_value());
+  EXPECT_EQ(sender.sent[0].link->ifindex, kUplink2);
+  EXPECT_EQ(sender.sent[0].link->dmac, Link(kUplink2, 1).dmac);
+  EXPECT_EQ(sender.sent[0].link->smac, Link(kUplink2, 1).smac);
+  // The interface the park's FIB lookup named, should the link refuse.
+  EXPECT_EQ(sender.sent[0].ifindex, kWanIf);
+  EXPECT_EQ(PayloadOf(sender.sent[0].packet), hello);
+  EXPECT_EQ(shared->counters.link_sent.load(), 1U);
+  EXPECT_EQ(shared->counters.packets_sent.load(), 1U);
+  EXPECT_EQ(shared->counters.link_fallback.load(), 0U);
+}
+
+TEST_F(LinkTest, WithNoLinkRecordedTheBytesGoByTheRoute) {
+  // The flow's segments went to the stack (or none was forwarded yet):
+  // the raw socket, through the output path, as before.
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_FALSE(sender.sent[0].link.has_value());
+  EXPECT_EQ(sender.sent[0].ifindex, kWanIf);
+  EXPECT_GE(hops.lookups, 1);
+  EXPECT_EQ(shared->counters.link_sent.load(), 0U);
+}
+
+TEST_F(LinkTest, ALinkTheKernelRefusesIsSentByTheRoute) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  sender.refuse_link = true;
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  EXPECT_EQ(shared->counters.link_fallback.load(), 1U);
+  EXPECT_EQ(shared->counters.link_sent.load(), 0U);
+  EXPECT_EQ(shared->counters.packets_sent.load(), 1U);
+  EXPECT_EQ(shared->counters.send_errors.load(), 0U);
+}
+
+TEST_F(LinkTest, ADenysServerRstsGoOnTheLinkAndTheClientsByTheRoute) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  Feed({.ack = 777, .payload = Str(testing::TypicalHello("x.bad.example"))});
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 2U);
+  // The server's as the held bytes would have gone.
+  ASSERT_TRUE(rsts[0].link.has_value());
+  EXPECT_EQ(rsts[0].link->ifindex, kUplink2);
+  // The client's from the tuple it sent to, out of the port it came by.
+  EXPECT_FALSE(rsts[1].link.has_value());
+  EXPECT_EQ(rsts[1].ifindex, kLanIf);
+  EXPECT_EQ(shared->counters.rsts.load(), 2U);
+}
+
+TEST_F(LinkTest, AGuardsResendGoesOnTheLinkRecordedNow) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello});
+  // The next hop's MAC changed since: the resend takes what the
+  // datapath recorded last, not what the first send found.
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 2);
+  sender.sent.clear();
+  Feed({.kind = Kind::kGuard, .payload = hello, .id = 0x200});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  ASSERT_TRUE(sender.sent[0].link.has_value());
+  EXPECT_EQ(sender.sent[0].link->dmac, Link(kUplink2, 2).dmac);
+  EXPECT_EQ(PayloadOf(sender.sent[0].packet), hello);
+}
+
+TEST_F(LinkTest, ALateCopyGoesOnTheLinkOfItsFlow) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  ConnValue& v = ct.entries[KeyOf(KeyTuple())];
+  v.l7_state = static_cast<uint8_t>(State::kAllow);
+  v.l7_guard = 0;
+  Feed({.seq = kBase + 500, .payload = "late bytes"});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  ASSERT_TRUE(sender.sent[0].link.has_value());
+  EXPECT_EQ(sender.sent[0].link->ifindex, kUplink2);
+}
+
+TEST_F(LinkTest, AnotherFlowsLinkIsNotTaken) {
+  Pend(KeyTuple());
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple(61001))] = Link(kUplink2, 1);
+  Feed({.payload = Str(testing::TypicalHello("www.good.example"))});
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_FALSE(sender.sent[0].link.has_value());
 }
 
 // `show l7 flows` names a flow by its conntrack key: a denied flow's

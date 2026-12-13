@@ -846,6 +846,10 @@ def _emit_bundle_dir(program: ast.Program, bundle_dir: Path,
                            comp["object"], isa)
       if not built:
         comp["object"] = None
+    guard = l7_meta.get("link_guard")
+    if guard is not None and not _compile_one(
+        files[guard["source"]], bundle_dir, guard["object"], isa):
+      guard["object"] = None
   # XDP NodePort acceleration: only where a zone asks, so every other
   # manifest is the one it was.
   accel_meta = accel.manifest(program, compiled_objects)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import hashlib
 import re
 
@@ -26,6 +27,7 @@ from . import flow_abi
 from . import l7_abi
 from . import l7park
 from . import l7_companion
+from . import l7_guard
 from . import l7_rules
 from . import log_abi
 from . import parse_through as pt
@@ -1110,6 +1112,28 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ) for name in l7_abi.LOCAL_MAPS),
   _MapKind(
+    l7_abi.HOP_MAP, MapScope.SHARED,
+    "the link each held flow's segments last left by, which the zone "
+    "that holds the flow writes and f-l7 reads by the flow's tuple: "
+    "one f-l7 serves every zone",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the flow's tuple and written by what forwarding did, "
+      "from no policy. A map discarded at a reload would send a held "
+      "flow's segments by the raw socket until its next forwarded "
+      "segment wrote it again"
+    ),
+  ),
+  _MapKind(
+    l7_abi.REFUSAL_MAP, MapScope.SHARED,
+    "the last frame the link guard refused, which fwd reads to name it",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "one diagnostic slot: a reload starts it empty, as the tally the "
+      "refusals are counted in"
+    ),
+  ),
+  _MapKind(
     l7_abi.SCRATCH_MAP, MapScope.PRIVATE,
     "the copy event being built and the wire tuple remembered before "
     "the block's rewrites, per CPU, for one packet at a time; never "
@@ -1141,7 +1165,7 @@ _LITERAL_NAME_RE = re.compile(r"\w+")
 
 
 # The Layer 7 maps a unit declares only where it holds flows.
-_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS
+_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS + (l7_abi.HOP_MAP,)
 
 
 def persistent_map_names(
@@ -1226,6 +1250,7 @@ def persistent_map_names(
       names.extend(l7_abi.RING_MAPS)
       names.append(l7_abi.CFG_MAP)
       names.extend(l7_abi.LOCAL_MAPS)
+      names.append(l7_abi.HOP_MAP)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
@@ -13861,6 +13886,11 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"zone {zp.zone_name!r}'s tc companion would be {name!r}, which "
         f"another object of the bundle already is. Rename the zone.")
     files[name] = emit_l7_companion(zp.zone_name)
+  # What may leave by f-l7's packet socket, where it is handed one:
+  # only where some zone's XDP program records the links held flows
+  # leave by (l7_guard.py).
+  if l7park.records_links(program):
+    files[l7_guard.SOURCE] = emit_l7_guard()
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
@@ -14185,6 +14215,26 @@ def emit_l7_companion(zone: str, pinned: bool = True) -> str:
   # A single object (`pinned` False) is checked as `emit`'s are.
   _check_map_scopes(src, MapNames(
     zone=l7_companion.object_stem(zone) if pinned else None))
+  return src
+
+
+def emit_l7_guard(pinned: bool = True) -> str:
+  """The link guard (`l7_guard.py`): the conntrack maps, the park's
+  heartbeat, tally and link records, each the zone objects' own
+  declaration, pinned (but where `pinned` is False, for the tests), and
+  the last refusal."""
+  pin = functools.partial(_maybe_pin, pinned=pinned)
+  src = (
+    f"{_HEADER}\n"
+    f"{l7_abi.c_defines()}\n"
+    f"{l7_abi.C_STRUCTS}\n"
+    f"{pin(_CONNTRACK_DECL)}\n"
+    f"{pin(_CONNTRACK6_DECL)}\n"
+    f"{l7_guard.decls(pin)}\n"
+    f"{l7_guard.PROGRAM_C}\n"
+    f'char _license[] SEC("license") = "GPL";\n'
+  )
+  _check_map_scopes(src, MapNames(zone="fwl_l7_guard" if pinned else None))
   return src
 
 
