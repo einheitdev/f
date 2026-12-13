@@ -212,9 +212,13 @@
   }
 
   function fill(rule, comment) {
-    ['action', 'counter', 'proto', 'src_kind', 'dst_kind', 'ports', 'limit']
+    ['action', 'counter', 'proto', 'src_kind', 'dst_kind', 'ports', 'limit',
+     'name_field', 'name_op', 'name']
       .forEach(function (k) {
-        if (field(k)) field(k).value = rule[k] || (k === 'proto' ? 'any' : '');
+        if (!field(k)) return;
+        var empty = k === 'proto' ? 'any'
+            : k === 'name_field' ? 'none' : k === 'name_op' ? '==' : '';
+        field(k).value = rule[k] || empty;
       });
     ['src', 'dst'].forEach(function (side) {
       var which = field(side + '_kind');
@@ -234,7 +238,8 @@
   function values() {
     var v = {};
     ['op', 'zone', 'index', 'position', 'action', 'counter', 'proto',
-     'src_kind', 'dst_kind', 'ports', 'limit', 'comment']
+     'src_kind', 'dst_kind', 'ports', 'limit', 'comment', 'name_field',
+     'name_op', 'name']
       .forEach(function (k) {
         if (field(k)) v[k] = field(k).value;
       });
@@ -250,14 +255,43 @@
   function sync() {
     if (!form) return;
     var v = values();
+    var named = !!v.name_field && v.name_field !== 'none';
     $('#f-counter').hidden = v.action !== 'count';
-    $('#f-limit').hidden = v.action === 'count';
+    // A rate limit counts packets, and a name is read once: a rule by
+    // name has none.
+    $('#f-limit').hidden = v.action === 'count' || named;
+    if (named) field('limit').value = '';
     $('#f-src').hidden = v.src_kind !== 'address';
     var st = $('#f-src-table');
     if (st) st.hidden = v.src_kind !== 'table';
     $('#f-dst').hidden = v.dst_kind !== 'address';
     var dt = $('#f-dst-table');
     if (dt) dt.hidden = v.dst_kind !== 'table';
+    // By name: decided once per connection by f-l7, on TCP, and its
+    // ports default to the field's (443 for TLS, 80 for HTTP).
+    var byName = !!v.name_field && v.name_field !== 'none';
+    if (byName && v.proto !== 'tcp') {
+      field('proto').value = 'tcp';
+      v.proto = 'tcp';
+    }
+    var nf = $('#f-name');
+    if (nf) {
+      nf.hidden = !byName;
+      $('#f-name-op').hidden = !byName;
+      var input = field('name');
+      input.placeholder = v.name_op === 'in' ? 'blocked_names'
+          : v.name_op === 'ends_with' ? '.example.com' : 'www.example.com';
+      // A table is a name of the policy's; a name or a suffix is the
+      // server's to say, checked when the rule is.
+      if (v.name_op === 'in') {
+        input.dataset.w = 'ident';
+      } else {
+        delete input.dataset.w;
+      }
+      field('ports').placeholder = byName
+          ? (v.name_field === 'http.host' ? '80' : '443')
+          : '443, or 80, 443';
+    }
     $('#f-ports').hidden = v.proto !== 'tcp' && v.proto !== 'udp';
     if (v.proto !== 'tcp' && v.proto !== 'udp') field('ports').value = '';
   }

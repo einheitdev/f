@@ -98,6 +98,7 @@
 #include "f/sysconfig/retention.h"
 #include "adapters/fw/console_listen.h"
 #include "adapters/fw/metrics_view.h"
+#include "adapters/fw/names_page.h"
 #include "adapters/fw/leases_page.h"
 #include "adapters/fw/diagnostics.h"
 #include "adapters/fw/terminal_sessions.h"
@@ -883,6 +884,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
         {"/policy/rules", "Rules", "policy.rules", "shield"},
         {"/policy/forwards", "Forwards", "policy.forwards", "shield"},
         {"/policy/tables", "Tables", "policy.tables", "shield"},
+        {"/policy/names", "Names", "policy.names", "shield"},
         {"/policy/editor", "Editor", "policy.editor", "shield"},
         {"/policy", "Loaded policy", "policy.loaded", "shield"},
         {"/counters", "Counters", "policy.counters", "list"},
@@ -1299,6 +1301,42 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
             [this](const crow::request& req) {
               if (auto no = Refused(*eng_, req)) return std::move(*no);
               return EditForwards(req);
+            });
+
+    // -- Policy: names (filtering by name, f-l7) --
+    CROW_ROUTE(app, "/policy/names")
+    ([eng, this](const crow::request& req) {
+      if (auto no = Refused(*eng_, req)) return std::move(*no);
+      return Page(*eng, req, "fw/names", NamesData(req), "Names",
+                  "policy.names", "policy", {"box", "policy", "names"});
+    });
+    // On or off, at once and written to fd.yaml by fd, as `set l7`
+    // does; an admin's, as that verb is.
+    CROW_ROUTE(app, "/policy/names/set")
+        .methods(crow::HTTPMethod::Post)(
+            [this](const crow::request& req) {
+              const auto who = WhoOf(req);
+              if (who.role != "admin") {
+                return Failed("filtering by name is an admin's to turn on "
+                              "or off; you are signed in as " +
+                                  (who.role.empty() ? std::string("nobody")
+                                                    : who.role),
+                              403);
+              }
+              const auto body = BodyJson(req);
+              if (!body.contains("enabled") || !body["enabled"].is_boolean()) {
+                return Failed("expected {\"enabled\": true} or false");
+              }
+              const bool on = body["enabled"].get<bool>();
+              const auto reply = AskDaemon(
+                  cfg_.fd_socket, f::Cmd::kSetL7,
+                  json{{"enabled", on}, {"who", who.user}}.dump(), 5000,
+                  Ask::kCommand);
+              if (!reply.ok) return Failed(reply.error);
+              changes_.Record(who, "filtering by name",
+                              on ? std::string("on") : std::string("off"));
+              SampleOnce(events_);
+              return Done();
             });
 
     // -- Policy: tables --
@@ -4026,6 +4064,29 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     return vocab;
   }
 
+  /// Policy, Names: f-l7's status and the connections it holds.
+  auto NamesData(const crow::request& req) -> json {
+    const auto who = WhoOf(req);
+    const auto pattern = Param(req, "name");
+    FdAnswer status;
+    {
+      const auto r = AskDaemon(cfg_.fd_socket, f::Cmd::kGetL7);
+      status.ok = r.ok;
+      status.error = r.error;
+      status.body = r.body;
+    }
+    FdAnswer flows;
+    if (status.ok && status.body.value("enabled", false)) {
+      const auto r = AskDaemon(
+          cfg_.fd_socket, f::Cmd::kGetL7,
+          json{{"flows", true}, {"name", pattern}, {"max", 200}}.dump());
+      flows.ok = r.ok;
+      flows.error = r.error;
+      flows.body = r.body;
+    }
+    return NamesView(status, flows, who.role == "admin", pattern);
+  }
+
   auto RulesData(const crow::request& req) -> json {
     const auto who = WhoOf(req);
     const auto text = changes_.Text(who.user);
@@ -4044,6 +4105,7 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto want_zone = Param(req, "zone");
     const auto policy_zones = ReadPolicyZones(text);
     const auto zone_rates = console_.ZoneRates();
+    bool any_held = false;
     json zone_options = json::array();
     std::string selected;
     for (auto& z : view["zones"]) {
@@ -4093,6 +4155,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       z["moved"] = 0;
       z["move_note"] = "";
       z["move_state"] = "";
+      // The ports its rules by name hold for f-l7, in fwl compile's
+      // words.
+      std::string held_text;
+      for (const auto& h : z.value("held", json::array())) {
+        held_text += (held_text.empty() ? "" : ", ") + h.get<std::string>();
+      }
+      z["held_text"] = held_text;
+      if (!held_text.empty()) any_held = true;
       // What the candidate's declaration of the zone asks to observe.
       const auto obs = ReadZoneObserving(text, zone);
       z["observable"] = obs.editable;
@@ -4101,6 +4171,20 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     }
     for (auto& z : view["zones"]) {
       z["selected"] = z.value("zone", "") == selected;
+    }
+    // A candidate with rules by name on a box where filtering by name
+    // is off would be refused at apply: said here, before then, with
+    // the one button that turns it on.
+    data["l7_needed"] = false;
+    data["l7_needed_text"] = "";
+    data["is_admin"] = who.role == "admin";
+    if (any_held) {
+      const auto l7 = AskDaemon(cfg_.fd_socket, f::Cmd::kGetL7);
+      if (l7.ok && !l7.body.value("enabled", true)) {
+        data["l7_needed"] = true;
+        data["l7_needed_text"] =
+            "Applying rules by name is refused until it is on.";
+      }
     }
     // After a move: first match decides, so say at the rule what the
     // policy's tests make of the new order. The pipeline runs them
@@ -7006,7 +7090,10 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     for (const auto& z : BuilderView(changes_.Text(who.user))["zones"]) {
       in_builder = in_builder || z.value("zone", "") == zone;
     }
-    if (in_builder && (proto == "tcp" || proto == "udp" || proto == "icmp")) {
+    // A drop by name is undone where its rule is, in its order: an
+    // allow by address after it would never be reached.
+    if (in_builder && !d.value("by_name", false) &&
+        (proto == "tcp" || proto == "udp" || proto == "icmp")) {
       // A candidate rule, filled in: it goes through check, tests and
       // confirm like any other.
       std::string href = std::format(

@@ -4,6 +4,7 @@
 #include "adapters/fw/verbs.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <format>
 
@@ -74,7 +75,8 @@ auto ParseTableWords(const std::string& name,
 auto RuleUsage() -> std::string {
   return "set rule <zone> allow|drop|reject|count <name> [tcp|udp|icmp] "
          "[<port>...] [from <cidr>|from table <t>] [to <cidr>|to table "
-         "<t>] [limit <packets/s>] [at <position>|replace <position>]";
+         "<t>] [tls.sni|http.host is|ends_with|in <name|.suffix|table>] "
+         "[limit <packets/s>] [at <position>|replace <position>]";
 }
 
 auto ParseRuleWords(const std::vector<std::string>& words)
@@ -129,7 +131,54 @@ auto ParseRuleWords(const std::vector<std::string>& words)
   };
   while (i < words.size()) {
     const auto word = words[i++];
-    if (word == "tcp" || word == "udp" || word == "icmp") {
+    if (word == "tls.sni" || word == "http.host") {
+      // By name (LAYER7_REDESIGN.md § 7): `tls.sni ends_with
+      // .tiktok.com`, `http.host is shop.example`, `tls.sni in
+      // blocked_names`.
+      if (!out.rule.name_field.empty()) {
+        return std::unexpected(std::string(
+            "a rule here reads one name: tls.sni or http.host, once"));
+      }
+      if (i + 1 >= words.size()) {
+        return std::unexpected(std::format(
+            "`{}` needs a match and a value: `{} is <name>`, `{} "
+            "ends_with .<suffix>` or `{} in <table>`",
+            word, word, word, word));
+      }
+      auto op = words[i++];
+      if (op == "is" || op == "=") op = "==";
+      if (op == "ends-with") op = "ends_with";
+      auto value = words[i++];
+      if (op == "in" && value == "table") {
+        if (i >= words.size()) {
+          return std::unexpected(std::string(
+              "`in table` needs the table's name"));
+        }
+        value = words[i++];
+      }
+      if (op != "==" && op != "ends_with" && op != "in") {
+        return std::unexpected(std::format(
+            "'{}' is not a way to match a name: is, ends_with or in",
+            op));
+      }
+      if (op != "in") {
+        // As f-l7 reads names: case and a trailing dot do not matter.
+        std::ranges::transform(value, value.begin(), [](unsigned char c) {
+          return static_cast<char>(std::tolower(c));
+        });
+        if (value.size() > 1 && value.back() == '.') value.pop_back();
+      }
+      if (op == "ends_with" && !value.empty() && value.front() != '.') {
+        return std::unexpected(std::format(
+            "a suffix starts with a dot, so it matches whole labels: "
+            "`ends_with .{}` matches www.{} and never not{}",
+            value, value, value));
+      }
+      out.rule.name_field = word;
+      out.rule.name_op = op;
+      out.rule.name_value = value;
+      out.plain = false;
+    } else if (word == "tcp" || word == "udp" || word == "icmp") {
       out.rule.proto = word;
     } else if (word == "from" || word == "to") {
       auto value = need(word);
@@ -199,6 +248,13 @@ auto ParseRuleWords(const std::vector<std::string>& words)
     }
   }
   if (out.rule.ports.size() > 1) out.plain = false;
+  if (!out.rule.name_field.empty()) {
+    // TLS on 443 and HTTP on 80, unless the words say otherwise.
+    if (out.rule.proto.empty()) out.rule.proto = "tcp";
+    if (out.rule.ports.empty() && out.rule.proto == "tcp") {
+      out.rule.ports.push_back(DefaultNamePort(out.rule.name_field));
+    }
+  }
   if (const auto why = RuleRefusal(out.rule); !why.empty()) {
     return std::unexpected(why);
   }

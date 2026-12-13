@@ -87,7 +87,13 @@ auto LineOf(std::string_view source, int line) -> std::string {
 
 auto VerdictUsage() -> std::string {
   return "show verdict <zone> tcp|udp|icmp from <address>[:<port>] to "
-         "<address>[:<port>]";
+         "<address>[:<port>] [sni <name> | host <name>]";
+}
+
+auto VerdictNameArgs(const VerdictQuery& q) -> std::vector<std::string> {
+  if (!q.sni.empty()) return {"--sni", q.sni};
+  if (!q.host.empty()) return {"--host", q.host};
+  return {};
 }
 
 auto ParseVerdictWords(const std::vector<std::string>& words)
@@ -109,7 +115,29 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
   bool have_from = false;
   bool have_to = false;
   for (std::size_t i = 2; i < words.size(); i += 2) {
-    const auto& key = words[i];
+    auto key = words[i];
+    if (key.starts_with("--")) key = key.substr(2);
+    if (key == "sni" || key == "host") {
+      if (i + 1 >= words.size()) {
+        return std::unexpected(std::format(
+            "`{}` needs a name: `{} www.example.org`", key, key));
+      }
+      if (!q.sni.empty() || !q.host.empty()) {
+        return std::unexpected(std::string(
+            "a connection opens with one name: `sni <name>` for TLS or "
+            "`host <name>` for HTTP, once"));
+      }
+      const auto& name = words[i + 1];
+      if (name.empty() || name.size() > 253 ||
+          name.find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+              "0123456789.-_") != std::string::npos) {
+        return std::unexpected(std::format(
+            "'{}' is not a name: letters, digits, `-` and dots", name));
+      }
+      (key == "sni" ? q.sni : q.host) = name;
+      continue;
+    }
     if (key != "from" && key != "to") {
       return std::unexpected(std::format("unexpected '{}'", key));
     }
@@ -145,6 +173,11 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
   }
   if (q.proto == "icmp" && (q.src_port != 0 || q.dst_port != 0)) {
     return std::unexpected(std::string("icmp has no ports"));
+  }
+  if ((!q.sni.empty() || !q.host.empty()) && q.proto != "tcp") {
+    return std::unexpected(std::string(
+        "a name is read from a TCP connection's first bytes: a TLS "
+        "ClientHello or an HTTP request (QUIC is not read yet)"));
   }
   return q;
 }
@@ -230,6 +263,23 @@ auto ParseVerdict(std::string_view output, std::string_view source,
         file, out["line"].get<int>());
   }
   if (doc_line > 0) out["statement"] = LineOf(source, doc_line);
+  // What f-l7 makes of the connection, when its block holds it.
+  constexpr std::string_view kL7 = "l7: ";
+  std::size_t at = 0;
+  while ((at = output.find('\n', at)) != std::string_view::npos) {
+    ++at;
+    if (output.substr(at).starts_with(kL7)) {
+      const auto end = output.find('\n', at);
+      auto l7 = json::parse(
+          output.substr(at + kL7.size(),
+                        end == std::string_view::npos
+                            ? std::string_view::npos
+                            : end - at - kL7.size()),
+          nullptr, false);
+      if (l7.is_object()) out["l7"] = std::move(l7);
+      break;
+    }
+  }
   return out;
 }
 

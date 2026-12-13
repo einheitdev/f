@@ -244,7 +244,7 @@ def deploy_f(container, build, state):
   # image's older copy has no such command.
   # f-ssh-sync: f-confd runs it for the SSH accounts (no systemd here).
   for name in ("fwd", "einheit-f", "fctl", "f-confd", "f-sysconf",
-               "f-ssh-sync"):
+               "f-ssh-sync", "f-l7"):
     run("cp", build / name, stage / name)
   run("cp", "-rL", F_TREE / "fwl" / "fwl", stage / "fwl")
   # f-metrics: f-agent's package with its own launcher.
@@ -261,9 +261,11 @@ if [ -n "$pid" ]; then
     pgrep -x 'fwd|fd' >/dev/null || break; sleep 0.25
   done
 fi
+pid=$(cat /run/f-l7.pid 2>/dev/null || true)
+[ -z "$pid" ] || kill "$pid" 2>/dev/null || true
 install -m 755 /opt/stage-f/fwd /opt/stage-f/einheit-f /opt/stage-f/fctl \
   /opt/stage-f/f-confd /opt/stage-f/f-sysconf /opt/stage-f/f-ssh-sync \
-  /usr/bin/
+  /opt/stage-f/f-l7 /usr/bin/
 rm -rf /usr/lib/f/python/fwl /usr/lib/f/python/f_agent
 cp -r /opt/stage-f/fwl /usr/lib/f/python/fwl
 cp -r /opt/stage-f/f_agent /usr/lib/f/python/f_agent
@@ -305,7 +307,20 @@ for i in $(seq 1 80); do
 done
 tail -20 /var/log/f/fd.log; exit 1
 """)
-  print(f"{container}: fd is answering")
+  # f-l7, as its unit runs it: with no capability, in the group fwd
+  # hands the handoff socket to, waiting for fwd whether filtering by
+  # name is on or not (deploy/systemd/f-l7.service).
+  sh(container, """
+getent group f-l7 >/dev/null || groupadd --system f-l7
+if ! { [ -f /run/f-l7.pid ] && kill -0 $(cat /run/f-l7.pid) 2>/dev/null; }
+then
+  setsid nohup setpriv --reuid=nobody --regid=nogroup --groups=f-l7 \
+    --inh-caps=-all --bounding-set=-all /usr/bin/f-l7 \
+    --socket /run/f/l7.sock > /var/log/f/f-l7.log 2>&1 &
+  echo $! > /run/f-l7.pid
+fi
+""")
+  print(f"{container}: fd is answering, f-l7 is running")
 
 
 def start_confd(container, system_yaml):

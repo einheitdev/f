@@ -1,0 +1,97 @@
+{# Policy, Names: filtering by name (LAYER7_REDESIGN.md § 7). The status
+   panel says whether it is on, whether f-l7 is deciding and how old its
+   heartbeat is, what each zone holds for it, and its counters by
+   reason; under it, the connections held or decided by name. Every
+   word comes from NamesView (names_page.h). #}
+<div class="c-toolbar">
+  <span class="c-title">Names</span>
+  <span hidden data-terminal-hint="show l7"></span>
+  <span class="c-word" id="names-state" data-state="{{ tone }}">{{ word }}</span>
+  <span class="c-toolbar-right" data-post-scope>
+{% if can_toggle %}
+{% if enabled %}
+    <button type="button" class="c-btn" id="names-toggle" data-post="/policy/names/set" data-body='{"enabled": false}' data-confirm="Turn filtering by name off?" data-confirm-effect="fd stops handing connections to f-l7 at once, and fd.yaml keeps it off. A policy with rules on names is refused until it is on again." data-confirm-ok="Turn off" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#close"/></svg>Turn off</button>
+{% else %}
+    <button type="button" class="c-btn c-btn-solid" id="names-toggle" data-post="/policy/names/set" data-body='{"enabled": true}' data-confirm="Turn filtering by name on?" data-confirm-effect="fd starts handing the connections a policy holds for a name to f-l7, at once, and fd.yaml keeps it on. Nothing in the running policy changes until you apply one with rules by name." data-confirm-ok="Turn on" data-confirm-kind="immediate"><svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#check"/></svg>Turn on</button>
+{% endif %}
+{% endif %}
+    <span class="c-error" data-error hidden></span>
+  </span>
+</div>
+<div class="c-content">
+  <div class="c-row{% if enabled %} c-row-fill{% endif %}">
+    <section class="c-panel{% if enabled %} c-f5{% endif %}" id="names-status" aria-label="Filtering by name">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#shield"/></svg><span>Filtering by name</span>
+        <button type="button" class="c-info" popovertarget="names-about" aria-label="About filtering by name" aria-expanded="false"><svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg></button><span class="c-pop" id="names-about" popover>A rule on a name (tls.sni, the server name of a TLS connection, or http.host, the Host of an HTTP request) is decided once per connection by f-l7, a small daemon with no privileges, from the first bytes the client sends. The connection waits for it on the rule's ports; after that every packet is forwarded at the datapath's speed. Nothing is decrypted. A client using Encrypted Client Hello shows its provider's name instead of the site's. The same from the CLI: <span class="c-inline-code">einheit-f show l7</span>, <span class="c-inline-code">einheit-f set l7 on</span></span>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll">
+          <div class="c-names-head" data-state="{{ tone }}">
+            <strong id="names-headline">{{ headline }}</strong>
+            <p>{{ text }}</p>
+{% if toggle_note != "" %}
+            <p class="c-hint">{{ toggle_note }}</p>
+{% endif %}
+          </div>
+{% if length(facts) > 0 %}
+          <dl class="c-kvs c-kvs-wide c-names-facts" id="names-facts">
+{% for f in facts %}
+            <div class="c-kv"><dt>{{ f.k }}</dt><dd{% if f.state != "" %} data-state="{{ f.state }}"{% endif %}>{{ f.v }}</dd></div>
+{% endfor %}
+          </dl>
+{% endif %}
+{% if length(zones) > 0 %}
+          <dl class="c-kvs c-kvs-wide c-names-facts c-names-zones" id="names-zones">
+{% for z in zones %}
+            <div class="c-kv" data-zone="{{ z.zone }}"><dt>Zone {{ z.zone }}</dt><dd>holds <span class="c-mono">{{ z.held }}</span>; <span class="c-word" data-state="{% if z.fail == "bypass" %}warn{% else %}info{% endif %}">{{ z.fail }}</span>: {{ z.fail_text }}; names {{ z.names_text }}</dd></div>
+{% endfor %}
+          </dl>
+{% endif %}
+{% if length(resets) > 0 or length(drops) > 0 %}
+          <dl class="c-kvs c-kvs-wide c-names-facts" id="names-reasons">
+{% if length(resets) > 0 %}
+            <div class="c-kv"><dt>Resets</dt><dd>{% for r in resets %}{% if not loop.is_first %}, {% endif %}{{ r.v }} {{ r.k }}{% endfor %}</dd></div>
+{% endif %}
+{% if length(drops) > 0 %}
+            <div class="c-kv"><dt>Dropped</dt><dd>{% for r in drops %}{% if not loop.is_first %}, {% endif %}{{ r.v }} {{ r.k }}{% endfor %}</dd></div>
+{% endif %}
+          </dl>
+{% endif %}
+        </div>
+      </div>
+    </section>
+{% if enabled %}
+    <section class="c-panel c-f9" id="names-flows" aria-label="Connections held or decided by name">
+      <div class="c-panel-head">
+        <svg class="c-ic c-ic-13" aria-hidden="true"><use href="/assets/console/icons.svg#list"/></svg><span>Connections</span>
+        <form class="c-names-filter" method="get" action="/policy/names" role="search">
+          <input class="c-input" type="search" name="name" value="{{ pattern }}" placeholder="name, or *.example.com" aria-label="Show connections whose name matches" spellcheck="false" autocomplete="off" autocapitalize="none">
+        </form>
+      </div>
+      <div class="c-panel-body c-stack">
+        <div class="c-scroll">
+{% if length(flows) == 0 %}
+          <div class="c-empty" id="names-flows-empty">
+            <svg class="c-ic" aria-hidden="true"><use href="/assets/console/icons.svg#info"/></svg>
+            <strong>{{ flows_title }}</strong>
+            <p>{{ flows_text }}</p>
+          </div>
+{% else %}
+          <table class="c-table c-names-table" style="min-width: 700px">
+            <colgroup><col style="width: 86px"><col><col style="width: 25%"><col style="width: 21%"><col style="width: 56px"><col style="width: 64px"></colgroup>
+            <thead><tr><th>State</th><th>Name</th><th>Client</th><th>Destination</th><th>Rule</th><th>Idle</th></tr></thead>
+            <tbody>
+{% for f in flows %}
+              <tr data-state="{{ f.state }}"><td><span class="c-word" data-state="{{ f.tone }}">{{ f.state }}</span></td><td class="c-mono" title="{{ f.name }}">{{ f.name }}</td><td class="c-mono"{% if f.via != "" %} title="after the zone's rewrites: {{ f.via }}"{% endif %}>{{ f.client }}</td><td class="c-mono">{{ f.dst }}</td><td>{{ f.rule }}</td><td>{{ f.idle }}</td></tr>
+{% endfor %}
+            </tbody>
+          </table>
+{% endif %}
+        </div>
+        <div class="c-panel-foot c-panel-foot-wrap">{{ flows_foot }}</div>
+      </div>
+    </section>
+{% endif %}
+  </div>
+</div>

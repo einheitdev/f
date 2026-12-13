@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "adapters/fw/feature_gate.h"
+#include "adapters/fw/names_page.h"
 #include "einheit/ui/numbers.h"
 #include "f/counters.h"
 #include "f/rules.h"
@@ -612,6 +613,13 @@ auto RuleCells(const json& row) -> json {
   out["c_proto"] = r.value("proto", std::string("any"));
   out["c_src"] = side("src_kind", "src");
   out["c_dst"] = side("dst_kind", "dst");
+  // A rule by name says its name where it says where it goes.
+  const auto name = NameCondition(r);
+  if (!name.empty()) {
+    out["c_dst"] = out["c_dst"] == "any"
+                       ? name
+                       : out["c_dst"].get<std::string>() + ", " + name;
+  }
   out["c_port"] = ports.empty() ? std::string("any") : ":" + ports;
   out["c_limit"] = limit.empty() ? std::string()
                                  : limit + "/s per source";

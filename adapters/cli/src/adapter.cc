@@ -316,6 +316,21 @@ auto RenderShowStatus(const Response& resp,
                             jstr(ct["timeout_s"])));
     }
   }
+  // Filtering by name, in a word and the heartbeat: a stale f-l7 is
+  // why connections to a held port hang (`show l7` has the rest).
+  if (j.contains("l7") && j["l7"].is_object() &&
+      j["l7"].value("state", std::string()) != "off") {
+    const auto& l7 = j["l7"];
+    const auto state = l7.value("state", std::string());
+    const auto age = l7.value("heartbeat_age_ms", json());
+    row("filtering by name",
+        state == "idle" ? std::string("on; the policy holds nothing")
+        : state == "up"
+            ? std::format("up, f-l7's heartbeat {} ms ago (`show l7`)",
+                          age.is_number() ? age.get<int64_t>() : 0)
+            : std::string("NOT DECIDING: f-l7 is not writing its "
+                          "heartbeat, the fail mode decides (`show l7`)"));
+  }
   // NAT was the one table with no collector behind it AND no line
   // here, which is why "new connections hang, old ones are fine" was
   // undiagnosable from the CLI. Occupancy is coloured, because the
@@ -948,6 +963,11 @@ auto RenderDropsBody(const json& j, Renderer& renderer) -> void {
                    : std::format("rule {}", ev.value("rule_index", 0));
       } else if (ev.value("line", 0) > 0) {
         rule = std::format("{} (line {})", rule, ev.value("line", 0));
+      }
+      // f-l7's: the name it was refused by (decision 3).
+      if (ev.value("hook", std::string()) == "l7" &&
+          !ev.value("name", std::string()).empty()) {
+        rule += ": " + ev.value("name", std::string());
       }
       // null: a bundle whose records carry no flags.
       const std::string flags =
@@ -5111,6 +5131,317 @@ auto RenderPipeline(const Response& resp, Renderer& renderer) -> void {
   }
 }
 
+/// A count of a status group, or `-` when f-l7 has not reported.
+auto L7Num(const json& j, const char* group, const char* key = nullptr)
+    -> std::string {
+  if (!j.contains(group) || j[group].is_null()) return "-";
+  const auto& v = key == nullptr ? j[group] : j[group].value(key, json());
+  if (!v.is_number()) return "-";
+  return std::to_string(v.get<int64_t>());
+}
+
+/// The non-zero entries of a group, `fragment 3, orphan 1`, or `none`.
+auto L7Reasons(const json& group,
+               const std::vector<std::pair<const char*, const char*>>&
+                   words) -> std::string {
+  if (!group.is_object()) return "-";
+  std::string out;
+  for (const auto& [key, word] : words) {
+    const auto v = group.value(key, int64_t{0});
+    if (v == 0) continue;
+    out += std::format("{}{} {}", out.empty() ? "" : ", ", word, v);
+  }
+  return out.empty() ? std::string("none") : out;
+}
+
+/// What f-l7 is doing, in a line: the state word and why.
+auto L7StateLine(const json& j) -> std::pair<std::string, Semantic> {
+  const auto state = j.value("state", std::string("off"));
+  const auto age = j.value("heartbeat_age_ms", json());
+  const auto pid =
+      j.contains("f_l7") && j["f_l7"].is_object()
+          ? std::format(" (pid {}, {} workers)", j["f_l7"].value("pid", 0),
+                        j["f_l7"].value("workers", 0))
+          : std::string();
+  if (state == "off") return {"off", Semantic::Dim};
+  if (state == "idle") {
+    return {std::string(j.value("connected", false)
+                            ? "on, connected; the policy holds nothing"
+                            : "on; the policy holds nothing, and f-l7 "
+                              "is not connected") +
+                pid,
+            Semantic::Info};
+  }
+  if (state == "up") {
+    return {std::format("up, heartbeat {} ms ago{}",
+                        age.is_number() ? age.get<int64_t>() : 0, pid),
+            Semantic::Good};
+  }
+  if (state == "waiting") {
+    return {"not deciding: f-l7 has never written its heartbeat. Is "
+            "f-l7.service running?",
+            Semantic::Bad};
+  }
+  return {std::format("not deciding: its heartbeat is {:.1f} s old, so "
+                      "the fail mode decides",
+                      age.is_number()
+                          ? static_cast<double>(age.get<int64_t>()) / 1000
+                          : 0.0),
+          Semantic::Bad};
+}
+
+/// `show l7`: f-l7 up or not, what each zone holds, and its counters.
+auto RenderShowL7(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  Table t;
+  AddColumn(t, "FIELD", Align::Left, Priority::High);
+  AddColumn(t, "VALUE", Align::Left, Priority::High);
+  auto row = [&](const std::string& f, const std::string& v,
+                 Semantic sem = Semantic::Default) {
+    AddRow(t, {Cell{f, Semantic::Info}, Cell{v, sem}});
+  };
+  const bool on = j.value("enabled", false);
+  row("filtering by name", on ? "on" : "off",
+      on ? Semantic::Good : Semantic::Dim);
+  if (on) {
+    const auto [state, sem] = L7StateLine(j);
+    row("f-l7", state, sem);
+  }
+  for (const auto& z : j.value("zones", json::array())) {
+    std::string held;
+    for (const auto& h : z.value("held", json::array())) {
+      held += (held.empty() ? "" : ", ") + h.get<std::string>();
+    }
+    row("zone " + z.value("zone", std::string()),
+        std::format("holds {} for f-l7; fail {}; names of {}", held,
+                    z.value("fail", std::string("closed")),
+                    z.value("names", std::string("drops")) == "all"
+                        ? "every connection"
+                        : "drops only"));
+  }
+  if (on && j.contains("decided") && !j["decided"].is_null()) {
+    const auto rate = j.value("decisions_per_s", json());
+    row("decisions",
+        std::format("{} a second; {} allowed, {} denied, {} at the "
+                    "deadline, {} without a name",
+                    rate.is_number() ? std::format("{:.1f}",
+                                                   rate.get<double>())
+                                     : std::string("-"),
+                    L7Num(j, "decided", "allowed"),
+                    L7Num(j, "decided", "denied"),
+                    L7Num(j, "decided", "at_deadline"),
+                    L7Num(j, "decided", "no_name")));
+    const auto& p = j["pending"];
+    row("pending",
+        std::format("{} now; at most {} a client, {} in all; {} ms to "
+                    "send a name",
+                    L7Num(j, "pending", "now"),
+                    p.value("per_source_cap", json()).dump(),
+                    p.value("global_cap", json()).dump(),
+                    p.value("hello_timeout_ms", json()).dump()));
+    row("guarded", L7Num(j, "guarded"));
+    row("stall releases", L7Num(j, "releases"));
+    row("late re-injections", L7Num(j, "late_reinjections"));
+    row("resends", std::format("{} guarded, {} released",
+                               L7Num(j, "resends", "guard"),
+                               L7Num(j, "resends", "released")));
+    row("resets",
+        L7Reasons(j["resets"], {{"rule", "by a rule"},
+                                {"per_source_cap", "per-client cap"},
+                                {"global_cap", "global cap"},
+                                {"no_rules", "no rules"}}));
+  } else if (on && j.value("holds", false)) {
+    row("decisions", "f-l7 has not reported yet", Semantic::Dim);
+  }
+  if (j.contains("drops") && j["drops"].is_object()) {
+    row("held by the datapath",
+        std::format("{} connections",
+                    j["held"].is_object() ? L7Num(j, "held", "flows")
+                                          : std::string("-")));
+    row("dropped",
+        L7Reasons(j["drops"], {{"fragment", "fragment"},
+                               {"orphan", "orphan"},
+                               {"copy_cap", "copy cap"},
+                               {"guard_cap", "guard cap"},
+                               {"ring_full", "ring full"},
+                               {"denied_flow", "of denied connections"},
+                               {"fail_closed", "fail closed"},
+                               {"fast_open", "Fast Open"},
+                               {"conntrack_full", "conntrack full"},
+                               {"malformed", "malformed"}}));
+    if (j.value("bypassed", int64_t{0}) > 0) {
+      row("bypassed", std::format("{} connections let through uninspected",
+                                  j.value("bypassed", int64_t{0})),
+          Semantic::Warn);
+    }
+  }
+  RenderFormatted(t, renderer);
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
+  };
+  if (!on) {
+    say("Filtering by name is off: a policy with tls.sni or http.host "
+        "rules is refused until it is on. `set l7 on` turns it on.");
+  } else if (!j.value("holds", false)) {
+    say("No zone of the running policy decides connections by name. "
+        "`set rule lan drop tls.sni ends_with .example.com` adds a rule "
+        "that does.");
+  }
+  say("`show l7 flows` lists the connections held and decided by name.");
+}
+
+/// `show l7 flows`: each connection with an L7 state, and its name
+/// where it is kept.
+auto RenderShowL7Flows(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto& out = Prose(renderer);
+  const auto flows = j.value("flows", json::array());
+  const auto pattern = j.value("pattern", std::string());
+  if (flows.empty()) {
+    Table t;
+    AddColumn(t, "FLOWS");
+    AddRow(t, {Cell{!pattern.empty()
+                        ? std::format("no connection named like {}",
+                                      pattern)
+                    : j.value("enabled", false)
+                        ? std::string("no connection is held or decided "
+                                      "by name now")
+                        : std::string("filtering by name is off"),
+                    Semantic::Dim}});
+    RenderFormatted(t, renderer);
+  } else {
+    Table t;
+    AddColumn(t, "STATE", Align::Left, Priority::High);
+    AddColumn(t, "SOURCE", Align::Left, Priority::High);
+    AddColumn(t, "DESTINATION", Align::Left, Priority::High);
+    AddColumn(t, "NAME", Align::Left, Priority::High);
+    AddColumn(t, "RULE", Align::Left, Priority::Medium);
+    AddColumn(t, "IDLE", Align::Right, Priority::Low);
+    AddColumn(t, "CLIENT", Align::Left, Priority::Low);
+    for (const auto& f : flows) {
+      const auto state = f.value("state", std::string());
+      const auto sem = state == "denied"    ? Semantic::Bad
+                       : state == "allowed" ? Semantic::Good
+                       : state == "pending" ? Semantic::Info
+                                            : Semantic::Warn;
+      auto end = [&f](const char* a, const char* p) {
+        const auto addr = f.value(a, std::string());
+        return addr.find(':') != std::string::npos
+                   ? std::format("[{}]:{}", addr, f.value(p, 0))
+                   : std::format("{}:{}", addr, f.value(p, 0));
+      };
+      std::string client = "-";
+      if (f.contains("client") && f["client"].is_object()) {
+        const auto& c = f["client"];
+        client = std::format("{}:{}", c.value("src", std::string()),
+                             c.value("sport", 0));
+      }
+      AddRow(t, {
+          Cell{state, sem},
+          Cell{end("src", "sport")},
+          Cell{end("dst", "dport")},
+          Cell{f["name"].is_string() ? f["name"].get<std::string>()
+                                     : std::string("-")},
+          Cell{f["rule"].is_number() ? std::to_string(f["rule"].get<int>())
+                                     : std::string("-")},
+          Cell{std::format("{}s", f.value("idle_s", 0))},
+          Cell{client},
+      });
+    }
+    RenderFormatted(t, renderer);
+  }
+  std::string states;
+  for (const auto& [k, v] : j.value("by_state", json::object()).items()) {
+    states += std::format("{}{} {}", states.empty() ? "" : ", ", v.dump(), k);
+  }
+  out << std::format("{} held or decided now{}{}\n", j.value("total", 0),
+                     states.empty() ? "" : ": ", states);
+  if (j.value("shown", 0) < j.value("matched", 0)) {
+    out << std::format("the first {} of {} shown\n", j.value("shown", 0),
+                       j.value("matched", 0));
+  }
+  for (const auto& l :
+       Wrap("A name is kept for every denied connection, and for an "
+            "allowed one only in a zone with `l7_names = all`. RULE "
+            "counts from the zone's first rule on a name; SOURCE is the "
+            "connection after the zone's rewrites, CLIENT as its client "
+            "sent it.",
+            renderer.Caps().width)) {
+    out << l << "\n";
+  }
+}
+
+/// `set l7 on|off`: what is now in force, and whether it was written.
+auto RenderSetL7(const Response& resp, Renderer& renderer) -> void {
+  const auto j = ParseData(resp);
+  if (!j.is_object()) return;
+  auto& out = renderer.Out();
+  const bool on = j.value("enabled", false);
+  out << std::format("filtering by name is {}{}\n", on ? "on" : "off",
+                     j.value("changed", true) ? "" : " (it already was)");
+  if (!j.value("persisted", true)) {
+    out << "  " << j.value("note", std::string()) << "\n";
+  } else {
+    out << "  written to fd.yaml (`l7: enabled: " << (on ? "true" : "false")
+        << "`): it stays " << (on ? "on" : "off") << " after a restart\n";
+  }
+  if (on) {
+    const auto& st = j.value("status", json::object());
+    if (!st.value("holds", false)) {
+      out << "  a policy with tls.sni or http.host rules can be applied "
+             "now; `show l7` says what f-l7 is doing\n";
+    }
+  }
+}
+
+/// What `show verdict` adds for a connection held for f-l7.
+auto RenderVerdictL7(const json& l7, Renderer& renderer) -> void {
+  if (!l7.is_object()) return;
+  auto& out = Prose(renderer);
+  auto say = [&](const std::string& text) {
+    for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
+  };
+  if (!l7.value("held", false)) {
+    say("No rule on a name applies to this connection: its zone does "
+        "not hold it for f-l7, so the name changes nothing.");
+    return;
+  }
+  const auto& d = l7.value("decision", json());
+  if (d.is_object()) {
+    say(std::format(
+        "This connection is held for f-l7, which decides it once on the "
+        "client's first bytes: {} by `{}` (line {}).{}",
+        d.value("verdict", std::string()) == "deny"
+            ? "denied, with a reset to both ends,"
+            : "allowed",
+        d.value("statement", std::string()), d.value("line", 0),
+        d.value("verdict", std::string()) == "deny"
+            ? " A drop on a name is always a reset."
+            : ""));
+  } else {
+    say("This connection is held for f-l7, which decides it once on the "
+        "client's first bytes. The rules its name decides between:");
+    for (const auto& r : l7.value("depends", json::array())) {
+      out << std::format("  line {}: {}\n", r.value("line", 0),
+                         r.value("statement", std::string()));
+    }
+    const auto& o = l7.value("otherwise", json::object());
+    out << std::format("  otherwise, line {}: {}\n", o.value("line", 0),
+                       o.value("statement", std::string()));
+    say("Ask with its name to see which one decides: `sni <name>` for "
+        "TLS, `host <name>` for HTTP.");
+  }
+  if (l7.value("ech_public", false)) {
+    say("That name is an Encrypted Client Hello provider's outer name: "
+        "the client hid the real one, and f does not see it. A rule on "
+        "tls.sni cannot tell one site behind this provider from "
+        "another.");
+  }
+}
+
 /// `show verdict`: the verdict, the statement that decided, and what
 /// the answer does and does not cover.
 auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
@@ -5127,6 +5458,8 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
   row("packet", std::format("{}, arriving in zone {}",
                             j.value("packet", std::string()),
                             j.value("zone", std::string())));
+  if (j.contains("sni")) row("server name", j.value("sni", std::string()));
+  if (j.contains("host")) row("host", j.value("host", std::string()));
   row("verdict",
       std::format("{} ({})", action, j.value("datapath", action)),
       action == "allow" ? Semantic::Good
@@ -5149,6 +5482,7 @@ auto RenderShowVerdict(const Response& resp, Renderer& renderer) -> void {
     row("decided by", j.value("why", std::string()));
   }
   RenderFormatted(t, renderer);
+  RenderVerdictL7(j.value("l7", json()), renderer);
   auto& out = Prose(renderer);
   auto say = [&](const std::string& text) {
     for (const auto& l : Wrap(text, renderer.Caps().width)) out << l << "\n";
@@ -5377,6 +5711,9 @@ class FwAdapter final : public cli::ProductAdapter {
              "settings` lists the timeouts"),
         MakeShowConntrackSettings(),
         MakeClearConntrack(),
+        MakeShowL7(),
+        MakeShowL7Flows(),
+        MakeSetL7(),
         MakeShowCounters(),
         MakeShowLeases(),
         MakeShowDevice(),
@@ -5645,6 +5982,12 @@ class FwAdapter final : public cli::ProductAdapter {
       RenderShowDrops(response, renderer);
     } else if (wc == "show_verdict") {
       RenderShowVerdict(response, renderer);
+    } else if (wc == "show_l7") {
+      RenderShowL7(response, renderer);
+    } else if (wc == "show_l7_flows") {
+      RenderShowL7Flows(response, renderer);
+    } else if (wc == "l7_set") {
+      RenderSetL7(response, renderer);
     } else if (wc == "show_nat") {
       RenderShowNat(response, renderer);
     } else if (wc == "show_conntrack_settings") {
@@ -6975,6 +7318,57 @@ class FwAdapter final : public cli::ProductAdapter {
     return c;
   }
 
+  static auto MakeShowL7() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show l7";
+    c.wire_command = "show_l7";
+    c.help = "Filtering by name: whether it is on, whether f-l7 (the "
+             "small daemon that reads a connection's name) is up and "
+             "how old its heartbeat is, what each zone holds for it and "
+             "what happens while it is gone, decisions a second, "
+             "connections waiting for a name against their caps, "
+             "guarded connections, releases, re-injections, resends, "
+             "and resets and drops by reason. `show l7 flows` lists the "
+             "connections.";
+    c.role = RoleGate::AnyAuthenticated;
+    return c;
+  }
+
+  static auto MakeShowL7Flows() -> CommandSpec {
+    CommandSpec c;
+    c.path = "show l7 flows";
+    c.wire_command = "show_l7_flows";
+    c.help = "The connections held for f-l7 or decided by it: pending "
+             "(waiting for their name), allowed, denied or bypassed "
+             "(let through while f-l7 was gone), each with the rule "
+             "that decided and its name where it is kept: every denied "
+             "connection's, and an allowed one's in a zone that says "
+             "`l7_names = all`. `--name <pattern>` shows those whose "
+             "name matches: part of a name, or a pattern with `*` "
+             "(`*.example.com`).";
+    c.role = RoleGate::AnyAuthenticated;
+    c.args = {{.name = "filter",
+               .help = "--name <pattern>",
+               .required = false}};
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeSetL7() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set l7";
+    c.wire_command = "l7_set";
+    c.help = "Turn filtering by name on or off: whether fd hands the "
+             "connections a policy holds for a name to f-l7. At once, "
+             "and written to fd.yaml (`l7: enabled:`). A policy with "
+             "tls.sni or http.host rules is refused while it is off, "
+             "and it cannot be turned off while the running policy has "
+             "such rules.";
+    c.role = RoleGate::AdminOnly;
+    c.args = {{.name = "state", .help = "on or off", .required = true}};
+    return c;
+  }
+
   static auto MakeShowVerdict() -> CommandSpec {
     CommandSpec c;
     c.path = "show verdict";
@@ -6988,7 +7382,12 @@ class FwAdapter final : public cli::ProductAdapter {
              "The packet is the first of a new connection; an "
              "established one is not modelled. Inside `configure` the "
              "answer is about the candidate. (The shell's own `explain "
-             "<command>` is a different thing: it explains a command.)";
+             "<command>` is a different thing: it explains a command.)"
+             "\n\n"
+             "A connection its zone holds for a name is decided by f-l7 "
+             "on its first bytes: `sni <name>` (TLS) or `host <name>` "
+             "(HTTP) says which rule decides it; without one, the rules "
+             "its name decides between.";
     c.args = {
         {.name = "zone", .help = "The zone the packet arrives in",
          .required = true},
@@ -7131,6 +7530,15 @@ class FwAdapter final : public cli::ProductAdapter {
              "(`80 443` or `80,443`); a source and a destination, each "
              "an address, a CIDR or `table <name>`; `limit <n>` "
              "(packets a second for each source address).\n\n"
+             "By name: `tls.sni` (the server name of a TLS connection) "
+             "or `http.host` (the Host of an HTTP request), then `is "
+             "<name>`, `ends_with .<suffix>` (whole labels: "
+             "`.tiktok.com` matches www.tiktok.com, never "
+             "nottiktok.com) or `in <table>` (an fqdn table): `set rule "
+             "lan drop tls.sni ends_with .tiktok.com`. Decided once per "
+             "connection by f-l7, on tcp 443 for TLS and 80 for HTTP "
+             "unless ports are named. Filtering by name must be on "
+             "(`set l7 on`).\n\n"
              "Placed at the end of the guarded rules, never after an "
              "unconditional statement where it could not match, unless "
              "`at <position>` says where; `replace <position>` rewrites "
@@ -7149,8 +7557,9 @@ class FwAdapter final : public cli::ProductAdapter {
          .required = true},
         {.name = "match",
          .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "
-                 "<cidr>|table <t>`, `limit <n>`, `at <position>` or "
-                 "`replace <position>`; a port needs a protocol",
+                 "<cidr>|table <t>`, `tls.sni|http.host is|ends_with|in "
+                 "<value>`, `limit <n>`, `at <position>` or `replace "
+                 "<position>`; a port needs a protocol",
          .required = false},
     };
     // Match terms are variadic; the framework refuses surplus tokens

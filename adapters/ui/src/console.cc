@@ -13,6 +13,7 @@
 
 #include "adapters/fw/conntrack_page.h"
 #include "adapters/fw/fwl_highlight.h"
+#include "adapters/fw/names_page.h"
 #include "einheit/ui/numbers.h"
 
 namespace einheit::adapters::fw {
@@ -199,6 +200,8 @@ auto NavTree() -> const std::vector<NavSection>& {
         {"Forwards", "policy.forwards", "/policy/forwards", "n_forwards",
          NavRole::kViewer},
         {"Tables", "policy.tables", "/policy/tables", "n_tables",
+         NavRole::kViewer},
+        {"Names", "policy.names", "/policy/names", "n_names",
          NavRole::kViewer},
         {"Editor", "policy.editor", "/policy/editor", "n_editor",
          NavRole::kViewer},
@@ -914,6 +917,8 @@ auto Console::Live() const -> json {
                                                 .size())
                               : std::string()},
       {"n_counters", counters_.ok ? FormatCount(n_counters) : std::string()},
+      // Filtering by name: off, on, up, or down (f-l7 not deciding).
+      {"n_names", up ? NamesNavWord(Sub(status_, "l7")) : std::string()},
       {"n_zones", zones_.ok ? FormatCount(n_zones) : std::string()},
       {"n_ifaces", total > 0 ? FormatCount(total) : std::string()},
   };
@@ -1664,9 +1669,14 @@ auto Console::Drops(const DropFilter& f) const -> json {
     }
     const auto src_ep = Endpoint(src, Num(ev, "src_port"));
     const auto dst_ep = Endpoint(dst, Num(ev, "dst_port"));
+    // f-l7's drop names the name it was decided by (decision 3).
+    const auto l7_name =
+        Str(ev, "hook") == "l7" ? Str(ev, "name") : std::string();
     const auto decided =
         rule.empty() ? std::string("(rule not named: another policy)")
-                     : std::format("{} :{}", rule, line);
+        : l7_name.empty()
+            ? std::format("{} :{}", rule, line)
+            : std::format("{}: {} :{}", rule, l7_name, line);
     if (!f.q.empty() &&
         !HasAllWords(f.q, zone + " " + src_ep + " " + dst_ep + " " + proto +
                               " " + decided + " " + Str(ev, "endpoint") +
@@ -1924,7 +1934,17 @@ auto Console::DropInspect(uint64_t seq) const -> json {
         "block.",
         line, file, zone, hook);
   }
-  if (rejected) {
+  // Decided by f-l7, on the connection's first bytes: its words, and
+  // the name.
+  const bool by_name = hook == "l7";
+  json l7_words;
+  if (by_name) {
+    l7_words = L7DropWords(zone, rule, line, file, Str(ev, "name"),
+                           Num(ev, "rule_index") == -2);
+    headline = l7_words.value("headline", headline);
+    prose = l7_words.value("prose", prose);
+  }
+  if (rejected && !by_name) {
     prose += " A reject discards the packet and answers its sender (a "
              "TCP reset, or an ICMP unreachable), unless the zone has "
              "answered 100 times this second or the packet is one that "
@@ -1952,6 +1972,10 @@ auto Console::DropInspect(uint64_t seq) const -> json {
       in += std::format(", identity {}", Num(ev, "ident"));
     }
     fact("in", in);
+  }
+  if (by_name) {
+    fact("name", l7_words.value("name_fact", std::string()));
+    fact("decided", "by f-l7, once, on the connection's first bytes");
   }
   fact("time", ClockMs(Num(ev, "time_ns")) + " " + ZoneAbbrev(now_s_));
   // For the page to write it in the reader's zone, as every other time.
@@ -2007,7 +2031,16 @@ auto Console::DropInspect(uint64_t seq) const -> json {
   // What an operator would do next, as the CLI says it. Text only:
   // this dashboard changes nothing yet.
   json cli = json::array();
-  if (proto == "tcp" || proto == "udp" || proto == "icmp") {
+  if (by_name && !Str(ev, "name").empty()) {
+    cli.push_back(
+        {{"label", "What the policy does with this name"},
+         {"cmd", std::format("einheit-f show verdict {} tcp from {} to {} "
+                             "sni {}",
+                             zone, src, dst_ep, Str(ev, "name"))}});
+    cli.push_back({{"label", "Connections decided by this name"},
+                   {"cmd", std::format("einheit-f show l7 flows --name {}",
+                                       Str(ev, "name"))}});
+  } else if (proto == "tcp" || proto == "udp" || proto == "icmp") {
     auto cmd = std::format("einheit-f set rule {} allow {}", zone, proto);
     if (proto != "icmp" && dport != 0) cmd += std::format(" {}", dport);
     cmd += " from " + src;
@@ -2054,6 +2087,7 @@ auto Console::DropInspect(uint64_t seq) const -> json {
           {"file", in_file},
           {"forget_table", forget_table},
           {"act", act},
+          {"by_name", by_name},
           {"headline", headline},
           {"prose", prose},
           {"facts", std::move(facts)},

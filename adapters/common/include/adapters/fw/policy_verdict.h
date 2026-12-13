@@ -35,15 +35,26 @@ struct VerdictQuery {
   /// destination no port at all (refused for tcp and udp).
   int src_port = 0;
   int dst_port = 0;
+  /// The server name of the client's TLS ClientHello (`sni <name>`),
+  /// or the Host of its first HTTP request (`host <name>`): what f-l7
+  /// decides a held connection by. Empty for none.
+  std::string sni;
+  std::string host;
 };
 
-/// `<zone> tcp|udp|icmp from <address>[:<port>] to <address>[:<port>]`.
-/// An IPv6 address with a port is written `[2001:db8::1]:443`.
+/// `<zone> tcp|udp|icmp from <address>[:<port>] to <address>[:<port>]
+/// [sni <name> | host <name>]`. An IPv6 address with a port is written
+/// `[2001:db8::1]:443`; `--sni` and `--host` are taken as `sni` and
+/// `host`.
 auto ParseVerdictWords(const std::vector<std::string>& words)
     -> std::expected<VerdictQuery, std::string>;
 
 /// The usage line, for a refusal's hint.
 auto VerdictUsage() -> std::string;
+
+/// The arguments `fwl interpret` takes after the case for `query`'s
+/// name: `--sni <name>`, `--host <name>`, or none.
+auto VerdictNameArgs(const VerdictQuery& query) -> std::vector<std::string>;
 
 /// The `.pkt` case for `query`: one packet, the first of a new
 /// connection, with `tables` (`{<name>: [<entry>, ...]}`) as the
@@ -59,7 +70,9 @@ auto VerdictCase(const VerdictQuery& query, const nlohmann::json& tables)
 /// when the output is not a verdict, with the output as `text`. A
 /// policy directory's verdict names the file (`at line 2 of
 /// zones/wan.fw`): `file` is it, `line` the line in it, and `segments`
-/// say where it is in `source`, the files assembled.
+/// say where it is in `source`, the files assembled. A second line
+/// `l7: {...}` (a connection its block holds for f-l7) is `l7`, as
+/// `fwl interpret` wrote it; absent when there is none.
 auto ParseVerdict(std::string_view output, std::string_view source,
                   const std::vector<::f::policy::Segment>& segments = {})
     -> nlohmann::json;

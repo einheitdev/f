@@ -110,12 +110,42 @@ auto CliCanSay(const BuilderRule& r) -> bool {
   return (r.action == "allow" || r.action == "drop" ||
           r.action == "reject") &&
          r.src_table.empty() && r.dst_table.empty() &&
-         r.ports.size() <= 1 && r.limit == 0;
+         r.ports.size() <= 1 && r.limit == 0 && r.name_field.empty();
 }
 
+// A name as f-l7 reads one (normalised: lowercase, no trailing dot):
+// labels of letters, digits, `-` and `_`, at most 253 characters.
+auto IsHostName(std::string_view s) -> bool {
+  if (s.empty() || s.size() > 253 || s.front() == '.' || s.back() == '.' ||
+      s.find("..") != std::string_view::npos) {
+    return false;
+  }
+  return std::all_of(s.begin(), s.end(), [](unsigned char c) {
+    return (std::islower(c) != 0) || (std::isdigit(c) != 0) || c == '-' ||
+           c == '_' || c == '.';
+  });
+}
+
+// The name term of a rule by name, or empty.
+auto NameTerm(const BuilderRule& r) -> std::string {
+  if (r.name_field.empty()) return {};
+  if (r.name_op == "in") return r.name_field + " in " + r.name_value;
+  return std::format("{} {} \"{}\"", r.name_field, r.name_op,
+                     r.name_value);
+}
+
+auto PacketCondition(const BuilderRule& r) -> std::string;
+
 // The condition, in `RuleSpec::Condition`'s order: protocol, source,
-// destination, port.
+// destination, port; a name last, since what is held is said first.
 auto Condition(const BuilderRule& r) -> std::string {
+  auto out = PacketCondition(r);
+  const auto name = NameTerm(r);
+  if (name.empty()) return out;
+  return out.empty() ? name : out + " and " + name;
+}
+
+auto PacketCondition(const BuilderRule& r) -> std::string {
   if (r.src_table.empty() && r.dst_table.empty() && r.ports.size() <= 1) {
     return CliSpec(r).Condition();
   }
@@ -177,6 +207,23 @@ auto TakeTerm(std::string_view term, BuilderRule* r) -> std::string {
   const auto cannot = [term] {
     return std::format("the form cannot say `{}`", term);
   };
+  if (field == "tls.sni" || field == "http.host") {
+    if (!r->name_field.empty()) {
+      return "the form holds one condition on a name, and this rule has "
+             "two";
+    }
+    if (op == "in" && IsName(value)) {
+      r->name_value = std::string(value);
+    } else if ((op == "==" || op == "ends_with") && value.size() > 2 &&
+               value.front() == '"' && value.back() == '"') {
+      r->name_value = std::string(value.substr(1, value.size() - 2));
+    } else {
+      return cannot();
+    }
+    r->name_field = std::string(field);
+    r->name_op = std::string(op);
+    return {};
+  }
   if (field == "pkt.proto") {
     if (!r->proto.empty()) return twice();
     if (op != "==" ||
@@ -519,6 +566,66 @@ auto RuleRefusal(const BuilderRule& r) -> std::string {
   if (r.limit < 0 || r.limit > 1000000) {
     return "a rate limit is 1 to 1000000 a second";
   }
+  if (!r.name_field.empty()) {
+    // The analyzer's rules for a rule on a name (FWL_V04_SPEC.md §
+    // Layer 7), said before the compiler has to.
+    if (r.name_field != "tls.sni" && r.name_field != "http.host") {
+      return std::format(
+          "'{}' is not a name the form reads: tls.sni (the server name "
+          "of a TLS connection) or http.host (the Host of an HTTP "
+          "request)",
+          r.name_field);
+    }
+    if (r.action == "count") {
+      return "a name is read once per connection, and a counter counts "
+             "packets: count by name is not something f does";
+    }
+    if (r.limit != 0) {
+      return "a name is read once per connection, and a rate limit "
+             "counts packets: the two do not mix in one rule";
+    }
+    if (r.proto != "tcp") {
+      return "a rule on a name holds TCP connections: choose tcp";
+    }
+    if (r.ports.empty()) {
+      return std::format(
+          "a rule on a name names its ports, so only those connections "
+          "wait for f-l7 to read the name: {} for {}",
+          DefaultNamePort(r.name_field),
+          r.name_field == "tls.sni" ? "TLS" : "HTTP");
+    }
+    if (r.name_op == "in") {
+      if (!IsName(r.name_value)) {
+        return std::format("'{}' is not a table name", r.name_value);
+      }
+    } else if (r.name_op == "ends_with") {
+      if (r.name_value.empty() || r.name_value.front() != '.') {
+        return std::format(
+            "a suffix starts with a dot, so it matches whole labels: "
+            "`.{}` matches www.{} and never not{}",
+            r.name_value, r.name_value, r.name_value);
+      }
+      if (!IsHostName(r.name_value.substr(1))) {
+        return std::format(
+            "'{}' is not the end of a name: lowercase letters, digits, "
+            "`-` and dots",
+            r.name_value);
+      }
+    } else if (r.name_op == "==") {
+      if (!IsHostName(r.name_value)) {
+        return std::format(
+            "'{}' is not a name as f reads one: lowercase letters, "
+            "digits, `-` and dots, no trailing dot (`*.` patterns go in "
+            "a table)",
+            r.name_value);
+      }
+    } else {
+      return std::format(
+          "'{}' is not a way to match a name: is, ends with, or in a "
+          "table",
+          r.name_op);
+    }
+  }
   if (r.action != "count" && Condition(r).empty() && r.limit == 0) {
     return "a rule with no match condition acts on every packet: that "
            "is what the zone's default is for";
@@ -677,6 +784,28 @@ auto RuleFromForm(const json& form)
     }
     r.limit = std::stoi(limit);
   }
+  if (const auto field = text("name_field");
+      !field.empty() && field != "none") {
+    r.name_field = field;
+    r.name_op = text("name_op");
+    if (r.name_op.empty()) r.name_op = "==";
+    r.name_value = text("name");
+    if (r.name_op != "in") {
+      // As f-l7 reads names: case and one trailing dot do not matter.
+      std::transform(r.name_value.begin(), r.name_value.end(),
+                     r.name_value.begin(), [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+      if (r.name_value.size() > 1 && r.name_value.back() == '.') {
+        r.name_value.pop_back();
+      }
+    }
+    // TLS on 443 and HTTP on 80 unless the form says otherwise.
+    if (r.proto.empty()) r.proto = "tcp";
+    if (r.ports.empty() && r.proto == "tcp") {
+      r.ports.push_back(DefaultNamePort(r.name_field));
+    }
+  }
   if (auto why = RuleRefusal(r); !why.empty()) {
     return std::unexpected(why);
   }
@@ -728,6 +857,11 @@ auto AddRule(std::string_view document, const std::string& zone,
   lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at),
                insert.begin(), insert.end());
   out.document = Join(lines);
+  if (!rule.name_field.empty()) {
+    auto [settled, note] = SettleNameShortcut(out.document, zone);
+    out.document = std::move(settled);
+    if (!note.empty()) out.summary += "; " + note;
+  }
   return out;
 }
 
@@ -767,10 +901,16 @@ auto ReplaceRule(std::string_view document, const std::string& zone,
   lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first),
                with.begin(), with.end());
   (void)last;
-  return BuilderEdit{
+  BuilderEdit out{
       .document = Join(lines),
       .summary = std::format("change in {}: {} (was: {})", zone, *statement,
                              target->text)};
+  if (!rule.name_field.empty() || ReadsName(target->text)) {
+    auto [settled, note] = SettleNameShortcut(out.document, zone);
+    out.document = std::move(settled);
+    if (!note.empty()) out.summary += "; " + note;
+  }
+  return out;
 }
 
 auto RemoveRule(std::string_view document, const std::string& zone,
@@ -792,9 +932,15 @@ auto RemoveRule(std::string_view document, const std::string& zone,
   lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first),
               lines.begin() + static_cast<std::ptrdiff_t>(
                                   at + static_cast<size_t>(target->lines)));
-  return BuilderEdit{
+  BuilderEdit out{
       .document = Join(lines),
       .summary = std::format("remove from {}: {}", zone, target->text)};
+  if (ReadsName(target->text)) {
+    auto [settled, note] = SettleNameShortcut(out.document, zone);
+    out.document = std::move(settled);
+    if (!note.empty()) out.summary += "; " + note;
+  }
+  return out;
 }
 
 auto MoveRule(std::string_view document, const std::string& zone,
@@ -1197,6 +1343,7 @@ auto BuilderView(std::string_view document) -> json {
   for (const auto& zone : view.zones) {
     const auto stmts = OwnStatements(view, document, zone, nullptr);
     json rows = json::array();
+    std::vector<std::string> held;
     for (size_t i = 0; i < stmts.size(); ++i) {
       const auto* s = stmts[i];
       const auto at = static_cast<size_t>(s->line) - 1;
@@ -1236,13 +1383,23 @@ auto BuilderView(std::string_view document) -> json {
         row["counter"] = name;
       }
       if (rule) row["rule"] = FormFields(*rule);
+      // Decided once per connection, by f-l7, from its first bytes.
+      row["by_name"] = !is_default && ReadsName(s->text);
+      if (row["by_name"].get<bool>()) {
+        const auto ports = HeldPortsText(s->text);
+        if (!ports.empty() &&
+            std::find(held.begin(), held.end(), ports) == held.end()) {
+          held.push_back(ports);
+        }
+      }
       // Why the form cannot take the statement as its FWL reads, which
       // is what the sheet's Form button says; empty when it can.
       const auto read = ReadForForm(source);
       row["form_why"] = read ? std::string() : read.error();
       rows.push_back(std::move(row));
     }
-    zones.push_back({{"zone", zone}, {"rows", std::move(rows)}});
+    zones.push_back(
+        {{"zone", zone}, {"held", held}, {"rows", std::move(rows)}});
   }
   // Blocks the builder does not edit: named, so the page can say that
   // they exist and where to change them.
@@ -1328,7 +1485,110 @@ auto FormFields(const BuilderRule& rule) -> json {
       {"ports", ports},
       {"limit", rule.limit > 0 ? std::to_string(rule.limit)
                                : std::string()},
+      {"name_field", rule.name_field.empty() ? "none" : rule.name_field},
+      {"name_op", rule.name_op.empty() ? "==" : rule.name_op},
+      {"name", rule.name_value},
   };
+}
+
+auto SettleNameShortcut(std::string_view document, const std::string& zone)
+    -> std::pair<std::string, std::string> {
+  auto where = Locate(document, zone);
+  if (!where) return {std::string(document), {}};
+  const policy::Statement* first_name = nullptr;
+  for (const auto* s : where->stmts) {
+    if (ReadsName(s->text)) {
+      first_name = s;
+      break;
+    }
+  }
+  static const std::regex kEstablished(
+      R"(conntrack\(pkt\)\.state\s*(==|in)\s*\[?[^\]]*\bestablished\b)");
+  constexpr std::string_view kNotL7 = " and not l7";
+  auto lines = SplitLines(document);
+  std::vector<int> changed;
+  for (const auto* s : where->stmts) {
+    if (first_name != nullptr && s->line >= first_name->line) break;
+    if (s->lines != 1) continue;
+    auto& line = lines[static_cast<size_t>(s->line) - 1];
+    if (first_name == nullptr) {
+      // Nothing is held: `l7` would be refused.
+      const auto at = line.rfind(kNotL7);
+      if (at != std::string::npos &&
+          Trim(line.substr(at + kNotL7.size())).empty()) {
+        line.erase(at, kNotL7.size());
+        changed.push_back(s->line);
+      }
+      continue;
+    }
+    const bool forwards = s->text.starts_with("allow ") ||
+                          s->text.starts_with("redirect ");
+    if (!forwards || !std::regex_search(s->text, kEstablished) ||
+        s->text.find(" not l7") != std::string::npos ||
+        s->text.find(" or ") != std::string::npos ||
+        line.find('#') != std::string::npos) {
+      continue;
+    }
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+      line.pop_back();
+    }
+    line += kNotL7;
+    changed.push_back(s->line);
+  }
+  if (changed.empty()) return {std::string(document), {}};
+  std::string where_text;
+  for (const int l : changed) {
+    where_text += (where_text.empty() ? "" : ", ") + std::to_string(l);
+  }
+  return {Join(lines),
+          first_name != nullptr
+              ? std::format("`and not l7` added on line {}, so the "
+                            "connections a name decides are not let "
+                            "through as established before f-l7 reads "
+                            "them",
+                            where_text)
+              : std::format("`and not l7` taken off line {}: no rule of "
+                            "the zone decides by name now",
+                            where_text)};
+}
+
+auto ReadsName(std::string_view statement) -> bool {
+  static const std::regex kField(
+      R"(\b(tls\.(sni|alpn|ech|present)|http\.(host|present))\b)");
+  return std::regex_search(statement.begin(), statement.end(), kField);
+}
+
+auto DefaultNamePort(std::string_view field) -> int {
+  if (field == "tls.sni") return 443;
+  if (field == "http.host") return 80;
+  return 0;
+}
+
+auto HeldPortsText(std::string_view statement) -> std::string {
+  // `pkt.dst_port == 443`, `in [80, 8080]`, `in 8000..8080`, or `in
+  // <port table>`.
+  static const std::regex kPort(
+      R"(pkt\.dst_port\s*(==|in)\s*(\[[^\]]*\]|\d+\s*\.\.\s*\d+|\w+))");
+  std::match_results<std::string_view::const_iterator> m;
+  if (!std::regex_search(statement.begin(), statement.end(), m, kPort)) {
+    return {};
+  }
+  std::string what = m[2].str();
+  std::string out;
+  if (what.front() == '[') {
+    for (char c : what.substr(1, what.size() - 2)) {
+      if (c == ' ') continue;
+      out.push_back(c);
+    }
+  } else if (what.find("..") != std::string::npos) {
+    what.erase(std::remove(what.begin(), what.end(), ' '), what.end());
+    out = what.replace(what.find(".."), 2, "-");
+  } else if (IsNumber(what)) {
+    out = what;
+  } else {
+    out = "table " + what;
+  }
+  return "tcp/" + out;
 }
 
 }  // namespace einheit::adapters::fw
