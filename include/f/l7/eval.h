@@ -161,6 +161,11 @@ struct ZoneRules {
   /// The entry of `rules` that forwards a flow the fail mode lets
   /// through uninspected.
   std::optional<size_t> bypass;
+  /// The entry the datapath tail starts at: from there on the flow is
+  /// decided by the entry its copy event's `tail` names, which the
+  /// park read from rules f-l7 cannot (docs/FWL_V04_SPEC.md § Layer 7,
+  /// "The datapath tail").
+  std::optional<size_t> tail;
 };
 
 enum class TableKind : uint8_t {
@@ -272,6 +277,9 @@ inline constexpr uint8_t kIpProtoTcp = 6;
 struct FlowView {
   uint8_t proto = kIpProtoTcp;
   Tuple wire;
+  /// The `tail` of the flow's latest copy event: the datapath tail's
+  /// entry plus one, 0 for none.
+  uint16_t tail = 0;
 };
 
 struct Decision {
@@ -287,7 +295,10 @@ struct Decision {
 
 /// Evaluates a zone's rules for a flow: the first whose condition holds
 /// decides. A zone whose rules all fail (never, from a loaded ruleset:
-/// the default is unconditional) is left pending.
+/// the default is unconditional) is left pending. Reaching a zone's
+/// datapath tail, the entry `flow.tail` names decides, and a flow whose
+/// copy names none of the tail's entries is denied by no rule
+/// (`kRuleNone`), as a held flow f-l7 cannot decide is.
 auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
               const Tables& tables) -> Decision;
 

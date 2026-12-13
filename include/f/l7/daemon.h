@@ -299,6 +299,8 @@ class Worker {
     uint32_t ingress_ifindex = 0;
     uint32_t egress_ifindex = 0;
     uint32_t client_ack = 0;
+    /// The `tail` of the flow's latest copy event (eval.h, FlowView).
+    uint16_t tail = 0;
     uint64_t created_ns = 0;
     uint64_t progress_ns = 0;
     uint64_t deadline_ns = 0;

@@ -1,0 +1,130 @@
+{
+  "schema": "f-l7-ruleset/1",
+  "abi": 1,
+  "policy_id": 1466513575,
+  "source_sha256": "576938a71f7e4179d8f3636fa30fcf92b433fe51e023f66c4b55bf2ffd14cee9",
+  "tables": {
+    "0": {
+      "name": "names",
+      "kind": "fqdn",
+      "source": "/var/lib/f/tables/names.txt",
+      "writable": false
+    }
+  },
+  "zones": {
+    "pods": {
+      "zone_id": 2395053645,
+      "fail": "closed",
+      "names": "drops",
+      "first_rule": 1,
+      "held": [
+        {
+          "rule": 1,
+          "proto": "tcp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        },
+        {
+          "rule": 2,
+          "proto": "tcp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        }
+      ],
+      "rules": [
+        {
+          "rule": 1,
+          "line": 7,
+          "text": "drop if pkt.dst_port == 443 and tls.sni == \"bad.example\"",
+          "action": "drop",
+          "verdict": "deny",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "eq",
+                "value": 6
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 443
+              },
+              {
+                "field": "tls.sni",
+                "op": "eq",
+                "value": "bad.example"
+              }
+            ]
+          }
+        },
+        {
+          "rule": 2,
+          "line": 8,
+          "text": "allow if pkt.dst_port == 443 and tls.sni in names",
+          "action": "allow",
+          "verdict": "allow",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "eq",
+                "value": 6
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 443
+              },
+              {
+                "field": "tls.sni",
+                "op": "in_table",
+                "table": 0
+              }
+            ]
+          }
+        },
+        {
+          "rule": 3,
+          "line": 9,
+          "text": "allow if not (pkt.endpoint in iso)",
+          "action": "allow",
+          "verdict": "allow",
+          "when": {
+            "any": []
+          }
+        },
+        {
+          "rule": 4,
+          "line": 10,
+          "text": "drop",
+          "action": "drop",
+          "verdict": "deny",
+          "when": {
+            "any": []
+          }
+        },
+        {
+          "rule": null,
+          "line": 0,
+          "text": "default allow",
+          "action": "allow",
+          "verdict": "allow",
+          "when": {
+            "all": []
+          }
+        }
+      ],
+      "bypass": null,
+      "tail": 2
+    }
+  }
+}

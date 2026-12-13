@@ -193,6 +193,19 @@ auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
   Decision d;
   d.position = rules.rules.size();
   for (size_t i = 0; i < rules.rules.size(); ++i) {
+    if (rules.tail && i == *rules.tail) {
+      // The datapath tail: the park's pick, never f-l7's reading.
+      size_t pick = flow.tail;
+      if (pick > *rules.tail && pick <= rules.rules.size()) {
+        d.position = pick - 1;
+        d.rule = static_cast<uint8_t>(pick - 1);
+        d.block_rule = rules.rules[pick - 1].block_rule;
+        d.state = rules.rules[pick - 1].verdict;
+      } else {
+        d.state = State::kDeny;
+      }
+      break;
+    }
     const Rule& r = rules.rules[i];
     if (Holds(r.when, facts, flow, tables)) {
       d.position = i;

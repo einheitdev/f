@@ -1,0 +1,10 @@
+table names { kind = fqdn max = 16 source = "/var/lib/f/tables/names.txt" }
+table iso { kind = ident max = 16 source = "/var/lib/f/tables/iso.txt" }
+endpoints pods
+
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related] and not l7
+drop if pkt.dst_port == 443 and tls.sni == "bad.example"
+allow if pkt.dst_port == 443 and tls.sni in names
+allow if not (pkt.endpoint in iso)
+drop

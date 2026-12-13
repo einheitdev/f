@@ -692,7 +692,7 @@ auto ZoneHeader(const std::string& name, const json& z,
   if (auto s = Shape(
           z,
           {"zone_id", "fail", "names", "first_rule", "held", "rules", "bypass"},
-          {}, where);
+          {"tail"}, where);
       !s) {
     return Error(s.error());
   }
@@ -761,6 +761,18 @@ auto ZoneOf(const Ruleset& rs, const std::string& name, const json& z)
           std::format("{}: bypass is an allowing entry or null", where));
     }
     zone->bypass = static_cast<size_t>(*b);
+  }
+  if (z.contains("tail")) {
+    // At least one rule by name before it, and no fail mode that would
+    // let a flow past what only the datapath reads.
+    auto t = UInt(z["tail"], zone->rules.size() - 1);
+    if (!t || *t == 0 || zone->bypass) {
+      return Error(std::format(
+          "{}: tail is an entry after the first, in a zone that fails "
+          "closed",
+          where));
+    }
+    zone->tail = static_cast<size_t>(*t);
   }
   return zone;
 }

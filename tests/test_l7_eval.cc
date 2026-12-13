@@ -414,6 +414,86 @@ TEST(L7RulesetTest, Bypass) {
   EXPECT_EQ(rs->zones.begin()->second.bypass, 5U);
 }
 
+auto TailText() -> std::string {
+  return ReadFile(std::string(F_SOURCE_DIR) + "/tests/data/l7/tail.json")
+      .value_or("");
+}
+
+// tail.fw: a drop by name, an allow by a table of names, then the
+// datapath tail (an allow f-l7 cannot read, a drop) and the default.
+TEST(L7TailTest, TheDatapathDecidesFromTheTailOn) {
+  auto rs = LoadRuleset(TailText());
+  ASSERT_TRUE(rs) << rs.error();
+  const ZoneRules& z = rs->zones.begin()->second;
+  ASSERT_EQ(z.rules.size(), 5U);
+  ASSERT_EQ(z.tail, 2U);
+  MemoryTables tables;
+  tables.Fqdn(0).Add("good.example", 1);
+  FlowView v = Flow(443);
+  // A rule before the tail decides as ever, whatever the pick.
+  v.tail = 3;
+  auto bad = Evaluate(z, SniFacts("bad.example"), v, tables);
+  EXPECT_EQ(bad.state, State::kDeny);
+  EXPECT_EQ(bad.rule, 0);
+  auto good = Evaluate(z, SniFacts("good.example"), v, tables);
+  EXPECT_EQ(good.state, State::kAllow);
+  EXPECT_EQ(good.rule, 1);
+  // Past them, the pick: entry 2 (allow), 3 (drop), 4 (the default).
+  auto other = Evaluate(z, SniFacts("other.example"), v, tables);
+  EXPECT_EQ(other.state, State::kAllow);
+  EXPECT_EQ(other.rule, 2);
+  EXPECT_EQ(other.block_rule, 3U);
+  v.tail = 4;
+  other = Evaluate(z, SniFacts("other.example"), v, tables);
+  EXPECT_EQ(other.state, State::kDeny);
+  EXPECT_EQ(other.rule, 3);
+  v.tail = 5;
+  other = Evaluate(z, SniFacts("other.example"), v, tables);
+  EXPECT_EQ(other.state, State::kAllow);
+  EXPECT_EQ(other.rule, 4);
+  EXPECT_FALSE(other.block_rule.has_value());
+  // No pick, or one before the tail or past the default: denied by no
+  // rule, as a flow f-l7 cannot decide.
+  for (uint16_t pick : {0, 1, 2, 6, 255}) {
+    v.tail = pick;
+    other = Evaluate(z, SniFacts("other.example"), v, tables);
+    EXPECT_EQ(other.state, State::kDeny) << pick;
+    EXPECT_EQ(other.rule, kRuleNone) << pick;
+    EXPECT_FALSE(other.block_rule.has_value()) << pick;
+  }
+}
+
+TEST(L7TailTest, Refusals) {
+  auto refused = [](std::string_view from, std::string_view to) {
+    std::string text = TailText();
+    auto at = text.find(from);
+    EXPECT_NE(at, std::string::npos) << from;
+    text.replace(at, from.size(), to);
+    return !LoadRuleset(text);
+  };
+  EXPECT_TRUE(refused("\"tail\": 2", "\"tail\": 0"));
+  EXPECT_TRUE(refused("\"tail\": 2", "\"tail\": 5"));
+  EXPECT_TRUE(refused("\"tail\": 2", "\"tail\": -1"));
+  EXPECT_TRUE(refused("\"tail\": 2", "\"tail\": \"2\""));
+  // A zone that fails open has no datapath tail.
+  std::string text = TailText();
+  auto at = text.find("\"fail\": \"closed\"");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 16, "\"fail\": \"bypass\"");
+  at = text.find("\"bypass\": null");
+  ASSERT_NE(at, std::string::npos);
+  text.replace(at, 14, "\"bypass\": 1");
+  EXPECT_FALSE(LoadRuleset(text));
+  // Without the key, the zone has none: the old reader's file.
+  text = TailText();
+  at = text.find(",\n      \"tail\": 2");
+  ASSERT_NE(at, std::string::npos);
+  text.erase(at, 17);
+  auto rs = LoadRuleset(text);
+  ASSERT_TRUE(rs) << rs.error();
+  EXPECT_FALSE(rs->zones.begin()->second.tail.has_value());
+}
+
 TEST(L7RulesetTest, DepthIsBounded) {
   std::string deep = R"({"field": "tls.present", "op": "true"})";
   for (size_t i = 0; i <= kExprDepthMax + 1; ++i) {
