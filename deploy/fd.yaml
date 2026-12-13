@@ -131,12 +131,17 @@ bundle:
 # as frames on the link the datapath forwarded the connection by, where
 # a policy route by input interface (`ip rule iif`) sent it; false, it
 # sends everything through the box's own output (the raw sockets).
+# `link_mark` is the packet socket's second bit, which shares none with
+# `mark`: a frame with both came from that socket, and the link guard
+# fwd attaches at every interface lets it leave only as a held
+# connection's segment on its link.
 l7:
   enabled: false
   mark: 0x10000000
   socket: /run/f/l7.sock
   group: f-l7
   link: true
+  link_mark: 0x20000000
 
 # What a clean stop (`systemctl stop fd`, SIGTERM) does to the datapath.
 #
