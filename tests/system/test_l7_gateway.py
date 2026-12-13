@@ -676,10 +676,14 @@ def scenario_failmode(b):
   rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
   check("decided again at once", rc == 0, f"curl {rc}")
   # Killed while a flow is pending: the next f-l7 finds l7_base in the
-  # entry and decides on the client's retransmission.
+  # entry and decides on the client's retransmission. When the first
+  # f-l7 had released the head already (the stall release, 30 ms), the
+  # server acknowledged it, the client never sends it again, and the
+  # new f-l7 decides at the deadline (5 s) with what it has.
   proc = b.client.popen(
       [sys.executable, PEERS, "hello", SERVER4, "8443", "www.good.example",
-       "--segments", "2", "--gap", "400", "--extra", "100"],
+       "--segments", "2", "--gap", "400", "--extra", "100", "--hold",
+       "8"],
       stdout=subprocess.PIPE, text=True)
   time.sleep(0.15)
   b.stop_l7(signal.SIGKILL)
@@ -690,7 +694,8 @@ def scenario_failmode(b):
   except (ValueError, IndexError):
     res = {"error": out}
   recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
-  check("a flow pending across the kill completes on its retransmission",
+  check("a flow pending across the kill completes (its retransmission, or "
+        "the deadline where its head was released)",
         any(r.get("sha256") == res.get("sha256") for r in recs), res)
 
 

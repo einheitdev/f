@@ -4,7 +4,7 @@
   l7_peers.py server <cert> <key> <log>
     TLS on 443 (answers `sni=<name>`), HTTP on 80 (answers
     `host=<name>`), and a byte sink on 8443 that records what it got
-    (its SHA-256 and length) until the client closes or two seconds
+    (its SHA-256 and length) until the client closes or ten seconds
     pass. IPv4 and IPv6. One JSON line per connection in <log>.
   l7_peers.py hello <dst> <port> <sni> [--segments N] [--records M]
                     [--extra N] [--partial N] [--hold S] [--gap MS]
@@ -125,7 +125,8 @@ def run_server(cert, key, log):
     rec = {"svc": "sink", "peer": peer[0], "port": peer[1]}
     h = hashlib.sha256()
     n = 0
-    conn.settimeout(2)
+    # Longer than f-l7's deadline (5 s): a flow decided by it arrives.
+    conn.settimeout(10)
     try:
       while True:
         chunk = conn.recv(65536)
