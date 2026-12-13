@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "f/counters.h"
 #include "f/error.h"
 #include "f/l7_companion.h"
+#include "f/l7_local.h"
 #include "f/rules.h"
 #include "f/tc_egress.h"
 #include "f/xdp_modes.h"
@@ -550,6 +552,11 @@ struct ZoneBundleHandles {
   std::array<int, 4> l7_ring_fds{-1, -1, -1, -1};
   int l7_cfg_fd = -1;
   int l7_stats_fd = -1;
+  /// The box's own addresses, which the park holds no flow to
+  /// (f/l7_local.h), and what fwd last wrote into them.
+  int l7_local4_fd = -1;
+  int l7_local6_fd = -1;
+  std::set<LocalAddress> l7_local_written;
   nlohmann::json l7_manifest;
   /// The manifest's `zone_ids` for the endpoints zones: the id an
   /// address entry carries, which a delivery compares against the zone

@@ -1528,6 +1528,10 @@ def _evaluate_policy(
                         log_events=log_events, decided_by="l7")
     if held and idx == park.position:
       ends, k = _l7_park_step(program, packet, ctx, l7env)
+      # A flow to the box itself is not held: every L7 rule after the
+      # park is false for it, as for a flow the block does not hold.
+      held = ends is not _L7_TO_BOX
+    if held and idx == park.position:
       if ends is not None:
         return EvalResult(action=ends, counter_changes=counters,
                           log_events=log_events, decided_by="l7")
@@ -2687,6 +2691,9 @@ class L7Env:
   # The packet carries f-l7's mark (fd.yaml `l7.mark`): one f-l7 or a
   # tc park sent, which no @tc_egress policy judges (`fwl_l7_marked`).
   marked: bool = False
+  # The box's own addresses (`ipaddress` objects), as fwd writes them
+  # into `l7_abi.LOCAL_MAPS`: a flow to one is not held.
+  local: frozenset = frozenset()
 
   def heartbeat(self) -> int:
     """The heartbeat as the cfg map would hold it."""
@@ -2792,6 +2799,20 @@ def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
 _L7_DECIDED = frozenset({"decided", "guard_stale", "unavailable_bypass"})
 
 
+# What `_l7_park_step` returns in place of an action for a segment to
+# one of the box's own addresses, which the park does not hold.
+_L7_TO_BOX = object()
+
+
+def _l7_to_box(key: tuple, env: L7Env) -> bool:
+  """Whether the flow keyed `key` is to one of the box's own addresses
+  (`fwl_l7_to_box`): its destination, as the block's rewrites left it."""
+  dst = key[2]
+  if isinstance(dst, int):
+    dst = ipaddress.IPv4Address(dst)
+  return ipaddress.ip_address(dst) in env.local
+
+
 def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
                   env: L7Env) -> tuple[XdpAction | None, int | None]:
   """The park, for a segment its block holds: (the action the segment
@@ -2811,7 +2832,11 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   seg = _l7_segment(packet)
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
                            env.heartbeat(), park.fail_open,
-                           tc=program.hook.is_tc)
+                           tc=program.hook.is_tc,
+                           local=_l7_to_box(key, env))
+  if out.local:
+    env.bump(out.stat)
+    return _L7_TO_BOX, None
   if new is not None:
     ctx.ct.l7_put(key, new)
     env.last_key = key

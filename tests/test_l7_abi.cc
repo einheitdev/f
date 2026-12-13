@@ -57,7 +57,9 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   // Milestone 7's, after every older slot so their numbers stay.
   EXPECT_EQ(kStatNames[23], "tfo_strip");
   EXPECT_EQ(kStatNames[24], "reset_up");
-  EXPECT_EQ(kStatNames.back(), "tc_fail");
+  EXPECT_EQ(kStatNames[29], "tc_fail");
+  // A flow to the box itself, after every older slot.
+  EXPECT_EQ(kStatNames.back(), "local");
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

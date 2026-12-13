@@ -2,9 +2,14 @@
 
 `console_e2e.py --only names --box <container>` runs them as `--user`, an
 admin, against the dev box (`devbox.py dev`), and with `--viewer-user`
-what a viewer gets. The box's LAN host 10.9.0.2 opens TLS connections to
-the box itself (10.9.0.1:443) with the names a rule is about, so f-l7
-decides real connections.
+what a viewer gets. A client behind the box's LAN host (10.97.0.2, in a
+namespace of its own) opens TLS connections through the box with the
+names a rule is about, so f-l7 decides real connections: to
+10.99.0.80:443, an address of the network behind the LAN host that the
+LAN host routes by the box (`through_the_box`). The box sends them back
+out of its LAN port to the LAN host, which routes them on; the answers
+come straight back. A connection to the box itself (10.9.0.1:443, the
+console) is not held, whatever its name.
 
   off      Policy, Names says filtering by name is off and offers to
            turn it on; a viewer is told and offered nothing
@@ -102,12 +107,58 @@ def load(container, text):
     raise RuntimeError(f"the policy did not load: {out}")
 
 
-def connect(container, name):
-  """A TLS connection from the LAN host to the box, naming `name`;
-  curl's exit status."""
+# A server reached through the box: an address of the network behind
+# the LAN host (devbox.py's `remote`, whose listener answers TLS on 443),
+# which the LAN host routes by the box.
+THROUGH = "10.99.0.80"
+# The client, in a namespace behind the LAN host: a packet the box sends
+# back to the LAN host with the LAN host's own source would be a martian
+# there.
+CLIENT_NS = "lanclient"
+
+
+def through_the_box(container):
+  """A client behind the LAN host whose connections to THROUGH the LAN
+  host routes by the box (a rule for what arrives from the client),
+  which forwards them back out of its LAN port to the LAN host and on
+  to the network behind it; the answers come straight back. The box
+  routes the client's network by the LAN host, for f-l7's resets. Every
+  change is in the dev box's own namespaces."""
+  box(container, f"""
+ip netns list | grep -qw {CLIENT_NS} || {{
+  ip netns add {CLIENT_NS}
+  ip -n lanhost link add c0 type veth peer name eth0 netns {CLIENT_NS}
+  ip -n lanhost addr add 10.97.0.1/30 dev c0
+  ip -n lanhost link set c0 up
+  ip -n {CLIENT_NS} addr add 10.97.0.2/30 dev eth0
+  ip -n {CLIENT_NS} link set eth0 up
+  ip -n {CLIENT_NS} link set lo up
+  ip -n {CLIENT_NS} route add default via 10.97.0.1
+  ip netns exec {CLIENT_NS} ethtool -K eth0 tx off >/dev/null 2>&1 || true
+  ip netns exec lanhost ethtool -K c0 tx off >/dev/null 2>&1 || true
+}}
+ip -n remote addr show dev lo | grep -q {THROUGH}/32 ||
+  ip -n remote addr add {THROUGH}/32 dev lo
+ip -n remote route replace 10.97.0.0/30 via 10.98.0.1
+# What comes from the client goes by the box; what the box sends back
+# goes on by the main table, to the network behind.
+ip -n lanhost route del {THROUGH}/32 via 10.9.0.1 2>/dev/null || true
+ip -n lanhost rule show | grep -q "iif c0 lookup 197" ||
+  ip -n lanhost rule add iif c0 lookup 197
+ip -n lanhost route replace {THROUGH}/32 via 10.9.0.1 table 197
+ip route replace 10.97.0.0/30 via 10.9.0.2 dev lan0
+echo 1 > /proc/sys/net/ipv4/ip_forward
+echo 0 > /proc/sys/net/ipv4/conf/lan0/send_redirects
+echo 0 > /proc/sys/net/ipv4/conf/all/send_redirects
+""")
+
+
+def connect(container, name, to=THROUGH):
+  """A TLS connection from the client behind the LAN host through the
+  box (or to `to`), naming `name`; curl's exit status."""
   out = box(container,
-            "ip netns exec lanhost curl -sk -m 4 -o /dev/null "
-            f"--resolve {name}:443:10.9.0.1 https://{name}/; echo $?",
+            f"ip netns exec {CLIENT_NS} curl -sk -m 4 -o /dev/null "
+            f"--resolve {name}:443:{to} https://{name}/; echo $?",
             check=False)
   return int(out.strip().splitlines()[-1] or "-1")
 
@@ -230,15 +281,23 @@ def form_save(b, c, url):
 def live_checks(b, c, url, box_name):
   """Connections decided by name, read back everywhere."""
   load(box_name, policy(LAN_WITH_NAMES))
+  through_the_box(box_name)
   # The datapath and f-l7 take the handoff; a second is plenty.
   time.sleep(1.5)
   denied = connect(box_name, "www.tiktok.com")
   c.that(denied == 35, f"a blocked name is reset (curl {denied})")
   denied = connect(box_name, "m.facebook.com")
   c.that(denied == 35, f"a name in the table is reset (curl {denied})")
-  # The LAN console is plain HTTP on 443: TLS fails there after f-l7
-  # let it through, which is not a reset.
-  connect(box_name, "console.lab.test")
+  # A name no rule is about is let through to the server.
+  allowed = connect(box_name, "www.lab.test")
+  c.that(allowed == 0, f"another name reaches the server (curl {allowed})")
+  # The box's own console on 443 is not held, whatever name its client
+  # sends: no rule by name decides a connection to the box.
+  before = json.loads(box(box_name, "fctl l7")).get("to_the_box") or 0
+  connect(box_name, "www.tiktok.com", to="10.9.0.1")
+  after = json.loads(box(box_name, "fctl l7")).get("to_the_box") or 0
+  c.that(after > before,
+         f"a connection to the box itself is not held ({before}, {after})")
   # f-l7 reports its counters once a second.
   for _ in range(8):
     st = json.loads(box(box_name, "fctl l7"))

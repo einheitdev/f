@@ -149,6 +149,9 @@ struct Engine {
   /// When the masquerade source addresses were last read again
   /// (`RefreshMasqueradeAddresses`), unix seconds.
   std::int64_t last_masq_refresh_s = 0;
+  /// The last error writing the box's own addresses for the Layer 7
+  /// park (f/l7_local.h), so that a lasting one is logged once.
+  std::string last_l7_local_error;
 
   /// `on_stop: keep` in fd.yaml: a clean stop leaves the datapath --
   /// every XDP program, every endpoint's tc programs, the record and

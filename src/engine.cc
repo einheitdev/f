@@ -6,6 +6,7 @@
 #include "f/version.h"
 #include "f/watcher.h"
 #include "f/engine.h"
+#include "f/l7_local.h"
 #include "f/reload.h"
 #include "f/verdicts.h"
 
@@ -2236,6 +2237,23 @@ auto EngineRun(Engine& e, std::stop_token stop)
             c.zone, c.before == 0 ? "none" : Ipv4Str(c.before),
             Ipv4Str(c.after));
       }
+      // And the box's own addresses, which the Layer 7 park holds no
+      // flow to (f/l7_local.h).
+      const auto local = SyncLocalAddresses(
+          e.zone_bundle.l7_local4_fd, e.zone_bundle.l7_local6_fd,
+          &e.zone_bundle.l7_local_written, KernelLocalAddressOps());
+      for (const auto& a : local.added) {
+        spdlog::info("Layer 7: {} is the box's: no connection to it is "
+                     "held", LocalAddressText(a));
+      }
+      for (const auto& a : local.removed) {
+        spdlog::info("Layer 7: {} is no longer the box's",
+                     LocalAddressText(a));
+      }
+      if (!local.ok && local.error != e.last_l7_local_error) {
+        spdlog::warn("Layer 7: the box's own addresses: {}", local.error);
+      }
+      e.last_l7_local_error = local.error;
     }
 
     auto evicted = e.conntrack.MaybeRunGc(now_ns);

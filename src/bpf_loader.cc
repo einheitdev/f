@@ -1832,6 +1832,9 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.l7_ring_fds.fill(-1);
   handles.l7_cfg_fd = -1;
   handles.l7_stats_fd = -1;
+  handles.l7_local4_fd = -1;
+  handles.l7_local6_fd = -1;
+  handles.l7_local_written.clear();
   handles.l7_manifest = nullptr;
   handles.endpoint_zone_ids.clear();
   handles.zone_ids.clear();
@@ -1965,6 +1968,14 @@ auto SyncObjectMaps(
   }
   if (handles.l7_stats_fd < 0) {
     handles.l7_stats_fd = FindMap(obj, std::string(l7::kStatsMap).c_str());
+  }
+  if (handles.l7_local4_fd < 0) {
+    handles.l7_local4_fd =
+        FindMap(obj, std::string(l7::kLocalMap4).c_str());
+  }
+  if (handles.l7_local6_fd < 0) {
+    handles.l7_local6_fd =
+        FindMap(obj, std::string(l7::kLocalMap6).c_str());
   }
 
   // Populate this object's geoip LPM tries from the bundle's
@@ -3741,6 +3752,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   // on: last, once nothing can fail and roll the load back.
   if (replace != nullptr) {
     RetireZoneCompanions(*replace, handles);
+  }
+  // The box's own addresses, which the park holds no flow to, before
+  // the first packet of this bundle meets it; fwd's loop keeps them.
+  if (const auto s = SyncLocalAddresses(
+          handles.l7_local4_fd, handles.l7_local6_fd,
+          &handles.l7_local_written, KernelLocalAddressOps());
+      !s.ok) {
+    spdlog::warn("Layer 7: the box's own addresses: {}; a connection to "
+                 "the box may be held for f-l7 until they are written",
+                 s.error);
   }
   return handles;
 }

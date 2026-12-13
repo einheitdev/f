@@ -1086,6 +1086,17 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
       "tally of what the running programs did"
     ),
   ),
+  *(_MapKind(
+    name, MapScope.SHARED,
+    "the box's own addresses, which fwd writes from the kernel's "
+    "address list: the same for every zone that holds flows",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "written by fwd, from no policy. A map discarded at a reload would "
+      "hold no address until fwd wrote it again, and a connection to the "
+      "box opened meanwhile would be held"
+    ),
+  ) for name in l7_abi.LOCAL_MAPS),
   _MapKind(
     l7_abi.SCRATCH_MAP, MapScope.PRIVATE,
     "the copy event being built and the wire tuple remembered before "
@@ -1115,6 +1126,10 @@ def _map_kind(base_name: str) -> _MapKind | None:
 # A `base` pattern that is just a name — no regex metacharacters, so the
 # name it matches is the name itself.
 _LITERAL_NAME_RE = re.compile(r"\w+")
+
+
+# The Layer 7 maps a unit declares only where it holds flows.
+_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS
 
 
 def persistent_map_names(
@@ -1163,7 +1178,7 @@ def persistent_map_names(
                      SVC6_REV_MAP, SOCK6_FWD_MAP, SOCK6_REV_MAP,
                      NAT6_MAP, SVC_AFF_MAP, SVC6_AFF_MAP, SVC_LIFE_MAP,
                      SVC6_LIFE_MAP, SVC_PORT_MAP, SVC6_PORT_MAP,
-                     l7_abi.CFG_MAP) or kind.base in l7_abi.RING_MAPS:
+                     l7_abi.CFG_MAP) or kind.base in _L7_RUNTIME_MAPS:
       # Program-dependent, like a table: a unit that never reads
       # flow.<field> declares no such map, and naming it here would
       # send `fd` looking for a pin no object contains. Added below
@@ -1198,6 +1213,7 @@ def persistent_map_names(
     if l7:
       names.extend(l7_abi.RING_MAPS)
       names.append(l7_abi.CFG_MAP)
+      names.extend(l7_abi.LOCAL_MAPS)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):

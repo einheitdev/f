@@ -167,6 +167,10 @@ STATS = (
   "tc_rst_client",
   # A segment passed up that the companion could not answer: dropped.
   "tc_fail",
+  # A segment the hold predicate matched, of a flow to one of the box's
+  # own addresses (`LOCAL_MAPS`): not held, the block's rules go on
+  # with every L7 rule false for it.
+  "local",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -208,6 +212,12 @@ STATS_MAP = "fwl_l7_stats"
 SCRATCH_MAP = "fwl_l7_scratch"
 # The tc companion's per-CPU buffer for the bytes it cuts off.
 TC_SCRATCH_MAP = "fwl_l7_tcbuf"
+# The box's own addresses, IPv4 (a u32 key, network order) and IPv6 (16
+# bytes), each with a u8 value of 1: what fwd writes from the kernel's
+# address list, and the park reads to leave a flow to the box itself
+# unheld. A rule by name is about forwarded connections.
+LOCAL_MAPS = ("fwl_l7_local4", "fwl_l7_local6")
+LOCAL_MAX = 1024
 
 
 class L7AbiError(RuntimeError):
@@ -381,6 +391,7 @@ def c_defines() -> str:
     f"#define FWL_L7_META_RESET {META_RESET}",
     f"#define FWL_L7_META_POISON 0x{META_POISON:04X}",
     f"#define FWL_L7_RST_TTL {RST_TTL}",
+    f"#define FWL_L7_LOCAL_MAX {LOCAL_MAX}",
   ]
   lines += [f"#define FWL_L7_ST_{name.upper()} {i}"
             for i, name in enumerate(STATS)]

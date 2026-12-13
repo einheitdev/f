@@ -47,9 +47,14 @@ Scenarios, each with its control (`--only` picks):
   bypass    a zone with `l7_unavailable = bypass` forwards uninspected
             while f-l7 is stopped.
   status    what fwd says of f-l7: `show l7`, the flows with their
-            names, a pattern, and the switch refused while holding.
+            names and their rules by file and line, a pattern, and the
+            switch refused while holding.
   caps      the per-source cap refuses at once with RSTs; the deadline
             decides a hello that never ends.
+  tobox     a connection to the box itself (a TLS server on its LAN
+            address, 443) is not held, whatever its name: it reaches the
+            box's server, the park counts it `local`, and no flow is
+            listed for it; through the box the same name is denied.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -110,6 +115,17 @@ SNI_RULE = 1
 HOST_RULE = 2
 
 # `bypass` needs one way forward after the L7 rules: IPv4 alone here.
+# The box's own server on its LAN address, admitted after the rules by
+# name; the masquerade leaves the LAN's own network alone.
+TOBOX_POLICY = POLICY.replace(
+    "masquerade if pkt.src_ip in [10.0.0.0/24]\n",
+    "masquerade if pkt.src_ip in [10.0.0.0/24] and "
+    "not pkt.dst_ip in [10.0.0.0/24]\n").replace(
+        "allow if pkt.dst_ip6 in [fd00:b::/64]\n",
+        "allow if pkt.dst_ip == 10.0.0.1\n"
+        "allow if pkt.dst_ip6 in [fd00:b::/64]\n")
+BOX4 = "10.0.0.1"
+
 BYPASS_POLICY = POLICY.replace(
     "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
 ).replace("allow if pkt.dst_ip6 in [fd00:b::/64]\n", "")
@@ -973,6 +989,47 @@ def scenario_status(b):
         b.control(36).get("state") == "up", off)
 
 
+def scenario_tobox(b):
+  """A connection to the box itself is not held."""
+  print("tobox: the box's own server on 443 is not held")
+  bundle = b.compile(TOBOX_POLICY, "tobox")
+  check("fwd loads the policy with the box's server", b.start_fwd(bundle),
+        b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  cert = os.path.join(b.work, "cert.pem")
+  key = os.path.join(b.work, "key.pem")
+  log = os.path.join(b.work, "box-server.jsonl")
+  srv = subprocess.Popen([sys.executable, PEERS, "server", cert, key, log],
+                         stdout=subprocess.PIPE, text=True)
+  try:
+    srv.stdout.readline()
+    before = b.park_stats()
+    rc, body, _ = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=BOX4)
+    check("a name the rules deny reaches the box's own server",
+          rc == 0 and "sni=x.bad.example" in body, f"curl {rc} {body!r}")
+    after = b.park_stats()
+    check("the park counted it as to the box, and held nothing",
+          after.get("local", 0) > before.get("local", 0) and
+          after.get("syn", 0) == before.get("syn", 0) and
+          after.get("copy", 0) == before.get("copy", 0),
+          {k: (before.get(k), after.get(k))
+           for k in ("local", "syn", "copy")})
+    flows = b.control(36, json.dumps({"flows": True}).encode())
+    check("no flow to the box is listed",
+          not any(f.get("dst") == BOX4 for f in flows.get("flows", [])),
+          flows)
+    st = b.control(36)
+    check("show l7 says how many segments were to the box",
+          (st.get("to_the_box") or 0) >= 3, st.get("to_the_box"))
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
+    check("through the box the same name is still denied at once",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  finally:
+    srv.kill()
+    srv.wait()
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -987,6 +1044,7 @@ SCENARIOS = {
     "failmode": scenario_failmode,
     "bypass": scenario_bypass,
     "caps": scenario_caps,
+    "tobox": scenario_tobox,
 }
 EXTRA = {"debug": scenario_debug}
 

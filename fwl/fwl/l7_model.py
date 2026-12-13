@@ -60,13 +60,16 @@ class Outcome:
   (`l7_abi.META_*`) it goes up to the zone's tc companion with: a
   RESET at once; a STRIP (a Fast Open SYN) where the block's rules
   forward it. `tx`: the RST to the client goes back in its place
-  (XDP_TX).
+  (XDP_TX). `local`: the segment is to one of the box's own addresses,
+  and the park does not hold it: the block's rules go on with every L7
+  rule false for it.
   """
   drop: bool
   copy: int | None = None
   stat: str | None = None
   up: int | None = None
   tx: bool = False
+  local: bool = False
 
 
 def _sub32(a: int, b: int) -> int:
@@ -102,14 +105,16 @@ def closed(state: int) -> bool:
 
 
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
-         fail_open: bool,
-         tc: bool = False) -> tuple[Outcome, CtValue | None]:
+         fail_open: bool, tc: bool = False,
+         local: bool = False) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
   one whose header the parse could not reach (UNREACHABLE). `tc`: the
   park at an endpoints zone's @tc_ingress, which resets both ends of a
   fail-closed flow itself (the RSTs' own tally, which depends on the
   routes the FIB finds, is not modelled) and strips a Fast Open SYN
-  where it stands (`up` is STRIP all the same: the rules decide)."""
+  where it stands (`up` is STRIP all the same: the rules decide).
+  `local`: the segment is to one of the box's own addresses, which the
+  park leaves unheld (`fwl_l7_to_box`), its entry untouched."""
   if seg.parsed == UNREACHABLE:
     return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
@@ -118,6 +123,8 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     return Outcome(True, stat="malformed"), entry
   if seg.parsed != TCP:
     return Outcome(False), entry
+  if local:
+    return Outcome(False, stat="local", local=True), entry
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
     # A Fast Open SYN is a SYN to the park; a forward of it goes up.

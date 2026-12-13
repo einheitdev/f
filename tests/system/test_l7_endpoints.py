@@ -35,6 +35,10 @@ Scenarios (`--only` picks):
             the veth, and the flow is decided as any.
   failmode  f-l7 stopped (closed): the park resets both ends of a held
             flow at once, from the veth; f-l7 back, decided again.
+  tonode    a connection from the pod to the node's own address (a TLS
+            server on the node, 443) is not held, whatever its name: it
+            reaches the node, the park counts it `local`, and no flow is
+            listed for it.
 
 Run as root; it puts itself in network, mount and pid namespaces of its
 own with a private /run, /sys and bpffs (nothing of the host's is
@@ -463,6 +467,40 @@ def scenario_failmode(b):
   check("decided again at once", rc == 0, f"curl {rc}")
 
 
+def scenario_tonode(b):
+  """A connection to the node itself is not held."""
+  print("tonode: the node's own server on 443 is not held")
+  cert = os.path.join(b.work, "cert.pem")
+  key = os.path.join(b.work, "key.pem")
+  log = os.path.join(b.work, "node-server.jsonl")
+  srv = subprocess.Popen([sys.executable, PEERS, "server", cert, key, log],
+                         stdout=subprocess.PIPE, text=True)
+  try:
+    srv.stdout.readline()
+    before = b.park_stats()
+    rc, body, _ = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=NODE4)
+    check("a name the rules deny reaches the node's own server",
+          rc == 0 and "sni=x.bad.example" in body, f"curl {rc} {body!r}")
+    after = b.park_stats()
+    check("the park counted it as to the node, and held nothing",
+          after.get("local", 0) > before.get("local", 0) and
+          after.get("syn", 0) == before.get("syn", 0) and
+          after.get("copy", 0) == before.get("copy", 0),
+          {k: (before.get(k), after.get(k))
+           for k in ("local", "syn", "copy")})
+    flows = b.control(36, json.dumps({"flows": True}).encode())
+    check("no flow to the node is listed",
+          not any(f.get("dst") == NODE4 for f in flows.get("flows", [])),
+          flows)
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
+    check("to the server the same name is still denied at once",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  finally:
+    srv.kill()
+    srv.wait()
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -472,6 +510,7 @@ SCENARIOS = {
     "gso": scenario_gso,
     "fastopen": scenario_fastopen,
     "failmode": scenario_failmode,
+    "tonode": scenario_tonode,
 }
 
 

@@ -290,6 +290,9 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                   {"malformed", at("malformed") + at("unreachable")},
                   {"companion_failed", at("tc_fail")}};
     j["bypassed"] = at("unavailable_bypass");
+    // Segments the hold matched of connections to the box itself, which
+    // the park leaves unheld (f/l7_local.h).
+    j["to_the_box"] = at("local");
     // The tc companion's (milestone 7): Fast Open data taken off the
     // SYN, and the resets of a held connection while f-l7 is gone.
     j["fast_open_stripped"] = at("tc_strip");
@@ -299,6 +302,7 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
     j["held"] = nullptr;
     j["drops"] = nullptr;
     j["bypassed"] = nullptr;
+    j["to_the_box"] = nullptr;
     j["fast_open_stripped"] = nullptr;
     j["fail_mode_resets"] = nullptr;
   }

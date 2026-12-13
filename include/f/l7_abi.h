@@ -81,9 +81,16 @@ inline constexpr std::array<std::string_view, kRings> kRingMaps = {
     "fwl_l7_ring0", "fwl_l7_ring1", "fwl_l7_ring2", "fwl_l7_ring3"};
 inline constexpr std::string_view kCfgMap = "fwl_l7_cfg";
 inline constexpr std::string_view kStatsMap = "fwl_l7_stats";
+/// The box's own addresses, which fwd writes and the park reads to leave
+/// a flow to the box itself unheld (`l7_abi.LOCAL_MAPS`): IPv4 keyed by
+/// the address in network order (4 bytes), IPv6 by its 16 bytes, each
+/// value a byte of 1.
+inline constexpr std::string_view kLocalMap4 = "fwl_l7_local4";
+inline constexpr std::string_view kLocalMap6 = "fwl_l7_local6";
+inline constexpr uint32_t kLocalMax = 1024;
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 30> kStatNames = {
+inline constexpr std::array<std::string_view, 31> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -113,7 +120,8 @@ inline constexpr std::array<std::string_view, 30> kStatNames = {
     "tc_strip",
     "tc_rst_server",
     "tc_rst_client",
-    "tc_fail"};
+    "tc_fail",
+    "local"};
 
 /// The program name of a zone's tc ingress companion (LAYER7_PHASE1.md
 /// milestone 7): what fwd attaches beside the zone's XDP program.

@@ -196,6 +196,7 @@ TEST(L7StatusTest, TheDatapathsDropsByReason) {
   set("tc_rst_client", 11);
   set("reset_tx", 12);
   set("tc_fail", 13);
+  set("local", 14);
   auto j = L7StatusJson(in);
   EXPECT_EQ(j["held"]["flows"], 100);
   EXPECT_EQ(j["drops"]["fragment"], 1);
@@ -205,6 +206,8 @@ TEST(L7StatusTest, TheDatapathsDropsByReason) {
   EXPECT_EQ(j["drops"]["fail_closed"], 6);
   EXPECT_EQ(j["drops"]["malformed"], 17);
   EXPECT_EQ(j["bypassed"], 7);
+  // Connections to the box itself, not held.
+  EXPECT_EQ(j["to_the_box"], 14);
   // The tc companion's slots (milestone 7).
   EXPECT_EQ(j["fast_open_stripped"], 10);
   EXPECT_EQ(j["fail_mode_resets"]["both_ends"], 11);
