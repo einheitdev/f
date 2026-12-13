@@ -1,4 +1,4 @@
-"""Layer 7 rules: the analyzer's rules 1 to 9 and the hold predicate.
+"""Layer 7 rules: the analyzer's rules 1 to 10 and the hold predicate.
 
 `f.planning/LAYER7_REDESIGN.md` § 6 and `LAYER7_PHASE1.md` milestone 2;
 `docs/FWL_V04_SPEC.md` § Layer 7 is the user-facing statement. A rule
@@ -297,16 +297,11 @@ def _per_packet(n) -> bool:
   return False
 
 
-def _check_tuple_leaf(n, decls: dict, where: str, first: ast.Rule) -> None:
-  """A packet condition f-l7 must answer from the wire tuple."""
+def _tuple_readable(n, decls: dict) -> bool:
+  """Whether f-l7 can answer a leaf from the wire tuple, fed tables of
+  it and the flow's Layer 7 fields."""
   if isinstance(n, (ast.ZoneCompare, ast.L7Compare, ast.L7Held)):
-    return
-  if _per_packet(n):
-    raise _err(
-      f"per-packet and per-flow do not mix: {_leaf_name(n)} differs "
-      f"between the packets of one flow, and {where} is decided once per "
-      f"flow by f-l7; move the test above the first L7 rule "
-      f"(line {first.span.line})", n.span)
+    return True
   ok = (isinstance(n, ast.Comparison) and n.lookup is None
         and n.field.name in _TUPLE_FIELDS
         and not isinstance(n.operand, ast.GeoIp))
@@ -314,12 +309,33 @@ def _check_tuple_leaf(n, decls: dict, where: str, first: ast.Rule) -> None:
     decl = decls.get(n.operand.resolved)
     ok = (decl is not None and decl.kind in _TUPLE_TABLE_KINDS
           and decl.source is not None)
-  if not ok:
+  return ok
+
+
+def _check_per_flow(n, where: str, first: ast.Rule) -> None:
+  """A leaf of a rule decided once per flow reads no per-packet value."""
+  if _per_packet(n):
+    raise _err(
+      f"per-packet and per-flow do not mix: {_leaf_name(n)} differs "
+      f"between the packets of one flow, and {where} is decided once per "
+      f"flow; move the test above the first L7 rule "
+      f"(line {first.span.line})", n.span)
+
+
+def _check_tuple_leaf(n, decls: dict, where: str, first: ast.Rule,
+                      last: ast.Rule) -> None:
+  """A packet condition f-l7 must answer from the wire tuple."""
+  if isinstance(n, (ast.ZoneCompare, ast.L7Compare, ast.L7Held)):
+    return
+  _check_per_flow(n, where, first)
+  if not _tuple_readable(n, decls):
+    below = ("" if last is first else
+             f", or below the last (line {last.span.line})")
     raise _err(
       f"f-l7 cannot evaluate {_leaf_name(n)} ({where} is decided by f-l7 "
       f"from the flow's addresses, ports and protocol, fed tables of "
       f"those, and its Layer 7 fields); move the test above the first L7 "
-      f"rule (line {first.span.line})", n.span)
+      f"rule (line {first.span.line}){below}", n.span)
 
 
 def _port_count(cmp: ast.Comparison) -> int | None:
@@ -768,7 +784,7 @@ def _stmt_bodies(s):
 
 
 def check_unit(program: ast.Program) -> None:
-  """Rules 1 to 9 over every block; stamps each block's `l7_park`."""
+  """Rules 1 to 10 over every block; stamps each block's `l7_park`."""
   decls = {t.name: t for t in program.tables}
   for k, zp in enumerate(program.programs):
     new = _check_block(program, zp, decls)
@@ -841,9 +857,13 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
           c.span if hasattr(c, "span") else r.span)
     for c in packet_part(r.condition):
       for n in _leaves(c):
-        _check_tuple_leaf(n, decls, "an L7 rule", first_rule)
+        _check_tuple_leaf(n, decls, "an L7 rule", first_rule, first_rule)
     _check_hold(r, zp.zone_name)
-  # Rules 5 and 8: what follows the first L7 rule.
+  # Rules 5 and 8: what follows the first L7 rule. Rule 10: what follows
+  # the last (the tail) may read what the datapath reads; the park then
+  # reads it for f-l7 (`L7Park.tail`).
+  last = l7_idx[-1]
+  tail = None
   for i, r in enumerate(zp.rules):
     if i <= first or i in l7_idx:
       continue
@@ -864,9 +884,15 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
         f"a rate limit after the first L7 rule counts packets, and the "
         f"rules from there on are decided once per flow; move it above "
         f"line {first_rule.span.line}", r.span)
+    if i > last:
+      for n in _leaves(r.condition):
+        _check_per_flow(n, "a rule after the last L7 rule", first_rule)
+        if not _tuple_readable(n, decls):
+          tail = last + 1
+      continue
     for n in _leaves(r.condition):
       _check_tuple_leaf(n, decls, "a rule after the first L7 rule",
-                        first_rule)
+                        first_rule, zp.rules[last])
   entries = ruleset_entries(zp, first)
   if len(entries) > RULESET_MAX:
     raise _err(
@@ -876,6 +902,15 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
   decl = _zone_decl(program, zp)
   bypass = None
   if decl is not None and decl.l7_bypass:
+    if tail is not None:
+      raise _err(
+        f"zone '{zp.zone_name}': `l7_unavailable = bypass` forwards a "
+        f"held flow uninspected while f-l7 is gone, and the rules after "
+        f"its last L7 rule (line {zp.rules[last].span.line}) read what "
+        f"the datapath alone reads, which a bypassed flow would pass "
+        f"unread. Fail closed, or have those rules read only addresses, "
+        f"ports, protocol and fed tables of those",
+        decl.l7_unavailable_span)
     bypass = _bypass_index(zp, first, decl.l7_unavailable_span)
   l7_rules = [zp.rules[i] for i in l7_idx]
   _check_shortcuts(zp, first, l7_rules)
@@ -888,5 +923,5 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
              if r.condition is not None else r for r in zp.rules]
   park = ast.L7Park(position=first, hold=hold,
                     fail_open=bypass is not None, dispatch=True,
-                    bypass=bypass)
+                    bypass=bypass, tail=tail)
   return dataclasses.replace(zp, rules=rules, l7_park=park)

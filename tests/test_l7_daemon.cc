@@ -195,6 +195,7 @@ struct CopySpec {
   std::string payload;
   uint32_t egress = kWanIf;
   uint16_t id = 0x100;
+  uint16_t tail = 0;
 };
 
 /// A ring record: the event header, then the packet from its IP header.
@@ -220,6 +221,7 @@ auto Record(const CopySpec& c) -> Bytes {
   ev.egress_ifindex = c.egress;
   ev.l4_off = 20;
   ev.len = static_cast<uint16_t>(pkt.size());
+  ev.tail = c.tail;
   ev.pkt_len = static_cast<uint32_t>(pkt.size());
   PutRaw(&ev.key, c.key);
   PutRaw(&ev.wire, c.wire);
@@ -749,6 +751,77 @@ TEST_F(DaemonTest, GuardCopyAfterARestartIsDecidedAgain) {
   Feed({.kind = Kind::kGuard, .payload = hello});
   EXPECT_EQ(shared->counters.redecided.load(), 1U);
   EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kDeny));
+}
+
+/// Ruleset() with a datapath tail: a drop by name, then an allow f-l7
+/// cannot read (entry 1) and the default (entry 2), which the park
+/// picks between.
+auto TailRuleset() -> std::string {
+  return R"({
+    "schema": "f-l7-ruleset/1", "abi": 1, "policy_id": 42,
+    "source_sha256": "",
+    "tables": {},
+    "zones": {"lan": {
+      "zone_id": 7, "fail": "closed", "names": "drops", "first_rule": 0,
+      "bypass": null, "tail": 1,
+      "held": [{"rule": 0, "proto": "tcp", "ports": [[443, 443]]}],
+      "rules": [
+        {"rule": 0, "line": 3,
+         "text": "drop if pkt.dst_port == 443 and tls.sni ends_with \".bad.example\"",
+         "action": "drop", "verdict": "deny",
+         "when": {"all": [
+           {"field": "pkt.dst_port", "op": "eq", "value": 443},
+           {"field": "tls.sni", "op": "ends_with", "value": ".bad.example"}]}},
+        {"rule": 1, "line": 4, "text": "redirect to wan if pkt.endpoint in ok",
+         "action": "redirect", "verdict": "allow", "when": {"any": []},
+         "to": "wan"},
+        {"rule": null, "line": 0, "text": "default drop", "action": "drop",
+         "verdict": "deny", "when": {"all": []}}
+      ]}}})";
+}
+
+TEST_F(DaemonTest, TheDatapathTailDecidesWhatNoRuleByNameDoes) {
+  Reset(Limits{}, TailRuleset());
+  // The park picked the allow (entry 1, carried as 2).
+  Pend(KeyTuple());
+  Feed({.payload = Str(testing::TypicalHello("www.good.example")),
+        .tail = 2});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 1);
+  // A name by which a rule before the tail drops: dropped, whatever
+  // the park picked.
+  Tuple bad = KeyTuple(61001);
+  Pend(bad);
+  Feed({.key = bad,
+        .payload = Str(testing::TypicalHello("x.bad.example")),
+        .tail = 2});
+  EXPECT_EQ(Entry(bad).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(Entry(bad).l7_rule, 0);
+  // The park picked the default: denied by it.
+  Tuple other = KeyTuple(61002);
+  Pend(other);
+  Feed({.key = other,
+        .payload = Str(testing::TypicalHello("www.good.example")),
+        .tail = 3});
+  EXPECT_EQ(Entry(other).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(Entry(other).l7_rule, 2);
+  // No pick (an object without the tail): denied, as f-l7 fails closed.
+  Tuple none = KeyTuple(61003);
+  Pend(none);
+  Feed({.key = none,
+        .payload = Str(testing::TypicalHello("www.good.example"))});
+  EXPECT_EQ(Entry(none).l7_state, static_cast<uint8_t>(State::kDeny));
+}
+
+TEST_F(DaemonTest, TheLatestCopysPickDecides) {
+  Reset(Limits{}, TailRuleset());
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  // The hello in two segments, the second with the pick.
+  Feed({.payload = hello.substr(0, 40), .tail = 3});
+  Feed({.seq = kBase + 40, .payload = hello.substr(40), .tail = 2});
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(Entry(KeyTuple()).l7_rule, 1);
 }
 
 TEST_F(DaemonTest, StalledPrefixIsReleasedAndFrozen) {

@@ -75,6 +75,7 @@ auto DecodeEvent(std::span<const uint8_t> record)
   ev.egress_ifindex = raw.egress_ifindex;
   ev.l4_off = raw.l4_off;
   ev.gso_size = raw.gso_size;
+  ev.tail = raw.tail;
   ev.pkt_len = raw.pkt_len;
   ev.ts_ns = raw.ts_ns;
   ev.key = TupleOf(raw.key);

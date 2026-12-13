@@ -69,8 +69,11 @@ FLAG_TRUNCATED = 0x01
 # in host order as conntrack keys them, the family (4 or 6, 0 for none).
 TUPLE_FORMAT = "16s16sHHB3x"
 # magic, version, kind, family, flags, zone_id, base_seq, ifindex,
-# egress_ifindex, l4_off, gso_size, len, pad, pkt_len, pad, ts_ns,
-# key (the routing view), wire (as the client sent it).
+# egress_ifindex, l4_off, gso_size, len, tail, pkt_len, pad, ts_ns,
+# key (the routing view), wire (as the client sent it). `tail` is the
+# entry of the zone's datapath tail the park picked for the segment,
+# plus one, or 0 (`ast.L7Park.tail`; FWL_V04_SPEC.md § Layer 7, "The
+# datapath tail").
 EVENT_FORMAT = "<IBBBBIIIIHHHHIIQ" + TUPLE_FORMAT + TUPLE_FORMAT
 _EVENT = struct.Struct(EVENT_FORMAT)
 EVENT_SIZE = _EVENT.size
@@ -78,7 +81,8 @@ TUPLE_SIZE = struct.calcsize("<" + TUPLE_FORMAT)
 EVENT_OFFSETS = {
   "magic": 0, "version": 4, "kind": 5, "family": 6, "flags": 7,
   "zone_id": 8, "base_seq": 12, "ifindex": 16, "egress_ifindex": 20,
-  "l4_off": 24, "gso_size": 26, "len": 28, "pkt_len": 32, "ts_ns": 40,
+  "l4_off": 24, "gso_size": 26, "len": 28, "tail": 30, "pkt_len": 32,
+  "ts_ns": 40,
   "key": 48, "wire": 88,
 }
 
@@ -387,6 +391,7 @@ class Event:
   key: Tuple
   wire: Tuple
   data: bytes
+  tail: int = 0
 
 
 def address(family: int, raw: bytes) -> str:
@@ -411,7 +416,7 @@ def decode(raw: bytes) -> Event:
                      f"this one {len(raw)}")
   f = _EVENT.unpack_from(raw)
   (magic, version, kind, family, flags, zone_id, base_seq, ifindex,
-   egress_ifindex, l4_off, gso_size, length, _pad, pkt_len, _pad2,
+   egress_ifindex, l4_off, gso_size, length, tail, pkt_len, _pad2,
    ts_ns) = f[:16]
   if magic != MAGIC:
     raise L7AbiError(f"magic 0x{magic:08X}, not 0x{MAGIC:08X}")
@@ -429,7 +434,8 @@ def decode(raw: bytes) -> Event:
     kind=kind, family=family, flags=flags, zone_id=zone_id,
     base_seq=base_seq, ifindex=ifindex, egress_ifindex=egress_ifindex,
     l4_off=l4_off, gso_size=gso_size, pkt_len=pkt_len, ts_ns=ts_ns,
-    key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]))
+    key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]),
+    tail=tail)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -541,7 +547,7 @@ struct fwl_l7_event {
   __u16 l4_off;
   __u16 gso_size;
   __u16 len;
-  __u16 pad;
+  __u16 tail;
   __u32 pkt_len;
   __u32 pad2;
   __u64 ts_ns;

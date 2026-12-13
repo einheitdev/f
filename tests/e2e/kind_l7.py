@@ -49,19 +49,29 @@ transcript:
 Then a FirewallPolicy that drops by name (docs/kubernetes.md, "Dropping
 by name"), `no-evil`, selecting the `plain` pods: evil.allowed.test by
 TLS SNI on 443 and by HTTP Host on 80 (the web servers answer a plain
-HTTP request head on 80 with its SHA-256 too):
+HTTP request head on 80 with its SHA-256 too); and beside it `no-www`,
+selecting the `tls` pods, dropping www.allowed.test by SNI, the name
+their FQDNPolicy admits:
 
-  L12. beside the FQDNPolicy with tls, every node says its rules by name
-      are not enforced (`/status`: in force all of it but its rules by
-      name; a FirewallPolicyPartlyEnforced Event), and evil.allowed.test
-      still reaches the web server from a plain pod;
-  L13. with the FQDNPolicy gone, it is in force on every node: from a
+  L12. beside the FQDNPolicy with tls, both FirewallPolicies are in force
+      on every node (`/status` enforced, no FirewallPolicyPartlyEnforced
+      Event), and both decide at once: from a plain pod on each node,
+      both families, www.allowed.test reaches the web server (no policy
+      isolates it) and evil.allowed.test is reset within a second, by
+      SNI and by Host; from a tls pod on each node, www.allowed.test,
+      which its FQDNPolicy admits, is reset by `no-www`, evil.allowed.test
+      is reset as the FQDNPolicy does not admit it, and in.allowed.test
+      reaches the server pod (the FirewallPolicy takes nothing else
+      away);
+  L13. with `no-www` and the FQDNPolicy gone, `no-evil` is in force on
+      every node: from a
       plain pod on each node, both families, www.allowed.test reaches the
       web server and evil.allowed.test is reset within a second, by SNI
       and by Host; a tls pod, which it does not select, reaches it with
       either name;
-  L14. its drops by name reach `f-agent drops` and `kubectl f drops`'
-      line naming the FirewallPolicy, its rule and the name.
+  L14. its drops by name, and `no-www`'s of L12, reach `f-agent drops`
+      and `kubectl f drops`' line naming the FirewallPolicy, its rule and
+      the name.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -187,6 +197,25 @@ except socket.timeout:
   word = "TIMEOUT"
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
+
+# The second FirewallPolicy of L12: the tls pods, by the name their
+# FQDNPolicy admits.
+NO_WWW = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FirewallPolicy",
+  "metadata": {"name": "no-www"},
+  "spec": {
+    "namespaceSelector": {"matchLabels": {
+      "kubernetes.io/metadata.name": "demo"}},
+    "podSelector": {"matchLabels": {"role": "tls"}},
+    "tables": {"www": ["www.allowed.test"]},
+    "policy": (
+      "table www {\n  kind = fqdn\n  max = 64\n"
+      "  source = \"/etc/f/www.txt\"\n}\n"
+      "endpoints pods\n"
+      "@tc_ingress(pods)\n"
+      "allow if conntrack(pkt).state in [established, related] and not l7\n"
+      "drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in "
+      "www\n")}}
 
 # The FirewallPolicy of L12 to L14: the plain pods, by TLS SNI and by
 # HTTP Host, with its own tests of both (run by every node's agent
@@ -577,24 +606,48 @@ def firewall_scenario(run, results, nodes, has6):
   """L12-L14: a FirewallPolicy dropping by name."""
   fams = (4, 6) if has6 else (4,)
   run.k("apply", "-f", "-", stdin=json.dumps(FIREWALL))
-  base.wait("no-evil decided on every node", lambda: all(
+  run.k("apply", "-f", "-", stdin=json.dumps(NO_WWW))
+  base.wait("no-evil and no-www decided on every node", lambda: all(
     firewall_state(d, "no-evil") != "absent"
+    and firewall_state(d, "no-www") != "absent"
     for d in agent_status(run).values()), timeout=300, every=3)
   time.sleep(3)
-  states = {n: firewall_state(d, "no-evil")
+  states = {n: (firewall_state(d, "no-evil"), firewall_state(d, "no-www"))
             for n, d in agent_status(run).items()}
   events = run.kj("get", "events", "-n", "default", "--field-selector",
                   "involvedObject.kind=FirewallPolicy")["items"]
   partly = sorted({e.get("source", {}).get("host", "") for e in events
                    if e.get("reason") == "FirewallPolicyPartlyEnforced"})
-  word = hello(run, "plain-0", "www.allowed.test", 4, "evil.allowed.test")
-  results["L12. beside an FQDNPolicy's tls its rules by name are not "
-          "enforced, and every node says so"] = (
-    all(s == "partial" for s in states.values()) and len(states) >= 2
-    and set(partly) == set(nodes) and word[0] == "OK",
+  cases = []
+  for i in range(len(nodes)):
+    plain, tls = f"plain-{i}", f"tls-{i}"
+    for f in fams:
+      cases += [
+        (f"{plain} IPv{f} www", hello(run, plain, "www.allowed.test", f,
+                                      "www.allowed.test"), "OK"),
+        (f"{plain} IPv{f} evil", hello(run, plain, "www.allowed.test", f,
+                                       "evil.allowed.test"), "RST"),
+        (f"{plain} IPv{f} Host evil", hello(
+          run, plain, "www.allowed.test", f, "http:evil.allowed.test"),
+         "RST"),
+        (f"{tls} IPv{f} www", hello(run, tls, "www.allowed.test", f,
+                                    "www.allowed.test"), "RST"),
+        (f"{tls} IPv{f} evil", hello(run, tls, "www.allowed.test", f,
+                                     "evil.allowed.test"), "RST"),
+        (f"{tls} IPv{f} -> srv", hello(run, tls, "in.allowed.test", f,
+                                       "in.allowed.test"), "OK"),
+      ]
+  name = ("L12. beside an FQDNPolicy's tls both FirewallPolicies are in "
+          "force and decide with it, both nodes and families")
+  judge(results, name, cases)
+  ok, detail = results[name]
+  results[name] = (
+    ok and len(states) >= 2 and not partly
+    and all(s == ("enforced", "enforced") for s in states.values()),
     f"states {states}; FirewallPolicyPartlyEnforced from {partly}; "
-    f"plain-0 evil {word}")
+    + detail)
 
+  run.k("delete", "firewallpolicy", "no-www")
   run.k("delete", "fqdnpolicy", "-n", "demo", "tls-out")
   base.wait("no-evil in force on every node", lambda: all(
     firewall_state(d, "no-evil") == "enforced"
@@ -628,14 +681,16 @@ def firewall_scenario(run, results, nodes, has6):
   dropped = [d for d in agent_json(run, pod_a, "drops")
              if d.get("hook") == "l7" and d.get("firewall")]
   lines = [kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped]
-  names = sorted({d.get("name", "") for d in dropped})
+  # no-evil's names, and no-www's from L12 (each policy its own name).
+  want = {"no-evil": "evil.allowed.test", "no-www": "www.allowed.test"}
+  names = {p: sorted({d.get("name", "") for d in dropped
+                      if d["firewall"]["policy"] == p}) for p in want}
   results["L14. drops by name name the FirewallPolicy, its rule and the "
           "name"] = (
-    bool(dropped) and names == ["evil.allowed.test"]
-    and all(d["firewall"]["policy"] == "no-evil" for d in dropped)
-    and all("FirewallPolicy no-evil rule" in ln
-            and "name evil.allowed.test" in ln for ln in lines),
-    f"names {names}; lines {lines[:3]}")
+    bool(dropped) and names == {p: [n] for p, n in want.items()}
+    and all(any(f"FirewallPolicy {p} rule" in ln and f"name {n}" in ln
+                for p, n in want.items()) for ln in lines),
+    f"names {names}; lines {lines[:4]}")
 
 def l7_ready(run):
   """node -> whether its f pod's l7 container is ready, every pod

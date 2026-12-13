@@ -445,7 +445,8 @@ static __always_inline __u32 fwl_l7_egress(struct xdp_md *ctx,
 static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
                                         const struct fwl_l7_pkt *p,
                                         __u32 base, __u8 kind,
-                                        __u32 zone_id, __u32 ifindex) {
+                                        __u32 zone_id, __u32 ifindex,
+                                        __u32 tail) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return;
@@ -477,7 +478,7 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.l4_off = p->l4_off;
   s->ev.gso_size = 0;
   s->ev.len = (__u16)len;
-  s->ev.pad = 0;
+  s->ev.tail = (__u16)tail;
   s->ev.pkt_len = p->pkt_len;
   s->ev.pad2 = 0;
   s->ev.ts_ns = bpf_ktime_get_ns();
@@ -695,7 +696,8 @@ static __always_inline void fwl_l7_mark_tfo(void) {
 // decided: the handshake, a pending flow's ACK, a flow from before the
 // park.
 static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
-                                       int fail_open, __u32 *rule) {
+                                       int fail_open, __u32 tail,
+                                       __u32 *rule) {
   __u32 ifindex = ctx->ingress_ifindex;
   struct fwl_l7_pkt p = {};
   int r = fwl_l7_parse(ctx, &p);
@@ -789,7 +791,8 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     }
     if (off + (__s32)p.paylen > 0 && v->l7_copies < FWL_L7_COPIES_MAX) {
       v->l7_copies += 1;
-      fwl_l7_copy(ctx, &p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex);
+      fwl_l7_copy(ctx, &p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex,
+                  tail);
       fwl_l7_bump(FWL_L7_ST_GUARD_COPY);
     } else {
       fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
@@ -815,7 +818,8 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
   }
   if (v->l7_copies < FWL_L7_COPIES_PENDING) {
     v->l7_copies += 1;
-    fwl_l7_copy(ctx, &p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex);
+    fwl_l7_copy(ctx, &p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex,
+                tail);
     fwl_l7_bump(FWL_L7_ST_COPY);
   } else {
     fwl_l7_bump(FWL_L7_ST_COPY_CAP);
@@ -962,7 +966,8 @@ _TC_COPY = """\
 static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
                                         const struct fwl_l7_pkt *p,
                                         __u32 base, __u8 kind,
-                                        __u32 zone_id, __u32 ifindex) {
+                                        __u32 zone_id, __u32 ifindex,
+                                        __u32 tail) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return;
@@ -993,7 +998,7 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.l4_off = p->l4_off;
   s->ev.gso_size = (__u16)ctx->gso_size;
   s->ev.len = (__u16)len;
-  s->ev.pad = 0;
+  s->ev.tail = (__u16)tail;
   s->ev.pkt_len = p->pkt_len;
   s->ev.pad2 = 0;
   s->ev.ts_ns = bpf_ktime_get_ns();
@@ -1432,7 +1437,7 @@ def pre_call(hold: str | None) -> str:
 
 def park_call(hold: str, zone_id: int, fail_open: bool,
               dispatch: list[tuple[str, str]] | None = None,
-              pending: str = "") -> str:
+              pending: str = "", tail: str | None = None) -> str:
   """The park, at its place among the rules, after the drop of a TCP
   segment the prelude could not read far enough to judge.
 
@@ -1441,19 +1446,27 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   segment of a held flow does not leave this block: `dispatch` is
   (case label, C body) per `l7_rule` value, each body ending in a
   return, and `pending` the rules for a segment of an undecided flow
-  (`LAYER7_PHASE1.md` finding 2), also ending in a return.
+  (`LAYER7_PHASE1.md` finding 2), also ending in a return. `tail` is
+  the C expression of the datapath tail's pick (`ast.L7Park.tail`),
+  which every copy carries in its `tail`; None for a block without
+  one, whose copies carry 0.
   """
-  call = f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, &fwl_l7r)"
+  call = (f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, "
+          f"{'fwl_l7t' if tail is not None else '0'}, &fwl_l7r)")
   # A TCP segment whose header the parse could not reach may belong to
   # a held flow: the hold predicate cannot say (parse_through.py).
   lost = ("  if (fwl_l4_lost(ctx)) {\n"
           "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
           "    return XDP_DROP;\n"
           "  }\n")
+  # The datapath tail's pick for the copy (`ast.L7Park.tail`), read on
+  # the segment as the rules before the park left it.
+  pick = (f"    __u32 fwl_l7t = {tail};\n" if tail is not None else "")
   # A segment to the box itself (FWL_L7_LOCAL) is not held: it leaves
   # the park's block and meets the rules after it, where every L7 rule
   # is false for it.
   head = (f"  if ({hold}) {{\n"
+          f"{pick}"
           f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
           f"    int fwl_l7a = {call};\n"
           f"    if (fwl_l7a != FWL_L7_GO && fwl_l7a != FWL_L7_LOCAL)\n"

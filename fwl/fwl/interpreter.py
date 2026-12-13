@@ -2884,7 +2884,8 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   env.bump(out.stat)
   if out.copy is not None and env.standin is not None:
     d = env.standin.copy(key, out.copy, new.l7_base, seg.seq,
-                         packet.get("payload", b"") or b"", packet)
+                         packet.get("payload", b"") or b"", packet,
+                         tail=l7_tail_pick(program, packet, ctx))
     if d is not None:
       ctx.ct.l7_put(key, dataclasses.replace(
         ctx.ct.l7_value(key), l7_state=d.state, l7_rule=d.rule,
@@ -2971,19 +2972,50 @@ def _eval_l7(node: ast.L7Compare, ctx: "_Ctx") -> bool:
   return False
 
 
+def l7_tail_pick(program, packet: dict[str, Any], ctx: "_Ctx") -> int:
+  """The copy event's `tail` for a segment of `program`'s block (the
+  park's `fwl_l7t`): the entry of its datapath tail whose rule matches
+  the packet first, the default if none does, plus one; 0 for a block
+  with no datapath tail (`L7Park.tail`)."""
+  park = program.l7_park
+  if park.tail is None:
+    return 0
+  for i in range(park.tail, len(program.rules)):
+    rule = program.rules[i]
+    if rule.condition is None or _eval(rule.condition, packet, ctx):
+      return i - park.position + 1
+  return len(program.rules) - park.position + 1
+
+
 def l7_decide(program, wire: dict[str, Any], facts,
-              table_data: dict | None = None) -> tuple[int, int]:
+              table_data: dict | None = None,
+              tail: int | None = None) -> tuple[int, int]:
   """What f-l7 decides for a flow of `program`'s block: (L7_ALLOW or
   L7_DENY, the index of the deciding entry of its ruleset), from the
   block's rules from its first L7 rule on, the facts and the wire
-  tuple's fields."""
+  tuple's fields.
+
+  A block with a datapath tail (`L7Park.tail`) reaching it is decided
+  by the entry `tail` names (the copy event's: the entry plus one), and
+  denied if it names none of the tail's (`RULE_NONE`, as f-l7 fails
+  closed). With `tail` None the tail's rules are read from `wire`
+  itself, which is then the whole packet (`explain --sni`)."""
   park = program.l7_park
   ctx = _Ctx(geoip_data={}, zone_name=program.hook.interface,
              table_data=table_data)
   ctx.l7_facts = facts
   rules = program.rules[park.position:]
   forwarding = (ast.Action.ALLOW, ast.Action.REDIRECT)
+  start = None if park.tail is None else park.tail - park.position
   for k, rule in enumerate(rules):
+    if start is not None and k == start and tail is not None:
+      pick = tail - 1
+      if not start <= pick <= len(rules):
+        return l7_abi.L7_DENY, l7_abi.RULE_NONE
+      if pick < len(rules):
+        return (l7_abi.L7_ALLOW if rules[pick].action in forwarding
+                else l7_abi.L7_DENY, pick)
+      break
     if rule.condition is None or _eval(rule.condition, wire, ctx):
       return (l7_abi.L7_ALLOW if rule.action in forwarding
               else l7_abi.L7_DENY, k)

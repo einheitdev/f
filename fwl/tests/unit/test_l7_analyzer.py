@@ -15,12 +15,15 @@ from pathlib import Path
 import pytest
 
 from fwl import analyzer, ast, bpf_runner, emitter, interpreter
-from fwl import l7_rules, l7_standin, l7park, parser, pkt, runner
+from fwl import l7_abi, l7_rules, l7_standin, l7park, parser, pkt, runner
 
 _CORPUS = Path(__file__).resolve().parents[1] / "corpus"
 _SEQ = sorted((_CORPUS / "59_l7_sequences").glob("*.pkt"))
 _SINGLE = sorted(p for p in (_CORPUS / "58_l7").glob("*.pkt")
                  if not p.name.startswith("error_"))
+# The corpus case of a datapath tail (rule 10).
+_TAIL = [_CORPUS / "61_l7_endpoints" /
+         "seq_pods_the_datapath_tail_decides.pkt"]
 _SKIP_NO_BPF = pytest.mark.skipif(
   not bpf_runner._can_load_bpf(), reason="needs CAP_BPF to run BPF")
 
@@ -108,6 +111,89 @@ class TestThePark:
       "@xdp(lan)\ndrop if pkt.dst_port == 443 and tls.present\n"
       "default drop\n").programs[0]
     assert zp.l7_park.bypass == 1
+
+
+TAIL = """\
+table names { kind = fqdn max = 16 source = "/n" }
+table seen { kind = ipv4 max = 16 ttl = 60 }
+table ok { kind = cidr4 max = 16 source = "/o" }
+endpoints pods
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related] and not l7
+drop if pkt.dst_port == 443 and tls.sni == "bad.example"
+allow if pkt.dst_port == 443 and tls.sni in names
+allow if pkt.dst_ip in ok
+allow if pkt.src_ip in seen
+drop
+"""
+
+
+class TestTheDatapathTail:
+  """Rule 10: what follows the last L7 rule may read what the datapath
+  reads, and the park then reads it for f-l7 (`L7Park.tail`)."""
+
+  def _park(self, text=TAIL):
+    p = _analyze(text)
+    return next(z for z in p.programs if z.l7_park is not None)
+
+  def test_it_starts_after_the_last_l7_rule(self):
+    zp = self._park()
+    assert zp.l7_park.position == 1 and zp.l7_park.tail == 3
+
+  def test_a_tail_f_l7_reads_is_f_l7s(self):
+    zp = self._park(TAIL.replace("allow if pkt.src_ip in seen\n", ""))
+    assert zp.l7_park.tail is None
+
+  def test_an_identity_or_a_pair_makes_one(self):
+    for rule in ("allow if pkt.endpoint in iso\n",
+                 "allow if (pkt.endpoint, ident(pkt.dst_ip, ipc)) in pol\n",
+                 "allow if ident(pkt.dst_ip, ipc) == 7\n"):
+      text = TAIL.replace("allow if pkt.src_ip in seen\n", rule).replace(
+        "endpoints pods\n",
+        'table iso { kind = ident max = 4 source = "/i" }\n'
+        'table ipc { kind = cidr4 value = ident max = 4 source = "/c" }\n'
+        'table pol { kind = policy max = 4 source = "/p" }\n'
+        "endpoints pods\n")
+      assert self._park(text).l7_park.tail == 3, rule
+
+  def test_the_c_picks_the_entry_plus_one_for_the_copy(self):
+    src = emitter.emit_bundle(_analyze(TAIL))["pods.tc_ingress.bpf.c"]
+    pick = src[src.index("__u32 fwl_l7t = "):]
+    pick = pick[:pick.index(";\n")]
+    # Entries from the park: 2 the allow by `ok`, 3 by `seen`, 4 the
+    # drop; plus one.
+    assert pick.count(" ? ") == 2
+    assert " ? 3u : " in pick and pick.endswith(" ? 4u : 5u")
+    assert pick.index("dst_ip") < pick.index("3u") < pick.index("src_ip")
+    assert "fwl_l7_park(ctx, 0x" in src and ", fwl_l7t, &fwl_l7r)" in src
+
+  def test_without_one_the_copy_carries_none(self):
+    src = emitter.emit_bundle(_analyze(
+      TAIL.replace("allow if pkt.src_ip in seen\n", "")))[
+        "pods.tc_ingress.bpf.c"]
+    assert "fwl_l7t" not in src and ", 0, &fwl_l7r)" in src
+
+  def test_the_interpreter_decides_by_the_pick(self):
+    zp = self._park()
+    wire = {"proto": "tcp", "ether_type": 0x0800, "src_ip": "10.0.0.2",
+            "dst_ip": "203.0.113.9", "src_port": 40000, "dst_port": 443}
+    facts = l7_standin.Facts(tls_present=True, sni="other.example")
+    data = {"names": ["good.example=1"], "ok": [], "seen": []}
+    # A rule by name decides whatever the pick.
+    assert interpreter.l7_decide(
+      zp, wire, l7_standin.Facts(tls_present=True, sni="bad.example"),
+      data, tail=3) == (3, 0)
+    assert interpreter.l7_decide(zp, wire, facts, data, tail=3) == (2, 2)
+    assert interpreter.l7_decide(zp, wire, facts, data, tail=4) == (2, 3)
+    assert interpreter.l7_decide(zp, wire, facts, data, tail=5) == (3, 4)
+    # None, or one before the tail: denied by no rule.
+    for bad in (0, 1, 2, 7):
+      assert interpreter.l7_decide(zp, wire, facts, data, tail=bad) == (
+        3, l7_abi.RULE_NONE)
+    # Without one (explain), read from the packet itself.
+    assert interpreter.l7_decide(
+      zp, dict(wire, src_ip="10.0.0.9"), facts,
+      dict(data, seen=["10.0.0.9"])) == (2, 3)
 
 
 def _warnings(text: str) -> list[str]:
@@ -272,12 +358,17 @@ class TestPlantedDefectsInTheInterpreter:
     assert _red(_SEQ, bpf=False)
 
   def test_f_l7_never_decides(self, monkeypatch):
-    monkeypatch.setattr(l7_standin.Standin, "copy", lambda *a: None)
+    monkeypatch.setattr(l7_standin.Standin, "copy", lambda *a, **k: None)
     assert _red(_SEQ, bpf=False)
 
   def test_no_dispatch(self, monkeypatch):
     monkeypatch.setattr(interpreter, "_L7_DECIDED", frozenset())
     assert _red(_SEQ, bpf=False)
+
+  def test_the_park_picks_nothing_from_the_tail(self, monkeypatch):
+    assert not _red(_TAIL, bpf=False)
+    monkeypatch.setattr(interpreter, "l7_tail_pick", lambda *a: 0)
+    assert _red(_TAIL, bpf=False)
 
   def test_held_flows_not_held_apart_from_the_rules(self, monkeypatch):
     real = interpreter._l7_reads
@@ -305,5 +396,12 @@ class TestPlantedDefectsInTheObject:
     assert _red(_SEQ + _SINGLE, bpf=True)
 
   def test_f_l7_never_decides(self, monkeypatch):
-    monkeypatch.setattr(l7_standin.Standin, "copy", lambda *a: None)
+    monkeypatch.setattr(l7_standin.Standin, "copy", lambda *a, **k: None)
     assert _red(_SEQ, bpf=True)
+
+  def test_the_park_picks_a_fixed_entry(self, monkeypatch):
+    assert not _red(_TAIL, bpf=True)
+    real = emitter._l7_tail_pick
+    monkeypatch.setattr(emitter, "_l7_tail_pick",
+                        lambda *a: None if real(*a) is None else "3u")
+    assert _red(_TAIL, bpf=True)

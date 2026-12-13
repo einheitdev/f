@@ -391,6 +391,7 @@ void Worker::OnRecord(std::span<const uint8_t> record, uint64_t now_ns) {
     flow.egress_ifindex = ev->egress_ifindex;
   }
   flow.ingress_ifindex = ev->ifindex;
+  flow.tail = ev->tail;
   Place(flow, copy, now_ns);
 }
 
@@ -433,6 +434,7 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
   flow.zone_id = ev.zone_id;
   flow.ingress_ifindex = ev.ifindex;
   flow.egress_ifindex = ev.egress_ifindex;
+  flow.tail = ev.tail;
   flow.created_ns = now_ns;
   flow.progress_ns = now_ns;
   flow.deadline_ns = now_ns + shared_->GetLimits().hello_timeout_ns;
@@ -526,6 +528,7 @@ void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
   }
   FlowView view;
   view.wire = flow.wire;
+  view.tail = flow.tail;
   auto d = Evaluate(*zone, facts, view, policy->tables);
   // The name, for `show l7 flows`: a denied flow's always, an allowed
   // one's only where the zone asks for it (decision 3). Said before

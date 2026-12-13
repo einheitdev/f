@@ -13436,7 +13436,8 @@ char _license[] SEC("license") = "GPL";
         redirect_create, rule_text, final_stmt)
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
-        pending))
+        pending, tail=_l7_tail_pick(zp, park, counter_slots, zone_name,
+                                    names)))
     elif park is not None:
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open))
@@ -13473,6 +13474,26 @@ char _license[] SEC("license") = "GPL";
   src = _retarget(src, target, zone_name)
   _check_map_scopes(src, names)
   return src
+
+
+def _l7_tail_pick(zp, park, counter_slots, zone_name, names):
+  """The datapath tail's pick as a C expression (`ast.L7Park.tail`): the
+  entry of the first of its rules whose condition holds, the default's
+  if none does, plus one, as the copy event's `tail` carries it; None
+  for a block without a datapath tail."""
+  if park.tail is None:
+    return None
+  out = f"{len(zp.rules) - park.position + 1}u"
+  for i in range(len(zp.rules) - 1, park.tail - 1, -1):
+    r = zp.rules[i]
+    k = f"{i - park.position + 1}u"
+    if r.condition is None:
+      out = k
+      continue
+    cond = _emit_condition(r.condition, counter_slots, zone_name,
+                           counters=names.counters())
+    out = f"({cond}) ? {k} : {out}"
+  return out
 
 
 def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,

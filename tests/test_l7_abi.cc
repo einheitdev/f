@@ -38,6 +38,7 @@ TEST(L7AbiTest, EventOffsetsMatchThePythonLayout) {
   EXPECT_EQ(offsetof(RawEvent, l4_off), 24);
   EXPECT_EQ(offsetof(RawEvent, gso_size), 26);
   EXPECT_EQ(offsetof(RawEvent, len), 28);
+  EXPECT_EQ(offsetof(RawEvent, tail), 30);
   EXPECT_EQ(offsetof(RawEvent, pkt_len), 32);
   EXPECT_EQ(offsetof(RawEvent, ts_ns), 40);
   EXPECT_EQ(offsetof(RawEvent, key), 48);
@@ -85,6 +86,7 @@ constexpr uint16_t kHttps = 443;
 constexpr uint8_t kByte = 0xAA;
 constexpr uint16_t kGuard = 517;
 constexpr uint8_t kRule = 3;
+constexpr uint16_t kTail = 4;
 
 /// A record as the datapath writes one: a header, then `data`.
 auto Record(const std::vector<uint8_t>& data, uint8_t family = kFamilyIpv4)
@@ -101,6 +103,7 @@ auto Record(const std::vector<uint8_t>& data, uint8_t family = kFamilyIpv4)
   raw.egress_ifindex = kEgressIfindex;
   raw.l4_off = kL4Off;
   raw.len = static_cast<uint16_t>(data.size());
+  raw.tail = kTail;
   raw.pkt_len = kPktLen;
   raw.ts_ns = kTs;
   raw.key.saddr[0] = kClient;
@@ -128,6 +131,7 @@ TEST(L7AbiTest, DecodesEveryField) {
   EXPECT_EQ(ev->ifindex, kIfindex);
   EXPECT_EQ(ev->egress_ifindex, kEgressIfindex);
   EXPECT_EQ(ev->l4_off, kL4Off);
+  EXPECT_EQ(ev->tail, kTail);
   EXPECT_EQ(ev->pkt_len, kPktLen);
   EXPECT_EQ(ev->ts_ns, kTs);
   EXPECT_EQ(ev->key.family, kFamilyIpv4);

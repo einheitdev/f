@@ -344,7 +344,7 @@ class TestTranslate:
     assert p.firewall == {"no-tiktok": e.digest}
     analyzer.analyze(parser.parse(p.text))
 
-  def test_beside_an_fqdn_policys_tls_they_are_left_out_and_said(self):
+  def test_beside_an_fqdn_policys_tls_both_are_in_force(self):
     c = tf.cluster(tiktok())
     c.fqdn_policies["shop/out"] = fqdn.FQDNPolicy("shop", "out", {
       "podSelector": {"matchLabels": {"app": "sshd"}},
@@ -352,9 +352,27 @@ class TestTranslate:
       "egress": [{"names": ["www.example.com"],
                   "ports": [{"protocol": "TCP", "port": 443}]}]})
     p = tf.plan(c, l7=True)
-    assert "sni_names0" in p.text and "l7src" not in p.text
-    assert "an FQDNPolicy's tls holds" in p.firewall_partial["no-tiktok"]
-    analyzer.analyze(parser.parse(p.text))
+    e = tf.checked(tiktok())
+    assert p.firewall_partial == {}
+    assert p.tables[f"{e.prefix}_l7src"] == {"10.244.1.11/32"}
+    assert p.tables[f"{e.prefix}_blocked"] == {"*.tiktok.com=1"}
+    lines = _block(p.text).splitlines()
+    # Nothing admits: dropped before the park. Then the drops by name,
+    # the sets of names, and what the sender's policy admits otherwise,
+    # which the park reads for f-l7.
+    egress = lines.index("drop if pkt.endpoint in iso_eg and not (")
+    fw = next(i for i, x in enumerate(lines)
+              if x.startswith(f"drop if pkt.src_ip in {e.prefix}_l7src"))
+    sni = next(i for i, x in enumerate(lines) if "in sni_names0" in x)
+    admitted = lines.index("allow if not (pkt.endpoint in iso_eg)")
+    assert egress < fw < sni < admitted
+    assert any("in pol_sni" in x for x in lines[egress:fw])
+    assert lines[-1] == "drop"
+    prog = analyzer.analyze(parser.parse(p.text))
+    park = next(z for z in prog.programs if z.l7_park is not None)
+    assert park.l7_park.tail is not None
+    assert park.rules[park.l7_park.tail].condition is not None
+    assert "pkt.endpoint" in str(park.rules[park.l7_park.tail].condition)
 
   def test_a_policy_without_rules_by_name_is_as_before(self):
     c = tf.cluster(tf.fp())
@@ -479,6 +497,83 @@ def test_the_nodes_text_drops_by_name_for_the_selected_pod(tmp_path, dual,
      "{ state: allow }"),
     ("its QUIC is not this policy's", 'udp(src_ip="10.244.1.10", '
      'dst_ip="203.0.113.9", src_port=41011, dst_port=443)', "allow", None),
+  ]
+  path = tmp_path / "sshd.pkt"
+  path.write_text(_case(p, sshd, "10.244.1.10", steps))
+  _run(path)
+
+def _both(dual=False, routing="native"):
+  """The node's plan with no-tiktok and an FQDNPolicy's tls on web
+  (*.example.com, where the SNI suffices), and a NetworkPolicy admitting
+  web to 198.51.100.0/24 on 443."""
+  netpol = tf.model.Policy("shop", "web-out", {
+    "podSelector": {"matchLabels": {"app": "web"}},
+    "policyTypes": ["Egress"],
+    "egress": [{"to": [{"ipBlock": {"cidr": "198.51.100.0/24"}}],
+                "ports": [{"protocol": "TCP", "port": 443}]}]})
+  c = tf.cluster(tiktok(), netpols=[netpol])
+  if dual:
+    c.nodes["n1"].pod_cidr6 = "fd00:10:244:1::/64"
+    c.nodes["n2"].pod_cidr6 = "fd00:10:244:2::/64"
+  c.fqdn_policies["shop/out"] = fqdn.FQDNPolicy("shop", "out", {
+    "podSelector": {"matchLabels": {"app": "web"}},
+    "tls": {"sniSuffices": True},
+    "egress": [{"names": ["*.example.com"],
+                "ports": [{"protocol": "TCP", "port": 443}]}]})
+  return tf.plan(c, l7=True, routing=routing, drop_events=100)
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("routing", ["native", "tunnel"])
+def test_beside_an_fqdn_policys_tls_both_decide(tmp_path, dual, routing):
+  # A connection is dropped if the FirewallPolicy drops its name, and
+  # admitted only if the FQDNPolicy, or a NetworkPolicy, admits it.
+  p = _both(dual, routing)
+  assert p.firewall_partial == {}
+  web, sshd = p.pod_idents["shop/web"], p.pod_idents["shop/sshd"]
+  fqdn_dst, np_dst = "203.0.113.9", "198.51.100.7"
+  steps = [
+    ("a SYN to an address no policy names: held",
+     _syn("10.244.1.11", 41000, fqdn_dst), "allow", "{ state: pending }"),
+    ("its hello names *.example.com: the FQDNPolicy admits it",
+     _hello("10.244.1.11", 41000, "www.example.com", fqdn_dst), "drop",
+     "{ state: allow }"),
+    ("another SYN there", _syn("10.244.1.11", 41001, fqdn_dst), "allow",
+     "{ state: pending }"),
+    ("its hello names www.tiktok.com: the FirewallPolicy drops it",
+     _hello("10.244.1.11", 41001, "www.tiktok.com", fqdn_dst), "drop",
+     "{ state: deny }"),
+    ("another SYN there", _syn("10.244.1.11", 41002, fqdn_dst), "allow",
+     "{ state: pending }"),
+    ("its hello names another name: nothing admits it",
+     _hello("10.244.1.11", 41002, "www.example.org", fqdn_dst), "drop",
+     "{ state: deny }"),
+    ("a SYN where the NetworkPolicy admits web",
+     _syn("10.244.1.11", 41003, np_dst), "allow", "{ state: pending }"),
+    ("its hello names another name: the NetworkPolicy admits it",
+     _hello("10.244.1.11", 41003, "www.example.org", np_dst), "drop",
+     "{ state: allow }"),
+    ("another SYN there", _syn("10.244.1.11", 41004, np_dst), "allow",
+     "{ state: pending }"),
+    ("its hello names www.tiktok.com: the FirewallPolicy drops it all "
+     "the same", _hello("10.244.1.11", 41004, "www.tiktok.com", np_dst),
+     "drop", "{ state: deny }"),
+    ("a port no policy admits: refused before the park",
+     _syn("10.244.1.11", 41005, np_dst, dport=8443), "drop", None),
+    ("QUIC from web is dropped",
+     'udp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41006, '
+     'dst_port=443)', "drop", None),
+  ]
+  path = tmp_path / "web.pkt"
+  path.write_text(_case(p, web, "10.244.1.11", steps))
+  _run(path)
+  # sshd: neither policy's, not isolated. Held by the port all the
+  # same, and admitted whatever it names.
+  steps = [
+    ("sshd's SYN is held", _syn("10.244.1.10", 41010, fqdn_dst), "allow",
+     "{ state: pending }"),
+    ("its hello names www.tiktok.com: admitted",
+     _hello("10.244.1.10", 41010, "www.tiktok.com", fqdn_dst), "drop",
+     "{ state: allow }"),
   ]
   path = tmp_path / "sshd.pkt"
   path.write_text(_case(p, sshd, "10.244.1.10", steps))

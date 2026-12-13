@@ -108,6 +108,12 @@ def when(cond, zone: str) -> dict:
   raise ValueError(f"no ruleset form for {type(cond).__name__}")
 
 
+# The condition of an entry of the datapath tail (`L7Park.tail`): f-l7
+# never evaluates it, and so it is written false, which an f-l7 that
+# did would read as no match.
+_DATAPATH = {"any": []}
+
+
 def _with_tcp(rule: ast.Rule, zone: str) -> dict:
   """An L7 rule's condition with the TCP its hold implies, as the
   datapath holds it: a rule naming no protocol reads TCP flows."""
@@ -163,7 +169,10 @@ def _held(zp: ast.ZoneProgram) -> list[dict]:
 def _tables(program: ast.Program, zps: list) -> dict:
   ids = {}
   for zp in zps:
-    for r in zp.rules[zp.l7_park.position:]:
+    park = zp.l7_park
+    # The datapath tail's rules are not f-l7's to read (`_DATAPATH`).
+    end = park.tail if park.tail is not None else len(zp.rules)
+    for r in zp.rules[park.position:end]:
       for c in l7_rules.l7_compares(r.condition):
         if c.table is not None:
           ids[c.table.resolved] = c.table.table_id
@@ -197,12 +206,15 @@ def ruleset(program: ast.Program, source_text: str | None = None
     for i, r in enumerate(zp.rules):
       if i < park.position:
         continue
+      # The datapath tail's entries f-l7 never reads: the park picks one.
+      cond = (_DATAPATH if park.tail is not None and i >= park.tail
+              else _with_tcp(r, zp.zone_name) if l7_rules.is_l7_rule(r)
+              else when(r.condition, zp.zone_name))
       entry = {
         "rule": i, "line": r.span.line,
         "text": _text(lines, r.span.line, f"rule {i}"),
         "action": r.action.value, "verdict": _verdict(r.action),
-        "when": (_with_tcp(r, zp.zone_name) if l7_rules.is_l7_rule(r)
-                 else when(r.condition, zp.zone_name)),
+        "when": cond,
       }
       if r.action == ast.Action.REDIRECT:
         entry["to"] = r.redirect_zone
@@ -225,6 +237,10 @@ def ruleset(program: ast.Program, source_text: str | None = None
       "rules": rules,
       "bypass": park.bypass,
     }
+    if park.tail is not None:
+      # The entry the datapath tail starts at: from there on f-l7
+      # decides by the entry the copy event's `tail` names.
+      zones[zp.zone_name]["tail"] = park.tail - park.position
   return {
     "schema": SCHEMA,
     "abi": l7_abi.VERSION,
@@ -254,8 +270,19 @@ def report(program: ast.Program) -> list[str]:
     held = ", ".join(f"{_ports_text(h)} (rule {h['rule']})"
                      for h in z["held"])
     decided = [r["rule"] for r in z["rules"] if r["rule"] is not None]
+    if "tail" in z:
+      decided = decided[:z["tail"]]
     span = (f"rule {decided[0]}" if len(decided) == 1
             else f"rules {decided[0]}-{decided[-1]}")
+    if "tail" in z:
+      after = z["rules"][z["tail"]]["rule"]
+      span += (f", and by the datapath's reading of rule {after} on and "
+               f"the default" if after is not None
+               else ", and by the datapath's reading of the default")
+      out.append(
+        f"l7: zone '{zone}' holds {held} for f-l7; f-l7 decides {span} "
+        f"once per flow; fail closed: held while f-l7 is gone")
+      continue
     fail = ("bypass: allowed uninspected while f-l7 is gone"
             if z["fail"] == "bypass"
             else "closed: held while f-l7 is gone")

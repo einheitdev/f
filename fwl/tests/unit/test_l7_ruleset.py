@@ -226,3 +226,55 @@ class TestTheReport:
   def test_nothing_without_l7_rules(self):
     assert l7ruleset.report(
       analyzer.analyze(parser.parse("@xdp(x)\nallow\n"))) == []
+
+
+TAIL = """\
+table names { kind = fqdn max = 16 source = "/var/lib/f/names.txt" }
+table iso { kind = ident max = 16 source = "/var/lib/f/iso.txt" }
+endpoints pods
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related] and not l7
+drop if pkt.dst_port == 443 and tls.sni == "bad.example"
+allow if pkt.dst_port == 443 and tls.sni in names
+allow if not (pkt.endpoint in iso)
+drop
+"""
+
+
+class TestTheDatapathTail:
+  """Rule 10's tail in the ruleset: where it starts, its entries never
+  f-l7's to read, and the tables only it reads not given to f-l7."""
+
+  def test_it_validates_and_says_where_it_starts(self):
+    doc = _ruleset(TAIL)
+    _validate(doc)
+    zone = doc["zones"]["pods"]
+    assert zone["tail"] == 2
+    assert [r["rule"] for r in zone["rules"]] == [1, 2, 3, 4, None]
+    assert [r["when"] for r in zone["rules"][2:4]] == [{"any": []}] * 2
+    # The default is as ever.
+    assert zone["rules"][-1]["when"] == {"all": []}
+
+  def test_f_l7_is_not_given_the_tails_tables(self):
+    assert [t["name"] for t in _ruleset(TAIL)["tables"].values()] == [
+      "names"]
+
+  def test_none_where_f_l7_reads_the_tail(self):
+    zone = _ruleset(TAIL.replace("not (pkt.endpoint in iso)",
+                                 "pkt.dst_ip in 10.0.0.0/8"))["zones"]["pods"]
+    assert "tail" not in zone
+
+  def test_the_report_says_who_decides_what(self):
+    lines = l7ruleset.report(analyzer.analyze(parser.parse(TAIL)))
+    assert lines == [
+      "l7: zone 'pods' holds tcp/443 (rule 1), tcp/443 (rule 2) for f-l7; "
+      "f-l7 decides rules 1-2, and by the datapath's reading of rule 3 on "
+      "and the default once per flow; fail closed: held while f-l7 is "
+      "gone"]
+
+  def test_the_schema_bounds_it(self):
+    doc = _ruleset(TAIL)
+    for bad in (0, "2", 253):
+      doc["zones"]["pods"]["tail"] = bad
+      with pytest.raises(jsonschema.ValidationError):
+        _validate(doc)

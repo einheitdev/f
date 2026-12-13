@@ -142,7 +142,9 @@ class TestRefused:
      "allow if pkt.proto == tcp limited by rate_limit(5, per=src_ip)\n",
      "rate limit"),
     ('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
-     "drop if pkt.src_ip in geoip(RU)\n", "cannot evaluate"),
+     "drop if pkt.src_ip in geoip(RU)\n"
+     'drop if pkt.dst_port == 443 and tls.sni == "b.example"\n',
+     "cannot evaluate"),
     ('drop if pkt.dst_port == 443 and http.path == "/x"\n', "proxy to"),
     ('drop if pkt.dst_port == 443 and http.method == "GET"\n', "proxy to"),
     ('drop if pkt.dst_port == 443 and quic.version == "1"\n', "phase 2"),
@@ -173,11 +175,28 @@ class TestRefused:
     assert "unknown table" in _refused(
       'drop if pkt.dst_port == 443 and tls.sni in nowhere\n')
 
-  def test_a_learned_table_after_the_first_l7_rule(self):
+  def test_a_learned_table_between_the_l7_rules(self):
     tables = "table seen { kind = ipv4 max = 4 ttl = 60 }\n"
     msg = _refused('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
-                   "drop if pkt.src_ip in seen\n", tables=tables)
+                   "drop if pkt.src_ip in seen\n"
+                   'drop if pkt.dst_port == 443 and tls.sni == "b.example"\n',
+                   tables=tables)
     assert "cannot evaluate" in msg
+    assert "or below the last (line 8)" in msg
+
+  def test_per_packet_after_the_last_l7_rule(self):
+    msg = _refused('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
+                   "allow if conntrack(pkt).state == new\n")
+    assert "per-packet and per-flow do not mix" in msg
+    assert "after the last L7 rule" in msg
+
+  def test_bypass_with_a_datapath_tail(self):
+    zones = "zone lan = [lan0] { l7_unavailable = bypass }\n"
+    tables = "table seen { kind = ipv4 max = 4 ttl = 60 }\n"
+    msg = _refused('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
+                   "allow if pkt.src_ip in seen\n", zones=zones,
+                   tables=tables)
+    assert "l7_unavailable = bypass" in msg and "datapath alone" in msg
 
   def test_bypass_with_two_ways_says_which(self):
     zones = ("zone lan = [lan0] { l7_unavailable = bypass }\n"

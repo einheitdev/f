@@ -179,7 +179,9 @@ struct RawEvent {
   uint16_t l4_off;
   uint16_t gso_size;
   uint16_t len;
-  uint16_t pad;
+  /// The entry of the zone's datapath tail the park picked, plus one;
+  /// 0 for none (docs/FWL_V04_SPEC.md § Layer 7, "The datapath tail").
+  uint16_t tail;
   uint32_t pkt_len;
   uint32_t pad2;
   uint64_t ts_ns;
@@ -275,6 +277,8 @@ struct Event {
   uint32_t egress_ifindex = 0;
   uint16_t l4_off = 0;
   uint16_t gso_size = 0;
+  /// `RawEvent::tail`.
+  uint16_t tail = 0;
   uint32_t pkt_len = 0;
   uint64_t ts_ns = 0;
   /// The flow as the box routes it: what conntrack keys.

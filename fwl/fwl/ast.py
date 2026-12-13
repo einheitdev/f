@@ -1404,6 +1404,15 @@ class L7Park:
   # The `l7_rule` whose action a flow the fail mode bypasses is
   # forwarded by, or None (`l7_unavailable = closed`).
   bypass: int | None = None
+  # The datapath tail: the index of the rule after the block's last L7
+  # rule when some rule from there on reads what f-l7 cannot (an
+  # identity, a policy pair, a table without a source), else None.
+  # The park then reads those rules and the default on each segment it
+  # copies and passes the entry they pick (`l7_rule` + 1) in the copy
+  # event's `tail`; f-l7, when no rule before them decides the flow,
+  # decides it by that entry (FWL_V04_SPEC.md § Layer 7, "The datapath
+  # tail").
+  tail: int | None = None
 
 
 @dataclass(frozen=True)
