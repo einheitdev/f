@@ -70,6 +70,51 @@ def _test_run_xdp(prog_fd: int, packet: bytes) -> tuple[int, bytes, int]:
   return attr.retval, bytes(data_out[:attr.data_size_out]), md_out.data
 
 
+# `struct __sk_buff` (<linux/bpf.h>), the fields BPF_PROG_TEST_RUN takes
+# from ctx_in for a `sched_cls` run (`convert___skb_to_skb`): every
+# other byte must be zero.
+_SKB_MARK = 8
+_SKB_INGRESS_IFINDEX = 36
+_SKB_GSO_SEGS = 164
+_SKB_GSO_SIZE = 176
+_SKB_CTX_IN = 184
+_SKB_CTX_OUT = 512
+
+
+def _test_run_skb(prog_fd: int, packet: bytes, *, mark: int = 0,
+                  ingress_ifindex: int = 0, gso_size: int = 0,
+                  gso_segs: int = 0) -> tuple[int, bytes, int]:
+  """BPF_PROG_TEST_RUN of a tc program on an skb with these context
+  fields: its return value, the frame it left and the mark it left.
+  `gso_size` makes the skb a GSO one, as a veth hands a pod's TSO
+  segment or GRO a merged one to the host's tc ingress."""
+  libc = ctypes.CDLL("libc.so.6", use_errno=True)
+  libc.syscall.restype = ctypes.c_long
+  data_in = (ctypes.c_ubyte * len(packet)).from_buffer_copy(packet)
+  data_out = (ctypes.c_ubyte * max(len(packet) + 256, 1500))()
+  ctx_in = (ctypes.c_ubyte * _SKB_CTX_IN)()
+  struct.pack_into("<I", ctx_in, _SKB_MARK, mark & 0xFFFFFFFF)
+  struct.pack_into("<I", ctx_in, _SKB_INGRESS_IFINDEX, ingress_ifindex)
+  struct.pack_into("<I", ctx_in, _SKB_GSO_SEGS, gso_segs)
+  struct.pack_into("<I", ctx_in, _SKB_GSO_SIZE, gso_size)
+  ctx_out = (ctypes.c_ubyte * _SKB_CTX_OUT)()
+  attr = bpf_runner._BpfAttrTestRun(
+    prog_fd=prog_fd, retval=0, data_size_in=len(packet),
+    data_size_out=len(data_out), data_in=ctypes.addressof(data_in),
+    data_out=ctypes.addressof(data_out), repeat=1, duration=0,
+    ctx_size_in=_SKB_CTX_IN, ctx_size_out=_SKB_CTX_OUT,
+    ctx_in=ctypes.addressof(ctx_in), ctx_out=ctypes.addressof(ctx_out),
+    flags=0, cpu=0, batch_size=0)
+  rc = libc.syscall(bpf_runner._NR_BPF, bpf_runner._BPF_PROG_TEST_RUN,
+                    ctypes.byref(attr), ctypes.sizeof(attr))
+  if rc < 0:
+    err = ctypes.get_errno()
+    raise OSError(err, f"BPF_PROG_TEST_RUN failed: errno={err}")
+  (mark_out,) = struct.unpack_from("<I", bytes(ctx_out), _SKB_MARK)
+  return (ctypes.c_int32(attr.retval).value,
+          bytes(data_out[:attr.data_size_out]), mark_out)
+
+
 def now_ns() -> int:
   """CLOCK_MONOTONIC in nanoseconds: the clock `bpf_ktime_get_ns` reads."""
   return time.monotonic_ns()
@@ -242,6 +287,10 @@ class L7Bench:
 
     self._sample = sample
     for name in l7_abi.RING_MAPS:
+      # An object of a bundle that holds flows but copies none (a
+      # @tc_egress object, milestone 5) declares no ring.
+      if not self.has_map(name):
+        continue
       fd = self._map_fd(name)
       if self._rb is None:
         self._rb = lib.ring_buffer__new(fd, sample, None, None)
@@ -289,6 +338,20 @@ class L7Bench:
       raise RuntimeError(f"unexpected XDP retval {retval}")
     return _XDP_ACTIONS[retval], out[metalen:]
 
+  def run_skb(self, packet: bytes, obj: int = 0, *, mark: int = 0,
+              ingress_ifindex: int = 0, gso_size: int = 0,
+              gso_segs: int = 0) -> tuple[XdpAction, bytes, int]:
+    """Object `obj`'s (a tc program's) verdict on `packet` as an skb
+    with these context fields, the frame as it left, and its mark."""
+    fd, prog_type = self._progs[obj]
+    if prog_type == bpf_runner.BPF_PROG_TYPE_XDP:
+      raise ValueError("run_skb runs a tc program")
+    self.meta = None
+    rc, out, mark_out = _test_run_skb(
+      fd, packet, mark=mark, ingress_ifindex=ingress_ifindex,
+      gso_size=gso_size, gso_segs=gso_segs)
+    return bpf_runner.tc_verdict(rc), out, mark_out
+
   def load_onto(self, source: str, program: str) -> int:
     """Loads another object (C source) onto these objects' shared
     maps, as a bundle's pins would, and returns the descriptor of its
@@ -331,7 +394,8 @@ class L7Bench:
   def events(self) -> list[l7_abi.Event]:
     """Every copy waiting in the rings, decoded, in ring order."""
     self._raw.clear()
-    self._lib.ring_buffer__consume(self._rb)
+    if self._rb:
+      self._lib.ring_buffer__consume(self._rb)
     return [l7_abi.decode(r) for r in self._raw]
 
   def _lookup(self, name: str, key: bytes, size: int) -> bytes | None:

@@ -193,12 +193,70 @@ class TestRefused:
         'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
     assert "@tc_egress" in exc.value.error.message
 
-  def test_tc_ingress(self):
+  def test_tc_ingress_of_an_endpoints_zone_holds(self):
+    # Milestone 5: the park at the pods' @tc_ingress, and the zone
+    # given its @tc_egress for the server-facing check.
+    p = analyzer.analyze(parser.parse(
+      "endpoints pods\n@tc_ingress(pods)\n"
+      'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    blocks = {zp.hook.kind: zp for zp in p.programs}
+    assert blocks["tc_ingress"].l7_park is not None
+    assert blocks["tc_egress"].implied
+    assert blocks["tc_egress"].l7_park is None
+
+  @pytest.mark.parametrize("attrs,want", [
+    ("{ tunnel = nodes source_check = off }", "tunnel"),
+    ("{ handoff = up }", "handoff"),
+    ("{ masquerade = cluster }", "masquerades"),
+  ])
+  def test_tc_ingress_of_a_zone_it_cannot_serve(self, attrs, want):
+    tables = (
+      "table nodes { kind = cidr4 max = 4 value = ipv4 "
+      'source = "/n" writable = true }\n'
+      'table cluster { kind = cidr4 max = 4 source = "/c" '
+      "writable = true }\n")
     with pytest.raises(FwlException) as exc:
       analyzer.analyze(parser.parse(
-        "endpoints pods\n@tc_ingress(pods)\n"
+        f"{tables}endpoints up {{ masquerade = cluster }}\n"
+        f"endpoints pods {attrs}\n"
+        "@tc_ingress(pods)\n"
         'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
-    assert "not built yet" in exc.value.error.message
+    msg = exc.value.error.message
+    assert "@tc_ingress(pods)" in msg and want in msg
+
+  def test_snat_remote_is_refused(self):
+    tables = (
+      'table s { kind = service max = 4 backends = b source = "/s" '
+      "writable = true }\n"
+      'table b { kind = backend max = 4 source = "/b" writable = true }\n')
+    with pytest.raises(FwlException) as exc:
+      analyzer.analyze(parser.parse(
+        f"{tables}endpoints pods {{ services = s snat_remote = on }}\n"
+        "@tc_ingress(pods)\n"
+        'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'))
+    assert "snat_remote" in exc.value.error.message
+
+  def test_endpoints_l7_unavailable(self):
+    p = analyzer.analyze(parser.parse(
+      "endpoints pods { l7_unavailable = bypass l7_names = all }\n"
+      "@tc_ingress(pods)\n"
+      'drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
+      "allow\n"))
+    park = next(zp.l7_park for zp in p.programs if zp.l7_park)
+    assert park.fail_open and park.bypass == 1
+
+  def test_endpoints_l7_unavailable_value(self):
+    with pytest.raises(FwlException) as exc:
+      parser.parse("endpoints pods { l7_unavailable = open }\n"
+                   "@tc_ingress(pods)\nallow\n")
+    assert "endpoints 'pods': l7_unavailable is closed" in (
+      exc.value.error.message)
+
+  def test_endpoints_l7_attribute_without_rules_warns(self):
+    p = analyzer.analyze(parser.parse(
+      "endpoints pods { l7_names = all }\n@tc_ingress(pods)\nallow\n"))
+    assert any("endpoints 'pods' sets l7_unavailable or l7_names" in
+               w.message for w in p.warnings)
 
   def test_a_def_body(self):
     with pytest.raises(FwlException) as exc:

@@ -1,0 +1,23 @@
+name: "a pod's Fast Open SYN loses its data at its veth and goes on"
+# LAYER7_REDESIGN.md § 2.11, milestone 5. At an endpoints zone's
+# @tc_ingress the park strips the SYN itself once the rules have let it
+# through: tc can, where XDP hands it to a companion. The SYN goes on
+# (no pass up, no tag), and its data, sent again, is held and decided.
+source_fw: |
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+  allow
+hook: tc_ingress
+sequence:
+  - name: "the SYN with data: pending, stripped, passed"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40040, dst_port=443, syn=true, seq=1000, payload_hex="16030100040102030405")
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1, tfo_strip: 1 }, state: pending }
+  - name: "its data again, as an ordinary segment: held and denied"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=40040, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }

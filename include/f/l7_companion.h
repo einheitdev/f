@@ -32,6 +32,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -47,9 +48,16 @@ struct L7CompanionSpec {
   std::string program;
 };
 
+/// The `hook` of a holding zone in the manifest's `l7.zones` whose park
+/// is in its endpoints zone's @tc_ingress object (fwl's milestone 5).
+/// Such a park strips a Fast Open SYN and sends the fail-closed RSTs
+/// itself, so it has no companion.
+inline constexpr std::string_view kParkAtTcIngress = "tc_ingress";
+
 /// The holding zones' companions from a manifest's `l7` section, by
-/// zone. Empty for a bundle that holds no flows, and for one compiled
-/// before the companion existed (no `companions` key: its park drops a
+/// zone, but for a zone whose park is at @tc_ingress. Empty for a bundle
+/// that holds no flows, and for one compiled before the companion existed
+/// (no `companions` key: its park drops a
 /// Fast Open SYN and a fail-closed segment itself, and tags nothing).
 /// An error, worded for the log, when a holding zone has no companion
 /// or one that did not compile: such a park's tagged segments would

@@ -181,6 +181,36 @@ def _flow_sample(zone: str, value: str, span: Span) -> int:
   ))
 
 
+def _l7_bypass(what: str, value: str, span: Span) -> bool:
+  """`l7_unavailable = closed | bypass` of a zone or an endpoints zone
+  (`what` names it): True for bypass."""
+  if value not in ("closed", "bypass"):
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"{what}: l7_unavailable is closed (hold a flow's "
+        f"data while f-l7 is gone, the default) or bypass (let it "
+        f"through uninspected), not '{value}'"),
+      span=span,
+    ))
+  return value == "bypass"
+
+
+def _l7_names_all(what: str, value: str, span: Span) -> bool:
+  """`l7_names = drops | all` of a zone or an endpoints zone: True for
+  all."""
+  if value not in ("drops", "all"):
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"{what}: l7_names is drops (record the name of a "
+        f"flow f-l7 drops, the default) or all (and of every flow "
+        f"it allows), not '{value}'"),
+      span=span,
+    ))
+  return value == "all"
+
+
 # The attribute set a `table` declaration must carry, exactly.
 # Required rather than defaulted: a table whose capacity or key width
 # was guessed would be wrong silently, and `source` has no sensible
@@ -764,6 +794,8 @@ class _ToAst(Transformer):
     drop_events = (0, None)
     flow_records = (0, None)
     flow_sample = (1, None)
+    l7_unavailable = (False, None)
+    l7_names = (False, None)
     seen: set[str] = set()
     for key, value, span in children[2:]:
       if key in seen:
@@ -836,6 +868,13 @@ class _ToAst(Transformer):
       if key == "flow_sample":
         flow_sample = (_flow_sample(name, value, span), span)
         continue
+      if key == "l7_unavailable":
+        l7_unavailable = (
+          _l7_bypass(f"endpoints '{name}'", value, span), span)
+        continue
+      if key == "l7_names":
+        l7_names = (_l7_names_all(f"endpoints '{name}'", value, span), span)
+        continue
       if key not in switches:
         raise FwlException(FwlError(
           category="syntax",
@@ -845,7 +884,7 @@ class _ToAst(Transformer):
             f"services6, "
             f"masquerade, masquerade6, snat_remote, sockets, "
             f"source_check, stats, tunnel, tunnel6, handoff, "
-            f"flow_records and flow_sample)"
+            f"flow_records, flow_sample, l7_unavailable and l7_names)"
           ),
           span=span,
         ))
@@ -919,7 +958,9 @@ class _ToAst(Transformer):
       drop_events=drop_events[0], drop_events_span=drop_events[1],
       stats=switches["stats"], stats_span=spans.get("stats"),
       flow_records=flow_records[0], flow_records_span=flow_records[1],
-      flow_sample=flow_sample[0], flow_sample_span=flow_sample[1])
+      flow_sample=flow_sample[0], flow_sample_span=flow_sample[1],
+      l7_bypass=l7_unavailable[0], l7_unavailable_span=l7_unavailable[1],
+      l7_names_all=l7_names[0], l7_names_span=l7_names[1])
 
   # Action tuples are 7-tuples:
   #   (Action, span, counter_name, log_sample, redirect_zone,
@@ -1181,27 +1222,9 @@ class _ToAst(Transformer):
           ))
         stats = (value == "on", span)
       elif key == "l7_unavailable":
-        if value not in ("closed", "bypass"):
-          raise FwlException(FwlError(
-            category="syntax",
-            message=(
-              f"zone '{name}': l7_unavailable is closed (hold a flow's "
-              f"data while f-l7 is gone, the default) or bypass (let it "
-              f"through uninspected), not '{value}'"),
-            span=span,
-          ))
-        l7_unavailable = (value == "bypass", span)
+        l7_unavailable = (_l7_bypass(f"zone '{name}'", value, span), span)
       elif key == "l7_names":
-        if value not in ("drops", "all"):
-          raise FwlException(FwlError(
-            category="syntax",
-            message=(
-              f"zone '{name}': l7_names is drops (record the name of a "
-              f"flow f-l7 drops, the default) or all (and of every flow "
-              f"it allows), not '{value}'"),
-            span=span,
-          ))
-        l7_names = (value == "all", span)
+        l7_names = (_l7_names_all(f"zone '{name}'", value, span), span)
       else:
         raise FwlException(FwlError(
           category="syntax",

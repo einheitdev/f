@@ -88,7 +88,7 @@ struct {{
 }} {l7_abi.TC_SCRATCH_MAP} SEC(".maps");
 """
 
-PROGRAM_C = """\
+_HEAD = """\
 // <linux/pkt_cls.h> does not compile under `clang -target bpf` on every
 // distro (see the egress tracker); the three actions used here.
 #define FWL_TC_ACT_OK 0
@@ -101,6 +101,10 @@ static __always_inline void fwl_l7_bump(__u32 slot) {
   if (c) *c += 1;
 }
 
+"""
+
+# Where a segment is in its frame: what the code below works on.
+SEGMENT_STRUCT = """\
 // Where the segment is in the frame.
 struct fwl_l7_seg {
   __u32 l3;
@@ -111,6 +115,9 @@ struct fwl_l7_seg {
   __u8 family;
 };
 
+"""
+
+_FIND = """\
 // Finds the tagged segment and puts back the IP length field XDP
 // overwrote. The IP header is after the Ethernet header and any tag the
 // kernel left in the frame (it moves the outer one into the skb).
@@ -146,6 +153,12 @@ static __always_inline int fwl_l7_tc_find(struct __sk_buff *skb,
   return 0;
 }
 
+"""
+
+# Cutting a segment and rewriting it into a RST, and sending one to
+# the server: what the park at an endpoints zone's @tc_ingress does
+# itself (`l7park.tc_helpers`), where no XDP comes before it.
+SEGMENT_C = """\
 // The checksum difference of taking bytes `from` to `end` of the frame
 // out of a TCP segment, or -1. `from` starts a 16-bit word of the
 // checksum; the odd bytes of the last word count as if zeros followed
@@ -309,6 +322,9 @@ static __always_inline int fwl_l7_tc_to_server(struct __sk_buff *skb,
   return rc ? -1 : 0;
 }
 
+"""
+
+_RESET = """\
 // A pending flow's data segment while f-l7 is gone, fail closed: a RST
 // to each side, then the segment is dropped. The server's first: its
 // tuple is the segment's as it stands (after the block's rewrites).
@@ -359,6 +375,10 @@ static __always_inline int fwl_l7_tc_reset(struct __sk_buff *skb,
   return 0;
 }
 
+"""
+
+# The mark f-l7's own segments carry, set on what is sent from here.
+MARK_C = """\
 // The skb mark of what f sends on its own (fd.yaml `l7.mark`), which
 // the egress hooks read as "judged already".
 static __always_inline void fwl_l7_tc_mark(struct __sk_buff *skb) {
@@ -367,6 +387,9 @@ static __always_inline void fwl_l7_tc_mark(struct __sk_buff *skb) {
   if (mark && *mark) skb->mark |= (__u32)*mark;
 }
 
+"""
+
+_PROGRAM = """\
 SEC("tc")
 int fwl_l7_tc(struct __sk_buff *skb) {
   void *data = (void *)(long)skb->data;
@@ -402,3 +425,6 @@ int fwl_l7_tc(struct __sk_buff *skb) {
   return FWL_TC_ACT_SHOT;
 }
 """
+
+PROGRAM_C = (_HEAD + SEGMENT_STRUCT + _FIND + SEGMENT_C + _RESET + MARK_C
+             + _PROGRAM)

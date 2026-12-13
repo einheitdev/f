@@ -1282,6 +1282,19 @@ def _bind_services(program: ast.Program) -> None:
   _bind_masquerade(program, decls, aliases, have)
   _bind_tunnel(program, decls, aliases, have)
   _bind_handoff(program)
+  _imply_l7_hooks(program, have)
+
+
+def _imply_l7_hooks(program: ast.Program, have: set) -> None:
+  """An endpoints zone whose @tc_ingress block holds flows for f-l7 is
+  given both hooks: the server-facing half of the park runs in its
+  @tc_egress program, the last hook every reply to one of its
+  endpoints passes (FWL_V04_SPEC.md § Layer 7, "Endpoints zones")."""
+  for e in program.endpoints:
+    if any(zp.zone_name == e.name and zp.hook.kind == ast.HOOK_TC_INGRESS
+           and any(l7_rules.is_l7_rule(r) for r in zp.rules)
+           for zp in program.programs):
+      _imply_both_hooks(program, e, have)
 
 
 def _bind_sockets(program: ast.Program) -> None:

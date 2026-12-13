@@ -303,6 +303,10 @@ class CompanionBench:
         self._socks[there] = peer.enter(inside)
     self.lan = socket.if_nametoindex("lan")
     self.wan = socket.if_nametoindex("wan")
+    self._attach()
+
+  def _attach(self) -> None:
+    """The zone's XDP object on `lan`, and its companion beside it."""
     self.park = l7_bench.L7Bench(self.xdp_source)
     self._lib = self.park._lib
     if self.park.has_map("fwl_devmap_wan"):
@@ -400,3 +404,29 @@ class CompanionBench:
   def settle(self) -> None:
     """Lets a frame in flight arrive."""
     time.sleep(0.05)
+
+
+_BPF_TC_EGRESS = 2
+
+
+class TcParkBench(CompanionBench):
+  """An endpoints zone's two objects on `lan`, as fwd attaches them to a
+  pod's veth (milestone 5): the @tc_ingress object, with the park, on
+  its clsact ingress (what the client sends) and the @tc_egress object
+  on its clsact egress (what reaches the client). The client is the
+  pod; the box routes it to the server as a node routes a pod's
+  traffic. No XDP and no companion: the park strips and resets itself.
+  `xdp_source` is the @tc_ingress C and `tc_source` the @tc_egress C,
+  each as `emitter.emit` writes it."""
+
+  def _attach(self) -> None:
+    self.park = l7_bench.L7Bench([self.xdp_source, self.tc_source])
+    self._lib = self.park._lib
+    for obj, point in ((0, _BPF_TC_INGRESS), (1, _BPF_TC_EGRESS)):
+      hook = _TcHook(sz=ctypes.sizeof(_TcHook), ifindex=self.lan,
+                     attach_point=point)
+      self._lib.bpf_tc_hook_create(ctypes.byref(hook))
+      opts = _TcOpts(sz=ctypes.sizeof(_TcOpts),
+                     prog_fd=self.park.prog_fd(obj), handle=1, priority=1)
+      if self._lib.bpf_tc_attach(ctypes.byref(hook), ctypes.byref(opts)):
+        raise OSError(ctypes.get_errno(), "tc attach")

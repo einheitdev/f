@@ -515,8 +515,52 @@ def _warn(program: ast.Program, zp: ast.ZoneProgram, first: int,
         span=r.span))
 
 
-def _zone_decl(program: ast.Program, name: str) -> ast.ZoneDecl | None:
-  return next((z for z in program.zones if z.name == name), None)
+def _zone_decl(program: ast.Program, zp: ast.ZoneProgram):
+  """The declaration of a block's zone, which holds its L7 attributes:
+  the `endpoints` one of a tc block, the `zone` one of an @xdp block;
+  None for an undeclared zone."""
+  decls = program.endpoints if zp.hook.is_tc else program.zones
+  return next((z for z in decls if z.name == zp.zone_name), None)
+
+
+def _endpoints_decl(program: ast.Program,
+                    name: str) -> ast.EndpointsDecl | None:
+  return next((e for e in program.endpoints if e.name == name), None)
+
+
+def _check_tc_ingress(program: ast.Program, zp: ast.ZoneProgram,
+                      first_rule: ast.Rule) -> None:
+  """Rule 2 at an endpoints zone's @tc_ingress (milestone 5): the park
+  sits after the zone's Services translation, and f-l7 re-injects into
+  the node's output path, which meets every later hook a forwarded
+  packet meets (the uplink's masquerade and the Services reverse at
+  @tc_egress). What a zone's @tc_ingress does to a packet after its
+  rules, or instead of handing it to the stack, re-injection cannot do,
+  so a zone that does any is refused."""
+  e = _endpoints_decl(program, zp.zone_name)
+  if e is None:
+    return
+  why = None
+  if e.is_tunnel:
+    why = ("is a tunnel's: what it receives was judged on the node "
+           "that sent it")
+  elif e.is_handoff:
+    why = "is a handoff's, whose @tc_ingress program is fixed"
+  elif e.snat_remote:
+    why = ("sends a Service flow on to a remote backend after its "
+           "rules (`snat_remote`), which a re-injected segment would "
+           "not meet")
+  elif e.masquerade is not None or e.masquerade6 is not None:
+    why = ("is an uplink that masquerades: its @tc_ingress is where "
+           "replies come back, and the flows f-l7 holds are the pods' "
+           "own, at the pods' zone's @tc_ingress")
+  elif e.accelerate:
+    why = "is accelerated in XDP, which no park follows"
+  if why is not None:
+    raise _err(
+      f"an L7 field in @tc_ingress({zp.zone_name}): endpoints "
+      f"'{e.name}' {why}; L7 rules go in the @tc_ingress block of the "
+      f"zone whose endpoints open the flows", first_rule.span)
 
 
 def l7_table_refs(program: ast.Program):
@@ -577,14 +621,16 @@ def check_unit(program: ast.Program) -> None:
     new = _check_block(program, zp, decls)
     if new is not zp:
       program.programs[k] = new
-  for z in program.zones:
-    held = any(p.l7_park is not None and p.zone_name == z.name
-               for p in program.programs)
-    if not held and (z.l7_unavailable_span or z.l7_names_span):
-      program.warnings.append(FwlWarning(
-        message=(f"zone '{z.name}' sets l7_unavailable or l7_names and "
-                 f"has no L7 rule; the attribute does nothing"),
-        span=z.l7_unavailable_span or z.l7_names_span))
+  for what, decls in (("zone", program.zones),
+                      ("endpoints", program.endpoints)):
+    for z in decls:
+      held = any(p.l7_park is not None and p.zone_name == z.name
+                 for p in program.programs)
+      if not held and (z.l7_unavailable_span or z.l7_names_span):
+        program.warnings.append(FwlWarning(
+          message=(f"{what} '{z.name}' sets l7_unavailable or l7_names "
+                   f"and has no L7 rule; the attribute does nothing"),
+          span=z.l7_unavailable_span or z.l7_names_span))
 
 
 def _check_block(program: ast.Program, zp: ast.ZoneProgram,
@@ -607,16 +653,13 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
       if c.op == "in":
         _check_table(c, decls)
   # Rule 2: where the park can sit.
-  if zp.hook.is_tc:
-    if zp.hook.kind == ast.HOOK_TC_EGRESS:
-      raise _err(
-        "an L7 field in a @tc_egress block: f-l7 must see a flow where "
-        "it enters, before the egress translation, so L7 rules go in "
-        "the client-facing @xdp or @tc_ingress block", first_rule.span)
+  if zp.hook.kind == ast.HOOK_TC_EGRESS:
     raise _err(
-      "an L7 field in a @tc_ingress block: the park at an endpoints "
-      "zone's ingress is not built yet; L7 rules go in an @xdp block",
-      first_rule.span)
+      "an L7 field in a @tc_egress block: f-l7 must see a flow where "
+      "it enters, before the egress translation, so L7 rules go in "
+      "the client-facing @xdp or @tc_ingress block", first_rule.span)
+  if zp.hook.kind == ast.HOOK_TC_INGRESS:
+    _check_tc_ingress(program, zp, first_rule)
   if zp.chain_boundaries:
     raise _err(
       f"zone '{zp.zone_name}' holds flows for f-l7 and has a `chain`: "
@@ -677,7 +720,7 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
       f"zone '{zp.zone_name}': {len(entries)} rules from the first L7 "
       f"rule on, default included, and f-l7 numbers at most "
       f"{RULESET_MAX}", first_rule.span)
-  decl = _zone_decl(program, zp.zone_name)
+  decl = _zone_decl(program, zp)
   bypass = None
   if decl is not None and decl.l7_bypass:
     bypass = _bypass_index(zp, first, decl.l7_unavailable_span)

@@ -788,21 +788,258 @@ static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
 """.replace("RING_CASES", _ring_cases())
 
 
-def early() -> str:
+# The park at an endpoints zone's @tc_ingress (milestone 5): the same
+# machine on an skb, after the zone's Services translation. What only
+# XDP needed goes (the tag for the companion and the XDP_TX RST), and
+# what the companion did is done here, with the same code
+# (`l7_companion.SEGMENT_C`): a tc program can rewrite and send.
+
+_TC_DEFS = """\
+#ifndef TC_ACT_REDIRECT
+#define TC_ACT_REDIRECT 7
+#endif
+#define FWL_AF_INET 2
+#define FWL_AF_INET6 10
+"""
+
+_TC_EGRESS = """\
+// The interface forwarding would leave by, as the XDP park asks it
+// (LAYER7_REDESIGN.md § 2.6). Without a length: a GSO skb is longer
+// than the route's MTU and would read "fragmentation needed", which
+// its segments, cut to the GSO size, never need.
+static __always_inline __u32 fwl_l7_egress(struct xdp_md *ctx,
+                                           const struct fwl_l7_pkt *p) {
+  struct bpf_fib_lookup fib = {};
+  fib.ifindex = ctx->ingress_ifindex;
+  fib.l4_protocol = IPPROTO_TCP;
+  fib.sport = bpf_htons(p->sport);
+  fib.dport = bpf_htons(p->dport);
+  if (p->family == 4) {
+    fib.family = 2;
+    fib.ipv4_src = p->saddr[0];
+    fib.ipv4_dst = p->daddr[0];
+  } else {
+    fib.family = 10;
+    __builtin_memcpy(fib.ipv6_src, p->saddr, 16);
+    __builtin_memcpy(fib.ipv6_dst, p->daddr, 16);
+  }
+  long rc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+  if (rc == BPF_FIB_LKUP_RET_SUCCESS || rc == BPF_FIB_LKUP_RET_NO_NEIGH ||
+      rc == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+    return fib.ifindex;
+  return 0;
+}
+"""
+
+_TC_COPY = """\
+// Copies the packet as it stands, from its IP header on, into the
+// flow's ring. A GSO or GRO skb (many segments in one) is copied in
+// part, at most FWL_L7_COPY_MAX bytes and marked truncated, with the
+// size its segments are cut to, and dropped whole: f-l7 places the
+// bytes it was given and re-injects them in segments of that size, and
+// the client sends the rest again.
+static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base, __u8 kind,
+                                        __u32 zone_id, __u32 ifindex) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  __u32 frame = ctx->len;
+  __u32 avail = frame > p->l3_off ? frame - p->l3_off : 0;
+  __u32 len = p->pkt_len < avail ? p->pkt_len : avail;
+  __u8 flags = len < p->pkt_len ? FWL_L7_FLAG_TRUNCATED : 0;
+  if (len > FWL_L7_COPY_MAX) {
+    len = FWL_L7_COPY_MAX;
+    flags |= FWL_L7_FLAG_TRUNCATED;
+    fwl_l7_bump(FWL_L7_ST_TRUNC);
+  }
+  if (len < 40) return;
+  // 1 to FWL_L7_COPY_MAX, in a form the verifier can prove (as the XDP
+  // park's copy).
+  len = ((len - 1) & (FWL_L7_COPY_MAX - 1)) + 1;
+  asm volatile("" : "+r"(len));
+  if (bpf_skb_load_bytes(ctx, p->l3_off, s->data, len)) return;
+  s->ev.magic = FWL_L7_MAGIC;
+  s->ev.version = FWL_L7_VERSION;
+  s->ev.kind = kind;
+  s->ev.family = p->family;
+  s->ev.flags = flags;
+  s->ev.zone_id = zone_id;
+  s->ev.base_seq = base;
+  s->ev.ifindex = ifindex;
+  s->ev.egress_ifindex = fwl_l7_egress(ctx, p);
+  s->ev.l4_off = p->l4_off;
+  s->ev.gso_size = (__u16)ctx->gso_size;
+  s->ev.len = (__u16)len;
+  s->ev.pad = 0;
+  s->ev.pkt_len = p->pkt_len;
+  s->ev.pad2 = 0;
+  s->ev.ts_ns = bpf_ktime_get_ns();
+  fwl_l7_tuple_of(p, &s->ev.key);
+  __u32 h = p->saddr[0] ^ p->saddr[3] ^ p->daddr[0] ^ p->daddr[3] ^
+            ((__u32)p->sport << 16) ^ p->dport;
+  h ^= h >> 16;
+  h ^= h >> 8;
+  long rc;
+  switch (h & (FWL_L7_RINGS - 1)) {
+RING_CASES  }
+  if (rc) fwl_l7_bump(FWL_L7_ST_RING_FULL);
+}
+""".replace("RING_CASES", _ring_cases())
+
+_TC_SEG = """\
+// Where the park's segment is in its frame, for the code it shares
+// with the companion (l7_companion.SEGMENT_C).
+static __always_inline void fwl_l7_seg_of(const struct fwl_l7_pkt *p,
+                                          struct fwl_l7_seg *g) {
+  g->l3 = p->l3_off;
+  g->l4 = (__u32)p->l3_off + p->l4_off;
+  g->tcp_len = p->pkt_len - p->l4_off;
+  g->doff = p->pkt_len - p->l4_off - p->paylen;
+  g->family = p->family;
+}
+"""
+
+_TC_RESET = """\
+// A pending flow's data segment met while f-l7 is gone, in a zone that
+// fails closed (LAYER7_REDESIGN.md § 2.12): a RST to each side, as the
+// companion sends them behind an XDP park, and the segment dropped.
+// The server's from the tuple as it stands, at `base`, by the FIB; the
+// client's from the same tuple turned round, at what it acknowledged,
+// back out of the port it came in by, where the zone's @tc_egress
+// gives a Service flow its frontend back as it does every reply. Both
+// carry f-l7's mark, so no @tc_egress policy judges them. A segment
+// with IPv4 options or IPv6 extension headers is dropped alone.
+static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base) {
+  __u32 z = 0;
+  struct fwl_l7_tcbuf *b = bpf_map_lookup_elem(&fwl_l7_tcbuf, &z);
+  if (!b || p->l4_off != (p->family == 4 ? 20 : 40)) return XDP_DROP;
+  struct fwl_l7_seg g = {};
+  fwl_l7_seg_of(p, &g);
+  __u16 sport = bpf_htons(p->sport), dport = bpf_htons(p->dport);
+  // The client's MACs, before the server's RST takes the FIB's.
+  __u8 macs[12];
+  if (bpf_skb_load_bytes(ctx, 0, macs, 12)) return XDP_DROP;
+  fwl_l7_tc_mark(ctx);
+  if (fwl_l7_tc_cut(ctx, &g, 20)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  if (fwl_l7_tc_to_server(ctx, &g, p->saddr, p->daddr, sport, dport,
+                          bpf_htonl(base), b) == 0)
+    fwl_l7_bump(FWL_L7_ST_TC_RST_SERVER);
+  if (fwl_l7_tc_rst(ctx, &g, p->daddr, p->saddr, dport, sport,
+                    bpf_htonl(p->ack_seq), b)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  __builtin_memcpy(b->new, macs + 6, 6);
+  __builtin_memcpy(b->new + 6, macs, 6);
+  if (bpf_skb_store_bytes(ctx, 0, b->new, 12, 0) ||
+      bpf_clone_redirect(ctx, ctx->ifindex, 0)) {
+    fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+    return XDP_DROP;
+  }
+  fwl_l7_bump(FWL_L7_ST_TC_RST_CLIENT);
+  return XDP_DROP;
+}
+"""
+
+_TC_AFTER = """\
+// Runs on what the block's rules returned (`wrap`). A Fast Open SYN
+// the park marked loses its data here if the rules forward it (to the
+// stack, or delivered to an endpoint), as the companion strips one
+// behind an XDP park: the client then sends the data again as
+// ordinary segments, which are held (LAYER7_REDESIGN.md § 2.11).
+// Whatever else the rules did with it stands. A SYN that cannot be cut
+// is dropped, and the client sends a plain one on its timer.
+static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s || !s->tfo) return act;
+  s->tfo = 0;
+  if (act != XDP_PASS && act != TC_ACT_REDIRECT) return act;
+  struct fwl_l7_pkt p = {};
+  struct fwl_l7_seg g = {};
+  if (fwl_l7_parse(ctx, &p) != FWL_L7_P_TCP) {
+    fwl_l7_bump(FWL_L7_ST_TFO_DROP);
+    return XDP_DROP;
+  }
+  fwl_l7_seg_of(&p, &g);
+  if (fwl_l7_tc_cut(ctx, &g, g.doff)) {
+    fwl_l7_bump(FWL_L7_ST_TFO_DROP);
+    return XDP_DROP;
+  }
+  fwl_l7_bump(FWL_L7_ST_TFO_STRIP);
+  return act;
+}
+"""
+
+# The XDP park's functions the tc park replaces (None: has no use for).
+_TC_SWAP = {
+  "fwl_l7_egress": _TC_EGRESS,
+  "fwl_l7_copy": _TC_COPY,
+  "fwl_l7_tag": None,
+  "fwl_l7_sum": None,
+  "fwl_l7_fold": None,
+  "fwl_l7_rst_tx": None,
+  "fwl_l7_reset": _TC_SEG + "\n" + _TC_RESET,
+  "fwl_l7_after": _TC_AFTER,
+}
+
+# One top-level function of HELPERS, with the comment above it.
+_FUNC_RE = re.compile(
+  r"(?:^//[^\n]*\n)*^static __always_inline [^(]*?\b(fwl_\w+)\(.*?^\}\n",
+  re.MULTILINE | re.DOTALL)
+
+
+def _swap_functions(text: str, swap: dict) -> str:
+  """`text` with each function named in `swap` replaced by its value,
+  or taken out for None."""
+  missing = [n for n in swap if f" {n}(" not in text]
+  if missing:
+    raise ValueError(f"no function {missing} in the park's helpers")
+
+  def one(m):
+    name = m.group(1)
+    if name not in swap:
+      return m.group(0)
+    return swap[name] if swap[name] is not None else ""
+
+  return re.sub(r"\n\n\n+", "\n\n", _FUNC_RE.sub(one, text))
+
+
+# The tc park's helpers: the companion's segment code (cut, RST, send
+# to the server, mark), then the park's own, swapped where tc differs.
+TC_HELPERS = (l7_companion.SEGMENT_STRUCT + "\n" + l7_companion.SEGMENT_C
+              + l7_companion.MARK_C + "\n"
+              + _swap_functions(HELPERS, _TC_SWAP))
+
+
+def early(tc: bool = False) -> str:
   """The constants, structs, scratch map and `fwl_l7_note`: what must
-  come before the zone's redirect helpers (`note_redirects`)."""
+  come before the zone's redirect helpers (`note_redirects`). A tc
+  object has no devmap redirect to note; it has the companion's
+  buffer, for the code it shares with it."""
+  if tc:
+    return (l7_abi.c_defines() + _PARSE_DEFS + _TC_DEFS + "\n"
+            + l7_abi.C_STRUCTS + "\n" + SCRATCH_DECL + "\n"
+            + l7_companion.SCRATCH_DECL)
   return (l7_abi.c_defines() + _PARSE_DEFS + "\n" + l7_abi.C_STRUCTS + "\n"
           + SCRATCH_DECL + "\n" + NOTE_HELPER)
 
 
-def late() -> str:
+def late(tc: bool = False) -> str:
   """The park's helpers, after the IPv6 chain walk they read through."""
-  return HELPERS
+  return TC_HELPERS if tc else HELPERS
 
 
-def helpers() -> str:
+def helpers(tc: bool = False) -> str:
   """The constants, structs, scratch map and helpers, in order."""
-  return early() + "\n" + late()
+  return early(tc) + "\n" + late(tc)
 
 
 # A redirect into a destination zone's devmap, as the zone's redirect
@@ -848,6 +1085,37 @@ def wrap(programs: str) -> str:
     programs)
   return bodies + "\n" + "\n".join(
     _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX) for e in entries)
+
+
+# Every @tc_egress object of a bundle that holds flows (milestone 5).
+EGRESS_DECL = f"""\
+#define FWL_L7_CFG_MARK {l7_abi.CFG_MARK}
+"""
+
+EGRESS_HELPER = """\
+// A packet f sends on its own carries f-l7's mark (fd.yaml `l7.mark`,
+// which fwd writes into fwl_l7_cfg): f-l7's re-injected segments and
+// RSTs, and the RSTs of a park at an endpoints zone's @tc_ingress. The
+// flow they belong to was judged where it entered, so no @tc_egress
+// policy judges them again; what the hook translates (the Services
+// reverse, the masquerade) it still translates, as for a forwarded
+// packet (LAYER7_REDESIGN.md § 2, "the output path").
+static __always_inline int fwl_l7_marked(struct xdp_md *ctx) {
+  __u32 k = FWL_L7_CFG_MARK;
+  __u64 *m = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  return m && *m && (fwl_ctx_mark(ctx) & (__u32)*m) == (__u32)*m;
+}
+"""
+
+# Before the prelude; the caller routes its pass through the hook's
+# translation, as every pass of the body.
+EGRESS_SKIP = "  if (fwl_l7_marked(ctx)) return XDP_PASS;\n"
+
+# The server-facing check in the @tc_egress object of a zone whose
+# @tc_ingress holds flows: every reply to one of its endpoints passes
+# there last, after the uplink's reverse translation and before the
+# Services reverse, so on the tuple the park keyed the flow by.
+EGRESS_REPLY = "  if (fwl_l7_reply(ctx)) return XDP_DROP;\n"
 
 
 def pre_call(hold: str | None) -> str:
@@ -909,6 +1177,7 @@ def manifest(program) -> dict | None:
   holds every inspected flow.
   """
   held = {}
+  at_tc = set()
   for zp in program.programs:
     park = getattr(zp, "l7_park", None)
     if park is None:
@@ -917,6 +1186,11 @@ def manifest(program) -> dict | None:
       "zone_id": log_abi.zone_id(zp.zone_name),
       "fail": "bypass" if park.fail_open else "closed",
     }
+    if zp.hook.is_tc:
+      # An endpoints zone's park (milestone 5) is in its @tc_ingress
+      # object and needs no companion: fwd attaches nothing beside it.
+      held[zp.zone_name]["hook"] = zp.hook.kind
+      at_tc.add(zp.zone_name)
   if not held:
     return None
   return {
@@ -933,6 +1207,6 @@ def manifest(program) -> dict | None:
       zone: {"source": l7_companion.source_name(zone),
              "object": l7_companion.object_name(zone),
              "program": l7_companion.PROGRAM}
-      for zone in held
+      for zone in held if zone not in at_tc
     },
   }

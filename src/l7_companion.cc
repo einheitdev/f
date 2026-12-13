@@ -95,8 +95,14 @@ auto ParseL7Companions(const nlohmann::json& manifest)
         "the manifest's l7.companions is not an object: a bundle this "
         "fwd cannot read; recompile the policy with this release's fwl");
   }
-  for (const auto& [zone, _] :
+  for (const auto& [zone, held] :
        l7.value("zones", nlohmann::json::object()).items()) {
+    // A park at an endpoints zone's @tc_ingress strips and resets
+    // itself: no companion goes beside it.
+    if (held.is_object() &&
+        held.value("hook", std::string{}) == kParkAtTcIngress) {
+      continue;
+    }
     if (!comps.contains(zone) || !comps[zone].is_object()) {
       return std::unexpected(std::format(
           "zone '{}' holds flows for f-l7 and the bundle names no tc "

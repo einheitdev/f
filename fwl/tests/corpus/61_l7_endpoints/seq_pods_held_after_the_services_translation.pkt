@@ -1,0 +1,41 @@
+name: "a pod's flow to a ClusterIP is held on its backend's tuple"
+# LAYER7_REDESIGN.md § 2.1: the park sits after the Services
+# translation, so the flow is keyed, copied and decided as it goes to
+# the backend; f-l7 re-injects to the backend, and the zone's
+# @tc_egress gives the replies their frontend back. The hold predicate
+# names the backend's port, 8443: the frontend's, 443, is never seen by
+# the park, so a park before the translation would hold nothing here.
+source_fw: |
+  table services {
+    kind = service
+    max = 64
+    backends = svc_backends
+    source = "/var/lib/f/tables/services.txt"
+    writable = true
+  }
+  table svc_backends {
+    kind = backend
+    max = 256
+    source = "/var/lib/f/tables/svc_backends.txt"
+    writable = true
+  }
+  endpoints pods { services = services source_check = off }
+
+  @tc_ingress(pods)
+  drop if pkt.dst_port == 8443 and tls.sni ends_with ".tiktok.com"
+  allow
+hook: tc_ingress
+table_data:
+  services: ["10.96.0.10:443/tcp=7"]
+  svc_backends: ["7/10.244.0.20:8443"]
+sequence:
+  - name: "the SYN to the frontend: translated, then pending on the backend"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40050, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "the hello, to a blocked name: denied on the backend's port"
+    builder: tls(src_ip="10.244.0.10", dst_ip="10.96.0.10", src_port=40050, dst_port=443, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 0 }
