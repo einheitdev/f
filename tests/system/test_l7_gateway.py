@@ -11,8 +11,18 @@ capability at all. Real clients (curl, Python's ssl, raw TCP) talk to
 real servers through it.
 
   client 10.0.0.2 fd00:a::2 --cl0==lan0-- box --wan0==sv0-- server
-                                    (masquerade)        203.0.113.2
-                                                        fd00:b::2
+         10.0.1.2                   (masquerade)        203.0.113.2
+                                         |              fd00:b::2
+                                         |              192.0.2.10
+                                         +--wan1==sv1-- isp2
+                                         |              198.51.100.2
+                                         |              192.0.2.10
+                                         +--dmz0==dz0-- dmz 10.0.2.5
+
+The second uplink (wan1, 198.51.100.1) is used by the box's policy
+route `from 198.51.100.1 lookup 100`; 192.0.2.10 is one internet host
+behind both providers, so the server that answers says which uplink a
+connection left by. dmz is the server a port forward reaches.
 
 Scenarios, each with its control (`--only` picks):
 
@@ -55,6 +65,27 @@ Scenarios, each with its control (`--only` picks):
             address, 443) is not held, whatever its name: it reaches the
             box's server, the park counts it `local`, and no flow is
             listed for it; through the box the same name is denied.
+  multiwan  two uplinks: the second network leaves by the second uplink
+            (a source policy route on its translated address), allowed
+            and denied by name; what that provider's server got is what
+            the client sent, translated once, field for field.
+  portfwd   a port forward on each uplink to the DMZ server, names
+            judged on it: the client's address kept, a deny's RSTs from
+            the public address to the client and from the client to the
+            DMZ server, the reply by the uplink it came in by.
+  hairpin   the LAN reaches the forward by the public address (NAT
+            reflection), decided by name.
+  ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
+            hop limit one less on every segment), decided by name.
+  synflood  20,000 spoofed SYNs beside real clients: a pending entry
+            each, nothing for f-l7, whose memory does not move.
+  capflood  connections held from six clients: the per-source cap, then
+            the global cap, refuse at once; a real client is refused
+            while the global cap is full and decided once it frees;
+            f-l7's memory at a cap of 300, twice.
+  restart   f-l7 killed after it released a held head: the next one
+            resets the connection at once (closed) or forwards it
+            (bypass), not at the deadline.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -67,6 +98,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -89,6 +121,20 @@ FAIL = 0
 SERVER4 = "203.0.113.2"
 SERVER6 = "fd00:b::2"
 MARK = 0x10000000
+# The box's interfaces: the LAN, two uplinks and a DMZ.
+BOX_DEVS = ("lan0", "wan0", "wan1", "dmz0")
+# The second uplink: the box's address on it and its provider's.
+WAN1 = "203.0.113.1"
+WAN2 = "198.51.100.1"
+ISP2 = "198.51.100.2"
+# A host on the internet, reached through either provider.
+INTERNET = "192.0.2.10"
+# The client's second network, which leaves by the second uplink.
+CLIENT_B = "10.0.1.2"
+# The server a port forward reaches.
+DMZ_SERVER = "10.0.2.5"
+# The client's addresses the cap flood comes from.
+FLOOD_SOURCES = [f"10.0.0.{i}" for i in range(10, 16)]
 
 POLICY = """\
 zone lan = [lan0]
@@ -107,9 +153,8 @@ allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
 redirect to lan if conntrack(pkt).state in [established, related]
 drop
 """
-# f's XDP redirect routes IPv4 by the FIB and bridges IPv6 (the frame
-# leaves with the MACs it came with), so IPv6 is `allow`ed to the
-# kernel's forwarding: decided by f-l7 all the same.
+# IPv6 is `allow`ed to the kernel's forwarding here, and decided by
+# f-l7 all the same; `ipv6route` sends it by the XDP redirect instead.
 # The deny rules' index in the lan block, as drop events name them.
 SNI_RULE = 1
 HOST_RULE = 2
@@ -129,6 +174,52 @@ BOX4 = "10.0.0.1"
 BYPASS_POLICY = POLICY.replace(
     "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
 ).replace("allow if pkt.dst_ip6 in [fd00:b::/64]\n", "")
+
+# Two uplinks and a DMZ. The first network leaves as the first uplink,
+# the second as the second, whose address a source policy route sends
+# out by it; a port forward on each uplink reaches the DMZ server, and
+# the LAN reaches it by the public address too (NAT reflection). Names
+# are judged on the way out and on the forwards in.
+COMPAT_POLICY = f"""\
+zone lan = [lan0]
+zone wan = [wan0, wan1]
+zone dmz = [dmz0]
+
+@xdp(lan)
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+snat to {WAN2} if pkt.src_ip in [10.0.1.0/24]
+snat to {WAN1} if pkt.src_ip in [10.0.0.0/24] and not pkt.dst_ip in [{WAN1}/32]
+drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+redirect to dmz if pkt.dst_ip == {WAN1}
+redirect to wan
+
+@xdp(wan)
+redirect to lan if pkt.proto == tcp and pkt.src_port in [80, 443, 8443] and
+  conntrack(pkt).state in [established, related]
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN2} and
+  pkt.dst_port == 443
+drop if pkt.dst_port == 443 and tls.sni ends_with ".bad.example"
+redirect to dmz if pkt.proto == tcp and pkt.dst_port == 443 and
+  pkt.dst_ip in [{WAN1}/32, {WAN2}/32]
+drop
+
+@xdp(dmz)
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+redirect to wan
+"""
+
+# IPv6 by the XDP redirect, both ways, rather than the kernel's
+# forwarding: routed by the FIB (the hop limit one less, the next hop's
+# MACs), held and decided as IPv4 is.
+IPV6_ROUTE_POLICY = POLICY.replace(
+    "allow if pkt.dst_ip6 in [fd00:b::/64]\n", "").replace(
+        "allow if pkt.src_ip6 in [fd00:b::/64] and "
+        "conntrack(pkt).state == established\n",
+        "redirect to lan if pkt.src_ip6 in [fd00:b::/64]\n")
 
 
 def check(name, ok, detail=""):
@@ -188,6 +279,9 @@ class Bench:
     os.chmod(self.work, 0o755)
     self.client = None
     self.server = None
+    self.isp2 = None
+    self.dmz = None
+    self.peer_srvs = []
     self.fwd = None
     self.l7 = None
     self.srv = None
@@ -214,41 +308,40 @@ class Bench:
         f.write("1\n")
     self.client = Ns("client")
     self.server = Ns("server")
-    xdp_o = os.path.join(self.work, "xdp_pass.bpf.o")
+    self.isp2 = Ns("isp2")
+    self.dmz = Ns("dmz")
+    self.xdp_o = os.path.join(self.work, "xdp_pass.bpf.o")
     arch = os.uname().machine
     sh(["clang", "-O2", "-target", "bpf", f"-I/usr/include/{arch}-linux-gnu",
-        "-c", XDP_PASS, "-o", xdp_o], check_rc=True)
-    for ns, here, there, a4, b4, a6, b6 in (
-        (self.client, "lan0", "cl0", "10.0.0.1", "10.0.0.2", "fd00:a::1",
-         "fd00:a::2"),
-        (self.server, "wan0", "sv0", "203.0.113.1", "203.0.113.2",
-         "fd00:b::1", "fd00:b::2")):
-      sh(f"ip link add {here} type veth peer name {there}", check_rc=True)
-      sh(f"ip link set {there} netns {ns.proc.pid}", check_rc=True)
-      sh(f"ip addr add {a4}/24 dev {here}")
-      sh(f"ip addr add {a6}/64 dev {here} nodad")
-      sh(f"ip link set {here} up")
-      ns.run(f"ip link set lo up; ip addr add {b4}/24 dev {there}; "
-             f"ip addr add {b6}/64 dev {there} nodad; "
-             f"ip link set {there} up; ip route add default via {a4}; "
-             f"ip -6 route add default via {a6}", check_rc=True)
-      # A veth leaves the TCP checksum to the "hardware" (CHECKSUM_
-      # PARTIAL), which a frame redirected by XDP never gets: the peers
-      # compute their own, as a NIC would, and send wire-sized segments.
-      ns.run(f"ethtool -K {there} tx off tso off gso off", check_rc=True)
-      sh(f"ethtool -K {here} tx off tso off gso off")
-      # A redirect into a veth is delivered only where the peer runs
-      # XDP of its own.
-      ns.run(f"ip link set {there} xdpdrv obj {xdp_o} sec xdp",
-             check_rc=True)
-      mac_here = json.loads(sh(f"ip -j link show {here}").stdout)[0][
-          "address"]
-      mac_there = json.loads(ns.run(f"ip -j link show {there}").stdout)[0][
-          "address"]
-      sh(f"ip neigh replace {b4} lladdr {mac_there} dev {here}")
-      sh(f"ip neigh replace {b6} lladdr {mac_there} dev {here}")
-      ns.run(f"ip neigh replace {a4} lladdr {mac_here} dev {there}; "
-             f"ip neigh replace {a6} lladdr {mac_here} dev {there}")
+        "-c", XDP_PASS, "-o", self.xdp_o], check_rc=True)
+    self.link(self.client, "lan0", "cl0", ("10.0.0.1", "10.0.0.2"),
+              ("fd00:a::1", "fd00:a::2"))
+    self.link(self.server, "wan0", "sv0", ("203.0.113.1", "203.0.113.2"),
+              ("fd00:b::1", "fd00:b::2"))
+    # The second uplink, its own provider behind it, and the DMZ a port
+    # forward reaches.
+    self.link(self.isp2, "wan1", "sv1", (WAN2, ISP2))
+    self.link(self.dmz, "dmz0", "dz0", ("10.0.2.1", DMZ_SERVER))
+    # The client's second network, which leaves by the second uplink,
+    # and the addresses the cap flood comes from.
+    sh("ip addr add 10.0.1.1/24 dev lan0")
+    mac_cl = json.loads(self.client.run("ip -j link show cl0").stdout)[0][
+        "address"]
+    for addr in [CLIENT_B] + FLOOD_SOURCES:
+      prefix = "24" if addr == CLIENT_B else "32"
+      self.client.run(f"ip addr add {addr}/{prefix} dev cl0", check_rc=True)
+      sh(f"ip neigh replace {addr} lladdr {mac_cl} dev lan0")
+    # One server address on the internet, reached through both
+    # providers: which one answers says which uplink a connection left
+    # by, and its log the source it came from.
+    for ns in (self.server, self.isp2):
+      ns.run(f"ip addr add {INTERNET}/32 dev lo", check_rc=True)
+    # Multi-WAN: the internet by the first uplink, and by the second
+    # for what leaves with the second uplink's address (a source policy
+    # route).
+    sh(f"ip route add 192.0.2.0/24 via {SERVER4} dev wan0", check_rc=True)
+    sh(f"ip route add default via {ISP2} dev wan1 table 100", check_rc=True)
+    sh(f"ip rule add from {WAN2} lookup 100 pref 100", check_rc=True)
     cert = os.path.join(self.work, "cert.pem")
     key = os.path.join(self.work, "key.pem")
     sh(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
@@ -259,18 +352,60 @@ class Bench:
         [sys.executable, PEERS, "server", cert, key, self.srv_log],
         stdout=subprocess.PIPE, text=True)
     self.srv.stdout.readline()
+    self.isp2_log = os.path.join(self.work, "isp2.jsonl")
+    self.dmz_log = os.path.join(self.work, "dmz.jsonl")
+    for ns, log in ((self.isp2, self.isp2_log), (self.dmz, self.dmz_log)):
+      p = ns.popen([sys.executable, PEERS, "server", cert, key, log],
+                   stdout=subprocess.PIPE, text=True)
+      p.stdout.readline()
+      self.peer_srvs.append(p)
+
+  def link(self, ns, here, there, v4, v6=None):
+    """A veth from the box (`here`) into `ns` (`there`), addressed, the
+    peer's default route through the box, neighbours resolved."""
+    a4, b4 = v4
+    sh(f"ip link add {here} type veth peer name {there}", check_rc=True)
+    sh(f"ip link set {there} netns {ns.proc.pid}", check_rc=True)
+    sh(f"ip addr add {a4}/24 dev {here}")
+    sh(f"ip link set {here} up")
+    cmd = (f"ip link set lo up; ip addr add {b4}/24 dev {there}; "
+           f"ip link set {there} up; ip route add default via {a4}")
+    if v6:
+      a6, b6 = v6
+      sh(f"ip addr add {a6}/64 dev {here} nodad")
+      cmd += (f"; ip addr add {b6}/64 dev {there} nodad; "
+              f"ip -6 route add default via {a6}")
+    ns.run(cmd, check_rc=True)
+    # A veth leaves the TCP checksum to the "hardware" (CHECKSUM_
+    # PARTIAL), which a frame redirected by XDP never gets: the peers
+    # compute their own, as a NIC would, and send wire-sized segments.
+    ns.run(f"ethtool -K {there} tx off tso off gso off", check_rc=True)
+    sh(f"ethtool -K {here} tx off tso off gso off")
+    # A redirect into a veth is delivered only where the peer runs XDP
+    # of its own.
+    ns.run(f"ip link set {there} xdpdrv obj {self.xdp_o} sec xdp",
+           check_rc=True)
+    mac_here = json.loads(sh(f"ip -j link show {here}").stdout)[0][
+        "address"]
+    mac_there = json.loads(ns.run(f"ip -j link show {there}").stdout)[0][
+        "address"]
+    sh(f"ip neigh replace {b4} lladdr {mac_there} dev {here}")
+    ns.run(f"ip neigh replace {a4} lladdr {mac_here} dev {there}")
+    if v6:
+      sh(f"ip neigh replace {b6} lladdr {mac_there} dev {here}")
+      ns.run(f"ip neigh replace {a6} lladdr {mac_here} dev {there}")
 
   def down(self):
     """Everything this bench started."""
     self.stop_l7()
     self.stop_fwd()
-    for p in (self.srv,):
+    for p in [self.srv] + self.peer_srvs:
       if p is not None and p.poll() is None:
         p.kill()
-    for ns in (self.client, self.server):
+    for ns in (self.client, self.server, self.isp2, self.dmz):
       if ns is not None:
         ns.close()
-    for dev in ("lan0", "wan0"):
+    for dev in BOX_DEVS:
       sh(f"ip link del {dev}")
     if not self.args.keep:
       shutil.rmtree(self.work, ignore_errors=True)
@@ -339,7 +474,7 @@ class Bench:
       except subprocess.TimeoutExpired:
         self.fwd.kill()
     self.fwd = None
-    for dev in ("lan0", "wan0"):
+    for dev in BOX_DEVS:
       sh(f"ip link set dev {dev} xdp off")
       # The tc companion and the egress tracker, should fwd have died
       # without taking them off.
@@ -414,10 +549,10 @@ class Bench:
     """fwd's status."""
     return self.control(3)
 
-  def server_records(self):
-    """The server's log so far, one dict a connection."""
+  def server_records(self, log=None):
+    """The server's log so far (or another's), one dict a connection."""
     try:
-      with open(self.srv_log, encoding="utf-8") as f:
+      with open(log or self.srv_log, encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
     except OSError:
       return []
@@ -434,11 +569,12 @@ class Bench:
 
   # --- clients ----------------------------------------------------------
 
-  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts=""):
-    """curl from the client: (exit code, body, seconds)."""
+  def curl(self, url, name, port, addr=SERVER4, timeout=5, opts="",
+           ns=None):
+    """curl from the client (or `ns`): (exit code, body, seconds)."""
     t0 = time.monotonic()
     host = f"[{addr}]" if ":" in addr else addr
-    r = self.client.run(
+    r = (ns or self.client).run(
         f"curl -sk {opts} --max-time {timeout} "
         f"--resolve {name}:{port}:{host} {url}")
     return r.returncode, r.stdout, time.monotonic() - t0
@@ -468,19 +604,52 @@ class Bench:
     os.close(fd)
     return out
 
-  def peer(self, *argv):
-    """A client of l7_peers.py; its JSON line."""
-    r = self.client.run(" ".join(["timeout", "30", sys.executable, PEERS] +
-                                 list(argv)))
+  def peer(self, *argv, ns=None):
+    """A client of l7_peers.py, in the client (or `ns`); its JSON line."""
+    r = (ns or self.client).run(
+        " ".join(["timeout", "60", sys.executable, PEERS] + list(argv)))
     try:
       return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
       return {"error": r.stdout + r.stderr}
 
-  def established_on_server(self, port):
-    """Server sockets of `port` still established."""
-    r = self.server.run(f"ss -Htn state established '( sport = :{port} )'")
+  def established_on_server(self, port, ns=None):
+    """Server sockets of `port` still established (in `ns`)."""
+    r = (ns or self.server).run(
+        f"ss -Htn state established '( sport = :{port} )'")
     return [line for line in r.stdout.splitlines() if line.strip()]
+
+  def l7_rss_kib(self):
+    """f-l7's resident memory, in KiB (0 when it is not running)."""
+    if self.l7 is None or self.l7.poll() is not None:
+      return 0
+    with open(f"/proc/{self.l7.pid}/status", encoding="ascii") as f:
+      for line in f:
+        if line.startswith("VmRSS:"):
+          return int(line.split()[1])
+    return 0
+
+  def capture(self, places):
+    """pktcmp captures, one per (namespace, interface); returns what
+    `stop_capture` ends."""
+    out = []
+    for ns, dev in places:
+      path = os.path.join(self.work, f"cap-{dev}-{len(os.listdir(self.work))}"
+                          ".pcap")
+      p = ns.popen([sys.executable, PKTCMP, "capture", dev, path],
+                   stdout=subprocess.PIPE, text=True)
+      p.stdout.readline()
+      out.append((p, path))
+    return out
+
+  @staticmethod
+  def stop_capture(caps):
+    """The captures' files, once they are written."""
+    time.sleep(0.3)
+    for p, _ in caps:
+      p.send_signal(signal.SIGTERM)
+      p.wait(timeout=5)
+    return [path for _, path in caps]
 
 
 def scenario_sni(b):
@@ -762,10 +931,11 @@ def scenario_failmode(b):
   rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
   check("decided again at once", rc == 0, f"curl {rc}")
   # Killed while a flow is pending: the next f-l7 finds l7_base in the
-  # entry and decides on the client's retransmission. When the first
-  # f-l7 had released the head already (the stall release, 30 ms), the
-  # server acknowledged it, the client never sends it again, and the
-  # new f-l7 decides at the deadline (5 s) with what it has.
+  # entry and decides on the client's retransmission. The first f-l7
+  # releases nothing here (a stall of a minute): a head it had released
+  # is `restart`'s.
+  check("f-l7 that never releases a stalled head",
+        b.start_l7("--stall-ms", "60000"))
   proc = b.client.popen(
       [sys.executable, PEERS, "hello", SERVER4, "8443", "www.good.example",
        "--segments", "2", "--gap", "400", "--extra", "100", "--hold",
@@ -780,8 +950,8 @@ def scenario_failmode(b):
   except (ValueError, IndexError):
     res = {"error": out}
   recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
-  check("a flow pending across the kill completes (its retransmission, or "
-        "the deadline where its head was released)",
+  check("a flow pending across the kill completes (the client's "
+        "retransmission of its head)",
         any(r.get("sha256") == res.get("sha256") for r in recs), res)
 
 
@@ -1039,6 +1209,450 @@ def scenario_tobox(b):
     srv.wait()
 
 
+def use_policy(b, text, name, *l7_args):
+  """fwd on the policy `text` (as bundle `name`) and f-l7 on it, unless
+  both run on it already."""
+  if (b.bundle and os.path.basename(b.bundle) == name and not l7_args and
+      b.fwd is not None and b.fwd.poll() is None and
+      b.l7 is not None and b.l7.poll() is None):
+    return True
+  bundle = b.compile(text, name)
+  ok = check(f"fwd loads the {name} policy", b.start_fwd(bundle),
+             b.fwd_text()[-2000:])
+  return check("f-l7 takes it", b.start_l7(*l7_args),
+               b.l7_text()[-2000:]) and ok
+
+
+def new_records(b, log, before, n=1, timeout=4.0):
+  """The records of `log` past the first `before`, once there are `n`."""
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    recs = b.server_records(log)[before:]
+    if len(recs) >= n:
+      return recs
+    time.sleep(0.05)
+  return b.server_records(log)[before:]
+
+
+def compare(b, places, run, port):
+  """pktcmp over what `run` sends, captured at `places` (the client's
+  side first, the server's second)."""
+  caps = b.capture(places)
+  try:
+    run()
+  finally:
+    cli, srv = b.stop_capture(caps)
+  r = sh([sys.executable, PKTCMP, cli, srv, str(port)])
+  try:
+    return json.loads(r.stdout)
+  except ValueError:
+    return {"error": r.stdout + r.stderr}
+
+
+def rsts_in(path, src, sport, dst):
+  """RSTs in a capture from `src`:`sport` to `dst` (dotted quads)."""
+  sys.path.insert(0, os.path.dirname(PKTCMP))
+  import pktcmp  # noqa: E402 pylint: disable=import-outside-toplevel
+  want = (socket.inet_aton(src).hex(), socket.inet_aton(dst).hex())
+  n = 0
+  for fr in pktcmp.packets(path):
+    p = pktcmp.parse(fr) if len(fr) >= 54 else None
+    if p and p["flags"] & 0x04 and (p["src"], p["dst"]) == want and (
+        sport is None or p["sport"] == sport):
+      n += 1
+  return n
+
+
+def scenario_multiwan(b):
+  """A second uplink and a source policy route: f-l7 re-injects out of
+  the interface the FIB chose, from the translated source, translated
+  once."""
+  print("multiwan: two uplinks, the second by a source policy route")
+  if not use_policy(b, COMPAT_POLICY, "compat"):
+    return
+  isp1 = len(b.server_records())
+  isp2 = len(b.server_records(b.isp2_log))
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=INTERNET)
+  got = new_records(b, b.srv_log, isp1)
+  check("the first network leaves by the first uplink, as its address",
+        rc == 0 and "sni=www.good.example" in body and got and
+        got[-1].get("peer") == WAN1 and
+        len(b.server_records(b.isp2_log)) == isp2, (rc, body, got))
+  isp1 = len(b.server_records())
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=INTERNET, opts=f"--interface {CLIENT_B}")
+  got = new_records(b, b.isp2_log, isp2)
+  check("the second network leaves by the second uplink, as its address "
+        "(the policy route on the translated source)",
+        rc == 0 and "sni=www.good.example" in body and got and
+        got[-1].get("peer") == WAN2 and len(b.server_records()) == isp1,
+        (rc, body, got))
+  isp2 = len(b.server_records(b.isp2_log))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=INTERNET, opts=f"--interface {CLIENT_B}")
+  check("a denied name from it is reset at once (curl 35)",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  time.sleep(0.3)
+  seen = b.server_records(b.isp2_log)[isp2:] + b.server_records()[isp1:]
+  check("neither provider's server read the denied hello",
+        not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+  check("and the second provider's server holds no socket of it",
+        not b.established_on_server(443, b.isp2),
+        b.established_on_server(443, b.isp2))
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the client as it sent",
+        any(e.get("name") == "x.bad.example" and e.get("src") == CLIENT_B
+            for e in evs), evs)
+  before = len(b.server_records(b.isp2_log))
+  sent = []
+
+  def hellos():
+    for i in range(6):
+      sent.append(b.peer("hello", INTERNET, "8443", f"m{i}.good.example",
+                         f"--segments {1 + i % 3}", "--extra 2000",
+                         f"--source {CLIENT_B}"))
+
+  res = compare(b, [(b.client, "cl0"), (b.isp2, "sv1")], hellos, 8443)
+  recs = [r for r in new_records(b, b.isp2_log, before, 6)
+          if r.get("svc") == "sink"]
+  check("hellos in 1 to 3 segments with data past them arrive whole at "
+        "the second provider, from its address",
+        len(recs) == 6 and {r.get("sha256") for r in recs} ==
+        {x.get("sha256") for x in sent} and
+        all(r.get("peer") == WAN2 for r in recs), (sent, recs))
+  check("what the server got is what the client sent, translated once: "
+        "field for field, TTL one less, checksums right",
+        res.get("flows_matched") == 6 and
+        res.get("translations", {}).get("translated") == 6 and
+        res.get("matched", 0) > 0 and res.get("unmatched") == 0 and
+        res.get("exact") == res.get("matched") and
+        res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
+        res)
+  c = b.counters()
+  check("f-l7 sent every packet (no send error)",
+        c.get("send_errors", 1) == 0 and c.get("allowed", 0) >= 8, c)
+
+
+def scenario_portfwd(b):
+  """A port forward on each uplink with names judged on it: the park
+  after the destination NAT, the server reached, the deny's RSTs from
+  the tuple each side knows."""
+  print("portfwd: port forwards on both uplinks, decided by name")
+  if not use_policy(b, COMPAT_POLICY, "compat"):
+    return
+  before = len(b.server_records(b.dmz_log))
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=WAN1, ns=b.server)
+  got = new_records(b, b.dmz_log, before)
+  check("a forward on the first uplink reaches the DMZ server, the "
+        "client's address kept", rc == 0 and "sni=www.good.example" in body
+        and got and got[-1].get("peer") == SERVER4, (rc, body, got))
+  before = len(b.server_records(b.dmz_log))
+  caps = b.capture([(b.server, "sv0"), (b.dmz, "dz0")])
+  try:
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=WAN1, ns=b.server)
+  finally:
+    outside, inside = b.stop_capture(caps)
+  check("a denied name through the forward is reset at once (curl 35)",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  seen = b.server_records(b.dmz_log)[before:]
+  check("the DMZ server never read the denied hello",
+        not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+  check("and holds no socket of it", not b.established_on_server(443, b.dmz),
+        b.established_on_server(443, b.dmz))
+  check("the client's RST came from the address and port it sent to",
+        rsts_in(outside, WAN1, 443, SERVER4) >= 1 and
+        rsts_in(outside, DMZ_SERVER, None, SERVER4) == 0,
+        (rsts_in(outside, WAN1, 443, SERVER4),
+         rsts_in(outside, DMZ_SERVER, None, SERVER4)))
+  check("the server's RST came from the client, to the forward's target",
+        rsts_in(inside, SERVER4, None, DMZ_SERVER) >= 1,
+        rsts_in(inside, SERVER4, None, DMZ_SERVER))
+  before = len(b.server_records(b.dmz_log))
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=WAN2, ns=b.isp2)
+  got = new_records(b, b.dmz_log, before)
+  check("a forward on the second uplink is answered by it (the reply's "
+        "source policy route)", rc == 0 and "sni=www.good.example" in body
+        and got and got[-1].get("peer") == ISP2, (rc, body, got))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=WAN2, ns=b.isp2)
+  check("and a denied name through it is reset at once",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("drop events name the zone the forward came in by, and the client",
+        all(any(e.get("name") == "x.bad.example" and e.get("zone") == "wan"
+                and e.get("src") == src for e in evs)
+            for src in (SERVER4, ISP2)), evs)
+
+  def gets():
+    for i in range(3):
+      b.curl("https://www.good.example/", "www.good.example", 443,
+             addr=WAN1, ns=b.server)
+
+  res = compare(b, [(b.server, "sv0"), (b.dmz, "dz0")], gets, 443)
+  check("what the DMZ server got is what the client sent, the destination "
+        "translated once, field for field",
+        res.get("flows_matched") == 3 and
+        res.get("translations", {}).get("translated") == 3 and
+        res.get("matched", 0) > 0 and res.get("unmatched") == 0 and
+        res.get("exact") == res.get("matched") and
+        res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
+        res)
+
+
+def scenario_hairpin(b):
+  """The forward from the LAN by the public address (NAT reflection):
+  the destination translated at the LAN's ingress, decided by name."""
+  print("hairpin: the LAN reaches the forward by the public address")
+  if not use_policy(b, COMPAT_POLICY, "compat"):
+    return
+  before = len(b.server_records(b.dmz_log))
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=WAN1)
+  got = new_records(b, b.dmz_log, before)
+  check("the DMZ server answers the LAN client, by the public address",
+        rc == 0 and "sni=www.good.example" in body and got and
+        got[-1].get("peer") == "10.0.0.2", (rc, body, got))
+  before = len(b.server_records(b.dmz_log))
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=WAN1)
+  check("a denied name is reset at once", rc == 35 and took < 1.0,
+        f"curl {rc} in {took:.3f}s")
+  seen = b.server_records(b.dmz_log)[before:]
+  check("and never reaches the DMZ server",
+        not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the LAN zone and the client",
+        any(e.get("name") == "x.bad.example" and e.get("zone") == "lan" and
+            e.get("src") == "10.0.0.2" for e in evs), evs)
+
+
+def scenario_ipv6route(b):
+  """IPv6 by an XDP `redirect`: routed (the next hop's MACs, the hop
+  limit one less), held and decided."""
+  print("ipv6route: IPv6 by the XDP redirect is routed, and decided")
+  if not use_policy(b, IPV6_ROUTE_POLICY, "ipv6route"):
+    return
+  before = b.status().get("route", {})
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6)
+  check("an allowed name over IPv6 gets its answer through the redirect",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                       addr=SERVER6)
+  check("a denied name over IPv6 is reset at once",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  after = b.status().get("route", {})
+  check("the datapath routed them (fwl_route_stats `routed`)",
+        (after.get("routed") or 0) > (before.get("routed") or 0),
+        (before, after))
+
+  def gets():
+    for _ in range(3):
+      b.curl("https://www.good.example/", "www.good.example", 443,
+             addr=SERVER6)
+
+  res = compare(b, [(b.client, "cl0"), (b.server, "sv0")], gets, 443)
+  check("every segment the server got, re-injected or redirected, is the "
+        "client's with the hop limit one less",
+        res.get("flows_matched") == 3 and res.get("matched", 0) > 3 and
+        res.get("unmatched") == 0 and res.get("exact") == res.get("matched")
+        and res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
+        res)
+
+
+def scenario_synflood(b):
+  """A spoofed SYN flood at the held port: a conntrack entry each and
+  nothing for f-l7, which stays as it was, deciding real clients."""
+  print("synflood: 20,000 spoofed SYNs, real clients decided meanwhile")
+  if not use_policy(b, POLICY, "bundle"):
+    return
+  before = b.park_stats()
+  c0 = b.counters()
+  rss0 = b.l7_rss_kib()
+  flood = b.client.popen(
+      [sys.executable, PEERS, "synflood", SERVER4, "8443", "20000",
+       "10.0.9.1", "200"], stdout=subprocess.PIPE, text=True)
+  ok, denied = 0, 0
+  while flood.poll() is None:
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443)
+    ok += rc == 0 and "sni=www.good.example" in body
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
+    denied += rc == 35 and took < 1.0
+  out, _ = flood.communicate(timeout=60)
+  try:
+    res = json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    res = {"error": out}
+  after = b.park_stats()
+  c1 = b.counters()
+  rss1 = b.l7_rss_kib()
+  print(f"    flood {res}, f-l7 {rss0} -> {rss1} KiB")
+  check("the flood was sent", res.get("sent", 0) >= 19000, res)
+  check("the park took each SYN (a pending entry, nothing copied)",
+        after.get("syn", 0) - before.get("syn", 0) >= res.get("sent", 0) * 0.9
+        and after.get("ct_full", 0) == before.get("ct_full", 0),
+        {k: after.get(k, 0) - before.get(k, 0)
+         for k in ("syn", "copy", "ct_full", "ring_full")})
+  check("real clients during the flood: allowed names answered, denied "
+        "ones reset at once", ok >= 1 and denied >= 1 and ok == denied,
+        (ok, denied))
+  flows = c1.get("flows", 0) - c0.get("flows", 0)
+  check("f-l7 saw only the real clients' connections",
+        flows == ok + denied, (flows, ok, denied))
+  check("f-l7's memory did not move (under 1 MiB)", rss1 - rss0 < 1024,
+        (rss0, rss1))
+  st = b.control(36)
+  check("show l7 counts the flood's SYNs and nothing pending",
+        (st.get("held") or {}).get("flows", 0) >= res.get("sent", 0) and
+        (st.get("pending") or {}).get("now") == 0, st.get("held"))
+
+
+def flood(b, sources, per, hold, partial=40):
+  """`flood` from the client in the background."""
+  return b.client.popen(
+      [sys.executable, PEERS, "flood", SERVER4, "8443", "www.good.example",
+       "--sources", ",".join(sources), "--per", str(per), "--partial",
+       str(partial), "--hold", str(hold)], stdout=subprocess.PIPE, text=True)
+
+
+def flood_result(p):
+  """A `flood`'s outcomes."""
+  out, _ = p.communicate(timeout=120)
+  try:
+    return json.loads(out.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return [{"error": out}]
+
+
+def scenario_capflood(b):
+  """Held connections from many sources: the per-source cap, then the
+  global cap, refusing at once with RSTs; a real client while the
+  global cap is full is refused too (the documented behaviour) and
+  decided again once it frees; f-l7's memory bounded by the cap."""
+  print("capflood: the per-source and global caps end to end")
+  if not use_policy(b, POLICY, "bundle", "--per-source", "8", "--global",
+                    "24", "--hello-timeout-ms", "5000"):
+    return
+  c0 = b.counters()
+  rss0 = b.l7_rss_kib()
+  first = flood(b, FLOOD_SOURCES[:1], 10, 7)
+  time.sleep(1.5)
+  rest = flood(b, FLOOD_SOURCES[1:], 5, 6)
+  time.sleep(1.5)
+  st = b.control(36)
+  rss1 = b.l7_rss_kib()
+  real = b.peer("hello", SERVER4, "8443", "www.good.example")
+  check("the global cap full: a real client is refused at once",
+        real.get("end") == "reset" and real.get("ms", 9e9) < 800, real)
+  a, z = flood_result(first), flood_result(rest)
+
+  def refused(outs):
+    return [o for o in outs if o.get("end") == "reset" and
+            o.get("ms", 9e9) < 800]
+
+  check("one source's 10: 8 held, 2 refused at once (per-source cap 8)",
+        len(a) == 10 and len(refused(a)) == 2, a)
+  check("five more sources' 25: 16 held, 9 refused at once (global cap "
+        "24)", len(z) == 25 and len(refused(z)) == 9, z)
+  held = [o for o in a + z if o not in refused(a) + refused(z)]
+  check("no held connection was reset: each was decided at the deadline",
+        len(held) == 24 and all(o.get("end") != "reset" for o in held),
+        held)
+  check("show l7 said 24 pending, at the caps, while they were held",
+        (st.get("pending") or {}).get("now") == 24 and
+        (st.get("pending") or {}).get("global_cap") == 24, st.get("pending"))
+  c1 = b.counters()
+
+  def grew(k):
+    return c1.get(k, 0) - c0.get(k, 0)
+
+  check("f-l7 counted 2 refusals by source, 10 by the global cap and 24 "
+        "deadlines", grew("cap_source") == 2 and grew("cap_global") == 10
+        and grew("deadline") == 24 and c1.get("pending") == 0,
+        {k: grew(k) for k in ("cap_source", "cap_global", "deadline")})
+  st = b.control(36)
+  check("show l7's resets say which cap",
+        (st.get("resets") or {}).get("per_source_cap", 0) >= 2 and
+        (st.get("resets") or {}).get("global_cap", 0) >= 10,
+        st.get("resets"))
+  real = b.peer("hello", SERVER4, "8443", "www.good.example")
+  recs = [r for r in b.wait_server(1) if r.get("svc") == "sink"]
+  check("the caps free: a real client is decided again",
+        real.get("end") in ("eof", "silence") and
+        any(r.get("sha256") == real.get("sha256") for r in recs), real)
+  check("f-l7's memory while holding 24 grew by under 1 MiB",
+        rss1 - rss0 < 1024, (rss0, rss1))
+  # Memory with the cap at 300 and 600 connections at it, twice: held
+  # flows cost what they hold, and nothing stays after them.
+  check("f-l7 with a global cap of 300", b.start_l7(
+      "--per-source", "1000", "--global", "300", "--hello-timeout-ms",
+      "2000"))
+  rss = [b.l7_rss_kib()]
+  for _ in range(2):
+    p = flood(b, ["10.0.0.2"], 600, 3, partial=600)
+    time.sleep(1.2)
+    rss.append(b.l7_rss_kib())
+    outs = flood_result(p)
+    time.sleep(0.5)
+    rss.append(b.l7_rss_kib())
+  print(f"    f-l7 RSS (KiB): start, holding, after; twice: {rss}")
+  n_refused = len(refused(outs))
+  check("600 at a cap of 300: 300 refused at once", n_refused == 300,
+        n_refused)
+  check("holding 300 cost f-l7 under 4 MiB, and a second round no more "
+        "than the first", rss[1] - rss[0] < 4096 and
+        rss[3] - rss[2] < 1024 and rss[4] - rss[2] < 1024, rss)
+  check("f-l7 back on the default caps", b.start_l7())
+
+
+def scenario_restart(b):
+  """f-l7 killed after it released a held flow's head (the stall
+  release): the next f-l7 cannot decide it by name, and does not wait
+  for the deadline either; the zone's fail mode decides it at once."""
+  print("restart: a released head across a kill -9, decided at once")
+  for name, text in (("bundle", POLICY), ("bypass", BYPASS_POLICY)):
+    if not use_policy(b, text, name):
+      return
+    before = len(b.server_records())
+    t0 = time.monotonic()
+    proc = b.client.popen(
+        [sys.executable, PEERS, "hello", SERVER4, "8443", "www.good.example",
+         "--segments", "2", "--gap", "600", "--extra", "100", "--hold",
+         "0.5"], stdout=subprocess.PIPE, text=True)
+    # The first half is held, stalls and is released at 30 ms.
+    time.sleep(0.3)
+    b.stop_l7(signal.SIGKILL)
+    up = b.start_l7()
+    out, _ = proc.communicate(timeout=30)
+    try:
+      res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+      res = {"error": out}
+    recs = [r for r in new_records(b, b.srv_log, before, 1, 8.0)
+            if r.get("svc") == "sink"]
+    took = time.monotonic() - t0
+    c = b.counters()
+    if name == "bundle":
+      check("closed: reset at once, not at the deadline (5 s)",
+            up and res.get("end") == "reset" and res.get("ms", 9e9) < 2000,
+            res)
+      check("f-l7 counted the lost head", c.get("lost_head_reset") == 1, c)
+      time.sleep(0.3)
+      check("and the server was reset too",
+            not b.established_on_server(8443), b.established_on_server(8443))
+    else:
+      check("bypass: allowed uninspected at once, every byte in order",
+            up and recs and recs[-1].get("sha256") == res.get("sha256") and
+            took < 4.0, (res, recs, round(took, 2)))
+      check("f-l7 counted the lost head", c.get("lost_head_bypass") == 1, c)
+  use_policy(b, POLICY, "bundle")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -1054,6 +1668,13 @@ SCENARIOS = {
     "bypass": scenario_bypass,
     "caps": scenario_caps,
     "tobox": scenario_tobox,
+    "multiwan": scenario_multiwan,
+    "portfwd": scenario_portfwd,
+    "hairpin": scenario_hairpin,
+    "ipv6route": scenario_ipv6route,
+    "synflood": scenario_synflood,
+    "capflood": scenario_capflood,
+    "restart": scenario_restart,
 }
 EXTRA = {"debug": scenario_debug}
 
