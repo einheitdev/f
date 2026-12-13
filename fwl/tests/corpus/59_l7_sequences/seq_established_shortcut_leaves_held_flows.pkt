@@ -1,8 +1,8 @@
 name: "`and not l7`: an established shortcut before the L7 rules leaves held flows to f-l7"
 # The first rule forwards established flows, except those the block
 # holds: a denied flow's later segments reach the park and are dropped.
-# Without `and not l7` the shortcut would forward them (and the
-# compiler warns).
+# Without `and not l7` the shortcut would forward them, and the
+# compiler refuses it (rule 9).
 source_fw: |
   zone lan = [lan0]
   @xdp(lan)

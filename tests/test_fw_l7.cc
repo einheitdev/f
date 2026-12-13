@@ -265,6 +265,33 @@ TEST(L7Builder, TheFirstRuleByNameLeavesHeldConnectionsToF7) {
       << none->document;
 }
 
+TEST(L7Builder, ACommentOnTheShortcutsLineStaysAComment) {
+  const std::string doc =
+      "zone lan = [lan0]\n@xdp(lan)\n"
+      "allow if conntrack(pkt).state in [established, related]  # replies\n"
+      "default drop\n";
+  auto r = fw::ParseRuleWords({"drop", "tls.sni", "is", "a.example"});
+  ASSERT_TRUE(r.has_value());
+  const auto added = fw::AddRule(doc, "lan", r->rule, 0, "");
+  ASSERT_TRUE(added.has_value()) << added.error();
+  EXPECT_TRUE(Has(added->document,
+                  "allow if conntrack(pkt).state in [established, related] "
+                  "and not l7  # replies\n"))
+      << added->document;
+  EXPECT_TRUE(Has(added->summary, "`and not l7` added on line 3"))
+      << added->summary;
+  // And taken off again before the comment, the comment kept.
+  const auto none = fw::RemoveRule(added->document, "lan", 2);
+  ASSERT_TRUE(none.has_value()) << none.error();
+  EXPECT_TRUE(Has(none->document,
+                  "allow if conntrack(pkt).state in [established, related]"
+                  "  # replies\n"))
+      << none->document;
+}
+
+// The compiler refuses such a shortcut, naming its line and the fix
+// (FWL_V04_SPEC.md § Layer 7, rule 9): an `or` is not the builder's to
+// rewrite.
 TEST(L7Builder, AShortcutWithAnOrOrAFurtherLineIsLeftAlone) {
   const std::string doc =
       "zone lan = [lan0]\n@xdp(lan)\n"
