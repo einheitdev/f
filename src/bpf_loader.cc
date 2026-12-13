@@ -15,6 +15,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -105,6 +106,19 @@ auto DemoteToGeneric(int ifindex, int prog_fd) -> int {
   return err;
 }
 
+// The other way: the generic program on `ifindex` comes off and the
+// same program goes on in native mode, or back on in generic when the
+// driver refuses. 0 or a negative errno.
+auto PromoteToNative(int ifindex, int prog_fd) -> int {
+  bpf_xdp_detach(ifindex, XDP_FLAGS_SKB_MODE, nullptr);
+  const int err =
+      bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_DRV_MODE, nullptr);
+  if (err != 0) {
+    bpf_xdp_attach(ifindex, prog_fd, XDP_FLAGS_SKB_MODE, nullptr);
+  }
+  return err;
+}
+
 }  // namespace
 
 auto CurrentXdpModeFlag(int ifindex) -> uint32_t {
@@ -150,6 +164,7 @@ auto QueryXdpPortCaps(int ifindex, bool features_known) -> XdpPortCaps {
     caps.ifname = name.data();
   }
   caps.driver = EthtoolDriverName(ifindex);
+  caps.runs_native = CurrentXdpModeFlag(ifindex) == XDP_FLAGS_DRV_MODE;
   if (features_known) {
     // libbpf asks the netdev genetlink family. A kernel without it
     // answers with no features, which is why `features_known` comes
@@ -2470,7 +2485,8 @@ auto LoadSocketPrograms(
   return std::nullopt;
 }
 
-// The XDP modes planned before anything is attached (f/xdp_modes.h).
+// The XDP modes planned before a zone's ports are attached
+// (f/xdp_modes.h).
 struct XdpAttachPlan {
   bool features_known = false;
   // Ports whose driver refused a native attach on the load before.
@@ -2495,9 +2511,18 @@ struct XdpAttachPlan {
 // The kernel's version, not the answer, says whether the features can
 // be asked: before 6.3 libbpf reports none for every device, which is
 // also what a device without XDP reports on 6.3.
+//
+// Asked again before each zone's ports are attached, the zones it
+// redirects to first (XdpAttachOrder): a port this load has attached
+// (`attached`) is native only if it runs native now, and its features
+// are read with its program on it, which is when a virtio_net port
+// says it takes redirected frames. `refused` are the ports whose native
+// attach this load saw refused.
 auto PlanXdpAttach(const nlohmann::json& manifest,
                    const std::map<std::string, std::vector<int>>& zone_ifs,
-                   const ZoneBundleHandles* replace) -> XdpAttachPlan {
+                   const ZoneBundleHandles* replace,
+                   const std::set<int>& attached, const std::set<int>& refused)
+    -> XdpAttachPlan {
   using nlohmann::json;
   XdpAttachPlan plan;
   plan.features_known = KernelAtLeast(RunningKernelRelease(), "6.3");
@@ -2525,14 +2550,64 @@ auto PlanXdpAttach(const nlohmann::json& manifest,
   for (const auto& z : edges) {
     for (int idx : z.ifindexes) {
       auto caps = QueryXdpPortCaps(idx, plan.features_known);
-      caps.native = !plan.native_refused.contains(idx) &&
-                    (!caps.features_known ||
-                     (caps.features & kXdpActBasic) != 0);
+      if (attached.contains(idx)) {
+        caps.native = caps.runs_native;
+      } else {
+        caps.native = !plan.native_refused.contains(idx) &&
+                      !refused.contains(idx) &&
+                      (!caps.features_known ||
+                       (caps.features & kXdpActBasic) != 0);
+      }
       plan.caps[idx] = caps;
     }
   }
   plan.generic = PlanGenericPorts(edges, plan.caps);
   return plan;
+}
+
+// The manifest's program entries in the order their zones are
+// attached: each after the zones it redirects to (XdpAttachOrder).
+auto ProgramsInAttachOrder(const nlohmann::json& manifest)
+    -> std::vector<nlohmann::json> {
+  using nlohmann::json;
+  std::vector<json> programs;
+  std::vector<XdpZoneEdges> edges;
+  for (const auto& p : manifest.value("programs", json::array())) {
+    programs.push_back(p);
+    if (!p.is_object()) continue;
+    XdpZoneEdges z;
+    z.zone = p.value("zone", std::string{});
+    for (const auto& d : p.value("redirects_to", json::array())) {
+      if (d.is_string()) z.redirects_to.push_back(d.get<std::string>());
+    }
+    edges.push_back(std::move(z));
+  }
+  std::map<std::string, size_t> rank;
+  const auto order = XdpAttachOrder(edges);
+  for (size_t i = 0; i < order.size(); ++i) rank.emplace(order[i], i);
+  auto rank_of = [&](const json& p) {
+    if (!p.is_object()) return order.size();
+    auto it = rank.find(p.value("zone", std::string{}));
+    return it == rank.end() ? order.size() : it->second;
+  };
+  std::ranges::stable_sort(programs, {}, rank_of);
+  return programs;
+}
+
+// `programs` back in the order the manifest lists their zones.
+auto RestoreManifestOrder(const nlohmann::json& manifest,
+                          std::vector<ZoneProgramHandle>& programs)
+    -> void {
+  std::map<std::string, size_t> rank;
+  size_t i = 0;
+  for (const auto& p : manifest.value("programs", nlohmann::json::array())) {
+    if (p.is_object()) rank.emplace(p.value("zone", std::string{}), i);
+    ++i;
+  }
+  std::ranges::stable_sort(programs, {}, [&](const ZoneProgramHandle& z) {
+    auto it = rank.find(z.zone);
+    return it == rank.end() ? i : it->second;
+  });
 }
 
 // After the attach loop: the plan again, from the modes the ports
@@ -2545,13 +2620,19 @@ auto PlanXdpAttach(const nlohmann::json& manifest,
 // target for a native redirect, so the native ports redirecting to it
 // are moved to generic here, each with a microsecond off the port
 // (f/xdp_modes.h says why it is the ingress port that has to change).
+//
+// The other way too: a port planned generic because a target took no
+// redirect from native XDP then, and every target of which does now
+// (a virtio_net port says so only once its own native program runs),
+// is moved to native, the same microsecond off it. Promotions first,
+// each making the plan smaller, until there are none; then the
+// demotions of the plan that is left.
 auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
-                       const std::map<int, XdpGenericReason>& planned,
+                       const std::set<int>& planned,
                        const std::set<int>& native_refused,
-                       const std::set<int>& native_refused_now) -> void {
+                       std::set<int>& native_refused_now) -> void {
   handles.xdp_features_known = features_known;
   std::vector<XdpZoneEdges> edges;
-  std::map<int, XdpPortCaps> caps;
   std::map<int, int> prog_of;
   for (const auto& zp : handles.programs) {
     XdpZoneEdges z;
@@ -2559,17 +2640,39 @@ auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
     z.ifindexes = zp.ifindexes;
     z.redirects_to = zp.redirects_to;
     edges.push_back(std::move(z));
-    for (int idx : zp.ifindexes) {
+    for (int idx : zp.ifindexes) prog_of[idx] = zp.prog_fd;
+  }
+  std::map<int, XdpPortCaps> caps;
+  std::map<int, XdpGenericReason> generic;
+  // Each round promotes a port or ends, and a port is promoted at most
+  // once (it then runs native, or its refusal keeps it generic).
+  for (;;) {
+    caps.clear();
+    for (const auto& [idx, prog] : prog_of) {
       auto c = QueryXdpPortCaps(idx, features_known);
       // A port the plan made generic counts as native here, so that
-      // the reason it is generic is found again and reported.
-      c.native = CurrentXdpModeFlag(idx) == XDP_FLAGS_DRV_MODE ||
-                 planned.contains(idx);
+      // the reason it is generic is found again and reported, or its
+      // promotion is.
+      c.native = c.runs_native || (planned.contains(idx) &&
+                                   !native_refused_now.contains(idx));
       caps[idx] = c;
-      prog_of[idx] = zp.prog_fd;
+    }
+    generic = PlanGenericPorts(edges, caps);
+    const auto promote = XdpPortsToPromote(planned, generic, caps);
+    if (promote.empty()) break;
+    for (int idx : promote) {
+      if (int err = PromoteToNative(idx, prog_of[idx]); err != 0) {
+        native_refused_now.insert(idx);
+        spdlog::warn("{}: the native attach failed ({}); it stays generic",
+                     caps[idx].ifname, std::strerror(-err));
+      } else {
+        spdlog::info("{} ({}) now runs native XDP: every port it "
+                     "redirects to takes frames from native XDP once "
+                     "its own program runs",
+                     caps[idx].ifname, caps[idx].driver);
+      }
     }
   }
-  const auto generic = PlanGenericPorts(edges, caps);
   for (const auto& [idx, why] : generic) {
     if (CurrentXdpModeFlag(idx) != XDP_FLAGS_DRV_MODE) continue;
     const std::string what = DescribeGenericReason(caps[idx], why);
@@ -2610,11 +2713,11 @@ auto ReconcileXdpModes(ZoneBundleHandles& handles, bool features_known,
         r.reason = DescribeGenericReason(c, git->second);
         spdlog::warn("{}", r.reason);
       } else if (r.generic) {
-        r.reason = std::format(
-            "{}{} has no native XDP: it runs generic XDP, which is slower "
-            "and delivers every redirect",
-            r.ifname.empty() ? std::format("ifindex {}", idx) : r.ifname,
-            r.driver.empty() ? std::string{} : " (" + r.driver + ")");
+        // Native was not to be had: the driver has none (its features
+        // say so), or refused the attach.
+        const bool no_basic =
+            c.features_known && (c.features & kXdpActBasic) == 0;
+        r.reason = DescribeNoNativeXdp(c, !no_basic && r.native_refused);
       }
       handles.xdp_ports.push_back(std::move(r));
     }
@@ -2912,12 +3015,16 @@ auto LoadZoneBundle(std::string_view bundle_dir,
   std::vector<int> fresh_attached;
 
   // Which ports must run generic XDP for their redirects to arrive
-  // (f/xdp_modes.h), asked before anything is attached so that a port
-  // goes straight into the mode it stays in.
-  const XdpAttachPlan xdp_plan =
-      PlanXdpAttach(manifest, zone_ifindexes, replace);
+  // (f/xdp_modes.h), asked before each zone's ports are attached so
+  // that a port goes straight into the mode it stays in. The zones are
+  // attached in XdpAttachOrder, a zone's redirect targets first.
+  XdpAttachPlan xdp_plan;
   // Ports whose native attach this load saw refused.
   std::set<int> native_refused_now;
+  // Ports this load has attached, and those it planned generic.
+  std::set<int> attached_now;
+  std::set<int> planned_generic;
+  const std::vector<json> programs = ProgramsInAttachOrder(manifest);
 
   // Which zone pinned each map name, so a shape conflict on a later
   // object can name the zone to compare against, not just a path.
@@ -2988,7 +3095,7 @@ auto LoadZoneBundle(std::string_view bundle_dir,
                           table_done, table_spec, *table_specs, handles);
   };
 
-  for (const auto& p : manifest.value("programs", json::array())) {
+  for (const auto& p : programs) {
     if (p.value("object", json()).is_null()) {
       // The bundle was emitted without a compiled object (clang
       // unavailable at compile time); nothing to load for this zone.
@@ -3331,8 +3438,14 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     // hot reload the interface already runs the previous bundle's
     // program: swap atomically (no detach, no NIC reset, no
     // policy-off window).
+    xdp_plan = PlanXdpAttach(manifest, zone_ifindexes, replace,
+                             attached_now, native_refused_now);
     for (int ifindex : zone_ifindexes[zone]) {
       const bool gen = xdp_plan.WantGeneric(ifindex);
+      if (xdp_plan.generic.contains(ifindex)) {
+        planned_generic.insert(ifindex);
+      }
+      attached_now.insert(ifindex);
       // The mode the port runs in now, before this load touches it.
       const uint32_t cur_mode = CurrentXdpModeFlag(ifindex);
       auto old_it = old_prog_by_ifindex.find(ifindex);
@@ -3440,8 +3553,15 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     }
     handles.programs.push_back(std::move(zh));
   }
+  // Back in the manifest's order, which `show zones` and the status
+  // keep.
+  RestoreManifestOrder(manifest, handles.programs);
 
-  ReconcileXdpModes(handles, xdp_plan.features_known, xdp_plan.generic,
+  if (attached_now.empty()) {
+    xdp_plan = PlanXdpAttach(manifest, zone_ifindexes, replace,
+                             attached_now, native_refused_now);
+  }
+  ReconcileXdpModes(handles, xdp_plan.features_known, planned_generic,
                     xdp_plan.native_refused, native_refused_now);
 
   if (auto failed = LoadEndpointPrograms(manifest, dir, bundle_dir,
