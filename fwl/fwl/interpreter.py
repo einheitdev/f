@@ -4026,7 +4026,9 @@ def forward_redirect(
     return RouteOutcome(XdpAction.REDIRECT, egress=out, stats=stats)
 
   # Nothing known about the zone, or not an untagged IPv4 frame with a
-  # readable header: v0.4 routes neither.
+  # readable header. The datapath routes IPv6 too (`fwl_route_l2_v6`),
+  # but a topology states no IPv6 address or route, so its FIB has no
+  # IPv6 answer and the frame is bridged there as it is here.
   if not members or "dst_ip" not in packet or "vlan_id" in packet:
     return bridged()
   result, egress, hop = _fib_lookup(
