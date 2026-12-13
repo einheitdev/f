@@ -82,7 +82,7 @@ drop if pkt.proto == udp and pkt.dst_port == 443
 redirect to wan
 ```
 
-`closed` (the default) holds a new connection's data until f-l7 is back; `bypass` lets it through uninspected, by the one way the rules after the first Layer 7 rule forward (here `redirect to wan`). If those rules forward more than one way, `bypass` is refused: an uninspected connection would have no single action. Connections already decided are not affected either way.
+`closed` (the default) drops a new connection's data and resets it at both ends, so its client fails at once rather than waiting; `bypass` lets it through uninspected, by the one way the rules after the first Layer 7 rule forward (here `redirect to wan`). If those rules forward more than one way, `bypass` is refused: an uninspected connection would have no single action. Connections already decided are not affected either way.
 
 `l7_names = all` asks f-l7 to record the name of every connection it allows as well as of every one it drops (the default, `drops`, records names on drops only).
 
@@ -92,7 +92,7 @@ redirect to wan
 - **`http.host` judges the first request only.** A keep-alive connection carries more requests, to whatever `Host` they name; f decides the connection once. Rules on paths, methods or other headers are refused for that reason: they need a proxy that sees every request.
 - **`tls.sni` cannot see HTTP/2 connection coalescing.** A browser may send requests for several names over one connection opened for the first; f sees only that one.
 - **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with DNS observation on the clients' DNS, and keep the clients on a resolver the policy trusts. f never decrypts anything: if a name is hidden from f, it stays hidden. The compiler warns about an allow-list by `tls.sni`, where this matters most.
-- **Not inspected:** IP fragments of a held connection (dropped), a TCP segment behind more than five IPv6 extension headers or a third VLAN tag, TCP Fast Open (the data on the SYN is dropped and the client sends it again).
+- **Not inspected:** IP fragments of a held connection (dropped), a TCP segment behind more than five IPv6 extension headers or a third VLAN tag, TCP Fast Open data on a SYN (taken off it by the tc companion; the client sends it again as ordinary data, which is held).
 - **A held connection to the box itself** works, but the box's own answers do not pass the datapath, so f-l7 keeps the bytes it decided on for ten seconds instead of until the box acknowledges them. Bound a rule by name to the destinations it is about.
 
 ## Running it

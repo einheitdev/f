@@ -385,6 +385,7 @@ class L7Screens : public ::testing::Test {
               {"no_rules", 0}}},
             {"held", {{"flows", 130}}},
             {"drops", {{"fragment", 1}, {"orphan", 0}, {"fail_closed", 0}}},
+            {"fail_mode_resets", {{"both_ends", 3}, {"client_only", 0}}},
             {"bypassed", 0}};
   }
 
@@ -409,6 +410,7 @@ TEST_F(L7Screens, UpSaysWhatEachZoneHoldsAndTheCounters) {
   EXPECT_TRUE(Has(out, "3 now; at most 64 a client, 8192 in all")) << out;
   EXPECT_TRUE(Has(out, "by a rule 5, per-client cap 2")) << out;
   EXPECT_TRUE(Has(out, "fragment 1")) << out;
+  EXPECT_TRUE(Has(out, "both ends 3")) << out;
   EXPECT_FALSE(Has(out, "orphan")) << out;
 }
 

@@ -5269,7 +5269,18 @@ auto RenderShowL7(const Response& resp, Renderer& renderer) -> void {
                                {"fail_closed", "fail closed"},
                                {"fast_open", "Fast Open"},
                                {"conntrack_full", "conntrack full"},
-                               {"malformed", "malformed"}}));
+                               {"malformed", "malformed"},
+                               {"companion_failed", "tc companion failed"}}));
+    if (j.contains("fail_mode_resets") && j["fail_mode_resets"].is_object()) {
+      row("reset while f-l7 was gone",
+          L7Reasons(j["fail_mode_resets"],
+                    {{"both_ends", "both ends"},
+                     {"client_only", "the client alone"}}));
+    }
+    if (j.value("fast_open_stripped", int64_t{0}) > 0) {
+      row("Fast Open data stripped",
+          std::to_string(j.value("fast_open_stripped", int64_t{0})));
+    }
     if (j.value("bypassed", int64_t{0}) > 0) {
       row("bypassed", std::format("{} connections let through uninspected",
                                   j.value("bypassed", int64_t{0})),

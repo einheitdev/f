@@ -98,7 +98,7 @@ To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to
 
 ## When f-l7 is not running
 
-f-l7 is the small program that reads the names. If it stops, connections to the held ports wait (the default, `closed`), so a blocked name is never let through by accident. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
+f-l7 is the small program that reads the names. If it stops, new connections to the held ports are reset (the default, `closed`), so a blocked name is never let through by accident, and the browser says so at once instead of waiting. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
 
 ## Turn it off
 

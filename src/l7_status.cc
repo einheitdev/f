@@ -287,12 +287,20 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                   {"fail_closed", at("unavailable_drop")},
                   {"fast_open", at("tfo_drop")},
                   {"conntrack_full", at("ct_full")},
-                  {"malformed", at("malformed") + at("unreachable")}};
+                  {"malformed", at("malformed") + at("unreachable")},
+                  {"companion_failed", at("tc_fail")}};
     j["bypassed"] = at("unavailable_bypass");
+    // The tc companion's (milestone 7): Fast Open data taken off the
+    // SYN, and the resets of a held connection while f-l7 is gone.
+    j["fast_open_stripped"] = at("tc_strip");
+    j["fail_mode_resets"] = {{"both_ends", at("tc_rst_client")},
+                             {"client_only", at("reset_tx")}};
   } else {
     j["held"] = nullptr;
     j["drops"] = nullptr;
     j["bypassed"] = nullptr;
+    j["fast_open_stripped"] = nullptr;
+    j["fail_mode_resets"] = nullptr;
   }
   return j;
 }

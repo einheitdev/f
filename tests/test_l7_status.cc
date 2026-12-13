@@ -192,6 +192,10 @@ TEST(L7StatusTest, TheDatapathsDropsByReason) {
   set("unavailable_bypass", 7);
   set("malformed", 8);
   set("unreachable", 9);
+  set("tc_strip", 10);
+  set("tc_rst_client", 11);
+  set("reset_tx", 12);
+  set("tc_fail", 13);
   auto j = L7StatusJson(in);
   EXPECT_EQ(j["held"]["flows"], 100);
   EXPECT_EQ(j["drops"]["fragment"], 1);
@@ -201,6 +205,11 @@ TEST(L7StatusTest, TheDatapathsDropsByReason) {
   EXPECT_EQ(j["drops"]["fail_closed"], 6);
   EXPECT_EQ(j["drops"]["malformed"], 17);
   EXPECT_EQ(j["bypassed"], 7);
+  // The tc companion's slots (milestone 7).
+  EXPECT_EQ(j["fast_open_stripped"], 10);
+  EXPECT_EQ(j["fail_mode_resets"]["both_ends"], 11);
+  EXPECT_EQ(j["fail_mode_resets"]["client_only"], 12);
+  EXPECT_EQ(j["drops"]["companion_failed"], 13);
   EXPECT_EQ(j["datapath"]["syn"], 100);
   EXPECT_EQ(j["datapath"].size(), l7::kStatNames.size());
 }

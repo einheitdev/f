@@ -59,6 +59,7 @@ auto Status(const std::string& state) -> json {
              {{"rule", 9}, {"per_source_cap", 0}, {"global_cap", 0},
               {"no_rules", 0}}},
             {"drops", {{"fragment", 0}, {"orphan", 4}}},
+            {"fail_mode_resets", {{"both_ends", 2}, {"client_only", 0}}},
             {"bypassed", 0}};
   if (holds) {
     j["zones"] = json::array({{{"zone", "lan"},
@@ -135,6 +136,7 @@ TEST(NamesView, UpSaysWhatIsHeldAndTheConnections) {
       << page;
   EXPECT_TRUE(Has(page, "9 by a rule")) << page;
   EXPECT_TRUE(Has(page, "4 orphan")) << page;
+  EXPECT_TRUE(Has(page, "2 while f-l7 was gone")) << page;
   EXPECT_TRUE(Has(page, "www.tiktok.com")) << page;
   EXPECT_TRUE(Has(page, "10.9.0.2:40000")) << page;
   EXPECT_TRUE(Has(page, "2 shown of 2 held or decided: 1 allowed, 1 denied"))

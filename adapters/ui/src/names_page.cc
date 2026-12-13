@@ -298,7 +298,16 @@ auto NamesView(const FdAnswer& status, const FdAnswer& flows, bool admin,
                           {"fail_closed", "fail closed"},
                           {"fast_open", "Fast Open"},
                           {"conntrack_full", "conntrack full"},
-                          {"malformed", "malformed"}});
+                          {"malformed", "malformed"},
+                          {"companion_failed", "tc companion failed"}});
+  // Resets the tc companion sent while f-l7 was gone (fail closed).
+  for (const auto& r : Reasons(Group(j, "fail_mode_resets"),
+                               {{"both_ends", "while f-l7 was gone"},
+                                {"client_only",
+                                 "to the client alone while f-l7 was "
+                                 "gone"}})) {
+    out["resets"].push_back(r);
+  }
 
   // The connections.
   out["flows_title"] = "";
