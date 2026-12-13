@@ -1,5 +1,6 @@
 """kind_l7_conformance.py's and kind_upgrade_l7.py's own parts."""
 
+import json
 import pathlib
 import sys
 
@@ -44,13 +45,70 @@ def test_expected_with_the_fqdn_side():
   on = l7c.expected("fqdn", True)
   assert on[("tls", l7c.WWW)] == "OK"
   assert on[("tls", l7c.EVIL)] == "RST"
-  # The FirewallPolicy's rules by name are not in force beside it.
-  assert on[("plain", l7c.EVIL)] == "OK"
-  assert on[("plain", "http:" + l7c.EVIL)] == "OK"
+  # The FirewallPolicy's rules by name in force beside it (the datapath
+  # tail).
+  assert on[("plain", l7c.EVIL)] == "RST"
+  assert on[("plain", "http:" + l7c.EVIL)] == "RST"
+  assert on[("plain", l7c.WWW)] == "OK"
   off = l7c.expected("fqdn", False)
   assert off[("tls", l7c.WWW)] == "NOCONN"
   assert off[("tls", l7c.EVIL)] == "NOCONN"
   assert off[("plain", l7c.EVIL)] == "OK"
+  assert off[("plain", "http:" + l7c.EVIL)] == "OK"
+
+def test_prober_decided_counts_answered_and_reset_by_node():
+  rounds = [(1.0, [("tls-0", 4, "a", "OK", 0.1),
+                   ("plain-1", 6, "b", "RST", 0.1),
+                   ("plain-1", 4, "b", "NOCONN", 3.0),
+                   ("tls-1", 4, "a", "ERROR", 0.0)]),
+            (2.0, [("plain-0", 4, "b", "RST", 0.1)])]
+  assert l7c.prober_decided(rounds, ["n0", "n1"]) == {"n0": 2, "n1": 1}
+
+def test_l7_drops_reads_the_rules_by_name_alone():
+  text = (
+    "# TYPE f_policy_drops_total counter\n"
+    'f_policy_drops_total{namespace="demo",policy="no-evil",'
+    'direction="firewall",rule="l7/1"} 3\n'
+    'f_policy_drops_total{namespace="demo",policy="no-evil",'
+    'direction="firewall",rule="l7/3"} 2\n'
+    'f_policy_drops_total{namespace="demo",policy="FQDNPolicy tls-out",'
+    'direction="egress",rule="l7/0"} 4.0\n'
+    'f_policy_drops_total{namespace="x",policy="np",direction="ingress",'
+    'rule="tc_egress/5"} 9\n'
+    'f_drop_events_total{result="recorded"} 18\n')
+  assert l7c.l7_drops(text) == {("demo", "no-evil"): 5,
+                                ("demo", "FQDNPolicy tls-out"): 4}
+
+def test_drops_delta_keeps_what_grew():
+  before = {"n0": {("demo", "no-evil"): 5}}
+  after = {"n0": {("demo", "no-evil"): 8, ("demo", "q"): 0},
+           "n1": {("demo", "no-evil"): 2}}
+  assert l7c.drops_delta(before, after) == {
+    "n0": {"demo/no-evil": 3}, "n1": {"demo/no-evil": 2}}
+
+def test_judge_drops():
+  both = {"demo/no-evil": 3, "demo/FQDNPolicy tls-out": 1}
+  assert l7c.judge_drops({"n0": both, "n1": both}, "fqdn")[0]
+  # One policy's drops missing on a node.
+  assert not l7c.judge_drops(
+    {"n0": both, "n1": {"demo/no-evil": 3}}, "fqdn")[0]
+  assert l7c.judge_drops({"n0": {"demo/no-evil": 1}}, "firewall")[0]
+  # A drop by name outside demo.
+  ok, detail = l7c.judge_drops(
+    {"n0": dict(both, **{"netpol-1/FQDNPolicy z": 1})}, "fqdn")
+  assert not ok and "netpol-1" in detail
+  assert not l7c.judge_drops({}, "fqdn")[0]
+  # A drop by name in demo that names no policy.
+  ok, detail = l7c.judge_drops(
+    {"n0": dict(both, **{"demo/": 4})}, "fqdn")
+  assert not ok and '"demo/": 4' in detail
+  # Unless fd read them while running another compilation: as many as
+  # the agent kept with policy_match differs.
+  delta = {"n0": dict(both, **{"demo/": 1}), "n1": both}
+  unnamed = {"n0": [{"policy_match": "differs"}], "n1": []}
+  assert l7c.judge_drops(delta, "fqdn", unnamed)[0]
+  unnamed = {"n0": [{"policy_match": "match"}]}
+  assert not l7c.judge_drops(delta, "fqdn", unnamed)[0]
 
 def test_expected_with_the_firewall_side():
   on = l7c.expected("firewall", True)
@@ -148,3 +206,28 @@ def test_preloading_imports_amd64_alone():
   assert argv[:4] == ["docker", "exec", "-i", "n1"]
   assert "--platform" in argv and "linux/amd64" in argv
   assert "--all-platforms" not in argv
+
+class _FakeRun:
+  """run.kj and run.k for unnamed_l7_drops: one f pod, its drops."""
+
+  def __init__(self, drops):
+    self.drops = drops
+    self.asked = []
+
+  def kj(self, *argv):
+    return {"items": [{"spec": {"nodeName": "n0"},
+                       "metadata": {"name": "f-abc"}}]}
+
+  def k(self, *argv, **_kw):
+    self.asked.append(argv)
+    return "\n".join(self.drops) + "\nnot json"
+
+def test_unnamed_l7_drops_keeps_the_by_name_drops_naming_nothing():
+  rows = [{"hook": "l7", "policies": [], "name": "evil.allowed.test"},
+          {"hook": "l7", "policies": ["no-evil"]},
+          {"hook": "tc_ingress", "policies": []}]
+  run = _FakeRun([json.dumps(r) for r in rows])
+  assert l7c.unnamed_l7_drops(run) == {"n0": [rows[0]]}
+  argv = run.asked[0]
+  assert "f-abc" in argv and "--namespace" in argv and "demo" in argv
+  assert argv[argv.index("-n", 3) + 1] == "0"

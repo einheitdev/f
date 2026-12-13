@@ -1,6 +1,8 @@
 """Drop events, the agent's half: the policy attribute, naming both ends
 and the refusing policies, the watcher, `/drops` and `f-agent drops`."""
 
+import functools
+import hashlib
 import http.client
 import io
 import json
@@ -545,3 +547,98 @@ def test_the_running_text_is_the_current_bundles(tmp_path):
   (state / "policy" / "agent-1.fw").write_text("endpoints pods\n")
   assert drops.running_text(str(compiled), str(state)) == (
     "agent-1", "endpoints pods\n")
+
+# -- the text of the record's own compilation --------------------------------
+
+def _two_texts():
+  """(cluster, the text before, its line of the banned rule, the text
+  after, which has one more line above it): the bundle a record was
+  written by and the one `current` names when it is polled."""
+  c, lines, line_of = _firewall_node()
+  old = "\n".join(lines)
+  new = "# one more line\n" + old
+  return c, old, line_of("banned"), new
+
+def _watch(c, ev, running, source_of):
+  fd = FakeFd([{"enabled": True, "events": [ev], "next": 1, "stats": {}}])
+  w = drops.DropWatcher(fd, source=lambda: ("v", running),
+                        source_of=source_of)
+  w.update(c, SSHD)
+  w.poll()
+  return w.recent()["events"][0]
+
+def test_a_record_of_the_last_bundle_is_named_from_its_own_text():
+  # Written by the bundle before, polled after `current` moved on.
+  c, old, at, new = _two_texts()
+  asked = []
+
+  def source_of(pid):
+    asked.append(pid)
+    return old if pid == drops.policy_id_of(old) else None
+  ev = event("", "203.0.113.7", "10.244.1.10", hook="tc_egress", line=at,
+             endpoint="fsshd", policy_match="match",
+             policy_id=drops.policy_id_of(old))
+  got = _watch(c, ev, new, source_of)
+  assert got["direction"] == "firewall"
+  assert (got["firewall"]["policy"], got["firewall"]["index"]) == (
+    "ssh-guard", 2)
+  assert asked == [drops.policy_id_of(old)]
+
+def test_a_record_of_the_next_bundle_is_named_before_current_moves():
+  # fd runs the new bundle while `current` still names the last one.
+  c, old, at, new = _two_texts()
+  ev = event("", "203.0.113.7", "10.244.1.10", hook="tc_egress",
+             line=at + 1, endpoint="fsshd", policy_match="match",
+             policy_id=drops.policy_id_of(new))
+  got = _watch(c, ev, old, lambda pid: new)
+  assert got["direction"] == "firewall"
+  assert got["firewall"]["text"] == "drop if pkt.src_ip in banned"
+
+def test_the_running_text_is_read_when_the_records_text_is_not_found():
+  c, old, at, new = _two_texts()
+  ev = event("", "203.0.113.7", "10.244.1.10", hook="tc_egress", line=at,
+             endpoint="fsshd", policy_id=12345)
+  assert _watch(c, ev, old, lambda pid: None)["direction"] == "firewall"
+  # The record's id is the running text's: no lookup.
+  ev = dict(ev, policy_id=drops.policy_id_of(old))
+  assert _watch(c, ev, old, None)["direction"] == "firewall"
+
+def test_the_texts_kept_by_id_are_bounded():
+  w = drops.DropWatcher(FakeFd([]))
+  for i in range(drops.TEXTS_KEPT + 3):
+    w._keep(i, [str(i)])
+  assert list(w._by_id) == list(range(3, drops.TEXTS_KEPT + 3))
+
+def _bundle(compiled, state, version, text, path=None):
+  (compiled / version).mkdir(parents=True, exist_ok=True)
+  src = {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+  if path is not None:
+    src["path"] = str(path)
+    path.write_text(text)
+  else:
+    (state / "policy").mkdir(parents=True, exist_ok=True)
+    (state / "policy" / f"{version}.fw").write_text(text)
+  (compiled / version / "manifest.json").write_text(
+    json.dumps({"policy_source": src}))
+
+def test_text_of_policy_finds_the_kept_bundle_by_id(tmp_path):
+  compiled, state = tmp_path / "compiled", tmp_path / "state"
+  _bundle(compiled, state, "agent-1", "endpoints pods\n")
+  _bundle(compiled, state, "agent-2", "endpoints pods\n# two\n",
+          path=tmp_path / "two.fw")
+  (compiled / "current").symlink_to("agent-2")
+  (compiled / "agent-3").mkdir()
+  find = functools.partial(drops.text_of_policy, str(compiled), str(state))
+  assert find(drops.policy_id_of("endpoints pods\n")) == "endpoints pods\n"
+  assert find(drops.policy_id_of("endpoints pods\n# two\n")) == (
+    "endpoints pods\n# two\n")
+  assert find(1) is None
+  # A source edited since it was compiled is not that compilation's.
+  (state / "policy" / "agent-1.fw").write_text("edited\n")
+  assert find(drops.policy_id_of("endpoints pods\n")) is None
+  assert drops.text_of_policy(str(tmp_path / "none"), str(state), 1) is None
+
+def test_the_policy_id_is_fwls():
+  from fwl import drop_abi  # noqa: PLC0415
+  for text in ("", "endpoints pods\n", "é\n"):
+    assert drops.policy_id_of(text) == drop_abi.policy_id_of(text)

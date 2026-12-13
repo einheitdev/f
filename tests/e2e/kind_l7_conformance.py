@@ -16,10 +16,12 @@ namespace of its own (`demo`, kind_l7.py's workloads: a `tls` and a
   * `fqdn`: kind_l7.py's FQDNPolicy with `tls: {requireSNIMatch:
     true}` selecting the `tls` pods, and kind_l7.py's FirewallPolicy
     `no-evil` dropping `evil.allowed.test` by SNI on 443 and by Host on
-    80 for the `plain` pods. Beside the FQDNPolicy's `tls` the
-    FirewallPolicy's rules by name are not in force on any node (docs/
-    kubernetes.md, "Dropping by name"): the `tls` pods' connections are
-    held;
+    80 for the `plain` pods. With Layer 7 both are in force on every
+    node and decided at the one park (docs/kubernetes-internals.md,
+    "FirewallPolicy by name beside `tls`"): every pod's TCP connections
+    to ports 80 and 443 are held, the suites' pods' too, the `tls` pods'
+    names decided by the FQDNPolicy and the `plain` pods' evil name
+    reset;
   * `firewall`: the FirewallPolicy alone, in force: every pod's TCP
     connections to ports 80 and 443 on every node are held until f-l7
     has read them (the conformance suites' pods' too, whose specs use
@@ -40,6 +42,12 @@ is Layer 7's. Without Layer 7 the FQDNPolicy's `requireSNIMatch`
 admits nothing by its names, and the FirewallPolicy is in force but
 for its rules by name; the prober expects exactly that.
 
+With Layer 7 and a side, the report also says, per node, how many
+connections f-l7 decided beyond the prober's own (the suites' pods',
+held for the policies' ports), and the drops by name of each policy
+counted in the agents' f_policy_drops_total over the run: in `demo`,
+each policy's own; anywhere else, none.
+
 Never touches the machine's own network: the nodes and the web servers
 are containers on kind's docker network. `--delete` removes the cluster
 and the web servers.
@@ -49,6 +57,7 @@ import argparse
 import collections
 import json
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -106,7 +115,8 @@ def expected(side, l7):
   out = {}
   if side == "none":
     return out
-  plain_evil = "RST" if side == "firewall" and l7 else "OK"
+  # Beside the FQDNPolicy's tls too, since the datapath tail.
+  plain_evil = "RST" if l7 else "OK"
   out[("plain", WWW)] = "OK"
   out[("plain", EVIL)] = plain_evil
   out[("plain", "http:" + WWW)] = "OK"
@@ -253,6 +263,90 @@ def held_counts(state):
     out[node] = (d.get("allowed", 0), d.get("denied", 0), dp.get("syn", 0))
   return out
 
+def prober_decided(rounds, nodes):
+  """{node: the probes f-l7 decided there}: every probe a pod on the
+  node made that was answered or reset (both sides hold every probe's
+  port with Layer 7; NOCONN and ERROR never reached the park)."""
+  out = {n: 0 for n in nodes}
+  for _t, results in rounds:
+    for pod, _fam, _sni, word, _secs in results:
+      if word in ("OK", "RST"):
+        out[nodes[int(pod.rsplit("-", 1)[1])]] += 1
+  return out
+
+def l7_drops(text):
+  """{(namespace, policy): n} of the drops by name in one agent's
+  /metrics text (f_policy_drops_total with a rule of the `l7` hook)."""
+  out = collections.Counter()
+  for line in text.splitlines():
+    m = re.match(r"f_policy_drops_total\{([^}]*)\}\s+(\S+)", line)
+    if not m:
+      continue
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+    if labels.get("rule", "").startswith("l7/"):
+      out[(labels.get("namespace", ""), labels.get("policy", ""))] += int(
+        float(m.group(2)))
+  return dict(out)
+
+def drops_by_node(run, args, nodes):
+  """{node: l7_drops} for every node, read from the agents' /metrics
+  (release_check.agent_metrics lists the nodes sorted, as `nodes`)."""
+  texts = release_check.agent_metrics(run.kubeconfig, args.kubectl,
+                                      args.docker)
+  return dict(zip(nodes, (l7_drops(t) for t in texts)))
+
+def drops_delta(before, after):
+  """{node: {"ns/policy": n}} of the drops by name between two
+  drops_by_node readings, the ones that grew."""
+  out = {}
+  for node, now in after.items():
+    was = before.get(node, {})
+    out[node] = {f"{ns}/{pol}": n - was.get((ns, pol), 0)
+                 for (ns, pol), n in sorted(now.items())
+                 if n > was.get((ns, pol), 0)}
+  return out
+
+def unnamed_l7_drops(run):
+  """{node: [drop]}: the drops by name in `demo` that name no policy
+  (`f-agent drops`, as kept by each agent)."""
+  out = {}
+  for node, p in kind_l7.f_pods(run).items():
+    text = run.k("exec", "-n", "kube-system", p["metadata"]["name"], "-c",
+                 "agent", "--", "f-agent", "drops", "--json", "-n", "0",
+                 "--namespace", "demo", check=False, quiet=True)
+    rows = []
+    for line in text.splitlines():
+      try:
+        rows.append(json.loads(line))
+      except ValueError:
+        pass
+    out[node] = [d for d in rows
+                 if d.get("hook") == "l7" and not d.get("policies")]
+  return out
+
+def judge_drops(delta, side, unnamed=None):
+  """(ok, detail): each side policy's drops by name grew on every node,
+  every one named a policy, and nothing outside `demo` was dropped by
+  name. `unnamed` (unnamed_l7_drops) excuses those of another
+  compilation than the one fd ran when it read them (`policy_match`
+  `differs`), whose rule fd does not name (docs/observability.md)."""
+  want = {"fqdn": ("demo/no-evil", "demo/FQDNPolicy tls-out"),
+          "firewall": ("demo/no-evil",)}.get(side, ())
+  other = {n: sum(1 for d in (unnamed or {}).get(n, ())
+                  if d.get("policy_match") == "differs") for n in delta}
+  stray = {}
+  for n, d in delta.items():
+    s = {k: v for k, v in d.items() if not k.startswith("demo/")}
+    if d.get("demo/", 0) > other[n]:
+      s["demo/"] = d["demo/"] - other[n]
+    stray[n] = s
+  ok = bool(delta) and all(
+    all(d.get(k, 0) > 0 for k in want) for d in delta.values()) and not any(
+    stray.values())
+  return ok, (f"{json.dumps(delta)}; of another compilation "
+              f"{json.dumps(other)}; outside demo or naming no policy "
+              f"{json.dumps(stray)}")
+
 def main():
   """Create, install, put the side, run the suites with the prober,
   report."""
@@ -308,6 +402,7 @@ def main():
       has6 = side_setup(run, args, nodes)
     fams = (4, 6) if has6 else (4,)
     report["before"] = node_state(run)
+    drops0 = drops_by_node(run, args, nodes)
     print(f"before the suites: {json.dumps(report['before'])}", flush=True)
 
     def hello(pod, host, fam, sni):
@@ -328,7 +423,8 @@ def main():
       prober.stop()
     report["suites_s"] = round(time.time() - t0)
     report["after"] = node_state(run)
-    ok, counts, misses = judge_probes([(t0, first)] + prober.rounds, want)
+    rounds = [(t0, first)] + prober.rounds
+    ok, counts, misses = judge_probes(rounds, want)
     report["probes"] = {"rounds": len(prober.rounds) + 1,
                         "counts": counts, "misses": misses}
     results["the side's probes, before and during the suites"] = (
@@ -337,18 +433,27 @@ def main():
       f"{len(misses)} misses {misses[:5]}")
     states = {n: s["no_evil"] for n, s in report["after"].items()}
     if args.side != "none":
-      fw_want = ("enforced" if args.side == "firewall" and args.l7
-                 else "partial")
+      fw_want = "enforced" if args.l7 else "partial"
       results[f"no-evil {fw_want} on every node"] = (
         all(v == fw_want for v in states.values()), json.dumps(states))
     if args.l7 and args.side != "none":
       before = held_counts(report["before"])
       after = held_counts(report["after"])
-      results["f-l7 decided held connections on every node during the "
-              "suites"] = (
-        all(sum(after[n][:2]) > sum(before.get(n, (0, 0, 0))[:2])
-            for n in after),
-        f"(allowed, denied, held SYNs) before {before}, after {after}")
+      probed = prober_decided(rounds, nodes)
+      beyond = {n: sum(after[n][:2]) - sum(before.get(n, (0, 0, 0))[:2])
+                - probed.get(n, 0) for n in after}
+      report["decided_beyond_prober"] = beyond
+      results["f-l7 decided the suites' pods' held connections on every "
+              "node, beyond the prober's"] = (
+        all(v > 0 for v in beyond.values()),
+        f"(allowed, denied, held SYNs) before {before}, after {after}; "
+        f"the prober's {probed}; beyond {beyond}")
+      delta = drops_delta(drops0, drops_by_node(run, args, nodes))
+      report["drops_by_name"] = delta
+      report["unnamed_l7_drops"] = unnamed_l7_drops(run)
+      results["drops by name of each policy on every node, none outside "
+              "demo"] = judge_drops(
+        delta, args.side, report["unnamed_l7_drops"])
     checks, differs = release_check.incremental_differs(
       release_check.agent_metrics(run.kubeconfig, args.kubectl,
                                   args.docker))
