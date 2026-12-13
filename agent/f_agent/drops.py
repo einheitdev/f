@@ -38,6 +38,13 @@ and none of the policies that select it allow the packet. The policies
 named are those selecting the subject for the direction; the drop is
 theirs collectively.
 
+**A drop by name** (hook `l7`) is f-l7's: a pod's connection that only
+an FQDNPolicy reading the SNI admitted, whose TLS ClientHello named
+none of the names of the FQDNPolicies with `tls` that select the pod
+(fqdn.py, "The name the connection says"). fd's event carries the
+name (`name`, "" when the connection said none); its subject is the
+sending pod, and the policies named are those FQDNPolicies.
+
 **A FirewallPolicy's drop** is its own: the agent writes a comment
 naming the policy and its rule above every rule it embeds
 (firewall.comment), so the line fd names is read back in the running
@@ -65,6 +72,7 @@ from f_agent import docs
 from f_agent import explain as explaining
 from f_agent import fdctl
 from f_agent import firewall
+from f_agent import fqdn
 from f_agent import identity as ids
 from f_agent import labels
 from f_agent import metrics
@@ -78,6 +86,9 @@ KEEP = 2000
 # The checks whose subject is the pod whose veth dropped the packet.
 _ENDPOINT_CHECKS = ("drop if pkt.endpoint in iso_eg",
                     "drop if pkt.endpoint in iso_in")
+# A drop by name (hook `l7`): its check.
+SNI_CHECK = ("the name the connection says (its TLS SNI) is none of "
+             "those its FQDNPolicies with tls allow")
 # A drop of a pod on `init` (explain): its check and its metric label.
 INIT_CHECK = ("f's isolation of a new pod, until the agent has labelled "
               "it (init)")
@@ -164,6 +175,16 @@ class Directory:
                if _selects(p.spec, pod)]
     return sorted(out) + sorted(fqdns)
 
+  def reading_sni(self, namespace, name):
+    """The FQDNPolicies with `tls` selecting pod `namespace/name`, each
+    as `FQDNPolicy <name>`, sorted: those a drop by name is theirs."""
+    pod = self.pods.get(f"{namespace}/{name}")
+    if pod is None:
+      return []
+    return sorted(f"FQDNPolicy {p.name}"
+                  for p in self.fqdn.get(namespace, ())
+                  if _selects(p.spec, pod) and any(fqdn.tls_of(p, [])))
+
 def _selects(spec, pod):
   """Whether a policy's podSelector selects `pod`; a selector the API
   should have refused selects nothing."""
@@ -225,13 +246,15 @@ def explain(event, directory, lines=None):
   """
   src = directory.who(event.get("src", ""))
   dst = directory.who(event.get("dst", ""))
-  direction = direction_of(event.get("rule", ""))
+  by_name = event.get("hook") == "l7"
+  direction = "egress" if by_name else direction_of(event.get("rule", ""))
   fw = None
   if (lines and event.get("line")
       and event.get("policy_match") != "differs"):
     fw = firewall_of(lines, event["line"], event.get("rule", ""))
   if fw is not None:
     direction = ""
+    by_name = False
   if direction == "egress":
     subject = src
   elif direction == "ingress":
@@ -254,11 +277,16 @@ def explain(event, directory, lines=None):
   init = (fw is None and event.get("ident") == ids.INIT
           and (event.get("rule") or "").startswith(_ENDPOINT_CHECKS))
   policies = []
-  if subject.get("kind") == "pod" and direction and not init:
+  if subject.get("kind") == "pod" and by_name:
+    policies = directory.reading_sni(subject["namespace"], subject["name"])
+  elif subject.get("kind") == "pod" and direction and not init:
     policies = directory.selecting(subject["namespace"], subject["name"],
                                    direction.capitalize())
   index = event.get("rule_index")
   kind, sentence = explaining.meaning(event.get("rule", "") or "")
+  if by_name:
+    kind = "egress"
+    sentence = SNI_CHECK
   if fw is not None:
     policies = [fw["policy"]]
     sentence = f"FirewallPolicy {fw['policy']} rule {fw['index']}"
@@ -296,6 +324,9 @@ def explain(event, directory, lines=None):
     "policy_id": event.get("policy_id", 0),
     "policy_match": event.get("policy_match", "unknown"),
   }
+  if by_name:
+    # The name the connection said ("" for none), as fd's event has it.
+    ev["name"] = event.get("name", "") or ""
   if fw is not None:
     ev["firewall"] = fw
   return ev
@@ -348,6 +379,13 @@ def refused_by(ev):
   by = ",".join(ev["policies"]) or "-"
   return f"policy {ev['namespace'] or '-'}/{by}"
 
+def name_words(ev):
+  """` name <sni>` of a drop by name (` no name` when the connection
+  said none), "" for any other drop."""
+  if "name" not in ev:
+    return ""
+  return f" name {ev['name']}" if ev["name"] else " no name"
+
 def policy_label(ev):
   """f_policy_drops_total's `policy`: the policies, comma-separated, or
   `init` for a pod not yet labelled."""
@@ -363,7 +401,7 @@ def format_event(ev):
            "one: rule not named]"
            if ev.get("policy_match") == "differs" else "")
   return (f"{when}  {ev['direction']:<8} {_end(ev['src'])} -> "
-          f"{_end(ev['dst'])}{port}/{ev['proto']}  "
+          f"{_end(ev['dst'])}{port}/{ev['proto']}{name_words(ev)}  "
           f"{refused_by(ev)}  "
           f"({ev['where']}: {ev['zone']} {ev['hook']} rule "
           f"{ev['rule_index']}{line})"

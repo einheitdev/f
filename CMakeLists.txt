@@ -509,6 +509,7 @@ add_library(libf-l7d STATIC
   src/l7_abi.cc
   src/l7/daemon.cc
   src/l7/handoff.cc
+  src/l7/health.cc
   src/l7/raw_socket.cc
   src/l7/report.cc
   src/l7/seccomp.cc

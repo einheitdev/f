@@ -553,6 +553,63 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if .Values.l7.enabled }}
+        # f-l7 (docs/kubernetes.md, "Names in TLS"): decides the
+        # connections the policy holds for their name. It reads bytes a
+        # pod chose, so it has nothing: no capability, no root, a
+        # read-only root, and its own seccomp filter (values.yaml
+        # `l7.seccompProfile` says why the runtime's is left out). fwd
+        # hands it the maps, rings and raw sockets over /run/f/l7.sock,
+        # given to the group f-l7 (gid 65532 in f's image); the pod's
+        # host network is the namespace those sockets send in.
+        - name: l7
+          image: {{ include "f.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          terminationMessagePolicy: FallbackToLogsOnError
+          args: ["/usr/bin/f-l7", "--socket", "/run/f/l7.sock",
+                 "--stats", "/run/f-l7/stats.json",
+                 "--health", "/run/f-l7/health.json"]
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              {{- toYaml .Values.l7.seccompProfile | nindent 14 }}
+          volumeMounts:
+            - name: run
+              mountPath: /run/f
+              readOnly: true
+            - name: l7-run
+              mountPath: /run/f-l7
+          # Ready while f-l7 can do its work: connected to fd, and the
+          # rings and maps fd handed over read (a runtime seccomp profile
+          # that refuses bpf(2) leaves it running and NOT ready, saying
+          # why). Alive while it writes its state at all: a failed
+          # handoff is not restarted into the same failure, a hung f-l7
+          # is (f/l7/health.h).
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/f-l7", "--probe", "ready", "--health",
+                        "/run/f-l7/health.json"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/f-l7", "--probe", "alive", "--health",
+                        "/run/f-l7/health.json"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          {{- with .Values.l7.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
       volumes:
         - name: config
           configMap:
@@ -583,6 +640,10 @@ spec:
             type: DirectoryOrCreate
         - name: tmp
           emptyDir: {}
+        {{- if .Values.l7.enabled }}
+        - name: l7-run
+          emptyDir: {}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

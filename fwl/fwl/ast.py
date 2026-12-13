@@ -370,6 +370,9 @@ class TableRef:
   # On a `kind = dns` reference: (ttl_min, ttl), the seconds an answer's
   # own TTL is held between, stamped with the rest.
   ttl: "tuple[int, int] | None" = None
+  # The declaration's `l7_only`, stamped with the rest: f-l7 alone
+  # reads the table, and the datapath has no map of it.
+  l7_only: bool = False
 
 
 Operand = Union[
@@ -1354,6 +1357,10 @@ class TableDecl:
   # an answer's TTL is held to (`ttl_min`); `ttl_s` is the ceiling.
   names: str | None = None
   ttl_min_s: int | None = None
+  # `l7_only = true`: f-l7 alone reads it, in the packet part of L7
+  # rules; the datapath reads every such comparison as true and has no
+  # map of it (FWL_V04_SPEC.md § Layer 7, "Tables f-l7 alone reads").
+  l7_only: bool = False
 
 
 @dataclass(frozen=True)

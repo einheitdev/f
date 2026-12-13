@@ -92,9 +92,13 @@ def format_drop(ev, width=16):
   other = (f" [policy 0x{ev.get('policy_id', 0):08x}, not the running "
            "one: rule not named]"
            if ev.get("policy_match") == "differs" else "")
+  # A drop by name (agents since 0.18): the name the connection said.
+  name = ""
+  if "name" in ev:
+    name = f" name {ev['name']}" if ev["name"] else " no name"
   return (f"{ev['node']:<{width}} {when}  {ev.get('direction', ''):<8} "
           f"{_end(ev.get('src'))} -> {_end(ev.get('dst'))}{port}/"
-          f"{ev.get('proto', '')}  {refused_by(ev)}  "
+          f"{ev.get('proto', '')}{name}  {refused_by(ev)}  "
           f"({ev.get('where', '?')}: {ev.get('zone', '')} "
           f"{ev.get('hook', '')} rule {ev.get('rule_index', '')}{line})"
           f"{other}")

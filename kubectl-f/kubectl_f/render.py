@@ -41,6 +41,8 @@ class Settings:
   cni_conf_dir: str = CNI_CONF_DIR
   # None: the agent's default taint; "": remove none.
   ready_taint: str = None
+  # Layer 7: f-l7 beside fd in every f pod (the chart's l7.enabled).
+  l7: bool = False
 
   def check(self):
     """Raise ValueError for a key that is not an f-cni-config key, or a
@@ -78,6 +80,76 @@ def without_wireguard_init(spec, config):
     return
   spec["initContainers"] = [c for c in spec.get("initContainers", [])
                             if c["name"] != WIREGUARD_INIT]
+
+# Layer 7 (the chart's `l7.enabled`, templates/daemonset.yaml and
+# configmap.yaml): fd.yaml's `l7` section, f-l7's container and its
+# scratch volume, as the chart renders them with its default values.
+L7_FD_YAML = """\
+# f-l7, the DaemonSet's `l7` container (docs/kubernetes.md, "Names
+# in TLS"): fwd hands it the datapath over the socket, given to the
+# group f-l7 (gid 65532 in f's image, the container's group). The
+# mark is a bit no tunnel stamp and no kube-proxy mark uses.
+l7:
+  enabled: true
+  mark: 0x1000
+  socket: /run/f/l7.sock
+  group: f-l7
+"""
+L7_CONTAINER = "l7"
+# f-l7's state file, and its probes of it (f/l7/health.h): ready while
+# it can work, alive while it writes the file at all.
+L7_STATS = "/run/f-l7/stats.json"
+L7_HEALTH = "/run/f-l7/health.json"
+L7_PROBE = ["/usr/bin/f-l7", "--probe"]
+L7_VOLUME = "l7-run"
+
+def l7_container(image, pull_policy):
+  """f-l7's container, from the runtime image `image`."""
+  return {
+    "name": L7_CONTAINER,
+    "image": image,
+    "imagePullPolicy": pull_policy,
+    "terminationMessagePolicy": "FallbackToLogsOnError",
+    "args": ["/usr/bin/f-l7", "--socket", "/run/f/l7.sock", "--stats",
+             L7_STATS, "--health", L7_HEALTH],
+    "securityContext": {
+      "runAsUser": 65532,
+      "runAsGroup": 65532,
+      "runAsNonRoot": True,
+      "allowPrivilegeEscalation": False,
+      "readOnlyRootFilesystem": True,
+      "capabilities": {"drop": ["ALL"]},
+      "seccompProfile": {"type": "Unconfined"},
+    },
+    "volumeMounts": [
+      {"name": "run", "mountPath": "/run/f", "readOnly": True},
+      {"name": L7_VOLUME, "mountPath": "/run/f-l7"},
+    ],
+    "readinessProbe": {
+      "exec": {"command": L7_PROBE + ["ready", "--health", L7_HEALTH]},
+      "periodSeconds": 5,
+      "timeoutSeconds": 3,
+    },
+    "livenessProbe": {
+      "exec": {"command": L7_PROBE + ["alive", "--health", L7_HEALTH]},
+      "initialDelaySeconds": 10,
+      "periodSeconds": 10,
+      "timeoutSeconds": 3,
+      "failureThreshold": 3,
+    },
+    "resources": {
+      "limits": {"memory": "256Mi"},
+      "requests": {"cpu": "50m", "memory": "32Mi"},
+    },
+  }
+
+def with_l7(spec, data):
+  """f-l7 in a pod `spec` and fd.yaml (in f-cni-config's `data`)."""
+  data["fd.yaml"] = data["fd.yaml"] + L7_FD_YAML
+  fd = next(c for c in spec["containers"] if c["name"] == "fd")
+  spec["containers"].append(l7_container(fd["image"],
+                                         fd["imagePullPolicy"]))
+  spec["volumes"].append({"name": L7_VOLUME, "emptyDir": {}})
 
 def _containers(spec):
   return spec.get("initContainers", []) + spec.get("containers", [])
@@ -123,6 +195,8 @@ def render(settings, objects=None):
       c["image"] = settings.compiler_image
     elif settings.image and not _is_compiler(c["image"]):
       c["image"] = settings.image
+  if settings.l7:
+    with_l7(spec, data)
   for v in spec["volumes"]:
     if v["name"] == "cni-bin":
       v["hostPath"]["path"] = settings.cni_bin_dir
@@ -169,6 +243,8 @@ def helm_values(settings):
     values["cniConfDir"] = settings.cni_conf_dir
   if settings.ready_taint is not None:
     values["readyTaint"] = settings.ready_taint
+  if settings.l7:
+    values["l7"] = {"enabled": True}
   return values
 
 def _flatten(prefix, value, out):
@@ -179,11 +255,15 @@ def _flatten(prefix, value, out):
     out.append((prefix, value))
 
 def helm_set_args(settings):
-  """`--set-string k=v` arguments giving `helm_values(settings)`."""
+  """`--set-string k=v` arguments giving `helm_values(settings)`; a
+  bool `--set k=true`, which the chart's schema reads as one."""
   pairs = []
   _flatten("", helm_values(settings), pairs)
   args = []
   for key, value in pairs:
+    if isinstance(value, bool):
+      args += ["--set", f"{key}={str(value).lower()}"]
+      continue
     # Helm's --set reads commas and dots in a value as syntax.
     value = str(value).replace("\\", "\\\\").replace(",", "\\,")
     args += ["--set-string", f"{key}={value}"]

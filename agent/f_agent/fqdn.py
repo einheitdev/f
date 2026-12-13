@@ -39,6 +39,25 @@ patterns.
 
 Nothing of this is on the DNS path in userspace: the agent writes the
 names, the classes and the trusted servers, and the datapath learns.
+
+**The name the connection says (`tls`).** An address is often shared:
+a CDN or a cloud load balancer serves thousands of names from one, and
+an answer for `api.stripe.com` admits the pod to every name on it. With
+
+    spec:
+      tls: {requireSNIMatch: true}
+
+a TCP connection one of the policy's names admits is also held at the
+pod's veth until f-l7 has read its TLS ClientHello, and is let through
+only when the server name it carries (SNI) is one of the names of the
+FQDNPolicies that check it and select the pod. `sniSuffices: true`
+(off by default: an SNI is the client's claim) admits, on the policy's
+TCP ports, a connection to any address whose SNI is one of those names,
+with no answer observed: a client with a long-lived cache, or a
+hard-coded address. Either needs Layer 7 on the node (fd.yaml `l7`,
+the chart's `l7.enabled`); without it a policy that asks for one
+admits nothing by its names, and says so. `sni_plan` below is what
+translate.py renders from them.
 """
 
 import dataclasses
@@ -128,13 +147,55 @@ def covers(q, p):
 @dataclasses.dataclass(frozen=True)
 class Term:
   """One way an FQDNPolicy allows egress: its pods, to a pattern, on a
-  protocol (None: every one) and port (None: every one)."""
+  protocol (None: every one) and port (None: every one).
+
+  `sni`: the connection's SNI must be one of the policy's names as well
+  (`tls.requireSNIMatch`); `suffices`: a connection whose SNI is one of
+  them is admitted to any address (`tls.sniSuffices`). Either only on a
+  TCP term with a port (`terms_for`)."""
   local: object
   pattern: str
   proto: str | None = None
   port: int | None = None
   end_port: int | None = None
   origin: tuple = dataclasses.field(default=(), compare=False)
+  sni: bool = False
+  suffices: bool = False
+
+  @property
+  def by_name(self):
+    """Whether f-l7 reads the connection's name for this term."""
+    return self.sni or self.suffices
+
+# The fields of an FQDNPolicy's `spec.tls`.
+TLS_FIELDS = ("requireSNIMatch", "sniSuffices")
+
+def tls_of(policy, warnings):
+  """(requireSNIMatch, sniSuffices) of a policy's `spec.tls`. A value
+  that is not a bool is read the stricter way: a requirement as on, a
+  relaxation as off."""
+  spec = policy.spec if isinstance(policy.spec, dict) else {}
+  tls = spec.get("tls")
+  if tls is None:
+    return False, False
+  where = f"FQDNPolicy {policy.key} tls"
+  if not isinstance(tls, dict):
+    warnings.append(f"{where}: not an object; it is ignored")
+    return False, False
+  for k in sorted(set(tls) - set(TLS_FIELDS)):
+    warnings.append(f"{where}: {k!r} is not a field (one of "
+                    f"{', '.join(TLS_FIELDS)}); it is ignored")
+  require = tls.get("requireSNIMatch", False)
+  if not isinstance(require, bool):
+    warnings.append(f"{where}.requireSNIMatch: {require!r} is not true "
+                    "or false; read as true")
+    require = True
+  suffices = tls.get("sniSuffices", False)
+  if not isinstance(suffices, bool):
+    warnings.append(f"{where}.sniSuffices: {suffices!r} is not true or "
+                    "false; read as false")
+    suffices = False
+  return require, suffices
 
 
 def _port(port, warnings, where):
@@ -165,11 +226,24 @@ def _port(port, warnings, where):
   return proto.lower(), value, end
 
 
-def terms_for(policy, podsel, warnings):
+def terms_for(policy, podsel, warnings, l7=True):
   """The Terms one FQDNPolicy allows. `podsel(namespace, selector)` is
-  translate.PodSel.make: the policy's pods."""
+  translate.PodSel.make: the policy's pods. `l7`: whether the node has
+  Layer 7 (f-l7), without which `tls` cannot be enforced: a policy that
+  requires the SNI then allows nothing by its names, and `sniSuffices`
+  adds nothing."""
   spec = policy.spec if isinstance(policy.spec, dict) else {}
   subject = podsel(policy.namespace, spec.get("podSelector") or {})
+  require, suffices = tls_of(policy, warnings)
+  if (require or suffices) and not l7:
+    said = ("requireSNIMatch: its names allow nothing" if require
+            else "sniSuffices is ignored")
+    warnings.append(f"FQDNPolicy {policy.key} tls: this node has no "
+                    "Layer 7 (the chart's l7.enabled, kubectl f install "
+                    f"--l7), so the SNI cannot be read; {said}")
+    if require:
+      return []
+    suffices = False
   out = []
   egress = spec.get("egress")
   if not isinstance(egress, list):
@@ -193,11 +267,36 @@ def terms_for(policy, podsel, warnings):
     port_list = [(None, None, None)] if not ports else [
       p for p in (_port(x, warnings, where) for x in ports)
       if p is not None]
+    kept = []
+    for proto, port, end in port_list:
+      held = proto == "tcp" and port is not None
+      if require and not held:
+        warnings.append(f"{where}: tls.requireSNIMatch reads the SNI of "
+                        "TCP connections to named ports, and "
+                        f"{_port_words(proto, port)} is not one; it "
+                        "allows nothing")
+        continue
+      if suffices and not held:
+        warnings.append(f"{where}: tls.sniSuffices reads the SNI of TCP "
+                        f"connections to named ports; on "
+                        f"{_port_words(proto, port)} the names allow "
+                        "only the addresses DNS gave")
+      kept.append((proto, port, end, require and held, suffices and held))
     for pattern in sorted(set(patterns)):
-      for proto, port, end in port_list:
+      for proto, port, end, sni, suff in kept:
         out.append(Term(subject, pattern, proto, port, end,
-                        origin=(policy.key, f"egress[{i}]")))
+                        origin=(policy.key, f"egress[{i}]"), sni=sni,
+                        suffices=suff))
   return out
+
+
+def _port_words(proto, port):
+  """A port of a rule, as a warning says it."""
+  if proto is None:
+    return "every port of every protocol"
+  if port is None:
+    return f"every {proto.upper()} port"
+  return f"{proto.upper()} {port}"
 
 
 def classes(terms, allocator):
@@ -218,9 +317,12 @@ def names_entries(cls):
 def policy_entries(terms, members, cls, port_texts):
   """The `pol_eg` entries the terms admit: each term's pods, to every
   class its pattern covers, at each of its port blocks. `port_texts` is
-  translate._port_texts over a term's (proto, port, end_port)."""
+  translate._port_texts over a term's (proto, port, end_port). A term
+  that requires the SNI is `sni_entries`' instead."""
   out = set()
   for t in terms:
+    if t.sni:
+      continue
     locals_ = members(t.local)
     if not locals_:
       continue
@@ -231,6 +333,114 @@ def policy_entries(terms, members, cls, port_texts):
         for tail in tails:
           out.add(f"{local}/{peer}/{tail}")
   return out
+
+
+def sni_entries(terms, members, cls, port_texts):
+  """The `pol_sni` entries: what is admitted only to be held for its
+  SNI. A term that requires the SNI admits its pods to every class its
+  pattern covers, as in `pol_eg`; one where the SNI suffices admits
+  them to every peer (`*`), the address unread."""
+  out = set()
+  for t in terms:
+    if not t.by_name:
+      continue
+    locals_ = members(t.local)
+    if not locals_:
+      continue
+    peers = [c for p, c in cls.items() if covers(t.pattern, p)] if (
+      t.sni) else []
+    if t.suffices:
+      peers.append("*")
+    tails = port_texts(t)
+    for local in locals_:
+      for peer in peers:
+        for tail in tails:
+          out.add(f"{local}/{peer}/{tail}")
+  return out
+
+
+# How many sets of names the pods' rules by name tell apart: one rule a
+# set, which f-l7 alone reads (its source tables are `l7_only`, so a
+# set costs the datapath nothing). A set is the names of one
+# FQDNPolicy that reads the SNI (policies with the same names share
+# one). f-l7 numbers at most 253 rules a zone; past this many sets the
+# rest are merged into the last, which then admits each of its pods
+# the names of all of them.
+SNI_SLOTS_MAX = 64
+# The TCP ports held for the SNI, every policy's together; a range is
+# written port by port.
+SNI_PORTS_MAX = 1024
+
+
+@dataclasses.dataclass
+class SniSlot:
+  """One set of names, and the pods of this node held to it."""
+  patterns: frozenset
+  src4: set = dataclasses.field(default_factory=set)
+  src6: set = dataclasses.field(default_factory=set)
+  policies: tuple = ()
+
+
+@dataclasses.dataclass
+class SniPlan:
+  """What the pods' rules by name read: the slots and the ports."""
+  slots: list
+  ports: set
+
+  def __bool__(self):
+    return bool(self.slots)
+
+
+def sni_plan(terms, addresses, warnings):
+  """The SniPlan of the terms that read the SNI. `addresses(sel)` is
+  ({IPv4}, {IPv6}) of this node's pods a selector selects: only they
+  are held here."""
+  groups = {}
+  for t in terms:
+    if not t.by_name:
+      continue
+    groups.setdefault(t.origin[0], []).append(t)
+  by_names = {}
+  for key in sorted(groups):
+    pats = frozenset(t.pattern for t in groups[key])
+    by_names.setdefault(pats, []).append(key)
+  slots = []
+  for pats in sorted(by_names, key=lambda s: sorted(s)):
+    slot = SniSlot(pats, policies=tuple(by_names[pats]))
+    for key in slot.policies:
+      for sel in dict.fromkeys(t.local for t in groups[key]):
+        v4, v6 = addresses(sel)
+        slot.src4 |= set(v4)
+        slot.src6 |= set(v6)
+    slots.append(slot)
+  if len(slots) > SNI_SLOTS_MAX:
+    last = slots[SNI_SLOTS_MAX - 1]
+    merged = slots[SNI_SLOTS_MAX - 1:]
+    names = sorted(k for s in merged for k in s.policies)
+    warnings.append(
+      f"FQDNPolicy tls: {len(slots)} different sets of names read the "
+      f"SNI, and a node tells {SNI_SLOTS_MAX} apart; those of "
+      f"{', '.join(names)} are merged: a pod one of them selects may "
+      "name any of their names")
+    for s in merged[1:]:
+      last.patterns = last.patterns | s.patterns
+      last.src4 |= s.src4
+      last.src6 |= s.src6
+    last.policies = tuple(names)
+    slots = slots[:SNI_SLOTS_MAX]
+  ports = set()
+  for t in terms:
+    if not t.by_name:
+      continue
+    end = t.end_port if t.end_port and t.end_port > t.port else t.port
+    ports.update(range(t.port, end + 1))
+  if len(ports) > SNI_PORTS_MAX:
+    warnings.append(
+      f"FQDNPolicy tls: {len(ports)} TCP ports read the SNI, and a node "
+      f"holds {SNI_PORTS_MAX}; the ports past {SNI_PORTS_MAX} are held "
+      "nowhere, and what their names admit there is refused")
+    ports = set(sorted(ports)[:SNI_PORTS_MAX])
+  return SniPlan(slots, ports)
 
 
 def dns_entries(locals_, dns_idents):

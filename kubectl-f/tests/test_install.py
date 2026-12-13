@@ -50,6 +50,20 @@ def test_a_dry_run_prints_and_changes_nothing():
   assert "helm upgrade --install f" in text
   assert "config.drop-events=on" in text and "image.tag=dev" in text
 
+def test_l7_adds_f_l7_and_says_so():
+  k = FakeKube()
+  out = io.StringIO()
+  rc = install.run(k, args(dry_run=True, l7=True, image="f:dev"), out,
+                   gather=kind_facts())
+  assert rc == 0 and k.applied == []
+  text = out.getvalue()
+  assert "Layer 7: f-l7 beside fd on every node (--l7)" in text
+  assert "- name: l7\n" in text and "/usr/bin/f-l7" in text
+  assert "--set l7.enabled=true" in text
+  out = io.StringIO()
+  install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
+  assert "/usr/bin/f-l7" not in out.getvalue()
+
 def test_the_dry_runs_helm_command_pins_this_release():
   out = io.StringIO()
   install.run(FakeKube(), args(dry_run=True), out, gather=kind_facts())
