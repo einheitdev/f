@@ -538,6 +538,8 @@ A node leaves the tail out (`translate._firewall_partial`, `Plan.firewall_partia
 
 **The stack and the maps.** The widest shape with a policy by name (a head reading its selector and a fed table, an allow carried into four rules by name of every form: `agent/tests/test_stack_budget.py`, `fwl7`) leaves the pods' `@tc_ingress` at 480 bytes on 6.6 and 464 on 6.12 (416 and `fwl_l7_tc_sum`'s 40), and at 61 maps of the 64 a program may use, as with eight FQDNPolicy name sets; the rules by name read no map, the head its selector and its tables. Without the carried fed table, 448 / 432, as one rule by name.
 
+**Checked by** the policy's own check and tests (`agent/tests/test_firewall_l7.py`: every refusal, the embedding, both families, a node without Layer 7 and one beside an FQDNPolicy's `tls`), the node's text through fwl's three oracles (held, denied and allowed by name for the selected pod, held and allowed for another, both routings and families), and a kind cluster (`tests/e2e/kind_l7.py` L12 to L14: partial beside `tls`, then reset by SNI and by Host on both nodes and families, natively routed and with the tunnel and WireGuard, and the drops naming the policy).
+
 ## The translation oracle
 
 The three oracles of fwl prove that a compiled policy, given its tables, does what its text says. They cannot prove that the agent wrote the right text and the right contents for a cluster's NetworkPolicies. `agent/f_agent/oracle.py` is that proof's other half:

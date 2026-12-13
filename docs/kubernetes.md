@@ -674,7 +674,7 @@ PASS  FirewallPolicy no-tiktok
 
 ```
 $ kubectl f drops --in shop
-kind-worker  2026-12-13T14:02:11Z  firewall shop/web -> 203.0.113.9:443/tcp name www.tiktok.com  FirewallPolicy no-tiktok rule 2 (drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked)  (sent by shop/web: pods l7 rule 9, line 161)
+kind-worker  2026-12-13T14:02:11Z  firewall shop/web -> 203.0.113.9:443/tcp name www.tiktok.com  FirewallPolicy no-tiktok rule 2 (drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked)  (pods l7: pods l7 rule 4, line 161)
 ```
 
 `kubectl exec -n kube-system ds/f -c fd -- fctl l7` says whether f-l7 is up and what it decided.
