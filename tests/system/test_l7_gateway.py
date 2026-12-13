@@ -80,6 +80,12 @@ Scenarios, each with its control (`--only` picks):
             both), decided by name; both mappings listed by fwd.
   ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
             hop limit one less on every segment), decided by name.
+  kernelfwd the kernel forwards (`allow`), netfilter masquerades out of
+            each uplink, and `ip rule iif lan0` picks the second: held
+            connections' bytes, f-l7's frames entering the LAN port,
+            leave by that uplink translated as the rest, IPv4 and IPv6,
+            field for field; a deny's RST reaches the server the same
+            way.
   synflood  20,000 spoofed SYNs beside real clients: a pending entry
             each, nothing for f-l7, whose memory does not move.
   capflood  connections held from six clients: the per-source cap, then
@@ -845,10 +851,11 @@ def scenario_ipv6(b):
   check("IPv6: a hello in 3 segments and data past it arrive whole",
         recs and recs[-1].get("sha256") == res.get("sha256"), (res, recs[-1:]))
   c = b.counters()
-  check("IPv6 `allow`ed to the kernel's forwarding: f-l7 sent by the raw "
-        "socket, as the kernel forwards (no link recorded)",
-        c.get("link_sent", 1) == c0.get("link_sent", 0) and
-        c.get("packets_sent", 0) > c0.get("packets_sent", 0), (c0, c))
+  check("IPv6 `allow`ed to the kernel's forwarding: f-l7 sent its frames "
+        "into the LAN port (native XDP), for the kernel to forward",
+        c.get("link_sent", 0) > c0.get("link_sent", 0) and
+        c.get("link_fallback", 1) == c0.get("link_fallback", 0) and
+        c.get("send_errors", 1) == 0, (c0, c))
 
 
 def scenario_tracker(b):
@@ -1421,11 +1428,13 @@ def frame_macs(path, src, dport):
   return pairs
 
 
-def mac_of(ns, dev):
-  """An interface's MAC as hex, in `ns` (None: the box)."""
+def mac_of(ns, dev, colons=False):
+  """An interface's MAC as hex (or with colons), in `ns` (None: the
+  box)."""
   r = ns.run(f"ip -j link show {dev}") if ns else sh(
       f"ip -j link show {dev}")
-  return json.loads(r.stdout)[0]["address"].replace(":", "")
+  mac = json.loads(r.stdout)[0]["address"]
+  return mac if colons else mac.replace(":", "")
 
 
 def multiwan_iif(b):
@@ -1607,10 +1616,14 @@ def scenario_linkguard(b):
   check("the link guard stands at every interface's egress",
         guard.get("active") and guard.get("interfaces", 0) >= 5 and
         not guard.get("unguarded"), guard)
-  # A held flow, to have a link on record.
+  # A held flow, to have a link on record: its own, not one an earlier
+  # scenario left in the map (kept across a reload) for a flow since
+  # gone.
+  old = set(hop_tuples())
   b.peer("hello", INTERNET, "8443", "g.good.example", "--extra 500",
          f"--source {CLIENT_B}")
-  held = [h for h in hop_tuples() if h[0] == 4 and h[2] == INTERNET]
+  held = [h for h in hop_tuples() if h[0] == 4 and h[2] == INTERNET and
+          h not in old]
   check("a held flow's link is on record", bool(held), hop_tuples())
   if not held:
     return
@@ -1870,6 +1883,192 @@ def scenario_ipv6route(b):
   check("f-l7 sent the held bytes as frames on the link the redirect used",
         c.get("link_sent", 0) - c0.get("link_sent", 0) >= 3 and
         c.get("link_fallback", 1) == c0.get("link_fallback", 0), (c0, c))
+
+
+# The kernel forwards (an `allow` at the gateway) and netfilter
+# masquerades out of each uplink; the second uplink is chosen by the
+# interface a connection came in on.
+KFWD_POLICY = """\
+zone lan = [lan0]
+zone wan = [wan0, wan1]
+
+@xdp(lan)
+drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
+allow
+
+@xdp(wan)
+allow
+"""
+KFWD_NFT = """\
+table inet f_l7_test {
+  chain post {
+    type nat hook postrouting priority srcnat;
+    oifname "wan0" masquerade
+    oifname "wan1" masquerade
+  }
+}
+"""
+# The internet host over IPv6, behind both providers, and the second
+# provider's link.
+INTERNET6 = "fd00:99::10"
+WAN2_6 = "fd00:c::1"
+ISP2_6 = "fd00:c::2"
+
+
+def kfwd_up(b):
+  """The second uplink by `ip rule iif lan0`, IPv4 and IPv6, netfilter's
+  masquerade on both uplinks, and the box's own output unable to reach
+  the internet by the second (its provider answers ARP and neighbour
+  solicitations for its own addresses alone)."""
+  path = os.path.join(b.work, "kfwd.nft")
+  with open(path, "w", encoding="ascii") as f:
+    f.write(KFWD_NFT)
+  sh(["nft", "-f", path], check_rc=True)
+  sh(f"ip rule del from {WAN2} lookup 100 pref 100")
+  sh("ip rule add iif lan0 lookup 100 pref 100", check_rc=True)
+  sh(f"ip -6 addr add {WAN2_6}/64 dev wan1 nodad", check_rc=True)
+  b.isp2.run(f"ip -6 addr add {ISP2_6}/64 dev sv1 nodad; "
+             f"ip -6 route add default via {WAN2_6}; "
+             f"ip -6 addr add {INTERNET6}/128 dev lo", check_rc=True)
+  b.server.run(f"ip -6 addr add {INTERNET6}/128 dev lo", check_rc=True)
+  sh(f"ip -6 neigh replace {ISP2_6} lladdr {mac_of(b.isp2, 'sv1', True)} "
+     "dev wan1", check_rc=True)
+  b.isp2.run(f"ip -6 neigh replace {WAN2_6} lladdr "
+             f"{mac_of(None, 'wan1', True)} dev sv1", check_rc=True)
+  sh(f"ip -6 route add {INTERNET6}/128 via fd00:b::2 dev wan0",
+     check_rc=True)
+  sh(f"ip -6 route add default via {ISP2_6} dev wan1 table 100",
+     check_rc=True)
+  sh("ip -6 rule add iif lan0 lookup 100 pref 100", check_rc=True)
+  b.isp2.run("sysctl -qw net.ipv4.conf.sv1.arp_ignore=1", check_rc=True)
+  sh(f"ip neigh del {INTERNET} dev wan1")
+  sh(f"ip -6 neigh del {INTERNET6} dev wan1")
+
+
+def kfwd_down(b):
+  """Everything `kfwd_up` changed, back."""
+  sh("nft delete table inet f_l7_test")
+  sh("ip rule del iif lan0 lookup 100 pref 100")
+  sh(f"ip rule add from {WAN2} lookup 100 pref 100")
+  sh("ip -6 rule del iif lan0 lookup 100 pref 100")
+  sh("ip -6 route flush table 100")
+  sh(f"ip -6 route del {INTERNET6}/128")
+  sh(f"ip -6 addr del {WAN2_6}/64 dev wan1")
+  b.isp2.run(f"ip -6 addr del {ISP2_6}/64 dev sv1; "
+             f"ip -6 addr del {INTERNET6}/128 dev lo; "
+             "sysctl -qw net.ipv4.conf.sv1.arp_ignore=0")
+  b.server.run(f"ip -6 addr del {INTERNET6}/128 dev lo")
+
+
+def scenario_kernelfwd(b):
+  """A held connection the kernel forwards (`allow` at the gateway),
+  with the second uplink chosen by `ip rule iif lan0` and netfilter's
+  masquerade on each uplink: f-l7's bytes enter the LAN port as the
+  client's segments did, so they leave by the uplink the rule chose
+  and are translated as the rest of the connection is, IPv4 and
+  IPv6."""
+  print("kernelfwd: the kernel forwards, `ip rule iif` picks the uplink")
+  if not use_policy(b, KFWD_POLICY, "kfwd"):
+    return
+  native = [p for p in b.status().get("xdp", {}).get("ports", [])
+            if p.get("interface") == "lan0"]
+  check("the LAN port runs native XDP (a frame redirected into it meets "
+        "no park)", native and native[0].get("mode") == "native", native)
+  kfwd_up(b)
+  try:
+    kfwd_checks(b)
+  finally:
+    kfwd_down(b)
+
+
+def kfwd_checks(b):
+  """`scenario_kernelfwd`'s checks, with `kfwd_up`'s routes in place."""
+  lan0 = socket.if_nametoindex("lan0")
+  for fam, addr, wan in ((4, INTERNET, WAN2), (6, INTERNET6, WAN2_6)):
+    tag = f"IPv{fam}"
+    c0 = b.counters()
+    isp1 = len(b.server_records())
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, addr=addr)
+    got = new_records(b, b.isp2_log, isp2)
+    check(f"{tag}: an allowed name leaves by the uplink the iif rule "
+          "chose, masqueraded as its address",
+          rc == 0 and "sni=www.good.example" in body and got and
+          got[-1].get("peer") == wan and len(b.server_records()) == isp1,
+          (rc, body, got))
+    isp2 = len(b.server_records(b.isp2_log))
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                         addr=addr)
+    check(f"{tag}: a denied name is reset at once (curl 35)",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+    time.sleep(0.3)
+    seen = b.server_records(b.isp2_log)[isp2:] + b.server_records()[isp1:]
+    check(f"{tag}: neither provider's server read the denied hello",
+          not any(r.get("sni") == "x.bad.example" for r in seen), seen)
+    check(f"{tag}: and the second provider's server holds no socket of it "
+          "(the RST to it went in by the LAN port too, and was "
+          "translated)", not b.established_on_server(443, b.isp2),
+          b.established_on_server(443, b.isp2))
+    before = len(b.server_records(b.isp2_log))
+    sent = []
+
+    def hellos(sent=sent, addr=addr, fam=fam):
+      for i in range(6):
+        sent.append(b.peer("hello", addr, "8443",
+                           f"k{fam}{i}.good.example",
+                           f"--segments {1 + i % 3}", "--extra 2000"))
+
+    caps = b.capture([(b.client, "cl0"), (b.isp2, "sv1")])
+    try:
+      hellos()
+    finally:
+      cli, srv = b.stop_capture(caps)
+    r = sh([sys.executable, PKTCMP, cli, srv, "8443"])
+    try:
+      res = json.loads(r.stdout)
+    except ValueError:
+      res = {"error": r.stdout + r.stderr}
+    recs = [x for x in new_records(b, b.isp2_log, before, 6)
+            if x.get("svc") == "sink"]
+    check(f"{tag}: hellos in 1 to 3 segments with data past them arrive "
+          "whole at the second provider, from its address",
+          len(recs) == 6 and {x.get("sha256") for x in recs} ==
+          {x.get("sha256") for x in sent} and
+          all(x.get("peer") == wan for x in recs), (sent, recs))
+    check(f"{tag}: what the server got is what the client sent, translated "
+          "by the masquerade: field for field, the TTL or hop limit one "
+          "less (the kernel's forwarding took it off f-l7's frames too), "
+          "checksums right",
+          res.get("flows_matched") == 6 and
+          res.get("translations", {}).get("translated") == 6 and
+          res.get("matched", 0) > 0 and res.get("unmatched") == 0 and
+          res.get("exact") == res.get("matched") and
+          res.get("ttl_not_minus_1") == 0 and res.get("bad_checksum") == 0,
+          res)
+    if fam == 4:
+      macs = frame_macs(srv, WAN2, 8443)
+      want = (mac_of(b.isp2, "sv1"), mac_of(None, "wan1"))
+      check(f"{tag}: every frame of them, the held hellos included, went "
+            "from the second uplink's MAC to its provider's",
+            list(macs) == [want] and macs[want][1] > 0, (macs, want))
+    held = [h for h in hop_tuples() if h[0] == fam and h[2] == addr and
+            h[4] == 8443]
+    lan_mac = bytes.fromhex(mac_of(None, "lan0"))
+    cl_mac = bytes.fromhex(mac_of(b.client, "cl0"))
+    check(f"{tag}: each flow's record is the LAN port's ingress, with the "
+          "MACs its segments arrived with",
+          len(held) >= 6 and all(
+              h[5] == lan0 | 0x80000000 and h[6] == lan_mac and
+              h[7] == cl_mac for h in held), held)
+    c = b.counters()
+    check(f"{tag}: f-l7 sent them as frames into the LAN port, none by "
+          "the raw socket and no send error",
+          c.get("link_sent", 0) - c0.get("link_sent", 0) >= 6 and
+          c.get("link_fallback", 1) == c0.get("link_fallback", 0) and
+          c.get("send_errors", 1) == 0, (c0, c))
+  refused = b.park_stats().get("link_refused", 0)
+  check("the link guard refused none of them", refused == 0, refused)
 
 
 def scenario_synflood(b):
@@ -2209,6 +2408,7 @@ SCENARIOS = {
     "portfwd": scenario_portfwd,
     "hairpin": scenario_hairpin,
     "ipv6route": scenario_ipv6route,
+    "kernelfwd": scenario_kernelfwd,
     "synflood": scenario_synflood,
     "capflood": scenario_capflood,
     "restart": scenario_restart,

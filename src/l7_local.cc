@@ -172,4 +172,57 @@ auto SyncLocalAddresses(int fd4, int fd6, std::set<LocalAddress>* written,
   return r;
 }
 
+namespace {
+
+auto ReadInjectMap(int fd) -> std::set<uint32_t> {
+  std::set<uint32_t> out;
+  uint32_t key = 0;
+  uint32_t next = 0;
+  void* prev = nullptr;
+  while (bpf_map_get_next_key(fd, prev, &next) == 0) {
+    out.insert(next);
+    key = next;
+    prev = &key;
+  }
+  return out;
+}
+
+auto PutInject(int fd, uint32_t ifindex) -> int {
+  const uint8_t one = 1;
+  return bpf_map_update_elem(fd, &ifindex, &one, BPF_ANY) == 0 ? 0 : -errno;
+}
+
+auto EraseInject(int fd, uint32_t ifindex) -> int {
+  if (bpf_map_delete_elem(fd, &ifindex) == 0 || errno == ENOENT) return 0;
+  return -errno;
+}
+
+}  // namespace
+
+auto KernelInjectPortOps() -> InjectPortOps {
+  return {.read_map = ReadInjectMap, .put = PutInject, .erase = EraseInject};
+}
+
+auto SyncInjectPorts(int fd, const std::set<uint32_t>& want,
+                     const InjectPortOps& ops) -> std::string {
+  if (fd < 0) return "";
+  const auto have = ops.read_map(fd);
+  std::string error;
+  for (uint32_t idx : want) {
+    if (have.contains(idx)) continue;
+    if (int err = ops.put(fd, idx); err != 0 && error.empty()) {
+      error = std::format("writing port {} failed: {}", idx,
+                          std::strerror(-err));
+    }
+  }
+  for (uint32_t idx : have) {
+    if (want.contains(idx)) continue;
+    if (int err = ops.erase(fd, idx); err != 0 && error.empty()) {
+      error = std::format("removing port {} failed: {}", idx,
+                          std::strerror(-err));
+    }
+  }
+  return error;
+}
+
 }  // namespace f

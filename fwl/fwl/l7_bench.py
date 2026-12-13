@@ -236,7 +236,8 @@ def ct_key(src: str, dst: str, sport: int, dport: int) -> tuple[str, bytes]:
 # The maps a bundle's pins make one across its objects.
 SHARED_MAPS = frozenset(
   ("conntrack", "conntrack6", "fwl_nat", "fwl_nat_stats",
-   l7_abi.CFG_MAP, l7_abi.STATS_MAP, l7_abi.HOP_MAP) + l7_abi.RING_MAPS)
+   l7_abi.CFG_MAP, l7_abi.STATS_MAP, l7_abi.HOP_MAP, l7_abi.INJECT_MAP)
+  + l7_abi.RING_MAPS)
 
 _SAMPLE_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                               ctypes.c_size_t)
@@ -449,6 +450,11 @@ class L7Bench:
     key = l7_abi.tuple_key(family, src, dst, sport, dport)
     raw = self._lookup(l7_abi.HOP_MAP, key, l7_abi.HOP_SIZE)
     return l7_abi.Hop.unpack(raw) if raw is not None else None
+
+  def native(self, ifindex: int) -> None:
+    """Writes `ifindex` into `fwl_l7_inject`, as fwd does for a port
+    running native XDP."""
+    self.map_put(l7_abi.INJECT_MAP, struct.pack("<I", ifindex), b"\x01")
 
   def heartbeat(self, ns: int) -> None:
     """f-l7's heartbeat: the time it last said it was there (0: never)."""

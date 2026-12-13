@@ -8,7 +8,10 @@ bundle's pins make them one: a frame without both marks goes on
 untouched (TCX_NEXT); a frame with them goes on only as a held flow's
 TCP segment on its recorded link with its MACs, and anything else is
 dropped (TC_ACT_SHOT), counted (`link_refused`) and kept as the last
-refusal (root: CAP_BPF; skipped without).
+refusal. A frame of a flow the kernel forwards (a record flagged
+`HOP_INGRESS`) is turned into the port's ingress (TC_ACT_REDIRECT, the
+link bit off its mark) where the port runs native XDP, and refused
+elsewhere (root: CAP_BPF; skipped without).
 """
 import struct
 
@@ -23,7 +26,7 @@ _SKIP_NO_BPF = pytest.mark.skipif(
 
 MARK = 0x10000000
 LINK = 0x20000000
-NEXT, SHOT = -1, 2
+NEXT, SHOT, INTO = -1, 2, 7
 C4, S4 = "10.0.0.2", "198.51.100.7"
 C6, S6 = "2001:db8:1::2", "2001:db8:2::7"
 # l7_bench.frame's MACs: what the record must name.
@@ -39,7 +42,8 @@ class TestTheBundle:
     files = emitter.emit_bundle(prog)
     src = files[l7_guard.SOURCE]
     assert 'SEC("tcx/egress")' in src
-    for decl in (l7park.CFG_DECL, l7park.STATS_DECL, l7park.HOP_DECL):
+    for decl in (l7park.CFG_DECL, l7park.STATS_DECL, l7park.HOP_DECL,
+                 l7park.INJECT_DECL):
       assert emitter._maybe_pin(decl, True) in src
     assert emitter._maybe_pin(emitter._CONNTRACK_DECL, True) in src
     assert l7park.manifest(prog)["link_guard"] == {
@@ -76,6 +80,12 @@ def guard():
 def _run(b, frame, mark=MARK | LINK):
   rc, _, _ = l7_bench._test_run_skb(b.guard_fd, frame, mark=mark)
   return rc
+
+
+def _run_mark(b, frame, mark=MARK | LINK):
+  """The verdict and the mark the frame left with."""
+  rc, _, out = l7_bench._test_run_skb(b.guard_fd, frame, mark=mark)
+  return rc, out
 
 
 def _refused(b):
@@ -179,3 +189,59 @@ class TestTheGuard:
     for i in range(5):
       _run(guard, _seg(cport=50000 + i))
     assert _refused(guard) == 5
+
+
+@_SKIP_NO_BPF
+class TestIntoThePort:
+  """A flow the kernel forwards: f-l7's frame is the client's, on the
+  port it came in by, and enters that port."""
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_on_a_native_port_it_enters_without_the_link_bit(
+      self, guard, c, s):
+    guard.native(LO)
+    _hold(guard, c, s, ifindex=LO | l7_abi.HOP_INGRESS)
+    # BPF_PROG_TEST_RUN returns the redirect without making it.
+    assert _run_mark(guard, _seg(c, s)) == (INTO, MARK)
+    _hold(guard, c, s, state=l7_abi.L7_ALLOW,
+          ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run_mark(guard, _seg(c, s)) == (INTO, MARK)
+    assert _refused(guard) == 0
+
+  def test_a_denied_flows_rst_enters_and_nothing_else(self, guard):
+    guard.native(LO)
+    _hold(guard, state=l7_abi.L7_DENY, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(guard, _seg(flags="R")) == INTO
+    assert _run(guard, _seg(flags="PA")) == SHOT
+    assert _last(guard).reason == "not_held"
+
+  def test_on_a_generic_port_it_is_refused(self, guard):
+    """Generic XDP runs on a frame that enters by a redirect: the park
+    would hold f-l7's bytes again."""
+    _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(guard, _seg()) == SHOT
+    assert _last(guard).reason == "generic_xdp"
+    assert _refused(guard) == 1
+
+  def test_the_record_still_names_the_port_and_the_macs(self, guard):
+    guard.native(LO)
+    guard.native(7)
+    _hold(guard, ifindex=7 | l7_abi.HOP_INGRESS)
+    assert _run(guard, _seg()) == SHOT
+    assert _last(guard).reason == "no_link"
+    _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(guard, DMAC + b"\x02\xde\xad\xbe\xef\x01" +
+                _seg()[12:]) == SHOT
+    assert _last(guard).reason == "other_macs"
+
+  def test_a_flow_nobody_holds_does_not_enter(self, guard):
+    guard.native(LO)
+    _hold(guard, state=l7_abi.L7_NONE, ifindex=LO | l7_abi.HOP_INGRESS)
+    assert _run(guard, _seg()) == SHOT
+    assert _last(guard).reason == "not_held"
+
+  def test_a_forwarded_flows_record_on_a_native_port_goes_on(self, guard):
+    """A record without the flag is a link to leave by, as before."""
+    guard.native(LO)
+    _hold(guard)
+    assert _run_mark(guard, _seg()) == (NEXT, MARK | LINK)

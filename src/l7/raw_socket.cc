@@ -39,6 +39,53 @@ constexpr unsigned kTypeLow = 0xFF;
 // buffer the segment builder fills, and the Ethernet header.
 constexpr size_t kFrameMax = kEtherHeader + 0xFFFF;
 
+constexpr size_t kIpv4Ttl = 8;
+constexpr size_t kIpv4Check = 10;
+constexpr size_t kIpv6HopLimit = 7;
+constexpr uint8_t kIhlMask = 0x0F;
+constexpr size_t kIhlUnit = 4;
+constexpr uint8_t kHopCountMax = 0xFF;
+constexpr unsigned kWordShift = 16;
+constexpr uint32_t kWordMask = 0xFFFF;
+
+// The checksum of the IPv4 header `header`, its own field read as 0.
+auto Ipv4HeaderSum(std::span<const uint8_t> header) -> uint16_t {
+  uint32_t sum = 0;
+  for (size_t i = 0; i + 1 < header.size(); i += 2) {
+    if (i == kIpv4Check) {
+      continue;
+    }
+    sum += (static_cast<uint32_t>(header[i]) << kTypeShift) | header[i + 1];
+  }
+  while ((sum >> kWordShift) != 0) {
+    sum = (sum & kWordMask) + (sum >> kWordShift);
+  }
+  return static_cast<uint16_t>(~sum & kWordMask);
+}
+
+// Raises the TTL or hop limit of the packet `ip` by one (the IPv4
+// header's checksum made again), for the kernel's forwarding to take
+// off again. False where it is at its largest already.
+auto OneHopBack(std::span<uint8_t> ip) -> bool {
+  uint8_t version = ip[0] >> kVersionShift;
+  if (version == kVersion6) {
+    if (ip[kIpv6HopLimit] == kHopCountMax) {
+      return false;
+    }
+    ++ip[kIpv6HopLimit];
+    return true;
+  }
+  size_t ihl = (ip[0] & kIhlMask) * kIhlUnit;
+  if (ip[kIpv4Ttl] == kHopCountMax || ihl < kIpv4Min || ihl > ip.size()) {
+    return false;
+  }
+  ++ip[kIpv4Ttl];
+  uint16_t check = Ipv4HeaderSum(ip.first(ihl));
+  ip[kIpv4Check] = static_cast<uint8_t>(check >> kTypeShift);
+  ip[kIpv4Check + 1] = static_cast<uint8_t>(check & kTypeLow);
+  return true;
+}
+
 auto SetMark(int fd, uint32_t mark) -> int {
   if (::setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) {
     return errno;
@@ -111,6 +158,12 @@ auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
   out[kEtherTypeAt] = static_cast<uint8_t>(type >> kTypeShift);
   out[kEtherTypeAt + 1] = static_cast<uint8_t>(type & kTypeLow);
   std::memcpy(out.data() + kEtherHeader, packet.data(), packet.size());
+  // f-l7 builds what forwarding sends on, its TTL one less; a frame that
+  // enters the port is forwarded by the kernel, which takes the one off.
+  if (hop.ingress &&
+      !OneHopBack(out.subspan(kEtherHeader, packet.size()))) {
+    return {};
+  }
   return out.first(kEtherHeader + packet.size());
 }
 

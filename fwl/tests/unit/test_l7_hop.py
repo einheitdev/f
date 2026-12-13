@@ -7,8 +7,13 @@ forwarded segments of a flow and not the bytes f-l7 sends for it. So
 the client-facing XDP program records, for each segment of a held flow
 it lets through and the rules redirect to one port, that port and the
 MACs the segment left with (`fwl_l7_hop`), and f-l7 sends the flow's
-bytes as frames on that link. Anything else (the stack, a flood, a
-tagged frame) takes the record out, and f-l7 sends by the raw socket.
+bytes as frames on that link. A segment the rules pass to the kernel's
+forwarding records the port it came in by, flagged `HOP_INGRESS`, with
+the MACs it arrived with, where that port runs native XDP (fwd's
+`fwl_l7_inject`): the link guard turns f-l7's frame into that port's
+ingress, and the kernel forwards it as it forwarded the flow's own.
+Anything else (a pass on a port running generic XDP, a flood, a tagged
+frame) takes the record out, and f-l7 sends by the raw socket.
 
 Text first: the map, its sharing and lifetime, where the park marks a
 segment and where the wrapper records it, and nothing of it in an
@@ -75,6 +80,30 @@ class TestTheMap:
     with pytest.raises(l7_abi.L7AbiError):
       l7_abi.Hop.unpack(b"\0" * 15)
 
+  def test_an_ingress_record_is_flagged_in_its_ifindex(self):
+    """The flag keeps the value's 16 bytes: the pinned map keeps its
+    shape across a reload."""
+    hop = l7_abi.Hop(7 | l7_abi.HOP_INGRESS, b"\x02" * 6, b"\x04" * 6)
+    assert hop.ingress and hop.port == 7
+    assert not l7_abi.Hop(7, b"\x02" * 6, b"\x04" * 6).ingress
+    assert l7_abi.Hop.unpack(hop.pack()) == hop
+    assert len(hop.pack()) == 16
+    assert (f"#define FWL_L7_HOP_INGRESS 0x{l7_abi.HOP_INGRESS:08X}u"
+            in l7_abi.c_defines())
+
+  def test_the_native_ports_shared_pinned_and_kept(self):
+    kind = emitter._map_kind(l7_abi.INJECT_MAP)
+    assert kind.scope is emitter.MapScope.SHARED
+    assert kind.lifetime is emitter.MapLifetime.FLOW
+    prog = with_park(REDIRECT, "lan", 0)
+    files = emitter.emit_bundle(prog)
+    assert emitter._maybe_pin(l7park.INJECT_DECL, True) in files[
+      "lan.bpf.c"]
+    assert l7_abi.INJECT_MAP in emitter.persistent_map_names(prog)
+    decl = l7park.INJECT_DECL
+    assert "BPF_MAP_TYPE_HASH" in decl and "__type(key, __u32);" in decl
+    assert f"__uint(max_entries, {l7_abi.INJECT_MAX});" in decl
+
 
 class TestWhereItIsWritten:
   def test_the_park_marks_what_it_lets_through_of_a_held_flow(self):
@@ -110,6 +139,11 @@ class TestWhereItIsWritten:
     assert "eth->h_proto == bpf_htons(ETH_P_IP)" in hop_of
     assert "bpf_map_update_elem(&fwl_l7_hop" in hop_of
     assert "bpf_map_delete_elem(&fwl_l7_hop" in hop_of
+    # A pass to the stack: the port it came in by, where it runs native
+    # XDP alone.
+    passed = hop_of[hop_of.index("act == XDP_PASS"):]
+    assert "bpf_map_lookup_elem(&fwl_l7_inject, &in)" in passed
+    assert "in | FWL_L7_HOP_INGRESS" in passed
     after = src[src.index("static __always_inline int fwl_l7_after("):]
     assert "if (s->hop) fwl_l7_hop_of(ctx, s, act);" in after
     note = src[src.index("static __always_inline void fwl_l7_note("):]
@@ -121,6 +155,9 @@ class TestWhereItIsWritten:
                if k.endswith(".bpf.c") and "fwl_l7_park(" in v
                and 'SEC("tc")' in v)
     assert "fwl_l7_hop_of" not in src
+    # Nor does it declare the native ports: only an @xdp park reads
+    # them, and the program is at the verifier's 64 maps without.
+    assert l7_abi.INJECT_MAP not in src
     want = src[src.index("static __always_inline void fwl_l7_want_hop("):]
     want = want[:want.index("\n}\n")]
     assert "bpf_map" not in want
@@ -255,9 +292,11 @@ class TestRecorded:
     assert first is not None
     assert act == XdpAction.DROP and after == first
 
-  def test_a_flow_handed_to_the_stack_has_none(self):
-    """The rules pass the SYN up: the kernel forwards the flow, and
-    f-l7 sends through the output path as the kernel does."""
+  def test_a_flow_handed_to_the_stack_on_a_generic_port_has_none(self):
+    """The rules pass the segments up and the port is not one fwd
+    wrote as native: a frame turned into its ingress would meet the
+    park again (generic XDP runs on it), so f-l7 sends through the
+    output path, as before."""
     def run():
       with l7_bench.L7Bench(_src(ROUTED)) as b:
         b.heartbeat(l7_bench.now_ns())
@@ -266,6 +305,50 @@ class TestRecorded:
                                       flags="A"))
         return act, _hop(b, C4, S4, 40000)
     assert _in_netns(run) == (XdpAction.PASS, None)
+
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_a_flow_handed_to_the_stack_records_its_way_in(self, client,
+                                                         server):
+    """The port it came in by runs native XDP: the record is that port,
+    flagged, with the MACs the segment arrived with (the box's as
+    destination, the client's as source), for f-l7's frame to enter
+    it as the segment did. The SYN records nothing; a redirect of a
+    later segment replaces it, and a pass after that brings it back."""
+    def run():
+      with l7_bench.L7Bench(_src(ROUTED)) as b:
+        b.native(1)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(client, server, 40000, 443, seq=1, flags="S"))
+        after_syn = _hop(b, client, server, 40000)
+        ack = l7_bench.frame(client, server, 40000, 443, seq=2, ack=9,
+                             flags="A")
+        act, _ = b.run(ack)
+        return after_syn, act, _hop(b, client, server, 40000), ack[:12]
+    after_syn, act, hop, macs = _in_netns(run)
+    assert after_syn is None and act == XdpAction.PASS
+    assert hop == (1 | l7_abi.HOP_INGRESS, macs[:6].hex(":"),
+                   macs[6:12].hex(":"))
+
+  def test_a_guarded_flow_handed_to_the_stack_keeps_its_way_in(self):
+    def run():
+      with l7_bench.L7Bench(_src(ROUTED)) as b:
+        b.native(1)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=1, flags="S"))
+        b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9, flags="A"))
+        b.verdict(C4, S4, 40000, 443, l7_abi.L7_ALLOW, guard=len(HELLO))
+        first = _hop(b, C4, S4, 40000)
+        held, _ = b.run(l7_bench.frame(C4, S4, 40000, 443, seq=2, ack=9,
+                                       flags="PA", payload=HELLO))
+        after = _hop(b, C4, S4, 40000)
+        past, _ = b.run(l7_bench.frame(C4, S4, 40000, 443,
+                                       seq=2 + len(HELLO), ack=9,
+                                       flags="PA", payload=b"x" * 10))
+        return first, held, after, past, _hop(b, C4, S4, 40000)
+    first, held, after, past, last = _in_netns(run)
+    assert first is not None and first[0] & l7_abi.HOP_INGRESS
+    assert held == XdpAction.DROP and after == first
+    assert past == XdpAction.PASS and last == first
 
   def test_a_flood_has_none(self):
     def run():

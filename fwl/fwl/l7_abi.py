@@ -241,11 +241,21 @@ LOCAL_MAX = 1024
 # segment left with. The client-facing XDP program writes it whenever
 # it forwards a segment of a held flow (a pending flow's ACK, the
 # handshake's first; a guarded flow's segment past the guard) and takes
-# it out when one goes anywhere else (to the stack, a tagged frame).
+# it out when one goes anywhere else (a tagged frame, a flood, a drop).
 # f-l7 sends the flow's segments as whole frames on that link (an
 # AF_PACKET socket fwd hands it), so they leave as the forwarded ones
 # did, routed by the lookup forwarding made (an `ip rule iif` one
 # included); with no entry, by the raw socket.
+#
+# A segment the rules hand to the kernel's forwarding (XDP_PASS) is
+# recorded too, where the port it came in by runs native XDP (fwd's
+# `INJECT_MAP`): its ifindex with `HOP_INGRESS` set, and the MACs it
+# arrived with (the port's own as destination, the client's as
+# source). f-l7 sends such a flow's segments as frames on that port,
+# and the link guard turns each into the port's ingress
+# (`bpf_redirect` with BPF_F_INGRESS), so the kernel receives it as it
+# received the flow's own segments and forwards it the same way: the
+# route lookup with its input interface, netfilter's conntrack and NAT.
 HOP_MAP = "fwl_l7_hop"
 HOP_MAX = 16384
 # ifindex, dmac, smac.
@@ -253,6 +263,19 @@ HOP_FORMAT = "<I6s6s"
 _HOP = struct.Struct(HOP_FORMAT)
 HOP_SIZE = _HOP.size
 HOP_OFFSETS = {"ifindex": 0, "dmac": 4, "smac": 10}
+# The bit of a record's ifindex that says the frame enters the port
+# rather than leaves by it. An ifindex is a positive int, so the bit is
+# never one of its own, and the value keeps its 16 bytes: the pinned
+# map, kept across a reload, keeps its shape.
+HOP_INGRESS = 0x80000000
+# The ports a frame may be turned into the ingress of: those running
+# native XDP, keyed by ifindex (u32), a u8 value of 1, which fwd writes
+# at every load. Native XDP does not run on a frame that enters by a
+# redirect, so the park does not hold f-l7's bytes again; generic XDP
+# does, so a port running it is not here, and a flow through it is
+# sent by the raw socket.
+INJECT_MAP = "fwl_l7_inject"
+INJECT_MAX = 1024
 # The last frame the link guard refused (one slot), for fwd to name in
 # its log and as a drop event; how many it refused is the
 # `link_refused` slot of the tally.
@@ -270,6 +293,7 @@ REFUSAL_REASONS = {
   4: "no_link",
   5: "other_macs",
   6: "not_held",
+  7: "generic_xdp",
 }
 REASON = {name: value for value, name in REFUSAL_REASONS.items()}
 
@@ -314,6 +338,16 @@ class Hop:
   ifindex: int
   dmac: bytes
   smac: bytes
+
+  @property
+  def ingress(self) -> bool:
+    """Whether the frame enters the port (`HOP_INGRESS`)."""
+    return bool(self.ifindex & HOP_INGRESS)
+
+  @property
+  def port(self) -> int:
+    """The interface, without `HOP_INGRESS`."""
+    return self.ifindex & ~HOP_INGRESS
 
   def pack(self) -> bytes:
     """The value's 16 bytes."""
@@ -508,6 +542,8 @@ def c_defines() -> str:
     f"#define FWL_L7_RST_TTL {RST_TTL}",
     f"#define FWL_L7_LOCAL_MAX {LOCAL_MAX}",
     f"#define FWL_L7_HOP_MAX {HOP_MAX}",
+    f"#define FWL_L7_HOP_INGRESS 0x{HOP_INGRESS:08X}u",
+    f"#define FWL_L7_INJECT_MAX {INJECT_MAX}",
     f"#define FWL_L7_CFG_LINK_MARK {CFG_LINK_MARK}",
   ]
   lines += [f"#define FWL_L7_REFUSE_{name.upper()} {value}"

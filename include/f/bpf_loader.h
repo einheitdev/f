@@ -559,6 +559,9 @@ struct ZoneBundleHandles {
   /// The link each held flow's segments last left by (`fwl_l7_hop`),
   /// which f-l7 reads; -1 in a bundle compiled before it.
   int l7_hop_fd = -1;
+  /// The ports running native XDP (`fwl_l7_inject`, f/l7_local.h),
+  /// which fwd writes at every load; -1 in a bundle compiled before it.
+  int l7_inject_fd = -1;
   std::set<LocalAddress> l7_local_written;
   nlohmann::json l7_manifest;
   /// The manifest's `zone_ids` for the endpoints zones: the id an

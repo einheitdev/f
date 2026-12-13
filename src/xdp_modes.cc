@@ -220,4 +220,15 @@ auto XdpGenericReasons(const std::vector<XdpPortReport>& ports,
   return arr;
 }
 
+auto NativeXdpPorts(const std::vector<XdpPortReport>& ports)
+    -> std::set<uint32_t> {
+  std::set<uint32_t> out;
+  for (const auto& p : ports) {
+    if (!p.generic && p.ifindex > 0) {
+      out.insert(static_cast<uint32_t>(p.ifindex));
+    }
+  }
+  return out;
+}
+
 }  // namespace f

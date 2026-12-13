@@ -87,6 +87,33 @@ struct LocalAddressSync {
 auto SyncLocalAddresses(int fd4, int fd6, std::set<LocalAddress>* written,
                         const LocalAddressOps& ops) -> LocalAddressSync;
 
+/// The ports into whose ingress a held flow's frame may be turned
+/// (`f::l7::kInjectMap`): those running native XDP. f-l7 sends the
+/// bytes of a flow the datapath handed to the kernel's forwarding as a
+/// frame on the port the flow came in by, and the link guard turns it
+/// into that port's ingress, so the kernel forwards it as it forwarded
+/// the flow's own segments (by its input interface, `ip rule iif`).
+/// Native XDP does not run on such a frame; generic XDP does, and the
+/// park would hold it again, so a port running generic XDP is left
+/// out, and a flow through it is sent by the raw socket. fwd writes the
+/// map at every load, after the XDP modes are settled.
+struct InjectPortOps {
+  /// The ports the map holds now.
+  std::function<std::set<uint32_t>(int fd)> read_map;
+  /// Write or delete one key; 0 or a negative errno.
+  std::function<int(int fd, uint32_t ifindex)> put;
+  std::function<int(int fd, uint32_t ifindex)> erase;
+};
+
+/// The kernel's own: the bpf map calls.
+auto KernelInjectPortOps() -> InjectPortOps;
+
+/// Bring the map `fd` (-1: the bundle has none) to `want` and nothing
+/// else: additions first, then what an earlier load left that is not
+/// wanted. "" on success, or the first write that failed.
+auto SyncInjectPorts(int fd, const std::set<uint32_t>& want,
+                     const InjectPortOps& ops) -> std::string;
+
 }  // namespace f
 
 #endif  // INCLUDE_F_L7_LOCAL_H_
