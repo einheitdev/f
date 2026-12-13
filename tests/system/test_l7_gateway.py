@@ -229,7 +229,7 @@ redirect to wan
 
 @xdp(wan)
 redirect to lan if pkt.proto == tcp and pkt.src_port in [80, 443, 8443] and
-  conntrack(pkt).state in [established, related]
+  conntrack(pkt).state in [established, related] and not l7
 dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN2} and
