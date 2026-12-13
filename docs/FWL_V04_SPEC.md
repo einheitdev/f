@@ -2664,6 +2664,8 @@ Three checksums: the outer header's for its source, the embedded header's for it
 
 Everything else (ICMP that is no error, an ICMP error that names no translated flow, a later fragment whose first fragment was not seen (§ IP fragments)) is not translated. IPv6 is translated by `services6` (§ IPv6 Services, below), never by `services`; an ICMPv6 error about an IPv6 Service flow is not translated in this version.
 
+**The stack.** The refusal is built (56 bytes, 96 for IPv6), and the IPv6 flow being translated read (40 bytes), in a one-slot per-CPU array of the object's own (`fwl_svc_scratch`, `fwl_svc6_scratch`: private, never pinned, nothing in them outlives the packet), not on the stack. An endpoints zone's `@tc_ingress` holds both families' translation and the zone's whole policy in one frame, and Linux 6.6 counts each frame of a chain in 32-byte steps against the verifier's 512 bytes: with them on the stack the agent's dual-stack pods hook was refused there (544). A `snat_remote` zone, which drops instead of refusing, has no refusal and no IPv4 slot.
+
 ### IPv6 Services: `services6`
 
 ```fwl
