@@ -14,6 +14,7 @@
 
 #include "f/l7_abi.h"
 #include "f/l7_local.h"
+#include "f/xdp_modes.h"
 
 namespace f {
 namespace {
@@ -187,6 +188,74 @@ TEST(L7LocalTest, TheKernelsListIsRead) {
   std::set<LocalAddress> got;
   EXPECT_TRUE(KernelLocalAddressOps().read_addresses(&got));
   for (const auto& a : got) EXPECT_TRUE(a.family == 4 || a.family == 6);
+}
+
+// The native ports' map, in memory.
+struct FakeInject {
+  std::set<uint32_t> map;
+  int fail_put = 0;
+  int puts = 0;
+  int erases = 0;
+
+  auto Ops() -> InjectPortOps {
+    return {.read_map = [this](int) { return map; },
+            .put =
+                [this](int, uint32_t idx) {
+                  ++puts;
+                  if (fail_put == static_cast<int>(idx)) return -EPERM;
+                  map.insert(idx);
+                  return 0;
+                },
+            .erase =
+                [this](int, uint32_t idx) {
+                  ++erases;
+                  map.erase(idx);
+                  return 0;
+                }};
+  }
+};
+
+TEST(L7InjectTest, TheMapIsTheCompilers) {
+  EXPECT_EQ(l7::kInjectMap, "fwl_l7_inject");
+  EXPECT_EQ(l7::kInjectMax, 1024U);
+  EXPECT_EQ(l7::kHopIngress, 0x80000000U);
+}
+
+TEST(L7InjectTest, TheNativePortsAreWrittenAndNoOther) {
+  FakeInject k;
+  // An earlier load's port, gone generic or gone.
+  k.map = {9};
+  EXPECT_EQ(SyncInjectPorts(3, {2, 4}, k.Ops()), "");
+  EXPECT_EQ(k.map, (std::set<uint32_t>{2, 4}));
+  EXPECT_EQ(k.erases, 1);
+  // The same again touches nothing.
+  EXPECT_EQ(SyncInjectPorts(3, {2, 4}, k.Ops()), "");
+  EXPECT_EQ(k.puts, 2);
+  EXPECT_EQ(k.erases, 1);
+}
+
+TEST(L7InjectTest, NoMapNothingToDo) {
+  FakeInject k;
+  EXPECT_EQ(SyncInjectPorts(-1, {2}, k.Ops()), "");
+  EXPECT_EQ(k.puts, 0);
+}
+
+TEST(L7InjectTest, AFailedWriteIsSaidAndTheRestWritten) {
+  FakeInject k;
+  k.fail_put = 2;
+  k.map = {7};
+  auto err = SyncInjectPorts(3, {2, 4}, k.Ops());
+  EXPECT_NE(err.find("port 2"), std::string::npos) << err;
+  EXPECT_EQ(k.map, (std::set<uint32_t>{4}));
+}
+
+TEST(L7InjectTest, OnlyNativePortsAreNative) {
+  std::vector<XdpPortReport> ports(3);
+  ports[0].ifindex = 2;
+  ports[1].ifindex = 3;
+  ports[1].generic = true;
+  ports[2].ifindex = 5;
+  EXPECT_EQ(NativeXdpPorts(ports), (std::set<uint32_t>{2, 5}));
 }
 
 }  // namespace

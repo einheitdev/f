@@ -25,6 +25,13 @@
 /// forwarded ones did, after the route lookup forwarding made, and
 /// meets the interface's tc egress as the raw socket's packets do. A
 /// send the kernel refuses on the link goes by the raw socket.
+///
+/// Where the datapath handed the flow to the kernel's forwarding on a
+/// port running native XDP, the record is that port's ingress
+/// (`LinkHop::ingress`): f-l7 sends the frame the client sent on that
+/// port, and the link guard turns it into the port's ingress, so the
+/// kernel forwards it as it forwarded the flow's own segments (its
+/// input interface, netfilter's conntrack and NAT).
 
 #ifndef INCLUDE_F_L7_RAW_SOCKET_H_
 #define INCLUDE_F_L7_RAW_SOCKET_H_
@@ -52,8 +59,12 @@ auto MakeLinkSocket(uint32_t mark) -> std::expected<int, std::string>;
 
 /// The frame `packet` leaves as on `hop`'s link: the next hop's and
 /// the interface's MACs, the EtherType of the packet's version, then
-/// the packet. Empty for a packet that is neither IPv4 nor IPv6, or
-/// longer than `out`.
+/// the packet. Where `hop` is a port's ingress (the flow was handed to
+/// the kernel's forwarding), the frame is the one the client sent: its
+/// MACs, and the TTL or hop limit one more than f-l7 made it (the
+/// IPv4 header's checksum made again), since the kernel takes one off
+/// as it forwards. Empty for a packet that is neither IPv4 nor IPv6,
+/// longer than `out`, or (into a port) at a TTL of 255.
 auto BuildFrame(std::span<const uint8_t> packet, const LinkHop& hop,
                 std::span<uint8_t> out) -> std::span<const uint8_t>;
 

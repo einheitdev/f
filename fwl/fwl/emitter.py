@@ -1125,6 +1125,19 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    l7_abi.INJECT_MAP, MapScope.SHARED,
+    "the ports running native XDP, which fwd writes at every load: where "
+    "a held flow the kernel forwards may have f-l7's frames enter as its "
+    "own segments did, and the link guard may turn them into the "
+    "port's ingress",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "written by fwd, from no policy. A map discarded at a reload would "
+      "send a held flow the kernel forwards by the raw socket until fwd "
+      "wrote it again"
+    ),
+  ),
+  _MapKind(
     l7_abi.REFUSAL_MAP, MapScope.SHARED,
     "the last frame the link guard refused, which fwd reads to name it",
     lifetime=MapLifetime.POLICY,
@@ -1165,7 +1178,8 @@ _LITERAL_NAME_RE = re.compile(r"\w+")
 
 
 # The Layer 7 maps a unit declares only where it holds flows.
-_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS + (l7_abi.HOP_MAP,)
+_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS + (
+  l7_abi.HOP_MAP, l7_abi.INJECT_MAP)
 
 
 def persistent_map_names(
@@ -1251,6 +1265,7 @@ def persistent_map_names(
       names.append(l7_abi.CFG_MAP)
       names.extend(l7_abi.LOCAL_MAPS)
       names.append(l7_abi.HOP_MAP)
+      names.append(l7_abi.INJECT_MAP)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):
@@ -14241,7 +14256,7 @@ def emit_l7_companion(zone: str, pinned: bool = True) -> str:
 
 def emit_l7_guard(pinned: bool = True) -> str:
   """The link guard (`l7_guard.py`): the conntrack maps, the park's
-  heartbeat, tally and link records, each the zone objects' own
+  heartbeat, tally, link records and native ports, each the zone objects' own
   declaration, pinned (but where `pinned` is False, for the tests), and
   the last refusal."""
   pin = functools.partial(_maybe_pin, pinned=pinned)

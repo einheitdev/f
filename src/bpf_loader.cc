@@ -1854,6 +1854,7 @@ auto CloseZoneBundle(ZoneBundleHandles& handles) -> void {
   handles.l7_local4_fd = -1;
   handles.l7_local6_fd = -1;
   handles.l7_hop_fd = -1;
+  handles.l7_inject_fd = -1;
   handles.l7_local_written.clear();
   handles.l7_manifest = nullptr;
   handles.endpoint_zone_ids.clear();
@@ -1999,6 +2000,10 @@ auto SyncObjectMaps(
   }
   if (handles.l7_hop_fd < 0) {
     handles.l7_hop_fd = FindMap(obj, std::string(l7::kHopMap).c_str());
+  }
+  if (handles.l7_inject_fd < 0) {
+    handles.l7_inject_fd =
+        FindMap(obj, std::string(l7::kInjectMap).c_str());
   }
 
   // Populate this object's geoip LPM tries from the bundle's
@@ -3785,6 +3790,17 @@ auto LoadZoneBundle(std::string_view bundle_dir,
     spdlog::warn("Layer 7: the box's own addresses: {}; a connection to "
                  "the box may be held for f-l7 until they are written",
                  s.error);
+  }
+  // The ports running native XDP, now that the modes are settled: where
+  // a held flow the kernel forwards may have f-l7's frames enter as its
+  // own segments did (f/l7_local.h).
+  if (const auto err = SyncInjectPorts(handles.l7_inject_fd,
+                                       NativeXdpPorts(handles.xdp_ports),
+                                       KernelInjectPortOps());
+      !err.empty()) {
+    spdlog::warn("Layer 7: the ports running native XDP: {}; a held flow "
+                 "the kernel forwards is sent by the raw socket there",
+                 err);
   }
   return handles;
 }

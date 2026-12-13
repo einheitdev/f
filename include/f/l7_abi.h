@@ -102,14 +102,25 @@ inline constexpr uint32_t kLocalMax = 1024;
 /// program writes it on each forwarded segment of a held flow, and
 /// takes it out when one goes anywhere else.
 inline constexpr std::string_view kHopMap = "fwl_l7_hop";
+/// The bit of a record's ifindex that says the flow was handed to the
+/// kernel's forwarding (`l7_abi.HOP_INGRESS`): the record is the port
+/// its segments came in by and the MACs they arrived with, and the link
+/// guard turns f-l7's frame into that port's ingress.
+inline constexpr uint32_t kHopIngress = 0x80000000u;
+/// The ports running native XDP (`l7_abi.INJECT_MAP`), keyed by ifindex
+/// (u32), each value a byte of 1: which fwd writes at every load, and
+/// the park and the link guard read. Only into such a port may a frame
+/// be turned to its ingress: generic XDP would hold it again.
+inline constexpr std::string_view kInjectMap = "fwl_l7_inject";
+inline constexpr uint32_t kInjectMax = 1024;
 /// The last frame the link guard refused (`l7_abi.REFUSAL_MAP`), and
 /// the guard's program (`l7_guard.PROGRAM`).
 inline constexpr std::string_view kRefusalMap = "fwl_l7_refusal";
 inline constexpr std::string_view kLinkGuardProgram = "fwl_l7_link_guard";
 /// Why the guard refused a frame (`l7_abi.REFUSAL_REASONS`), by value.
-inline constexpr std::array<std::string_view, 7> kRefusalReasons = {
-    "unknown", "not_ip", "group_destination", "not_tcp",
-    "no_link", "other_macs", "not_held"};
+inline constexpr std::array<std::string_view, 8> kRefusalReasons = {
+    "unknown", "not_ip",     "group_destination", "not_tcp",
+    "no_link", "other_macs", "not_held",          "generic_xdp"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
 inline constexpr std::array<std::string_view, 32> kStatNames = {
@@ -233,10 +244,16 @@ auto RawTupleOf(const Tuple& tuple) -> RawTuple;
 
 /// The link a held flow's segments left by, decoded: the interface,
 /// and the destination and source MACs of the frame forwarding sent.
+/// With `ingress`, the flow was handed to the kernel's forwarding: the
+/// interface is the port its segments came in by, the MACs those they
+/// arrived with, and a frame sent on it enters that port (the link
+/// guard turns it into the port's ingress), to be forwarded as they
+/// were.
 struct LinkHop {
   uint32_t ifindex = 0;
   std::array<uint8_t, 6> dmac{};
   std::array<uint8_t, 6> smac{};
+  bool ingress = false;
 };
 
 /// `fwl_l7_hop`, by the flow's tuple. An interface so the send path

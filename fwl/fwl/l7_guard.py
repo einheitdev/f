@@ -19,6 +19,17 @@ that appears later), lets such a frame leave only as what f-l7 is for:
 - of a flow conntrack holds for f-l7 (pending or allowed, guarded or
   not), or a RST of one it denied.
 
+Where the record says the flow was handed to the kernel's forwarding
+(`l7_abi.HOP_INGRESS`: the port the flow came in by, with the MACs its
+segments arrived with), the frame is not sent out: it is turned into
+that port's ingress (`bpf_redirect` with BPF_F_INGRESS), the link bit
+taken off its mark, so the kernel receives it as it received the
+flow's own segments and forwards it the same way, by its input
+interface (`ip rule iif`), through netfilter's conntrack and NAT. Only
+on a port in `l7_abi.INJECT_MAP` (native XDP, which does not run on a
+redirected frame); elsewhere it is refused (`generic_xdp`), and f-l7
+sends it by the raw socket.
+
 Anything else is dropped, counted in the park's tally (`link_refused`)
 and kept as the last refusal (`fwl_l7_refusal`), which fwd logs and
 records as a drop event. A frame without both marks (every other
@@ -144,8 +155,9 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   s.t.family = s.family;
   s.tcp_flags = th[13];
   struct fwl_l7_hop *hop = bpf_map_lookup_elem(&fwl_l7_hop, &s.t);
-  if (!hop || hop->ifindex != skb->ifindex)
+  if (!hop || (hop->ifindex & ~FWL_L7_HOP_INGRESS) != skb->ifindex)
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NO_LINK);
+  __u32 ingress = hop->ifindex & FWL_L7_HOP_INGRESS;
   if (!fwl_l7_same_mac(hop->dmac, s.eth) ||
       !fwl_l7_same_mac(hop->smac, s.eth + 6))
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_OTHER_MACS);
@@ -167,7 +179,19 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   if (!v || v->l7_state == FWL_L7_NONE ||
       (v->l7_state == FWL_L7_DENY && !(s.tcp_flags & 0x04)))
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_HELD);
-  return FWL_TCX_NEXT;
+  if (!ingress) return FWL_TCX_NEXT;
+  // A flow the kernel forwards: the frame enters the port the flow's
+  // segments came in by, as they did, and is routed as they were (its
+  // input interface, netfilter's conntrack and NAT). Only on a port
+  // running native XDP, which does not run on a redirected frame:
+  // generic XDP would hold it again. It goes on with the link bit
+  // taken off, so that where forwarding sends it, this program lets
+  // it pass as it does a raw socket's packet.
+  __u32 port = skb->ifindex;
+  if (!bpf_map_lookup_elem(&fwl_l7_inject, &port))
+    return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_GENERIC_XDP);
+  skb->mark &= ~(__u32)*link;
+  return bpf_redirect(port, BPF_F_INGRESS);
 }
 """
 
@@ -177,7 +201,7 @@ def decls(pin) -> str:
   emitter's `_maybe_pin`)."""
   return "\n".join([
     pin(l7park.CFG_DECL), pin(l7park.STATS_DECL), pin(l7park.HOP_DECL),
-    pin(REFUSAL_DECL)])
+    pin(l7park.INJECT_DECL), pin(REFUSAL_DECL)])
 
 
 def manifest() -> dict:

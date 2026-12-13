@@ -101,7 +101,11 @@ auto FdHopMap::Lookup(const Tuple& key) -> std::optional<LinkHop> {
     return std::nullopt;
   }
   LinkHop hop;
-  hop.ifindex = v.ifindex;
+  hop.ifindex = v.ifindex & ~kHopIngress;
+  hop.ingress = (v.ifindex & kHopIngress) != 0;
+  if (hop.ifindex == 0) {
+    return std::nullopt;
+  }
   std::memcpy(hop.dmac.data(), &v.dmac[0], hop.dmac.size());
   std::memcpy(hop.smac.data(), &v.smac[0], hop.smac.size());
   return hop;

@@ -17,6 +17,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace f::l7 {
@@ -76,6 +77,92 @@ TEST(BuildFrame, APacketLongerThanTheBufferIsNoFrame) {
   EXPECT_TRUE(BuildFrame(Packet(4, 60), Hop9(), buf).empty());
   std::vector<uint8_t> fits(14 + 60);
   EXPECT_EQ(BuildFrame(Packet(4, 60), Hop9(), fits).size(), 74U);
+}
+
+// A real IPv4 header of 20 bytes, its checksum right, at TTL `ttl`.
+auto Ipv4(uint8_t ttl) -> std::vector<uint8_t> {
+  std::vector<uint8_t> p = {0x45, 0x00, 0x00, 0x3C, 0x12, 0x34, 0x40, 0x00,
+                            ttl,  0x06, 0x00, 0x00, 10,   0,    0,    2,
+                            198,  51,   100,  7};
+  p.resize(60, 0x5A);
+  uint32_t sum = 0;
+  for (size_t i = 0; i < 20; i += 2) {
+    sum += (static_cast<uint32_t>(p[i]) << 8) | p[i + 1];
+  }
+  while ((sum >> 16) != 0) {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+  }
+  p[10] = static_cast<uint8_t>((~sum >> 8) & 0xFF);
+  p[11] = static_cast<uint8_t>(~sum & 0xFF);
+  return p;
+}
+
+// Whether the IPv4 header at `ip` sums to 0xFFFF, as a right one does.
+auto HeaderSumsRight(std::span<const uint8_t> ip) -> bool {
+  uint32_t sum = 0;
+  for (size_t i = 0; i < 20; i += 2) {
+    sum += (static_cast<uint32_t>(ip[i]) << 8) | ip[i + 1];
+  }
+  while ((sum >> 16) != 0) {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+  }
+  return sum == 0xFFFF;
+}
+
+TEST(BuildFrame, IntoAPortTheTtlIsTheOneTheClientSent) {
+  // f-l7 built the segment as forwarding sends it on (TTL 63 for the
+  // client's 64); the kernel takes one off again as it forwards a frame
+  // that enters a port.
+  auto packet = Ipv4(63);
+  std::vector<uint8_t> buf(2048);
+  LinkHop hop = Hop9();
+  hop.ingress = true;
+  auto frame = BuildFrame(packet, hop, buf);
+  ASSERT_EQ(frame.size(), 14U + 60U);
+  EXPECT_TRUE(std::equal(hop.dmac.begin(), hop.dmac.end(), frame.begin()));
+  EXPECT_EQ(frame[14 + 8], 64);
+  EXPECT_TRUE(HeaderSumsRight(frame.subspan(14)));
+  // Only the TTL and the checksum differ from what f-l7 built.
+  for (size_t i = 0; i < packet.size(); ++i) {
+    if (i == 8 || i == 10 || i == 11) {
+      continue;
+    }
+    EXPECT_EQ(frame[14 + i], packet[i]) << i;
+  }
+  // The packet itself is not touched: a fallback sends it as built.
+  EXPECT_EQ(packet[8], 63);
+  // Out of a port, as forwarded already: as built.
+  hop.ingress = false;
+  auto out = BuildFrame(packet, hop, buf);
+  ASSERT_EQ(out.size(), 74U);
+  EXPECT_EQ(out[14 + 8], 63);
+}
+
+TEST(BuildFrame, IntoAPortTheHopLimitIsTheOneTheClientSent) {
+  auto packet = Packet(6, 80);
+  packet[7] = 63;
+  std::vector<uint8_t> buf(2048);
+  LinkHop hop = Hop9();
+  hop.ingress = true;
+  auto frame = BuildFrame(packet, hop, buf);
+  ASSERT_EQ(frame.size(), 14U + 80U);
+  EXPECT_EQ(frame[14 + 7], 64);
+  EXPECT_EQ(packet[7], 63);
+}
+
+TEST(BuildFrame, IntoAPortATtlAtItsLargestIsNoFrame) {
+  std::vector<uint8_t> buf(2048);
+  LinkHop hop = Hop9();
+  hop.ingress = true;
+  EXPECT_TRUE(BuildFrame(Ipv4(255), hop, buf).empty());
+  auto six = Packet(6, 80);
+  six[7] = 255;
+  EXPECT_TRUE(BuildFrame(six, hop, buf).empty());
+  // An IPv4 header longer than the packet says it is no header.
+  auto odd = Ipv4(63);
+  odd[0] = 0x4F;
+  odd.resize(40);
+  EXPECT_TRUE(BuildFrame(odd, hop, buf).empty());
 }
 
 /// A datagram socket pair: what is "sent" on one end is read on the

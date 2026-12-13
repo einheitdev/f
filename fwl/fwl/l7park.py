@@ -184,10 +184,23 @@ struct {{
 """
 
 
+# The ports whose ingress a held flow's frame may enter
+# (`l7_abi.INJECT_MAP`): those running native XDP, which fwd writes.
+INJECT_DECL = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, {l7_abi.INJECT_MAX});
+  __type(key, __u32);
+  __type(value, __u8);
+}} {l7_abi.INJECT_MAP} SEC(".maps");
+"""
+
+
 def shared_decls() -> str:
   """The pinnable maps, each its own block for `_maybe_pin`."""
   blocks = [ring_decl(i) for i in range(l7_abi.RINGS)]
-  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL]
+  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL,
+             INJECT_DECL]
   return "\n".join(blocks)
 
 
@@ -830,7 +843,13 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
 // The link a segment `fwl_l7_want_hop` marked left by, recorded for
 // its flow: a redirect to one port of an untagged frame, as the rules
 // left it (the next hop's MACs `fwl_route_l2` wrote, or the frame's
-// own where it bridged). Anything else (the stack, a flood, a tagged
+// own where it bridged). A pass to the kernel's forwarding is recorded
+// as the port it came in by, flagged FWL_L7_HOP_INGRESS, with the MACs
+// it arrived with, where that port runs native XDP (fwl_l7_inject,
+// which fwd writes): f-l7's frame then enters that port as the
+// segment did, and the kernel routes it by its input interface, as it
+// routed the flow's own. Anything else (a pass on a port running
+// generic XDP, which would hold the frame again; a flood, a tagged
 // frame, a drop) takes the record out, and f-l7 sends by the raw
 // socket, through the output path, as before there was one.
 static __always_inline void fwl_l7_hop_of(struct xdp_md *ctx,
@@ -841,11 +860,20 @@ static __always_inline void fwl_l7_hop_of(struct xdp_md *ctx,
   void *data_end = (void *)(long)ctx->data_end;
   struct ethhdr *eth = data;
   __u32 ifindex = s->redir;
-  if (act == XDP_REDIRECT && ifindex && ifindex != 0xFFFFFFFFu &&
-      (void *)(eth + 1) <= data_end &&
-      (eth->h_proto == bpf_htons(ETH_P_IP) ||
-       eth->h_proto == bpf_htons(ETH_P_IPV6))) {
+  int ip = (void *)(eth + 1) <= data_end &&
+           (eth->h_proto == bpf_htons(ETH_P_IP) ||
+            eth->h_proto == bpf_htons(ETH_P_IPV6));
+  if (ip && act == XDP_REDIRECT && ifindex && ifindex != 0xFFFFFFFFu) {
     s->hop_val.ifindex = ifindex;
+    __builtin_memcpy(s->hop_val.dmac, eth->h_dest, 6);
+    __builtin_memcpy(s->hop_val.smac, eth->h_source, 6);
+    bpf_map_update_elem(&fwl_l7_hop, &s->hop_key, &s->hop_val, BPF_ANY);
+    return;
+  }
+  __u32 in = ctx->ingress_ifindex;
+  if (ip && act == XDP_PASS && !(in & FWL_L7_HOP_INGRESS) &&
+      bpf_map_lookup_elem(&fwl_l7_inject, &in)) {
+    s->hop_val.ifindex = in | FWL_L7_HOP_INGRESS;
     __builtin_memcpy(s->hop_val.dmac, eth->h_dest, 6);
     __builtin_memcpy(s->hop_val.smac, eth->h_source, 6);
     bpf_map_update_elem(&fwl_l7_hop, &s->hop_key, &s->hop_val, BPF_ANY);

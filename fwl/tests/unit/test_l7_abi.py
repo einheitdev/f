@@ -183,6 +183,9 @@ class TestTheCppHeader:
     assert f'kLocalMap6 = "{l7_abi.LOCAL_MAPS[1]}"' in header
     assert f"kLocalMax = {l7_abi.LOCAL_MAX};" in header
     assert f'kHopMap = "{l7_abi.HOP_MAP}"' in header
+    assert f"kHopIngress = 0x{l7_abi.HOP_INGRESS:08X}u;" in header
+    assert f'kInjectMap = "{l7_abi.INJECT_MAP}"' in header
+    assert f"kInjectMax = {l7_abi.INJECT_MAX};" in header
     assert f'kRefusalMap = "{l7_abi.REFUSAL_MAP}"' in header
 
   def test_refusal_reasons(self, header):
