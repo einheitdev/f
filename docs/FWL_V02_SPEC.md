@@ -150,6 +150,9 @@ are restricted to numeric port fields).
     chain (out of scope for v0.2). The behaviour is documented and
     testable, and the corpus must include a Hop-by-Hop case to lock
     it down.
+  - Superseded: every prelude now walks the chain, up to five
+    headers, and reads the transport header where it ends
+    (FWL_V04_SPEC.md § Parse-through).
   - L3 fields (`pkt.src_ip6`, `pkt.dst_ip6`) are still readable on
     packets with extension headers: the addresses live in the
     fixed header, which is always at offset 14.
@@ -1051,6 +1054,7 @@ in v0.2`.
 - **IPv6 ranges (`a..b`)**: use a CIDR or list.
 - **IPv6 extension-header chasing**: frames with extension headers
   do not match L4 rules, but the parser does not walk the chain.
+  (Since superseded: FWL_V04_SPEC.md § Parse-through.)
 - **IPv4-mapped equivalence**: `::ffff:1.2.3.4` matches only IPv6
   packets carrying that mapped address; it does not match an IPv4
   packet from `1.2.3.4`.

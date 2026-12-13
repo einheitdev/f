@@ -291,7 +291,7 @@ drop if pkt.vlan_priority >= 6
 default drop
 ```
 
-A tagged frame is parsed through its 802.1Q header, so every other field means what it means on the inner packet. On an untagged frame `pkt.vlan_id` is 0.
+A tagged frame is parsed through its tag, so every other field means what it means on the inner packet: through an 802.1Q or 802.1ad (`0x88A8`) tag and an 802.1Q tag behind it, where `pkt.vlan_id` and `pkt.vlan_priority` are the outer tag's. On an untagged frame `pkt.vlan_id` is 0. IPv4 options and up to five IPv6 extension headers are read past the same way, so a rule by port matches the port behind them ([FWL_V04_SPEC.md § Parse-through](../FWL_V04_SPEC.md#parse-through-what-every-prelude-reads-past)).
 
 ## Truncated and malformed packets
 
