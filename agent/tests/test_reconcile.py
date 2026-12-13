@@ -1,6 +1,7 @@
 """The reconciler against a fake fd and a fake compiler: what is written,
 in what order, and when a compile happens."""
 
+import dataclasses
 import datetime
 import json
 import os
@@ -403,6 +404,37 @@ def test_bootstrap_keeps_a_policy_loaded_at_runtime(env):
   assert os.readlink(os.path.join(paths.compiled_dir, "current")) == loaded
   assert {n: open(os.path.join(config.table_dir, f"{n}.txt"),
                   encoding="utf-8").read() for n in plan.tables} == tables
+
+def test_bootstrap_restages_a_policy_by_name_once_layer7_is_off(env):
+  # helm upgrade with l7.enabled false while an FQDNPolicy's tls was in
+  # force (docs/conformance.md, "0.18.0-dev with L7 on"): `current` held
+  # connections for f-l7, fd with Layer 7 off refused it at every start
+  # without counting a failed start, and the new f pod crash-looped.
+  fd, rec, config, paths, compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert rec.bootstrap(empty)
+  first = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  os.symlink(first, os.path.join(paths.compiled_dir, "last-known-good"))
+  open(os.path.join(paths.compiled_dir, first, "l7.json"), "w").close()
+  layer7 = dataclasses.replace(config, l7=True)
+  with_l7 = reconcile.Reconciler(fd, layer7, paths, compiler=rec.compiler)
+  # Layer 7 on: kept, armed and not failed.
+  assert not with_l7.bootstrap(empty)
+  assert os.readlink(os.path.join(paths.compiled_dir, "current")) == first
+  # Layer 7 off: restaged under a new name, which holds nothing.
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  assert rec.bootstrap(empty)
+  second = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert second != first
+  assert not reconcile.bundle_holds(
+    os.path.join(paths.compiled_dir, second))
+  assert not rec.bootstrap(empty)
+  assert len(compiled) == 2
+
+def test_bundle_holds_reads_the_l7_ruleset(tmp_path):
+  assert not reconcile.bundle_holds(str(tmp_path))
+  (tmp_path / "l7.json").write_text("{}")
+  assert reconcile.bundle_holds(str(tmp_path))
 
 def test_failed_start_reads_only_a_record_naming_the_version(tmp_path):
   d = str(tmp_path)

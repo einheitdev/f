@@ -181,6 +181,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            # fd.yaml's l7: a policy that holds connections for f-l7 is
+            # not kept for an fd that will not run it.
+            - name: config
+              mountPath: /etc/f-cni-config
+              readOnly: true
             - name: state
               mountPath: /var/lib/f
             - name: tmp

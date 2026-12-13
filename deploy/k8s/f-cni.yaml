@@ -31,7 +31,9 @@
 #   wireguard     with `encryption: wireguard`: the WireGuard device, and
 #                 reverse-path filtering off on it alone (privileged)
 #   bootstrap     compiles the empty cluster's policy if no policy of the
-#                 agent's is current, so fd has a bundle to boot
+#                 agent's is current, or the current one holds connections
+#                 for f-l7 and Layer 7 is now off, so fd has a bundle to
+#                 boot
 #   fd            the datapath: privileged, the node's bpffs shared
 #   agent         f-agent: the API, identities, translation, fd's tables
 #                 and endpoints; writes the CNI configuration once fd
@@ -909,6 +911,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            # fd.yaml's l7: a policy that holds connections for f-l7 is
+            # not kept for an fd that will not run it.
+            - name: config
+              mountPath: /etc/f-cni-config
+              readOnly: true
             - name: state
               mountPath: /var/lib/f
             - name: tmp
