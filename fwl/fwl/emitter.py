@@ -10138,18 +10138,22 @@ def _emit_condition(
   node: ast.Condition,
   counter_slots: dict[str, int] | None = None,
   zone_name: str | None = None,
+  *,
+  counters: str,
 ) -> str:
   """Emit a C boolean expression for `node`. Parens for safety.
 
   `zone_name` is the zone of the @xdp block being emitted; it folds
   any `pkt.zone` comparison to a compile-time 1/0 (v0.4 § 6.4).
+  `counters` is the program's counter array (`MapNames.counters`),
+  which a `count(name)` reads: in a bundle, the zone's own.
   """
   if isinstance(node, ast.Comparison):
     return _emit_comparison(node)
   if isinstance(node, ast.PairIn):
     return _emit_pair_in(node)
   if isinstance(node, ast.CountCompare):
-    return _emit_count_compare(node, counter_slots or {})
+    return _emit_count_compare(node, counter_slots or {}, counters)
   if isinstance(node, ast.ConntrackStateCompare):
     return _emit_ct_state_compare(node)
   if isinstance(node, ast.ZoneCompare):
@@ -10157,15 +10161,19 @@ def _emit_condition(
   if isinstance(node, ast.BoolField):
     return _emit_bool_field(node)
   if isinstance(node, ast.NotOp):
-    return f"!({_emit_condition(node.inner, counter_slots, zone_name)})"
+    inner = _emit_condition(node.inner, counter_slots, zone_name,
+                            counters=counters)
+    return f"!({inner})"
   if isinstance(node, ast.AndOp):
     parts = [
-      _emit_condition(c, counter_slots, zone_name) for c in node.operands
+      _emit_condition(c, counter_slots, zone_name, counters=counters)
+      for c in node.operands
     ]
     return "(" + " && ".join(parts) + ")"
   if isinstance(node, ast.OrOp):
     parts = [
-      _emit_condition(c, counter_slots, zone_name) for c in node.operands
+      _emit_condition(c, counter_slots, zone_name, counters=counters)
+      for c in node.operands
     ]
     return "(" + " || ".join(parts) + ")"
   raise NotImplementedError(
@@ -10190,15 +10198,17 @@ def _emit_zone_compare(node: ast.ZoneCompare, zone_name: str | None) -> str:
 def _emit_count_compare(
   node: ast.CountCompare,
   counter_slots: dict[str, int],
+  counters: str,
 ) -> str:
-  """Emit a C expression for count(name) op value."""
+  """Emit a C expression for count(name) op value, read from the
+  counter array `counters`."""
   slot = counter_slots.get(node.call.counter_name)
   if slot is None:
     return "0"
   val = node.operand.value  # type: ignore[union-attr]
   return (
     f"({{ __u32 _ck = {slot}; "
-    f"__u64 *_cv = bpf_map_lookup_elem(&fwl_counters, &_ck); "
+    f"__u64 *_cv = bpf_map_lookup_elem(&{counters}, &_ck); "
     f"_cv ? (*_cv {node.op} {val}) : (0 {node.op} {val}); }})"
   )
 
@@ -10921,7 +10931,8 @@ def _emit_rule(
 
   if rule.condition is None:
     return f"  {{\n    {fire_block}\n  }}\n"
-  expr = _emit_condition(rule.condition, counter_slots, zone_name)
+  expr = _emit_condition(rule.condition, counter_slots, zone_name,
+                         counters=names.counters())
   return f"  if ({expr}) {{\n    {fire_block}\n  }}\n"
 
 
@@ -13152,7 +13163,8 @@ def _emit_zone_source(
       route_helpers = l7park.note_redirects(route_helpers)
     route_helpers = (l7park.early(target.is_tc) + "\n" + route_helpers
                      + l7park.late(target.is_tc))
-    hold = (_emit_condition(park.hold, counter_slots, zone_name)
+    hold = (_emit_condition(park.hold, counter_slots, zone_name,
+                            counters=names.counters())
             if park is not None else None)
     if l7_active:
       l7_pre = l7park.pre_call(hold)

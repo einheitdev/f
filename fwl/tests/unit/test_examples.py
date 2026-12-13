@@ -18,10 +18,11 @@ So every test here runs a shipped example through the interpreter with
 a packet that a real segment produces, and asserts the verdict.
 """
 import pathlib
+import shutil
 
 import pytest
 
-from fwl import analyzer, ast, interpreter, parser, pkt
+from fwl import analyzer, ast, cli, interpreter, parser, pkt
 from fwl.interpreter import XdpAction
 
 EXAMPLES = pathlib.Path(__file__).resolve().parents[2] / "examples"
@@ -63,6 +64,35 @@ class TestEveryExampleCompiles:
   ))
   def test_analyzes(self, name):
     analyzer.analyze(parser.parse(_example(name)))
+
+  @pytest.mark.parametrize("name", sorted(
+    p.name for p in EXAMPLES.glob("*.fw")
+  ))
+  def test_compiles_as_a_bundle(self, name, tmp_path, capsys):
+    # What `fwl compile --bundle` builds, and what `fd` loads: every
+    # object, not only the analysis. dogfood_v03.fw analyzed and still
+    # built no object, its `count(all_traffic)` reading a counter map
+    # the bundle names per zone.
+    if shutil.which("clang") is None:
+      pytest.skip("no clang")
+    program = analyzer.analyze(parser.parse(_example(name)))
+    cli._emit_bundle_dir(program, tmp_path, _geoip_data(program))
+    err = capsys.readouterr().err
+    sources = {p.name.removesuffix(".bpf.c")
+               for p in tmp_path.glob("*.bpf.c")}
+    objects = {p.name.removesuffix(".bpf.o")
+               for p in tmp_path.glob("*.bpf.o")}
+    assert sources and sources == objects, err
+    assert "warning: no compiled object" not in err
+
+
+def _geoip_data(program):
+  """A documentation prefix of each family for every country a
+  geoip() names, as `fwl compile --geoip` requires."""
+  codes = sorted({c for _, call in cli._collect_bundle_geoip(program)
+                  for c in call.codes})
+  return {c: [f"192.0.2.{i}/32", f"2001:db8::{i:x}/128"]
+          for i, c in enumerate(codes, 1)}
 
 
 class TestStormShieldLanSide:
