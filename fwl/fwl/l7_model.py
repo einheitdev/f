@@ -8,8 +8,9 @@ the flow; each takes the flow's conntrack entry (or None) and returns
 what the program does with the segment and what the entry is after it.
 
 `LAYER7_REDESIGN.md` § 2.2 to § 2.12, with `LAYER7_PHASE1.md`'s
-findings 3 (no released prefix in the datapath) and 4 (the park makes
-the entry, and marks it).
+findings 3 (no released prefix in the datapath), 4 (the park makes
+the entry, and marks it) and 6 (milestone 7: what goes up to the tc
+companion).
 """
 from __future__ import annotations
 
@@ -42,19 +43,28 @@ class Segment:
   ack_seq: int = 0
   paylen: int = 0
   parsed: str = TCP
+  # No IPv4 options and no IPv6 extension headers: a segment the tc
+  # companion rewrites into RSTs.
+  plain: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
 class Outcome:
   """What the program does with a segment.
 
-  `drop`: the segment goes no further. `copy`: the kind of copy event
-  it puts in a ring (`l7_abi.KIND_*`), or None. `stat`: the
-  `l7_abi.STATS` slot it moves, or None.
+  `drop`: the segment goes no further towards the server. `copy`: the
+  kind of copy event it puts in a ring (`l7_abi.KIND_*`), or None.
+  `stat`: the `l7_abi.STATS` slot it moves, or None. `up`: the tag
+  (`l7_abi.META_*`) it goes up to the zone's tc companion with: a
+  RESET at once; a STRIP (a Fast Open SYN) where the block's rules
+  forward it. `tx`: the RST to the client goes back in its place
+  (XDP_TX).
   """
   drop: bool
   copy: int | None = None
   stat: str | None = None
+  up: int | None = None
+  tx: bool = False
 
 
 def _sub32(a: int, b: int) -> int:
@@ -103,20 +113,20 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     return Outcome(False), entry
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
-    if seg.paylen:
-      return Outcome(True, stat="tfo_drop"), entry
+    # A Fast Open SYN is a SYN to the park; a forward of it goes up.
+    up = l7_abi.META_STRIP if seg.paylen else None
     base = (seg.seq + 1) & 0xFFFFFFFF
     if entry is not None:
       e = r(entry, last_seen_ns=now)
       if e.l7_state == l7_abi.L7_ALLOW and not closed(e.state):
-        return Outcome(False, stat="syn_live"), e
+        return Outcome(False, stat="syn_live", up=up), e
       state = e.state
       if e.l7_state != l7_abi.L7_PENDING or closed(e.state):
         state = 0x81
-      return Outcome(False, stat="syn"), r(
+      return Outcome(False, stat="syn", up=up), r(
         e, state=state, l7_base=base, l7_guard=0, l7_copies=0,
         l7_rule=l7_abi.RULE_NONE, l7_state=l7_abi.L7_PENDING)
-    return Outcome(False, stat="syn"), CtValue(
+    return Outcome(False, stat="syn", up=up), CtValue(
       last_seen_ns=now, packets=1, state=0x81,
       l7_state=l7_abi.L7_PENDING, l7_base=base, l7_rule=l7_abi.RULE_NONE)
   if entry is None:
@@ -147,7 +157,10 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
       return Outcome(False, stat="unavailable_bypass"), r(
         e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
         l7_state=l7_abi.L7_ALLOW)
-    return Outcome(True, stat="unavailable_drop"), e
+    if seg.plain:
+      return Outcome(True, stat="unavailable_drop",
+                     up=l7_abi.META_RESET), e
+    return Outcome(True, stat="unavailable_drop", tx=True), e
   if e.l7_copies < l7_abi.COPIES_PENDING:
     return (Outcome(True, copy=l7_abi.KIND_PENDING, stat="copy"),
             r(e, l7_copies=e.l7_copies + 1))

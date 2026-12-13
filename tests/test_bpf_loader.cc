@@ -2061,6 +2061,34 @@ TEST_F(BundlePlanTest, AProgramZoneWithNoInterfacesIsReported) {
             (std::vector<std::string>{"lan"}));
 }
 
+TEST_F(BundlePlanTest, AHoldingZonesCompanionIsInThePlan) {
+  // LAYER7_PHASE1.md milestone 7: a zone that holds flows for f-l7
+  // has a tc ingress companion, which goes on its ports with its XDP
+  // program.
+  auto plan = Plan(R"({"version":"0.4",
+    "zones":[{"name":"lan","interfaces":["lan0"]}],
+    "programs":[{"zone":"lan","object":"lan.bpf.o"}],
+    "l7":{"zones":{"lan":{"zone_id":1,"fail":"closed"}},
+          "companions":{"lan":{"source":"lan.l7tc.bpf.c",
+                               "object":"lan.l7tc.bpf.o",
+                               "program":"fwl_l7_tc"}}}})");
+  ASSERT_TRUE(plan.l7_companion_error.empty());
+  ASSERT_EQ(plan.l7_companions.size(), 1U);
+  EXPECT_EQ(plan.l7_companions["lan"].object, "lan.l7tc.bpf.o");
+  EXPECT_EQ(plan.l7_companions["lan"].program, "fwl_l7_tc");
+}
+
+TEST_F(BundlePlanTest, ACompanionThatDidNotCompileIsAnError) {
+  auto plan = Plan(R"({"version":"0.4",
+    "zones":[{"name":"lan","interfaces":["lan0"]}],
+    "programs":[{"zone":"lan","object":"lan.bpf.o"}],
+    "l7":{"zones":{"lan":{"zone_id":1,"fail":"closed"}},
+          "companions":{"lan":{"object":null,"program":"fwl_l7_tc"}}}})");
+  EXPECT_TRUE(plan.l7_companions.empty());
+  EXPECT_NE(plan.l7_companion_error.find("did not compile"),
+            std::string::npos);
+}
+
 TEST_F(BundlePlanTest, AnUnreadableManifestPlansNothing) {
   EXPECT_TRUE(
       PlanBundleAttach((scratch_ / "absent").string())

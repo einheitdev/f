@@ -22,8 +22,17 @@ and dropped; its ACKs, FINs and RSTs pass. After f-l7's ALLOW a
 segment passes, unless it reaches into the guarded range, which is
 copied and dropped for f-l7 to answer with the decided bytes. A DENY
 drops. A heartbeat older than a second is f-l7 gone: a pending flow's
-data is dropped (closed) or the flow is allowed uninspected (bypass),
-and a guard ends in either mode.
+data is dropped and both ends reset (closed) or the flow is allowed
+uninspected (bypass), and a guard ends in either mode.
+
+Two things are handed to the zone's tc ingress companion
+(`l7_companion.py`, milestone 7), with a tag in the XDP metadata
+(`fwl_l7_tag`): a Fast Open SYN the rules forwarded, which the park
+marks and `fwl_l7_after` (around the entry program, `wrap`) passes up
+with the port its redirect chose (`fwl_l7_note`), for the companion to
+strip its data and send it there; and a fail-closed segment, for the
+companion's RST to each side. Where no metadata can be had, the SYN is
+dropped and the client's RST goes back by XDP_TX (`fwl_l7_rst_tx`).
 
 `fwl_l7_reply` is the server-facing side, on the reverse key: a
 denied flow's replies are dropped, and an acknowledgment past
@@ -38,7 +47,10 @@ flow's next segment into an orphan.
 """
 from __future__ import annotations
 
+import re
+
 from fwl import l7_abi
+from fwl import l7_companion
 from fwl import log_abi
 
 # What `fwl_l7_parse` found.
@@ -47,6 +59,9 @@ _PARSE_DEFS = """\
 #define FWL_L7_P_TCP 1
 #define FWL_L7_P_FRAG 2
 #define FWL_L7_P_MALFORMED 3
+// What `fwl_l7_park` returns for a segment the block's rules go on
+// with; every other value is the XDP action the segment ends with.
+#define FWL_L7_GO (-1)
 """
 
 
@@ -78,13 +93,19 @@ struct {{
 }} {l7_abi.STATS_MAP} SEC(".maps");
 """
 
-# Per CPU, never pinned: the event being built, its copied bytes, and
-# the wire tuple remembered before the block's rewrites. XDP runs a
-# packet to its end on one CPU, so the slot is the packet's alone.
+# Per CPU, never pinned: the event being built, its copied bytes, the
+# wire tuple remembered before the block's rewrites, and for a Fast
+# Open SYN the park let through, the mark that says so and the port a
+# redirect of it chose. XDP runs a packet to its end on one CPU, so the
+# slot is the packet's alone.
 SCRATCH_DECL = f"""\
 struct fwl_l7_scratch {{
+  // A copy goes into the ring as `ev` and `data` in one: nothing may
+  // come between them.
   struct fwl_l7_event ev;
   __u8 data[FWL_L7_COPY_MAX];
+  __u32 tfo;
+  __u32 redir;
 }};
 
 struct {{
@@ -93,6 +114,24 @@ struct {{
   __type(key, __u32);
   __type(value, struct fwl_l7_scratch);
 }} {l7_abi.SCRATCH_MAP} SEC(".maps");
+"""
+
+# Before the zone's redirect helpers, which call it.
+NOTE_HELPER = """\
+// A redirect of the segment the park marked as a Fast Open SYN: the
+// port it goes to, which the tc companion sends it out of once the
+// data is off (`fwl_l7_after`). A flood to every port of a zone (a
+// bridged frame into a zone of several interfaces) is ~0: the
+// companion sends to one port, so that SYN is dropped instead and the
+// client sends a plain one.
+static __always_inline void fwl_l7_note(void *devmap, __u32 slot,
+                                        __u64 flags) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s || !s->tfo) return;
+  __u32 *ifindex = flags ? 0 : bpf_map_lookup_elem(devmap, &slot);
+  s->redir = ifindex ? *ifindex : 0xFFFFFFFFu;
+}
 """
 
 
@@ -392,12 +431,187 @@ RING_CASES  }
   if (rc) fwl_l7_bump(FWL_L7_ST_RING_FULL);
 }
 
+// Passes the segment up to the zone's tc companion (l7_companion.py):
+// the tag in front of it in the XDP metadata, and its IP length field
+// overwritten, so that the stack drops it if no companion is there to
+// put the field back. A tagged segment nobody answers is therefore a
+// dropped one, as the park dropped it before the companion existed,
+// and never one forwarded with its data unseen. 0 when tagged; -1 when
+// the driver keeps no metadata, with nothing changed.
+static __always_inline int fwl_l7_tag(struct xdp_md *ctx,
+                                      const struct fwl_l7_pkt *p,
+                                      __u8 kind, __u32 ifindex,
+                                      __u32 base) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return -1;
+  // The tuple the client sent to, for its RST. The XDP NAT translates
+  // IPv4 alone, so an IPv6 segment's own tuple is it.
+  __u32 wsa = 0, wda = 0;
+  __u16 wsp = 0, wdp = 0;
+  if (p->family == 4 && s->ev.wire.family == 4) {
+    wsa = s->ev.wire.saddr[0];
+    wda = s->ev.wire.daddr[0];
+    wsp = bpf_htons(s->ev.wire.sport);
+    wdp = bpf_htons(s->ev.wire.dport);
+  }
+  int size = (int)sizeof(struct fwl_l7_meta);
+  if (bpf_xdp_adjust_meta(ctx, -size)) return -1;
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct fwl_l7_meta *m = (void *)(long)ctx->data_meta;
+  __u16 *len = data + (p->l3_off & 0x1F) + (p->family == 4 ? 2 : 4);
+  if ((void *)(m + 1) > data || (void *)(len + 1) > data_end) {
+    bpf_xdp_adjust_meta(ctx, size);
+    return -1;
+  }
+  m->magic = FWL_L7_META_MAGIC;
+  m->kind = kind;
+  m->family = p->family;
+  m->l3_len = *len;
+  m->l4_off = p->l4_off;
+  m->pad = 0;
+  m->ifindex = ifindex;
+  m->base = base;
+  m->wire_saddr = wsa;
+  m->wire_daddr = wda;
+  m->wire_sport = wsp;
+  m->wire_dport = wdp;
+  *len = FWL_L7_META_POISON;
+  return 0;
+}
+
+// The sum of `words` 16-bit words at `p`, within the frame.
+static __always_inline __u32 fwl_l7_sum(void *p, void *data_end,
+                                        int words) {
+  __u32 sum = 0;
+  __u16 *w = p;
+  for (int i = 0; i < words; i++) {
+    if ((void *)(w + i + 1) > data_end) break;
+    sum += w[i];
+  }
+  return sum;
+}
+
+static __always_inline __u16 fwl_l7_fold(__u32 sum) {
+  sum = (sum & 0xFFFF) + (sum >> 16);
+  sum = (sum & 0xFFFF) + (sum >> 16);
+  return (__u16)~sum;
+}
+
+// The RST to the client alone, built in the segment's own frame and
+// sent back out of the port it came in by: what the companion's two
+// RSTs come down to where they cannot be had (LAYER7_PHASE1.md
+// finding 6). As f-l7 builds it (src/l7/segments.cc `BuildRst`): from
+// the tuple the client sent to, at the sequence number the client
+// acknowledged, RST alone, a TTL of 64, no options. Any VLAN tags stay:
+// the answer goes back on the link the segment came by. 0 when built.
+static __always_inline int fwl_l7_rst_tx(struct xdp_md *ctx,
+                                         const struct fwl_l7_pkt *p) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return -1;
+  struct fwl_l7_tuple w = s->ev.wire;
+  if (w.family != p->family) fwl_l7_tuple_of(p, &w);
+  __u32 seq = bpf_htonl(p->ack_seq);
+  __u32 l3 = p->l3_off & 0x1F;
+  __u32 want = l3 + (p->family == 4 ? 40 : 60);
+  __u32 have = bpf_xdp_get_buff_len(ctx);
+  if (have < want) return -1;
+  if (have > want && bpf_xdp_adjust_tail(ctx, -(int)(have - want)))
+    return -1;
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  if ((void *)(eth + 1) > data_end) return -1;
+  __u8 mac[6];
+  __builtin_memcpy(mac, eth->h_dest, 6);
+  __builtin_memcpy(eth->h_dest, eth->h_source, 6);
+  __builtin_memcpy(eth->h_source, mac, 6);
+  struct tcphdr *t;
+  __u32 sum;
+  if (p->family == 4) {
+    struct iphdr *ip = data + l3;
+    t = (void *)(ip + 1);
+    if ((void *)(t + 1) > data_end) return -1;
+    __builtin_memset(ip, 0, sizeof(*ip));
+    ip->version = 4;
+    ip->ihl = 5;
+    ip->tot_len = bpf_htons(40);
+    ip->ttl = FWL_L7_RST_TTL;
+    ip->protocol = IPPROTO_TCP;
+    ip->saddr = w.daddr[0];
+    ip->daddr = w.saddr[0];
+    ip->check = fwl_l7_fold(fwl_l7_sum(ip, data_end, 10));
+    sum = fwl_l7_sum(&ip->saddr, data_end, 4);
+  } else {
+    struct ipv6hdr *ip6 = data + l3;
+    t = (void *)(ip6 + 1);
+    if ((void *)(t + 1) > data_end) return -1;
+    __builtin_memset(ip6, 0, 8);
+    ip6->version = 6;
+    ip6->payload_len = bpf_htons(20);
+    ip6->nexthdr = IPPROTO_TCP;
+    ip6->hop_limit = FWL_L7_RST_TTL;
+    __builtin_memcpy(&ip6->saddr, w.daddr, 16);
+    __builtin_memcpy(&ip6->daddr, w.saddr, 16);
+    sum = fwl_l7_sum(&ip6->saddr, data_end, 16);
+  }
+  __builtin_memset(t, 0, sizeof(*t));
+  t->source = bpf_htons(w.dport);
+  t->dest = bpf_htons(w.sport);
+  t->seq = seq;
+  ((__u8 *)t)[12] = 0x50;
+  ((__u8 *)t)[13] = 0x04;
+  sum += bpf_htons(IPPROTO_TCP) + bpf_htons(20) +
+         fwl_l7_sum(t, data_end, 10);
+  t->check = fwl_l7_fold(sum);
+  return 0;
+}
+
+// A pending flow's data segment met while f-l7 is gone, in a zone that
+// fails closed (LAYER7_REDESIGN.md § 2.12): dropped, and both ends
+// told, so that neither waits out its own timeout (the client's
+// handshake has completed, and the server holds an established
+// socket). The server's RST goes at `base`, the client's first data
+// byte, which is what the server expects next: no byte of a pending
+// flow has reached it. The companion sends both; where the segment
+// cannot be passed up to it (no XDP metadata), or carries IPv4 options
+// or IPv6 extension headers the companion would have to carry into
+// both RSTs, the client's alone goes back from here.
+static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base) {
+  if (p->l4_off == (p->family == 4 ? 20 : 40) &&
+      !fwl_l7_tag(ctx, p, FWL_L7_META_RESET, 0, base)) {
+    fwl_l7_bump(FWL_L7_ST_RESET_UP);
+    return XDP_PASS;
+  }
+  if (!fwl_l7_rst_tx(ctx, p)) {
+    fwl_l7_bump(FWL_L7_ST_RESET_TX);
+    return XDP_TX;
+  }
+  return XDP_DROP;
+}
+
+// Marks the segment as a Fast Open SYN for `fwl_l7_after`.
+static __always_inline void fwl_l7_mark_tfo(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  s->tfo = 1;
+  s->redir = 0;
+}
+
 // The client-facing side, for a segment the hold predicate matched.
-// Returns 1 to drop the segment (held, or refused), 0 to go on with
-// the block's rules. On 0, *rule is the rule f-l7 allowed the flow by
-// (FWL_L7_RULE_BYPASS for the fail mode's), or FWL_L7_RULE_NONE for a
-// segment of a flow nobody has decided: the handshake, a pending
-// flow's ACK, a flow from before the park.
+// Returns the XDP action the segment ends with (XDP_DROP when it is
+// held or refused; XDP_PASS when it is passed up to the tc companion,
+// XDP_TX when the client's RST goes back in its place), or
+// FWL_L7_GO to go on with the block's rules. On FWL_L7_GO, *rule is the
+// rule f-l7 allowed the flow by (FWL_L7_RULE_BYPASS for the fail
+// mode's), or FWL_L7_RULE_NONE for a segment of a flow nobody has
+// decided: the handshake, a pending flow's ACK, a flow from before the
+// park.
 static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
                                        int fail_open, __u32 *rule) {
   __u32 ifindex = ctx->ingress_ifindex;
@@ -405,30 +619,29 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
   int r = fwl_l7_parse(ctx, &p);
   if (r == FWL_L7_P_FRAG) {
     fwl_l7_bump(FWL_L7_ST_FRAG_DROP);
-    return 1;
+    return XDP_DROP;
   }
   if (r == FWL_L7_P_MALFORMED) {
     fwl_l7_bump(FWL_L7_ST_MALFORMED);
-    return 1;
+    return XDP_DROP;
   }
-  if (r != FWL_L7_P_TCP) return 0;
+  if (r != FWL_L7_P_TCP) return FWL_L7_GO;
   __u64 now = bpf_ktime_get_ns();
   struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
   if ((p.flags & 0x12) == 0x02) {
-    // A SYN. With data (Fast Open) it is dropped until the tc
-    // companion strips it (milestone 7); the client resends a plain
-    // SYN on its timer.
-    if (p.paylen) {
-      fwl_l7_bump(FWL_L7_ST_TFO_DROP);
-      return 1;
-    }
+    // A SYN. One with data (Fast Open) is a SYN to the park all the
+    // same; it is marked, and if the rules forward it, it goes up to
+    // the zone's tc companion instead, which strips the data and sends
+    // it on (`fwl_l7_after`). The client then sends the data again as
+    // ordinary segments, which are held (LAYER7_REDESIGN.md § 2.11).
+    if (p.paylen) fwl_l7_mark_tfo();
     if (v) {
       v->last_seen_ns = now;
       if (v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state)) {
         // A live allowed flow's tuple: not a new connection, and the
         // server answers it with a challenge ACK.
         fwl_l7_bump(FWL_L7_ST_SYN_LIVE);
-        return 0;
+        return FWL_L7_GO;
       }
       if (v->l7_state != FWL_L7_PENDING || fwl_l7_closed(v->state))
         v->state = 0x81;
@@ -438,51 +651,51 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
       v->l7_rule = FWL_L7_RULE_NONE;
       v->l7_state = FWL_L7_PENDING;
       fwl_l7_bump(FWL_L7_ST_SYN);
-      return 0;
+      return FWL_L7_GO;
     }
     if (!fwl_l7_ct_new(&p, now)) {
       fwl_l7_bump(FWL_L7_ST_CT_FULL);
-      return 1;
+      return XDP_DROP;
     }
     fwl_l7_bump(FWL_L7_ST_SYN);
-    return 0;
+    return FWL_L7_GO;
   }
   if (!v) {
     // Evicted while held, or a flow from before the park: its data
     // would reach the server undecided.
     if (p.paylen) {
       fwl_l7_bump(FWL_L7_ST_ORPHAN);
-      return 1;
+      return XDP_DROP;
     }
-    return 0;
+    return FWL_L7_GO;
   }
   if (v->l7_state == FWL_L7_NONE) {
     fwl_l7_bump(FWL_L7_ST_UNTRACKED);
-    return 0;
+    return FWL_L7_GO;
   }
   v->last_seen_ns = now;
   v->state = fwl_l7_marks(v->state, p.flags);
   if (v->l7_state == FWL_L7_DENY) {
     fwl_l7_bump(FWL_L7_ST_DENY_DROP);
-    return 1;
+    return XDP_DROP;
   }
   if (v->l7_state == FWL_L7_ALLOW) {
     *rule = v->l7_rule;
     if (!v->l7_guard || !p.paylen) {
       fwl_l7_bump(FWL_L7_ST_DECIDED);
-      return 0;
+      return FWL_L7_GO;
     }
     __s32 off = (__s32)(p.seq - v->l7_base);
     if (off >= (__s32)v->l7_guard) {
       fwl_l7_bump(FWL_L7_ST_DECIDED);
-      return 0;
+      return FWL_L7_GO;
     }
     if (fwl_l7_stale(now)) {
       // f-l7, and with it the decided bytes, is gone: the client's own
       // retransmission is the only copy left (decision 5).
       v->l7_guard = 0;
       fwl_l7_bump(FWL_L7_ST_GUARD_STALE);
-      return 0;
+      return FWL_L7_GO;
     }
     if (off + (__s32)p.paylen > 0 && v->l7_copies < FWL_L7_COPIES_MAX) {
       v->l7_copies += 1;
@@ -491,11 +704,11 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     } else {
       fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
     }
-    return 1;
+    return XDP_DROP;
   }
   if (!p.paylen) {
     fwl_l7_bump(FWL_L7_ST_PENDING_PASS);
-    return 0;
+    return FWL_L7_GO;
   }
   if (fwl_l7_stale(now)) {
     if (fail_open) {
@@ -504,10 +717,10 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
       v->l7_state = FWL_L7_ALLOW;
       *rule = FWL_L7_RULE_BYPASS;
       fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
-      return 0;
+      return FWL_L7_GO;
     }
     fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
-    return 1;
+    return fwl_l7_reset(ctx, &p, v->l7_base);
   }
   if (v->l7_copies < FWL_L7_COPIES_PENDING) {
     v->l7_copies += 1;
@@ -516,7 +729,39 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
   } else {
     fwl_l7_bump(FWL_L7_ST_COPY_CAP);
   }
-  return 1;
+  return XDP_DROP;
+}
+
+// Runs on what the block's rules returned (`wrap`). A Fast Open SYN
+// the park marked goes where the rules sent it only once its data is
+// off: a forward of it (XDP_PASS to the stack, or XDP_REDIRECT to the
+// port `fwl_l7_note` saw) is passed up to the tc companion with that
+// destination in the tag instead, and the companion strips the data and
+// sends it on. Whatever else the rules did with it stands. Where the
+// companion cannot be told, the SYN is dropped, and the client sends a
+// plain one on its timer.
+static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s || !s->tfo) return act;
+  s->tfo = 0;
+  if (act != XDP_PASS && act != XDP_REDIRECT) return act;
+  __u32 ifindex = 0;
+  if (act == XDP_REDIRECT) {
+    ifindex = s->redir;
+    if (!ifindex || ifindex == 0xFFFFFFFFu) {
+      fwl_l7_bump(FWL_L7_ST_TFO_DROP);
+      return XDP_DROP;
+    }
+  }
+  struct fwl_l7_pkt p = {};
+  if (fwl_l7_parse(ctx, &p) != FWL_L7_P_TCP ||
+      fwl_l7_tag(ctx, &p, FWL_L7_META_STRIP, ifindex, 0)) {
+    fwl_l7_bump(FWL_L7_ST_TFO_DROP);
+    return XDP_DROP;
+  }
+  fwl_l7_bump(FWL_L7_ST_TFO_STRIP);
+  return XDP_PASS;
 }
 
 // The server-facing side, on the reverse key, before any reverse
@@ -543,10 +788,66 @@ static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
 """.replace("RING_CASES", _ring_cases())
 
 
+def early() -> str:
+  """The constants, structs, scratch map and `fwl_l7_note`: what must
+  come before the zone's redirect helpers (`note_redirects`)."""
+  return (l7_abi.c_defines() + _PARSE_DEFS + "\n" + l7_abi.C_STRUCTS + "\n"
+          + SCRATCH_DECL + "\n" + NOTE_HELPER)
+
+
+def late() -> str:
+  """The park's helpers, after the IPv6 chain walk they read through."""
+  return HELPERS
+
+
 def helpers() -> str:
   """The constants, structs, scratch map and helpers, in order."""
-  return (l7_abi.c_defines() + _PARSE_DEFS + "\n" + l7_abi.C_STRUCTS + "\n"
-          + SCRATCH_DECL + "\n" + HELPERS)
+  return early() + "\n" + late()
+
+
+# A redirect into a destination zone's devmap, as the zone's redirect
+# helper writes it (`emitter._ROUTE_ZONE_TEMPLATE`).
+_REDIRECT_RE = re.compile(
+  r"^(?P<indent>[ ]*)return bpf_redirect_map\((?P<map>&fwl_devmap_\w+), "
+  r"(?P<slot>[^,]+), (?P<flags>[^)]+)\);$", re.MULTILINE)
+
+
+def note_redirects(route_helpers: str) -> str:
+  """The redirect helpers of a block with a park, each telling
+  `fwl_l7_note` where it sends the segment before it does."""
+  return _REDIRECT_RE.sub(
+    r"\g<indent>fwl_l7_note(\g<map>, \g<slot>, \g<flags>);\n"
+    r"\g<indent>return bpf_redirect_map(\g<map>, \g<slot>, \g<flags>);",
+    route_helpers)
+
+
+# The entry of every program an object holds, as the emitter writes it.
+_PROGRAM_HEAD_RE = re.compile(
+  r'SEC\("xdp"\)\nint (fwl_\w+)\(struct xdp_md \*ctx\) \{')
+
+# The suffix of an entry program's body once `wrap` stands in its place.
+BODY_SUFFIX = "_l7"
+
+_WRAPPER_TEMPLATE = """\
+SEC("xdp")
+int {entry}(struct xdp_md *ctx) {{
+  return fwl_l7_after(ctx, {entry}{suffix}(ctx));
+}}
+"""
+
+
+def wrap(programs: str) -> str:
+  """`programs` (an object's entry program) with every program handing
+  what its body returned to `fwl_l7_after`: a Fast Open SYN the rules
+  forwarded goes up to the companion. Applied last, after the verdict
+  counter and the answer to a `reject`, which see the SYN as it
+  arrived."""
+  entries = _PROGRAM_HEAD_RE.findall(programs)
+  bodies = _PROGRAM_HEAD_RE.sub(
+    rf"static __always_inline int \1{BODY_SUFFIX}(struct xdp_md *ctx) {{",
+    programs)
+  return bodies + "\n" + "\n".join(
+    _WRAPPER_TEMPLATE.format(entry=e, suffix=BODY_SUFFIX) for e in entries)
 
 
 def pre_call(hold: str | None) -> str:
@@ -579,17 +880,15 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
           "    fwl_l7_bump(FWL_L7_ST_UNREACHABLE);\n"
           "    return XDP_DROP;\n"
           "  }\n")
+  head = (f"  if ({hold}) {{\n"
+          f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
+          f"    int fwl_l7a = {call};\n"
+          f"    if (fwl_l7a != FWL_L7_GO)\n"
+          f"      return fwl_l7a;\n")
   if dispatch is None:
-    return lost + (f"  if ({hold}) {{\n"
-                   f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
-                   f"    if ({call})\n"
-                   f"      return XDP_DROP;\n"
-                   f"  }}\n")
+    return lost + head + "  }\n"
   cases = "".join(f"    case {label}:\n{body}" for label, body in dispatch)
-  return lost + (f"  if ({hold}) {{\n"
-                 f"    __u32 fwl_l7r = FWL_L7_RULE_NONE;\n"
-                 f"    if ({call})\n"
-                 f"      return XDP_DROP;\n"
+  return lost + (f"{head}"
                  f"    switch (fwl_l7r) {{\n"
                  f"{cases}"
                  f"    default:\n"
@@ -627,4 +926,13 @@ def manifest(program) -> dict | None:
     "stats": l7_abi.STATS_MAP,
     "stat_names": list(l7_abi.STATS),
     "zones": held,
+    # Each holding zone's tc ingress companion, which fwd attaches to
+    # the zone's interfaces beside its XDP program (milestone 7).
+    # `object` is None where it did not compile (`fwl compile` sets it).
+    "companions": {
+      zone: {"source": l7_companion.source_name(zone),
+             "object": l7_companion.object_name(zone),
+             "program": l7_companion.PROGRAM}
+      for zone in held
+    },
   }

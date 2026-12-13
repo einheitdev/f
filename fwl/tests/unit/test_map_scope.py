@@ -378,6 +378,8 @@ class TestOmission:
       # only in a unit with a park, which no syntax makes yet
       # (LAYER7_PHASE1.md milestone 1): one is built from the AST.
       emitter.emit(_with_l7_park(_analyze("@xdp(lan)\nallow\n"))),
+      # And its tc ingress companion's buffer (milestone 7).
+      emitter.emit_l7_companion("lan", pinned=False),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(

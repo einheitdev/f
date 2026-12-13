@@ -66,7 +66,10 @@ drop
 
 
 def _main(src: str) -> str:
-  return src[src.index('SEC("xdp")'):]
+  """The entry program's body: in a block with a park, the function
+  `l7park.wrap` made of it."""
+  wrapped = src.find(f"int fwl_prog{l7park.BODY_SUFFIX}(struct xdp_md")
+  return src[wrapped if wrapped >= 0 else src.index('SEC("xdp")'):]
 
 
 class TestWhereItGoes:
@@ -287,10 +290,25 @@ class Flow:
                                      self.fail_open)
     else:
       outcome, model = l7_model.reply(before, seg, now)
-    assert (action == XdpAction.DROP) == outcome.drop, (side, seg, outcome)
+    # Milestone 7: a segment passed up to the tc companion leaves with
+    # its tag (and moves a second slot); a client's RST goes back.
+    more = {}
+    if outcome.up is not None:
+      assert action == XdpAction.PASS, (side, seg, outcome)
+      assert self.b.meta is not None and self.b.meta.kind == outcome.up, (
+        self.b.meta, outcome)
+      more = {UP_STAT[outcome.up]: 1}
+    elif outcome.tx:
+      assert action == XdpAction.TX, (side, seg, outcome)
+      more = {"reset_tx": 1}
+    else:
+      assert (action == XdpAction.DROP) == outcome.drop, (side, seg,
+                                                          outcome)
+      assert self.b.meta is None, self.b.meta
     assert [e.kind for e in events] == (
       [outcome.copy] if outcome.copy is not None else []), events
-    assert delta == ({outcome.stat: 1} if outcome.stat else {}), delta
+    assert delta == (({outcome.stat: 1} if outcome.stat else {}) | more), (
+      delta)
     # The NAT anchor counts packets and stamps the time beside the park.
     strip = dict(last_seen_ns=0, packets=0)
     norm = (lambda v: dataclasses.replace(v, **strip) if v else v)
@@ -305,8 +323,9 @@ class Flow:
     frame = l7_bench.frame(self.client, self.server, self.cport, self.sport,
                            seq=seq, ack=ack, flags=flags, payload=payload,
                            **self.frame_kw)
-    return self._step(frame, _seg(flags, seq, ack, payload), "fwd",
-                      self.fwd_obj, **kw)
+    plain = not (self.frame_kw.get("ip_options") or self.frame_kw.get("ext"))
+    seg = dataclasses.replace(_seg(flags, seq, ack, payload), plain=plain)
+    return self._step(frame, seg, "fwd", self.fwd_obj, **kw)
 
   def reply(self, flags, seq=0, ack=0, payload=b"", **kw):
     """A segment from the server, as it arrives at the box."""
@@ -322,6 +341,10 @@ class Flow:
 
 def l7_bench_now():
   return l7_bench.now_ns()
+
+
+# The second slot a segment passed up moves, by its tag.
+UP_STAT = {l7_abi.META_STRIP: "tfo_strip", l7_abi.META_RESET: "reset_up"}
 
 ROUTED = "@xdp(lan)\nallow\n"
 
@@ -427,12 +450,31 @@ class TestHold:
     f.send("PA", seq=2, payload=b"x", action=XdpAction.PASS,
            stat="untracked")
 
-  def test_a_fast_open_syn_is_dropped(self, routed):
-    f = Flow(routed, C4, S4, 40007, 443)
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_a_fast_open_syn_goes_up_to_be_stripped(self, routed, client,
+                                                  server):
+    """A SYN with data pends as any SYN, and the rules' forward of it
+    (here `allow`, to the stack) goes up to the tc companion with the
+    tag to strip it, its IP length field poisoned until the companion
+    puts it back (LAYER7_REDESIGN.md § 2.11)."""
+    f = Flow(routed, client, server, 40007, 443)
     f.beat()
-    f.send("S", seq=1, payload=HELLO, action=XdpAction.DROP,
-           stat="tfo_drop")
-    assert routed.ct(C4, S4, 40007, 443) is None
+    _, out, _, e = f.send("S", seq=1, payload=HELLO,
+                          action=XdpAction.PASS, stat="syn")
+    assert (e.l7_state, e.l7_base) == (l7_abi.L7_PENDING, 2)
+    m = routed.meta
+    sent = l7_bench.frame(client, server, 40007, 443, seq=1, flags="S",
+                          payload=HELLO)
+    v4 = client == C4
+    want = (4, 20, 0) if v4 else (6, 40, 0)
+    assert (m.family, m.l4_off, m.ifindex) == want
+    lo = 16 if v4 else 18
+    assert m.l3_len == int.from_bytes(sent[lo:lo + 2], "big")
+    assert out[lo:lo + 2] == b"\xff\xff"
+    assert out[:lo] + out[lo + 2:] == sent[:lo] + sent[lo + 2:]
+    # The client's plain SYN, a second later, is the same SYN to it.
+    f.send("S", seq=1, action=XdpAction.PASS, stat="syn")
+    assert routed.meta is None
 
 
 @_SKIP_NO_BPF
@@ -537,12 +579,19 @@ class TestGuard:
 
 @_SKIP_NO_BPF
 class TestHeartbeat:
-  def test_never_written_closed_drops(self, routed):
+  def test_never_written_closed_resets_both_sides(self, routed):
+    """Closed: the segment goes no further, and goes up to the tc
+    companion for a RST to each side: the server's at the client's
+    first data byte, the client's from the tuple it sent to."""
     f = Flow(routed, C4, S4, 40030, 443)
     f.send("S", seq=1)
-    f.send("PA", seq=2, payload=HELLO, action=XdpAction.DROP,
+    f.send("PA", seq=2, ack=7001, payload=HELLO, action=XdpAction.PASS,
            stat="unavailable_drop")
     assert routed.events() == []
+    m = routed.meta
+    assert (m.kind, m.base, m.family) == (l7_abi.META_RESET, 2, 4)
+    assert (m.wire_saddr, m.wire_daddr, m.wire_sport, m.wire_dport) == (
+      C4, S4, 40030, 443)
 
   def test_stale_bypass_allows_uninspected(self, routed_open):
     f = Flow(routed_open, C4, S4, 40031, 443, fail_open=True)
@@ -1022,7 +1071,8 @@ class TestRandomSequences:
 
 def _lifecycle(bench) -> None:
   """One flow allowed, guarded and cleared; one denied; one held while
-  f-l7 is gone; each step held to the model."""
+  f-l7 is gone, reset; one opened by Fast Open; each step held to the
+  model."""
   a = Flow(bench, C4, S4, 43000, 443)
   a.beat()
   a.send("S", seq=1)
@@ -1041,6 +1091,11 @@ def _lifecycle(bench) -> None:
   g.beat(l7_bench_now() - 2_000_000_000)
   g.send("S", seq=1)
   g.send("PA", seq=2, payload=HELLO)
+  # The server's RST goes at the client's first data byte.
+  assert bench.meta.base == 2, bench.meta
+  t = Flow(bench, C4, S4, 43003, 443)
+  t.beat()
+  t.send("S", seq=1, payload=HELLO)
 
 
 # Each a defect the park could have; the lifecycle must notice every one.
@@ -1055,8 +1110,17 @@ _DEFECTS = {
   "no entry made at the SYN": ("if (!fwl_l7_ct_new(&p, now)) {",
                                "if (1) {"),
   "a denied flow passes": (
-    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return 1;",
-    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return 0;"),
+    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return XDP_DROP;",
+    "    fwl_l7_bump(FWL_L7_ST_DENY_DROP);\n    return FWL_L7_GO;"),
+  # Milestone 7's.
+  "a Fast Open SYN goes on with its data": (
+    "    if (p.paylen) fwl_l7_mark_tfo();\n", ""),
+  "f-l7 gone, the clients wait": (
+    "    return fwl_l7_reset(ctx, &p, v->l7_base);",
+    "    return XDP_DROP;"),
+  "the server's RST at the wrong byte": (
+    "fwl_l7_tag(ctx, p, FWL_L7_META_RESET, 0, base)",
+    "fwl_l7_tag(ctx, p, FWL_L7_META_RESET, 0, base + 1)"),
   "replies of a denied flow pass": (
     "    fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);\n    return 1;",
     "    fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);\n    return 0;"),

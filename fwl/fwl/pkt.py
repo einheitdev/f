@@ -1182,7 +1182,10 @@ def _ext6_decoded(decoded: dict[str, Any], numbers: list[int],
     out["proto"] = EXT6_PROTO[numbers[EXT6_MAX]]
     return out
   if frag is None:
-    return decoded
+    # How many there are: a segment behind them is not one the park's
+    # tc companion rewrites (`l7_model.Segment.plain`). Underscored as
+    # `_ihl` is: no rule can name it.
+    return {**decoded, "_ext6": len(numbers)}
   out = _frag_decoded(decoded, frag, proto, True)
   out["proto"] = proto
   if frag[1] == 0:

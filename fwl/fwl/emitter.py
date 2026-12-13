@@ -25,6 +25,7 @@ from . import reject_abi
 from . import flow_abi
 from . import l7_abi
 from . import l7park
+from . import l7_companion
 from . import l7_rules
 from . import log_abi
 from . import parse_through as pt
@@ -1090,6 +1091,13 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     "the copy event being built and the wire tuple remembered before "
     "the block's rewrites, per CPU, for one packet at a time; never "
     "pinned, as fwl_scratch is not",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why="never pinned, and holds nothing past one packet",
+  ),
+  _MapKind(
+    l7_abi.TC_SCRATCH_MAP, MapScope.PRIVATE,
+    "the tc companion's buffer for the bytes it cuts off a segment, "
+    "per CPU, for one packet at a time (l7_companion.py)",
     lifetime=MapLifetime.POLICY,
     lifetime_why="never pinned, and holds nothing past one packet",
   ),
@@ -13026,7 +13034,11 @@ def _emit_zone_source(
     route_helpers += pt.HELPERS
   if l7_active:
     maps_block += _maybe_pin(l7park.shared_decls(), pinned_shared)
-    route_helpers += l7park.helpers()
+    # A Fast Open SYN's redirect says where it goes before it goes, so
+    # the tc companion can send it there once the data is off.
+    if park is not None:
+      route_helpers = l7park.note_redirects(route_helpers)
+    route_helpers = l7park.early() + "\n" + route_helpers + l7park.late()
     hold = (_emit_condition(park.hold, counter_slots, zone_name)
             if park is not None else None)
     l7_pre = l7park.pre_call(hold)
@@ -13121,6 +13133,10 @@ int fwl_prog(struct xdp_md *ctx) {{
     program_text = _count_verdicts(program_text)
   if rejects:
     program_text = _answer_rejects(program_text)
+  if park is not None:
+    # Last: a Fast Open SYN the rules forwarded goes up to the tc
+    # companion, after the counter and a reject have seen it.
+    program_text = l7park.wrap(program_text)
   src = f"""{_HEADER}{tc_decl}
 {maps_block}
 {nat_helpers}{route_helpers}
@@ -13532,6 +13548,17 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
         f"object of the bundle already is. Rename the zone.")
     e = next(e for e in program.endpoints if e.name == p.zone)
     files[name] = accel.emit_object(program, e, pinned=True)
+  # The Layer 7 park's tc ingress companion: one per holding zone, on
+  # the park's pinned tally and heartbeat (l7_companion.py).
+  for zp in program.programs:
+    if getattr(zp, "l7_park", None) is None:
+      continue
+    name = l7_companion.source_name(zp.zone_name)
+    if name in files:
+      raise _codegen_error(
+        f"zone {zp.zone_name!r}'s tc companion would be {name!r}, which "
+        f"another object of the bundle already is. Rename the zone.")
+    files[name] = emit_l7_companion(zp.zone_name)
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
@@ -13832,6 +13859,30 @@ def emit_egress_tracker(l7: bool = False) -> str:
   # OWN copy of `conntrack` would write entries no XDP program can read
   # — the feature failing in exactly the silent way it exists to close.
   _check_map_scopes(src, MapNames(zone="fwl_egress"))
+  return src
+
+
+def emit_l7_companion(zone: str, pinned: bool = True) -> str:
+  """A holding zone's tc ingress companion (`l7_companion.py`).
+
+  The tally and the heartbeat map are the park's declarations
+  themselves, pinned (but where `pinned` is False, as `emit` writes a
+  single object for the tests), so libbpf finds them the same as every
+  zone object's; the buffer is its own.
+  """
+  src = (
+    f"{_HEADER}\n"
+    f"{l7_abi.c_defines()}\n"
+    f"{l7_abi.C_STRUCTS}\n"
+    f"{_maybe_pin(l7park.CFG_DECL, pinned)}\n"
+    f"{_maybe_pin(l7park.STATS_DECL, pinned)}\n"
+    f"{l7_companion.SCRATCH_DECL}\n"
+    f"{l7_companion.PROGRAM_C}\n"
+    f'char _license[] SEC("license") = "GPL";\n'
+  )
+  # A single object (`pinned` False) is checked as `emit`'s are.
+  _check_map_scopes(src, MapNames(
+    zone=l7_companion.object_stem(zone) if pinned else None))
   return src
 
 

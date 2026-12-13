@@ -28,6 +28,47 @@ from fwl.interpreter import XdpAction
 
 _BPF_EXIST = 2
 
+# The XDP actions, by the value a program returns.
+_XDP_ACTIONS = {1: XdpAction.DROP, 2: XdpAction.PASS, 3: XdpAction.TX,
+                4: XdpAction.REDIRECT}
+
+
+class _XdpMd(ctypes.Structure):
+  """`struct xdp_md` as BPF_PROG_TEST_RUN's ctx_in and ctx_out."""
+  _fields_ = [
+    ("data", ctypes.c_uint32),
+    ("data_end", ctypes.c_uint32),
+    ("data_meta", ctypes.c_uint32),
+    ("ingress_ifindex", ctypes.c_uint32),
+    ("rx_queue_index", ctypes.c_uint32),
+    ("egress_ifindex", ctypes.c_uint32),
+  ]
+
+
+def _test_run_xdp(prog_fd: int, packet: bytes) -> tuple[int, bytes, int]:
+  """BPF_PROG_TEST_RUN of an XDP program: its return value, what it
+  left from its metadata on, and how many bytes of that are metadata
+  (`ctx_out.data`: the run's output starts at `data_meta`)."""
+  libc = ctypes.CDLL("libc.so.6", use_errno=True)
+  libc.syscall.restype = ctypes.c_long
+  data_in = (ctypes.c_ubyte * len(packet)).from_buffer_copy(packet)
+  data_out = (ctypes.c_ubyte * max(len(packet) + 256, 1500))()
+  md_in = _XdpMd(data=0, data_end=len(packet))
+  md_out = _XdpMd()
+  attr = bpf_runner._BpfAttrTestRun(
+    prog_fd=prog_fd, retval=0, data_size_in=len(packet),
+    data_size_out=len(data_out), data_in=ctypes.addressof(data_in),
+    data_out=ctypes.addressof(data_out), repeat=1, duration=0,
+    ctx_size_in=ctypes.sizeof(md_in), ctx_size_out=ctypes.sizeof(md_out),
+    ctx_in=ctypes.addressof(md_in), ctx_out=ctypes.addressof(md_out),
+    flags=0, cpu=0, batch_size=0)
+  rc = libc.syscall(bpf_runner._NR_BPF, bpf_runner._BPF_PROG_TEST_RUN,
+                    ctypes.byref(attr), ctypes.sizeof(attr))
+  if rc < 0:
+    err = ctypes.get_errno()
+    raise OSError(err, f"BPF_PROG_TEST_RUN failed: errno={err}")
+  return attr.retval, bytes(data_out[:attr.data_size_out]), md_out.data
+
 
 def now_ns() -> int:
   """CLOCK_MONOTONIC in nanoseconds: the clock `bpf_ktime_get_ns` reads."""
@@ -191,6 +232,8 @@ class L7Bench:
       self.close()
       raise
     self._raw: list[bytes] = []
+    # The tag the last run left in front of the frame (`run`).
+    self.meta: l7_abi.Meta | None = None
 
     @_SAMPLE_FN
     def sample(_ctx, data, size):
@@ -233,9 +276,44 @@ class L7Bench:
     raise KeyError(f"no map {name!r} in the objects")
 
   def run(self, packet: bytes, obj: int = 0) -> tuple[XdpAction, bytes]:
-    """Object `obj`'s verdict on `packet`, and the packet as it left."""
+    """Object `obj`'s verdict on `packet`, and the packet as it left;
+    the tag the run left in front of it, for the tc companion, in
+    `self.meta` (None for none)."""
     fd, prog_type = self._progs[obj]
-    return bpf_runner._bpf_prog_test_run_out(fd, packet, prog_type)
+    if prog_type != bpf_runner.BPF_PROG_TYPE_XDP:
+      self.meta = None
+      return bpf_runner._bpf_prog_test_run_out(fd, packet, prog_type)
+    retval, out, metalen = _test_run_xdp(fd, packet)
+    self.meta = l7_abi.decode_meta(out[:metalen]) if metalen else None
+    if retval not in _XDP_ACTIONS:
+      raise RuntimeError(f"unexpected XDP retval {retval}")
+    return _XDP_ACTIONS[retval], out[metalen:]
+
+  def load_onto(self, source: str, program: str) -> int:
+    """Loads another object (C source) onto these objects' shared
+    maps, as a bundle's pins would, and returns the descriptor of its
+    program `program`: the tc companion beside the park."""
+    compiled = bpf_runner.compile_c(source)
+    self._compiled.append(compiled)
+    obj = bpf_runner._open_onto(self._lib, compiled.obj_path, self._objs[0],
+                                SHARED_MAPS)
+    self._objs.append(obj)
+    prog = self._lib.bpf_object__find_program_by_name(obj, program.encode())
+    if not prog:
+      raise RuntimeError(f"no program {program!r} in the object")
+    return self._lib.bpf_program__fd(prog)
+
+  def has_map(self, name: str) -> bool:
+    """Whether some object holds a map `name`."""
+    try:
+      self._map_fd(name)
+    except KeyError:
+      return False
+    return True
+
+  def prog_fd(self, obj: int = 0) -> int:
+    """The descriptor of object `obj`'s entry program."""
+    return self._progs[obj][0]
 
   def map_put(self, name: str, key: bytes, value: bytes) -> None:
     """Write one entry of any map the objects hold."""
