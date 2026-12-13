@@ -64,6 +64,11 @@ def build_parser():
   i.add_argument("--platform", required=True, choices=platforms.PLATFORMS)
   i.add_argument("--encryption", choices=("wireguard",), default=None,
                  help="pods' traffic between nodes through WireGuard")
+  i.add_argument("--l7", action="store_true",
+                 help="run f-l7 beside fd on every node, which reads the "
+                 "name a TLS connection says: what FQDNPolicy's "
+                 "tls.requireSNIMatch and tls.sniSuffices need "
+                 f"({docs.url('kubernetes.md', 'names-in-tls')})")
   i.add_argument("--set", action="append", metavar="KEY=VALUE",
                  help="an f-cni-config setting (repeatable), e.g. "
                  "--set drop-events=on")

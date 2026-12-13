@@ -59,3 +59,14 @@ data:
     # A stop (a DaemonSet update) leaves the datapath attached for the
     # next fd to adopt, as a crash would; an uninstall still detaches.
     on_stop: keep
+{{- if .Values.l7.enabled }}
+    # f-l7, the DaemonSet's `l7` container (docs/kubernetes.md, "Names
+    # in TLS"): fwd hands it the datapath over the socket, given to the
+    # group f-l7 (gid 65532 in f's image, the container's group). The
+    # mark is a bit no tunnel stamp and no kube-proxy mark uses.
+    l7:
+      enabled: true
+      mark: 0x1000
+      socket: /run/f/l7.sock
+      group: f-l7
+{{- end }}

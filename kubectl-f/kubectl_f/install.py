@@ -70,6 +70,9 @@ def say_plan(p, out, given=()):
   for img in (p.settings.image, p.settings.compiler_image):
     if img:
       print(f"  image {img}", file=out)
+  if p.settings.l7:
+    print("  Layer 7: f-l7 beside fd on every node (--l7), for "
+          "FQDNPolicy's tls", file=out)
   for n in p.notes:
     print(f"  note: {n}", file=out)
   for w in p.warnings:
@@ -175,6 +178,7 @@ def run(kube, args, out, gather=platforms.gather, sleep=time.sleep,
                      config=config, image=args.image,
                      compiler_image=args.compiler_image,
                      pod_cidr_pool=args.pod_cidr_pool)
+  p.settings.l7 = bool(getattr(args, "l7", False))
   check_images(p, VERSION)
   # Cilium's leftovers in the API: its nodes and its policies.
   p.warnings += cilium.install_warnings(

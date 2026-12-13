@@ -366,7 +366,8 @@ def step_image(runner, opts):
     return built
   run = ["docker", "run", "--rm"]
   runtime, compiler = built["runtime"], built["compiler"]
-  for binary in ("fwd", "fctl", "einheit-f", "einheit-f-ui", "f-confd"):
+  for binary in ("fwd", "fctl", "einheit-f", "einheit-f-ui", "f-confd",
+                 "f-l7"):
     runner.run([*run, runtime, binary, "--help"])
   # The CNI plugin speaks only CNI: VERSION is its --help.
   runner.run([*run, "-e", "CNI_COMMAND=VERSION", runtime, "f-cni"])
