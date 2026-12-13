@@ -693,6 +693,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
         v->state = 0x81;
       v->l7_base = p.seq + 1;
       v->l7_guard = 0;
+      v->l7_released = 0;
       v->l7_copies = 0;
       v->l7_rule = FWL_L7_RULE_NONE;
       v->l7_state = FWL_L7_PENDING;

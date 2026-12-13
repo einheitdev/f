@@ -1,0 +1,213 @@
+/// @file test_l7_seccomp.cc
+/// @brief f-l7's seccomp filter (f/l7/seccomp.h), installed for real in
+/// a forked child: what it lets through, what answers EPERM, and what
+/// kills. Needs no privilege: no_new_privs is all a filter asks.
+
+#include "f/l7/seccomp.h"
+
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <linux/seccomp.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <functional>
+#include <thread>
+
+#include <gtest/gtest.h>
+
+namespace f::l7 {
+namespace {
+
+// How a child ended: its exit code, or the signal that killed it.
+struct Ended {
+  bool exited = false;
+  int code = -1;
+  int signal = 0;
+};
+
+// Runs `body` in a child under the filter; the child exits with what
+// `body` returns (0 for a pass), or dies of what the filter does.
+auto UnderFilter(SeccompMode mode, const std::function<int()>& body)
+    -> Ended {
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    if (!InstallSeccomp(mode)) {
+      ::_exit(100);
+    }
+    ::_exit(body());
+  }
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  Ended out;
+  if (WIFEXITED(status)) {
+    out.exited = true;
+    out.code = WEXITSTATUS(status);
+  } else if (WIFSIGNALED(status)) {
+    out.signal = WTERMSIG(status);
+  }
+  return out;
+}
+
+// bpf(2) with an attribute of zeros but for the command's map fd.
+auto Bpf(int cmd, int map_fd = -1) -> int {
+  bpf_attr attr{};
+  attr.map_fd = static_cast<uint32_t>(map_fd);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  return static_cast<int>(::syscall(__NR_bpf, cmd, &attr, sizeof(attr)));
+}
+
+TEST(L7Seccomp, FilterIsBuiltForThisArchitecture) {
+  auto filter = BuildSeccompFilter(SeccompMode::kEnforce);
+  ASSERT_TRUE(filter.has_value()) << filter.error();
+  // A classic BPF program has at most 4,096 instructions.
+  EXPECT_LT(filter->size(), 4096U);
+  EXPECT_GT(filter->size(), SeccompAllowed().size() * 2);
+  // The last instruction is the refusal.
+  EXPECT_EQ(filter->back().k, SECCOMP_RET_KILL_PROCESS);
+  auto log = BuildSeccompFilter(SeccompMode::kLog);
+  ASSERT_TRUE(log.has_value());
+  EXPECT_EQ(log->back().k, SECCOMP_RET_LOG);
+}
+
+TEST(L7Seccomp, NoSystemCallIsListedTwiceOrDangerous) {
+  auto allowed = SeccompAllowed();
+  auto sorted = allowed;
+  std::ranges::sort(sorted);
+  EXPECT_EQ(std::ranges::adjacent_find(sorted), sorted.end());
+  for (long nr : {__NR_execve, __NR_execveat, __NR_ptrace, __NR_bpf,
+                  __NR_socket, __NR_clone, __NR_clone3, __NR_mount,
+                  __NR_setns, __NR_unshare, __NR_init_module,
+                  __NR_process_vm_writev, __NR_kill}) {
+    EXPECT_EQ(std::ranges::count(allowed, static_cast<uint32_t>(nr)), 0)
+        << "system call " << nr << " is allowed outright";
+  }
+  auto cmds = SeccompBpfCommands();
+  EXPECT_EQ(std::ranges::count(cmds, uint32_t{BPF_PROG_LOAD}), 0);
+  EXPECT_EQ(std::ranges::count(cmds, uint32_t{BPF_MAP_CREATE}), 0);
+}
+
+TEST(L7Seccomp, ModeWords) {
+  EXPECT_EQ(SeccompModeOf("enforce"), SeccompMode::kEnforce);
+  EXPECT_EQ(SeccompModeOf("log"), SeccompMode::kLog);
+  EXPECT_FALSE(SeccompModeOf("off").has_value());
+}
+
+TEST(L7Seccomp, ForbiddenBpfCommandsAnswerEperm) {
+  auto end = UnderFilter(SeccompMode::kEnforce, [] {
+    int i = 1;
+    for (int cmd : {BPF_PROG_LOAD, BPF_MAP_CREATE, BPF_PROG_ATTACH,
+                    BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID,
+                    BPF_OBJ_GET, BPF_LINK_CREATE, BPF_BTF_LOAD,
+                    BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY}) {
+      if (Bpf(cmd) != -1 || errno != EPERM) {
+        return i;
+      }
+      ++i;
+    }
+    return 0;
+  });
+  EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
+  EXPECT_EQ(end.code, 0) << "command number " << end.code
+                         << " of the list was not refused with EPERM";
+}
+
+TEST(L7Seccomp, MapCommandsReachTheKernel) {
+  // On a descriptor that is no map the kernel answers EBADF: the call
+  // got past the filter.
+  // A container's own seccomp profile (Docker's default, as in the
+  // Debian core build) may answer bpf(2) with EPERM before ours is
+  // installed; then there is nothing of ours to see.
+  if (Bpf(BPF_MAP_LOOKUP_ELEM) == -1 && errno == EPERM) {
+    GTEST_SKIP() << "bpf(2) is refused here without our filter";
+  }
+  auto end = UnderFilter(SeccompMode::kEnforce, [] {
+    int i = 1;
+    for (int cmd : {BPF_MAP_LOOKUP_ELEM, BPF_MAP_UPDATE_ELEM}) {
+      if (Bpf(cmd, -1) != -1 || errno == EPERM) {
+        return i;
+      }
+      ++i;
+    }
+    return 0;
+  });
+  EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
+  EXPECT_EQ(end.code, 0);
+}
+
+TEST(L7Seccomp, ThreadsUnixSocketsAndFilesWork) {
+  auto end = UnderFilter(SeccompMode::kEnforce, [] {
+    int seen = 0;
+    std::thread t([&seen] { seen = 1; });
+    t.join();
+    if (seen != 1) {
+      return 1;
+    }
+    int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) {
+      return 2;
+    }
+    ::close(s);
+    int fd = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || ::write(fd, "x", 1) != 1) {
+      return 3;
+    }
+    ::close(fd);
+    // isatty(3) asks an ioctl, which answers "not a terminal".
+    if (::isatty(STDIN_FILENO) != 0 || errno != ENOTTY) {
+      return 4;
+    }
+    return 0;
+  });
+  EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
+  EXPECT_EQ(end.code, 0);
+}
+
+TEST(L7Seccomp, AnInetSocketKills) {
+  auto end = UnderFilter(SeccompMode::kEnforce, [] {
+    ::socket(AF_INET, SOCK_STREAM, 0);
+    return 0;
+  });
+  EXPECT_FALSE(end.exited);
+  EXPECT_EQ(end.signal, SIGSYS);
+}
+
+TEST(L7Seccomp, ExecAndForkKill) {
+  auto exec = UnderFilter(SeccompMode::kEnforce, [] {
+    const char* argv[] = {"/bin/true", nullptr};
+    ::execv("/bin/true", const_cast<char* const*>(argv));
+    return 0;
+  });
+  EXPECT_FALSE(exec.exited);
+  EXPECT_EQ(exec.signal, SIGSYS);
+  auto fork = UnderFilter(SeccompMode::kEnforce, [] {
+    ::fork();
+    return 0;
+  });
+  EXPECT_FALSE(fork.exited);
+  EXPECT_EQ(fork.signal, SIGSYS);
+}
+
+TEST(L7Seccomp, LogModeLetsAnUnlistedCallThroughButNotBpf) {
+  auto end = UnderFilter(SeccompMode::kLog, [] {
+    // Off the list: logged, not killed.
+    if (::getppid() <= 0) {
+      return 1;
+    }
+    if (Bpf(BPF_PROG_LOAD) != -1 || errno != EPERM) {
+      return 2;
+    }
+    return 0;
+  });
+  EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
+  EXPECT_EQ(end.code, 0);
+}
+
+}  // namespace
+}  // namespace f::l7

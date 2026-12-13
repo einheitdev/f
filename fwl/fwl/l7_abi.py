@@ -45,13 +45,15 @@ RULE_NONE = 0xFF
 RULE_BYPASS = 0xFE
 
 # The conntrack value: last_seen_ns, packets, l7_base, state, l7_state,
-# l7_guard, l7_copies, l7_rule, two bytes reserved.
-CT_VALUE_FORMAT = "<QIIBBHBB2x"
+# l7_guard, l7_copies, l7_rule, l7_released (the prefix f-l7 released
+# before a verdict, which an f-l7 started after it reads).
+CT_VALUE_FORMAT = "<QIIBBHBBH"
 _CT_VALUE = struct.Struct(CT_VALUE_FORMAT)
 CT_VALUE_SIZE = _CT_VALUE.size
 CT_VALUE_OFFSETS = {
   "last_seen_ns": 0, "packets": 8, "l7_base": 12, "state": 16,
   "l7_state": 17, "l7_guard": 18, "l7_copies": 20, "l7_rule": 21,
+  "l7_released": 22,
 }
 
 # The copy event. "FL7E".
@@ -235,12 +237,14 @@ class CtValue:
   l7_guard: int = 0
   l7_copies: int = 0
   l7_rule: int = 0
+  l7_released: int = 0
 
   def pack(self) -> bytes:
     """The value's 24 bytes."""
     return _CT_VALUE.pack(
       self.last_seen_ns, self.packets, self.l7_base, self.state,
-      self.l7_state, self.l7_guard, self.l7_copies, self.l7_rule)
+      self.l7_state, self.l7_guard, self.l7_copies, self.l7_rule,
+      self.l7_released)
 
   @classmethod
   def unpack(cls, raw: bytes) -> "CtValue":

@@ -36,7 +36,7 @@ The rule's row carries a `by name` tag, and the zone's header says what it holds
 
 Two things happen with the first rule by name in a zone, and both are on purpose:
 
-- **Your rule to let established connections through gets `and not l7`.** A connection is held from its first data until f-l7 has read the name; a rule above it that lets every established connection through would let the held ones through before that. The form and `set rule` add it for you and say so; removing the last rule by name takes it off again.
+- **Your rule to let established connections through gets `and not l7`.** A connection is held from its first data until f-l7 has read the name; a rule above it that lets every established connection through would let the held ones through before that. The form and `set rule` add it for you and say so; removing the last rule by name takes it off again. A shortcut the form cannot rewrite (one with an `or`, or written over several lines) makes the policy refused, with the line to add `and not l7` to.
 - **Connections to port 443 wait a moment.** The client's first message goes to f-l7 and comes back out once the name is decided, once per connection. Everything after that is forwarded as before.
 
 ## Block a list of names
@@ -92,13 +92,17 @@ $ einheit-f show drops zone lan
 
 `show drops` lists each blocked connection with the rule and the name it asked for (`... tls.sni ends_with ".tiktok.com" (line 12): www.tiktok.com`). In the console, Policy, Names says the same and lists the connections; Traffic, Drops explains each one.
 
-Names are kept for blocked connections only. f does not keep a record of which sites your household visits unless you ask it to, per zone, with `l7_names = all` in the zone's declaration.
+Names are kept for blocked connections only. f does not keep a record of which sites your household visits unless you ask it to, per zone, with `l7_names = all` in the zone's declaration. There, each allowed connection's name is a flow record too (`f-flows` lines in the journal where the `flows` log stream is on), at most 100 a second for the zone; past that they are counted, not kept.
+
+A rule by name may read a table: `drop if pkt.dst_port == 443 and tls.sni in blocked_names`, or `redirect to wan if pkt.src_ip in kids and tls.sni == "games.example"`. Write the table at runtime as any other (`einheit-f table add blocked_names *.tiktok.com=1`, a feeder's `table replace`, `table reload` after editing its file): the next connection is decided by the new entries, with no policy reload. A name table that only rules by name read takes writes too, through its file.
 
 To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:443 sni www.tiktok.com` names the rule that would decide it.
 
 ## When f-l7 is not running
 
 f-l7 is the small program that reads the names. If it stops, new connections to the held ports are reset (the default, `closed`), so a blocked name is never let through by accident, and the browser says so at once instead of waiting. If you would rather they went through unread, say so for the zone: `zone lan = [lan0] { l7_unavailable = bypass }`. `show l7` says `not deciding` with how old f-l7's heartbeat is; `systemctl status f-l7` and `journalctl -u f-l7` say why.
+
+If f-l7 crashes and comes straight back, connections it was holding are decided again from what the clients send next. One kind cannot be: a connection whose first bytes f-l7 had already passed on to the server (it does that when a client stalls mid-message) before it crashed. The new f-l7 never saw those bytes and the client never sends them again, so it treats that connection as if f-l7 had been gone: reset in a `closed` zone, let through unread in a `bypass` one, at once. `show l7` counts them (`head_lost`).
 
 ## Turn it off
 
@@ -110,4 +114,5 @@ Take the rules by name out first (`einheit-f no rule lan <position>`, then commi
 - **QUIC** (HTTP/3) is not read yet: drop UDP/443, as above.
 - **One name per connection.** A browser may reuse one connection for several sites on the same provider (HTTP/2 coalescing), and an HTTP connection may carry later requests for other hosts; f decides by the name the connection opened with.
 - **Paths, pages and anything inside the connection** are out of reach by design: that takes a proxy that terminates TLS, which f is not.
+- **Two uplinks routed by the interface a connection came in on.** f-l7 sends the bytes it held out of the uplink forwarding would use, but routing rules that pick an uplink by the LAN interface (`ip rule iif lan0 ...`) do not apply to what it sends. Pick the uplink by source address instead (`ip rule from <the uplink's address> ...`, with the clients that use it translated to that address), which is the usual way to run two uplinks anyway.
 - **Connections to the box itself** are never decided by name. A rule by name is about what the box forwards: a client opening the console on the box's LAN address, or SSH to it, is not held and not read, whatever name it sends. Keep a client off the box's own services with a rule by address and port.

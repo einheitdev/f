@@ -1103,16 +1103,23 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       if (!table_req) {
         return json({{"error", table_req.error()}}).dump();
       }
+      json reply;
       switch (cmd) {
         case Cmd::kTableAdd:
-          return TableAdd(e.tables, *table_req).dump();
+          reply = TableAdd(e.tables, *table_req);
+          break;
         case Cmd::kTableDel:
-          return TableDel(e.tables, *table_req).dump();
+          reply = TableDel(e.tables, *table_req);
+          break;
         case Cmd::kTableReplace:
-          return TableReplace(e.tables, *table_req).dump();
+          reply = TableReplace(e.tables, *table_req);
+          break;
         default:
-          return TableReload(e.tables, *table_req).dump();
+          reply = TableReload(e.tables, *table_req);
+          break;
       }
+      TellL7OfTables(e);
+      return reply.dump();
     }
     case Cmd::kTableForget: {
       auto table_req = ParseTableRequest(req_str.substr(1), true);
@@ -1126,7 +1133,9 @@ auto HandleRequest(Engine& e, const std::string& req_str)
       if (!ops) {
         return json({{"error", ops.error()}, {"refused", true}}).dump();
       }
-      return TableBatch(e.tables, *ops).dump();
+      auto reply = TableBatch(e.tables, *ops);
+      TellL7OfTables(e);
+      return reply.dump();
     }
     case Cmd::kEndpointAttach:
     case Cmd::kEndpointDetach: {
@@ -1174,6 +1183,22 @@ auto HandleRequest(Engine& e, const std::string& req_str)
 }
 
 }  // namespace
+
+auto OfferL7(Engine& e, const std::string& bundle_dir) -> void {
+  e.l7.Offer(e.zone_bundle, bundle_dir);
+  if (const auto n = AdoptL7Tables(e.tables, e.l7.TableNames()); n > 0) {
+    spdlog::info("f-l7: {} table(s) only f-l7 reads take runtime writes "
+                 "through their files",
+                 n);
+  }
+}
+
+auto TellL7OfTables(Engine& e) -> void {
+  // A write that changed nothing f-l7 reads changes no file it reads:
+  // L7TableUpdate compares the text, and sends nothing then.
+  if (e.l7.TableNames().empty()) return;
+  e.l7.TablesChanged();
+}
 
 auto AttachTables(Engine& e) -> void {
   const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1452,8 +1477,14 @@ auto ParseSince(std::string_view payload, uint64_t* since, size_t* max)
 }  // namespace
 
 auto ServiceFlowEvents(Engine& e) -> size_t {
-  if (!e.flow_reader.Bind(e.zone_bundle.flow_events_fd)) return 0;
-  e.flow_reader.Drain();
+  if (e.flow_reader.Bind(e.zone_bundle.flow_events_fd)) {
+    e.flow_reader.Drain();
+  }
+  // f-l7's records of the names it allowed, which come over its
+  // datagram socket (drained with the drop events) and not the ring.
+  for (auto& rec : e.l7.TakeFlowRecords()) {
+    e.flow_reader.pending.push_back(std::move(rec));
+  }
   if (e.flow_reader.pending.empty()) return 0;
   const auto wall = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1475,11 +1506,14 @@ auto FlowEventsAnswer(Engine& e, std::string_view payload)
   if (!ParseSince(payload, &since, &max)) {
     return json{{"error", "payload is {\"since\": N, \"max\": M}"}};
   }
+  // f-l7's datagrams first, so a name allowed a moment ago is here.
+  ServiceDropEvents(e);
   ServiceFlowEvents(e);
   const auto stats = ReadPerCpuSlots(e.zone_bundle.flow_stats_fd);
-  return FlowEventsReply(e.flow_log, since, max,
-                         e.zone_bundle.flow_events_fd >= 0, stats,
-                         e.flow_reader.decode_errors);
+  return FlowEventsReply(
+      e.flow_log, since, max,
+      e.zone_bundle.flow_events_fd >= 0 || e.l7.RecordsNames(), stats,
+      e.flow_reader.decode_errors);
 }
 
 auto AttachEgressMgr(Engine& e, std::string_view bundle_dir) -> void {
@@ -1854,7 +1888,7 @@ auto EngineInit(Engine& e,
     AttachRouteMgr(e);
     AttachEgressMgr(e, current_dir);
     AttachTables(e);
-    e.l7.Offer(e.zone_bundle, current_dir);
+    OfferL7(e, current_dir);
     // Endpoints a previous fd left attached -- it was killed, so it never
     // detached them -- are adopted onto this bundle's programs, or taken
     // off when they cannot be.

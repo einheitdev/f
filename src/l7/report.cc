@@ -96,6 +96,10 @@ auto NameNoticeJson(const NameNotice& n) -> nlohmann::json {
           {"verdict", n.allowed ? "allow" : "deny"},
           {"zone_id", n.zone_id},
           {"rule", n.rule},
+          {"block_rule", n.block_rule.has_value()
+                             ? nlohmann::json(*n.block_rule)
+                             : nlohmann::json(nullptr)},
+          {"ifindex", n.ifindex},
           {"policy_id", n.policy_id},
           {"name", n.name},
           {"key", TupleJson(n.key)},

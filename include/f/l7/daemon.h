@@ -68,6 +68,27 @@ struct Limits {
   /// How often a retained flow's entry is read, to let it go once the
   /// datapath cleared its guard.
   uint64_t retain_check_ns = 100'000'000;
+  /// Allowed names told fwd a second, per zone (`l7_names = all`); 0
+  /// tells none.
+  uint32_t names_per_s = kAllowedNamesPerSecond;
+};
+
+/// A token bucket per zone: `per_s` a second, as many at once. Not
+/// thread safe; `Shared` holds it under its lock.
+class NameBudget {
+ public:
+  explicit NameBudget(uint32_t per_s) : per_s_(per_s) {}
+  /// One more for `zone_id` at `now_ns`, or false: over the rate.
+  auto Take(uint32_t zone_id, uint64_t now_ns) -> bool;
+
+ private:
+  struct Bucket {
+    double tokens = 0;
+    uint64_t at_ns = 0;
+    bool seen = false;
+  };
+  uint32_t per_s_;
+  std::map<uint32_t, Bucket> buckets_;
 };
 
 /// Where packets leave: the raw sockets, or a test's list. A packet is
@@ -143,6 +164,12 @@ struct Counters {
   /// A guarded copy of a flow this f-l7 does not hold (a restart),
   /// decided again as if pending (decision 5).
   std::atomic<uint64_t> redecided{0};
+  /// A pending flow met after a restart whose head the f-l7 before
+  /// had released: those bytes reached the server and will not come
+  /// again, so the flow cannot be decided by name. Reset (closed) or
+  /// allowed uninspected (bypass), by the zone's fail mode, at once.
+  std::atomic<uint64_t> lost_head_reset{0};
+  std::atomic<uint64_t> lost_head_bypass{0};
   /// Copies of flows decided and let go: re-injected as they are
   /// (allowed, guard over), or dropped (denied, or gone).
   std::atomic<uint64_t> late_reinjected{0};
@@ -157,6 +184,13 @@ struct Counters {
   /// A copy whose zone the ruleset does not have.
   std::atomic<uint64_t> unknown_zone{0};
   std::atomic<uint64_t> retain_timeout{0};
+  /// Allowed names told fwd as flow records, and those left out by
+  /// the rate (`Limits::names_per_s`).
+  std::atomic<uint64_t> names_recorded{0};
+  std::atomic<uint64_t> names_suppressed{0};
+  /// Table updates fwd sent after a runtime write, taken and refused.
+  std::atomic<uint64_t> table_updates{0};
+  std::atomic<uint64_t> table_update_errors{0};
   /// Flows pending now, and decided ones kept for the guard.
   std::atomic<int64_t> pending{0};
   std::atomic<int64_t> retained{0};
@@ -169,7 +203,8 @@ auto CounterValues(const Counters& c)
 /// What every worker shares: the policy, the caps, the counters.
 class Shared {
  public:
-  explicit Shared(Limits limits) : limits_(limits) {}
+  explicit Shared(Limits limits)
+      : limits_(limits), names_(limits.names_per_s) {}
 
   [[nodiscard]] auto GetLimits() const -> const Limits& { return limits_; }
 
@@ -184,6 +219,8 @@ class Shared {
   auto TryPend(uint8_t family, const decltype(Tuple::saddr)& source)
       -> Pend;
   void Unpend(uint8_t family, const decltype(Tuple::saddr)& source);
+  /// Whether an allowed flow of `zone_id` may be told fwd now.
+  auto TakeName(uint32_t zone_id, uint64_t now_ns) -> bool;
 
   Counters counters;
 
@@ -194,6 +231,7 @@ class Shared {
   /// By the family and the address.
   std::map<std::array<uint8_t, 1 + 16>, uint32_t> per_source_;
   uint64_t global_ = 0;
+  NameBudget names_;
 };
 
 /// The conntrack maps, by family; `ct6` may be null (no IPv6 flow is
@@ -244,6 +282,9 @@ class Worker {
     uint64_t checked_ns = 0;
     /// Counted against the caps.
     bool counted = false;
+    /// Bytes from the base an earlier f-l7 released (the entry's
+    /// `l7_released`), which this one never held.
+    size_t lost = 0;
   };
 
   /// One copy, read.
@@ -266,6 +307,7 @@ class Worker {
   void Allow(Flow& flow, uint8_t rule, uint64_t now_ns);
   void Deny(Flow& flow, uint8_t rule, const DropNotice& notice);
   void Release(Flow& flow, uint64_t now_ns);
+  void LostHead(Flow& flow, uint64_t now_ns);
   void Resend(const Flow& flow, size_t upto, const Copy& copy,
               std::atomic<uint64_t>* counter);
   void Send(std::span<const uint8_t> packet, uint32_t ifindex);

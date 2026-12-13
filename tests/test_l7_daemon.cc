@@ -397,6 +397,132 @@ TEST_F(DaemonTest, AnAllowedNameIsToldOnlyWhereTheZoneKeepsAllNames) {
   EXPECT_EQ(NameNoticeJson(drops.named[0])["verdict"], "allow");
 }
 
+// Allowed names are flow records at fwd: a zone tells at most
+// `names_per_s` a second of them, and the rest are counted. Each says
+// the rule's index in its block and the interface, as a drop does.
+TEST_F(DaemonTest, AllowedNamesAreBoundedPerZone) {
+  std::string all = Ruleset();
+  const auto at = all.find(R"("names": "drops")");
+  ASSERT_NE(at, std::string::npos);
+  all.replace(at, 16, R"("names": "all"  )");
+  Limits limits;
+  limits.names_per_s = 2;
+  Reset(limits, all);
+  auto open = [&](uint16_t port, uint64_t now) {
+    auto key = KeyTuple(port);
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(port),
+          .payload = Str(testing::TypicalHello("www.good.example"))},
+         now);
+  };
+  for (uint16_t i = 0; i < 5; ++i) {
+    open(static_cast<uint16_t>(62000 + i), 10 * kMs);
+  }
+  ASSERT_EQ(drops.named.size(), 2U);
+  EXPECT_EQ(shared->counters.names_recorded.load(), 2U);
+  EXPECT_EQ(shared->counters.names_suppressed.load(), 3U);
+  EXPECT_EQ(shared->counters.allowed.load(), 5U);
+  const auto& n = drops.named[0];
+  ASSERT_TRUE(n.block_rule.has_value());
+  EXPECT_EQ(*n.block_rule, 2U);
+  EXPECT_EQ(n.ifindex, kLanIf);
+  auto doc = NameNoticeJson(n);
+  EXPECT_EQ(doc["block_rule"], 2);
+  EXPECT_EQ(doc["ifindex"], kLanIf);
+  // Half a second later, one more fits; a second later, two.
+  open(62010, 510 * kMs);
+  EXPECT_EQ(drops.named.size(), 3U);
+  open(62011, 520 * kMs);
+  EXPECT_EQ(drops.named.size(), 3U);
+  open(62012, 1600 * kMs);
+  open(62013, 1600 * kMs);
+  EXPECT_EQ(drops.named.size(), 5U);
+}
+
+// Denied names are drops: never held back by the rate.
+TEST_F(DaemonTest, DeniedNamesAreNotBounded) {
+  Limits limits;
+  limits.names_per_s = 0;
+  Reset(limits);
+  for (uint16_t i = 0; i < 3; ++i) {
+    auto key = KeyTuple(static_cast<uint16_t>(63000 + i));
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(static_cast<uint16_t>(41000 + i)),
+          .payload = Str(testing::TypicalHello("x.bad.example"))});
+  }
+  EXPECT_EQ(drops.named.size(), 3U);
+  EXPECT_EQ(drops.notices.size(), 3U);
+  EXPECT_EQ(shared->counters.names_suppressed.load(), 0U);
+}
+
+TEST(NameBudgetTest, ABucketPerZone) {
+  NameBudget b(1);
+  EXPECT_TRUE(b.Take(1, 0));
+  EXPECT_FALSE(b.Take(1, 0));
+  // Another zone has its own.
+  EXPECT_TRUE(b.Take(2, 0));
+  EXPECT_TRUE(b.Take(1, 1'000'000'000));
+  NameBudget none(0);
+  EXPECT_FALSE(none.Take(1, 0));
+}
+
+// A rule that allows a name only to the sources of a table: a source
+// added to the table at runtime is allowed from its next flow on, and
+// denied again once it is taken out (the table update fwd sends).
+TEST_F(DaemonTest, ATableWrittenAtRuntimeDecidesTheNextFlow) {
+  const std::string ruleset = R"({
+    "schema": "f-l7-ruleset/1", "abi": 1, "policy_id": 42,
+    "source_sha256": "",
+    "tables": {"0": {"name": "trusted", "kind": "cidr4",
+                     "source": "/var/lib/f/tables/trusted.txt",
+                     "writable": true}},
+    "zones": {"lan": {
+      "zone_id": 7, "fail": "closed", "names": "drops", "first_rule": 0,
+      "bypass": null,
+      "held": [{"rule": 0, "proto": "tcp", "ports": [[443, 443]]}],
+      "rules": [
+        {"rule": 0, "line": 3,
+         "text": "redirect to wan if pkt.src_ip in trusted and ...",
+         "action": "redirect", "verdict": "allow", "to": "wan",
+         "when": {"all": [
+           {"field": "pkt.src_ip", "op": "in_table", "table": 0},
+           {"field": "tls.sni", "op": "eq", "value": "only.example"}]}},
+        {"rule": 1, "line": 4,
+         "text": "drop if tls.sni == \"only.example\"",
+         "action": "drop", "verdict": "deny",
+         "when": {"all": [
+           {"field": "tls.sni", "op": "eq", "value": "only.example"}]}},
+        {"rule": 2, "line": 5, "text": "redirect to wan",
+         "action": "redirect", "verdict": "allow", "when": {"all": []},
+         "to": "wan"},
+        {"rule": null, "line": 0, "text": "default drop", "action": "drop",
+         "verdict": "deny", "when": {"all": []}}
+      ]}}})";
+  Limits limits;
+  Reset(limits, ruleset);
+  const std::string path = "/var/lib/f/tables/trusted.txt";
+  auto set_table = [&](const std::string& text) {
+    auto next = ApplyTableUpdate(
+        *shared->GetPolicy(),
+        {{"update", "tables"}, {"tables", {{path, text}}}});
+    ASSERT_TRUE(next.has_value()) << next.error();
+    shared->SetPolicy(std::make_shared<const Policy>(std::move(*next)));
+  };
+  auto state_of = [&](uint16_t port) {
+    auto key = KeyTuple(port);
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(port),
+          .payload = Str(testing::TypicalHello("only.example"))});
+    return static_cast<State>(Entry(key).l7_state);
+  };
+  EXPECT_EQ(state_of(64000), State::kDeny);
+  set_table("10.0.0.2/32\n");
+  EXPECT_EQ(state_of(64001), State::kAllow);
+  EXPECT_EQ(Entry(KeyTuple(64001)).l7_rule, 0);
+  set_table("# emptied\n");
+  EXPECT_EQ(state_of(64002), State::kDeny);
+}
+
 // A flow decided with no name (not TLS, not HTTP) tells nothing.
 TEST_F(DaemonTest, NoNameIsToldForAFlowWithout) {
   Pend(KeyTuple());
@@ -515,6 +641,104 @@ TEST_F(DaemonTest, ReleasedThenDeniedResetsAtBothSequenceNumbers) {
   ASSERT_EQ(rsts.size(), 3U);
   EXPECT_EQ(SeqOfPacket(rsts[0].packet), kBase);
   EXPECT_EQ(SeqOfPacket(rsts[1].packet), kBase + 64);
+}
+
+TEST_F(DaemonTest, AReleaseIsWrittenIntoTheEntry) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 100)}, 0);
+  worker->Sweep(40 * kMs);
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_released, 100);
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kPending));
+  // The verdict clears it.
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 50 * kMs);
+  v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_released, 0);
+}
+
+TEST_F(DaemonTest, AReleaseIsNotWrittenIntoAnotherConnection) {
+  Pend(KeyTuple());
+  std::string hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.payload = hello.substr(0, 100)}, 0);
+  // A new SYN on the tuple before the stall: another base.
+  ct.entries[KeyOf(KeyTuple())].l7_base = kBase + 5000;
+  worker->Sweep(40 * kMs);
+  EXPECT_EQ(Entry(KeyTuple()).l7_released, 0);
+}
+
+/// An entry a killed f-l7 had released 100 bytes of, and a new worker
+/// that never saw them.
+class LostHeadTest : public DaemonTest {
+ protected:
+  void Lost() {
+    Pend(KeyTuple());
+    ct.entries[KeyOf(KeyTuple())].l7_released = 100;
+    hello = Str(testing::TypicalHello("www.good.example"));
+  }
+
+  std::string hello;
+};
+
+TEST_F(LostHeadTest, ClosedResetsBothEndsAtOnce) {
+  Lost();
+  // The tail: the client will never send the head again.
+  Feed({.seq = kBase + 100, .ack = 4321, .payload = hello.substr(100)}, 0);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 1U);
+  EXPECT_EQ(worker->Flows(), 0U);
+  // Not the allowed name, and none of the tail: the server is reset at
+  // the byte it expects next, past what was released, and the client
+  // at what it acknowledged.
+  EXPECT_TRUE(Payloads(kWanIf).empty());
+  auto rsts = Rsts();
+  ASSERT_EQ(rsts.size(), 3U);
+  EXPECT_EQ(SeqOfPacket(rsts[1].packet), kBase + 100);
+  EXPECT_EQ(rsts[1].ifindex, kWanIf);
+  EXPECT_EQ(SeqOfPacket(rsts[2].packet), 4321U);
+  EXPECT_EQ(rsts[2].ifindex, kLanIf);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_TRUE(drops.notices[0].refused);
+}
+
+TEST_F(LostHeadTest, ARetransmittedHeadIsNotDecidedByName) {
+  Lost();
+  // The whole hello again, naming a denied name or an allowed one: the
+  // server has the first 100 bytes as they were, not these.
+  Feed({.payload = Str(testing::TypicalHello("x.bad.example"))}, 0);
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 1U);
+  EXPECT_EQ(shared->counters.denied.load(), 1U);
+  EXPECT_TRUE(drops.named.empty());
+}
+
+TEST_F(LostHeadTest, BypassForwardsWhatIsHeldPastTheHead) {
+  std::string rs = Ruleset();
+  rs.replace(rs.find("\"fail\": \"closed\""), 16, "\"fail\": \"bypass\"");
+  rs.replace(rs.find("\"bypass\": null"), 14, "\"bypass\": 2");
+  Reset(Limits{}, rs);
+  Lost();
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 0);
+  auto v = Entry(KeyTuple());
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_rule, kRuleBypass);
+  EXPECT_EQ(v.l7_guard, 0);
+  EXPECT_EQ(Payloads(kWanIf), hello.substr(100));
+  EXPECT_TRUE(Rsts().empty());
+  EXPECT_EQ(shared->counters.lost_head_bypass.load(), 1U);
+  EXPECT_EQ(worker->Flows(), 0U);
+}
+
+TEST_F(LostHeadTest, NoReleaseMeansTheHeadIsAwaited) {
+  // A pending entry with nothing released: the new f-l7 waits for the
+  // client's retransmission of the head, as before.
+  Pend(KeyTuple());
+  hello = Str(testing::TypicalHello("www.good.example"));
+  Feed({.seq = kBase + 100, .payload = hello.substr(100)}, 0);
+  EXPECT_EQ(worker->Pending(), 1U);
+  Feed({.payload = hello.substr(0, 100)}, kMs);
+  EXPECT_EQ(Entry(KeyTuple()).l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(shared->counters.lost_head_reset.load(), 0U);
 }
 
 TEST_F(DaemonTest, DeadlineDecidesWithWhatIsThere) {

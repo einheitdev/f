@@ -137,6 +137,8 @@ auto CounterValues(const Counters& c)
       {"guard_resends", v(c.guard_resends)},
       {"frozen_resends", v(c.frozen_resends)},
       {"redecided", v(c.redecided)},
+      {"lost_head_reset", v(c.lost_head_reset)},
+      {"lost_head_bypass", v(c.lost_head_bypass)},
       {"late_reinjected", v(c.late_reinjected)},
       {"late_dropped", v(c.late_dropped)},
       {"packets_sent", v(c.packets_sent)},
@@ -147,6 +149,10 @@ auto CounterValues(const Counters& c)
       {"verdict_failed", v(c.verdict_failed)},
       {"unknown_zone", v(c.unknown_zone)},
       {"retain_timeout", v(c.retain_timeout)},
+      {"names_recorded", v(c.names_recorded)},
+      {"names_suppressed", v(c.names_suppressed)},
+      {"table_updates", v(c.table_updates)},
+      {"table_update_errors", v(c.table_update_errors)},
       {"pending", c.pending.load(std::memory_order_relaxed)},
       {"retained", c.retained.load(std::memory_order_relaxed)},
   };
@@ -160,6 +166,34 @@ auto Shared::GetPolicy() const -> std::shared_ptr<const Policy> {
 void Shared::SetPolicy(std::shared_ptr<const Policy> policy) {
   std::lock_guard lock(mu_);
   policy_ = std::move(policy);
+}
+
+auto Shared::TakeName(uint32_t zone_id, uint64_t now_ns) -> bool {
+  std::lock_guard lock(mu_);
+  return names_.Take(zone_id, now_ns);
+}
+
+auto NameBudget::Take(uint32_t zone_id, uint64_t now_ns) -> bool {
+  if (per_s_ == 0) {
+    return false;
+  }
+  constexpr double kNsPerSecond = 1e9;
+  auto& b = buckets_[zone_id];
+  const auto cap = static_cast<double>(per_s_);
+  if (!b.seen) {
+    b.tokens = cap;
+    b.at_ns = now_ns;
+    b.seen = true;
+  } else if (now_ns > b.at_ns) {
+    b.tokens = std::min(cap, b.tokens + (static_cast<double>(now_ns - b.at_ns) *
+                                         cap / kNsPerSecond));
+    b.at_ns = now_ns;
+  }
+  if (b.tokens < 1.0) {
+    return false;
+  }
+  b.tokens -= 1.0;
+  return true;
 }
 
 auto Shared::TryPend(uint8_t family, const decltype(Tuple::saddr)& source)
@@ -389,6 +423,19 @@ void Worker::OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns) {
   flow.deadline_ns = now_ns + shared_->GetLimits().hello_timeout_ns;
   flow.client_ack = copy.ack;
   Bump(c.flows);
+  if (state == State::kPending && entry.l7_released > 0) {
+    // An f-l7 before this one released the head, and the server has
+    // it: the client will not send it again, and what it may send in
+    // its place is not what the server got. Not decided by name, and
+    // not left to the deadline: the zone's fail mode, now.
+    flow.lost = entry.l7_released;
+    if (copy.has_ack) {
+      flow.client_ack = copy.ack;
+    }
+    flow.re.Place(copy.seq, copy.payload, copy.header, copy.gso_size);
+    LostHead(flow, now_ns);
+    return;
+  }
   auto pend = shared_->TryPend(flow.wire.family, flow.wire.saddr);
   switch (pend) {
     case Shared::Pend::kOk:
@@ -470,12 +517,20 @@ void Worker::Decide(Flow& flow, const Facts& facts, uint64_t now_ns) {
   // the verdict acts, since Allow and Deny may free the flow.
   bool tell = !d.name.empty() &&
                     (d.state != State::kAllow || zone->names == Names::kAll);
+  // An allowed name is a flow record at fwd: at most so many a second
+  // a zone. A denied one is a drop and always said.
+  if (tell && d.state == State::kAllow) {
+    tell = shared_->TakeName(flow.zone_id, now_ns);
+    Bump(tell ? c.names_recorded : c.names_suppressed);
+  }
   if (tell && drops_ != nullptr) {
     NameNotice named;
     named.ts_ns = now_ns;
     named.allowed = d.state == State::kAllow;
     named.zone_id = flow.zone_id;
     named.rule = d.rule;
+    named.block_rule = d.block_rule;
+    named.ifindex = flow.ingress_ifindex;
     named.policy_id = notice.policy_id;
     named.key = flow.key;
     named.wire = flow.wire;
@@ -563,7 +618,9 @@ void Worker::Deny(Flow& flow, uint8_t rule, const DropNotice& notice) {
   rsts.key = flow.key;
   rsts.wire = flow.wire;
   rsts.base = flow.re.Base();
-  rsts.frozen = flow.re.Frozen();
+  // Where the server's next byte is: past what this f-l7 released,
+  // or what an earlier one did.
+  rsts.frozen = std::max(flow.re.Frozen(), flow.lost);
   rsts.client_ack = flow.client_ack;
   RstSink sink(sender_, flow.wire,
                {.client = flow.ingress_ifindex, .server = flow.egress_ifindex},
@@ -587,6 +644,60 @@ void Worker::Release(Flow& flow, uint64_t now_ns) {
   flow.re.Freeze(flow.re.Contiguous());
   flow.progress_ns = now_ns;
   Bump(shared_->counters.released);
+  // Said in the entry, for an f-l7 that starts before the verdict: the
+  // server has these bytes, and the client will not send them again.
+  if (CtMap* map = MapOf(flow.key.family); map != nullptr) {
+    std::array<uint8_t, sizeof(ConnKey6)> buf{};
+    WriteReleased(*map, KeyBytes(flow.key, &buf), flow.re.Base(),
+                  static_cast<uint16_t>(std::min(flow.re.Frozen(), kGuardMax)));
+  }
+}
+
+void Worker::LostHead(Flow& flow, uint64_t now_ns) {
+  Counters& c = shared_->counters;
+  auto policy = shared_->GetPolicy();
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    auto z = policy->ruleset.zones.find(flow.zone_id);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone != nullptr && zone->fail == FailMode::kBypass) {
+    // As the datapath's bypass: allowed uninspected, nothing guarded.
+    FlowId id = IdOf(flow.key);
+    std::array<uint8_t, sizeof(ConnKey6)> buf{};
+    CtMap* map = MapOf(flow.key.family);
+    Verdict verdict;
+    verdict.state = State::kAllow;
+    verdict.rule = kRuleBypass;
+    auto written = map == nullptr
+                       ? WriteResult::kGone
+                       : WriteVerdict(*map, KeyBytes(flow.key, &buf), verdict);
+    if (written != WriteResult::kWritten) {
+      Bump(written == WriteResult::kGone ? c.verdict_gone : c.verdict_failed);
+      Free(id);
+      return;
+    }
+    // What is held past the released head goes on; a byte of the head
+    // itself is the server's already.
+    IfSink sink(sender_, flow.egress_ifindex, &c);
+    BuildSegments(flow.re, {.from = flow.lost, .to = flow.re.Top()}, sink);
+    Bump(c.lost_head_bypass);
+    Free(id);
+    return;
+  }
+  // Closed (or no rules for the zone): both ends reset, refused as a
+  // cap refuses, at the sequence numbers each expects.
+  DropNotice notice;
+  notice.ts_ns = now_ns;
+  notice.zone_id = flow.zone_id;
+  notice.refused = true;
+  notice.policy_id = policy ? policy->ruleset.policy_id : 0;
+  notice.wire = flow.wire;
+  notice.ifindex = flow.ingress_ifindex;
+  Bump(c.lost_head_reset);
+  Deny(flow, kRuleNone, notice);
 }
 
 void Worker::Resend(const Flow& flow, size_t upto, const Copy& copy,

@@ -259,6 +259,15 @@ enum class WriteResult {
 auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
                   const Verdict& verdict) -> WriteResult;
 
+/// Records in a pending flow's entry that its first `released` bytes
+/// from `base` went to the server before a verdict (a stall release),
+/// so that an f-l7 started later knows they will not come again. Only
+/// into the same connection, still pending: an entry with another base
+/// (a new SYN on the tuple) or already decided is left alone (kGone).
+/// Read, change, write back, as `WriteVerdict`.
+auto WriteReleased(CtMap& map, std::span<const uint8_t> key, uint32_t base,
+                   uint16_t released) -> WriteResult;
+
 /// The heartbeat map (`fwl_l7_cfg`). An interface for the same reason.
 class CfgMap {
  public:

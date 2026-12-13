@@ -1,6 +1,6 @@
 """The Layer 7 analysis, the hold predicate, the dispatch, the oracles.
 
-LAYER7_PHASE1.md milestone 2. The analyzer's rules 1 to 8 are refused
+LAYER7_PHASE1.md milestone 2. The analyzer's rules 1 to 9 are refused
 in test_l7_syntax.py; here: what the analyzer gives a block that holds
 flows (the park's position, its hold predicate, its bypass rule), the
 warnings, the C the emitter writes for it (the dispatch on `l7_rule`,
@@ -150,13 +150,9 @@ class TestWarnings:
                      "\"a.example\"\ndrop if pkt.proto == udp\nallow\n")
     assert not any("Encrypted Client Hello" in m for m in msgs)
 
-  def test_an_established_shortcut(self):
-    msgs = _warnings("@xdp(x)\nallow if conntrack(pkt).state == "
-                     "established\ndrop if pkt.dst_port == 443 and tls.sni "
-                     "== \"a.example\"\ndrop if pkt.proto == udp\nallow\n")
-    assert any("not l7" in m for m in msgs)
-
   def test_the_shortcut_with_not_l7_is_quiet(self):
+    # Without it the shortcut is refused (test_l7_syntax.py
+    # TestEstablishedShortcut).
     assert not any("not l7" in m for m in _warnings(GATEWAY))
 
   def test_attributes_without_l7_rules(self):

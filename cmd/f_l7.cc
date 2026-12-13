@@ -39,6 +39,7 @@
 #include "f/l7/handoff.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
+#include "f/l7/seccomp.h"
 #include "f/l7_abi.h"
 
 namespace {
@@ -183,6 +184,30 @@ class Service {
     return true;
   }
 
+  /// A table update (f/l7/handoff.h): the tables a runtime write
+  /// changed, read again, the flows and the workers left as they are.
+  void Update(const nlohmann::json& doc) {
+    auto policy = shared_.GetPolicy();
+    auto& c = shared_.counters;
+    if (!policy) {
+      spdlog::warn("a table update before any handoff; ignored");
+      c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    auto next = f::l7::ApplyTableUpdate(*policy, doc);
+    if (!next) {
+      spdlog::error("table update refused: {}; the tables stay as they were",
+                    next.error());
+      c.table_update_errors.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    shared_.SetPolicy(
+        std::make_shared<const f::l7::Policy>(std::move(*next)));
+    c.table_updates.fetch_add(1, std::memory_order_relaxed);
+    spdlog::info("table update taken: {} table(s)",
+                 doc.value("tables", nlohmann::json::object()).size());
+  }
+
   /// Writes the heartbeat while every worker turns; and the stats.
   void Heartbeat() {
     uint64_t now = NowNs();
@@ -223,7 +248,8 @@ class Service {
          {{"per_source", limits.per_source},
           {"global", limits.global},
           {"hello_timeout_ms", limits.hello_timeout_ns / kNsPerMs},
-          {"stall_ms", limits.stall_release_ns / kNsPerMs}}}};
+          {"stall_ms", limits.stall_release_ns / kNsPerMs},
+          {"names_per_s", limits.names_per_s}}}};
     drops_.Send(f::l7::EncodeTagged(f::l7::kReportTag, report));
     if (stats_path_.empty()) {
       return;
@@ -369,8 +395,10 @@ auto main(int argc, char** argv) -> int {
   uint32_t per_source = f::l7::kPerSourcePendingCap;
   uint32_t global = f::l7::kGlobalPendingCap;
   uint32_t stall_ms = f::l7::kStallReleaseMs;
+  uint32_t names_per_s = f::l7::kAllowedNamesPerSecond;
   std::string stats_path;
   std::string log_level = "info";
+  std::string seccomp = "enforce";
   app.add_option("-s,--socket", socket_path, "fwd's handoff socket");
   app.add_option("-w,--workers", workers, "worker threads (1 to 4)")
       ->check(CLI::Range(1, static_cast<int>(f::l7::kRings)));
@@ -381,9 +409,16 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--global", global, "pending flows in all");
   app.add_option("--stall-ms", stall_ms,
                  "a prefix that has not grown this long is released");
+  app.add_option("--names-per-s", names_per_s,
+                 "allowed names told fwd as flow records, a second per "
+                 "zone (l7_names = all); 0: none");
   app.add_option("--stats", stats_path,
                  "write the counters here as JSON, once a second");
   app.add_option("--log-level", log_level, "trace, debug, info, warn, error");
+  app.add_option("--seccomp", seccomp,
+                 "enforce (the default): a system call off f-l7's list "
+                 "kills it; log: the kernel logs it instead")
+      ->check(CLI::IsMember({"enforce", "log"}));
   CLI11_PARSE(app, argc, argv);
   spdlog::set_level(spdlog::level::from_str(log_level));
   spdlog::set_pattern("%l %v");
@@ -394,11 +429,25 @@ auto main(int argc, char** argv) -> int {
   sigaction(SIGINT, &sa, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
 
+  // Before a byte of anyone's is read, and before the first thread, so
+  // every thread is under it. No filter, no f-l7: the policy's fail
+  // mode decides held flows while it is down, as for any crash.
+  auto mode = f::l7::SeccompModeOf(seccomp);
+  if (auto installed = f::l7::InstallSeccomp(
+          mode.value_or(f::l7::SeccompMode::kEnforce));
+      !installed) {
+    spdlog::critical("seccomp filter not installed: {}; not starting",
+                     installed.error());
+    return 1;
+  }
+  spdlog::info("seccomp filter installed ({})", seccomp);
+
   f::l7::Limits limits;
   limits.hello_timeout_ns = uint64_t{hello_timeout_ms} * kNsPerMs;
   limits.per_source = per_source;
   limits.global = global;
   limits.stall_release_ns = uint64_t{stall_ms} * kNsPerMs;
+  limits.names_per_s = names_per_s;
   Service service(limits, workers, stats_path);
 
   std::thread heartbeat([&service] {
@@ -437,6 +486,11 @@ auto main(int argc, char** argv) -> int {
       if (!h) {
         spdlog::warn("handoff connection: {}; reconnecting", h.error());
         break;
+      }
+      if (f::l7::IsTableUpdate(h->doc)) {
+        h->CloseAll();
+        service.Update(h->doc);
+        continue;
       }
       service.Take(std::move(*h));
     }

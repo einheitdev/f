@@ -46,7 +46,7 @@ def capture(iface, out):
       except (socket.timeout, InterruptedError):
         continue
       try:
-        p = parse(fr) if len(fr) > 54 else None
+        p = parse(fr) if len(fr) >= 54 else None
       except (struct.error, IndexError):
         p = None
       if not p or not ({p['sport'], p['dport']} & PORTS):

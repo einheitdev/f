@@ -109,6 +109,8 @@ auto ApplyVerdict(const ConnValue& old, const Verdict& verdict) -> ConnValue {
   v.l7_guard = verdict.state == State::kAllow ? verdict.guard : 0;
   v.l7_copies = 0;
   v.l7_rule = verdict.rule;
+  // Decided: what was released before the verdict no longer matters.
+  v.l7_released = 0;
   return v;
 }
 
@@ -123,6 +125,27 @@ auto WriteVerdict(CtMap& map, std::span<const uint8_t> key,
     return WriteResult::kWritten;
   }
   // Reaped between the read and the write.
+  return err == ENOENT ? WriteResult::kGone : WriteResult::kFailed;
+}
+
+// A sequence number and a byte count, of different widths: not swapped
+// by mistake.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+auto WriteReleased(CtMap& map, std::span<const uint8_t> key, uint32_t base,
+                   uint16_t released) -> WriteResult {
+  ConnValue v{};
+  if (!map.Lookup(key, &v) || v.l7_base != base ||
+      v.l7_state != static_cast<uint8_t>(State::kPending)) {
+    return WriteResult::kGone;
+  }
+  if (v.l7_released >= released) {
+    return WriteResult::kWritten;
+  }
+  v.l7_released = released;
+  int err = map.UpdateExisting(key, v);
+  if (err == 0) {
+    return WriteResult::kWritten;
+  }
   return err == ENOENT ? WriteResult::kGone : WriteResult::kFailed;
 }
 

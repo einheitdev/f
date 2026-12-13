@@ -178,6 +178,63 @@ TEST(L7HandoffTest, PolicyRefusesAMissingTableUnlessWritable) {
   EXPECT_FALSE(PolicyOf({{"ruleset", "{}"}}).has_value());
 }
 
+// A runtime write to a table f-l7 reads: fwd sends the table's file
+// again, with no descriptors, and f-l7 reads it into the policy in
+// force without a reload.
+TEST(L7HandoffTest, ATableUpdateRefillsTheTablesItNames) {
+  nlohmann::json doc = {
+      {"ruleset", RulesetWithTable(true)},
+      {"tables", {{"/var/lib/f/tables/names.txt", "*.bad.example = 1\n"}}}};
+  auto p = PolicyOf(doc);
+  ASSERT_TRUE(p.has_value()) << p.error();
+  nlohmann::json update = {
+      {"update", "tables"},
+      {"tables", {{"/var/lib/f/tables/names.txt", "new.example = 2\n"}}}};
+  EXPECT_TRUE(IsTableUpdate(update));
+  EXPECT_FALSE(IsTableUpdate(doc));
+  auto next = ApplyTableUpdate(*p, update);
+  ASSERT_TRUE(next.has_value()) << next.error();
+  // Refilled, not added to: the old entry is gone.
+  EXPECT_TRUE(next->tables.NameIn(0, "new.example"));
+  EXPECT_FALSE(next->tables.NameIn(0, "x.bad.example"));
+  // The policy it was made from is left as it was.
+  EXPECT_TRUE(p->tables.NameIn(0, "x.bad.example"));
+  // An emptied file empties the table.
+  auto empty = ApplyTableUpdate(
+      *next, {{"update", "tables"},
+              {"tables", {{"/var/lib/f/tables/names.txt", ""}}}});
+  ASSERT_TRUE(empty.has_value());
+  EXPECT_FALSE(empty->tables.NameIn(0, "new.example"));
+  // A file the ruleset does not read changes nothing.
+  auto other = ApplyTableUpdate(
+      *next, {{"update", "tables"}, {"tables", {{"/elsewhere", "a.b = 1"}}}});
+  ASSERT_TRUE(other.has_value());
+  EXPECT_TRUE(other->tables.NameIn(0, "new.example"));
+}
+
+TEST(L7HandoffTest, ATableUpdateThatIsNotEntriesChangesNothing) {
+  auto p = PolicyOf({{"ruleset", RulesetWithTable(true)}});
+  ASSERT_TRUE(p.has_value());
+  auto bad = ApplyTableUpdate(
+      *p, {{"update", "tables"},
+           {"tables", {{"/var/lib/f/tables/names.txt", "not a name!\n"}}}});
+  EXPECT_FALSE(bad.has_value());
+  EXPECT_FALSE(ApplyTableUpdate(*p, {{"update", "other"}}).has_value());
+}
+
+// An update goes over the handoff's own stream, with no descriptors.
+TEST(L7HandoffTest, ATableUpdateTravelsWithoutDescriptors) {
+  Pair p;
+  nlohmann::json update = {{"update", "tables"},
+                           {"tables", {{"/x", "1.2.3.4/32\n"}}}};
+  ASSERT_TRUE(SendHandoff(p.A(), update, {}).has_value());
+  auto h = RecvHandoff(p.B());
+  ASSERT_TRUE(h.has_value()) << h.error();
+  EXPECT_TRUE(h->fds.empty());
+  EXPECT_TRUE(IsTableUpdate(h->doc));
+  EXPECT_EQ(h->doc["tables"]["/x"], "1.2.3.4/32\n");
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

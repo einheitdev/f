@@ -44,6 +44,13 @@ inline constexpr uint16_t kFlowEventVersion = 1;
 inline constexpr size_t kFlowEventSize = 96;
 inline constexpr uint32_t kFlowRuleDefault = 0xFFFFFFFFu;
 inline constexpr uint8_t kFlowFlagService = 0x01;
+/// `tc_ingress` and `tc_egress`, as the datapath writes them.
+inline constexpr uint8_t kFlowHookTcIngress = 1;
+inline constexpr uint8_t kFlowHookTcEgress = 2;
+/// f-l7 allowed the flow by its name, in a zone that says `l7_names =
+/// all`: a record fwd makes of f-l7's name notice (f/l7/report.h), not
+/// one off the ring. Its rule is the one f-l7 decided by.
+inline constexpr uint8_t kFlowHookL7 = 4;
 
 /// One record as the datapath wrote it.
 struct FlowRecord {
@@ -64,6 +71,8 @@ struct FlowRecord {
   uint8_t svc[16] = {};
   uint16_t svc_port = 0;
   uint32_t policy_id = 0;
+  /// An `l7` record's name: the SNI, else the Host.
+  std::string name;
 };
 
 /// Unpack one ring record, header first; the error names the mismatch.
@@ -77,8 +86,12 @@ struct FlowEvent {
   /// Wall-clock nanoseconds.
   int64_t time_ns = 0;
   std::string zone;
-  /// `tc_ingress` or `tc_egress`.
+  /// `tc_ingress`, `tc_egress`, or `l7` for a flow f-l7 allowed by
+  /// its name.
   std::string hook;
+  /// For an `l7` record, the name f-l7 allowed the flow by (the SNI,
+  /// else the Host); empty otherwise.
+  std::string name;
   /// The admitting rule's index in its block, or -1 for the default.
   int64_t rule_index = 0;
   /// The rule as the policy wrote it (`default allow` for the default),
@@ -158,7 +171,8 @@ struct FlowReader {
 };
 
 /// `flows`' answer: the events after `since` (at most `max`), the next
-/// number to ask from, whether the running bundle records flows, its
+/// number to ask from, whether the running bundle records flows (by its
+/// tc programs, or by f-l7's names in a zone with `l7_names = all`), its
 /// `fwl_flow_stats` tally (recorded, suppressed, lost, unsampled) and
 /// what fd itself let go.
 auto FlowEventsReply(const FlowEventLog& log, uint64_t since, size_t max,
