@@ -3685,7 +3685,27 @@ allow
 - **f-l7's mark at `@tc_egress`.** Every `@tc_egress` object of a bundle with a park, at a gateway or at a pod's veth, skips its policy for a packet carrying f-l7's mark (fd.yaml `l7.mark`, which `fwd` writes into `fwl_l7_cfg`): f-l7's re-injected segments and RSTs, and the RSTs of a park at `@tc_ingress`. The connection they belong to was judged where it entered. What the hook translates it still translates: the Services reverse and the masquerade (`fwl_zone_out`) run for a marked packet as for any packet the policy passes. A bundle without a park emits the `@tc_egress` objects it did.
 - **The server-facing check** runs in the holding zone's `@tc_egress`, after the mark's skip: every reply to one of the zone's endpoints passes there last, after the uplink's reverse translation and before the Services reverse, so on the tuple the park keyed the connection by. A reply from a server pod on the same node also meets it in that pod's own veth's `@tc_ingress`, before the hold predicate, as at a gateway.
 
-Not in this release: the Kubernetes surface (FirewallPolicy's L7 fields, FQDNPolicy's `requireSNIMatch` and `sniSuffices`, `kubectl f drops` by name); the policies the agent writes hold no connection yet. Checks: `fwl/tests/unit/test_l7_tc.py` (the text; the BPF segment by segment against the model with the skb's mark, ingress interface and GSO size; on veths, a client stack's TSO segments, both RSTs through a `@tc_egress` policy that drops them unmarked, a client's Fast Open SYN; planted defects), corpus `61_l7_endpoints`, and `tests/system/test_l7_endpoints.py` (a real `fwd` and `f-l7` on a node whose uplink masquerades).
+The Kubernetes surface: FQDNPolicy's `tls` (`requireSNIMatch`, `sniSuffices`) since 0.18, which the agent writes as rules by name at the end of the pods' `@tc_ingress` (`docs/kubernetes-internals.md` § "`tls`: the name the connection says"), with f-l7 in the f DaemonSet's pod; FirewallPolicy has no L7 fields yet. Checks: `fwl/tests/unit/test_l7_tc.py` (the text; the BPF segment by segment against the model with the skb's mark, ingress interface and GSO size; on veths, a client stack's TSO segments, both RSTs through a `@tc_egress` policy that drops them unmarked, a client's Fast Open SYN; planted defects), corpus `61_l7_endpoints`, and `tests/system/test_l7_endpoints.py` (a real `fwd` and `f-l7` on a node whose uplink masquerades).
+
+### Tables f-l7 alone reads (`l7_only`)
+
+```fwl
+table srcs_a { kind = cidr4 max = 64 source = "/var/lib/f/tables/srcs_a.txt" l7_only = true }
+table srcs_b { kind = cidr4 max = 64 source = "/var/lib/f/tables/srcs_b.txt" l7_only = true }
+table names_a { kind = fqdn max = 64 source = "/var/lib/f/tables/names_a.txt" }
+table names_b { kind = fqdn max = 64 source = "/var/lib/f/tables/names_b.txt" }
+table held { kind = port max = 64 source = "/var/lib/f/tables/held.txt" }
+
+endpoints pods
+
+@tc_ingress(pods)
+allow if conntrack(pkt).state in [established, related] and not l7
+allow if pkt.dst_port in held and pkt.src_ip in srcs_a and tls.sni in names_a
+allow if pkt.dst_port in held and pkt.src_ip in srcs_b and tls.sni in names_b
+drop
+```
+
+A fed set of addresses or ports (`kind = cidr4 | cidr6 | ipv4 | ipv6 | port`, no `ttl`, no `value`) declared `l7_only = true` is read by f-l7 alone. It may be read only by `in`, in the packet part of an L7 rule, in a conjunct of its own: alone, or with other such reads joined by `or` (`(pkt.src_ip in a or pkt.src_ip6 in a6)`). Anywhere else, under a `not`, beside another read in one `or`, or by `ident(...)`, it is refused. The datapath reads such a conjunct as true: the hold predicate is the rule's packet part without it, and so is the reduced rule a pending connection's handshake takes; no object declares a map of the table, and the manifest says it is not `referenced`. f-l7 reads it, from its file, when it decides (`fwd` gives it a map in memory that takes runtime writes, as for a name table: `AdoptL7Tables`). So the block above holds every connection to a `held` port and f-l7 tells the sources apart: any number of such sets costs the program no map, where a plain table costs one each against the 64 a program may use. The price is that the datapath holds what the rule might decide, a connection from a source in no set included, which the rules after the L7 rules then decide as f-l7 reads them (here, `drop`). Rule 4 reads the conjuncts the datapath reads: an `l7_only` port table bounds nothing. The Kubernetes agent writes FQDNPolicy's `tls` this way. The oracles: corpus `61_l7_endpoints/seq_pods_sets_of_sources_read_by_f_l7_alone` (three oracles: each source decided by its own set, a source in no set held and denied, another port not held), `fwl/tests/unit/test_l7_only.py` (the declaration and every refusal, the hold, no map, the ruleset, the decision).
 
 ### Parse-through: what a block with a park reads past
 

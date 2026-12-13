@@ -1,0 +1,72 @@
+name: "sets of sources f-l7 alone reads: each pod held by the port, decided by its own names"
+# docs/FWL_V04_SPEC.md § Layer 7, "Tables f-l7 alone reads". The two
+# source tables are `l7_only`: the datapath holds every flow to a held
+# port (its hold predicate reads `held` alone) and has no map of them;
+# f-l7 decides each by the set its source is in. What the Kubernetes
+# agent writes for FQDNPolicy's tls (agent/f_agent/translate.py).
+source_fw: |
+  table srcs_a { kind = cidr4 max = 64 source = "/var/lib/f/tables/srcs_a.txt" l7_only = true }
+  table srcs_b { kind = cidr4 max = 64 source = "/var/lib/f/tables/srcs_b.txt" l7_only = true }
+  table names_a { kind = fqdn max = 64 source = "/var/lib/f/tables/names_a.txt" }
+  table names_b { kind = fqdn max = 64 source = "/var/lib/f/tables/names_b.txt" }
+  table held { kind = port max = 64 source = "/var/lib/f/tables/held.txt" }
+  endpoints pods { source_check = off }
+
+  @tc_ingress(pods)
+  allow if conntrack(pkt).state in [established, related] and not l7
+  allow if pkt.dst_port in held and pkt.src_ip in srcs_a and tls.sni in names_a
+  allow if pkt.dst_port in held and pkt.src_ip in srcs_b and tls.sni in names_b
+  drop
+table_data:
+  srcs_a: ["10.244.0.10/32"]
+  srcs_b: ["10.244.0.11/32"]
+  names_a: ["*.a.example=1"]
+  names_b: ["*.b.example=2"]
+  held: ["443"]
+hook: tc_ingress
+sequence:
+  - name: "a's SYN: held by the port alone"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a names one of a's names: allowed by a's rule"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41000, sni="www.a.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "a's second SYN"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "a names one of b's names: denied"
+    builder: tls(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41001, sni="www.b.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 3 }
+  - name: "b's SYN"
+    builder: tcp(src_ip="10.244.0.11", dst_ip="203.0.113.9", src_port=41002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "b names one of b's names: allowed by b's rule"
+    builder: tls(src_ip="10.244.0.11", dst_ip="203.0.113.9", src_port=41002, sni="api.b.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 2 }
+  - name: "a source in no set is held all the same, and denied"
+    builder: tcp(src_ip="10.244.0.12", dst_ip="203.0.113.9", src_port=41003, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello, whatever it names"
+    builder: tls(src_ip="10.244.0.12", dst_ip="203.0.113.9", src_port=41003, sni="www.a.example")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 3 }
+  - name: "another port is not held, and the drop decides it"
+    builder: tcp(src_ip="10.244.0.10", dst_ip="203.0.113.9", src_port=41004, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: drop
+      l7: { state: none }

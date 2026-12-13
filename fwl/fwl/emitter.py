@@ -1306,6 +1306,9 @@ def table_map_names(program: "ast.Program") -> list[str]:
   out: list[str] = []
   seen: set[str] = set()
   for ref in analyzer.table_refs(program):
+    # f-l7 alone reads an `l7_only` table: no object holds a map of it.
+    if ref.l7_only:
+      continue
     # A written table's map is `fwl_lrn_<id>`, not `fwl_tbl_<id>`.
     # Deriving the name from the id alone here would put a name in the
     # manifest that no object declares, and `fd` would spend the load
@@ -11539,7 +11542,11 @@ def _collect_table_refs(units: list[ast.ZoneProgram]) -> list[ast.TableRef]:
         if rule.observe_table.names is not None:
           out.append(rule.observe_table.names)
       for n in _walk(rule.condition):
-        out.extend(_comparison_table_refs(n))
+        # f-l7 alone reads an `l7_only` table: the datapath reads its
+        # comparisons as true (l7_rules.datapath_part) and declares no
+        # map of it.
+        out.extend(r for r in _comparison_table_refs(n)
+                   if not r.l7_only)
     if unit.function is not None:
       out.extend(_collect_table_refs_in_stmts(unit.function.body))
   return out
@@ -13411,7 +13418,7 @@ def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
       continue
     if r.action not in (ast.Action.ALLOW, ast.Action.REDIRECT):
       continue
-    part = l7_rules.packet_part(r.condition)
+    part = l7_rules.datapath_part(r.condition)
     cond = (None if not part else part[0] if len(part) == 1
             else ast.AndOp(operands=part, span=r.span))
     pending.append(rule_text(dataclasses.replace(r, condition=cond), i))

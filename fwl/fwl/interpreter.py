@@ -1557,7 +1557,7 @@ def _evaluate_policy(
         continue
       matched = all(_eval(c, packet, ctx, counters)
                     for c in _l7_conjuncts(rule.condition)
-                    if not _l7_reads(c))
+                    if not _l7_reads(c) and not _l7_only(c))
     else:
       matched = rule.condition is None or _eval(
         rule.condition, packet, ctx, counters)
@@ -2735,9 +2735,22 @@ def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
     if not _l7_reads(rule.condition):
       continue
     if all(_eval(c, packet, ctx) for c in _l7_conjuncts(rule.condition)
-           if not _l7_reads(c)):
+           if not _l7_reads(c) and not _l7_only(c)):
       return True
   return False
+
+
+def _l7_only(node) -> bool:
+  """Whether a conjunct reads a table f-l7 alone reads (`l7_only`):
+  the datapath takes it as true, in the hold and in a pending
+  connection's handshake; f-l7 reads it when it decides."""
+  if isinstance(node, ast.NotOp):
+    return _l7_only(node.inner)
+  if isinstance(node, (ast.AndOp, ast.OrOp)):
+    return any(_l7_only(c) for c in node.operands)
+  return (isinstance(node, ast.Comparison)
+          and isinstance(node.operand, ast.TableRef)
+          and node.operand.l7_only)
 
 
 # What the prelude makes an IPv6 extension header's number of: the

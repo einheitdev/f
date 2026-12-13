@@ -217,7 +217,7 @@ def _l7_names_all(what: str, value: str, span: Span) -> bool:
 # default at all.
 _TABLE_ATTRS = frozenset(
   {"kind", "max", "source", "ttl", "writable", "value", "backends",
-   "slots", "origins", "affinity", "names", "ttl_min"}
+   "slots", "origins", "affinity", "names", "ttl_min", "l7_only"}
 )
 
 # A table is either fed from outside (`source`) or written by rules
@@ -229,6 +229,41 @@ _TABLE_REQUIRED = frozenset({"kind", "max"})
 # `writable = true | false`. Spelled out rather than implied by the
 # presence of the key so `writable = false` reads as what it says.
 _WRITABLE_VALUES = {"true": True, "false": False}
+
+# The kinds `l7_only = true` takes: what f-l7 reads from a held
+# connection's tuple (FWL_V04_SPEC.md § Layer 7, rule 5).
+_L7_ONLY_KINDS = ("cidr4", "cidr6", "ipv4", "ipv6", "port")
+
+
+def _table_l7_only(name: str, kind: str, attrs: dict) -> bool:
+  """`l7_only = true | false` of a table, validated: only a fed set of
+  addresses or ports (no `ttl`, no `value`) can be read by f-l7 alone
+  (FWL_V04_SPEC.md § Layer 7, "Tables f-l7 alone reads")."""
+  tok = attrs.get("l7_only")
+  if tok is None:
+    return False
+  value = _WRITABLE_VALUES.get(str(tok))
+  if value is None or tok.type != "IDENTIFIER":
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' needs 'l7_only = true' or 'l7_only = false', "
+        f"got '{tok}'"
+      ),
+      span=_span(tok),
+    ))
+  if value and (kind not in _L7_ONLY_KINDS or "ttl" in attrs
+                or "value" in attrs):
+    raise FwlException(FwlError(
+      category="syntax",
+      message=(
+        f"table '{name}' is l7_only, and f-l7 alone reads a fed set "
+        f"of addresses or ports (kind = {' | '.join(_L7_ONLY_KINDS)}, "
+        f"no 'ttl', no 'value')"
+      ),
+      span=_span(tok),
+    ))
+  return value
 
 
 def _table_writable(name: str, attrs: dict) -> bool:
@@ -1324,6 +1359,7 @@ class _ToAst(Transformer):
         ),
         span=_span(max_tok),
       ))
+    l7_only = _table_l7_only(name, kind, attrs)
     for key in ("names", "ttl_min"):
       if key in attrs and kind != ast.TABLE_DNS_KIND:
         raise FwlException(FwlError(
@@ -1458,7 +1494,7 @@ class _ToAst(Transformer):
       name=name, kind=kind, max_entries=max_entries, source=source,
       span=span, writable=_table_writable(name, attrs), value=value,
       backends=backends, slots=slots, origins=origins,
-      affinity=affinity,
+      affinity=affinity, l7_only=l7_only,
     )
 
   def table_alias(self, children) -> ast.TableAlias:
