@@ -83,8 +83,13 @@ class TestTheTrackerBpf:
   @pytest.fixture
   def bench(self):
     files = emitter.emit_bundle(with_park(GATEWAY, "lan", 2, first="lan"))
-    with l7_bench.L7Bench([files["lan.bpf.c"]]) as b:
-      compiled = bpf_runner.compile_c(files[emitter.EGRESS_TRACKER_SOURCE])
+    # Unpinned: the objects share their maps by descriptor here, and a
+    # pin would land in the bpffs of whoever runs the test.
+    zone = emitter.emit(with_park(GATEWAY, "lan", 2, first="lan"))
+    tracker = files[emitter.EGRESS_TRACKER_SOURCE].replace(
+        "\n  __uint(pinning, LIBBPF_PIN_BY_NAME);", "")
+    with l7_bench.L7Bench([zone]) as b:
+      compiled = bpf_runner.compile_c(tracker)
       lib = b._lib
       obj = bpf_runner._open_onto(lib, compiled.obj_path, b._objs[0],
                                   l7_bench.SHARED_MAPS)

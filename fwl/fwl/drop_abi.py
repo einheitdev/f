@@ -149,7 +149,7 @@ def decode(raw: bytes) -> dict:
   if size != SIZE:
     raise DropAbiError(
       f"drop event declares {size} bytes, ABI v{VERSION} is {SIZE}")
-  return {
+  out = {
     "timestamp_ns": ts, "zone_id": zid, "rule_index": rule,
     "ifindex": ifindex, "hook": hook, "family": family, "proto": proto,
     "src_port": sport, "dst_port": dport,
@@ -157,8 +157,10 @@ def decode(raw: bytes) -> dict:
     "policy_id": pid if version >= 2 else 0,
     # Versions 1 and 2 padded the byte: the flags were not recorded.
     "tcp_flags": flags if version >= 3 else None,
-    "name": _l7_name(raw) if hook == HOOK_L7 else None,
   }
+  if hook == HOOK_L7:
+    out["name"] = _l7_name(raw)
+  return out
 
 
 def _l7_name(raw: bytes) -> str:
