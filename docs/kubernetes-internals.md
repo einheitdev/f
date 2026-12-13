@@ -532,13 +532,42 @@ allow
 
 Its selector there cannot be `pkt.endpoint`, which f-l7 does not read: it is the addresses of the node's pods the policy selects, in `<prefix>_l7src` (and `<prefix>_l7src6` on a dual-stack node), tables f-l7 alone reads ([`l7_only`](FWL_V04_SPEC.md#tables-f-l7-alone-reads-l7_only)), so the datapath holds every pod's connections to the ports the rules name and f-l7 tells the pods apart. An `allow` of the head that f-l7 can read is carried into each rule by name as `not (A)`; one that says `and not l7` is left out (it exempts no held connection); any other is refused by the check. A table only the tail reads (a table of names) is declared only where the tail is. The source tables hold this node's pods, so a pod coming or going is a table write and every pass is a full translation while such a policy is in force, as for FQDNPolicy (`incremental.NeedFull`, reason `firewall`).
 
-A node leaves the tail out (`translate._firewall_partial`, `Plan.firewall_partial`) without Layer 7, and while an FQDNPolicy's `tls` holds connections: that admission (`allow if not (pkt.endpoint in iso_eg) or ...`) forwards, before the park, what a NetworkPolicy or a name without `tls` admits, reading `pkt.endpoint`, which nothing after the first L7 rule may read; a drop by name placed after it would never see those connections, and placed before it would put a `pkt.endpoint` read after the first L7 rule. One park per hook is the limit, and the node says so rather than enforce the drops on some connections.
+A node leaves the tail out (`translate._firewall_partial`, `Plan.firewall_partial`) without Layer 7, and says so.
+
+### FirewallPolicy by name beside `tls`
+
+*Since 0.18* (branch `l7/fw-fqdn-together`). With an FQDNPolicy's `tls` on the node too, both are decided at the one park of the pods' `@tc_ingress` (`translate._sni_lines` with the FirewallPolicies' tails):
+
+```
+allow if conntrack(pkt).state in [established, related] and not l7
+drop if ident(pkt.dst_ip, ipcache) in iso_in and not (...)
+drop if pkt.endpoint in iso_eg and not (
+    (pkt.endpoint, ident(pkt.dst_ip, ipcache)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip, fqdn_resolved)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip, fqdn_resolved)) in pol_sni
+  )
+# FirewallPolicy no-tiktok: its rules by name, decided by f-l7 once per connection
+drop if pkt.src_ip in fwp_no_tiktok_5b6d_l7src and (pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in fwp_no_tiktok_5b6d_blocked)
+allow if pkt.dst_port in sni_ports and pkt.src_ip in sni_src0 and tls.sni in sni_names0
+# Admitted by the sender's policy otherwise: read by the park
+# for f-l7, which reads no identity.
+allow if not (pkt.endpoint in iso_eg)
+    or (pkt.endpoint, ident(pkt.dst_ip, ipcache)) in pol_eg
+    or (pkt.endpoint, ident(pkt.dst_ip, fqdn_resolved)) in pol_eg
+drop
+```
+
+What nothing admits is dropped before the park, by the egress check with `pol_sni` among its pairs. A held connection meets the drops by name first, then the sets of names. The admission by anything but `pol_sni` reads `pkt.endpoint`, which f-l7 cannot: it stands after the last rule by name, in fwl's datapath tail ([FWL_V04_SPEC.md § The datapath tail](FWL_V04_SPEC.md#the-datapath-tail), rule 10), so the park evaluates it on each segment it copies and passes the entry it picks in the copy event, and f-l7 decides a connection neither the drops nor the names decide by that entry. So a connection is dropped when a FirewallPolicy drops its name, whatever admitted it, and is otherwise admitted exactly when it was without the FirewallPolicy.
+
+Why it was one or the other before: the only place f-l7 holds a pod's connection is this hook, and what follows its first rule by name could read only what f-l7 reads. The FQDNPolicy's admission by `pkt.endpoint` had to stand before the park, where it forwarded what a NetworkPolicy admits without f-l7 seeing it, so a drop by name after it missed those connections, and one before it would have put that read after the first L7 rule. Nothing in the datapath limited it to one park; the ruleset did, by having f-l7 alone decide what follows the first L7 rule. The tail is the one fact the datapath hands over.
+
+**What it costs.** A connection a NetworkPolicy admits to a port the FQDNPolicy's `tls` holds is now held too (the hold predicate is the ports of both; alone, the FQDNPolicy admitted it before the park), and fails closed while f-l7 is gone. On the widest shape (dual-stack, both ipBlock families, NodePorts, drop events, flow records, eight sets of names and the `fwl7` policy; `agent/tests/test_stack_budget.py`, `-sni-fwl7`): the pods' `@tc_ingress` at 480 bytes on 6.6 and 448 on 6.12 (400 and `fwl_l7_tc_sum`'s 40), within the 32 bytes kept, as the `fwl7` shape alone; the tail's lookups are those the egress check makes already. Maps: 64 of the 64 a program may use, the union of what each costs alone (62 each on that shape: the policy's selector and fed table, and `pol_sni` and `sni_ports`), the tail adding none. A FirewallPolicy whose head reads one more table than `fwl7`'s, beside `tls` on that widest shape, would be past the verifier's bound and refused at load; a narrower shape has room.
 
 **Drops by name.** f-l7 reports a deny with the rule's index in the block; `fd` names it from the pods' `@tc_ingress` (through 0.17 only from an `@xdp` zone's rules, so a pods drop by name carried no rule), the comment above it names the FirewallPolicy, and `f-agent drops` keeps the name.
 
 **The stack and the maps.** The widest shape with a policy by name (a head reading its selector and a fed table, an allow carried into four rules by name of every form: `agent/tests/test_stack_budget.py`, `fwl7`) leaves the pods' `@tc_ingress` at 480 bytes on 6.6 and 464 on 6.12 (416 and `fwl_l7_tc_sum`'s 40), and at 61 maps of the 64 a program may use, as with eight FQDNPolicy name sets; the rules by name read no map, the head its selector and its tables. Without the carried fed table, 448 / 432, as one rule by name.
 
-**Checked by** the policy's own check and tests (`agent/tests/test_firewall_l7.py`: every refusal, the embedding, both families, a node without Layer 7 and one beside an FQDNPolicy's `tls`), the node's text through fwl's three oracles (held, denied and allowed by name for the selected pod, held and allowed for another, both routings and families), and a kind cluster (`tests/e2e/kind_l7.py` L12 to L14: partial beside `tls`, then reset by SNI and by Host on both nodes and families, natively routed and with the tunnel and WireGuard, and the drops naming the policy).
+**Checked by** the policy's own check and tests (`agent/tests/test_firewall_l7.py`: every refusal, the embedding, both families, a node without Layer 7 and one beside an FQDNPolicy's `tls`), the node's text through fwl's three oracles (held, denied and allowed by name for the selected pod, held and allowed for another, both routings and families; beside `tls`, `test_beside_an_fqdn_policys_tls_both_decide`: a name the FQDNPolicy admits allowed, a FirewallPolicy's name dropped where the FQDNPolicy admits the address and where a NetworkPolicy does, another name dropped unless the NetworkPolicy admits it, an unselected pod held and admitted), and a kind cluster (`tests/e2e/kind_l7.py` L12 to L14: both in force beside `tls`, a name the FQDNPolicy admits reset by a FirewallPolicy and the rest as the FQDNPolicy says, then reset by SNI and by Host on both nodes and families, natively routed and with the tunnel and WireGuard, and the drops naming the policy).
 
 ## The translation oracle
 
