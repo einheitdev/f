@@ -194,6 +194,13 @@ def provenance_errors(label, ref, rep, os_, od, proto, port):
 # The truth tables, through the interpreter
 # ---------------------------------------------------------------------------
 
+def test_jsonable_writes_bytes_as_hex():
+  value = {"payload": b"\x16\x03", "hops": [{"raw": bytearray(b"a")}],
+           "port": 443}
+  assert explain._jsonable(value) == {
+    "payload": "1603", "hops": [{"raw": "61"}], "port": 443}
+  json.dumps(explain._jsonable(value))
+
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
 def test_explain_agrees_with_the_reference(case):
   bad = disagreements(case)

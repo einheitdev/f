@@ -9849,9 +9849,9 @@ def _emit_v6_branch(
   """Emit the IPv6 parse branch for the dual-stack prelude (v0.2).
 
   `deep` (a block with a Layer 7 park): the extension-header chain is
-  walked first (`fwl_ip6_chain`, `parse_through.py`), the protocol is what it ends
-  on and the transport header is read where it ends; a later fragment
-  reads none.
+  walked first (`fwl_ip6_chain`, `parse_through.py`), the protocol is
+  what it ends on and the transport header is read where it ends; a
+  later fragment reads none.
 
   Reads the 40-byte fixed header at offset 14, populates the
   src_ip6_hi/lo and dst_ip6_hi/lo locals, then parses TCP/UDP at

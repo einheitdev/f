@@ -95,11 +95,14 @@ def test_every_install_rule_names_a_package():
 def test_the_core_is_the_firewall_and_nothing_else(installed):
   core = installed["core"]
   bins = {p for p in core if p.startswith("/usr/bin/")}
+  # f-l7, the Layer 7 daemon, is core: fwd cannot use a policy with
+  # rules by name without it (owner, 2026-12-12).
   assert bins == {"/usr/bin/fwd", "/usr/bin/fctl", "/usr/bin/fwl",
-                  "/usr/bin/f-fd-retry", "/usr/bin/f-datapath-tune"}
+                  "/usr/bin/f-l7", "/usr/bin/f-fd-retry",
+                  "/usr/bin/f-datapath-tune"}
   units = {p for p in core if p.startswith("/usr/lib/systemd/")}
   assert units == {f"/usr/lib/systemd/system/{u}" for u in
-                   ("fd.service", "f-fd-retry.service",
+                   ("fd.service", "f-l7.service", "f-fd-retry.service",
                     "f-datapath-tune.service")}
   allowed = ("/usr/bin/", "/usr/lib/f/python/fwl/", "/usr/lib/systemd/",
              "/usr/lib/sysusers.d/", "/usr/share/f/fd.yaml",

@@ -599,11 +599,25 @@ class Report:
       "proto": self.proto, "port": self.port, "verdict": self.verdict,
       "headline": self.headline, "depends_on_dns": self.depends_on_dns,
       "legs": [{"name": g.name, "outcome": g.outcome, "detail": g.detail,
-                "final": g.final,
+                "final": _jsonable(g.final),
                 "hops": [h.to_json() for h in g.hops]} for g in self.legs],
       "nodes": self.nodes,
       "caveats": self.caveats,
     }
+
+def _jsonable(value):
+  """`value` with every bytes object in it as a hex string.
+
+  The interpreter's packets carry their TCP payload as bytes (the L7
+  fields read it), which `json` cannot write.
+  """
+  if isinstance(value, (bytes, bytearray)):
+    return bytes(value).hex()
+  if isinstance(value, dict):
+    return {k: _jsonable(v) for k, v in value.items()}
+  if isinstance(value, (list, tuple)):
+    return [_jsonable(v) for v in value]
+  return value
 
 _ADDR_KEYS = ("src_ip", "dst_ip", "src_ip6", "dst_ip6", "src_port",
               "dst_port")
