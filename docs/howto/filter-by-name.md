@@ -92,7 +92,9 @@ $ einheit-f show drops zone lan
 
 `show drops` lists each blocked connection with the rule and the name it asked for (`... tls.sni ends_with ".tiktok.com" (line 12): www.tiktok.com`). In the console, Policy, Names says the same and lists the connections; Traffic, Drops explains each one.
 
-Names are kept for blocked connections only. f does not keep a record of which sites your household visits unless you ask it to, per zone, with `l7_names = all` in the zone's declaration.
+Names are kept for blocked connections only. f does not keep a record of which sites your household visits unless you ask it to, per zone, with `l7_names = all` in the zone's declaration. There, each allowed connection's name is a flow record too (`f-flows` lines in the journal where the `flows` log stream is on), at most 100 a second for the zone; past that they are counted, not kept.
+
+A rule by name may read a table: `drop if pkt.dst_port == 443 and tls.sni in blocked_names`, or `redirect to wan if pkt.src_ip in kids and tls.sni == "games.example"`. Write the table at runtime as any other (`einheit-f table add blocked_names *.tiktok.com=1`, a feeder's `table replace`, `table reload` after editing its file): the next connection is decided by the new entries, with no policy reload. A name table that only rules by name read takes writes too, through its file.
 
 To ask before anyone tries: `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:443 sni www.tiktok.com` names the rule that would decide it.
 
