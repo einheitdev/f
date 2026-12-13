@@ -579,12 +579,17 @@ class TestTheCorpusIsNotVacuous:
   ])
   def test_a_broken_translation_fails_on_bpf(self, monkeypatch, stem, cut,
                                              paste):
-    which = ("_SVC_HELPERS_TEMPLATE" if cut in emitter._SVC_HELPERS_TEMPLATE
-             else "_SVC_XLATE_TEMPLATE")
+    # The refusal is C as it is (`_SVC_REJECT`, put into the templates
+    # whole); the templates are format strings, with braces doubled.
+    if cut in emitter._SVC_REJECT:
+      which, cut_t, paste_t = "_SVC_REJECT", cut, paste
+    else:
+      which = ("_SVC_HELPERS_TEMPLATE"
+               if cut in emitter._SVC_HELPERS_TEMPLATE
+               else "_SVC_XLATE_TEMPLATE")
+      cut_t = cut.replace("{", "{{").replace("}", "}}")
+      paste_t = paste.replace("{", "{{").replace("}", "}}")
     text = getattr(emitter, which)
-    # The templates are format strings: braces are doubled there.
-    cut_t = cut.replace("{", "{{").replace("}", "}}")
-    paste_t = paste.replace("{", "{{").replace("}", "}}")
     if "fwl_tbl_1" in cut_t:
       cut_t = cut_t.replace("fwl_tbl_1", "{be_map}")
     assert text.count(cut_t) == 1, (which, cut_t)

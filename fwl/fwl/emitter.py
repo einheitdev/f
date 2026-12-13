@@ -1014,6 +1014,18 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_svc6?_scratch", MapScope.PRIVATE,
+    "the per-CPU slot a Services translation builds its refusal of a "
+    "frontend with no backend in, and IPv6's reads its flow into: per "
+    "packet, never pinned; the pods' hooks have no stack to spare for "
+    "them",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned, so nothing of it reaches bpffs to be adopted; "
+      "its contents do not outlive one packet"
+    ),
+  ),
+  _MapKind(
     r"fwl_xa_cb", MapScope.PRIVATE,
     "XDP NodePort acceleration: the per-CPU words the zone's @tc_ingress "
     "code keeps in the skb's control block, for the one packet the XDP "
@@ -3058,19 +3070,50 @@ static __always_inline __u16 fwl_svc_csum(void *buf, __u32 len) {{
   c = (c & 0xFFFF) + (c >> 16);
   return (__u16)~c;
 }}
+"""
 
-// A frontend with no backend refuses the packet as kube-proxy's REJECT
-// does: the pod gets ICMP port unreachable from the frontend, carrying
-// its own IP header and first 8 transport bytes, so its connect() fails
-// at once with ECONNREFUSED (and a connected UDP socket learns the
-// same) instead of timing out. The frame is rebuilt in place -- MACs
-// swapped, 14 + 20 + 8 + 28 bytes -- and handed back into the pod, as
-// a hairpin is. FWL_SVC_REJECT_LEN is that length.
+# The translation's per-CPU slots (`fwl_svc_scratch`, `fwl_svc6_scratch`):
+# the refusal of a frontend with no backend is built there, and the IPv6
+# flow being translated is read into it, rather than on the stack. The
+# pods' @tc_ingress of a dual-stack node holds both families' whole
+# translation and its policy in one frame: 464 bytes with them on the
+# stack, which with `fwl_frag_note`'s 48 Linux 6.6 counts as 544 (each
+# frame in 32-byte steps) and refused. 352 with them here and the IPv6
+# conntrack probe scoped (_CT_PROBE_SCOPE; agent/tests/
+# test_stack_budget.py). One packet at a time per CPU, never pinned,
+# private to the object.
+
+# A frontend with no backend refuses the packet as kube-proxy's REJECT
+# does: the pod gets ICMP port unreachable from the frontend, carrying
+# its own IP header and first 8 transport bytes, so its connect() fails
+# at once with ECONNREFUSED (and a connected UDP socket learns the
+# same) instead of timing out. The frame is rebuilt in place -- MACs
+# swapped, 14 + 20 + 8 + 28 bytes -- and handed back into the pod, as
+# a hairpin is. Emitted where a zone refuses (`no_backend`); a
+# `snat_remote` zone drops instead.
+SVC_SCRATCH_MAP = "fwl_svc_scratch"
+_SVC_REJECT = f"""\
+struct fwl_svc_scratch {{
+  __u8 reject[56];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct fwl_svc_scratch);
+  __uint(max_entries, 1);
+}} {SVC_SCRATCH_MAP} SEC(".maps");
+
+// FWL_SVC_REJECT_LEN is the refusal's frame.
 #define FWL_SVC_REJECT_LEN (FWL_SVC_IP_OFF + 20 + 8 + 28)
 static __always_inline int fwl_svc_reject(struct __sk_buff *ctx,
                                           const struct fwl_svc_flow *f) {{
+  __u32 slot = 0;
+  struct fwl_svc_scratch *s = bpf_map_lookup_elem(&{SVC_SCRATCH_MAP}, &slot);
+  if (!s) return XDP_DROP;
   // 20 bytes of IP header, 8 of ICMP, 28 of the packet refused.
-  __u8 buf[56] = {{}};
+  __u8 *buf = s->reject;
+  __builtin_memset(buf, 0, sizeof(s->reject));
   if (bpf_skb_load_bytes(ctx, FWL_SVC_IP_OFF, buf + 28, 28)) return XDP_DROP;
   __u8 macs[12];
   if (bpf_skb_load_bytes(ctx, 0, macs, sizeof(macs))) return XDP_DROP;
@@ -3089,7 +3132,7 @@ static __always_inline int fwl_svc_reject(struct __sk_buff *ctx,
   buf[21] = 3;
   __u16 icsum = fwl_svc_csum(buf + 20, 36);
   __builtin_memcpy(buf + 22, &icsum, sizeof(icsum));
-  if (bpf_skb_store_bytes(ctx, FWL_SVC_IP_OFF, buf, sizeof(buf), 0))
+  if (bpf_skb_store_bytes(ctx, FWL_SVC_IP_OFF, buf, sizeof(s->reject), 0))
     return XDP_DROP;
   __u8 swapped[12];
   __builtin_memcpy(swapped, macs + 6, 6);
@@ -3101,7 +3144,7 @@ static __always_inline int fwl_svc_reject(struct __sk_buff *ctx,
 """
 
 _SVC_XLATE_TEMPLATE = """\
-{ct_held}
+{ct_held}{reject}
 // Whether reply tuple `rk` is free for a new flow: no live flow holds
 // it, neither one a reverse entry records nor a direct one the node's
 // conntrack has.
@@ -3786,16 +3829,41 @@ static __always_inline int fwl_svc6_rewrite(
   }}
   return 0;
 }}
+"""
 
-// A frontend with no backend: ICMPv6 destination unreachable, port
-// unreachable (type 1, code 4) from the frontend, carrying the refused
-// packet's IPv6 header and first 8 transport bytes, handed back into
-// the pod as a hairpin is. 14 + 40 + 8 + 48 bytes.
+# The IPv6 translation's per-CPU slot (as `_SVC_REJECT`'s): the flow
+# being translated, and the refusal.
+SVC6_SCRATCH_MAP = "fwl_svc6_scratch"
+_SVC6_SCRATCH = f"""\
+struct fwl_svc6_scratch {{
+  struct fwl_svc6_flow flow;
+  __u8 reject[96];
+}};
+
+struct {{
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, __u32);
+  __type(value, struct fwl_svc6_scratch);
+  __uint(max_entries, 1);
+}} {SVC6_SCRATCH_MAP} SEC(".maps");
+"""
+
+# A frontend with no backend: ICMPv6 destination unreachable, port
+# unreachable (type 1, code 4) from the frontend, carrying the refused
+# packet's IPv6 header and first 8 transport bytes, handed back into
+# the pod as a hairpin is. 14 + 40 + 8 + 48 bytes. Emitted where a zone
+# refuses, as `_SVC_REJECT`.
+_SVC6_REJECT = f"""\
 #define FWL_SVC6_REJECT_LEN (FWL_SVC6_IP_OFF + 40 + 8 + 48)
 static __always_inline int fwl_svc6_reject(struct __sk_buff *ctx,
                                            const struct fwl_svc6_flow *f) {{
+  __u32 slot = 0;
+  struct fwl_svc6_scratch *sc =
+      bpf_map_lookup_elem(&{SVC6_SCRATCH_MAP}, &slot);
+  if (!sc) return XDP_DROP;
   // 40 bytes of IPv6 header, 8 of ICMPv6, 48 of the packet refused.
-  __u8 buf[96] = {{}};
+  __u8 *buf = sc->reject;
+  __builtin_memset(buf, 0, sizeof(sc->reject));
   if (bpf_skb_load_bytes(ctx, FWL_SVC6_IP_OFF, buf + 48, 48))
     return XDP_DROP;
   __u8 macs[12];
@@ -3825,7 +3893,7 @@ static __always_inline int fwl_svc6_reject(struct __sk_buff *ctx,
   c = (c & 0xFFFF) + (c >> 16);
   __u16 icsum = (__u16)~c;
   __builtin_memcpy(buf + 42, &icsum, sizeof(icsum));
-  if (bpf_skb_store_bytes(ctx, FWL_SVC6_IP_OFF, buf, sizeof(buf), 0))
+  if (bpf_skb_store_bytes(ctx, FWL_SVC6_IP_OFF, buf, sizeof(sc->reject), 0))
     return XDP_DROP;
   __u8 swapped[12];
   __builtin_memcpy(swapped, macs + 6, 6);
@@ -3837,7 +3905,7 @@ static __always_inline int fwl_svc6_reject(struct __sk_buff *ctx,
 """
 
 _SVC6_XLATE_TEMPLATE = """\
-{ct_held}
+{scratch}{ct_held}{reject}
 // fwl_svc_free over IPv6.
 static __always_inline int fwl_svc6_free(const struct fwl_svc6_flow *rk,
                                          __u64 now) {{
@@ -3934,28 +4002,34 @@ static __always_inline int fwl_svc6_over(const struct fwl_svc6_flow *f,
 // the policy reads it. FWL_CONTINUE to go on to the rules (translated
 // or not); a verdict otherwise.
 static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
-  struct fwl_svc6_flow f = {{}};
+  // The flow, in the translation's per-CPU slot (_SVC6_SCRATCH).
+  __u32 slot = 0;
+  struct fwl_svc6_scratch *sc =
+      bpf_map_lookup_elem(&fwl_svc6_scratch, &slot);
+  if (!sc) return XDP_DROP;
+  struct fwl_svc6_flow *f = &sc->flow;
+  __builtin_memset(f, 0, sizeof(*f));
   __u32 l4 = 0;
-  __u8 proto = fwl_svc6_parse(ctx, &f, &l4);
+  __u8 proto = fwl_svc6_parse(ctx, f, &l4);
   if (!proto) return FWL_CONTINUE;
   __u8 tcp = fwl_svc_tcp_flags(ctx, proto, l4);
   __u64 now = bpf_ktime_get_ns();
 
   // The reply of a pod that reached itself through its Service.
-  struct fwl_svc6_rev_val *hr = bpf_map_lookup_elem(&{rev_map}, &f);
+  struct fwl_svc6_rev_val *hr = bpf_map_lookup_elem(&{rev_map}, f);
   struct fwl_svc_life *hpl =
-      hr ? bpf_map_lookup_elem(&{life_map}, &f) : 0;
+      hr ? bpf_map_lookup_elem(&{life_map}, f) : 0;
   if (hr && (hr->flags & FWL_SVC_REV_HAIRPIN) &&
       fwl_svc_lives(proto, hpl, now)) {{
-    fwl_svc_touch(&{life_map}, &f, hpl, fwl_svc_shows(proto, tcp, 1),
+    fwl_svc_touch(&{life_map}, f, hpl, fwl_svc_shows(proto, tcp, 1),
                   now);
     __be32 vip[4];
     fwl_svc6_cpy(vip, hr->addr);
     __be16 vport = hr->port;
-    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, vip,
-                         FWL_SVC6_SPORT, f.sport, vport) ||
-        fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, f.saddr,
-                         FWL_SVC6_DPORT, f.dport, f.dport)) {{
+    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f->saddr, vip,
+                         FWL_SVC6_SPORT, f->sport, vport) ||
+        fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f->daddr, f->saddr,
+                         FWL_SVC6_DPORT, f->dport, f->dport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
     }}
@@ -3963,11 +4037,11 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   }}
 
   struct fwl_svc6_key k = {{}};
-  fwl_svc6_cpy(k.vip, f.daddr);
-  k.port = f.dport;
+  fwl_svc6_cpy(k.vip, f->daddr);
+  k.port = f->dport;
   k.proto = proto;
   __u32 *sv = bpf_map_lookup_elem(&{svc_map}, &k);
-  if (!sv) return fwl_svc6_direct(ctx, &f, l4, tcp, now);
+  if (!sv) return fwl_svc6_direct(ctx, f, l4, tcp, now);
   __u32 number = *sv & FWL_SVC_NUMBER_MASK;
   int affinity = (*sv & FWL_SVC_AFFINITY) != 0;
 {aff_front}{origin_check}
@@ -3975,10 +4049,10 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
   struct fwl_be6 be = {{}};
   int fresh = 1;
   __be16 moved = 0;
-  struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, &f);
+  struct fwl_svc6_fwd_val *fw = bpf_map_lookup_elem(&{fwd_map}, f);
   if (fw && fw->number == number &&
       fwl_svc6_alive(number, fw->ip, fw->port) &&
-      !fwl_svc6_over(&f, fw->ip, fw->port, fw->pad, tcp, now)) {{
+      !fwl_svc6_over(f, fw->ip, fw->port, fw->pad, tcp, now)) {{
     fwl_svc6_cpy(be.ip, fw->ip);
     be.port = fw->port;
     moved = fw->pad;
@@ -3997,19 +4071,19 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
 {remote_guard}
   // The reply's tuple, and the frontend it is translated back to; the
   // flow leaves from `out`, as IPv4's.
-  int hairpin = fwl_svc6_eq(be.ip, f.saddr);
-  __be16 out = hairpin || !moved ? f.sport : moved;
-  __be16 cport = out == f.sport ? 0 : f.sport;
+  int hairpin = fwl_svc6_eq(be.ip, f->saddr);
+  __be16 out = hairpin || !moved ? f->sport : moved;
+  __be16 cport = out == f->sport ? 0 : f->sport;
   struct fwl_svc6_flow rk = {{}};
   fwl_svc6_cpy(rk.saddr, be.ip);
-  fwl_svc6_cpy(rk.daddr, hairpin ? f.daddr : f.saddr);
+  fwl_svc6_cpy(rk.daddr, hairpin ? f->daddr : f->saddr);
   rk.sport = be.port;
   rk.dport = out;
   rk.proto = proto;
   // As IPv4's: a live entry refreshed, a SYN or anything else anew.
   struct fwl_svc6_rev_val want = {{}};
-  fwl_svc6_cpy(want.addr, f.daddr);
-  want.port = f.dport;
+  fwl_svc6_cpy(want.addr, f->daddr);
+  want.port = f->dport;
   want.flags = hairpin ? FWL_SVC_REV_HAIRPIN : 0;
   __u8 shows = fwl_svc_shows(proto, tcp, 0);
   struct fwl_svc6_rev_val *have = bpf_map_lookup_elem(&{rev_map}, &rk);
@@ -4026,28 +4100,28 @@ static __always_inline int fwl_svc6_xlate(struct __sk_buff *ctx) {{
     bpf_map_update_elem(&{rev_map}, &rk, &want, BPF_ANY);
     bpf_map_update_elem(&{life_map}, &rk, &nl, BPF_ANY);
   }}
-  __be16 nmoved = out == f.sport ? 0 : out;
+  __be16 nmoved = out == f->sport ? 0 : out;
   if (fresh || nmoved != moved) {{
     struct fwl_svc6_fwd_val nv = {{}};
     fwl_svc6_cpy(nv.ip, be.ip);
     nv.port = be.port;
     nv.pad = nmoved;
     nv.number = number;
-    bpf_map_update_elem(&{fwd_map}, &f, &nv, BPF_ANY);
+    bpf_map_update_elem(&{fwd_map}, f, &nv, BPF_ANY);
   }}
 
-  if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f.daddr, be.ip,
-                       FWL_SVC6_DPORT, f.dport, be.port) ||
-      (out != f.sport &&
-       fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, f.saddr,
-                        FWL_SVC6_SPORT, f.sport, out))) {{
+  if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_DADDR, f->daddr, be.ip,
+                       FWL_SVC6_DPORT, f->dport, be.port) ||
+      (out != f->sport &&
+       fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f->saddr, f->saddr,
+                        FWL_SVC6_SPORT, f->sport, out))) {{
     fwl_svc_stat(FWL_SVC_STAT_ERROR);
     return XDP_DROP;
   }}
   fwl_svc_stat(FWL_SVC_STAT_TRANSLATED);
   if (hairpin) {{
-    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f.saddr, f.daddr,
-                         FWL_SVC6_SPORT, f.sport, f.sport)) {{
+    if (fwl_svc6_rewrite(ctx, proto, l4, FWL_SVC6_SADDR, f->saddr, f->daddr,
+                         FWL_SVC6_SPORT, f->sport, f->sport)) {{
       fwl_svc_stat(FWL_SVC_STAT_ERROR);
       return XDP_DROP;
     }}
@@ -4134,7 +4208,9 @@ def _svc6_format(e: ast.EndpointsDecl,
     **_svc_move_format(e, ct, v6=True),
     "remote_guard": SVC6_REMOTE_MARK if e.snat_remote else "",
     "no_backend": ("XDP_DROP" if e.snat_remote
-                   else "fwl_svc6_reject(ctx, &f)"),
+                   else "fwl_svc6_reject(ctx, f)"),
+    "scratch": _SVC6_SCRATCH,
+    "reject": "" if e.snat_remote else _SVC6_REJECT,
     **_svc_origin_format(e.origins6, decls, v6=True),
     **_svc_affinity_format(
       e.affinity6, decls, v6=True,
@@ -4330,11 +4406,11 @@ _SVC6_MOVE_NEW = """\
 _SVC6_MOVE_SERVICE = """\
     if (!hairpin && (proto != IPPROTO_TCP || fwl_svc_syn(tcp))) {{
       if (have ? !ours && fwl_svc_held(proto, hl, now)
-               : fresh && fwl_svc6_ct_held(f.saddr, be.ip, out, be.port,
+               : fresh && fwl_svc6_ct_held(f->saddr, be.ip, out, be.port,
                                            proto)) {{
-        if (fwl_svc6_pick(&f, &rk, now)) {{
+        if (fwl_svc6_pick(f, &rk, now)) {{
           out = rk.dport;
-          cport = f.sport;
+          cport = f->sport;
           fwl_svc_stat(FWL_SVC_STAT_MOVED);
         }} else {{
           rk.dport = out;
@@ -4431,6 +4507,7 @@ def _svc_format(e: ast.EndpointsDecl,
     # frame to, and sending one out would meet the uplink's egress.
     "no_backend": ("XDP_DROP" if e.snat_remote
                    else "fwl_svc_reject(ctx, &f)"),
+    "reject": "" if e.snat_remote else _SVC_REJECT,
     "stat_slots": _svc_stat_slots(decls),
     **_svc_origin_format(e.origins, decls, v6=False),
     **_svc_affinity_format(e.affinity, decls, v6=False),
@@ -4523,7 +4600,7 @@ _SVC6_ORIGIN_CHECK = """\
     struct fwl_svc6_origin_key ok = {{}};
     ok.prefixlen = 160;
     ok.number = number;
-    fwl_svc6_cpy(ok.addr, f.saddr);
+    fwl_svc6_cpy(ok.addr, f->saddr);
     __u32 *on = bpf_map_lookup_elem(&{origin_map}, &ok);
     if (!on) {{
       fwl_svc_stat(FWL_SVC_STAT_FILTERED);
@@ -4784,11 +4861,14 @@ def _svc_affinity_format(ref, decls: dict[str, ast.TableDecl], v6: bool,
   table. `declared` is a table the IPv4 declarations already hold (an
   IPv6 frontend table naming the IPv4 one's affinity table)."""
   fn = "fwl_svc6" if v6 else "fwl_svc"
+  # The flow the translation reads: IPv6's is a pointer into its per-CPU
+  # slot (_SVC6_SCRATCH), IPv4's a local; the socket programs' a local.
+  flow = "f" if v6 else "&f"
   if ref is None or not ref.name:
     return {
       "aff_decl": "", "aff_helpers": "", "aff_front": "",
       "aff_touch": "",
-      "select": f"{fn}_select(&f, number, affinity, &be)",
+      "select": f"{fn}_select({flow}, number, affinity, &be)",
       "sock_aff_touch": "",
       "sock_select": f"{fn}_select(&f, number, affinity, &be)",
     }
@@ -4798,7 +4878,7 @@ def _svc_affinity_format(ref, decls: dict[str, ast.TableDecl], v6: bool,
   decl = (_SVC6_AFF_DECL if v6 else _SVC_AFF_DECL).format(**sub)
   if ref.resolved != declared:
     decl += _SVC_AFF_TABLE_DECL.format(**sub)
-  touch = ("    if (affinity) fwl_svc6_aff_touch(f.saddr, number, be.ip, "
+  touch = ("    if (affinity) fwl_svc6_aff_touch(f->saddr, number, be.ip, "
            "be.port);\n" if v6 else
            "    if (affinity) fwl_svc_aff_touch(f.saddr, number, be.ip, "
            "be.port);\n")
@@ -4810,7 +4890,7 @@ def _svc_affinity_format(ref, decls: dict[str, ast.TableDecl], v6: bool,
     # before an origin may send the flow to another number's backends.
     "aff_front": "  __u32 front = number;\n",
     "aff_touch": touch,
-    "select": f"{fn}_choose(&f, front, number, affinity, &be)",
+    "select": f"{fn}_choose({flow}, front, number, affinity, &be)",
     "sock_aff_touch": (_SVC6_AFF_SOCK_TOUCH if v6
                        else _SVC_AFF_SOCK_TOUCH).format(),
     # The socket programs read the frontend's own number: no origins.
@@ -9794,26 +9874,29 @@ def _emit_ct6_block(delivers: bool = False) -> str:
         ct_k_sport = src_port;
         ct_k_dport = dst_port;
         ct_k_proto = proto;
-        struct fwl_conn_key6 _ct6_f = {
-          .src_port = src_port, .dst_port = dst_port, .proto = proto,
-        };
-        __builtin_memcpy(_ct6_f.src_addr, &ct_k6_s0, 8);
-        __builtin_memcpy((__u8 *)_ct6_f.src_addr + 8, &ct_k6_s1, 8);
-        __builtin_memcpy(_ct6_f.dst_addr, &ct_k6_d0, 8);
-        __builtin_memcpy((__u8 *)_ct6_f.dst_addr + 8, &ct_k6_d1, 8);
-        struct fwl_conn_key6 _ct6_r = {
-          .src_port = dst_port, .dst_port = src_port, .proto = proto,
-        };
-        __builtin_memcpy(_ct6_r.src_addr, &ct_k6_d0, 8);
-        __builtin_memcpy((__u8 *)_ct6_r.src_addr + 8, &ct_k6_d1, 8);
-        __builtin_memcpy(_ct6_r.dst_addr, &ct_k6_s0, 8);
-        __builtin_memcpy((__u8 *)_ct6_r.dst_addr + 8, &ct_k6_s1, 8);
         __u8 _ct6_rev = 0;
-        struct fwl_conn_value *_ct6_v =
-          bpf_map_lookup_elem(&conntrack6, &_ct6_f);{undelivered}
-        if (!_ct6_v) {
-          _ct6_v = bpf_map_lookup_elem(&conntrack6, &_ct6_r);
-          _ct6_rev = 1;
+        struct fwl_conn_value *_ct6_v;
+        // The keys live for the two lookups alone (_CT_PROBE_SCOPE).
+        {
+          struct fwl_conn_key6 _ct6_f = {
+            .src_port = src_port, .dst_port = dst_port, .proto = proto,
+          };
+          __builtin_memcpy(_ct6_f.src_addr, &ct_k6_s0, 8);
+          __builtin_memcpy((__u8 *)_ct6_f.src_addr + 8, &ct_k6_s1, 8);
+          __builtin_memcpy(_ct6_f.dst_addr, &ct_k6_d0, 8);
+          __builtin_memcpy((__u8 *)_ct6_f.dst_addr + 8, &ct_k6_d1, 8);
+          struct fwl_conn_key6 _ct6_r = {
+            .src_port = dst_port, .dst_port = src_port, .proto = proto,
+          };
+          __builtin_memcpy(_ct6_r.src_addr, &ct_k6_d0, 8);
+          __builtin_memcpy((__u8 *)_ct6_r.src_addr + 8, &ct_k6_d1, 8);
+          __builtin_memcpy(_ct6_r.dst_addr, &ct_k6_s0, 8);
+          __builtin_memcpy((__u8 *)_ct6_r.dst_addr + 8, &ct_k6_s1, 8);
+          _ct6_v = bpf_map_lookup_elem(&conntrack6, &_ct6_f);{undelivered}
+          if (!_ct6_v) {
+            _ct6_v = bpf_map_lookup_elem(&conntrack6, &_ct6_r);
+            _ct6_rev = 1;
+          }
         }
         if (_ct6_v) {
           ct_state = 1;
@@ -9836,9 +9919,11 @@ def _emit_ct6_block(delivers: bool = False) -> str:
         } else if (proto == IPPROTO_TCP && !tcp_syn) {
           ct_state = 3;
         }"""
+  # Indented for the keys' block (_CT_PROBE_SCOPE).
   return block.replace(
     "{undelivered}",
-    _CT_UNDELIVERED_PROBE.format(v="_ct6_v") if delivers else "")
+    _CT_UNDELIVERED_PROBE.format(v="_ct6_v").replace("\n", "\n  ")
+    if delivers else "")
 
 
 def _emit_v6_branch(
@@ -10651,6 +10736,18 @@ _CT_UNDELIVERED_PROBE = """
           ct_pend = 1;
           {v} = 0;
         }}"""
+
+# _CT_PROBE_SCOPE: the IPv6 conntrack probe's two 40-byte keys are
+# declared in a block of their own that ends after their lookups.
+# Declared beside the rest of the parse, they lived to the end of the
+# IPv6 branch, across the ICMPv6 error's own two keys
+# (`fwl_ct6_icmp_related`), and clang gave all four frame slots of their
+# own: the agent's widest pods' @tc_egress was 448 bytes deep, 392 with
+# the block, which is what lets it load on Linux 6.6 with room to spare
+# (agent/tests/test_stack_budget.py). IPv4's 16-byte keys stay as they
+# were: scoped too, they saved nothing and made the verifier walk a
+# quarter to a third more instructions. What the probe reads and
+# writes is unchanged.
 
 
 def _ct_delivers(program) -> bool:

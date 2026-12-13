@@ -476,7 +476,9 @@ class TestTheCorpusIsNotVacuous:
     def plain(ref, decls, v6, declared=""):
       out = real(ref, decls, v6, declared)
       fn = "fwl_svc6" if v6 else "fwl_svc"
-      out["select"] = f"{fn}_select(&f, number, affinity, &be)"
+      # IPv6's translation reads its flow through a pointer.
+      flow = "f" if v6 else "&f"
+      out["select"] = f"{fn}_select({flow}, number, affinity, &be)"
       return out
     monkeypatch.setattr(emitter, "_svc_affinity_format", plain)
     statuses = _run(path)
