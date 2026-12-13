@@ -281,6 +281,40 @@ TEST_F(NatGcMapTest, ReclaimsOnlyTheDeadOnesOutOfMany) {
   EXPECT_NE(bpf_map_lookup_elem(nat_fd, &dead2, &v), 0);
 }
 
+TEST_F(NatGcMapTest, AHairpinsTwoMappingsAreReclaimedTogether) {
+  // A port forward reached from its own segment installs two mappings
+  // on one connection, each with its own anchor: the forward's (client
+  // to server) and the chained source NAT's (box to server). Both
+  // anchors are written by the same packets and both mappings stamped
+  // by the same replies, so they live and go together; a reply that
+  // stamped only the first it met would leave the other to be swept
+  // from under a live connection once its anchor went.
+  FwlNatKey fwd{};
+  fwd.src_addr = Ip("10.0.2.5");
+  fwd.dst_addr = Ip("10.0.2.6");
+  fwd.src_port = 443;
+  fwd.dst_port = 40000;
+  fwd.proto = 6;
+  FwlNatKey chained = fwd;
+  chained.dst_addr = Ip("10.0.2.1");
+  Install(fwd, 1000 * kSec, /*anchored=*/true);
+  Install(chained, 1000 * kSec, /*anchored=*/true);
+  FwlNatValue v{};
+  ASSERT_EQ(bpf_map_lookup_elem(nat_fd, &chained, &v), 0);
+  v.flags = kFwlNatChain;
+  ASSERT_EQ(bpf_map_update_elem(nat_fd, &chained, &v, BPF_EXIST), 0);
+  EXPECT_EQ(mgr.RunGc(5000 * kSec), 0u);
+
+  // The connection ends: conntrack's sweep takes both anchors.
+  for (const auto& k : {fwd, chained}) {
+    ConnKey a = NatMgr::Anchor(k);
+    ASSERT_EQ(bpf_map_delete_elem(ct_fd, &a), 0);
+  }
+  EXPECT_EQ(mgr.RunGc(1010 * kSec), 0u);
+  EXPECT_EQ(mgr.RunGc(1040 * kSec), 2u);
+  EXPECT_EQ(mgr.Entries(), 0u);
+}
+
 TEST_F(NatGcMapTest, OccupancyAndHighWaterTrackTheTable) {
   // The observable half. A table that fills and drains must still be
   // readable as having filled — the l11_02 failure was invisible
