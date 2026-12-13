@@ -39,6 +39,12 @@ Scenarios (`--only` picks):
             server on the node, 443) is not held, whatever its name: it
             reaches the node, the park counts it `local`, and no flow is
             listed for it.
+  tail      the rules after the last rule by name read the pod's
+            identity (fwl's datapath tail, rule 10): with the pod taken
+            out of `senders` by a runtime write, a name no rule by name
+            decides is reset, by the tail's drop, as f-l7 decides by the
+            entry the park picked, while the name the allow by name
+            names gets its answer; put back, the first does too.
 
 Run as root; it puts itself in network, mount and pid namespaces of its
 own with a private /run, /sys and bpffs (nothing of the host's is
@@ -85,6 +91,13 @@ table cluster6 {
   writable = true
 }
 
+table senders {
+  kind = ident
+  max = 64
+  source = "/run/f/tables/senders.txt"
+  writable = true
+}
+
 endpoints pods
 endpoints uplink { source_check = off masquerade = cluster \
 masquerade6 = cluster6 }
@@ -92,7 +105,9 @@ masquerade6 = cluster6 }
 @tc_ingress(pods)
 drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
 drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
-allow
+allow if pkt.dst_port == 443 and tls.sni == "www.ok.example"
+allow if pkt.endpoint in senders
+drop
 
 @tc_egress(pods)
 drop if pkt.proto == tcp and pkt.src_port == 7
@@ -108,6 +123,8 @@ allow
 # The deny rules' index in the pods block, as drop events name them.
 SNI_RULE = 0
 HOST_RULE = 1
+# The datapath tail's drop (after `allow if pkt.endpoint in senders`).
+TAIL_DROP_RULE = 4
 
 check = gw.check
 
@@ -246,7 +263,9 @@ class Bench(gw.Bench):
         {"op": "add", "table": "cluster",
          "entries": ["10.244.0.0/16", f"{NODE4}/32"]},
         {"op": "add", "table": "cluster6",
-         "entries": ["fd00:244::/32", f"{NODE6}/128"]}]}).encode())
+         "entries": ["fd00:244::/32", f"{NODE6}/128"]},
+        {"op": "add", "table": "senders",
+         "entries": [str(POD_IDENT)]}]}).encode())
     return pod, up, tables
 
   def curl(self, url, name, port, addr=SERVER4, timeout=5, opts=""):
@@ -501,6 +520,45 @@ def scenario_tonode(b):
     srv.wait()
 
 
+def scenario_tail(b):
+  """The datapath tail: the pod's identity read by the park for f-l7."""
+  print("tail: what no rule by name decides, by the pod's identity")
+
+  def senders(op):
+    return b.control(24, json.dumps({"ops": [
+        {"op": op, "table": "senders",
+         "entries": [str(POD_IDENT)]}]}).encode())
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("in senders, a name no rule denies gets its answer",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  r = senders("del")
+  check("the pod taken out of senders by a runtime write", r.get("ok"), r)
+  try:
+    rc, _, took = b.curl("https://www.good.example/", "www.good.example",
+                         443)
+    check("out of it, the same name is reset at once (the tail's drop)",
+          rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+    evs = [e for e in b.drops() if e.get("hook") == "l7"]
+    check("its drop event names the tail's drop and the name", any(
+        e.get("name") == "www.good.example"
+        and e.get("rule_index") == TAIL_DROP_RULE for e in evs), evs)
+    rc, body, _ = b.curl("https://www.ok.example/", "www.ok.example", 443)
+    check("the name a rule by name allows gets its answer all the same",
+          rc == 0 and "sni=www.ok.example" in body, f"curl {rc} {body!r}")
+    rc, _, took = b.curl("https://x.bad.example/", "x.bad.example", 443)
+    check("a name a rule by name denies is reset", rc == 35, rc)
+    evs = [e for e in b.drops() if e.get("hook") == "l7"]
+    check("by that rule", sum(
+        e.get("name") == "x.bad.example" and e.get("rule_index") == SNI_RULE
+        for e in evs) >= 2, evs)
+  finally:
+    r = senders("add")
+  check("put back", r.get("ok"), r)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("back in senders, the name gets its answer again",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -511,6 +569,7 @@ SCENARIOS = {
     "fastopen": scenario_fastopen,
     "failmode": scenario_failmode,
     "tonode": scenario_tonode,
+    "tail": scenario_tail,
 }
 
 

@@ -64,6 +64,16 @@ def test_the_firewall_policy_passes_the_agents_check():
   assert len(c.results) == 3
   assert [r.index for r in c.embedded.by_name()] == [1, 2, 3]
 
+def test_the_second_firewall_policy_passes_the_agents_check():
+  # no-www, beside the FQDNPolicy of the tls pods (L12): no tests of its
+  # own, its rules by name checked as any are.
+  sys.path.insert(0, str(kind_l7.REPO / "agent"))
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from f_agent import firewall  # noqa: PLC0415
+  c = firewall.check(firewall.FirewallPolicy.from_api(kind_l7.NO_WWW))
+  assert c.ok, firewall.format_check(c)
+  assert [r.index for r in c.embedded.by_name()] == [1]
+
 def test_a_policy_in_force_but_for_its_rules_by_name_is_partial():
   fw = {"firewall": {"enforced": ["a"], "refused": [
     {"name": "b", "in_force": "all of it but its rules by name"},
