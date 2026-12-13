@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""Layer 7 on kind: f-l7 in the DaemonSet, and FQDNPolicy's `tls`.
+
+docs/kubernetes.md, "Names in TLS". Creates a dual-stack kind cluster
+with no other CNI, deploys f as `kubectl f install --l7` renders it
+(kubectl_f.render with `l7`), with drop events and flow records on and
+the `--encryption` and `--routing` asked for, and serves a test zone
+from CoreDNS's `hosts` plugin that never leaves the machine:
+`www.allowed.test` and `evil.allowed.test` both name one web server (a
+CDN's shared address), a container on kind's docker network, outside
+the cluster; `in.allowed.test` names a server pod on the second node. A
+second web server has no name at all. Each server answers the first
+TLS record it reads with its SHA-256, so a client knows that the bytes
+it sent, held at its veth and sent on by f-l7, arrived as it sent them.
+
+An FQDNPolicy with `tls: {requireSNIMatch: true}` lets the `tls` pods
+reach www.allowed.test and in.allowed.test on 443. Then, printing a
+transcript:
+
+  L1. every f pod runs f-l7 beside fd: Ready, as uid 65532 with no
+      capability, no_new_privs and its own seccomp filter (mode 2), and
+      fd says Layer 7 is up;
+  L2. a tls pod resolves www.allowed.test and reaches it with that SNI,
+      over IPv4 and IPv6, from both nodes: held, decided, sent on, the
+      server's hash the client's own;
+  L3. the same address with SNI evil.allowed.test is reset, in under a
+      second, both families;
+  L4. a pod on one node reaches the server pod on the other by
+      in.allowed.test (held at the sender's veth and sent on across the
+      nodes by the CNI's own routes, or WireGuard); another SNI is
+      reset;
+  L5. the web server DNS never named is refused, whatever the SNI;
+  L6. `sniSuffices: true` added: that server, with no answer, is
+      reached with an allowed SNI and reset with another;
+  L7. a pod no FQDNPolicy selects is not held: any SNI reaches the web
+      server;
+  L8. the drops by name reach `f-agent drops` (and `kubectl f drops`'
+      line) with the name, and the allowed names `f-agent flows`;
+  L9. strict reverse-path filtering on every node (rp_filter 1 on all,
+      default and eth0, inside the kind nodes): L2 and L4 still pass;
+  L10. f-l7 killed: it comes back, connects to fd again, and decides as
+      before.
+
+Never touches the machine's own network: the cluster's nodes and the
+web servers are containers on kind's docker network, and the sysctls of
+L9 are set inside the node containers. `--delete` removes the cluster
+and the web servers. `--node-storage DIR` keeps each node's containerd
+in DIR/<role> (written as root; `sudo rm -rf` it afterwards).
+"""
+
+import argparse
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import kind_cni as base  # noqa: E402
+import kind_dualstack as dual  # noqa: E402
+
+REPO = base.REPO
+sys.path.insert(0, str(REPO / "kubectl-f"))
+from kubectl_f import drops as kdrops  # noqa: E402
+from kubectl_f import render  # noqa: E402
+
+# The web servers' containers, named after the cluster's (`web_names`),
+# so two clusters' runs on kind's one network do not meet.
+WEB = ("l7-web", "l7-web2")
+PORT = 443
+POLICY = {
+  "apiVersion": "f.einheit.dev/v1alpha1", "kind": "FQDNPolicy",
+  "metadata": {"name": "tls-out", "namespace": "demo"},
+  "spec": {
+    "podSelector": {"matchLabels": {"role": "tls"}},
+    "tls": {"requireSNIMatch": True},
+    "egress": [{"names": ["www.allowed.test", "in.allowed.test"],
+                "ports": [{"protocol": "TCP", "port": PORT}]}]}}
+
+# The servers: the first TLS record's SHA-256, then close. Both
+# families on one socket.
+SERVER = r"""
+import hashlib, socket, threading
+def serve(c):
+  try:
+    c.settimeout(5)
+    buf = b""
+    while len(buf) < 5 or len(buf) < 5 + int.from_bytes(buf[3:5], "big"):
+      d = c.recv(65536)
+      if not d:
+        return
+      buf += d
+    rec = buf[:5 + int.from_bytes(buf[3:5], "big")]
+    c.sendall(hashlib.sha256(rec).hexdigest().encode() + b"\n")
+  except OSError:
+    pass
+  finally:
+    c.close()
+s = socket.socket(socket.AF_INET6)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+s.bind(("::", 443))
+s.listen(128)
+while True:
+  c, _ = s.accept()
+  threading.Thread(target=serve, args=(c,), daemon=True).start()
+"""
+
+# The client: argv host (a name, resolved by the pod's resolver, or an
+# address), family (4 or 6), SNI. Prints OK (the server's hash is the
+# hello's), RST, TIMEOUT, NOCONN, EOF or BAD, and the seconds it took.
+CLIENT = r"""
+import hashlib, socket, ssl, sys, time
+host, fam, sni = sys.argv[1], sys.argv[2], sys.argv[3]
+af = socket.AF_INET6 if fam == "6" else socket.AF_INET
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+inb, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+o = ctx.wrap_bio(inb, outb, server_hostname=sni)
+try:
+  o.do_handshake()
+except ssl.SSLWantReadError:
+  pass
+hello = outb.read()
+t0 = time.monotonic()
+try:
+  addr = socket.getaddrinfo(host, 443, af, socket.SOCK_STREAM)[0][4]
+  s = socket.socket(af)
+  s.settimeout(3)
+  s.connect(addr)
+except OSError as e:
+  print("NOCONN", type(e).__name__, round(time.monotonic() - t0, 2))
+  sys.exit()
+s.sendall(hello)
+try:
+  got = s.recv(200).decode().strip()
+  word = ("OK" if got == hashlib.sha256(hello).hexdigest()
+          else "BAD" if got else "EOF")
+except ConnectionResetError:
+  word = "RST"
+except socket.timeout:
+  word = "TIMEOUT"
+print(word, addr[0], round(time.monotonic() - t0, 2))
+"""
+
+
+def manifest(args, api_host=""):
+  """The objects `kubectl f install --l7` would apply, with the images
+  and settings asked for; with `api_host` (a cluster without
+  kube-proxy), the API server's address and NodePorts."""
+  config = {"drop-events": "on", "flow-records": "on",
+            "fqdn-ttl-min": "300"}
+  if api_host:
+    config.update({"api-host": api_host, "api-port": "6443",
+                   "nodeports": "1"})
+  if args.encryption != "none":
+    config["encryption"] = args.encryption
+  if args.routing != "native":
+    config["routing"] = args.routing
+  settings = render.Settings(config=config, image=args.image,
+                             compiler_image=args.compiler_image, l7=True)
+  return render.to_yaml(render.render(settings))
+
+
+def workloads(nodes, image):
+  """demo: a tls and a plain client on each node, and a server pod on
+  the last, all in `image` (the compiler image: Python)."""
+  items = [{"apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "demo"}}]
+
+  def pod(name, role, node, command):
+    return {"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "demo",
+                         "labels": {"role": role}},
+            "spec": {"nodeName": node,
+                     "tolerations": [{"operator": "Exists"}],
+                     "containers": [{"name": "c", "image": image,
+                                     "imagePullPolicy": "Never",
+                                     "command": command}]}}
+  for i, node in enumerate(nodes):
+    items.append(pod(f"tls-{i}", "tls", node, ["sleep", "infinity"]))
+    items.append(pod(f"plain-{i}", "plain", node, ["sleep", "infinity"]))
+  items.append(pod("srv", "server", nodes[-1],
+                   ["python3", "-c", SERVER]))
+  return {"apiVersion": "v1", "kind": "List", "items": items}
+
+
+def web_names(cluster):
+  """The web servers' container names for a cluster."""
+  return {w: f"{cluster}-{w}" for w in WEB}
+
+def web_servers(run, docker, image, names):
+  """The two web servers on kind's network, by role (WEB) -> (v4, v6);
+  `names` their container names (web_names)."""
+  out = {}
+  for role in WEB:
+    name = names[role]
+    subprocess.run([docker, "rm", "-f", name], capture_output=True,
+                   check=False)
+    run.sh(docker, "run", "-d", "--name", name, "--network", "kind",
+           "--entrypoint", "python3", image, "-c", SERVER)
+  for role in WEB:
+    info = json.loads(run.sh(docker, "inspect", names[role],
+                             quiet=True))[0]
+    net = info["NetworkSettings"]["Networks"]["kind"]
+    out[role] = (net["IPAddress"], net.get("GlobalIPv6Address") or "")
+  print(f"web servers: {out}")
+  return out
+
+
+def corefile(run, web, srv):
+  """CoreDNS serves allowed.test from its `hosts` plugin."""
+  cm = run.kj("get", "configmap", "-n", "kube-system", "coredns")
+  core = cm["data"]["Corefile"]
+  w4, w6 = web["l7-web"]
+  hosts = []
+  for name in ("www.allowed.test", "evil.allowed.test"):
+    hosts += [f"{w4} {name}"] + ([f"{w6} {name}"] if w6 else [])
+  hosts += [f"{a} in.allowed.test" for a in srv if a]
+  zone = ("allowed.test:53 {\n    hosts {\n"
+          + "".join(f"        {h}\n" for h in hosts)
+          + "        ttl 300\n    }\n}\n")
+  cm["data"]["Corefile"] = core.rstrip("\n") + "\n" + zone
+  for k in ("resourceVersion", "uid", "creationTimestamp",
+            "managedFields"):
+    cm["metadata"].pop(k, None)
+  run.k("apply", "-f", "-", stdin=json.dumps(cm))
+  run.k("rollout", "restart", "deployment", "-n", "kube-system", "coredns")
+  run.k("rollout", "status", "deployment", "-n", "kube-system", "coredns",
+        "--timeout=180s")
+
+
+def hello(run, pod, host, family, sni):
+  """(word, address, seconds) of CLIENT in pod demo/<pod>."""
+  ok, out = dual.in_pod(run, pod, "python3", "-c", CLIENT, host,
+                        str(family), sni)
+  words = (out or "").split()
+  if not ok or not words:
+    return ("ERROR", "", 0.0)
+  return (words[0], words[1] if len(words) > 2 else "",
+          float(words[-1]) if len(words) > 1 else 0.0)
+
+
+def f_pods(run):
+  """node -> the f pod's object."""
+  return {p["spec"]["nodeName"]: p for p in run.kj(
+    "get", "pods", "-n", "kube-system", "-l",
+    "app.kubernetes.io/name=f")["items"]}
+
+
+def f_l7_status(run, docker, node):
+  """/proc/<pid>/status of f-l7 on `node` (inside the node container),
+  as {field: value}; {} when it does not run."""
+  pid = subprocess.run([docker, "exec", node, "pgrep", "-x", "f-l7"],
+                       capture_output=True, text=True,
+                       check=False).stdout.split()
+  if not pid:
+    return {}
+  text = subprocess.run([docker, "exec", node, "cat",
+                         f"/proc/{pid[0]}/status"], capture_output=True,
+                        text=True, check=False).stdout
+  return dict(line.split(":", 1) for line in text.splitlines()
+              if ":" in line)
+
+
+def fd_l7(run, pod):
+  """`fctl l7` in an f pod's fd container, parsed; {} when it fails."""
+  out = run.k("exec", "-n", "kube-system", pod, "-c", "fd", "--",
+              "fctl", "l7", check=False, quiet=True)
+  try:
+    return json.loads(out)
+  except ValueError:
+    return {}
+
+
+def agent_json(run, pod, what):
+  """`f-agent drops|flows --json` on an f pod: the records."""
+  out = run.k("exec", "-n", "kube-system", pod, "-c", "agent", "--",
+              "f-agent", what, "--json", "-n", "500", check=False,
+              quiet=True)
+  rows = []
+  for line in out.splitlines():
+    try:
+      rows.append(json.loads(line))
+    except ValueError:
+      pass
+  return rows
+
+
+def apply_and_wait(run, doc, what):
+  """Apply `doc`; wait until every node has a changed set in force."""
+  p0 = base.in_force(run)
+  run.k("apply", "-f", "-", stdin=json.dumps(doc))
+  base.wait(what, lambda: all(base.in_force(run)[n] >= p0[n] + 1
+                              for n in p0), timeout=300)
+  time.sleep(3)
+
+
+def judge(results, name, cases):
+  """`cases`: [(label, got, want word)]; passes when every word is the
+  one wanted (and a RST came within a second)."""
+  ok = True
+  detail = []
+  for label, (word, _addr, secs), want in cases:
+    good = word == want and (want != "RST" or secs < 1.0)
+    ok &= good
+    detail.append(f"{label} {word} {secs}s")
+  results[name] = (ok, "; ".join(detail))
+
+
+def scenario(run, results, docker, web, nodes, has6):
+  """L1-L10."""
+  a = "tls-0"
+  b = f"tls-{len(nodes) - 1}"
+  fams = (4, 6) if has6 else (4,)
+  fp = f_pods(run)
+  ready, procs, states = {}, {}, {}
+  for node, p in fp.items():
+    st = {c["name"]: c.get("ready") for c in
+          p["status"].get("containerStatuses", [])}
+    ready[node] = st
+    s = f_l7_status(run, docker, node)
+    procs[node] = {k: s.get(k, "").strip()
+                   for k in ("Uid", "CapEff", "NoNewPrivs", "Seccomp")}
+    states[node] = fd_l7(run, p["metadata"]["name"]).get("state")
+  good = all(r.get("l7") and r.get("fd") for r in ready.values()) and all(
+    pr["Uid"].split()[:1] == ["65532"] and pr["CapEff"] == "0" * 16
+    and pr["NoNewPrivs"] == "1" and pr["Seccomp"] == "2"
+    for pr in procs.values()) and all(
+      s in ("idle", "up") for s in states.values())
+  results["L1. f-l7 beside fd on every node, with nothing"] = (
+    good, f"containers {ready}; f-l7 {procs}; fd's l7 state {states}")
+
+  apply_and_wait(run, POLICY, "the FQDNPolicy with tls in force")
+  states = {n: fd_l7(run, p["metadata"]["name"]).get("state")
+            for n, p in f_pods(run).items()}
+  print(f"fd's l7 state with the policy: {states}")
+  cases = []
+  for pod in (a, b):
+    for f in fams:
+      cases.append((f"{pod} IPv{f} www", hello(
+        run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"))
+  judge(results, "L2. the allowed name, held, decided and sent on, "
+        "both families, both nodes", cases)
+  cases = []
+  for pod in (a, b):
+    for f in fams:
+      cases.append((f"{pod} IPv{f} evil", hello(
+        run, pod, "www.allowed.test", f, "evil.allowed.test"), "RST"))
+  judge(results, "L3. the same address with another SNI is reset within "
+        "a second", cases)
+  cases = []
+  for f in fams:
+    cases.append((f"{a} -> srv IPv{f}", hello(
+      run, a, "in.allowed.test", f, "in.allowed.test"), "OK"))
+    cases.append((f"{a} -> srv IPv{f} other SNI", hello(
+      run, a, "in.allowed.test", f, "evil.allowed.test"), "RST"))
+  judge(results, "L4. pod to pod across the nodes by name; another SNI "
+        "reset", cases)
+  w2 = web["l7-web2"]
+  cases = [(f"{a} -> web2 IPv{f}", hello(run, a, w2[0 if f == 4 else 1],
+                                         f, "www.allowed.test"),
+            "NOCONN") for f in fams if w2[0 if f == 4 else 1]]
+  judge(results, "L5. an address DNS never gave is refused", cases)
+
+  suff = json.loads(json.dumps(POLICY))
+  suff["spec"]["tls"]["sniSuffices"] = True
+  apply_and_wait(run, suff, "sniSuffices in force")
+  cases = []
+  for f in fams:
+    addr = w2[0 if f == 4 else 1]
+    if not addr:
+      continue
+    cases.append((f"{a} -> web2 IPv{f} www", hello(
+      run, a, addr, f, "www.allowed.test"), "OK"))
+    cases.append((f"{a} -> web2 IPv{f} evil", hello(
+      run, a, addr, f, "evil.allowed.test"), "RST"))
+  judge(results, "L6. sniSuffices: no answer needed for an allowed SNI; "
+        "another reset", cases)
+  run.k("apply", "-f", "-", stdin=json.dumps(POLICY))
+  time.sleep(5)
+
+  cases = [(f"plain-0 IPv{f} evil", hello(
+    run, "plain-0", "www.allowed.test", f, "evil.allowed.test"), "OK")
+           for f in fams]
+  judge(results, "L7. a pod no FQDNPolicy selects is not held", cases)
+
+  pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
+  dropped = [d for d in agent_json(run, pod_a, "drops")
+             if d.get("hook") == "l7"]
+  flowed = [f for f in agent_json(run, pod_a, "flows")
+            if f.get("hook") == "l7"]
+  named = sorted({d.get("name", "") for d in dropped})
+  lines = [kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped[:2]]
+  allowed = sorted({f.get("name", "") for f in flowed})
+  results["L8. drops by name in f-agent drops and kubectl f drops' line; "
+          "allowed names in f-agent flows"] = (
+    "evil.allowed.test" in named
+    and all("name evil.allowed.test" in ln or "name www.allowed.test" in ln
+            for ln in lines) and bool(lines)
+    and any("FQDNPolicy tls-out" in ",".join(d.get("policies", ()))
+            for d in dropped)
+    and "www.allowed.test" in allowed,
+    f"drop names {named}; lines {lines}; flow names {allowed}")
+
+  for node in nodes:
+    for k in ("all", "default", "eth0"):
+      subprocess.run([docker, "exec", node, "sysctl", "-qw",
+                      f"net.ipv4.conf.{k}.rp_filter=1"], check=False)
+  rp = {n: subprocess.run([docker, "exec", n, "sysctl", "-n",
+                           "net.ipv4.conf.all.rp_filter"],
+                          capture_output=True, text=True,
+                          check=False).stdout.strip() for n in nodes}
+  cases = []
+  for pod in (a, b):
+    for f in fams:
+      cases.append((f"{pod} IPv{f} www", hello(
+        run, pod, "www.allowed.test", f, "www.allowed.test"), "OK"))
+  for f in fams:
+    cases.append((f"{a} -> srv IPv{f}", hello(
+      run, a, "in.allowed.test", f, "in.allowed.test"), "OK"))
+  judge(results, "L9. strict reverse-path filtering on the nodes", cases)
+  results["L9. strict reverse-path filtering on the nodes"] = (
+    results["L9. strict reverse-path filtering on the nodes"][0],
+    f"rp_filter {rp}; "
+    + results["L9. strict reverse-path filtering on the nodes"][1])
+
+  pid = subprocess.run([docker, "exec", nodes[0], "pgrep", "-x", "f-l7"],
+                       capture_output=True, text=True,
+                       check=False).stdout.split()
+  if pid:
+    subprocess.run([docker, "exec", nodes[0], "kill", pid[0]],
+                   check=False)
+  time.sleep(2)
+  back = base.wait("f-l7 back", lambda: f_l7_status(
+    run, docker, nodes[0]).get("Seccomp", "").strip() == "2", timeout=120)
+  time.sleep(3)
+  cases = [(f"{a} IPv4 www", hello(run, a, "www.allowed.test", 4,
+                                   "www.allowed.test"), "OK"),
+           (f"{a} IPv4 evil", hello(run, a, "www.allowed.test", 4,
+                                    "evil.allowed.test"), "RST")]
+  judge(results, "L10. f-l7 killed comes back and decides", cases)
+  results["L10. f-l7 killed comes back and decides"] = (
+    bool(back) and bool(pid)
+    and results["L10. f-l7 killed comes back and decides"][0],
+    f"killed pid {pid}; "
+    + results["L10. f-l7 killed comes back and decides"][1])
+
+
+def main():
+  """Create or reuse the cluster, deploy, check, report."""
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--kind", required=True)
+  ap.add_argument("--kubectl", required=True)
+  ap.add_argument("--work", default=tempfile.gettempdir())
+  ap.add_argument("--name", default="f-l7")
+  ap.add_argument("--image", default="docker.io/library/f:l7-dev")
+  ap.add_argument("--compiler-image",
+                  default="docker.io/library/f-compiler:l7-dev")
+  ap.add_argument("--encryption", choices=("none", "wireguard"),
+                  default="none")
+  ap.add_argument("--routing", choices=("native", "tunnel"),
+                  default="native")
+  ap.add_argument("--node-storage", default="",
+                  help="keep each node's containerd under DIR/<role>")
+  ap.add_argument("--reuse", action="store_true",
+                  help="the cluster exists and f is deployed on it")
+  ap.add_argument("--delete", action="store_true",
+                  help="delete the cluster and the web servers at the end")
+  ap.add_argument("--docker", default="docker")
+  args = ap.parse_args()
+  work = pathlib.Path(args.work)
+  run = base.Run(args.kind, args.kubectl, work / "kubeconfig", args.name)
+  results = {}
+  compiler = args.compiler_image.split("/")[-1]
+  try:
+    if not args.reuse:
+      if args.node_storage:
+        for role in ("control-plane", "worker"):
+          (pathlib.Path(args.node_storage) / role).mkdir(parents=True,
+                                                         exist_ok=True)
+      # The tunnel delivers a pod's first packet from another node past
+      # the node's netfilter, so kube-proxy's rule dropping conntrack
+      # INVALID packets drops the reply (kubernetes-internals.md, "The
+      # tunnel on a network that checks sources"): run it without.
+      no_proxy = args.routing == "tunnel"
+      (work / "kind.yaml").write_text(dual.kind_config(
+        args.node_storage, no_kube_proxy=no_proxy))
+      run.sh(args.kind, "create", "cluster", "--name", args.name,
+             "--config", work / "kind.yaml", "--kubeconfig",
+             work / "kubeconfig")
+      run.sh(args.kind, "load", "docker-image", "--name", args.name,
+             args.image.split("/")[-1], compiler)
+      api = ""
+      if no_proxy:
+        cp = next(n for n in run.kj("get", "nodes")["items"]
+                  if n["metadata"]["name"].endswith("-control-plane"))
+        api = next(a["address"] for a in cp["status"]["addresses"]
+                   if a["type"] == "InternalIP" and ":" not in a["address"])
+      run.k("apply", "-f", "-", stdin=manifest(args, api))
+    nodes = sorted(n["metadata"]["name"] for n in
+                   run.kj("get", "nodes")["items"])
+    base.wait("every node Ready", lambda: all(
+      any(c["type"] == "Ready" and c["status"] == "True"
+          for c in n["status"]["conditions"])
+      for n in run.kj("get", "nodes")["items"]), timeout=300)
+    run.k("apply", "-f", "-",
+          stdin=json.dumps(workloads(nodes, args.compiler_image)))
+    base.wait("the demo pods", lambda: len(base.pods(run, "demo")) >= 5,
+              timeout=300)
+    srv = dual.pod_ips(run, "demo", "role=server")["srv"]
+    web = web_servers(run, args.docker, compiler, web_names(args.name))
+    has6 = bool(web["l7-web"][1]) and "6" in srv
+    corefile(run, web, (srv.get("4"), srv.get("6")))
+    scenario(run, results, args.docker, web, nodes, has6)
+  except Exception as exc:  # noqa: BLE001 - report what ran, then why
+    print(f"\nstopped: {exc}", flush=True)
+  finally:
+    if args.delete:
+      for name in web_names(args.name).values():
+        subprocess.run([args.docker, "rm", "-f", name],
+                       capture_output=True, check=False)
+      run.sh(args.kind, "delete", "cluster", "--name", args.name,
+             check=False)
+  print()
+  ok = len(results) == 10
+  for name, (passed, detail) in results.items():
+    print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
+    ok &= passed
+  return 0 if ok else 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

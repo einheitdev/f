@@ -67,6 +67,7 @@ $ kubectl f connectivity test
 |---|---|
 | `--platform kind\|gke\|eks` | the platform; decides the defaults ([kind](quickstart-kind.md), [gke.md](gke.md), [eks.md](eks.md)) |
 | `--encryption wireguard` | [encryption between nodes](#encryption-between-nodes) |
+| `--l7` | f-l7 beside fd on every node, which reads the name a TLS connection says: what an FQDNPolicy's [`tls`](#names-in-tls) needs (*since 0.18*); Helm's `l7.enabled` |
 | `--set KEY=VALUE` | any [`f-cni-config` key](#settings-f-cni-config); repeatable |
 | `--image`, `--compiler-image` | other images (on kind, `kind load docker-image` them first) |
 | `--dry-run` | print the objects, the cloud's steps and the equivalent `helm` command; change nothing |
@@ -344,6 +345,42 @@ It is exact for CDNs and round-robin names, because it records what this client 
 **Reporting.** An FQDNPolicy is a policy of the same pass as the NetworkPolicies: when the node cannot put the pass in force it is counted in `f_agent_policy_stale_policies` and gets a Warning Event `FQDNPolicyNotEnforced` ([When a policy cannot be enforced](#when-a-policy-cannot-be-enforced)). A name that is not a name, a rule with no names, a named port, and a DNS Service with no backends are warnings in the agent's log. `f-agent explain` names FQDNPolicies as isolating and admitting, describes a class by its pattern, and says that what DNS told the pods is not in its model: a destination only a name allows reads as refused there.
 
 How the datapath learns the answers, and when an FQDNPolicy compiles: [kubernetes-internals.md § FQDNPolicy](kubernetes-internals.md#fqdnpolicy-how-it-works).
+
+### Names in TLS
+
+*Since 0.18.* An address is often shared: a CDN or a cloud load balancer serves thousands of names from one, so an answer for `api.stripe.com` admits the pod to every name served from the addresses it got. `tls` on an FQDNPolicy closes that by reading the name the connection itself says, its TLS ClientHello's server name (SNI), without a proxy:
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FQDNPolicy
+metadata:
+  name: checkout-out
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: checkout}
+  tls:
+    requireSNIMatch: true
+  egress:
+    - names: ["api.stripe.com", "*.paypal.com"]
+      ports:
+        - {protocol: TCP, port: 443}
+```
+
+- **`requireSNIMatch: true`**: a TCP connection that only this policy's names admit is held at the pod's veth until f-l7 on the node has read its ClientHello, and goes on only when its SNI is one of the names of the FQDNPolicies with `tls` that select the pod. Another name (or none, or bytes that are not TLS) and both ends are reset. Applies to the TCP ports the policy's rules name; a rule with no ports, or a UDP port, admits nothing under it, and says so in the agent's log (so QUIC to those names is refused, and browsers fall back to TCP).
+- **`sniSuffices: true`** (off by default: an SNI is the client's claim): on the policy's TCP ports, a connection to *any* address whose SNI is one of those names is admitted, with no DNS answer observed. For clients with long-lived caches or a hard-coded address. Without `requireSNIMatch`, an address DNS gave is admitted as before, whatever the SNI; with both, every connection on those ports is decided by its SNI.
+- **What it leaves alone.** A connection a NetworkPolicy admits, or a name of an FQDNPolicy without `tls`, is admitted as before and never held: `tls` narrows what its own names admit, and the union of what every policy allows stays the rule. A pod no FQDNPolicy with `tls` selects is never held.
+- **What a pod may say.** The names of every FQDNPolicy with `tls` that selects the pod, together: two such policies selecting one pod let it name either's names on either's addresses.
+
+It needs Layer 7 on the nodes: `kubectl f install --l7`, or the chart's `l7.enabled: true`. That runs f-l7 as a third container of the f pod, with no capability, as an unprivileged user, a read-only root and its own seccomp filter; fd hands it the maps, rings and raw sockets over `/run/f/l7.sock` ([FWL_V04_SPEC.md § f-l7 and fwd](FWL_V04_SPEC.md#f-l7-and-fwd)). Without it, a policy with `requireSNIMatch` admits nothing by its names and `sniSuffices` is ignored, each with a warning in the agent's log. The runtime's seccomp profile for the container is `Unconfined`: f-l7's own filter is narrower (bpf(2) for map reads alone), and the runtime's default refuses bpf(2) to a container without `CAP_BPF`; the chart's `l7.seccompProfile` takes a `Localhost` profile instead.
+
+While f-l7 is gone (restarting, killed by its memory limit), a held connection fails closed: both ends are reset. A connection already decided goes on.
+
+**Seeing it.** A connection refused by its name is a drop event of hook `l7` with the name: `kubectl f drops` prints `name <sni>` (or `no name`) and the FQDNPolicies with `tls` that select the pod, with `drop-events` on. With `flow-records` on, each admitted connection's name is a flow record of hook `l7` (`kubectl f flows` prints ` name <sni>`). `kubectl exec -n kube-system ds/f -c fd -- fctl l7` says whether f-l7 is up and what it decided.
+
+**How it is enforced.** The agent writes the pods' `@tc_ingress` so that what only an SNI-checking policy admits reaches rules by name at the end of the block, after every per-packet check, which f-l7 decides once per connection by the sets of names and the pods each set holds ([kubernetes-internals.md § FQDNPolicy](kubernetes-internals.md#fqdnpolicy-how-it-works)). The pods' addresses of each set are tables f-l7 alone reads (fwl's `l7_only`), so the datapath holds by the ports and no number of policies costs it a map. A new set of names (a policy with names no other has) is a compile; a pod or a policy changing within one is table writes.
+
+**Not covered.** Encrypted Client Hello hides the real name: such a connection's SNI is the provider's outer name (`cloudflare-ech.com`), which a policy then has to list to admit it. HTTP/2 connection coalescing and TLS session resumption to another name on an admitted connection are not seen. Plain HTTP on a held port is refused (no SNI). The limits of [FWL's Layer 7](FWL_V04_SPEC.md#limits) apply.
 
 ### Limits
 
@@ -772,7 +809,7 @@ There is no automatic translation. Most policies map one to one:
 | `ingressDeny`, `egressDeny` | a [FirewallPolicy](#firewallpolicy-policy-written-in-fwl) with `drop` rules |
 | a CiliumClusterwideNetworkPolicy | a NetworkPolicy in each namespace, or a FirewallPolicy (cluster-scoped, `namespaceSelector`) for what it drops |
 | host policies (`nodeSelector`) | a FirewallPolicy with `endpoints uplink` and `nodeSelector` |
-| L7 rules (`toPorts.rules.http`, `dns`, `kafka`) | not supported: f has no L7 policy |
+| L7 rules (`toPorts.rules.http`, `dns`, `kafka`) | not supported: f has no per-request policy. A connection's TLS name is: [Names in TLS](#names-in-tls) |
 | `fromEntities: [host]`, `remote-node` | nothing to write: [a node's traffic to its own pods is always allowed](#what-is-not-enforced) |
 
 The policies of the measurement above, for example. The CNP limits `client`'s egress to `web` and to DNS:
@@ -862,5 +899,5 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **LoadBalancer addresses** (*since 0.16*; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.
 - **hostPort** is not served: a pod's `hostPort` is ignored, without an error. Expose a controller through a LoadBalancer or NodePort Service, or run it on the host network ([ingress.md](ingress.md#hostport-is-not-served)).
-- **Beyond a CNI:** no L7 (HTTP-aware) policy; no Ingress controller or Gateway API implementation of its own: f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
+- **Beyond a CNI:** name-based TLS and HTTP policy since 0.18 ([Names in TLS](#names-in-tls)); no per-request HTTP policy (methods, paths, headers); no Ingress controller or Gateway API implementation of its own: f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
