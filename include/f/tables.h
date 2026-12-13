@@ -161,6 +161,12 @@ class TableMap {
 /// changes, so a store never outlives the fds it points at.
 auto MakeBpfTableMap(int map_fd) -> std::unique_ptr<TableMap>;
 
+/// A TableMap with no kernel map behind it, holding what is written in
+/// memory: the map of a table only f-l7 reads (`tls.sni in <t>`), which
+/// no loaded object declares and which takes runtime writes all the
+/// same, its file the source of truth as for every other table.
+auto MakeMemoryTableMap() -> std::unique_ptr<TableMap>;
+
 /// Write `lines` to `path` atomically: a temporary file in the same
 /// directory, fsynced, renamed over `path`, then the directory fsynced.
 /// A reader sees the old file or the new one and never a torn one, and
@@ -184,6 +190,9 @@ struct LiveTable {
   /// only writer, so it stays exact, and it is what makes a capacity
   /// check O(log n) rather than a map scan.
   std::map<TableKey, uint32_t> entries;
+  /// f-l7 reads it (the running bundle's `l7.json` names it): fwd
+  /// tells f-l7 of every runtime write to it (f/l7_host.h).
+  bool l7 = false;
   /// Runtime writes since this bundle was loaded. Non-zero is the
   /// state TABLES.md says `show policy` must be able to name: the
   /// policy text matches and the box enforces something else, because
@@ -276,6 +285,25 @@ auto BuildTableStore(
         MakeBpfTableMap,
     const std::function<std::unique_ptr<SvcLbMap>(int)>& make_lb =
         MakeBpfSvcLbMap) -> TableStore;
+
+/// The entries of a table's file, as `ReadTableRows` reads them.
+using TableRowReader =
+    std::function<std::expected<std::vector<TableRow>, std::string>(
+        const TableSpec&)>;
+
+/// Marks the tables f-l7 reads (`names`, from the running bundle's
+/// `l7.json`), and gives each that has no map (no loaded object reads
+/// it: a name table) a memory one filled from its file by `read`, so
+/// it takes runtime writes like any table. A learned table is left
+/// alone, and so is one whose file cannot be read (its writes are
+/// refused, as for any table without a map). Returns how many were
+/// given a map.
+auto AdoptL7Tables(TableStore& store, const std::set<std::string>& names,
+                   const TableRowReader& read) -> size_t;
+
+/// The same, reading each file with `ReadTableRows`.
+auto AdoptL7Tables(TableStore& store, const std::set<std::string>& names)
+    -> size_t;
 
 /// `table add <name> <entry>...`: insert every entry, or none.
 ///

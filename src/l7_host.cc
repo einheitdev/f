@@ -3,6 +3,7 @@
 
 #include "f/l7_host.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <sys/socket.h>
@@ -14,12 +15,14 @@
 #include <bpf/libbpf.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "f/l7/handoff.h"
 #include "f/l7/raw_socket.h"
@@ -54,6 +57,116 @@ void CloseFd(int* fd) {
 }
 
 }  // namespace
+
+auto L7TableNamesOf(const nlohmann::json& ruleset) -> std::set<std::string> {
+  std::set<std::string> out;
+  if (!ruleset.is_object() || !ruleset.contains("tables") ||
+      !ruleset["tables"].is_object()) {
+    return out;
+  }
+  for (const auto& [id, t] : ruleset["tables"].items()) {
+    (void)id;
+    if (t.is_object() && t.contains("name") && t["name"].is_string()) {
+      out.insert(t["name"].get<std::string>());
+    }
+  }
+  return out;
+}
+
+auto L7TableUpdate(nlohmann::json* offer, const L7FileReader& read)
+    -> nlohmann::json {
+  if (offer == nullptr || offer->is_null()) {
+    return nullptr;
+  }
+  auto ruleset = nlohmann::json::parse(offer->value("ruleset", std::string{}),
+                                       nullptr, false);
+  if (!ruleset.is_object() || !ruleset.contains("tables") ||
+      !ruleset["tables"].is_object()) {
+    return nullptr;
+  }
+  if (!offer->contains("tables") || !(*offer)["tables"].is_object()) {
+    (*offer)["tables"] = nlohmann::json::object();
+  }
+  auto& held = (*offer)["tables"];
+  nlohmann::json changed = nlohmann::json::object();
+  for (const auto& [id, t] : ruleset["tables"].items()) {
+    (void)id;
+    if (!t.is_object() || !t.contains("source") || !t["source"].is_string()) {
+      continue;
+    }
+    auto source = t["source"].get<std::string>();
+    auto text = read(source);
+    if (!text) {
+      continue;
+    }
+    if (held.contains(source) && held[source].is_string() &&
+        held[source].get<std::string>() == *text) {
+      continue;
+    }
+    held[source] = *text;
+    changed[source] = *text;
+  }
+  if (changed.empty()) {
+    return nullptr;
+  }
+  return {{"update", std::string(l7::kUpdateTables)},
+          {"tables", std::move(changed)}};
+}
+
+namespace {
+
+// An address of a name notice's tuple, as the record's 16 bytes.
+auto AddressBytes(int family, const nlohmann::json& text, uint8_t* out)
+    -> bool {
+  if (!text.is_string()) {
+    return false;
+  }
+  auto s = text.get<std::string>();
+  return ::inet_pton(family == 6 ? AF_INET6 : AF_INET, s.c_str(), out) == 1;
+}
+
+}  // namespace
+
+auto L7FlowRecordOf(const nlohmann::json& notice)
+    -> std::optional<FlowRecord> {
+  if (!notice.is_object() || notice.value("verdict", std::string{}) !=
+                                 "allow") {
+    return std::nullopt;
+  }
+  auto wire = notice.value("wire", nlohmann::json());
+  if (!wire.is_object()) {
+    wire = notice.value("key", nlohmann::json());
+  }
+  if (!wire.is_object()) {
+    return std::nullopt;
+  }
+  constexpr uint8_t kTcp = 6;
+  FlowRecord r;
+  r.timestamp_ns = notice.value("ts_ns", uint64_t{0});
+  r.zone_id = notice.value("zone_id", uint32_t{0});
+  r.rule_index = kFlowRuleDefault;
+  if (notice.contains("block_rule") &&
+      notice["block_rule"].is_number_integer() &&
+      notice["block_rule"].get<int64_t>() >= 0) {
+    r.rule_index = notice["block_rule"].get<uint32_t>();
+  }
+  r.ifindex = notice.value("ifindex", uint32_t{0});
+  r.hook = kFlowHookL7;
+  r.family = wire.value("family", uint8_t{0});
+  if (r.family != 4 && r.family != 6) {
+    return std::nullopt;
+  }
+  r.proto = kTcp;
+  r.src_port = wire.value("sport", uint16_t{0});
+  r.dst_port = wire.value("dport", uint16_t{0});
+  if (!AddressBytes(r.family, wire["src"], r.src) ||
+      !AddressBytes(r.family, wire["dst"], r.dst)) {
+    return std::nullopt;
+  }
+  r.policy_id = notice.value("policy_id", uint32_t{0});
+  r.name = notice.value("name", std::string{});
+  return r;
+}
 
 auto ReadL7Heartbeat(int cfg_fd) -> std::optional<uint64_t> {
   if (cfg_fd < 0) {
@@ -202,6 +315,8 @@ void L7Host::Disable() {
   offer_ = nullptr;
   offer_fds_.clear();
   zones_ = nlohmann::json::array();
+  table_names_.clear();
+  flows_.clear();
   last_.reset();
   before_.reset();
 }
@@ -220,11 +335,14 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   offer_ = L7OfferDocument(bundle, bundle_dir, settings_.mark, ReadWhole);
   offer_fds_.clear();
   zones_ = nlohmann::json::array();
+  table_names_.clear();
   if (offer_.is_null()) {
     return;
   }
-  zones_ = L7ZonesOf(nlohmann::json::parse(
-      offer_.value("ruleset", std::string{}), nullptr, false));
+  auto ruleset = nlohmann::json::parse(offer_.value("ruleset", std::string{}),
+                                       nullptr, false);
+  zones_ = L7ZonesOf(ruleset);
+  table_names_ = L7TableNamesOf(ruleset);
   // The mark the egress programs skip, beside the heartbeat.
   if (bundle.l7_cfg_fd >= 0) {
     uint32_t slot = l7::kCfgMark;
@@ -332,6 +450,15 @@ auto L7Host::TakeDatagram(std::span<const uint8_t> bytes, uint64_t now_ns)
     last_ = L7Sample{.at_ns = now_ns, .doc = std::move(*doc)};
     return true;
   }
+  // An allowed name is a flow record too, where drop events go for a
+  // denied one; f-l7 bounds how many a second.
+  if (auto rec = L7FlowRecordOf(*doc)) {
+    if (flows_.size() >= kFlowsPending) {
+      ++flows_dropped_;
+    } else {
+      flows_.push_back(std::move(*rec));
+    }
+  }
   const auto& key = (*doc)["key"];
   if (!key.is_object()) {
     return false;
@@ -381,12 +508,53 @@ auto L7Host::DrainDrops(std::vector<DropRecord>* out, uint64_t now_ns)
   return refused;
 }
 
+auto L7Host::TablesChanged() -> size_t {
+  auto update = L7TableUpdate(&offer_, ReadWhole);
+  if (update.is_null()) {
+    return 0;
+  }
+  size_t n = update["tables"].size();
+  if (peer_fd_ < 0) {
+    return n;
+  }
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
+  int flags = ::fcntl(peer_fd_, F_GETFL);
+  ::fcntl(peer_fd_, F_SETFL, flags & ~O_NONBLOCK);
+  auto sent = l7::SendHandoff(peer_fd_, std::move(update), {});
+  ::fcntl(peer_fd_, F_SETFL, flags);
+  // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+  if (!sent) {
+    last_error_ = sent.error();
+    spdlog::warn("f-l7: table update failed: {}; waiting for f-l7 to "
+                 "reconnect, which hands it the tables",
+                 sent.error());
+    DropPeer();
+    return n;
+  }
+  ++table_updates_;
+  spdlog::info("f-l7: told of {} table(s) written at runtime", n);
+  return n;
+}
+
+auto L7Host::RecordsNames() const -> bool {
+  return std::ranges::any_of(zones_, [](const nlohmann::json& z) {
+    return z.is_object() && z.value("names", std::string{}) == "all";
+  });
+}
+
+auto L7Host::TakeFlowRecords() -> std::vector<FlowRecord> {
+  return std::exchange(flows_, {});
+}
+
 auto L7Host::Status() const -> nlohmann::json {
   return {{"enabled", settings_.enabled},
           {"connected", peer_fd_ >= 0},
           {"offering", !offer_.is_null()},
           {"connections", connections_},
           {"handoffs", handoffs_},
+          {"table_updates", table_updates_},
+          {"tables", table_names_},
+          {"flow_records_dropped", flows_dropped_},
           {"mark", settings_.mark},
           {"socket", settings_.socket},
           {"last_error", last_error_}};

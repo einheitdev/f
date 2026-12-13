@@ -13,12 +13,17 @@
 ///    hello_timeout_ms, stall_ms}}`. fwd keeps the last two, which is
 ///    what `show l7` reads, rates included.
 ///  - "FL7N", a decided flow's name: `{v, ts_ns, verdict: allow |
-///    deny, zone_id, rule, policy_id, name, key: {family, src, dst,
-///    sport, dport}, wire: {...}}`. `key` is the flow as conntrack
-///    keys it (after the block's rewrites), `wire` as the client sent
-///    it. Sent for every denied flow with a name, and for an allowed
-///    one only where the zone says `l7_names = all` (decision 3):
-///    names of allowed flows are not kept unless the policy asks.
+///    deny, zone_id, rule, block_rule, ifindex, policy_id, name, key:
+///    {family, src, dst, sport, dport}, wire: {...}}`. `block_rule`
+///    is the deciding rule's index in its block, null for the
+///    default. `key` is the flow as conntrack keys it (after the
+///    block's rewrites), `wire` as the client sent it. Sent for
+///    every denied flow with a name, and for an allowed one only
+///    where the zone says `l7_names = all` (decision 3): names of
+///    allowed flows are not kept unless the policy asks. fwd keeps an
+///    allowed one as a flow record too (opcode 30), which is why f-l7
+///    sends at most `kAllowedNamesPerSecond` of them a second per
+///    zone.
 ///
 /// A datagram nobody recognises is counted and dropped by fwd: an
 /// f-l7 newer than its fwd may say more than fwd reads.
@@ -76,6 +81,11 @@ struct NameNotice {
   /// `l7_rule`, the deciding entry's position in the zone's ruleset.
   uint8_t rule = kRuleNone;
   uint32_t policy_id = 0;
+  /// The deciding rule's index in its block, as drop events name it;
+  /// nullopt for the block's default.
+  std::optional<uint32_t> block_rule;
+  /// The interface the flow came in on.
+  uint32_t ifindex = 0;
   Tuple key;
   Tuple wire;
   std::string name;

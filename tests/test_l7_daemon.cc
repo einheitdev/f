@@ -397,6 +397,132 @@ TEST_F(DaemonTest, AnAllowedNameIsToldOnlyWhereTheZoneKeepsAllNames) {
   EXPECT_EQ(NameNoticeJson(drops.named[0])["verdict"], "allow");
 }
 
+// Allowed names are flow records at fwd: a zone tells at most
+// `names_per_s` a second of them, and the rest are counted. Each says
+// the rule's index in its block and the interface, as a drop does.
+TEST_F(DaemonTest, AllowedNamesAreBoundedPerZone) {
+  std::string all = Ruleset();
+  const auto at = all.find(R"("names": "drops")");
+  ASSERT_NE(at, std::string::npos);
+  all.replace(at, 16, R"("names": "all"  )");
+  Limits limits;
+  limits.names_per_s = 2;
+  Reset(limits, all);
+  auto open = [&](uint16_t port, uint64_t now) {
+    auto key = KeyTuple(port);
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(port),
+          .payload = Str(testing::TypicalHello("www.good.example"))},
+         now);
+  };
+  for (uint16_t i = 0; i < 5; ++i) {
+    open(static_cast<uint16_t>(62000 + i), 10 * kMs);
+  }
+  ASSERT_EQ(drops.named.size(), 2U);
+  EXPECT_EQ(shared->counters.names_recorded.load(), 2U);
+  EXPECT_EQ(shared->counters.names_suppressed.load(), 3U);
+  EXPECT_EQ(shared->counters.allowed.load(), 5U);
+  const auto& n = drops.named[0];
+  ASSERT_TRUE(n.block_rule.has_value());
+  EXPECT_EQ(*n.block_rule, 2U);
+  EXPECT_EQ(n.ifindex, kLanIf);
+  auto doc = NameNoticeJson(n);
+  EXPECT_EQ(doc["block_rule"], 2);
+  EXPECT_EQ(doc["ifindex"], kLanIf);
+  // Half a second later, one more fits; a second later, two.
+  open(62010, 510 * kMs);
+  EXPECT_EQ(drops.named.size(), 3U);
+  open(62011, 520 * kMs);
+  EXPECT_EQ(drops.named.size(), 3U);
+  open(62012, 1600 * kMs);
+  open(62013, 1600 * kMs);
+  EXPECT_EQ(drops.named.size(), 5U);
+}
+
+// Denied names are drops: never held back by the rate.
+TEST_F(DaemonTest, DeniedNamesAreNotBounded) {
+  Limits limits;
+  limits.names_per_s = 0;
+  Reset(limits);
+  for (uint16_t i = 0; i < 3; ++i) {
+    auto key = KeyTuple(static_cast<uint16_t>(63000 + i));
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(static_cast<uint16_t>(41000 + i)),
+          .payload = Str(testing::TypicalHello("x.bad.example"))});
+  }
+  EXPECT_EQ(drops.named.size(), 3U);
+  EXPECT_EQ(drops.notices.size(), 3U);
+  EXPECT_EQ(shared->counters.names_suppressed.load(), 0U);
+}
+
+TEST(NameBudgetTest, ABucketPerZone) {
+  NameBudget b(1);
+  EXPECT_TRUE(b.Take(1, 0));
+  EXPECT_FALSE(b.Take(1, 0));
+  // Another zone has its own.
+  EXPECT_TRUE(b.Take(2, 0));
+  EXPECT_TRUE(b.Take(1, 1'000'000'000));
+  NameBudget none(0);
+  EXPECT_FALSE(none.Take(1, 0));
+}
+
+// A rule that allows a name only to the sources of a table: a source
+// added to the table at runtime is allowed from its next flow on, and
+// denied again once it is taken out (the table update fwd sends).
+TEST_F(DaemonTest, ATableWrittenAtRuntimeDecidesTheNextFlow) {
+  const std::string ruleset = R"({
+    "schema": "f-l7-ruleset/1", "abi": 1, "policy_id": 42,
+    "source_sha256": "",
+    "tables": {"0": {"name": "trusted", "kind": "cidr4",
+                     "source": "/var/lib/f/tables/trusted.txt",
+                     "writable": true}},
+    "zones": {"lan": {
+      "zone_id": 7, "fail": "closed", "names": "drops", "first_rule": 0,
+      "bypass": null,
+      "held": [{"rule": 0, "proto": "tcp", "ports": [[443, 443]]}],
+      "rules": [
+        {"rule": 0, "line": 3,
+         "text": "redirect to wan if pkt.src_ip in trusted and ...",
+         "action": "redirect", "verdict": "allow", "to": "wan",
+         "when": {"all": [
+           {"field": "pkt.src_ip", "op": "in_table", "table": 0},
+           {"field": "tls.sni", "op": "eq", "value": "only.example"}]}},
+        {"rule": 1, "line": 4,
+         "text": "drop if tls.sni == \"only.example\"",
+         "action": "drop", "verdict": "deny",
+         "when": {"all": [
+           {"field": "tls.sni", "op": "eq", "value": "only.example"}]}},
+        {"rule": 2, "line": 5, "text": "redirect to wan",
+         "action": "redirect", "verdict": "allow", "when": {"all": []},
+         "to": "wan"},
+        {"rule": null, "line": 0, "text": "default drop", "action": "drop",
+         "verdict": "deny", "when": {"all": []}}
+      ]}}})";
+  Limits limits;
+  Reset(limits, ruleset);
+  const std::string path = "/var/lib/f/tables/trusted.txt";
+  auto set_table = [&](const std::string& text) {
+    auto next = ApplyTableUpdate(
+        *shared->GetPolicy(),
+        {{"update", "tables"}, {"tables", {{path, text}}}});
+    ASSERT_TRUE(next.has_value()) << next.error();
+    shared->SetPolicy(std::make_shared<const Policy>(std::move(*next)));
+  };
+  auto state_of = [&](uint16_t port) {
+    auto key = KeyTuple(port);
+    Pend(key);
+    Feed({.key = key, .wire = WireTuple(port),
+          .payload = Str(testing::TypicalHello("only.example"))});
+    return static_cast<State>(Entry(key).l7_state);
+  };
+  EXPECT_EQ(state_of(64000), State::kDeny);
+  set_table("10.0.0.2/32\n");
+  EXPECT_EQ(state_of(64001), State::kAllow);
+  EXPECT_EQ(Entry(KeyTuple(64001)).l7_rule, 0);
+  set_table("# emptied\n");
+  EXPECT_EQ(state_of(64002), State::kDeny);
+}
+
 // A flow decided with no name (not TLS, not HTTP) tells nothing.
 TEST_F(DaemonTest, NoNameIsToldForAFlowWithout) {
   Pend(KeyTuple());

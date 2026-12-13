@@ -55,6 +55,15 @@ Scenarios, each with its control (`--only` picks):
             address, 443) is not held, whatever its name: it reaches the
             box's server, the park counts it `local`, and no flow is
             listed for it; through the box the same name is denied.
+  tables    table entries written at runtime reach f-l7 without a
+            reload: a name allowed only to the sources of a table is
+            denied, allowed from the next connection once the client is
+            added (`table add`), and denied again once it is taken out
+            (`table del`); a name table only f-l7 reads takes writes the
+            same way.
+  records   `l7_names = all`: an allowed name is a flow record (fwd's
+            `flows`, hook `l7`, the rule and the name), and f-l7 bounds
+            how many a second a zone makes (`--names-per-s`).
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
@@ -125,6 +134,29 @@ TOBOX_POLICY = POLICY.replace(
         "allow if pkt.dst_ip == 10.0.0.1\n"
         "allow if pkt.dst_ip6 in [fd00:b::/64]\n")
 BOX4 = "10.0.0.1"
+
+# A name allowed only to the sources of a table, a name table only
+# f-l7 reads, and the names of allowed connections recorded.
+TABLES_POLICY = """\
+table trusted { kind = cidr4 max = 100 source = "@WORK@/trusted.txt" \
+writable = true }
+table blocked { kind = fqdn max = 100 source = "@WORK@/blocked.txt" \
+writable = true }
+zone lan = [lan0] { l7_names = all }
+zone wan = [wan0]
+
+@xdp(lan)
+masquerade if pkt.src_ip in [10.0.0.0/24]
+redirect to wan if pkt.dst_port == 443 and pkt.src_ip in trusted and \
+tls.sni == "only.trusted.example"
+drop if pkt.dst_port == 443 and tls.sni == "only.trusted.example"
+drop if pkt.dst_port == 443 and tls.sni in blocked
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
 
 BYPASS_POLICY = POLICY.replace(
     "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
@@ -1039,6 +1071,134 @@ def scenario_tobox(b):
     srv.wait()
 
 
+def tables_bundle(b):
+  """TABLES_POLICY compiled, its tables' files in the work directory."""
+  for name in ("trusted", "blocked"):
+    path = os.path.join(b.work, f"{name}.txt")
+    with open(path, "w", encoding="utf-8") as f:
+      f.write("")
+  return b.compile(TABLES_POLICY.replace("@WORK@", b.work), "tables")
+
+
+def wait_log(read, text, count, timeout=2.0):
+  """Seconds until `text` is in `read()` `count` times, or None."""
+  t0 = time.monotonic()
+  while time.monotonic() - t0 < timeout:
+    if read().count(text) >= count:
+      return time.monotonic() - t0
+    time.sleep(0.01)
+  return None
+
+
+def scenario_tables(b):
+  """Runtime table writes reach f-l7 without a reload."""
+  print("tables: a table written at runtime decides the next connection")
+  bundle = tables_bundle(b)
+  check("fwd loads a policy whose name rule reads a table",
+        b.start_fwd(bundle), b.fwd_text()[-2000:])
+  check("f-l7 takes it", b.start_l7(), b.l7_text()[-2000:])
+  name = "only.trusted.example"
+  rc, _, took = b.curl(f"https://{name}/", name, 443)
+  check("the client is not in the table: its name is denied",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  handoffs = b.l7_text().count("handoff taken")
+  reloads = b.status().get("reloads", {})
+  r = b.control(19, json.dumps({"table": "trusted",
+                                "entries": ["10.0.0.2"]}).encode())
+  check("table add trusted 10.0.0.2", r.get("added") == 1, r)
+  took_update = wait_log(b.l7_text, "table update taken", 1)
+  check("f-l7 is told of the write", took_update is not None,
+        b.l7_text()[-1500:])
+  rc, body, _ = b.curl(f"https://{name}/", name, 443)
+  check("the next connection from it is allowed",
+        rc == 0 and f"sni={name}" in body, f"curl {rc} {body!r}")
+  check("without a reload or a new handoff",
+        b.l7_text().count("handoff taken") == handoffs and
+        b.status().get("reloads", {}) == reloads,
+        (handoffs, reloads, b.status().get("reloads")))
+  r = b.control(20, json.dumps({"table": "trusted",
+                                "entries": ["10.0.0.2"]}).encode())
+  check("table del trusted 10.0.0.2", r.get("removed") == 1, r)
+  wait_log(b.l7_text, "table update taken", 2)
+  rc, _, took = b.curl(f"https://{name}/", name, 443)
+  check("taken out again: the next connection is denied",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  # A table no BPF object reads: f-l7 alone. Its writes go through
+  # its file as any table's do.
+  listed = b.control(22, json.dumps({"table": "blocked"}).encode())
+  check("a name table only f-l7 reads is writable and says so",
+        listed.get("l7") is True and listed.get("loaded") is True, listed)
+  rc, body, _ = b.curl("https://x.blocked.example/", "x.blocked.example",
+                       443)
+  check("a name not yet in it is allowed", rc == 0, f"curl {rc} {body!r}")
+  r = b.control(19, json.dumps({"table": "blocked",
+                                "entries": ["*.blocked.example=1"]})
+                .encode())
+  check("table add blocked *.blocked.example", r.get("added") == 1, r)
+  wait_log(b.l7_text, "table update taken", 3)
+  rc, _, took = b.curl("https://x.blocked.example/", "x.blocked.example",
+                       443)
+  check("once in it, the next connection is denied",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  with open(os.path.join(b.work, "blocked.txt"), encoding="utf-8") as f:
+    check("and the write is in the table's file",
+          "*.blocked.example 1" in f.read())
+  evs = [e for e in b.drops() if e.get("name") == "x.blocked.example"]
+  check("its drop event names the table's rule",
+        any("tls.sni in blocked" in e.get("rule", "") for e in evs), evs)
+  # f-l7 reports once a second.
+  time.sleep(1.2)
+  st = b.control(36)
+  check("show l7 counts the updates f-l7 took",
+        (st.get("table_updates") or {}).get("taken", 0) >= 3,
+        st.get("table_updates"))
+
+
+def scenario_records(b):
+  """Allowed names as flow records, bounded by a rate."""
+  print("records: l7_names = all makes flow records, at a bounded rate")
+  bundle = tables_bundle(b)
+  check("fwd loads a policy that records allowed names",
+        b.start_fwd(bundle), b.fwd_text()[-2000:])
+  check("f-l7 with 2 names a second a zone",
+        b.start_l7("--names-per-s", "2"), b.l7_text()[-2000:])
+  before = b.control(30, json.dumps({"since": 0}).encode())
+  check("fwd says the bundle records flows", before.get("enabled") is True,
+        before)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("an allowed name gets its answer", rc == 0, f"curl {rc} {body!r}")
+  time.sleep(0.3)
+  flows = b.control(30, json.dumps({"since": 0}).encode())
+  evs = [e for e in flows.get("events", []) if e.get("hook") == "l7"]
+  line = 1 + TABLES_POLICY.splitlines().index("redirect to wan")
+  check("a flow record names the zone, the rule and the name",
+        any(e.get("name") == "www.good.example" and e.get("zone") == "lan"
+            and e.get("rule") == "redirect to wan" and e.get("line") == line
+            and e.get("src") == "10.0.0.2" and e.get("dst_port") == 443
+            for e in evs), evs)
+  check("the denied name is a drop event, not a flow record",
+        not any(e.get("name", "").endswith("bad.example") for e in evs))
+  time.sleep(1.2)
+  since = flows.get("next", 0)
+  # Ten at once: two fit the rate, the rest are counted.
+  b.client.run("for i in $(seq 10); do curl -sk --max-time 5 --resolve "
+               f"burst.example:443:{SERVER4} https://burst.example/ "
+               ">/dev/null & done; wait")
+  time.sleep(0.5)
+  burst = [e for e in b.control(30, json.dumps({"since": since}).encode())
+           .get("events", []) if e.get("name") == "burst.example"]
+  c = b.counters()
+  check("the rate bounds them: at most 3 of 10 recorded",
+        1 <= len(burst) <= 3, len(burst))
+  check("f-l7 counts what it left out",
+        c.get("names_suppressed", 0) >= 7 - len(burst) and
+        c.get("names_recorded", 0) >= 1 + len(burst), c)
+  st = b.control(36)
+  check("show l7 says so", (st.get("allowed_names") or {}).get(
+      "suppressed", 0) >= 1 and (st.get("allowed_names") or {}).get(
+          "per_s") == 2, st.get("allowed_names"))
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -1054,6 +1214,8 @@ SCENARIOS = {
     "bypass": scenario_bypass,
     "caps": scenario_caps,
     "tobox": scenario_tobox,
+    "tables": scenario_tables,
+    "records": scenario_records,
 }
 EXTRA = {"debug": scenario_debug}
 

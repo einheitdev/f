@@ -410,6 +410,17 @@ auto SetForwardingFromDatapath(Engine& e, std::string_view when)
 /// contents.
 auto AttachTables(Engine& e) -> void;
 
+/// Hands f-l7 the bundle just loaded (`L7Host::Offer`), after
+/// AttachTables: the tables its ruleset reads are marked, and those no
+/// loaded object reads are given a map in memory so they take runtime
+/// writes (`AdoptL7Tables`).
+auto OfferL7(Engine& e, const std::string& bundle_dir) -> void;
+
+/// After a runtime table write: f-l7 told of every table it reads
+/// whose file changed (`L7Host::TablesChanged`), so its next decision
+/// reads what the datapath reads.
+auto TellL7OfTables(Engine& e) -> void;
+
 /// Point EgressMgr at the loaded bundle's egress tracker.
 ///
 /// Called from the same two places for the same reason: a manager left

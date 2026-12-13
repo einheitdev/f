@@ -275,6 +275,34 @@ auto PolicyOf(const nlohmann::json& doc)
   return p;
 }
 
+auto IsTableUpdate(const nlohmann::json& doc) -> bool {
+  return doc.is_object() && doc.contains("update") &&
+         doc["update"].is_string() &&
+         doc["update"].get<std::string>() == kUpdateTables;
+}
+
+auto ApplyTableUpdate(const Policy& policy, const nlohmann::json& doc)
+    -> std::expected<Policy, std::string> {
+  if (!IsTableUpdate(doc) || !doc.contains("tables") ||
+      !doc["tables"].is_object()) {
+    return std::unexpected("not a table update");
+  }
+  const auto& files = doc["tables"];
+  Policy next = policy;
+  for (const auto& [id, info] : next.ruleset.tables) {
+    auto it = files.find(info.source);
+    if (it == files.end() || !it->is_string()) {
+      continue;
+    }
+    next.tables.Clear(id);
+    if (auto r = ParseTable(info, it->get<std::string>(), &next.tables);
+        !r) {
+      return std::unexpected(r.error());
+    }
+  }
+  return next;
+}
+
 auto EncodeDropNotice(const DropNotice& notice) -> std::vector<uint8_t> {
   // drop_abi.MAGIC ("FDRP"), VERSION; the name after the record.
   constexpr uint32_t kMagic = 0x46445250U;

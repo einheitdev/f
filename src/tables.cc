@@ -558,6 +558,7 @@ auto Row(const LiveTable& t, const TableStore& store) -> json {
       {"writable", s.writable && !s.learned},
       {"referenced", s.referenced},
       {"loaded", t.map != nullptr},
+      {"l7", t.l7},
       {"aliases", aliases},
       {"writes_since_load", t.writes_since_load},
       {"loaded_at", t.loaded_at_s},
@@ -1605,6 +1606,78 @@ class BpfTableMap : public TableMap {
 };
 
 }  // namespace
+
+namespace {
+
+/// A map in memory alone (MakeMemoryTableMap).
+class MemoryTableMap : public TableMap {
+ public:
+  auto Insert(const TableKey& key, uint32_t value)
+      -> std::optional<std::string> override {
+    rows_[key] = value;
+    return std::nullopt;
+  }
+  auto Erase(const TableKey& key) -> std::optional<std::string> override {
+    if (rows_.erase(key) == 0) return std::string("not present");
+    return std::nullopt;
+  }
+  auto Read() const
+      -> std::expected<std::vector<TableRow>, std::string> override {
+    std::vector<TableRow> out;
+    out.reserve(rows_.size());
+    for (const auto& [k, v] : rows_) out.push_back(TableRow{k, v});
+    return out;
+  }
+
+ private:
+  std::map<TableKey, uint32_t> rows_;
+};
+
+}  // namespace
+
+auto MakeMemoryTableMap() -> std::unique_ptr<TableMap> {
+  return std::make_unique<MemoryTableMap>();
+}
+
+auto AdoptL7Tables(TableStore& store, const std::set<std::string>& names,
+                   const TableRowReader& read) -> size_t {
+  size_t adopted = 0;
+  for (auto& [name, t] : store.tables) {
+    if (!names.contains(name)) continue;
+    t.l7 = true;
+    if (t.map != nullptr || t.spec.learned) continue;
+    auto rows = read(t.spec);
+    if (!rows) {
+      spdlog::error("table '{}': f-l7 reads it, and its file cannot be "
+                    "read ({}); writes to it are refused until the next "
+                    "load",
+                    name, rows.error());
+      continue;
+    }
+    auto map = MakeMemoryTableMap();
+    for (const auto& r : *rows) {
+      const auto key = CanonicalTableKey(t.spec, r.key);
+      const uint32_t value = t.spec.valued ? r.value : 0;
+      map->Insert(key, value);
+      t.entries[key] = value;
+    }
+    t.map = std::move(map);
+    ++adopted;
+  }
+  return adopted;
+}
+
+auto AdoptL7Tables(TableStore& store, const std::set<std::string>& names)
+    -> size_t {
+  return AdoptL7Tables(
+      store, names,
+      [](const TableSpec& spec)
+          -> std::expected<std::vector<TableRow>, std::string> {
+        auto rows = ReadTableRows(spec);
+        if (!rows) return std::unexpected(rows.error().message);
+        return *rows;
+      });
+}
 
 auto MakeBpfTableMap(int map_fd) -> std::unique_ptr<TableMap> {
   struct bpf_map_info info = {};

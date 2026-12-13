@@ -112,9 +112,18 @@ auto NameFlowRecord(const FlowRecord& rec, const ZoneBundleHandles& bundle,
   for (const auto& [name, id] : bundle.endpoint_zone_ids) {
     if (id == rec.zone_id) ev.zone = name;
   }
-  ev.hook = rec.hook == 1   ? "tc_ingress"
-            : rec.hook == 2 ? "tc_egress"
-                            : std::to_string(rec.hook);
+  const bool l7 = rec.hook == kFlowHookL7;
+  if (l7) {
+    // f-l7 holds in an @xdp zone too, whose ids are the bundle's.
+    for (const auto& [name, id] : bundle.zone_ids) {
+      if (id == rec.zone_id) ev.zone = name;
+    }
+  }
+  ev.hook = rec.hook == kFlowHookTcIngress  ? "tc_ingress"
+            : rec.hook == kFlowHookTcEgress ? "tc_egress"
+            : l7                            ? "l7"
+                                            : std::to_string(rec.hook);
+  ev.name = rec.name;
   const bool is_default = rec.rule_index == kFlowRuleDefault;
   ev.rule_index = is_default ? int64_t{-1}
                              : static_cast<int64_t>(rec.rule_index);
@@ -127,8 +136,35 @@ auto NameFlowRecord(const FlowRecord& rec, const ZoneBundleHandles& bundle,
   }
   // A record of another compilation names a rule of ITS rule table.
   const bool other = ev.policy_match == "differs";
+  // f-l7's: a rule of the zone's @xdp block, or of its endpoints
+  // block's @tc_ingress, where the park is.
+  auto name_l7 = [&](const ZoneRules& rules) {
+    if (is_default) {
+      ev.rule = "default " + rules.default_action.action;
+      ev.line = rules.default_action.line;
+      ev.file = rules.default_action.file;
+      return;
+    }
+    for (const auto& r : rules.rules) {
+      if (r.log_rule_index == static_cast<int>(rec.rule_index)) {
+        ev.rule = r.text;
+        ev.line = r.line;
+        ev.file = r.file;
+      }
+    }
+  };
+  for (const auto& p : bundle.programs) {
+    if (other || !l7) break;
+    if (p.zone == ev.zone) name_l7(p.rules);
+  }
   for (const auto& p : bundle.endpoint_programs) {
-    if (other) break;
+    if (other || !l7) break;
+    if (p.zone == ev.zone && TcHookName(p.hook) == "tc_ingress") {
+      name_l7(p.rules);
+    }
+  }
+  for (const auto& p : bundle.endpoint_programs) {
+    if (other || l7) break;
     if (p.zone != ev.zone || TcHookName(p.hook) != ev.hook) continue;
     if (is_default) {
       ev.rule = "default allow";
@@ -172,6 +208,7 @@ auto FlowEventToJson(const FlowEvent& ev) -> nlohmann::json {
       {"time_ns", ev.time_ns},
       {"zone", ev.zone},
       {"hook", ev.hook},
+      {"name", ev.name},
       {"rule_index", ev.rule_index},
       {"rule", ev.rule},
       {"line", ev.line},

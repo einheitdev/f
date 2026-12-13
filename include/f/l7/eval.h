@@ -240,6 +240,14 @@ class MemoryTables : public Tables {
 
   auto Prefixes(uint32_t id) -> std::vector<Prefix>& { return prefixes_[id]; }
 
+  /// Table `id` emptied, whatever its kind: before its entries are read
+  /// again from a runtime write.
+  void Clear(uint32_t id) {
+    fqdn_.erase(id);
+    ports_.erase(id);
+    prefixes_.erase(id);
+  }
+
   [[nodiscard]] auto NameIn(uint32_t id, std::string_view name) const
       -> bool override;
   [[nodiscard]] auto PortIn(uint32_t id, uint16_t port) const -> bool override;

@@ -63,6 +63,7 @@ class FakeFd:
 
 STATUS = {
   "fd_version": "0.17.0", "fd_git_sha": "abc", "uptime_s": 10,
+  "l7": {"state": "idle", "up": False},
   "policy_unconfirmed": True, "policy_revert_in_s": 42,
   "conntrack": {"entries": 3, "entries6": 1, "capacity": 65536,
                 "capacity6": 16384, "pressure_scale": 750,
@@ -88,6 +89,52 @@ def fake_fd():
                            "stats": {"recorded": 5, "suppressed": 1,
                                      "lost": 0}}})
 
+L7 = {
+  "state": "up", "up": True, "heartbeat_age_ms": 40,
+  "decided": {"allowed": 7, "denied": 2},
+  "pending": {"now": 1, "per_source_cap": 64, "global_cap": 8192},
+  "guarded": 3,
+  "resets": {"rule": 2, "per_source_cap": 0, "global_cap": 0,
+             "no_rules": 0, "sent": 4},
+  "allowed_names": {"recorded": 5, "suppressed": 2, "per_s": 100},
+  "table_updates": {"taken": 4, "refused": 0},
+  "counters": {"allowed": 7, "denied": 2, "pending": 1, "retained": 3},
+  "datapath": {"syn": 9, "tc_rst_server": 1, "tc_strip": 2},
+}
+
+def test_l7_families():
+  p = parse(expo.render(appliance.l7_samples(L7),
+                        appliance.APPLIANCE_CATALOGUE))
+  assert value(p, "f_l7_state", state="up") == 1
+  assert value(p, "f_l7_up") == 1
+  assert value(p, "f_l7_heartbeat_age_seconds") == 0.04
+  assert value(p, "f_l7_decisions_total", verdict="denied") == 2
+  assert value(p, "f_l7_pending_flows") == 1
+  assert value(p, "f_l7_pending_cap", cap="global") == 8192
+  assert value(p, "f_l7_guarded_flows") == 3
+  assert value(p, "f_l7_resets_total", reason="rule") == 2
+  assert value(p, "f_l7_allowed_names_total", result="suppressed") == 2
+  assert value(p, "f_l7_table_updates_total", result="taken") == 4
+  assert value(p, "f_l7_counter_total", counter="allowed") == 7
+  # Levels are the gauges', not counters.
+  assert value(p, "f_l7_counter_total", counter="pending") is None
+  # The tc companion's counts beside the park's.
+  assert value(p, "f_l7_datapath_total", counter="tc_rst_server") == 1
+  assert value(p, "f_l7_datapath_total", counter="tc_strip") == 2
+
+def test_l7_off_or_before_a_report():
+  p = parse(expo.render(appliance.l7_samples(
+      {"state": "off", "up": False, "heartbeat_age_ms": None,
+       "decided": None, "pending": None, "counters": {}, "datapath": {}}),
+      appliance.APPLIANCE_CATALOGUE))
+  assert value(p, "f_l7_state", state="off") == 1
+  assert value(p, "f_l7_up") == 0
+  assert value(p, "f_l7_heartbeat_age_seconds") is None
+  assert value(p, "f_l7_decisions_total", verdict="allowed") is None
+  # An fd too old to say anything of f-l7.
+  assert not appliance.l7_samples(None)
+  assert not appliance.l7_samples({"state": "?"})
+
 def test_fd_families_and_zones():
   errors = appliance.Errors()
   out, zones = appliance.fd_samples(fake_fd(), errors)
@@ -107,6 +154,7 @@ def test_fd_families_and_zones():
   assert value(p, "f_confirm_window_remaining_seconds", plane="policy") == 42
   assert value(p, "f_table_entries", table="bans") == 3
   assert value(p, "f_drop_events_total", result="recorded") == 5
+  assert value(p, "f_l7_state", state="idle") == 1
   assert value(p, "f_build_info", component="fd", version="0.17.0",
                git_sha="abc") == 1
 

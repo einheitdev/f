@@ -257,10 +257,17 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                    {"verdict", Counter(last, "verdict_failed")},
                    {"bad_events", Counter(last, "bad_events")}};
     j["counters"] = last.value("counters", json::object());
+    // Allowed names kept as flow records (`l7_names = all`), and those
+    // the rate left out; the runtime table writes f-l7 took.
+    j["allowed_names"] = {{"recorded", Counter(last, "names_recorded")},
+                          {"suppressed", Counter(last, "names_suppressed")},
+                          {"per_s", Limit(last, "names_per_s")}};
+    j["table_updates"] = {{"taken", Counter(last, "table_updates")},
+                          {"refused", Counter(last, "table_update_errors")}};
   } else {
     for (const char* k :
          {"decided", "pending", "guarded", "releases", "late_reinjections",
-          "resends", "resets", "errors"}) {
+          "resends", "resets", "errors", "allowed_names", "table_updates"}) {
       j[k] = nullptr;
     }
     j["counters"] = json::object();

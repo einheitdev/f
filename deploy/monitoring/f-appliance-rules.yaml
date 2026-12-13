@@ -169,6 +169,14 @@ groups:
         annotations:
           summary: "a newer release of f is available for {{ $labels.instance }}"
           runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxupdateavailable"
+      - alert: FBoxNamesNotDecided
+        expr: f_l7_state{state=~"waiting|stale"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "f-l7 is not deciding on {{ $labels.instance }}: connections held by name meet the fail mode"
+          runbook_url: "https://github.com/einheitdev/f/blob/master/docs/observability.md#fboxnamesnotdecided"
       - alert: FBoxUpdateCheckFailing
         expr: f_update_last_check_ok == 0
         for: 1d
