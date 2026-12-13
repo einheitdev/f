@@ -1110,6 +1110,19 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ) for name in l7_abi.LOCAL_MAPS),
   _MapKind(
+    l7_abi.HOP_MAP, MapScope.SHARED,
+    "the link each held flow's segments last left by, which the zone "
+    "that holds the flow writes and f-l7 reads by the flow's tuple: "
+    "one f-l7 serves every zone",
+    lifetime=MapLifetime.FLOW,
+    lifetime_why=(
+      "keyed by the flow's tuple and written by what forwarding did, "
+      "from no policy. A map discarded at a reload would send a held "
+      "flow's segments by the raw socket until its next forwarded "
+      "segment wrote it again"
+    ),
+  ),
+  _MapKind(
     l7_abi.SCRATCH_MAP, MapScope.PRIVATE,
     "the copy event being built and the wire tuple remembered before "
     "the block's rewrites, per CPU, for one packet at a time; never "
@@ -1141,7 +1154,7 @@ _LITERAL_NAME_RE = re.compile(r"\w+")
 
 
 # The Layer 7 maps a unit declares only where it holds flows.
-_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS
+_L7_RUNTIME_MAPS = l7_abi.RING_MAPS + l7_abi.LOCAL_MAPS + (l7_abi.HOP_MAP,)
 
 
 def persistent_map_names(
@@ -1226,6 +1239,7 @@ def persistent_map_names(
       names.extend(l7_abi.RING_MAPS)
       names.append(l7_abi.CFG_MAP)
       names.extend(l7_abi.LOCAL_MAPS)
+      names.append(l7_abi.HOP_MAP)
     if nat6:
       names.append(NAT6_MAP)
     for name in sorted(table_map_names(program)):

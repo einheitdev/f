@@ -220,10 +220,56 @@ TC_SCRATCH_MAP = "fwl_l7_tcbuf"
 # unheld. A rule by name is about forwarded connections.
 LOCAL_MAPS = ("fwl_l7_local4", "fwl_l7_local6")
 LOCAL_MAX = 1024
+# The link a held flow's segments last left by (LAYER7_REDESIGN.md
+# § 2.6): keyed by the flow's tuple as the box routes it (`struct
+# fwl_l7_tuple`, as an event's `key`), the value the interface an XDP
+# redirect of one of the flow's segments went out of and the MACs that
+# segment left with. The client-facing XDP program writes it whenever
+# it forwards a segment of a held flow (the handshake, a pending flow's
+# ACK, a guarded flow's segment past the guard) and takes it out when
+# the flow's segment goes anywhere else (to the stack, a tagged frame).
+# f-l7 sends the flow's segments as whole frames on that link (an
+# AF_PACKET socket fwd hands it), so they leave as the forwarded ones
+# did, routed by the lookup forwarding made (an `ip rule iif` one
+# included); with no entry, by the raw socket.
+HOP_MAP = "fwl_l7_hop"
+HOP_MAX = 16384
+# ifindex, dmac, smac.
+HOP_FORMAT = "<I6s6s"
+_HOP = struct.Struct(HOP_FORMAT)
+HOP_SIZE = _HOP.size
+HOP_OFFSETS = {"ifindex": 0, "dmac": 4, "smac": 10}
 
 
 class L7AbiError(RuntimeError):
   """A record that does not have this layout."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Hop:
+  """A `fwl_l7_hop` value: the interface and the frame's MACs."""
+  ifindex: int
+  dmac: bytes
+  smac: bytes
+
+  def pack(self) -> bytes:
+    """The value's 16 bytes."""
+    return _HOP.pack(self.ifindex, self.dmac, self.smac)
+
+  @classmethod
+  def unpack(cls, raw: bytes) -> "Hop":
+    """A value from its 16 bytes."""
+    if len(raw) != HOP_SIZE:
+      raise L7AbiError(f"a hop is {HOP_SIZE} bytes, not {len(raw)}")
+    return cls(*_HOP.unpack(raw))
+
+
+def tuple_key(family: int, saddr: str, daddr: str, sport: int,
+              dport: int) -> bytes:
+  """A `struct fwl_l7_tuple` as a map key: a `fwl_l7_hop` key."""
+  sa = ipaddress.ip_address(saddr).packed.ljust(16, b"\0")
+  da = ipaddress.ip_address(daddr).packed.ljust(16, b"\0")
+  return struct.pack("<" + TUPLE_FORMAT, sa, da, sport, dport, family)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -396,6 +442,7 @@ def c_defines() -> str:
     f"#define FWL_L7_META_POISON 0x{META_POISON:04X}",
     f"#define FWL_L7_RST_TTL {RST_TTL}",
     f"#define FWL_L7_LOCAL_MAX {LOCAL_MAX}",
+    f"#define FWL_L7_HOP_MAX {HOP_MAX}",
   ]
   lines += [f"#define FWL_L7_ST_{name.upper()} {i}"
             for i, name in enumerate(STATS)]
@@ -438,6 +485,14 @@ struct fwl_l7_event {
   __u64 ts_ns;
   struct fwl_l7_tuple key;
   struct fwl_l7_tuple wire;
+};
+
+// A `fwl_l7_hop` value (l7_abi.HOP_*): the interface a held flow's
+// forwarded segment left by and the MACs it left with.
+struct fwl_l7_hop {
+  __u32 ifindex;
+  __u8  dmac[6];
+  __u8  smac[6];
 };
 
 // The tag in front of a segment passed up to the zone's tc companion

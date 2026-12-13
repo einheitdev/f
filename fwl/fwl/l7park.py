@@ -108,6 +108,13 @@ struct fwl_l7_scratch {{
   // come between them.
   struct fwl_l7_event ev;
   __u8 data[FWL_L7_COPY_MAX];
+  // The held flow a segment the park let through belongs to, for
+  // `fwl_l7_after` to record the link a redirect of it leaves by
+  // (`fwl_l7_want_hop`), and that record, built here and not on the
+  // entry program's stack.
+  struct fwl_l7_tuple hop_key;
+  struct fwl_l7_hop hop_val;
+  __u32 hop;
   __u32 tfo;
   __u32 redir;
 }};
@@ -127,12 +134,14 @@ NOTE_HELPER = """\
 // data is off (`fwl_l7_after`). A flood to every port of a zone (a
 // bridged frame into a zone of several interfaces) is ~0: the
 // companion sends to one port, so that SYN is dropped instead and the
-// client sends a plain one.
+// client sends a plain one. The same for a segment of a held flow the
+// park let through (`fwl_l7_want_hop`): the port is the link f-l7
+// sends the flow's segments on, and a flood is none.
 static __always_inline void fwl_l7_note(void *devmap, __u32 slot,
                                         __u64 flags) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
-  if (!s || !s->tfo) return;
+  if (!s || !(s->tfo || s->hop)) return;
   __u32 *ifindex = flags ? 0 : bpf_map_lookup_elem(devmap, &slot);
   s->redir = ifindex ? *ifindex : 0xFFFFFFFFu;
 }
@@ -163,10 +172,21 @@ struct {{
 """
 
 
+# The link each held flow's segments last left by (`l7_abi.HOP_MAP`).
+HOP_DECL = f"""\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, {l7_abi.HOP_MAX});
+  __type(key, struct fwl_l7_tuple);
+  __type(value, struct fwl_l7_hop);
+}} {l7_abi.HOP_MAP} SEC(".maps");
+"""
+
+
 def shared_decls() -> str:
   """The pinnable maps, each its own block for `_maybe_pin`."""
   blocks = [ring_decl(i) for i in range(l7_abi.RINGS)]
-  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL]
+  blocks += [CFG_DECL, STATS_DECL, LOCAL_DECL, LOCAL6_DECL, HOP_DECL]
   return "\n".join(blocks)
 
 
@@ -634,6 +654,22 @@ static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
   return XDP_DROP;
 }
 
+// Marks a segment of a held flow the park lets through, for
+// `fwl_l7_after` to record the link the rules forward it by
+// (`l7_abi.HOP_MAP`): the handshake, a pending flow's ACK, a guarded
+// flow's segment. While a flow is held these come and go through the
+// rules as any flow's do, so the record is what forwarding did a
+// moment ago, after every route lookup it made (an `ip rule iif`
+// included), with the MACs it wrote for the next hop.
+static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!s) return;
+  fwl_l7_tuple_of(p, &s->hop_key);
+  s->hop = 1;
+  s->redir = 0;
+}
+
 // Marks the segment as a Fast Open SYN for `fwl_l7_after`.
 static __always_inline void fwl_l7_mark_tfo(void) {
   __u32 z = 0;
@@ -681,6 +717,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     // it on (`fwl_l7_after`). The client then sends the data again as
     // ordinary segments, which are held (LAYER7_REDESIGN.md § 2.11).
     if (p.paylen) fwl_l7_mark_tfo();
+    fwl_l7_want_hop(&p);
     if (v) {
       v->last_seen_ns = now;
       if (v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state)) {
@@ -729,11 +766,14 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
   if (v->l7_state == FWL_L7_ALLOW) {
     *rule = v->l7_rule;
     if (!v->l7_guard || !p.paylen) {
+      // A guarded flow's ACK: f-l7 may still send its decided bytes.
+      if (v->l7_guard) fwl_l7_want_hop(&p);
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
     }
     __s32 off = (__s32)(p.seq - v->l7_base);
     if (off >= (__s32)v->l7_guard) {
+      fwl_l7_want_hop(&p);
       fwl_l7_bump(FWL_L7_ST_DECIDED);
       return FWL_L7_GO;
     }
@@ -754,6 +794,7 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
     return XDP_DROP;
   }
   if (!p.paylen) {
+    fwl_l7_want_hop(&p);
     fwl_l7_bump(FWL_L7_ST_PENDING_PASS);
     return FWL_L7_GO;
   }
@@ -779,18 +820,48 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
   return XDP_DROP;
 }
 
-// Runs on what the block's rules returned (`wrap`). A Fast Open SYN
-// the park marked goes where the rules sent it only once its data is
-// off: a forward of it (XDP_PASS to the stack, or XDP_REDIRECT to the
-// port `fwl_l7_note` saw) is passed up to the tc companion with that
-// destination in the tag instead, and the companion strips the data and
-// sends it on. Whatever else the rules did with it stands. Where the
-// companion cannot be told, the SYN is dropped, and the client sends a
-// plain one on its timer.
+// The link a segment `fwl_l7_want_hop` marked left by, recorded for
+// its flow: a redirect to one port of an untagged frame, as the rules
+// left it (the next hop's MACs `fwl_route_l2` wrote, or the frame's
+// own where it bridged). Anything else (the stack, a flood, a tagged
+// frame, a drop) takes the record out, and f-l7 sends by the raw
+// socket, through the output path, as before there was one.
+static __always_inline void fwl_l7_hop_of(struct xdp_md *ctx,
+                                          struct fwl_l7_scratch *s,
+                                          int act) {
+  s->hop = 0;
+  void *data = (void *)(long)ctx->data;
+  void *data_end = (void *)(long)ctx->data_end;
+  struct ethhdr *eth = data;
+  __u32 ifindex = s->redir;
+  if (act == XDP_REDIRECT && ifindex && ifindex != 0xFFFFFFFFu &&
+      (void *)(eth + 1) <= data_end &&
+      (eth->h_proto == bpf_htons(ETH_P_IP) ||
+       eth->h_proto == bpf_htons(ETH_P_IPV6))) {
+    s->hop_val.ifindex = ifindex;
+    __builtin_memcpy(s->hop_val.dmac, eth->h_dest, 6);
+    __builtin_memcpy(s->hop_val.smac, eth->h_source, 6);
+    bpf_map_update_elem(&fwl_l7_hop, &s->hop_key, &s->hop_val, BPF_ANY);
+    return;
+  }
+  bpf_map_delete_elem(&fwl_l7_hop, &s->hop_key);
+}
+
+// Runs on what the block's rules returned (`wrap`). The link a held
+// flow's segment left by is recorded (`fwl_l7_hop_of`). A Fast Open
+// SYN the park marked goes where the rules sent it only once its data
+// is off: a forward of it (XDP_PASS to the stack, or XDP_REDIRECT to
+// the port `fwl_l7_note` saw) is passed up to the tc companion with
+// that destination in the tag instead, and the companion strips the
+// data and sends it on. Whatever else the rules did with it stands.
+// Where the companion cannot be told, the SYN is dropped, and the
+// client sends a plain one on its timer.
 static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
-  if (!s || !s->tfo) return act;
+  if (!s) return act;
+  if (s->hop) fwl_l7_hop_of(ctx, s, act);
+  if (!s->tfo) return act;
   s->tfo = 0;
   if (act != XDP_PASS && act != XDP_REDIRECT) return act;
   __u32 ifindex = 0;
@@ -1025,8 +1096,20 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 }
 """
 
+# An endpoints zone's flows are forwarded by the stack (or a tc
+# redirect the park cannot see the end of), and f-l7 sends them by the
+# raw socket, through the output path, as the stack does: nothing to
+# record.
+_TC_WANT_HOP = """\
+static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
+  (void)p;
+}
+"""
+
 # The XDP park's functions the tc park replaces (None: has no use for).
 _TC_SWAP = {
+  "fwl_l7_want_hop": _TC_WANT_HOP,
+  "fwl_l7_hop_of": None,
   "fwl_l7_ct": None,
   "fwl_l7_ct_new": None,
   "fwl_l7_egress": _TC_EGRESS,
