@@ -1,0 +1,12 @@
+name: "an established shortcut above the L7 rules without `and not l7` is refused"
+# A held flow's first data is established: the shortcut would forward
+# it before f-l7 decides (FWL_V04_SPEC.md § Layer 7, rule 9).
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state in [established, related]
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

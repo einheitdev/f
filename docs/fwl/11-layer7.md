@@ -66,7 +66,7 @@ A field f-l7 did not read is **absent**, and every comparison on it is false, `!
 
 ## `and not l7`
 
-`l7` is true for a packet of a connection the block holds (its protocol and ports match a Layer 7 rule). An "allow established" shortcut above the Layer 7 rules needs `and not l7`, or a connection f-l7 denied would be let through by the shortcut; the compiler warns when it is missing.
+`l7` is true for a packet of a connection the block holds (its protocol and ports match a Layer 7 rule). An "allow established" shortcut above the Layer 7 rules needs `and not l7`, or a connection f-l7 denied would be let through by the shortcut. The compiler refuses one without it, naming its line: the first data of a held connection is already established, so the shortcut would forward it before f-l7 reads it. A shortcut that cannot match a held connection (`and pkt.proto == udp`, or a port the block does not hold) needs nothing.
 
 ## When f-l7 is not there
 

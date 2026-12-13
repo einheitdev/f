@@ -1,0 +1,14 @@
+name: "an established shortcut that cannot match a held flow needs no `and not l7`"
+# The shortcut is TCP to 22 and the block holds TCP to 443, so no held
+# packet meets it (rule 9); a new flow to 22 is not established and
+# follows the rules after the park.
+source_fw: |
+  @xdp(eth0)
+  allow if conntrack(pkt).state in [established, related] and pkt.proto == tcp and pkt.dst_port == 22
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  drop if pkt.proto == tcp and pkt.dst_port == 22
+  allow
+test_packet:
+  builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=22, syn=true)
+expected:
+  bpf_action: drop
