@@ -39,7 +39,12 @@ transcript:
   L9. strict reverse-path filtering on every node (rp_filter 1 on all,
       default and eth0, inside the kind nodes): L2 and L4 still pass;
   L10. f-l7 killed: it comes back, connects to fd again, and decides as
-      before.
+      before;
+  L11. f-l7 under the runtime's default seccomp profile (RuntimeDefault),
+      which refuses bpf(2): its container runs and is NOT Ready (so the
+      rollout stops at the first node), its log says why, and `kubectl f
+      status`' check of the pod names it; back to the chart's profile,
+      Ready again.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -64,6 +69,8 @@ REPO = base.REPO
 sys.path.insert(0, str(REPO / "kubectl-f"))
 from kubectl_f import drops as kdrops  # noqa: E402
 from kubectl_f import render  # noqa: E402
+from kubectl_f import status as kstatus  # noqa: E402
+from kubectl_f import why as kwhy  # noqa: E402
 
 # The web servers' containers, named after the cluster's (`web_names`),
 # so two clusters' runs on kind's one network do not meet.
@@ -449,6 +456,65 @@ def scenario(run, results, docker, web, nodes, has6):
     + results["L10. f-l7 killed comes back and decides"][1])
 
 
+def l7_ready(run):
+  """node -> whether its f pod's l7 container is ready, every pod
+  rolled to the DaemonSet's current template."""
+  out = {}
+  for node, p in f_pods(run).items():
+    st = {c["name"]: c for c in p["status"].get("containerStatuses", [])}
+    out[node] = bool(st.get("l7", {}).get("ready"))
+  return out
+
+def seccomp_check(run, results):
+  """L11: RuntimeDefault for the l7 container, and back."""
+  path = "/spec/template/spec/containers/2/securityContext/seccompProfile"
+
+  def patch(kind):
+    run.k("-n", "kube-system", "patch", "ds", "f", "--type=json", "-p",
+          json.dumps([{"op": "replace", "path": path,
+                       "value": {"type": kind}}]))
+    run.k("-n", "kube-system", "rollout", "status", "ds/f",
+          "--timeout=10s", check=False)
+  patch("RuntimeDefault")
+
+  def patched():
+    return {n: p for n, p in f_pods(run).items()
+            if p["spec"]["containers"][2]["securityContext"]
+            ["seccompProfile"]["type"] == "RuntimeDefault"
+            and p["status"].get("phase") == "Running"
+            and not p["metadata"].get("deletionTimestamp")}
+  try:
+    # One node at a time (maxUnavailable 1): the first pod rolled with
+    # the profile never becomes Ready, so the rollout stops there.
+    base.wait("an f pod rolled", patched, timeout=300)
+    time.sleep(30)
+    pods = patched()
+    ready = {n: r for n, r in l7_ready(run).items() if n in pods}
+    problems, causes = {}, {}
+    for node, p in pods.items():
+      problems[node] = kstatus.pod_problems(p)
+      log = run.k("logs", "-n", "kube-system", p["metadata"]["name"], "-c",
+                  "l7", check=False, quiet=True)
+      causes[node] = kwhy.last_error(log) or ""
+    ds = run.kj("get", "ds", "-n", "kube-system", "f")["status"]
+    stalled = ds.get("numberReady", 0) < ds.get("desiredNumberScheduled", 0)
+  finally:
+    patch("Unconfined")
+  back = base.wait("f-l7 ready again", lambda: all(
+    p["spec"]["containers"][2]["securityContext"]["seccompProfile"]["type"]
+    == "Unconfined" for p in f_pods(run).values())
+    and all(l7_ready(run).values()), timeout=300)
+  results["L11. RuntimeDefault: f-l7 NOT Ready, says why, kubectl f "
+          "status names it; Ready again"] = (
+    bool(ready) and not any(ready.values()) and stalled
+    and all(any(x.startswith("container l7 is not ready") for x in pr)
+            for pr in problems.values())
+    and all("Operation not permitted" in c and "seccomp" in c
+            for c in causes.values())
+    and bool(back),
+    f"ready {ready}; rollout stalled {stalled}; problems {problems}; "
+    f"causes {causes}; back {back}")
+
 def main():
   """Create or reuse the cluster, deploy, check, report."""
   ap = argparse.ArgumentParser(description=__doc__)
@@ -515,6 +581,7 @@ def main():
     has6 = bool(web["l7-web"][1]) and "6" in srv
     corefile(run, web, (srv.get("4"), srv.get("6")))
     scenario(run, results, args.docker, web, nodes, has6)
+    seccomp_check(run, results)
   except Exception as exc:  # noqa: BLE001 - report what ran, then why
     print(f"\nstopped: {exc}", flush=True)
   finally:
@@ -525,7 +592,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 10
+  ok = len(results) == 11
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

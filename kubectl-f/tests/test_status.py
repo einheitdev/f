@@ -312,3 +312,13 @@ def test_status_notes_the_unkept_crd_and_stays_healthy():
   # would not keep the policies.
   assert rc == 0
   assert "\nnote: WARNING: CRD firewallpolicies.f.einheit.dev" in text
+
+def test_an_f_l7_that_cannot_work_is_said_so():
+  pod = {"metadata": {"name": "f-x"}, "status": {"phase": "Running",
+         "containerStatuses": [
+           {"name": "fd", "ready": True, "state": {"running": {}}},
+           {"name": "agent", "ready": True, "state": {"running": {}}},
+           {"name": "l7", "ready": False, "state": {"running": {}}}]}}
+  (problem,) = status.pod_problems(pod)
+  assert problem.startswith("container l7 is not ready: f-l7 decides no "
+                            "connection by name")

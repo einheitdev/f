@@ -20,9 +20,12 @@
 #include <atomic>
 #include <csignal>
 #include <chrono>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -37,6 +40,7 @@
 
 #include "f/l7/daemon.h"
 #include "f/l7/handoff.h"
+#include "f/l7/health.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
 #include "f/l7/seccomp.h"
@@ -110,8 +114,11 @@ struct Held {
 
 class Service {
  public:
-  Service(f::l7::Limits limits, size_t workers, std::string stats_path)
-      : shared_(limits), stats_path_(std::move(stats_path)) {
+  Service(f::l7::Limits limits, size_t workers, std::string stats_path,
+          std::string health_path)
+      : shared_(limits),
+        stats_path_(std::move(stats_path)),
+        health_path_(std::move(health_path)) {
     for (size_t i = 0; i < workers; ++i) {
       workers_.push_back(std::make_unique<Slot>(&shared_));
     }
@@ -129,12 +136,14 @@ class Service {
     if (!policy) {
       spdlog::error("handoff refused: {}; the previous ruleset stays",
                     policy.error());
+      Fail(std::format("handoff refused: {}", policy.error()));
       handoff.CloseAll();
       return false;
     }
     for (auto name : kRingMaps) {
       if (handoff.Fd(name) < 0) {
         spdlog::error("handoff refused: no {}", name);
+        Fail(std::format("handoff refused: no {}", name));
         handoff.CloseAll();
         return false;
       }
@@ -142,6 +151,7 @@ class Service {
     if (handoff.Fd(f::l7::kFdConntrack) < 0 ||
         handoff.Fd(f::l7::kFdCfg) < 0 || handoff.Fd(f::l7::kFdRaw4) < 0) {
       spdlog::error("handoff refused: conntrack, cfg and raw4 are needed");
+      Fail("handoff refused: conntrack, cfg and raw4 are needed");
       handoff.CloseAll();
       return false;
     }
@@ -174,8 +184,11 @@ class Service {
       old->handoff.CloseAll();
     }
     if (!StartWorkers()) {
+      taken_.store(false);
       return false;
     }
+    Fail("");
+    taken_.store(true);
     spdlog::info(
         "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
         "mark 0x{:x}",
@@ -251,18 +264,51 @@ class Service {
           {"stall_ms", limits.stall_release_ns / kNsPerMs},
           {"names_per_s", limits.names_per_s}}}};
     drops_.Send(f::l7::EncodeTagged(f::l7::kReportTag, report));
+    if (!health_path_.empty()) {
+      WriteFile(health_path_,
+                f::l7::HealthJson(HealthNow(), std::time(nullptr)));
+    }
     if (stats_path_.empty()) {
       return;
     }
     nlohmann::json j = counters;
     j["workers"] = workers_.size();
-    std::string tmp = stats_path_ + ".tmp";
+    WriteFile(stats_path_, j);
+  }
+
+  /// A JSON document into `path`, whole (tmp + rename).
+  static void WriteFile(const std::string& path, const nlohmann::json& j) {
+    std::string tmp = path + ".tmp";
     {
       std::ofstream out(tmp, std::ios::trunc);
       out << j.dump() << "\n";
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, stats_path_, ec);
+    std::filesystem::rename(tmp, path, ec);
+  }
+
+  /// Whether f-l7 is connected to fwd's handoff socket.
+  void SetConnected(bool connected) { connected_.store(connected); }
+
+  /// The facts f-l7's state is read from (f/l7/health.h).
+  auto HealthNow() -> f::l7::Health {
+    f::l7::Health h;
+    h.connected = connected_.load();
+    h.taken = taken_.load();
+    uint64_t now = NowNs();
+    h.workers_live = !workers_.empty();
+    for (const auto& w : workers_) {
+      if (!w->running.load() || now - w->seen.load() > kStuckNs) {
+        h.workers_live = false;
+      }
+    }
+    {
+      std::lock_guard lock(cfg_mu_);
+      h.heartbeat_failed = hb_failed_;
+    }
+    std::lock_guard lock(health_mu_);
+    h.failure = failure_;
+    return h;
   }
 
   [[nodiscard]] auto Counters() const -> const f::l7::Counters& {
@@ -306,11 +352,11 @@ class Service {
         if (s.rb == nullptr) {
           s.rb = ring_buffer__new(fd, &Service::OnRing, &s, nullptr);
           if (s.rb == nullptr) {
-            spdlog::error("ring {}: {}", ring, std::strerror(errno));
+            RingFailed(ring, errno);
             return false;
           }
         } else if (ring_buffer__add(s.rb, fd, &Service::OnRing, &s) != 0) {
-          spdlog::error("ring {}: {}", ring, std::strerror(errno));
+          RingFailed(ring, errno);
           return false;
         }
       }
@@ -319,6 +365,22 @@ class Service {
       s.thread = std::thread([this, &s] { Run(s); });
     }
     return true;
+  }
+
+  /// A ring fwd handed over that cannot be read: said once, with the
+  /// likely cause when bpf(2) itself was refused, and kept as the
+  /// failure the readiness probe reports.
+  void RingFailed(std::string_view ring, int err) {
+    std::string why = std::format("ring {}: {}", ring, std::strerror(err));
+    if (err == EPERM) {
+      why += "; bpf(2) is refused to f-l7: a seccomp profile of the "
+             "container runtime (Kubernetes' RuntimeDefault) refuses it "
+             "without CAP_BPF; run f-l7 with a profile that allows it "
+             "(the chart's l7.seccompProfile: Unconfined, the default, "
+             "or a Localhost profile)";
+    }
+    spdlog::error("{}", why);
+    Fail(why);
   }
 
   void StopWorkers() {
@@ -352,6 +414,7 @@ class Service {
 
   f::l7::Shared shared_;
   std::string stats_path_;
+  std::string health_path_;
   std::vector<std::unique_ptr<Slot>> workers_;
   std::atomic<bool> stopping_{false};
   DgramDrops drops_;
@@ -359,6 +422,16 @@ class Service {
   std::mutex cfg_mu_;
   int cfg_fd_ = -1;
   bool hb_failed_ = false;
+  std::atomic<bool> connected_{false};
+  std::atomic<bool> taken_{false};
+  std::mutex health_mu_;
+  std::string failure_;
+
+  /// Why the last handoff was not taken; "" once one is.
+  void Fail(std::string why) {
+    std::lock_guard lock(health_mu_);
+    failure_ = std::move(why);
+  }
 };
 
 auto Connect(const std::string& path) -> int {
@@ -382,6 +455,19 @@ auto Connect(const std::string& path) -> int {
   return fd;
 }
 
+/// `--probe`: judges the stats file; 0 when the probe passes.
+auto Probe(const std::string& health_path, f::l7::Probe probe) -> int {
+  nlohmann::json doc;
+  std::ifstream in(health_path);
+  if (in) {
+    doc = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+  }
+  auto r = f::l7::Judge(doc.is_discarded() ? nlohmann::json() : doc,
+                        std::time(nullptr), probe);
+  std::fputs((r.say + "\n").c_str(), r.pass ? stdout : stderr);
+  return r.pass ? 0 : 1;
+}
+
 }  // namespace
 
 // CLI11 reports a bad option by exception, which CLI11_PARSE catches;
@@ -397,8 +483,10 @@ auto main(int argc, char** argv) -> int {
   uint32_t stall_ms = f::l7::kStallReleaseMs;
   uint32_t names_per_s = f::l7::kAllowedNamesPerSecond;
   std::string stats_path;
+  std::string health_path;
   std::string log_level = "info";
   std::string seccomp = "enforce";
+  std::string probe;
   app.add_option("-s,--socket", socket_path, "fwd's handoff socket");
   app.add_option("-w,--workers", workers, "worker threads (1 to 4)")
       ->check(CLI::Range(1, static_cast<int>(f::l7::kRings)));
@@ -412,6 +500,9 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--names-per-s", names_per_s,
                  "allowed names told fwd as flow records, a second per "
                  "zone (l7_names = all); 0: none");
+  app.add_option("--health", health_path,
+                 "write f-l7's state here as JSON, once a second: what "
+                 "--probe reads (f/l7/health.h)");
   app.add_option("--stats", stats_path,
                  "write the counters here as JSON, once a second");
   app.add_option("--log-level", log_level, "trace, debug, info, warn, error");
@@ -419,7 +510,15 @@ auto main(int argc, char** argv) -> int {
                  "enforce (the default): a system call off f-l7's list "
                  "kills it; log: the kernel logs it instead")
       ->check(CLI::IsMember({"enforce", "log"}));
+  app.add_option("--probe", probe,
+                 "ready or alive: judge the --health file a running f-l7 "
+                 "writes and exit 0 or 1 (a container's probes); starts "
+                 "nothing")
+      ->check(CLI::IsMember({"ready", "alive"}));
   CLI11_PARSE(app, argc, argv);
+  if (!probe.empty()) {
+    return Probe(health_path, *f::l7::ProbeOf(probe));
+  }
   spdlog::set_level(spdlog::level::from_str(log_level));
   spdlog::set_pattern("%l %v");
 
@@ -448,7 +547,7 @@ auto main(int argc, char** argv) -> int {
   limits.global = global;
   limits.stall_release_ns = uint64_t{stall_ms} * kNsPerMs;
   limits.names_per_s = names_per_s;
-  Service service(limits, workers, stats_path);
+  Service service(limits, workers, stats_path, health_path);
 
   std::thread heartbeat([&service] {
     uint64_t ticks = 0;
@@ -476,6 +575,7 @@ auto main(int argc, char** argv) -> int {
       continue;
     }
     said_waiting = false;
+    service.SetConnected(true);
     spdlog::info("connected to fwd");
     while (!g_stop.load()) {
       pollfd pfd{.fd = sock, .events = POLLIN, .revents = 0};
@@ -494,6 +594,7 @@ auto main(int argc, char** argv) -> int {
       }
       service.Take(std::move(*h));
     }
+    service.SetConnected(false);
     ::close(sock);
   }
   heartbeat.join();

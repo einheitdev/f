@@ -96,6 +96,11 @@ l7:
   group: f-l7
 """
 L7_CONTAINER = "l7"
+# f-l7's state file, and its probes of it (f/l7/health.h): ready while
+# it can work, alive while it writes the file at all.
+L7_STATS = "/run/f-l7/stats.json"
+L7_HEALTH = "/run/f-l7/health.json"
+L7_PROBE = ["/usr/bin/f-l7", "--probe"]
 L7_VOLUME = "l7-run"
 
 def l7_container(image, pull_policy):
@@ -106,7 +111,7 @@ def l7_container(image, pull_policy):
     "imagePullPolicy": pull_policy,
     "terminationMessagePolicy": "FallbackToLogsOnError",
     "args": ["/usr/bin/f-l7", "--socket", "/run/f/l7.sock", "--stats",
-             "/run/f-l7/stats.json"],
+             L7_STATS, "--health", L7_HEALTH],
     "securityContext": {
       "runAsUser": 65532,
       "runAsGroup": 65532,
@@ -120,6 +125,18 @@ def l7_container(image, pull_policy):
       {"name": "run", "mountPath": "/run/f", "readOnly": True},
       {"name": L7_VOLUME, "mountPath": "/run/f-l7"},
     ],
+    "readinessProbe": {
+      "exec": {"command": L7_PROBE + ["ready", "--health", L7_HEALTH]},
+      "periodSeconds": 5,
+      "timeoutSeconds": 3,
+    },
+    "livenessProbe": {
+      "exec": {"command": L7_PROBE + ["alive", "--health", L7_HEALTH]},
+      "initialDelaySeconds": 10,
+      "periodSeconds": 10,
+      "timeoutSeconds": 3,
+      "failureThreshold": 3,
+    },
     "resources": {
       "limits": {"memory": "256Mi"},
       "requests": {"cpu": "50m", "memory": "32Mi"},

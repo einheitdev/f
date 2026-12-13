@@ -653,3 +653,21 @@ def test_the_tunnel_stamp_and_kube_proxy_leave_the_l7_mark_alone():
   assert mark and mark & (mark - 1) == 0
   assert mark & 0xFFFF0FFF == 0
   assert mark & 0xC000 == 0
+
+def test_f_l7_is_ready_only_while_it_can_work():
+  """The l7 container's probes judge f-l7's own state file (f-l7
+  --probe, f/l7/health.h): ready while it is connected to fd and has
+  read what fd handed over, alive while it writes the file. Both read
+  the file f-l7 is told to write (--health)."""
+  c = render.l7_container("f:dev", "IfNotPresent")
+  stats = c["args"][c["args"].index("--health") + 1]
+  ready = c["readinessProbe"]["exec"]["command"]
+  alive = c["livenessProbe"]["exec"]["command"]
+  assert ready == ["/usr/bin/f-l7", "--probe", "ready", "--health", stats]
+  assert alive == ["/usr/bin/f-l7", "--probe", "alive", "--health", stats]
+  # A hung f-l7 is restarted; one that cannot read its maps is not
+  # restarted into the same failure (it stays alive and not ready).
+  assert c["livenessProbe"]["failureThreshold"] * c["livenessProbe"][
+    "periodSeconds"] >= 30
+  mount = next(m for m in c["volumeMounts"] if m["name"] == "l7-run")
+  assert stats.startswith(mount["mountPath"] + "/")

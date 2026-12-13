@@ -567,7 +567,8 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           terminationMessagePolicy: FallbackToLogsOnError
           args: ["/usr/bin/f-l7", "--socket", "/run/f/l7.sock",
-                 "--stats", "/run/f-l7/stats.json"]
+                 "--stats", "/run/f-l7/stats.json",
+                 "--health", "/run/f-l7/health.json"]
           securityContext:
             runAsUser: 65532
             runAsGroup: 65532
@@ -584,6 +585,26 @@ spec:
               readOnly: true
             - name: l7-run
               mountPath: /run/f-l7
+          # Ready while f-l7 can do its work: connected to fd, and the
+          # rings and maps fd handed over read (a runtime seccomp profile
+          # that refuses bpf(2) leaves it running and NOT ready, saying
+          # why). Alive while it writes its state at all: a failed
+          # handoff is not restarted into the same failure, a hung f-l7
+          # is (f/l7/health.h).
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/f-l7", "--probe", "ready", "--health",
+                        "/run/f-l7/health.json"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/f-l7", "--probe", "alive", "--health",
+                        "/run/f-l7/health.json"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           {{- with .Values.l7.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
