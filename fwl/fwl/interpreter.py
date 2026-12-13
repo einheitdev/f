@@ -1129,6 +1129,7 @@ def evaluate_full(
   if l7 is not None:
     l7.stats = {}
     l7.last_key = None
+    l7.tfo = False
   l7_token = _L7.set(l7)
   # The flow maps, made here when none were given so a flow record can
   # read what the translation left in them.
@@ -1143,8 +1144,9 @@ def evaluate_full(
     _CPU.reset(cpu_token)
     _TRACE.reset(token)
   if l7 is not None:
+    _l7_after(result, l7)
     result.l7_stats = dict(l7.stats)
-  if result.action is XdpAction.TX:
+  if result.action is XdpAction.TX and result.decided_by != "l7":
     # What the entry program does with a block's `reject`
     # (`fwl_reject`): the answer, in the frame that was refused, when
     # there is one to give and the second has one left. The record and
@@ -1515,9 +1517,9 @@ def _evaluate_policy(
       return EvalResult(action=XdpAction.DROP, counter_changes=counters,
                         log_events=log_events, decided_by="l7")
     if held and idx == park.position:
-      drop, k = _l7_park_step(program, packet, ctx, l7env)
-      if drop:
-        return EvalResult(action=XdpAction.DROP, counter_changes=counters,
+      ends, k = _l7_park_step(program, packet, ctx, l7env)
+      if ends is not None:
+        return EvalResult(action=ends, counter_changes=counters,
                           log_events=log_events, decided_by="l7")
       n = len(program.rules) - park.position
       if k == l7_abi.RULE_BYPASS and park.bypass is not None:
@@ -2665,6 +2667,9 @@ class L7Env:
   # The conntrack key of the entry the last packet's park or
   # server-facing check acted on, or None.
   last_key: tuple | None = None
+  # The last packet is a Fast Open SYN the park let through
+  # (`l7park.fwl_l7_mark_tfo`), settled by `_l7_after`.
+  tfo: bool = False
 
   def heartbeat(self) -> int:
     """The heartbeat as the cfg map would hold it."""
@@ -2742,7 +2747,10 @@ def _l7_segment(packet: dict[str, Any]) -> l7_model.Segment:
     flags=flags, seq=int(packet.get("seq", 0)),
     ack_seq=int(packet.get("ack_seq", 0)),
     paylen=len(packet.get("payload", b"") or b""),
-    parsed=l7_model.FRAG if first_frag else l7_model.TCP)
+    parsed=l7_model.FRAG if first_frag else l7_model.TCP,
+    # IPv4 options or IPv6 extension headers: not a segment the tc
+    # companion rewrites into RSTs.
+    plain=packet.get("_ihl", 5) == 5 and not packet.get("_ext6"))
 
 
 def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
@@ -2768,18 +2776,21 @@ _L7_DECIDED = frozenset({"decided", "guard_stale", "unavailable_bypass"})
 
 
 def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
-                  env: L7Env) -> tuple[bool, int | None]:
-  """The park, for a segment its block holds: (drop, the `l7_rule` the
-  segment leaves by or None for an undecided flow). Keyed by the tuple
-  as the block's rewrites left it; a copy goes to f-l7, whose decision
-  is written into the entry before the next packet."""
+                  env: L7Env) -> tuple[XdpAction | None, int | None]:
+  """The park, for a segment its block holds: (the action the segment
+  ends with, or None for the rules; the `l7_rule` the segment leaves by
+  or None for an undecided flow). Keyed by the tuple as the block's
+  rewrites left it; a copy goes to f-l7, whose decision is written into
+  the entry before the next packet. A segment passed up to the tc
+  companion ends XDP_PASS (tagged); the client's RST sent in its place
+  ends XDP_TX (`fwl_l7_reset`)."""
   park = program.l7_park
   view = {**packet, **{k: v for k, v in ctx.work.items()
                        if k in ("src_ip", "dst_ip", "src_port",
                                 "dst_port", "src_ip6", "dst_ip6")}}
   key = _ct_key(view, True)
   if key is None or key[0] != "tcp":
-    return False, None
+    return None, None
   seg = _l7_segment(packet)
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
                            env.heartbeat(), park.fail_open)
@@ -2794,11 +2805,35 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
       ctx.ct.l7_put(key, dataclasses.replace(
         ctx.ct.l7_value(key), l7_state=d.state, l7_rule=d.rule,
         l7_guard=d.guard, l7_copies=0))
+  if out.up == l7_abi.META_RESET:
+    env.bump("reset_up")
+    return XdpAction.PASS, None
+  if out.tx:
+    env.bump("reset_tx")
+    return XdpAction.TX, None
   if out.drop:
-    return True, None
+    return XdpAction.DROP, None
+  env.tfo = out.up == l7_abi.META_STRIP
   if out.stat in _L7_DECIDED:
-    return False, new.l7_rule
-  return False, None
+    return None, new.l7_rule
+  return None, None
+
+
+def _l7_after(result: "EvalResult", env: L7Env) -> None:
+  """`fwl_l7_after`: a Fast Open SYN the park let through and the
+  rules forwarded goes up to the tc companion (XDP_PASS, tagged) to have
+  its data taken off; whatever else the rules did stands. Modelled for a
+  redirect into a zone of one interface: into one of several, the
+  bridged frame's flood cannot be handed over and the program drops the
+  SYN (`tfo_drop`), which needs the destination's interface count the
+  interpreter is not given."""
+  if not env.tfo:
+    return
+  env.tfo = False
+  if result.action in (XdpAction.PASS, XdpAction.REDIRECT):
+    env.bump("tfo_strip")
+    result.action = XdpAction.PASS
+    result.redirect_zone = None
 
 
 def _l7_value(node: ast.L7Compare, facts):

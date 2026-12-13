@@ -83,7 +83,7 @@ inline constexpr std::string_view kCfgMap = "fwl_l7_cfg";
 inline constexpr std::string_view kStatsMap = "fwl_l7_stats";
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 23> kStatNames = {
+inline constexpr std::array<std::string_view, 30> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -106,7 +106,18 @@ inline constexpr std::array<std::string_view, 23> kStatNames = {
     "frag_drop",
     "malformed",
     "pending_pass",
-    "unreachable"};
+    "unreachable",
+    "tfo_strip",
+    "reset_up",
+    "reset_tx",
+    "tc_strip",
+    "tc_rst_server",
+    "tc_rst_client",
+    "tc_fail"};
+
+/// The program name of a zone's tc ingress companion (LAYER7_PHASE1.md
+/// milestone 7): what fwd attaches beside the zone's XDP program.
+inline constexpr std::string_view kCompanionProgram = "fwl_l7_tc";
 
 /// One tuple of an event as the datapath writes it: addresses as on
 /// the wire (IPv4 in word 0), ports in host order as conntrack keys
