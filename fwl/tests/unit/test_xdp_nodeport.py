@@ -11,6 +11,7 @@ it should leave, rules skipped, the remembered backend ignored, a
 checksum, the egress code skipped, an egress block that drops ignored,
 a look that writes, and the FIB's answer not asked.
 """
+import re
 from pathlib import Path
 
 import pytest
@@ -174,6 +175,32 @@ class TestEmitter:
     assert "fwl_counters_uplink_tc_ingress" in xdp
     assert "fwl_counters_uplink_tc_ingress" in files[
       "uplink.tc_ingress.bpf.c"]
+
+  @pytest.mark.parametrize("dsr", [False, True])
+  def test_every_offset_into_the_frame_is_masked_where_it_is_added(
+      self, dsr):
+    # Linux 6.6 refused every object whose loads and stores added the
+    # checked `off` itself: clang checks one fill of it from the stack
+    # and adds another, and that verifier does not carry the check's
+    # bound to the stack slot ("R1 offset is outside of the packet").
+    # The offset is masked, in an asm clang cannot fold, where it is
+    # added (fwl_xa_bound); 6.12 accepts either form.
+    program = _analyze(_policy(dsr=dsr))
+    code = emitter._COMMENT_RE.sub(
+      "", accel.emit_object(program, _uplink(program)))
+    assert re.findall(r"data \+ off\b", code) == []
+    assert code.count("data + fwl_xa_bound(off)") == 3
+    assert ('asm volatile("%0 &= %1" : "+r"(o) : "i"(FWL_XA_MASK));'
+            in code)
+    reach = int(re.search(r"#define FWL_XA_REACH (\w+)", code)[1], 0)
+    mask = int(re.search(r"#define FWL_XA_MASK (\w+)", code)[1], 0)
+    # Every bit of every offset up to the reach: the mask changes none.
+    assert mask & (mask + 1) == 0 and mask >= reach
+    for fn in ("fwl_xa_load", "fwl_xa_store", "fwl_xa_csum"):
+      body = code[code.index(f"long {fn}("):]
+      body = body[:body.index("\n}\n")]
+      check = body.index("if (off > FWL_XA_REACH) return -1;")
+      assert check < body.index("fwl_xa_bound(off)"), fn
 
   @pytest.mark.parametrize("dsr", [False, True])
   def test_the_object_compiles(self, dsr):

@@ -508,7 +508,7 @@ class TestTheCorpusIsNotVacuous:
   def test_an_object_where_a_direct_flow6_takes_nothing_goes_red(
       self, monkeypatch, path):
     self._plant(monkeypatch, "_SVC6_XLATE_TEMPLATE",
-                "  if (!sv) return fwl_svc6_direct(ctx, &f, l4, tcp, now);\n",
+                "  if (!sv) return fwl_svc6_direct(ctx, f, l4, tcp, now);\n",
                 "  if (!sv) return FWL_CONTINUE;\n")
     self._red_on_bpf(path)
 
@@ -655,8 +655,8 @@ class TestTheCorpusIsNotVacuous:
      "               : fresh && fwl_svc_ct_held(&t)) {{\n",
      "               : 0) {{\n"),
     ("seq_udp6_both_live_clusterip_after_direct", "_SVC6_MOVE_SERVICE",
-     "               : fresh && fwl_svc6_ct_held(f.saddr, be.ip, out, "
-     "be.port,\n", "               : 0 && fwl_svc6_ct_held(f.saddr, "
+     "               : fresh && fwl_svc6_ct_held(f->saddr, be.ip, out, "
+     "be.port,\n", "               : 0 && fwl_svc6_ct_held(f->saddr, "
      "be.ip, out, be.port,\n"),
     # Another Service flow on the tuple not read as holding it.
     ("seq_two_clusterips_one_backend_one_port", "_SVC_MOVE_SERVICE",

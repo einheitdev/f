@@ -224,6 +224,18 @@ class TestEmitter:
     assert "fwl_counters SEC" not in files["wan.bpf.c"]
     assert "fwl_counters SEC" not in files["lan.bpf.c"]
 
+  def test_bundle_count_reads_the_zones_own_counters(self):
+    # `count(name)` in a condition read `&fwl_counters` while the zone
+    # declared `fwl_counters_<zone>`: the bundle analyzed and clang
+    # refused it (fwl/examples/dogfood_v03.fw).
+    prog = _analyze(
+      WL + "@xdp(wan)\ncount seen\ndrop if count(seen) > 10\nallow\n"
+      "@xdp(lan)\nredirect to wan\n"
+    )
+    wan = emitter.emit_bundle(prog)["wan.bpf.c"]
+    assert "&fwl_counters_wan, &_ck)" in wan
+    assert "&fwl_counters, " not in wan
+
   def test_bundle_log_sample_map_is_zone_qualified(self):
     # `fwl_log_sample` is sized len(zone.rules) and indexed by the
     # zone's own rule index. Sharing it bundle-wide breaks both ways:

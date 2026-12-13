@@ -1162,25 +1162,29 @@ def test_the_widest_shapes_with_a_policy_in_every_hook_fit_the_stack():
   import test_stack_budget as sb
   e = checked(firewall.FirewallPolicy("every-hook", {
     "podSelector": {}, "policy": EVERY_HOOK}))
-  over, seen = [], set()
+  texts = []
+  for routing, enc in (("native", "none"), ("tunnel", "wireguard")):
+    cfg = translate.Config(node_name="n1", routing=routing,
+                           nodeports=True, drop_events=100,
+                           encryption=enc)
+    text = translate.render(cfg, dual=True, blocks=(4, 6), origins=True,
+                            affinity=True, fqdn_on=True, firewall=[e])
+    assert text.count(f"pkt.endpoint in {e.prefix}") >= 8
+    texts.append((routing, text))
   with tempfile.TemporaryDirectory() as d:
-    for routing, enc in (("native", "none"), ("tunnel", "wireguard")):
-      cfg = translate.Config(node_name="n1", routing=routing,
-                             nodeports=True, drop_events=100,
-                             encryption=enc)
-      text = translate.render(cfg, dual=True, blocks=(4, 6), origins=True,
-                              affinity=True, fqdn_on=True, firewall=[e])
-      assert text.count(f"pkt.endpoint in {e.prefix}") >= 8
-      try:
-        objs = sb.measure(text, pathlib.Path(d) / routing)
-      except bpf_runner.BpfUnavailable as exc:
-        pytest.skip(str(exc))
-      for obj, progs in objs.items():
-        for prog, (chain, frames) in progs.items():
-          seen.add(obj)
-          if chain > sb.LIMIT:
-            over.append(f"{routing} {obj} {prog}: {chain} "
-                        f"({' -> '.join(frames)})")
+    try:
+      measured = sb.measure(texts, pathlib.Path(d))
+    except bpf_runner.BpfUnavailable as exc:
+      pytest.skip(str(exc))
+  over, seen = [], set()
+  for routing, objs in measured.shapes.items():
+    for obj, kernels in objs.items():
+      seen.add(obj)
+      # On every kernel f supports (6.6's count and 6.12's).
+      for kernel, progs in kernels.items():
+        for prog, chain in progs.items():
+          if chain.bytes > sb.LIMIT:
+            over.append(f"{routing} {obj} {prog} on {kernel}: {chain}")
   assert {"pods.tc_ingress", "pods.tc_egress", "uplink.tc_ingress",
           "uplink.tc_egress"} <= seen
   assert not over, "over the verifier's 512 bytes:\n" + "\n".join(over)

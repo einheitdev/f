@@ -294,7 +294,7 @@ class TestTheCorpusIsNotVacuous:
      "ok.prefixlen = 160;", "ok.prefixlen = 0;"),
     # IPv6: the source never copied into the key.
     ("pass_v6_the_longest_origin_prefix_decides", "_SVC6_ORIGIN_CHECK",
-     "    fwl_svc6_cpy(ok.addr, f.saddr);\n", ""),
+     "    fwl_svc6_cpy(ok.addr, f->saddr);\n", ""),
     # IPv6: the number the origin gives not used.
     ("pass_v6_local_lb_from_outside_reaches_this_nodes_backend",
      "_SVC6_ORIGIN_CHECK", "    number = *on & FWL_SVC_NUMBER_MASK;",
