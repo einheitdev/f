@@ -129,6 +129,17 @@ def _by_name(resolution):
   return any(getattr(p, "by_name", list)()
              for p in resolution.in_force())
 
+def pod_addresses(records):
+  """({pod key: IPv4}, {pod key: IPv6}) of f-cni's `records`: the
+  addresses of pods the API may not report yet."""
+  extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
+           for r in records.values()
+           if r.get("namespace") and r.get("address")}
+  extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
+            for r in records.values()
+            if r.get("namespace") and r.get("address6")}
+  return extra, extra6
+
 # The informer kind of kube-system/f-identities (identity_informer).
 IDENTITIES = "identities"
 
@@ -557,12 +568,7 @@ class Agent:
     engine takes `changes` (incremental.Changes, what changed since the
     last pass), else full. "incremental" or "full"."""
     records = reconcile.read_records(self.args.record_dir)
-    extra = {f"{r.get('namespace')}/{r.get('pod')}": r["address"]
-             for r in records.values()
-             if r.get("namespace") and r.get("address")}
-    extra6 = {f"{r.get('namespace')}/{r.get('pod')}": r["address6"]
-              for r in records.values()
-              if r.get("namespace") and r.get("address6")}
+    extra, extra6 = pod_addresses(records)
     t0 = time.monotonic()
     me = cluster.nodes.get(self.args.node_name)
     self._before(cluster, me)
@@ -1607,10 +1613,16 @@ def build_parser(environ=None):
                       "dropped), the node's devices, routes and CNI "
                       "configuration, which translates nothing")
   p.add_argument("--bootstrap", action="store_true",
-                 help="compile the empty cluster's policy and make it "
-                      "current if no policy of the agent's is, then exit: "
-                      "fd needs a bundle to start (the DaemonSet's init "
-                      "container)")
+                 help="make a policy current if no policy of the agent's "
+                      "fd can start is, then exit: fd needs a bundle to "
+                      "start (the DaemonSet's init container). The empty "
+                      "cluster's on a new node; where one is replaced, "
+                      "the cluster's as the agent translates it, listed "
+                      "from the API, or the empty one if the API does "
+                      "not answer in --bootstrap-timeout")
+  p.add_argument("--bootstrap-timeout", type=float, default=10.0,
+                 help="with --bootstrap, the seconds the API has to list "
+                      "the cluster before the empty policy is staged")
   p.add_argument("--log-level", choices=configspec.LOG_LEVELS,
                  default=env("F_LOG_LEVEL", "") or "info",
                  help="how much the agent logs (f-cni-config log-level, "
@@ -1889,6 +1901,144 @@ def prepare_wireguard(config, prepare=wireguard.prepare):
              wireguard.DEVICE)
   return 0
 
+def config_environ(config_dir, environ):
+  """`environ` with f-cni-config's keys, read from the ConfigMap mounted
+  at `config_dir`, for those it does not set itself: what the agent's
+  container is handed as its environment, for the bootstrap init
+  container, which is handed the node's name alone."""
+  out = dict(environ)
+  for key in CONFIG_KEYS:
+    name = configspec.env_name(key)
+    if name in out:
+      continue
+    try:
+      with open(os.path.join(config_dir, key), encoding="utf-8") as fh:
+        out[name] = fh.read()
+    except OSError:
+      continue
+  return out
+
+def list_cluster(client):
+  """The cluster as the agent's first pass sees it: one list of each
+  collection it watches, into a Store as the informers' first lists go
+  (Store.apply), and its snapshot. A collection whose CRD is not
+  installed lists as empty."""
+  store = Store()
+  for kind, path, _f, _a in RESOURCES:
+    inf = kube.Informer(client, path, kind, store.apply,
+                        optional=kind in OPTIONAL)
+    try:
+      items, _rv = inf.list_all()
+    except kube.ApiError as exc:
+      if not (inf.optional and exc.status == 404):
+        raise
+      items = []
+    store.apply(("sync", kind, items))
+  return store.snapshot()
+
+def with_deadline(fn, seconds):
+  """`fn()`'s answer, or TimeoutError when it has none within `seconds`
+  (it goes on in a daemon thread, which the process's exit ends). What
+  `fn` raises is raised here."""
+  box = {}
+
+  def run():
+    try:
+      box["value"] = fn()
+    except BaseException as exc:  # noqa: BLE001 - raised in the caller
+      box["error"] = exc
+  t = threading.Thread(target=run, name="bootstrap", daemon=True)
+  t.start()
+  t.join(seconds)
+  if t.is_alive():
+    raise TimeoutError(f"no answer within {seconds:g} s")
+  if "error" in box:
+    raise box["error"]
+  return box["value"]
+
+def bootstrap_plan(argv, environ, sizes, client_for=None):
+  """The cluster's Plan as this node's agent will translate it at its
+  first pass, for the bootstrap (reconcile.Reconciler.bootstrap): the
+  node's settings from f-cni-config (`config_environ`) over `argv` and
+  `environ`, one list of the API, the identity numbering and Service
+  numbers the agent keeps, the FirewallPolicies it keeps in force,
+  f-cni's records, and `sizes`, the running policy's. Raises when the
+  settings are refused, or when the API does not answer, or the
+  translation does not end, within --bootstrap-timeout seconds. The
+  numberings are saved once it has a plan, as the agent saves them
+  after a pass."""
+  first = build_parser(environ).parse_args(argv)
+  env = config_environ(first.config_dir, environ)
+  bad = configspec.check_env(env)
+  if bad:
+    raise ValueError("f-cni-config: " + "; ".join(bad))
+  nargs = build_parser(env).parse_args(argv)
+  config = node_config(nargs, env)
+  timeout = nargs.bootstrap_timeout
+  addrs = api_addresses(nargs, env)
+  if addrs[0] is None:
+    raise ValueError("no address for the API (KUBERNETES_SERVICE_HOST, "
+                     "api-host)")
+  # Each request bounded too, so a dead address leaves time for the next.
+  client = (client_for or kube.Client.in_cluster)(
+    *addrs[0], fallbacks=addrs[1:], timeout=max(1.0, timeout / 3))
+  local = ids.Allocator(os.path.join(nargs.state_dir, "identities.json"))
+  numbers = svcs.Numbers(os.path.join(nargs.state_dir, "services.json"))
+  # Read, never written from here: the thread may outlive the deadline.
+  registry = firewall.Registry(os.path.join(nargs.state_dir,
+                                            "firewall.json"))
+  registry.path = None
+
+  def work():
+    cluster = list_cluster(client)
+    allocator = local
+    if nargs.identities == "cluster":
+      allocator = ids.ClusterAllocator(
+        ids.ConfigMapStore(client, nargs.namespace or _sa_namespace()),
+        local=local)
+      allocator.refresh()
+    records = reconcile.read_records(nargs.record_dir)
+    extra, extra6 = pod_addresses(records)
+    fw = registry.resolve(cluster)
+    plan = translate.translate(cluster, allocator, config, extra,
+                               numbers=numbers, extra_pod_ips6=extra6,
+                               sizes=sizes, firewall=fw.in_force())
+    LOG.info("bootstrap: listed %d nodes, %d pods, %d NetworkPolicies, "
+             "%d Services", len(cluster.nodes), len(cluster.pods),
+             len(cluster.policies), len(cluster.services))
+    return plan, allocator
+  plan, allocator = with_deadline(work, timeout)
+  allocator.save()
+  numbers.save()
+  return plan
+
+def node_config(args, environ=None):
+  """The translation's Config from the command line `args`; `environ`
+  (os.environ) says the API's family."""
+  environ = os.environ if environ is None else environ
+  return translate.Config(
+    node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
+    deliver=args.deliver, nodeports=args.nodeports,
+    nodeport_mode=args.nodeport_mode,
+    nodeport_acceleration=args.nodeport_acceleration,
+    masquerade=args.masquerade,
+    masquerade6=(None if args.masquerade6 == ""
+                 else args.masquerade6 == "1"),
+    routing=args.routing, encryption=args.encryption,
+    sockets=args.socket_lb, ipv6=args.ipv6,
+    drop_events=args.drop_events,
+    flow_records=args.flow_records,
+    flow_sample=args.flow_sample if args.flow_records else 1,
+    services_max=args.services_max,
+    ipv6_api=":" in environ.get("KUBERNETES_SERVICE_HOST", ""),
+    cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
+                        if c.strip()),
+    dns_service=args.dns_service,
+    dns_upstream=tuple(c.strip() for c in args.dns_upstream.split(",")
+                       if c.strip()),
+    fqdn_ttl_min=args.fqdn_ttl_min, fqdn_ttl_max=args.fqdn_ttl_max,
+    l7=l7_enabled(args.config_dir))
+
 def main(argv=None):
   """Entry point. `f-agent drops ...` is drops.cli, `f-agent bans ...`
   bans.cli, `f-agent explain ...` explain.cli."""
@@ -1930,28 +2080,7 @@ def main(argv=None):
     return 2
   if not (args.pre_stop or args.bootstrap or args.prepare_wireguard):
     clear_ready(args.ready_file)
-  config = translate.Config(
-    node_name=args.node_name, table_dir=args.table_dir, zone=args.zone,
-    deliver=args.deliver, nodeports=args.nodeports,
-    nodeport_mode=args.nodeport_mode,
-    nodeport_acceleration=args.nodeport_acceleration,
-    masquerade=args.masquerade,
-    masquerade6=(None if args.masquerade6 == ""
-                 else args.masquerade6 == "1"),
-    routing=args.routing, encryption=args.encryption,
-    sockets=args.socket_lb, ipv6=args.ipv6,
-    drop_events=args.drop_events,
-    flow_records=args.flow_records,
-    flow_sample=args.flow_sample if args.flow_records else 1,
-    services_max=args.services_max,
-    ipv6_api=":" in os.environ.get("KUBERNETES_SERVICE_HOST", ""),
-    cluster_cidrs=tuple(c.strip() for c in args.cluster_cidrs.split(",")
-                        if c.strip()),
-    dns_service=args.dns_service,
-    dns_upstream=tuple(c.strip() for c in args.dns_upstream.split(",")
-                       if c.strip()),
-    fqdn_ttl_min=args.fqdn_ttl_min, fqdn_ttl_max=args.fqdn_ttl_max,
-    l7=l7_enabled(args.config_dir))
+  config = node_config(args)
   if not 0 < args.fqdn_ttl_min <= args.fqdn_ttl_max:
     LOG.error("fqdn-ttl-min %d, fqdn-ttl-max %d: an answer is believed "
               "for between the two, at least a second",
@@ -2034,7 +2163,8 @@ def main(argv=None):
   if args.bootstrap:
     plan = translate.translate(model.Cluster(), ids.Allocator(), config)
     try:
-      rec.bootstrap(plan)
+      rec.bootstrap(plan, cluster=lambda: bootstrap_plan(
+        argv, environ, rec.sizes()))
     except reconcile.CompileError as exc:
       LOG.error("bootstrap: fwl refused the empty policy: %s", exc)
       return 1

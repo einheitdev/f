@@ -273,7 +273,7 @@ def test_main_takes_the_apis_family_from_the_environment(monkeypatch):
     def __init__(self, _fd, config, *_a, **_k):
       seen.append(config)
 
-    def bootstrap(self, plan):
+    def bootstrap(self, plan, cluster=None):
       seen.append(plan)
   monkeypatch.setattr(agent.reconcile, "Reconciler", Rec)
   monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "fd00:10:96::1")

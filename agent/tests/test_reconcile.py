@@ -431,6 +431,163 @@ def test_bootstrap_restages_a_policy_by_name_once_layer7_is_off(env):
   assert not rec.bootstrap(empty)
   assert len(compiled) == 2
 
+def _holding(rec, config, paths):
+  """`current` an armed bundle that holds connections for f-l7, on a
+  node whose Layer 7 is now off; its version."""
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert rec.bootstrap(empty)
+  first = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  os.symlink(first, os.path.join(paths.compiled_dir, "last-known-good"))
+  open(os.path.join(paths.compiled_dir, first, "l7.json"), "w").close()
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  return first
+
+def _loaded(paths):
+  with open(os.path.join(paths.state_dir, "loaded.json"),
+            encoding="utf-8") as fh:
+    return json.load(fh)
+
+def test_bootstrap_restages_the_clusters_policy_once_layer7_is_off(env):
+  # The window docs/conformance.md measured ("0.18.0-dev with L7 on"):
+  # the empty policy in place of one that held connections left the
+  # node's pods without their NetworkPolicies and their connections to
+  # other nodes until the agent's first pass. The cluster's own policy,
+  # as the agent translates it, is staged instead, its tables full.
+  fd, rec, config, paths, compiled, _tmp = env
+  first = _holding(rec, config, paths)
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  want = translate.translate(cluster(), ids.Allocator(), config)
+  asked = []
+
+  def listed():
+    asked.append(1)
+    return want
+  assert rec.bootstrap(empty, cluster=listed)
+  assert asked == [1]
+  second = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert second != first
+  assert open(compiled[-1], encoding="utf-8").read() == want.text
+  # NetworkPolicies are tables, not text: what the empty policy lacks.
+  assert any(want.tables[n] for n in want.tables)
+  for n in want.tables:
+    assert reconcile.read_table_file(
+      os.path.join(config.table_dir, f"{n}.txt"), want.roles[n]) == (
+        reconcile._desired(want, n))
+  assert _loaded(paths)["staged"] == "cluster"
+  # The agent adopts it: same text, its first pass compiles nothing.
+  agent_rec = reconcile.Reconciler(fd, config, paths, compiler=rec.compiler)
+  agent_rec.adopt()
+  assert agent_rec.loaded["text_hash"] == want.text_hash
+  stats = agent_rec.sync(want, {}, lambda _n: True)
+  assert not stats["compiled"] and stats["in_force"]
+  assert len(compiled) == 2
+
+def test_bootstrap_falls_back_to_the_empty_policy_without_the_api(env):
+  _fd, rec, config, paths, _compiled, _tmp = env
+  first = _holding(rec, config, paths)
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+
+  def unreachable():
+    raise TimeoutError("no answer within 10 s")
+  assert rec.bootstrap(empty, cluster=unreachable)
+  second = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert second != first
+  assert _loaded(paths)["staged"] == "empty"
+  assert not reconcile.bundle_holds(
+    os.path.join(paths.compiled_dir, second))
+
+def test_bootstrap_falls_back_when_fwl_refuses_the_clusters_policy(env):
+  _fd, rec, config, paths, _compiled, _tmp = env
+  _holding(rec, config, paths)
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  want = translate.translate(cluster(), ids.Allocator(), config)
+  inner = rec.compiler
+  calls = []
+
+  def picky(fwl, source, bundle):
+    calls.append(source)
+    if len(calls) == 1:
+      raise reconcile.CompileError("no")
+    inner(fwl, source, bundle)
+  rec.compiler = picky
+  assert rec.bootstrap(empty, cluster=lambda: want)
+  assert len(calls) == 2
+  assert _loaded(paths)["staged"] == "empty"
+
+def test_bootstrap_falls_back_when_the_clusters_policy_still_holds(env):
+  _fd, rec, config, paths, _compiled, _tmp = env
+  _holding(rec, config, paths)
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  want = translate.translate(cluster(), ids.Allocator(), config)
+  inner = rec.compiler
+  calls = []
+
+  def holding(fwl, source, bundle):
+    calls.append(source)
+    inner(fwl, source, bundle)
+    if len(calls) == 1:
+      open(os.path.join(bundle, "l7.json"), "w").close()
+  rec.compiler = holding
+  assert rec.bootstrap(empty, cluster=lambda: want)
+  assert len(calls) == 2
+  current = os.path.join(paths.compiled_dir, "current")
+  assert not reconcile.bundle_holds(current)
+  assert _loaded(paths)["staged"] == "empty"
+
+def test_bootstrap_lists_nothing_on_a_new_node(env):
+  # A brand-new node has no pods to protect: the empty policy, and no
+  # wait for the API.
+  _fd, rec, config, paths, _compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+
+  def listed():
+    raise AssertionError("a new node listed the cluster")
+  assert rec.bootstrap(empty, cluster=listed)
+  assert _loaded(paths)["staged"] == "empty"
+  # Nor when the agent's bundle is kept.
+  assert not rec.bootstrap(empty, cluster=listed)
+
+def test_bootstrap_restages_the_clusters_policy_fd_failed_to_start(env):
+  # fd failed to start `current` (no bpffs yet): the cluster's policy
+  # under a new name. If fd fails to start that one too and never ran
+  # it, the cause may be its text: the empty policy, which every fd
+  # starts, and the agent's first pass.
+  _fd, rec, config, paths, _compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  assert rec.bootstrap(empty)
+  first = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  _attempt(paths, first)
+  want = translate.translate(cluster(), ids.Allocator(), config)
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  assert rec.bootstrap(empty, cluster=lambda: want)
+  second = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert _loaded(paths)["staged"] == "cluster"
+  _attempt(paths, second)
+
+  def listed():
+    raise AssertionError("listed again for a policy fd never ran")
+  rec.now = lambda: datetime.datetime(2031, 1, 1)
+  assert rec.bootstrap(empty, cluster=listed)
+  third = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  assert third != second
+  assert _loaded(paths)["staged"] == "empty"
+  # A bundle fd ran once and has since quarantined: the cluster's again.
+  os.symlink(third, os.path.join(paths.compiled_dir, "last-known-good"))
+  _attempt(paths, third, attempts=reconcile.GUARD_ATTEMPTS)
+  rec.now = lambda: datetime.datetime(2032, 1, 1)
+  assert rec.bootstrap(empty, cluster=lambda: want)
+  assert _loaded(paths)["staged"] == "cluster"
+
+def test_bootstrap_never_reuses_the_name_it_replaces(env):
+  _fd, rec, config, paths, _compiled, _tmp = env
+  empty = translate.translate(model.Cluster(), ids.Allocator(), config)
+  rec.now = lambda: datetime.datetime(2030, 1, 1)
+  assert rec.bootstrap(empty)
+  first = os.readlink(os.path.join(paths.compiled_dir, "current"))
+  _attempt(paths, first)
+  assert rec.bootstrap(empty)
+  assert os.readlink(os.path.join(paths.compiled_dir, "current")) != first
+
 def test_bundle_holds_reads_the_l7_ruleset(tmp_path):
   assert not reconcile.bundle_holds(str(tmp_path))
   (tmp_path / "l7.json").write_text("{}")

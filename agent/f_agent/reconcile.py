@@ -393,11 +393,12 @@ class Reconciler:
       self.have[name] = read_table_file(t["source"], role)
     self.loaded = {"version": version, "text_hash": mine.get("text_hash"),
                    "tables": set(self.have),
-                   "sizes": dict(mine.get("sizes") or {})}
+                   "sizes": dict(mine.get("sizes") or {}),
+                   "staged": mine.get("staged")}
     LOG.info("adopted bundle %s: %d tables", version, len(self.have))
 
-  def bootstrap(self, plan):
-    """Compile `plan` and make it `current`, with no `fd` running.
+  def bootstrap(self, plan, cluster=None):
+    """Make a bundle `current`, with no `fd` running.
 
     `fd` refuses to start without a bundle, and the cluster policy needs
     `fd` to be loaded. So the DaemonSet's init container compiles the
@@ -419,6 +420,17 @@ class Reconciler:
     every bundle the agent loaded later read as never armed, and every
     new f pod, an upgrade's among them, booted on empty tables. True
     when it staged one.
+
+    `cluster`: when `current` is replaced -- fd failed to start it, or
+    it holds connections for f-l7 on a node with Layer 7 off -- a
+    callable that returns the cluster's own Plan, as the agent's first
+    pass will translate it (agent.bootstrap_plan: one list of the API,
+    bounded in time). That is staged rather than `plan`, so the node's
+    pods keep their NetworkPolicies and their connections across nodes
+    from the moment fd starts; the empty policy has neither until the
+    agent's first pass. `plan` is the fallback, when `cluster` raises
+    (the API not reached in time) or fwl refuses its text. A brand-new
+    node keeps `plan`: it has no pods to protect.
     """
     self.adopt()
     current = os.path.join(self.paths.compiled_dir, "current")
@@ -434,11 +446,8 @@ class Reconciler:
     # the pod is deleted. That is every node that turns Layer 7 off (the
     # chart's l7.enabled, kubectl f install without --l7) while an
     # FQDNPolicy's tls or a FirewallPolicy's rules by name are in force.
-    # The empty policy is what a new node boots on, and no better for a
-    # node with pods: until the agent's first pass, a few seconds, their
-    # connections across nodes break and their NetworkPolicies are not
-    # enforced. Taking the rules by name out before Layer 7 leaves no
-    # bundle that holds, and the node keeps its policy.
+    # The cluster's own policy is staged in its place, translated as the
+    # agent translates it with Layer 7 off: without the rules by name.
     holds = (self.loaded is not None and not self.config.l7
              and bundle_holds(current))
     # An armed bundle fd failed to start once more is kept: fd tries it
@@ -451,38 +460,85 @@ class Reconciler:
       LOG.info("bootstrap: %s is current and fd has not failed to start "
                "it; nothing to do", self.loaded["version"])
       return False
+    if self.loaded is None:
+      self._stage(plan)
+      return True
+    failed = self.loaded["version"]
     if holds:
       LOG.warning("bootstrap: %s is current and holds connections for "
                   "f-l7, which this node no longer runs (Layer 7 is off), "
-                  "so fd would refuse it; staging the empty policy until "
-                  "the agent's first pass, and until then this node's "
-                  "pods' connections to other nodes may break and their "
-                  "NetworkPolicies are not enforced (docs/kubernetes.md, "
-                  "\"Turning Layer 7 off\": take tls and rules by name "
-                  "out first)", self.loaded["version"])
-    elif self.loaded is not None:
+                  "so fd would refuse it; staging the cluster's policy "
+                  "without its rules by name in its place", failed)
+    else:
       LOG.info("bootstrap: %s is current but fd failed to start it; "
-               "staging the empty policy under a new name",
-               self.loaded["version"])
+               "staging the cluster's policy under a new name", failed)
+    # The cluster's policy is what fd failed to start already, if this
+    # bootstrap staged it and fd never ran it: then the empty one, which
+    # every fd starts, and the agent's first pass.
+    if (cluster is not None and not holds and not armed
+        and self.loaded.get("staged") == "cluster"):
+      LOG.warning("bootstrap: %s was the cluster's policy as an earlier "
+                  "bootstrap staged it, and fd never ran it; staging the "
+                  "empty policy instead", failed)
+      cluster = None
+    chosen = None
+    if cluster is not None:
+      try:
+        chosen = cluster()
+      except Exception as exc:  # noqa: BLE001 - the empty policy stands in
+        LOG.warning("bootstrap: cannot translate the cluster: %s", exc)
+    if chosen is not None:
+      try:
+        version = self._stage(chosen, staged="cluster", avoid=failed)
+        bundle = os.path.join(self.paths.compiled_dir, version)
+        if self.config.l7 or not bundle_holds(bundle):
+          return True
+        LOG.warning("bootstrap: the cluster's policy still holds "
+                    "connections for f-l7")
+      except CompileError as exc:
+        LOG.warning("bootstrap: fwl refused the cluster's policy: %s", exc)
+    LOG.warning("bootstrap: staging the empty policy: until the agent's "
+                "first pass, a few seconds, this node's pods' "
+                "NetworkPolicies are not enforced and their connections "
+                "to other nodes may break")
+    self._stage(plan, avoid=failed)
+    return True
+
+  def _stage(self, plan, staged="empty", avoid=None):
+    """Compile `plan`, its tables' files written first, and make it
+    `current`; its version. `staged` is recorded with it (what
+    `bootstrap` staged); `avoid` is a version the new one must not be
+    (fd's guard counts by name)."""
     for n in plan.tables:
       write_table_file(os.path.join(self.config.table_dir, f"{n}.txt"),
                        plan.roles[n], _desired(plan, n))
-    version = self._version(plan)
+    # The empty policy's text is the cluster's when only NetworkPolicies
+    # differ (they are tables): a fallback in the same second must not
+    # meet the bundle it falls back from.
+    base = version = self._version(plan)
+    n = 1
+    while version == avoid or os.path.lexists(
+        os.path.join(self.paths.compiled_dir, version)):
+      n += 1
+      version = f"{base}-{n}"
     source = self._write_source(version, plan)
     bundle = os.path.join(self.paths.compiled_dir, version)
     self.compiler(self.fwl, source, bundle)
     current = os.path.join(self.paths.compiled_dir, "current")
-    staged = os.path.join(self.paths.compiled_dir, ".current.new")
-    if os.path.lexists(staged):
-      os.unlink(staged)
-    os.symlink(version, staged)
-    os.replace(staged, current)
+    staged_link = os.path.join(self.paths.compiled_dir, ".current.new")
+    if os.path.lexists(staged_link):
+      os.unlink(staged_link)
+    os.symlink(version, staged_link)
+    os.replace(staged_link, current)
     self.loaded = {"version": version, "text_hash": plan.text_hash,
-                   "tables": set(plan.tables), "sizes": dict(plan.sizes)}
+                   "tables": set(plan.tables), "sizes": dict(plan.sizes),
+                   "staged": staged}
     self.roles = dict(plan.roles)
     self._record(plan)
-    LOG.info("bootstrap: staged %s as current", version)
-    return True
+    LOG.info("bootstrap: staged %s (%s) as current", version,
+             "the cluster's policy" if staged == "cluster"
+             else "the empty policy")
+    return version
 
   def _write_source(self, version, plan):
     policy_dir = os.path.join(self.paths.state_dir, "policy")
@@ -733,12 +789,16 @@ class Reconciler:
     os.makedirs(self.paths.state_dir, exist_ok=True)
     path = os.path.join(self.paths.state_dir, "loaded.json")
     fd, tmp = tempfile.mkstemp(dir=self.paths.state_dir, prefix=".loaded.")
+    doc = {"version": self.loaded["version"],
+           "text_hash": plan.text_hash, "roles": plan.roles,
+           "selectors": plan.selectors,
+           "sizes": self.loaded.get("sizes") or {}}
+    # What a bootstrap staged ("empty" or "cluster"); the agent's own
+    # loads say nothing.
+    if self.loaded.get("staged"):
+      doc["staged"] = self.loaded["staged"]
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-      json.dump({"version": self.loaded["version"],
-                 "text_hash": plan.text_hash, "roles": plan.roles,
-                 "selectors": plan.selectors,
-                 "sizes": self.loaded.get("sizes") or {}}, fh,
-                sort_keys=True, indent=1)
+      json.dump(doc, fh, sort_keys=True, indent=1)
     os.replace(tmp, path)
 
   # -- Endpoints -------------------------------------------------------------
