@@ -285,7 +285,10 @@ def run_tls(a):
     answer = b""
     while True:
       try:
-        answer += obj.read(4096)
+        chunk = obj.read(4096)
+        if not chunk:
+          break
+        answer += chunk
       except ssl.SSLWantReadError:
         data = s.recv(65536)
         if not data:

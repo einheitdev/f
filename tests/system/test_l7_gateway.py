@@ -29,6 +29,9 @@ Scenarios, each with its control (`--only` picks):
   ipv6      routed IPv6, allow and deny.
   tracker   the egress tracker sees f-l7's re-injected segments marked
             and leaves them alone.
+  loss      10% loss, reordering and duplication on the client's link
+            and 10% loss after the box: every connection completes, and
+            the guard answers retransmissions of the decided bytes.
   failmode  f-l7 stopped: a held flow's data is dropped (closed); f-l7
             back: flows decided again at once; killed with a flow
             pending, restarted, the flow completes on its retransmission.
@@ -72,18 +75,25 @@ zone wan = [wan0]
 masquerade if pkt.src_ip in [10.0.0.0/24]
 drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".bad.example"
 drop if pkt.dst_port == 80 and http.host ends_with ".bad.example"
+allow if pkt.dst_ip6 in [fd00:b::/64]
 redirect to wan
 
 @xdp(wan)
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
 redirect to lan if conntrack(pkt).state in [established, related]
 drop
 """
+# f's XDP redirect routes IPv4 by the FIB and bridges IPv6 (the frame
+# leaves with the MACs it came with), so IPv6 is `allow`ed to the
+# kernel's forwarding: decided by f-l7 all the same.
 # The deny rules' index in the lan block, as drop events name them.
 SNI_RULE = 1
 HOST_RULE = 2
 
-BYPASS_POLICY = POLICY.replace("zone lan = [lan0]",
-                               "zone lan = [lan0] { l7_unavailable = bypass }")
+# `bypass` needs one way forward after the L7 rules: IPv4 alone here.
+BYPASS_POLICY = POLICY.replace(
+    "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
+).replace("allow if pkt.dst_ip6 in [fd00:b::/64]\n", "")
 
 
 def check(name, ok, detail=""):
@@ -395,7 +405,8 @@ class Bench:
 
   def peer(self, *argv):
     """A client of l7_peers.py; its JSON line."""
-    r = self.client.run(" ".join([sys.executable, PEERS] + list(argv)))
+    r = self.client.run(" ".join(["timeout", "30", sys.executable, PEERS] +
+                                 list(argv)))
     try:
       return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -557,6 +568,30 @@ def scenario_tracker(b):
         n(after, "not_local") > n(before, "not_local"), (before, after))
 
 
+def scenario_loss(b):
+  """Loss, reordering and duplication on the client's link; loss after
+  the box, which the guard's resend recovers."""
+  print("loss: 10% on each side, every connection completes")
+  before = b.counters()
+  b.client.run("tc qdisc add dev cl0 root netem delay 2ms 1ms loss 10% "
+               "duplicate 5% reorder 10%", check_rc=True)
+  sh("tc qdisc add dev wan0 root netem loss 10%", check_rc=True)
+  fails = []
+  for i in range(30):
+    rc, body, _ = b.curl("https://www.good.example/", "www.good.example",
+                         443, timeout=20)
+    if rc != 0 or "sni=www.good.example" not in body:
+      fails.append((i, rc))
+  b.client.run("tc qdisc del dev cl0 root")
+  sh("tc qdisc del dev wan0 root")
+  after = b.counters()
+  check("30 TLS connections through 10% loss each side all complete",
+        not fails, fails)
+  check("the guard answered retransmissions of decided bytes",
+        after.get("guard_resends", 0) > before.get("guard_resends", 0),
+        (before, after))
+
+
 def scenario_failmode(b):
   """f-l7 gone: fail closed; back: decided again; killed mid-flow."""
   print("failmode: closed while f-l7 is gone, decided again on its return")
@@ -646,12 +681,12 @@ def scenario_debug(b):
     print(f"box$ {cmd}\n{r.stdout}{r.stderr}")
   r = b.server.run("ss -tln; ip route; ip neigh")
   print(f"server$\n{r.stdout}{r.stderr}")
-  tds = [ns.popen(["tcpdump", "-ni", dev, "-c", "12", "tcp"],
+  tds = [ns.popen(["tcpdump", "-eni", dev, "-c", "6", "ip6 and tcp"],
                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                   text=True)
          for ns, dev in ((b.server, "sv0"), (b.client, "cl0"))]
   time.sleep(1)
-  r = b.client.run(f"curl -sk -m 3 --resolve a.good.example:443:{SERVER4} "
+  r = b.client.run(f"curl -sk -m 3 --resolve a.good.example:443:[{SERVER6}] "
                    "https://a.good.example/")
   print("curl", r.returncode, r.stdout)
   time.sleep(0.5)
@@ -659,6 +694,8 @@ def scenario_debug(b):
     t.terminate()
     print(t.communicate()[0])
   print(b.counters())
+  print(sh("ip neigh; ip -br link").stdout)
+  print(b.server.run("ip -6 neigh; ip -br link; nstat -az").stdout)
   st = b.status()
   print(json.dumps({k: st.get(k) for k in ("egress", "l7", "routes",
                                            "route", "nat")}, indent=1))
@@ -671,6 +708,7 @@ SCENARIOS = {
     "compare": scenario_compare,
     "ipv6": scenario_ipv6,
     "tracker": scenario_tracker,
+    "loss": scenario_loss,
     "failmode": scenario_failmode,
     "bypass": scenario_bypass,
     "caps": scenario_caps,
@@ -695,7 +733,10 @@ def main():
   if os.environ.get("F_L7_ISOLATED") != "1":
     env = dict(os.environ, F_L7_ISOLATED="1")
     return subprocess.call(
-        ["unshare", "--net", "--mount", "--propagation", "private", "--",
+        # A pid namespace too, killed with it: nothing the bench starts
+        # outlives it, however it ends.
+        ["unshare", "--net", "--mount", "--propagation", "private",
+         "--pid", "--fork", "--kill-child", "--mount-proc", "--",
          sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:],
         env=env)
   for name in ("fwd", "f_l7", "fwl_root"):

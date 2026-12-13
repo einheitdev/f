@@ -1,7 +1,7 @@
 """Checks that what reached the server is what the client sent.
 
   pktcmp.py capture <interface> <out.pcap>
-    writes every TCP frame to or from port 443 or 80 seen on the
+    writes every TCP frame to or from port 443, 80 or 8443 seen on the
     interface (AF_PACKET), until SIGTERM.
   pktcmp.py <client-side.pcap> <server-side.pcap> <server-port>
 
@@ -25,6 +25,10 @@ import sys
 import time
 
 
+# The ports captured. f's copy adds 8443, test_l7_gateway.py's byte sink.
+PORTS = {443, 80, 8443}
+
+
 def capture(iface, out):
   """Writes the interface's TCP frames to or from 443 or 80 to a pcap
   file, in both directions, until SIGTERM."""
@@ -45,7 +49,7 @@ def capture(iface, out):
         p = parse(fr) if len(fr) > 54 else None
       except (struct.error, IndexError):
         p = None
-      if not p or not ({p['sport'], p['dport']} & {443, 80}):
+      if not p or not ({p['sport'], p['dport']} & PORTS):
         continue
       t = time.time()
       f.write(struct.pack('<IIII', int(t), int((t % 1) * 1e6), len(fr),
