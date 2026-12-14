@@ -1388,6 +1388,26 @@ TEST_F(QuicDaemonTest, TheGuardSendsOnARetransmissionAndTheServersDcid) {
   EXPECT_EQ(shared->counters.quic_guard_sent.load(), 2U);
 }
 
+TEST_F(QuicDaemonTest, AZeroRttDatagramCopiedBeforeTheVerdictGoesOn) {
+  PendUdp();
+  auto initial = Initials(Message("www.good.example"), 1)[0];
+  FeedDatagram(initial);
+  ASSERT_EQ(sender.sent.size(), 1U);
+  // A 0-RTT packet (v1 type 0b01) of the same connection, in the ring
+  // before the verdict reached the datapath: the allowed connection's.
+  Bytes zero_rtt = initial;
+  zero_rtt[0] = static_cast<uint8_t>((zero_rtt[0] & 0xcf) | 0x10);
+  FeedDatagram(zero_rtt);
+  ASSERT_EQ(sender.sent.size(), 2U);
+  EXPECT_EQ(Payload(sender.sent[1]), zero_rtt);
+  // Another version's long header on the tuple is a connection of its
+  // own, decided with no name: the redirect allows it too.
+  Bytes other = initial;
+  other[1] = 0xff;
+  FeedDatagram(other, Kind::kGuard);
+  EXPECT_EQ(sender.sent.size(), 3U);
+}
+
 TEST_F(QuicDaemonTest, TheGuardDropsOtherBytesOfTheDecidedConnection) {
   PendUdp();
   FeedDatagram(Initials(Message("www.good.example"), 1)[0]);

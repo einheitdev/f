@@ -151,9 +151,12 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
       return;
     }
     if (kind == quic::DatagramKind::kOther && conn.reader.Done() &&
-        conn.reader.Status() != quic::HelloStatus::kNotQuic) {
-      // A long header the datapath sent for another version, on a
-      // tuple decided as QUIC: a connection of its own.
+        conn.reader.Status() != quic::HelloStatus::kNotQuic &&
+        quic::ReadLongHeader(payload).first.type ==
+            quic::PacketType::kOtherVersion) {
+      // Another version's long header on a tuple decided as QUIC: a
+      // connection of its own. (A 0-RTT, Handshake or short header
+      // packet copied before the verdict is the decided connection's.)
       continue;
     }
     if (conn.decided) {
