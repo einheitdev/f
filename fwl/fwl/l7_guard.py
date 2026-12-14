@@ -36,7 +36,8 @@ and kept as the last refusal (`fwl_l7_refusal`), which fwd logs and
 records as a drop event.
 
 **The terminate pin** (`proxy to`, LAYER7_REDESIGN.md § 12). A TCP
-segment with `l7.mark` alone, from anything but a raw socket, is one of
+segment with `l7.mark` alone, from a socket that is not a raw one (a
+forwarded packet has none), is one of
 a terminated connection's legs: the client leg f-l7 accepted, or the
 onward leg fwd connected for it (f/l7/broker.h). It goes on only where
 conntrack holds its tuple as TERMINATE, either way round (the onward
@@ -123,13 +124,16 @@ static __always_inline int fwl_l7_same_mac(const __u8 *a, const __u8 *b) {
 // entry is refreshed, so a connection the box keeps sending on keeps
 // it. Read at the network header, on a link of any kind.
 static __always_inline int fwl_l7_term_pin(struct __sk_buff *skb) {
+  // No socket: a forwarded packet (f-l7's frame the kernel forwards
+  // from the port it entered, the tc companion's RSTs), which a leg of
+  // a terminated connection never is: a TCP socket's segment always
+  // has its socket (full, request or TIME_WAIT).
   struct bpf_sock *sk = skb->sk;
-  if (sk) {
-    sk = bpf_sk_fullsock(sk);
-    // A raw socket's (SOCK_RAW): a held flow's re-injected segment or
-    // f-l7's RST, which the park's own entries vouch for.
-    if (sk && sk->type == 3) return FWL_TCX_NEXT;
-  }
+  if (!sk) return FWL_TCX_NEXT;
+  sk = bpf_sk_fullsock(sk);
+  // A raw socket's (SOCK_RAW): a held flow's re-injected segment or
+  // f-l7's RST, which the park's own entries vouch for.
+  if (sk && sk->type == 3) return FWL_TCX_NEXT;
   struct fwl_l7_seen s = {};
   struct fwl_conn_value *v, *r;
   __u16 ports[2];
