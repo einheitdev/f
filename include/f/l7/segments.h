@@ -133,6 +133,35 @@ struct DenyRsts {
 /// from the tuple it sent to, at its own acknowledgment number.
 auto BuildDenyRsts(const DenyRsts& deny, PacketSink& sink) -> BuildResult;
 
+/// A UDP datagram as the park copies it: the IP header (IPv4 with
+/// options, IPv6 with none), the UDP header, its payload.
+struct DatagramInfo {
+  uint8_t family = 0;
+  /// The IP header's length.
+  size_t l3_len = 0;
+  /// Where the UDP payload starts in the packet, and its length.
+  size_t payload_at = 0;
+  size_t payload_len = 0;
+};
+
+/// Reads `packet` as a whole UDP datagram, its lengths agreeing: not a
+/// fragment, the UDP length within the IP payload.
+auto ReadDatagram(std::span<const uint8_t> packet)
+    -> std::optional<DatagramInfo>;
+
+/// `packet` (a datagram `ReadDatagram` reads) as forwarding delivers
+/// it, into `out`: the TTL or hop limit one less, the IPv4 header's
+/// checksum and UDP's made again (an IPv4 datagram sent with no UDP
+/// checksum keeps none; a copy may carry only the pseudo-header's sum).
+/// The length written, or 0: not a datagram, the TTL would reach 0, or
+/// `out` is short.
+auto ForwardDatagram(std::span<const uint8_t> packet, std::span<uint8_t> out)
+    -> size_t;
+
+/// Whether a UDP datagram's checksum (and an IPv4 header's) is right; a
+/// zero UDP checksum on IPv4 is none, and right.
+auto DatagramChecksumsOk(std::span<const uint8_t> packet) -> bool;
+
 /// The ones' complement sum of RFC 1071 over `data`, folded and
 /// complemented.
 auto InternetChecksum(std::span<const uint8_t> data, uint32_t initial = 0)

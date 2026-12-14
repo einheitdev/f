@@ -77,6 +77,7 @@ auto DecodeEvent(std::span<const uint8_t> record)
   ev.gso_size = raw.gso_size;
   ev.tail = raw.tail;
   ev.pkt_len = raw.pkt_len;
+  ev.proto = raw.proto == 0 ? kIpProtoTcp : raw.proto;
   ev.ts_ns = raw.ts_ns;
   ev.key = TupleOf(raw.key);
   ev.wire = TupleOf(raw.wire);
@@ -111,23 +112,23 @@ auto FdHopMap::Lookup(const Tuple& key) -> std::optional<LinkHop> {
   return hop;
 }
 
-auto ConnKeyOf(const Tuple& tuple) -> ConnKey {
+auto ConnKeyOf(const Tuple& tuple, uint8_t proto) -> ConnKey {
   ConnKey k{};
   std::memcpy(&k.src_addr, tuple.saddr.data(), sizeof(k.src_addr));
   std::memcpy(&k.dst_addr, tuple.daddr.data(), sizeof(k.dst_addr));
   k.src_port = tuple.sport;
   k.dst_port = tuple.dport;
-  k.proto = static_cast<uint8_t>(Proto::kTcp);
+  k.proto = proto;
   return k;
 }
 
-auto ConnKey6Of(const Tuple& tuple) -> ConnKey6 {
+auto ConnKey6Of(const Tuple& tuple, uint8_t proto) -> ConnKey6 {
   ConnKey6 k{};
   std::memcpy(&k.src_addr[0], tuple.saddr.data(), sizeof(k.src_addr));
   std::memcpy(&k.dst_addr[0], tuple.daddr.data(), sizeof(k.dst_addr));
   k.src_port = tuple.sport;
   k.dst_port = tuple.dport;
-  k.proto = static_cast<uint8_t>(Proto::kTcp);
+  k.proto = proto;
   return k;
 }
 

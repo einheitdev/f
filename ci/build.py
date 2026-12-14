@@ -586,7 +586,7 @@ def step_core(runner, opts):
 
 # f-l7's fuzz targets (tests/fuzz/CMakeLists.txt) and the seed corpus
 # directory each one reads.
-FUZZ_TARGETS = ("tls", "http", "reassembly", "packets", "ruleset")
+FUZZ_TARGETS = ("tls", "http", "reassembly", "packets", "ruleset", "quic")
 
 def step_fuzz(runner, opts):
   """f-l7's parsers, reassembler and builders under libFuzzer, ASan and

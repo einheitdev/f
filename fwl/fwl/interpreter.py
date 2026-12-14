@@ -2753,14 +2753,43 @@ def _l7_conjuncts(node) -> list:
   return [] if node is None else [node]
 
 
+def _l7_protos(rule, tc: bool = False) -> tuple[str, ...]:
+  """The protocols an L7 rule holds: the one it names, or TCP, and UDP
+  too for a rule on a tls.* field (QUIC) in an @xdp block, worked out
+  from the rule."""
+  for c in _l7_conjuncts(rule.condition):
+    if (isinstance(c, ast.Comparison) and c.field.name == ast.FIELD_PROTO
+        and c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)):
+      return (c.operand.proto.value,)
+  if tc:
+    return ("tcp",)
+  tls = any(isinstance(n, ast.L7Compare) and n.field.startswith("tls.")
+            for c in _l7_conjuncts(rule.condition)
+            for n in _walk_l7(c))
+  return ("tcp", "udp") if tls else ("tcp",)
+
+
+def _walk_l7(node):
+  if isinstance(node, ast.NotOp):
+    yield from _walk_l7(node.inner)
+  elif isinstance(node, (ast.AndOp, ast.OrOp)):
+    for c in node.operands:
+      yield from _walk_l7(c)
+  elif node is not None:
+    yield node
+
+
 def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
-  """Whether the block holds this packet's flow: a TCP packet that the
-  packet part of one of its L7 rules matches. Worked out from the rules
-  here, not read from the analyzer's hold predicate."""
-  if packet.get("proto") != "tcp":
+  """Whether the block holds this packet's flow: a TCP or UDP packet of
+  a protocol one of its L7 rules holds (`_l7_protos`), which that rule's
+  packet part matches. Worked out from the rules here, not read from
+  the analyzer's hold predicate."""
+  proto = packet.get("proto")
+  if proto not in ("tcp", "udp"):
     return False
   for rule in program.rules[program.l7_park.position:]:
-    if not _l7_reads(rule.condition):
+    if (not _l7_reads(rule.condition)
+        or proto not in _l7_protos(rule, program.hook.is_tc)):
       continue
     if all(_eval(c, packet, ctx) for c in _l7_conjuncts(rule.condition)
            if not _l7_reads(c) and not _l7_only(c)):
@@ -2800,6 +2829,14 @@ def _l7_lost(packet: dict[str, Any]) -> bool:
 
 
 def _l7_segment(packet: dict[str, Any]) -> l7_model.Segment:
+  if packet.get("proto") == "udp":
+    payload = packet.get("payload", b"") or b""
+    first_frag = ("_frag_offset" in packet and not packet["_frag_offset"]
+                  and packet.get("_frag_more"))
+    return l7_model.Segment(
+      flags=0, paylen=len(payload),
+      parsed=l7_model.FRAG if first_frag else l7_model.UDP,
+      quic=l7_model.quic_guarded(payload))
   flags = 0
   for name, bit in (("fin", l7_model.FIN), ("syn", l7_model.SYN),
                     ("rst", l7_model.RST), ("ack", l7_model.ACK)):
@@ -2823,7 +2860,7 @@ def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
   """The server-facing check (`fwl_l7_reply`) on the packet's reverse
   key: whether it drops the packet."""
   key = _ct_key(packet, True)
-  if key is None or key[0] != "tcp":
+  if key is None or key[0] not in ("tcp", "udp"):
     return False
   proto, src, dst, sport, dport = key
   rev = (proto, dst, src, dport, sport)
@@ -2868,7 +2905,7 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
                        if k in ("src_ip", "dst_ip", "src_port",
                                 "dst_port", "src_ip6", "dst_ip6")}}
   key = _ct_key(view, True)
-  if key is None or key[0] != "tcp":
+  if key is None or key[0] not in ("tcp", "udp"):
     return None, None
   seg = _l7_segment(packet)
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
@@ -2881,11 +2918,13 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   if new is not None:
     ctx.ct.l7_put(key, new)
     env.last_key = key
+  env.bump(out.also)
   env.bump(out.stat)
   if out.copy is not None and env.standin is not None:
     d = env.standin.copy(key, out.copy, new.l7_base, seg.seq,
                          packet.get("payload", b"") or b"", packet,
-                         tail=l7_tail_pick(program, packet, ctx))
+                         tail=l7_tail_pick(program, packet, ctx),
+                         proto=key[0])
     if d is not None:
       ctx.ct.l7_put(key, dataclasses.replace(
         ctx.ct.l7_value(key), l7_state=d.state, l7_rule=d.rule,

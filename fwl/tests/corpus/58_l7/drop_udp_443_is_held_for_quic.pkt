@@ -1,0 +1,13 @@
+name: "UDP/443 is held where a rule on tls.* names no protocol: QUIC carries TLS"
+# The rule holds TCP and UDP to 443 (LAYER7_REDESIGN.md § 4 and § 6 rule
+# 4): a datagram's flow turns pending and the datagram is copied to f-l7
+# and held, whatever it carries. f-l7 decides it; this one is not QUIC,
+# so `tls.present` is false for it and the rule drops it.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.dst_port == 443 and not tls.present
+  allow
+test_packet:
+  builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, payload_hex="00010203")
+expected:
+  bpf_action: drop

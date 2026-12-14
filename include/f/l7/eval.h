@@ -144,6 +144,8 @@ enum class Names : uint8_t {
 /// What a block holds, for logs: one L7 rule's protocol and ports.
 struct Held {
   uint32_t rule = 0;
+  /// TCP, or UDP (QUIC).
+  uint8_t proto = kIpProtoTcp;
   std::vector<PortRange> ports;
   std::optional<uint32_t> port_table;
 };
@@ -269,9 +271,6 @@ class MemoryTables : public Tables {
 /// The prefix covers the address of `family`.
 auto PrefixCovers(const Prefix& p, uint8_t family,
                   const decltype(Tuple::saddr)& addr) -> bool;
-
-/// IPPROTO_TCP: phase 1 holds TCP alone.
-inline constexpr uint8_t kIpProtoTcp = 6;
 
 /// The packet part's view of a held flow: the copy event's wire tuple.
 struct FlowView {

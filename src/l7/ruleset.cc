@@ -663,10 +663,12 @@ auto HeldOf(const json& j, const std::string& where) -> Result<Held> {
   }
   Held h;
   auto rule = UInt(j["rule"], UINT32_MAX);
-  if (!rule || j["proto"] != "tcp" || !j["ports"].is_array()) {
-    return Error(std::format("{}: rule, proto tcp, ports", where));
+  if (!rule || (j["proto"] != "tcp" && j["proto"] != "udp") ||
+      !j["ports"].is_array()) {
+    return Error(std::format("{}: rule, proto tcp or udp, ports", where));
   }
   h.rule = static_cast<uint32_t>(*rule);
+  h.proto = j["proto"] == "udp" ? kIpProtoUdp : kIpProtoTcp;
   for (const auto& r : j["ports"]) {
     auto range = RangeOf(r);
     if (!range) {

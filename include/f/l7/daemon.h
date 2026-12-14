@@ -43,6 +43,7 @@
 
 #include "f/l7/bounds.h"
 #include "f/l7/eval.h"
+#include "f/l7/quic.h"
 #include "f/l7/reassembly.h"
 #include "f/l7/report.h"
 #include "f/l7/segments.h"
@@ -214,6 +215,17 @@ struct Counters {
   /// Table updates fwd sent after a runtime write, taken and refused.
   std::atomic<uint64_t> table_updates{0};
   std::atomic<uint64_t> table_update_errors{0};
+  /// QUIC (LAYER7_REDESIGN.md § 4): flows that became pending here,
+  /// held datagrams sent on after an allow, guarded datagrams sent on
+  /// (they agree with the decided connection, or are of another one
+  /// allowed for itself) and dropped (they disagree, or are of another
+  /// connection denied), and datagrams never sent: CRYPTO bytes other
+  /// than the ones read, or an Initial that does not open.
+  std::atomic<uint64_t> quic_flows{0};
+  std::atomic<uint64_t> quic_sent{0};
+  std::atomic<uint64_t> quic_guard_sent{0};
+  std::atomic<uint64_t> quic_guard_dropped{0};
+  std::atomic<uint64_t> quic_unsent{0};
   /// Flows pending now, and decided ones kept for the guard.
   std::atomic<int64_t> pending{0};
   std::atomic<int64_t> retained{0};
@@ -273,7 +285,8 @@ class Worker {
 
   /// One ring record, at `now_ns` (CLOCK_MONOTONIC).
   void OnRecord(std::span<const uint8_t> record, uint64_t now_ns);
-  /// Deadlines, stall releases, and decided flows whose guard is over.
+  /// Deadlines, stall releases, and decided flows whose guard is over
+  /// (or, for QUIC, whose retain time is).
   void Sweep(uint64_t now_ns);
   /// New maps and sockets (a handoff after fwd restarted), the flows
   /// kept. Only while nothing else calls this worker.
@@ -281,7 +294,9 @@ class Worker {
 
   [[nodiscard]] auto Pending() const -> size_t;
   [[nodiscard]] auto Retained() const -> size_t;
-  [[nodiscard]] auto Flows() const -> size_t { return flows_.size(); }
+  [[nodiscard]] auto Flows() const -> size_t {
+    return flows_.size() + quic_flows_.size();
+  }
 
  private:
   using FlowId = std::array<uint8_t, 37>;
@@ -325,9 +340,44 @@ class Worker {
     uint16_t gso_size = 0;
   };
 
+  /// One connection of a QUIC flow: a client may open several on one
+  /// tuple, and each is decided by its own ClientHello.
+  struct QuicConn {
+    quic::InitialReader reader;
+    /// Its datagrams held until the decision, whole from the IP header.
+    std::vector<std::vector<uint8_t>> held;
+    uint64_t deadline_ns = 0;
+    bool decided = false;
+    bool allowed = false;
+    uint8_t rule = kRuleNone;
+  };
+
+  /// A UDP flow the park holds (daemon_quic.cc).
+  struct QuicFlow {
+    uint32_t base = 0;
+    Tuple key;
+    Tuple wire;
+    uint32_t zone_id = 0;
+    uint32_t ingress_ifindex = 0;
+    uint32_t egress_ifindex = 0;
+    uint16_t tail = 0;
+    uint64_t created_ns = 0;
+    /// This f-l7 wrote the flow's ALLOW, and when.
+    bool written = false;
+    uint64_t decided_ns = 0;
+    /// The entry was allowed before this f-l7 held the flow (a restart,
+    /// or the flow let go): each connection is decided for itself and
+    /// the entry is not written.
+    bool entry_decided = false;
+    bool counted = false;
+    /// The connection the entry is decided by first, then others.
+    std::vector<QuicConn> conns;
+  };
+
   static auto IdOf(const Tuple& key) -> FlowId;
   [[nodiscard]] auto MapOf(uint8_t family) const -> CtMap*;
-  auto LookupEntry(const Tuple& key, ConnValue* out) const -> bool;
+  auto LookupEntry(const Tuple& key, ConnValue* out,
+                   uint8_t proto = kIpProtoTcp) const -> bool;
 
   void OnUnknown(const Event& ev, const Copy& copy, uint64_t now_ns);
   void Place(Flow& flow, const Copy& copy, uint64_t now_ns);
@@ -344,12 +394,26 @@ class Worker {
   void Free(const FlowId& id);
   void Uncount(Flow& flow);
 
+  void OnDatagram(const Event& ev, uint64_t now_ns);
+  void DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns);
+  void DenyQuic(QuicFlow& flow, uint8_t rule, const DropNotice& notice);
+  void SendDatagram(const QuicFlow& flow, std::span<const uint8_t> packet,
+                    std::atomic<uint64_t>* counter);
+  void SweepQuic(uint64_t now_ns);
+  void FreeQuic(const FlowId& id);
+  void UncountQuic(QuicFlow& flow);
+
   Shared* shared_;
   CtMaps maps_;
   Sender* sender_;
   DropSink* drops_;
   std::unordered_map<FlowId, Flow, FlowIdHash> flows_;
+  std::unordered_map<FlowId, QuicFlow, FlowIdHash> quic_flows_;
 };
+
+/// A flow's conntrack key as bytes, of `proto` (TCP or UDP).
+auto KeyBytes(const Tuple& key, std::array<uint8_t, sizeof(ConnKey6)>* out,
+              uint8_t proto = kIpProtoTcp) -> std::span<const uint8_t>;
 
 }  // namespace f::l7
 

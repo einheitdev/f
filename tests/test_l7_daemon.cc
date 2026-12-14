@@ -3,13 +3,16 @@
 /// maps and a fake raw socket (LAYER7_REDESIGN.md § 2.4 to § 2.13,
 /// § 11): pending, decide, re-inject, late copies, the guard and its
 /// resend, the stall release, the deadline, both caps, deny, and a
-/// restart's re-decision.
+/// restart's re-decision; and QUIC's (§ 4): Initials held, read and
+/// sent on, the guard on Initials, a second connection on a tuple.
 
 #include "f/l7/daemon.h"
 
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <memory>
@@ -19,6 +22,7 @@
 #include "f/l7/handoff.h"
 #include "f/l7/ruleset.h"
 #include "support/l7_builders.h"
+#include "support/quic_seal.h"
 
 namespace f::l7 {
 namespace {
@@ -1150,6 +1154,357 @@ TEST_F(DaemonTest, DropNoticeEncodesAsADropRecordWithItsName) {
   std::memcpy(&rule, b.data() + 20, 4);
   EXPECT_EQ(rule, kDropRuleRefused);
   EXPECT_EQ(b[kDropRecordSize], 253);
+}
+
+// QUIC (LAYER7_REDESIGN.md § 4): a UDP flow's Initials held, read,
+// decided, and sent on whole; the guard on Initials after the verdict.
+
+/// A UDP datagram from `key`'s source to its destination, IPv4, its
+/// checksums right.
+auto UdpPacket(const Tuple& key, std::span<const uint8_t> payload,
+               uint8_t ttl = 64) -> Bytes {
+  Bytes udp;
+  testing::Put16(&udp, key.sport);
+  testing::Put16(&udp, key.dport);
+  testing::Put16(&udp, 8 + payload.size());
+  testing::Put16(&udp, 0);
+  testing::Append(&udp, payload);
+  Bytes ip;
+  testing::Put8(&ip, 0x45);
+  testing::Put8(&ip, 0);
+  testing::Put16(&ip, 20 + udp.size());
+  testing::Put16(&ip, 0x1234);
+  testing::Put16(&ip, 0x4000);
+  testing::Put8(&ip, ttl);
+  testing::Put8(&ip, 17);
+  testing::Put16(&ip, 0);
+  testing::Append(&ip, std::span<const uint8_t>(key.saddr.data(), 4));
+  testing::Append(&ip, std::span<const uint8_t>(key.daddr.data(), 4));
+  uint16_t ipsum = InternetChecksum(ip);
+  ip[10] = static_cast<uint8_t>(ipsum >> 8);
+  ip[11] = static_cast<uint8_t>(ipsum);
+  // The pseudo-header's sum, then the datagram's.
+  Bytes pseudo(ip.begin() + 12, ip.begin() + 20);
+  testing::Put8(&pseudo, 0);
+  testing::Put8(&pseudo, 17);
+  testing::Put16(&pseudo, udp.size());
+  testing::Append(&pseudo, udp);
+  uint16_t sum = InternetChecksum(pseudo);
+  udp[6] = static_cast<uint8_t>(sum >> 8);
+  udp[7] = static_cast<uint8_t>(sum);
+  testing::Append(&ip, udp);
+  return ip;
+}
+
+/// A ring record of a UDP copy.
+auto UdpRecord(const Bytes& packet, Kind kind = Kind::kPending,
+               const Tuple& key = KeyTuple(), uint32_t base = kBase) -> Bytes {
+  RawEvent ev{};
+  ev.magic = kEventMagic;
+  ev.version = kEventVersion;
+  ev.kind = static_cast<uint8_t>(kind);
+  ev.family = key.family;
+  ev.zone_id = kZone;
+  ev.base_seq = base;
+  ev.ifindex = kLanIf;
+  ev.egress_ifindex = kWanIf;
+  ev.l4_off = 20;
+  ev.len = static_cast<uint16_t>(packet.size());
+  ev.pkt_len = static_cast<uint32_t>(packet.size());
+  ev.proto = kIpProtoUdp;
+  PutRaw(&ev.key, key);
+  PutRaw(&ev.wire, WireTuple());
+  Bytes out(sizeof(ev));
+  std::memcpy(out.data(), &ev, sizeof(ev));
+  testing::Append(&out, packet);
+  return out;
+}
+
+auto UdpKeyOf(const Tuple& t) -> Bytes {
+  ConnKey k = ConnKeyOf(t, kIpProtoUdp);
+  Bytes b(sizeof(k));
+  std::memcpy(b.data(), &k, sizeof(k));
+  return b;
+}
+
+/// A handshake message: what a QUIC client's CRYPTO stream carries.
+auto Message(std::string_view sni) -> Bytes {
+  auto records = testing::TypicalHello(sni);
+  return {records.begin() + 5, records.end()};
+}
+
+/// `msg` cut into `n` Initials of the connection `dcid`.
+auto Initials(const Bytes& msg, size_t n,
+              testing::QuicBytes dcid = {1, 2, 3, 4, 5, 6, 7, 8},
+              uint32_t first_pn = 0) -> std::vector<Bytes> {
+  std::vector<Bytes> out;
+  testing::InitialSpec spec;
+  spec.dcid = std::move(dcid);
+  for (size_t k = 0; k < n; ++k) {
+    size_t s = msg.size() * k / n;
+    size_t e = msg.size() * (k + 1) / n;
+    spec.pn = static_cast<uint32_t>(first_pn + k);
+    out.push_back(testing::SealInitial(
+        spec, testing::CryptoFrameOf(
+                  s, std::span<const uint8_t>(msg).subspan(s, e - s))));
+  }
+  return out;
+}
+
+/// Chrome's captured Initials (tests/fuzz/capture_quic.py), as the
+/// fuzz corpus keeps them.
+auto ReadCapture() -> Bytes {
+  std::ifstream in(std::string(F_SOURCE_DIR) +
+                       "/tests/fuzz/corpus/quic/chrome-h3-1.bin",
+                   std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+class QuicDaemonTest : public DaemonTest {
+ protected:
+  void PendUdp(const Tuple& key = KeyTuple(), uint32_t base = kBase) {
+    ConnValue v{};
+    v.state = 0x01;
+    v.l7_state = static_cast<uint8_t>(State::kPending);
+    v.l7_base = base;
+    v.l7_rule = kRuleNone;
+    ct.entries[UdpKeyOf(key)] = v;
+  }
+
+  auto UdpEntry(const Tuple& key = KeyTuple()) -> ConnValue {
+    return ct.entries[UdpKeyOf(key)];
+  }
+
+  void FeedDatagram(std::span<const uint8_t> quic, Kind kind = Kind::kPending,
+                    uint64_t now = 0) {
+    worker->OnRecord(UdpRecord(UdpPacket(KeyTuple(), quic), kind), now);
+  }
+
+  auto Payload(const Sent& s) -> Bytes {
+    auto info = ReadDatagram(s.packet).value();
+    return {s.packet.begin() + static_cast<std::ptrdiff_t>(info.payload_at),
+            s.packet.end()};
+  }
+};
+
+TEST_F(QuicDaemonTest, TwoInitialsAreReadThenSentOnAfterTheVerdict) {
+  PendUdp();
+  auto ds = Initials(Message("www.good.example"), 2);
+  FeedDatagram(ds[0]);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kPending));
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(worker->Pending(), 1U);
+  FeedDatagram(ds[1]);
+  auto v = UdpEntry();
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(v.l7_rule, 2);
+  EXPECT_EQ(v.l7_guard, 0);
+  ASSERT_EQ(sender.sent.size(), 2U);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& s = sender.sent[i];
+    EXPECT_EQ(s.ifindex, kWanIf);
+    EXPECT_FALSE(s.link);
+    EXPECT_EQ(Payload(s), ds[i]);
+    // The TTL one less, every checksum made again.
+    EXPECT_EQ(s.packet[8], 63);
+    EXPECT_TRUE(DatagramChecksumsOk(s.packet));
+  }
+  EXPECT_EQ(shared->counters.quic_sent.load(), 2U);
+  EXPECT_EQ(shared->counters.allowed.load(), 1U);
+  EXPECT_EQ(worker->Pending(), 0U);
+  EXPECT_EQ(worker->Retained(), 1U);
+}
+
+TEST_F(QuicDaemonTest, ChromesCapturedInitialsInEitherOrder) {
+  auto b = testing::Unframe(std::span<const uint8_t>(ReadCapture()).subspan(1));
+  ASSERT_GE(b.size(), 2U);
+  PendUdp();
+  FeedDatagram(b[1]);
+  FeedDatagram(b[0]);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  ASSERT_EQ(sender.sent.size(), 2U);
+  EXPECT_EQ(Payload(sender.sent[0]), b[1]);
+  EXPECT_EQ(Payload(sender.sent[1]), b[0]);
+}
+
+TEST_F(QuicDaemonTest, ADeniedNameIsDiscardedAndNamed) {
+  PendUdp();
+  FeedDatagram(Initials(Message("x.bad.example"), 1)[0]);
+  auto v = UdpEntry();
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(v.l7_rule, 0);
+  // QUIC has no reset a box could send: nothing at all goes out.
+  EXPECT_TRUE(sender.sent.empty());
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_EQ(drops.notices[0].name, "x.bad.example");
+  EXPECT_EQ(drops.notices[0].block_rule, 0U);
+  EXPECT_EQ(worker->Flows(), 0U);
+}
+
+TEST_F(QuicDaemonTest, NotQuicIsDecidedAtOnceWithNoName) {
+  PendUdp();
+  Bytes dns = {0x12, 0x34, 0x01, 0x00, 0x00, 0x01};
+  FeedDatagram(dns);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(Payload(sender.sent[0]), dns);
+  EXPECT_EQ(shared->counters.absent.load(), 1U);
+}
+
+TEST_F(QuicDaemonTest, AConflictingInitialIsNeverSent) {
+  PendUdp();
+  auto good = Initials(Message("www.good.example"), 1);
+  auto evil = Initials(Message("x.bad.example"), 1);
+  // Both before the verdict reached the datapath: the first decides.
+  FeedDatagram(good[0]);
+  FeedDatagram(evil[0]);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(Payload(sender.sent[0]), good[0]);
+  EXPECT_EQ(shared->counters.quic_unsent.load(), 1U);
+}
+
+TEST_F(QuicDaemonTest, TheGuardSendsOnARetransmissionAndTheServersDcid) {
+  PendUdp();
+  auto good = Initials(Message("www.good.example"), 1);
+  FeedDatagram(good[0]);
+  sender.sent.clear();
+  // The client's retransmission: the same bytes, a later number.
+  auto again =
+      Initials(Message("www.good.example"), 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  FeedDatagram(again[0], Kind::kGuard);
+  // An Initial with the server's CID as its DCID and the first DCID's
+  // keys, carrying an ACK: the same connection.
+  testing::InitialSpec spec;
+  spec.dcid = {0xaa, 0xbb, 0xcc, 0xdd};
+  spec.keys = quic::DeriveInitialKeys(quic::kVersion1,
+                                      Bytes{1, 2, 3, 4, 5, 6, 7, 8});
+  spec.pn = 2;
+  auto ack = testing::SealInitial(spec, Bytes{0x02, 0x00, 0x00, 0x00, 0x00});
+  FeedDatagram(ack, Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 2U);
+  EXPECT_EQ(Payload(sender.sent[0]), again[0]);
+  EXPECT_EQ(Payload(sender.sent[1]), ack);
+  EXPECT_EQ(shared->counters.quic_guard_sent.load(), 2U);
+}
+
+TEST_F(QuicDaemonTest, TheGuardDropsOtherBytesOfTheDecidedConnection) {
+  PendUdp();
+  FeedDatagram(Initials(Message("www.good.example"), 1)[0]);
+  sender.sent.clear();
+  // A "retransmission" of the decided connection with another name:
+  // what the server would take if the first never reached it.
+  FeedDatagram(Initials(Message("x.bad.example"), 1)[0], Kind::kGuard);
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(shared->counters.quic_unsent.load(), 1U);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+}
+
+TEST_F(QuicDaemonTest, ASecondConnectionOnTheTupleIsDecidedForItself) {
+  PendUdp();
+  FeedDatagram(Initials(Message("www.good.example"), 1)[0]);
+  sender.sent.clear();
+  // A new connection (another DCID) to a denied name on the allowed
+  // tuple: a QUIC server would take it as a connection of its own.
+  auto bad = Initials(Message("x.bad.example"), 2, {9, 9, 9, 9, 9, 9, 9, 9});
+  FeedDatagram(bad[0], Kind::kGuard);
+  FeedDatagram(bad[1], Kind::kGuard);
+  EXPECT_TRUE(sender.sent.empty());
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_EQ(drops.notices[0].name, "x.bad.example");
+  // The tuple's entry is the first connection's, still allowed.
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  // And one to an allowed name goes on.
+  auto ok = Initials(Message("www.ok.example"), 1, {7, 7, 7, 7});
+  FeedDatagram(ok[0], Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 1U);
+  EXPECT_EQ(Payload(sender.sent[0]), ok[0]);
+}
+
+TEST_F(QuicDaemonTest, AfterARestartAGuardedInitialIsDecidedForItself) {
+  // The entry was allowed by an f-l7 before this one.
+  PendUdp();
+  ct.entries[UdpKeyOf(KeyTuple())].l7_state =
+      static_cast<uint8_t>(State::kAllow);
+  ct.entries[UdpKeyOf(KeyTuple())].l7_rule = 2;
+  FeedDatagram(Initials(Message("x.bad.example"), 1)[0], Kind::kGuard);
+  EXPECT_TRUE(sender.sent.empty());
+  EXPECT_EQ(drops.notices.size(), 1U);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  FeedDatagram(Initials(Message("www.ok.example"), 1, {5, 5, 5, 5})[0],
+               Kind::kGuard);
+  EXPECT_EQ(sender.sent.size(), 1U);
+}
+
+TEST_F(QuicDaemonTest, TheDeadlineDecidesWithWhatCame) {
+  PendUdp();
+  auto ds = Initials(Message("x.bad.example"), 2);
+  // Only the first half, which does not hold the name.
+  FeedDatagram(ds[0], Kind::kPending, 0);
+  worker->Sweep(4000 * kMs);
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kPending));
+  worker->Sweep(6000 * kMs);
+  // No name: the deny-list rule is false, the redirect allows it.
+  EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
+  EXPECT_EQ(shared->counters.deadline.load(), 1U);
+  EXPECT_EQ(sender.sent.size(), 1U);
+}
+
+TEST_F(QuicDaemonTest, TheRetainTimeLetsADecidedFlowGo) {
+  PendUdp();
+  FeedDatagram(Initials(Message("www.good.example"), 1)[0], Kind::kPending, 0);
+  EXPECT_EQ(worker->Flows(), 1U);
+  worker->Sweep(11'000 * kMs);
+  EXPECT_EQ(worker->Flows(), 0U);
+  EXPECT_EQ(shared->counters.retained.load(), 0);
+}
+
+TEST_F(QuicDaemonTest, TheCapsRefuseAPendingFlow) {
+  for (uint16_t port = 1; port <= 4; ++port) {
+    Tuple key = KeyTuple(static_cast<uint16_t>(61000 + port));
+    PendUdp(key);
+    auto half = Initials(Message("www.good.example"), 2)[0];
+    worker->OnRecord(UdpRecord(UdpPacket(key, half), Kind::kPending, key), 0);
+  }
+  // Three per source: the fourth is refused, its entry denied.
+  EXPECT_EQ(shared->counters.cap_source.load(), 1U);
+  EXPECT_EQ(UdpEntry(KeyTuple(61004)).l7_state,
+            static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(worker->Pending(), 3U);
+}
+
+TEST_F(QuicDaemonTest, ACopyOfAFlowNeitherPendingNorAllowedIsDropped) {
+  FeedDatagram(Initials(Message("www.good.example"), 1)[0]);
+  EXPECT_EQ(shared->counters.late_dropped.load(), 1U);
+  EXPECT_TRUE(sender.sent.empty());
+}
+
+TEST(L7DatagramTest, ForwardKeepsANoChecksumDatagramAndFixesAPartialOne) {
+  Tuple key = KeyTuple();
+  Bytes payload = {1, 2, 3};
+  Bytes p = UdpPacket(key, payload);
+  // Zero: sent with none, and kept so.
+  p[26] = 0;
+  p[27] = 0;
+  std::array<uint8_t, 64> out{};
+  size_t n = ForwardDatagram(p, out);
+  ASSERT_EQ(n, p.size());
+  EXPECT_EQ(out[26], 0);
+  EXPECT_EQ(out[27], 0);
+  EXPECT_TRUE(DatagramChecksumsOk(std::span<const uint8_t>(out).first(n)));
+  // A checksum offload's partial sum: made whole.
+  p[26] = 0x12;
+  p[27] = 0x34;
+  n = ForwardDatagram(p, out);
+  EXPECT_TRUE(DatagramChecksumsOk(std::span<const uint8_t>(out).first(n)));
+  // A TTL of 1: forwarding drops it, and so does this.
+  Bytes last = UdpPacket(key, payload, 1);
+  EXPECT_EQ(ForwardDatagram(last, out), 0U);
+  // Not a datagram: a UDP length past the IP payload.
+  Bytes bad = UdpPacket(key, payload);
+  bad[25] = 50;
+  EXPECT_FALSE(ReadDatagram(bad));
+  EXPECT_EQ(ForwardDatagram(bad, out), 0U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)

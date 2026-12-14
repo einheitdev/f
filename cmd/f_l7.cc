@@ -41,6 +41,7 @@
 #include "f/l7/daemon.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
+#include "f/l7/quic.h"
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
 #include "f/l7/seccomp.h"
@@ -538,6 +539,14 @@ auto main(int argc, char** argv) -> int {
   sigaction(SIGTERM, &sa, nullptr);
   sigaction(SIGINT, &sa, nullptr);
   std::signal(SIGPIPE, SIG_IGN);
+
+  // QUIC's Initial keys and AES are OpenSSL's libcrypto, whose first
+  // use reads its configuration and loads its provider: done here,
+  // before the seccomp filter, which would refuse what that takes.
+  if (!f::l7::quic::Warm()) {
+    spdlog::warn("libcrypto has no AES-128-GCM: QUIC flows are decided "
+                 "with their names absent");
+  }
 
   // Before a byte of anyone's is read, and before the first thread, so
   // every thread is under it. No filter, no f-l7: the policy's fail

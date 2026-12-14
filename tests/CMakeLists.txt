@@ -30,7 +30,7 @@ foreach(test_source ${test_sources})
       einheit_ui_adapter_fw_views
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(eval|facts|http|reassembly|segments|tls)$")
+  elseif(test_name MATCHES "^test_l7_(eval|facts|http|quic|reassembly|segments|tls)$")
     # f-l7's core library alone: no engine, no BPF.
     target_link_libraries(${test_name} PRIVATE
       libf-l7
@@ -325,12 +325,12 @@ endif()
 # corpus (tests/fuzz/corpus/<target>), so every build replays every
 # seed and every crash ever found and kept there. The libFuzzer build
 # itself is F_FUZZ (tests/fuzz/CMakeLists.txt).
-foreach(target tls http reassembly packets ruleset)
+foreach(target tls http reassembly packets ruleset quic)
   add_executable(l7_fuzz_replay_${target}
     ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_l7_${target}.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/replay_main.cc)
   target_include_directories(l7_fuzz_replay_${target} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
+    ${CMAKE_CURRENT_SOURCE_DIR}/fuzz ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(l7_fuzz_replay_${target} PRIVATE libf-l7)
   add_test(NAME L7FuzzCorpus.${target}
     COMMAND l7_fuzz_replay_${target}
@@ -340,6 +340,7 @@ endforeach()
 # What the parsers make of a file, as JSON: the C++ side of the
 # differential test against fwl's own parser (tests/fuzz/differential.py).
 add_executable(l7_dump ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/l7_dump.cc)
+target_include_directories(l7_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(l7_dump PRIVATE libf-l7)
 if(Python3_FOUND)
   # The C++ parsers against fwl/fwl/l7_parse.py over the seed corpus;

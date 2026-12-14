@@ -135,6 +135,12 @@ struct TlsResult {
 /// never changes as bytes are appended.
 auto ParseClientHello(std::span<const uint8_t> stream) -> TlsResult;
 
+/// Parses a bare handshake message, as QUIC's CRYPTO stream carries
+/// the ClientHello (RFC 9001 § 4: no TLS records). The same answers
+/// with the same prefix property; `records` is 0 and `length` the
+/// message's own (its 4-byte header and body).
+auto ParseClientHelloMessage(std::span<const uint8_t> message) -> TlsResult;
+
 auto TlsStatusName(TlsStatus status) -> std::string_view;
 auto TlsErrorName(TlsError error) -> std::string_view;
 

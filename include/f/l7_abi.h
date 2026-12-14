@@ -64,6 +64,11 @@ inline constexpr uint8_t kFlagTruncated = 0x01;
 inline constexpr size_t kCopyMax = 8192;
 inline constexpr uint8_t kCopiesPending = 64;
 inline constexpr uint8_t kCopiesMax = 192;
+/// A pending UDP flow's datagrams copied at most (`l7_abi.COPIES_UDP`).
+inline constexpr uint8_t kCopiesUdp = 4;
+/// The IP protocols the park holds: TCP, and UDP (QUIC) since phase 2.
+inline constexpr uint8_t kIpProtoTcp = 6;
+inline constexpr uint8_t kIpProtoUdp = 17;
 inline constexpr size_t kRings = 4;
 inline constexpr size_t kRingBytes = size_t{4} << 20;
 inline constexpr uint64_t kHeartbeatStaleNs = 1'000'000'000;
@@ -123,7 +128,7 @@ inline constexpr std::array<std::string_view, 8> kRefusalReasons = {
     "no_link", "other_macs", "not_held",          "generic_xdp"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 32> kStatNames = {
+inline constexpr std::array<std::string_view, 33> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -155,7 +160,12 @@ inline constexpr std::array<std::string_view, 32> kStatNames = {
     "tc_rst_client",
     "tc_fail",
     "local",
-    "link_refused"};
+    "link_refused",
+    "udp_new"};
+
+/// The slot of `link_refused`, which the link guard counts.
+inline constexpr uint32_t kStatLinkRefused = 31;
+static_assert(kStatNames.at(kStatLinkRefused) == "link_refused");
 
 /// The program name of a zone's tc ingress companion (LAYER7_PHASE1.md
 /// milestone 7): what fwd attaches beside the zone's XDP program.
@@ -194,7 +204,10 @@ struct RawEvent {
   /// 0 for none (docs/FWL_V04_SPEC.md § Layer 7, "The datapath tail").
   uint16_t tail;
   uint32_t pkt_len;
-  uint32_t pad2;
+  /// The copied packet's IP protocol, TCP or UDP (QUIC); padding before
+  /// QUIC, so 0 reads as TCP.
+  uint8_t proto;
+  uint8_t pad3[3];
   uint64_t ts_ns;
   RawTuple key;
   RawTuple wire;
@@ -297,6 +310,8 @@ struct Event {
   /// `RawEvent::tail`.
   uint16_t tail = 0;
   uint32_t pkt_len = 0;
+  /// TCP or UDP (`RawEvent::proto`, 0 read as TCP).
+  uint8_t proto = kIpProtoTcp;
   uint64_t ts_ns = 0;
   /// The flow as the box routes it: what conntrack keys.
   Tuple key;
@@ -324,8 +339,8 @@ auto DecodeEvent(std::span<const uint8_t> record)
     -> std::expected<Event, DecodeError>;
 
 /// The conntrack key of a tuple of family 4, and of family 6.
-auto ConnKeyOf(const Tuple& tuple) -> ConnKey;
-auto ConnKey6Of(const Tuple& tuple) -> ConnKey6;
+auto ConnKeyOf(const Tuple& tuple, uint8_t proto = kIpProtoTcp) -> ConnKey;
+auto ConnKey6Of(const Tuple& tuple, uint8_t proto = kIpProtoTcp) -> ConnKey6;
 
 /// A decision as f-l7 writes it.
 struct Verdict {

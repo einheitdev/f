@@ -1,0 +1,24 @@
+name: "QUIC with l7_unavailable = bypass: f-l7 gone, a held flow is allowed uninspected"
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  zone lan = [lan0] { l7_unavailable = bypass }
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  redirect to wan
+table_data:
+  blocked: ["*.tiktok.com=1"]
+ingress_zone: lan
+sequence:
+  - name: "an Initial to a blocked name passes uninspected"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, sni="www.tiktok.com")
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { udp_new: 1, unavailable_bypass: 1 }, state: allow, rule: bypass }
+  - name: "a client Initial on it, f-l7 still gone, passes too"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, sni="www.tiktok.com", pn=1)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { guard_stale: 1 }, state: allow, rule: bypass }

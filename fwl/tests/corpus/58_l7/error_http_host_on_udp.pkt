@@ -1,0 +1,8 @@
+name: "http.host on UDP is refused: HTTP/1 is TCP's, and QUIC carries tls.* alone"
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == udp and pkt.dst_port == 80 and http.host == "a.example"
+test_packet:
+  builder: udp(dst_port=80)
+expected:
+  compiles: false

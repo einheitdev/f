@@ -223,14 +223,16 @@ def frame(src: str, dst: str, sport: int, dport: int, *, seq: int = 0,
   return out
 
 
-def ct_key(src: str, dst: str, sport: int, dport: int) -> tuple[str, bytes]:
-  """The conntrack map and key of a TCP flow (client to server)."""
+def ct_key(src: str, dst: str, sport: int, dport: int,
+           proto: int = 6) -> tuple[str, bytes]:
+  """The conntrack map and key of a flow (client to server), TCP unless
+  `proto` says UDP (17)."""
   a, b = ipaddress.ip_address(src), ipaddress.ip_address(dst)
   if a.version == 4:
     return "conntrack", struct.pack("<4s4sHHB3x", a.packed, b.packed,
-                                    sport, dport, 6)
+                                    sport, dport, proto)
   return "conntrack6", struct.pack("<16s16sHHB3x", a.packed, b.packed,
-                                   sport, dport, 6)
+                                   sport, dport, proto)
 
 
 # The maps a bundle's pins make one across its objects.
@@ -413,9 +415,9 @@ class L7Bench:
     return self._lib.bpf_map_update_elem(self._map_fd(name), k, v, flags)
 
   def ct(self, src: str, dst: str, sport: int,
-         dport: int) -> l7_abi.CtValue | None:
+         dport: int, proto: int = 6) -> l7_abi.CtValue | None:
     """The flow's conntrack entry, or None."""
-    name, key = ct_key(src, dst, sport, dport)
+    name, key = ct_key(src, dst, sport, dport, proto)
     raw = self._lookup(name, key, l7_abi.CT_VALUE_SIZE)
     return l7_abi.CtValue.unpack(raw) if raw is not None else None
 
@@ -427,11 +429,12 @@ class L7Bench:
       raise OSError(ctypes.get_errno(), f"update of {name} failed")
 
   def verdict(self, src: str, dst: str, sport: int, dport: int,
-              state: int, guard: int = 0, rule: int = 0) -> bool:
+              state: int, guard: int = 0, rule: int = 0,
+              proto: int = 6) -> bool:
     """What f-l7 writes on a decision: the L7 fields of the existing
     entry, read, changed and written back with BPF_EXIST so a reaped
     entry is not made again. False if the entry is gone."""
-    name, key = ct_key(src, dst, sport, dport)
+    name, key = ct_key(src, dst, sport, dport, proto)
     raw = self._lookup(name, key, l7_abi.CT_VALUE_SIZE)
     if raw is None:
       return False

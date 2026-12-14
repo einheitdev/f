@@ -1,8 +1,11 @@
 /// @file l7_dump.cc
 /// @brief What f-l7's parsers make of each file given, one JSON object
 /// a line: the C++ side of the differential test against
-/// `fwl/fwl/l7_parse.py` (tests/fuzz/differential.py), and a way to
-/// look at a captured hello.
+/// `fwl/fwl/l7_parse.py` and `fwl/fwl/l7_quic.py`
+/// (tests/fuzz/differential.py), and a way to look at a captured hello.
+/// With `--quic` first, each file is a flow's datagrams as
+/// `fuzz_l7_quic`'s mode 0 takes them (capture_quic.py), read by
+/// `quic::InitialReader`.
 
 #include <cstdio>
 #include <fstream>
@@ -14,7 +17,9 @@
 #include <vector>
 
 #include "f/l7/facts.h"
+#include "f/l7/quic.h"
 #include "f/l7/tls.h"
+#include "support/quic_seal.h"
 
 namespace {
 
@@ -82,10 +87,49 @@ auto Dump(const std::string& path, const std::vector<uint8_t>& bytes)
   return j;
 }
 
+/// What `quic::InitialReader` makes of a flow's datagrams: each one's
+/// kind, then the status (finished), the error, the version and the
+/// hello's fields.
+auto DumpQuic(const std::string& path, const std::vector<uint8_t>& bytes)
+    -> nlohmann::json {
+  nlohmann::json j;
+  j["file"] = path;
+  f::l7::quic::InitialReader r;
+  nlohmann::json kinds = nlohmann::json::array();
+  if (!bytes.empty()) {
+    for (const auto& d : f::l7::testing::Unframe(
+             std::span<const uint8_t>(bytes).subspan(1))) {
+      kinds.push_back(f::l7::quic::DatagramKindName(r.Add(d)));
+    }
+  }
+  r.Finish();
+  j["kinds"] = kinds;
+  j["status"] = f::l7::quic::HelloStatusName(r.Status());
+  j["version"] = r.Version();
+  j["sni"] = nullptr;
+  j["alpn"] = nlohmann::json::array();
+  j["ech"] = false;
+  if (r.Status() == f::l7::quic::HelloStatus::kHello) {
+    const auto& h = r.Tls().hello;
+    if (h.sni_status == f::l7::FieldStatus::kValid) {
+      j["sni"] = h.sni;
+    }
+    for (const auto& p : h.alpn) {
+      j["alpn"].push_back(Bytes(p));
+    }
+    j["ech"] = h.ech;
+  }
+  return j;
+}
+
 }  // namespace
 
 auto main(int argc, char** argv) -> int {
   auto args = std::span(argv, static_cast<size_t>(argc)).subspan(1);
+  bool quic = !args.empty() && std::string(args[0]) == "--quic";
+  if (quic) {
+    args = args.subspan(1);
+  }
   for (const char* path : args) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -94,7 +138,8 @@ auto main(int argc, char** argv) -> int {
     }
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
-    std::cout << Dump(path, bytes).dump() << "\n";
+    std::cout << (quic ? DumpQuic(path, bytes) : Dump(path, bytes)).dump()
+              << "\n";
   }
   return 0;
 }

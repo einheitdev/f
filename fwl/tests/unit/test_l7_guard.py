@@ -57,7 +57,8 @@ class TestTheBundle:
 
   def test_the_abi(self):
     assert l7_abi.REFUSAL_SIZE == 72
-    assert l7_abi.STATS[-1] == "link_refused"
+    # fwd's link guard counts this slot (`kStatLinkRefused`).
+    assert l7_abi.STATS[31] == "link_refused"
     d = l7_abi.c_defines()
     assert f"#define FWL_L7_CFG_LINK_MARK {l7_abi.CFG_LINK_MARK}" in d
     for value, name in l7_abi.REFUSAL_REASONS.items():

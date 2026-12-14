@@ -214,8 +214,8 @@ class PktStep:
 _BUILDER_RE = re.compile(
   r"""
   ^\s*
-  (?P<proto>icmp6err|icmperr|tcp6|udp6|icmp6|tls6|http6|tcp|udp|icmp|eth
-  |tls|http)
+  (?P<proto>icmp6err|icmperr|tcp6|udp6|icmp6|tls6|http6|quic6|tcp|udp|icmp
+  |eth|tls|http|quic)
   \s*\(\s*
   (?P<args>.*?)
   \s*\)\s*$
@@ -435,6 +435,19 @@ _PAYLOAD_BUILDER_FIELDS = frozenset({
   "payload_hex", "dns_name", "dns_answers", "dns_rcode", "dns_qr",
   "dns_opcode", "dns_qdcount", "dns_ancount", "dns_compress",
 })
+# The QUIC builders (LAYER7_REDESIGN.md § 4): a UDP datagram carrying
+# one of a client's first Initial packets, real bytes from `l7_quic`,
+# protected with the Initial keys of `version` (1 or 2) and the DCID
+# `dcid_hex` (default 0001020304050607). The ClientHello is `l7_hello`'s
+# (`sni`, `alpn`, `ech`, `grease`, `pq`), cut into `initials` packets
+# (default 1), each in a datagram of its own padded to 1,200 bytes;
+# `part` picks which (default 0). `chaos` splits each packet's share
+# into three CRYPTO frames out of order, as Chrome does. `pn` is the
+# first packet number (default 0).
+_QUIC_BUILDER_FIELDS = frozenset({
+  "sni", "alpn", "ech", "grease", "pq", "version", "dcid_hex",
+  "initials", "part", "chaos", "pn",
+})
 _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
   "eth": _ETH_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS,
   "tcp": (_TCP_BUILDER_FIELDS | _VLAN_BUILDER_FIELDS
@@ -468,6 +481,11 @@ _BUILDER_FIELD_TABLE: dict[str, frozenset[str]] = {
                       "dst_port", "hop_limit"}) | _VLAN_BUILDER_FIELDS
            | _FRAG_BUILDER_FIELDS | _PAYLOAD_BUILDER_FIELDS
            | _EXT6_BUILDER_FIELDS),
+  "quic": (frozenset({"src_ip", "dst_ip", "src_port", "dst_port", "ttl"})
+           | _VLAN_BUILDER_FIELDS | _QUIC_BUILDER_FIELDS),
+  "quic6": (frozenset({"src_ip", "dst_ip", "src_port", "dst_port",
+                       "hop_limit"}) | _VLAN_BUILDER_FIELDS
+            | _QUIC_BUILDER_FIELDS | _EXT6_BUILDER_FIELDS),
   # `hbh` puts a hop-by-hop options header ahead of the message, as an
   # MLD message has one (HBH6_PROTO).
   "icmp6": (frozenset({"src_ip", "dst_ip", "type",
@@ -586,6 +604,36 @@ def l7_segment_fields(proto: str, fields: dict[str, Any]) -> dict[str, Any]:
   if not any(f in fields for f in ("syn", "ack", "fin", "rst", "psh")):
     out["ack"] = True
     out["psh"] = True
+  return out
+
+
+def quic_datagram_fields(proto: str, fields: dict[str, Any]
+                         ) -> dict[str, Any]:
+  """A `quic(...)` builder's fields as the `udp` (or `udp6`) builder's:
+  the Initial datagram asked for as its payload."""
+  from . import l7_hello
+  from . import l7_quic
+  out = {k: v for k, v in fields.items() if k not in _QUIC_BUILDER_FIELDS}
+  out["proto"] = "udp6" if proto.endswith("6") else "udp"
+  out.setdefault("dst_port", 443)
+  alpn = [a for a in str(fields.get("alpn", "h3")).split(";") if a]
+  hello = l7_quic.hello_message(l7_hello.client_hello(
+    sni=fields.get("sni", "example.com"), alpn=alpn,
+    ech=bool(fields.get("ech", False)),
+    grease=bool(fields.get("grease", False)),
+    pq=bool(fields.get("pq", False))))
+  version = {1: l7_quic.VERSION_1, 2: l7_quic.VERSION_2}[
+    int(fields.get("version", 1))]
+  dcid = bytes.fromhex(str(fields.get("dcid_hex", "0001020304050607")))
+  datagrams = l7_quic.client_initials(
+    hello, version=version, dcid=dcid,
+    initials=int(fields.get("initials", 1)),
+    chaos=bool(fields.get("chaos", False)),
+    first_pn=int(fields.get("pn", 0)))
+  part = int(fields.get("part", 0))
+  if not 0 <= part < len(datagrams):
+    raise ValueError(f"part {part} of {len(datagrams)}")
+  out["payload_hex"] = datagrams[part].hex()
   return out
 
 
@@ -1044,6 +1092,8 @@ def _build_v6_packet(fields: dict[str, Any]) -> Packet:
       "src_port": src_port,
       "dst_port": dst_port,
     }
+    if payload:
+      decoded["payload"] = payload
   elif proto == "icmp6err":
     next_header = _IPPROTO_ICMPV6
     proto_str = "icmp6"
@@ -1392,6 +1442,8 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     return _build_eth_frame(fields)
   if proto in ("tls", "tls6", "http", "http6"):
     return build_packet(l7_segment_fields(proto, fields))
+  if proto in ("quic", "quic6"):
+    return build_packet(quic_datagram_fields(proto, fields))
   if proto in ("tcp6", "udp6", "icmp6", "icmp6err"):
     return _build_v6_packet(fields)
   src_ip = fields.get("src_ip", "1.1.1.1")
@@ -1427,6 +1479,9 @@ def build_packet(fields: dict[str, Any]) -> Packet:
     ) + payload
     decoded = {k: v for k, v in fields.items()
                if k not in _PAYLOAD_BUILDER_FIELDS}
+    # The datagram's bytes, which the Layer 7 park holds for f-l7.
+    if payload:
+      decoded["payload"] = payload
     decoded.setdefault("src_ip", src_ip)
     decoded.setdefault("dst_ip", dst_ip)
     # The builder writes 64 when the .pkt does not say; without

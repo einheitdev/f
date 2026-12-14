@@ -12764,6 +12764,7 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
     zones=program.zones,
     l7_reply=bundle_holds_l7(program),
     l7_tc_holders=tc_holding_zones(program),
+    l7_udp=l7park.holds_udp(program),
   )
 
 
@@ -12778,6 +12779,7 @@ def _emit_zone_source(
   accel: bool = False,
   zones: list[ast.ZoneDecl] | None = None,
   l7_reply: bool = False,
+  l7_udp: bool = False,
   l7_tc_holders: frozenset = frozenset(),
 ) -> str:
   """Emit one zone's complete BPF C source.
@@ -12837,7 +12839,9 @@ def _emit_zone_source(
   A `@tc_egress` object of such a bundle skips its policy for a packet
   carrying f-l7's mark (milestone 5), and the one of a zone in
   `l7_tc_holders` (`tc_holding_zones`: its @tc_ingress block holds
-  flows) runs the server-facing check.
+  flows) runs the server-facing check. `l7_udp`: some `@xdp` block of
+  the unit holds UDP (QUIC; `l7park.holds_udp`), so the park and the
+  server-facing check of this object read UDP too.
 
   Tier 1: prelude + per-rule blocks + final return.
   Tier 2: prelude + locals declaration + statement-by-statement body.
@@ -13357,8 +13361,8 @@ def _emit_zone_source(
     # park strips the SYN itself (`l7park.TC_HELPERS`).
     if park is not None and not target.is_tc:
       route_helpers = l7park.note_redirects(route_helpers)
-    route_helpers = (l7park.early(target.is_tc) + "\n" + route_helpers
-                     + l7park.late(target.is_tc))
+    route_helpers = (l7park.early(target.is_tc, l7_udp) + "\n"
+                     + route_helpers + l7park.late(target.is_tc))
     hold = (_emit_condition(park.hold, counter_slots, zone_name,
                             counters=names.counters())
             if park is not None else None)
@@ -13853,7 +13857,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   for zp in program.programs:
     files[f"{object_stem(zp)}.bpf.c"] = _emit_zone_source(
       zp, pinned_shared=True, force_nat=bundle_nat, l7_reply=bundle_l7,
-      l7_tc_holders=tc_holders,
+      l7_tc_holders=tc_holders, l7_udp=l7park.holds_udp(program),
       helpers=program.helpers, tables=table_decls_by_name(program),
       iface_counts=zone_iface_counts(program.zones),
       endpoints=program.endpoints,

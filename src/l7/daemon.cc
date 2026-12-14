@@ -107,23 +107,23 @@ class RstSink : public PacketSink {
   Counters* counters_;
 };
 
-auto KeyBytes(const Tuple& key, std::array<uint8_t, sizeof(ConnKey6)>* out)
-    -> std::span<const uint8_t> {
-  if (key.family == kFamilyIpv4) {
-    ConnKey k = ConnKeyOf(key);
-    std::memcpy(out->data(), &k, sizeof(k));
-    return {out->data(), sizeof(k)};
-  }
-  ConnKey6 k = ConnKey6Of(key);
-  std::memcpy(out->data(), &k, sizeof(k));
-  return {out->data(), sizeof(k)};
-}
-
 void Bump(std::atomic<uint64_t>& c) {
   c.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace
+
+auto KeyBytes(const Tuple& key, std::array<uint8_t, sizeof(ConnKey6)>* out,
+              uint8_t proto) -> std::span<const uint8_t> {
+  if (key.family == kFamilyIpv4) {
+    ConnKey k = ConnKeyOf(key, proto);
+    std::memcpy(out->data(), &k, sizeof(k));
+    return {out->data(), sizeof(k)};
+  }
+  ConnKey6 k = ConnKey6Of(key, proto);
+  std::memcpy(out->data(), &k, sizeof(k));
+  return {out->data(), sizeof(k)};
+}
 
 auto CounterValues(const Counters& c)
     -> std::vector<std::pair<std::string_view, int64_t>> {
@@ -164,6 +164,11 @@ auto CounterValues(const Counters& c)
       {"names_suppressed", v(c.names_suppressed)},
       {"table_updates", v(c.table_updates)},
       {"table_update_errors", v(c.table_update_errors)},
+      {"quic_flows", v(c.quic_flows)},
+      {"quic_sent", v(c.quic_sent)},
+      {"quic_guard_sent", v(c.quic_guard_sent)},
+      {"quic_guard_dropped", v(c.quic_guard_dropped)},
+      {"quic_unsent", v(c.quic_unsent)},
       {"pending", c.pending.load(std::memory_order_relaxed)},
       {"retained", c.retained.load(std::memory_order_relaxed)},
   };
@@ -277,22 +282,27 @@ auto Worker::MapOf(uint8_t family) const -> CtMap* {
   return family == kFamilyIpv4 ? maps_.ct4 : maps_.ct6;
 }
 
-auto Worker::LookupEntry(const Tuple& key, ConnValue* out) const -> bool {
+auto Worker::LookupEntry(const Tuple& key, ConnValue* out,
+                         uint8_t proto) const -> bool {
   CtMap* map = MapOf(key.family);
   if (map == nullptr) {
     return false;
   }
   std::array<uint8_t, sizeof(ConnKey6)> buf{};
-  return map->Lookup(KeyBytes(key, &buf), out);
+  return map->Lookup(KeyBytes(key, &buf, proto), out);
 }
 
 auto Worker::Pending() const -> size_t {
-  return static_cast<size_t>(std::ranges::count_if(
-      flows_, [](const auto& kv) { return !kv.second.decided; }));
+  return static_cast<size_t>(
+      std::ranges::count_if(
+          flows_, [](const auto& kv) { return !kv.second.decided; }) +
+      std::ranges::count_if(quic_flows_, [](const auto& kv) {
+        return !kv.second.written && !kv.second.entry_decided;
+      }));
 }
 
 auto Worker::Retained() const -> size_t {
-  return flows_.size() - Pending();
+  return Flows() - Pending();
 }
 
 auto Worker::ServerHop(const Flow& flow) const -> Hop {
@@ -341,7 +351,7 @@ void Worker::OnRecord(std::span<const uint8_t> record, uint64_t now_ns) {
     size_t cut = ev->l4_off - kIpv6Fixed;
     flat.assign(ev->data.begin(), ev->data.begin() + kIpv6Fixed);
     flat.insert(flat.end(), ev->data.begin() + ev->l4_off, ev->data.end());
-    flat[kIpv6NextHeader] = kIpProtoTcp;
+    flat[kIpv6NextHeader] = ev->proto;
     size_t payload =
         std::min<size_t>(ev->pkt_len, ev->data.size()) - ev->l4_off;
     flat[kIpv6PayloadLen] = static_cast<uint8_t>(payload >> kByteBits);
@@ -350,6 +360,10 @@ void Worker::OnRecord(std::span<const uint8_t> record, uint64_t now_ns) {
     ev->pkt_len -= static_cast<uint32_t>(cut);
     ev->l4_off = kIpv6Fixed;
     Bump(c.ext_headers);
+  }
+  if (ev->proto == kIpProtoUdp) {
+    OnDatagram(*ev, now_ns);
+    return;
   }
   auto info = ReadHeader(ev->data);
   size_t avail = std::min<size_t>(ev->data.size(), ev->pkt_len);
@@ -749,6 +763,7 @@ void Worker::Resend(const Flow& flow, size_t upto, const Copy& copy,
 }
 
 void Worker::Sweep(uint64_t now_ns) {
+  SweepQuic(now_ns);
   const Limits& limits = shared_->GetLimits();
   std::vector<FlowId> done;
   std::vector<FlowId> due;

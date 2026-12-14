@@ -12,6 +12,12 @@ The inputs: every file of `tests/fuzz/corpus/{tls,http}`; for each, a
 spread of its prefixes and a deterministic set of single-byte changes;
 and every file under each `--extra` directory (a fuzzer's corpus).
 
+QUIC the same way: every flow of `tests/fuzz/corpus/quic` (mode 0, its
+datagrams as captured), with its datagrams reordered, dropped and
+changed a byte at a time, through `quic::InitialReader` (`l7_dump
+--quic`) and `fwl/fwl/l7_quic.py`'s `Reader`: each datagram's kind,
+the status, the version and the hello's fields.
+
 Exits 77 (ctest's skip) while `fwl/fwl/l7_parse.py` does not exist.
 
   differential.py --dump build/tests/l7_dump --repo . [--extra DIR ...]
@@ -70,7 +76,55 @@ def variants(name, data, rng):
     b[i] = rng.choice((0, 1, 0x7F, 0xFF, b[i] ^ 0x01, b[i] ^ 0x80))
     yield f"{name}@{i}={b[i]}", bytes(b)
 
-def dump(binary, inputs, tmp):
+def frames(data):
+  """A QUIC corpus file's datagrams (after its mode byte)."""
+  out, at = [], 1
+  while at + 2 <= len(data):
+    n = int.from_bytes(data[at:at + 2], "big")
+    out.append(data[at + 2:at + 2 + n])
+    at += 2 + n
+  return out
+
+def framed(datagrams):
+  """Datagrams as a mode 0 QUIC corpus file."""
+  return b"\0" + b"".join(len(d).to_bytes(2, "big") + d for d in datagrams)
+
+def quic_variants(name, data, rng):
+  """(name, bytes) of a QUIC flow: as it is, reversed, each datagram
+  alone, and single-byte changes in its first datagrams."""
+  ds = frames(data)
+  yield name, data
+  yield f"{name}[reversed]", framed(ds[::-1])
+  for i in range(len(ds)):
+    yield f"{name}[{i}]", framed([ds[i]])
+  for _ in range(MUTATIONS if ds else 0):
+    k = rng.randrange(min(2, len(ds)))
+    d = bytearray(ds[k])
+    i = rng.randrange(min(len(d), 64)) if rng.random() < 0.5 else (
+      rng.randrange(len(d)))
+    d[i] ^= rng.choice((0x01, 0x80, 0xFF))
+    yield f"{name}#{k}@{i}", framed(ds[:k] + [bytes(d)] + ds[k + 1:])
+
+def quic_python_view(module, data):
+  """What `fwl.l7_quic.Reader` says about a flow's datagrams."""
+  r = module.Reader()
+  kinds = [r.add(d) for d in frames(data)] if data else []
+  r.finish()
+  view = {"kinds": kinds, "status": r.status, "version": r.version,
+          "sni": None, "alpn": [], "ech": False}
+  if r.status == module.HELLO:
+    t = r.result.tls
+    view.update(sni=t.sni, alpn=[a.encode("latin-1") for a in t.alpn],
+                ech=t.ech)
+  return view
+
+def quic_cpp_view(record):
+  """What `l7_dump --quic` says, in the same form."""
+  return {"kinds": record["kinds"], "status": record["status"],
+          "version": record["version"], "sni": record["sni"],
+          "alpn": [bytes(a) for a in record["alpn"]], "ech": record["ech"]}
+
+def dump(binary, inputs, tmp, flags=()):
   """`l7_dump`'s records for `inputs`, in their order."""
   out = []
   for start in range(0, len(inputs), BATCH):
@@ -79,7 +133,8 @@ def dump(binary, inputs, tmp):
       p = pathlib.Path(tmp) / f"{start + i}.bin"
       p.write_bytes(data)
       paths.append(str(p))
-    text = subprocess.run([str(binary)] + paths, capture_output=True,
+    text = subprocess.run([str(binary), *flags] + paths,
+                          capture_output=True,
                           check=True, text=True).stdout
     out += [json.loads(line) for line in text.splitlines()]
   return out
@@ -106,17 +161,26 @@ def main():
   for d in args.extra:
     inputs += [(str(p), p.read_bytes()) for p in sorted(d.iterdir())
                if p.is_file()]
+  quic_inputs = []
+  for p in sorted((corpus / "quic").iterdir()):
+    if not p.name.endswith("-plain.bin"):
+      quic_inputs += list(quic_variants(f"quic/{p.name}", p.read_bytes(),
+                                        rng))
+  quic = importlib.import_module("fwl.l7_quic")
   with tempfile.TemporaryDirectory() as tmp:
     records = dump(args.dump, inputs, tmp)
+    quic_records = dump(args.dump, quic_inputs, tmp, ("--quic",))
   differ = 0
-  for (name, data), record in zip(inputs, records):
-    cpp = cpp_view(record)
-    py = python_view(module, data)
+  compared = [(name, cpp_view(record), python_view(module, data))
+              for (name, data), record in zip(inputs, records)]
+  compared += [(name, quic_cpp_view(record), quic_python_view(quic, data))
+               for (name, data), record in zip(quic_inputs, quic_records)]
+  for name, cpp, py in compared:
     if cpp != py:
       differ += 1
       if differ <= 20:
         print(f"{name}:\n  c++    {cpp}\n  python {py}")
-  print(f"{len(inputs)} inputs, {differ} differ")
+  print(f"{len(compared)} inputs, {differ} differ")
   return 1 if differ else 0
 
 if __name__ == "__main__":

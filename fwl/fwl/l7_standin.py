@@ -22,6 +22,7 @@ from typing import Callable
 
 from fwl import l7_abi
 from fwl import l7_parse
+from fwl import l7_quic
 
 # What a decision gives: the l7_abi state (L7_ALLOW or L7_DENY) and the
 # index of the deciding entry of the zone's ruleset. Its third argument
@@ -40,6 +41,12 @@ class Facts:
   ech: str | None = None
   http_present: bool = False
   host: str | None = None
+
+
+def quic_facts(reader: l7_quic.Reader) -> Facts:
+  """The facts a QUIC flow's Initials give: a ClientHello's, or none."""
+  result = l7_quic.facts_of(reader)
+  return Facts() if result is None else facts_of(result)
 
 
 def facts_of(result: l7_parse.Result) -> Facts:
@@ -71,6 +78,8 @@ class _Flow:
   decision: Decision | None = None
   # The `tail` of the flow's latest copy event.
   tail: int = 0
+  # A UDP flow's Initials, read (`l7_quic.Reader`).
+  quic: object = None
 
   def place(self, seq: int, payload: bytes) -> None:
     off = (seq - self.base) & 0xFFFFFFFF
@@ -102,13 +111,20 @@ class Standin:
     self.decisions: list[tuple[tuple, Decision]] = []
 
   def copy(self, key: tuple, kind: int, base: int, seq: int,
-           payload: bytes, wire: dict, tail: int = 0) -> Decision | None:
+           payload: bytes, wire: dict, tail: int = 0,
+           proto: str = "tcp") -> Decision | None:
     """One copy event; the decision it completed, if any.
 
     A guard copy of a flow already decided is answered by resending the
     decided bytes (nothing to write); one of a flow this f-l7 never saw
-    (it restarted) is decided as a pending one (decision 5).
+    (it restarted) is decided as a pending one (decision 5). A UDP copy
+    (`proto`) is a QUIC flow's datagram, its payload read by
+    `l7_quic.Reader`; a flow decided by it keeps its entry's state
+    whatever its later Initials say (f-l7 decides a new connection on
+    the tuple for itself and drops or sends on that datagram).
     """
+    if proto == "udp":
+      return self._copy_udp(key, base, payload, wire, tail)
     flow = self.flows.get(key)
     if flow is None or flow.base != base:
       flow = self.flows[key] = _Flow(base=base)
@@ -131,4 +147,23 @@ class Standin:
     flow.decision = Decision(state=state, rule=rule, guard=guard,
                              facts=facts)
     self.decisions.append((key, flow.decision))
+    return flow.decision
+
+  def _copy_udp(self, key: tuple, base: int, payload: bytes, wire: dict,
+                tail: int) -> Decision | None:
+    ukey = ("udp",) + tuple(key)
+    flow = self.flows.get(ukey)
+    if flow is None or flow.base != base:
+      flow = self.flows[ukey] = _Flow(base=base)
+      flow.quic = l7_quic.Reader()
+    if flow.decision is not None:
+      return None
+    flow.tail = tail
+    flow.quic.add(payload)
+    if not flow.quic.done:
+      return None
+    facts = quic_facts(flow.quic)
+    state, rule = self._decide(wire, facts, flow.tail)
+    flow.decision = Decision(state=state, rule=rule, guard=0, facts=facts)
+    self.decisions.append((ukey, flow.decision))
     return flow.decision

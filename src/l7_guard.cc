@@ -31,8 +31,7 @@ constexpr uint8_t kTcp = 6;
 // The pins' directory: root's alone, as the rest of bpffs.
 constexpr mode_t kPinDirMode = 0700;
 // The tally's slot the guard counts in.
-constexpr uint32_t kRefusedSlot = l7::kStatNames.size() - 1;
-static_assert(l7::kStatNames.back() == "link_refused");
+constexpr uint32_t kRefusedSlot = l7::kStatLinkRefused;
 
 auto ReasonName(uint32_t reason) -> std::string_view {
   return reason < l7::kRefusalReasons.size() ? l7::kRefusalReasons.at(reason)

@@ -111,7 +111,7 @@ auto L7HeldText(const json& held) -> std::string {
     add(t.is_string() ? "table " + t.get<std::string>()
                       : std::format("table {}", t.dump()));
   }
-  return "tcp/" + parts;
+  return held.value("proto", std::string("tcp")) + "/" + parts;
 }
 
 auto L7ZonesOf(const json& ruleset) -> json {
