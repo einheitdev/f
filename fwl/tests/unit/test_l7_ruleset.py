@@ -127,11 +127,16 @@ class TestWhatItSays:
     }
 
   def test_the_held_ports(self):
+    # A rule on tls.* that names no protocol holds QUIC (UDP) too; the
+    # one on http.* (rule 2) holds TCP alone.
     assert self.zone["held"] == [
       {"rule": 1, "proto": "tcp", "ports": [[443, 443]]},
+      {"rule": 1, "proto": "udp", "ports": [[443, 443]]},
       {"rule": 2, "proto": "tcp", "ports": [], "port_table": 1},
       {"rule": 3, "proto": "tcp", "ports": [[8443, 8443], [9443, 9443]]},
+      {"rule": 3, "proto": "udp", "ports": [[8443, 8443], [9443, 9443]]},
       {"rule": 4, "proto": "tcp", "ports": [[8000, 8099]]},
+      {"rule": 4, "proto": "udp", "ports": [[8000, 8099]]},
     ]
 
   def test_the_rules_and_the_default(self):
@@ -149,7 +154,7 @@ class TestWhatItSays:
 
   def test_conditions(self):
     rules = self.zone["rules"]
-    tcp = {"field": "pkt.proto", "op": "eq", "value": 6}
+    tcp = {"field": "pkt.proto", "op": "in", "values": [6, 17]}
     assert rules[0]["when"] == {"all": [
       tcp, {"field": "pkt.dst_port", "op": "eq", "value": 443},
       {"field": "tls.sni", "op": "in_table", "table": 0}]}
@@ -218,8 +223,10 @@ class TestTheReport:
   def test_one_line_per_zone(self):
     lines = l7ruleset.report(analyzer.analyze(parser.parse(GATEWAY)))
     assert lines == [
-      "l7: zone 'lan' holds tcp/443 (rule 1), tcp/table 1 (rule 2), "
-      "tcp/8443,9443 (rule 3), tcp/8000-8099 (rule 4) for f-l7; f-l7 "
+      "l7: zone 'lan' holds tcp/443 (rule 1), udp/443 (rule 1), "
+      "tcp/table 1 (rule 2), tcp/8443,9443 (rule 3), udp/8443,9443 "
+      "(rule 3), tcp/8000-8099 (rule 4), udp/8000-8099 (rule 4) for f-l7; "
+      "f-l7 "
       "decides rules 1-7 and the default once per flow; fail bypass: "
       "allowed uninspected while f-l7 is gone"]
 
