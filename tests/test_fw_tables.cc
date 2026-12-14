@@ -308,6 +308,28 @@ TEST_F(TableCliTest, ALearnedTableShowsEachEntrysAge) {
   EXPECT_TRUE(Has(out, "48s")) << out;
 }
 
+TEST_F(TableCliTest, ADnsTableShowsEachAnswersTimeLeft) {
+  auto out = Render("show table",
+                    {{"name", "resolved"}, {"kind", "dns"},
+                     {"lifetime", "learned"}, {"ttl_s", 300},
+                     {"loaded", true}, {"max", 1024}, {"live", 1},
+                     {"expired", 3}, {"key", "client"},
+                     {"entries",
+                      json::array({"192.168.1.20 203.0.113.10=1"})},
+                     {"remembered",
+                      json::array({{{"entry", "192.168.1.20 203.0.113.10=1"},
+                                    {"class", 1},
+                                    {"expires_in_s", 41}}})}});
+  EXPECT_TRUE(Has(out, "192.168.1.20 203.0.113.10=1")) << out;
+  EXPECT_TRUE(Has(out, "41s")) << out;
+  EXPECT_TRUE(Has(out, "1 live, 3 expired")) << out;
+  EXPECT_TRUE(Has(out, "of 1024 answers")) << out;
+  EXPECT_TRUE(Has(out, "keyed by client")) << out;
+  // No age, and no `table forget`: a DNS table takes no writes.
+  EXPECT_FALSE(Has(out, "ago")) << out;
+  EXPECT_FALSE(Has(out, "table forget")) << out;
+}
+
 TEST_F(TableCliTest, ShowTableAsksForOneTable) {
   FakeFd fd(Socket(), R"({"name":"badhosts","entries":[]})");
   auto tx = Transport();

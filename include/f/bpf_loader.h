@@ -178,8 +178,11 @@ enum class TableKeyShape : uint8_t {
   /// `*` is nothing (docs/FWL_V04_SPEC.md § DNS-observed tables).
   kFqdn,
   /// `dns`: learned by `observe dns_responses`, never fed: an LRU hash
-  /// keyed {__u32 ifindex; __u32 family; __u8 addr[16]} valued {__u64
-  /// expires (ktime ns); __u32 name class; __u32 pad}.
+  /// keyed {__u32 ifindex; __u32 family; __u8 addr[16]} (an endpoints
+  /// zone's, `fwl_dnl_`) or {__u32 cfamily; __u8 client[16]; __u32
+  /// family; __u8 addr[16]} (an @xdp block's, keyed by the client's
+  /// address, `fwl_dnc_`; TableSpec::dns_client) valued {__u64 expires
+  /// (ktime ns); __u32 name class; __u32 pad}.
   kDns,
 };
 
@@ -241,6 +244,10 @@ struct TableSpec {
   /// every rule that makes a fed table safe to adopt across a reload
   /// stops applying: see MapLifetime.LEARNED in the emitter.
   bool learned = false;
+  /// A `dns` table an @xdp block observes into: keyed by the client's
+  /// address as well as the answer's (manifest `"key": "client"`),
+  /// rather than by the endpoint's interface.
+  bool dns_client = false;
   /// Seconds an entry stays live, enforced on READ by the datapath
   /// against a stored insertion timestamp. Zero for a fed table.
   uint32_t ttl_s = 0;

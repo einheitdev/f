@@ -1442,6 +1442,14 @@ def _seq_spec_oracle(case: pkt.PktCase) -> OracleResult:
   return OracleResult("spec", "pass", "")
 
 
+def _station(case: pkt.PktCase, step) -> tuple:
+  """(zone, hook): the block a sequence step's packet meets, the case's
+  own for `step` None or a step that names neither."""
+  if step is None:
+    return (case.ingress_zone, case.hook)
+  return (step.zone or case.ingress_zone, step.hook or case.hook)
+
+
 def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   """Evaluate every step through one carried-over conntrack table."""
   try:
@@ -1461,11 +1469,11 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
   program = _zone_program(program, case.ingress_zone, case.hook)
   # A step that names the zone's other hook meets that block's program,
   # with every piece of state carried over.
-  programs = {case.hook: program}
+  programs = {_station(case, None): program}
   for step in case.sequence:
-    if step.hook is not None and step.hook not in programs:
-      programs[step.hook] = _zone_program(full, case.ingress_zone,
-                                          step.hook)
+    if _station(case, step) not in programs:
+      programs[_station(case, step)] = _zone_program(
+        full, *_station(case, step))
   ct = _seed_table(case)
   # NAT state is carried across the sequence for the same reason the
   # conntrack table is: the BPF oracle loads the program once, so its
@@ -1520,7 +1528,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
     if step.endpoint_addrs is not None:
       endpoint_addrs = step.endpoint_addrs
     res = interpreter.evaluate_full(
-      programs[step.hook or case.hook], step.packet.fields, rl_state,
+      programs[_station(case, step)], step.packet.fields, rl_state,
       geoip_data=(case.geoip_data or None), conntrack=ct, nat=nat,
       # `tables`, never `tables or None`: an empty dict is the one
       # `remember` writes into, and None would hand every step a
@@ -1583,7 +1591,7 @@ def _seq_interpreter_oracle(case: pkt.PktCase) -> OracleResult:
         f"{res.redirect_zone}")
     verdict_diff = _check_verdicts(
       step.expected, _interp_verdicts(
-        programs[step.hook or case.hook], action, step.packet.raw),
+        programs[_station(case, step)], action, step.packet.raw),
       "interpreter")
     if verdict_diff:
       return OracleResult(
@@ -1667,14 +1675,21 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # the first zone's, whatever the case declared.
   full = program
   program = _zone_program(program, case.ingress_zone, case.hook)
-  c_source = emitter.emit(program)
+  # A sequence that crosses zones loads each as `fd` loads a bundle:
+  # every zone reverses the NAT when any zone translates.
+  force_nat = (any(s.zone for s in case.sequence)
+               and emitter.bundle_uses_nat(full))
+  c_source = emitter.emit(program, force_nat=force_nat)
   # The zone's other hook, when a step names it: its own object, loaded
   # onto this one's bundle-wide maps.
-  hooks = [case.hook] + sorted({s.hook for s in case.sequence
-                                if s.hook is not None})
-  others = [emitter.emit(_zone_program(full, case.ingress_zone, h))
+  # Or another zone's @xdp block, when a step names one: a gateway's
+  # flow through both of its zones.
+  first = _station(case, None)
+  hooks = [first] + sorted({_station(case, s) for s in case.sequence}
+                           - {first})
+  others = [emitter.emit(_zone_program(full, *h), force_nat=force_nat)
             for h in hooks[1:]]
-  step_objects = [hooks.index(s.hook or case.hook) for s in case.sequence]
+  step_objects = [hooks.index(_station(case, s)) for s in case.sequence]
   map_init = _build_map_init(program, case.state)
   for name, entries in _build_geoip_map_init(
     program, case.geoip_data or {}
@@ -1685,7 +1700,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   # is seeded where it is, as `fd` fills every map of the bundle.
   for h in hooks:
     for name, entries in _build_table_map_init(
-      _zone_program(full, case.ingress_zone, h), case.table_data or {}
+      _zone_program(full, *h), case.table_data or {}
     ).items():
       map_init.setdefault(name, {}).update(entries)
   map_init.update(_build_conntrack_map_init(
@@ -1716,7 +1731,7 @@ def _seq_bpf_inputs(program, case: pkt.PktCase) -> _SeqInputs:
   }
   emitted_zone = program.hook.interface
   step_ops = [_merged_table_map_ops(
-    [_zone_program(full, case.ingress_zone, h) for h in hooks], step)
+    [_zone_program(full, *h) for h in hooks], step)
     for step in case.sequence]
   # A step's endpoint relabel rides with its table writes: both are
   # `fd` changing a map between two packets on the same loaded object.

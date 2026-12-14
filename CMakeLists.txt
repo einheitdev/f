@@ -848,6 +848,12 @@ install(DIRECTORY fwl/fwl/
   PATTERN "VERSION" EXCLUDE
 )
 install(FILES VERSION DESTINATION lib/f/python/fwl COMPONENT core)
+# Name lists a policy may feed a `kind = fqdn` table from: the outer
+# names of Encrypted Client Hello providers and public DNS-over-HTTPS
+# resolvers (docs/howto/filter-by-name-with-ech.md).
+install(FILES deploy/tables/ech_public_names.txt
+  deploy/tables/doh_resolver_names.txt
+  DESTINATION ${F_SHARE}/tables COMPONENT core)
 install(FILES deploy/fd.yaml deploy/datapath.yaml
   DESTINATION ${F_SHARE} COMPONENT core)
 install(FILES

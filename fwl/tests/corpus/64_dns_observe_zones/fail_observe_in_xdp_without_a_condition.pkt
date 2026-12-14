@@ -1,0 +1,46 @@
+name: "an @xdp block's observe without a condition is refused"
+# It would believe a response from anyone.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+  }
+  table dns_servers {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/dns_servers.txt"
+    writable = true
+  }
+  table dns_servers6 {
+    kind = cidr6
+    max = 16
+    source = "/var/lib/f/tables/dns_servers6.txt"
+    writable = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  drop if ident(pkt.dst_ip, resolved) == 1
+  allow
+
+  @xdp(wan)
+  observe dns_responses into resolved
+  allow
+
+ingress_zone: lan
+test_packet:
+  builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50100, dst_port=443, syn=true)
+
+expected:
+  compiles: false

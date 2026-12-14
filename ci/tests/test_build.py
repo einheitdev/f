@@ -429,3 +429,9 @@ def test_f_l7_is_the_cores():
              "tests/fuzz/fuzz_l7_tls.cc", "tests/fuzz/corpus/tls/curl-1.bin",
              "tests/data/l7/l7.json", "tests/test_l7_tls.cc"]
   assert build.core_source_files(tracked) == sorted(tracked)
+def test_the_shipped_name_lists_are_the_cores():
+  """The fqdn files the core installs in /usr/share/f/tables are in the
+  core's tarball."""
+  tracked = ["deploy/tables/ech_public_names.txt",
+             "deploy/tables/doh_resolver_names.txt"]
+  assert build.core_source_files(tracked) == sorted(tracked)

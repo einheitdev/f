@@ -2,7 +2,7 @@
 
 Every firewall that allows "egress to `api.example.com`" has to answer one question: which addresses is that? Most resolve the name themselves, on a timer, and hope the client got the same answer. For anything served from a CDN it did not, and a client that connects to a literal address was never asked. FWL answers it the other way round: the program watches the DNS answers a client actually receives and admits that client to exactly the addresses it was told, for exactly as long as the answer said. There is no DNS proxy, and nothing in userspace sees a query.
 
-This page is about endpoints zones (a pod's veth, in Kubernetes) because what is learned is learned **per endpoint**. The [specification](../FWL_V04_SPEC.md#dns-observed-tables-observe-dns_responses-into-table) has every rule; this is the working shape.
+Most of this page is about endpoints zones (a pod's veth, in Kubernetes), where what is learned is learned **per endpoint**; [on a gateway](#on-a-gateway-per-client) the same construct learns per client address. The [specification](../FWL_V04_SPEC.md#dns-observed-tables-observe-dns_responses-into-table) has every rule; this is the working shape.
 
 ## Three tables and two rules
 
@@ -116,6 +116,44 @@ One `dns` table holds both families, keyed by the endpoint rather than its addre
 ```
 allow if ident(pkt.dst_ip6, resolved) == 7
 ```
+
+## On a gateway: per client
+
+A gateway's clients are addresses on a zone's interfaces, not endpoints, and the gateway sees their DNS as it forwards it. Write the `observe` in the `@xdp` block of the zone the responses arrive on (the uplink's, for a resolver on the internet), and it learns each answer for the client address the response is delivered to, after the NAT has given a masqueraded response its client's address back. Read it in any `@xdp` block with the client's own packet: `ident(pkt.dst_ip, resolved)` asks what that packet's source was told about its destination.
+
+```fwl
+table names {
+  kind = fqdn
+  max = 4096
+  source = "/var/lib/f/tables/names.txt"
+  writable = true
+}
+
+table resolved {
+  kind = dns
+  names = names
+  max = 65536
+  ttl = 86400
+  ttl_min = 60
+}
+
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if conntrack(pkt).state in [established, related]
+drop if ident(pkt.dst_ip, resolved) == 9
+masquerade
+redirect to wan
+
+@xdp(wan)
+observe dns_responses into resolved
+  if conntrack(pkt).state == established and pkt.src_ip in [9.9.9.9]
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+```
+
+A client that resolved a name of class 9 is refused its addresses; another client, which did not, is not, even when both names share an address. The block that observes decides how the table is keyed, so one table is observed into by `@xdp` blocks or by `@tc_egress` blocks, never both. Two differences from an endpoints zone follow from keying by address: an answer is kept for the client's address in the family it asked over, so an AAAA answer asked over IPv4 does not decide the client's IPv6 connections; and the box's own DNS forwarder is not seen, because its answers leave through the box's own stack, which no `@xdp` program is on. [howto/filter-by-name-with-ech.md](../howto/filter-by-name-with-ech.md) is the whole recipe, with the rules that keep clients on the resolver the policy trusts and the limits.
 
 ## What it does not see
 

@@ -175,6 +175,10 @@ auto AddMasqSources(const ZoneBundleHandles& bundle,
 // while it builds the JSON. Beyond this the reply is marked truncated.
 constexpr size_t kMaxDumpEntries = 4096;
 
+// How often the DNS-observed tables' fill is checked (CheckDnsFill):
+// one read of each table's map.
+constexpr uint64_t kDnsFillCheckNs = 30ULL * 1'000'000'000ULL;
+
 // Which XDP mode a program is attached in on `ifindex`: native (driver)
 // is line-rate, generic (SKB) is the software fallback for NICs without
 // native XDP. Operators need this to know if they are on the slow path.
@@ -1775,8 +1779,9 @@ auto EngineInit(Engine& e,
       // what the policy itself remembered, keyed by a field a rule
       // named -- calling that flow-keyed in the log is a small lie in
       // the one place an operator looks to find out what survived.
-      const bool learned =
-          name.starts_with("fwl_lrn_") || name.starts_with("fwl_dnl_");
+      const bool learned = name.starts_with("fwl_lrn_") ||
+                           name.starts_with("fwl_dnl_") ||
+                           name.starts_with("fwl_dnc_");
       spdlog::info("Cold-boot: adopted pinned '{}' ({}, definition "
                    "matches this bundle).", name,
                    learned ? "what the policy remembered"
@@ -2317,6 +2322,17 @@ auto EngineRun(Engine& e, std::stop_token stop)
     // read anchors this tick was about to delete and keep every dead
     // mapping for one extra interval.
     e.nat.MaybeRunGc(now_ns, e.conntrack.gc_interval_s);
+    // The DNS-observed tables need no sweep: an answer past its TTL
+    // reads as a miss and is the first the LRU reclaims, and a delete
+    // from here could race the datapath's renewal of the same entry.
+    // What does need saying is a table whose live answers near its
+    // max, where the LRU starts evicting answers that still decide.
+    if (now_ns - e.last_dns_fill_ns >= kDnsFillCheckNs) {
+      e.last_dns_fill_ns = now_ns;
+      for (const auto& line : CheckDnsFill(e.tables, now_ns)) {
+        spdlog::warn("{}", line);
+      }
+    }
     // Not a sweep — nothing to collect. Routing failures are
     // counted by the datapath and are invisible everywhere
     // else, so this is where they become a log line.

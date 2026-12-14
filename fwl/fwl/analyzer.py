@@ -266,8 +266,9 @@ def _reject_helper_unsupported(func: ast.FunctionDef) -> None:
       message=(
         f"ident(..., {cmp.lookup.name}) is not supported inside a "
         f"helper def '{func.name}': a DNS-observed table is keyed by "
-        f"an endpoint, and a shared helper may be called from a block "
-        f"that has none. Read it in the tc block and branch there"
+        f"an endpoint or by a client's address, which only the block "
+        f"that observes into it decides, and a shared helper may be "
+        f"called from either. Read it in the block and branch there"
       ),
       span=cmp.span,
     ))
@@ -775,18 +776,22 @@ def dns_reads(zp: ast.ZoneProgram):
 
 
 def _check_observe_hook(zp: ast.ZoneProgram) -> None:
-  """`observe dns_responses` only where a response reaches an endpoint.
+  """`observe dns_responses` only where a response reaches its asker.
 
-  A response is learned for the endpoint it is DELIVERED to, which is
-  the endpoint an `@tc_egress` block runs for: what that hook sees is
-  traffic toward the endpoint. `@tc_ingress` sees what the endpoint
-  sends -- a DNS server's answers, learned for the server -- and an
-  XDP block has no endpoint at all.
+  A response is learned for whoever it is DELIVERED to. In an
+  endpoints zone that is the endpoint an `@tc_egress` block runs for:
+  what that hook sees is traffic toward the endpoint, while
+  `@tc_ingress` sees what the endpoint sends -- a DNS server's
+  answers, which would be learned for the server. In an ordinary
+  zone's `@xdp` block it is the client address the response is
+  addressed to, as it arrives on the zone's interfaces after the NAT's
+  reverse translation (FWL_V04_SPEC.md § DNS-observed tables, "On a
+  gateway").
   """
   for rule in zp.rules:
     if rule.action != ast.Action.OBSERVE:
       continue
-    if zp.hook.kind != ast.HOOK_TC_EGRESS:
+    if zp.hook.kind == ast.HOOK_TC_INGRESS:
       raise FwlException(FwlError(
         category="semantic",
         message=(
@@ -794,7 +799,8 @@ def _check_observe_hook(zp: ast.ZoneProgram) -> None:
           f"({zp.zone_name}): a response is learned for the endpoint "
           f"it is delivered to, so it is observed in the @tc_egress "
           f"block of an `endpoints` zone, which sees traffic toward "
-          f"the endpoint"
+          f"the endpoint (or, on a gateway, in the @xdp block of the "
+          f"zone the responses arrive on)"
         ),
         span=rule.span,
       ))
@@ -902,19 +908,35 @@ def _check_hook_constructs(
   """
   endpoint_zones = endpoint_zones or {}
   _check_observe_hook(zp)
-  if not zp.hook.is_tc:
-    dns = list(dns_reads(zp))
-    if dns:
+  for read in dns_reads(zp):
+    if read.lookup.dns_client and zp.hook.is_tc:
       raise FwlException(FwlError(
         category="semantic",
         message=(
-          f"ident(..., {dns[0].lookup.name}) in @xdp({zp.zone_name}): "
-          f"a DNS-observed table is keyed by the endpoint that was told "
-          f"the answer, and an XDP block has no endpoint. Read it in a "
-          f"@tc_ingress / @tc_egress block of an `endpoints` zone"
+          f"ident(..., {read.lookup.name}) in @{zp.hook.kind}"
+          f"({zp.zone_name}): '{read.lookup.resolved}' is observed into "
+          f"by an @xdp block, which keys what it learns by the "
+          f"client's address, and is read in @xdp blocks. An endpoints "
+          f"zone's tc blocks read a table its own @tc_egress observes "
+          f"into, keyed by the endpoint"
         ),
-        span=dns[0].span,
+        span=read.span,
       ))
+    if not read.lookup.dns_client and not zp.hook.is_tc:
+      raise FwlException(FwlError(
+        category="semantic",
+        message=(
+          f"ident(..., {read.lookup.name}) in @xdp({zp.zone_name}): "
+          f"'{read.lookup.resolved}' is observed into by an endpoints "
+          f"zone's @tc_egress, which keys it by the endpoint that was "
+          f"told the answer, and an XDP block has no endpoint. Read it "
+          f"in a @tc_ingress / @tc_egress block of an `endpoints` zone, "
+          f"or observe a table into an @xdp block, which keys it by "
+          f"the client's address"
+        ),
+        span=read.span,
+      ))
+  if not zp.hook.is_tc:
     carried = list(carried_reads(zp))
     if carried:
       raise FwlException(FwlError(
@@ -3466,6 +3488,7 @@ def _resolve_tables(program: ast.Program) -> None:
         read.add(ref.resolved)
   read |= l7_read
   observed = _check_observe_targets(program, decls)
+  _key_dns_tables(program)
   for decl in program.tables:
     if decl.kind == ast.TABLE_DNS_KIND and decl.name not in observed:
       raise FwlException(FwlError(
@@ -3565,8 +3588,8 @@ def _check_observe_targets(program, decls) -> dict[str, str]:
           message=(
             f"`observe {rule.observe_what} into {ref.name}` learns into "
             f"a table of kind = {decl.kind if decl else '?'}; what a DNS "
-            f"response teaches is (endpoint, address) -> name class, "
-            f"which only a table of kind = dns holds"
+            f"response teaches is (endpoint or client, address) -> name "
+            f"class, which only a table of kind = dns holds"
           ),
           span=rule.span,
         ))
@@ -3595,6 +3618,80 @@ def _check_observe_targets(program, decls) -> dict[str, str]:
           span=decl.span,
         ))
       out[decl.name] = ndecl.name
+  return out
+
+
+def _key_dns_tables(program: ast.Program) -> None:
+  """Key every DNS-observed table by the block that observes into it.
+
+  An endpoints zone's `@tc_egress` learns for the endpoint an answer is
+  delivered to (DNS_KEY_ENDPOINT); an ordinary zone's `@xdp` for the
+  client address it is delivered to (DNS_KEY_CLIENT). One table is
+  keyed one way: the two keys are two map layouts, and a read cannot
+  ask both. The declaration is replaced by one that says its key, and
+  every reference to it is stamped, so the emitter, the manifest and
+  both oracles choose the layout from what they already hold.
+  """
+  keyed: dict[str, tuple[str, ast.Rule]] = {}
+  for zp in program.programs:
+    for rule in zp.rules:
+      if rule.action != ast.Action.OBSERVE:
+        continue
+      key = (ast.DNS_KEY_ENDPOINT if zp.hook.is_tc
+             else ast.DNS_KEY_CLIENT)
+      name = rule.observe_table.resolved
+      first = keyed.get(name)
+      if first is not None and first[0] != key:
+        lines = {first[0]: first[1].span.line, key: rule.span.line}
+        raise FwlException(FwlError(
+          category="semantic",
+          message=(
+            f"table '{name}' is observed into by an endpoints zone's "
+            f"@tc_egress (line {lines[ast.DNS_KEY_ENDPOINT]}), which "
+            f"keys what it learns by the endpoint, and by an @xdp "
+            f"block (line {lines[ast.DNS_KEY_CLIENT]}), which keys it "
+            f"by the client's address. One table is keyed one way: "
+            f"declare a second table for the other"
+          ),
+          span=rule.span,
+        ))
+      keyed.setdefault(name, (key, rule))
+  program.tables[:] = [
+    dataclasses.replace(d, dns_key=keyed[d.name][0])
+    if d.kind == ast.TABLE_DNS_KIND and d.name in keyed else d
+    for d in program.tables]
+  for ref in table_refs(program):
+    if ref.kind == ast.TABLE_DNS_KIND and ref.resolved in keyed:
+      ref.dns_client = keyed[ref.resolved][0] == ast.DNS_KEY_CLIENT
+
+
+def dns_report(program: ast.Program) -> list[str]:
+  """One line per DNS-observed table, for `fwl compile`'s report: where
+  it learns, what it is keyed by, its bounds, and where it is read."""
+  out = []
+  decls = {d.name: d for d in program.tables}
+  for decl in program.tables:
+    if decl.kind != ast.TABLE_DNS_KIND or decl.dns_key is None:
+      continue
+    learns = sorted({f"zone '{zp.zone_name}' @{zp.hook.kind}"
+                     for zp in program.programs for r in zp.rules
+                     if r.action == ast.Action.OBSERVE
+                     and r.observe_table.resolved == decl.name})
+    reads = sorted({f"zone '{zp.zone_name}' @{zp.hook.kind}"
+                    for zp in program.programs for r in dns_reads(zp)
+                    if r.lookup.resolved == decl.name})
+    keyed = ("the client address each response is delivered to"
+             if decl.dns_key == ast.DNS_KEY_CLIENT
+             else "the endpoint each response is delivered to")
+    names = decls.get(decl.names)
+    out.append(
+      f"dns: {', '.join(learns)} learn{'s' if len(learns) == 1 else ''} "
+      f"answers into '{decl.name}' (names from '{decl.names}', "
+      f"{names.max_entries if names else '?'} at most), keyed by "
+      f"{keyed}; each held for its TTL, from {decl.ttl_min_s} to "
+      f"{decl.ttl_s} s, {decl.max_entries} entries at most, the least "
+      f"recently used evicted first; read in "
+      f"{', '.join(reads) if reads else 'no block'}")
   return out
 
 
@@ -3658,9 +3755,9 @@ def _check_table_family(
       category="semantic",
       message=(
         f"table '{ref.resolved}' is kind = dns: what it holds for an "
-        f"address is the class of the name this endpoint resolved it "
-        f"from, read with `ident(<address>, {ref.name})`, not "
-        f"membership against {field_label}"
+        f"address is the class of the name this endpoint (or client) "
+        f"resolved it from, read with `ident(<address>, {ref.name})`, "
+        f"not membership against {field_label}"
       ),
       span=ref.span or span,
     ))

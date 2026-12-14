@@ -99,6 +99,9 @@ CORE_SOURCES = (
   "deploy/systemd/fd.service", "deploy/systemd/f-fd-retry.service",
   "deploy/systemd/f-datapath-tune.service", "deploy/sysusers/f.conf",
   "deploy/systemd/f-l7.service",
+  # The fqdn name lists the core installs in /usr/share/f/tables
+  # (fwl/tests/unit/test_ech_tables.py reads them).
+  "deploy/tables/*",
   "deploy/debian/core/*", "docs/man/*",
   # FWL's guide and its specification: fwl's documentation, whose
   # policies fwl's tests compile (fwl/tests/unit/test_docs.py).
