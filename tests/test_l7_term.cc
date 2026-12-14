@@ -243,6 +243,41 @@ TEST(L7TermBroker, TheOnwardLegIsConnectedByFwdToTheFlowsOwnDestination) {
   EXPECT_EQ(k.connected[0].dport, 443);
 }
 
+TEST(L7TermBroker, AnEndpointsZonesConnectionGetsNoOnwardLeg) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  auto entry = Entry();
+  entry.l7_base = 0x8EC19E4D;
+  auto st = State(entry);
+  st.no_onward = [](uint32_t zone) { return zone == 0x8EC19E4D; };
+  st.upstream = [](const l7::ProxyAddr&) { return true; };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 6, .flow = Flow()};
+  int fd = -1;
+  auto no = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(no.error, EPERM);
+  EXPECT_EQ(fd, -1);
+  EXPECT_TRUE(k.bound.empty());
+  EXPECT_TRUE(k.connected.empty());
+  // Its leg to the proxy stands.
+  req.op = l7::BrokerOp::kProxy;
+  auto yes = AnswerBroker(req, st, ops, 0x1000, &fd);
+  EXPECT_EQ(yes.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  EXPECT_EQ(k.proxied.size(), 1U);
+}
+
+TEST(L7TermBroker, TheZonesWithoutOnwardLegsAreTheParksAtTc) {
+  auto m = nlohmann::json::parse(R"({"zones": {
+      "lan": {"zone_id": 1, "fail": "closed"},
+      "pods": {"zone_id": 2399247949, "fail": "closed",
+               "hook": "tc_ingress"}}})");
+  EXPECT_EQ(NoOnwardZones(m), (std::vector<uint32_t>{2399247949U}));
+  EXPECT_TRUE(NoOnwardZones(nlohmann::json()).empty());
+  EXPECT_TRUE(NoOnwardZones(nlohmann::json::parse(R"({"zones": 3})"))
+                  .empty());
+}
+
 TEST(L7TermBroker, ATimeWaitInTheWayIsDestroyedAndTriedOnceMore) {
   FakeKernel k;
   k.connect_errors = {EADDRNOTAVAIL};

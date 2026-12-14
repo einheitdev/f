@@ -213,6 +213,11 @@ struct BrokerState {
   std::function<bool(const l7::Tuple& leg, uint32_t zone)> claim;
   /// Both taken out again (a connect that failed at once).
   std::function<void(const l7::Tuple& leg)> unclaim;
+  /// Whether a TERMINATE entry's zone (its `l7_base`) connects nothing
+  /// onward: an endpoints zone's (a Kubernetes node's pods), whose
+  /// terminated connections are each handed to a proxy or reset, and
+  /// whose onward leg's replies would reach the pod, not f-l7.
+  std::function<bool(uint32_t zone)> no_onward;
 };
 
 /// How many ports an onward leg from a rewritten source is tried on.
@@ -232,6 +237,11 @@ auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
 
 /// The upstreams a ruleset (l7-ruleset.schema.json) declares.
 auto UpstreamsOf(const nlohmann::json& ruleset) -> std::vector<l7::ProxyAddr>;
+
+/// The ids of the zones whose park a bundle's manifest (`l7`) puts at a
+/// tc hook: an endpoints zone's, which gets no onward leg
+/// (`BrokerState::no_onward`).
+auto NoOnwardZones(const nlohmann::json& manifest) -> std::vector<uint32_t>;
 
 /// fwd's end of the broker pair, answered on a thread of its own so
 /// that a request never waits for the engine's loop.
@@ -255,6 +265,9 @@ class L7Broker {
   void SetMaps(int ct4_fd, int ct6_fd, int nat_fd = -1);
   /// The upstreams the loaded ruleset declares.
   void SetUpstreams(std::vector<l7::ProxyAddr> upstreams);
+  /// The zones (by id) whose terminated connections get no onward leg
+  /// (`BrokerState::no_onward`): the bundle's parks at a tc hook.
+  void SetNoOnward(std::vector<uint32_t> zones);
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
 
@@ -271,6 +284,7 @@ class L7Broker {
   int ct6_ = -1;
   int nat_ = -1;
   std::vector<l7::ProxyAddr> upstreams_;
+  std::vector<uint32_t> no_onward_;
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> refused_{0};
 };
