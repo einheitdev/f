@@ -3094,13 +3094,16 @@ def scenario_proxy(b):
   check("and HAProxy did not see it", len(haproxy_lines(log, "tls")) ==
         len(tls), haproxy_lines(log, "tls")[-2:])
   # IPv6 clients: to the same HAProxy (an IPv4 upstream), and onward.
-  r = b.client.run("curl -s --max-time 5 --local-port 41002 -H "
+  # From the client's first address: another scenario may have given
+  # its link a second one.
+  r = b.client.run(f"curl -s --max-time 5 --interface {CLIENT6} "
+                   "--local-port 41002 -H "
                    f"'Host: www6.example' http://[{SERVER6}]/")
   check("IPv6: HAProxy reads the client's IPv6 address and destination",
         f"via=haproxy src={CLIENT6} sport=41002 dst={SERVER6} dport=80 "
         "authority=www6.example" in r.stdout, r.stdout + r.stderr)
   rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
-                       addr=SERVER6)
+                       addr=SERVER6, opts=f"--interface {CLIENT6}")
   recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
   check("IPv6: another name is connected onward, from the client's "
         "address", rc == 0 and recs and recs[-1].get("peer") == CLIENT6,
