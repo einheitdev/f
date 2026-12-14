@@ -126,9 +126,11 @@
           </div>
           <div class="c-fields" id="rule-fields">
             <label class="c-fld"><span>Action</span>
-              <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option></select></label>
+              <select name="action"><option value="allow">allow</option><option value="drop">drop</option><option value="reject">reject</option><option value="count">count</option><option value="proxy"{% if exists("upstreams") %}{% if length(upstreams) == 0 %} disabled{% endif %}{% else %} disabled{% endif %}>hand to proxy</option></select></label>
             <label class="c-fld" id="f-counter" hidden><span>Counter</span>
               <input name="counter" data-w="ident" placeholder="wan_ssh"></label>
+            <label class="c-fld" id="f-upstream" hidden><span>Proxy<small class="c-fld-q">an upstream the policy declares</small></span>
+              <select name="upstream">{% if exists("upstreams") %}{% for u in upstreams %}<option value="{{ u }}">{{ u }}</option>{% endfor %}{% endif %}</select></label>
             <label class="c-fld"><span>Protocol</span>
               <select name="proto"><option value="any">any</option><option value="tcp">tcp</option><option value="udp">udp</option><option value="icmp">icmp</option></select></label>
             <label class="c-fld" id="f-ports"><span>Destination port<small class="c-fld-q">one or several</small></span>

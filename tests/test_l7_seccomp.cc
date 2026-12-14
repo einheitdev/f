@@ -12,12 +12,15 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <thread>
@@ -171,28 +174,95 @@ TEST(L7Seccomp, ThreadsUnixSocketsAndFilesWork) {
   EXPECT_EQ(end.code, 0);
 }
 
-TEST(L7Seccomp, AnInetStreamSocketWorksForAProxyUpstream) {
-  // `proxy to` (f/l7/terminate.h): f-l7 connects to the upstream with a
-  // TCP socket of its own, either family, with its flags.
-  auto end = UnderFilter(SeccompMode::kEnforce, [] {
-    for (int family : {AF_INET, AF_INET6}) {
-      int s = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-      if (s < 0 && errno != EAFNOSUPPORT) {
-        return 1;
-      }
-      if (s >= 0) {
-        int one = 1;
-        if (::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) !=
-            0) {
-          return 2;
-        }
-        ::close(s);
-      }
+TEST(L7Seccomp, AHandedTcpSocketIsUsedNotOpened) {
+  // `proxy to` (f/l7/broker.h): fwd opens and connects every far leg;
+  // f-l7 sets TCP_NODELAY and SO_LINGER on what it is handed, and sends
+  // and receives on it.
+  int tcp = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  ASSERT_GE(tcp, 0);
+  std::array<int, 2> pair{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                         pair.data()),
+            0);
+  auto end = UnderFilter(SeccompMode::kEnforce, [tcp, pair] {
+    int one = 1;
+    if (::setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) !=
+        0) {
+      return 1;
+    }
+    linger l{.l_onoff = 1, .l_linger = 0};
+    if (::setsockopt(tcp, SOL_SOCKET, SO_LINGER, &l, sizeof(l)) != 0) {
+      return 2;
+    }
+    if (::sendto(pair[0], "x", 1, MSG_NOSIGNAL, nullptr, 0) != 1) {
+      return 3;
+    }
+    msghdr msg{};
+    std::array<char, 1> b{'y'};
+    iovec iov{.iov_base = b.data(), .iov_len = b.size()};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (::sendmsg(pair[0], &msg, MSG_NOSIGNAL) != 1) {
+      return 4;
     }
     return 0;
   });
+  ::close(tcp);
+  for (int fd : pair) {
+    ::close(fd);
+  }
   EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
   EXPECT_EQ(end.code, 0);
+}
+
+TEST(L7Seccomp, NoConnectionIsOpenedByFL7Itself) {
+  // An IP socket, and a send with MSG_FASTOPEN, which connects: each
+  // kills. connect(2) itself is fwd's handoff socket's.
+  auto inet = UnderFilter(SeccompMode::kEnforce, [] {
+    ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    return 0;
+  });
+  EXPECT_FALSE(inet.exited);
+  EXPECT_EQ(inet.signal, SIGSYS);
+  int tcp = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  ASSERT_GE(tcp, 0);
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(9);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto fastopen = UnderFilter(SeccompMode::kEnforce, [tcp, &to] {
+    ::sendto(tcp, "x", 1, MSG_FASTOPEN,
+             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+             reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    return 0;
+  });
+  EXPECT_FALSE(fastopen.exited);
+  EXPECT_EQ(fastopen.signal, SIGSYS);
+  auto fastopen_msg = UnderFilter(SeccompMode::kEnforce, [tcp, &to] {
+    msghdr msg{};
+    msg.msg_name = &to;
+    msg.msg_namelen = sizeof(to);
+    ::sendmsg(tcp, &msg, MSG_FASTOPEN);
+    return 0;
+  });
+  EXPECT_FALSE(fastopen_msg.exited);
+  EXPECT_EQ(fastopen_msg.signal, SIGSYS);
+  ::close(tcp);
+  // fwd's handoff: a Unix socket, connected.
+  auto unix_connect = UnderFilter(SeccompMode::kEnforce, [] {
+    int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::snprintf(a.sun_path, sizeof(a.sun_path), "%s",
+                  "/nonexistent/f-l7-test.sock");
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    int rc = ::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    ::close(s);
+    return rc == -1 && errno == ENOENT ? 0 : 1;
+  });
+  EXPECT_TRUE(unix_connect.exited) << "killed by signal "
+                                   << unix_connect.signal;
+  EXPECT_EQ(unix_connect.code, 0);
 }
 
 TEST(L7Seccomp, AnInetDatagramOrRawSocketKills) {

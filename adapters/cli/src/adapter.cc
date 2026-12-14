@@ -5281,6 +5281,19 @@ auto RenderShowL7(const Response& resp, Renderer& renderer) -> void {
                       L7Num(j, "allowed_names", "suppressed"),
                       L7Num(j, "allowed_names", "per_s")));
     }
+    // `proxy to`: where some connection was terminated.
+    if (j.contains("terminated") && j["terminated"].is_object() &&
+        j["terminated"].value("accepted", int64_t{0}) > 0) {
+      row("terminated (proxy to)",
+          std::format("{} accepted, {} open; {} to a proxy, {} onward, {} "
+                      "reset by a rule, {} far legs failed",
+                      L7Num(j, "terminated", "accepted"),
+                      L7Num(j, "terminated", "open"),
+                      L7Num(j, "terminated", "proxied"),
+                      L7Num(j, "terminated", "onward"),
+                      L7Num(j, "terminated", "denied"),
+                      L7Num(j, "terminated", "connect_failed")));
+    }
     if (j.contains("table_updates") && j["table_updates"].is_object() &&
         j["table_updates"].value("taken", int64_t{0}) +
                 j["table_updates"].value("refused", int64_t{0}) >
@@ -5461,17 +5474,31 @@ auto RenderVerdictL7(const json& l7, Renderer& renderer) -> void {
     return;
   }
   const auto& d = l7.value("decision", json());
-  if (d.is_object()) {
+  // `proxy to`: a port some proxy takes ends at the box, and f-l7
+  // decides on the bytes it reads there.
+  const bool terminated = l7.value("terminated", false);
+  if (d.is_object() && d.value("verdict", std::string()) == "proxy") {
     say(std::format(
-        "This connection is held for f-l7, which decides it once on the "
-        "client's first bytes: {} by `{}` (line {}).{}",
-        d.value("verdict", std::string()) == "deny"
-            ? "denied, with a reset to both ends,"
-            : "allowed",
+        "This connection is terminated at the box for `proxy to`: f-l7 "
+        "reads its first bytes and hands it to the proxy {} by `{}` "
+        "(line {}), a PROXY v2 header first with the client's address, "
+        "the destination it asked for and the name.",
+        d.value("upstream", std::string()),
+        d.value("statement", std::string()), d.value("line", 0)));
+  } else if (d.is_object()) {
+    const bool deny = d.value("verdict", std::string()) == "deny";
+    say(std::format(
+        "This connection is {}, which decides it once on the client's "
+        "first bytes: {} by `{}` (line {}).{}",
+        terminated ? "terminated at the box for `proxy to` and read by "
+                     "f-l7"
+                   : "held for f-l7",
+        deny ? "denied, with a reset to both ends,"
+        : terminated ? "connected onward by fwd to the destination it "
+                       "asked for"
+                     : "allowed",
         d.value("statement", std::string()), d.value("line", 0),
-        d.value("verdict", std::string()) == "deny"
-            ? " A drop on a name is always a reset."
-            : ""));
+        deny ? " A drop on a name is always a reset." : ""));
   } else {
     say("This connection is held for f-l7, which decides it once on the "
         "client's first bytes. The rules its name decides between:");
@@ -5872,6 +5899,8 @@ class FwAdapter final : public cli::ProductAdapter {
         MakeNoRule(),
         MakeSetTable(),
         MakeNoTable(),
+        MakeSetUpstream(),
+        MakeNoUpstream(),
         MakeBan(false),
         MakeBan(true),
         MakeSetForward(),
@@ -7592,6 +7621,12 @@ class FwAdapter final : public cli::ProductAdapter {
              "connection by f-l7, on tcp 443 for TLS and 80 for HTTP "
              "unless ports are named. Filtering by name must be on "
              "(`set l7 on`).\n\n"
+             "`proxy to <upstream>` hands the connections to a proxy "
+             "the policy declares (`upstream <name> { address = ... "
+             "port = ... }`, written in the editor): TCP to the ports "
+             "named, by name or whole, each with a PROXY v2 header "
+             "first (the client's address, its destination, the name): "
+             "`set rule lan proxy to squid 80`.\n\n"
              "Placed at the end of the guarded rules, never after an "
              "unconditional statement where it could not match, unless "
              "`at <position>` says where; `replace <position>` rewrites "
@@ -7606,7 +7641,8 @@ class FwAdapter final : public cli::ProductAdapter {
         {.name = "zone", .help = "Zone whose block to edit",
          .required = true},
         {.name = "action",
-         .help = "allow, drop, reject, or count <name>",
+         .help = "allow, drop, reject, count <name>, or proxy to "
+                 "<upstream>",
          .required = true},
         {.name = "match",
          .help = "tcp|udp|icmp, ports, `from <cidr>|table <t>`, `to "
@@ -7774,6 +7810,42 @@ class FwAdapter final : public cli::ProductAdapter {
              "do. A policy change, through the candidate.";
     c.role = RoleGate::OperatorOrAdmin;
     c.args = {{.name = "name", .help = "Table name", .required = true}};
+    return c;
+  }
+
+  static auto MakeSetUpstream() -> CommandSpec {
+    CommandSpec c;
+    c.path = "set upstream";
+    c.wire_command = "set_upstream";
+    c.help = "Declare a proxy that `proxy to` hands connections to, or "
+             "change the one declared: `set upstream squid address "
+             "10.0.2.5 port 3128`. f-l7 connects to it from the box's "
+             "own address and sends a PROXY v2 header first (the "
+             "client's address, the destination it asked for, the "
+             "name): HAProxy, Envoy and Squid read it. Then `set rule "
+             "<zone> proxy to squid 80` hands it connections.\n\n"
+             "A policy change: it joins the candidate in `configure`, "
+             "and outside it is applied with a confirm window.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {
+        {.name = "name", .help = "Upstream name", .required = true},
+        {.name = "where", .help = "address <ip> port <port>",
+         .required = false},
+    };
+    c.variadic = true;
+    return c;
+  }
+
+  static auto MakeNoUpstream() -> CommandSpec {
+    CommandSpec c;
+    c.path = "no upstream";
+    c.wire_command = "no_upstream";
+    c.help = "Delete a proxy's declaration from the policy. Refused "
+             "while a `proxy to` rule still hands it connections, with "
+             "the rules that do. A policy change, through the "
+             "candidate.";
+    c.role = RoleGate::OperatorOrAdmin;
+    c.args = {{.name = "name", .help = "Upstream name", .required = true}};
     return c;
   }
 

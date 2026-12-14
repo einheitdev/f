@@ -4092,6 +4092,8 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     const auto text = changes_.Text(who.user);
     auto data = PolicyCommon(req);
     auto view = BuilderView(text);
+    // The proxies "hand to proxy" picks from, before any early return.
+    data["upstreams"] = view.value("upstreams", json::array());
     const auto counters = console_.CounterValues();
     // A policy directory: each row's line in its zone's file.
     std::optional<::f::policy::Assembled> assembled;

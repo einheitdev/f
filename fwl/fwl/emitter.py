@@ -13647,7 +13647,18 @@ char _license[] SEC("license") = "GPL";
       term = (_emit_condition(park.terminate, counter_slots, zone_name,
                               counters=names.counters())
               if park.terminate is not None else None)
-      rules_text.insert(park.position, l7park.park_call(
+      up = ""
+      if term is not None and park.prewrite is not None:
+        # `proxy to` below a source rewrite: terminated before it.
+        rules_text, masq_src = _l7_prewrite(
+          zp, park, rules_text, hold, term, counter_slots, zone_name,
+          names)
+        if masq_src:
+          helper_defs += l7park.MASQ_SOURCE_HELPER.replace(
+            "FWL_NAT_CFG_MAP", names.nat_cfg())
+        term = None
+        up = l7park.TERM_UP
+      rules_text.insert(park.position, up + l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
         pending, tail=_l7_tail_pick(zp, park, counter_slots, zone_name,
                                     names), terminate=term))
@@ -13687,6 +13698,35 @@ char _license[] SEC("license") = "GPL";
   src = _retarget(src, target, zone_name)
   _check_map_scopes(src, names)
   return src
+
+
+def _l7_prewrite(zp, park, rules_text, hold, term, counter_slots,
+                 zone_name, names):
+  """`proxy to` below a source rewrite (`ast.L7Park.prewrite`): the
+  rules' text with the terminate step before the block's first
+  rewrite, and each rewrite from there to the park noting the source
+  it would give a terminated flow instead of rewriting it
+  (`l7park.noted_rewrite`); and whether a `masquerade` is among them
+  (which reads the zone's address, `l7park.MASQ_SOURCE_HELPER`)."""
+  out = list(rules_text)
+  masq = False
+  for i in range(park.prewrite, park.position):
+    r = zp.rules[i]
+    if r.action not in ast.NAT_ACTIONS:
+      continue
+    if r.action == ast.Action.MASQUERADE:
+      source = l7park.MASQ_SOURCE
+      masq = True
+    else:
+      source = f"bpf_htonl({r.nat_addr & 0xffffffff}U)"
+    cond = (_emit_condition(r.condition, counter_slots, zone_name,
+                            counters=names.counters())
+            if r.condition is not None else None)
+    out[i] = l7park.noted_rewrite(out[i], cond, source)
+  out[park.prewrite] = l7park.term_wire_call(
+    hold, term, log_abi.zone_id(zone_name), park.fail_open
+  ) + out[park.prewrite]
+  return out, masq
 
 
 def _l7_tail_pick(zp, park, counter_slots, zone_name, names):

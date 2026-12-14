@@ -1546,8 +1546,25 @@ def _evaluate_policy(
   # segment takes the first way it could be allowed (`pending`).
   forced = None
   pending = False
+  # `proxy to` below a source rewrite: the terminate step took the
+  # segment before the rewrites (`fwl_l7_term_wire`), and the source
+  # they would have given it.
+  took = False
+  noted = 0
   for idx, rule in enumerate(program.rules):
     ctx.trace_rule = idx
+    if (held and park.prewrite is not None and park.terminate is not None
+        and idx == park.prewrite):
+      ends = _l7_term_wire(program, packet, ctx, l7env)
+      if ends is _L7_TOOK:
+        took = True
+      elif ends is not None:
+        return EvalResult(action=ends, counter_changes=counters,
+                          log_events=log_events, decided_by="l7")
+    if took and idx == park.position:
+      _l7_note_source(packet, ctx, l7env, noted)
+      return EvalResult(action=XdpAction.PASS, counter_changes=counters,
+                        log_events=log_events, decided_by="l7")
     if (l7env is not None and park is not None and idx == park.position
         and _l7_lost(packet)):
       # Whether the block holds it cannot be read: the park's model
@@ -1632,6 +1649,13 @@ def _evaluate_policy(
         rule=idx,
         decided_by="rule",
       )
+    if took and rule.action in ast.NAT_ACTIONS:
+      # A terminated segment is not rewritten; the source is noted.
+      masq = ctx.nat.masq_ip if ctx.nat is not None else None
+      src = (rule.nat_addr if rule.action == ast.Action.SNAT
+             else masq if rule.action == ast.Action.MASQUERADE else None)
+      noted = (src or 0) & 0xFFFFFFFF
+      continue
     if rule.action in ast.NAT_ACTIONS and _nat_can_parse(packet):
       # Non-terminal rewrite: translate the working packet and fall
       # through to the next rule (the terminal emits the rewrite) —
@@ -2912,6 +2936,56 @@ def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
   return out.drop
 
 
+# What `_l7_term_wire` returns for a segment it took.
+_L7_TOOK = object()
+
+
+def _l7_term_wire(program, packet: dict[str, Any], ctx: "_Ctx",
+                  env: L7Env) -> XdpAction | object | None:
+  """The terminate step before the first source rewrite
+  (`fwl_l7_term_wire`), for a held segment the terminate predicate
+  matches, on its own (the client's) tuple: `_L7_TOOK` for one it
+  terminated, an action for one it drops, None to go on."""
+  if not _l7_terminates(program, packet, ctx):
+    return None
+  key = _ct_key(packet, True)
+  if key is None or key[0] != "tcp":
+    return None
+  done = l7_model.terminate_wire(
+    ctx.ct.l7_value(key), _l7_segment(packet), _L7_NOW, env.heartbeat(),
+    program.l7_park.fail_open,
+    zone_id=log_abi.zone_id(program.hook.interface),
+    local=_l7_to_box(key, env))
+  if done is None:
+    return None
+  out, new = done
+  if new is not None:
+    ctx.ct.l7_put(key, new)
+    env.last_key = key
+  env.bump(out.stat)
+  if out.drop:
+    return XdpAction.DROP
+  return _L7_TOOK
+
+
+def _l7_note_source(packet: dict[str, Any], ctx: "_Ctx", env: L7Env,
+                    src: int) -> None:
+  """`fwl_l7_term_up`: a terminated SYN's entry is given the source the
+  rewrites would have given it (none for IPv6, or where it is the
+  client's own)."""
+  if not packet.get("syn") or packet.get("ack"):
+    return
+  key = _ct_key(packet, True)
+  v = ctx.ct.l7_value(key) if key is not None else None
+  if v is None or v.l7_state != l7_abi.L7_TERMINATE:
+    return
+  own = packet.get("src_ip")
+  if own is None or src == int(ipaddress.IPv4Address(str(own))):
+    src = 0
+  ctx.ct.l7_put(key, l7_abi.with_onward_source(v, src))
+  env.last_key = key
+
+
 # The park's outcomes after which a held segment leaves with the rule
 # f-l7 decided its flow by: what `fwl_l7_park` returns it for.
 _L7_DECIDED = frozenset({"decided", "guard_stale", "unavailable_bypass"})
@@ -2948,7 +3022,10 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   if key is None or key[0] not in ("tcp", "udp"):
     return None, None
   seg = _l7_segment(packet)
-  term = _l7_terminates(program, view, ctx)
+  # Below a source rewrite the terminate step ran before the rewrites
+  # (`_l7_term_wire`); what reaches the park is parked.
+  term = (park.prewrite is None
+          and _l7_terminates(program, view, ctx))
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
                            env.heartbeat(), park.fail_open,
                            tc=program.hook.is_tc,

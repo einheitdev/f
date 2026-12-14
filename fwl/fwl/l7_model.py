@@ -220,6 +220,23 @@ def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
           entry)
 
 
+def terminate_wire(entry: CtValue | None, seg: Segment, now: int,
+                   heartbeat: int, fail_open: bool, zone_id: int = 0,
+                   local: bool = False
+                   ) -> tuple[Outcome, CtValue | None] | None:
+  """`fwl_l7_term_wire`: the terminate step before a block's first
+  source rewrite (`ast.L7Park.prewrite`), on the client's own tuple.
+  As `terminate`, but None (the rewrites and the park go on) for
+  anything not TCP, a segment to the box itself, and a later segment
+  with no entry on that tuple: a flow parked before its port was
+  terminated is keyed as rewritten."""
+  if seg.parsed != TCP or local:
+    return None
+  if seg.flags & (SYN | ACK) != SYN and entry is None:
+    return None
+  return terminate(entry, seg, now, heartbeat, fail_open, zone_id)
+
+
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
          local: bool = False, term: bool = False,

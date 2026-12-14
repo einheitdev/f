@@ -275,10 +275,26 @@ auto L7StatusJson(const L7StatusInput& in) -> json {
                           {"per_s", Limit(last, "names_per_s")}};
     j["table_updates"] = {{"taken", Counter(last, "table_updates")},
                           {"refused", Counter(last, "table_update_errors")}};
+    // `proxy to`: the connections f-l7 terminated, what became of them,
+    // and how many it holds now.
+    j["terminated"] = {
+        {"accepted", Counter(last, "term_accepted")},
+        {"proxied", Counter(last, "term_proxied")},
+        {"onward", Counter(last, "term_onward")},
+        {"denied", Counter(last, "term_denied")},
+        {"at_deadline", Counter(last, "term_deadline")},
+        {"capped", Counter(last, "term_capped")},
+        {"unverified", Counter(last, "term_unverified")},
+        {"connect_failed", Counter(last, "term_connect_failed")},
+        {"time_wait_destroyed", Counter(last, "term_tw_destroyed")},
+        {"closed", Counter(last, "term_closed")},
+        {"reset", Counter(last, "term_reset")},
+        {"open", Counter(last, "term_open")}};
   } else {
     for (const char* k :
          {"decided", "pending", "guarded", "releases", "late_reinjections",
-          "resends", "resets", "errors", "allowed_names", "table_updates"}) {
+          "resends", "resets", "errors", "allowed_names", "table_updates",
+          "terminated"}) {
       j[k] = nullptr;
     }
     j["counters"] = json::object();

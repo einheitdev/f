@@ -122,6 +122,12 @@ OWN = {
                                "flow record, suppressed by the rate."),
   "f_l7_table_updates_total": (COUNTER, "Runtime table writes f-l7 was "
                                "told of, by result: taken, refused."),
+  "f_l7_terminated_total": (COUNTER, "Connections f-l7 terminated for "
+                            "proxy to, by result: proxied, onward, denied, "
+                            "at_deadline, capped, unverified, "
+                            "connect_failed."),
+  "f_l7_terminated_open": (GAUGE, "Terminated connections f-l7 holds "
+                           "now."),
   "f_l7_counter_total": (COUNTER, "Every one of f-l7's own counters, by "
                          "counter (show l7's raw counters)."),
   "f_l7_datapath_total": (COUNTER, "The park's and the tc companion's "
@@ -331,7 +337,10 @@ def conntrack_samples(ct):
   return out
 
 # f-l7's counters that are levels, not counts: the gauges say them.
-L7_LEVELS = ("pending", "retained")
+L7_LEVELS = ("pending", "retained", "term_open")
+# What became of a terminated connection (`show l7`'s `terminated`).
+L7_TERM_RESULTS = ("proxied", "onward", "denied", "at_deadline", "capped",
+                   "unverified", "connect_failed")
 L7_STATES = ("off", "idle", "up", "waiting", "stale")
 
 def l7_samples(l7):
@@ -375,6 +384,12 @@ def l7_samples(l7):
     for result in ("taken", "refused"):
       out.append(Sample("f_l7_table_updates_total",
                         num(updates.get(result)), result=result))
+  term = l7.get("terminated")
+  if isinstance(term, dict):
+    for result in L7_TERM_RESULTS:
+      out.append(Sample("f_l7_terminated_total", num(term.get(result)),
+                        result=result))
+    out.append(Sample("f_l7_terminated_open", num(term.get("open"))))
   counters = l7.get("counters")
   if isinstance(counters, dict):
     for name, n in sorted(counters.items()):

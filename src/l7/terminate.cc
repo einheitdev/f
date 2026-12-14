@@ -135,69 +135,33 @@ auto TupleOfAccepted(const sockaddr_storage& peer,
   return false;
 }
 
-KernelDialer::KernelDialer(SocketBroker* broker, Counters* counters,
-                           ConnectFn connect)
-    : broker_(broker), counters_(counters), connect_(std::move(connect)) {
-  if (!connect_) {
-    connect_ = [](int fd, const sockaddr* a, socklen_t n) {
-      return ::connect(fd, a, n);
-    };
-  }
-}
+KernelDialer::KernelDialer(SocketBroker* broker, Counters* counters)
+    : broker_(broker), counters_(counters) {}
 
 auto KernelDialer::Onward(const Tuple& flow) -> std::expected<int, int> {
   if (broker_ == nullptr) {
     return std::unexpected(ENOTCONN);
   }
-  sockaddr_storage dst{};
-  socklen_t len = SockaddrOf(flow.family, flow.daddr, flow.dport, &dst);
-  if (len == 0) {
-    return std::unexpected(EAFNOSUPPORT);
+  auto leg = broker_->Onward(flow);
+  if (!leg) {
+    return std::unexpected(leg.error());
   }
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    auto fd = broker_->Transparent(flow);
-    if (!fd) {
-      return std::unexpected(fd.error());
-    }
-    NoDelay(*fd);
-    // sockaddr_storage is the generic address connect(2) takes.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    int rc = connect_(*fd, reinterpret_cast<const sockaddr*>(&dst), len);
-    if (rc == 0 || errno == EINPROGRESS) {
-      return *fd;
-    }
-    int err = errno;
-    ::close(*fd);
-    // An earlier onward leg on this 4-tuple is in TIME_WAIT, and its
-    // server sent no timestamps: connect(2) cannot take it over. The
-    // client's new SYN shows it has moved on; fwd destroys it.
-    if (err != EADDRNOTAVAIL || attempt > 0 ||
-        broker_->DestroyTimeWait(flow) != 0) {
-      return std::unexpected(err);
-    }
+  if (leg->tw_destroyed) {
     Bump(counters_->term_tw_destroyed);
   }
-  return std::unexpected(EADDRNOTAVAIL);
+  NoDelay(leg->fd);
+  return leg->fd;
 }
 
-auto KernelDialer::ToProxy(const Upstream& up) -> std::expected<int, int> {
-  sockaddr_storage dst{};
-  socklen_t len = SockaddrOf(up.family, up.addr, up.port, &dst);
-  if (len == 0) {
-    return std::unexpected(EAFNOSUPPORT);
+auto KernelDialer::ToProxy(const Tuple& flow, const Upstream& up)
+    -> std::expected<int, int> {
+  if (broker_ == nullptr) {
+    return std::unexpected(ENOTCONN);
   }
-  int fd = ::socket(up.family == kFamilyIpv4 ? AF_INET : AF_INET6,
-                    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return std::unexpected(errno);
-  }
-  NoDelay(fd);
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-  int rc = connect_(fd, reinterpret_cast<const sockaddr*>(&dst), len);
-  if (rc != 0 && errno != EINPROGRESS) {
-    int err = errno;
-    ::close(fd);
-    return std::unexpected(err);
+  auto fd = broker_->Proxy(
+      flow, ProxyAddr{.family = up.family, .addr = up.addr, .port = up.port});
+  if (fd) {
+    NoDelay(*fd);
   }
   return fd;
 }
@@ -519,7 +483,7 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
                        : decltype(policy->ruleset.upstreams)::const_iterator{};
       if (policy && it != policy->ruleset.upstreams.end() &&
           dialer_ != nullptr) {
-        up = dialer_->ToProxy(it->second);
+        up = dialer_->ToProxy(c.flow, it->second);
         preamble = EncodeProxyV2(c.flow, AuthorityOf(facts));
       }
       if (up) {
@@ -531,6 +495,7 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
       End(c, true);
       return;
     }
+    Named(c, d, facts, zone, now);
     c.up = *up;
     c.phase = Phase::kConnecting;
     c.deadline_ns = now + limits_.connect_timeout_ns;
@@ -559,6 +524,37 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
     drops_->Dropped(notice);
   }
   End(c, true);
+}
+
+void Terminator::Named(const Conn& c, const Decision& d, const Facts& facts,
+                       const ZoneRules& zone, uint64_t now) {
+  // As the park does for an allowed flow (decision 3): its name a flow
+  // record at fwd where the zone asks (`l7_names = all`), at most so
+  // many a second a zone; one handed to a proxy as one connected
+  // onward, its rule saying which.
+  std::string name = d.name.empty() ? AuthorityOf(facts) : d.name;
+  if (name.empty() || zone.names != Names::kAll || drops_ == nullptr) {
+    return;
+  }
+  Counters& cnt = shared_->counters;
+  bool tell = shared_->TakeName(c.zone_id, now);
+  Bump(tell ? cnt.names_recorded : cnt.names_suppressed);
+  if (!tell) {
+    return;
+  }
+  NameNotice named;
+  named.ts_ns = now;
+  named.allowed = true;
+  named.zone_id = c.zone_id;
+  named.rule = d.rule;
+  named.block_rule = d.block_rule;
+  auto policy = shared_->GetPolicy();
+  named.policy_id = policy ? policy->ruleset.policy_id : 0;
+  named.key = c.flow;
+  named.wire = c.flow;
+  named.proto = kIpProtoTcp;
+  named.name = std::move(name);
+  drops_->Named(named);
 }
 
 void Terminator::Connected(Conn& c) {

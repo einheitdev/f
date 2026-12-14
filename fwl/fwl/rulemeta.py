@@ -237,6 +237,8 @@ def render_action(rule: ast.Rule) -> str:
     return "log"
   if action is ast.Action.REDIRECT and rule.redirect_zone:
     return f"redirect to {rule.redirect_zone}"
+  if action is ast.Action.PROXY and getattr(rule, "upstream", None):
+    return f"proxy to {rule.upstream}"
   if action is ast.Action.SNAT and rule.nat_addr is not None:
     return f"snat to {_ipv4_str(rule.nat_addr)}"
   if action is ast.Action.DNAT and rule.nat_addr is not None:

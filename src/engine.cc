@@ -921,7 +921,12 @@ auto HandleRequest(Engine& e, const std::string& req_str)
             // a reply that restores the destination (DNAT) came from an
             // outbound snat/masquerade; one that restores the source
             // (SNAT) came from an inbound dnat/port-forward.
-            const char* dir = val.nat_type == 2 ? "snat" : "dnat";
+            // A key held for a `proxy to` onward leg (f/l7_term.h
+            // kFwlNatHeld) translates nothing: the leg leaves from the
+            // box's own socket, already from the address shown.
+            const char* dir = val.nat_type == 2                ? "snat"
+                              : val.nat_type == kFwlNatHeld ? "proxy"
+                                                             : "dnat";
             // How long since the datapath last touched this mapping.
             // A list of translations with no ages cannot answer the
             // question an operator is actually asking — "is any of

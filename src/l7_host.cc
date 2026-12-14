@@ -430,7 +430,8 @@ auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
     }
     terminating_ = true;
     mark = t.terminate_mark;
-    broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd);
+    broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd,
+                    bundle.nat_fd);
     for (size_t i = 0; i < listeners_.v4.size(); ++i) {
       offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen4, i),
                               listeners_.v4[i]);
@@ -468,6 +469,8 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
                                        nullptr, false);
   zones_ = L7ZonesOf(ruleset);
   table_names_ = L7TableNamesOf(ruleset);
+  // `proxy to`: the proxies f-l7 may ask fwd to connect to.
+  broker_.SetUpstreams(UpstreamsOf(ruleset));
   // The mark the egress programs skip, beside the heartbeat; and the
   // packet socket's second bit, which the link guard checks every frame
   // with both for. Written whenever the socket exists, handed or not:
@@ -500,10 +503,19 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
   // The link each held flow's segments left by, and the socket to
   // send on it: both, or neither (an older bundle has no hop map), and
   // only while the link guard stands at every interface's egress.
-  if (link_ >= 0 && bundle.l7_hop_fd >= 0 &&
-      LoadGuard(bundle, bundle_dir)) {
+  bool guarded = link_ >= 0 && bundle.l7_hop_fd >= 0 &&
+                 LoadGuard(bundle, bundle_dir);
+  if (guarded) {
     offer_fds_.emplace_back(std::string(l7::kFdLink), link_);
     offer_fds_.emplace_back(std::string(l7::kFdHop), bundle.l7_hop_fd);
+  }
+  // `proxy to`: the guard's terminate pin (fwl/fwl/l7_guard.py) stands
+  // wherever the bundle terminates flows, packet socket or not: a leg
+  // of a terminated connection leaves only on its own tuple.
+  if (!guarded && bundle.l7_manifest.contains("terminate") &&
+      !LoadGuard(bundle, bundle_dir)) {
+    spdlog::error("f-l7: the link guard did not load; the legs of "
+                  "terminated connections are not pinned to their tuples");
   }
   OfferTerminate(bundle, bundle_dir);
   SendOffer();

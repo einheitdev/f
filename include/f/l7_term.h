@@ -16,10 +16,13 @@
 ///   lookup <table>` and `local 0.0.0.0/0 dev lo` and `local ::/0 dev
 ///   lo` in that table, so that a packet the tc companion marked is the
 ///   box's own.
-/// - **The broker** (`L7Broker`, f/l7/broker.h): the onward leg's
-///   transparent socket, bound to the client's address, and the
-///   destruction of a TIME_WAIT socket in its way, each only for a
-///   tuple conntrack holds as TERMINATE.
+/// - **The broker** (`L7Broker`, f/l7/broker.h): the far legs of a
+///   terminated flow, opened and connected here, only for a tuple
+///   conntrack holds as TERMINATE: the onward leg to the tuple's own
+///   destination (from the client's address, or from the source the
+///   zone's rewrites would give the flow, with a TERMINATE entry and a
+///   held NAT reply key of its own), and the leg to an upstream the
+///   loaded ruleset declares.
 #ifndef INCLUDE_F_L7_TERM_H_
 #define INCLUDE_F_L7_TERM_H_
 
@@ -30,14 +33,18 @@
 #include <expected>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "f/l7/broker.h"
 #include "f/l7_abi.h"
+#include "f/types.h"
 
 struct bpf_object;
 struct bpf_link;
@@ -144,36 +151,87 @@ class L7Lookup {
   bpf_link* link_ = nullptr;
 };
 
-/// Whether conntrack holds `flow` (TCP) as TERMINATE: the broker's
-/// check. A function so it is testable without maps.
-using TerminatedCheck = std::function<bool(const l7::Tuple& flow)>;
+/// A TERMINATE entry's onward source (`fwl_l7_term_up`): the IPv4
+/// address, network order, the zone's rewrites would have given the
+/// flow; 0 for none. Its first two bytes are in `l7_guard`, the last
+/// two in `l7_released`.
+auto OnwardSource(const ConnValue& v) -> uint32_t;
 
-/// The check over the conntrack maps' descriptors (-1: no such map).
-auto ConntrackTerminated(int ct4_fd, int ct6_fd) -> TerminatedCheck;
+/// The flow's conntrack entry (TCP), where it is TERMINATE: the
+/// broker's check. A function so it is testable without maps.
+using TerminatedLookup =
+    std::function<std::optional<ConnValue>(const l7::Tuple& flow)>;
 
-/// The onward leg's socket for `flow`: TCP of its family, non-blocking,
-/// `IP_TRANSPARENT`, `mark`, `SO_REUSEADDR`, bound to the client's
-/// address and port. The socket or an errno.
-auto MakeTransparentSocket(const l7::Tuple& flow, uint32_t mark)
+/// The lookup over the conntrack maps' descriptors (-1: no such map).
+auto ConntrackTerminated(int ct4_fd, int ct6_fd) -> TerminatedLookup;
+
+/// The onward leg's socket: TCP of the tuple's family, non-blocking,
+/// `IP_TRANSPARENT`, `mark`, `SO_REUSEADDR`, bound to `at`'s source
+/// address and port (0: one the kernel picks). The socket or an errno.
+auto MakeTransparentSocket(const l7::Tuple& at, uint32_t mark)
     -> std::expected<int, int>;
+
+/// Starts `fd`'s connect to `to`'s destination: 0 (or in progress), or
+/// an errno.
+auto StartConnect(int fd, const l7::Tuple& to) -> int;
+
+/// The port `fd` is bound to, or 0.
+auto LocalPort(int fd) -> uint16_t;
+
+/// A non-blocking TCP socket from the box to `up`, connecting, or an
+/// errno.
+auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int>;
 
 /// Destroys the TIME_WAIT socket whose local end is `flow`'s source
 /// and remote its destination (inet_diag, SOCK_DESTROY): 0, ENOENT when
 /// none on the tuple is in TIME_WAIT, or an errno.
 auto DestroyTimeWait(const l7::Tuple& flow) -> int;
 
-/// What the broker answers with: the default is the kernel's.
+/// What the broker does to the kernel: the defaults are the kernel's.
 struct BrokerOps {
   std::function<std::expected<int, int>(const l7::Tuple&, uint32_t)>
       transparent = MakeTransparentSocket;
+  std::function<int(int, const l7::Tuple&)> connect = StartConnect;
+  std::function<uint16_t(int)> local_port = LocalPort;
   std::function<int(const l7::Tuple&)> destroy = DestroyTimeWait;
+  std::function<std::expected<int, int>(const l7::ProxyAddr&)> proxy =
+      OpenProxy;
 };
+
+/// What the broker reads and writes of the datapath's state, and of the
+/// loaded ruleset.
+struct BrokerState {
+  /// The flow's TERMINATE entry.
+  TerminatedLookup terminated;
+  /// Whether the loaded ruleset declares `up`.
+  std::function<bool(const l7::ProxyAddr&)> upstream;
+  /// An onward leg from a rewritten source (`leg`, its source the
+  /// leg's own address and port): its TERMINATE entry (`zone` its
+  /// `l7_base`), so the replies go up to the box, and its reply key
+  /// held in the NAT's table (`kFwlNatHeld`). False, with nothing
+  /// left, where either is taken: another port is tried.
+  std::function<bool(const l7::Tuple& leg, uint32_t zone)> claim;
+  /// Both taken out again (a connect that failed at once).
+  std::function<void(const l7::Tuple& leg)> unclaim;
+};
+
+/// How many ports an onward leg from a rewritten source is tried on.
+inline constexpr int kClaimTries = 8;
+
+/// The claim over the maps' descriptors: `conntrack` and `fwl_nat`
+/// (IPv4: the XDP NAT translates nothing else).
+auto MapClaim(int ct4_fd, int nat_fd)
+    -> std::pair<std::function<bool(const l7::Tuple&, uint32_t)>,
+                 std::function<void(const l7::Tuple&)>>;
 
 /// One request answered: the reply, and the socket to send with it
 /// (-1 for none), which the caller closes once sent.
-auto AnswerBroker(const l7::BrokerRequest& req, const TerminatedCheck& check,
+auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
                   const BrokerOps& ops, uint32_t mark, int* fd)
     -> l7::BrokerReply;
+
+/// The upstreams a ruleset (l7-ruleset.schema.json) declares.
+auto UpstreamsOf(const nlohmann::json& ruleset) -> std::vector<l7::ProxyAddr>;
 
 /// fwd's end of the broker pair, answered on a thread of its own so
 /// that a request never waits for the engine's loop.
@@ -186,14 +244,17 @@ class L7Broker {
   auto operator=(L7Broker&&) -> L7Broker& = delete;
   ~L7Broker() {
     Stop();
-    SetMaps(-1, -1);
+    SetMaps(-1, -1, -1);
   }
 
   /// Serves `sock` (owned from here) until Stop or its end.
   void Start(int sock, uint32_t mark, BrokerOps ops = {});
   void Stop();
-  /// The conntrack maps the check reads, replaced at every load.
-  void SetMaps(int ct4_fd, int ct6_fd);
+  /// The maps the check and the claims read and write, replaced at
+  /// every load: `conntrack`, `conntrack6`, `fwl_nat` (-1: none).
+  void SetMaps(int ct4_fd, int ct6_fd, int nat_fd = -1);
+  /// The upstreams the loaded ruleset declares.
+  void SetUpstreams(std::vector<l7::ProxyAddr> upstreams);
   [[nodiscard]] auto Served() const -> uint64_t { return served_.load(); }
   [[nodiscard]] auto Refused() const -> uint64_t { return refused_.load(); }
 
@@ -208,6 +269,8 @@ class L7Broker {
   std::mutex mu_;
   int ct4_ = -1;
   int ct6_ = -1;
+  int nat_ = -1;
+  std::vector<l7::ProxyAddr> upstreams_;
   std::atomic<uint64_t> served_{0};
   std::atomic<uint64_t> refused_{0};
 };

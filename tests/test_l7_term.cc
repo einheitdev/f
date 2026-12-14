@@ -21,6 +21,8 @@
 #include <cerrno>
 #include <cstring>
 #include <expected>
+#include <optional>
+#include <utility>
 #include <map>
 #include <vector>
 
@@ -139,54 +141,261 @@ auto Flow() -> l7::Tuple {
   return t;
 }
 
-TEST(L7TermBroker, OnlyATerminatedFlowGetsASocket) {
-  int made = 0;
-  BrokerOps ops;
-  ops.transparent = [&made](const l7::Tuple&, uint32_t mark)
-      -> std::expected<int, int> {
-    EXPECT_EQ(mark, 0x10000000U);
-    ++made;
-    return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  };
-  ops.destroy = [](const l7::Tuple&) { return ENOENT; };
-  l7::BrokerRequest req{.op = l7::BrokerOp::kTransparent, .id = 4,
-                        .flow = Flow()};
+/// A TERMINATE entry, with the onward source `src` (network order).
+auto Entry(uint32_t src = 0, uint32_t zone = 0x1234) -> ConnValue {
+  ConnValue v{};
+  v.l7_state = static_cast<uint8_t>(l7::State::kTerminate);
+  v.l7_base = zone;
+  std::memcpy(&v.l7_guard, &src, 2);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  std::memcpy(&v.l7_released, reinterpret_cast<uint8_t*>(&src) + 2, 2);
+  return v;
+}
+
+auto Addr(uint8_t a, uint8_t b, uint8_t c, uint8_t d) -> uint32_t {
+  std::array<uint8_t, 4> bytes{a, b, c, d};
+  uint32_t out = 0;
+  std::memcpy(&out, bytes.data(), 4);
+  return out;
+}
+
+/// The broker's kernel side as fakes: what was bound and connected.
+struct FakeKernel {
+  BrokerOps Ops() {
+    BrokerOps ops;
+    ops.transparent = [this](const l7::Tuple& at, uint32_t mark)
+        -> std::expected<int, int> {
+      bound.push_back(at);
+      marks.push_back(mark);
+      return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    };
+    ops.connect = [this](int, const l7::Tuple& to) {
+      connected.push_back(to);
+      int err = connect_errors.empty() ? 0 : connect_errors.front();
+      if (!connect_errors.empty()) {
+        connect_errors.erase(connect_errors.begin());
+      }
+      return err;
+    };
+    ops.local_port = [this](int) {
+      return static_cast<uint16_t>(next_port++);
+    };
+    ops.destroy = [this](const l7::Tuple&) {
+      ++destroyed;
+      return 0;
+    };
+    ops.proxy = [this](const l7::ProxyAddr& up) -> std::expected<int, int> {
+      proxied.push_back(up);
+      return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    };
+    return ops;
+  }
+  std::vector<l7::Tuple> bound;
+  std::vector<uint32_t> marks;
+  std::vector<l7::Tuple> connected;
+  std::vector<int> connect_errors;
+  std::vector<l7::ProxyAddr> proxied;
+  int next_port = 33000;
+  int destroyed = 0;
+};
+
+auto State(std::optional<ConnValue> entry) -> BrokerState {
+  BrokerState st;
+  st.terminated = [entry](const l7::Tuple&) { return entry; };
+  return st;
+}
+
+TEST(L7TermBroker, OnlyATerminatedFlowGetsALeg) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 4, .flow = Flow()};
   int fd = -1;
-  auto no = AnswerBroker(req, [](const l7::Tuple&) { return false; }, ops,
-                         0x10000000, &fd);
+  auto no = AnswerBroker(req, State(std::nullopt), ops, 0x10000000, &fd);
   EXPECT_EQ(no.error, EPERM);
   EXPECT_EQ(fd, -1);
-  EXPECT_EQ(made, 0);
-  auto yes = AnswerBroker(req, [](const l7::Tuple&) { return true; }, ops,
-                          0x10000000, &fd);
+  EXPECT_TRUE(k.bound.empty());
+  // A proxy leg for a flow that is not terminated: refused too.
+  req.op = l7::BrokerOp::kProxy;
+  auto np = AnswerBroker(req, State(std::nullopt), ops, 0, &fd);
+  EXPECT_EQ(np.error, EPERM);
+  EXPECT_TRUE(k.proxied.empty());
+}
+
+TEST(L7TermBroker, TheOnwardLegIsConnectedByFwdToTheFlowsOwnDestination) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 4, .flow = Flow()};
+  int fd = -1;
+  auto yes = AnswerBroker(req, State(Entry()), ops, 0x10000000, &fd);
   EXPECT_EQ(yes.error, 0);
   EXPECT_EQ(yes.id, 4U);
-  EXPECT_GE(fd, 0);
+  EXPECT_EQ(yes.flags, 0);
+  ASSERT_GE(fd, 0);
   ::close(fd);
-  req.op = l7::BrokerOp::kDestroy;
-  auto d = AnswerBroker(req, [](const l7::Tuple&) { return true; }, ops, 0,
-                        &fd);
-  EXPECT_EQ(d.error, ENOENT);
+  // From the client's own address and port, transparently, marked.
+  ASSERT_EQ(k.bound.size(), 1U);
+  EXPECT_EQ(k.bound[0].saddr, Flow().saddr);
+  EXPECT_EQ(k.bound[0].sport, 51000);
+  EXPECT_EQ(k.marks[0], 0x10000000U);
+  // To the destination the entry is keyed by: f-l7 names none.
+  ASSERT_EQ(k.connected.size(), 1U);
+  EXPECT_EQ(k.connected[0].daddr, Flow().daddr);
+  EXPECT_EQ(k.connected[0].dport, 443);
+}
+
+TEST(L7TermBroker, ATimeWaitInTheWayIsDestroyedAndTriedOnceMore) {
+  FakeKernel k;
+  k.connect_errors = {EADDRNOTAVAIL};
+  auto ops = k.Ops();
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 5, .flow = Flow()};
+  int fd = -1;
+  auto r = AnswerBroker(req, State(Entry()), ops, 0, &fd);
+  EXPECT_EQ(r.error, 0);
+  EXPECT_EQ(r.flags, l7::kBrokerTwDestroyed);
+  EXPECT_EQ(k.destroyed, 1);
+  EXPECT_EQ(k.connected.size(), 2U);
+  ::close(fd);
+  // A second EADDRNOTAVAIL is the end of it.
+  k.connect_errors = {EADDRNOTAVAIL, EADDRNOTAVAIL};
+  auto again = AnswerBroker(req, State(Entry()), ops, 0, &fd);
+  EXPECT_EQ(again.error, EADDRNOTAVAIL);
   EXPECT_EQ(fd, -1);
+}
+
+TEST(L7TermBroker, ARewrittenSourceIsTheLegsWithAClaimOfItsOwn) {
+  // The zone masquerades: the entry notes its address, and the onward
+  // leg leaves from it, on a port the kernel picks and the claim takes
+  // (a TERMINATE entry and a held NAT reply key), skipping a taken one.
+  FakeKernel k;
+  auto ops = k.Ops();
+  auto st = State(Entry(Addr(203, 0, 113, 1), 0x77));
+  std::vector<std::pair<l7::Tuple, uint32_t>> claims;
+  std::vector<l7::Tuple> unclaims;
+  st.claim = [&claims](const l7::Tuple& leg, uint32_t zone) {
+    claims.emplace_back(leg, zone);
+    // The first port is a translated flow's already.
+    return claims.size() > 1;
+  };
+  st.unclaim = [&unclaims](const l7::Tuple& leg) { unclaims.push_back(leg); };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 6, .flow = Flow()};
+  int fd = -1;
+  auto r = AnswerBroker(req, st, ops, 0x10000000, &fd);
+  EXPECT_EQ(r.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  ASSERT_EQ(k.bound.size(), 2U);
+  std::array<uint8_t, 4> wan{203, 0, 113, 1};
+  for (const auto& b : k.bound) {
+    EXPECT_TRUE(std::equal(wan.begin(), wan.end(), b.saddr.begin()));
+    EXPECT_EQ(b.sport, 0);
+  }
+  ASSERT_EQ(claims.size(), 2U);
+  EXPECT_EQ(claims[0].first.sport, 33000);
+  EXPECT_EQ(claims[1].first.sport, 33001);
+  EXPECT_EQ(claims[1].second, 0x77U);
+  EXPECT_EQ(claims[1].first.daddr, Flow().daddr);
+  EXPECT_EQ(claims[1].first.dport, 443);
+  ASSERT_EQ(k.connected.size(), 1U);
+  EXPECT_EQ(k.connected[0].daddr, Flow().daddr);
+  EXPECT_TRUE(unclaims.empty());
+  // A connect that fails at once gives the claim back.
+  k.connect_errors = {ENETUNREACH};
+  auto bad = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(bad.error, ENETUNREACH);
+  EXPECT_EQ(unclaims.size(), 1U);
+  // No claim at all: refused rather than sent untranslated.
+  st.claim = nullptr;
+  auto none = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(none.error, EPERM);
+}
+
+TEST(L7TermBroker, TheClientsOwnAddressAsTheSourceIsNoRewrite) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  l7::BrokerRequest req{.op = l7::BrokerOp::kOnward, .id = 7, .flow = Flow()};
+  int fd = -1;
+  auto r = AnswerBroker(req, State(Entry(Addr(192, 168, 1, 20))), ops, 0,
+                        &fd);
+  EXPECT_EQ(r.error, 0);
+  ::close(fd);
+  ASSERT_EQ(k.bound.size(), 1U);
+  EXPECT_EQ(k.bound[0].sport, 51000);
+}
+
+TEST(L7TermBroker, OnlyADeclaredUpstreamIsConnectedTo) {
+  FakeKernel k;
+  auto ops = k.Ops();
+  l7::ProxyAddr squid{.family = l7::kFamilyIpv4, .addr = {10, 0, 2, 5},
+                      .port = 3128};
+  auto st = State(Entry());
+  st.upstream = [squid](const l7::ProxyAddr& up) { return up == squid; };
+  l7::BrokerRequest req{.op = l7::BrokerOp::kProxy, .id = 8, .flow = Flow(),
+                        .upstream = squid};
+  int fd = -1;
+  auto r = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(r.error, 0);
+  ASSERT_GE(fd, 0);
+  ::close(fd);
+  ASSERT_EQ(k.proxied.size(), 1U);
+  EXPECT_EQ(k.proxied[0], squid);
+  req.upstream.port = 22;
+  auto other = AnswerBroker(req, st, ops, 0, &fd);
+  EXPECT_EQ(other.error, EPERM);
+  EXPECT_EQ(fd, -1);
+  EXPECT_EQ(k.proxied.size(), 1U);
+}
+
+TEST(L7TermBroker, UpstreamsAreReadFromTheRuleset) {
+  auto rs = nlohmann::json::parse(R"({"upstreams": {
+      "squid": {"address": "10.0.2.5", "family": 4, "port": 3128,
+                "mode": "proxy_v2"},
+      "envoy": {"address": "2001:db8:2::5", "family": 6, "port": 10000,
+                "mode": "proxy_v2"},
+      "bad": {"address": "nowhere", "family": 4, "port": 1,
+              "mode": "proxy_v2"}}})");
+  auto ups = UpstreamsOf(rs);
+  ASSERT_EQ(ups.size(), 2U);
+  EXPECT_EQ(UpstreamsOf(nlohmann::json::object()).size(), 0U);
+  bool v4 = false;
+  bool v6 = false;
+  for (const auto& u : ups) {
+    v4 |= u.family == l7::kFamilyIpv4 && u.port == 3128 && u.addr[3] == 5;
+    v6 |= u.family == l7::kFamilyIpv6 && u.port == 10000 && u.addr[0] == 0x20;
+  }
+  EXPECT_TRUE(v4);
+  EXPECT_TRUE(v6);
+}
+
+TEST(L7TermBroker, TheOnwardSourceIsReadAsTheDatapathWritesIt) {
+  EXPECT_EQ(OnwardSource(Entry()), 0U);
+  EXPECT_EQ(OnwardSource(Entry(Addr(203, 0, 113, 1))), Addr(203, 0, 113, 1));
+  // As fwl_l7_term_up writes it: the address's first two bytes in
+  // l7_guard, the last two in l7_released (l7_abi.with_onward_source).
+  ConnValue v{};
+  v.l7_guard = 0x00CB;
+  v.l7_released = 0x0171;
+  EXPECT_EQ(OnwardSource(v), Addr(203, 0, 113, 1));
 }
 
 TEST(L7TermBroker, AnsweredOnItsOwnThreadOverThePair) {
   std::array<int, 2> p{-1, -1};
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, p.data()),
             0);
-  BrokerOps ops;
-  ops.transparent = [](const l7::Tuple&, uint32_t)
-      -> std::expected<int, int> {
-    return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  };
+  FakeKernel k;
   L7Broker broker;
   // No conntrack maps: nothing is TERMINATE, every request refused.
-  broker.Start(p[0], 0, ops);
+  broker.Start(p[0], 0, k.Ops());
   l7::FdBroker client(p[1]);
-  auto fd = client.Transparent(Flow());
+  auto fd = client.Onward(Flow());
   ASSERT_FALSE(fd);
   EXPECT_EQ(fd.error(), EPERM);
-  EXPECT_EQ(broker.Refused(), 1U);
+  auto up = client.Proxy(Flow(), l7::ProxyAddr{.family = l7::kFamilyIpv4,
+                                               .addr = {10, 0, 2, 5},
+                                               .port = 3128});
+  ASSERT_FALSE(up);
+  EXPECT_EQ(up.error(), EPERM);
+  EXPECT_EQ(broker.Refused(), 2U);
+  EXPECT_TRUE(k.bound.empty());
   broker.Stop();
   ::close(p[1]);
 }

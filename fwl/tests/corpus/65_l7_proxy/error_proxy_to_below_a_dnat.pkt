@@ -1,0 +1,15 @@
+name: "proxy to below a port forward is refused"
+# A port forward's client connects to the box's own address, which
+# f-l7's listener does not take (the box's own services keep it).
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone wan = [wan0]
+  zone dmz = [dmz0]
+  @xdp(wan)
+  dnat to 10.0.2.9:80 if pkt.proto == tcp and pkt.dst_port == 80
+  proxy to squid if pkt.dst_port == 80
+  redirect to dmz
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

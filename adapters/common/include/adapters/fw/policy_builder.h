@@ -38,10 +38,14 @@ namespace einheit::adapters::fw {
 
 /// A rule as the builder's form holds it.
 struct BuilderRule {
-  /// `allow`, `drop` or `count`.
+  /// `allow`, `drop`, `reject`, `count`, or `proxy` (`proxy to
+  /// <upstream>`, LAYER7_REDESIGN.md § 12: the connection handed to a
+  /// declared proxy, TCP to named ports).
   std::string action;
   /// The counter's name, for `count`.
   std::string counter;
+  /// The upstream's name, for `proxy`.
+  std::string upstream;
   /// `tcp`, `udp`, `icmp`, or empty for any.
   std::string proto;
   /// Source address or CIDR; empty for any. Not with `src_table`.
@@ -281,6 +285,20 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
                    const std::string& what)
     -> std::expected<BuilderEdit, std::string>;
 
+/// `set upstream <name> address <a> port <p>` (LAYER7_REDESIGN.md §
+/// 12): the policy's `upstream <name> { address = <a> port = <p> }`,
+/// declared before the first zone or block, or rewritten where it is
+/// (an upstream over several lines becomes one line). Refused for a
+/// name, an address (IPv4 or IPv6) or a port FWL does not take.
+auto SetUpstream(std::string_view document, const std::string& name,
+                 const std::string& address, int port)
+    -> std::expected<BuilderEdit, std::string>;
+
+/// `no upstream <name>`: its declaration taken out; refused while a
+/// `proxy to <name>` names it, with the lines that do.
+auto RemoveUpstream(std::string_view document, const std::string& name)
+    -> std::expected<BuilderEdit, std::string>;
+
 /// The document as the Rules page shows it: per `@xdp` zone its
 /// statements in order, each with its FWL, whether the form can hold
 /// it, the form's values when it can, and its comment.
@@ -290,7 +308,8 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
 ///   `StatementSource`'s text, `form_why` what `ReadForForm` says of it
 ///   (empty: the form can take it), `by_name` whether f-l7 decides it
 ///   once per connection, and `held` the zone's ports held for f-l7 by
-///   its name rules (`HeldPortsText`, each once).
+///   its name rules (`HeldPortsText`, each once); and `upstreams`, the
+///   proxies the policy declares, which "hand to proxy" picks from.
 auto BuilderView(std::string_view document) -> nlohmann::json;
 
 }  // namespace einheit::adapters::fw

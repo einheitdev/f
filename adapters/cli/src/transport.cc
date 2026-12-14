@@ -42,6 +42,7 @@
 #include <atomic>
 #include <cmath>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -55,6 +56,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -988,6 +990,12 @@ class FLocalTransport final
     }
     if (req.command == "set_rule") {
       return HandleSetRule(req);
+    }
+    if (req.command == "set_upstream") {
+      return HandleSetUpstream(req);
+    }
+    if (req.command == "no_upstream") {
+      return HandleNoUpstream(req);
     }
     if (req.command == "insert_rule") {
       return HandleInsertRule(req);
@@ -6271,6 +6279,79 @@ class FLocalTransport final
     }
     return ApplyBuilderEdit(req, file, *edit, "",
                             existing ? "change table" : "declare table");
+  }
+
+  /// The policy file that declares upstream `name`, or nothing.
+  auto FileDeclaringUpstream(const std::string& name)
+      -> std::optional<std::string> {
+    const std::regex decl("^\\s*upstream\\s+" + name + "[\\s{]");
+    for (const auto& path : ListFwFiles(SourcePath())) {
+      std::istringstream in(ReadFile(path));
+      std::string line;
+      while (std::getline(in, line)) {
+        if (std::regex_search(line, decl)) return path;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// `set upstream <name> address <a> port <p>`: declare a proxy
+  /// `proxy to` hands connections to (LAYER7_REDESIGN.md § 12), or
+  /// change the one declared.
+  auto HandleSetUpstream(const proto::Request& req) -> proto::Response {
+    const std::string usage =
+        "set upstream <name> address <ip> port <port>";
+    if (req.args.size() != 5 || req.args[1] != "address" ||
+        req.args[3] != "port") {
+      return MakeErr(req.id, "missing_args", "Usage: " + usage);
+    }
+    const auto& name = req.args[0];
+    int port = 0;
+    const auto& p = req.args[4];
+    if (std::from_chars(p.data(), p.data() + p.size(), port).ec !=
+        std::errc()) {
+      return MakeErr(req.id, "bad_argument",
+                     std::format("'{}' is not a port", p), usage);
+    }
+    auto file = FileDeclaringUpstream(name);
+    if (!file) {
+      auto f = DeclFile();
+      if (!f) return MakeErr(req.id, "invalid_edit", f.error());
+      file = *f;
+    }
+    const auto doc = ReadFile(*file);
+    auto edit = SetUpstream(doc, name, req.args[2], port);
+    if (!edit) return MakeErr(req.id, "bad_argument", edit.error(), usage);
+    if (edit->document == doc) {
+      return MakeErr(req.id, "no_change",
+          std::format("upstream {} already says that. Nothing was changed",
+                      name));
+    }
+    return ApplyBuilderEdit(req, *file, *edit, "",
+                            edit->summary.starts_with("declare")
+                                ? "declare upstream"
+                                : "change upstream");
+  }
+
+  /// `no upstream <name>`: delete a proxy's declaration.
+  auto HandleNoUpstream(const proto::Request& req) -> proto::Response {
+    if (req.args.size() != 1) {
+      return MakeErr(req.id, "missing_args", "Usage: no upstream <name>");
+    }
+    const auto& name = req.args[0];
+    const auto file = FileDeclaringUpstream(name);
+    if (!file) {
+      return MakeErr(req.id, "no_such_upstream",
+          std::format("the policy declares no upstream {}", name),
+          "`show policy` shows the policy's upstreams");
+    }
+    auto edit = RemoveUpstream(ReadFile(*file), name);
+    if (!edit) {
+      return MakeErr(req.id, "invalid_edit", edit.error(),
+          "remove or change the rules that hand it connections first "
+          "(`no rule <zone> <position>`)");
+    }
+    return ApplyBuilderEdit(req, *file, *edit, "", "delete upstream");
   }
 
   /// `no table <name>`: delete a table's declaration.

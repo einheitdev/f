@@ -1276,6 +1276,45 @@ TEST_F(Pipeline, ATableARuleStillReadsIsNotDeleted) {
   EXPECT_EQ(none.error->code, "no_such_table");
 }
 
+TEST_F(Pipeline, AnUpstreamAndAProxyRuleAreWrittenAndAnUsedOneKept) {
+  // `proxy to` (LAYER7_REDESIGN.md § 7): `set upstream`, then `set
+  // rule <zone> proxy to <upstream> <port>`.
+  auto& tx = Login();
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "configure")));
+  const auto up = Ask(tx, "ada", "set_upstream",
+                      {"squid", "address", "10.0.2.5", "port", "3128"});
+  ASSERT_TRUE(Ok(up)) << Why(up);
+  const auto rule = Ask(tx, "ada", "set_rule",
+                        {"lan", "proxy", "to", "squid", "80", "at", "1"});
+  ASSERT_TRUE(Ok(rule)) << Why(rule);
+  auto doc = ReadText(Source());
+  EXPECT_LT(doc.find("upstream squid { address = 10.0.2.5 port = 3128 }"),
+            doc.find("zone lan"))
+      << doc;
+  EXPECT_NE(doc.find("proxy to squid if pkt.proto == tcp and "
+                     "pkt.dst_port == 80"),
+            std::string::npos)
+      << doc;
+  const auto refused = Ask(tx, "ada", "no_upstream", {"squid"});
+  ASSERT_FALSE(Ok(refused));
+  EXPECT_NE(refused.error->message.find("proxy to squid"),
+            std::string::npos);
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "set_upstream",
+                     {"squid", "address", "10.0.2.6", "port", "3128"})));
+  EXPECT_NE(ReadText(Source()).find("address = 10.0.2.6"),
+            std::string::npos);
+  const auto bad = Ask(tx, "ada", "set_upstream",
+                       {"squid", "address", "proxy.example", "port", "1"});
+  ASSERT_FALSE(Ok(bad));
+  ASSERT_TRUE(Ok(Ask(tx, "ada", "no_rule", {"lan", "1"})));
+  const auto gone = Ask(tx, "ada", "no_upstream", {"squid"});
+  ASSERT_TRUE(Ok(gone)) << Why(gone);
+  EXPECT_EQ(ReadText(Source()).find("upstream squid"), std::string::npos);
+  const auto none = Ask(tx, "ada", "no_upstream", {"squid"});
+  ASSERT_FALSE(Ok(none));
+  EXPECT_EQ(none.error->code, "no_such_upstream");
+}
+
 TEST_F(Pipeline, ABanOnAFreshBoxSaysHowToMakeATable) {
   auto& tx = Login();
   const auto r = Ask(tx, "ada", "ban", {"203.0.113.7"});

@@ -73,7 +73,8 @@ auto ParseTableWords(const std::string& name,
 }
 
 auto RuleUsage() -> std::string {
-  return "set rule <zone> allow|drop|reject|count <name> [tcp|udp|icmp] "
+  return "set rule <zone> allow|drop|reject|count <name>|proxy to "
+         "<upstream> [tcp|udp|icmp] "
          "[<port>...] [from <cidr>|from table <t>] [to <cidr>|to table "
          "<t>] [tls.sni|http.host is|ends_with|in <name|.suffix|table>] "
          "[limit <packets/s>] [at <position>|replace <position>]";
@@ -94,11 +95,22 @@ auto ParseRuleWords(const std::vector<std::string>& words)
     }
     out.rule.counter = words[i++];
     out.plain = false;
+  } else if (out.rule.action == "proxy") {
+    // `proxy to <upstream>` (LAYER7_REDESIGN.md § 12): TCP, to the
+    // ports named, handed to a declared upstream.
+    if (i + 1 >= words.size() || words[i] != "to") {
+      return std::unexpected(std::string(
+          "`proxy` needs its upstream: proxy to <name>, a declared "
+          "`upstream`"));
+    }
+    out.rule.upstream = words[i + 1];
+    i += 2;
+    out.plain = false;
   } else if (out.rule.action != "allow" && out.rule.action != "drop" &&
              out.rule.action != "reject") {
     return std::unexpected(std::format(
-        "'{}' is not an action this verb writes: allow, drop, reject or "
-        "count <name>",
+        "'{}' is not an action this verb writes: allow, drop, reject, "
+        "count <name> or proxy to <upstream>",
         out.rule.action));
   }
   auto need = [&](const std::string& after) -> std::optional<std::string> {
@@ -248,6 +260,10 @@ auto ParseRuleWords(const std::vector<std::string>& words)
     }
   }
   if (out.rule.ports.size() > 1) out.plain = false;
+  // A proxy takes TCP; `set rule lan proxy to squid 80` says enough.
+  if (out.rule.action == "proxy" && out.rule.proto.empty()) {
+    out.rule.proto = "tcp";
+  }
   if (!out.rule.name_field.empty()) {
     // TLS on 443 and HTTP on 80, unless the words say otherwise. A
     // server name with no protocol holds TCP and QUIC (HTTP/3) alike;

@@ -123,6 +123,19 @@ default drop
     assert _zone(m, "wan")["rules"]["rules"][0]["action"] == (
       "redirect to dmz")
 
+  def test_a_proxy_carries_its_upstream(self, tmp_path):
+    m = _bundle(tmp_path, """\
+upstream squid { address = 10.0.2.5 port = 3128 }
+zone lan = [veth0]
+zone wan = [veth1]
+
+@xdp(lan)
+proxy to squid if pkt.dst_port == 80
+redirect to wan
+""")
+    texts = [r["action"] for r in _zone(m, "lan")["rules"]["rules"]]
+    assert texts == ["proxy to squid", "redirect to wan"]
+
   def test_nesting_parentheses_are_kept_where_they_mean_something(
       self, tmp_path):
     # Only a pair that encloses the WHOLE guard is redundant. Dropping

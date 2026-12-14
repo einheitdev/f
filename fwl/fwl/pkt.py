@@ -1922,7 +1922,8 @@ _SEQUENCE_STEP_KEYS = frozenset({
 # (none, pending, allow, deny); `rule`, the rule the flow is decided by
 # (its index in the block, `default`, or `bypass`); `guard`, the
 # guarded length. Each is checked only when given.
-L7_EXPECTED_KEYS = frozenset({"stats", "state", "rule", "guard"})
+L7_EXPECTED_KEYS = frozenset({"stats", "state", "rule", "guard",
+                              "onward"})
 _CONNTRACK_ENTRY_KEYS = frozenset({
   "src_ip", "dst_ip", "src_port", "dst_port", "proto", "state",
 })

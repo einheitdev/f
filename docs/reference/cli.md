@@ -8,7 +8,7 @@ The **role** is the least one that may run the command: `any` caller, an `operat
 
 **Feature** is the feature switch a command hangs on ([features.md](features.md)). This page lists every command f has; a box registers only those whose features are on, so on a host firewall or a Kubernetes node `help`, completion and the overview show fewer, and typing one of the others answers with the feature that is off. `a + b` needs both, `a / b` needs either, `any system` is any feature that lives in `system.yaml`, and `-` is always there. `einheit-f show features` says what this box has.
 
-172 commands, and 26 of the shell's own.
+174 commands, and 26 of the shell's own.
 
 ## Where to start
 
@@ -205,6 +205,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `no table <name>` | operator | policy-edit + tables | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a table's declaration from the policy. |
 | `no timezone` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | Stop managing the timezone. |
 | `no ui user <name>` | admin | console-users | immediate, not through the pipeline | Remove a web UI account. |
+| `no upstream <name>` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Delete a proxy's declaration from the policy. |
 | `no vlan <name>` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Remove an 802.1Q subinterface from the system configuration: its entry, its address and its place in a zone. |
 | `no zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Remove a zone from the system configuration. |
 
@@ -301,6 +302,7 @@ Finding more       help <word>       Commands that start with it: `help show`
 | `set timezone <zone>` | admin | identity | system: staged in `configure`; outside it, applied with a confirm window | The zone this box reports its timestamps in. |
 | `set ui certificate <certificate> <key>` | admin | console-users + console-lan | immediate, not through the pipeline | Replace the web console's self-signed certificate with your own: a PEM certificate (with its chain) and its PEM key, without a passphrase. |
 | `set ui user <name> <role>...` | admin | console-users | immediate, not through the pipeline | Create a web UI account, or reset its password and role. |
+| `set upstream <name> [<where>...]` | operator | policy-edit | policy: joins the candidate in `configure`; outside it, applied with a confirm window | Declare a proxy that `proxy to` hands connections to, or change the one declared: `set upstream squid address 10.0.2.5 port 3128`. |
 | `set vlan <name> <spec>...` | operator | vlans | system: staged in `configure`; outside it, applied with a confirm window | Declare an 802.1Q subinterface on a trunk port, so the box can address a VLAN and bind DHCP or DNS to it. |
 | `set zone <name> [<what>...]` | operator | zones / policy-edit | system (the zone, its stance) or policy (`interfaces`, `drop-events`, `stats`, `policy`): each its own candidate and window | Declare a zone, or change one. |
 

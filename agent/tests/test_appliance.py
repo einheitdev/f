@@ -98,7 +98,12 @@ L7 = {
              "no_rules": 0, "sent": 4},
   "allowed_names": {"recorded": 5, "suppressed": 2, "per_s": 100},
   "table_updates": {"taken": 4, "refused": 0},
-  "counters": {"allowed": 7, "denied": 2, "pending": 1, "retained": 3},
+  "terminated": {"accepted": 6, "proxied": 3, "onward": 2, "denied": 1,
+                 "at_deadline": 0, "capped": 0, "unverified": 0,
+                 "connect_failed": 0, "time_wait_destroyed": 0,
+                 "closed": 5, "reset": 1, "open": 2},
+  "counters": {"allowed": 7, "denied": 2, "pending": 1, "retained": 3,
+               "term_proxied": 3, "term_open": 2},
   "datapath": {"syn": 9, "tc_rst_server": 1, "tc_strip": 2},
 }
 
@@ -115,6 +120,12 @@ def test_l7_families():
   assert value(p, "f_l7_resets_total", reason="rule") == 2
   assert value(p, "f_l7_allowed_names_total", result="suppressed") == 2
   assert value(p, "f_l7_table_updates_total", result="taken") == 4
+  # `proxy to`: what became of terminated connections, and those open.
+  assert value(p, "f_l7_terminated_total", result="proxied") == 3
+  assert value(p, "f_l7_terminated_total", result="onward") == 2
+  assert value(p, "f_l7_terminated_open") == 2
+  assert value(p, "f_l7_counter_total", counter="term_proxied") == 3
+  assert value(p, "f_l7_counter_total", counter="term_open") is None
   assert value(p, "f_l7_counter_total", counter="allowed") == 7
   # Levels are the gauges', not counters.
   assert value(p, "f_l7_counter_total", counter="pending") is None

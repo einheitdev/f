@@ -340,6 +340,7 @@ REFUSAL_REASONS = {
   5: "other_macs",
   6: "not_held",
   7: "generic_xdp",
+  8: "not_terminated",
 }
 REASON = {name: value for value, name in REFUSAL_REASONS.items()}
 
@@ -442,6 +443,22 @@ class CtValue:
       raise L7AbiError(
         f"a conntrack value is {CT_VALUE_SIZE} bytes, not {len(raw)}")
     return cls(*_CT_VALUE.unpack(raw))
+
+
+def onward_source(v: CtValue) -> int:
+  """A TERMINATE entry's onward source (`fwl_l7_term_up`): the IPv4
+  address the block's rewrites would have given the flow, as an int,
+  0 for none. Its first two bytes, as on the wire, are in `l7_guard`,
+  the last two in `l7_released`, each u16 in host (little-endian)
+  order."""
+  return int.from_bytes(struct.pack("<HH", v.l7_guard, v.l7_released),
+                        "big")
+
+
+def with_onward_source(v: CtValue, addr: int) -> CtValue:
+  """`v` with the onward source `addr` (an IPv4 address as an int)."""
+  guard, released = struct.unpack("<HH", addr.to_bytes(4, "big"))
+  return dataclasses.replace(v, l7_guard=guard, l7_released=released)
 
 
 @dataclasses.dataclass(frozen=True)

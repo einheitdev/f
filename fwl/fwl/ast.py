@@ -1478,6 +1478,14 @@ class L7Park:
   # f-l7's listener takes the connection; the rest of the hold is
   # parked as before.
   terminate: "Condition | None" = None
+  # `proxy to` below a source rewrite (`masquerade`, `snat`): the index
+  # of the block's first rewrite, where the terminate step runs on the
+  # packet as the client sent it, before any rewrite; a flow it
+  # terminates is not rewritten, the source the rewrites would give it
+  # is noted in its entry (`l7_guard`, `l7_released`) for the onward
+  # leg, and it goes up at the park. None: the terminate step runs in
+  # the park, as before.
+  prewrite: int | None = None
 
 
 @dataclass(frozen=True)

@@ -161,3 +161,44 @@ def test_facts_of_what_a_client_sends():
   assert f.tls_present and f.sni is None and f.alpn == ("h2",)
   f = l7_explain.facts(host="Shop.Example")
   assert f.http_present and f.host == "shop.example"
+
+
+PROXY_POLICY = """\
+upstream squid { address = 10.0.2.5 port = 3128 }
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+masquerade
+drop if pkt.src_ip == 192.168.1.66
+proxy to squid if pkt.dst_port == 80 and http.host ends_with ".proxied"
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+
+
+def test_a_name_a_proxy_takes_is_handed_to_it(tmp_path):
+  first, l7 = _run(tmp_path, "--host", "www.proxied", dport=80,
+                   policy=PROXY_POLICY)
+  assert first.startswith("proxy (zone lan, rule 2 at line 8")
+  assert "handed to the proxy squid with a PROXY v2 header" in first
+  assert l7["terminated"] is True
+  assert l7["decision"]["verdict"] == "proxy"
+  assert l7["decision"]["upstream"] == "squid"
+
+
+def test_on_a_terminated_port_an_allow_is_connected_onward(tmp_path):
+  first, l7 = _run(tmp_path, "--host", "www.example", dport=80,
+                   policy=PROXY_POLICY)
+  assert l7["terminated"] and l7["decision"]["verdict"] == "allow"
+  assert "connected onward by fwd" in first
+
+
+def test_without_a_name_the_proxy_is_among_what_it_decides(tmp_path):
+  _, l7 = _run(tmp_path, dport=80, policy=PROXY_POLICY)
+  assert l7["terminated"] is True and l7["decision"] is None
+  assert [d.get("upstream") for d in l7["depends"]] == ["squid"]
+  assert l7["otherwise"]["action"] == "redirect"

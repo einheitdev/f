@@ -142,6 +142,8 @@ auto WireTable() -> const std::map<std::string, FeatureNeed, std::less<>>& {
       {"editor_clear", All({Feature::kPolicyEdit})},
       {"show_editor", All({Feature::kPolicyEdit})},
       {"set_rule", All({Feature::kPolicyEdit})},
+      {"set_upstream", All({Feature::kPolicyEdit})},
+      {"no_upstream", All({Feature::kPolicyEdit})},
       {"insert_rule", All({Feature::kPolicyEdit})},
       {"policy_split", All({Feature::kPolicyEdit})},
       {"policy_join", All({Feature::kPolicyEdit})},

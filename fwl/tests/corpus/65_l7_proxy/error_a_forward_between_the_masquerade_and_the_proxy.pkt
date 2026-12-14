@@ -1,0 +1,17 @@
+name: "a rule that forwards between the masquerade and proxy to is refused"
+# A terminated flow is taken before the rewrite, as the client sent it:
+# a rule between the two that forwarded one of its packets would send
+# it on untranslated. It goes above the masquerade.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade
+  redirect to wan if pkt.dst_ip == 192.0.2.1
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

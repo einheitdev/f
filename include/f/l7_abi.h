@@ -130,9 +130,10 @@ inline constexpr uint32_t kInjectMax = 1024;
 inline constexpr std::string_view kRefusalMap = "fwl_l7_refusal";
 inline constexpr std::string_view kLinkGuardProgram = "fwl_l7_link_guard";
 /// Why the guard refused a frame (`l7_abi.REFUSAL_REASONS`), by value.
-inline constexpr std::array<std::string_view, 8> kRefusalReasons = {
-    "unknown", "not_ip",     "group_destination", "not_tcp",
-    "no_link", "other_macs", "not_held",          "generic_xdp"};
+inline constexpr std::array<std::string_view, 9> kRefusalReasons = {
+    "unknown",  "not_ip",      "group_destination",
+    "not_tcp",  "no_link",     "other_macs",
+    "not_held", "generic_xdp", "not_terminated"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
 inline constexpr std::array<std::string_view, 40> kStatNames = {
