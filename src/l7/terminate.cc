@@ -495,6 +495,7 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
       End(c, true);
       return;
     }
+    Named(c, d, facts, zone, now);
     c.up = *up;
     c.phase = Phase::kConnecting;
     c.deadline_ns = now + limits_.connect_timeout_ns;
@@ -523,6 +524,37 @@ void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
     drops_->Dropped(notice);
   }
   End(c, true);
+}
+
+void Terminator::Named(const Conn& c, const Decision& d, const Facts& facts,
+                       const ZoneRules& zone, uint64_t now) {
+  // As the park does for an allowed flow (decision 3): its name a flow
+  // record at fwd where the zone asks (`l7_names = all`), at most so
+  // many a second a zone; one handed to a proxy as one connected
+  // onward, its rule saying which.
+  std::string name = d.name.empty() ? AuthorityOf(facts) : d.name;
+  if (name.empty() || zone.names != Names::kAll || drops_ == nullptr) {
+    return;
+  }
+  Counters& cnt = shared_->counters;
+  bool tell = shared_->TakeName(c.zone_id, now);
+  Bump(tell ? cnt.names_recorded : cnt.names_suppressed);
+  if (!tell) {
+    return;
+  }
+  NameNotice named;
+  named.ts_ns = now;
+  named.allowed = true;
+  named.zone_id = c.zone_id;
+  named.rule = d.rule;
+  named.block_rule = d.block_rule;
+  auto policy = shared_->GetPolicy();
+  named.policy_id = policy ? policy->ruleset.policy_id : 0;
+  named.key = c.flow;
+  named.wire = c.flow;
+  named.proto = kIpProtoTcp;
+  named.name = std::move(name);
+  drops_->Named(named);
 }
 
 void Terminator::Connected(Conn& c) {

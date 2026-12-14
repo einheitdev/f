@@ -56,7 +56,13 @@ auto Report(int64_t allowed, int64_t denied) -> json {
             {"rsts", 20},
             {"deadline", 9},
             {"absent", 11},
-            {"redecided", 1}}},
+            {"redecided", 1},
+            {"term_accepted", 30},
+            {"term_proxied", 21},
+            {"term_onward", 5},
+            {"term_denied", 3},
+            {"term_connect_failed", 1},
+            {"term_open", 2}}},
           {"limits",
            {{"per_source", 64},
             {"global", 8192},
@@ -171,6 +177,14 @@ TEST(L7StatusTest, DecisionsASecondFromTwoReports) {
   EXPECT_EQ(j["resets"]["per_source_cap"], 2);
   EXPECT_EQ(j["resets"]["global_cap"], 1);
   EXPECT_EQ(j["counters"]["rsts"], 20);
+  // `proxy to`: what became of the terminated connections.
+  EXPECT_EQ(j["terminated"]["accepted"], 30);
+  EXPECT_EQ(j["terminated"]["proxied"], 21);
+  EXPECT_EQ(j["terminated"]["onward"], 5);
+  EXPECT_EQ(j["terminated"]["denied"], 3);
+  EXPECT_EQ(j["terminated"]["connect_failed"], 1);
+  EXPECT_EQ(j["terminated"]["open"], 2);
+  EXPECT_EQ(j["terminated"]["capped"], 0);
 }
 
 TEST(L7StatusTest, OneReportHasNoRateAndARestartIsNotNegative) {

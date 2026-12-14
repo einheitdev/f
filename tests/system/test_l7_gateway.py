@@ -432,7 +432,7 @@ PROXY_DROP_RULE = 0
 PROXY_MASQ_POLICY = f"""\
 upstream web {{ address = {DMZ_SERVER} port = {HAPROXY_WEB} }}
 upstream tls {{ address = {DMZ_SERVER} port = {HAPROXY_TLS} }}
-zone lan = [lan0]
+zone lan = [lan0] {{ l7_names = all }}
 zone wan = [wan0]
 
 @xdp(lan)
@@ -3635,6 +3635,29 @@ def proxymasq_checks(b, log):
   check("200 connections through HAProxy below the masquerade, none lost",
         loop.get("failed") == 0 and loop.get("made") == 200, loop)
   print(f"    masquerade loop: {loop.get('per_s')} conn/s")
+  # `l7_names = all`: the names of terminated connections allowed
+  # onward or handed to a proxy are flow records, as parked ones are.
+  flows = b.control(30, json.dumps({"since": 0}).encode())
+  evs = [e for e in flows.get("events", []) if e.get("hook") == "l7"]
+  check("an onward connection's name is a flow record, by its rule",
+        any(e.get("name") == "direct.example" and
+            e.get("src") == "10.0.0.2" and e.get("dst_port") == 80 and
+            str(e.get("rule", "")).startswith("redirect to wan")
+            for e in evs), evs[-6:])
+  check("a proxied connection's name is a flow record, by its rule",
+        any(e.get("name") == "a.proxied.example" and
+            str(e.get("rule", "")).startswith("proxy to tls")
+            for e in evs), evs[-6:])
+  # fwd reads f-l7's report as f-l7 writes it, once a second.
+  term = {}
+  for _ in range(30):
+    term = b.control(36).get("terminated") or {}
+    if term.get("proxied", 0) >= 200:
+      break
+    time.sleep(0.2)
+  check("show l7 says what became of the terminated connections",
+        term.get("proxied", 0) >= 200 and term.get("onward", 0) >= 3 and
+        term.get("denied", 0) >= 1 and "open" in term, term)
   after = b.park_stats()
   c1 = b.counters()
   check("the park terminated before the rewrite, sk_lookup assigned",

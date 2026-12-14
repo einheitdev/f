@@ -5281,6 +5281,19 @@ auto RenderShowL7(const Response& resp, Renderer& renderer) -> void {
                       L7Num(j, "allowed_names", "suppressed"),
                       L7Num(j, "allowed_names", "per_s")));
     }
+    // `proxy to`: where some connection was terminated.
+    if (j.contains("terminated") && j["terminated"].is_object() &&
+        j["terminated"].value("accepted", int64_t{0}) > 0) {
+      row("terminated (proxy to)",
+          std::format("{} accepted, {} open; {} to a proxy, {} onward, {} "
+                      "reset by a rule, {} far legs failed",
+                      L7Num(j, "terminated", "accepted"),
+                      L7Num(j, "terminated", "open"),
+                      L7Num(j, "terminated", "proxied"),
+                      L7Num(j, "terminated", "onward"),
+                      L7Num(j, "terminated", "denied"),
+                      L7Num(j, "terminated", "connect_failed")));
+    }
     if (j.contains("table_updates") && j["table_updates"].is_object() &&
         j["table_updates"].value("taken", int64_t{0}) +
                 j["table_updates"].value("refused", int64_t{0}) >

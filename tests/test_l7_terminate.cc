@@ -79,13 +79,32 @@ class Drops : public DropSink {
     std::lock_guard lock(mu);
     seen.push_back(notice);
   }
+  void Named(const NameNotice& notice) override {
+    std::lock_guard lock(mu);
+    named.push_back(notice);
+  }
   auto All() -> std::vector<DropNotice> {
     std::lock_guard lock(mu);
     return seen;
   }
+  auto Names() -> std::vector<NameNotice> {
+    std::lock_guard lock(mu);
+    return named;
+  }
   std::mutex mu;
   std::vector<DropNotice> seen;
+  std::vector<NameNotice> named;
 };
+
+/// `ruleset` with every zone recording allowed names (`l7_names =
+/// all`).
+auto RecordingNames(json ruleset) -> json {
+  for (auto& [id, z] : ruleset["zones"].items()) {
+    (void)id;
+    z["names"] = "all";
+  }
+  return ruleset;
+}
 
 /// A TCP listener on 127.0.0.1, its port.
 auto Listen(uint16_t* port) -> int {
@@ -407,6 +426,47 @@ TEST_F(TerminatorTest, AProxyByNameGetsTheSniAsTheAuthority) {
   EXPECT_EQ(dialer_.proxied, std::vector<std::string>{"envoy"});
   ::close(p);
   ::close(c);
+}
+
+TEST_F(TerminatorTest, AllowedAndProxiedNamesAreFlowRecordsWhereAsked) {
+  // `l7_names = all`: an onward connection's name and a proxied one's
+  // are flow records at fwd, as the park's allowed names are.
+  Start(RecordingNames(Retarget(Compiled(), {{8443, port_}})));
+  for (const char* name : {"www.example.com", "app.internal"}) {
+    int c = ConnectTo(port_);
+    ASSERT_GE(c, 0);
+    SendAll(c, testing::TypicalHello(name));
+    int far = AcceptFrom(std::string_view(name) == "app.internal" ? proxy_
+                                                                  : origin_);
+    ASSERT_GE(far, 0);
+    ::close(far);
+    ::close(c);
+  }
+  ASSERT_TRUE(Eventually([&] { return drops_.Names().size() == 2; }));
+  auto names = drops_.Names();
+  EXPECT_EQ(names[0].name, "www.example.com");
+  EXPECT_EQ(names[1].name, "app.internal");
+  for (const auto& n : names) {
+    EXPECT_TRUE(n.allowed);
+    EXPECT_EQ(n.wire.dport, port_);
+    EXPECT_EQ(n.key.dport, port_);
+    EXPECT_NE(n.rule, kRuleNone);
+  }
+  EXPECT_EQ(Count(shared_->counters.names_recorded), 2U);
+  EXPECT_TRUE(drops_.All().empty());
+}
+
+TEST_F(TerminatorTest, NoFlowRecordWhereTheZoneRecordsDropsAlone) {
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, testing::TypicalHello("www.example.com"));
+  int o = AcceptFrom(origin_);
+  ASSERT_GE(o, 0);
+  ::close(o);
+  ::close(c);
+  EXPECT_TRUE(Eventually([&] { return term_->Connections() == 0; }));
+  EXPECT_TRUE(drops_.Names().empty());
 }
 
 TEST_F(TerminatorTest, AConnectionConntrackDoesNotHoldIsReset) {

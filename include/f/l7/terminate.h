@@ -31,6 +31,10 @@
 /// - proxy to: connected to the upstream, the PROXY v2 header first
 ///   (f/l7/proxy_v2.h), then relayed.
 ///
+/// An allowed or proxied connection's name is a flow record at fwd
+/// where its zone records names (`l7_names = all`), bounded as the
+/// park's are.
+///
 /// The relay moves bytes both ways through user space (decision 8),
 /// one read's worth (`kChunk`) held back per direction while the far
 /// side cannot take it, half-closes passed on, a reset of either side
@@ -183,6 +187,10 @@ class Terminator {
   void Decide(Conn& c, bool deadline, uint64_t now);
   void Act(Conn& c, const Decision& d, const Facts& facts,
            const ZoneRules& zone, uint64_t now);
+  /// An allowed or proxied connection's name, a flow record at fwd
+  /// where its zone records names (`l7_names = all`).
+  void Named(const Conn& c, const Decision& d, const Facts& facts,
+             const ZoneRules& zone, uint64_t now);
   void Connected(Conn& c);
   /// Reads `from`, writes `to`; what `to` cannot take waits in
   /// `pending`. False when the connection was ended.
