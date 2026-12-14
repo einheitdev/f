@@ -19,8 +19,7 @@ from fwl import l7_rules, l7park, l7ruleset, parser, pkt, runner
 from fwl.errors import FwlException
 
 _REPO = Path(__file__).resolve().parents[3]
-_SCHEMA = json.loads(
-  (_REPO / "docs" / "reference" / "l7-ruleset.schema.json").read_text())
+_SCHEMA_PATH = _REPO / "docs" / "reference" / "l7-ruleset.schema.json"
 _CORPUS = Path(__file__).resolve().parents[1] / "corpus" / "65_l7_proxy"
 
 UPSTREAMS = """\
@@ -175,12 +174,19 @@ def _jsonschema():
   return pytest.importorskip("jsonschema")
 
 
+def _schema() -> dict:
+  """The ruleset's schema; the core's source tarball has no docs/."""
+  if not _SCHEMA_PATH.exists():
+    pytest.skip("no docs/reference/l7-ruleset.schema.json here")
+  return json.loads(_SCHEMA_PATH.read_text())
+
+
 class TestTheRuleset:
   def _rs(self, text=GATEWAY):
     return l7ruleset.ruleset(_analyze(text), text)
 
   def test_validates(self):
-    _jsonschema().validate(self._rs(), _SCHEMA)
+    _jsonschema().validate(self._rs(), _schema())
 
   def test_says_what_the_policy_says(self):
     rs = self._rs()
@@ -203,7 +209,7 @@ class TestTheRuleset:
     del rule["upstream"]
     js = _jsonschema()
     with pytest.raises(js.ValidationError):
-      js.validate(rs, _SCHEMA)
+      js.validate(rs, _schema())
 
   def test_no_proxy_no_upstreams_no_terminate(self):
     text = ("@xdp(eth0)\ndrop if pkt.dst_port == 443 and "
