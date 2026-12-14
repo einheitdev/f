@@ -628,6 +628,7 @@ def test_l7_is_off_by_default_and_on_is_one_value():
   assert [c["name"] for c in ds["containers"]] == ["fd", "agent", "l7"]
   fd_yaml = yaml.safe_load(cm["fd.yaml"])
   assert fd_yaml["l7"] == {"enabled": True, "mark": 0x1000,
+                           "terminate_mark": 0x2000,
                            "socket": "/run/f/l7.sock", "group": "f-l7"}
 
 def test_f_l7_runs_with_nothing():

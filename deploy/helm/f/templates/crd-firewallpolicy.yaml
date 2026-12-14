@@ -68,8 +68,9 @@ spec:
                     the tables it declares, and Tier 1 rules in their
                     @tc_ingress / @tc_egress blocks. Its
                     @tc_ingress(pods) may end in drops by name (tls.sni,
-                    http.host, ...), which f-l7 decides once per
-                    connection on nodes with Layer 7 (l7.enabled).
+                    http.host, ...) and `proxy to <upstream>`, which
+                    f-l7 decides once per connection on nodes with
+                    Layer 7 (l7.enabled).
                   type: string
                   minLength: 1
                 podSelector:
@@ -101,6 +102,34 @@ spec:
                     type: array
                     items:
                       type: string
+                upstreams:
+                  description: >-
+                    The proxies its `proxy to <name>` rules hand
+                    connections to, by name: an `address`, or a
+                    `service` ({namespace, name}) whose ClusterIP the
+                    agent resolves, and the `port`, where the proxy
+                    reads the PROXY protocol v2 header f-l7 sends with
+                    the pod's address, its original destination and
+                    the name.
+                  type: object
+                  additionalProperties:
+                    type: object
+                    required: [port]
+                    properties:
+                      address:
+                        type: string
+                      service:
+                        type: object
+                        required: [namespace, name]
+                        properties:
+                          namespace:
+                            type: string
+                          name:
+                            type: string
+                      port:
+                        type: integer
+                        minimum: 1
+                        maximum: 65535
                 tests:
                   description: >-
                     The policy's own .pkt cases, without source_fw: the

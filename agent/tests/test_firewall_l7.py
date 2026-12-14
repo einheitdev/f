@@ -307,8 +307,8 @@ class TestCheck:
     assert c.ok, firewall.format_check(c)
     # The shortcut's `l7`, written out in the head's guard.
     head = " ".join(c.embedded.lines("pods", "tc_ingress"))
-    assert "and not (pkt.proto in [tcp, udp] and pkt.dst_port == 443)" in (
-      head), head
+    assert ("and not ((pkt.proto == tcp or pkt.proto == udp) and "
+            "pkt.dst_port == 443)") in head, head
     assert [r.passed for r in c.results] == [True, True]
 
 class TestTranslate:
