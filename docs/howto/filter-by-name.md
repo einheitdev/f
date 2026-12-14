@@ -58,7 +58,6 @@ zone wan = [wan0]
 allow if conntrack(pkt).state in [established, related] and not l7
 masquerade
 drop if pkt.dst_port == 443 and tls.sni in blocked_names
-drop if pkt.proto == udp and pkt.dst_port == 443
 redirect to wan
 
 @xdp(wan)
@@ -75,7 +74,7 @@ $ einheit-f table add blocked_names '*.doubleclick.net=1'
 
 `*.tiktok.com` covers every name under `tiktok.com`, not `tiktok.com` itself; add both if you mean both. Policy, Tables in the console edits the same list.
 
-The `drop if pkt.proto == udp and pkt.dst_port == 443` line matters: browsers also reach websites over QUIC (HTTP/3), which f does not read yet. Without that line a browser that speaks QUIC goes around your rule; with it, Chrome and Firefox fall back to an ordinary connection within a second, and that one is read. The compiler warns about a zone with rules on `tls.sni` that lets UDP/443 through.
+Browsers also reach websites over QUIC (HTTP/3), on UDP/443. The rule above names no protocol, so it holds QUIC too: f-l7 reads the name in a QUIC connection's first packets as it reads it in a TLS one, and a blocked name is dropped either way. A rule written with `pkt.proto == tcp`, as `set rule` and the console's form write it, holds TCP alone; then a browser that speaks QUIC goes around it, the compiler warns about the zone, and `drop if pkt.proto == udp and pkt.dst_port == 443` after it makes Chrome and Firefox fall back to an ordinary connection within a second, which is read.
 
 ## See what it does
 
@@ -111,7 +110,7 @@ Take the rules by name out first (`einheit-f no rule lan <position>`, then commi
 ## What it cannot see
 
 - **Encrypted Client Hello.** Chrome and Firefox hide the real name for sites that publish an ECH key, which today means most sites on Cloudflare: the name f sees is then the provider's, `cloudflare-ech.com`, and a rule on it cannot tell one site on that provider from another. f never decrypts anything, so a hidden name stays hidden. Blocking by the answers of a DNS server the household uses is the fallback, and is not available on a gateway's zones yet.
-- **QUIC** (HTTP/3) is not read yet: drop UDP/443, as above.
+- **QUIC** (HTTP/3) is read in versions 1 and 2, at the gateway's zones. A connection that moves to a new address or port mid-way (QUIC's connection migration) has no name to read there: a list of names to allow cuts it, a list to block lets it through. A blocked QUIC connection is not reset (QUIC has nothing a box could send for that): the browser gives up after its own timeout, then tries an ordinary connection, which is read and blocked at once. Its bytes leave the way the box's own packets do, so the routing caveat for two uplinks below applies to them on any port.
 - **One name per connection.** A browser may reuse one connection for several sites on the same provider (HTTP/2 coalescing), and an HTTP connection may carry later requests for other hosts; f decides by the name the connection opened with.
 - **Paths, pages and anything inside the connection** are out of reach by design: that takes a proxy that terminates TLS, which f is not.
 - **Two uplinks routed by the interface a connection came in on, through a LAN port running generic XDP.** f-l7 sends the bytes it held the way the connection's own packets went: where the zone's rules forward with `redirect to`, as f's gateway policies do, on the same uplink to the same next hop; where they hand the connection to the kernel (`allow`), into the LAN port it came in by, so the kernel forwards them as it forwarded the rest, through nftables' NAT too. Either way routing rules that pick an uplink by the LAN interface (`ip rule iif lan0 ...`) apply to them. On a LAN port that runs generic XDP (`fctl status` says which, under `xdp`), and in a Kubernetes node's endpoints zone, f-l7 sends through the box's own output instead, and an `ip rule iif` does not apply to what it sends; forward that zone with `redirect to`, or pick the uplink by source address (`ip rule from <the uplink's address> ...`, with the clients that use it translated to that address).
