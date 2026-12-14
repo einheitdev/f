@@ -2838,19 +2838,35 @@ def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
 def _l7_terminates(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
   """Whether the block terminates this held packet's flow for `proxy
   to` (LAYER7_REDESIGN.md § 12): TCP to a destination port some `proxy
-  to` rule's port conditions take, whatever else that rule reads.
-  Worked out from the rules, as `_l7_holds` is."""
+  to` rule's port conditions take, whatever else that rule reads; at
+  an endpoints zone's @tc_ingress, from a client the rule's address
+  conditions take too. Worked out from the rules, as `_l7_holds` is."""
   if packet.get("proto") != "tcp":
     return False
+  tc = program.hook.is_tc
   for rule in program.rules[program.l7_park.position:]:
     if rule.action != ast.Action.PROXY:
       continue
-    ports = [c for c in _l7_conjuncts(rule.condition)
-             if isinstance(c, ast.Comparison) and c.lookup is None
-             and c.field.name == ast.FIELD_DST_PORT and not _l7_only(c)]
-    if all(_eval(c, packet, ctx) for c in ports):
+    part = [c for c in _l7_conjuncts(rule.condition)
+            if not _l7_only(c) and (
+              (isinstance(c, ast.Comparison) and c.lookup is None
+               and c.field.name == ast.FIELD_DST_PORT)
+              or (tc and _l7_source_conjunct(c)))]
+    if all(_eval(c, packet, ctx) for c in part):
       return True
   return False
+
+
+def _l7_source_conjunct(node) -> bool:
+  """A conjunct that reads the client's address alone (`l7_rules`'
+  `_source_conjunct`)."""
+  if isinstance(node, ast.NotOp):
+    return _l7_source_conjunct(node.inner)
+  if isinstance(node, (ast.AndOp, ast.OrOp)):
+    return all(_l7_source_conjunct(c) for c in node.operands)
+  return (isinstance(node, ast.Comparison) and node.lookup is None
+          and node.field.name in (ast.FIELD_SRC_IP, ast.FIELD_SRC_IP6)
+          and not isinstance(node.operand, ast.GeoIp))
 
 
 def _l7_only(node) -> bool:

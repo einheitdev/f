@@ -1653,22 +1653,29 @@ static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
 }
 """
 
-# An endpoints zone's park terminates nothing (`proxy to` is refused at
-# @tc_ingress): no flow there is TERMINATE, and its server-facing check
-# never meets one of its own.
-_TC_TERMINATE = """\
-static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
-                                            struct fwl_l7_pkt *p,
-                                            struct fwl_conn_value *v,
-                                            __u32 zone_id, int fail_open,
-                                            __u64 now) {
-  (void)ctx;
+# A terminated flow's segment at an endpoints zone's park (`proxy to` on
+# a Kubernetes node, `l7_rules._check_tc_proxy`): the park is the tc
+# companion itself, so the segment is given fd.yaml `l7.terminate_mark`
+# here and goes on to the node's stack, whose policy route for the mark
+# makes it local, and the namespace's sk_lookup program gives a SYN to
+# f-l7's listener (`l7_lookup.py`). Dropped where no mark is written
+# (fwd has not routed it): never forwarded past the proxy. Its other
+# side, f-l7's accepted socket, carries f-l7's mark, which the pods'
+# @tc_egress passes as judged (`EGRESS_SKIP`); an endpoints zone never
+# connects a terminated flow onward, so no server's reply comes back
+# for one (`_TC_REPLY_UP`).
+_TC_UP = """\
+static __always_inline int fwl_l7_up(struct xdp_md *ctx,
+                                     const struct fwl_l7_pkt *p) {
   (void)p;
-  (void)v;
-  (void)zone_id;
-  (void)fail_open;
-  (void)now;
-  return FWL_L7_GO;
+  __u32 k = FWL_L7_CFG_TERMINATE_MARK;
+  __u64 *mark = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+  if (!mark || !*mark) {
+    fwl_l7_bump(FWL_L7_ST_TERMINATE_FAIL);
+    return XDP_DROP;
+  }
+  ctx->mark |= (__u32)*mark;
+  return XDP_PASS;
 }
 """
 
@@ -1684,8 +1691,7 @@ static __always_inline int fwl_l7_reply_up(struct xdp_md *ctx,
 # The XDP park's functions the tc park replaces (None: has no use for).
 _TC_SWAP = {
   "fwl_l7_want_hop": _TC_WANT_HOP,
-  "fwl_l7_up": None,
-  "fwl_l7_terminate": _TC_TERMINATE,
+  "fwl_l7_up": _TC_UP,
   "fwl_l7_reply_up": _TC_REPLY_UP,
   "fwl_l7_term_wire": None,
   "fwl_l7_term_up": None,

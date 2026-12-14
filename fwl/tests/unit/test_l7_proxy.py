@@ -194,10 +194,64 @@ class TestTheAnalyzer:
     assert body.index("fwl_l7_term_up(ctx") < body.index("fwl_l7_park(ctx")
     assert ", 0, &fwl_l7r)" in body
 
-  def test_an_endpoints_zone_cannot_proxy(self):
-    words = _refused(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
-                     "proxy to squid if pkt.dst_port == 80\nallow\n")
-    assert "gateway's @xdp" in words
+  def test_an_endpoints_zone_terminates_by_ports_and_clients(self):
+    # At a Kubernetes node's pods the terminate predicate reads the
+    # rule's clients too, from a table the datapath reads.
+    park = _analyze(
+      UPSTREAMS + "table p { kind = cidr4 max = 8 source = \"/p\" }\n"
+      "endpoints pods\n@tc_ingress(pods)\n"
+      "drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+      "proxy to squid if pkt.src_ip in p and pkt.dst_port == 443\n"
+      "allow\n").programs[0].l7_park
+    assert park.terminate is not None and park.prewrite is None
+    fields = [c.field.name for c in park.terminate.operands]
+    assert fields == ["pkt.proto", "pkt.src_ip", "pkt.dst_port"]
+
+  def test_an_endpoints_zone_without_clients_takes_the_port(self):
+    park = _analyze(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                    "proxy to squid if pkt.dst_port == 80\nallow\n"
+                    ).programs[0].l7_park
+    assert [c.field.name for c in park.terminate.operands] == [
+      "pkt.proto", "pkt.dst_port"]
+
+  @pytest.mark.parametrize("rules, words", [
+    ("proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.example\"\n",
+     "never connected onward"),
+    ("proxy to squid if pkt.dst_ip == 192.0.2.1 and pkt.dst_port == 443\n",
+     "the client's address alone"),
+    ("allow if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+     "proxy to squid if pkt.dst_port == 443\n", "move it below line"),
+    ("drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+     "allow if pkt.dst_ip == 192.0.2.1\n"
+     "proxy to squid if pkt.dst_port == 443\n", "a rule that allows"),
+  ])
+  def test_an_endpoints_zone_connects_nothing_onward(self, rules, words):
+    words_got = _refused(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                         + rules + "allow\n")
+    assert words in words_got
+
+  def test_an_endpoints_zone_selects_clients_by_a_datapath_table(self):
+    words = _refused(
+      UPSTREAMS + "table p { kind = cidr4 max = 8 source = \"/p\" "
+      "l7_only = true }\nendpoints pods\n@tc_ingress(pods)\n"
+      "proxy to squid if pkt.src_ip in p and pkt.dst_port == 443\n"
+      "allow\n")
+    assert "l7_only" in words and "datapath" in words
+
+  def test_an_endpoints_zone_park_marks_a_terminated_segment(self):
+    files = emitter.emit_bundle(_analyze(
+      UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+      "proxy to squid if pkt.dst_port == 80\nallow\n"))
+    src = files["pods.tc_ingress.bpf.c"]
+    assert "ctx->mark |= (__u32)*mark;" in src
+    assert "FWL_L7_CFG_TERMINATE_MARK" in src
+    assert l7_lookup.SOURCE in files
+    m = l7park.manifest(_analyze(
+      UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+      "proxy to squid if pkt.dst_port == 80\nallow\n"))
+    assert m["terminate"]["zones"] == {"pods": [80]}
+    # No companion: the park at tc marks the segment itself.
+    assert m["companions"] == {}
 
   def test_a_declared_upstream_twice(self):
     words = _refused("upstream a { address = 10.0.0.1 port = 1 }\n"
