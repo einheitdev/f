@@ -102,6 +102,7 @@ auto NameNoticeJson(const NameNotice& n) -> nlohmann::json {
           {"ifindex", n.ifindex},
           {"policy_id", n.policy_id},
           {"name", n.name},
+          {"proto", n.proto},
           {"key", TupleJson(n.key)},
           {"wire", TupleJson(n.wire)}};
 }

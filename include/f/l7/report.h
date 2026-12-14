@@ -88,6 +88,8 @@ struct NameNotice {
   uint32_t ifindex = 0;
   Tuple key;
   Tuple wire;
+  /// The flow's protocol: TCP, or UDP for QUIC.
+  uint8_t proto = kIpProtoTcp;
   std::string name;
 };
 

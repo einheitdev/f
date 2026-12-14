@@ -516,8 +516,12 @@ TEST_F(DaemonTest, ADeniedFlowsNameIsToldByItsKey) {
   EXPECT_EQ(n.ts_ns, 9 * kMs);
   EXPECT_EQ(n.key.sport, KeyTuple().sport);
   EXPECT_EQ(n.wire.sport, WireTuple().sport);
+  EXPECT_EQ(n.proto, kIpProtoTcp);
+  ASSERT_EQ(drops.notices.size(), 1U);
+  EXPECT_EQ(drops.notices[0].proto, kIpProtoTcp);
   auto doc = NameNoticeJson(n);
   EXPECT_EQ(doc["verdict"], "deny");
+  EXPECT_EQ(doc["proto"], kIpProtoTcp);
   EXPECT_EQ(doc["key"]["src"], "203.0.113.1");
   EXPECT_EQ(doc["wire"]["src"], "10.0.0.2");
   EXPECT_EQ(doc["key"]["dport"], 443);
@@ -1146,13 +1150,17 @@ TEST_F(DaemonTest, DropNoticeEncodesAsADropRecordWithItsName) {
   std::memcpy(&rule, b.data() + 20, 4);
   EXPECT_EQ(rule, 4U);
   EXPECT_EQ(b[28], kDropHookL7);
+  // The protocol at offset 30: TCP unless the notice says otherwise.
+  EXPECT_EQ(b[30], kIpProtoTcp);
   EXPECT_EQ(b[kDropRecordSize], n.name.size());
   n.block_rule.reset();
   n.refused = true;
   n.name = std::string(300, 'a');
+  n.proto = kIpProtoUdp;
   b = EncodeDropNotice(n);
   std::memcpy(&rule, b.data() + 20, 4);
   EXPECT_EQ(rule, kDropRuleRefused);
+  EXPECT_EQ(b[30], kIpProtoUdp);
   EXPECT_EQ(b[kDropRecordSize], 253);
 }
 
@@ -1338,6 +1346,11 @@ TEST_F(QuicDaemonTest, ADeniedNameIsDiscardedAndNamed) {
   ASSERT_EQ(drops.notices.size(), 1U);
   EXPECT_EQ(drops.notices[0].name, "x.bad.example");
   EXPECT_EQ(drops.notices[0].block_rule, 0U);
+  // A QUIC flow's drop event says UDP, and so does its name.
+  EXPECT_EQ(drops.notices[0].proto, kIpProtoUdp);
+  ASSERT_EQ(drops.named.size(), 1U);
+  EXPECT_EQ(drops.named[0].proto, kIpProtoUdp);
+  EXPECT_EQ(NameNoticeJson(drops.named[0])["proto"], kIpProtoUdp);
   EXPECT_EQ(worker->Flows(), 0U);
 }
 
@@ -1506,6 +1519,7 @@ TEST_F(QuicDaemonTest, ASecondConnectionOnTheTupleIsDecidedForItself) {
   EXPECT_TRUE(sender.sent.empty());
   ASSERT_EQ(drops.notices.size(), 1U);
   EXPECT_EQ(drops.notices[0].name, "x.bad.example");
+  EXPECT_EQ(drops.notices[0].proto, kIpProtoUdp);
   // The tuple's entry is the first connection's, still allowed.
   EXPECT_EQ(UdpEntry().l7_state, static_cast<uint8_t>(State::kAllow));
   // And one to an allowed name goes on.

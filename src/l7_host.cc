@@ -141,6 +141,7 @@ auto L7FlowRecordOf(const nlohmann::json& notice)
     return std::nullopt;
   }
   constexpr uint8_t kTcp = 6;
+  constexpr uint8_t kUdp = 17;
   FlowRecord r;
   r.timestamp_ns = notice.value("ts_ns", uint64_t{0});
   r.zone_id = notice.value("zone_id", uint32_t{0});
@@ -156,7 +157,11 @@ auto L7FlowRecordOf(const nlohmann::json& notice)
   if (r.family != 4 && r.family != 6) {
     return std::nullopt;
   }
-  r.proto = kTcp;
+  // QUIC's are UDP; an f-l7 that does not say is TCP's.
+  r.proto = notice.value("proto", kTcp);
+  if (r.proto != kTcp && r.proto != kUdp) {
+    return std::nullopt;
+  }
   r.src_port = wire.value("sport", uint16_t{0});
   r.dst_port = wire.value("dport", uint16_t{0});
   if (!AddressBytes(r.family, wire["src"], r.src) ||

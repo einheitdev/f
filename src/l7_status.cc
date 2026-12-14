@@ -378,7 +378,7 @@ auto L7FlowsJson(const std::vector<L7FlowEntry>& entries, const json& names,
     if (flows.size() >= max) {
       continue;
     }
-    json f = {{"proto", "tcp"},
+    json f = {{"proto", e.proto == 17 ? "udp" : "tcp"},
               {"family", e.family},
               {"src", e.src},
               {"sport", e.sport},
