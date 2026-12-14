@@ -40,8 +40,11 @@ def test_every_line_is_an_fqdn_entry(name):
 def test_the_ech_names_are_the_ones_f_calls_ech_providers():
   shipped = {e.key for e in _entries("ech_public_names.txt")}
   assert shipped == set(l7_explain.ECH_PUBLIC_NAMES)
-  console = (_REPO / "adapters" / "ui" / "src" / "names_page.cc").read_text(
-    encoding="utf-8")
+  page = _REPO / "adapters" / "ui" / "src" / "names_page.cc"
+  if not page.exists():
+    # The core's own source tree (f-firewall-core) has no console.
+    pytest.skip("no console source in this tree")
+  console = page.read_text(encoding="utf-8")
   for name in shipped:
     assert f'"{name}"' in console, name
 
