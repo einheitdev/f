@@ -1,0 +1,60 @@
+name: "a response from a server the condition does not trust teaches nothing"
+# The observe's condition is the policy's statement of trust.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+  }
+  table dns_servers {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/dns_servers.txt"
+    writable = true
+  }
+  table dns_servers6 {
+    kind = cidr6
+    max = 16
+    source = "/var/lib/f/tables/dns_servers6.txt"
+    writable = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  observe dns_responses into resolved if conntrack(pkt).state == established and (pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1", "www.ok.example=2"]
+  dns_servers: ["198.51.100.53"]
+  dns_servers6: ["2001:db8:53::53"]
+
+sequence:
+  - name: "client A asks another server"
+    builder: udp(src_ip="192.168.1.20", dst_ip="198.51.100.53", src_port=40006, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "its answer"
+    zone: wan
+    builder: udp(src_ip="198.51.100.99", dst_ip="192.168.1.20", src_port=53, dst_port=40006, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected: { bpf_action: drop }
+  - name: "nothing was learned"
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50009, dst_port=443, syn=true)
+    expected: { bpf_action: allow }

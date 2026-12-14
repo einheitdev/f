@@ -982,6 +982,24 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     ),
   ),
   _MapKind(
+    r"fwl_dnc_([0-9a-f]{7})", MapScope.SHARED,
+    "one LRU hash per `kind = dns` table an @xdp block observes into "
+    "(FWL_V04_SPEC.md § DNS-observed tables, \"On a gateway\"): "
+    "(client address, answer address) -> the name class and when the "
+    "answer's TTL runs out, written by `observe dns_responses` in the "
+    "@xdp block of the zone the responses arrive on and read by "
+    "`ident()` in any @xdp block. Apart from `fwl_dnl_` because its "
+    "key is another layout",
+    lifetime=MapLifetime.LEARNED,
+    lifetime_why=(
+      "the contents were written by the datapath from what DNS told the "
+      "clients; there is no file to reconcile against, and losing them "
+      "at a policy edit would cut every connection a client opens to "
+      "an address it resolved before the edit. Adopted by NAME through "
+      "the manifest, like a remembered table"
+    ),
+  ),
+  _MapKind(
     r"fwl_dns_scratch", MapScope.PRIVATE,
     "the per-CPU slot a DNS response is parsed in, and a DNS-observed "
     "table's key is built in (FWL_V04_SPEC.md § DNS-observed tables): "
@@ -1513,7 +1531,9 @@ class MapNames:
     one -- the same digest of the name, another layout."""
     if decl.kind == ast.TABLE_DNS_KIND:
       digest = hashlib.sha256(decl.name.encode()).hexdigest()[:7]
-      return self.qualified(f"fwl_dnl_{digest}")
+      prefix = ("fwl_dnc_" if decl.dns_key == ast.DNS_KEY_CLIENT
+                else "fwl_dnl_")
+      return self.qualified(f"{prefix}{digest}")
     return self.learned_table(decl.name)
 
   def learned_table(self, table_name: str) -> str:
@@ -9225,6 +9245,7 @@ def _referenced_fields(program: ast.Program) -> set[str]:
       if isinstance(n, ast.Comparison):
         if isinstance(n.field, ast.FieldRef):
           fields.add(n.field.name)
+          fields.update(_dns_client_field(n))
         if isinstance(n.operand, ast.FieldRef):
           fields.add(n.operand.name)
       elif isinstance(n, ast.PairIn):
@@ -9396,11 +9417,22 @@ def _walk_with_compares(node):
       yield from _walk_with_compares(c)
 
 
+def _dns_client_field(cmp: ast.Comparison) -> tuple[str, ...]:
+  """The field a client-keyed DNS read asks with as the client: the
+  packet's other address (`_DNS_CLIENT_OF`); none for any other read."""
+  if (isinstance(cmp.lookup, ast.TableRef) and cmp.lookup.dns_client
+      and isinstance(cmp.field, ast.FieldRef)
+      and cmp.field.name in _DNS_CLIENT_OF):
+    return (_DNS_CLIENT_OF[cmp.field.name],)
+  return ()
+
+
 def _add_field_refs_from_node(node, fields: set[str]) -> None:
   """Add every field name reached by `node` to `fields`."""
   if isinstance(node, ast.Comparison):
     if isinstance(node.field, ast.FieldRef):
       fields.add(node.field.name)
+      fields.update(_dns_client_field(node))
     if isinstance(node.operand, ast.FieldRef):
       fields.add(node.operand.name)
   elif isinstance(node, ast.PairIn):
@@ -10521,6 +10553,20 @@ def _ident_read(cmp: ast.Comparison) -> tuple[str, str]:
     # a miss is world, exactly as ident() reads one.
     gate = "1"
     read = "fwl_endpoint_ident(ctx)"
+  elif table.kind == ast.TABLE_DNS_KIND and table.dns_client:
+    # Keyed by the client as well as the address: the client is the
+    # packet's other address, of the same family.
+    if cmp.field.name in ast.IP_FIELDS:
+      gate = "v4_ok"
+      read = (f"fwl_tbl_{table.table_id}_ident_v4("
+              f"{_FIELD_TO_C[_DNS_CLIENT_OF[cmp.field.name]]}, "
+              f"{_FIELD_TO_C[cmp.field.name]})")
+    else:
+      gate = "v6_ok"
+      hi_var, lo_var = _IP6_FIELD_TO_C[cmp.field.name]
+      chi, clo = _IP6_FIELD_TO_C[_DNS_CLIENT_OF[cmp.field.name]]
+      read = (f"fwl_tbl_{table.table_id}_ident_v6({chi}, {clo}, "
+              f"{hi_var}, {lo_var})")
   elif table.kind == ast.TABLE_DNS_KIND:
     # Keyed by the endpoint as well as the address: the helper takes the
     # context it reads the interface from.
@@ -10683,6 +10729,17 @@ def _emit_remember(rule):
 _IP6_FIELD_TO_C = {
   ast.FIELD_SRC_IP6: ("src_ip6_hi", "src_ip6_lo"),
   ast.FIELD_DST_IP6: ("dst_ip6_hi", "dst_ip6_lo"),
+}
+
+# The client a read of a client-keyed DNS table asks for: the packet's
+# other address. `ident(pkt.dst_ip, t)` is what the source was told
+# about the destination; `ident(pkt.src_ip, t)`, on a reply, what the
+# destination was told about the source.
+_DNS_CLIENT_OF = {
+  ast.FIELD_SRC_IP: ast.FIELD_DST_IP,
+  ast.FIELD_DST_IP: ast.FIELD_SRC_IP,
+  ast.FIELD_SRC_IP6: ast.FIELD_DST_IP6,
+  ast.FIELD_DST_IP6: ast.FIELD_SRC_IP6,
 }
 
 
@@ -11872,6 +11929,7 @@ def _emit_table_maps_and_helpers(
       done.add(ref.table_id)
       decl = decls[ref.resolved]
       blocks.append(_DNS_OBSERVE_TEMPLATE.format(
+        **_dns_observe_shape(decl.dns_key == ast.DNS_KEY_CLIENT),
         tid=ref.table_id, trie=names.table(ref.names.table_id),
         learned=names.learned_map(decl), port=ast.DNS_PORT,
         wire_max=ast.DNS_NAME_WIRE_MAX,
@@ -11907,6 +11965,15 @@ struct fwl_dns_key {{
   __u8  addr[16];
 }};
 
+// What a gateway's client was told: (its address, an answer's
+// address) -> the class of the name it asked for, until `expires`.
+struct fwl_dnc_key {{
+  __u32 cfamily;
+  __u8  client[16];
+  __u32 family;
+  __u8  addr[16];
+}};
+
 struct fwl_dns_val {{
   __u64 expires;
   __u32 ident;
@@ -11923,6 +11990,7 @@ struct fwl_dns_scratch {{
   __u8  rec[16];
   __u8  raw[{ast.DNS_KEY_NAME_BYTES}];
   struct fwl_fqdn_key q;
+  struct fwl_dnc_key c;
 }};
 
 struct {{
@@ -11994,8 +12062,66 @@ static __always_inline __u32 fwl_tbl_{tid}_ident_v6(
 """
 
 
+# A table an @xdp block observes into, keyed by the client's address as
+# well as the answer's. A read is asked with the packet's other address
+# as the client: `ident(pkt.dst_ip, t)` in a client's packet is what
+# that client (its source) was told about its destination.
+_DNC_TABLE_TEMPLATE = """\
+struct {{
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __type(key, struct fwl_dnc_key);
+  __type(value, struct fwl_dns_val);
+  __uint(max_entries, {max});
+}} {learned} SEC(".maps");
+
+static __always_inline __u32 fwl_tbl_{tid}_dns_read(
+    struct fwl_dns_scratch *s) {{
+  struct fwl_dns_val *v = bpf_map_lookup_elem(&{learned}, &s->c);
+  if (!v || bpf_ktime_get_ns() >= v->expires)
+    return {miss}u;
+  return v->ident;
+}}
+
+static __always_inline __u32 fwl_tbl_{tid}_ident_v4(
+    __u32 client, __u32 ip) {{
+  __u32 slot = 0;
+  struct fwl_dns_scratch *s = bpf_map_lookup_elem(&{scratch}, &slot);
+  if (!s) return {miss}u;
+  __builtin_memset(&s->c, 0, sizeof(s->c));
+  s->c.cfamily = 4;
+  s->c.client[0] = client >> 24; s->c.client[1] = client >> 16;
+  s->c.client[2] = client >> 8;  s->c.client[3] = client;
+  s->c.family = 4;
+  s->c.addr[0] = ip >> 24; s->c.addr[1] = ip >> 16;
+  s->c.addr[2] = ip >> 8;  s->c.addr[3] = ip;
+  return fwl_tbl_{tid}_dns_read(s);
+}}
+
+static __always_inline __u32 fwl_tbl_{tid}_ident_v6(
+    __u64 chi, __u64 clo, __u64 hi, __u64 lo) {{
+  __u32 slot = 0;
+  struct fwl_dns_scratch *s = bpf_map_lookup_elem(&{scratch}, &slot);
+  if (!s) return {miss}u;
+  s->c.cfamily = 6;
+{client_bytes}
+  s->c.family = 6;
+{v6_bytes}
+  return fwl_tbl_{tid}_dns_read(s);
+}}
+"""
+
+
 def _emit_dns_table(learned: str, ref, decl, pinned_shared: bool) -> str:
   """The learned map of a `kind = dns` table and its two reads."""
+  if decl.dns_key == ast.DNS_KEY_CLIENT:
+    body = _DNC_TABLE_TEMPLATE.format(
+      learned=learned, tid=ref.table_id, max=decl.max_entries,
+      miss=ast.IDENT_MISS, scratch=DNS_SCRATCH_MAP,
+      client_bytes=(_V6_KEY_BYTES.replace("key.ip[", "s->c.client[")
+                    .replace("(hi ", "(chi ").replace("(lo ", "(clo ")),
+      v6_bytes=_V6_KEY_BYTES.replace("key.ip[", "s->c.addr["))
+    head, sep, helpers = body.partition(" SEC(\".maps\");\n")
+    return _maybe_pin(head + sep, pinned_shared) + helpers
   body = _DNS_TABLE_TEMPLATE.format(
     learned=learned, tid=ref.table_id, max=decl.max_entries,
     miss=ast.IDENT_MISS, scratch=DNS_SCRATCH_MAP,
@@ -12013,49 +12139,49 @@ def _emit_dns_table(learned: str, ref, decl, pinned_shared: bool) -> str:
 # FWL_DNS_FRESH after it, so that the paths out of a loop reach what
 # follows in one state and the verifier walks the rest once.
 _DNS_OBSERVE_TEMPLATE = """\
-static __always_inline void fwl_tbl_{tid}_observe(struct __sk_buff *ctx) {{
+static __always_inline void fwl_tbl_{tid}_observe({ctx_type} *ctx) {{
   __u32 slot = 0;
   struct fwl_dns_scratch *s = bpf_map_lookup_elem(&fwl_dns_scratch, &slot);
   if (!s) return;
   __u32 l4, dns, len, n, an, i;
   // An untagged IPv4 datagram, whole (no fragment), or IPv6 with UDP
   // straight after the fixed header.
-  if (bpf_skb_load_bytes(ctx, 12, s->rec, 2)) return;
+  if ({load}(ctx, 12, s->rec, 2)) return;
   if (s->rec[0] == 0x08 && s->rec[1] == 0x00) {{
-    if (bpf_skb_load_bytes(ctx, 14, s->rec, 10)) return;
+    if ({load}(ctx, 14, s->rec, 10)) return;
     if ((s->rec[0] >> 4) != 4) return;
     l4 = (s->rec[0] & 0x0f) * 4;
     if (l4 < 20) return;
     if ((s->rec[6] & 0x3f) || s->rec[7]) return;
     if (s->rec[9] != IPPROTO_UDP) return;
-    l4 += 14;
+{client_v4}    l4 += 14;
   }} else if (s->rec[0] == 0x86 && s->rec[1] == 0xdd) {{
-    if (bpf_skb_load_bytes(ctx, 20, s->rec, 1)) return;
+    if ({load}(ctx, 20, s->rec, 1)) return;
     if (s->rec[0] != IPPROTO_UDP) return;
-    l4 = 54;
+{client_v6}    l4 = 54;
   }} else {{
     return;
   }}
   // From the DNS port.
-  if (bpf_skb_load_bytes(ctx, l4, s->rec, 8)) return;
+  if ({load}(ctx, l4, s->rec, 8)) return;
   if (s->rec[0] != 0 || s->rec[1] != {port}) return;
   dns = l4 + 8;
   // A response (QR) to a standard query, NOERROR, one question, an
   // answer.
-  if (bpf_skb_load_bytes(ctx, dns, s->rec, 12)) return;
+  if ({load}(ctx, dns, s->rec, 12)) return;
   if ((s->rec[2] & 0xf8) != 0x80 || (s->rec[3] & 0x0f)) return;
   if (s->rec[4] != 0 || s->rec[5] != 1) return;
   an = ((__u32)s->rec[6] << 8) | s->rec[7];
   if (an == 0) return;
   // The question's name: what is left of the frame, at most a name.
-  if (ctx->len <= dns + 12) return;
-  len = ctx->len - (dns + 12);
+  if ({frame_len} <= dns + 12) return;
+  len = {frame_len} - (dns + 12);
   if (len > {wire_max}) len = {wire_max};
   if (len == 0) return;
   // [1, 256] to the verifier; the same value to the program.
   asm volatile("" : "+r"(len));
   len = ((len - 1) & 0xff) + 1;
-  if (bpf_skb_load_bytes(ctx, dns + 12, s->raw, len)) return;
+  if ({load}(ctx, dns + 12, s->raw, len)) return;
   // Labels to text, in place: each length byte becomes a dot, letters
   // fold to lowercase. Uncompressed, 1..63 bytes a label, no dot or NUL
   // inside one; `n` is where the root is.
@@ -12105,7 +12231,7 @@ static __always_inline void fwl_tbl_{tid}_observe(struct __sk_buff *ctx) {{
 #pragma clang loop unroll(disable)
     for (__u32 k = 0; k < {owner_max}; k++) {{
       __u32 at = FWL_DNS_FRESH(s->off);
-      if (bpf_skb_load_bytes(ctx, at, s->rec, 1)) return;
+      if ({load}(ctx, at, s->rec, 1)) return;
       __u8 b = s->rec[0];
       if (b == 0) {{
         s->off = at + 1;
@@ -12122,7 +12248,7 @@ static __always_inline void fwl_tbl_{tid}_observe(struct __sk_buff *ctx) {{
     }}
     if (!done) return;
     __u32 at = FWL_DNS_FRESH(s->off);
-    if (bpf_skb_load_bytes(ctx, at, s->rec, 10)) return;
+    if ({load}(ctx, at, s->rec, 10)) return;
     __u32 type = ((__u32)s->rec[0] << 8) | s->rec[1];
     __u32 klass = ((__u32)s->rec[2] << 8) | s->rec[3];
     __u32 ttl = ((__u32)s->rec[4] << 24) | ((__u32)s->rec[5] << 16) |
@@ -12131,24 +12257,60 @@ static __always_inline void fwl_tbl_{tid}_observe(struct __sk_buff *ctx) {{
     at += 10;
     if (klass == 1 && ((type == 1 && rdlen == 4) ||
                        (type == 28 && rdlen == 16))) {{
-      __builtin_memset(s->k.addr, 0, 16);
+      __builtin_memset(s->{key}.addr, 0, 16);
       if (type == 1) {{
-        if (bpf_skb_load_bytes(ctx, at, s->k.addr, 4)) return;
-        s->k.family = 4;
+        if ({load}(ctx, at, s->{key}.addr, 4)) return;
+        s->{key}.family = 4;
       }} else {{
-        if (bpf_skb_load_bytes(ctx, at, s->k.addr, 16)) return;
-        s->k.family = 6;
+        if ({load}(ctx, at, s->{key}.addr, 16)) return;
+        s->{key}.family = 6;
       }}
-      s->k.ifindex = fwl_ctx_ifindex(ctx);
-      if (ttl < {ttl_min}) ttl = {ttl_min};
+{key_ifindex}      if (ttl < {ttl_min}) ttl = {ttl_min};
       if (ttl > {ttl_max}) ttl = {ttl_max};
       s->v.expires = bpf_ktime_get_ns() + (__u64)ttl * 1000000000ULL;
-      bpf_map_update_elem(&{learned}, &s->k, &s->v, BPF_ANY);
+      bpf_map_update_elem(&{learned}, &s->{key}, &s->v, BPF_ANY);
     }}
     s->off = at + rdlen;
   }}
 }}
 """
+
+
+# What the observe's C differs in between its two places. An endpoints
+# zone's @tc_egress reads the skb and keys by the endpoint's interface;
+# an @xdp block reads the xdp_md (bpf_xdp_load_bytes, Linux 5.18) and
+# keys by the client the response is addressed to, which it reads from
+# the frame's own destination: after the NAT's reverse translation,
+# which every zone program runs before its rules, so behind a
+# masquerade it is the client's address and not the box's.
+_DNS_OBSERVE_CLIENT_V4 = """\
+    __builtin_memset(&s->c, 0, sizeof(s->c));
+    s->c.cfamily = 4;
+    if (bpf_xdp_load_bytes(ctx, 30, s->c.client, 4)) return;
+"""
+_DNS_OBSERVE_CLIENT_V6 = """\
+    __builtin_memset(&s->c, 0, sizeof(s->c));
+    s->c.cfamily = 6;
+    if (bpf_xdp_load_bytes(ctx, 38, s->c.client, 16)) return;
+"""
+
+
+def _dns_observe_shape(client: bool) -> dict[str, str]:
+  """The observe template's per-hook fields: endpoint (tc) or client
+  (XDP)."""
+  if client:
+    return {
+      "ctx_type": "struct xdp_md", "load": "bpf_xdp_load_bytes",
+      "frame_len": "bpf_xdp_get_buff_len(ctx)", "key": "c",
+      "client_v4": _DNS_OBSERVE_CLIENT_V4,
+      "client_v6": _DNS_OBSERVE_CLIENT_V6, "key_ifindex": "",
+    }
+  return {
+    "ctx_type": "struct __sk_buff", "load": "bpf_skb_load_bytes",
+    "frame_len": "ctx->len", "key": "k", "client_v4": "",
+    "client_v6": "",
+    "key_ifindex": "      s->k.ifindex = fwl_ctx_ifindex(ctx);\n",
+  }
 
 
 # The C that turns the (hi, lo) halves of an IPv6 address into the 16
@@ -12740,7 +12902,16 @@ def _emit_helper_function(
   )
 
 
-def emit(program: ast.Program, *, split: bool | None = None) -> str:
+def bundle_uses_nat(program: ast.Program) -> bool:
+  """Whether any zone of the unit translates (helpers included): then
+  every zone program of its bundle carries the NAT map and the reverse
+  translation (`emit_bundle`)."""
+  return any(_program_uses_nat(zp, program.helpers)
+             for zp in program.programs)
+
+
+def emit(program: ast.Program, *, split: bool | None = None,
+         force_nat: bool = False) -> str:
   """Emit BPF C source for the first @xdp block of `program`.
 
   This is the single-object entry point used by `fwl compile -o` and
@@ -12752,12 +12923,17 @@ def emit(program: ast.Program, *, split: bool | None = None) -> str:
   a tail-call pipeline / single program. The pipeline_equivalence
   harness emits the same program both ways and checks identical
   behavior.
+
+  `force_nat` gives the object the NAT map and the reverse translation
+  whether or not its own block translates, as `emit_bundle` gives every
+  zone of a unit that translates anywhere: what a sequence that crosses
+  zones needs to load each zone as `fd` would.
   """
   _check_zone_ids(program)
   check_learned_name_collisions(program)
   return _emit_zone_source(
     program.programs[0], pinned_shared=False, helpers=program.helpers,
-    split=split, tables=table_decls_by_name(program),
+    split=split, tables=table_decls_by_name(program), force_nat=force_nat,
     iface_counts=zone_iface_counts(program.zones),
     endpoints=program.endpoints,
     policy_id=drop_abi.policy_id(program.source_sha256),
@@ -13847,9 +14023,7 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   # zone consumes it). Helpers included, or a policy whose only
   # `masquerade` lives in a `def` gets the machinery in the zone that
   # translates and in no other, and the gateway is one-way.
-  bundle_nat = any(
-    _program_uses_nat(zp, program.helpers) for zp in program.programs
-  )
+  bundle_nat = bundle_uses_nat(program)
   _check_unit_names(program)
   files: dict[str, str] = {}
   bundle_l7 = bundle_holds_l7(program)

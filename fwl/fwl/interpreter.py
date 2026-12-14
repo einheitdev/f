@@ -3670,10 +3670,13 @@ def _uses_flow(program) -> bool:
 class DnsLearned:
   """A `kind = dns` table as this oracle holds it, with its own clock.
 
-  (family, address) -> (name class, when it expires), for the one
-  endpoint a case runs as: the BPF oracle runs every step on one
-  interface, so the endpoint part of the program's key is the same for
-  all of them. The interpreter has no clock of its own; this one starts
+  (client, family, address) -> (name class, when it expires). For a
+  table an endpoints zone's @tc_egress observes into, the client is
+  None: the BPF oracle runs every step on one interface, so the
+  endpoint part of the program's key is the same for all of them. For
+  one an @xdp block observes into it is the (family, address) the
+  response was delivered to, which a read asks with the packet's other
+  address. The interpreter has no clock of its own; this one starts
   at 0 and moves by a sequence step's `advance`, as the BPF oracle ages
   the map's expiry times by the same amount. An entry is live while
   `now` is before its expiry -- the program's `now < expires`.
@@ -3684,20 +3687,23 @@ class DnsLearned:
 
   def __init__(self):
     self.now = 0.0
-    self.entries: dict[tuple[int, int], tuple[int, float]] = {}
+    self.entries: dict[tuple, tuple[int, float]] = {}
 
   def advance(self, seconds: float) -> None:
     """Let `seconds` pass."""
     self.now += seconds
 
-  def learn(self, family: int, addr: int, ident: int, ttl: int) -> None:
-    """Hold `addr` for this endpoint under `ident` for `ttl` seconds; a
-    second answer for it replaces the first, as BPF_ANY does."""
-    self.entries[(family, addr)] = (ident, self.now + ttl)
+  def learn(self, family: int, addr: int, ident: int, ttl: int,
+            client: tuple[int, int] | None = None) -> None:
+    """Hold `addr` for this endpoint (or `client`) under `ident` for
+    `ttl` seconds; a second answer for it replaces the first, as
+    BPF_ANY does."""
+    self.entries[(client, family, addr)] = (ident, self.now + ttl)
 
-  def read(self, family: int, addr: int) -> int:
+  def read(self, family: int, addr: int,
+           client: tuple[int, int] | None = None) -> int:
     """The class held for `addr`, or IDENT_MISS once it has expired."""
-    found = self.entries.get((family, addr))
+    found = self.entries.get((client, family, addr))
     if found is None or self.now >= found[1]:
       return ast.IDENT_MISS
     return found[0]
@@ -3710,21 +3716,45 @@ def advance_dns(table_data: dict | None, seconds: float) -> None:
       value.advance(seconds)
 
 
+def _dns_client(packet: dict[str, Any], ctx: "_Ctx",
+                family: int) -> tuple[int, int] | None:
+  """The client an @xdp block's observe learns for: the response's
+  destination as the frame holds it when the rules run, which is after
+  the NAT's reverse translation (`_apply_ingress_denat` writes it to
+  `ctx.work`)."""
+  key = "dst_ip" if family == 4 else "dst_ip6"
+  value = ctx.work.get(key, packet.get(key))
+  if value is None:
+    return None
+  if family == 4:
+    return (4, _ipv4_to_int(value))
+  return (6, _ipv6_to_int(value))
+
+
 def _observe_dns(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
   """`observe dns_responses into <t>`: learn what the frame answers.
 
   The frame is the one the program reads (`_frame`, from the builder);
   `dns_model.parse` is the reference parse. Nothing is learned for a
   name the table's `names` do not class. Each answer is held for its
-  own TTL between the table's `ttl_min` and `ttl`.
+  own TTL between the table's `ttl_min` and `ttl`, for the endpoint
+  or, in an @xdp block, for the client the response is addressed to.
   """
   frame = packet.get("_frame")
   if not frame:
     return
-  resp = dns_model.parse(bytes(frame))
+  ref = rule.observe_table
+  # The NAT's reverse translation ran before the rules and rewrote the
+  # frame the program parses: a DNAT reply's source port among it.
+  src_port = ctx.work.get("src_port") if ref.dns_client else None
+  resp = dns_model.parse(bytes(frame), src_port=src_port)
   if resp is None:
     return
-  ref = rule.observe_table
+  client = None
+  if ref.dns_client:
+    client = _dns_client(packet, ctx, dns_model.frame_family(frame))
+    if client is None:
+      return
   found = table_entries.lookup(
     ast.TABLE_FQDN_KIND, _resolve_table(ref.names, ctx), resp.name)
   if found is None:
@@ -3736,7 +3766,7 @@ def _observe_dns(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
   ttl_min, ttl_max = ref.ttl
   for ans in resp.answers:
     learned.learn(ans.family, ans.addr, found.value,
-                  dns_model.clamp_ttl(ans.ttl, ttl_min, ttl_max))
+                  dns_model.clamp_ttl(ans.ttl, ttl_min, ttl_max), client)
 
 
 def _remember(rule, packet: dict[str, Any], ctx: "_Ctx") -> None:
@@ -3813,7 +3843,8 @@ def _table_match(value: int, node: ast.TableRef, ctx: "_Ctx") -> bool:
 
 
 def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx",
-                 family: int = 4) -> int:
+                 family: int = 4,
+                 client: tuple[int, int] | None = None) -> int:
   """The identity a value table holds for an address, or IDENT_MISS.
 
   Here the longest-prefix rule DOES change the answer: a /16 mapped to
@@ -3821,14 +3852,17 @@ def _table_ident(value: int, node: ast.TableRef, ctx: "_Ctx",
   with an `except`, and the kernel's trie returns the /32's value for
   that host. A miss is identity 0, never "no answer".
 
-  A DNS-observed table answers with the class this endpoint learned the
-  address under (`family` says which kind of address it is), or 0.
+  A DNS-observed table answers with the class this endpoint (or, keyed
+  by client, `client`) learned the address under (`family` says which
+  kind of address it is), or 0.
   """
   if node.kind == ast.TABLE_DNS_KIND:
     learned = ctx.table_data.get(node.resolved)
     if not isinstance(learned, DnsLearned):
       return ast.IDENT_MISS
-    return learned.read(family, value)
+    if node.dns_client and client is None:
+      return ast.IDENT_MISS
+    return learned.read(family, value, client)
   found = table_entries.lookup(node.kind, _resolve_table(node, ctx), value)
   return ast.IDENT_MISS if found is None else found.value
 
@@ -3854,9 +3888,34 @@ def _read_ident(
     _note_ident(ctx, cmp, actual, ctx.carried_ident, carried=True)
     return ctx.carried_ident
   ident = _table_ident(addr, cmp.lookup, ctx,
-                       4 if cmp.field.name in ast.IP_FIELDS else 6)
+                       4 if cmp.field.name in ast.IP_FIELDS else 6,
+                       _ident_client(cmp, packet))
   _note_ident(ctx, cmp, actual, ident)
   return ident
+
+
+# The address a read of a client-keyed DNS table asks for as the
+# client: the packet's other one, of the same family.
+_OTHER_ADDRESS = {
+  ast.FIELD_SRC_IP: ast.FIELD_DST_IP, ast.FIELD_DST_IP: ast.FIELD_SRC_IP,
+  ast.FIELD_SRC_IP6: ast.FIELD_DST_IP6,
+  ast.FIELD_DST_IP6: ast.FIELD_SRC_IP6,
+}
+
+
+def _ident_client(cmp: ast.Comparison,
+                  packet: dict[str, Any]) -> tuple[int, int] | None:
+  """The client a read of a client-keyed DNS table asks with, as the
+  packet arrived; None for every other read."""
+  if not (isinstance(cmp.lookup, ast.TableRef) and cmp.lookup.dns_client):
+    return None
+  other = _OTHER_ADDRESS[cmp.field.name]
+  value = _packet_value(other, packet)
+  if value is None:
+    return None
+  if other in ast.IP_FIELDS:
+    return (4, _ipv4_to_int(value))
+  return (6, _ipv6_to_int(value))
 
 
 def _note_ident(ctx: "_Ctx", cmp: ast.Comparison, address, ident: int,
@@ -3942,7 +4001,8 @@ def _eval_ident_compare(
       _note_ident(ctx, cmp, actual, ident, carried=True)
     else:
       ident = _table_ident(addr, cmp.lookup, ctx,
-                           4 if cmp.field.name in ast.IP_FIELDS else 6)
+                           4 if cmp.field.name in ast.IP_FIELDS else 6,
+                           _ident_client(cmp, packet))
       _note_ident(ctx, cmp, actual, ident)
   operand = cmp.operand
   if cmp.op == "==":

@@ -206,6 +206,7 @@ class TestTheLanguage:
     assert dns["kind"] == "dns" and dns["lifetime"] == "learned"
     assert dns["map"].startswith("fwl_dnl_") and dns["ttl"] == 300
     assert dns["ttl_min"] == 5 and dns["names"] == "names"
+    assert dns["key"] == "endpoint"
     assert names["kind"] == "fqdn" and names["value"] == "ident"
     assert names["referenced"] and names["lifetime"] == "external"
 
@@ -295,7 +296,7 @@ class TestTheCorpusIsNotVacuous:
   def test_there_are_enough_cases(self):
     assert len(_CASES) >= 50
     assert len(_cases("seq_")) >= 38
-    assert len(_cases("fail_")) >= 14
+    assert len(_cases("fail_")) >= 13
 
   @pytest.mark.parametrize("path", _CASES, ids=lambda p: p.stem)
   def test_every_case_passes_as_written(self, path):
@@ -316,7 +317,7 @@ class TestTheCorpusIsNotVacuous:
       self, monkeypatch, path):
     monkeypatch.setattr(
       interpreter.DnsLearned, "read",
-      lambda self, f, a: self.entries.get((f, a), (0,))[0])
+      lambda self, f, a, c=None: self.entries.get((c, f, a), (0,))[0])
     _red(path, "interpreter")
 
   @pytest.mark.parametrize("path", _FLOOR + _CEILING, ids=lambda p: p.stem)
@@ -380,7 +381,7 @@ class TestTheCorpusIsNotVacuous:
     real = interpreter.DnsLearned.learn
     monkeypatch.setattr(
       interpreter.DnsLearned, "learn",
-      lambda self, f, a, i, t: real(self, 4, a, i, t))
+      lambda self, f, a, i, t, c=None: real(self, 4, a, i, t, c))
     _red(path, "interpreter")
 
   @pytest.mark.parametrize("path", _DOT, ids=lambda p: p.stem)

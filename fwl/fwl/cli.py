@@ -240,6 +240,10 @@ def compile(source: Path, output: Path | None, bundle_dir: Path | None,
   # what f-l7 decides, beside the rule counts, on stderr like a note.
   for line in l7ruleset.report(program):
     click.echo(line, err=True)
+  # DNS-observed tables: where each learns, what it is keyed by, its
+  # bounds and its readers.
+  for line in analyzer.dns_report(program):
+    click.echo(line, err=True)
 
   geoip_data = None
   if geoip_file is not None:
@@ -440,11 +444,15 @@ def _manifest_tables(program: ast.Program) -> dict:
       "referenced": decl.name in referenced,
     }
     if decl.kind == ast.TABLE_DNS_KIND:
-      # A DNS-observed table: the names table it classes by and the
-      # floor its TTLs are held to, `ttl` being the ceiling.
+      # A DNS-observed table: the names table it classes by, the
+      # floor its TTLs are held to, `ttl` being the ceiling, and what
+      # it is keyed by besides the answer's address -- the endpoint
+      # (`fwl_dnl_`) or the client's address (`fwl_dnc_`), two map
+      # layouts `fd` reads differently.
       tables[decl.name].update({
         "names": decl.names,
         "ttl_min": decl.ttl_min_s,
+        "key": decl.dns_key or ast.DNS_KEY_ENDPOINT,
       })
     if decl.kind in ast.TABLE_FRONTEND_KINDS:
       # Services: the backend table this frontend table's numbers index,

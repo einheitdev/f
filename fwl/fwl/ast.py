@@ -370,6 +370,10 @@ class TableRef:
   # On a `kind = dns` reference: (ttl_min, ttl), the seconds an answer's
   # own TTL is held between, stamped with the rest.
   ttl: "tuple[int, int] | None" = None
+  # On a `kind = dns` reference: True when the table is keyed by the
+  # client's address (observed in an @xdp block) rather than by the
+  # endpoint, stamped by the analyzer once the observes are known.
+  dns_client: bool = False
   # The declaration's `l7_only`, stamped with the rest: f-l7 alone
   # reads the table, and the datapath has no map of it.
   l7_only: bool = False
@@ -1248,6 +1252,13 @@ TABLE_FQDN_KIND = "fqdn"
 # table's `ttl_min` and `ttl`, runs out. Read with `ident(<address>,
 # <table>)` in a tc block, which is the class for this endpoint, or 0.
 TABLE_DNS_KIND = "dns"
+# How a `dns` table is keyed, which the block that observes into it
+# decides (FWL_V04_SPEC.md § DNS-observed tables): an endpoints zone's
+# @tc_egress learns for the endpoint the answer is delivered to; an
+# ordinary zone's @xdp for the client address it is delivered to, so a
+# gateway classes what each of its clients resolved.
+DNS_KEY_ENDPOINT = "endpoint"
+DNS_KEY_CLIENT = "client"
 # What `observe` may observe. A set expected to grow (CONVERSATIONAL_
 # RULES.md); a word nobody implemented must not parse.
 OBSERVE_DNS = "dns_responses"
@@ -1362,6 +1373,10 @@ class TableDecl:
   # an answer's TTL is held to (`ttl_min`); `ttl_s` is the ceiling.
   names: str | None = None
   ttl_min_s: int | None = None
+  # A `dns` table's key, DNS_KEY_ENDPOINT or DNS_KEY_CLIENT: never
+  # written in the policy, set by the analyzer from the block that
+  # observes into it. None for every other kind.
+  dns_key: str | None = None
   # `l7_only = true`: f-l7 alone reads it, in the packet part of L7
   # rules; the datapath reads every such comparison as true and has no
   # map of it (FWL_V04_SPEC.md § Layer 7, "Tables f-l7 alone reads").

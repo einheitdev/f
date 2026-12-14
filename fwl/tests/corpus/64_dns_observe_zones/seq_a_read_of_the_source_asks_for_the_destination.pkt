@@ -1,0 +1,63 @@
+name: "ident(pkt.src_ip, t) asks what the packet's destination resolved"
+# A read asks with the packet's other address as the client: on a
+# packet from a server, the client it is addressed to.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+  }
+  table dns_servers {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/dns_servers.txt"
+    writable = true
+  }
+  table dns_servers6 {
+    kind = cidr6
+    max = 16
+    source = "/var/lib/f/tables/dns_servers6.txt"
+    writable = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow
+
+  @xdp(wan)
+  observe dns_responses into resolved if pkt.src_ip in dns_servers
+  drop if ident(pkt.src_ip, resolved) == 1
+  allow
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1", "www.ok.example=2"]
+  dns_servers: ["198.51.100.53"]
+  dns_servers6: ["2001:db8:53::53"]
+
+sequence:
+  - name: "client A asks the resolver"
+    builder: udp(src_ip="192.168.1.20", dst_ip="198.51.100.53", src_port=40009, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "client A is told the blocked name's address"
+    zone: wan
+    builder: udp(src_ip="198.51.100.53", dst_ip="192.168.1.20", src_port=53, dst_port=40009, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected: { bpf_action: allow }
+  - name: "the server's packet to client A is refused"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.10", dst_ip="192.168.1.20", src_port=443, dst_port=50012, syn=true, ack=true)
+    expected: { bpf_action: drop }
+  - name: "its packet to client B is not"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.10", dst_ip="192.168.1.21", src_port=443, dst_port=50013, syn=true, ack=true)
+    expected: { bpf_action: allow }

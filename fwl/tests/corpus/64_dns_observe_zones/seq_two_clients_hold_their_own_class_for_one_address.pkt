@@ -1,0 +1,72 @@
+name: "one address, two clients, two classes"
+# Two names on one shared address (a CDN's): client A resolved the
+# blocked one, client B the allowed one. Each is decided by its own
+# answer, never by the other's.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+    writable = true
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+    ttl_min = 5
+  }
+  table dns_servers {
+    kind = cidr4
+    max = 16
+    source = "/var/lib/f/tables/dns_servers.txt"
+    writable = true
+  }
+  table dns_servers6 {
+    kind = cidr6
+    max = 16
+    source = "/var/lib/f/tables/dns_servers6.txt"
+    writable = true
+  }
+
+  zone lan = [lan0]
+  zone wan = [wan0]
+
+  @xdp(lan)
+  allow if conntrack(pkt).state in [established, related]
+  drop if ident(pkt.dst_ip, resolved) == 1
+  drop if ident(pkt.dst_ip6, resolved) == 1
+  allow
+
+  @xdp(wan)
+  observe dns_responses into resolved if conntrack(pkt).state == established and (pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6)
+  allow if conntrack(pkt).state in [established, related]
+  drop
+
+ingress_zone: lan
+table_data:
+  names: ["*.blocked.example=1", "www.ok.example=2"]
+  dns_servers: ["198.51.100.53"]
+  dns_servers6: ["2001:db8:53::53"]
+
+sequence:
+  - name: "client A asks the resolver"
+    builder: udp(src_ip="192.168.1.20", dst_ip="198.51.100.53", src_port=40002, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "client A is told the blocked name's address"
+    zone: wan
+    builder: udp(src_ip="198.51.100.53", dst_ip="192.168.1.20", src_port=53, dst_port=40002, dns_name="www.blocked.example", dns_answers="A 203.0.113.10 300")
+    expected: { bpf_action: allow }
+  - name: "client B asks the resolver"
+    builder: udp(src_ip="192.168.1.21", dst_ip="198.51.100.53", src_port=40003, dst_port=53)
+    expected: { bpf_action: allow }
+  - name: "client B is told the same address for an allowed name"
+    zone: wan
+    builder: udp(src_ip="198.51.100.53", dst_ip="192.168.1.21", src_port=53, dst_port=40003, dns_name="www.ok.example", dns_answers="A 203.0.113.10 300")
+    expected: { bpf_action: allow }
+  - name: "client A is refused it"
+    builder: tcp(src_ip="192.168.1.20", dst_ip="203.0.113.10", src_port=50003, dst_port=443, syn=true)
+    expected: { bpf_action: drop }
+  - name: "client B is not"
+    builder: tcp(src_ip="192.168.1.21", dst_ip="203.0.113.10", src_port=50004, dst_port=443, syn=true)
+    expected: { bpf_action: allow }

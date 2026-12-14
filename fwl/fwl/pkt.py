@@ -195,6 +195,13 @@ class PktStep:
   # flow through both -- a pod's packet out, its reply back. None is the
   # case's hook.
   hook: str | None = None
+  # The zone whose @xdp block this step's packet meets, when it is not
+  # the case's `ingress_zone`: its object is loaded onto the first
+  # one's bundle-wide maps, as `fd` loads a bundle, so a sequence can
+  # follow a gateway's flow through both zones -- a client's query out
+  # of one, the response into the other, the client's next connection
+  # out again. None is the case's zone.
+  zone: str | None = None
   # The addresses `fd` recorded for the endpoint this step's packet
   # meets the program on, which a @tc_ingress source check holds the
   # frame's source to: with `endpoint_ident`, a step can be another
@@ -1904,7 +1911,7 @@ _NAT_MAPPING_KEYS = frozenset({
 })
 _SEQUENCE_STEP_KEYS = frozenset({
   "name", "builder", "truncate_to", "expected", "table_add", "table_del",
-  "endpoint_ident", "advance", "hook", "endpoint_addrs", "cpu",
+  "endpoint_ident", "advance", "hook", "zone", "endpoint_addrs", "cpu",
   # Layer 7: f-l7's heartbeat as this step's packet meets it, `fresh`
   # (the default) or `stale` (f-l7 gone).
   "l7_heartbeat",
@@ -2419,6 +2426,7 @@ def _load_sequence(doc: dict, path: Path) -> PktCase:
       ),
       advance=_parse_advance(raw.get("advance"), f"sequence[{i}].advance"),
       hook=_parse_step_hook(doc, raw.get("hook"), f"sequence[{i}].hook"),
+      zone=_parse_step_zone(doc, raw.get("zone"), f"sequence[{i}].zone"),
       endpoint_addrs=_parse_step_addrs(doc, raw.get("endpoint_addrs"),
                                        f"sequence[{i}].endpoint_addrs"),
       cpu=_parse_step_cpu(raw.get("cpu"), f"sequence[{i}].cpu"),
@@ -2588,6 +2596,19 @@ def _check_flow_expectations(doc: dict, expected: dict, where: str) -> None:
     raise ValueError(
       f"{where}.flow_stats is a mapping of recorded, suppressed, lost, "
       f"unsampled")
+
+
+def _parse_step_zone(doc: dict, raw, where: str) -> str | None:
+  """A step's `zone`: another zone's @xdp block, in an `xdp` case that
+  names its own `ingress_zone`; None when absent or the case's own."""
+  if raw is None:
+    return None
+  if _parse_hook(doc) != "xdp" or not doc.get("ingress_zone"):
+    raise ValueError(f"{where}: a step may name a zone in an xdp case "
+                     f"that names its own ingress_zone")
+  if not isinstance(raw, str) or not raw:
+    raise ValueError(f"{where}: a zone's name, not {raw!r}")
+  return None if raw == doc["ingress_zone"] else raw
 
 
 def _parse_step_hook(doc: dict, raw, where: str) -> str | None:

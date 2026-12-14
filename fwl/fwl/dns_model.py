@@ -53,9 +53,24 @@ def _take(frame: bytes, off: int, n: int) -> bytes:
   return frame[off:off + n]
 
 
-def _udp_payload_offset(frame: bytes) -> int | None:
+def frame_family(frame: bytes) -> int:
+  """4 or 6 by the frame's EtherType (0 for neither): the family of the
+  client an @xdp block's observe learns for."""
+  try:
+    ethertype = struct.unpack(">H", _take(frame, 12, 2))[0]
+  except _End:
+    return 0
+  return {_ETH_P_IP: 4, _ETH_P_IPV6: 6}.get(ethertype, 0)
+
+
+def _udp_payload_offset(frame: bytes,
+                        src_port: int | None = None) -> int | None:
   """Where the DNS message starts, or None when the frame is not an
-  untagged, unfragmented UDP datagram from port 53."""
+  untagged, unfragmented UDP datagram from port 53.
+
+  `src_port`, when given, is the datagram's source port as the program
+  reads it: an @xdp block parses the frame after the NAT's reverse
+  translation, which may have rewritten it."""
   try:
     ethertype = struct.unpack(">H", _take(frame, 12, 2))[0]
     if ethertype == _ETH_P_IP:
@@ -80,7 +95,9 @@ def _udp_payload_offset(frame: bytes) -> int | None:
     udp = _take(frame, l4, 8)
   except _End:
     return None
-  if struct.unpack(">H", udp[:2])[0] != ast.DNS_PORT:
+  if src_port is None:
+    src_port = struct.unpack(">H", udp[:2])[0]
+  if int(src_port) != ast.DNS_PORT:
     return None
   return l4 + 8
 
@@ -119,7 +136,7 @@ def _question_name(frame: bytes, qoff: int) -> tuple[str, int] | None:
   return b".".join(labels).decode("latin-1"), i + 1
 
 
-def parse(frame: bytes) -> Response | None:
+def parse(frame: bytes, src_port: int | None = None) -> Response | None:
   """What a program learns from `frame`, before any name is classed.
 
   None when nothing is: not a UDP datagram from port 53, not a
@@ -127,9 +144,9 @@ def parse(frame: bytes) -> Response | None:
   question, no answer, or a question name this does not learn.
   Otherwise the name and every A / AAAA answer of class IN among the
   first DNS_ANSWERS_MAX records, in order, up to the first that cannot
-  be read whole.
+  be read whole. `src_port` is `_udp_payload_offset`'s.
   """
-  dns = _udp_payload_offset(frame)
+  dns = _udp_payload_offset(frame, src_port)
   if dns is None:
     return None
   try:
