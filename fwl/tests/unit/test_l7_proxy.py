@@ -352,7 +352,12 @@ class TestVacuity:
       k["terminate"] = None
       return real(*a, **k)
     monkeypatch.setattr(l7park, "park_call", nothing)
-    r = runner.run_case(_case(self.CASE), bpf=True)
+    try:
+      r = runner.run_case(_case(self.CASE), bpf=True)
+    except RuntimeError as e:
+      # The bench refuses what the defect makes of the flow: red too.
+      assert "XDP" in str(e)
+      return
     if _status(r, "bpf") == "skip":
       pytest.skip("the BPF oracle needs root")
     assert _status(r, "bpf") == "fail"
