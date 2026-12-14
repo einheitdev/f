@@ -3309,9 +3309,18 @@ auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
   // One table: its entries are the table; the rest is said around it.
   // A learned table's carry their age and what is left of the ttl.
   const bool learned = j.contains("remembered");
+  // A DNS-observed table's entries are answers, which have no age, only
+  // the time their TTL has left.
+  const bool dns = j.value("kind", "") == "dns";
   Table t;
   AddColumn(t, "ENTRY", Align::Left, Priority::High);
-  if (learned) {
+  if (learned && dns) {
+    AddColumn(t, "EXPIRES IN", Align::Right, Priority::High);
+    for (const auto& e : j.value("remembered", json::array())) {
+      AddRow(t, {Cell{e.value("entry", "")},
+                 Cell{std::format("{}s", e.value("expires_in_s", 0))}});
+    }
+  } else if (learned) {
     AddColumn(t, "REMEMBERED", Align::Right, Priority::High);
     AddColumn(t, "EXPIRES IN", Align::Right, Priority::High);
     for (const auto& e : j.value("remembered", json::array())) {
@@ -3334,7 +3343,15 @@ auto RenderShowTables(const Response& resp, Renderer& renderer) -> void {
     out << "  no rule in the running policy matches against it, so it "
            "has no map\n";
   } else {
-    if (learned) {
+    if (learned && dns) {
+      // `<key>=<class>`: by client (`<client> <address>`) or by
+      // endpoint (`<ifindex>/<address>`).
+      out << std::format("  {} live, {} expired (read as absent, the "
+                         "first the map reclaims) of {} answers, keyed "
+                         "by {}",
+                         j.value("live", 0), j.value("expired", 0),
+                         j.value("max", 0), j.value("key", "endpoint"));
+    } else if (learned) {
       out << std::format("  {} live, {} expired (read as absent) of {}; "
                          "`table forget {} <address>` lifts one now",
                          j.value("live", 0), j.value("expired", 0),

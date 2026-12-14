@@ -12132,8 +12132,9 @@ def _emit_dns_table(learned: str, ref, decl, pinned_shared: bool) -> str:
 
 # `observe dns_responses into <t>`: the parse, in the observing object
 # (FWL_V04_SPEC.md § DNS-observed tables; the reference model is
-# fwl/fwl/dns_model.py). Everything is read with bpf_skb_load_bytes,
-# which needs no linear data and no packet pointer, into the scratch.
+# fwl/fwl/dns_model.py). Everything is read with bpf_skb_load_bytes
+# (bpf_xdp_load_bytes in an @xdp block, `_dns_observe_shape`), which
+# needs no linear data and no packet pointer, into the scratch.
 # The loops are bounded and not unrolled; every value a loop carries
 # between iterations is kept in the scratch, and read back through
 # FWL_DNS_FRESH after it, so that the paths out of a loop reach what
