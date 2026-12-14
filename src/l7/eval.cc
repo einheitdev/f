@@ -116,6 +116,14 @@ auto Compare(const Expr& e, const Facts& facts, const FlowView& flow,
       bool same = (facts.ech == Ech::kPresent) == e.flag;
       return e.op == Op::kEq ? same : e.op == Op::kNe && !same;
     }
+    case Field::kQuicVersion: {
+      // Not QUIC, or no long header: absent, `!=` included.
+      if (facts.quic_version == QuicVersion::kAbsent) {
+        return false;
+      }
+      bool same = facts.quic_version == e.quic;
+      return e.op == Op::kEq ? same : e.op == Op::kNe && !same;
+    }
     case Field::kTlsSni:
       return NameHolds(
           e, facts.sni_status == FieldStatus::kValid ? &facts.sni : nullptr,

@@ -339,6 +339,9 @@ TEST(L7QuicTest, NotQuicThatCanBeRead) {
   InitialReader version;
   EXPECT_EQ(version.Add(other), DatagramKind::kOther);
   EXPECT_EQ(version.Status(), HelloStatus::kNotQuic);
+  // Its version is read all the same (`quic.version == other`).
+  EXPECT_EQ(version.Version(), 0xff000001U);
+  EXPECT_EQ(shorthdr.Version(), 0U);
   // DNS, say: a byte that is not a long header.
   InitialReader dns;
   dns.Add(QuicBytes{0x12, 0x34, 0x01, 0x00});

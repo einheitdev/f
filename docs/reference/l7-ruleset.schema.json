@@ -142,6 +142,7 @@
         {"$ref": "#/$defs/name_table"},
         {"$ref": "#/$defs/alpn"},
         {"$ref": "#/$defs/ech"},
+        {"$ref": "#/$defs/quic_version"},
         {"$ref": "#/$defs/proto"},
         {"$ref": "#/$defs/port_cmp"},
         {"$ref": "#/$defs/port_in"},
@@ -187,6 +188,11 @@
       "description": "tls.ech is `present` when the ClientHello offered an encrypted_client_hello extension (real or GREASE), `none` when it did not. False when no ClientHello was read.",
       "type": "object", "additionalProperties": false, "required": ["field", "op", "value"],
       "properties": {"field": {"const": "tls.ech"}, "op": {"enum": ["eq", "ne"]}, "value": {"enum": ["present", "none"]}}
+    },
+    "quic_version": {
+      "description": "quic.version is the version of a QUIC flow's first long header: `v1` (0x00000001), `v2` (0x6b3343cf), or `other` (a version f-l7 cannot read). False when the flow's first datagram was no long header (TCP, a short header, not QUIC).",
+      "type": "object", "additionalProperties": false, "required": ["field", "op", "value"],
+      "properties": {"field": {"const": "quic.version"}, "op": {"enum": ["eq", "ne"]}, "value": {"enum": ["v1", "v2", "other"]}}
     },
     "proto": {
       "description": "The IP protocol (IPv6: the next header) of the wire tuple's packet: 6 for every flow f-l7 sees in phase 1.",

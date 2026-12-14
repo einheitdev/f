@@ -41,12 +41,27 @@ class Facts:
   ech: str | None = None
   http_present: bool = False
   host: str | None = None
+  # `quic.version`: `v1`, `v2` or `other` for a QUIC flow whose first
+  # datagram was a long header, else None.
+  quic_version: str | None = None
+
+
+def quic_version(version: int) -> str | None:
+  """`quic.version` of a flow whose first long header has `version`
+  (0: none was read)."""
+  if not version:
+    return None
+  return {l7_quic.VERSION_1: "v1",
+          l7_quic.VERSION_2: "v2"}.get(version, "other")
 
 
 def quic_facts(reader: l7_quic.Reader) -> Facts:
-  """The facts a QUIC flow's Initials give: a ClientHello's, or none."""
+  """The facts a QUIC flow's Initials give: a ClientHello's, or none,
+  and the version of its first long header."""
   result = l7_quic.facts_of(reader)
-  return Facts() if result is None else facts_of(result)
+  facts = Facts() if result is None else facts_of(result)
+  return dataclasses.replace(facts,
+                             quic_version=quic_version(reader.version))
 
 
 def facts_of(result: l7_parse.Result) -> Facts:

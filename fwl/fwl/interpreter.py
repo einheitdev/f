@@ -2763,6 +2763,9 @@ def _l7_protos(rule, tc: bool = False) -> tuple[str, ...]:
     if (isinstance(c, ast.Comparison) and c.field.name == ast.FIELD_PROTO
         and c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)):
       return (c.operand.proto.value,)
+  if any(isinstance(n, ast.L7Compare) and n.field.startswith("quic.")
+         for c in _l7_conjuncts(rule.condition) for n in _walk_l7(c)):
+    return ("udp",)
   tls = any(isinstance(n, ast.L7Compare) and n.field.startswith("tls.")
             for c in _l7_conjuncts(rule.condition)
             for n in _walk_l7(c))
@@ -2973,6 +2976,7 @@ def _l7_value(node: ast.L7Compare, facts):
     ast.FIELD_HTTP_HOST: facts.host,
     ast.FIELD_TLS_ALPN: facts.alpn,
     ast.FIELD_TLS_ECH: facts.ech,
+    ast.FIELD_QUIC_VERSION: facts.quic_version,
   }[node.field]
 
 
@@ -2990,7 +2994,7 @@ def _eval_l7(node: ast.L7Compare, ctx: "_Ctx") -> bool:
     return False
   if node.field == ast.FIELD_TLS_ALPN:
     return node.value in value
-  if node.field == ast.FIELD_TLS_ECH:
+  if node.field in (ast.FIELD_TLS_ECH, ast.FIELD_QUIC_VERSION):
     return (value == node.value) == (node.op == "==")
   if node.op == "==":
     return value == _l7_name(node.value)

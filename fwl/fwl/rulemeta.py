@@ -179,7 +179,7 @@ def render_condition(node: ast.Condition) -> str:
       return node.field
     if node.op == "in":
       return f"{node.field} in {node.table.name}"
-    if node.field == ast.FIELD_TLS_ECH:
+    if node.field in (ast.FIELD_TLS_ECH, ast.FIELD_QUIC_VERSION):
       return f"{node.field} {node.op} {node.value}"
     return f'{node.field} {node.op} "{node.value}"'
   if isinstance(node, ast.L7Held):

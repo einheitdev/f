@@ -63,6 +63,8 @@ FIELD_DOCS = {
                "\".suffix\" or `in` an fqdn table.",
     "tls.alpn": "The ALPN protocols offered: `tls.alpn contains \"h2\"`.",
     "tls.ech": "Encrypted Client Hello offered: present or none.",
+    "quic.version": "A QUIC connection's version: v1, v2, or other "
+                    "(one f-l7 cannot read).",
     "http.present": "An HTTP/1.x request opened the connection.",
     "http.host": "The first request's Host: ==, !=, ends_with "
                  "\".suffix\" or `in` an fqdn table.",
@@ -109,7 +111,8 @@ def field_type(ast, name):
     return "name"
   return {"pkt.proto": "protocol", "conntrack(pkt).state": "state",
           "pkt.zone": "zone", "pkt.endpoint": "identity",
-          "tls.alpn": "list", "tls.ech": "word"}.get(name, "number")
+          "tls.alpn": "list", "tls.ech": "word",
+          "quic.version": "word"}.get(name, "number")
 
 def enum_values(ast, cls):
   """The lowercase values of one of fwl's string enums."""

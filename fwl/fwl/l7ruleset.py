@@ -78,7 +78,7 @@ def _l7(cmp: ast.L7Compare) -> dict:
     return {"field": f, "op": "in_table", "table": cmp.table.table_id}
   if f == ast.FIELD_TLS_ALPN:
     return {"field": f, "op": "contains", "value": cmp.value}
-  if f == ast.FIELD_TLS_ECH:
+  if f in (ast.FIELD_TLS_ECH, ast.FIELD_QUIC_VERSION):
     return {"field": f, "op": _OPS[cmp.op], "value": cmp.value}
   if cmp.op == "ends_with":
     return {"field": f, "op": "ends_with", "value": cmp.value.lower()}

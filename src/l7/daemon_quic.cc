@@ -51,9 +51,26 @@ void Bump(std::atomic<uint64_t>& c) {
   c.fetch_add(1, std::memory_order_relaxed);
 }
 
-/// The fields of a QUIC flow's Initials: its ClientHello's, or none.
+/// `quic.version` of a flow whose first long header had `version` (0:
+/// none was read).
+auto VersionOf(uint32_t version) -> QuicVersion {
+  switch (version) {
+    case 0:
+      return QuicVersion::kAbsent;
+    case quic::kVersion1:
+      return QuicVersion::kV1;
+    case quic::kVersion2:
+      return QuicVersion::kV2;
+    default:
+      return QuicVersion::kOther;
+  }
+}
+
+/// The fields of a QUIC flow's Initials: its ClientHello's, or none,
+/// and the version of its first long header.
 auto QuicFacts(const quic::InitialReader& reader) -> Facts {
   Facts f;
+  f.quic_version = VersionOf(reader.Version());
   if (reader.Status() != quic::HelloStatus::kHello) {
     return f;
   }

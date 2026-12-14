@@ -253,6 +253,12 @@ TEST(L7Builder, HeldPortsAsTheCompilerWritesThem) {
                               "in web and tls.sni == \"a\""),
             V{"tcp/table web"});
   EXPECT_TRUE(fw::HeldPortsText("drop if tls.sni == \"a\"").empty());
+  // quic.version is QUIC's alone, and decided by f-l7.
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port == 443 and "
+                              "quic.version == other"),
+            V{"udp/443"});
+  EXPECT_TRUE(fw::ReadsName("drop if pkt.dst_port == 443 and quic.version "
+                            "== other"));
   EXPECT_TRUE(fw::ReadsName("x if http.present"));
   EXPECT_FALSE(fw::ReadsName("allow if pkt.dst_port == 443 and not l7"));
   EXPECT_FALSE(fw::ReadsName("drop if pkt.src_ip in tls_hosts"));

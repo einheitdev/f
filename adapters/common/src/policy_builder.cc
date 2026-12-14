@@ -1580,7 +1580,8 @@ auto SettleNameShortcut(std::string_view document, const std::string& zone)
 
 auto ReadsName(std::string_view statement) -> bool {
   static const std::regex kField(
-      R"(\b(tls\.(sni|alpn|ech|present)|http\.(host|present))\b)");
+      R"(\b(tls\.(sni|alpn|ech|present)|http\.(host|present)|)"
+      R"(quic\.version)\b)");
   return std::regex_search(statement.begin(), statement.end(), kField);
 }
 
@@ -1598,6 +1599,7 @@ auto HeldPortsText(std::string_view statement)
       R"(pkt\.dst_port\s*(==|in)\s*(\[[^\]]*\]|\d+\s*\.\.\s*\d+|\w+))");
   static const std::regex kProto(R"(pkt\.proto\s*==\s*(tcp|udp)\b)");
   static const std::regex kTls(R"(\btls\.(sni|alpn|ech|present)\b)");
+  static const std::regex kQuic(R"(\bquic\.version\b)");
   std::match_results<std::string_view::const_iterator> m;
   if (!std::regex_search(statement.begin(), statement.end(), m, kPort)) {
     return {};
@@ -1622,6 +1624,10 @@ auto HeldPortsText(std::string_view statement)
   std::match_results<std::string_view::const_iterator> p;
   if (std::regex_search(statement.begin(), statement.end(), p, kProto)) {
     return {p[1].str() + "/" + out};
+  }
+  // quic.* is QUIC's alone.
+  if (std::regex_search(statement.begin(), statement.end(), kQuic)) {
+    return {"udp/" + out};
   }
   if (std::regex_search(statement.begin(), statement.end(), kTls)) {
     return {"tcp/" + out, "udp/" + out};

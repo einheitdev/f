@@ -28,6 +28,16 @@ enum class Ech : uint8_t {
   kPresent,
 };
 
+/// `quic.version`: the version of a QUIC flow's first long header, 1
+/// or 2 (which f-l7 reads) or another (which it cannot); absent for a
+/// flow whose first datagram was none (TCP, a short header, not QUIC).
+enum class QuicVersion : uint8_t {
+  kAbsent,
+  kV1,
+  kV2,
+  kOther,
+};
+
 /// What rules read. A field that is absent (or malformed) compares
 /// false whatever the comparison, `!=` included.
 struct Facts {
@@ -46,6 +56,8 @@ struct Facts {
   FieldStatus host_status = FieldStatus::kAbsent;
   /// `http.host`, canonical, when `host_status` is kValid.
   std::string host;
+  /// `quic.version`.
+  QuicVersion quic_version = QuicVersion::kAbsent;
 };
 
 enum class Extraction : uint8_t {

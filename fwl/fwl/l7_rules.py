@@ -176,18 +176,27 @@ def reads_tls(node) -> bool:
   return any(c.field.startswith("tls.") for c in l7_compares(node))
 
 
+def reads_quic(node) -> bool:
+  """True when `node` compares a `quic.*` field, which only a QUIC
+  flow (UDP) has."""
+  return any(c.field.startswith("quic.") for c in l7_compares(node))
+
+
 def rule_protos(rule: ast.Rule, tc: bool = False) -> tuple[str, ...]:
   """The protocols an L7 rule holds: the one its packet part names, or,
   naming none, TCP, and UDP as well when it reads a `tls.*` field (TLS
-  in QUIC, LAYER7_REDESIGN.md § 4 and § 6 rule 4). Rule 4 has refused
-  any other protocol by the time this is asked. The same at an
-  endpoints zone's park (`tc`, kept for the callers that say where)."""
+  in QUIC, LAYER7_REDESIGN.md § 4 and § 6 rule 4), UDP alone when it
+  reads a `quic.*` one. Rule 4 has refused any other protocol by the
+  time this is asked. The same at an endpoints zone's park (`tc`, kept
+  for the callers that say where)."""
   del tc
   for c in datapath_part(rule.condition):
     if (isinstance(c, ast.Comparison) and c.lookup is None
         and c.field.name == ast.FIELD_PROTO
         and isinstance(c.operand, ast.ProtoLiteral)):
       return (c.operand.proto.value,)
+  if reads_quic(rule.condition):
+    return ("udp",)
   return ("tcp", "udp") if reads_tls(rule.condition) else ("tcp",)
 
 
@@ -215,11 +224,10 @@ def valid_name(name: str) -> bool:
 def _check_compare(cmp: ast.L7Compare) -> None:
   """Field, operator and value of one L7 comparison."""
   f = cmp.field
-  if f.startswith("quic."):
+  if f.startswith("quic.") and f not in ast.L7_FIELDS:
     raise _err(
-      f"'{f}' is not read yet: f-l7 reads a QUIC flow's ClientHello, and "
-      f"`tls.*` covers TLS in QUIC as on TCP; `pkt.proto == udp` says "
-      f"QUIC alone", cmp.span)
+      f"'{f}' is not read: of QUIC, f-l7 reads `quic.version` and the "
+      f"ClientHello, whose fields are `tls.*` as on TCP", cmp.span)
   if f in _PER_REQUEST or (f.startswith("http.") and f not in ast.L7_FIELDS):
     raise _err(
       f"'{f}' is not provided: f decides once per connection, on its "
@@ -275,6 +283,11 @@ def _check_compare(cmp: ast.L7Compare) -> None:
       raise _err(
         "'tls.ech' is `present` or `none`: write `tls.ech == present`",
         cmp.span)
+  if f == ast.FIELD_QUIC_VERSION:
+    if op not in ("==", "!=") or cmp.value not in ast.L7_QUIC_VERSIONS:
+      raise _err(
+        "'quic.version' is `v1`, `v2` or `other` (a version f-l7 cannot "
+        "read): write `quic.version == other`", cmp.span)
 
 
 def _check_table(cmp: ast.L7Compare, decls: dict) -> None:
@@ -405,6 +418,19 @@ def _check_hold(rule: ast.Rule, zone: str) -> None:
           f"'{http[0].field}' is HTTP/1 on TCP, which a UDP flow never "
           f"carries: f-l7 reads QUIC on UDP, and `tls.*` alone there",
           http[0].span)
+  quic = [n for n in l7_compares(rule.condition)
+          if n.field.startswith("quic.")]
+  if quic:
+    if any(c.operand.proto == ast.Proto.TCP for c in protos):
+      raise _err(
+        f"'{quic[0].field}' is QUIC's, which runs on UDP: write `pkt.proto "
+        f"== udp`, or leave the protocol out", quic[0].span)
+    http = [n for n in l7_compares(rule.condition)
+            if n.field.startswith("http.")]
+    if http:
+      raise _err(
+        f"'{http[0].field}' is HTTP/1 on TCP and '{quic[0].field}' QUIC on "
+        f"UDP: no flow has both", http[0].span)
   ports = [c for c in part if isinstance(c, ast.Comparison)
            and c.lookup is None and c.field.name == ast.FIELD_DST_PORT]
   bounded = [c for c in ports if _port_count(c) is not None]

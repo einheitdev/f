@@ -514,19 +514,24 @@ READ_OP = "read"
 
 # Layer 7 (FWL_V04_SPEC.md § Layer 7): fields f-l7 reads from a held
 # flow's opening bytes, once per flow. `tls.*` from a TLS ClientHello,
-# `http.*` from an HTTP/1.x request head.
+# `http.*` from an HTTP/1.x request head, `quic.*` from a QUIC flow's
+# first long header.
 FIELD_TLS_PRESENT = "tls.present"
 FIELD_TLS_SNI = "tls.sni"
 FIELD_TLS_ALPN = "tls.alpn"
 FIELD_TLS_ECH = "tls.ech"
 FIELD_HTTP_PRESENT = "http.present"
 FIELD_HTTP_HOST = "http.host"
+FIELD_QUIC_VERSION = "quic.version"
 L7_BOOL_FIELDS = frozenset({FIELD_TLS_PRESENT, FIELD_HTTP_PRESENT})
 L7_NAME_FIELDS = frozenset({FIELD_TLS_SNI, FIELD_HTTP_HOST})
 L7_FIELDS = (L7_BOOL_FIELDS | L7_NAME_FIELDS
-             | {FIELD_TLS_ALPN, FIELD_TLS_ECH})
+             | {FIELD_TLS_ALPN, FIELD_TLS_ECH, FIELD_QUIC_VERSION})
 # `tls.ech`'s two values.
 L7_ECH_VALUES = ("present", "none")
+# `quic.version`'s values: the version of a QUIC flow's first long
+# header, 1 or 2 (which f-l7 reads), or another (which it cannot).
+L7_QUIC_VERSIONS = ("v1", "v2", "other")
 # The operators of an L7 comparison. `is` is a bool field read bare.
 L7_OPS = ("==", "!=", "ends_with", "contains", "in", "is")
 
