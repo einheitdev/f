@@ -1,0 +1,10 @@
+name: "mode = transparent is parsed and refused until it is built"
+source_fw: |
+  upstream local_proxy { address = 127.0.0.1 port = 3129 mode = transparent }
+  @xdp(eth0)
+  proxy to local_proxy if pkt.dst_port == 80
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

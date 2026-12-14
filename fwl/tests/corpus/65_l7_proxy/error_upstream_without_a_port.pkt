@@ -1,0 +1,10 @@
+name: "an upstream has an address and a port"
+source_fw: |
+  upstream squid { address = 10.0.2.5 }
+  @xdp(eth0)
+  proxy to squid if pkt.dst_port == 80
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

@@ -65,8 +65,13 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   // The link guard's refusals, after every older slot.
   EXPECT_EQ(kStatNames[kStatLinkRefused], "link_refused");
   // QUIC's (phase 2), after every older slot.
-  EXPECT_EQ(kStatNames.back(), "udp_new");
+  EXPECT_EQ(kStatNames[32], "udp_new");
+  // `proxy to`'s, after every older slot.
+  EXPECT_EQ(kStatNames[33], "terminate");
+  EXPECT_EQ(kStatNames.back(), "lookup_drop");
   EXPECT_EQ(kCfgLinkMark, 2U);
+  EXPECT_EQ(kCfgTerminateMark, 3U);
+  EXPECT_EQ(static_cast<int>(State::kTerminate), 4);
   EXPECT_EQ(kRefusalReasons.at(4), "no_link");
 }
 

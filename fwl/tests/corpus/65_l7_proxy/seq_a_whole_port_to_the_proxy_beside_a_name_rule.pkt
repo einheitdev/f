@@ -1,0 +1,23 @@
+name: "proxy to without a name takes the port; a rule by name may sit beside it"
+# Decision 9 refuses only a `proxy to` by name on a port other rules
+# decide by name. A whole port handed to the proxy, with a rule by name
+# above it, is a policy that says what it means: every flow to the port
+# is terminated, and f-l7 decides the rules in order on the bytes it
+# reads.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  @xdp(eth0)
+  drop if pkt.dst_port == 80 and http.host == "bad.example"
+  proxy to squid if pkt.dst_port == 80
+  allow
+sequence:
+  - name: "the SYN is terminated"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "its request goes up to f-l7, whatever its name"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, host="bad.example")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }

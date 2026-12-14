@@ -1,0 +1,25 @@
+name: "proxy to: a flow to the box's own address is not terminated"
+# The box's own service on a terminated port is the box's: the park
+# leaves a flow to one of the box's addresses unheld, and the rules
+# after it decide with every L7 rule (the proxy included) false.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.dst_port == 443
+  allow if pkt.dst_ip == 10.9.8.15
+  redirect to wan
+l7_local: ["10.9.8.15"]
+ingress_zone: lan
+sequence:
+  - name: "the console's SYN: not terminated, admitted by its rule"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="10.9.8.15", src_port=40100, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: allow
+      l7: { stats: { local: 1 }, state: none }
+  - name: "a SYN through the box is terminated"
+    builder: tcp(src_ip="10.9.8.50", dst_ip="203.0.113.9", src_port=40101, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }

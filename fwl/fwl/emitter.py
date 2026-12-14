@@ -28,6 +28,7 @@ from . import l7_abi
 from . import l7park
 from . import l7_companion
 from . import l7_guard
+from . import l7_lookup
 from . import l7_rules
 from . import log_abi
 from . import parse_through as pt
@@ -1178,6 +1179,16 @@ _MAP_KINDS: tuple[_MapKind, ...] = (
     "per CPU, for one packet at a time (l7_companion.py)",
     lifetime=MapLifetime.POLICY,
     lifetime_why="never pinned, and holds nothing past one packet",
+  ),
+  _MapKind(
+    l7_lookup.LISTEN_MAP, MapScope.PRIVATE,
+    "f-l7's listeners for `proxy to`, by family, which the sk_lookup "
+    "program answers a terminated flow's SYN with (l7_lookup.py); fwd "
+    "fills it from the sockets it holds after loading the object",
+    lifetime=MapLifetime.POLICY,
+    lifetime_why=(
+      "never pinned: fwd puts its listeners into each object it loads"
+    ),
   ),
 )
 
@@ -13633,10 +13644,13 @@ char _license[] SEC("license") = "GPL";
       dispatch, pending = _l7_dispatch(
         zp, park, names, counter_slots, ct_create, zone_name,
         redirect_create, rule_text, final_stmt)
+      term = (_emit_condition(park.terminate, counter_slots, zone_name,
+                              counters=names.counters())
+              if park.terminate is not None else None)
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open, dispatch,
         pending, tail=_l7_tail_pick(zp, park, counter_slots, zone_name,
-                                    names)))
+                                    names), terminate=term))
     elif park is not None:
       rules_text.insert(park.position, l7park.park_call(
         hold, log_abi.zone_id(zone_name), park.fail_open))
@@ -13709,6 +13723,10 @@ def _l7_dispatch(zp, park, names, counter_slots, ct_create, zone_name,
       l7_rules.ruleset_entries(zp, park.position)):
     if i is None:
       body = f"      {{\n        {final_stmt}\n      }}\n"
+    elif zp.rules[i].action == ast.Action.PROXY:
+      # A flow f-l7 hands to a proxy is terminated: its segments leave
+      # at the park, and f-l7 writes no verdict naming this entry.
+      body = "      return XDP_DROP;\n"
     else:
       bare = dataclasses.replace(zp.rules[i], condition=None, modifier=None)
       body = _emit_rule(names, bare, i, counter_slots, ct_create, zone_name,
@@ -14093,10 +14111,15 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
     files[name] = accel.emit_object(program, e, pinned=True)
   # The Layer 7 park's tc ingress companion: one per holding zone, on
   # the park's pinned tally and heartbeat (l7_companion.py).
+  terminating = l7_lookup.terminates(program)
   for zp in program.programs:
     # A park at an endpoints zone's @tc_ingress does the companion's
-    # work itself.
-    if getattr(zp, "l7_park", None) is None or zp.hook.is_tc:
+    # work itself. Where some block terminates flows for `proxy to`,
+    # every @xdp zone has one: the far side of a terminated flow (to
+    # f-l7's transparent upstream socket) goes up wherever it arrives.
+    if zp.hook.is_tc:
+      continue
+    if getattr(zp, "l7_park", None) is None and not terminating:
       continue
     name = l7_companion.source_name(zp.zone_name)
     if name in files:
@@ -14109,6 +14132,10 @@ def emit_bundle(program: ast.Program) -> dict[str, str]:
   # leave by (l7_guard.py).
   if l7park.records_links(program):
     files[l7_guard.SOURCE] = emit_l7_guard()
+  # `proxy to`: the namespace's sk_lookup program, which gives a
+  # terminated flow's SYN to f-l7's listener (l7_lookup.py).
+  if terminating:
+    files[l7_lookup.SOURCE] = emit_l7_lookup()
   _check_bundle_pinned_maps(files)
   files["fwl_shared.h"] = _emit_shared_header(program)
   return files
@@ -14453,6 +14480,28 @@ def emit_l7_guard(pinned: bool = True) -> str:
     f'char _license[] SEC("license") = "GPL";\n'
   )
   _check_map_scopes(src, MapNames(zone="fwl_l7_guard" if pinned else None))
+  return src
+
+
+def emit_l7_lookup(pinned: bool = True) -> str:
+  """The sk_lookup program for `proxy to` (`l7_lookup.py`): the
+  conntrack maps, the park's tally and the box's own addresses, each
+  the zone objects' own declaration, pinned (but where `pinned` is
+  False, for the tests), and its own listener map."""
+  pin = functools.partial(_maybe_pin, pinned=pinned)
+  src = (
+    f"{_HEADER}\n"
+    f"{l7_abi.c_defines()}\n"
+    f"{pin(_CONNTRACK_DECL)}\n"
+    f"{pin(_CONNTRACK6_DECL)}\n"
+    f"{pin(l7park.STATS_DECL)}\n"
+    f"{pin(l7park.LOCAL_DECL)}\n"
+    f"{pin(l7park.LOCAL6_DECL)}\n"
+    f"{l7_lookup.LISTEN_DECL}\n"
+    f"{l7_lookup.PROGRAM_C}\n"
+    f'char _license[] SEC("license") = "GPL";\n'
+  )
+  _check_map_scopes(src, MapNames(zone="fwl_l7_lookup" if pinned else None))
   return src
 
 

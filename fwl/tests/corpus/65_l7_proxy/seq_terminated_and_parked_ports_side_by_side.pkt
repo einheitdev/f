@@ -1,0 +1,31 @@
+name: "proxy to on one port, a rule by name on another: one terminated, one parked"
+# The ports of a zone split (rule 6): 80 is terminated for the proxy,
+# 443 parked for the rule by name as before.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 80
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  redirect to wan
+table_data:
+  blocked: ["*.tiktok.com=1"]
+ingress_zone: lan
+sequence:
+  - name: "80's SYN is terminated"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40010, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "443's SYN is parked and forwarded"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40011, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its hello to a blocked name is copied and denied"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40011, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: deny, rule: 1 }

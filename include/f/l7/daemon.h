@@ -231,6 +231,24 @@ struct Counters {
   /// Flows pending now, and decided ones kept for the guard.
   std::atomic<int64_t> pending{0};
   std::atomic<int64_t> retained{0};
+  /// `proxy to` (f/l7/terminate.h): connections f-l7's listeners took;
+  /// those refused for no TERMINATE entry or no rules, for a cap, at
+  /// the deadline; decided by a drop, connected onward, handed to a
+  /// proxy; onward or proxy connects that failed; TIME_WAIT sockets fwd
+  /// destroyed for an onward connect; connections ended cleanly or by
+  /// a reset; terminated connections open now.
+  std::atomic<uint64_t> term_accepted{0};
+  std::atomic<uint64_t> term_unverified{0};
+  std::atomic<uint64_t> term_capped{0};
+  std::atomic<uint64_t> term_deadline{0};
+  std::atomic<uint64_t> term_denied{0};
+  std::atomic<uint64_t> term_onward{0};
+  std::atomic<uint64_t> term_proxied{0};
+  std::atomic<uint64_t> term_connect_failed{0};
+  std::atomic<uint64_t> term_tw_destroyed{0};
+  std::atomic<uint64_t> term_closed{0};
+  std::atomic<uint64_t> term_reset{0};
+  std::atomic<int64_t> term_open{0};
 };
 
 /// The counters as (name, value), in a fixed order, for status.

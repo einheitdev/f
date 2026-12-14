@@ -1,0 +1,10 @@
+name: "proxy to names a declared upstream"
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  @xdp(eth0)
+  proxy to envoy if pkt.dst_port == 80
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/seccomp.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -169,13 +171,45 @@ TEST(L7Seccomp, ThreadsUnixSocketsAndFilesWork) {
   EXPECT_EQ(end.code, 0);
 }
 
-TEST(L7Seccomp, AnInetSocketKills) {
+TEST(L7Seccomp, AnInetStreamSocketWorksForAProxyUpstream) {
+  // `proxy to` (f/l7/terminate.h): f-l7 connects to the upstream with a
+  // TCP socket of its own, either family, with its flags.
   auto end = UnderFilter(SeccompMode::kEnforce, [] {
-    ::socket(AF_INET, SOCK_STREAM, 0);
+    for (int family : {AF_INET, AF_INET6}) {
+      int s = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (s < 0 && errno != EAFNOSUPPORT) {
+        return 1;
+      }
+      if (s >= 0) {
+        int one = 1;
+        if (::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) !=
+            0) {
+          return 2;
+        }
+        ::close(s);
+      }
+    }
     return 0;
   });
-  EXPECT_FALSE(end.exited);
-  EXPECT_EQ(end.signal, SIGSYS);
+  EXPECT_TRUE(end.exited) << "killed by signal " << end.signal;
+  EXPECT_EQ(end.code, 0);
+}
+
+TEST(L7Seccomp, AnInetDatagramOrRawSocketKills) {
+  for (int type : {SOCK_DGRAM, SOCK_RAW}) {
+    auto end = UnderFilter(SeccompMode::kEnforce, [type] {
+      ::socket(AF_INET, type, type == SOCK_RAW ? IPPROTO_RAW : 0);
+      return 0;
+    });
+    EXPECT_FALSE(end.exited) << type;
+    EXPECT_EQ(end.signal, SIGSYS) << type;
+  }
+  auto packet = UnderFilter(SeccompMode::kEnforce, [] {
+    ::socket(AF_PACKET, SOCK_RAW, 0);
+    return 0;
+  });
+  EXPECT_FALSE(packet.exited);
+  EXPECT_EQ(packet.signal, SIGSYS);
 }
 
 TEST(L7Seccomp, ExecAndForkKill) {

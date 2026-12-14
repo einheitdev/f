@@ -61,6 +61,12 @@ class Action(Enum):
   MASQUERADE = "masquerade"
   SNAT = "snat"
   DNAT = "dnat"
+  # LAYER7_REDESIGN.md § 6 rule 9 and § 12: `proxy to <upstream>`. A
+  # terminal, flow-scoped action: f-l7 terminates the connection and
+  # hands it to the declared upstream (Rule.upstream). Kept out of
+  # TERMINAL_ACTIONS: the datapath never acts on it, a terminated flow
+  # leaves at the park.
+  PROXY = "proxy"
 
 
 TERMINAL_ACTIONS = frozenset({Action.ALLOW, Action.DROP, Action.REJECT,
@@ -679,6 +685,9 @@ class Rule:
   # remember target.
   observe_what: str | None = None
   observe_table: object | None = None
+  # Set only for PROXY actions: the `upstream` the connection is handed
+  # to (LAYER7_REDESIGN.md § 12).
+  upstream: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1406,34 @@ class TableAlias:
   span: Span
 
 
+# `upstream` modes (LAYER7_REDESIGN.md § 12). `proxy_v2`: f-l7 connects
+# to the upstream and sends a PROXY protocol v2 header first.
+# `transparent`: a proxy on the box itself, given the connection as it
+# came (not yet built: refused by the analyzer).
+UPSTREAM_PROXY_V2 = "proxy_v2"
+UPSTREAM_TRANSPARENT = "transparent"
+UPSTREAM_MODES = (UPSTREAM_PROXY_V2, UPSTREAM_TRANSPARENT)
+
+
+@dataclass(frozen=True)
+class UpstreamDecl:
+  """An `upstream <name> { address = ... port = ... mode = ... }`
+  declaration: the user's own proxy (Envoy, HAProxy, Squid) that
+  `proxy to <name>` hands connections to (LAYER7_REDESIGN.md § 12).
+
+  `address` is the proxy's address as written (IPv4 or IPv6), `family`
+  4 or 6, `port` its port, `mode` one of `UPSTREAM_MODES`. `attr_spans`
+  are the spans of the attributes as written, by name.
+  """
+  name: str
+  address: str
+  family: int
+  port: int
+  mode: str
+  span: Span
+  attr_spans: tuple = ()
+
+
 @dataclass(frozen=True)
 class L7Park:
   """Where an `@xdp` block holds flows for f-l7 (LAYER7_REDESIGN.md § 2).
@@ -1433,6 +1470,14 @@ class L7Park:
   # decides it by that entry (FWL_V04_SPEC.md § Layer 7, "The datapath
   # tail").
   tail: int | None = None
+  # `proxy to` (LAYER7_REDESIGN.md § 12): the terminate predicate, the
+  # part of the hold predicate whose flows f-l7 terminates (TCP to a
+  # port some `proxy to` rule's packet part can match), or None for a
+  # block without `proxy to`. At the SYN such a flow's entry turns
+  # TERMINATE and its packets go up to the box's own stack, where
+  # f-l7's listener takes the connection; the rest of the hold is
+  # parked as before.
+  terminate: "Condition | None" = None
 
 
 @dataclass(frozen=True)
@@ -1513,6 +1558,9 @@ class Program:
   # interface-overlap check -- is about interfaces named at compile
   # time, and an endpoints zone names none.
   endpoints: list[EndpointsDecl] = field(default_factory=list)
+  # LAYER7_REDESIGN.md § 12: the unit's `upstream` declarations, which
+  # `proxy to` names.
+  upstreams: list[UpstreamDecl] = field(default_factory=list)
   # The SHA-256 (hex) of the source text the parser read, which the
   # manifest's `policy_source.sha256` also is; the first 32 bits are the
   # policy id a drop event carries (`drop_abi.policy_id`). Empty for a

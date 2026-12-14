@@ -1,0 +1,369 @@
+"""`proxy to <upstream>`: the language, the analyzer, the ruleset, the
+bundle and the park's terminate path (LAYER7_REDESIGN.md § 12, § 6
+rule 9, decision 9).
+
+The corpus group `65_l7_proxy` runs the datapath through the three
+oracles; this holds the rest: each refusal and its words, `l7.json`'s
+new parts against the schema, `fwl compile`'s report, the manifest and
+the sk_lookup object, the model's transitions, and planted defects
+that must turn the corpus red (an oracle that agrees with a park that
+terminates nothing is no oracle).
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+from fwl import analyzer, ast, cli, emitter, l7_abi, l7_lookup, l7_model
+from fwl import l7_rules, l7park, l7ruleset, parser, pkt, runner
+from fwl.errors import FwlException
+
+_REPO = Path(__file__).resolve().parents[3]
+_SCHEMA_PATH = _REPO / "docs" / "reference" / "l7-ruleset.schema.json"
+_CORPUS = Path(__file__).resolve().parents[1] / "corpus" / "65_l7_proxy"
+
+UPSTREAMS = """\
+upstream squid {
+  address = 10.0.2.5
+  port = 3128;
+  mode = proxy_v2
+}
+upstream envoy { address = 2001:db8:2::5 port = 10000 }
+"""
+
+GATEWAY = UPSTREAMS + """\
+zone lan = [lan0]
+zone wan = [wan0]
+@xdp(lan)
+drop if pkt.src_ip == 10.0.0.66
+drop if pkt.dst_port == 80 and http.host == "blocked.test"
+proxy to squid if pkt.dst_port == 80
+proxy to envoy if pkt.dst_port == 8443 and tls.sni ends_with ".internal"
+drop if pkt.dst_port == 443 and tls.sni == "blocked.test"
+redirect to wan
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+
+
+def _analyze(text: str) -> ast.Program:
+  return analyzer.analyze(parser.parse(text))
+
+
+def _refused(text: str) -> str:
+  with pytest.raises(FwlException) as e:
+    _analyze(text)
+  return e.value.error.message
+
+
+def _block(rules: str, decls: str = UPSTREAMS) -> str:
+  return decls + "@xdp(eth0)\n" + rules + "allow\n"
+
+
+class TestTheLanguage:
+  def test_an_upstream_reads(self):
+    p = parser.parse(GATEWAY)
+    squid, envoy = p.upstreams
+    assert (squid.name, squid.address, squid.family, squid.port,
+            squid.mode) == ("squid", "10.0.2.5", 4, 3128, "proxy_v2")
+    assert (envoy.address, envoy.family, envoy.mode) == (
+      "2001:db8:2::5", 6, ast.UPSTREAM_PROXY_V2)
+
+  def test_a_proxy_rule_names_its_upstream(self):
+    rule = parser.parse(GATEWAY).programs[0].rules[2]
+    assert rule.action == ast.Action.PROXY
+    assert rule.upstream == "squid"
+    assert l7_rules.is_l7_rule(rule) and l7_rules.is_proxy_rule(rule)
+
+  @pytest.mark.parametrize("decl, words", [
+    ("upstream u { address = 10.0.0.1 }", "missing required attribute "
+     "'port'"),
+    ("upstream u { port = 3128 }", "missing required attribute 'address'"),
+    ("upstream u { address = 10.0.0.1 port = 1 port = 2 }",
+     "repeats attribute 'port'"),
+    ("upstream u { address = 10.0.0.1 port = 1 weight = 2 }",
+     "unknown attribute 'weight'"),
+    ("upstream u { address = proxy_host port = 1 }",
+     "an IPv4 or IPv6 address"),
+    ("upstream u { address = 10.0.0.1 port = 70000 }",
+     "a number from 1 to 65535"),
+    ("upstream u { address = 10.0.0.1 port = 1 mode = splice }",
+     "proxy_v2 or transparent"),
+  ])
+  def test_an_upstream_is_checked_as_it_is_read(self, decl, words):
+    with pytest.raises(FwlException) as e:
+      parser.parse(decl + "\n@xdp(eth0)\nallow\n")
+    assert words in e.value.error.message
+
+  def test_default_proxy_is_a_syntax_error(self):
+    with pytest.raises(FwlException) as e:
+      parser.parse(UPSTREAMS + "@xdp(eth0)\ndefault proxy to squid\n")
+    assert e.value.error.category == "syntax"
+
+  def test_proxy_v2_and_upstreams_stay_identifiers(self):
+    # `proxy` and `upstream` are reserved; a name that starts with them
+    # is not.
+    p = parser.parse("zone proxy_v2 = [eth0]\nzone upstreams = [eth1]\n"
+                     "@xdp(proxy_v2)\nallow\n@xdp(upstreams)\nallow\n")
+    assert [z.name for z in p.zones] == ["proxy_v2", "upstreams"]
+
+
+class TestTheAnalyzer:
+  @pytest.mark.parametrize("rules, words", [
+    ("proxy to nobody if pkt.dst_port == 80\n",
+     "no upstream of that name"),
+    ("proxy to squid if pkt.proto == udp and pkt.dst_port == 443\n",
+     "hands on a TCP connection, not udp"),
+    ("proxy to squid if pkt.dst_port == 443 and quic.version == v1\n",
+     "QUIC's"),
+    ("proxy to squid if pkt.proto == tcp\n", "names its ports"),
+    ("proxy to squid if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+     "drop if pkt.dst_port == 443 and tls.sni == \"b.example\"\n",
+     "Say which is meant"),
+  ])
+  def test_refusals(self, rules, words):
+    assert words in _refused(_block(rules))
+
+  def test_transparent_mode_is_parsed_and_refused(self):
+    words = _refused(
+      "upstream local { address = 127.0.0.1 port = 3129 "
+      "mode = transparent }\n@xdp(eth0)\n"
+      "proxy to local if pkt.dst_port == 80\nallow\n")
+    assert "not built yet" in words and "proxy_v2" in words
+
+  def test_a_rewrite_above_it_is_refused(self):
+    words = _refused(UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n"
+                     "@xdp(lan)\nmasquerade\n"
+                     "proxy to squid if pkt.dst_port == 80\n"
+                     "redirect to wan\n")
+    assert "masquerades them above it" in words
+
+  def test_an_endpoints_zone_cannot_proxy(self):
+    words = _refused(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
+                     "proxy to squid if pkt.dst_port == 80\nallow\n")
+    assert "gateway's @xdp" in words
+
+  def test_a_declared_upstream_twice(self):
+    words = _refused("upstream a { address = 10.0.0.1 port = 1 }\n"
+                     "upstream a { address = 10.0.0.2 port = 2 }\n"
+                     "@xdp(eth0)\nproxy to a if pkt.dst_port == 80\nallow\n")
+    assert "declared twice" in words
+
+  def test_an_unused_upstream_is_a_warning(self):
+    p = _analyze(UPSTREAMS + "@xdp(eth0)\n"
+                 "proxy to squid if pkt.dst_port == 80\nallow\n")
+    assert any("upstream 'envoy'" in w.message for w in p.warnings)
+
+  def test_the_terminate_predicate_is_tcp_to_the_proxied_ports(self):
+    park = _analyze(GATEWAY).programs[0].l7_park
+    assert park.terminate is not None
+    alts = park.terminate.operands
+    assert all(isinstance(a, ast.AndOp) for a in alts)
+    ports = [a.operands[1].operand.value for a in alts]
+    assert ports == [80, 8443]
+    assert all(a.operands[0].operand.proto == ast.Proto.TCP for a in alts)
+
+  def test_a_block_without_proxy_terminates_nothing(self):
+    p = _analyze("@xdp(eth0)\ndrop if pkt.dst_port == 443 and "
+                 "tls.sni == \"a.example\"\nallow\n")
+    assert p.programs[0].l7_park.terminate is None
+
+
+def _jsonschema():
+  return pytest.importorskip("jsonschema")
+
+
+def _schema() -> dict:
+  """The ruleset's schema; the core's source tarball has no docs/."""
+  if not _SCHEMA_PATH.exists():
+    pytest.skip("no docs/reference/l7-ruleset.schema.json here")
+  return json.loads(_SCHEMA_PATH.read_text())
+
+
+class TestTheRuleset:
+  def _rs(self, text=GATEWAY):
+    return l7ruleset.ruleset(_analyze(text), text)
+
+  def test_validates(self):
+    _jsonschema().validate(self._rs(), _schema())
+
+  def test_says_what_the_policy_says(self):
+    rs = self._rs()
+    assert rs["upstreams"] == {
+      "squid": {"address": "10.0.2.5", "family": 4, "port": 3128,
+                "mode": "proxy_v2"},
+      "envoy": {"address": "2001:db8:2::5", "family": 6, "port": 10000,
+                "mode": "proxy_v2"}}
+    zone = rs["zones"]["lan"]
+    proxies = [r for r in zone["rules"] if r["action"] == "proxy"]
+    assert [(r["upstream"], r["verdict"]) for r in proxies] == [
+      ("squid", "proxy"), ("envoy", "proxy")]
+    assert [(t["rule"], t["ports"]) for t in zone["terminate"]] == [
+      (2, [[80, 80]]), (3, [[8443, 8443]])]
+
+  def test_a_proxy_without_its_upstream_is_refused_by_the_schema(self):
+    rs = self._rs()
+    rule = next(r for r in rs["zones"]["lan"]["rules"]
+                if r["action"] == "proxy")
+    del rule["upstream"]
+    js = _jsonschema()
+    with pytest.raises(js.ValidationError):
+      js.validate(rs, _schema())
+
+  def test_no_proxy_no_upstreams_no_terminate(self):
+    text = ("@xdp(eth0)\ndrop if pkt.dst_port == 443 and "
+            "tls.sni == \"a.example\"\nallow\n")
+    rs = self._rs(text)
+    assert "upstreams" not in rs
+    assert "terminate" not in rs["zones"]["eth0"]
+
+  def test_the_report_names_terminated_and_parked_ports_apart(self):
+    lines = l7ruleset.report(_analyze(GATEWAY))
+    assert lines[0].startswith(
+      "l7: zone 'lan' terminates tcp/80 (rule 2), tcp/8443 (rule 3) in "
+      "f-l7 for proxy to squid (proxy_v2 to 10.0.2.5:3128), envoy "
+      "(proxy_v2 to [2001:db8:2::5]:10000)")
+    assert lines[1].startswith(
+      "l7: zone 'lan' holds tcp/443 (rule 4), udp/443 (rule 4) for f-l7")
+
+
+class TestTheBundle:
+  def test_the_manifest_and_the_objects(self, tmp_path):
+    cli._emit_bundle_dir(_analyze(GATEWAY), tmp_path)
+    m = json.loads((tmp_path / "manifest.json").read_text())["l7"]
+    assert m["terminate"]["zones"] == {"lan": [80, 8443]}
+    look = m["terminate"]["lookup"]
+    assert look["source"] == l7_lookup.SOURCE
+    assert look["program"] == l7_lookup.PROGRAM
+    # The far side of a terminated flow arrives at the WAN port: every
+    # @xdp zone has the companion.
+    assert set(m["companions"]) == {"lan", "wan"}
+    src = (tmp_path / l7_lookup.SOURCE).read_text()
+    for name in ("conntrack", "conntrack6", l7_abi.STATS_MAP,
+                 *l7_abi.LOCAL_MAPS, l7_lookup.LISTEN_MAP):
+      assert f"}} {name} SEC" in src, name
+    assert 'SEC("sk_lookup")' in src
+
+  def test_a_bundle_without_proxy_has_none_of_it(self, tmp_path):
+    text = ("zone lan = [lan0]\nzone wan = [wan0]\n@xdp(lan)\n"
+            "drop if pkt.dst_port == 443 and tls.sni == \"a.example\"\n"
+            "redirect to wan\n@xdp(wan)\ndrop\n")
+    files = emitter.emit_bundle(_analyze(text))
+    assert l7_lookup.SOURCE not in files
+    assert "wan.l7tc.bpf.c" not in files
+    m = l7park.manifest(_analyze(text))
+    assert "terminate" not in m and set(m["companions"]) == {"lan"}
+
+  def test_the_park_is_told_the_terminate_predicate(self):
+    files = emitter.emit_bundle(_analyze(GATEWAY))
+    lan = files["lan.bpf.c"]
+    call = lan[lan.index("fwl_l7_park(ctx, 0x"):]
+    call = call[:call.index("&fwl_l7r)")]
+    assert "dst_port == 80" in call or "80" in call
+    assert "8443" in call
+    # The server-facing check passes a terminated flow's far side up.
+    wan = files["wan.bpf.c"]
+    assert "fwl_l7q == 2 ? XDP_PASS : XDP_DROP" in wan
+
+
+def _seg(flags, seq=0, ack=0, paylen=0):
+  return l7_model.Segment(flags=flags, seq=seq, ack_seq=ack, paylen=paylen)
+
+
+class TestTheModel:
+  SYN = l7_model.SYN
+  ACK = l7_model.ACK
+  NOW = 10_000_000_000
+  FRESH = NOW - 1000
+
+  def test_a_syn_terminates_and_names_its_zone(self):
+    out, e = l7_model.terminate(None, _seg(self.SYN, 999), self.NOW,
+                                self.FRESH, False, zone_id=0xABCD)
+    assert out.up == l7_abi.META_TERMINATE and out.stat == "terminate"
+    assert e.l7_state == l7_abi.L7_TERMINATE and e.l7_base == 0xABCD
+
+  def test_later_segments_go_up_and_are_marked(self):
+    _, e = l7_model.terminate(None, _seg(self.SYN), self.NOW, self.FRESH,
+                              False)
+    out, e2 = l7_model.terminate(e, _seg(self.ACK | l7_model.FIN),
+                                 self.NOW, self.FRESH, False)
+    assert out.up == l7_abi.META_TERMINATE and out.stat == "terminated"
+    assert e2.state & 0x10
+    # One conntrack lost goes up too.
+    out, none = l7_model.terminate(None, _seg(self.ACK, paylen=3),
+                                   self.NOW, self.FRESH, False)
+    assert out.up == l7_abi.META_TERMINATE and none is None
+
+  def test_f_l7_gone(self):
+    closed, _ = l7_model.terminate(None, _seg(self.SYN), self.NOW, 0, False)
+    assert closed.drop and closed.stat == "unavailable_drop"
+    assert l7_model.terminate(None, _seg(self.SYN), self.NOW, 0,
+                              True) is None
+
+  def test_what_it_leaves_to_the_park(self):
+    live = l7_abi.CtValue(last_seen_ns=1, packets=1, state=0x01,
+                          l7_state=l7_abi.L7_ALLOW)
+    assert l7_model.terminate(live, _seg(self.SYN), self.NOW, self.FRESH,
+                              False) is None
+    assert l7_model.terminate(live, _seg(self.ACK), self.NOW, self.FRESH,
+                              False) is None
+
+  def test_the_far_side_goes_up(self):
+    e = l7_abi.CtValue(last_seen_ns=1, packets=1, state=0x81,
+                       l7_state=l7_abi.L7_TERMINATE)
+    out, _ = l7_model.reply(e, _seg(self.ACK | self.SYN), self.NOW)
+    assert out.up == l7_abi.META_TERMINATE
+    assert out.stat == "reply_terminated" and not out.drop
+
+
+def _case(name: str) -> pkt.PktCase:
+  return pkt.load(_CORPUS / name)
+
+
+def _status(result, oracle):
+  return next(o.status for o in result.oracles if o.name == oracle)
+
+
+class TestVacuity:
+  """Each defect planted here must turn a corpus case red."""
+
+  CASE = "seq_a_terminated_flow_goes_up_both_ways.pkt"
+
+  def test_the_case_passes_as_it_is(self):
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "pass"
+
+  def test_a_model_that_never_terminates_fails(self, monkeypatch):
+    monkeypatch.setattr(l7_model, "terminate", lambda *a, **k: None)
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "fail"
+
+  def test_a_far_side_that_is_not_passed_up_fails(self, monkeypatch):
+    real = l7_model.reply
+
+    def blind(entry, seg, now):
+      out, e = real(entry, seg, now)
+      if out.up == l7_abi.META_TERMINATE:
+        return l7_model.Outcome(False), e
+      return out, e
+    monkeypatch.setattr(l7_model, "reply", blind)
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "fail"
+
+  def test_a_park_told_nothing_terminates_fails_in_bpf(self, monkeypatch):
+    real = l7park.park_call
+
+    def nothing(*a, **k):
+      k["terminate"] = None
+      return real(*a, **k)
+    monkeypatch.setattr(l7park, "park_call", nothing)
+    try:
+      r = runner.run_case(_case(self.CASE), bpf=True)
+    except RuntimeError as e:
+      # The bench refuses what the defect makes of the flow: red too.
+      assert "XDP" in str(e)
+      return
+    if _status(r, "bpf") == "skip":
+      pytest.skip("the BPF oracle needs root")
+    assert _status(r, "bpf") == "fail"

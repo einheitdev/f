@@ -94,6 +94,33 @@ TEST(L7CompanionSpecTest, EachHoldingZonesCompanion) {
   EXPECT_EQ(c->at("lan").program, "fwl_l7_tc");
 }
 
+TEST(L7CompanionSpecTest, ABundleThatTerminatesHasOneOnEveryZone) {
+  // `proxy to`: the far side of a terminated flow arrives at the WAN,
+  // which holds nothing.
+  auto text = R"({"l7":{
+      "zones":{"lan":{"zone_id":1}},
+      "terminate":{"zones":{"lan":[80]}},
+      "companions":{"lan":{"object":"lan.l7tc.bpf.o"},
+                    "wan":{"object":"wan.l7tc.bpf.o"}}}})";
+  auto c = ParseL7Companions(Manifest(text));
+  ASSERT_TRUE(c.has_value()) << c.error();
+  EXPECT_EQ(c->size(), 2U);
+  EXPECT_EQ(c->at("wan").object, "wan.l7tc.bpf.o");
+  // Without the terminate section, a companion for a zone that holds
+  // nothing is not this fwd's to attach (an older bundle's own).
+  auto old = Manifest(text);
+  old["l7"].erase("terminate");
+  c = ParseL7Companions(old);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(c->size(), 1U);
+  // One that did not compile is refused.
+  auto bad = Manifest(text);
+  bad["l7"]["companions"]["wan"]["object"] = nullptr;
+  c = ParseL7Companions(bad);
+  ASSERT_FALSE(c.has_value());
+  EXPECT_NE(c.error().find("'wan'"), std::string::npos) << c.error();
+}
+
 TEST(L7CompanionSpecTest, AHoldingZoneWithoutOneIsRefused) {
   auto c = ParseL7Companions(Manifest(R"({"l7":{
       "zones":{"lan":{"zone_id":1},"dmz":{"zone_id":2}},

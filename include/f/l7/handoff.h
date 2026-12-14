@@ -45,7 +45,7 @@ inline constexpr uint32_t kHandoffVersion = 1;
 /// The document's largest size: a ruleset and every table's entries.
 inline constexpr size_t kHandoffMax = size_t{64} << 20;
 /// Descriptors in one handoff, at most.
-inline constexpr size_t kHandoffFdsMax = 16;
+inline constexpr size_t kHandoffFdsMax = 32;
 
 /// Where fwd listens, unless fd.yaml says otherwise.
 inline constexpr std::string_view kHandoffSocket = "/run/f/l7.sock";
@@ -61,6 +61,12 @@ inline constexpr std::string_view kFdRaw6 = "raw6";
 inline constexpr std::string_view kFdLink = "link";
 inline constexpr std::string_view kFdHop = "hop";
 inline constexpr std::string_view kFdDrops = "drops";
+/// `proxy to` (f/l7/terminate.h, f/l7/broker.h): f-l7's listeners, by
+/// family and worker (`listen4.0`, `listen6.0`, `listen4.1`, ...; a
+/// worker may have one family alone), and its end of the broker pair.
+inline constexpr std::string_view kFdListen4 = "listen4.";
+inline constexpr std::string_view kFdListen6 = "listen6.";
+inline constexpr std::string_view kFdBroker = "broker";
 
 /// A descriptor and its name. Who owns it is the caller's business:
 /// `SendHandoff` only lends them to the kernel, `RecvHandoff` returns

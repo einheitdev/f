@@ -1,0 +1,603 @@
+/// @file test_l7_terminate.cc
+/// @brief f-l7's terminated connections for `proxy to`
+/// (f/l7/terminate.h), on real loopback sockets.
+///
+/// The ruleset is the compiler's (`tests/data/l7/proxy.json`, from
+/// `proxy.fw`), its ports moved to the test listener's: a listener on
+/// 127.0.0.1 stands in for f-l7's transparent one (an accepted
+/// connection's local end is the destination the client asked for),
+/// a conntrack map that answers TERMINATE for every key stands in for
+/// the datapath's, and the dialer connects to local servers standing in
+/// for the upstream proxies and the original destination. The relay,
+/// the decision, the PROXY v2 header, resets and half-closes are the
+/// real code's.
+
+#include "f/l7/terminate.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "f/l7/proxy_v2.h"
+#include "f/l7/ruleset.h"
+#include "support/l7_builders.h"
+
+namespace f::l7 {
+namespace {
+
+// Ports, sizes and times are the subject here.
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
+
+using Bytes = std::vector<uint8_t>;
+using nlohmann::json;
+
+auto Text(std::string_view s) -> Bytes { return {s.begin(), s.end()}; }
+
+/// A conntrack map that holds every flow as TERMINATE of `zone`, or
+/// none.
+class AnyCt : public CtMap {
+ public:
+  auto Lookup(std::span<const uint8_t> /*key*/, ConnValue* out)
+      -> bool override {
+    if (!holds) {
+      return false;
+    }
+    *out = ConnValue{};
+    out->l7_state = static_cast<uint8_t>(State::kTerminate);
+    out->l7_base = zone;
+    return true;
+  }
+  auto UpdateExisting(std::span<const uint8_t> /*key*/,
+                      const ConnValue& /*value*/) -> int override {
+    return ENOENT;
+  }
+  bool holds = true;
+  uint32_t zone = 0;
+};
+
+class Drops : public DropSink {
+ public:
+  void Dropped(const DropNotice& notice) override {
+    std::lock_guard lock(mu);
+    seen.push_back(notice);
+  }
+  auto All() -> std::vector<DropNotice> {
+    std::lock_guard lock(mu);
+    return seen;
+  }
+  std::mutex mu;
+  std::vector<DropNotice> seen;
+};
+
+/// A TCP listener on 127.0.0.1, its port.
+auto Listen(uint16_t* port) -> int {
+  int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+  ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+  ::listen(fd, 64);
+  socklen_t len = sizeof(a);
+  ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+  // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+  *port = ntohs(a.sin_port);
+  return fd;
+}
+
+void Timeouts(int fd) {
+  timeval tv{.tv_sec = 3, .tv_usec = 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+auto ConnectTo(uint16_t port) -> int {
+  int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  Timeouts(fd);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(port);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+auto AcceptFrom(int listener) -> int {
+  pollfd p{.fd = listener, .events = POLLIN, .revents = 0};
+  if (::poll(&p, 1, 3000) != 1) {
+    return -1;
+  }
+  int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+  if (fd >= 0) {
+    Timeouts(fd);
+  }
+  return fd;
+}
+
+/// Reads until `n` bytes are in, the end of stream, or an error.
+auto ReadN(int fd, size_t n) -> Bytes {
+  Bytes out;
+  std::array<uint8_t, 4096> buf{};
+  while (out.size() < n) {
+    ssize_t r = ::recv(fd, buf.data(), std::min(buf.size(), n - out.size()),
+                       0);
+    if (r <= 0) {
+      break;
+    }
+    out.insert(out.end(), buf.begin(), buf.begin() + r);
+  }
+  return out;
+}
+
+/// What a read finds once the far side is gone: 0 for an end of
+/// stream, else the errno (ECONNRESET for a reset).
+auto EndOf(int fd) -> int {
+  std::array<uint8_t, 64> buf{};
+  ssize_t r = ::recv(fd, buf.data(), buf.size(), 0);
+  if (r == 0) {
+    return 0;
+  }
+  return r < 0 ? errno : -1;
+}
+
+void SendAll(int fd, std::span<const uint8_t> b) {
+  ::send(fd, b.data(), b.size(), MSG_NOSIGNAL);
+}
+
+/// The compiled ruleset with its destination ports moved: `moves` maps
+/// a port the policy names to the one the test listens on.
+auto Retarget(json j, const std::map<int, int>& moves) -> json {
+  if (j.is_object()) {
+    if (j.value("field", "") == "pkt.dst_port" && j.contains("value") &&
+        moves.contains(j["value"].get<int>())) {
+      j["value"] = moves.at(j["value"].get<int>());
+    }
+    for (auto& [k, v] : j.items()) {
+      (void)k;
+      v = Retarget(v, moves);
+    }
+  } else if (j.is_array()) {
+    for (auto& v : j) {
+      v = Retarget(v, moves);
+    }
+  }
+  return j;
+}
+
+auto Compiled() -> json {
+  return json::parse(
+      ReadFile(std::string(F_SOURCE_DIR) + "/tests/data/l7/proxy.json")
+          .value_or("{}"));
+}
+
+/// Stands in for the far legs: an upstream proxy's address is the
+/// `proxies` server's, every onward connection goes to `origin`.
+class LocalDialer : public Dialer {
+ public:
+  auto Onward(const Tuple& flow) -> std::expected<int, int> override {
+    onward_to.store(flow.dport);
+    return Start(origin);
+  }
+  auto ToProxy(const Upstream& up) -> std::expected<int, int> override {
+    std::lock_guard lock(mu);
+    proxied.push_back(up.name);
+    if (fail_proxy) {
+      return std::unexpected(ECONNREFUSED);
+    }
+    return Start(proxy);
+  }
+  auto Start(uint16_t port) -> std::expected<int, int> {
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_storage a{};
+    socklen_t len = SockaddrOf(kFamilyIpv4, testing::V4(127, 0, 0, 1), port,
+                               &a);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&a), len) != 0 &&
+        errno != EINPROGRESS) {
+      int err = errno;
+      ::close(fd);
+      return std::unexpected(err);
+    }
+    return fd;
+  }
+  uint16_t origin = 0;
+  uint16_t proxy = 0;
+  bool fail_proxy = false;
+  std::atomic<uint16_t> onward_to{0};
+  std::mutex mu;
+  std::vector<std::string> proxied;
+};
+
+class TerminatorTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    listener_ = Listen(&port_);
+    origin_ = Listen(&dialer_.origin);
+    proxy_ = Listen(&dialer_.proxy);
+  }
+
+  void TearDown() override {
+    stop_.store(true);
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    term_.reset();
+    for (int fd : {listener_, origin_, proxy_}) {
+      ::close(fd);
+    }
+  }
+
+  /// Starts a terminator on `ruleset` (the compiled one with its ports
+  /// moved), turning on a thread of its own.
+  void Start(const json& ruleset, Limits limits = {},
+             TermLimits term = {}) {
+    shared_ = std::make_unique<Shared>(limits);
+    auto rs = LoadRuleset(ruleset.dump());
+    ASSERT_TRUE(rs.has_value()) << rs.error();
+    ct_.zone = rs->zones.begin()->first;
+    auto policy = std::make_shared<Policy>();
+    policy->ruleset = std::move(*rs);
+    shared_->SetPolicy(policy);
+    term_ = std::make_unique<Terminator>(shared_.get(), term);
+    term_->Rebind(listener_, -1, CtMaps{&ct_, &ct_}, &dialer_, &drops_);
+    thread_ = std::thread([this] {
+      while (!stop_.load()) {
+        term_->Turn(10);
+      }
+    });
+  }
+
+  /// Polls `cond` for up to two seconds.
+  static auto Eventually(const std::function<bool()>& cond) -> bool {
+    for (int i = 0; i < 200; ++i) {
+      if (cond()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return cond();
+  }
+
+  auto Count(const std::atomic<uint64_t>& c) -> uint64_t { return c.load(); }
+
+  uint16_t port_ = 0;
+  int listener_ = -1;
+  int origin_ = -1;
+  int proxy_ = -1;
+  AnyCt ct_;
+  Drops drops_;
+  LocalDialer dialer_;
+  std::unique_ptr<Shared> shared_;
+  std::unique_ptr<Terminator> term_;
+  std::thread thread_;
+  std::atomic<bool> stop_{false};
+};
+
+TEST_F(TerminatorTest, AWholePortGoesToItsProxyWithTheHeaderFirst) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto request = Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n");
+  SendAll(c, request);
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  // The header: the client's address and port, the destination it
+  // asked for, the Host as the authority; then the request, whole.
+  auto head = ReadN(p, kProxyV2Fixed + 12 + 3 + 15 + request.size());
+  auto h = DecodeProxyV2(head);
+  ASSERT_TRUE(h);
+  sockaddr_in local{};
+  socklen_t len = sizeof(local);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  ::getsockname(c, reinterpret_cast<sockaddr*>(&local), &len);
+  EXPECT_EQ(h->flow.family, kFamilyIpv4);
+  EXPECT_EQ(h->flow.saddr, testing::V4(127, 0, 0, 1));
+  EXPECT_EQ(h->flow.sport, ntohs(local.sin_port));
+  EXPECT_EQ(h->flow.dport, port_);
+  EXPECT_EQ(h->authority, "www.example.com");
+  EXPECT_EQ(Bytes(head.begin() + static_cast<std::ptrdiff_t>(h->size),
+                  head.end()),
+            request);
+  {
+    std::lock_guard lock(dialer_.mu);
+    EXPECT_EQ(dialer_.proxied, std::vector<std::string>{"squid"});
+  }
+  // The answer comes back; the client's close reaches the proxy.
+  auto answer = Text("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  SendAll(p, answer);
+  EXPECT_EQ(ReadN(c, answer.size()), answer);
+  ::shutdown(c, SHUT_WR);
+  EXPECT_EQ(EndOf(p), 0);
+  ::close(p);
+  EXPECT_EQ(EndOf(c), 0);
+  ::close(c);
+  EXPECT_TRUE(Eventually([&] { return term_->Connections() == 0; }));
+  EXPECT_EQ(Count(shared_->counters.term_proxied), 1U);
+  EXPECT_EQ(Count(shared_->counters.term_closed), 1U);
+  EXPECT_EQ(shared_->counters.term_open.load(), 0);
+}
+
+TEST_F(TerminatorTest, ARuleByNameAboveTheProxyResetsTheClient) {
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  ASSERT_TRUE(Eventually([&] { return !drops_.All().empty(); }));
+  auto d = drops_.All().front();
+  EXPECT_EQ(d.name, "blocked.test");
+  ASSERT_TRUE(d.block_rule);
+  EXPECT_EQ(*d.block_rule, 1U);
+  EXPECT_EQ(d.wire.dport, port_);
+  EXPECT_FALSE(d.refused);
+  EXPECT_EQ(Count(shared_->counters.term_denied), 1U);
+  std::lock_guard lock(dialer_.mu);
+  EXPECT_TRUE(dialer_.proxied.empty());
+}
+
+TEST_F(TerminatorTest, AnAllowedFlowIsConnectedOnwardAndRelayedBothWays) {
+  // 8443's proxy takes names under .internal; this one is not: the
+  // last rule, `redirect to wan`, allows it.
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto hello = testing::TypicalHello("www.example.com");
+  SendAll(c, hello);
+  int o = AcceptFrom(origin_);
+  ASSERT_GE(o, 0);
+  EXPECT_EQ(ReadN(o, hello.size()), hello);
+  EXPECT_EQ(dialer_.onward_to.load(), port_);
+  // Bytes both ways, more than one read's worth.
+  Bytes big(3 * Terminator::kChunk + 17, 0x5A);
+  std::thread writer([&] { SendAll(o, big); });
+  EXPECT_EQ(ReadN(c, big.size()), big);
+  writer.join();
+  // The client half-closes; the origin still answers, then closes.
+  ::shutdown(c, SHUT_WR);
+  EXPECT_EQ(EndOf(o), 0);
+  SendAll(o, Text("bye"));
+  ::close(o);
+  EXPECT_EQ(ReadN(c, 3), Text("bye"));
+  EXPECT_EQ(EndOf(c), 0);
+  ::close(c);
+  EXPECT_TRUE(Eventually([&] { return term_->Connections() == 0; }));
+  EXPECT_EQ(Count(shared_->counters.term_onward), 1U);
+}
+
+TEST_F(TerminatorTest, AProxyByNameGetsTheSniAsTheAuthority) {
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto hello = testing::TypicalHello("app.internal");
+  SendAll(c, hello);
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  auto got = ReadN(p, kProxyV2Fixed + 12 + 3 + 12 + hello.size());
+  auto h = DecodeProxyV2(got);
+  ASSERT_TRUE(h);
+  EXPECT_EQ(h->authority, "app.internal");
+  EXPECT_EQ(Bytes(got.begin() + static_cast<std::ptrdiff_t>(h->size),
+                  got.end()),
+            hello);
+  std::lock_guard lock(dialer_.mu);
+  EXPECT_EQ(dialer_.proxied, std::vector<std::string>{"envoy"});
+  ::close(p);
+  ::close(c);
+}
+
+TEST_F(TerminatorTest, AConnectionConntrackDoesNotHoldIsReset) {
+  ct_.holds = false;
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_unverified) == 1; }));
+}
+
+TEST_F(TerminatorTest, NoHelloBeforeTheDeadlineIsAReset) {
+  Limits limits;
+  limits.hello_timeout_ns = 100'000'000;
+  Start(Retarget(Compiled(), {{80, port_}}), limits);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto t0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  auto waited = std::chrono::steady_clock::now() - t0;
+  EXPECT_GE(waited, std::chrono::milliseconds(90));
+  EXPECT_LT(waited, std::chrono::milliseconds(1500));
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_deadline) == 1; }));
+}
+
+TEST_F(TerminatorTest, AProxyTheRulesNeedNoNameForWaitsBrieflyForOne) {
+  // Only `proxy to squid if pkt.dst_port == <port>` and the default:
+  // decided before a byte is read. A client that does not speak first
+  // (a server-first protocol) is handed on once the wait for a name is
+  // over, with no authority in the header.
+  json rs = Retarget(Compiled(), {{80, port_}});
+  auto& zone = rs["zones"]["lan"];
+  json rules = json::array();
+  for (const auto& r : zone["rules"]) {
+    if (r["action"] == "proxy" && r["upstream"] == "squid") {
+      rules.push_back(r);
+    }
+  }
+  rules.push_back(zone["rules"].back());
+  zone["rules"] = rules;
+  zone["first_rule"] = rules[0]["rule"];
+  TermLimits term;
+  term.authority_wait_ns = 100'000'000;
+  Start(rs, {}, term);
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  int p = AcceptFrom(proxy_);
+  ASSERT_GE(p, 0);
+  auto got = ReadN(p, kProxyV2Fixed + 12);
+  auto h = DecodeProxyV2(got);
+  ASSERT_TRUE(h);
+  EXPECT_TRUE(h->authority.empty());
+  // The server speaks first, through the relay.
+  SendAll(p, Text("220 ready\r\n"));
+  EXPECT_EQ(ReadN(c, 11), Text("220 ready\r\n"));
+  SendAll(c, Text("QUIT\r\n"));
+  EXPECT_EQ(ReadN(p, 6), Text("QUIT\r\n"));
+  ::close(p);
+  ::close(c);
+}
+
+TEST_F(TerminatorTest, AProxyThatRefusesResetsTheClient) {
+  dialer_.fail_proxy = true;
+  Start(Retarget(Compiled(), {{80, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  SendAll(c, Text("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"));
+  EXPECT_EQ(EndOf(c), ECONNRESET);
+  ::close(c);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_connect_failed) == 1; }));
+}
+
+TEST_F(TerminatorTest, TheParksPerSourceCapBoundsSilentConnections) {
+  Limits limits;
+  limits.per_source = 1;
+  Start(Retarget(Compiled(), {{80, port_}}), limits);
+  int first = ConnectTo(port_);
+  ASSERT_GE(first, 0);
+  ASSERT_TRUE(Eventually([&] { return term_->Connections() == 1; }));
+  int second = ConnectTo(port_);
+  ASSERT_GE(second, 0);
+  EXPECT_EQ(EndOf(second), ECONNRESET);
+  EXPECT_EQ(Count(shared_->counters.term_capped), 1U);
+  ::close(second);
+  ::close(first);
+}
+
+TEST_F(TerminatorTest, AClientResetIsPassedOnAsAReset) {
+  Start(Retarget(Compiled(), {{8443, port_}}));
+  int c = ConnectTo(port_);
+  ASSERT_GE(c, 0);
+  auto hello = testing::TypicalHello("www.example.com");
+  SendAll(c, hello);
+  int o = AcceptFrom(origin_);
+  ASSERT_GE(o, 0);
+  ASSERT_EQ(ReadN(o, hello.size()), hello);
+  linger l{.l_onoff = 1, .l_linger = 0};
+  ::setsockopt(c, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+  ::close(c);
+  EXPECT_EQ(EndOf(o), ECONNRESET);
+  ::close(o);
+  EXPECT_TRUE(Eventually(
+      [&] { return Count(shared_->counters.term_reset) == 1; }));
+}
+
+TEST(L7KernelDialer, AnOnwardConnectInATimeWaitsWayIsTriedOnceMore) {
+  // The broker hands sockets; the first connect meets a TIME_WAIT
+  // socket the server's lack of timestamps keeps (EADDRNOTAVAIL), fwd
+  // destroys it, the second goes through.
+  struct Broker : SocketBroker {
+    auto Transparent(const Tuple& /*flow*/)
+        -> std::expected<int, int> override {
+      ++sockets;
+      return ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    }
+    auto DestroyTimeWait(const Tuple& /*flow*/) -> int override {
+      ++destroyed;
+      return 0;
+    }
+    int sockets = 0;
+    int destroyed = 0;
+  } broker;
+  Counters counters;
+  int calls = 0;
+  KernelDialer dialer(&broker, &counters,
+                      [&calls](int, const sockaddr*, socklen_t) {
+                        ++calls;
+                        errno = calls == 1 ? EADDRNOTAVAIL : EINPROGRESS;
+                        return -1;
+                      });
+  Tuple flow;
+  flow.family = kFamilyIpv4;
+  flow.saddr = testing::V4(192, 168, 1, 20);
+  flow.daddr = testing::V4(203, 0, 113, 9);
+  flow.sport = 40000;
+  flow.dport = 443;
+  auto fd = dialer.Onward(flow);
+  ASSERT_TRUE(fd);
+  ::close(*fd);
+  EXPECT_EQ(broker.sockets, 2);
+  EXPECT_EQ(broker.destroyed, 1);
+  EXPECT_EQ(counters.term_tw_destroyed.load(), 1U);
+  // A second EADDRNOTAVAIL is the end of it.
+  calls = 0;
+  KernelDialer stubborn(&broker, &counters,
+                        [](int, const sockaddr*, socklen_t) {
+                          errno = EADDRNOTAVAIL;
+                          return -1;
+                        });
+  auto none = stubborn.Onward(flow);
+  ASSERT_FALSE(none);
+  EXPECT_EQ(none.error(), EADDRNOTAVAIL);
+}
+
+TEST(L7KernelDialer, NoBrokerNoOnwardConnection) {
+  Counters counters;
+  KernelDialer dialer(nullptr, &counters);
+  Tuple flow;
+  flow.family = kFamilyIpv4;
+  auto fd = dialer.Onward(flow);
+  ASSERT_FALSE(fd);
+  EXPECT_EQ(fd.error(), ENOTCONN);
+}
+
+TEST(L7Terminate, TheTupleOfAnAcceptedConnection) {
+  sockaddr_storage peer{};
+  sockaddr_storage local{};
+  SockaddrOf(kFamilyIpv4, testing::V4(10, 0, 0, 2), 40000, &peer);
+  SockaddrOf(kFamilyIpv4, testing::V4(203, 0, 113, 9), 443, &local);
+  Tuple t;
+  ASSERT_TRUE(TupleOfAccepted(peer, local, &t));
+  EXPECT_EQ(t.family, kFamilyIpv4);
+  EXPECT_EQ(t.saddr, testing::V4(10, 0, 0, 2));
+  EXPECT_EQ(t.daddr, testing::V4(203, 0, 113, 9));
+  EXPECT_EQ(t.sport, 40000);
+  EXPECT_EQ(t.dport, 443);
+  SockaddrOf(kFamilyIpv6, testing::V6(0x2001, 2), 40000, &peer);
+  SockaddrOf(kFamilyIpv6, testing::V6(0x2001, 9), 80, &local);
+  ASSERT_TRUE(TupleOfAccepted(peer, local, &t));
+  EXPECT_EQ(t.family, kFamilyIpv6);
+  EXPECT_EQ(t.daddr, testing::V6(0x2001, 9));
+  // Mixed families are no connection.
+  SockaddrOf(kFamilyIpv4, testing::V4(10, 0, 0, 2), 1, &peer);
+  EXPECT_FALSE(TupleOfAccepted(peer, local, &t));
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
+
+}  // namespace
+}  // namespace f::l7

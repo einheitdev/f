@@ -33,6 +33,7 @@
 #include "f/flow_events.h"
 #include "f/l7_guard.h"
 #include "f/l7_status.h"
+#include "f/l7_term.h"
 #include "f/link_watch.h"
 
 namespace f {
@@ -49,6 +50,9 @@ struct L7Settings {
   bool link = true;
   uint32_t link_mark = 0x20000000;
   std::string pin_root = "/sys/fs/bpf/f";
+  /// `proxy to` (f/l7_term.h): the mark the policy route reads, its
+  /// table and rule, the listeners per family.
+  L7TermSettings term;
 };
 
 /// Makes the link guard's attacher for a bundle's guard object (the
@@ -200,12 +204,27 @@ class L7Host {
  private:
   void SendOffer();
   void DropPeer();
+  /// `proxy to`: the listeners, routes and sk_lookup program a bundle
+  /// that terminates flows needs (`manifest` is its `l7` section), or
+  /// all of them gone for one that does not. Adds the listeners to the
+  /// offer. False, with `last_error_` set, where it could not.
+  auto OfferTerminate(const ZoneBundleHandles& bundle,
+                      const std::string& bundle_dir) -> bool;
+  void StopTerminate();
   /// Loads the bundle's link guard; true when f-l7 may be handed the
   /// packet socket.
   auto LoadGuard(const ZoneBundleHandles& bundle,
                  const std::string& bundle_dir) -> bool;
 
   L7LinkGuard guard_;
+  L7Listeners listeners_;
+  L7Routes routes_{KernelNetlink()};
+  L7Lookup lookup_;
+  L7Broker broker_;
+  /// f-l7's end of the broker pair, handed with the offer.
+  int peer_broker_fd_ = -1;
+  bool terminating_ = false;
+  uint64_t drained_ = 0;
   LinkWatch links_;
   GuardAttacherFactory guard_factory_ = MakeBpfGuardAttacher;
 

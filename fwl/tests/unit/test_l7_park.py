@@ -91,7 +91,7 @@ class TestWhereItGoes:
   def test_every_other_xdp_object_checks_replies(self):
     body = _main(emitter.emit_bundle(with_park(GATEWAY, "lan", 2))
                  ["wan.bpf.c"])
-    assert "if (fwl_l7_reply(ctx)) return XDP_DROP;" in body
+    assert "int fwl_l7q = fwl_l7_reply(ctx);" in body
     assert "fwl_l7_park(ctx" not in body
     assert body.index("fwl_l7_reply(ctx)") < body.index("fwl_nat_denat")
 
@@ -106,7 +106,7 @@ class TestWhereItGoes:
     src = emitter.emit(with_park("@xdp(lan)\nallow\n", "lan", 0,
                                  fail_open=True))
     zid = log_abi.zone_id("lan")
-    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, 0, &fwl_l7r)" in src
+    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, 0, 0, &fwl_l7r)" in src
 
   def test_a_block_with_a_park_parses_ipv6(self):
     """Its hold predicate must see an IPv6 flow to hold it."""

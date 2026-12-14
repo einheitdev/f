@@ -123,6 +123,30 @@ auto ParseL7Companions(const nlohmann::json& manifest)
         .object = object.get<std::string>(),
         .program = c.value("program", std::string{l7::kCompanionProgram})};
   }
+  // `proxy to`: a bundle that terminates flows gives every @xdp zone a
+  // companion, held or not: the far side of a terminated flow arrives
+  // on whichever port faces the server. One that did not compile is
+  // refused as a held zone's is.
+  if (!l7.contains("terminate")) {
+    return out;
+  }
+  for (const auto& [zone, c] : comps.items()) {
+    if (out.contains(zone)) {
+      continue;
+    }
+    auto object = c.is_object() ? c.value("object", nlohmann::json())
+                                : nlohmann::json();
+    if (!object.is_string() || object.get<std::string>().empty()) {
+      return std::unexpected(std::format(
+          "zone '{}' needs a tc companion for the connections the bundle "
+          "terminates, and it did not compile (`\"object\": null`). "
+          "Recompile the bundle on a host with clang",
+          zone));
+    }
+    out[zone] = L7CompanionSpec{
+        .object = object.get<std::string>(),
+        .program = c.value("program", std::string{l7::kCompanionProgram})};
+  }
   return out;
 }
 

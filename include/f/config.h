@@ -144,6 +144,17 @@ struct DaemonConfig {
   // came from it, and the link guard lets it leave only as a held
   // flow's segment on its recorded link. Not one of `mark`'s bits.
   uint32_t l7_link_mark = 0x20000000;
+  // `proxy to` (LAYER7_REDESIGN.md § 12; f/l7_term.h).
+  // `terminate_mark`: the mark bit the tc companion gives a terminated
+  // flow's packets; fwd routes packets with it to the box itself by
+  // `terminate_table` (an `ip rule` of priority
+  // `terminate_rule_priority`). Neither `mark`'s bits nor `link_mark`'s.
+  // `terminate_workers`: f-l7's listeners of each family, one per
+  // worker that relays terminated connections.
+  uint32_t l7_terminate_mark = 0x40000000;
+  uint32_t l7_terminate_table = 247;
+  uint32_t l7_terminate_rule_priority = 2470;
+  uint32_t l7_terminate_workers = 2;
 
   // ---- Anti-lockout settings, from the `bundle:` block ----
   int bundle_max_attempts = 2;

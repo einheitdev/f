@@ -745,6 +745,90 @@ static __always_inline int fwl_l7_reset(struct xdp_md *ctx,
   return XDP_DROP;
 }
 
+// Passes a terminated flow's segment up to the zone's tc companion
+// (`proxy to`, LAYER7_REDESIGN.md § 12), which marks it with fd.yaml
+// `l7.terminate_mark`; fwd's policy route makes a packet with that mark
+// local, and the namespace's sk_lookup program (`l7_lookup.py`) gives a
+// SYN to f-l7's listener. Tagged as every segment passed up is, its IP
+// length overwritten: without a companion the stack drops it, and it
+// is never forwarded past the proxy. XDP_DROP where the driver keeps
+// no metadata.
+static __always_inline int fwl_l7_up(struct xdp_md *ctx,
+                                     const struct fwl_l7_pkt *p) {
+  if (!fwl_l7_tag(ctx, p, FWL_L7_META_TERMINATE, 0, 0)) return XDP_PASS;
+  fwl_l7_bump(FWL_L7_ST_TERMINATE_FAIL);
+  return XDP_DROP;
+}
+
+// A TCP segment to a port the block terminates (`proxy to`): the
+// connection ends in f-l7, which decides it on the bytes it reads and
+// hands it to the upstream, connects onward to the original
+// destination itself, or resets it. A SYN makes or resets the flow's
+// entry TERMINATE and goes up to the box's stack, as does every later
+// segment of the flow, and one of a flow conntrack lost (the stack
+// finds its socket by the 4-tuple, or drops it). f-l7 gone: the SYN is
+// dropped (closed), or parked as before so that the fail mode lets it
+// through uninspected (bypass); the box's own stack resets what f-l7's
+// sockets held. A SYN on a live allowed flow's tuple, and a segment of
+// a flow decided otherwise before the policy terminated its port, go
+// on as they were. A TERMINATE entry's `l7_base` is the zone's id
+// (`zone_id`), which no sequence number is placed against: f-l7 reads
+// there whose rules decide the connection it accepts. Returns the XDP
+// action, or FWL_L7_GO for the park.
+static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
+                                            struct fwl_l7_pkt *p,
+                                            struct fwl_conn_value *v,
+                                            __u32 zone_id, int fail_open,
+                                            __u64 now) {
+  if ((p->flags & 0x12) == 0x02) {
+    if (v && v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state))
+      return FWL_L7_GO;
+    if (fwl_l7_stale(now)) {
+      if (fail_open) return FWL_L7_GO;
+      fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+      return XDP_DROP;
+    }
+    if (!v) {
+      v = fwl_l7_ct_new(p, now);
+      if (!v) {
+        fwl_l7_bump(FWL_L7_ST_CT_FULL);
+        return XDP_DROP;
+      }
+    }
+    v->last_seen_ns = now;
+    v->state = 0x81;
+    v->l7_base = zone_id;
+    v->l7_guard = 0;
+    v->l7_released = 0;
+    v->l7_copies = 0;
+    v->l7_rule = FWL_L7_RULE_NONE;
+    v->l7_state = FWL_L7_TERMINATE;
+    fwl_l7_bump(FWL_L7_ST_TERMINATE);
+    return fwl_l7_up(ctx, p);
+  }
+  if (v && v->l7_state != FWL_L7_TERMINATE) return FWL_L7_GO;
+  if (v) {
+    v->last_seen_ns = now;
+    v->state = fwl_l7_marks(v->state, p->flags);
+  }
+  fwl_l7_bump(FWL_L7_ST_TERMINATED);
+  return fwl_l7_up(ctx, p);
+}
+
+// The far side of a terminated flow: what the server sends to f-l7's
+// transparent upstream socket (an allowed flow on a terminated port,
+// which f-l7 connects onward from the client's address). Up to the
+// box's stack as the client's side goes; 2 when passed up, 1 to drop.
+static __always_inline int fwl_l7_reply_up(struct xdp_md *ctx,
+                                           const struct fwl_l7_pkt *p) {
+  if (!fwl_l7_tag(ctx, p, FWL_L7_META_TERMINATE, 0, 0)) {
+    fwl_l7_bump(FWL_L7_ST_REPLY_TERMINATED);
+    return 2;
+  }
+  fwl_l7_bump(FWL_L7_ST_TERMINATE_FAIL);
+  return 1;
+}
+
 // Marks a segment of a held flow the park lets through, for
 // `fwl_l7_after` to record the link the rules forward it by
 // (`l7_abi.HOP_MAP`): a pending flow's ACK (the handshake's last the
@@ -911,10 +995,12 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
   return XDP_DROP;
 }
 
-// The client-facing side, for a segment the hold predicate matched.
-// Returns the XDP action the segment ends with (XDP_DROP when it is
-// held or refused; XDP_PASS when it is passed up to the tc companion,
-// XDP_TX when the client's RST goes back in its place), or
+// The client-facing side, for a segment the hold predicate matched;
+// `term`: the terminate predicate holds for it too (`proxy to`,
+// `fwl_l7_terminate`). Returns the XDP action the segment ends with
+// (XDP_DROP when it is held or refused; XDP_PASS when it is passed up
+// to the tc companion, XDP_TX when the client's RST goes back in its
+// place), or
 // FWL_L7_GO to go on with the block's rules, or FWL_L7_LOCAL for a
 // segment to one of the box's own addresses, which it does not hold
 // (`fwl_l7_to_box`). On FWL_L7_GO, *rule is the
@@ -923,7 +1009,7 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
 // decided: the handshake, a pending flow's ACK, a flow from before the
 // park.
 static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
-                                       int fail_open, __u32 tail,
+                                       int fail_open, __u32 tail, int term,
                                        __u32 *rule) {
   __u32 ifindex = ctx->ingress_ifindex;
   struct fwl_l7_pkt p = {};
@@ -949,6 +1035,10 @@ static __always_inline int fwl_l7_park(struct xdp_md *ctx, __u32 zone_id,
                                         rule, now)
                       : FWL_L7_GO;
   struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
+  if (term) {
+    int t = fwl_l7_terminate(ctx, &p, v, zone_id, fail_open, now);
+    if (t != FWL_L7_GO) return t;
+  }
   if ((p.flags & 0x12) == 0x02) {
     // A SYN. One with data (Fast Open) is a SYN to the park all the
     // same; it is marked, and if the rules forward it, it goes up to
@@ -1147,7 +1237,9 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 
 // The server-facing side, on the reverse key, before any reverse
 // translation: a denied flow's replies are dropped, TCP's and UDP's; a
-// TCP acknowledgment past the guard ends it. Returns 1 to drop.
+// TCP acknowledgment past the guard ends it; a terminated flow's
+// segment goes up to the box (`fwl_l7_reply_up`). Returns 1 to drop, 2
+// for XDP_PASS (passed up), 0 to go on.
 static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
   struct fwl_l7_pkt p = {};
   int r = fwl_l7_parse(ctx, &p);
@@ -1163,6 +1255,7 @@ static __always_inline int fwl_l7_reply(struct xdp_md *ctx) {
     fwl_l7_bump(FWL_L7_ST_REPLY_DENY_DROP);
     return 1;
   }
+  if (v->l7_state == FWL_L7_TERMINATE) return fwl_l7_reply_up(ctx, &p);
   if (v->l7_state == FWL_L7_ALLOW && v->l7_guard && (p.flags & 0x10) &&
       (__s32)(p.ack_seq - (v->l7_base + v->l7_guard)) >= 0) {
     v->l7_guard = 0;
@@ -1481,9 +1574,40 @@ static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
 }
 """
 
+# An endpoints zone's park terminates nothing (`proxy to` is refused at
+# @tc_ingress): no flow there is TERMINATE, and its server-facing check
+# never meets one of its own.
+_TC_TERMINATE = """\
+static __always_inline int fwl_l7_terminate(struct xdp_md *ctx,
+                                            struct fwl_l7_pkt *p,
+                                            struct fwl_conn_value *v,
+                                            __u32 zone_id, int fail_open,
+                                            __u64 now) {
+  (void)ctx;
+  (void)p;
+  (void)v;
+  (void)zone_id;
+  (void)fail_open;
+  (void)now;
+  return FWL_L7_GO;
+}
+"""
+
+_TC_REPLY_UP = """\
+static __always_inline int fwl_l7_reply_up(struct xdp_md *ctx,
+                                           const struct fwl_l7_pkt *p) {
+  (void)ctx;
+  (void)p;
+  return 0;
+}
+"""
+
 # The XDP park's functions the tc park replaces (None: has no use for).
 _TC_SWAP = {
   "fwl_l7_want_hop": _TC_WANT_HOP,
+  "fwl_l7_up": None,
+  "fwl_l7_terminate": _TC_TERMINATE,
+  "fwl_l7_reply_up": _TC_REPLY_UP,
   "fwl_l7_hop_of": None,
   "fwl_l7_ct": None,
   "fwl_l7_ct_new": None,
@@ -1829,19 +1953,28 @@ EGRESS_SKIP = "  if (fwl_l7_marked(ctx)) return XDP_PASS;\n"
 EGRESS_REPLY = "  if (fwl_l7_reply(ctx)) return XDP_DROP;\n"
 
 
+# The server-facing check's answer: 1 drops, 2 passes up (a terminated
+# flow's far side, `fwl_l7_reply_up`).
+_REPLY_CHECK = ("{\n"
+                "    int fwl_l7q = fwl_l7_reply(ctx);\n"
+                "    if (fwl_l7q) return fwl_l7q == 2 ? XDP_PASS : XDP_DROP;\n"
+                "  }\n")
+
+
 def pre_call(hold: str | None) -> str:
   """What runs before the rules and the de-NAT: the wire tuple of a
   held segment, the server-facing check of every other one. `hold` is
   the block's hold predicate as C, or None in a block without a park."""
   if hold is None:
-    return "  if (fwl_l7_reply(ctx)) return XDP_DROP;\n"
+    return "  " + _REPLY_CHECK
   return (f"  if ({hold}) fwl_l7_wire(ctx);\n"
-          f"  else if (fwl_l7_reply(ctx)) return XDP_DROP;\n")
+          f"  else {_REPLY_CHECK}")
 
 
 def park_call(hold: str, zone_id: int, fail_open: bool,
               dispatch: list[tuple[str, str]] | None = None,
-              pending: str = "", tail: str | None = None) -> str:
+              pending: str = "", tail: str | None = None,
+              terminate: str | None = None) -> str:
   """The park, at its place among the rules, after the drop of a TCP
   segment the prelude could not read far enough to judge.
 
@@ -1853,10 +1986,13 @@ def park_call(hold: str, zone_id: int, fail_open: bool,
   (`LAYER7_PHASE1.md` finding 2), also ending in a return. `tail` is
   the C expression of the datapath tail's pick (`ast.L7Park.tail`),
   which every copy carries in its `tail`; None for a block without
-  one, whose copies carry 0.
+  one, whose copies carry 0. `terminate` is the C expression of the
+  block's terminate predicate (`ast.L7Park.terminate`), read inside the
+  hold, or None for a block that terminates nothing.
   """
+  term = f"({terminate})" if terminate is not None else "0"
   call = (f"fwl_l7_park(ctx, 0x{zone_id:08X}u, {int(fail_open)}, "
-          f"{'fwl_l7t' if tail is not None else '0'}, &fwl_l7r)")
+          f"{'fwl_l7t' if tail is not None else '0'}, {term}, &fwl_l7r)")
   # A TCP segment whose header the parse could not reach may belong to
   # a held flow: the hold predicate cannot say (parse_through.py).
   lost = ("  if (fwl_l4_lost(ctx)) {\n"
@@ -1926,6 +2062,25 @@ def manifest(program) -> dict | None:
       at_tc.add(zp.zone_name)
   if not held:
     return None
+  from fwl import l7_lookup  # pylint: disable=import-outside-toplevel
+  from fwl import l7_rules  # pylint: disable=import-outside-toplevel
+  companions = set(held) - at_tc
+  terminate = None
+  if l7_lookup.terminates(program):
+    # `proxy to` (LAYER7_REDESIGN.md § 12): every @xdp zone gets the
+    # companion, since the far side of a terminated flow arrives on
+    # whichever port faces the server; fwd routes the companion's mark
+    # to the box and attaches the sk_lookup program.
+    companions |= {zp.zone_name for zp in program.programs
+                   if not zp.hook.is_tc}
+    terminate = {
+      "lookup": l7_lookup.manifest(),
+      "zones": {
+        zp.zone_name: l7_rules.terminated_ports(
+          [r for r in zp.rules if l7_rules.is_proxy_rule(r)])
+        for zp in program.programs
+        if zp.l7_park is not None and zp.l7_park.terminate is not None},
+    }
   return {
     "abi": l7_abi.VERSION,
     "rings": list(l7_abi.RING_MAPS),
@@ -1940,8 +2095,12 @@ def manifest(program) -> dict | None:
       zone: {"source": l7_companion.source_name(zone),
              "object": l7_companion.object_name(zone),
              "program": l7_companion.PROGRAM}
-      for zone in held if zone not in at_tc
+      for zone in sorted(companions)
     },
+    # `proxy to`: the ports each zone terminates (None for a port table)
+    # and the sk_lookup program fwd attaches; absent where nothing
+    # terminates.
+    **({"terminate": terminate} if terminate is not None else {}),
     # What may leave by f-l7's packet socket (l7_guard.py), which fwd
     # attaches at every interface's egress before it hands the socket;
     # absent where no XDP park records links, and then fwd hands none.

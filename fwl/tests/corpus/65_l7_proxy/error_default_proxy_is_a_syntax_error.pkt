@@ -1,0 +1,9 @@
+name: "default proxy is a syntax error"
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  @xdp(eth0)
+  default proxy to squid
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

@@ -30,13 +30,13 @@ foreach(test_source ${test_sources})
       einheit_ui_adapter_fw_views
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(eval|facts|http|quic|reassembly|segments|tls)$")
+  elseif(test_name MATCHES "^test_l7_(eval|facts|http|proxy_v2|quic|reassembly|segments|tls)$")
     # f-l7's core library alone: no engine, no BPF.
     target_link_libraries(${test_name} PRIVATE
       libf-l7
       GTest::gtest_main
     )
-  elseif(test_name MATCHES "^test_l7_(daemon|handoff|health|raw_socket|report|seccomp)$")
+  elseif(test_name MATCHES "^test_l7_(broker|daemon|handoff|health|raw_socket|report|seccomp|terminate)$")
     # f-l7 the daemon: its state machine and the handoff, with fakes.
     target_link_libraries(${test_name} PRIVATE
       libf-l7d

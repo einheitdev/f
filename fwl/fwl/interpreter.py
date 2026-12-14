@@ -22,6 +22,7 @@ from . import drop_abi
 from . import flow_abi
 from . import l7_abi
 from . import l7_model
+from . import log_abi
 from . import reject_abi
 from . import service_lb
 from . import table_entries
@@ -1507,7 +1508,10 @@ def _evaluate_policy(
   checks = l7env is not None and (
     not program.hook.is_tc or park is not None
     or (egress and program.hook.interface in l7env.tc_holders))
-  if checks and not held and _l7_reply(packet, ct, l7env):
+  replied = checks and not held and _l7_reply(packet, ct, l7env)
+  if replied == _L7_UP:
+    return EvalResult(action=XdpAction.PASS, decided_by="l7")
+  if replied:
     return EvalResult(action=XdpAction.DROP, decided_by="l7")
   _apply_ingress_denat(packet, ctx)
   counters: dict[str, int] = {}
@@ -1570,6 +1574,11 @@ def _evaluate_policy(
         forced = park.position + k if k < n else "default"
       else:
         pending = True
+    if rule.action == ast.Action.PROXY:
+      # `proxy to` matches no packet the rules walk: a flow it can take
+      # is terminated at the park, and every other is one the rule's
+      # packet part does not hold.
+      continue
     if forced is not None:
       if forced == "default":
         break
@@ -2757,8 +2766,10 @@ def _l7_protos(rule, tc: bool = False) -> tuple[str, ...]:
   """The protocols an L7 rule holds: the one it names, or TCP, and UDP
   too for a rule on a tls.* field (QUIC), at a gateway's @xdp park and
   an endpoints zone's @tc_ingress (`tc`) alike, worked out from the
-  rule."""
+  rule. A `proxy to` rule hands on a TCP connection."""
   del tc
+  if rule.action == ast.Action.PROXY:
+    return ("tcp",)
   for c in _l7_conjuncts(rule.condition):
     if (isinstance(c, ast.Comparison) and c.field.name == ast.FIELD_PROTO
         and c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)):
@@ -2791,11 +2802,29 @@ def _l7_holds(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
   if proto not in ("tcp", "udp"):
     return False
   for rule in program.rules[program.l7_park.position:]:
-    if (not _l7_reads(rule.condition)
+    if (not (_l7_reads(rule.condition) or rule.action == ast.Action.PROXY)
         or proto not in _l7_protos(rule, program.hook.is_tc)):
       continue
     if all(_eval(c, packet, ctx) for c in _l7_conjuncts(rule.condition)
            if not _l7_reads(c) and not _l7_only(c)):
+      return True
+  return False
+
+
+def _l7_terminates(program, packet: dict[str, Any], ctx: "_Ctx") -> bool:
+  """Whether the block terminates this held packet's flow for `proxy
+  to` (LAYER7_REDESIGN.md § 12): TCP to a destination port some `proxy
+  to` rule's port conditions take, whatever else that rule reads.
+  Worked out from the rules, as `_l7_holds` is."""
+  if packet.get("proto") != "tcp":
+    return False
+  for rule in program.rules[program.l7_park.position:]:
+    if rule.action != ast.Action.PROXY:
+      continue
+    ports = [c for c in _l7_conjuncts(rule.condition)
+             if isinstance(c, ast.Comparison) and c.lookup is None
+             and c.field.name == ast.FIELD_DST_PORT and not _l7_only(c)]
+    if all(_eval(c, packet, ctx) for c in ports):
       return True
   return False
 
@@ -2858,10 +2887,15 @@ def _l7_segment(packet: dict[str, Any]) -> l7_model.Segment:
     plain=packet.get("_ihl", 5) == 5 and not packet.get("_ext6"))
 
 
+# What `_l7_reply` returns for a packet it passes up to the box.
+_L7_UP = "up"
+
+
 def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
-              env: L7Env) -> bool:
+              env: L7Env) -> bool | str:
   """The server-facing check (`fwl_l7_reply`) on the packet's reverse
-  key: whether it drops the packet."""
+  key: whether it drops the packet, or `_L7_UP` where it passes it up
+  to the box (a terminated flow's far side)."""
   key = _ct_key(packet, True)
   if key is None or key[0] not in ("tcp", "udp"):
     return False
@@ -2872,6 +2906,9 @@ def _l7_reply(packet: dict[str, Any], ct: "ConntrackTable",
     ct.l7_put(rev, new)
     env.last_key = rev
   env.bump(out.stat)
+  if out.up == l7_abi.META_TERMINATE:
+    # A terminated flow's far side: up to the box (XDP_PASS, tagged).
+    return _L7_UP
   return out.drop
 
 
@@ -2911,10 +2948,12 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
   if key is None or key[0] not in ("tcp", "udp"):
     return None, None
   seg = _l7_segment(packet)
+  term = _l7_terminates(program, view, ctx)
   out, new = l7_model.park(ctx.ct.l7_value(key), seg, _L7_NOW,
                            env.heartbeat(), park.fail_open,
                            tc=program.hook.is_tc,
-                           local=_l7_to_box(key, env))
+                           local=_l7_to_box(key, env), term=term,
+                           zone_id=log_abi.zone_id(program.hook.interface))
   if out.local:
     env.bump(out.stat)
     return _L7_TO_BOX, None
@@ -2934,6 +2973,9 @@ def _l7_park_step(program, packet: dict[str, Any], ctx: "_Ctx",
         l7_guard=d.guard, l7_copies=0))
   if out.up == l7_abi.META_RESET:
     env.bump("reset_up")
+    return XdpAction.PASS, None
+  if out.up == l7_abi.META_TERMINATE:
+    # Up to the box, where f-l7's listener takes the connection.
     return XdpAction.PASS, None
   if out.tx:
     env.bump("reset_tx")

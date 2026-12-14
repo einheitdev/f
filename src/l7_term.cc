@@ -1,0 +1,547 @@
+/// @file l7_term.cc
+/// @brief fwd's half of `proxy to` (f/l7_term.h).
+
+#include "f/l7_term.h"
+
+#include <arpa/inet.h>
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include <fcntl.h>
+#include <linux/fib_rules.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <utility>
+
+#include "f/l7/daemon.h"
+#include "f/l7/terminate.h"
+#include "f/types.h"
+
+namespace f {
+
+namespace {
+
+constexpr int kBacklog = 4096;
+constexpr int kBrokerPollMs = 200;
+// TCP's TIME_WAIT, as inet_diag reports a socket's state.
+constexpr uint8_t kTcpTimeWait = 6;
+constexpr size_t kNlBuf = 8192;
+constexpr uint32_t kAllBits = 0xFFFFFFFFu;
+
+auto Errno(std::string_view what) -> std::string {
+  return std::format("{}: {}", what, std::strerror(errno));
+}
+
+auto Opt(int fd, int level, int name, int value) -> bool {
+  return ::setsockopt(fd, level, name, &value, sizeof(value)) == 0;
+}
+
+auto Align(size_t n) -> size_t { return NLMSG_ALIGN(n); }
+
+/// A netlink request under construction: the header, the body, the
+/// attributes.
+class NlMsg {
+ public:
+  NlMsg(uint16_t type, uint16_t flags, uint32_t seq)
+      : buf_(NLMSG_HDRLEN, 0) {
+    nlmsghdr h{};
+    h.nlmsg_type = type;
+    h.nlmsg_flags = static_cast<uint16_t>(NLM_F_REQUEST | NLM_F_ACK | flags);
+    h.nlmsg_seq = seq;
+    std::memcpy(buf_.data(), &h, sizeof(h));
+  }
+
+  template <typename T>
+  void Body(const T& body) {
+    Append(&body, sizeof(body));
+  }
+
+  void Attr(uint16_t type, const void* data, size_t len) {
+    rtattr a{};
+    a.rta_type = type;
+    a.rta_len = static_cast<uint16_t>(RTA_LENGTH(len));
+    Append(&a, sizeof(a));
+    Append(data, len);
+  }
+
+  template <typename T>
+  void AttrVal(uint16_t type, T v) {
+    Attr(type, &v, sizeof(v));
+  }
+
+  auto Done() -> NetlinkBytes {
+    auto len = static_cast<uint32_t>(buf_.size());
+    std::memcpy(buf_.data(), &len, sizeof(len));
+    return buf_;
+  }
+
+ private:
+  void Append(const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    buf_.insert(buf_.end(), p, p + len);
+    buf_.resize(Align(buf_.size()), 0);
+  }
+
+  NetlinkBytes buf_;
+};
+
+auto Talk(int proto, const NetlinkBytes& msg, NetlinkBytes* answer) -> int {
+  int nl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
+  if (nl < 0) {
+    return -errno;
+  }
+  sockaddr_nl to{};
+  to.nl_family = AF_NETLINK;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::sendto(nl, msg.data(), msg.size(), 0, reinterpret_cast<sockaddr*>(&to),
+               sizeof(to)) < 0) {
+    int err = -errno;
+    ::close(nl);
+    return err;
+  }
+  std::array<uint8_t, kNlBuf> buf{};
+  ssize_t n = ::recv(nl, buf.data(), buf.size(), 0);
+  ::close(nl);
+  if (n < static_cast<ssize_t>(sizeof(nlmsghdr))) {
+    return n < 0 ? -errno : -EIO;
+  }
+  if (answer != nullptr) {
+    answer->assign(buf.begin(), buf.begin() + n);
+  }
+  nlmsghdr h{};
+  std::memcpy(&h, buf.data(), sizeof(h));
+  if (h.nlmsg_type == NLMSG_ERROR) {
+    nlmsgerr e{};
+    std::memcpy(&e, buf.data() + NLMSG_HDRLEN, sizeof(e));
+    return e.error;
+  }
+  return 0;
+}
+
+auto HasIpv6() -> bool {
+  int s = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0) {
+    return false;
+  }
+  ::close(s);
+  return true;
+}
+
+}  // namespace
+
+void L7Listeners::Close() {
+  for (auto* v : {&v4, &v6}) {
+    for (int fd : *v) {
+      ::close(fd);
+    }
+    v->clear();
+  }
+}
+
+auto MakeListenerGroup(int family, uint32_t mark, uint32_t count)
+    -> std::expected<std::vector<int>, std::string> {
+  std::vector<int> out;
+  uint16_t port = 0;
+  bool v6 = family == l7::kFamilyIpv6;
+  for (uint32_t i = 0; i < count; ++i) {
+    int fd = ::socket(v6 ? AF_INET6 : AF_INET,
+                      SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+      for (int o : out) {
+        ::close(o);
+      }
+      return std::unexpected(Errno("socket"));
+    }
+    out.push_back(fd);
+    // The accepted socket answers from the client's destination; the
+    // group spreads connections over f-l7's workers.
+    bool ok = Opt(fd, SOL_SOCKET, SO_REUSEADDR, 1) &&
+              Opt(fd, SOL_SOCKET, SO_REUSEPORT, 1) &&
+              (v6 ? Opt(fd, SOL_IPV6, IPV6_TRANSPARENT, 1) &&
+                        Opt(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)
+                  : Opt(fd, SOL_IP, IP_TRANSPARENT, 1)) &&
+              (mark == 0 || Opt(fd, SOL_SOCKET, SO_MARK,
+                                static_cast<int>(mark)));
+    if (!ok) {
+      auto e = Errno("listener options");
+      for (int o : out) {
+        ::close(o);
+      }
+      return std::unexpected(e);
+    }
+    sockaddr_storage at{};
+    decltype(l7::Tuple::saddr) loop{};
+    if (v6) {
+      loop[15] = 1;
+    } else {
+      loop = {127, 0, 0, 1};
+    }
+    socklen_t len = l7::SockaddrOf(v6 ? l7::kFamilyIpv6 : l7::kFamilyIpv4,
+                                   loop, port, &at);
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&at), len) != 0 ||
+        ::listen(fd, kBacklog) != 0) {
+      auto e = Errno("listener bind");
+      for (int o : out) {
+        ::close(o);
+      }
+      return std::unexpected(e);
+    }
+    if (port == 0) {
+      sockaddr_storage got{};
+      socklen_t glen = sizeof(got);
+      ::getsockname(fd, reinterpret_cast<sockaddr*>(&got), &glen);
+      // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+      l7::Tuple t;
+      l7::TupleOfAccepted(got, got, &t);
+      port = t.sport;
+    }
+  }
+  return out;
+}
+
+auto DrainListeners(std::span<const int> listeners) -> size_t {
+  size_t n = 0;
+  for (int l : listeners) {
+    for (;;) {
+      int fd = ::accept4(l, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+      if (fd < 0) {
+        break;
+      }
+      linger lg{.l_onoff = 1, .l_linger = 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+      ::close(fd);
+      ++n;
+    }
+  }
+  return n;
+}
+
+auto RuleMessage(int af, bool add, uint32_t mark, uint32_t table,
+                 uint32_t priority, uint32_t seq) -> NetlinkBytes {
+  NlMsg m(add ? RTM_NEWRULE : RTM_DELRULE,
+          add ? static_cast<uint16_t>(NLM_F_CREATE | NLM_F_EXCL) : 0, seq);
+  fib_rule_hdr h{};
+  h.family = static_cast<uint8_t>(af);
+  h.action = FR_ACT_TO_TBL;
+  h.table = table < RT_TABLE_MAX ? static_cast<uint8_t>(table) : 0;
+  m.Body(h);
+  m.AttrVal<uint32_t>(FRA_TABLE, table);
+  m.AttrVal<uint32_t>(FRA_PRIORITY, priority);
+  m.AttrVal<uint32_t>(FRA_FWMARK, mark);
+  m.AttrVal<uint32_t>(FRA_FWMASK, mark);
+  return m.Done();
+}
+
+auto LocalRouteMessage(int af, bool add, uint32_t table, uint32_t seq)
+    -> NetlinkBytes {
+  NlMsg m(add ? RTM_NEWROUTE : RTM_DELROUTE,
+          add ? static_cast<uint16_t>(NLM_F_CREATE | NLM_F_REPLACE) : 0, seq);
+  rtmsg r{};
+  r.rtm_family = static_cast<uint8_t>(af);
+  r.rtm_dst_len = 0;
+  r.rtm_table = table < RT_TABLE_MAX ? static_cast<uint8_t>(table) : 0;
+  r.rtm_protocol = RTPROT_STATIC;
+  r.rtm_scope = RT_SCOPE_HOST;
+  r.rtm_type = RTN_LOCAL;
+  m.Body(r);
+  m.AttrVal<uint32_t>(RTA_TABLE, table);
+  // The loopback interface: index 1 in every network namespace.
+  m.AttrVal<uint32_t>(RTA_OIF, 1);
+  return m.Done();
+}
+
+auto KernelNetlink() -> NetlinkTalk {
+  return [](const NetlinkBytes& msg) {
+    return Talk(NETLINK_ROUTE, msg, nullptr);
+  };
+}
+
+auto L7Routes::Ensure(const L7TermSettings& s)
+    -> std::expected<void, std::string> {
+  if (installed_ && (at_.terminate_mark != s.terminate_mark ||
+                     at_.table != s.table ||
+                     at_.rule_priority != s.rule_priority)) {
+    Remove();
+  }
+  for (int af : {AF_INET, AF_INET6}) {
+    if (af == AF_INET6 && !HasIpv6()) {
+      continue;
+    }
+    int rc = talk_(LocalRouteMessage(af, true, s.table, seq_++));
+    if (rc != 0 && af == AF_INET) {
+      return std::unexpected(std::format(
+          "local 0.0.0.0/0 dev lo table {}: {}", s.table, std::strerror(-rc)));
+    }
+    rc = talk_(RuleMessage(af, true, s.terminate_mark, s.table,
+                           s.rule_priority, seq_++));
+    // A rule this daemon (or the one before it) put in already.
+    if (rc != 0 && rc != -EEXIST && af == AF_INET) {
+      return std::unexpected(std::format(
+          "ip rule fwmark 0x{:x} lookup {}: {}", s.terminate_mark, s.table,
+          std::strerror(-rc)));
+    }
+  }
+  installed_ = true;
+  at_ = s;
+  return {};
+}
+
+void L7Routes::Remove() {
+  if (!installed_) {
+    return;
+  }
+  for (int af : {AF_INET, AF_INET6}) {
+    talk_(RuleMessage(af, false, at_.terminate_mark, at_.table,
+                      at_.rule_priority, seq_++));
+    talk_(LocalRouteMessage(af, false, at_.table, seq_++));
+  }
+  installed_ = false;
+}
+
+auto L7Lookup::Load(const std::string& object_path, const std::string& program,
+                    const std::string& pin_root, int listen4, int listen6)
+    -> std::expected<void, std::string> {
+  LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+  open_opts.pin_root_path = pin_root.c_str();
+  bpf_object* obj = bpf_object__open_file(object_path.c_str(), &open_opts);
+  if (obj == nullptr) {
+    return std::unexpected(Errno(std::format("open {}", object_path)));
+  }
+  if (int err = bpf_object__load(obj); err != 0) {
+    bpf_object__close(obj);
+    return std::unexpected(std::format("load {}: {}", object_path,
+                                       std::strerror(-err)));
+  }
+  bpf_program* prog = bpf_object__find_program_by_name(obj, program.c_str());
+  bpf_map* map = bpf_object__find_map_by_name(
+      obj, std::string(l7::kListenMap).c_str());
+  if (prog == nullptr || map == nullptr) {
+    bpf_object__close(obj);
+    return std::unexpected(std::format("{}: no program {} or map {}",
+                                       object_path, program, l7::kListenMap));
+  }
+  int mfd = bpf_map__fd(map);
+  for (auto [slot, fd] : {std::pair{l7::kListenSlot4, listen4},
+                          std::pair{l7::kListenSlot6, listen6}}) {
+    if (fd < 0) {
+      continue;
+    }
+    uint64_t value = static_cast<uint64_t>(fd);
+    if (bpf_map_update_elem(mfd, &slot, &value, BPF_ANY) != 0) {
+      auto e = Errno(std::format("{} slot {}", l7::kListenMap, slot));
+      bpf_object__close(obj);
+      return std::unexpected(e);
+    }
+  }
+  int ns = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+  if (ns < 0) {
+    bpf_object__close(obj);
+    return std::unexpected(Errno("/proc/self/ns/net"));
+  }
+  bpf_link* link = bpf_program__attach_netns(prog, ns);
+  ::close(ns);
+  if (link == nullptr) {
+    auto e = Errno("attach sk_lookup to the network namespace");
+    bpf_object__close(obj);
+    return std::unexpected(e);
+  }
+  // The new program first, then the old one off: no moment without.
+  Close();
+  obj_ = obj;
+  link_ = link;
+  return {};
+}
+
+void L7Lookup::Close() {
+  if (link_ != nullptr) {
+    bpf_link__destroy(link_);
+    link_ = nullptr;
+  }
+  if (obj_ != nullptr) {
+    bpf_object__close(obj_);
+    obj_ = nullptr;
+  }
+}
+
+auto ConntrackTerminated(int ct4_fd, int ct6_fd) -> TerminatedCheck {
+  return [ct4_fd, ct6_fd](const l7::Tuple& flow) {
+    ConnValue v{};
+    std::array<uint8_t, sizeof(ConnKey6)> key{};
+    int fd = flow.family == l7::kFamilyIpv4 ? ct4_fd : ct6_fd;
+    if (fd < 0) {
+      return false;
+    }
+    auto bytes = l7::KeyBytes(flow, &key);
+    return bpf_map_lookup_elem(fd, bytes.data(), &v) == 0 &&
+           v.l7_state == static_cast<uint8_t>(l7::State::kTerminate);
+  };
+}
+
+auto MakeTransparentSocket(const l7::Tuple& flow, uint32_t mark)
+    -> std::expected<int, int> {
+  bool v6 = flow.family == l7::kFamilyIpv6;
+  int fd = ::socket(v6 ? AF_INET6 : AF_INET,
+                    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return std::unexpected(errno);
+  }
+  bool ok = (v6 ? Opt(fd, SOL_IPV6, IPV6_TRANSPARENT, 1)
+                : Opt(fd, SOL_IP, IP_TRANSPARENT, 1)) &&
+            Opt(fd, SOL_SOCKET, SO_REUSEADDR, 1) &&
+            (mark == 0 ||
+             Opt(fd, SOL_SOCKET, SO_MARK, static_cast<int>(mark)));
+  sockaddr_storage at{};
+  socklen_t len = l7::SockaddrOf(flow.family, flow.saddr, flow.sport, &at);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  auto* addr = reinterpret_cast<sockaddr*>(&at);
+  if (!ok || len == 0 || ::bind(fd, addr, len) != 0) {
+    int err = errno != 0 ? errno : EINVAL;
+    ::close(fd);
+    return std::unexpected(err);
+  }
+  return fd;
+}
+
+auto DestroyTimeWait(const l7::Tuple& flow) -> int {
+  struct {
+    nlmsghdr nh;
+    inet_diag_req_v2 r;
+  } m{};
+  auto ask = [&](uint16_t type) -> int {
+    m = {};
+    m.nh.nlmsg_len = sizeof(m);
+    m.nh.nlmsg_type = type;
+    m.nh.nlmsg_flags = NLM_F_REQUEST | (type == SOCK_DESTROY ? NLM_F_ACK : 0);
+    m.r.sdiag_family = flow.family == l7::kFamilyIpv6 ? AF_INET6 : AF_INET;
+    m.r.sdiag_protocol = IPPROTO_TCP;
+    m.r.idiag_states = kAllBits;
+    m.r.id.idiag_sport = htons(flow.sport);
+    m.r.id.idiag_dport = htons(flow.dport);
+    std::memcpy(m.r.id.idiag_src, flow.saddr.data(), 16);
+    std::memcpy(m.r.id.idiag_dst, flow.daddr.data(), 16);
+    m.r.id.idiag_cookie[0] = INET_DIAG_NOCOOKIE;
+    m.r.id.idiag_cookie[1] = INET_DIAG_NOCOOKIE;
+    NetlinkBytes msg(sizeof(m));
+    std::memcpy(msg.data(), &m, sizeof(m));
+    NetlinkBytes answer;
+    int rc = Talk(NETLINK_SOCK_DIAG, msg, &answer);
+    if (rc != 0 || type == SOCK_DESTROY) {
+      return rc;
+    }
+    nlmsghdr h{};
+    std::memcpy(&h, answer.data(), sizeof(h));
+    if (h.nlmsg_type != SOCK_DIAG_BY_FAMILY ||
+        answer.size() < NLMSG_HDRLEN + sizeof(inet_diag_msg)) {
+      return -ENOENT;
+    }
+    inet_diag_msg d{};
+    std::memcpy(&d, answer.data() + NLMSG_HDRLEN, sizeof(d));
+    return d.idiag_state;
+  };
+  int state = ask(SOCK_DIAG_BY_FAMILY);
+  if (state != kTcpTimeWait) {
+    return state < 0 && state != -ENOENT ? -state : ENOENT;
+  }
+  int rc = ask(SOCK_DESTROY);
+  return rc < 0 ? -rc : 0;
+}
+
+auto AnswerBroker(const l7::BrokerRequest& req, const TerminatedCheck& check,
+                  const BrokerOps& ops, uint32_t mark, int* fd)
+    -> l7::BrokerReply {
+  *fd = -1;
+  l7::BrokerReply reply{.op = req.op, .id = req.id, .error = 0};
+  // Only for a flow the datapath terminated: f-l7 may bind no other
+  // client's address, and destroy no other socket.
+  if (!check || !check(req.flow)) {
+    reply.error = EPERM;
+    return reply;
+  }
+  if (req.op == l7::BrokerOp::kTransparent) {
+    auto s = ops.transparent(req.flow, mark);
+    if (s) {
+      *fd = *s;
+    } else {
+      reply.error = s.error();
+    }
+    return reply;
+  }
+  reply.error = ops.destroy(req.flow);
+  return reply;
+}
+
+void L7Broker::Start(int sock, uint32_t mark, BrokerOps ops) {
+  Stop();
+  sock_ = sock;
+  mark_ = mark;
+  ops_ = std::move(ops);
+  stop_.store(false);
+  thread_ = std::thread([this] { Run(); });
+}
+
+void L7Broker::Stop() {
+  stop_.store(true);
+  if (thread_.joinable()) {
+    thread_.join();
+  }
+  if (sock_ >= 0) {
+    ::close(sock_);
+    sock_ = -1;
+  }
+}
+
+void L7Broker::SetMaps(int ct4_fd, int ct6_fd) {
+  std::lock_guard lock(mu_);
+  for (auto [own, fd] : {std::pair{&ct4_, ct4_fd}, std::pair{&ct6_, ct6_fd}}) {
+    if (*own >= 0) {
+      ::close(*own);
+    }
+    *own = fd >= 0 ? ::fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+  }
+}
+
+void L7Broker::Run() {
+  while (!stop_.load()) {
+    pollfd p{.fd = sock_, .events = POLLIN, .revents = 0};
+    int ready = ::poll(&p, 1, kBrokerPollMs);
+    if (ready <= 0) {
+      continue;
+    }
+    int error = 0;
+    auto req = l7::RecvBrokerRequest(sock_, &error);
+    if (!req) {
+      if (error == EPROTO || error == EINTR || error == EAGAIN) {
+        refused_.fetch_add(1);
+        continue;
+      }
+      // f-l7's end is gone.
+      return;
+    }
+    int fd = -1;
+    l7::BrokerReply reply;
+    {
+      std::lock_guard lock(mu_);
+      reply = AnswerBroker(*req, ConntrackTerminated(ct4_, ct6_), ops_, mark_,
+                           &fd);
+    }
+    (reply.error == 0 ? served_ : refused_).fetch_add(1);
+    l7::SendBrokerReply(sock_, reply, fd);
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+}
+
+}  // namespace f

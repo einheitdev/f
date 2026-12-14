@@ -1,0 +1,20 @@
+name: "proxy to: an IPv6 flow is terminated as an IPv4 one is"
+source_fw: |
+  upstream squid { address = 2001:db8:2::5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "the SYN: TERMINATE, up"
+    builder: tcp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40050, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "its request goes up"
+    builder: http6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40050, host="www.example.com")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }

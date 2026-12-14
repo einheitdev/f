@@ -117,6 +117,9 @@ enum class Action : uint8_t {
   kDrop,
   kReject,
   kRedirect,
+  /// `proxy to <upstream>` (LAYER7_REDESIGN.md § 12): a terminated
+  /// flow's connection is handed to the upstream.
+  kProxy,
 };
 
 struct Rule {
@@ -129,7 +132,11 @@ struct Rule {
   Action action = Action::kAllow;
   /// The zone a redirect forwards to.
   std::string to;
-  /// What f-l7 writes when this rule decides: kAllow or kDeny.
+  /// The upstream a `proxy to` hands the connection to.
+  std::string upstream;
+  /// What f-l7 writes when this rule decides: kAllow or kDeny; for
+  /// `proxy to`, kTerminate (nothing is written: the connection is
+  /// handed on, and a parked flow it decides is denied).
   State verdict = State::kAllow;
   Expr when;
 };
@@ -172,6 +179,18 @@ struct ZoneRules {
   /// park read from rules f-l7 cannot (docs/FWL_V04_SPEC.md § Layer 7,
   /// "The datapath tail").
   std::optional<size_t> tail;
+  /// The ports the block terminates for `proxy to`, as `held` lists
+  /// them; empty where it terminates none.
+  std::vector<Held> terminate;
+};
+
+/// An `upstream` a `proxy to` names (LAYER7_REDESIGN.md § 12).
+struct Upstream {
+  std::string name;
+  /// 4 or 6, and the address's bytes (IPv4 in the first four).
+  uint8_t family = 0;
+  decltype(Tuple::saddr) addr{};
+  uint16_t port = 0;
 };
 
 enum class TableKind : uint8_t {
@@ -200,6 +219,8 @@ struct Ruleset {
   std::map<uint32_t, TableInfo> tables;
   /// By `zone_id`, as a copy event names the zone.
   std::map<uint32_t, ZoneRules> zones;
+  /// By name: every upstream a `proxy to` of the ruleset names.
+  std::map<std::string, Upstream> upstreams;
 };
 
 /// What `in_table` asks. The daemon answers from the tables' files and
@@ -304,6 +325,17 @@ struct Decision {
 /// (`kRuleNone`), as a held flow f-l7 cannot decide is.
 auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
               const Tables& tables) -> Decision;
+
+/// What a terminated flow's rules say before its opening bytes are
+/// read: the decision, where the first rule that can match a flow of
+/// this tuple reads no L7 field and holds (a `proxy to` without a name,
+/// an allow or drop by address); nullopt where some rule before it
+/// needs the flow's L7 fields, or the datapath tail is reached.
+auto DecideEarly(const ZoneRules& rules, const FlowView& flow,
+                 const Tables& tables) -> std::optional<Decision>;
+
+/// Whether a condition reads an L7 field.
+auto ReadsL7(const Expr& expr) -> bool;
 
 /// One condition, for tests and `explain`.
 auto Holds(const Expr& expr, const Facts& facts, const FlowView& flow,

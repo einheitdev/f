@@ -392,6 +392,8 @@ class TestOmission:
       emitter.emit_l7_companion("lan", pinned=False),
       # And the link guard's last refusal.
       emitter.emit_l7_guard(pinned=False),
+      # And `proxy to`'s sk_lookup program, with its listener map.
+      emitter.emit_l7_lookup(pinned=False),
       # The socket maps exist only in the socket object of a bundle
       # whose Services zone has `sockets = host`.
       emitter.emit_socket_object(_analyze(

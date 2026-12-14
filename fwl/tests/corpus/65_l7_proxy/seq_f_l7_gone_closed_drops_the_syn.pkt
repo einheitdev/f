@@ -1,0 +1,30 @@
+name: "proxy to, f-l7 gone, fail closed: a terminated port's SYN is dropped"
+# Nobody would accept the connection: the SYN is dropped, and the
+# client retries. A flow already terminated goes on up; f-l7's sockets
+# died with it, so the box's stack resets it.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "a SYN while f-l7 is up: terminated"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "f-l7 gone: that flow's segment still goes up"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40020, dst_port=80, ack=true, seq=1001, ack_seq=5001)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "a new SYN while f-l7 is gone is dropped"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40021, dst_port=80, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: drop
+      l7: { stats: { unavailable_drop: 1 } }

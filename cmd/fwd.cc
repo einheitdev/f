@@ -92,6 +92,10 @@ auto RunEngine(const std::string& sock_addr,
   engine.l7_settings.group = cfg.l7_group;
   engine.l7_settings.link = cfg.l7_link;
   engine.l7_settings.link_mark = cfg.l7_link_mark;
+  engine.l7_settings.term.terminate_mark = cfg.l7_terminate_mark;
+  engine.l7_settings.term.table = cfg.l7_terminate_table;
+  engine.l7_settings.term.rule_priority = cfg.l7_terminate_rule_priority;
+  engine.l7_settings.term.workers = cfg.l7_terminate_workers;
   engine.l7_settings.pin_root = pin_path;
   engine.conntrack.timeouts = cfg.conntrack_timeouts;
   engine.conntrack.gc_interval_s = cfg.conntrack_gc_interval_s;

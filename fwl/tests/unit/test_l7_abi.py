@@ -158,12 +158,14 @@ class TestTheCppHeader:
     assert num("kCfgMark") == l7_abi.CFG_MARK
     assert num("kCfgSlots") == l7_abi.CFG_SLOTS
     assert num("kCfgLinkMark") == l7_abi.CFG_LINK_MARK
+    assert num("kCfgTerminateMark") == l7_abi.CFG_TERMINATE_MARK
 
   def test_states_and_kinds(self, header):
     for name, value in (("kNone", l7_abi.L7_NONE),
                         ("kPending", l7_abi.L7_PENDING),
                         ("kAllow", l7_abi.L7_ALLOW),
-                        ("kDeny", l7_abi.L7_DENY)):
+                        ("kDeny", l7_abi.L7_DENY),
+                        ("kTerminate", l7_abi.L7_TERMINATE)):
       assert re.search(rf"{name} = {value},", header), name
     assert re.search(rf"kGuard = {l7_abi.KIND_GUARD},", header)
 

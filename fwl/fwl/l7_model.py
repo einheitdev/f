@@ -185,9 +185,45 @@ def park_udp(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   return out(True, "copy_cap"), e
 
 
+def terminate(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
+              fail_open: bool,
+              zone_id: int = 0) -> tuple[Outcome, CtValue | None] | None:
+  """`fwl_l7_terminate`: a TCP segment to a port the block terminates
+  for `proxy to` (LAYER7_REDESIGN.md § 12). None where the park goes on
+  as for any held segment: a SYN on a live allowed flow's tuple, a SYN
+  while f-l7 is gone in a zone that bypasses, a segment of a flow
+  decided otherwise. Every other segment goes up to the box's stack
+  (`up` TERMINATE, the program's XDP_PASS), a SYN making or resetting
+  the entry TERMINATE, but a SYN while f-l7 is gone in a zone that
+  fails closed, which is dropped. A TERMINATE entry's `l7_base` is the
+  zone's id, which f-l7 reads to know whose rules decide."""
+  r = dataclasses.replace
+  if seg.flags & (SYN | ACK) == SYN:
+    if (entry is not None and entry.l7_state == l7_abi.L7_ALLOW
+        and not closed(entry.state)):
+      return None
+    if stale(now, heartbeat):
+      if fail_open:
+        return None
+      return Outcome(True, stat="unavailable_drop"), entry
+    e = entry if entry is not None else CtValue(
+      last_seen_ns=now, packets=1, state=0x81)
+    return Outcome(False, stat="terminate", up=l7_abi.META_TERMINATE), r(
+      e, last_seen_ns=now, state=0x81, l7_base=zone_id, l7_guard=0,
+      l7_released=0, l7_copies=0, l7_rule=l7_abi.RULE_NONE,
+      l7_state=l7_abi.L7_TERMINATE)
+  if entry is not None and entry.l7_state != l7_abi.L7_TERMINATE:
+    return None
+  if entry is not None:
+    entry = r(entry, last_seen_ns=now, state=marks(entry.state, seg.flags))
+  return (Outcome(False, stat="terminated", up=l7_abi.META_TERMINATE),
+          entry)
+
+
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
-         local: bool = False) -> tuple[Outcome, CtValue | None]:
+         local: bool = False, term: bool = False,
+         zone_id: int = 0) -> tuple[Outcome, CtValue | None]:
   """The client-facing side: a segment the hold predicate matched, or
   one whose header the parse could not reach (UNREACHABLE). `tc`: the
   park at an endpoints zone's @tc_ingress, which resets both ends of a
@@ -195,7 +231,9 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
   routes the FIB finds, is not modelled) and strips a Fast Open SYN
   where it stands (`up` is STRIP all the same: the rules decide).
   `local`: the segment is to one of the box's own addresses, which the
-  park leaves unheld (`fwl_l7_to_box`), its entry untouched."""
+  park leaves unheld (`fwl_l7_to_box`), its entry untouched. `term`:
+  the block's terminate predicate holds for the segment too
+  (`terminate`)."""
   if seg.parsed == UNREACHABLE:
     return Outcome(True, stat="unreachable"), entry
   if seg.parsed == FRAG:
@@ -208,6 +246,10 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     return Outcome(False, stat="local", local=True), entry
   if seg.parsed == UDP:
     return park_udp(entry, seg, now, heartbeat, fail_open)
+  if term:
+    done = terminate(entry, seg, now, heartbeat, fail_open, zone_id)
+    if done is not None:
+      return done
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
     # A Fast Open SYN is a SYN to the park; a forward of it goes up.
@@ -270,7 +312,8 @@ def reply(entry: CtValue | None, seg: Segment,
           now: int) -> tuple[Outcome, CtValue | None]:
   """The server-facing side, on the flow's reverse key: a denied flow's
   replies dropped, TCP's and UDP's; a TCP acknowledgment past the guard
-  ends it."""
+  ends it; a terminated flow's segment goes up to the box (`up`
+  TERMINATE)."""
   if seg.parsed not in (TCP, UDP) or entry is None:
     return Outcome(False), entry
   if entry.l7_state == l7_abi.L7_NONE:
@@ -283,6 +326,9 @@ def reply(entry: CtValue | None, seg: Segment,
   e = dataclasses.replace(entry, last_seen_ns=now, state=state)
   if e.l7_state == l7_abi.L7_DENY:
     return Outcome(True, stat="reply_deny_drop"), e
+  if e.l7_state == l7_abi.L7_TERMINATE:
+    return (Outcome(False, stat="reply_terminated",
+                    up=l7_abi.META_TERMINATE), e)
   if (e.l7_state == l7_abi.L7_ALLOW and e.l7_guard and seg.flags & ACK
       and _sub32(seg.ack_seq, (e.l7_base + e.l7_guard) & 0xFFFFFFFF) >= 0):
     return (Outcome(False, stat="guard_clear"),

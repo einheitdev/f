@@ -1,0 +1,51 @@
+name: "proxy to: a terminated flow goes up to the box, both sides"
+# A port some `proxy to` rule can take is terminated for every flow the
+# block holds to it (LAYER7_REDESIGN.md § 12): its SYN makes the entry
+# TERMINATE and goes up to the box's stack, tagged for the zone's tc
+# companion, which marks it for fwd's policy route; so does every
+# later segment of the flow. What the server sends on the flow's tuple
+# (to f-l7's transparent upstream socket, for a flow f-l7 lets
+# through) goes up from the server-facing zone the same way. A port no
+# `proxy to` rule takes is not terminated: its flows are forwarded.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.src_ip == 10.0.0.66
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+ingress_zone: lan
+sequence:
+  - name: "the SYN to 80: TERMINATE, up to the box"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate }
+  - name: "the handshake's ACK goes up"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, ack=true, seq=1001, ack_seq=5001)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "the request goes up, not to the server"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, host="www.example.com")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "the server's segment on the flow's tuple goes up too"
+    zone: wan
+    builder: tcp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=80, dst_port=40000, syn=true, ack=true, seq=7000, ack_seq=1001)
+    expected:
+      bpf_action: pass
+      l7: { stats: { reply_terminated: 1 }, state: terminate }
+  - name: "a rule above the proxy still decides: the banned client"
+    builder: tcp(src_ip="10.0.0.66", dst_ip="203.0.113.9", src_port=40001, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: drop
+  - name: "443 is not terminated: forwarded"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect

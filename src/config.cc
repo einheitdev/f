@@ -226,6 +226,47 @@ auto ParseConfigString(std::string_view yaml)
                           cfg.l7_link_mark, cfg.l7_mark));
       cfg.l7_link = false;
     }
+    // `proxy to`: a number each, within its range, else the default.
+    struct Ranged {
+      const char* key;
+      uint32_t* value;
+      uint32_t lo;
+      uint32_t hi;
+    };
+    constexpr uint32_t kTableMax = 252;
+    constexpr uint32_t kWorkersMax = 16;
+    for (const Ranged& r :
+         {Ranged{"terminate_mark", &cfg.l7_terminate_mark, 1, UINT32_MAX},
+          Ranged{"terminate_table", &cfg.l7_terminate_table, 1, kTableMax},
+          Ranged{"terminate_rule_priority",
+                 &cfg.l7_terminate_rule_priority, 1, UINT32_MAX - 1},
+          Ranged{"terminate_workers", &cfg.l7_terminate_workers, 1,
+                 kWorkersMax}}) {
+      auto n = l7[r.key];
+      if (!n) {
+        continue;
+      }
+      uint32_t v = 0;
+      try {
+        v = n.as<uint32_t>();
+      } catch (const YAML::Exception&) {
+        v = 0;
+      }
+      if (v < r.lo || v > r.hi) {
+        problem(std::format("l7.{}: not a number from {} to {}; using {}",
+                            r.key, r.lo, r.hi, *r.value));
+      } else {
+        *r.value = v;
+      }
+    }
+    if ((cfg.l7_terminate_mark & (cfg.l7_mark | cfg.l7_link_mark)) != 0) {
+      // A terminated flow's packets are told by this bit alone; one f-l7's
+      // own segments carry would route them to the box.
+      problem(std::format("l7.terminate_mark 0x{:x} shares a bit with "
+                          "l7.mark or l7.link_mark; using 0x40000000",
+                          cfg.l7_terminate_mark));
+      cfg.l7_terminate_mark = 0x40000000;
+    }
   }
 
   // Anti-lockout section.
