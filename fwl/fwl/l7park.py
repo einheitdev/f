@@ -1368,15 +1368,106 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 }
 """
 
+_TC_QUIC_GUARDED = """\
+// Whether a datagram of a flow f-l7 allowed goes to f-l7 all the same
+// (the XDP park's `fwl_l7_quic_guarded`), its first bytes read into the
+// scratch rather than onto the stack.
+static __always_inline int fwl_l7_quic_guarded(struct xdp_md *ctx,
+                                               const struct fwl_l7_pkt *p) {
+  if (p->paylen < 5) return 0;
+  __u8 *b = fwl_l7_quic_slot();
+  if (!b ||
+      bpf_skb_load_bytes(ctx, (__u32)p->l3_off + p->l4_off + 8, b, 5))
+    return 1;
+  if (!(b[0] & 0x80)) return 0;
+  __u32 v = ((__u32)b[1] << 24) | ((__u32)b[2] << 16) | ((__u32)b[3] << 8) |
+            b[4];
+  __u8 t = (b[0] >> 4) & 3;
+  if (v == FWL_L7_QUIC_V1 && (t == 1 || t == 2)) return 0;
+  if (v == FWL_L7_QUIC_V2 && (t == 2 || t == 3)) return 0;
+  return 1;
+}
+"""
+
 _TC_PARK_UDP = """\
-// A UDP datagram at an endpoints zone's park: never held there (the
-// hold predicate of a tc block holds TCP alone), so the rules go on.
+// A UDP datagram the hold predicate matched, at an endpoints zone's
+// park: the XDP park's machine (`fwl_l7_park_udp` there), but a held
+// datagram is copied and dropped at once. An endpoints zone records no
+// link: f-l7 sends its flows' packets by the raw socket, through the
+// output path, as the stack forwards the rest of them.
 static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
                                            struct fwl_l7_pkt *p,
                                            __u32 zone_id, int fail_open,
                                            __u32 tail, __u32 *rule,
                                            __u64 now) {
-  return FWL_L7_GO;
+  __u32 ifindex = ctx->ingress_ifindex;
+  struct fwl_conn_value *v = fwl_l7_ct(p, 0);
+  if (!v) {
+    v = fwl_l7_ct_new(p, now);
+    if (!v) {
+      fwl_l7_bump(FWL_L7_ST_CT_FULL);
+      return XDP_DROP;
+    }
+    fwl_l7_bump(FWL_L7_ST_UDP_NEW);
+  } else if (v->l7_state == FWL_L7_NONE) {
+    v->l7_base = fwl_l7_udp_base(now);
+    v->l7_guard = 0;
+    v->l7_released = 0;
+    v->l7_copies = 0;
+    v->l7_rule = FWL_L7_RULE_NONE;
+    v->l7_state = FWL_L7_PENDING;
+    fwl_l7_bump(FWL_L7_ST_UDP_NEW);
+  }
+  v->last_seen_ns = now;
+  if (v->l7_state == FWL_L7_DENY) {
+    fwl_l7_bump(FWL_L7_ST_DENY_DROP);
+    return XDP_DROP;
+  }
+  if (v->l7_state == FWL_L7_ALLOW) {
+    *rule = v->l7_rule;
+    if (!fwl_l7_quic_guarded(ctx, p)) {
+      fwl_l7_bump(FWL_L7_ST_DECIDED);
+      return FWL_L7_GO;
+    }
+    if (fwl_l7_stale(now)) {
+      if (fail_open) {
+        fwl_l7_bump(FWL_L7_ST_GUARD_STALE);
+        return FWL_L7_GO;
+      }
+      fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+      return XDP_DROP;
+    }
+    if (v->l7_copies < FWL_L7_COPIES_MAX) {
+      v->l7_copies += 1;
+      fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex,
+                  tail);
+      fwl_l7_bump(FWL_L7_ST_GUARD_COPY);
+    } else {
+      fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
+    }
+    return XDP_DROP;
+  }
+  if (fwl_l7_stale(now)) {
+    if (fail_open) {
+      v->l7_guard = 0;
+      v->l7_rule = FWL_L7_RULE_BYPASS;
+      v->l7_state = FWL_L7_ALLOW;
+      *rule = FWL_L7_RULE_BYPASS;
+      fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
+      return FWL_L7_GO;
+    }
+    fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+    return XDP_DROP;
+  }
+  if (v->l7_copies < FWL_L7_UDP_COPIES) {
+    v->l7_copies += 1;
+    fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex,
+                tail);
+    fwl_l7_bump(FWL_L7_ST_COPY);
+  } else {
+    fwl_l7_bump(FWL_L7_ST_COPY_CAP);
+  }
+  return XDP_DROP;
 }
 """
 
@@ -1407,13 +1498,9 @@ _TC_SWAP = {
   "fwl_l7_rst_tx": None,
   "fwl_l7_reset": _TC_SEG + "\n" + _TC_RESET,
   "fwl_l7_after": _TC_AFTER,
-  "fwl_l7_quic_guarded": None,
+  "fwl_l7_quic_guarded": _TC_QUIC_GUARDED,
   # Defined beside the tc park's own `fwl_l7_ct_new` (`_TC_CT_NEW`).
   "fwl_l7_udp_base": None,
-  # QUIC is held at a gateway's @xdp park alone, for now: the widest
-  # Kubernetes pods' @tc_ingress has no stack for it
-  # (agent/tests/test_stack_budget.py), and the analyzer holds TCP alone
-  # in a tc block (`l7_rules.rule_protos`).
   "fwl_l7_park_udp": _TC_PARK_UDP,
 }
 
@@ -1451,6 +1538,7 @@ _TC_SCRATCH_DECL = SCRATCH_DECL.replace(
   "  struct fwl_conn_value nv;\n"
   "  struct fwl_l7_seg seg;\n"
   "  __u8 macs[12];\n"
+  "  __u8 quic[8];\n"
   "};")
 
 _TC_SLOTS = """\
@@ -1484,6 +1572,13 @@ static __always_inline __u8 *fwl_l7_macs_slot(void) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   return s ? s->macs : 0;
+}
+
+// A datagram's first bytes, for `fwl_l7_quic_guarded`.
+static __always_inline __u8 *fwl_l7_quic_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  return s ? s->quic : 0;
 }
 """
 
@@ -1620,13 +1715,14 @@ TC_HELPERS = _in_scratch(
 
 
 def holds_udp(program) -> bool:
-  """Whether some zone's `@xdp` block holds UDP (QUIC) for f-l7: then
-  every `@xdp` object of the bundle parks and checks UDP too
-  (`FWL_L7_UDP`). Otherwise the UDP code is compiled out, and a UDP
-  packet costs the server-facing check nothing: no entry of a UDP flow
-  has an L7 state."""
+  """Whether some block holds UDP (QUIC) for f-l7, a gateway's `@xdp`
+  or an endpoints zone's `@tc_ingress`: then every object of the bundle
+  with a park or a server-facing check reads UDP too (`FWL_L7_UDP`).
+  Otherwise the UDP code is compiled out, and a UDP packet costs the
+  server-facing check nothing: no entry of a UDP flow has an L7
+  state."""
   from fwl import l7_rules  # pylint: disable=import-outside-toplevel
-  return any(getattr(zp, "l7_park", None) is not None and not zp.hook.is_tc
+  return any(getattr(zp, "l7_park", None) is not None
              and l7_rules._tri(zp.l7_park.hold, "udp", None) is not False
              for zp in program.programs)
 
@@ -1636,8 +1732,8 @@ def early(tc: bool = False, udp: bool = False) -> str:
   come before the zone's redirect helpers (`note_redirects`). A tc
   object has no devmap redirect to note; it has the companion's
   buffer, for the code it shares with it. `udp`: the bundle holds UDP
-  (`holds_udp`); never at tc."""
-  udp_def = f"#define FWL_L7_UDP {int(udp and not tc)}\n"
+  (`holds_udp`)."""
+  udp_def = f"#define FWL_L7_UDP {int(udp)}\n"
   if tc:
     # The scratch is declared with the helpers, after the struct it
     # holds (`TC_HELPERS`).

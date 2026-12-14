@@ -48,11 +48,13 @@ an answer for `api.stripe.com` admits the pod to every name on it. With
       tls: {requireSNIMatch: true}
 
 a TCP connection one of the policy's names admits is also held at the
-pod's veth until f-l7 has read its TLS ClientHello, and is let through
+pod's veth until f-l7 has read its TLS ClientHello (a QUIC connection,
+on a UDP port the policy lists, until it has read the ClientHello in
+its Initial packets), and is let through
 only when the server name it carries (SNI) is one of the names of the
 FQDNPolicies that check it and select the pod. `sniSuffices: true`
 (off by default: an SNI is the client's claim) admits, on the policy's
-TCP ports, a connection to any address whose SNI is one of those names,
+TCP and UDP ports, a connection to any address whose SNI is one of those names,
 with no answer observed: a client with a long-lived cache, or a
 hard-coded address. Either needs Layer 7 on the node (fd.yaml `l7`,
 the chart's `l7.enabled`); without it a policy that asks for one
@@ -152,7 +154,7 @@ class Term:
   `sni`: the connection's SNI must be one of the policy's names as well
   (`tls.requireSNIMatch`); `suffices`: a connection whose SNI is one of
   them is admitted to any address (`tls.sniSuffices`). Either only on a
-  TCP term with a port (`terms_for`)."""
+  TCP term with a port, or a UDP one (QUIC) (`terms_for`)."""
   local: object
   pattern: str
   proto: str | None = None
@@ -269,16 +271,17 @@ def terms_for(policy, podsel, warnings, l7=True):
       if p is not None]
     kept = []
     for proto, port, end in port_list:
-      held = proto == "tcp" and port is not None
+      # TLS on TCP, and TLS in QUIC on UDP.
+      held = proto in ("tcp", "udp") and port is not None
       if require and not held:
         warnings.append(f"{where}: tls.requireSNIMatch reads the SNI of "
-                        "TCP connections to named ports, and "
+                        "TCP and QUIC connections to named ports, and "
                         f"{_port_words(proto, port)} is not one; it "
                         "allows nothing")
         continue
       if suffices and not held:
         warnings.append(f"{where}: tls.sniSuffices reads the SNI of TCP "
-                        f"connections to named ports; on "
+                        f"and QUIC connections to named ports; on "
                         f"{_port_words(proto, port)} the names allow "
                         "only the addresses DNS gave")
       kept.append((proto, port, end, require and held, suffices and held))
@@ -367,8 +370,8 @@ def sni_entries(terms, members, cls, port_texts):
 # rest are merged into the last, which then admits each of its pods
 # the names of all of them.
 SNI_SLOTS_MAX = 64
-# The TCP ports held for the SNI, every policy's together; a range is
-# written port by port.
+# The ports held for the SNI, TCP's and UDP's (QUIC) together, every
+# policy's; a range is written port by port.
 SNI_PORTS_MAX = 1024
 
 
@@ -436,7 +439,7 @@ def sni_plan(terms, addresses, warnings):
     ports.update(range(t.port, end + 1))
   if len(ports) > SNI_PORTS_MAX:
     warnings.append(
-      f"FQDNPolicy tls: {len(ports)} TCP ports read the SNI, and a node "
+      f"FQDNPolicy tls: {len(ports)} ports read the SNI, and a node "
       f"holds {SNI_PORTS_MAX}; the ports past {SNI_PORTS_MAX} are held "
       "nowhere, and what their names admit there is refused")
     ports = set(sorted(ports)[:SNI_PORTS_MAX])

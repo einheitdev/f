@@ -549,15 +549,20 @@ def _top_conjuncts(tokens):
 
 def _hold_text(tails, renames):
   """The block's hold predicate as fwl derives it (`l7_rules._hold`):
-  each rule by name's packet part, TCP when it names no protocol, any
-  of them. What `l7` means in the policy's own program."""
+  each rule by name's packet part, with the protocols it holds when it
+  names none (TCP, and UDP for QUIC when it reads `tls.*`), any of
+  them. What `l7` means in the policy's own program."""
   alts = []
   for rt in tails:
-    part = [c for c in _top_conjuncts(_cond_tokens(rt))
+    conds = _top_conjuncts(_cond_tokens(rt))
+    part = [c for c in conds
             if not any(t.type == "L7_FIELD" for t in c)]
     texts = [_join(c, renames) for c in part]
     if not any(c[0].type == "PROTO_FIELD" for c in part):
-      texts.insert(0, "pkt.proto == tcp")
+      tls = any(t.type == "L7_FIELD" and str(t).startswith("tls.")
+                for c in conds for t in c)
+      texts.insert(0, "pkt.proto in [tcp, udp]" if tls
+                   else "pkt.proto == tcp")
     alt = " and ".join(texts)
     if alt not in alts:
       alts.append(alt)

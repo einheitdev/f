@@ -34,6 +34,29 @@ def test_it_deploys_what_kubectl_f_install_l7_renders():
 def test_the_scripts_are_python():
   compile(kind_l7.SERVER, "server", "exec")
   compile(kind_l7.CLIENT, "client", "exec")
+  compile(kind_l7.QUIC_CLIENT, "quic client", "exec")
+
+def test_the_quic_initial_carries_its_name_and_the_policy_lists_udp():
+  # What f-l7 reads of it, as fwl's own reader does; a fresh connection
+  # ID each time.
+  sys.path.insert(0, str(kind_l7.REPO / "fwl"))
+  from fwl import l7_quic  # noqa: PLC0415
+  d = kind_l7.initial("www.allowed.test")
+  r = l7_quic.read_all([d])
+  assert r.status == l7_quic.HELLO and r.result.tls.sni == "www.allowed.test"
+  assert len(d) >= l7_quic.MIN_INITIAL_DATAGRAM
+  assert d != kind_l7.initial("www.allowed.test")
+  ports = kind_l7.POLICY["spec"]["egress"][0]["ports"]
+  assert {"protocol": "UDP", "port": 443} in ports
+
+def test_a_dropped_quic_datagram_reads_as_a_timeout():
+  results = {}
+  kind_l7.judge(results, "q", [("a", ("TIMEOUT", "1.2.3.4", 2.0),
+                                "TIMEOUT"),
+                               ("b", ("OK", "1.2.3.4", 0.1), "OK")])
+  assert results["q"][0]
+  kind_l7.judge(results, "r", [("a", ("OK", "1.2.3.4", 0.1), "TIMEOUT")])
+  assert not results["r"][0]
 
 def test_the_workloads_pin_a_client_of_each_kind_to_each_node():
   items = kind_l7.workloads(["a", "b"], "f-compiler:x")["items"]

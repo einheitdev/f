@@ -622,15 +622,35 @@ class TestSni:
     assert "no Layer 7" in said and "allow nothing" in said
     assert "sniSuffices is ignored" in said
 
-  def test_a_port_that_is_not_tcp_admits_nothing_when_required(self):
+  def test_a_udp_port_is_held_for_quic(self):
+    """QUIC (HTTP/3) carries its ClientHello in its Initial packets,
+    which f-l7 reads: UDP 443 is held for its SNI as TCP 443 is, not
+    admitted by the address alone."""
     c = cluster(tls_spec(["www.example.com"], {"requireSNIMatch": True},
                          ports=[{"port": 443},
                                 {"port": 443, "protocol": "UDP"}]))
     p = plan(c, l7=True)
     cli = p.pod_idents["shop/cli"]
     assert not any(e.startswith(f"{cli}/") and "/udp/443" in e
+                   for e in p.tables["pol_eg"])
+    assert any(e.startswith(f"{cli}/") and e.endswith("/udp/443")
+               for e in p.tables["pol_sni"])
+    assert any(e.startswith(f"{cli}/") and e.endswith("/tcp/443")
+               for e in p.tables["pol_sni"])
+    assert p.tables["sni_ports"] == {"443"}
+    assert not any("is not one" in w for w in p.warnings)
+
+  def test_a_port_with_no_number_admits_nothing_when_required(self):
+    c = cluster(tls_spec(["www.example.com"], {"requireSNIMatch": True},
+                         ports=[{"port": 443},
+                                {"protocol": "UDP"}]))
+    p = plan(c, l7=True)
+    cli = p.pod_idents["shop/cli"]
+    # DNS aside, nothing of UDP: not held, and not admitted by address.
+    assert not any(e.startswith(f"{cli}/") and "/udp" in e
+                   and not e.endswith("/udp/53")
                    for e in p.tables["pol_eg"] | p.tables["pol_sni"])
-    assert any("UDP 443 is not one" in w for w in p.warnings)
+    assert any("every UDP port is not one" in w for w in p.warnings)
 
   def test_no_ports_admit_nothing_when_required(self):
     c = cluster(tls_spec(["www.example.com"], {"requireSNIMatch": True},

@@ -365,10 +365,11 @@ spec:
     - names: ["api.stripe.com", "*.paypal.com"]
       ports:
         - {protocol: TCP, port: 443}
+        - {protocol: UDP, port: 443}
 ```
 
-- **`requireSNIMatch: true`**: a TCP connection that only this policy's names admit is held at the pod's veth until f-l7 on the node has read its ClientHello, and goes on only when its SNI is one of the names of the FQDNPolicies with `tls` that select the pod. Another name (or none, or bytes that are not TLS) and both ends are reset. Applies to the TCP ports the policy's rules name; a rule with no ports, or a UDP port, admits nothing under it, and says so in the agent's log (so QUIC to those names is refused, and browsers fall back to TCP).
-- **`sniSuffices: true`** (off by default: an SNI is the client's claim): on the policy's TCP ports, a connection to *any* address whose SNI is one of those names is admitted, with no DNS answer observed. For clients with long-lived caches or a hard-coded address. Without `requireSNIMatch`, an address DNS gave is admitted as before, whatever the SNI; with both, every connection on those ports is decided by its SNI.
+- **`requireSNIMatch: true`**: a TCP connection that only this policy's names admit is held at the pod's veth until f-l7 on the node has read its ClientHello, and goes on only when its SNI is one of the names of the FQDNPolicies with `tls` that select the pod. Another name (or none, or bytes that are not TLS) and both ends are reset. Applies to the TCP and UDP ports the policy's rules name: on a UDP port (`{protocol: UDP, port: 443}`) a QUIC (HTTP/3) connection is held until f-l7 has read the ClientHello in its first Initial packets, and is dropped with another name (QUIC has no reset a node could send, so the client waits out its own timeout); without a UDP port QUIC to those names is refused, and browsers fall back to TCP. A rule with no ports, or a protocol with no port, admits nothing under it, and says so in the agent's log.
+- **`sniSuffices: true`** (off by default: an SNI is the client's claim): on the policy's TCP and UDP ports, a connection to *any* address whose SNI is one of those names is admitted, with no DNS answer observed. For clients with long-lived caches or a hard-coded address. Without `requireSNIMatch`, an address DNS gave is admitted as before, whatever the SNI; with both, every connection on those ports is decided by its SNI.
 - **What it leaves alone.** A connection a NetworkPolicy admits, or a name of an FQDNPolicy without `tls`, is admitted as before and never held: `tls` narrows what its own names admit, and the union of what every policy allows stays the rule. A pod no FQDNPolicy with `tls` selects is never held.
 - **What a pod may say.** The names of every FQDNPolicy with `tls` that selects the pod, together: two such policies selecting one pod let it name either's names on either's addresses.
 
@@ -599,10 +600,8 @@ spec:
     # What the selected pods send.
     @tc_ingress(pods)
     allow if conntrack(pkt).state in [established, related] and not l7
-    # QUIC carries the same names, and f-l7 reads TCP: refused, and
-    # browsers fall back to TCP.
-    drop if pkt.proto == udp and pkt.dst_port == 443
-    drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in blocked
+    # No protocol named: TLS on TCP and in QUIC (HTTP/3) alike.
+    drop if pkt.dst_port == 443 and tls.sni in blocked
     drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
   tests:
     - name: a name in the table is refused
@@ -617,7 +616,7 @@ spec:
           builder: >-
             tls(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41000,
             sni="www.tiktok.com")
-          expected: {bpf_action: drop, l7: {state: deny, rule: 2}}
+          expected: {bpf_action: drop, l7: {state: deny, rule: 1}}
     - name: another name is not
       hook: tc_ingress
       sequence:
@@ -643,14 +642,15 @@ spec:
           builder: >-
             http(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41002,
             host="tiktok.com")
-          expected: {bpf_action: drop, l7: {state: deny, rule: 3}}
-    - name: QUIC
+          expected: {bpf_action: drop, l7: {state: deny, rule: 2}}
+    - name: QUIC by its Initial
       hook: tc_ingress
-      test_packet:
-        builder: >-
-          udp(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41003,
-          dst_port=443)
-      expected: {bpf_action: drop}
+      sequence:
+        - name: its first Initial names www.tiktok.com
+          builder: >-
+            quic(src_ip="10.244.1.11", dst_ip="203.0.113.9", src_port=41003,
+            sni="www.tiktok.com")
+          expected: {bpf_action: drop, l7: {state: deny, rule: 1}}
 ```
 
 ```
@@ -659,14 +659,14 @@ PASS  FirewallPolicy no-tiktok
   pass  a name in the table is refused
   pass  another name is not
   pass  plain HTTP by its Host
-  pass  QUIC
-  @tc_ingress(pods): 3 rules in the node's policy, 2 by name (decided by f-l7, where the node has Layer 7)
+  pass  QUIC by its Initial
+  @tc_ingress(pods): 2 rules in the node's policy, 2 by name (decided by f-l7, where the node has Layer 7)
 ```
 
 - **The forms** are FWL's ([FWL_V04_SPEC.md § Layer 7](FWL_V04_SPEC.md#layer-7-names-decided-once-per-flow-by-f-l7)): `tls.sni == "www.example.com"` (one name), `tls.sni ends_with ".example.com"` (every name under it, label by label: not `notexample.com`), and `tls.sni in <table>` with a table of kind `fqdn`, whose entries are `spec.tables` (a name, `*.` and a name for every name under it, `*` for every name; a change is table writes on every node, not a compile). The same for `http.host`; `tls.present`, `http.present`, `tls.alpn` and `tls.ech` are there too (`drop if pkt.proto == tcp and pkt.dst_port == 443 and not tls.present` refuses what is not TLS). Names are compared lowercase, without a trailing dot.
 - **Where.** Only in `@tc_ingress(pods)`, what a selected pod sends, where f-l7 holds a connection. Refused, saying why: in `@tc_egress(pods)` (what is delivered to a pod entered at its client's veth, the node's uplink or the tunnel, not here) and in the uplink's blocks (`@tc_ingress(uplink)` is where the pods' masqueraded replies and NodePort connections arrive, translated there, where no connection can be held; the node's own connections leave through `@tc_egress(uplink)`, and from no pod's veth). So a FirewallPolicy cannot drop by name what the node itself or a hostNetwork pod sends, nor what comes from outside the cluster.
-- **The shape of the block.** Its rules by name come last: every rule from the first one on is a drop by name, and the rules above it decide every packet as before (fwl's rule that what follows the first L7 rule is decided once per connection). An `allow` above them must either say `and not l7` (the established shortcut, which fwl requires to: it then exempts no held connection) or read only what f-l7 reads (addresses, ports, protocol, and fed tables of those), since a connection's verdict is f-l7's; `default drop` and a non-name rule after them are refused. Each rule by name names its ports (`pkt.dst_port == 443`, a list, a range or a port table), and holds TCP. `l7` in the rules above is this policy's own: the connections its rules by name hold.
-- **The tests** can say what a name does: the `tls(...)` and `http(...)` builders send a ClientHello or a request head with the name given, and `expected.l7` says the connection's state after it (`pending` after the SYN, `deny` or `allow` after the hello, `rule` the block's rule that decided, counted from 0). The hello's `bpf_action` is `drop` either way: the park copies the segment to f-l7 and drops it, and f-l7 sends it on when it allows. The agent runs them on every node before the policy is in force, as for any policy.
+- **The shape of the block.** Its rules by name come last: every rule from the first one on is a drop by name, and the rules above it decide every packet as before (fwl's rule that what follows the first L7 rule is decided once per connection). An `allow` above them must either say `and not l7` (the established shortcut, which fwl requires to: it then exempts no held connection) or read only what f-l7 reads (addresses, ports, protocol, and fed tables of those), since a connection's verdict is f-l7's; `default drop` and a non-name rule after them are refused. Each rule by name names its ports (`pkt.dst_port == 443`, a list, a range or a port table), and holds TCP, and UDP as well where it reads `tls.*` and names no protocol: f-l7 reads the ClientHello in a QUIC (HTTP/3) connection's Initial packets as on TCP ([FWL_V04_SPEC.md § QUIC](FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read)); `pkt.proto == tcp` holds TCP alone, and then a browser reaches the names over QUIC unless UDP/443 is dropped too. `l7` in the rules above is this policy's own: the connections its rules by name hold.
+- **The tests** can say what a name does: the `tls(...)` and `http(...)` builders send a ClientHello or a request head with the name given, and `quic(...)` a QUIC client's first Initial with its ClientHello, and `expected.l7` says the connection's state after it (`pending` after the SYN, `deny` or `allow` after the hello, `rule` the block's rule that decided, counted from 0). The hello's `bpf_action` is `drop` either way: the park copies the segment to f-l7 and drops it, and f-l7 sends it on when it allows. The agent runs them on every node before the policy is in force, as for any policy.
 
 **It needs Layer 7 on the node** (`kubectl f install --l7`, or the chart's `l7.enabled: true`; [Names in TLS](#names-in-tls) says what that runs). On a node without it, the rest of the policy is in force and its rules by name are not, and the agent says so: a Warning Event `FirewallPolicyPartlyEnforced` on the FirewallPolicy from that node (`its rules by name (lines 14, 15) are not enforced on this node: it has no Layer 7 ...; the rest of the policy is in force`), `f_agent_firewall_policies{state="partial"}`, and in `kubectl f status` the node's FIREWALL column counts it as `PARTIAL` and its problems list the policy as not in force as written, with `in force: all of it but its rules by name`. Nothing is dropped or allowed by a name without the agent saying which.
 
