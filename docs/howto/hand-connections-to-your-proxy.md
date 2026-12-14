@@ -2,13 +2,13 @@
 
 f decides a connection once, by the first name it asks for. When you want more (every request's path and method judged, a web application firewall, a malware scanner, a cache, logs of what was fetched), run a proxy that does that, and have f hand it the connections: `proxy to`. f never decrypts anything and never becomes a proxy itself; it terminates the TCP connection, reads the name, and passes the connection on with a header that tells your proxy who the client was and where it was going.
 
-This page uses HAProxy on another host of the network; Envoy and Squid read the same header.
+This page uses HAProxy on another host of the network; Envoy and Squid read the same header ("Envoy and Squid", below).
 
 ## What you need
 
 - A proxy that reads the PROXY protocol, version 2, on the port f connects to: HAProxy's `accept-proxy`, Envoy's `envoy.filters.listener.proxy_protocol` listener filter, Squid's `proxy_protocol_access` with `http_port ... require-proxy-header`.
 - Filtering by name turned on (`einheit-f set l7 on`): f-l7 is what terminates the connections.
-- A zone that does not `masquerade`, `snat` or `dnat` above the rule (the first version refuses it, saying so): a routed network, or IPv6.
+- No `dnat` (port forward) above the rule in its block. A `masquerade` or `snat` above it is fine: the typical home gateway's LAN block masquerades.
 
 ## The proxy
 
@@ -39,6 +39,7 @@ zone lan = [lan0]
 zone wan = [wan0]
 
 @xdp(lan)
+masquerade if pkt.src_ip in [192.168.1.0/24]
 drop if pkt.dst_port == 80 and http.host == "blocked.example"
 proxy to web if pkt.dst_port == 80
 proxy to tls if pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
@@ -52,7 +53,18 @@ drop
 Read it top to bottom, as f-l7 does for each connection:
 
 - Plain HTTP to `blocked.example` is reset; every other plain HTTP connection goes to HAProxy's `web` frontend.
-- HTTPS to a name under `.corp.example` goes to the `tls` frontend; HTTPS to any other name goes straight to its server, from the client's own address, as if f were not there.
+- HTTPS to a name under `.corp.example` goes to the `tls` frontend; HTTPS to any other name goes straight to its server, from the masquerade's address, as if f were not there.
+- The masquerade does not touch a connection the block hands to f-l7: it is taken before the rewrite, so HAProxy reads the client's own address (192.168.1.20, not the box's). One that goes on to its server leaves from the address the masquerade would have given it.
+
+From the CLI, the same without the editor:
+
+```
+$ einheit-f set upstream web address 10.0.2.5 port 8081
+$ einheit-f set rule lan proxy to web 80
+$ einheit-f set rule lan proxy to tls 443 tls.sni ends_with .corp.example
+```
+
+The console's rule form has *hand to proxy*, the upstream picked from the ones the policy declares. `einheit-f show verdict lan tcp from 192.168.1.20 to 203.0.113.9:80 host www.example.com` says which proxy a connection would be handed to, and by which rule.
 
 `fwl check` says which ports end in f-l7 and which are held as before:
 
@@ -72,7 +84,35 @@ $ curl -s http://www.example.com/
 $ curl -sI https://app.corp.example/
 ```
 
-HAProxy's log shows the client's own address and the name for each. `einheit-f show l7` counts what f-l7 terminated, handed on, connected onward and reset (`term_*`), and `show drops` names each reset by its rule and name, as for any rule by name.
+HAProxy's log shows the client's own address and the name for each. `einheit-f show l7` says what became of the terminated connections (handed to a proxy, connected onward, reset by a rule, open now), and `show drops` names each reset by its rule and name, as for any rule by name. In a zone with `l7_names = all`, a connection handed on or connected onward is a flow record with its rule and name. `show nat` lists the reply key of each onward connection from the masquerade's address as `proxy`: held, so that no masqueraded client is given the same connection.
+
+## Envoy and Squid
+
+Envoy (a TCP listener; its original-destination cluster connects to the address the client asked for, from the header):
+
+```yaml
+listener_filters:
+- name: envoy.filters.listener.proxy_protocol
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
+    rules:
+    - tlv_type: 2
+      on_tlv_present: {key: authority, metadata_namespace: f}
+```
+
+`%DOWNSTREAM_REMOTE_ADDRESS%` is the client, `%DOWNSTREAM_LOCAL_ADDRESS%` the destination it asked for, `%DYNAMIC_METADATA(f:authority)%` the name.
+
+Squid 6 (an accelerator by Host, taking the header from the box's address alone):
+
+```
+http_port 10.0.2.5:3128 require-proxy-header accel vhost
+acl box src 10.0.2.1/32
+proxy_protocol_access allow box
+proxy_protocol_access deny all
+logformat pp src=%>a dst=%>la:%>lp name=%proxy_protocol::>h{2}
+```
+
+The gateway suite runs all three (`tests/system/test_l7_gateway.py --only proxy proxymasq proxies`).
 
 ## What to know
 
@@ -80,6 +120,7 @@ HAProxy's log shows the client's own address and the name for each. `einheit-f s
 - **The box answers every connection to a terminated port**, so a port scan sees it open, and a server that refuses a connection shows its client an accepted connection that is then reset.
 - **A server that speaks first** (SMTP, SSH) works where no rule by name stands before the `proxy to` on its port: f hands the connection on without waiting for the client.
 - **f-l7 restarted or gone**: the connections it held are closed with it; while it is gone, new connections to a terminated port are dropped (the client retries), or with `l7_unavailable = bypass` sent on uninspected.
-- **Not yet**: a `proxy to` in a zone that masquerades above it, in Kubernetes pods, or to a proxy on the box itself handed the connection as it came (`mode = transparent`).
+- **f-l7 opens no connection itself.** fwd connects both legs (to the connection's own destination, and to a declared upstream only), and the link guard lets a leg's packets leave only on its own connection's addresses and ports.
+- **Not yet**: a `proxy to` below a port forward (`dnat`), in Kubernetes pods, or to a proxy on the box itself handed the connection as it came (`mode = transparent`).
 
 The specification is [FWL_V04_SPEC.md § Handing a connection to a proxy](../FWL_V04_SPEC.md#handing-a-connection-to-a-proxy-proxy-to); the language guide's chapter is [Names](../fwl/11-layer7.md#handing-connections-to-your-own-proxy-proxy-to).
