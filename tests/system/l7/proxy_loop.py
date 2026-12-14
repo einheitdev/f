@@ -67,7 +67,8 @@ def main():
     if err:
       errors.append(err)
     if a.kill_tw:
-      subprocess.run(["ss", "-K", "state", "time-wait", f"( sport = :{sport} )"],
+      subprocess.run(["ss", "-K", "state", "time-wait",
+                      f"( sport = :{sport} )"],
                      capture_output=True, check=False)
   took = time.monotonic() - t0
   print(json.dumps({"made": a.count - len(errors), "failed": len(errors),

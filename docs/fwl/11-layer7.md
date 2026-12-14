@@ -87,6 +87,42 @@ redirect to wan
 
 `l7_names = all` asks f-l7 to record the name of every connection it allows as well as of every one it drops (the default, `drops`, records names on drops only).
 
+## Handing connections to your own proxy: `proxy to`
+
+A rule by name decides a connection once, by its first name. To have every request judged (paths, methods, a web application firewall, a cache), hand the connection to a proxy that sees them: Envoy, HAProxy or Squid, on another host or on the box. f never becomes one; it hands the connection over.
+
+```fwl
+upstream haproxy {
+  address = 10.0.2.5
+  port = 8081
+}
+
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if pkt.dst_port == 80 and http.host == "blocked.example"
+proxy to haproxy if pkt.dst_port == 80
+proxy to haproxy if pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
+redirect to wan
+
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+```
+
+Port 80 goes to HAProxy whole, but for the Host the rule above it drops; on 443, the names under `.corp.example` go to it and every other name goes straight to its server. `fwl compile` says which ports end in f-l7 (*terminated*) and which are held as before:
+
+```
+l7: zone 'lan' terminates tcp/80 (rule 1), tcp/443 (rule 2) in f-l7 for proxy to haproxy (proxy_v2 to 10.0.2.5:8081): ...
+```
+
+A connection to a terminated port ends in f-l7: it reads the first bytes, decides your rules in order, and either connects to the upstream and sends a PROXY protocol v2 header first (the client's address, the address it asked for, and the name as `PP2_TYPE_AUTHORITY`), or connects onward to the original server from the client's own address, or resets it. Configure the proxy to read the header (`accept-proxy` in HAProxy, `proxy_protocol` in Envoy's listener filters, `proxy_protocol_access` in Squid). The [howto](../howto/hand-connections-to-your-proxy.md) walks it through.
+
+What the compiler refuses: a `proxy to` on UDP; an upstream not declared; a `masquerade`, `snat` or `dnat` above it in its block (not yet built: hand connections to the proxy in a routed zone); and a `proxy to` by name on a port that another rule decides by name, since the port is terminated for every connection to it (hand the whole port to the proxy, or decide by name on another port). `default proxy to` is not a rule. `mode = transparent` (a proxy on the box given the connection as it came) is parsed and refused until it is built.
+
+What it costs: every byte of a terminated connection goes through f-l7 (two sockets a connection), the box answers every SYN to a terminated port itself, and a restart of f-l7 ends the connections it holds. A port no `proxy to` names is held as before and costs nothing of the sort.
+
 ## The limits
 
 - **QUIC (HTTP/3)** is read in versions 1 and 2, at a gateway's `@xdp` zones and in Kubernetes pods. Another version, or a connection that moved to a new address or port (QUIC's connection migration), has no name to read: an allow-list by name cuts it, a deny-list lets it through, and `drop if pkt.dst_port == 443 and quic.version == other` refuses the other versions. A denied QUIC connection is not reset (QUIC has no reset a box could send). Chrome and Firefox try TCP beside it, where the same rule decides and resets: measured through a gateway ([conformance.md](../conformance.md#http3-through-f-l7-with-real-browsers)), Firefox gives up in under a tenth of a second once TCP is reset, Chromium only when its QUIC handshake has heard nothing for 4 seconds. Where a rule says `pkt.proto == tcp`, the compiler warns about a zone that passes UDP/443, and `drop if pkt.proto == udp and pkt.dst_port == 443` makes browsers fall back to TCP within a second. ([FWL_V04_SPEC.md § QUIC](../FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read))

@@ -405,7 +405,8 @@ auto MakeTransparentSocket(const l7::Tuple& flow, uint32_t mark)
   sockaddr_storage at{};
   socklen_t len = l7::SockaddrOf(flow.family, flow.saddr, flow.sport, &at);
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-  if (!ok || len == 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&at), len) != 0) {
+  auto* addr = reinterpret_cast<sockaddr*>(&at);
+  if (!ok || len == 0 || ::bind(fd, addr, len) != 0) {
     int err = errno != 0 ? errno : EINVAL;
     ::close(fd);
     return std::unexpected(err);

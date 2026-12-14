@@ -521,7 +521,8 @@ TEST(L7KernelDialer, AnOnwardConnectInATimeWaitsWayIsTriedOnceMore) {
   // socket the server's lack of timestamps keeps (EADDRNOTAVAIL), fwd
   // destroys it, the second goes through.
   struct Broker : SocketBroker {
-    auto Transparent(const Tuple& /*flow*/) -> std::expected<int, int> override {
+    auto Transparent(const Tuple& /*flow*/)
+        -> std::expected<int, int> override {
       ++sockets;
       return ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     }
