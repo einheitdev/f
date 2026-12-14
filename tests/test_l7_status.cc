@@ -71,9 +71,10 @@ TEST(L7ZonesTest, HeldPortsInTheCompilersWords) {
   EXPECT_EQ(lan["zone"], "lan");
   EXPECT_EQ(lan["fail"], "closed");
   EXPECT_EQ(lan["names"], "drops");
-  // Each held entry once, a port table by its name.
-  EXPECT_EQ(lan["held"],
-            json({"tcp/443", "tcp/80,8080", "tcp/table web_ports"}));
+  // Each held entry once, a port table by its name; a rule on tls.*
+  // holds QUIC (UDP) too.
+  EXPECT_EQ(lan["held"], json({"tcp/443", "udp/443", "tcp/80,8080",
+                               "tcp/table web_ports"}));
   ASSERT_FALSE(lan["rules"].empty());
   EXPECT_EQ(lan["rules"][0]["rule"], 1);
   EXPECT_EQ(lan["rules"].back()["text"], "default allow");
@@ -89,6 +90,8 @@ TEST(L7ZonesTest, NotARulesetHoldsNothing) {
 TEST(L7ZonesTest, HeldTextOfARange) {
   EXPECT_EQ(L7HeldText({{"ports", {{8000, 8080}, {443, 443}}}}),
             "tcp/8000-8080,443");
+  EXPECT_EQ(L7HeldText({{"proto", "udp"}, {"ports", {{443, 443}}}}),
+            "udp/443");
   EXPECT_EQ(L7HeldText({{"ports", json::array()}, {"port_table", 3}}),
             "tcp/table 3");
 }
