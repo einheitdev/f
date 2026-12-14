@@ -249,9 +249,13 @@ auto ParseRuleWords(const std::vector<std::string>& words)
   }
   if (out.rule.ports.size() > 1) out.plain = false;
   if (!out.rule.name_field.empty()) {
-    // TLS on 443 and HTTP on 80, unless the words say otherwise.
-    if (out.rule.proto.empty()) out.rule.proto = "tcp";
-    if (out.rule.ports.empty() && out.rule.proto == "tcp") {
+    // TLS on 443 and HTTP on 80, unless the words say otherwise. A
+    // server name with no protocol holds TCP and QUIC (HTTP/3) alike;
+    // `tcp` or `udp` holds the one.
+    if (out.rule.proto.empty() && out.rule.name_field == "http.host") {
+      out.rule.proto = "tcp";
+    }
+    if (out.rule.ports.empty() && out.rule.proto != "icmp") {
       out.rule.ports.push_back(DefaultNamePort(out.rule.name_field));
     }
   }

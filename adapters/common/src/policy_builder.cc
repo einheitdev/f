@@ -556,7 +556,10 @@ auto RuleRefusal(const BuilderRule& r) -> std::string {
       return std::format("port {} is outside 1-65535", p);
     }
   }
-  if (!r.ports.empty() && r.proto != "tcp" && r.proto != "udp") {
+  if (!r.ports.empty() && r.proto != "tcp" && r.proto != "udp" &&
+      r.name_field.empty()) {
+    // A rule on a name is exempt: its name says what it holds (TCP,
+    // and QUIC's UDP for tls.*), and the compiler guards it so.
     // The CLI's words (f::policy::RuleSpec::Refusal), for the same
     // reason: the compiler does not infer the guard.
     return "a port needs a protocol: choose tcp or udp. FWL does not "
@@ -584,8 +587,12 @@ auto RuleRefusal(const BuilderRule& r) -> std::string {
       return "a name is read once per connection, and a rate limit "
              "counts packets: the two do not mix in one rule";
     }
-    if (r.proto != "tcp") {
-      return "a rule on a name holds TCP connections: choose tcp";
+    if (r.name_field == "http.host" && r.proto != "tcp") {
+      return "a Host is HTTP/1's, which runs on TCP: choose tcp";
+    }
+    if (!r.proto.empty() && r.proto != "tcp" && r.proto != "udp") {
+      return "a server name is TLS's, on TCP, or QUIC's (HTTP/3), on "
+             "UDP: choose tcp, udp, or no protocol for both";
     }
     if (r.ports.empty()) {
       return std::format(
@@ -800,9 +807,10 @@ auto RuleFromForm(const json& form)
         r.name_value.pop_back();
       }
     }
-    // TLS on 443 and HTTP on 80 unless the form says otherwise.
-    if (r.proto.empty()) r.proto = "tcp";
-    if (r.ports.empty() && r.proto == "tcp") {
+    // TLS on 443 and HTTP on 80 unless the form says otherwise. A
+    // server name with no protocol holds TCP and QUIC alike.
+    if (r.proto.empty() && r.name_field == "http.host") r.proto = "tcp";
+    if (r.ports.empty() && r.proto != "icmp") {
       r.ports.push_back(DefaultNamePort(r.name_field));
     }
   }
@@ -1386,10 +1394,10 @@ auto BuilderView(std::string_view document) -> json {
       // Decided once per connection, by f-l7, from its first bytes.
       row["by_name"] = !is_default && ReadsName(s->text);
       if (row["by_name"].get<bool>()) {
-        const auto ports = HeldPortsText(s->text);
-        if (!ports.empty() &&
-            std::find(held.begin(), held.end(), ports) == held.end()) {
-          held.push_back(ports);
+        for (const auto& ports : HeldPortsText(s->text)) {
+          if (std::find(held.begin(), held.end(), ports) == held.end()) {
+            held.push_back(ports);
+          }
         }
       }
       // Why the form cannot take the statement as its FWL reads, which
@@ -1572,7 +1580,8 @@ auto SettleNameShortcut(std::string_view document, const std::string& zone)
 
 auto ReadsName(std::string_view statement) -> bool {
   static const std::regex kField(
-      R"(\b(tls\.(sni|alpn|ech|present)|http\.(host|present))\b)");
+      R"(\b(tls\.(sni|alpn|ech|present)|http\.(host|present)|)"
+      R"(quic\.version)\b)");
   return std::regex_search(statement.begin(), statement.end(), kField);
 }
 
@@ -1582,11 +1591,15 @@ auto DefaultNamePort(std::string_view field) -> int {
   return 0;
 }
 
-auto HeldPortsText(std::string_view statement) -> std::string {
+auto HeldPortsText(std::string_view statement)
+    -> std::vector<std::string> {
   // `pkt.dst_port == 443`, `in [80, 8080]`, `in 8000..8080`, or `in
   // <port table>`.
   static const std::regex kPort(
       R"(pkt\.dst_port\s*(==|in)\s*(\[[^\]]*\]|\d+\s*\.\.\s*\d+|\w+))");
+  static const std::regex kProto(R"(pkt\.proto\s*==\s*(tcp|udp)\b)");
+  static const std::regex kTls(R"(\btls\.(sni|alpn|ech|present)\b)");
+  static const std::regex kQuic(R"(\bquic\.version\b)");
   std::match_results<std::string_view::const_iterator> m;
   if (!std::regex_search(statement.begin(), statement.end(), m, kPort)) {
     return {};
@@ -1606,7 +1619,20 @@ auto HeldPortsText(std::string_view statement) -> std::string {
   } else {
     out = "table " + what;
   }
-  return "tcp/" + out;
+  // The protocol the rule names, or, naming none, TCP, and QUIC's UDP
+  // too for a rule on tls.* (as the compiler holds it).
+  std::match_results<std::string_view::const_iterator> p;
+  if (std::regex_search(statement.begin(), statement.end(), p, kProto)) {
+    return {p[1].str() + "/" + out};
+  }
+  // quic.* is QUIC's alone.
+  if (std::regex_search(statement.begin(), statement.end(), kQuic)) {
+    return {"udp/" + out};
+  }
+  if (std::regex_search(statement.begin(), statement.end(), kTls)) {
+    return {"tcp/" + out, "udp/" + out};
+  }
+  return {"tcp/" + out};
 }
 
 }  // namespace einheit::adapters::fw

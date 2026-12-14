@@ -284,6 +284,33 @@ class TestCheck:
             "pkt.dst_port == 8443 ))" in line)
     assert e.by_name_tables == frozenset()
 
+  def test_a_rule_on_tls_naming_no_protocol_holds_quic(self):
+    """QUIC carries the same name in its Initial packets, which f-l7
+    reads in the pods' @tc_ingress as at a gateway: the policy's `l7`
+    is TCP and UDP to its ports, and its tests send Initials."""
+    def case(port, sni, state):
+      return {"name": sni, "hook": "tc_ingress", "sequence": [
+        {"name": "its Initial", "builder": (
+          f'quic(src_ip="10.244.1.11", dst_ip="203.0.113.9", '
+          f'src_port={port}, sni="{sni}")'),
+         "expected": {"bpf_action": "drop", "l7": {"state": state}}}]}
+    c = firewall.check(by_name("""\
+      table blocked { kind = fqdn max = 10 source = "/x" }
+      endpoints pods
+      @tc_ingress(pods)
+      allow if conntrack(pkt).state in [established, related] and not l7
+      drop if pkt.proto == icmp
+      drop if pkt.dst_port == 443 and tls.sni in blocked
+      """, tables={"blocked": ["*.tiktok.com"]},
+      tests=[case(43000, "www.tiktok.com", "deny"),
+             case(43001, "www.example.com", "allow")]))
+    assert c.ok, firewall.format_check(c)
+    # The shortcut's `l7`, written out in the head's guard.
+    head = " ".join(c.embedded.lines("pods", "tc_ingress"))
+    assert "and not (pkt.proto in [tcp, udp] and pkt.dst_port == 443)" in (
+      head), head
+    assert [r.passed for r in c.results] == [True, True]
+
 class TestTranslate:
   """Where a node puts the rules by name, and when it cannot."""
 

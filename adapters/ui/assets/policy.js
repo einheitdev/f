@@ -267,12 +267,16 @@
     $('#f-dst').hidden = v.dst_kind !== 'address';
     var dt = $('#f-dst-table');
     if (dt) dt.hidden = v.dst_kind !== 'table';
-    // By name: decided once per connection by f-l7, on TCP, and its
-    // ports default to the field's (443 for TLS, 80 for HTTP).
+    // By name: decided once per connection by f-l7, and its ports
+    // default to the field's (443 for TLS, 80 for HTTP). A Host is
+    // HTTP's, on TCP; a server name is TLS's on TCP or QUIC's on UDP,
+    // and with no protocol chosen the rule holds both.
     var byName = !!v.name_field && v.name_field !== 'none';
-    if (byName && v.proto !== 'tcp') {
-      field('proto').value = 'tcp';
-      v.proto = 'tcp';
+    var nameProto = v.name_field === 'http.host' ? ['tcp']
+        : ['any', 'tcp', 'udp'];
+    if (byName && nameProto.indexOf(v.proto) < 0) {
+      field('proto').value = nameProto[0];
+      v.proto = nameProto[0];
     }
     var nf = $('#f-name');
     if (nf) {
@@ -292,8 +296,9 @@
           ? (v.name_field === 'http.host' ? '80' : '443')
           : '443, or 80, 443';
     }
-    $('#f-ports').hidden = v.proto !== 'tcp' && v.proto !== 'udp';
-    if (v.proto !== 'tcp' && v.proto !== 'udp') field('ports').value = '';
+    var ported = byName || v.proto === 'tcp' || v.proto === 'udp';
+    $('#f-ports').hidden = !ported;
+    if (!ported) field('ports').value = '';
   }
 
   var previewTimer = null;

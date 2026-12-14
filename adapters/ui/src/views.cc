@@ -611,6 +611,12 @@ auto RuleCells(const json& row) -> json {
   const auto ports = r.value("ports", std::string());
   const auto limit = r.value("limit", std::string());
   out["c_proto"] = r.value("proto", std::string("any"));
+  // A server name with no protocol is held on TCP and in QUIC (UDP),
+  // as the compiler holds it: not every protocol.
+  if (r.value("name_field", std::string()) == "tls.sni" &&
+      (out["c_proto"] == "any" || out["c_proto"] == "")) {
+    out["c_proto"] = "tcp, udp";
+  }
   out["c_src"] = side("src_kind", "src");
   out["c_dst"] = side("dst_kind", "dst");
   // A rule by name says its name where it says where it goes.

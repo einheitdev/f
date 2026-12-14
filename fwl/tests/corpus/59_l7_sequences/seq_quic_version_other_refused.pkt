@@ -1,0 +1,40 @@
+name: "QUIC: another version's flow refused by quic.version, v1 and v2 by name"
+# f-l7 reads the ClientHello of QUIC versions 1 and 2 only: a flow whose
+# first long header is another version's has no name to read, and a
+# rule by name lets it through. `quic.version == other` names those
+# flows. The rule holds UDP alone (a TCP flow has no QUIC version), and
+# is decided from the flow's first datagram.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and quic.version == other
+  drop if pkt.dst_port == 443 and tls.sni == "www.tiktok.com"
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "another version's long header: held, then denied by quic.version"
+    builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, payload_hex="c0ff00001d0800010203040506070401010101000000000000000000000000000000000000000000000000000000000000000000000000")
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: deny, rule: 0 }
+  - name: "its next datagram is dropped"
+    builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, payload_hex="4100112233")
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "a version 1 Initial with another name: allowed by the redirect"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, sni="www.example.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: allow, rule: 2 }
+  - name: "a version 2 Initial naming the blocked name: denied by name"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40002, sni="www.tiktok.com", version=2)
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: deny, rule: 1 }
+  - name: "a TCP flow to 443 is no QUIC flow: its SYN goes through"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40003, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }

@@ -235,6 +235,11 @@ struct Counters {
 auto CounterValues(const Counters& c)
     -> std::vector<std::pair<std::string_view, int64_t>>;
 
+/// Sends `packet` by `hop`, counting how it left (`link_sent`,
+/// `link_fallback`, `send_errors`). True if it did.
+auto SendCounted(Sender* sender, std::span<const uint8_t> packet,
+                 const Hop& hop, Counters* counters) -> bool;
+
 /// What every worker shares: the policy, the caps, the counters.
 class Shared {
  public:
@@ -391,6 +396,9 @@ class Worker {
   /// Where a flow's packets to the server go: the link its forwarded
   /// segments left by, else the interface the park's FIB lookup named.
   [[nodiscard]] auto ServerHop(const Flow& flow) const -> Hop;
+  /// The same for a QUIC flow: the link its held datagrams were sent
+  /// by through the rules (`fwl_l7_hold`), recorded before each copy.
+  [[nodiscard]] auto ServerHop(const QuicFlow& flow) const -> Hop;
   void Free(const FlowId& id);
   void Uncount(Flow& flow);
 

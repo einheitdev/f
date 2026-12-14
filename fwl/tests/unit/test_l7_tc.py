@@ -518,6 +518,148 @@ class TestHold:
     assert pods.events() == [] and pods.ct(C4, S4, 40009, 22) is None
 
 
+# --- QUIC at the pods' park -------------------------------------------------
+
+# A QUIC v1 Initial's first bytes (long header, type 0), and a short
+# header packet.
+INITIAL = b"\xc0\x00\x00\x00\x01" + bytes(1195)
+SHORT = b"\x40" + bytes(60)
+UDP = 17
+
+
+class UdpFlow:
+  """One UDP flow through a pod's two objects, each datagram held to the
+  model (`l7_model.park_udp`), as `TcFlow` holds TCP's."""
+
+  def __init__(self, bench, client, server, cport, sport, *,
+               fail_open=False):
+    self.b = bench
+    self.key = (client, server, cport, sport)
+    self.fail_open = fail_open
+    self.heartbeat = 0
+
+  def beat(self) -> None:
+    self.heartbeat = l7_bench.now_ns()
+    self.b.heartbeat(self.heartbeat)
+
+  def _step(self, frame, payload, side):
+    before = self.b.ct(*self.key, proto=UDP)
+    stats0 = self.b.stats()
+    action, _, _ = self.b.run_skb(frame, 0 if side == "fwd" else 1,
+                                  ingress_ifindex=IFINDEX)
+    after = self.b.ct(*self.key, proto=UDP)
+    events = self.b.events()
+    delta = {k: v - stats0[k] for k, v in self.b.stats().items()
+             if v != stats0[k]}
+    seg = l7_model.Segment(flags=0, paylen=len(payload),
+                           parsed=l7_model.UDP,
+                           quic=l7_model.quic_guarded(payload))
+    if side == "fwd":
+      outcome, model = l7_model.park(before, seg, l7_bench.now_ns(),
+                                     self.heartbeat, self.fail_open,
+                                     tc=True)
+    else:
+      outcome, model = l7_model.reply(before, seg, l7_bench.now_ns())
+    assert (action == XdpAction.DROP) == outcome.drop, (side, action)
+    assert [e.kind for e in events] == (
+      [outcome.copy] if outcome.copy is not None else []), events
+    want = {k: 1 for k in (outcome.stat, outcome.also) if k}
+    assert delta == want, (delta, want)
+    strip = dict(last_seen_ns=0, packets=0, l7_base=0)
+    norm = (lambda v: dataclasses.replace(v, **strip) if v else v)
+    assert norm(after) == norm(model), (after, model)
+    return action, events, after, outcome.stat
+
+  def send(self, payload):
+    c, s, cp, sp = self.key
+    return self._step(l7_bench.datagram(c, s, cp, sp, payload), payload,
+                      "fwd")
+
+  def reply(self, payload):
+    c, s, cp, sp = self.key
+    return self._step(l7_bench.datagram(s, c, sp, cp, payload), payload,
+                      "reply")
+
+  def verdict(self, state, rule=0):
+    assert self.b.verdict(*self.key, state, rule=rule, proto=UDP)
+
+
+@_SKIP_NO_BPF
+class TestQuic:
+  """A rule on tls.* naming no protocol holds QUIC in the pods'
+  @tc_ingress as at a gateway (FWL_V04_SPEC.md § Layer 7, "QUIC"); a
+  held datagram is copied and dropped at once, and f-l7 sends it on by
+  the raw socket."""
+
+  def test_the_hold_reads_udp_and_the_code_is_in(self):
+    files = emitter.emit_bundle(_pods())
+    for name in ("pods.tc_ingress.bpf.c", "pods.tc_egress.bpf.c"):
+      assert "#define FWL_L7_UDP 1" in files[name], name
+    src = files["pods.tc_ingress.bpf.c"]
+    udp = src[src.index("static __always_inline int fwl_l7_park_udp("):]
+    udp = udp[:udp.index("\n}\n")]
+    assert "fwl_l7_copy(" in udp and "fwl_l7_quic_guarded(" in udp
+    # Its first bytes are read into the scratch, not onto the stack.
+    g = src[src.index("static __always_inline int fwl_l7_quic_guarded("):]
+    g = g[:g.index("\n}\n")]
+    assert "fwl_l7_quic_slot()" in g and "__u8 b[" not in g
+
+  def test_a_rule_for_tcp_alone_holds_no_udp(self):
+    files = emitter.emit_bundle(_analyze(PODS.format(
+      egress="allow\n", attrs="").replace(
+        "drop if pkt.dst_port == 443", "drop if pkt.proto == tcp and "
+        "pkt.dst_port == 443")))
+    assert "#define FWL_L7_UDP 0" in files["pods.tc_ingress.bpf.c"]
+
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_held_then_allowed_and_guarded(self, pods, client, server):
+    f = UdpFlow(pods, client, server, 41000, 443)
+    f.beat()
+    act, events, e, stat = f.send(INITIAL)
+    assert (act, stat, e.l7_state) == (XdpAction.DROP, "copy",
+                                       l7_abi.L7_PENDING)
+    ev = events[0]
+    assert (ev.proto, ev.ifindex, ev.kind) == (UDP, IFINDEX,
+                                               l7_abi.KIND_PENDING)
+    assert ev.data.endswith(INITIAL)
+    f.verdict(l7_abi.L7_ALLOW, rule=1)
+    assert f.send(SHORT)[0] == XdpAction.PASS
+    assert f.reply(SHORT)[0] == XdpAction.PASS
+    act, events, _, stat = f.send(INITIAL)
+    assert (act, stat, events[0].kind) == (XdpAction.DROP, "guard_copy",
+                                           l7_abi.KIND_GUARD)
+
+  def test_denied_both_ways(self, pods):
+    f = UdpFlow(pods, C4, S4, 41001, 443)
+    f.beat()
+    f.send(INITIAL)
+    f.verdict(l7_abi.L7_DENY)
+    assert f.send(SHORT)[3] == "deny_drop"
+    # The server's datagram, at the pod's own veth's egress.
+    assert f.reply(SHORT)[3] == "reply_deny_drop"
+
+  def test_the_copies_are_capped(self, pods):
+    f = UdpFlow(pods, C4, S4, 41002, 443)
+    f.beat()
+    for _ in range(l7_abi.COPIES_UDP):
+      f.send(INITIAL)
+    assert f.send(INITIAL)[3] == "copy_cap"
+
+  def test_f_l7_gone_closed_and_bypass(self, pods, pods_open):
+    f = UdpFlow(pods, C4, S4, 41003, 443)
+    assert f.send(INITIAL)[3] == "unavailable_drop"
+    g = UdpFlow(pods_open, C4, S4, 41004, 443, fail_open=True)
+    act, _, e, stat = g.send(INITIAL)
+    assert (act, stat, e.l7_rule) == (XdpAction.PASS, "unavailable_bypass",
+                                      l7_abi.RULE_BYPASS)
+
+  def test_another_port_is_not_touched(self, pods):
+    pods.heartbeat(l7_bench.now_ns())
+    act, _, _ = pods.run_skb(l7_bench.datagram(C4, S4, 41005, 53, SHORT))
+    assert act == XdpAction.PASS
+    assert pods.events() == [] and pods.ct(C4, S4, 41005, 53, UDP) is None
+
+
 # --- The mark at @tc_egress ------------------------------------------------
 
 

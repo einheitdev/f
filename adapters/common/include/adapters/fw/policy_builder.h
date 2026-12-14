@@ -74,9 +74,12 @@ struct BuilderRule {
 auto ReadsName(std::string_view statement) -> bool;
 
 /// The ports a name rule holds for f-l7, as `fwl compile` writes them
-/// (`tcp/443`, `tcp/80,8080`, `tcp/8000-8080`, `tcp/table web`); empty
-/// when its FWL names them some way this cannot read.
-auto HeldPortsText(std::string_view statement) -> std::string;
+/// (`tcp/443`, `tcp/80,8080`, `tcp/8000-8080`, `tcp/table web`), one
+/// entry a protocol: a rule on tls.* naming none holds TCP and QUIC's
+/// UDP (`tcp/443`, `udp/443`). Empty when its FWL names them some way
+/// this cannot read.
+auto HeldPortsText(std::string_view statement)
+    -> std::vector<std::string>;
 
 /// Keep `zone`'s established shortcut in step with its rules by name
 /// (FWL_V04_SPEC.md § Layer 7, `and not l7`). With a rule by name, an

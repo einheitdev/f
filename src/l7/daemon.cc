@@ -34,20 +34,6 @@ constexpr size_t kIdDport = kIdSport + 2;
 constexpr size_t kIpv6PayloadLen = 4;
 constexpr size_t kIpv6NextHeader = 6;
 
-/// Sends `packet` by `hop`, counting how it left. True if it did.
-auto SendCounted(Sender* sender, std::span<const uint8_t> packet,
-                 const Hop& hop, Counters* counters) -> bool {
-  auto result = sender->Send(packet, hop);
-  if (result == SendResult::kLink) {
-    counters->link_sent.fetch_add(1, std::memory_order_relaxed);
-  } else if (result == SendResult::kRoute && hop.link) {
-    counters->link_fallback.fetch_add(1, std::memory_order_relaxed);
-  } else if (result == SendResult::kFailed) {
-    counters->send_errors.fetch_add(1, std::memory_order_relaxed);
-  }
-  return result != SendResult::kFailed;
-}
-
 /// Packets to the server, by one hop.
 class IfSink : public PacketSink {
  public:
@@ -112,6 +98,19 @@ void Bump(std::atomic<uint64_t>& c) {
 }
 
 }  // namespace
+
+auto SendCounted(Sender* sender, std::span<const uint8_t> packet,
+                 const Hop& hop, Counters* counters) -> bool {
+  auto result = sender->Send(packet, hop);
+  if (result == SendResult::kLink) {
+    counters->link_sent.fetch_add(1, std::memory_order_relaxed);
+  } else if (result == SendResult::kRoute && hop.link) {
+    counters->link_fallback.fetch_add(1, std::memory_order_relaxed);
+  } else if (result == SendResult::kFailed) {
+    counters->send_errors.fetch_add(1, std::memory_order_relaxed);
+  }
+  return result != SendResult::kFailed;
+}
 
 auto KeyBytes(const Tuple& key, std::array<uint8_t, sizeof(ConnKey6)>* out,
               uint8_t proto) -> std::span<const uint8_t> {
@@ -306,6 +305,14 @@ auto Worker::Retained() const -> size_t {
 }
 
 auto Worker::ServerHop(const Flow& flow) const -> Hop {
+  Hop hop{.ifindex = flow.egress_ifindex};
+  if (maps_.hops != nullptr) {
+    hop.link = maps_.hops->Lookup(flow.key);
+  }
+  return hop;
+}
+
+auto Worker::ServerHop(const QuicFlow& flow) const -> Hop {
   Hop hop{.ifindex = flow.egress_ifindex};
   if (maps_.hops != nullptr) {
     hop.link = maps_.hops->Lookup(flow.key);

@@ -41,11 +41,12 @@ struct FieldSpec {
   Field field;
 };
 
-constexpr std::array<FieldSpec, 13> kFields = {{
+constexpr std::array<FieldSpec, 14> kFields = {{
     {.name = "tls.present", .field = Field::kTlsPresent},
     {.name = "tls.sni", .field = Field::kTlsSni},
     {.name = "tls.alpn", .field = Field::kTlsAlpn},
     {.name = "tls.ech", .field = Field::kTlsEch},
+    {.name = "quic.version", .field = Field::kQuicVersion},
     {.name = "http.present", .field = Field::kHttpPresent},
     {.name = "http.host", .field = Field::kHttpHost},
     {.name = "pkt.proto", .field = Field::kProto},
@@ -435,7 +436,7 @@ auto CondReader::Addrs(const json& j, Expr e, const std::string& at)
   return e;
 }
 
-/// The flags, `tls.alpn`, `tls.ech` and `pkt.proto`.
+/// The flags, `tls.alpn`, `tls.ech`, `quic.version` and `pkt.proto`.
 auto Others(const json& j, Expr e, const std::string& at) -> Result<Expr> {
   switch (e.field) {
     case Field::kTlsPresent:
@@ -472,6 +473,26 @@ auto Others(const json& j, Expr e, const std::string& at) -> Result<Expr> {
         return Error(std::format("{}: tls.ech is present or none", at));
       }
       e.flag = v == "present";
+      return e;
+    }
+    case Field::kQuicVersion: {
+      if (e.op != Op::kEq && e.op != Op::kNe) {
+        return Refuse(at);
+      }
+      if (auto s = Shape(j, {"field", "op", "value"}, {}, at); !s) {
+        return Error(s.error());
+      }
+      auto v = String(j["value"]).value_or("");
+      if (v == "v1") {
+        e.quic = QuicVersion::kV1;
+      } else if (v == "v2") {
+        e.quic = QuicVersion::kV2;
+      } else if (v == "other") {
+        e.quic = QuicVersion::kOther;
+      } else {
+        return Error(
+            std::format("{}: quic.version is v1, v2 or other", at));
+      }
       return e;
     }
     case Field::kProto: {

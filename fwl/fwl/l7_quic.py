@@ -455,6 +455,10 @@ class Reader:
         return KIND_MALFORMED
       if h.type in (SHORT, OTHER_VERSION):
         self.status = NOT_QUIC
+        # Another version's long header still says its version
+        # (`quic.version == other`).
+        if h.type == OTHER_VERSION:
+          self.version = h.version
         return KIND_OTHER
       if h.type != INITIAL:
         return KIND_OTHER

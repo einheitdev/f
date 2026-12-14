@@ -239,6 +239,51 @@ TEST(L7EvalCmpTest, EchAndPresence) {
   EXPECT_FALSE(Holds(alpn, Facts{}, Flow(443), t));
 }
 
+TEST(L7EvalCmpTest, QuicVersion) {
+  MemoryTables t;
+  Expr other = Cmp(Field::kQuicVersion, Op::kEq);
+  other.quic = QuicVersion::kOther;
+  Facts v1;
+  v1.quic_version = QuicVersion::kV1;
+  Facts unknown;
+  unknown.quic_version = QuicVersion::kOther;
+  EXPECT_TRUE(Holds(other, unknown, Flow(443), t));
+  EXPECT_FALSE(Holds(other, v1, Flow(443), t));
+  other.op = Op::kNe;
+  EXPECT_TRUE(Holds(other, v1, Flow(443), t));
+  // A flow with no long header (TCP, a short header): absent, `ne`
+  // included.
+  EXPECT_FALSE(Holds(other, SniFacts("x"), Flow(443), t));
+  EXPECT_FALSE(Holds(other, Facts{}, Flow(443), t));
+}
+
+TEST(L7RulesetTest, QuicVersionIsReadAndChecked) {
+  const std::string ech =
+      "\"field\": \"tls.ech\",\n                  \"op\": \"eq\",\n"
+      "                  \"value\": \"present\"";
+  std::string text = CompiledText();
+  auto at = text.find(ech);
+  ASSERT_NE(at, std::string::npos);
+  for (const auto* value : {"v1", "v2", "other"}) {
+    std::string t = text;
+    t.replace(at, ech.size(),
+              std::format("\"field\": \"quic.version\", \"op\": \"ne\", "
+                          "\"value\": \"{}\"",
+                          value));
+    EXPECT_TRUE(LoadRuleset(t)) << value;
+  }
+  std::string bad = text;
+  bad.replace(at, ech.size(),
+              "\"field\": \"quic.version\", \"op\": \"eq\", "
+              "\"value\": \"3\"");
+  EXPECT_FALSE(LoadRuleset(bad));
+  bad = text;
+  bad.replace(at, ech.size(),
+              "\"field\": \"quic.version\", \"op\": \"gt\", "
+              "\"value\": \"v1\"");
+  EXPECT_FALSE(LoadRuleset(bad));
+}
+
 TEST(L7EvalCmpTest, PortOperators) {
   MemoryTables t;
   t.Ports(4).insert(8443);

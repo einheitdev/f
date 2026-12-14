@@ -174,11 +174,16 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
   if (q.proto == "icmp" && (q.src_port != 0 || q.dst_port != 0)) {
     return std::unexpected(std::string("icmp has no ports"));
   }
-  if ((!q.sni.empty() || !q.host.empty()) && q.proto != "tcp") {
+  if (!q.host.empty() && q.proto != "tcp") {
     return std::unexpected(std::string(
-        "a name is asked of a TCP connection here: a TLS ClientHello or "
-        "an HTTP request (a rule on tls.* that names no protocol decides "
-        "QUIC on UDP the same way)"));
+        "a Host is asked of an HTTP request, which runs on TCP: `tcp` "
+        "with `host`"));
+  }
+  if (!q.sni.empty() && q.proto != "tcp" && q.proto != "udp") {
+    return std::unexpected(std::string(
+        "a server name is asked of a TLS ClientHello, on TCP, or of a "
+        "QUIC connection's Initial packets (HTTP/3), on UDP: `tcp` or "
+        "`udp` with `sni`"));
   }
   return q;
 }

@@ -39,6 +39,8 @@ enum class Field : uint8_t {
   kTlsSni,
   kTlsAlpn,
   kTlsEch,
+  /// `quic.version`: `v1`, `v2` or `other`, in `Expr::quic`.
+  kQuicVersion,
   kHttpPresent,
   kHttpHost,
   kProto,
@@ -94,6 +96,8 @@ struct Expr {
   Op op = Op::kTrue;
   /// `tls.ech`: `present` is true.
   bool flag = false;
+  /// `quic.version`'s value.
+  QuicVersion quic = QuicVersion::kAbsent;
   /// A name (canonical), a `.suffix`, or an ALPN protocol's bytes.
   std::string text;
   /// `in_table`, by the table's id.

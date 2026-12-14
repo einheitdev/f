@@ -1,8 +1,0 @@
-name: "quic.version is not read yet: tls.* covers TLS in QUIC"
-source_fw: |
-  @xdp(eth0)
-  drop if pkt.dst_port == 443 and quic.version == "1"
-test_packet:
-  builder: tcp(syn=true)
-expected:
-  compiles: false

@@ -40,6 +40,13 @@ transcript:
       default and eth0, inside the kind nodes): L2 and L4 still pass;
   L10. f-l7 killed: it comes back, connects to fd again, and decides as
       before;
+  L15. HTTP/3's first packets (QUIC Initials) on UDP 443, which the
+      FQDNPolicy lists too: from a tls pod on each node, both families,
+      the allowed name reaches the web server (held, read, sent on, the
+      server's hash of the Initial the client's own), another name on
+      the same address gets nothing (QUIC has no reset: dropped), a pod
+      on one node reaches the server pod on the other by name, and a
+      plain pod is not held;
   L11. f-l7 under the runtime's default seccomp profile (RuntimeDefault),
       which refuses bpf(2): its container runs and is NOT Ready (so the
       rollout stops at the first node), its log says why, and `kubectl f
@@ -48,8 +55,9 @@ transcript:
 
 Then a FirewallPolicy that drops by name (docs/kubernetes.md, "Dropping
 by name"), `no-evil`, selecting the `plain` pods: evil.allowed.test by
-TLS SNI on 443 and by HTTP Host on 80 (the web servers answer a plain
-HTTP request head on 80 with its SHA-256 too); and beside it `no-www`,
+TLS SNI on 443 (its rule names no protocol, so it holds QUIC too) and by
+HTTP Host on 80 (the web servers answer a plain HTTP request head on 80
+with its SHA-256 too); and beside it `no-www`,
 selecting the `tls` pods, dropping www.allowed.test by SNI, the name
 their FQDNPolicy admits:
 
@@ -71,7 +79,10 @@ their FQDNPolicy admits:
       either name;
   L14. its drops by name, and `no-www`'s of L12, reach `f-agent drops`
       and `kubectl f drops`' line naming the FirewallPolicy, its rule and
-      the name.
+      the name;
+  L16. QUIC by the FirewallPolicy: from a plain pod on each node, both
+      families, an Initial naming www.allowed.test reaches the web
+      server and one naming evil.allowed.test is dropped.
 
 Never touches the machine's own network: the cluster's nodes and the
 web servers are containers on kind's docker network, and the sysctls of
@@ -110,10 +121,13 @@ POLICY = {
     "podSelector": {"matchLabels": {"role": "tls"}},
     "tls": {"requireSNIMatch": True},
     "egress": [{"names": ["www.allowed.test", "in.allowed.test"],
-                "ports": [{"protocol": "TCP", "port": PORT}]}]}}
+                "ports": [{"protocol": "TCP", "port": PORT},
+                          {"protocol": "UDP", "port": PORT}]}]}}
 
 # The servers: the first TLS record's SHA-256 (or a plain HTTP request
 # head's), then close. Both families on one socket, on 443 and on 80.
+# And on UDP 443, each datagram's SHA-256: a QUIC client's Initial, as
+# it arrived.
 SERVER = r"""
 import hashlib, socket, threading
 def need(buf):
@@ -148,7 +162,15 @@ def listen(port):
   while True:
     c, _ = s.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
+def datagrams():
+  u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+  u.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+  u.bind(("::", 443))
+  while True:
+    d, peer = u.recvfrom(65536)
+    u.sendto(hashlib.sha256(d).hexdigest().encode() + b"\n", peer)
 threading.Thread(target=listen, args=(80,), daemon=True).start()
+threading.Thread(target=datagrams, daemon=True).start()
 listen(443)
 """
 
@@ -198,6 +220,31 @@ except socket.timeout:
 print(word, addr[0], round(time.monotonic() - t0, 2))
 """
 
+# A QUIC client's first datagram: argv host, family, the Initial in hex
+# (built on the host, `initial`). Prints OK (the server's hash is the
+# Initial's), TIMEOUT (nothing came back: a box cannot reset QUIC),
+# NOCONN, BAD, and the seconds it took.
+QUIC_CLIENT = r"""
+import hashlib, socket, sys, time
+host, fam, dg = sys.argv[1], sys.argv[2], bytes.fromhex(sys.argv[3])
+af = socket.AF_INET6 if fam == "6" else socket.AF_INET
+t0 = time.monotonic()
+try:
+  addr = socket.getaddrinfo(host, 443, af, socket.SOCK_DGRAM)[0][4]
+  s = socket.socket(af, socket.SOCK_DGRAM)
+  s.settimeout(2)
+  s.sendto(dg, addr)
+except OSError as e:
+  print("NOCONN", type(e).__name__, round(time.monotonic() - t0, 2))
+  sys.exit()
+try:
+  got = s.recv(200).decode().strip()
+  word = "OK" if got == hashlib.sha256(dg).hexdigest() else "BAD"
+except socket.timeout:
+  word = "TIMEOUT"
+print(word, addr[0], round(time.monotonic() - t0, 2))
+"""
+
 # The second FirewallPolicy of L12: the tls pods, by the name their
 # FQDNPolicy admits.
 NO_WWW = {
@@ -234,8 +281,7 @@ FIREWALL = {
       "endpoints pods\n"
       "@tc_ingress(pods)\n"
       "allow if conntrack(pkt).state in [established, related] and not l7\n"
-      "drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni in "
-      "evil\n"
+      "drop if pkt.dst_port == 443 and tls.sni in evil\n"
       "drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host "
       "ends_with \".evil.test\"\n"
       "drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host == "
@@ -370,6 +416,26 @@ def hello(run, pod, host, family, sni):
           float(words[-1]) if len(words) > 1 else 0.0)
 
 
+def initial(sni):
+  """A QUIC v1 client's first Initial naming `sni`, as a browser's
+  carries its ClientHello (fwl's builder; a fresh connection ID)."""
+  import os  # pylint: disable=import-outside-toplevel
+  sys.path.insert(0, str(REPO / "fwl"))
+  from fwl import l7_hello, l7_quic  # pylint: disable=import-outside-toplevel
+  hello_ = l7_quic.hello_message(l7_hello.client_hello(sni=sni,
+                                                       alpn=["h3"]))
+  return l7_quic.client_initials(hello_, dcid=os.urandom(8))[0]
+
+def quic(run, pod, host, family, sni):
+  """(word, address, seconds) of QUIC_CLIENT in pod demo/<pod>."""
+  ok, out = dual.in_pod(run, pod, "python3", "-c", QUIC_CLIENT, host,
+                        str(family), initial(sni).hex())
+  words = (out or "").split()
+  if not ok or not words:
+    return ("ERROR", "", 0.0)
+  return (words[0], words[1] if len(words) > 2 else "",
+          float(words[-1]) if len(words) > 1 else 0.0)
+
 def f_pods(run):
   """node -> the f pod's object."""
   return {p["spec"]["nodeName"]: p for p in run.kj(
@@ -486,6 +552,24 @@ def scenario(run, results, docker, web, nodes, has6):
       run, a, "in.allowed.test", f, "evil.allowed.test"), "RST"))
   judge(results, "L4. pod to pod across the nodes by name; another SNI "
         "reset", cases)
+  cases = []
+  for pod in (a, b):
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} QUIC www", quic(run, pod, "www.allowed.test", f,
+                                        "www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} QUIC evil", quic(run, pod, "www.allowed.test", f,
+                                         "evil.allowed.test"), "TIMEOUT"),
+      ]
+  for f in fams:
+    cases += [
+      (f"{a} -> srv IPv{f} QUIC", quic(run, a, "in.allowed.test", f,
+                                       "in.allowed.test"), "OK"),
+      (f"plain-0 IPv{f} QUIC evil", quic(run, "plain-0", "www.allowed.test",
+                                         f, "evil.allowed.test"), "OK"),
+    ]
+  judge(results, "L15. QUIC Initials by name: allowed sent on, another "
+        "name dropped, across the nodes; an unselected pod not held", cases)
   w2 = web["l7-web2"]
   cases = [(f"{a} -> web2 IPv{f}", hello(run, a, w2[0 if f == 4 else 1],
                                          f, "www.allowed.test"),
@@ -676,6 +760,18 @@ def firewall_scenario(run, results, nodes, has6):
     ]
   judge(results, "L13. in force: the selected pods' evil name reset by SNI "
         "and Host, both nodes and families; others untouched", cases)
+  cases = []
+  for i in range(len(nodes)):
+    pod = f"plain-{i}"
+    for f in fams:
+      cases += [
+        (f"{pod} IPv{f} QUIC www", quic(run, pod, "www.allowed.test", f,
+                                        "www.allowed.test"), "OK"),
+        (f"{pod} IPv{f} QUIC evil", quic(run, pod, "www.allowed.test", f,
+                                         "evil.allowed.test"), "TIMEOUT"),
+      ]
+  judge(results, "L16. QUIC by the FirewallPolicy: the evil name dropped, "
+        "www sent on, both nodes and families", cases)
 
   pod_a = f_pods(run)[nodes[0]]["metadata"]["name"]
   dropped = [d for d in agent_json(run, pod_a, "drops")
@@ -829,7 +925,7 @@ def main():
       run.sh(args.kind, "delete", "cluster", "--name", args.name,
              check=False)
   print()
-  ok = len(results) == 14
+  ok = len(results) == 16
   for name, (passed, detail) in results.items():
     print(f"{'PASS' if passed else 'FAIL'}  {name}: {detail}")
     ok &= passed

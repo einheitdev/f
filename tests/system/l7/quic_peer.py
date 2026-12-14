@@ -6,9 +6,10 @@ under a Python that has aioquic (Debian's python3-aioquic, or a venv):
 
   quic_peer.py server <cert> <key> <log> <addr> [<addr> ...]
       Serves HTTP/3 on UDP 443 of each address. Every request gets 200
-      and a body naming the ClientHello's server name and the QUIC
-      version, and every ClientHello the server reads (one per
-      connection, again after a Retry) is a JSON line in <log>. Prints
+      and a body naming the ClientHello's server name, the QUIC version
+      and the address the connection came from, and every ClientHello
+      the server reads (one per connection, again after a Retry) is a
+      JSON line in <log>. Prints
       "ready" once it listens.
 
   quic_peer.py server --retry ...
@@ -86,8 +87,12 @@ class Server(QuicConnectionProtocol):
         self._answer(ev.stream_id)
 
   def _answer(self, stream_id):
-    version = self._quic._version  # pylint: disable=protected-access
-    body = f"quic sni={self._sni} version={version:#x}\n".encode()
+    # pylint: disable=protected-access
+    version = self._quic._version
+    # The address the connection came from: which uplink, translated
+    # how, a connection crossed the box by.
+    peer = self._quic._network_paths[0].addr[0]
+    body = f"quic sni={self._sni} version={version:#x} peer={peer}\n".encode()
     self._h3.send_headers(stream_id, [(b":status", b"200"),
                                       (b"content-length",
                                        str(len(body)).encode())])

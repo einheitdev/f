@@ -51,6 +51,8 @@ auto Topics() -> const std::map<std::string, Topic>& {
        {kLook, 4, "What the policy does to one packet, and why",
         {"show verdict wan tcp from 203.0.113.7 to 10.0.0.1:22",
          "show verdict lan tcp from 10.9.0.20 to 203.0.113.9:443 sni "
+         "www.tiktok.com",
+         "show verdict lan udp from 10.9.0.20 to 203.0.113.9:443 sni "
          "www.tiktok.com"}}},
 
       {"configure",

@@ -624,6 +624,11 @@ auto InitialReader::Add(std::span<const uint8_t> datagram) -> DatagramKind {
         h.type == PacketType::kOtherVersion) {
       status_ = HelloStatus::kNotQuic;
       error_ = e;
+      // Another version's long header still says its version
+      // (`quic.version == other`).
+      if (e == QuicError::kNone && h.type == PacketType::kOtherVersion) {
+        version_ = h.version;
+      }
       return e == QuicError::kNone ? DatagramKind::kOther
                                    : DatagramKind::kMalformed;
     }

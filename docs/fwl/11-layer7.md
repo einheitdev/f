@@ -6,7 +6,7 @@ A rule can decide a connection by the name its client asks for: the server name 
 
 XDP never parses a ClientHello. For a connection a Layer 7 rule could apply to, the datapath lets the TCP handshake through, then holds the client's first data segments and copies them to a small daemon, **f-l7**. f-l7 reads the name, evaluates your rules once, and writes the verdict into the connection's conntrack entry. Allowed, it sends the held bytes on, in the client's own segments, and every later packet of the connection is plain forwarding at XDP speed. Denied, both ends get a RST. Nothing is decrypted and nothing is terminated: the handshake is the client's and the server's.
 
-QUIC (HTTP/3) is read the same way, at a gateway's `@xdp` zones: the datapath holds a QUIC connection's first datagrams, the client's Initial packets, and f-l7 reads the ClientHello in them with the keys QUIC lets anyone derive from the packet itself (RFC 9001), decides, and sends the held datagrams on. A rule on `tls.*` that names no protocol holds both TCP and UDP to its ports, so one rule covers a browser over HTTPS and over HTTP/3.
+QUIC (HTTP/3) is read the same way, at a gateway's `@xdp` zones and in Kubernetes pods' `@tc_ingress`: the datapath holds a QUIC connection's first datagrams, the client's Initial packets, and f-l7 reads the ClientHello in them with the keys QUIC lets anyone derive from the packet itself (RFC 9001), decides, and sends the held datagrams on. A rule on `tls.*` that names no protocol holds both TCP and UDP to its ports, so one rule covers a browser over HTTPS and over HTTP/3.
 
 ## A gateway that blocks names
 
@@ -49,10 +49,11 @@ l7: zone 'lan' holds tcp/443 (rule 2), udp/443 (rule 2), tcp/80 (rule 3) for f-l
 | `tls.sni` | the server name in it, lowercase, no trailing dot; absent if none or not a valid name |
 | `tls.alpn` | the protocols it offers (`h2`, `http/1.1`) |
 | `tls.ech` | `present` if it offers Encrypted Client Hello (real or GREASE), else `none` |
+| `quic.version` | a QUIC connection's version: `v1`, `v2`, or `other` (one whose ClientHello f-l7 cannot read) |
 | `http.present` | the connection opened with an HTTP/1.x request line |
 | `http.host` | the first request's `Host`, without its port |
 
-Operators: on a name `==`, `!=`, `ends_with ".suffix"` (the leading dot is required, so the match is by whole labels: `.tiktok.com` matches `www.tiktok.com` and never `nottiktok.com`) and `in <fqdn table>`; on `tls.alpn`, `contains "h2"`; `tls.present` and `http.present` are read bare (`not tls.present`).
+Operators: on a name `==`, `!=`, `ends_with ".suffix"` (the leading dot is required, so the match is by whole labels: `.tiktok.com` matches `www.tiktok.com` and never `nottiktok.com`) and `in <fqdn table>`; on `tls.alpn`, `contains "h2"`; on `tls.ech` and `quic.version`, `==` and `!=`; `tls.present` and `http.present` are read bare (`not tls.present`).
 
 A field f-l7 did not read is **absent**, and every comparison on it is false, `!=` included: `drop if pkt.dst_port == 443 and tls.sni != "a.example"` does not drop a connection without a server name. To drop what is not TLS on 443, say so: `drop if pkt.dst_port == 443 and not tls.present`.
 
@@ -88,7 +89,7 @@ redirect to wan
 
 ## The limits
 
-- **QUIC (HTTP/3)** is read in versions 1 and 2, at a gateway's `@xdp` zones. Another version, or a connection that moved to a new address or port (QUIC's connection migration), has no name to read: an allow-list by name cuts it, a deny-list lets it through. A denied QUIC connection is not reset (QUIC has no reset a box could send); the browser gives up after its own timeout, and Chrome and Firefox then try TCP, where the same rule decides. In an endpoints zone (Kubernetes pods) QUIC is not read yet: there, or where a rule says `pkt.proto == tcp`, the compiler warns about a zone that passes UDP/443, and `drop if pkt.proto == udp and pkt.dst_port == 443` makes browsers fall back to TCP within a second. ([FWL_V04_SPEC.md § QUIC](../FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read))
+- **QUIC (HTTP/3)** is read in versions 1 and 2, at a gateway's `@xdp` zones and in Kubernetes pods. Another version, or a connection that moved to a new address or port (QUIC's connection migration), has no name to read: an allow-list by name cuts it, a deny-list lets it through, and `drop if pkt.dst_port == 443 and quic.version == other` refuses the other versions. A denied QUIC connection is not reset (QUIC has no reset a box could send); the browser gives up after its own timeout, and Chrome and Firefox then try TCP, where the same rule decides. Where a rule says `pkt.proto == tcp`, the compiler warns about a zone that passes UDP/443, and `drop if pkt.proto == udp and pkt.dst_port == 443` makes browsers fall back to TCP within a second. ([FWL_V04_SPEC.md § QUIC](../FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read))
 - **`http.host` judges the first request only.** A keep-alive connection carries more requests, to whatever `Host` they name; f decides the connection once. Rules on paths, methods or other headers are refused for that reason: they need a proxy that sees every request.
 - **`tls.sni` cannot see HTTP/2 connection coalescing.** A browser may send requests for several names over one connection opened for the first; f sees only that one.
 - **Encrypted Client Hello.** `tls.sni` is the name the client puts in the clear in its ClientHello. Most clients put the name they are connecting to there. A client using Encrypted Client Hello (Chrome and Firefox do, for sites whose DNS publishes an ECH key, which today means most sites on Cloudflare) puts the name of the provider there instead, such as `cloudflare-ech.com`; the real name is encrypted and f does not see it. For those connections a rule on `tls.sni` cannot tell one site from another on the same provider. Pair name rules with DNS observation on the clients' DNS, and keep the clients on a resolver the policy trusts. f never decrypts anything: if a name is hidden from f, it stays hidden. The compiler warns about an allow-list by `tls.sni`, where this matters most.

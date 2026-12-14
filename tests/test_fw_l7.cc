@@ -46,16 +46,43 @@ auto Has(const std::string& hay, const std::string& needle) -> bool {
 // -- the words of `set rule` ------------------------------------------
 
 TEST(L7RuleWords, ASuffixIsTlsOn443UnlessSaidOtherwise) {
+  // No protocol: the rule holds TLS on TCP and QUIC (HTTP/3) alike, as
+  // the compiler holds a rule on tls.* that names none.
   const auto r = fw::ParseRuleWords(
       {"drop", "tls.sni", "ends_with", ".TikTok.com."});
   ASSERT_TRUE(r.has_value()) << r.error();
   EXPECT_FALSE(r->plain);
-  EXPECT_EQ(r->rule.proto, "tcp");
+  EXPECT_EQ(r->rule.proto, "");
   EXPECT_EQ(r->rule.ports, std::vector<int>{443});
   EXPECT_EQ(r->rule.name_value, ".tiktok.com");
   EXPECT_EQ(fw::RenderRule(r->rule).value(),
+            "drop if pkt.dst_port == 443 and tls.sni ends_with "
+            "\".tiktok.com\"");
+}
+
+TEST(L7RuleWords, TcpOrUdpHoldsTheOne) {
+  const auto tcp = fw::ParseRuleWords(
+      {"drop", "tcp", "tls.sni", "is", "a.example"});
+  ASSERT_TRUE(tcp.has_value()) << tcp.error();
+  EXPECT_EQ(fw::RenderRule(tcp->rule).value(),
             "drop if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni "
-            "ends_with \".tiktok.com\"");
+            "== \"a.example\"");
+  const auto udp = fw::ParseRuleWords(
+      {"drop", "udp", "tls.sni", "is", "a.example"});
+  ASSERT_TRUE(udp.has_value()) << udp.error();
+  EXPECT_EQ(fw::RenderRule(udp->rule).value(),
+            "drop if pkt.proto == udp and pkt.dst_port == 443 and tls.sni "
+            "== \"a.example\"");
+  // The form reads each back as it wrote it.
+  for (const auto* text :
+       {"drop if pkt.dst_port == 443 and tls.sni == \"a.example\"",
+        "drop if pkt.proto == udp and pkt.dst_port == 443 and tls.sni == "
+        "\"a.example\""}) {
+    const auto back = fw::ParseRule(text);
+    ASSERT_TRUE(back.has_value()) << text;
+    EXPECT_EQ(fw::RenderRule(*back).value(), text);
+    EXPECT_EQ(fw::RuleFromForm(fw::FormFields(*back)).value(), *back);
+  }
 }
 
 TEST(L7RuleWords, TheHostIsHttpOn80AndPortsAreKept) {
@@ -64,6 +91,7 @@ TEST(L7RuleWords, TheHostIsHttpOn80AndPortsAreKept) {
   ASSERT_TRUE(r.has_value()) << r.error();
   EXPECT_EQ(r->rule.ports, std::vector<int>{80});
   EXPECT_EQ(r->rule.name_op, "==");
+  EXPECT_EQ(r->rule.proto, "tcp");
   const auto p = fw::ParseRuleWords(
       {"allow", "tcp", "8443", "tls.sni", "==", "a.example", "from",
        "10.9.0.0/24"});
@@ -82,8 +110,7 @@ TEST(L7RuleWords, ATableOfNames) {
     const auto r = fw::ParseRuleWords(words);
     ASSERT_TRUE(r.has_value()) << r.error();
     EXPECT_EQ(fw::RenderRule(r->rule).value(),
-              "drop if pkt.proto == tcp and pkt.dst_port == 443 and "
-              "tls.sni in blocked_names");
+              "drop if pkt.dst_port == 443 and tls.sni in blocked_names");
   }
 }
 
@@ -93,10 +120,14 @@ TEST(L7RuleWords, WhatANameCannotBeIsRefusedWithWhy) {
   ASSERT_FALSE(no_dot.has_value());
   EXPECT_TRUE(Has(no_dot.error(), "starts with a dot")) << no_dot.error();
   EXPECT_TRUE(Has(no_dot.error(), "nottiktok.com")) << no_dot.error();
-  const auto udp = fw::ParseRuleWords(
-      {"drop", "udp", "443", "tls.sni", "is", "a.example"});
-  ASSERT_FALSE(udp.has_value());
-  EXPECT_TRUE(Has(udp.error(), "TCP")) << udp.error();
+  const auto icmp =
+      fw::ParseRuleWords({"drop", "icmp", "tls.sni", "is", "a.example"});
+  ASSERT_FALSE(icmp.has_value());
+  EXPECT_TRUE(Has(icmp.error(), "QUIC")) << icmp.error();
+  const auto host_udp = fw::ParseRuleWords(
+      {"drop", "udp", "80", "http.host", "is", "a.example"});
+  ASSERT_FALSE(host_udp.has_value());
+  EXPECT_TRUE(Has(host_udp.error(), "TCP")) << host_udp.error();
   const auto count =
       fw::ParseRuleWords({"count", "n", "tls.sni", "is", "a.example"});
   ASSERT_FALSE(count.has_value());
@@ -160,7 +191,8 @@ TEST(L7Builder, TheFormDefaultsTheProtocolAndPortByTheField) {
                                      {"name_op", "in"},
                                      {"name", "blocked_names"}});
   ASSERT_TRUE(tls.has_value()) << tls.error();
-  EXPECT_EQ(tls->proto, "tcp");
+  // `any`: TLS on TCP and QUIC alike.
+  EXPECT_EQ(tls->proto, "");
   EXPECT_EQ(tls->ports, std::vector<int>{443});
   const auto http = fw::RuleFromForm({{"action", "drop"},
                                       {"name_field", "http.host"},
@@ -200,19 +232,33 @@ TEST(L7Builder, TheViewMarksRowsByNameAndTheHeldPorts) {
 }
 
 TEST(L7Builder, HeldPortsAsTheCompilerWritesThem) {
+  using V = std::vector<std::string>;
+  // A rule on tls.* that names no protocol holds TCP and QUIC's UDP.
   EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port == 443 and tls.sni "
                               "== \"a\""),
-            "tcp/443");
+            (V{"tcp/443", "udp/443"}));
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.proto == tcp and pkt.dst_port "
+                              "== 443 and tls.sni == \"a\""),
+            V{"tcp/443"});
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.proto == udp and pkt.dst_port "
+                              "== 443 and tls.sni == \"a\""),
+            V{"udp/443"});
   EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port in [80, 8080] and "
                               "http.host == \"a\""),
-            "tcp/80,8080");
-  EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port in 8000..8080 and "
-                              "tls.sni == \"a\""),
-            "tcp/8000-8080");
-  EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port in web and tls.sni "
-                              "== \"a\""),
-            "tcp/table web");
-  EXPECT_EQ(fw::HeldPortsText("drop if tls.sni == \"a\""), "");
+            V{"tcp/80,8080"});
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.proto == tcp and pkt.dst_port "
+                              "in 8000..8080 and tls.sni == \"a\""),
+            V{"tcp/8000-8080"});
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.proto == tcp and pkt.dst_port "
+                              "in web and tls.sni == \"a\""),
+            V{"tcp/table web"});
+  EXPECT_TRUE(fw::HeldPortsText("drop if tls.sni == \"a\"").empty());
+  // quic.version is QUIC's alone, and decided by f-l7.
+  EXPECT_EQ(fw::HeldPortsText("drop if pkt.dst_port == 443 and "
+                              "quic.version == other"),
+            V{"udp/443"});
+  EXPECT_TRUE(fw::ReadsName("drop if pkt.dst_port == 443 and quic.version "
+                            "== other"));
   EXPECT_TRUE(fw::ReadsName("x if http.present"));
   EXPECT_FALSE(fw::ReadsName("allow if pkt.dst_port == 443 and not l7"));
   EXPECT_FALSE(fw::ReadsName("drop if pkt.src_ip in tls_hosts"));
@@ -321,8 +367,20 @@ TEST(L7Verdict, TheNameIsPartOfTheQuestion) {
   ASSERT_TRUE(h.has_value()) << h.error();
   EXPECT_EQ(fw::VerdictNameArgs(*h),
             (std::vector<std::string>{"--host", "a.example"}));
+  // QUIC: a server name on UDP, read from its Initial packets.
+  const auto quic = fw::ParseVerdictWords({"lan", "udp", "from",
+                                           "10.9.0.20", "to",
+                                           "203.0.113.9:443", "sni",
+                                           "a.example"});
+  ASSERT_TRUE(quic.has_value()) << quic.error();
+  EXPECT_EQ(fw::VerdictNameArgs(*quic),
+            (std::vector<std::string>{"--sni", "a.example"}));
   EXPECT_FALSE(fw::ParseVerdictWords({"lan", "udp", "from", "10.9.0.20",
-                                      "to", "203.0.113.9:443", "sni",
+                                      "to", "203.0.113.9:80", "host",
+                                      "a.example"})
+                   .has_value());
+  EXPECT_FALSE(fw::ParseVerdictWords({"lan", "icmp", "from", "10.9.0.20",
+                                      "to", "203.0.113.9", "sni",
                                       "a.example"})
                    .has_value());
   EXPECT_FALSE(fw::ParseVerdictWords({"lan", "tcp", "from", "10.9.0.20",

@@ -124,7 +124,9 @@ SNI_SLOTS = 8
 # head the node reads per packet (its selector, a fed table, the
 # policy's own hold predicate for `l7`) and rules by name of each form
 # (an exact name, a suffix, a table of names, an HTTP Host), with an
-# allow f-l7 reads carried into each.
+# allow f-l7 reads carried into each. Its rules on tls.* name no
+# protocol, so they hold QUIC (UDP) as well as TCP: the park's UDP code
+# is in the program.
 FW_L7 = textwrap.dedent("""\
   table blocked {
     kind = fqdn
@@ -140,13 +142,9 @@ FW_L7 = textwrap.dedent("""\
   @tc_ingress(pods)
   allow if conntrack(pkt).state in [established, related] and not l7
   allow if pkt.dst_ip in ours
-  drop if pkt.proto == udp and pkt.dst_port == 443
-  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
-    and tls.sni == "www.tiktok.com"
-  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
-    and tls.sni ends_with ".tiktok.com"
-  drop if pkt.proto == tcp and pkt.dst_port in [443, 8443]
-    and tls.sni in blocked
+  drop if pkt.dst_port in [443, 8443] and tls.sni == "www.tiktok.com"
+  drop if pkt.dst_port in [443, 8443] and tls.sni ends_with ".tiktok.com"
+  drop if pkt.dst_port in [443, 8443] and tls.sni in blocked
   drop if pkt.proto == tcp and pkt.dst_port == 80 and http.host in blocked
   """)
 

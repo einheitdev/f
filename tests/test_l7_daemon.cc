@@ -1351,6 +1351,46 @@ TEST_F(QuicDaemonTest, NotQuicIsDecidedAtOnceWithNoName) {
   EXPECT_EQ(shared->counters.absent.load(), 1U);
 }
 
+TEST_F(QuicDaemonTest, AnotherVersionIsDecidedByQuicVersion) {
+  // `drop if pkt.dst_port == 443 and quic.version == other` before the
+  // rules by name: a version f-l7 cannot read is refused, not let
+  // through with its name unread.
+  std::string rs = Ruleset();
+  const std::string first = R"({"rule": 0, "line": 3,)";
+  auto at = rs.find(first);
+  ASSERT_NE(at, std::string::npos);
+  // Rule 0 reads quic.version instead of the name.
+  const std::string sni =
+      R"({"field": "tls.sni", "op": "ends_with", "value": ".bad.example"})";
+  auto s = rs.find(sni, at);
+  ASSERT_NE(s, std::string::npos);
+  rs.replace(s, sni.size(),
+             R"({"field": "quic.version", "op": "eq", "value": "other"})");
+  Reset(Limits{}, rs);
+  PendUdp();
+  auto other = Initials(Message("www.good.example"), 1)[0];
+  other[1] = 0xff;
+  FeedDatagram(other);
+  auto v = UdpEntry();
+  EXPECT_EQ(v.l7_state, static_cast<uint8_t>(State::kDeny));
+  EXPECT_EQ(v.l7_rule, 0);
+  EXPECT_TRUE(sender.sent.empty());
+  // A version 1 flow on another tuple is not that rule's: allowed.
+  ConnValue p{};
+  p.state = 0x01;
+  p.l7_state = static_cast<uint8_t>(State::kPending);
+  p.l7_base = kBase;
+  p.l7_rule = kRuleNone;
+  ct.entries[UdpKeyOf(KeyTuple(61001))] = p;
+  worker->OnRecord(
+      UdpRecord(UdpPacket(KeyTuple(61001),
+                          Initials(Message("www.good.example"), 1)[0]),
+                Kind::kPending, KeyTuple(61001)),
+      0);
+  EXPECT_EQ(ct.entries[UdpKeyOf(KeyTuple(61001))].l7_state,
+            static_cast<uint8_t>(State::kAllow));
+}
+
 TEST_F(QuicDaemonTest, AConflictingInitialIsNeverSent) {
   PendUdp();
   auto good = Initials(Message("www.good.example"), 1);
@@ -1386,6 +1426,40 @@ TEST_F(QuicDaemonTest, TheGuardSendsOnARetransmissionAndTheServersDcid) {
   EXPECT_EQ(Payload(sender.sent[0]), again[0]);
   EXPECT_EQ(Payload(sender.sent[1]), ack);
   EXPECT_EQ(shared->counters.quic_guard_sent.load(), 2U);
+}
+
+TEST_F(QuicDaemonTest, HeldDatagramsGoOnTheLinkTheRulesSentThemBy) {
+  // The datapath records the link before each copy reaches f-l7
+  // (`fwl_l7_hold`): the held Initials and a guarded retransmission go
+  // as frames on it, as a TCP flow's bytes do.
+  FakeHops hops;
+  worker->Rebind(CtMaps{.ct4 = &ct, .ct6 = nullptr, .hops = &hops}, &sender,
+                 &drops);
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  PendUdp();
+  auto ds = Initials(Message("www.good.example"), 2);
+  FeedDatagram(ds[0]);
+  FeedDatagram(ds[1]);
+  auto again =
+      Initials(Message("www.good.example"), 2, {1, 2, 3, 4, 5, 6, 7, 8}, 2);
+  FeedDatagram(again[0], Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 3U);
+  for (const auto& s : sender.sent) {
+    ASSERT_TRUE(s.link.has_value());
+    EXPECT_EQ(s.link->ifindex, kUplink2);
+    EXPECT_EQ(s.link->dmac, Link(kUplink2, 1).dmac);
+    // The raw socket's interface, should the link refuse.
+    EXPECT_EQ(s.ifindex, kWanIf);
+  }
+  EXPECT_EQ(shared->counters.link_sent.load(), 3U);
+  EXPECT_EQ(shared->counters.quic_sent.load(), 2U);
+  EXPECT_EQ(shared->counters.quic_guard_sent.load(), 1U);
+  // The kernel refusing the link: the raw socket, counted as such.
+  sender.refuse_link = true;
+  FeedDatagram(again[1], Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 4U);
+  EXPECT_EQ(shared->counters.link_fallback.load(), 1U);
+  EXPECT_EQ(shared->counters.send_errors.load(), 0U);
 }
 
 TEST_F(QuicDaemonTest, AZeroRttDatagramCopiedBeforeTheVerdictGoesOn) {

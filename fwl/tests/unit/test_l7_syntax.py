@@ -150,7 +150,13 @@ class TestRefused:
     ('drop if pkt.dst_port == 443 and http.path == "/x"\n', "proxy to"),
     ('drop if pkt.dst_port == 443 and http.method == "GET"\n', "proxy to"),
     ('drop if pkt.dst_port == 443 and quic.version == "1"\n',
-     "`tls.*` covers TLS in QUIC"),
+     "`v1`, `v2` or `other`"),
+    ('drop if pkt.dst_port == 443 and quic.dcid == "1"\n',
+     "f-l7 reads `quic.version` and the ClientHello"),
+    ('drop if pkt.proto == tcp and pkt.dst_port == 443 and '
+     'quic.version == other\n', "QUIC's, which runs on UDP"),
+    ('drop if pkt.dst_port == 443 and quic.version == v1 and '
+     'http.host == "a"\n', "no flow has both"),
     ('drop if pkt.dst_port == 443 and tls.cipher == "x"\n',
      "unknown field 'tls.cipher'"),
     ('drop if pkt.dst_port == 443 and tls.sni ends_with "x.example"\n',

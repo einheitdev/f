@@ -119,6 +119,10 @@ struct fwl_l7_scratch {{
   __u32 hop;
   __u32 tfo;
   __u32 redir;
+  // A held datagram's copy, built in `ev` and `data` and put in its
+  // ring by `fwl_l7_after` once the rules have run on the datagram and
+  // its link is on record (`fwl_l7_hold`): its length, 0 for none.
+  __u32 held;
 }};
 
 struct {{
@@ -493,17 +497,17 @@ static __always_inline __u32 fwl_l7_egress(struct xdp_md *ctx,
   return 0;
 }
 
-// Copies the packet as it stands, from its IP header on, into the
-// flow's ring. The ring is chosen by the flow's tuple, so one flow's
-// copies stay in order on one f-l7 worker.
-static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
-                                        const struct fwl_l7_pkt *p,
-                                        __u32 base, __u8 kind,
-                                        __u32 zone_id, __u32 ifindex,
-                                        __u32 tail) {
+// Builds the copy of the packet as it stands, from its IP header on, in
+// the scratch (`ev` and `data`), for `fwl_l7_emit`. Its length, or 0
+// where there is nothing to copy.
+static __always_inline __u32 fwl_l7_fill(struct xdp_md *ctx,
+                                         const struct fwl_l7_pkt *p,
+                                         __u32 base, __u8 kind,
+                                         __u32 zone_id, __u32 ifindex,
+                                         __u32 tail) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
-  if (!s) return;
+  if (!s) return 0;
   __u32 frame = bpf_xdp_get_buff_len(ctx);
   __u32 avail = frame > p->l3_off ? frame - p->l3_off : 0;
   __u32 len = p->pkt_len < avail ? p->pkt_len : avail;
@@ -514,13 +518,13 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
     fwl_l7_bump(FWL_L7_ST_TRUNC);
   }
   // An IPv4 header and a UDP one at least.
-  if (len < 28) return;
+  if (len < 28) return 0;
   // 1 to FWL_L7_COPY_MAX (a power of two) in a form the verifier can
   // prove, which it cannot from the comparisons clang folds together.
   // The value is unchanged: len is already within that range.
   len = ((len - 1) & (FWL_L7_COPY_MAX - 1)) + 1;
   asm volatile("" : "+r"(len));
-  if (bpf_xdp_load_bytes(ctx, p->l3_off, s->data, len)) return;
+  if (bpf_xdp_load_bytes(ctx, p->l3_off, s->data, len)) return 0;
   s->ev.magic = FWL_L7_MAGIC;
   s->ev.version = FWL_L7_VERSION;
   s->ev.kind = kind;
@@ -541,14 +545,41 @@ static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
   s->ev.pad3[2] = 0;
   s->ev.ts_ns = bpf_ktime_get_ns();
   fwl_l7_tuple_of(p, &s->ev.key);
-  __u32 h = p->saddr[0] ^ p->saddr[3] ^ p->daddr[0] ^ p->daddr[3] ^
-            ((__u32)p->sport << 16) ^ p->dport;
+  return len;
+}
+
+// Puts the copy `fwl_l7_fill` built into the flow's ring. The ring is
+// chosen by the flow's tuple, so one flow's copies stay in order on one
+// f-l7 worker.
+static __always_inline void fwl_l7_emit(struct fwl_l7_scratch *s,
+                                        __u32 len) {
+  // Bounded as `fwl_l7_fill` bounds it, for the verifier, which may
+  // read it from the map here.
+  len = ((len - 1) & (FWL_L7_COPY_MAX - 1)) + 1;
+  asm volatile("" : "+r"(len));
+  const struct fwl_l7_tuple *t = &s->ev.key;
+  __u32 h = t->saddr[0] ^ t->saddr[3] ^ t->daddr[0] ^ t->daddr[3] ^
+            ((__u32)t->sport << 16) ^ t->dport;
   h ^= h >> 16;
   h ^= h >> 8;
   long rc;
   switch (h & (FWL_L7_RINGS - 1)) {
 RING_CASES  }
   if (rc) fwl_l7_bump(FWL_L7_ST_RING_FULL);
+}
+
+// Copies the packet as it stands, from its IP header on, into the
+// flow's ring, at once.
+static __always_inline void fwl_l7_copy(struct xdp_md *ctx,
+                                        const struct fwl_l7_pkt *p,
+                                        __u32 base, __u8 kind,
+                                        __u32 zone_id, __u32 ifindex,
+                                        __u32 tail) {
+  __u32 len = fwl_l7_fill(ctx, p, base, kind, zone_id, ifindex, tail);
+  if (!len) return;
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (s) fwl_l7_emit(s, len);
 }
 
 // Passes the segment up to the zone's tc companion (l7_companion.py):
@@ -733,6 +764,29 @@ static __always_inline void fwl_l7_want_hop(const struct fwl_l7_pkt *p) {
   s->redir = 0;
 }
 
+// Holds a UDP datagram for f-l7 in a way that learns its link: its copy
+// is built (`fwl_l7_fill`) and the datagram goes on through the block's
+// rules as the flow's own would (`*rule`: the decided rule's action, or
+// the pending flow's rules for FWL_L7_RULE_NONE), so `fwl_l7_after`
+// records the link they send it by (`fwl_l7_want_hop`), puts the copy in
+// its ring after that, and drops the datagram whatever the rules did. A
+// held QUIC flow has no handshake of its own for the link to be learnt
+// from, as a TCP flow's ACK is; and f-l7 reads the record only once the
+// copy is in the ring. XDP_DROP where nothing could be copied.
+static __always_inline int fwl_l7_hold(struct xdp_md *ctx,
+                                       const struct fwl_l7_pkt *p,
+                                       __u32 base, __u8 kind,
+                                       __u32 zone_id, __u32 ifindex,
+                                       __u32 tail) {
+  __u32 len = fwl_l7_fill(ctx, p, base, kind, zone_id, ifindex, tail);
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  if (!len || !s) return XDP_DROP;
+  s->held = len;
+  fwl_l7_want_hop(p);
+  return FWL_L7_GO;
+}
+
 // Marks the segment as a Fast Open SYN for `fwl_l7_after`.
 static __always_inline void fwl_l7_mark_tfo(void) {
   __u32 z = 0;
@@ -770,7 +824,9 @@ static __always_inline int fwl_l7_quic_guarded(struct xdp_md *ctx,
 // is no handshake to pass: the flow's first datagram makes its entry
 // PENDING and is copied and held, and so is each one after it while the
 // flow is pending, FWL_L7_UDP_COPIES at most; f-l7 reads the client's
-// Initials and on ALLOW sends them on itself. An entry without an L7
+// Initials and on ALLOW sends them on itself. A held datagram goes
+// through the block's rules before it is dropped (`fwl_l7_hold`), so
+// that f-l7 sends it by the link they chose. An entry without an L7
 // state (a flow from before the park, or one this datagram's rewrite
 // made) turns PENDING all the same: f-l7 can decide any datagram, with
 // its fields absent where it cannot read them. After an ALLOW a
@@ -825,12 +881,11 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
     }
     if (v->l7_copies < FWL_L7_COPIES_MAX) {
       v->l7_copies += 1;
-      fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex,
-                  tail);
       fwl_l7_bump(FWL_L7_ST_GUARD_COPY);
-    } else {
-      fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
+      return fwl_l7_hold(ctx, p, v->l7_base, FWL_L7_KIND_GUARD, zone_id,
+                         ifindex, tail);
     }
+    fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
     return XDP_DROP;
   }
   if (fwl_l7_stale(now)) {
@@ -847,12 +902,12 @@ static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
   }
   if (v->l7_copies < FWL_L7_UDP_COPIES) {
     v->l7_copies += 1;
-    fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex,
-                tail);
     fwl_l7_bump(FWL_L7_ST_COPY);
-  } else {
-    fwl_l7_bump(FWL_L7_ST_COPY_CAP);
+    *rule = FWL_L7_RULE_NONE;
+    return fwl_l7_hold(ctx, p, v->l7_base, FWL_L7_KIND_PENDING, zone_id,
+                       ifindex, tail);
   }
+  fwl_l7_bump(FWL_L7_ST_COPY_CAP);
   return XDP_DROP;
 }
 
@@ -1061,6 +1116,14 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   if (!s) return act;
   if (s->hop) fwl_l7_hop_of(ctx, s, act);
+  if (s->held) {
+    // A held datagram (`fwl_l7_hold`): its link is on record now, and
+    // its copy goes to f-l7. It goes no further, whatever the rules did.
+    __u32 len = s->held;
+    s->held = 0;
+    fwl_l7_emit(s, len);
+    return XDP_DROP;
+  }
   if (!s->tfo) return act;
   s->tfo = 0;
   if (act != XDP_PASS && act != XDP_REDIRECT) return act;
@@ -1305,15 +1368,106 @@ static __always_inline int fwl_l7_after(struct xdp_md *ctx, int act) {
 }
 """
 
+_TC_QUIC_GUARDED = """\
+// Whether a datagram of a flow f-l7 allowed goes to f-l7 all the same
+// (the XDP park's `fwl_l7_quic_guarded`), its first bytes read into the
+// scratch rather than onto the stack.
+static __always_inline int fwl_l7_quic_guarded(struct xdp_md *ctx,
+                                               const struct fwl_l7_pkt *p) {
+  if (p->paylen < 5) return 0;
+  __u8 *b = fwl_l7_quic_slot();
+  if (!b ||
+      bpf_skb_load_bytes(ctx, (__u32)p->l3_off + p->l4_off + 8, b, 5))
+    return 1;
+  if (!(b[0] & 0x80)) return 0;
+  __u32 v = ((__u32)b[1] << 24) | ((__u32)b[2] << 16) | ((__u32)b[3] << 8) |
+            b[4];
+  __u8 t = (b[0] >> 4) & 3;
+  if (v == FWL_L7_QUIC_V1 && (t == 1 || t == 2)) return 0;
+  if (v == FWL_L7_QUIC_V2 && (t == 2 || t == 3)) return 0;
+  return 1;
+}
+"""
+
 _TC_PARK_UDP = """\
-// A UDP datagram at an endpoints zone's park: never held there (the
-// hold predicate of a tc block holds TCP alone), so the rules go on.
+// A UDP datagram the hold predicate matched, at an endpoints zone's
+// park: the XDP park's machine (`fwl_l7_park_udp` there), but a held
+// datagram is copied and dropped at once. An endpoints zone records no
+// link: f-l7 sends its flows' packets by the raw socket, through the
+// output path, as the stack forwards the rest of them.
 static __always_inline int fwl_l7_park_udp(struct xdp_md *ctx,
                                            struct fwl_l7_pkt *p,
                                            __u32 zone_id, int fail_open,
                                            __u32 tail, __u32 *rule,
                                            __u64 now) {
-  return FWL_L7_GO;
+  __u32 ifindex = ctx->ingress_ifindex;
+  struct fwl_conn_value *v = fwl_l7_ct(p, 0);
+  if (!v) {
+    v = fwl_l7_ct_new(p, now);
+    if (!v) {
+      fwl_l7_bump(FWL_L7_ST_CT_FULL);
+      return XDP_DROP;
+    }
+    fwl_l7_bump(FWL_L7_ST_UDP_NEW);
+  } else if (v->l7_state == FWL_L7_NONE) {
+    v->l7_base = fwl_l7_udp_base(now);
+    v->l7_guard = 0;
+    v->l7_released = 0;
+    v->l7_copies = 0;
+    v->l7_rule = FWL_L7_RULE_NONE;
+    v->l7_state = FWL_L7_PENDING;
+    fwl_l7_bump(FWL_L7_ST_UDP_NEW);
+  }
+  v->last_seen_ns = now;
+  if (v->l7_state == FWL_L7_DENY) {
+    fwl_l7_bump(FWL_L7_ST_DENY_DROP);
+    return XDP_DROP;
+  }
+  if (v->l7_state == FWL_L7_ALLOW) {
+    *rule = v->l7_rule;
+    if (!fwl_l7_quic_guarded(ctx, p)) {
+      fwl_l7_bump(FWL_L7_ST_DECIDED);
+      return FWL_L7_GO;
+    }
+    if (fwl_l7_stale(now)) {
+      if (fail_open) {
+        fwl_l7_bump(FWL_L7_ST_GUARD_STALE);
+        return FWL_L7_GO;
+      }
+      fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+      return XDP_DROP;
+    }
+    if (v->l7_copies < FWL_L7_COPIES_MAX) {
+      v->l7_copies += 1;
+      fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_GUARD, zone_id, ifindex,
+                  tail);
+      fwl_l7_bump(FWL_L7_ST_GUARD_COPY);
+    } else {
+      fwl_l7_bump(FWL_L7_ST_GUARD_DROP);
+    }
+    return XDP_DROP;
+  }
+  if (fwl_l7_stale(now)) {
+    if (fail_open) {
+      v->l7_guard = 0;
+      v->l7_rule = FWL_L7_RULE_BYPASS;
+      v->l7_state = FWL_L7_ALLOW;
+      *rule = FWL_L7_RULE_BYPASS;
+      fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_BYPASS);
+      return FWL_L7_GO;
+    }
+    fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+    return XDP_DROP;
+  }
+  if (v->l7_copies < FWL_L7_UDP_COPIES) {
+    v->l7_copies += 1;
+    fwl_l7_copy(ctx, p, v->l7_base, FWL_L7_KIND_PENDING, zone_id, ifindex,
+                tail);
+    fwl_l7_bump(FWL_L7_ST_COPY);
+  } else {
+    fwl_l7_bump(FWL_L7_ST_COPY_CAP);
+  }
+  return XDP_DROP;
 }
 """
 
@@ -1335,19 +1489,18 @@ _TC_SWAP = {
   "fwl_l7_ct_new": None,
   "fwl_l7_egress": _TC_EGRESS,
   "fwl_l7_copy": _TC_COPY,
+  "fwl_l7_fill": None,
+  "fwl_l7_emit": None,
+  "fwl_l7_hold": None,
   "fwl_l7_tag": None,
   "fwl_l7_sum": None,
   "fwl_l7_fold": None,
   "fwl_l7_rst_tx": None,
   "fwl_l7_reset": _TC_SEG + "\n" + _TC_RESET,
   "fwl_l7_after": _TC_AFTER,
-  "fwl_l7_quic_guarded": None,
+  "fwl_l7_quic_guarded": _TC_QUIC_GUARDED,
   # Defined beside the tc park's own `fwl_l7_ct_new` (`_TC_CT_NEW`).
   "fwl_l7_udp_base": None,
-  # QUIC is held at a gateway's @xdp park alone, for now: the widest
-  # Kubernetes pods' @tc_ingress has no stack for it
-  # (agent/tests/test_stack_budget.py), and the analyzer holds TCP alone
-  # in a tc block (`l7_rules.rule_protos`).
   "fwl_l7_park_udp": _TC_PARK_UDP,
 }
 
@@ -1376,8 +1529,8 @@ def _swap_functions(text: str, swap: dict) -> str:
 # The tc park's scratch: the XDP park's, and what the park would
 # otherwise hold on its stack.
 _TC_SCRATCH_DECL = SCRATCH_DECL.replace(
-  "  __u32 redir;\n};",
-  "  __u32 redir;\n"
+  "  __u32 held;\n};",
+  "  __u32 held;\n"
   "  struct fwl_l7_pkt pkt;\n"
   "  struct bpf_fib_lookup fib;\n"
   "  struct fwl_conn_key k;\n"
@@ -1385,6 +1538,7 @@ _TC_SCRATCH_DECL = SCRATCH_DECL.replace(
   "  struct fwl_conn_value nv;\n"
   "  struct fwl_l7_seg seg;\n"
   "  __u8 macs[12];\n"
+  "  __u8 quic[8];\n"
   "};")
 
 _TC_SLOTS = """\
@@ -1418,6 +1572,13 @@ static __always_inline __u8 *fwl_l7_macs_slot(void) {
   __u32 z = 0;
   struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
   return s ? s->macs : 0;
+}
+
+// A datagram's first bytes, for `fwl_l7_quic_guarded`.
+static __always_inline __u8 *fwl_l7_quic_slot(void) {
+  __u32 z = 0;
+  struct fwl_l7_scratch *s = bpf_map_lookup_elem(&fwl_l7_scratch, &z);
+  return s ? s->quic : 0;
 }
 """
 
@@ -1554,13 +1715,14 @@ TC_HELPERS = _in_scratch(
 
 
 def holds_udp(program) -> bool:
-  """Whether some zone's `@xdp` block holds UDP (QUIC) for f-l7: then
-  every `@xdp` object of the bundle parks and checks UDP too
-  (`FWL_L7_UDP`). Otherwise the UDP code is compiled out, and a UDP
-  packet costs the server-facing check nothing: no entry of a UDP flow
-  has an L7 state."""
+  """Whether some block holds UDP (QUIC) for f-l7, a gateway's `@xdp`
+  or an endpoints zone's `@tc_ingress`: then every object of the bundle
+  with a park or a server-facing check reads UDP too (`FWL_L7_UDP`).
+  Otherwise the UDP code is compiled out, and a UDP packet costs the
+  server-facing check nothing: no entry of a UDP flow has an L7
+  state."""
   from fwl import l7_rules  # pylint: disable=import-outside-toplevel
-  return any(getattr(zp, "l7_park", None) is not None and not zp.hook.is_tc
+  return any(getattr(zp, "l7_park", None) is not None
              and l7_rules._tri(zp.l7_park.hold, "udp", None) is not False
              for zp in program.programs)
 
@@ -1570,8 +1732,8 @@ def early(tc: bool = False, udp: bool = False) -> str:
   come before the zone's redirect helpers (`note_redirects`). A tc
   object has no devmap redirect to note; it has the companion's
   buffer, for the code it shares with it. `udp`: the bundle holds UDP
-  (`holds_udp`); never at tc."""
-  udp_def = f"#define FWL_L7_UDP {int(udp and not tc)}\n"
+  (`holds_udp`)."""
+  udp_def = f"#define FWL_L7_UDP {int(udp)}\n"
   if tc:
     # The scratch is declared with the helpers, after the struct it
     # holds (`TC_HELPERS`).

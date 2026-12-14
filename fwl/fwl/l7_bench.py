@@ -223,6 +223,36 @@ def frame(src: str, dst: str, sport: int, dport: int, *, seq: int = 0,
   return out
 
 
+def datagram(src: str, dst: str, sport: int, dport: int,
+             payload: bytes = b"", *, vlan: int | None = None) -> bytes:
+  """An Ethernet frame carrying one UDP datagram, checksums right, with
+  `frame`'s MACs. `src` and `dst` decide the family."""
+  a, b = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+  udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+  if a.version == 4:
+    pseudo = a.packed + b.packed + struct.pack("!BBH", 0, 17, len(udp))
+  else:
+    pseudo = a.packed + b.packed + struct.pack("!IxxxB", len(udp), 17)
+  ck = _csum(pseudo + udp) or 0xFFFF
+  udp = udp[:6] + struct.pack("!H", ck) + udp[8:]
+  if a.version == 4:
+    hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0x1234, 0,
+                      64, 17, 0, a.packed, b.packed)
+    hdr = hdr[:10] + struct.pack("!H", _csum(hdr)) + hdr[12:]
+    l3, ethertype = hdr + udp, 0x0800
+  else:
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(udp), 17, 64,
+                      a.packed, b.packed)
+    l3, ethertype = hdr + udp, 0x86DD
+  eth = b"\x02\0\0\0\0\x02" + b"\x02\0\0\0\0\x01"
+  if vlan is not None:
+    eth += struct.pack("!HH", 0x8100, vlan)
+  out = eth + struct.pack("!H", ethertype) + l3
+  if len(out) < 60:
+    out += b"\0" * (60 - len(out))
+  return out
+
+
 def ct_key(src: str, dst: str, sport: int, dport: int,
            proto: int = 6) -> tuple[str, bytes]:
   """The conntrack map and key of a flow (client to server), TCP unless
@@ -422,9 +452,9 @@ class L7Bench:
     return l7_abi.CtValue.unpack(raw) if raw is not None else None
 
   def ct_put(self, src: str, dst: str, sport: int, dport: int,
-             value: l7_abi.CtValue) -> None:
-    """Write the flow's conntrack entry whole."""
-    name, key = ct_key(src, dst, sport, dport)
+             value: l7_abi.CtValue, proto: int = 6) -> None:
+    """Write the flow's conntrack entry whole (TCP's, or `proto`'s)."""
+    name, key = ct_key(src, dst, sport, dport, proto)
     if self._update(name, key, value.pack()) != 0:
       raise OSError(ctypes.get_errno(), f"update of {name} failed")
 

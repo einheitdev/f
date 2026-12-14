@@ -225,6 +225,13 @@ TEST(L7Row, ARuleByNameSaysItsNameWhereItGoes) {
   const auto cells = RuleCells(row);
   EXPECT_EQ(cells["c_dst"], "TLS name ends with .tiktok.com");
   EXPECT_EQ(cells["c_port"], ":443");
+  EXPECT_EQ(cells["c_proto"], "tcp");
+  // With no protocol, TLS on TCP and QUIC on UDP.
+  const auto both = ParseRule(
+      "drop if pkt.dst_port == 443 and tls.sni ends_with \".tiktok.com\"");
+  ASSERT_TRUE(both.has_value());
+  json row2 = {{"editable", true}, {"rule", FormFields(*both)}};
+  EXPECT_EQ(RuleCells(row2)["c_proto"], "tcp, udp");
   EXPECT_TRUE(Has(cells["summary"], "TLS name ends with .tiktok.com"));
   EXPECT_EQ(NameCondition({{"name_field", "http.host"},
                            {"name_op", "=="},
