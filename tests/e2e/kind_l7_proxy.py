@@ -51,7 +51,8 @@ the bytes on to the web server. Printing a transcript:
       the pod's containers' securityContexts are the chart's, and fd
       says it holds the listeners;
   P8. the drop by name reaches `f-agent drops` naming the FirewallPolicy
-      and its rule.
+      and its rule, and P1's resets name the `proxy to` they stood in
+      for.
 
 Never touches the machine's own network (as kind_l7.py). `--delete`
 removes the cluster and the web servers.
@@ -365,11 +366,17 @@ def scenario(run, results, docker, web, nodes, has6, proxy_image):
              if d.get("hook") == "l7" and d.get("firewall")
              and d["firewall"].get("policy") == "proxy-out"]
   lines = [l7.kdrops.format_drop(dict(d, node=nodes[0])) for d in dropped]
-  results["P8. the drop by name names the FirewallPolicy and its rule"] = (
-    bool(dropped) and all(d.get("name") == "evil.allowed.test"
-                          for d in dropped)
-    and any("FirewallPolicy proxy-out rule 1" in ln for ln in lines),
-    f"lines {lines[:2]}")
+  # The drop by name names its rule; P1's resets, while the upstream did
+  # not resolve, name the `proxy to` they stood in for.
+  evil = [ln for ln in lines if "name evil.allowed.test" in ln]
+  reset = [ln for ln in lines if "name www.allowed.test" in ln]
+  results["P8. drops name the FirewallPolicy and its rule: the drop by "
+          "name, and P1's resets the proxy to"] = (
+    bool(evil) and bool(reset)
+    and all("FirewallPolicy proxy-out rule 1 (drop if" in ln for ln in evil)
+    and all("FirewallPolicy proxy-out rule 2 (proxy to squid" in ln
+            for ln in reset),
+    f"lines {evil[:1] + reset[:1]}")
 
 def main():
   """Create or reuse the cluster, deploy, check, report."""

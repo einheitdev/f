@@ -685,6 +685,47 @@ kind-worker  2026-12-13T14:02:11Z  firewall shop/web -> 203.0.113.9:443/tcp name
 
 **Not covered.** As for [Names in TLS](#names-in-tls): Encrypted Client Hello shows the provider's outer name (`cloudflare-ech.com`), not the real one; HTTP/2 connection coalescing and TLS session resumption to another name on a connection already allowed are not seen; `http.host` is the first request's, and a keep-alive connection's later requests are not read; a hostNetwork pod's connections are not held.
 
+### Handing connections to a proxy
+
+*Since 0.18.* A FirewallPolicy may hand what the selected pods send to some ports to a proxy of yours (Squid, HAProxy, Envoy, an egress gateway) instead of letting it out on its own: `proxy to <upstream>`. f-l7 on the node ends each such connection itself, reads its first bytes for the name, and opens a connection to the proxy that starts with a PROXY protocol v2 header: the pod's address and port, the destination the pod asked for, and the name (the TLS server name, else the HTTP `Host`). The proxy decides the rest, by name or by anything it knows, and the pods need no proxy settings. It is a gateway's [`proxy to`](howto/hand-connections-to-your-proxy.md) at the pods' veths.
+
+```yaml
+apiVersion: f.einheit.dev/v1alpha1
+kind: FirewallPolicy
+metadata:
+  name: shop-egress
+spec:
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: shop}
+  podSelector: {}
+  upstreams:
+    squid:
+      service: {namespace: egress, name: squid}
+      port: 3128
+  policy: |
+    endpoints pods
+
+    # What the selected pods send.
+    @tc_ingress(pods)
+    allow if conntrack(pkt).state in [established, related] and not l7
+    drop if pkt.dst_port == 443 and tls.sni ends_with ".tiktok.com"
+    proxy to squid if pkt.proto == tcp and pkt.dst_port in [80, 443]
+```
+
+Every connection a `shop` pod opens to port 80 or 443 goes to `egress/squid` on 3128, with the PROXY v2 header first, unless its name is under `tiktok.com`, which is reset as any [drop by name](#dropping-by-name-tls-sni-and-http-host) is. `kubectl f policy test` checks it as any policy, and its tests can say `l7: {state: terminate}` after the SYN of a connection the policy hands over.
+
+- **The upstream** is `spec.upstreams`, by the name the program's `proxy to` uses: a `service` (`{namespace, name}`; the agent resolves it to the Service's ClusterIP, IPv4 where it has one, and `fd` connects to that from the node, which f's own [Services translation of the node's sockets](#without-kube-proxy), or kube-proxy, sends to a ready endpoint) or an `address`, and the `port` the proxy reads PROXY v2 on. The program declares no `upstream` (refused, saying where it goes). A new ClusterIP is a compile on every node; a new endpoint behind it is nothing.
+- **What it hands over: every connection of the selected pods to the rule's ports, TCP.** A FirewallPolicy's `proxy to` reads `pkt.proto` and `pkt.dst_port` alone. Names the policy wants reset go in drops by name above it, which f-l7 decides on its own end of the connection before it hands it over; names for the proxy to judge are the proxy's configuration. An `allow` above it must say `and not l7`. A `proxy to` by name or by destination is refused, saying why: a connection f-l7 did not hand to the proxy would have to be connected onward from the pod's own address, and the replies to that address would go to the pod, not to f-l7.
+- **Which pods.** Only the selected pods' connections are ended on the node: while the policy hands connections over, the datapath reads the selected pods' addresses at the SYN (a table of each family, which the agent keeps), so another pod's connection to the same ports goes out as before, untouched, or held for some other policy's name. Do not select the proxy's own pods: their connections would be handed to themselves.
+- **NetworkPolicy and FQDNPolicy decide first.** The connection is ended on the node only after the pod's egress NetworkPolicy (and FQDNPolicy, and the destination pod's ingress NetworkPolicy, for a destination in the cluster) admitted it to the destination the pod asked for: what they refuse is refused before f-l7 sees a byte, and the proxy is never asked. An FQDNPolicy's `tls` names are not checked on a connection handed to the proxy (the name is the proxy's to judge); the addresses its names resolved to still are. A connection to a ClusterIP is handed over with the backend it was translated to as its destination.
+- **The proxy's side.** The connection to the proxy is the node's (from the node's address): a NetworkPolicy on the proxy's pods admits the nodes. The proxy reads PROXY v2 on that port ([the howto](howto/hand-connections-to-your-proxy.md) has HAProxy, Envoy and Squid), and connects onward itself; nothing f does steers its own connections.
+- **What it costs.** Every byte of a handed connection passes f-l7 twice in user space (a relay), on the node of the pod. f-l7 holds the connections it hands over: a restart of f-l7, or of the f pod, resets them, and while f-l7 is gone a selected pod's new connection to those ports is refused (fail closed, as every held connection is in a cluster).
+- **What it needs.** Layer 7 on the node (`kubectl f install --l7`, the chart's `l7.enabled`), as rules by name do; no privilege beyond what the DaemonSet has: `fd` makes the listeners, the policy route (`l7.terminate_mark`, `0x2000` in a cluster, a bit no tunnel stamp and no kube-proxy mark uses, to table 247) and the `sk_lookup` program, and connects to the proxy; f-l7 still runs with no capability ([kubernetes-internals.md § Handing connections to a proxy](kubernetes-internals.md#handing-connections-to-a-proxy)).
+
+**When a node cannot hand them over, it fails closed and says so** (`PARTIAL`: the Event `FirewallPolicyPartlyEnforced`, `f_agent_firewall_policies{state="partial"}`, `kubectl f status`), with the reason: without Layer 7, the rest of the policy is in force and the connections the `proxy to` would hand over are dropped at the pods' veth; with Layer 7, an upstream that does not resolve (`Service egress/squid does not exist`, `has no ClusterIP`, `has no TCP port 3128`) or a node whose pods' program would be past the kernel's 64 maps (the widest shape: dual stack, an FQDNPolicy's `tls` and another FirewallPolicy by name that reads a fed table, all at once; the agent counts before it writes) has f-l7 reset them instead. Nothing a `proxy to` names goes out directly without the agent saying so.
+
+**Seeing it.** `kubectl exec -n kube-system ds/f -c fd -- fctl l7` says, under `handoff.proxy`, whether the node is terminating (the listeners, the routes, the `sk_lookup` program, what the broker served and refused); f-l7's counters say what became of each connection (`f_l7_terminated_total{result}`, `f_l7_terminated_open`); with `flow-records` on, a handed connection is a flow record with its name, and a drop above the proxy is a drop event naming the FirewallPolicy, as for any drop by name.
+
 ### Checked before it is in force
 
 Each node's agent checks every FirewallPolicy before writing it into the node's text (`agent/f_agent/firewall.py`, `check`):
@@ -740,6 +781,7 @@ lifted 10.244.1.5 from web-guard's banned on node kind-worker2
 - **The agent runs the tests on the interpreter**, which agrees with the BPF objects on the fwl corpus and on the agent's own text with a policy embedded (`agent/tests/test_firewall.py`, as root); `kubectl f policy test` adds the BPF oracle where it can load programs.
 - **No status on the object.** Whether a policy is in force is per node, in Events, metrics and `/status`; the FirewallPolicy's own `status` is not written.
 - **Drops by name** ([above](#dropping-by-name-tls-sni-and-http-host)) only in `@tc_ingress(pods)`; only on nodes with Layer 7 (elsewhere the rest of the policy is in force and the agent says so); failing closed while f-l7 is gone, for every pod's connections to the ports they name, and beside an FQDNPolicy's `tls`, to the ports it names too.
+- **`proxy to`** ([above](#handing-connections-to-a-proxy)) hands every connection of the selected pods to its ports, never one by name or by destination (f-l7 connects nothing onward from a pod's address); from the node's address to the proxy; failing closed, and saying so, where a node cannot hand them over.
 - **One Event per node** for a refused version, and one more from each new agent pod on it: a policy every node refuses is reported by every node, and again after each rollout of f.
 
 ## Operating
@@ -1014,5 +1056,5 @@ The main gaps, against "replace Cilium in a basic cluster". The full list, with 
 - **LoadBalancer addresses** (*since 0.16*; [loadbalancer.md](loadbalancer.md)): layer 2 only, so one node carries a Service's traffic and the addresses must be on the nodes' segment; no BGP, no address shared between Services, failover in seconds.
 - **SCTP** is neither translated nor matched.
 - **hostPort** is not served: a pod's `hostPort` is ignored, without an error. Expose a controller through a LoadBalancer or NodePort Service, or run it on the host network ([ingress.md](ingress.md#hostport-is-not-served)).
-- **Beyond a CNI:** name-based TLS and HTTP policy since 0.18 ([Names in TLS](#names-in-tls)); no per-request HTTP policy (methods, paths, headers); no Ingress controller or Gateway API implementation of its own: f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
+- **Beyond a CNI:** name-based TLS and HTTP policy since 0.18 ([Names in TLS](#names-in-tls)); no per-request HTTP policy (methods, paths, headers); hand-off of pods' connections to a proxy of yours, by port, since 0.18 ([Handing connections to a proxy](#handing-connections-to-a-proxy)); no Ingress controller or Gateway API implementation of its own (not even TLS passthrough by SNI, `TLSRoute`, which the hand-off's terminate path could carry: [kubernetes-internals.md § Gateway API TLSRoute](kubernetes-internals.md#gateway-api-tlsroute-not-built) says what it would take): f is no HTTP proxy, and works with ingress-nginx and Envoy Gateway, verified in [ingress.md](ingress.md); no BGP (f gives out [LoadBalancer addresses](loadbalancer.md) itself and announces them on layer 2 only: one node carries a Service's traffic, on one segment), no cluster mesh, and no flow UI like Hubble's. Cilium has these.
 - **Scale:** NetworkPolicy is two table lookups per new flow however many policies there are, but a policy over many label sets is many table entries (a table holds 1,048,576). One agent has been measured against 8,000 simulated nodes ([performance.md](performance.md#cluster-size-one-agent-against-8000-nodes-kwok)).
