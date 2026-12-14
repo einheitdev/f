@@ -20,6 +20,7 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <thread>
@@ -252,7 +253,8 @@ TEST(L7Seccomp, NoConnectionIsOpenedByFL7Itself) {
     int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    std::strcpy(a.sun_path, "/nonexistent/f-l7-test.sock");
+    std::snprintf(a.sun_path, sizeof(a.sun_path), "%s",
+                  "/nonexistent/f-l7-test.sock");
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     int rc = ::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
     ::close(s);
