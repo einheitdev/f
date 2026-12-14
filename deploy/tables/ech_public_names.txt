@@ -1,0 +1,9 @@
+# The outer names of Encrypted Client Hello providers: the name a
+# client using ECH puts in the clear in its ClientHello instead of the
+# real one (docs/howto/filter-by-name-with-ech.md). A `kind = fqdn`
+# table's file, `<name> <class>`; f reads it, never writes it.
+#
+# Practically every ECH deployment today is Cloudflare's, which shares
+# this one outer name across its customers. Add a provider's outer name
+# here (or in a writable table of your own) when one appears.
+cloudflare-ech.com 1

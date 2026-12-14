@@ -1,0 +1,18 @@
+# Public DNS-over-HTTPS resolvers, by the name a client puts in the
+# clear when it connects to one (docs/howto/filter-by-name-with-ech.md).
+# A client that resolves through one of these teaches the gateway
+# nothing about what it resolved, so a policy that decides by its
+# clients' DNS answers blocks them by name (`tls.sni in ...`). These
+# resolvers do not hide behind ECH themselves. A `kind = fqdn` table's
+# file, `<name> <class>`; a starting point, not a complete list.
+dns.google 1
+cloudflare-dns.com 1
+*.cloudflare-dns.com 1
+one.one.one.one 1
+dns.quad9.net 1
+*.quad9.net 1
+doh.opendns.com 1
+dns.adguard-dns.com 1
+*.nextdns.io 1
+doh.cleanbrowsing.org 1
+dns.mullvad.net 1

@@ -106,9 +106,13 @@ def test_the_core_is_the_firewall_and_nothing_else(installed):
                     "f-datapath-tune.service")}
   allowed = ("/usr/bin/", "/usr/lib/f/python/fwl/", "/usr/lib/systemd/",
              "/usr/lib/sysusers.d/", "/usr/share/f/fd.yaml",
-             "/usr/share/f/datapath.yaml", "/usr/share/man/man1/",
+             "/usr/share/f/datapath.yaml", "/usr/share/f/tables/",
+             "/usr/share/man/man1/",
              "/usr/share/man/man8/", "/usr/share/doc/f-firewall-core/")
   assert {p for p in core if not p.startswith(allowed)} == set()
+  # The name lists a policy may feed an fqdn table from.
+  assert {"/usr/share/f/tables/ech_public_names.txt",
+          "/usr/share/f/tables/doh_resolver_names.txt"} <= core
   # A manual page for every program (lintian: no-manual-page).
   for program in bins:
     name = program[len("/usr/bin/"):]
