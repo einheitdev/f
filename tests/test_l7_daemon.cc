@@ -1388,6 +1388,40 @@ TEST_F(QuicDaemonTest, TheGuardSendsOnARetransmissionAndTheServersDcid) {
   EXPECT_EQ(shared->counters.quic_guard_sent.load(), 2U);
 }
 
+TEST_F(QuicDaemonTest, HeldDatagramsGoOnTheLinkTheRulesSentThemBy) {
+  // The datapath records the link before each copy reaches f-l7
+  // (`fwl_l7_hold`): the held Initials and a guarded retransmission go
+  // as frames on it, as a TCP flow's bytes do.
+  FakeHops hops;
+  worker->Rebind(CtMaps{.ct4 = &ct, .ct6 = nullptr, .hops = &hops}, &sender,
+                 &drops);
+  hops.hops[FakeHops::KeyBytesOf(KeyTuple())] = Link(kUplink2, 1);
+  PendUdp();
+  auto ds = Initials(Message("www.good.example"), 2);
+  FeedDatagram(ds[0]);
+  FeedDatagram(ds[1]);
+  auto again =
+      Initials(Message("www.good.example"), 2, {1, 2, 3, 4, 5, 6, 7, 8}, 2);
+  FeedDatagram(again[0], Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 3U);
+  for (const auto& s : sender.sent) {
+    ASSERT_TRUE(s.link.has_value());
+    EXPECT_EQ(s.link->ifindex, kUplink2);
+    EXPECT_EQ(s.link->dmac, Link(kUplink2, 1).dmac);
+    // The raw socket's interface, should the link refuse.
+    EXPECT_EQ(s.ifindex, kWanIf);
+  }
+  EXPECT_EQ(shared->counters.link_sent.load(), 3U);
+  EXPECT_EQ(shared->counters.quic_sent.load(), 2U);
+  EXPECT_EQ(shared->counters.quic_guard_sent.load(), 1U);
+  // The kernel refusing the link: the raw socket, counted as such.
+  sender.refuse_link = true;
+  FeedDatagram(again[1], Kind::kGuard);
+  ASSERT_EQ(sender.sent.size(), 4U);
+  EXPECT_EQ(shared->counters.link_fallback.load(), 1U);
+  EXPECT_EQ(shared->counters.send_errors.load(), 0U);
+}
+
 TEST_F(QuicDaemonTest, AZeroRttDatagramCopiedBeforeTheVerdictGoesOn) {
   PendUdp();
   auto initial = Initials(Message("www.good.example"), 1)[0];

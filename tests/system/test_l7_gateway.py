@@ -68,7 +68,11 @@ Scenarios, each with its control (`--only` picks):
   multiwan  two uplinks: the second network leaves by the second uplink
             (a source policy route on its translated address), allowed
             and denied by name; what that provider's server got is what
-            the client sent, translated once, field for field.
+            the client sent, translated once, field for field. Then by
+            an input-interface rule (`ip rule iif lan0`), which the
+            box's own output never finds: f-l7 sends the held bytes as
+            frames on the link the flow was forwarded by. HTTP/3 both
+            ways too, its held Initials on that link (with aioquic).
   portfwd   a port forward on each uplink to the DMZ server, names
             judged on it: the client's address kept, a deny's RSTs from
             the public address to the client and from the client to the
@@ -85,7 +89,9 @@ Scenarios, each with its control (`--only` picks):
             connections' bytes, f-l7's frames entering the LAN port,
             leave by that uplink translated as the rest, IPv4 and IPv6,
             field for field; a deny's RST reaches the server the same
-            way.
+            way. HTTP/3 the same: the held Initials enter the LAN port
+            and leave by the uplink the rule chose, masqueraded (with
+            aioquic).
   synflood  20,000 spoofed SYNs beside real clients: a pending entry
             each, nothing for f-l7, whose memory does not move.
   capflood  connections held from six clients: the per-source cap, then
@@ -263,6 +269,8 @@ redirect to wan
 @xdp(wan)
 redirect to lan if pkt.proto == tcp and pkt.src_port in [80, 443, 8443] and
   conntrack(pkt).state in [established, related] and not l7
+redirect to lan if pkt.proto == udp and pkt.src_port == 443 and
+  conntrack(pkt).state in [established, related] and not l7
 dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN2} and
@@ -368,6 +376,8 @@ class Bench:
     self.peer_srvs = []
     self.quic_srvs = []
     self.quic_log = None
+    self.isp2_quic_log = None
+    self.isp2_quic_addrs = set()
     self.fwd = None
     self.l7 = None
     self.srv = None
@@ -790,6 +800,80 @@ try:
 except OSError as e:
   print("none", e)
 """
+
+
+def quic_isp2(b, addrs):
+  """The second provider's HTTP/3 server on `addrs` (once each), its
+  log `b.isp2_quic_log`: which uplink a QUIC connection left by. False
+  without aioquic."""
+  if not quic_up(b):
+    return False
+  b.isp2_quic_log = os.path.join(b.work, "isp2-quic.jsonl")
+  new = [a for a in addrs if a not in b.isp2_quic_addrs]
+  if new:
+    cert = os.path.join(b.work, "cert.pem")
+    key = os.path.join(b.work, "key.pem")
+    p = b.isp2.popen([b.args.quic_python, QUIC_PEER, "server", cert, key,
+                      b.isp2_quic_log] + new, stdout=subprocess.PIPE,
+                     text=True)
+    p.stdout.readline()
+    b.quic_srvs.append(p)
+    b.isp2_quic_addrs.update(new)
+  return True
+
+
+def quic_isp2_names(b):
+  """The server names of every ClientHello the second provider's
+  HTTP/3 server read."""
+  try:
+    with open(b.isp2_quic_log, encoding="utf-8") as f:
+      return [json.loads(line).get("sni") for line in f if line.strip()]
+  except OSError:
+    return []
+
+
+def h3_by_uplinks(b, tag, addr, wan, source=None):
+  """HTTP/3 to the internet host `addr`, which the box sends by the
+  second uplink: an allowed name connects through its provider, from
+  the uplink's address `wan` (curl from `source`, else aioquic), a
+  denied one does not, neither provider's server reads it, and f-l7
+  sent the held Initials as frames on the link (none by the raw
+  socket)."""
+  c0 = b.counters()
+  isp1 = list(quic_names(b))
+  isp2 = len(quic_isp2_names(b))
+  if source:
+    rc, body, _ = b.curl("https://h3.good.example/", "h3.good.example",
+                         443, addr=addr, opts=f"--http3-only --interface "
+                         f"{source}")
+    ok = rc == 0
+  else:
+    rs = quic_clients(b, addr, "h3.good.example")
+    ok = bool(rs and rs[0].get("ok"))
+    body = rs[0].get("body", "") if rs else ""
+  check(f"{tag}: HTTP/3, an allowed name connects by the second uplink, "
+        f"as its address", ok and "sni=h3.good.example" in body and
+        f"peer={wan}\n" in body and
+        "h3.good.example" in quic_isp2_names(b)[isp2:], body)
+  if source:
+    rc, _, _ = b.curl("https://x.bad.example/", "x.bad.example", 443,
+                      addr=addr, opts=f"--http3-only --interface {source}",
+                      timeout=3)
+    denied = rc != 0
+  else:
+    rs = quic_clients(b, addr, "x.bad.example", timeout=2.5)
+    denied = bool(rs) and not rs[0].get("ok")
+  check(f"{tag}: HTTP/3, a denied name does not connect", denied)
+  seen = quic_isp2_names(b)[isp2:] + quic_names(b)[len(isp1):]
+  check(f"{tag}: HTTP/3, neither provider's server read the denied hello",
+        "x.bad.example" not in seen, seen)
+  c = b.counters()
+  grew = {k: c.get(k, 0) - c0.get(k, 0) for k in
+          ("quic_sent", "link_sent", "link_fallback", "send_errors")}
+  check(f"{tag}: HTTP/3, f-l7 sent the held Initials as frames on that "
+        "link, none by the raw socket and no send error",
+        grew["quic_sent"] >= 1 and grew["link_sent"] >= grew["quic_sent"]
+        and grew["link_fallback"] == 0 and grew["send_errors"] == 0, grew)
 
 
 def quic_clients(b, addr, sni, version="1", count=1, timeout=4.0,
@@ -1639,6 +1723,10 @@ def scenario_multiwan(b):
         c.get("send_errors", 1) == 0 and c.get("allowed", 0) >= 8, c)
   check("and sent them as frames on the link the flows were forwarded by",
         c.get("link_sent", 0) > 0 and c.get("link_fallback", 1) == 0, c)
+  if quic_isp2(b, [INTERNET]):
+    h3_by_uplinks(b, "source route", INTERNET, WAN2, source=CLIENT_B)
+  else:
+    print("  SKIP: HTTP/3 (no aioquic)")
   multiwan_iif(b)
 
 
@@ -1760,6 +1848,11 @@ def multiwan_iif(b):
           c.get("link_sent", 0) - c0.get("link_sent", 0) >= 6 and
           c.get("link_fallback", 1) == c0.get("link_fallback", 0) and
           c.get("send_errors", 1) == 0, (c0, c))
+    # QUIC by the same rule: the box's own output would find no route
+    # out of the second uplink for the held Initials.
+    if quic_isp2(b, [INTERNET]):
+      h3_by_uplinks(b, "iif", INTERNET, WAN2, source=CLIENT_B)
+      h3_by_uplinks(b, "iif, the first network", INTERNET, WAN1)
     # The provider's neighbour entry gone: the handshake goes through
     # the kernel, which resolves it; the held bytes go on the link once
     # a forwarded segment of the flow has found it, else by the raw
@@ -2298,6 +2391,14 @@ def kfwd_checks(b):
           c.get("link_sent", 0) - c0.get("link_sent", 0) >= 6 and
           c.get("link_fallback", 1) == c0.get("link_fallback", 0) and
           c.get("send_errors", 1) == 0, (c0, c))
+  # QUIC: the held Initials enter the LAN port as the client's own
+  # datagrams did, and the kernel forwards and masquerades them by the
+  # uplink the iif rule chose.
+  if quic_isp2(b, [INTERNET, INTERNET6]):
+    for fam, addr, wan in ((4, INTERNET, WAN2), (6, INTERNET6, WAN2_6)):
+      h3_by_uplinks(b, f"IPv{fam}", addr, wan)
+  else:
+    print("  SKIP: HTTP/3 (no aioquic)")
   refused = b.park_stats().get("link_refused", 0)
   check("the link guard refused none of them", refused == 0, refused)
 

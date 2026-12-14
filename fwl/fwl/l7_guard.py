@@ -12,12 +12,13 @@ fwd at the tcx egress of every interface of the box (and of every one
 that appears later), lets such a frame leave only as what f-l7 is for:
 
 - untagged IPv4 or IPv6, to a unicast MAC;
-- TCP, not a fragment;
+- TCP or UDP (a held QUIC flow's datagrams), not a fragment;
 - on the interface the flow's record names, with the record's MACs
   (the frame forwarding sent: the port's own as source, the next hop's
   as destination);
 - of a flow conntrack holds for f-l7 (pending or allowed, guarded or
-  not), or a RST of one it denied.
+  not), by its own protocol's entry, or a RST of a TCP flow it denied
+  (nothing of a denied UDP flow).
 
 Where the record says the flow was handed to the kernel's forwarding
 (`l7_abi.HOP_INGRESS`: the port the flow came in by, with the MACs its
@@ -65,6 +66,7 @@ struct fwl_l7_seen {
   __u8 eth[14];
   __u8 family;
   __u8 tcp_flags;
+  __u8 proto;
   struct fwl_l7_tuple t;
 };
 
@@ -131,9 +133,11 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
     s.t.saddr[0] = ip.saddr;
     s.t.daddr[0] = ip.daddr;
-    if (ip.version != 4 || ip.ihl < 5 || ip.protocol != IPPROTO_TCP ||
+    if (ip.version != 4 || ip.ihl < 5 ||
+        (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP) ||
         (bpf_ntohs(ip.frag_off) & 0x3FFF))
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
+    s.proto = ip.protocol;
     l4 = 14 + ((__u32)ip.ihl << 2);
   } else {
     struct ipv6hdr ip6;
@@ -142,13 +146,19 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
     __builtin_memcpy(s.t.saddr, &ip6.saddr, 16);
     __builtin_memcpy(s.t.daddr, &ip6.daddr, 16);
-    // f-l7 sends the fixed header and TCP, never extension headers.
-    if (ip6.version != 6 || ip6.nexthdr != IPPROTO_TCP)
+    // f-l7 sends the fixed header and TCP or UDP, never extension
+    // headers.
+    if (ip6.version != 6 ||
+        (ip6.nexthdr != IPPROTO_TCP && ip6.nexthdr != IPPROTO_UDP))
       return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
+    s.proto = ip6.nexthdr;
     l4 = 14 + sizeof(ip6);
   }
-  __u8 th[14];
-  if (bpf_skb_load_bytes(skb, l4, th, sizeof(th)))
+  // A TCP header to its flags; a UDP header whole. A datagram has no
+  // flags, so nothing of a denied UDP flow goes on.
+  __u8 th[14] = {};
+  if (s.proto == IPPROTO_TCP ? bpf_skb_load_bytes(skb, l4, th, 14)
+                             : bpf_skb_load_bytes(skb, l4, th, 8))
     return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TCP);
   s.t.sport = ((__u16)th[0] << 8) | th[1];
   s.t.dport = ((__u16)th[2] << 8) | th[3];
@@ -165,12 +175,12 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   if (s.family == 4) {
     struct fwl_conn_key ck = {
       .src_addr = s.t.saddr[0], .dst_addr = s.t.daddr[0],
-      .src_port = s.t.sport, .dst_port = s.t.dport, .proto = IPPROTO_TCP,
+      .src_port = s.t.sport, .dst_port = s.t.dport, .proto = s.proto,
     };
     v = bpf_map_lookup_elem(&conntrack, &ck);
   } else {
     struct fwl_conn_key6 ck6 = {
-      .src_port = s.t.sport, .dst_port = s.t.dport, .proto = IPPROTO_TCP,
+      .src_port = s.t.sport, .dst_port = s.t.dport, .proto = s.proto,
     };
     __builtin_memcpy(ck6.src_addr, s.t.saddr, 16);
     __builtin_memcpy(ck6.dst_addr, s.t.daddr, 16);

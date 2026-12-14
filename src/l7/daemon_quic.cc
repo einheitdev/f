@@ -10,8 +10,10 @@
 /// the zone's rules decide with its fields. Allowed: the verdict is
 /// written, then the held datagrams go to the server as they came, the
 /// TTL or hop limit one less, a datagram whose CRYPTO bytes disagree
-/// with the ones decided on never. Denied: the verdict is written and
-/// the datagrams discarded; QUIC has no reset a box could send.
+/// with the ones decided on never; as frames on the link the rules sent
+/// them by where the datapath recorded one (`fwl_l7_hop`), as for TCP.
+/// Denied: the verdict is written and the datagrams discarded; QUIC has
+/// no reset a box could send.
 ///
 /// The guard. After the verdict the datapath still copies a client
 /// datagram whose first packet is an Initial (or another version's
@@ -342,13 +344,11 @@ void Worker::SendDatagram(const QuicFlow& flow,
     Bump(c.build_errors);
     return;
   }
-  // By the raw socket, out of the interface the park's FIB lookup
-  // named: nothing of a held QUIC flow was forwarded before the verdict,
-  // so no link was recorded for it, and the link guard passes TCP alone.
-  Hop hop{.ifindex = flow.egress_ifindex};
-  if (sender_->Send(std::span<const uint8_t>(out).first(n), hop) ==
-      SendResult::kFailed) {
-    Bump(c.send_errors);
+  // On the link the rules sent the held datagram by (the datapath
+  // records it before the copy reaches f-l7), else by the raw socket out
+  // of the interface the park's FIB lookup named.
+  if (!SendCounted(sender_, std::span<const uint8_t>(out).first(n),
+                   ServerHop(flow), &c)) {
     return;
   }
   Bump(c.packets_sent);

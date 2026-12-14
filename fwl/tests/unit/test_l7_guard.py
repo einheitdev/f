@@ -8,7 +8,8 @@ bundle's pins make them one: a frame without both marks goes on
 untouched (TCX_NEXT); a frame with them goes on only as a held flow's
 TCP segment on its recorded link with its MACs, and anything else is
 dropped (TC_ACT_SHOT), counted (`link_refused`) and kept as the last
-refusal. A frame of a flow the kernel forwards (a record flagged
+refusal. A held QUIC flow's datagram goes on as a TCP segment does, by
+its UDP entry. A frame of a flow the kernel forwards (a record flagged
 `HOP_INGRESS`) is turned into the port's ingress (TC_ACT_REDIRECT, the
 link bit off its mark) where the port runs native XDP, and refused
 elsewhere (root: CAP_BPF; skipped without).
@@ -100,10 +101,10 @@ def _last(b):
 
 
 def _hold(b, c=C4, s=S4, cport=40000, sport=443, state=l7_abi.L7_PENDING,
-          ifindex=LO, dmac=DMAC, smac=SMAC):
+          ifindex=LO, dmac=DMAC, smac=SMAC, proto=6):
   b.ct_put(c, s, cport, sport, l7_abi.CtValue(
     last_seen_ns=1, packets=1, l7_base=2, state=1, l7_state=state,
-    l7_rule=l7_abi.RULE_NONE))
+    l7_rule=l7_abi.RULE_NONE), proto)
   fam = 4 if ":" not in c else 6
   b.map_put(l7_abi.HOP_MAP, l7_abi.tuple_key(fam, c, s, cport, sport),
             l7_abi.Hop(ifindex, dmac, smac).pack())
@@ -112,6 +113,14 @@ def _hold(b, c=C4, s=S4, cport=40000, sport=443, state=l7_abi.L7_PENDING,
 def _seg(c=C4, s=S4, cport=40000, sport=443, flags="PA", **kw):
   return l7_bench.frame(c, s, cport, sport, seq=2, ack=9, flags=flags,
                         payload=b"x" * 40, **kw)
+
+
+UDP = 17
+
+
+def _dg(c=C4, s=S4, cport=40000, sport=443, **kw):
+  """A held QUIC flow's datagram, as f-l7 sends it."""
+  return l7_bench.datagram(c, s, cport, sport, b"\xc0" + bytes(1199), **kw)
 
 
 @_SKIP_NO_BPF
@@ -246,3 +255,62 @@ class TestIntoThePort:
     guard.native(LO)
     _hold(guard)
     assert _run_mark(guard, _seg()) == (NEXT, MARK | LINK)
+
+
+@_SKIP_NO_BPF
+class TestQuic:
+  """A held QUIC flow's datagrams, as strictly as a TCP flow's segments:
+  its own UDP entry held, its link, its MACs."""
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_a_held_flows_datagram_on_its_link_goes_on(self, guard, c, s):
+    _hold(guard, c, s, proto=UDP)
+    assert _run(guard, _dg(c, s)) == NEXT
+    _hold(guard, c, s, state=l7_abi.L7_ALLOW, proto=UDP)
+    assert _run(guard, _dg(c, s)) == NEXT
+    assert _refused(guard) == 0
+
+  def test_by_the_udp_entry_not_the_tcp_one(self, guard):
+    """The link record is the tuple's; the entry is the protocol's."""
+    _hold(guard)
+    assert _run(guard, _dg()) == SHOT
+    assert _last(guard).reason == "not_held"
+    _hold(guard, proto=UDP)
+    _hold(guard, state=l7_abi.L7_NONE)
+    assert _run(guard, _seg()) == SHOT
+    assert _last(guard).reason == "not_held"
+
+  def test_nothing_of_a_denied_flow(self, guard):
+    """QUIC has no reset a box could send: no datagram of a denied
+    flow is f-l7's to send."""
+    _hold(guard, state=l7_abi.L7_DENY, proto=UDP)
+    assert _run(guard, _dg()) == SHOT
+    assert _last(guard).reason == "not_held"
+
+  @pytest.mark.parametrize("name,frame,reason", [
+    ("tagged", _dg(vlan=7), "not_ip"),
+    ("broadcast", b"\xff" * 6 + _dg()[6:], "group_destination"),
+    ("other source", DMAC + b"\x02\xde\xad\xbe\xef\x01" + _dg()[12:],
+     "other_macs"),
+    ("another tuple", _dg(cport=55555), "no_link"),
+  ])
+  def test_what_is_refused(self, guard, name, frame, reason):
+    _hold(guard, proto=UDP)
+    assert _run(guard, frame) == SHOT, name
+    assert _last(guard).reason == reason
+
+  def test_a_fragment(self, guard):
+    _hold(guard, proto=UDP)
+    frame = bytearray(_dg())
+    # More fragments, in the IPv4 header's flags.
+    frame[20] |= 0x20
+    assert _run(guard, bytes(frame)) == SHOT
+    assert _last(guard).reason == "not_tcp"
+
+  def test_into_a_native_port(self, guard):
+    guard.native(LO)
+    _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS, proto=UDP)
+    assert _run_mark(guard, _dg()) == (INTO, MARK)
+    _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS, proto=UDP,
+          state=l7_abi.L7_DENY)
+    assert _run(guard, _dg()) == SHOT

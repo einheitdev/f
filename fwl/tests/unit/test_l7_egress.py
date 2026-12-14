@@ -34,8 +34,12 @@ def _tracker(prog) -> str:
 class TestTheEgressInterface:
   def test_the_copy_asks_the_fib(self):
     src = emitter.emit_bundle(with_park(GATEWAY, "lan", 2))["lan.bpf.c"]
+    # The copy is built by `fwl_l7_fill`, at once or for a held
+    # datagram after the rules (`fwl_l7_hold`).
+    fill = src[src.index("static __always_inline __u32 fwl_l7_fill"):]
+    assert "s->ev.egress_ifindex = fwl_l7_egress(ctx, p);" in fill
     copy = src[src.index("static __always_inline void fwl_l7_copy"):]
-    assert "s->ev.egress_ifindex = fwl_l7_egress(ctx, p);" in copy
+    assert "fwl_l7_fill(ctx, p, base, kind, zone_id, ifindex, tail)" in copy
     egress = src[src.index("fwl_l7_egress(struct xdp_md *ctx"):]
     egress = egress[:egress.index("\n}\n")]
     # As forwarding asks: from the interface the packet came in on.

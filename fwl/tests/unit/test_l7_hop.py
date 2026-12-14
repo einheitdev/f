@@ -390,3 +390,150 @@ class TestRecorded:
                                       flags="A"))
         return act, _hop(b, C4, S4, 40000, 22)
     assert _in_netns(run) == (XdpAction.REDIRECT, None)
+
+
+# --- QUIC: a held datagram's link -----------------------------------------
+
+# A QUIC v1 Initial's first bytes (long header, type 0): a datagram the
+# park guards after an ALLOW. A short header (0x40) passes.
+INITIAL = b"\xc0\x00\x00\x00\x01" + bytes(1195)
+SHORT = b"\x40" + bytes(60)
+UDP = 17
+
+
+def _quic(text=TWO_UPLINKS, position=0):
+  """`text` with a park in the lan block that holds UDP/443 (and TCP):
+  what a rule on tls.* naming no protocol holds."""
+  import dataclasses  # pylint: disable=import-outside-toplevel
+  from tests.unit.test_l7_companion import _cond
+  prog = with_park(text, "lan", position)
+  hold = _cond("(pkt.proto == tcp or pkt.proto == udp) and "
+               "pkt.dst_port in [443]")
+  zps = [dataclasses.replace(zp, l7_park=dataclasses.replace(
+           zp.l7_park, hold=hold))
+         if zp.l7_park is not None else zp for zp in prog.programs]
+  return emitter.emit(dataclasses.replace(prog, programs=zps))
+
+
+class TestQuicText:
+  def test_a_held_datagram_goes_through_the_rules_and_is_dropped_after(
+      self):
+    """There is no handshake of a QUIC flow to learn its link from: the
+    held datagram itself goes through the rules (`fwl_l7_hold`), and
+    the wrapper records where they sent it, then puts the copy in its
+    ring, then drops it."""
+    src = _quic()
+    assert "#define FWL_L7_UDP 1" in src
+    udp = src[src.index("static __always_inline int fwl_l7_park_udp("):]
+    udp = udp[:udp.index("\n}\n")]
+    assert udp.count("return fwl_l7_hold(") == 2
+    assert "fwl_l7_copy(" not in udp
+    hold = src[src.index("static __always_inline int fwl_l7_hold("):]
+    hold = hold[:hold.index("\n}\n")]
+    assert "fwl_l7_want_hop(p);" in hold and "s->held = len;" in hold
+    assert "bpf_ringbuf_output" not in hold
+    after = src[src.index("static __always_inline int fwl_l7_after("):]
+    after = after[:after.index("\n}\n")]
+    # The link first, then the copy, then the drop.
+    assert (after.index("fwl_l7_hop_of(ctx, s, act)")
+            < after.index("fwl_l7_emit(s, len);")
+            < after.index("return XDP_DROP;"))
+
+  def test_an_endpoints_zones_park_has_none_of_it(self):
+    files = emitter.emit_bundle(_pods())
+    src = next(v for k, v in files.items()
+               if k.endswith(".bpf.c") and "fwl_l7_park(" in v
+               and 'SEC("tc")' in v)
+    for name in ("fwl_l7_hold(", "fwl_l7_fill(", "fwl_l7_emit("):
+      assert name not in src
+
+
+@_SKIP_NO_NETNS
+class TestQuicRecorded:
+  @pytest.mark.parametrize("client,server", [(C4, S4), (C6, S6)])
+  def test_a_pending_datagram_records_the_iif_rules_link(self, client,
+                                                         server):
+    """The flow's first datagram is held: dropped, its copy in the
+    ring, and the link the rules sent it by (the iif rule's uplink, the
+    next hop's MAC) on record for f-l7's send."""
+    def run():
+      with l7_bench.L7Bench(_quic()) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        act, _ = b.run(l7_bench.datagram(client, server, 40000, 443,
+                                         INITIAL))
+        evs = b.events()
+        e = b.ct(client, server, 40000, 443, UDP)
+        return (act, [(ev.kind, ev.proto) for ev in evs],
+                e.l7_state if e else None, _hop(b, client, server, 40000),
+                socket.if_nametoindex("d1"))
+    act, evs, state, hop, d1 = _in_netns(run)
+    assert act == XdpAction.DROP
+    assert evs == [(l7_abi.KIND_PENDING, UDP)]
+    assert state == l7_abi.L7_PENDING
+    assert hop == (d1, NEXT_HOP_1, "02:bb:00:00:00:02")
+
+  def test_a_guarded_initial_records_it_and_a_decided_datagram_does_not(
+      self):
+    """After the ALLOW a short header passes with no map write (the
+    guard of a QUIC flow never ends, and a write per packet would be
+    the fast path's cost); an Initial is held, by the decided rule's
+    action, and its link written again."""
+    def run():
+      with l7_bench.L7Bench(_quic()) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        b.run(l7_bench.datagram(C4, S4, 40000, 443, INITIAL))
+        b.events()
+        b.verdict(C4, S4, 40000, 443, l7_abi.L7_ALLOW, proto=UDP)
+        key = l7_abi.tuple_key(4, C4, S4, 40000, 443)
+        b._lib.bpf_map_delete_elem(b._map_fd(l7_abi.HOP_MAP), key)
+        short, _ = b.run(l7_bench.datagram(C4, S4, 40000, 443, SHORT))
+        after_short = _hop(b, C4, S4, 40000)
+        guarded, _ = b.run(l7_bench.datagram(C4, S4, 40000, 443, INITIAL))
+        return (short, after_short, guarded, _hop(b, C4, S4, 40000),
+                [ev.kind for ev in b.events()])
+    short, after_short, guarded, hop, kinds = _in_netns(run)
+    assert short == XdpAction.REDIRECT and after_short is None
+    assert guarded == XdpAction.DROP and hop is not None
+    assert kinds == [l7_abi.KIND_GUARD]
+
+  def test_handed_to_the_stack_it_records_its_way_in(self):
+    def run():
+      with l7_bench.L7Bench(_quic(ROUTED)) as b:
+        b.native(1)
+        b.heartbeat(l7_bench.now_ns())
+        frame = l7_bench.datagram(C4, S4, 40000, 443, INITIAL)
+        act, _ = b.run(frame)
+        return act, _hop(b, C4, S4, 40000), frame[:12], len(b.events())
+    act, hop, macs, n = _in_netns(run)
+    assert act == XdpAction.DROP and n == 1
+    assert hop == (1 | l7_abi.HOP_INGRESS, macs[:6].hex(":"),
+                   macs[6:12].hex(":"))
+
+  def test_dropped_by_the_rules_it_has_no_link_and_still_goes_to_f_l7(
+      self):
+    """The rules drop it (here every packet): the record is taken out,
+    and the copy goes to f-l7 all the same, which decides the flow as
+    the policy says."""
+    def run():
+      with l7_bench.L7Bench(_quic("zone lan = [lan]\n@xdp(lan)\ndrop\n")) \
+          as b:
+        b.heartbeat(l7_bench.now_ns())
+        act, _ = b.run(l7_bench.datagram(C4, S4, 40000, 443, INITIAL))
+        return act, _hop(b, C4, S4, 40000), len(b.events())
+    assert _in_netns(run) == (XdpAction.DROP, None, 1)
+
+  def test_past_the_copies_nothing_goes_through_the_rules(self):
+    def run():
+      with l7_bench.L7Bench(_quic()) as b:
+        _uplinks(b)
+        b.heartbeat(l7_bench.now_ns())
+        for _ in range(l7_abi.COPIES_UDP):
+          b.run(l7_bench.datagram(C4, S4, 40000, 443, INITIAL))
+        key = l7_abi.tuple_key(4, C4, S4, 40000, 443)
+        b._lib.bpf_map_delete_elem(b._map_fd(l7_abi.HOP_MAP), key)
+        n = len(b.events())
+        act, _ = b.run(l7_bench.datagram(C4, S4, 40000, 443, INITIAL))
+        return n, act, _hop(b, C4, S4, 40000), len(b.events())
+    assert _in_netns(run) == (l7_abi.COPIES_UDP, XdpAction.DROP, None, 0)
