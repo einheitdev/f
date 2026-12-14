@@ -181,7 +181,7 @@ class TestWhereItGoes:
     src = _emit(_pods(attrs=" l7_unavailable = bypass"), "pods",
                 "tc_ingress")
     zid = log_abi.zone_id("pods")
-    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, 0, &fwl_l7r)" in src
+    assert f"fwl_l7_park(ctx, 0x{zid:08X}u, 1, 0, 0, &fwl_l7r)" in src
 
 
 class TestTheEgress:

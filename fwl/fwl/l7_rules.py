@@ -72,8 +72,15 @@ def reads_l7(node) -> bool:
 
 
 def is_l7_rule(rule: ast.Rule) -> bool:
-  """An L7 rule: one whose condition reads a `tls.*` or `http.*` field."""
-  return reads_l7(rule.condition)
+  """An L7 rule: one whose condition reads a `tls.*` or `http.*` field,
+  or a `proxy to` rule, which is decided once per flow by f-l7 with or
+  without L7 fields (LAYER7_REDESIGN.md § 6, rule 9)."""
+  return rule.action == ast.Action.PROXY or reads_l7(rule.condition)
+
+
+def is_proxy_rule(rule: ast.Rule) -> bool:
+  """A `proxy to <upstream>` rule."""
+  return rule.action == ast.Action.PROXY
 
 
 def _leaves(node):
@@ -188,8 +195,11 @@ def rule_protos(rule: ast.Rule, tc: bool = False) -> tuple[str, ...]:
   in QUIC, LAYER7_REDESIGN.md § 4 and § 6 rule 4), UDP alone when it
   reads a `quic.*` one. Rule 4 has refused any other protocol by the
   time this is asked. The same at an endpoints zone's park (`tc`, kept
-  for the callers that say where)."""
+  for the callers that say where). A `proxy to` rule hands a TCP
+  connection on, and holds TCP alone."""
   del tc
+  if is_proxy_rule(rule):
+    return ("tcp",)
   for c in datapath_part(rule.condition):
     if (isinstance(c, ast.Comparison) and c.lookup is None
         and c.field.name == ast.FIELD_PROTO
@@ -857,8 +867,153 @@ def _stmt_bodies(s):
       yield s.else_body
 
 
+def _check_upstreams(program: ast.Program) -> None:
+  """The `upstream` declarations and the `proxy to` rules that name
+  them (LAYER7_REDESIGN.md § 12): names unique, each `proxy to` naming
+  one, the modes built. An upstream no rule names is a warning."""
+  seen: dict[str, ast.UpstreamDecl] = {}
+  for u in program.upstreams:
+    if u.name in seen:
+      raise _err(
+        f"upstream '{u.name}' is declared twice (line "
+        f"{seen[u.name].span.line} and line {u.span.line})", u.span)
+    seen[u.name] = u
+    if u.mode == ast.UPSTREAM_TRANSPARENT:
+      raise _err(
+        f"upstream '{u.name}': mode = transparent (a proxy on this box "
+        f"listening with IP_TRANSPARENT, handed the connection as it "
+        f"came) is not built yet; use mode = proxy_v2, which sends the "
+        f"client's address, its original destination and the name in a "
+        f"PROXY protocol v2 header, and which Envoy, HAProxy and Squid "
+        f"read", dict(u.attr_spans).get("mode", u.span))
+  used = set()
+  for zp in program.programs:
+    for r in zp.rules:
+      if not is_proxy_rule(r):
+        continue
+      if r.upstream not in seen:
+        known = ", ".join(sorted(seen)) or "none is declared"
+        raise _err(
+          f"proxy to '{r.upstream}': no upstream of that name ({known}); "
+          f"declare it as `upstream {r.upstream} {{ address = <ip> port "
+          f"= <port> }}`", r.span)
+      used.add(r.upstream)
+  for u in program.upstreams:
+    if u.name not in used:
+      program.warnings.append(FwlWarning(
+        message=(f"upstream '{u.name}' is declared and no `proxy to` "
+                 f"rule names it; it does nothing"),
+        span=u.span))
+
+
+def terminated_ports(proxy_rules: list) -> list:
+  """The destination ports a block terminates for `proxy to`, sorted,
+  or [None] when a port table names some (`held_ports` for the proxy
+  rules alone)."""
+  return held_ports(proxy_rules)
+
+
+def _port_conjuncts(rule: ast.Rule) -> list:
+  """The `pkt.dst_port` conjuncts of a rule's datapath part: what bounds
+  the ports it holds (rule 4)."""
+  return [c for c in datapath_part(rule.condition)
+          if isinstance(c, ast.Comparison) and c.lookup is None
+          and c.field.name == ast.FIELD_DST_PORT]
+
+
+def _overlap(a: set | None, b: set | None) -> bool:
+  """Whether two port sets may share a port; None (a port table) may
+  share any."""
+  if a is None or b is None:
+    return True
+  return bool(a & b)
+
+
+def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
+                 l7_rules: list) -> ast.Condition | None:
+  """Rule 9 (LAYER7_REDESIGN.md § 6, § 12, decision 9): where `proxy
+  to` may stand, and the terminate predicate. A TCP port some `proxy
+  to` rule's packet part can match is terminated for every flow the
+  block holds to it: the flow's connection ends in f-l7, which decides
+  the rules from the first L7 rule on with the opening bytes it read,
+  and hands it to the upstream, connects onward to the original
+  destination (an allow), or resets it (a drop). The rest of the held
+  ports are parked as before. None for a block without `proxy to`."""
+  proxies = [r for r in l7_rules if is_proxy_rule(r)]
+  if not proxies:
+    return None
+  where = proxies[0]
+  if zp.hook.is_tc:
+    raise _err(
+      f"proxy to in @{zp.hook.kind}({zp.zone_name}): an endpoints zone "
+      f"cannot hand connections to a proxy yet; `proxy to` is for a "
+      f"gateway's @xdp blocks", where.span)
+  for r in proxies:
+    for c in datapath_part(r.condition):
+      if (isinstance(c, ast.Comparison) and c.lookup is None
+          and c.field.name == ast.FIELD_PROTO
+          and isinstance(c.operand, ast.ProtoLiteral)
+          and c.operand.proto != ast.Proto.TCP):
+        raise _err(
+          f"proxy to hands on a TCP connection, not "
+          f"{c.operand.proto.value}: write `pkt.proto == tcp` or leave "
+          f"the protocol out", c.span)
+    for c in l7_compares(r.condition):
+      if c.field.startswith("quic."):
+        raise _err(
+          f"proxy to hands on a TCP connection, and '{c.field}' is "
+          f"QUIC's, which runs on UDP", c.span)
+  # Terminated flows end at the box as they arrive: a rewrite above
+  # them would have translated their packets already.
+  rewrite = next((r for r in zp.rules[:first]
+                  if r.action in ast.NAT_ACTIONS), None)
+  if rewrite is not None:
+    raise _err(
+      f"zone '{zp.zone_name}' hands connections to a proxy (line "
+      f"{where.span.line}) and {rewrite.action.value}s them above it "
+      f"(line {rewrite.span.line}): a connection f-l7 terminates ends "
+      f"at this box as the client sent it, and a {rewrite.action.value} "
+      f"in front of it is not built yet. Hand the connections to the "
+      f"proxy in a block without rewrites; the proxy's own connections "
+      f"leave the box from its address", rewrite.span)
+  # Decision 9: a `proxy to` by name on a port that other L7 rules
+  # park would terminate every flow to the port, those included; the
+  # policy says which it means.
+  for p in proxies:
+    if not reads_l7(p.condition):
+      continue
+    pp = _rule_ports(p)
+    for r in l7_rules:
+      if is_proxy_rule(r) or not _overlap(pp, _rule_ports(r)):
+        continue
+      raise _err(
+        f"zone '{zp.zone_name}': the proxy to on line {p.span.line} reads "
+        f"a name, and the rule on line {r.span.line} decides by name on "
+        f"the same port{'s' if pp is None or len(pp) > 1 else ''}. A "
+        f"port with a `proxy to` is terminated for every flow to it, so "
+        f"that rule would be decided on connections f-l7 terminates, "
+        f"not parked. Say which is meant: hand the whole port to the "
+        f"proxy (a `proxy to` without a name, which the name rules may "
+        f"then follow), or decide by name on another port (name the "
+        f"ports as literals if a port table makes them overlap)",
+        r.span)
+  alts = []
+  for r in proxies:
+    tcp = ast.Comparison(
+      field=ast.FieldRef(name=ast.FIELD_PROTO, span=r.span), op="==",
+      operand=ast.ProtoLiteral(proto=ast.Proto.TCP, span=r.span),
+      span=r.span)
+    part = [tcp] + _port_conjuncts(r)
+    alt = ast.AndOp(operands=part, span=r.span)
+    if all(_key(alt) != _key(a) for a in alts):
+      alts.append(alt)
+  return alts[0] if len(alts) == 1 else ast.OrOp(operands=alts,
+                                                 span=proxies[0].span)
+
+
 def check_unit(program: ast.Program) -> None:
   """Rules 1 to 10 over every block; stamps each block's `l7_park`."""
+  _check_upstreams(program)
   decls = {t.name: t for t in program.tables}
   for k, zp in enumerate(program.programs):
     new = _check_block(program, zp, decls)
@@ -910,10 +1065,10 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
   # Rule 3 and rule 4, rule by rule.
   for i in l7_idx:
     r = zp.rules[i]
-    if r.action not in _DECIDING:
+    if r.action not in _DECIDING and not is_proxy_rule(r):
       raise _err(
-        f"an L7 rule decides a flow: allow, drop, reject or redirect, "
-        f"not {r.action.value}", r.span)
+        f"an L7 rule decides a flow: allow, drop, reject, redirect or "
+        f"proxy, not {r.action.value}", r.span)
     if r.modifier is not None:
       raise _err(
         "per-packet and per-flow do not mix: a rate limit counts "
@@ -989,6 +1144,7 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
   l7_rules = [zp.rules[i] for i in l7_idx]
   _check_shortcuts(zp, first, l7_rules)
   _warn(program, zp, l7_rules)
+  terminate = _check_proxy(program, zp, first, l7_rules)
   hold = _hold(zp, l7_rules)
   rules = zp.rules
   if held_used:
@@ -997,5 +1153,5 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
              if r.condition is not None else r for r in zp.rules]
   park = ast.L7Park(position=first, hold=hold,
                     fail_open=bypass is not None, dispatch=True,
-                    bypass=bypass, tail=tail)
+                    bypass=bypass, tail=tail, terminate=terminate)
   return dataclasses.replace(zp, rules=rules, l7_park=park)

@@ -1,0 +1,222 @@
+/// @file terminate.h
+/// @brief f-l7's half of `proxy to` (LAYER7_REDESIGN.md § 12): the
+/// connections it terminates, decided on their opening bytes and then
+/// handed to a proxy, connected onward, or reset.
+///
+/// A TCP port a policy hands to a proxy is terminated: the zone's
+/// `@xdp` program marks the SYN's conntrack entry TERMINATE (its
+/// `l7_base` the zone's id) and passes it up, fwd's policy route makes
+/// it local, and the namespace's sk_lookup program gives it to one of
+/// f-l7's listeners, which fwd made (`IP_TRANSPARENT`, so the accepted
+/// socket answers from the address the client asked for) and handed
+/// over. A `Terminator` is one worker's share of that: its listeners
+/// (one per family), an epoll set, and the connections it holds.
+///
+/// A connection it accepts is checked against conntrack (a TERMINATE
+/// entry for its tuple, whose zone the ruleset has), counted against
+/// the park's per-source and global pending caps, and decided by the
+/// zone's rules from its first L7 rule on (`Evaluate`) with the facts
+/// its opening bytes give (`ExtractFacts`), read until a hello or a
+/// request head is whole, the client half-closes, or the hello deadline
+/// (reset, as the park resets). A connection the rules decide without
+/// L7 fields (`DecideEarly`) is acted on at once: dropped, or connected
+/// onward; one handed to a proxy waits up to `authority_wait_ns` for
+/// the name to put in the header.
+///
+/// - drop or reject: the client is reset, and fwd told of the drop;
+/// - allow or redirect: connected onward to the original destination,
+///   from the client's own address, by a socket fwd makes (`Dialer`,
+///   f/l7/broker.h), then relayed; the zone a redirect names is the
+///   box's routes', which pick the way out;
+/// - proxy to: connected to the upstream, the PROXY v2 header first
+///   (f/l7/proxy_v2.h), then relayed.
+///
+/// The relay moves bytes both ways through user space (decision 8),
+/// one read's worth (`kChunk`) held back per direction while the far
+/// side cannot take it, half-closes passed on, a reset of either side
+/// passed on as a reset of the other. Every socket f-l7 holds dies with
+/// it: a restart resets (or closes) every terminated connection; new
+/// ones queue in fwd's listeners meanwhile.
+#ifndef INCLUDE_F_L7_TERMINATE_H_
+#define INCLUDE_F_L7_TERMINATE_H_
+
+#include <sys/socket.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "f/l7/broker.h"
+#include "f/l7/daemon.h"
+#include "f/l7/eval.h"
+#include "f/l7_abi.h"
+
+namespace f::l7 {
+
+/// Opens the far leg of a terminated connection: a non-blocking socket
+/// whose connect has started, which the caller owns, or an errno.
+class Dialer {
+ public:
+  Dialer() = default;
+  Dialer(const Dialer&) = delete;
+  Dialer(Dialer&&) = delete;
+  auto operator=(const Dialer&) -> Dialer& = delete;
+  auto operator=(Dialer&&) -> Dialer& = delete;
+  virtual ~Dialer() = default;
+  /// To the flow's original destination (`daddr`:`dport`), from the
+  /// client's address (`saddr`:`sport`): an allowed flow.
+  virtual auto Onward(const Tuple& flow) -> std::expected<int, int> = 0;
+  /// To an upstream, from the box's own address.
+  virtual auto ToProxy(const Upstream& up) -> std::expected<int, int> = 0;
+};
+
+/// The kernel's: an onward socket from fwd (`SocketBroker`), connected
+/// here; where the connect says EADDRNOTAVAIL (an earlier onward leg
+/// on the tuple is in TIME_WAIT and the server sent no timestamps),
+/// fwd destroys the TIME_WAIT socket and one more socket is tried
+/// (`prototypes/l7-timewait/`, `-u`). A proxy's socket is f-l7's own.
+class KernelDialer : public Dialer {
+ public:
+  using ConnectFn = std::function<int(int, const sockaddr*, socklen_t)>;
+
+  /// `connect` is connect(2) unless a test gives another.
+  KernelDialer(SocketBroker* broker, Counters* counters,
+               ConnectFn connect = nullptr);
+  auto Onward(const Tuple& flow) -> std::expected<int, int> override;
+  auto ToProxy(const Upstream& up) -> std::expected<int, int> override;
+
+ private:
+  SocketBroker* broker_;
+  Counters* counters_;
+  ConnectFn connect_;
+};
+
+/// The address `port` at `addr` of `family` (4 or 6), as a sockaddr.
+auto SockaddrOf(uint8_t family, const decltype(Tuple::saddr)& addr,
+                uint16_t port, sockaddr_storage* out) -> socklen_t;
+
+/// The tuple of an accepted connection: the peer is the client
+/// (`saddr`), the local end the destination it asked for (`daddr`).
+/// False for a family that is neither.
+auto TupleOfAccepted(const sockaddr_storage& peer,
+                     const sockaddr_storage& local, Tuple* out) -> bool;
+
+/// A terminator's bounds, beside the park's (`Limits`).
+struct TermLimits {
+  /// How long a connection handed to a proxy without its name being
+  /// needed waits for the name (its first bytes) before it goes on
+  /// without one: what a protocol whose server speaks first costs.
+  uint64_t authority_wait_ns = 250'000'000;
+  /// How long an onward or proxy connect may take.
+  uint64_t connect_timeout_ns = 10'000'000'000;
+  /// Terminated connections one terminator holds at most; more are
+  /// reset at once.
+  size_t max_conns = 8192;
+};
+
+class Terminator {
+ public:
+  /// The bytes moved per read, and held back at most per direction.
+  static constexpr size_t kChunk = 16384;
+  /// The opening bytes read at most for the facts: the reassembler's
+  /// bound (16 KiB of hello and a record header).
+  static constexpr size_t kHeadMax = 16384 + 5;
+
+  using Clock = std::function<uint64_t()>;
+
+  /// `clock` is CLOCK_MONOTONIC unless a test gives another.
+  Terminator(Shared* shared, TermLimits limits, Clock clock = nullptr);
+  Terminator(const Terminator&) = delete;
+  Terminator(Terminator&&) = delete;
+  auto operator=(const Terminator&) -> Terminator& = delete;
+  auto operator=(Terminator&&) -> Terminator& = delete;
+  ~Terminator();
+
+  /// The listeners to accept on (-1: none of that family), borrowed,
+  /// and what the connections are checked and dialled by. The
+  /// connections held are kept. Only while nothing else calls this
+  /// terminator.
+  void Rebind(int listen4, int listen6, CtMaps maps, Dialer* dialer,
+              DropSink* drops);
+
+  /// Waits up to `timeout_ms` for events, handles them, and the
+  /// deadlines.
+  void Turn(int timeout_ms);
+
+  /// The connections held now.
+  [[nodiscard]] auto Connections() const -> size_t { return conns_.size(); }
+
+ private:
+  enum class Phase : uint8_t { kPeek, kConnecting, kRelay };
+
+  struct Conn {
+    uint64_t id = 0;
+    int client = -1;
+    int up = -1;
+    Phase phase = Phase::kPeek;
+    Tuple flow;
+    uint32_t zone_id = 0;
+    bool pended = false;
+    uint64_t deadline_ns = 0;
+    /// What the rules said before the bytes (`DecideEarly`).
+    std::optional<Decision> early;
+    std::vector<uint8_t> head;
+    std::vector<uint8_t> to_up;
+    size_t to_up_off = 0;
+    std::vector<uint8_t> to_client;
+    size_t to_client_off = 0;
+    bool client_eof = false;
+    bool up_eof = false;
+    bool client_shut = false;
+    bool up_shut = false;
+    uint32_t client_events = 0;
+    uint32_t up_events = 0;
+  };
+
+  void Accept(int listener);
+  void Admit(int fd, const Tuple& flow, uint64_t now);
+  void OnClient(Conn& c, uint32_t events, uint64_t now);
+  void OnUp(Conn& c, uint32_t events, uint64_t now);
+  void ReadHead(Conn& c, uint64_t now);
+  void Decide(Conn& c, bool deadline, uint64_t now);
+  void Act(Conn& c, const Decision& d, const Facts& facts,
+           const ZoneRules& zone, uint64_t now);
+  void Connected(Conn& c);
+  /// Reads `from`, writes `to`; what `to` cannot take waits in
+  /// `pending`. False when the connection was ended.
+  auto Pump(Conn& c, bool from_client) -> bool;
+  auto Flush(Conn& c, bool to_client) -> bool;
+  /// Ends the connection: both sockets closed, cleanly or by a reset.
+  void End(Conn& c, bool reset);
+  void Unpend(Conn& c);
+  /// The epoll interest of both sockets, from the connection's state.
+  void Update(Conn& c);
+  void Watch(int fd, uint64_t tag, uint32_t want, uint32_t* have);
+  void Sweep(uint64_t now);
+  auto Find(uint64_t id) -> Conn*;
+  [[nodiscard]] auto Now() const -> uint64_t;
+
+  Shared* shared_;
+  TermLimits limits_;
+  Clock clock_;
+  int epfd_ = -1;
+  int listen4_ = -1;
+  int listen6_ = -1;
+  CtMaps maps_;
+  Dialer* dialer_ = nullptr;
+  DropSink* drops_ = nullptr;
+  uint64_t next_id_ = 1;
+  uint64_t last_sweep_ = 0;
+  std::unordered_map<uint64_t, Conn> conns_;
+  std::array<uint8_t, kChunk> buf_{};
+};
+
+}  // namespace f::l7
+
+#endif  // INCLUDE_F_L7_TERMINATE_H_

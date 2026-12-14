@@ -35,8 +35,11 @@ L7_NONE = 0
 L7_PENDING = 1
 L7_ALLOW = 2
 L7_DENY = 3
+# `proxy to` (LAYER7_REDESIGN.md § 12): the flow's connection ends in
+# f-l7, its packets go up to the box's own stack (`META_TERMINATE`).
+L7_TERMINATE = 4
 STATE_NAMES = {L7_NONE: "none", L7_PENDING: "pending", L7_ALLOW: "allow",
-               L7_DENY: "deny"}
+               L7_DENY: "deny", L7_TERMINATE: "terminate"}
 
 # `l7_rule` of an entry the fail mode turned ALLOW (`bypass`), and of
 # one f-l7 has not decided. Milestone 2 numbers the rules f-l7 decides
@@ -118,6 +121,11 @@ CFG_MARK = 1
 # leave only as a held flow's frame on its recorded link. 0: no packet
 # socket was handed.
 CFG_LINK_MARK = 2
+# The skb mark bit the tc companion sets on a terminated flow's packet
+# (fd.yaml `l7.terminate_mark`), written by fwd, which routes packets
+# carrying it to the box itself (`ip rule fwmark ... lookup <table>`,
+# `local 0.0.0.0/0` and `local ::/0` there); 0: nothing terminates.
+CFG_TERMINATE_MARK = 3
 CFG_SLOTS = 4
 
 # `fwl_l7_stats` slots, per CPU, in order.
@@ -202,6 +210,25 @@ STATS = (
   # A UDP flow's datagram made its entry PENDING: the flow's first one
   # the park met, or one of a flow whose entry had no L7 state.
   "udp_new",
+  # `proxy to` (LAYER7_REDESIGN.md § 12). A SYN to a terminated port
+  # made or reset its entry TERMINATE and went up to the box's stack.
+  "terminate",
+  # A later segment of a terminated flow went up.
+  "terminated",
+  # A segment from the far side of a terminated flow (to f-l7's
+  # transparent upstream socket) went up.
+  "reply_terminated",
+  # A terminated flow's segment that could not be handed up (no XDP
+  # metadata), dropped.
+  "terminate_fail",
+  # The companion marked a terminated flow's segment for the box.
+  "tc_terminate",
+  # The namespace's sk_lookup program gave a terminated flow's SYN to
+  # f-l7's listener.
+  "lookup_hit",
+  # ... refused a SYN to an address not the box's that it did not
+  # recognise (no TERMINATE entry), or found no listener.
+  "lookup_drop",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -219,7 +246,11 @@ STAT = {name: i for i, name in enumerate(STATS)}
 META_MAGIC = 0x464C374D
 META_STRIP = 1
 META_RESET = 2
-META_KIND_NAMES = {META_STRIP: "strip", META_RESET: "reset"}
+# A terminated flow's segment (`proxy to`): the companion marks it with
+# `CFG_TERMINATE_MARK`, and the box's policy route makes it local.
+META_TERMINATE = 3
+META_KIND_NAMES = {META_STRIP: "strip", META_RESET: "reset",
+                   META_TERMINATE: "terminate"}
 META_POISON = 0xFFFF
 # magic, kind, family, l3_len (network order), l4_off, pad, ifindex,
 # base, wire_saddr, wire_daddr (as on the wire), wire_sport, wire_dport
@@ -536,6 +567,7 @@ def c_defines() -> str:
     f"#define FWL_L7_PENDING {L7_PENDING}",
     f"#define FWL_L7_ALLOW {L7_ALLOW}",
     f"#define FWL_L7_DENY {L7_DENY}",
+    f"#define FWL_L7_TERMINATE {L7_TERMINATE}",
     f"#define FWL_L7_RULE_NONE 0x{RULE_NONE:02X}",
     f"#define FWL_L7_RULE_BYPASS 0x{RULE_BYPASS:02X}",
     f"#define FWL_L7_MAGIC 0x{MAGIC:08X}u",
@@ -557,6 +589,7 @@ def c_defines() -> str:
     f"#define FWL_L7_META_MAGIC 0x{META_MAGIC:08X}u",
     f"#define FWL_L7_META_STRIP {META_STRIP}",
     f"#define FWL_L7_META_RESET {META_RESET}",
+    f"#define FWL_L7_META_TERMINATE {META_TERMINATE}",
     f"#define FWL_L7_META_POISON 0x{META_POISON:04X}",
     f"#define FWL_L7_RST_TTL {RST_TTL}",
     f"#define FWL_L7_LOCAL_MAX {LOCAL_MAX}",
@@ -564,6 +597,7 @@ def c_defines() -> str:
     f"#define FWL_L7_HOP_INGRESS 0x{HOP_INGRESS:08X}u",
     f"#define FWL_L7_INJECT_MAX {INJECT_MAX}",
     f"#define FWL_L7_CFG_LINK_MARK {CFG_LINK_MARK}",
+    f"#define FWL_L7_CFG_TERMINATE_MARK {CFG_TERMINATE_MARK}",
   ]
   lines += [f"#define FWL_L7_REFUSE_{name.upper()} {value}"
             for value, name in REFUSAL_REASONS.items()]

@@ -196,6 +196,69 @@ auto Holds(const Expr& expr, const Facts& facts, const FlowView& flow,
   return false;
 }
 
+auto ReadsL7(const Expr& expr) -> bool {
+  if (expr.kind != Expr::Kind::kCmp) {
+    return std::ranges::any_of(expr.children,
+                               [](const Expr& c) { return ReadsL7(c); });
+  }
+  switch (expr.field) {
+    case Field::kProto:
+    case Field::kSrcPort:
+    case Field::kDstPort:
+    case Field::kSrcIp:
+    case Field::kDstIp:
+    case Field::kSrcIp6:
+    case Field::kDstIp6:
+      return false;
+    default:
+      return true;
+  }
+}
+
+namespace {
+
+/// Whether a rule's condition is false for every flow of this tuple,
+/// whatever its L7 fields: some top-level conjunct that reads no L7
+/// field is false. Anything else may hold once the bytes are read.
+auto PacketPartFails(const Expr& when, const FlowView& flow,
+                     const Tables& tables) -> bool {
+  Facts none;
+  if (when.kind != Expr::Kind::kAll) {
+    return !ReadsL7(when) && !Holds(when, none, flow, tables);
+  }
+  return std::ranges::any_of(when.children, [&](const Expr& c) {
+    return !ReadsL7(c) && !Holds(c, none, flow, tables);
+  });
+}
+
+}  // namespace
+
+auto DecideEarly(const ZoneRules& rules, const FlowView& flow,
+                 const Tables& tables) -> std::optional<Decision> {
+  Facts none;
+  for (size_t i = 0; i < rules.rules.size(); ++i) {
+    if (rules.tail && i == *rules.tail) {
+      return std::nullopt;
+    }
+    const Rule& r = rules.rules[i];
+    if (ReadsL7(r.when)) {
+      if (PacketPartFails(r.when, flow, tables)) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    if (Holds(r.when, none, flow, tables)) {
+      Decision d;
+      d.position = i;
+      d.rule = static_cast<uint8_t>(i);
+      d.block_rule = r.block_rule;
+      d.state = r.verdict;
+      return d;
+    }
+  }
+  return std::nullopt;
+}
+
 auto Evaluate(const ZoneRules& rules, const Facts& facts, const FlowView& flow,
               const Tables& tables) -> Decision {
   Decision d;

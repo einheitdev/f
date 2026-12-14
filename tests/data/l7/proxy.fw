@@ -1,0 +1,26 @@
+# `proxy to` (LAYER7_REDESIGN.md § 12): the ruleset test_l7_eval and
+# test_l7_terminate read. Port 80 is handed whole to squid, but for a
+# Host the rule above it drops; 8443 is handed to envoy over IPv6 for
+# names under .internal and connected onward for the rest; 443 is
+# parked for a rule by name, as before.
+upstream squid {
+  address = 10.0.2.5
+  port = 3128
+}
+upstream envoy {
+  address = 2001:db8:2::5
+  port = 10000
+  mode = proxy_v2
+}
+zone lan = [lan0]
+zone wan = [wan0]
+@xdp(lan)
+drop if pkt.src_ip == 192.168.1.66
+drop if pkt.dst_port == 80 and http.host == "blocked.test"
+proxy to squid if pkt.dst_port == 80
+proxy to envoy if pkt.dst_port == 8443 and tls.sni ends_with ".internal"
+drop if pkt.dst_port == 443 and tls.sni == "blocked.test"
+redirect to wan
+@xdp(wan)
+redirect to lan if conntrack(pkt).state in [established, related]
+drop

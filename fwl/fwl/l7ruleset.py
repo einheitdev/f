@@ -138,6 +138,11 @@ def _with_tcp(rule: ast.Rule, zone: str, tc: bool = False) -> dict:
 
 
 def _verdict(action: ast.Action) -> str:
+  """What f-l7 does when the rule decides: write ALLOW or DENY into the
+  flow's entry, or, for `proxy to`, hand the connection it terminated
+  to the upstream (no verdict is written)."""
+  if action == ast.Action.PROXY:
+    return "proxy"
   return ("allow" if action in (ast.Action.ALLOW, ast.Action.REDIRECT)
           else "deny")
 
@@ -148,10 +153,15 @@ def _text(lines: list[str], line: int, fallback: str) -> str:
   return fallback
 
 
-def _held(zp: ast.ZoneProgram) -> list[dict]:
+def _held(zp: ast.ZoneProgram, proxies: bool = False) -> list[dict]:
+  """The ports each L7 rule holds; with `proxies`, each `proxy to`
+  rule's alone: the ports the block terminates (LAYER7_REDESIGN.md
+  § 12)."""
   out = []
   for i, r in enumerate(zp.rules):
     if not l7_rules.is_l7_rule(r):
+      continue
+    if proxies and not l7_rules.is_proxy_rule(r):
       continue
     ports, table = [], None
     for c in l7_rules.packet_part(r.condition):
@@ -228,6 +238,8 @@ def ruleset(program: ast.Program, source_text: str | None = None
       }
       if r.action == ast.Action.REDIRECT:
         entry["to"] = r.redirect_zone
+      if r.action == ast.Action.PROXY:
+        entry["upstream"] = r.upstream
       rules.append(entry)
     action = (zp.default.action if zp.default is not None
               else ast.Action.ALLOW)
@@ -251,6 +263,15 @@ def ruleset(program: ast.Program, source_text: str | None = None
       # The entry the datapath tail starts at: from there on f-l7
       # decides by the entry the copy event's `tail` names.
       zones[zp.zone_name]["tail"] = park.tail - park.position
+    if park.terminate is not None:
+      # The ports whose connections f-l7 terminates (`proxy to`).
+      zones[zp.zone_name]["terminate"] = _held(zp, proxies=True)
+  upstreams = {
+    u.name: {"address": u.address, "family": u.family, "port": u.port,
+             "mode": u.mode}
+    for u in program.upstreams
+    if any(r.upstream == u.name for zp in zps for r in zp.rules)}
+  extra = {"upstreams": upstreams} if upstreams else {}
   return {
     "schema": SCHEMA,
     "abi": l7_abi.VERSION,
@@ -258,6 +279,7 @@ def ruleset(program: ast.Program, source_text: str | None = None
     "source_sha256": program.source_sha256,
     "tables": _tables(program, zps),
     "zones": zones,
+    **extra,
   }
 
 
@@ -277,8 +299,13 @@ def report(program: ast.Program) -> list[str]:
     return []
   out = []
   for zone, z in rs["zones"].items():
-    held = ", ".join(f"{_ports_text(h)} (rule {h['rule']})"
-                     for h in z["held"])
+    parked = z["held"]
+    if "terminate" in z:
+      out.append(_terminate_text(zone, z, rs.get("upstreams", {})))
+      parked = _parked(z["held"], z["terminate"])
+    held = (", ".join(f"{_ports_text(h)} (rule {h['rule']})"
+                      for h in parked)
+            or "no port beside those it terminates")
     decided = [r["rule"] for r in z["rules"] if r["rule"] is not None]
     if "tail" in z:
       decided = decided[:z["tail"]]
@@ -300,3 +327,44 @@ def report(program: ast.Program) -> list[str]:
       f"l7: zone '{zone}' holds {held} for f-l7; f-l7 decides {span} and "
       f"the default once per flow; fail {fail}")
   return out
+
+
+def _parked(held: list, terminated: list) -> list:
+  """The `held` entries a zone parks: those of a protocol or with ports
+  it does not terminate (rule 6 lists the two sets apart). An entry
+  held by a port table, or terminated by one, stays listed."""
+  tcp: set = set()
+  for t in terminated:
+    if "port_table" in t:
+      return held
+    for lo, hi in t["ports"]:
+      tcp |= set(range(lo, hi + 1))
+  out = []
+  for h in held:
+    ports = {p for lo, hi in h["ports"] for p in range(lo, hi + 1)}
+    if (h["proto"] == "tcp" and "port_table" not in h and ports
+        and ports <= tcp):
+      continue
+    out.append(h)
+  return out
+
+
+def _terminate_text(zone: str, z: dict, upstreams: dict) -> str:
+  """Rule 6's line for the ports a zone terminates for `proxy to`."""
+  ports = ", ".join(f"{_ports_text(h)} (rule {h['rule']})"
+                    for h in z["terminate"])
+  names = []
+  for r in z["rules"]:
+    u = r.get("upstream")
+    if u is None or any(n.startswith(f"{u} ") for n in names):
+      continue
+    up = upstreams.get(u, {})
+    addr = up.get("address", "?")
+    if up.get("family") == 6:
+      addr = f"[{addr}]"
+    names.append(f"{u} ({up.get('mode', '?')} to {addr}:"
+                 f"{up.get('port', '?')})")
+  return (f"l7: zone '{zone}' terminates {ports} in f-l7 for proxy to "
+          f"{', '.join(names)}: the box answers every SYN to those ports, "
+          f"f-l7 connects onward to the original destination for a flow "
+          f"its rules allow and resets one they drop")

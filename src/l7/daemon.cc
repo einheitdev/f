@@ -170,6 +170,18 @@ auto CounterValues(const Counters& c)
       {"quic_unsent", v(c.quic_unsent)},
       {"pending", c.pending.load(std::memory_order_relaxed)},
       {"retained", c.retained.load(std::memory_order_relaxed)},
+      {"term_accepted", v(c.term_accepted)},
+      {"term_unverified", v(c.term_unverified)},
+      {"term_capped", v(c.term_capped)},
+      {"term_deadline", v(c.term_deadline)},
+      {"term_denied", v(c.term_denied)},
+      {"term_onward", v(c.term_onward)},
+      {"term_proxied", v(c.term_proxied)},
+      {"term_connect_failed", v(c.term_connect_failed)},
+      {"term_tw_destroyed", v(c.term_tw_destroyed)},
+      {"term_closed", v(c.term_closed)},
+      {"term_reset", v(c.term_reset)},
+      {"term_open", c.term_open.load(std::memory_order_relaxed)},
   };
 }
 

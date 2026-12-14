@@ -116,6 +116,20 @@ Scenarios, each with its control (`--only` picks):
             (an ECH outer name too), and client B, which did not resolve
             it, not; the answer's TTL; IPv6 end to end; `table list`;
             the same list denying a name in the clear by its SNI.
+  proxy     `proxy to` (LAYER7_REDESIGN.md § 12), with a real HAProxy
+            (Debian's, from a container's root file system, run in the
+            DMZ's namespace; `--haproxy-rootfs`): a port handed whole
+            to it and one by name, HAProxy reading the PROXY v2
+            header's client address, original destination and name
+            (`fc_pp_authority`); a Host the rules drop reset, a Host
+            they allow connected onward from the client's own address;
+            IPv4 and IPv6 clients; the box's own service on a
+            terminated port untouched; the client leg's TIME_WAIT
+            reused in a connection loop (sk_lookup's TW_SYN path) and
+            the onward leg's destroyed where the server sends no
+            timestamps; f-l7 stopped: SYNs dropped, held connections
+            reset; restarted: served again. Skipped without a root file
+            system with HAProxy in it.
   quic      HTTP/3 through the same rules (LAYER7_REDESIGN.md § 4): an
             allowed name connects (aioquic's client, QUIC v1 and v2,
             IPv4 and IPv6, and curl --http3-only with its two-Initial
@@ -358,6 +372,65 @@ redirect to dmz if pkt.dst_ip in [{WAN1}/32, 10.0.2.0/24]
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
 assert HAIRPIN_POLICY != COMPAT_POLICY
+
+# `proxy to` (LAYER7_REDESIGN.md § 12): HAProxy in the DMZ, a web
+# frontend reading the PROXY v2 header and answering what it read, and a
+# TLS one passing the connection on to the server. Routed, no
+# masquerade (the first milestone refuses a rewrite above `proxy to`):
+# the server routes the LAN back through the box.
+HAPROXY_WEB = 8081
+HAPROXY_TLS = 8444
+PROXY_POLICY = f"""\
+upstream web {{ address = {DMZ_SERVER} port = {HAPROXY_WEB} }}
+upstream tls {{ address = {DMZ_SERVER} port = {HAPROXY_TLS} }}
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if pkt.dst_port == 80 and http.host == "blocked.example"
+redirect to wan if pkt.dst_port == 80 and http.host == "direct.example"
+proxy to web if pkt.dst_port == 80
+proxy to tls if pkt.dst_port == 443 and tls.sni ends_with ".proxied.example"
+proxy to web if pkt.dst_port == 8443 and http.host == "proxied.example"
+allow if pkt.dst_ip == 10.0.0.1
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.2.0/24]
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+# The rule that drops a Host, as drop events name it.
+PROXY_DROP_RULE = 0
+HAPROXY_CFG = f"""\
+global
+  log stdout format raw local0
+defaults
+  log global
+  timeout connect 5s
+  timeout client 30s
+  timeout server 30s
+frontend web
+  bind {DMZ_SERVER}:{HAPROXY_WEB} accept-proxy
+  mode http
+  log-format "web src=%[src] sport=%[src_port] dst=%[dst] dport=%[dst_port] \
+authority=%[fc_pp_authority]"
+  http-request return status 200 content-type text/plain lf-string \
+"via=haproxy src=%[src] sport=%[src_port] dst=%[dst] dport=%[dst_port] \
+authority=%[fc_pp_authority]\\n"
+frontend tls
+  bind {DMZ_SERVER}:{HAPROXY_TLS} accept-proxy
+  mode tcp
+  log-format "tls src=%[src] sport=%[src_port] dst=%[dst] dport=%[dst_port] \
+authority=%[fc_pp_authority]"
+  default_backend origin
+backend origin
+  mode tcp
+  server s {SERVER4}:443
+"""
+PROXY_LOOP = os.path.join(HERE, "l7", "proxy_loop.py")
 
 # IPv6 by the XDP redirect, both ways, rather than the kernel's
 # forwarding: routed by the FIB (the hop limit one less, the next hop's
@@ -2890,6 +2963,229 @@ def scenario_dnsobs(b):
   use_policy(b, POLICY, "bundle")
 
 
+def start_haproxy(b):
+  """HAProxy from the root file system, in the DMZ's namespace; its log
+  path, or None (and the scenario skipped) without one."""
+  rootfs = b.args.haproxy_rootfs
+  binary = os.path.join(rootfs or "/nonexistent", "usr/sbin/haproxy")
+  if not rootfs or not os.path.exists(binary):
+    print("  SKIP proxy: no --haproxy-rootfs with usr/sbin/haproxy (a "
+          "container's root file system with Debian's haproxy)")
+    return None
+  etc = os.path.join(rootfs, "etc", "f-l7-test")
+  os.makedirs(etc, exist_ok=True)
+  with open(os.path.join(etc, "haproxy.cfg"), "w", encoding="utf-8") as f:
+    f.write(HAPROXY_CFG)
+  log = os.path.join(b.work, "haproxy.log")
+  out = open(log, "a", encoding="utf-8")
+  p = b.dmz.popen(["chroot", rootfs, "/usr/sbin/haproxy", "-db", "-f",
+                   "/etc/f-l7-test/haproxy.cfg"],
+                  stdout=out, stderr=subprocess.STDOUT)
+  b.peer_srvs.append(p)
+  for _ in range(50):
+    r = b.dmz.run(f"ss -Hltn '( sport = :{HAPROXY_WEB} )'")
+    if r.stdout.strip() or p.poll() is not None:
+      break
+    time.sleep(0.1)
+  return log
+
+
+def haproxy_lines(log, kind):
+  """HAProxy's log lines of a frontend, each as a dict of its fields."""
+  out = []
+  try:
+    with open(log, encoding="utf-8", errors="replace") as f:
+      for line in f:
+        words = line.split()
+        if not words or words[0] != kind:
+          continue
+        out.append(dict(w.split("=", 1) for w in words[1:] if "=" in w))
+  except OSError:
+    pass
+  return out
+
+
+def box_server(port):
+  """A server of the box's own on 0.0.0.0:`port` answering `box`; the
+  count of connections it took, as a list one long per connection."""
+  import threading
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  s.bind(("0.0.0.0", port))
+  s.listen(64)
+  took = []
+
+  def serve():
+    while True:
+      try:
+        c, _ = s.accept()
+      except OSError:
+        return
+      took.append(1)
+      try:
+        c.sendall(b"box\n")
+      finally:
+        c.close()
+  threading.Thread(target=serve, daemon=True).start()
+  return s, took
+
+
+def scenario_proxy(b):
+  """`proxy to` with a real HAProxy, end to end."""
+  print("proxy: proxy to, a real HAProxy reading PROXY v2")
+  log = start_haproxy(b)
+  if log is None:
+    return
+  check("HAProxy listens in the DMZ",
+        b.dmz.run(f"ss -Hltn '( sport = :{HAPROXY_WEB} )'").stdout.strip(),
+        open(log, encoding="utf-8", errors="replace").read()[-2000:])
+  b.server.run("ip route replace 10.0.0.0/16 via 203.0.113.1")
+  if not use_policy(b, PROXY_POLICY, "proxy"):
+    return
+  status = json.dumps(b.status())
+  routes = sh("ip rule; ip route show table 247; ip -6 route show table "
+              "247").stdout
+  check("fwd routes the companion's mark to the box (both families)",
+        "fwmark 0x40000000/0x40000000 lookup 247" in routes and
+        "local default dev lo" in routes, routes)
+  check("fwd made the listeners and attached sk_lookup",
+        '"sk_lookup": true' in status and '"terminating": true' in status,
+        status[:3000])
+  before = b.park_stats()
+  # A port handed whole to HAProxy: what it read of the header.
+  r = b.client.run("curl -s --max-time 5 --local-port 41001 -H "
+                   f"'Host: www.example.com' http://{SERVER4}/")
+  check("a whole port: HAProxy answers, from the PROXY v2 header",
+        f"via=haproxy src=10.0.0.2 sport=41001 dst={SERVER4} dport=80 "
+        "authority=www.example.com" in r.stdout, r.stdout + r.stderr)
+  # A Host the rules drop: reset, nothing reaches HAProxy.
+  n_web = len(haproxy_lines(log, "web"))
+  rc, body, took = b.curl("http://blocked.example/", "blocked.example", 80)
+  check("a dropped Host is reset at once (curl 52 or 56)",
+        rc in (52, 56) and took < 1.0, f"curl {rc} in {took:.3f}s {body!r}")
+  check("and never reaches HAProxy",
+        len(haproxy_lines(log, "web")) == n_web, haproxy_lines(log, "web"))
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the rule and the Host",
+        any(e.get("name") == "blocked.example" and
+            e.get("rule_index") == PROXY_DROP_RULE for e in evs), evs[-3:])
+  # A Host the rules allow: connected onward from the client's address.
+  rc, body, _ = b.curl("http://direct.example/", "direct.example", 80)
+  recs = [x for x in b.server_records() if x.get("host") == "direct.example"]
+  check("an allowed Host on a terminated port reaches the server itself",
+        rc == 0 and "host=direct.example" in body, f"curl {rc} {body!r}")
+  check("from the client's own address (transparent)",
+        recs and recs[-1].get("peer") == "10.0.0.2", recs[-1:])
+  # By name on 443: HAProxy's TLS frontend passes it to the server, and
+  # read the name from the header; another name goes straight on.
+  rc, body, _ = b.curl("https://a.proxied.example/", "a.proxied.example",
+                       443)
+  tls = haproxy_lines(log, "tls")
+  check("a proxied name: the server answers through HAProxy",
+        rc == 0 and "sni=a.proxied.example" in body, f"curl {rc} {body!r}")
+  check("HAProxy read the SNI as PP2_TYPE_AUTHORITY and the client's "
+        "address", tls and tls[-1].get("authority") == "a.proxied.example"
+        and tls[-1].get("src") == "10.0.0.2" and
+        tls[-1].get("dst") == SERVER4 and tls[-1].get("dport") == "443",
+        tls[-1:])
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  check("another name on that port is connected onward",
+        rc == 0 and "sni=www.good.example" in body, f"curl {rc} {body!r}")
+  check("and HAProxy did not see it", len(haproxy_lines(log, "tls")) ==
+        len(tls), haproxy_lines(log, "tls")[-2:])
+  # IPv6 clients: to the same HAProxy (an IPv4 upstream), and onward.
+  r = b.client.run("curl -s --max-time 5 --local-port 41002 -H "
+                   f"'Host: www6.example' http://[{SERVER6}]/")
+  check("IPv6: HAProxy reads the client's IPv6 address and destination",
+        f"via=haproxy src={CLIENT6} sport=41002 dst={SERVER6} dport=80 "
+        "authority=www6.example" in r.stdout, r.stdout + r.stderr)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6)
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("IPv6: another name is connected onward, from the client's "
+        "address", rc == 0 and recs and recs[-1].get("peer") == CLIENT6,
+        f"curl {rc} {recs[-1:]}")
+  # The box's own service on a terminated port.
+  srv, took = box_server(443)
+  try:
+    r = b.client.run(f"timeout 3 nc -w 2 {BOX4} 443")
+    check("the box's own service on 443 answers its clients",
+          r.stdout.strip() == "box" and len(took) == 1, r.stdout)
+    rc, body, _ = b.curl("https://a.proxied.example/", "a.proxied.example",
+                         443)
+    check("while a terminated connection to 443 elsewhere never reaches "
+          "it", rc == 0 and len(took) == 1, f"curl {rc} {len(took)}")
+  finally:
+    srv.close()
+  after = b.park_stats()
+  check("the park terminated, the companion marked, sk_lookup assigned",
+        after.get("terminate", 0) > before.get("terminate", 0) and
+        after.get("tc_terminate", 0) > before.get("tc_terminate", 0) and
+        after.get("lookup_hit", 0) > before.get("lookup_hit", 0) and
+        after.get("terminate_fail", 0) == before.get("terminate_fail", 0),
+        {k: after.get(k, 0) - before.get(k, 0) for k in
+         ("terminate", "terminated", "reply_terminated", "tc_terminate",
+          "lookup_hit", "lookup_drop", "terminate_fail", "tc_fail")})
+  # TIME_WAIT on the client leg: HAProxy closes first (HTTP/1.0), so
+  # f-l7's client socket does; the same four source ports again and
+  # again meet it, and sk_lookup's TW_SYN path takes them over.
+  r = b.client.run(f"timeout 120 {sys.executable} {PROXY_LOOP} {SERVER4} 80 "
+                   "400 42000 4")
+  try:
+    loop = json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    loop = {"error": r.stdout + r.stderr}
+  tw = sh("ss -Htan state time-wait '( sport = :80 )' | wc -l").stdout
+  check("400 connections over 4 source ports through HAProxy, none lost "
+        "(the client leg's TIME_WAIT reused)", loop.get("failed") == 0 and
+        loop.get("made") == 400, loop)
+  print(f"    client-leg loop: {loop.get('per_s')} conn/s, "
+        f"{tw.strip()} TIME_WAIT on the box")
+  # TIME_WAIT on the onward leg: the client closes first, so f-l7's
+  # onward socket (the client's address) does; with a server that sends
+  # no timestamps the next connect on the tuple fails EADDRNOTAVAIL, and
+  # fwd destroys the TIME_WAIT socket for f-l7.
+  b.server.run("sysctl -qw net.ipv4.tcp_timestamps=0")
+  c0 = b.counters()
+  r = b.client.run(f"timeout 120 {sys.executable} {PROXY_LOOP} {SERVER4} "
+                   "8443 30 43000 1 --send hello --client-closes --kill-tw")
+  b.server.run("sysctl -qw net.ipv4.tcp_timestamps=1")
+  try:
+    loop = json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    loop = {"error": r.stdout + r.stderr}
+  c1 = b.counters()
+  check("30 connections on one tuple, onward, a server without "
+        "timestamps: none lost", loop.get("failed") == 0, loop)
+  check("fwd destroyed the onward leg's TIME_WAIT for f-l7",
+        c1.get("term_tw_destroyed", 0) > c0.get("term_tw_destroyed", 0),
+        {k: c1.get(k) for k in ("term_tw_destroyed", "term_onward",
+                                "term_connect_failed")})
+  # f-l7 gone: new connections to a terminated port are dropped (fail
+  # closed), a held one is reset; back: served again.
+  hold = b.client.popen(
+      [sys.executable, PEERS, "hello", SERVER4, "8443", "www.good.example",
+       "--hold", "6"], stdout=subprocess.PIPE, text=True)
+  time.sleep(0.5)
+  b.stop_l7(signal.SIGKILL)
+  out, _ = hold.communicate(timeout=30)
+  check("f-l7 killed: a terminated connection ends with it",
+        '"end"' in out and '"timeout"' not in out, out)
+  time.sleep(1.3)
+  rc, _, took = b.curl("http://www.example.com/", "www.example.com", 80,
+                       timeout=2)
+  check("f-l7 gone: a SYN to a terminated port is dropped (closed)",
+        rc == 28, f"curl {rc} in {took:.3f}s")
+  check("f-l7 restarted and handed off", b.start_l7())
+  r = b.client.run("curl -s --max-time 5 -H 'Host: back.example' "
+                   f"http://{SERVER4}/")
+  check("served again", "authority=back.example" in r.stdout, r.stdout)
+  c = b.counters()
+  check("f-l7 counts what it terminated", c.get("term_accepted", 0) >= 1,
+        c)
+  b.server.run("ip route del 10.0.0.0/16")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -2918,6 +3214,7 @@ SCENARIOS = {
     "records": scenario_records,
     "quic": scenario_quic,
     "dnsobs": scenario_dnsobs,
+    "proxy": scenario_proxy,
 }
 EXTRA = {"debug": scenario_debug}
 
@@ -2933,6 +3230,12 @@ def main():
   ap.add_argument("--quic-python", default=sys.executable,
                   help="a Python with aioquic, for the quic scenario's "
                   "HTTP/3 server and client (python3-aioquic)")
+  ap.add_argument("--haproxy-rootfs",
+                  default=os.environ.get("F_HAPROXY_ROOTFS"),
+                  help="a root file system with Debian's haproxy in it "
+                  "(docker export of a debian:trixie container with it "
+                  "installed), for the proxy scenario; else it is "
+                  "skipped")
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()

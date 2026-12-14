@@ -14,7 +14,11 @@ XDP program (`src/l7_companion.cc`):
 - a pending flow's data segment met while f-l7 is gone, in a zone
   that fails closed, is answered with a RST to the server and one to
   the client (`bpf_clone_redirect`), each at the sequence number its
-  receiver expects, and dropped.
+  receiver expects, and dropped;
+- a segment of a flow f-l7 terminates (`proxy to`, LAYER7_REDESIGN.md
+  § 12), of either side, is given fd.yaml `l7.terminate_mark` and goes
+  on to the stack, whose policy route for that mark makes it local.
+  Where no mark is written (fwd has not routed it), it is dropped.
 
 XDP passes such a segment up with a tag in its metadata
 (`l7_abi.META_*`, `l7park.fwl_l7_tag`) and its IP length field
@@ -415,6 +419,17 @@ int fwl_l7_tc(struct __sk_buff *skb) {
     // XDP's redirect addressed the frame already (MACs, TTL).
     fwl_l7_tc_mark(skb);
     return bpf_redirect(m.ifindex, 0);
+  }
+  if (m.kind == FWL_L7_META_TERMINATE) {
+    __u32 k = FWL_L7_CFG_TERMINATE_MARK;
+    __u64 *mark = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
+    if (!mark || !*mark) {
+      fwl_l7_bump(FWL_L7_ST_TC_FAIL);
+      return FWL_TC_ACT_SHOT;
+    }
+    skb->mark |= (__u32)*mark;
+    fwl_l7_bump(FWL_L7_ST_TC_TERMINATE);
+    return FWL_TC_ACT_OK;
   }
   if (m.kind == FWL_L7_META_RESET) {
     fwl_l7_tc_mark(skb);

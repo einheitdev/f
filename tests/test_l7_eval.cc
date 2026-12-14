@@ -567,6 +567,121 @@ TEST(L7RulesetTest, DepthIsBounded) {
   EXPECT_TRUE(rs) << rs.error();
 }
 
+auto ProxyText() -> std::string {
+  return ReadFile(std::string(F_SOURCE_DIR) + "/tests/data/l7/proxy.json")
+      .value_or("");
+}
+
+/// `tests/data/l7/proxy.json`: what fwl writes for `proxy.fw`.
+class L7ProxyRulesetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto rs = LoadRuleset(ProxyText());
+    ASSERT_TRUE(rs) << rs.error();
+    ruleset = std::move(*rs);
+    ASSERT_EQ(ruleset.zones.size(), 1U);
+    zone = &ruleset.zones.begin()->second;
+  }
+  Ruleset ruleset;
+  const ZoneRules* zone = nullptr;
+  MemoryTables tables;
+};
+
+TEST_F(L7ProxyRulesetTest, UpstreamsAndProxyRulesRead) {
+  ASSERT_EQ(ruleset.upstreams.size(), 2U);
+  const auto& squid = ruleset.upstreams.at("squid");
+  EXPECT_EQ(squid.family, kFamilyIpv4);
+  EXPECT_EQ(squid.addr, testing::V4(10, 0, 2, 5));
+  EXPECT_EQ(squid.port, 3128);
+  const auto& envoy = ruleset.upstreams.at("envoy");
+  EXPECT_EQ(envoy.family, kFamilyIpv6);
+  std::array<uint8_t, 16> want{0x20, 0x01, 0x0d, 0xb8, 0, 2};
+  want[15] = 5;
+  EXPECT_EQ(envoy.addr, want);
+  EXPECT_EQ(envoy.port, 10000);
+  // rules: 1 drop by Host, 2 proxy squid, 3 proxy envoy by SNI, 4 drop
+  // by SNI, 5 redirect, the default.
+  ASSERT_EQ(zone->rules.size(), 6U);
+  EXPECT_EQ(zone->rules[1].action, Action::kProxy);
+  EXPECT_EQ(zone->rules[1].upstream, "squid");
+  EXPECT_EQ(zone->rules[1].verdict, State::kTerminate);
+  EXPECT_EQ(zone->rules[2].upstream, "envoy");
+  ASSERT_EQ(zone->terminate.size(), 2U);
+  EXPECT_EQ(zone->terminate[0].ports.front().lo, 80);
+  EXPECT_EQ(zone->terminate[1].ports.front().lo, 8443);
+}
+
+TEST_F(L7ProxyRulesetTest, TheProxyDecidesWhereItsRuleHolds) {
+  auto d = Evaluate(*zone, HostFacts("www.example.com"), Flow(80), tables);
+  EXPECT_EQ(d.state, State::kTerminate);
+  EXPECT_EQ(d.position, 1U);
+  d = Evaluate(*zone, HostFacts("blocked.test"), Flow(80), tables);
+  EXPECT_EQ(d.state, State::kDeny);
+  EXPECT_EQ(d.position, 0U);
+  d = Evaluate(*zone, SniFacts("app.internal"), Flow(8443), tables);
+  EXPECT_EQ(d.state, State::kTerminate);
+  EXPECT_EQ(zone->rules[d.position].upstream, "envoy");
+  // Not under .internal: on to the redirect, an allow.
+  d = Evaluate(*zone, SniFacts("www.example.com"), Flow(8443), tables);
+  EXPECT_EQ(d.state, State::kAllow);
+  EXPECT_EQ(zone->rules[d.position].action, Action::kRedirect);
+}
+
+TEST_F(L7ProxyRulesetTest, EarlyDecisionsNeedNoRuleByNameBeforeThem) {
+  // 80: the drop by Host comes first, and its port matches: the bytes
+  // are needed.
+  EXPECT_FALSE(DecideEarly(*zone, Flow(80), tables));
+  // 8443: the proxy by SNI is the first that may match.
+  EXPECT_FALSE(DecideEarly(*zone, Flow(8443), tables));
+  // Any other port: every rule by name is false by its port, and the
+  // redirect holds by the tuple alone.
+  auto d = DecideEarly(*zone, Flow(9999), tables);
+  ASSERT_TRUE(d);
+  EXPECT_EQ(d->state, State::kAllow);
+  EXPECT_EQ(d->position, 4U);
+  // Without the drop by Host, 80 goes to squid before a byte is read.
+  ZoneRules whole = *zone;
+  whole.rules.erase(whole.rules.begin());
+  d = DecideEarly(whole, Flow(80), tables);
+  ASSERT_TRUE(d);
+  EXPECT_EQ(d->state, State::kTerminate);
+  EXPECT_EQ(whole.rules[d->position].upstream, "squid");
+}
+
+TEST(L7ProxyRulesetRefusals, WhatAProxyRuleMustSay) {
+  auto with = [](std::string_view from, std::string_view to) {
+    std::string text = ProxyText();
+    auto at = text.find(from);
+    EXPECT_NE(at, std::string::npos) << from;
+    if (at != std::string::npos) {
+      text.replace(at, from.size(), to);
+    }
+    return text;
+  };
+  EXPECT_TRUE(LoadRuleset(ProxyText()));
+  // A proxy's verdict is `proxy`, and only a proxy's.
+  EXPECT_FALSE(LoadRuleset(
+      with(R"("verdict": "proxy")", R"("verdict": "allow")")));
+  // It names a declared upstream.
+  EXPECT_FALSE(LoadRuleset(
+      with(R"("upstream": "squid")", R"("upstream": "nobody")")));
+  EXPECT_FALSE(LoadRuleset(
+      with(R"("upstream": "squid")", R"("upstream": "Bad-Name")")));
+  // An upstream's address is of its family.
+  EXPECT_FALSE(LoadRuleset(
+      with(R"("address": "10.0.2.5")", R"("address": "2001:db8::5")")));
+  EXPECT_FALSE(LoadRuleset(
+      with(R"("mode": "proxy_v2")", R"("mode": "transparent")")));
+  // A terminated port is TCP's.
+  std::string text = ProxyText();
+  auto at = text.find(R"("terminate")");
+  ASSERT_NE(at, std::string::npos);
+  auto proto = text.find(R"("proto": "tcp")", at);
+  ASSERT_NE(proto, std::string::npos);
+  text.replace(proto, 14, R"("proto": "udp")");
+  EXPECT_FALSE(LoadRuleset(text));
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

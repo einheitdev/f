@@ -225,6 +225,8 @@ _TABLE_ATTRS = frozenset(
 # what the policy learned -- and neither leaves a table nothing can
 # ever put an entry in.
 _TABLE_REQUIRED = frozenset({"kind", "max"})
+# An `upstream` declaration's attributes (LAYER7_REDESIGN.md § 12).
+_UPSTREAM_ATTRS = frozenset({"address", "port", "mode"})
 
 # `writable = true | false`. Spelled out rather than implied by the
 # presence of the key so `writable = false` reads as what it says.
@@ -1073,6 +1075,8 @@ class _ToAst(Transformer):
     # OBSERVE carries two more again, after REMEMBER's.
     observe_what = parts[9] if len(parts) > 9 else None
     observe_table = parts[10] if len(parts) > 10 else None
+    # PROXY carries the upstream after OBSERVE's.
+    upstream = parts[11] if len(parts) > 11 else None
     condition: ast.Condition | None = None
     modifier: ast.RateLimit | None = None
     for child in children[1:]:
@@ -1096,6 +1100,7 @@ class _ToAst(Transformer):
       remember_table=remember_table,
       observe_what=observe_what,
       observe_table=observe_table,
+      upstream=upstream,
     )
 
   def remember_action(self, children):
@@ -1497,6 +1502,83 @@ class _ToAst(Transformer):
       affinity=affinity, l7_only=l7_only,
     )
 
+  def upstream_attr(self, children) -> tuple[str, object, Span]:
+    """One `<name> = <value>` inside an upstream declaration."""
+    key_tok, value_tok = children[0], children[1]
+    return (str(key_tok), value_tok, _span(key_tok))
+
+  def upstream_decl(self, children) -> ast.UpstreamDecl:
+    """`upstream <name> { address = <ip> port = <n> mode = <mode> }`
+    (LAYER7_REDESIGN.md § 12). The attribute set and each value's form
+    are checked here: they are shape errors. `mode` defaults to
+    `proxy_v2`; the analyzer says which modes are built."""
+    up_tok, name_tok = children[0], children[1]
+    name = str(name_tok)
+    span = _span(up_tok)
+
+    def refuse(message: str, where: Span) -> FwlException:
+      return FwlException(FwlError(category="syntax", message=message,
+                                   span=where))
+
+    attrs: dict[str, tuple[object, Span]] = {}
+    for key, value_tok, key_span in children[2:]:
+      if key in attrs:
+        raise refuse(f"upstream '{name}' repeats attribute '{key}'",
+                     key_span)
+      if key not in _UPSTREAM_ATTRS:
+        raise refuse(
+          f"upstream '{name}' has unknown attribute '{key}'; expected "
+          f"one of {', '.join(sorted(_UPSTREAM_ATTRS))}", key_span)
+      attrs[key] = (value_tok, key_span)
+    for want in ("address", "port"):
+      if want not in attrs:
+        raise refuse(
+          f"upstream '{name}' is missing required attribute '{want}'",
+          span)
+    addr_tok, addr_span = attrs["address"]
+    if getattr(addr_tok, "type", None) == "IPV4":
+      try:
+        _parse_ipv4(str(addr_tok))
+      except ValueError as exc:
+        raise refuse(f"upstream '{name}': address {addr_tok}: {exc}",
+                     addr_span) from exc
+      address, family = str(addr_tok), 4
+    elif getattr(addr_tok, "type", None) == "IPV6":
+      address = str(ipaddress.IPv6Address(
+        _parse_ipv6(str(addr_tok), addr_span)))
+      family = 6
+    else:
+      raise refuse(
+        f"upstream '{name}': address is an IPv4 or IPv6 address, as "
+        f"`address = 10.0.0.5` or `address = 2001:db8::5`, not "
+        f"'{addr_tok}'", addr_span)
+    port_tok, port_span = attrs["port"]
+    port = (_parse_int(str(port_tok))
+            if getattr(port_tok, "type", None) == "INTEGER" else None)
+    if port is None or not 1 <= port <= 65535:
+      raise refuse(
+        f"upstream '{name}': port is a number from 1 to 65535, not "
+        f"'{port_tok}'", port_span)
+    mode = ast.UPSTREAM_PROXY_V2
+    if "mode" in attrs:
+      mode_tok, mode_span = attrs["mode"]
+      mode = str(mode_tok)
+      if mode not in ast.UPSTREAM_MODES:
+        raise refuse(
+          f"upstream '{name}': mode is {' or '.join(ast.UPSTREAM_MODES)}, "
+          f"not '{mode}'", mode_span)
+    return ast.UpstreamDecl(
+      name=name, address=address, family=family, port=port, mode=mode,
+      span=span,
+      attr_spans=tuple((k, v[1]) for k, v in attrs.items()))
+
+  def proxy_action(self, children):
+    """`proxy to <upstream>`: terminal, carrying the upstream's name in
+    the action tuple's twelfth place (after OBSERVE's)."""
+    proxy_tok, _to_tok, name_tok = children
+    return (ast.Action.PROXY, _span(proxy_tok), None, None, None, None,
+            None, None, None, None, None, str(name_tok))
+
   def table_alias(self, children) -> ast.TableAlias:
     """`table <alias> = <target>` (TABLES.md)."""
     table_tok, name_tok, target_tok = children
@@ -1562,8 +1644,11 @@ class _ToAst(Transformer):
     tables: list[ast.TableDecl] = []
     table_aliases: list[ast.TableAlias] = []
     endpoints: list[ast.EndpointsDecl] = []
+    upstreams: list[ast.UpstreamDecl] = []
     for child in children:
-      if isinstance(child, ast.ZoneDecl):
+      if isinstance(child, ast.UpstreamDecl):
+        upstreams.append(child)
+      elif isinstance(child, ast.ZoneDecl):
         zones.append(child)
       elif isinstance(child, ast.EndpointsDecl):
         endpoints.append(child)
@@ -1578,6 +1663,7 @@ class _ToAst(Transformer):
     return ast.Program(
       programs=programs, zones=zones, helpers=helpers, tables=tables,
       table_aliases=table_aliases, endpoints=endpoints,
+      upstreams=upstreams,
     )
 
   # --- conditions ---

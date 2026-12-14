@@ -1827,7 +1827,11 @@ def _analyze_tier1(program) -> object:
   for rule in program.rules:
     if rule.condition is not None:
       _reject_locals_tier1(rule.condition)
-      _check(rule.condition, possible=None)
+      # `proxy to` hands on a TCP connection: its ports need no guard
+      # of their own (l7_rules adds `pkt.proto == tcp` to its hold).
+      _check(rule.condition,
+             possible=(frozenset({ast.Proto.TCP})
+                       if rule.action == ast.Action.PROXY else None))
     if rule.modifier is not None:
       _check_modifier(rule.modifier)
     if rule.action == ast.Action.COUNT and rule.counter_name is not None:

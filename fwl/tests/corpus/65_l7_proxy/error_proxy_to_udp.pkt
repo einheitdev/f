@@ -1,0 +1,10 @@
+name: "proxy to hands on TCP alone"
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  @xdp(eth0)
+  proxy to squid if pkt.proto == udp and pkt.dst_port == 443
+  allow
+test_packet:
+  builder: tcp(syn=true)
+expected:
+  compiles: false

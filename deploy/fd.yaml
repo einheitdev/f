@@ -135,6 +135,13 @@ bundle:
 # `mark`: a frame with both came from that socket, and the link guard
 # fwd attaches at every interface lets it leave only as a held
 # connection's segment on its link.
+#
+# `proxy to` (a policy's `upstream`s): a connection to a port the policy
+# hands to a proxy ends in f-l7. Its packets get `terminate_mark`, a
+# third bit nothing else marks with, and fwd routes packets with it to
+# the box itself through table `terminate_table` (an `ip rule` of
+# priority `terminate_rule_priority`), only while such a policy is
+# loaded. `terminate_workers` is how many f-l7 threads relay them.
 l7:
   enabled: false
   mark: 0x10000000
@@ -142,6 +149,10 @@ l7:
   group: f-l7
   link: true
   link_mark: 0x20000000
+  terminate_mark: 0x40000000
+  terminate_table: 247
+  terminate_rule_priority: 2470
+  terminate_workers: 2
 
 # What a clean stop (`systemctl stop fd`, SIGTERM) does to the datapath.
 #

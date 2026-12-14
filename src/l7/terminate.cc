@@ -1,0 +1,737 @@
+/// @file terminate.cc
+/// @brief f-l7's terminated connections for `proxy to`
+/// (f/l7/terminate.h).
+
+#include "f/l7/terminate.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <utility>
+
+#include "f/l7/facts.h"
+#include "f/l7/proxy_v2.h"
+
+namespace f::l7 {
+
+namespace {
+
+constexpr uint64_t kNsPerSec = 1'000'000'000;
+constexpr uint64_t kNsPerMs = 1'000'000;
+// The listeners' tags: connections are numbered from 1, shifted past
+// the side bit.
+constexpr uint64_t kTagListen4 = 0;
+constexpr uint64_t kTagListen6 = 1;
+constexpr uint64_t kSideUp = 1;
+constexpr int kMaxEvents = 64;
+// Connections taken from one listener per turn at most.
+constexpr int kAcceptBurst = 64;
+// Reads per side per event at most, so one busy flow cannot starve the
+// others of the worker.
+constexpr int kReadsPerEvent = 8;
+constexpr uint64_t kSweepNs = 50 * kNsPerMs;
+// TCP's own: tcp_states.h's TCP_TIME_WAIT is not this header's.
+
+auto MonoNs() -> uint64_t {
+  timespec ts{};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * kNsPerSec) +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void NoDelay(int fd) {
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+/// Closes `fd` with a RST when `reset`, else with a FIN.
+void CloseSocket(int fd, bool reset) {
+  if (fd < 0) {
+    return;
+  }
+  if (reset) {
+    linger l{.l_onoff = 1, .l_linger = 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+  }
+  ::close(fd);
+}
+
+/// The name a proxy is told the client asked for: the SNI, else the
+/// Host, when valid.
+auto AuthorityOf(const Facts& facts) -> std::string {
+  if (facts.sni_status == FieldStatus::kValid) {
+    return facts.sni;
+  }
+  if (facts.host_status == FieldStatus::kValid) {
+    return facts.host;
+  }
+  return {};
+}
+
+void Bump(std::atomic<uint64_t>& c) {
+  c.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+auto SockaddrOf(uint8_t family, const decltype(Tuple::saddr)& addr,
+                uint16_t port, sockaddr_storage* out) -> socklen_t {
+  *out = sockaddr_storage{};
+  if (family == kFamilyIpv4) {
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    std::memcpy(&sin.sin_addr, addr.data(), 4);
+    std::memcpy(out, &sin, sizeof(sin));
+    return sizeof(sin);
+  }
+  if (family == kFamilyIpv6) {
+    sockaddr_in6 sin6{};
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons(port);
+    std::memcpy(&sin6.sin6_addr, addr.data(), 16);
+    std::memcpy(out, &sin6, sizeof(sin6));
+    return sizeof(sin6);
+  }
+  return 0;
+}
+
+auto TupleOfAccepted(const sockaddr_storage& peer,
+                     const sockaddr_storage& local, Tuple* out) -> bool {
+  *out = Tuple{};
+  if (peer.ss_family == AF_INET && local.ss_family == AF_INET) {
+    sockaddr_in p{};
+    sockaddr_in l{};
+    std::memcpy(&p, &peer, sizeof(p));
+    std::memcpy(&l, &local, sizeof(l));
+    out->family = kFamilyIpv4;
+    std::memcpy(out->saddr.data(), &p.sin_addr, 4);
+    std::memcpy(out->daddr.data(), &l.sin_addr, 4);
+    out->sport = ntohs(p.sin_port);
+    out->dport = ntohs(l.sin_port);
+    return true;
+  }
+  if (peer.ss_family == AF_INET6 && local.ss_family == AF_INET6) {
+    sockaddr_in6 p{};
+    sockaddr_in6 l{};
+    std::memcpy(&p, &peer, sizeof(p));
+    std::memcpy(&l, &local, sizeof(l));
+    out->family = kFamilyIpv6;
+    std::memcpy(out->saddr.data(), &p.sin6_addr, 16);
+    std::memcpy(out->daddr.data(), &l.sin6_addr, 16);
+    out->sport = ntohs(p.sin6_port);
+    out->dport = ntohs(l.sin6_port);
+    return true;
+  }
+  return false;
+}
+
+KernelDialer::KernelDialer(SocketBroker* broker, Counters* counters,
+                           ConnectFn connect)
+    : broker_(broker), counters_(counters), connect_(std::move(connect)) {
+  if (!connect_) {
+    connect_ = [](int fd, const sockaddr* a, socklen_t n) {
+      return ::connect(fd, a, n);
+    };
+  }
+}
+
+auto KernelDialer::Onward(const Tuple& flow) -> std::expected<int, int> {
+  if (broker_ == nullptr) {
+    return std::unexpected(ENOTCONN);
+  }
+  sockaddr_storage dst{};
+  socklen_t len = SockaddrOf(flow.family, flow.daddr, flow.dport, &dst);
+  if (len == 0) {
+    return std::unexpected(EAFNOSUPPORT);
+  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto fd = broker_->Transparent(flow);
+    if (!fd) {
+      return std::unexpected(fd.error());
+    }
+    NoDelay(*fd);
+    // sockaddr_storage is the generic address connect(2) takes.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    int rc = connect_(*fd, reinterpret_cast<const sockaddr*>(&dst), len);
+    if (rc == 0 || errno == EINPROGRESS) {
+      return *fd;
+    }
+    int err = errno;
+    ::close(*fd);
+    // An earlier onward leg on this 4-tuple is in TIME_WAIT, and its
+    // server sent no timestamps: connect(2) cannot take it over. The
+    // client's new SYN shows it has moved on; fwd destroys it.
+    if (err != EADDRNOTAVAIL || attempt > 0 ||
+        broker_->DestroyTimeWait(flow) != 0) {
+      return std::unexpected(err);
+    }
+    Bump(counters_->term_tw_destroyed);
+  }
+  return std::unexpected(EADDRNOTAVAIL);
+}
+
+auto KernelDialer::ToProxy(const Upstream& up) -> std::expected<int, int> {
+  sockaddr_storage dst{};
+  socklen_t len = SockaddrOf(up.family, up.addr, up.port, &dst);
+  if (len == 0) {
+    return std::unexpected(EAFNOSUPPORT);
+  }
+  int fd = ::socket(up.family == kFamilyIpv4 ? AF_INET : AF_INET6,
+                    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return std::unexpected(errno);
+  }
+  NoDelay(fd);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  int rc = connect_(fd, reinterpret_cast<const sockaddr*>(&dst), len);
+  if (rc != 0 && errno != EINPROGRESS) {
+    int err = errno;
+    ::close(fd);
+    return std::unexpected(err);
+  }
+  return fd;
+}
+
+Terminator::Terminator(Shared* shared, TermLimits limits, Clock clock)
+    : shared_(shared), limits_(limits), clock_(std::move(clock)) {
+  epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
+}
+
+Terminator::~Terminator() {
+  for (auto& [id, c] : conns_) {
+    (void)id;
+    CloseSocket(c.client, true);
+    CloseSocket(c.up, true);
+    if (c.pended) {
+      shared_->Unpend(c.flow.family, c.flow.saddr);
+    }
+    shared_->counters.term_open.fetch_sub(1, std::memory_order_relaxed);
+  }
+  conns_.clear();
+  if (epfd_ >= 0) {
+    ::close(epfd_);
+  }
+}
+
+auto Terminator::Now() const -> uint64_t {
+  return clock_ ? clock_() : MonoNs();
+}
+
+void Terminator::Rebind(int listen4, int listen6, CtMaps maps,
+                        Dialer* dialer, DropSink* drops) {
+  auto swap = [this](int* have, int want, uint64_t tag) {
+    if (*have == want) {
+      return;
+    }
+    if (*have >= 0) {
+      ::epoll_ctl(epfd_, EPOLL_CTL_DEL, *have, nullptr);
+    }
+    *have = want;
+    if (want >= 0) {
+      // Accept takes a burst, which a blocking listener would hang on.
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
+      ::fcntl(want, F_SETFL, ::fcntl(want, F_GETFL) | O_NONBLOCK);
+      epoll_event ev{};
+      ev.events = EPOLLIN;
+      ev.data.u64 = tag;
+      ::epoll_ctl(epfd_, EPOLL_CTL_ADD, want, &ev);
+    }
+  };
+  swap(&listen4_, listen4, kTagListen4);
+  swap(&listen6_, listen6, kTagListen6);
+  maps_ = maps;
+  dialer_ = dialer;
+  drops_ = drops;
+}
+
+void Terminator::Turn(int timeout_ms) {
+  std::array<epoll_event, kMaxEvents> events{};
+  int n = ::epoll_wait(epfd_, events.data(), kMaxEvents, timeout_ms);
+  uint64_t now = Now();
+  for (int i = 0; i < n; ++i) {
+    const epoll_event& ev = events.at(static_cast<size_t>(i));
+    uint64_t tag = ev.data.u64;
+    if (tag == kTagListen4 || tag == kTagListen6) {
+      Accept(tag == kTagListen4 ? listen4_ : listen6_);
+      continue;
+    }
+    Conn* c = Find(tag >> 1);
+    if (c == nullptr) {
+      continue;
+    }
+    if ((tag & kSideUp) != 0) {
+      OnUp(*c, ev.events, now);
+    } else {
+      OnClient(*c, ev.events, now);
+    }
+  }
+  if (now - last_sweep_ >= kSweepNs) {
+    Sweep(now);
+    last_sweep_ = now;
+  }
+}
+
+auto Terminator::Find(uint64_t id) -> Conn* {
+  auto it = conns_.find(id);
+  return it == conns_.end() ? nullptr : &it->second;
+}
+
+void Terminator::Accept(int listener) {
+  if (listener < 0) {
+    return;
+  }
+  for (int i = 0; i < kAcceptBurst; ++i) {
+    sockaddr_storage peer{};
+    socklen_t plen = sizeof(peer);
+    // accept4(2) and getsockname(2) take the generic address.
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+    int fd = ::accept4(listener, reinterpret_cast<sockaddr*>(&peer), &plen,
+                       SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) {
+      return;
+    }
+    sockaddr_storage local{};
+    socklen_t llen = sizeof(local);
+    ::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen);
+    // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+    Bump(shared_->counters.term_accepted);
+    Tuple flow;
+    if (!TupleOfAccepted(peer, local, &flow)) {
+      Bump(shared_->counters.term_unverified);
+      CloseSocket(fd, true);
+      continue;
+    }
+    Admit(fd, flow, Now());
+  }
+}
+
+void Terminator::Admit(int fd, const Tuple& flow, uint64_t now) {
+  Counters& cnt = shared_->counters;
+  // Only a flow the datapath terminated: a TERMINATE entry for its
+  // tuple, which names the zone (`l7_base`). Anything else that reached
+  // the listener (a connection to its own loopback address) is not
+  // one.
+  ConnValue v{};
+  std::array<uint8_t, sizeof(ConnKey6)> key{};
+  CtMap* map = flow.family == kFamilyIpv4 ? maps_.ct4 : maps_.ct6;
+  if (map == nullptr || !map->Lookup(KeyBytes(flow, &key), &v) ||
+      v.l7_state != static_cast<uint8_t>(State::kTerminate)) {
+    Bump(cnt.term_unverified);
+    CloseSocket(fd, true);
+    return;
+  }
+  auto policy = shared_->GetPolicy();
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    auto z = policy->ruleset.zones.find(v.l7_base);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone == nullptr) {
+    Bump(cnt.term_unverified);
+    CloseSocket(fd, true);
+    return;
+  }
+  if (conns_.size() >= limits_.max_conns) {
+    Bump(cnt.term_capped);
+    CloseSocket(fd, true);
+    return;
+  }
+  if (shared_->TryPend(flow.family, flow.saddr) != Shared::Pend::kOk) {
+    Bump(cnt.term_capped);
+    CloseSocket(fd, true);
+    return;
+  }
+  NoDelay(fd);
+  uint64_t id = next_id_++;
+  Conn& c = conns_[id];
+  cnt.term_open.fetch_add(1, std::memory_order_relaxed);
+  c.id = id;
+  c.client = fd;
+  c.flow = flow;
+  c.zone_id = v.l7_base;
+  c.pended = true;
+  c.deadline_ns = now + shared_->GetLimits().hello_timeout_ns;
+  FlowView view;
+  view.wire = flow;
+  c.early = DecideEarly(*zone, view, policy->tables);
+  if (c.early) {
+    if (c.early->state != State::kTerminate) {
+      // Decided by the tuple alone: dropped or connected onward now,
+      // its bytes read when they come.
+      Act(c, *c.early, Facts{}, *zone, now);
+      return;
+    }
+    // To a proxy: the name for its header, if it comes soon.
+    c.deadline_ns = now + limits_.authority_wait_ns;
+  }
+  Update(c);
+}
+
+void Terminator::OnClient(Conn& c, uint32_t events, uint64_t now) {
+  switch (c.phase) {
+    case Phase::kPeek:
+      ReadHead(c, now);
+      return;
+    case Phase::kConnecting:
+      // The client is not read while the far leg connects: it reset.
+      if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
+        End(c, true);
+      }
+      return;
+    case Phase::kRelay:
+      if ((events & EPOLLOUT) != 0 && !Flush(c, true)) {
+        return;
+      }
+      if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0 &&
+          !Pump(c, true)) {
+        return;
+      }
+      Update(c);
+      return;
+  }
+}
+
+void Terminator::OnUp(Conn& c, uint32_t events, uint64_t now) {
+  (void)now;
+  if (c.phase == Phase::kConnecting) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(c.up, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+      err = errno;
+    }
+    if (err != 0) {
+      Bump(shared_->counters.term_connect_failed);
+      End(c, true);
+      return;
+    }
+    if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0) {
+      return;
+    }
+    Connected(c);
+    return;
+  }
+  if (c.phase != Phase::kRelay) {
+    return;
+  }
+  if ((events & EPOLLOUT) != 0 && !Flush(c, false)) {
+    return;
+  }
+  if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0 &&
+      !Pump(c, false)) {
+    return;
+  }
+  Update(c);
+}
+
+void Terminator::ReadHead(Conn& c, uint64_t now) {
+  while (c.head.size() < kHeadMax) {
+    size_t room = std::min(buf_.size(), kHeadMax - c.head.size());
+    ssize_t n = ::recv(c.client, buf_.data(), room, 0);
+    if (n > 0) {
+      c.head.insert(c.head.end(), buf_.begin(), buf_.begin() + n);
+      continue;
+    }
+    if (n == 0) {
+      c.client_eof = true;
+      break;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+      break;
+    }
+    End(c, true);
+    return;
+  }
+  auto r = ExtractFacts(c.head);
+  if (r.status == Extraction::kDone || c.client_eof ||
+      c.head.size() >= kHeadMax) {
+    Decide(c, false, now);
+    return;
+  }
+  Update(c);
+}
+
+void Terminator::Decide(Conn& c, bool deadline, uint64_t now) {
+  Counters& cnt = shared_->counters;
+  auto policy = shared_->GetPolicy();
+  const ZoneRules* zone = nullptr;
+  if (policy) {
+    auto z = policy->ruleset.zones.find(c.zone_id);
+    if (z != policy->ruleset.zones.end()) {
+      zone = &z->second;
+    }
+  }
+  if (zone == nullptr) {
+    Bump(cnt.term_unverified);
+    End(c, true);
+    return;
+  }
+  auto r = ExtractFacts(c.head);
+  if (r.status != Extraction::kDone) {
+    // The bytes will not become whole: the deadline, the client's end
+    // of stream, or as many as are read.
+    if (deadline && !c.early) {
+      // No hello or head in time, and the rules need one: reset, as the
+      // park resets at its deadline.
+      Bump(cnt.term_deadline);
+      End(c, true);
+      return;
+    }
+    r = FinalFacts(c.head);
+  }
+  if (c.early) {
+    Act(c, *c.early, r.facts, *zone, now);
+    return;
+  }
+  FlowView view;
+  view.wire = c.flow;
+  Act(c, Evaluate(*zone, r.facts, view, policy->tables), r.facts, *zone, now);
+}
+
+void Terminator::Act(Conn& c, const Decision& d, const Facts& facts,
+                     const ZoneRules& zone, uint64_t now) {
+  Counters& cnt = shared_->counters;
+  Unpend(c);
+  if (d.state == State::kAllow || d.state == State::kTerminate) {
+    std::expected<int, int> up = std::unexpected(EINVAL);
+    std::vector<uint8_t> preamble;
+    if (d.state == State::kAllow) {
+      up = dialer_ != nullptr ? dialer_->Onward(c.flow)
+                              : std::unexpected(ENOTCONN);
+      if (up) {
+        Bump(cnt.term_onward);
+      }
+    } else {
+      auto policy = shared_->GetPolicy();
+      const Rule& rule = zone.rules.at(d.position);
+      auto it = policy ? policy->ruleset.upstreams.find(rule.upstream)
+                       : decltype(policy->ruleset.upstreams)::const_iterator{};
+      if (policy && it != policy->ruleset.upstreams.end() &&
+          dialer_ != nullptr) {
+        up = dialer_->ToProxy(it->second);
+        preamble = EncodeProxyV2(c.flow, AuthorityOf(facts));
+      }
+      if (up) {
+        Bump(cnt.term_proxied);
+      }
+    }
+    if (!up) {
+      Bump(cnt.term_connect_failed);
+      End(c, true);
+      return;
+    }
+    c.up = *up;
+    c.phase = Phase::kConnecting;
+    c.deadline_ns = now + limits_.connect_timeout_ns;
+    c.to_up = std::move(preamble);
+    c.to_up.insert(c.to_up.end(), c.head.begin(), c.head.end());
+    c.to_up_off = 0;
+    c.head.clear();
+    c.head.shrink_to_fit();
+    Update(c);
+    return;
+  }
+  // A drop or a reject, or no rule (a ruleset that ends without its
+  // default): the client is reset, and fwd told.
+  Bump(cnt.term_denied);
+  if (drops_ != nullptr) {
+    DropNotice notice;
+    notice.ts_ns = now;
+    notice.zone_id = c.zone_id;
+    notice.block_rule = d.block_rule;
+    notice.refused = d.state != State::kDeny;
+    auto policy = shared_->GetPolicy();
+    notice.policy_id = policy ? policy->ruleset.policy_id : 0;
+    notice.wire = c.flow;
+    notice.proto = kIpProtoTcp;
+    notice.name = AuthorityOf(facts);
+    drops_->Dropped(notice);
+  }
+  End(c, true);
+}
+
+void Terminator::Connected(Conn& c) {
+  c.phase = Phase::kRelay;
+  if (!Flush(c, false)) {
+    return;
+  }
+  Update(c);
+}
+
+auto Terminator::Flush(Conn& c, bool to_client) -> bool {
+  int fd = to_client ? c.client : c.up;
+  auto& pending = to_client ? c.to_client : c.to_up;
+  size_t& off = to_client ? c.to_client_off : c.to_up_off;
+  while (off < pending.size()) {
+    ssize_t w = ::send(fd, pending.data() + off, pending.size() - off,
+                       MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return true;
+      }
+      End(c, true);
+      return false;
+    }
+    off += static_cast<size_t>(w);
+  }
+  pending.clear();
+  pending.shrink_to_fit();
+  off = 0;
+  // What the other side ended is ended here too, once all of it is
+  // through.
+  bool eof = to_client ? c.up_eof : c.client_eof;
+  bool& shut = to_client ? c.client_shut : c.up_shut;
+  if (eof && !shut) {
+    ::shutdown(fd, SHUT_WR);
+    shut = true;
+  }
+  if (c.client_eof && c.up_eof && c.to_up.empty() && c.to_client.empty()) {
+    End(c, false);
+    return false;
+  }
+  return true;
+}
+
+auto Terminator::Pump(Conn& c, bool from_client) -> bool {
+  int from = from_client ? c.client : c.up;
+  int to = from_client ? c.up : c.client;
+  auto& pending = from_client ? c.to_up : c.to_client;
+  bool& eof = from_client ? c.client_eof : c.up_eof;
+  for (int i = 0; i < kReadsPerEvent && pending.empty() && !eof; ++i) {
+    ssize_t n = ::recv(from, buf_.data(), buf_.size(), 0);
+    if (n == 0) {
+      eof = true;
+      break;
+    }
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        break;
+      }
+      // A reset of one side is a reset of the other.
+      End(c, true);
+      return false;
+    }
+    ssize_t w = ::send(to, buf_.data(), static_cast<size_t>(n),
+                       MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        End(c, true);
+        return false;
+      }
+      w = 0;
+    }
+    if (w < n) {
+      pending.assign(buf_.begin() + w, buf_.begin() + n);
+      break;
+    }
+  }
+  if (pending.empty()) {
+    return Flush(c, !from_client);
+  }
+  return true;
+}
+
+void Terminator::Unpend(Conn& c) {
+  if (c.pended) {
+    shared_->Unpend(c.flow.family, c.flow.saddr);
+    c.pended = false;
+  }
+}
+
+void Terminator::End(Conn& c, bool reset) {
+  Unpend(c);
+  Counters& cnt = shared_->counters;
+  Bump(reset ? cnt.term_reset : cnt.term_closed);
+  if (c.client >= 0) {
+    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, c.client, nullptr);
+  }
+  if (c.up >= 0) {
+    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, c.up, nullptr);
+  }
+  CloseSocket(c.client, reset);
+  CloseSocket(c.up, reset);
+  cnt.term_open.fetch_sub(1, std::memory_order_relaxed);
+  conns_.erase(c.id);
+}
+
+void Terminator::Watch(int fd, uint64_t tag, uint32_t want, uint32_t* have) {
+  if (fd < 0 || want == *have) {
+    return;
+  }
+  epoll_event ev{};
+  ev.events = want;
+  ev.data.u64 = tag;
+  if (*have == 0) {
+    ::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev);
+  } else if (want == 0) {
+    // Nothing wanted: out of the set, so that a socket whose both ends
+    // are done does not report its hang-up again and again.
+    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+  } else {
+    ::epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev);
+  }
+  *have = want;
+}
+
+void Terminator::Update(Conn& c) {
+  uint32_t client = 0;
+  uint32_t up = 0;
+  switch (c.phase) {
+    case Phase::kPeek:
+      client = EPOLLIN | EPOLLRDHUP;
+      break;
+    case Phase::kConnecting:
+      up = EPOLLOUT;
+      break;
+    case Phase::kRelay:
+      if (c.to_up.empty() && !c.client_eof) {
+        client |= EPOLLIN | EPOLLRDHUP;
+      }
+      if (!c.to_client.empty()) {
+        client |= EPOLLOUT;
+      }
+      if (c.to_client.empty() && !c.up_eof) {
+        up |= EPOLLIN | EPOLLRDHUP;
+      }
+      if (!c.to_up.empty()) {
+        up |= EPOLLOUT;
+      }
+      break;
+  }
+  Watch(c.client, c.id << 1, client, &c.client_events);
+  Watch(c.up, (c.id << 1) | kSideUp, up, &c.up_events);
+}
+
+void Terminator::Sweep(uint64_t now) {
+  std::vector<uint64_t> due;
+  for (const auto& [id, c] : conns_) {
+    if (c.phase != Phase::kRelay && now >= c.deadline_ns) {
+      due.push_back(id);
+    }
+  }
+  for (uint64_t id : due) {
+    Conn* c = Find(id);
+    if (c == nullptr) {
+      continue;
+    }
+    if (c->phase == Phase::kPeek) {
+      Decide(*c, true, now);
+    } else {
+      Bump(shared_->counters.term_connect_failed);
+      End(*c, true);
+    }
+  }
+}
+
+}  // namespace f::l7

@@ -133,7 +133,7 @@ class TestRefused:
     ('drop if pkt.dst_port == 443 and (tls.sni == "a.example" or '
      'pkt.src_port == 5)\n', "in one `or` or `not`"),
     ('log if pkt.dst_port == 443 and tls.sni == "a.example"\n',
-     "allow, drop, reject or redirect"),
+     "allow, drop, reject, redirect or proxy"),
     ('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'
      "drop if pkt.ttl < 3\n", "move the test above"),
     ('drop if pkt.dst_port == 443 and tls.sni == "a.example"\n'

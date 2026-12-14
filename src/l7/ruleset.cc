@@ -616,6 +616,9 @@ auto ActionOf(std::string_view s) -> std::optional<Action> {
   if (s == "redirect") {
     return Action::kRedirect;
   }
+  if (s == "proxy") {
+    return Action::kProxy;
+  }
   return std::nullopt;
 }
 
@@ -632,7 +635,7 @@ auto IsIdentifier(std::string_view s) -> bool {
 auto RuleOf(CondReader& reader, const json& j, const std::string& where)
     -> Result<Rule> {
   if (auto s = Shape(j, {"rule", "line", "text", "action", "verdict", "when"},
-                     {"to"}, where);
+                     {"to", "upstream"}, where);
       !s) {
     return Error(s.error());
   }
@@ -655,11 +658,25 @@ auto RuleOf(CondReader& reader, const json& j, const std::string& where)
   r.text = std::move(*text);
   r.action = *action;
   bool allows = r.action == Action::kAllow || r.action == Action::kRedirect;
-  if (verdict != (allows ? "allow" : "deny")) {
+  bool proxies = r.action == Action::kProxy;
+  std::string_view want = proxies ? "proxy" : allows ? "allow" : "deny";
+  if (verdict != want) {
     return Error(
         std::format("{}: verdict '{}' is not the action's", where, verdict));
   }
-  r.verdict = allows ? State::kAllow : State::kDeny;
+  r.verdict = proxies  ? State::kTerminate
+              : allows ? State::kAllow
+                       : State::kDeny;
+  if (proxies) {
+    auto up = j.contains("upstream") ? String(j["upstream"]) : std::nullopt;
+    if (!up || !IsIdentifier(*up)) {
+      return Error(
+          std::format("{}: a proxy names its upstream (upstream)", where));
+    }
+    r.upstream = std::move(*up);
+  } else if (j.contains("upstream")) {
+    return Error(std::format("{}: only a proxy has 'upstream'", where));
+  }
   if (r.action == Action::kRedirect) {
     auto to = j.contains("to") ? String(j["to"]) : std::nullopt;
     if (!to || !IsIdentifier(*to)) {
@@ -715,7 +732,7 @@ auto ZoneHeader(const std::string& name, const json& z,
   if (auto s = Shape(
           z,
           {"zone_id", "fail", "names", "first_rule", "held", "rules", "bypass"},
-          {"tail"}, where);
+          {"tail", "terminate"}, where);
       !s) {
     return Error(s.error());
   }
@@ -742,6 +759,20 @@ auto ZoneHeader(const std::string& name, const json& z,
       return Error(h.error());
     }
     zone.held.push_back(std::move(*h));
+  }
+  if (z.contains("terminate")) {
+    const json& t = z["terminate"];
+    if (!t.is_array() || t.empty()) {
+      return Error(std::format("{}: terminate is a non-empty list", where));
+    }
+    for (size_t i = 0; i < t.size(); ++i) {
+      auto h = HeldOf(t[i], std::format("{}.terminate[{}]", where, i));
+      if (!h || h->proto != kIpProtoTcp) {
+        return Error(h ? std::format("{}.terminate[{}]: tcp only", where, i)
+                       : h.error());
+      }
+      zone.terminate.push_back(std::move(*h));
+    }
   }
   return zone;
 }
@@ -798,6 +829,37 @@ auto ZoneOf(const Ruleset& rs, const std::string& name, const json& z)
     zone->tail = static_cast<size_t>(*t);
   }
   return zone;
+}
+
+auto UpstreamOf(const std::string& name, const json& u)
+    -> Result<Upstream> {
+  std::string where = "upstreams." + name;
+  if (!IsIdentifier(name)) {
+    return Error(std::format("{}: not an upstream name", where));
+  }
+  if (auto s = Shape(u, {"address", "family", "port", "mode"}, {}, where);
+      !s) {
+    return Error(s.error());
+  }
+  Upstream up;
+  up.name = name;
+  auto family = UInt(u["family"], kFamilyIpv6);
+  auto port = UInt(u["port"], UINT16_MAX);
+  auto addr = String(u["address"]);
+  if (!family || (*family != kFamilyIpv4 && *family != kFamilyIpv6) ||
+      !port || *port == 0 || !addr ||
+      String(u["mode"]).value_or("") != "proxy_v2") {
+    return Error(std::format("{}: address, family, port or mode", where));
+  }
+  auto p = PrefixOf(*addr, true);
+  if (!p || p->family != *family) {
+    return Error(std::format("{}: '{}' is not an IPv{} address", where, *addr,
+                             *family));
+  }
+  up.family = static_cast<uint8_t>(*family);
+  up.addr = p->addr;
+  up.port = static_cast<uint16_t>(*port);
+  return up;
 }
 
 auto IsHex64(std::string_view s) -> bool {
@@ -908,7 +970,7 @@ auto LoadRuleset(std::string_view text) -> std::expected<Ruleset, std::string> {
   if (auto s = Shape(
           doc,
           {"schema", "abi", "policy_id", "source_sha256", "tables", "zones"},
-          {}, "l7.json");
+          {"upstreams"}, "l7.json");
       !s) {
     return Error(s.error());
   }
@@ -938,6 +1000,18 @@ auto LoadRuleset(std::string_view text) -> std::expected<Ruleset, std::string> {
     }
     rs.tables.emplace(info->id, std::move(*info));
   }
+  if (doc.contains("upstreams")) {
+    if (!doc["upstreams"].is_object()) {
+      return Error("upstreams: an object");
+    }
+    for (const auto& item : doc["upstreams"].items()) {
+      auto up = UpstreamOf(item.key(), item.value());
+      if (!up) {
+        return Error(up.error());
+      }
+      rs.upstreams.emplace(item.key(), std::move(*up));
+    }
+  }
   if (!doc["zones"].is_object() || doc["zones"].empty()) {
     return Error("zones: a non-empty object");
   }
@@ -945,6 +1019,13 @@ auto LoadRuleset(std::string_view text) -> std::expected<Ruleset, std::string> {
     auto zone = ZoneOf(rs, item.key(), item.value());
     if (!zone) {
       return Error(zone.error());
+    }
+    for (const auto& r : zone->rules) {
+      if (r.action == Action::kProxy && !rs.upstreams.contains(r.upstream)) {
+        return Error(std::format("zones.{}: proxy to '{}', which upstreams "
+                                 "does not declare",
+                                 item.key(), r.upstream));
+      }
     }
     uint32_t id = zone->zone_id;
     if (!rs.zones.emplace(id, std::move(*zone)).second) {

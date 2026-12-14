@@ -43,6 +43,18 @@ program       : top_decl* function_def* xdp_block+
 // `?` inlines this rule so `program`'s children stay the decl nodes
 // themselves.
 ?top_decl     : zone_decl | endpoints_decl | table_decl | table_alias
+              | upstream_decl
+
+// LAYER7_REDESIGN.md § 6 and § 12: `upstream <name> { address = <ip>
+// port = <n> mode = proxy_v2 }`, the user's own proxy that `proxy to
+// <name>` hands a connection to. Attributes are named, as a table's
+// are, and may end with `;`. The parser checks the set; the analyzer
+// what each value may be.
+upstream_decl : UPSTREAM IDENTIFIER "{" upstream_attr+ "}"
+
+upstream_attr : IDENTIFIER "=" upstream_value ";"?
+
+?upstream_value : IPV4 | IPV6 | INTEGER | IDENTIFIER
 
 // IV-A4: `endpoints <name>` -- a zone whose members are attached at
 // runtime by `fd` rather than listed here, so it has no interface list
@@ -178,6 +190,7 @@ RL_FIELD.10   : "src_ip" | "dst_ip" | "src_port" | "dst_port"
 default_rule  : "default" terminal_action
 
 action        : terminal_action | nonterminal_action | redirect_action | nat_action
+              | proxy_action
 
 terminal_action    : ALLOW | DROP | REJECT
 nonterminal_action : log_action | COUNT IDENTIFIER | remember_action
@@ -204,6 +217,11 @@ observe_action     : OBSERVE IDENTIFIER INTO IDENTIFIER
 // terminal_action so `default redirect to <zone>` stays a syntax error
 // (default admits only allow/drop).
 redirect_action    : REDIRECT TO IDENTIFIER
+// LAYER7_REDESIGN.md § 6, rule 9: `proxy to <upstream>` hands the
+// connection to a declared upstream. Terminal and decided once per
+// flow by f-l7, and kept off terminal_action like `redirect`, so
+// `default proxy` is a syntax error.
+proxy_action       : PROXY TO IDENTIFIER
 // Phase 5 NAT: `masquerade` / `snat to <ip>` / `dnat to <ip>:<port>`.
 // Non-terminal rewrite actions — they translate the packet in place
 // (src for snat/masquerade, dst for dnat) and fall through, so a
@@ -444,6 +462,10 @@ ZONE.10          : /zone(?![a-z0-9_])/
 ENDPOINTS.10     : /endpoints(?![a-z0-9_])/
 REDIRECT.10      : /redirect(?![a-z0-9_])/
 TO.10            : /to(?![a-z0-9_])/
+// LAYER7_REDESIGN.md § 12: `proxy to <upstream>` and `upstream <name>`.
+// Reserved; `proxy_v2`, `upstreams` still lex as IDENTIFIER.
+PROXY.10         : /proxy(?![a-z0-9_])/
+UPSTREAM.10      : /upstream(?![a-z0-9_])/
 // v0.4 § 6.6 pipeline-split boundary keyword.
 CHAIN.10         : /chain(?![a-z0-9_])/
 

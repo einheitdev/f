@@ -1,0 +1,22 @@
+name: "proxy to, f-l7 gone, bypass: the flow is parked and let through uninspected"
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0] { l7_unavailable = bypass }
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "f-l7 gone: the SYN is parked, not terminated, and forwarded"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40030, dst_port=80, syn=true, seq=1000)
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { syn: 1 }, state: pending }
+  - name: "its request is let through uninspected"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40030, host="www.example.com")
+    l7_heartbeat: stale
+    expected:
+      bpf_action: redirect
+      l7: { stats: { unavailable_bypass: 1 }, state: allow }

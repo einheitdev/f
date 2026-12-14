@@ -57,6 +57,8 @@ auto StateName(uint8_t state, uint8_t rule) -> std::string {
       return rule == l7::kRuleBypass ? "bypassed" : "allowed";
     case l7::State::kDeny:
       return "denied";
+    case l7::State::kTerminate:
+      return "terminated";
     case l7::State::kNone:
       break;
   }

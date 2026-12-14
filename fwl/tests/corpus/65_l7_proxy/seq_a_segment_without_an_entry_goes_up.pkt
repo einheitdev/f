@@ -1,0 +1,19 @@
+name: "proxy to: a terminated port's segment without an entry goes up"
+# Conntrack lost the flow (evicted, or the box restarted): its segment
+# still goes up, where the box's stack finds f-l7's socket by the
+# 4-tuple, or has none and drops it. It is never forwarded past the
+# proxy.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "data on a tuple conntrack does not hold"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40040, dst_port=80, ack=true, psh=true, seq=5000, ack_seq=9000, payload_hex="474554")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 } }

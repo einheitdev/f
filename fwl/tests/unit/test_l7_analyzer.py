@@ -185,7 +185,7 @@ class TestTheDatapathTail:
     assert pick.count(" ? ") == 2
     assert " ? 3u : " in pick and pick.endswith(" ? 4u : 5u")
     assert pick.index("dst_ip") < pick.index("3u") < pick.index("src_ip")
-    assert "fwl_l7_park(ctx, 0x" in src and ", fwl_l7t, &fwl_l7r)" in src
+    assert "fwl_l7_park(ctx, 0x" in src and ", fwl_l7t, 0, &fwl_l7r)" in src
 
   def test_without_one_the_copy_carries_none(self):
     src = emitter.emit_bundle(_analyze(

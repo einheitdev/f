@@ -1,0 +1,231 @@
+{
+  "schema": "f-l7-ruleset/1",
+  "abi": 1,
+  "policy_id": 4251416898,
+  "source_sha256": "fd6779426886d8a64913ef3dcab15c4738c6b63c2758aedf42a577d1d6e6ea54",
+  "tables": {},
+  "zones": {
+    "lan": {
+      "zone_id": 1449164816,
+      "fail": "closed",
+      "names": "drops",
+      "first_rule": 1,
+      "held": [
+        {
+          "rule": 1,
+          "proto": "tcp",
+          "ports": [
+            [
+              80,
+              80
+            ]
+          ]
+        },
+        {
+          "rule": 2,
+          "proto": "tcp",
+          "ports": [
+            [
+              80,
+              80
+            ]
+          ]
+        },
+        {
+          "rule": 3,
+          "proto": "tcp",
+          "ports": [
+            [
+              8443,
+              8443
+            ]
+          ]
+        },
+        {
+          "rule": 4,
+          "proto": "tcp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        },
+        {
+          "rule": 4,
+          "proto": "udp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        }
+      ],
+      "rules": [
+        {
+          "rule": 1,
+          "line": 19,
+          "text": "drop if pkt.dst_port == 80 and http.host == \"blocked.test\"",
+          "action": "drop",
+          "verdict": "deny",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "eq",
+                "value": 6
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 80
+              },
+              {
+                "field": "http.host",
+                "op": "eq",
+                "value": "blocked.test"
+              }
+            ]
+          }
+        },
+        {
+          "rule": 2,
+          "line": 20,
+          "text": "proxy to squid if pkt.dst_port == 80",
+          "action": "proxy",
+          "verdict": "proxy",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "eq",
+                "value": 6
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 80
+              }
+            ]
+          },
+          "upstream": "squid"
+        },
+        {
+          "rule": 3,
+          "line": 21,
+          "text": "proxy to envoy if pkt.dst_port == 8443 and tls.sni ends_with \".internal\"",
+          "action": "proxy",
+          "verdict": "proxy",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "eq",
+                "value": 6
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 8443
+              },
+              {
+                "field": "tls.sni",
+                "op": "ends_with",
+                "value": ".internal"
+              }
+            ]
+          },
+          "upstream": "envoy"
+        },
+        {
+          "rule": 4,
+          "line": 22,
+          "text": "drop if pkt.dst_port == 443 and tls.sni == \"blocked.test\"",
+          "action": "drop",
+          "verdict": "deny",
+          "when": {
+            "all": [
+              {
+                "field": "pkt.proto",
+                "op": "in",
+                "values": [
+                  6,
+                  17
+                ]
+              },
+              {
+                "field": "pkt.dst_port",
+                "op": "eq",
+                "value": 443
+              },
+              {
+                "field": "tls.sni",
+                "op": "eq",
+                "value": "blocked.test"
+              }
+            ]
+          }
+        },
+        {
+          "rule": 5,
+          "line": 23,
+          "text": "redirect to wan",
+          "action": "redirect",
+          "verdict": "allow",
+          "when": {
+            "all": []
+          },
+          "to": "wan"
+        },
+        {
+          "rule": null,
+          "line": 0,
+          "text": "default allow",
+          "action": "allow",
+          "verdict": "allow",
+          "when": {
+            "all": []
+          }
+        }
+      ],
+      "bypass": null,
+      "terminate": [
+        {
+          "rule": 2,
+          "proto": "tcp",
+          "ports": [
+            [
+              80,
+              80
+            ]
+          ]
+        },
+        {
+          "rule": 3,
+          "proto": "tcp",
+          "ports": [
+            [
+              8443,
+              8443
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "upstreams": {
+    "squid": {
+      "address": "10.0.2.5",
+      "family": 4,
+      "port": 3128,
+      "mode": "proxy_v2"
+    },
+    "envoy": {
+      "address": "2001:db8:2::5",
+      "family": 6,
+      "port": 10000,
+      "mode": "proxy_v2"
+    }
+  }
+}

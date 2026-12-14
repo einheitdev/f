@@ -36,6 +36,9 @@ constexpr uint32_t kArch = AUDIT_ARCH_PPC64LE;
 constexpr uint32_t kArch = 0;
 #endif
 
+// socket(2)'s type without its flags (SOCK_NONBLOCK, SOCK_CLOEXEC).
+constexpr uint32_t kSockTypeMask = 0xF;
+
 // The low half of an argument: every architecture above is little
 // endian, so it is the first four bytes of the u64.
 constexpr uint32_t ArgLow(size_t n) {
@@ -144,6 +147,13 @@ auto SeccompAllowed() -> std::vector<uint32_t> {
   F_ALLOW(recvmsg);
   F_ALLOW(getsockopt);
   F_ALLOW(shutdown);
+  // `proxy to` (f/l7/terminate.h): the listeners fwd hands are accepted
+  // on, the sockets' ends read, TCP_NODELAY and SO_LINGER set (SO_MARK
+  // and the like need a capability f-l7 has not).
+  F_ALLOW(accept4);
+  F_ALLOW(getsockname);
+  F_ALLOW(getpeername);
+  F_ALLOW(setsockopt);
   F_ALLOW(ppoll);
   F_ALLOW(epoll_create1);
   F_ALLOW(epoll_ctl);
@@ -220,10 +230,19 @@ auto BuildSeccompFilter(SeccompMode mode)
   }
   bpf_body.push_back(Ret(eperm));
   Special(&out, __NR_bpf, bpf_body);
-  // socket(2): AF_UNIX alone, to reach fwd.
+  // socket(2): AF_UNIX, to reach fwd; and a TCP stream socket of
+  // AF_INET or AF_INET6, to connect to a `proxy to` upstream. No raw
+  // socket, no datagram one of an IP family.
   std::vector<sock_filter> socket_body;
   socket_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(0)));
   ReturnIf(&socket_body, AF_UNIX, SECCOMP_RET_ALLOW);
+  // Not AF_INET or AF_INET6: refused; else on to the type.
+  socket_body.push_back(Jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0));
+  socket_body.push_back(Jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0));
+  socket_body.push_back(Ret(refuse));
+  socket_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(1)));
+  socket_body.push_back(Stmt(BPF_ALU | BPF_AND | BPF_K, kSockTypeMask));
+  ReturnIf(&socket_body, SOCK_STREAM, SECCOMP_RET_ALLOW);
   socket_body.push_back(Ret(refuse));
   Special(&out, __NR_socket, socket_body);
   // clone(2): threads, never a process.

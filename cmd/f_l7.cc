@@ -38,6 +38,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include "f/l7/broker.h"
 #include "f/l7/daemon.h"
 #include "f/l7/handoff.h"
 #include "f/l7/health.h"
@@ -45,6 +46,7 @@
 #include "f/l7/raw_socket.h"
 #include "f/l7/report.h"
 #include "f/l7/seccomp.h"
+#include "f/l7/terminate.h"
 #include "f/l7_abi.h"
 
 namespace {
@@ -112,13 +114,38 @@ struct Held {
   std::unique_ptr<f::l7::FdCtMap> ct6;
   std::unique_ptr<f::l7::FdHopMap> hops;
   std::unique_ptr<f::l7::RawSender> sender;
+  /// `proxy to`: fwd's broker and the dialer over it.
+  std::unique_ptr<f::l7::FdBroker> broker;
+  std::unique_ptr<f::l7::KernelDialer> dialer;
 };
+
+/// The listeners of one `proxy to` worker: `listen4.<i>` and
+/// `listen6.<i>` of a handoff, -1 where it has none.
+struct ListenPair {
+  int v4 = -1;
+  int v6 = -1;
+};
+
+/// Every worker's listeners a handoff carries, in worker order.
+auto ListenersOf(const f::l7::Handoff& h) -> std::vector<ListenPair> {
+  std::vector<ListenPair> out;
+  for (size_t i = 0;; ++i) {
+    ListenPair p{
+        .v4 = h.Fd(std::format("{}{}", f::l7::kFdListen4, i)),
+        .v6 = h.Fd(std::format("{}{}", f::l7::kFdListen6, i))};
+    if (p.v4 < 0 && p.v6 < 0) {
+      return out;
+    }
+    out.push_back(p);
+  }
+}
 
 class Service {
  public:
-  Service(f::l7::Limits limits, size_t workers, std::string stats_path,
-          std::string health_path)
+  Service(f::l7::Limits limits, f::l7::TermLimits term_limits,
+          size_t workers, std::string stats_path, std::string health_path)
       : shared_(limits),
+        term_limits_(term_limits),
         stats_path_(std::move(stats_path)),
         health_path_(std::move(health_path)) {
     for (size_t i = 0; i < workers; ++i) {
@@ -130,7 +157,10 @@ class Service {
   auto operator=(const Service&) -> Service& = delete;
   Service(Service&&) = delete;
   auto operator=(Service&&) -> Service& = delete;
-  ~Service() { StopWorkers(); }
+  ~Service() {
+    StopWorkers();
+    StopTerms();
+  }
 
   /// Takes a handoff: the policy, and the maps and sockets.
   auto Take(f::l7::Handoff handoff) -> bool {
@@ -184,6 +214,20 @@ class Service {
     for (auto& w : workers_) {
       w->worker.Rebind(maps, next->sender.get(), &drops_);
     }
+    // `proxy to`: the terminators keep the connections they hold, and
+    // take this handoff's listeners and broker.
+    StopTerms();
+    auto pairs = ListenersOf(h);
+    next->broker = std::make_unique<f::l7::FdBroker>(h.Fd(f::l7::kFdBroker));
+    next->dialer = std::make_unique<f::l7::KernelDialer>(
+        next->broker.get(), &shared_.counters);
+    while (terms_.size() < pairs.size()) {
+      terms_.push_back(std::make_unique<TermSlot>(&shared_, term_limits_));
+    }
+    for (size_t i = 0; i < terms_.size(); ++i) {
+      ListenPair p = i < pairs.size() ? pairs[i] : ListenPair{};
+      terms_[i]->term.Rebind(p.v4, p.v6, maps, next->dialer.get(), &drops_);
+    }
     {
       std::lock_guard lock(cfg_mu_);
       cfg_fd_ = h.Fd(f::l7::kFdCfg);
@@ -197,13 +241,14 @@ class Service {
       taken_.store(false);
       return false;
     }
+    StartTerms();
     Fail("");
     taken_.store(true);
     spdlog::info(
         "handoff taken: {} zone(s) held, policy {:08x}, {} worker(s), "
-        "mark 0x{:x}, {}",
+        "{} proxy listener(s), mark 0x{:x}, {}",
         zones, shared_.GetPolicy()->ruleset.policy_id, workers_.size(),
-        held_->handoff.doc.value("mark", 0U),
+        pairs.size(), held_->handoff.doc.value("mark", 0U),
         held_->hops ? "sent on the forwarded link where there is one"
                     : "sent by the raw sockets");
     return true;
@@ -239,6 +284,11 @@ class Service {
     bool live = !workers_.empty();
     for (const auto& w : workers_) {
       if (!w->running.load() || now - w->seen.load() > kStuckNs) {
+        live = false;
+      }
+    }
+    for (const auto& t : terms_) {
+      if (t->running.load() && now - t->seen.load() > kStuckNs) {
         live = false;
       }
     }
@@ -333,6 +383,42 @@ class Service {
   static constexpr int kIdlePollMs = 50;
   static constexpr uint64_t kBusySweepNs = 5'000'000;
   static constexpr uint64_t kIdleSweepNs = 50'000'000;
+  static constexpr int kTermPollMs = 50;
+
+  /// A `proxy to` worker: its terminator and thread.
+  struct TermSlot {
+    TermSlot(f::l7::Shared* shared, f::l7::TermLimits limits)
+        : term(shared, limits) {}
+    f::l7::Terminator term;
+    std::thread thread;
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> seen{0};
+  };
+
+  void StartTerms() {
+    terms_stopping_.store(false);
+    for (auto& t : terms_) {
+      t->seen.store(NowNs());
+      t->running.store(true);
+      t->thread = std::thread([this, slot = t.get()] {
+        while (!terms_stopping_.load() && !g_stop.load()) {
+          slot->term.Turn(kTermPollMs);
+          slot->seen.store(NowNs());
+        }
+        slot->running.store(false);
+      });
+    }
+  }
+
+  void StopTerms() {
+    terms_stopping_.store(true);
+    for (auto& t : terms_) {
+      if (t->thread.joinable()) {
+        t->thread.join();
+      }
+      t->running.store(false);
+    }
+  }
 
   struct Slot {
     explicit Slot(f::l7::Shared* shared)
@@ -425,6 +511,9 @@ class Service {
   }
 
   f::l7::Shared shared_;
+  f::l7::TermLimits term_limits_;
+  std::vector<std::unique_ptr<TermSlot>> terms_;
+  std::atomic<bool> terms_stopping_{false};
   std::string stats_path_;
   std::string health_path_;
   std::vector<std::unique_ptr<Slot>> workers_;
@@ -494,6 +583,10 @@ auto main(int argc, char** argv) -> int {
   uint32_t global = f::l7::kGlobalPendingCap;
   uint32_t stall_ms = f::l7::kStallReleaseMs;
   uint32_t names_per_s = f::l7::kAllowedNamesPerSecond;
+  f::l7::TermLimits term_limits;
+  uint32_t authority_wait_ms = static_cast<uint32_t>(
+      term_limits.authority_wait_ns / kNsPerMs);
+  size_t max_relayed = term_limits.max_conns;
   std::string stats_path;
   std::string health_path;
   std::string log_level = "info";
@@ -512,6 +605,13 @@ auto main(int argc, char** argv) -> int {
   app.add_option("--names-per-s", names_per_s,
                  "allowed names told fwd as flow records, a second per "
                  "zone (l7_names = all); 0: none");
+  app.add_option("--authority-wait-ms", authority_wait_ms,
+                 "proxy to: how long a connection the rules hand to a "
+                 "proxy without reading its name waits for the name to "
+                 "put in the PROXY header");
+  app.add_option("--max-relayed", max_relayed,
+                 "proxy to: terminated connections one worker holds at "
+                 "most");
   app.add_option("--health", health_path,
                  "write f-l7's state here as JSON, once a second: what "
                  "--probe reads (f/l7/health.h)");
@@ -567,7 +667,9 @@ auto main(int argc, char** argv) -> int {
   limits.global = global;
   limits.stall_release_ns = uint64_t{stall_ms} * kNsPerMs;
   limits.names_per_s = names_per_s;
-  Service service(limits, workers, stats_path, health_path);
+  term_limits.authority_wait_ns = uint64_t{authority_wait_ms} * kNsPerMs;
+  term_limits.max_conns = max_relayed;
+  Service service(limits, term_limits, workers, stats_path, health_path);
 
   std::thread heartbeat([&service] {
     uint64_t ticks = 0;

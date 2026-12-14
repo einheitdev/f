@@ -39,9 +39,26 @@
       "minProperties": 1,
       "propertyNames": {"pattern": "^[a-z_][a-z0-9_]*$"},
       "additionalProperties": {"$ref": "#/$defs/zone"}
+    },
+    "upstreams": {
+      "description": "Since 0.18: every `upstream` a `proxy to` rule of the ruleset names, by name (LAYER7_REDESIGN.md § 12). Absent where no rule hands connections to a proxy.",
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z_][a-z0-9_]*$"},
+      "additionalProperties": {"$ref": "#/$defs/upstream"}
     }
   },
   "$defs": {
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["address", "family", "port", "mode"],
+      "properties": {
+        "address": {"description": "The proxy's address, IPv4 or IPv6, as text.", "type": "string", "minLength": 2},
+        "family": {"enum": [4, 6]},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "mode": {"description": "`proxy_v2`: f-l7 connects to the proxy and sends a PROXY protocol v2 header first (the client's address, the original destination, the name as PP2_TYPE_AUTHORITY).", "enum": ["proxy_v2"]}
+      }
+    },
     "table": {
       "type": "object",
       "additionalProperties": false,
@@ -105,6 +122,22 @@
           "type": ["integer", "null"],
           "minimum": 0
         },
+        "terminate": {
+          "description": "Since 0.18: the ports the block terminates for `proxy to`, rule by rule of its `proxy to` rules, as `held` lists them (TCP only). A connection to one of them ends in f-l7, which decides `rules` on the bytes it reads and hands the connection to the upstream, connects onward to the original destination (an allowing entry) or resets it (a denying one). Absent where the block terminates nothing.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rule", "proto", "ports"],
+            "properties": {
+              "rule": {"type": "integer", "minimum": 0},
+              "proto": {"const": "tcp"},
+              "ports": {"type": "array", "items": {"$ref": "#/$defs/range"}},
+              "port_table": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
         "tail": {
           "description": "Since 0.18: the entry of `rules` the datapath tail starts at, present only when the rules after the block's last L7 rule read what f-l7 cannot (an identity, a policy pair, a table with no source). f-l7 does not evaluate the entries from there on (their `when` is written `{\"any\": []}`, the default's as always): a flow no earlier entry decides is decided by the entry the copy event's `tail` names (that entry plus one), which the park read on the segment it copied, and denied by no rule if it names none of them. Only in a zone that fails closed (`bypass` null).",
           "type": "integer",
@@ -121,13 +154,15 @@
         "rule": {"description": "The rule's index in its block, or null for the block's default.", "type": ["integer", "null"], "minimum": 0},
         "line": {"description": "The rule's line in the policy source, 0 for an implicit default.", "type": "integer", "minimum": 0},
         "text": {"description": "The rule as written (one line), for logs and drop events. Attacker-chosen names never appear here; a policy's own literals do.", "type": "string"},
-        "action": {"enum": ["allow", "drop", "reject", "redirect"]},
+        "action": {"enum": ["allow", "drop", "reject", "redirect", "proxy"]},
         "to": {"description": "The zone a `redirect` forwards to; absent for every other action.", "type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
-        "verdict": {"description": "What f-l7 writes when this rule decides: allow for allow and redirect, deny for drop and reject.", "enum": ["allow", "deny"]},
+        "upstream": {"description": "Since 0.18: the `upstream` a `proxy to` hands the connection to, a key of the top-level `upstreams`; absent for every other action.", "type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "verdict": {"description": "What f-l7 does when this rule decides: writes allow (allow and redirect) or deny (drop and reject) into the flow's entry, or, for `proxy to` (proxy), hands the connection it terminated to the upstream. A parked flow a `proxy` entry decides is denied: only a terminated one can be handed on.", "enum": ["allow", "deny", "proxy"]},
         "when": {"$ref": "#/$defs/cond"}
       },
       "allOf": [
-        {"if": {"properties": {"action": {"const": "redirect"}}}, "then": {"required": ["to"]}, "else": {"not": {"required": ["to"]}}}
+        {"if": {"properties": {"action": {"const": "redirect"}}}, "then": {"required": ["to"]}, "else": {"not": {"required": ["to"]}}},
+        {"if": {"properties": {"action": {"const": "proxy"}}}, "then": {"required": ["upstream"], "properties": {"verdict": {"const": "proxy"}}}, "else": {"not": {"required": ["upstream"]}}}
       ]
     },
     "cond": {

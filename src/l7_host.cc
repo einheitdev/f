@@ -317,6 +317,7 @@ auto L7Host::Start(const L7Settings& settings)
 
 void L7Host::Stop() {
   DropPeer();
+  StopTerminate();
   if (listen_fd_ >= 0) {
     CloseFd(&listen_fd_);
     ::unlink(settings_.socket.c_str());
@@ -345,6 +346,110 @@ void L7Host::DropPeer() {
   CloseFd(&peer_fd_);
   CloseFd(&drops_fd_);
   CloseFd(&peer_drops_fd_);
+  broker_.Stop();
+  CloseFd(&peer_broker_fd_);
+  // `proxy to`: a connection the listeners took and f-l7 never
+  // accepted would wait for an f-l7 that may not come; reset it now.
+  // One that comes later queues for the next f-l7, until the heartbeat
+  // goes stale and the datapath drops the SYN (fail closed).
+  for (const auto* v : {&listeners_.v4, &listeners_.v6}) {
+    drained_ += DrainListeners(*v);
+  }
+}
+
+void L7Host::StopTerminate() {
+  lookup_.Close();
+  routes_.Remove();
+  listeners_.Close();
+  terminating_ = false;
+}
+
+auto L7Host::OfferTerminate(const ZoneBundleHandles& bundle,
+                            const std::string& bundle_dir) -> bool {
+  auto term = bundle.l7_manifest.value("terminate", nlohmann::json());
+  uint64_t mark = 0;
+  if (!term.is_object()) {
+    if (terminating_) {
+      spdlog::info("f-l7: the bundle terminates no flow; the proxy "
+                   "listeners, routes and sk_lookup program are taken out");
+    }
+    StopTerminate();
+  } else {
+    auto lookup = term.value("lookup", nlohmann::json::object());
+    auto object = lookup.value("object", nlohmann::json());
+    if (!object.is_string()) {
+      last_error_ = "the bundle's sk_lookup program for proxy to did not "
+                    "compile";
+      spdlog::error("f-l7: {}; connections to its proxied ports are not "
+                    "taken",
+                    last_error_);
+      StopTerminate();
+      return false;
+    }
+    const auto& t = settings_.term;
+    if (listeners_.v4.empty()) {
+      auto v4 = MakeListenerGroup(l7::kFamilyIpv4, settings_.mark, t.workers);
+      if (!v4) {
+        last_error_ = std::format("proxy listeners: {}", v4.error());
+        spdlog::error("f-l7: {}", last_error_);
+        return false;
+      }
+      listeners_.v4 = std::move(*v4);
+      if (auto v6 =
+              MakeListenerGroup(l7::kFamilyIpv6, settings_.mark, t.workers)) {
+        listeners_.v6 = std::move(*v6);
+      } else {
+        spdlog::warn("f-l7: no IPv6 proxy listeners ({}); IPv6 connections "
+                     "to proxied ports are not taken",
+                     v6.error());
+      }
+    }
+    if (auto r = routes_.Ensure(t); !r) {
+      last_error_ = std::format("proxy routes: {}", r.error());
+      spdlog::error("f-l7: {}", last_error_);
+      return false;
+    }
+    auto path = (std::filesystem::path(bundle_dir) / object.get<std::string>())
+                    .string();
+    if (auto l = lookup_.Load(
+            path, lookup.value("program", std::string(l7::kLookupProgram)),
+            settings_.pin_root,
+            listeners_.v4.empty() ? -1 : listeners_.v4.front(),
+            listeners_.v6.empty() ? -1 : listeners_.v6.front());
+        !l) {
+      last_error_ = std::format("sk_lookup: {}", l.error());
+      spdlog::error("f-l7: {}", last_error_);
+      return false;
+    }
+    if (!terminating_) {
+      spdlog::info(
+          "f-l7: proxy to: {} IPv4 and {} IPv6 listener(s), mark 0x{:x} "
+          "routed to the box by table {}, sk_lookup attached",
+          listeners_.v4.size(), listeners_.v6.size(), t.terminate_mark,
+          t.table);
+    }
+    terminating_ = true;
+    mark = t.terminate_mark;
+    broker_.SetMaps(bundle.conntrack_fd, bundle.conntrack6_fd);
+    for (size_t i = 0; i < listeners_.v4.size(); ++i) {
+      offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen4, i),
+                              listeners_.v4[i]);
+    }
+    for (size_t i = 0; i < listeners_.v6.size(); ++i) {
+      offer_fds_.emplace_back(std::format("{}{}", l7::kFdListen6, i),
+                              listeners_.v6[i]);
+    }
+  }
+  // The companion marks a terminated flow's segments with this, and
+  // drops them where it reads 0.
+  if (bundle.l7_cfg_fd >= 0) {
+    uint32_t slot = l7::kCfgTerminateMark;
+    if (bpf_map_update_elem(bundle.l7_cfg_fd, &slot, &mark, BPF_ANY) != 0) {
+      spdlog::warn("f-l7: writing the terminate mark into {}: {}",
+                   l7::kCfgMap, std::strerror(errno));
+    }
+  }
+  return true;
 }
 
 void L7Host::Offer(const ZoneBundleHandles& bundle,
@@ -400,6 +505,7 @@ void L7Host::Offer(const ZoneBundleHandles& bundle,
     offer_fds_.emplace_back(std::string(l7::kFdLink), link_);
     offer_fds_.emplace_back(std::string(l7::kFdHop), bundle.l7_hop_fd);
   }
+  OfferTerminate(bundle, bundle_dir);
   SendOffer();
 }
 
@@ -470,6 +576,9 @@ void L7Host::SendOffer() {
   if (peer_drops_fd_ >= 0) {
     fds.push_back({std::string(l7::kFdDrops), peer_drops_fd_});
   }
+  if (peer_broker_fd_ >= 0 && terminating_) {
+    fds.push_back({std::string(l7::kFdBroker), peer_broker_fd_});
+  }
   // Blocking for the send alone: a handoff is a few descriptors and
   // the ruleset, and f-l7 reads it at once.
   // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): fcntl(2).
@@ -511,6 +620,14 @@ void L7Host::OnListen() {
     peer_drops_fd_ = pair[1];
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl(2).
     ::fcntl(drops_fd_, F_SETFL, ::fcntl(drops_fd_, F_GETFL) | O_NONBLOCK);
+  }
+  // `proxy to`'s broker (f/l7/broker.h): a pair per connection, fwd's
+  // end served on a thread of its own.
+  std::array<int, 2> broker{-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                   broker.data()) == 0) {
+    peer_broker_fd_ = broker[1];
+    broker_.Start(broker[0], settings_.mark);
   }
   spdlog::info("f-l7 connected (pid {}, uid {})", cred.pid, cred.uid);
   SendOffer();
@@ -651,6 +768,17 @@ auto L7Host::Status() const -> nlohmann::json {
           {"mark", settings_.mark},
           {"link", link_ >= 0},
           {"link_guard", guard_.Status()},
+          {"proxy",
+           {{"terminating", terminating_},
+            {"listeners4", listeners_.v4.size()},
+            {"listeners6", listeners_.v6.size()},
+            {"routes", routes_.Installed()},
+            {"sk_lookup", lookup_.Attached()},
+            {"terminate_mark", settings_.term.terminate_mark},
+            {"table", settings_.term.table},
+            {"broker_served", broker_.Served()},
+            {"broker_refused", broker_.Refused()},
+            {"drained", drained_}}},
           {"socket", settings_.socket},
           {"last_error", last_error_}};
 }

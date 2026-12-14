@@ -433,6 +433,7 @@ add_library(libf-engine STATIC
   src/l7_guard.cc
   src/l7_local.cc
   src/l7_status.cc
+  src/l7_term.cc
   src/libbpf_log.cc
   src/reload.cc
   src/components.cc
@@ -491,6 +492,7 @@ set(F_L7_SOURCES
   src/l7/facts.cc
   src/l7/http.cc
   src/l7/name.cc
+  src/l7/proxy_v2.cc
   src/l7/quic.cc
   src/l7/reassembly.cc
   src/l7/ruleset.cc
@@ -512,6 +514,7 @@ target_link_libraries(libf-l7 PUBLIC
 # it makes; f-l7 for all of it. System libraries alone (libbpf).
 add_library(libf-l7d STATIC
   src/l7_abi.cc
+  src/l7/broker.cc
   src/l7/daemon.cc
   src/l7/daemon_quic.cc
   src/l7/handoff.cc
@@ -519,6 +522,7 @@ add_library(libf-l7d STATIC
   src/l7/raw_socket.cc
   src/l7/report.cc
   src/l7/seccomp.cc
+  src/l7/terminate.cc
 )
 target_include_directories(libf-l7d PUBLIC
   ${PROJECT_SOURCE_DIR}/include

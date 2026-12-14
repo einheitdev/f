@@ -39,6 +39,9 @@ enum class State : uint8_t {
   kPending = 1,
   kAllow = 2,
   kDeny = 3,
+  /// `proxy to` (LAYER7_REDESIGN.md § 12): the flow's connection ends
+  /// in f-l7, which holds it by sockets; no verdict is written.
+  kTerminate = 4,
 };
 
 /// `l7_rule` of an entry f-l7 has not decided, and of one the fail mode
@@ -82,6 +85,10 @@ inline constexpr uint32_t kCfgMark = 1;
 /// fwd writes when it hands the socket and the link guard reads; 0 when
 /// none was handed.
 inline constexpr uint32_t kCfgLinkMark = 2;
+/// The skb mark bit the tc companion gives a terminated flow's packets
+/// (fd.yaml `l7.terminate_mark`), which fwd writes and routes to the box
+/// itself; 0 when nothing terminates.
+inline constexpr uint32_t kCfgTerminateMark = 3;
 inline constexpr uint32_t kCfgSlots = 4;
 /// fd.yaml `l7.link_mark`'s default: the bit above `kDefaultMark`.
 inline constexpr uint32_t kDefaultLinkMark = 0x20000000u;
@@ -128,7 +135,7 @@ inline constexpr std::array<std::string_view, 8> kRefusalReasons = {
     "no_link", "other_macs", "not_held",          "generic_xdp"};
 
 /// `fwl_l7_stats` slots, in order (`l7_abi.STATS`).
-inline constexpr std::array<std::string_view, 33> kStatNames = {
+inline constexpr std::array<std::string_view, 40> kStatNames = {
     "syn",
     "syn_live",
     "tfo_drop",
@@ -161,7 +168,14 @@ inline constexpr std::array<std::string_view, 33> kStatNames = {
     "tc_fail",
     "local",
     "link_refused",
-    "udp_new"};
+    "udp_new",
+    "terminate",
+    "terminated",
+    "reply_terminated",
+    "terminate_fail",
+    "tc_terminate",
+    "lookup_hit",
+    "lookup_drop"};
 
 /// The slot of `link_refused`, which the link guard counts.
 inline constexpr uint32_t kStatLinkRefused = 31;
@@ -170,6 +184,12 @@ static_assert(kStatNames.at(kStatLinkRefused) == "link_refused");
 /// The program name of a zone's tc ingress companion (LAYER7_PHASE1.md
 /// milestone 7): what fwd attaches beside the zone's XDP program.
 inline constexpr std::string_view kCompanionProgram = "fwl_l7_tc";
+/// `proxy to`'s sk_lookup program (fwl/fwl/l7_lookup.py) and its
+/// listener map: slot 0 the IPv4 listener, slot 1 the IPv6 one.
+inline constexpr std::string_view kLookupProgram = "fwl_l7_lookup";
+inline constexpr std::string_view kListenMap = "fwl_l7_listen";
+inline constexpr uint32_t kListenSlot4 = 0;
+inline constexpr uint32_t kListenSlot6 = 1;
 
 /// One tuple of an event as the datapath writes it: addresses as on
 /// the wire (IPv4 in word 0), ports in host order as conntrack keys
