@@ -57,6 +57,8 @@ def _entry(program, k: int, source: str, locate=None) -> dict:
     rule = rules[k]
     out = {"rule": park.position + k, "line": rule.span.line,
            "action": rule.action.value, "l7": l7_rules.is_l7_rule(rule)}
+    if l7_rules.is_proxy_rule(rule):
+      out["upstream"] = rule.upstream
   else:
     default = program.default
     line = default.span.line if default is not None else 0
@@ -112,8 +114,13 @@ def explain(program, packet: dict, result, source: str, given=None,
       break
   if otherwise is None:
     otherwise = _entry(program, len(rules), source, locate)
+  # `proxy to`: a port some `proxy to` rule takes is terminated, its
+  # connection ended at the box and decided on the bytes f-l7 reads.
+  terminated = (park.terminate is not None
+                and interpreter._l7_terminates(program, packet, ctx))
   out = {
     "held": True,
+    "terminated": terminated,
     "zone": program.hook.interface,
     "fail": "bypass" if park.fail_open else "closed",
     "depends": depends,
@@ -131,6 +138,11 @@ def explain(program, packet: dict, result, source: str, given=None,
   state, k = interpreter.l7_decide(program, packet, given, table_data)
   decision = _entry(program, k, source, locate)
   decision["verdict"] = "allow" if state == l7_abi.L7_ALLOW else "deny"
+  if "upstream" in decision:
+    # Handed to the proxy, on a terminated port (a parked flow a
+    # `proxy to` decides is denied: only a terminated one can be handed
+    # on, and the analyzer terminates every port one can take).
+    decision["verdict"] = "proxy" if terminated else "deny"
   out["decision"] = decision
   return out
 
@@ -140,7 +152,10 @@ def verdict_line(out: dict) -> str:
   word and what decided, in the form `fwl interpret` gives for a
   packet, so a reader of one reads the other."""
   d = out["decision"]
-  if d["verdict"] == "deny":
+  if d["verdict"] == "proxy":
+    # One word, as every verdict's: the proxy is named after it.
+    word = "proxy"
+  elif d["verdict"] == "deny":
     word = interpreter.XdpAction.DROP.value
   elif d["action"] == ast.Action.REDIRECT.value:
     word = interpreter.XdpAction.REDIRECT.value
@@ -156,4 +171,12 @@ def verdict_line(out: dict) -> str:
     why = f"default {d['action']} {at(d['line'])}"
   else:
     why = f"rule {d['rule']} {at(d['line'])}: {d['action']}"
-  return f"{word} (zone {out['zone']}, {why}; decided by f-l7 by name)"
+  how = "decided by f-l7 by name"
+  if out.get("terminated"):
+    how = ("terminated: decided by f-l7 on the bytes it reads, "
+           + (f"handed to the proxy {d.get('upstream')} with a PROXY v2 "
+              f"header"
+              if d["verdict"] == "proxy" else
+              "connected onward by fwd" if d["verdict"] == "allow" else
+              "reset"))
+  return f"{word} (zone {out['zone']}, {why}; {how})"

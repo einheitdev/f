@@ -109,7 +109,7 @@ TEST(BuilderRender, WhatTheCliCanSayIsWrittenAsTheCliWritesIt) {
 TEST(BuilderRender, RejectIsAnAction) {
   EXPECT_EQ(RuleRefusal(Rule("reject", "tcp", {23})), "");
   EXPECT_NE(RuleRefusal(Rule("permit", "tcp", {22}))
-                .find("allow, drop, reject or count"),
+                .find("allow, drop, reject, count or proxy"),
             std::string::npos);
 }
 

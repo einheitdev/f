@@ -305,6 +305,17 @@ TEST(L7Row, TheRulesTemplateDrawsTheBadgeAndTheHeldPorts) {
   EXPECT_TRUE(Has(*r, "Filtering by name is off.")) << *r;
   EXPECT_TRUE(Has(*r, "/policy/names/set")) << *r;
   EXPECT_TRUE(Has(*r, "name=\"name_field\"")) << *r;
+  // `proxy to`: "hand to proxy" is there, off while the policy
+  // declares no proxy to pick.
+  EXPECT_TRUE(Has(*r, "<option value=\"proxy\" disabled>hand to proxy"))
+      << *r;
+  ctx["upstreams"] = json::array({"squid", "envoy"});
+  auto with = eng.Render("fw/rules", ctx);
+  ASSERT_TRUE(with.has_value()) << with.error().message;
+  EXPECT_TRUE(Has(*with, "<option value=\"proxy\">hand to proxy")) << *with;
+  EXPECT_TRUE(Has(*with, "<option value=\"squid\">squid</option><option "
+                         "value=\"envoy\">envoy</option>"))
+      << *with;
 }
 
 }  // namespace

@@ -3,9 +3,13 @@
 
 #include "adapters/fw/policy_builder.h"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <format>
+#include <optional>
 #include <regex>
 #include <utility>
 
@@ -517,9 +521,31 @@ auto PasteHead(const std::vector<std::string>& lines) -> std::string {
 
 auto RuleRefusal(const BuilderRule& r) -> std::string {
   if (r.action != "allow" && r.action != "drop" && r.action != "reject" &&
-      r.action != "count") {
+      r.action != "count" && r.action != "proxy") {
     return std::format(
-        "'{}' is not an action: allow, drop, reject or count", r.action);
+        "'{}' is not an action: allow, drop, reject, count or proxy",
+        r.action);
+  }
+  if (r.action == "proxy") {
+    // `proxy to <upstream>` (FWL_V04_SPEC.md § Layer 7, `proxy to`):
+    // the analyzer's rule 9, said before the compiler has to.
+    if (!IsName(r.upstream)) {
+      return "a proxy rule names its upstream: `proxy to <name>`, a "
+             "declared `upstream`";
+    }
+    if (r.proto != "tcp") {
+      return "a proxy takes a TCP connection: choose tcp";
+    }
+    if (r.ports.empty()) {
+      return "a proxy rule names its ports: every connection to them is "
+             "terminated at the box and handed on";
+    }
+    if (r.limit != 0) {
+      return "a connection handed to a proxy is decided once, and a rate "
+             "limit counts packets: the two do not mix in one rule";
+    }
+  } else if (!r.upstream.empty()) {
+    return "only a proxy rule has an upstream";
   }
   if (r.action == "count") {
     if (!IsName(r.counter)) {
@@ -648,6 +674,7 @@ auto RenderRule(const BuilderRule& r)
   const auto cond = Condition(r);
   std::string out = r.action;
   if (r.action == "count") out += " " + r.counter;
+  if (r.action == "proxy") out += " to " + r.upstream;
   if (!cond.empty()) out += " if " + cond;
   if (r.limit > 0) {
     out += std::format(" limited by rate_limit({}, per=src_ip)", r.limit);
@@ -676,11 +703,21 @@ auto ReadRule(std::string_view statement)
     r.counter = std::string(rest.substr(0, end));
     rest = end == std::string_view::npos ? std::string_view{}
                                          : rest.substr(end + 1);
+  } else if (r.action == "proxy") {
+    if (!rest.starts_with("to ")) {
+      return std::unexpected(std::string(
+          "a proxy rule is `proxy to <upstream>`"));
+    }
+    rest = rest.substr(3);
+    const auto end = rest.find(' ');
+    r.upstream = std::string(rest.substr(0, end));
+    rest = end == std::string_view::npos ? std::string_view{}
+                                         : rest.substr(end + 1);
   } else if (r.action != "allow" && r.action != "drop" &&
              r.action != "reject") {
     return std::unexpected(std::format(
-        "the form writes allow, drop, reject and count rules, and this "
-        "statement is `{}`",
+        "the form writes allow, drop, reject, count and proxy rules, and "
+        "this statement is `{}`",
         r.action));
   }
   constexpr std::string_view kLimit = "limited by rate_limit(";
@@ -749,8 +786,11 @@ auto RuleFromForm(const json& form)
   BuilderRule r;
   r.action = text("action");
   if (r.action == "count") r.counter = text("counter");
+  if (r.action == "proxy") r.upstream = text("upstream");
   r.proto = text("proto");
   if (r.proto == "any") r.proto.clear();
+  // A proxy takes TCP: the form's `any` means TCP there.
+  if (r.action == "proxy" && r.proto.empty()) r.proto = "tcp";
   const auto kind = text("src_kind");
   if (kind == "table") {
     r.src_table = text("src");
@@ -1344,6 +1384,120 @@ auto UnobserveZone(std::string_view document, const std::string& zone,
                   statement.substr(start))};
 }
 
+namespace {
+
+/// Where `upstream <name>` is declared: its first and one past its last
+/// line (0-based), or nullopt.
+auto FindUpstream(const std::vector<std::string>& lines,
+                  const std::string& name)
+    -> std::optional<std::pair<size_t, size_t>> {
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (!t.starts_with("upstream ")) continue;
+    const auto rest = Trim(t.substr(9));
+    const auto end = rest.find_first_of(" {");
+    if (rest.substr(0, end) != name) continue;
+    int depth = 0;
+    for (size_t k = i; k < lines.size(); ++k) {
+      for (const char c : lines[k]) {
+        if (c == '#') break;
+        depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+      }
+      if (depth <= 0 && lines[k].find('}') != std::string::npos) {
+        return std::pair{i, k + 1};
+      }
+    }
+    return std::pair{i, i + 1};
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+auto SetUpstream(std::string_view document, const std::string& name,
+                 const std::string& address, int port)
+    -> std::expected<BuilderEdit, std::string> {
+  if (!IsName(name)) {
+    return std::unexpected(std::format(
+        "'{}' is not an upstream's name: letters, digits and _", name));
+  }
+  std::array<unsigned char, 16> buf{};
+  if (::inet_pton(AF_INET, address.c_str(), buf.data()) != 1 &&
+      ::inet_pton(AF_INET6, address.c_str(), buf.data()) != 1) {
+    return std::unexpected(std::format(
+        "'{}' is not an address: a proxy is reached at an IPv4 or IPv6 "
+        "address",
+        address));
+  }
+  if (port < 1 || port > 65535) {
+    return std::unexpected(std::format("port {} is outside 1-65535", port));
+  }
+  const auto decl = std::format("upstream {} {{ address = {} port = {} }}",
+                                name, address, port);
+  auto lines = SplitLines(document);
+  if (const auto at = FindUpstream(lines, name)) {
+    std::vector<std::string> next(lines.begin(),
+                                  lines.begin() +
+                                      static_cast<std::ptrdiff_t>(at->first));
+    next.push_back(decl);
+    next.insert(next.end(),
+                lines.begin() + static_cast<std::ptrdiff_t>(at->second),
+                lines.end());
+    auto out = Join(next);
+    return BuilderEdit{
+        out, out == document
+                 ? std::string()
+                 : std::format("change upstream {}: {} port {}", name,
+                               address, port)};
+  }
+  // Before the first zone, endpoints or block, with an empty line after.
+  size_t at = lines.size();
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const auto t = Trim(lines[i]);
+    if (t.starts_with("zone ") || t.starts_with("endpoints ") ||
+        t.starts_with("@")) {
+      at = i;
+      // Its comment stays with it.
+      while (at > 0 && Trim(lines[at - 1]).starts_with("#")) --at;
+      break;
+    }
+  }
+  lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at),
+               {decl, std::string()});
+  return BuilderEdit{Join(lines), std::format("declare upstream {}: {} "
+                                              "port {}",
+                                              name, address, port)};
+}
+
+auto RemoveUpstream(std::string_view document, const std::string& name)
+    -> std::expected<BuilderEdit, std::string> {
+  auto lines = SplitLines(document);
+  const auto at = FindUpstream(lines, name);
+  if (!at) {
+    return std::unexpected(std::format("the policy declares no upstream {}",
+                                       name));
+  }
+  std::string uses;
+  const std::regex named("\\bproxy\\s+to\\s+" + name + "\\b");
+  for (size_t i = 0; i < lines.size(); ++i) {
+    if (std::regex_search(lines[i], named)) {
+      uses += std::format("{}line {}: {}", uses.empty() ? "" : "; ", i + 1,
+                          std::string(Trim(lines[i])));
+    }
+  }
+  if (!uses.empty()) {
+    return std::unexpected(std::format(
+        "upstream {} is still handed connections, so it cannot be "
+        "deleted: {}. Remove or change those rules first",
+        name, uses));
+  }
+  auto last = at->second;
+  if (last < lines.size() && Trim(lines[last]).empty()) ++last;
+  lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(at->first),
+              lines.begin() + static_cast<std::ptrdiff_t>(last));
+  return BuilderEdit{Join(lines), std::format("delete upstream {}", name)};
+}
+
 auto BuilderView(std::string_view document) -> json {
   const auto view = policy::ReadPolicy(document);
   const auto lines = SplitLines(document);
@@ -1418,7 +1572,20 @@ auto BuilderView(std::string_view document) -> json {
       other.push_back({{"line", i + 1}, {"header", std::string(t)}});
     }
   }
-  return {{"zones", std::move(zones)}, {"other_blocks", std::move(other)}};
+  // The proxies the policy declares (`upstream <name> { ... }`), which
+  // the form's "hand to proxy" picks from.
+  json upstreams = json::array();
+  for (const auto& line : lines) {
+    const auto t = Trim(line);
+    if (!t.starts_with("upstream ")) continue;
+    auto rest = Trim(t.substr(9));
+    const auto end = rest.find_first_of(" {");
+    const auto name = rest.substr(0, end);
+    if (IsName(name)) upstreams.push_back(std::string(name));
+  }
+  return {{"zones", std::move(zones)},
+          {"other_blocks", std::move(other)},
+          {"upstreams", std::move(upstreams)}};
 }
 
 auto ReadForForm(std::string_view text)
@@ -1496,6 +1663,7 @@ auto FormFields(const BuilderRule& rule) -> json {
       {"name_field", rule.name_field.empty() ? "none" : rule.name_field},
       {"name_op", rule.name_op.empty() ? "==" : rule.name_op},
       {"name", rule.name_value},
+      {"upstream", rule.upstream},
   };
 }
 

@@ -214,6 +214,110 @@ TEST(L7Builder, TheFormDefaultsTheProtocolAndPortByTheField) {
                    .has_value());
 }
 
+TEST(L7Builder, AProxyRuleIsTheFormsAndRoundTrips) {
+  // `proxy to <upstream>` (LAYER7_REDESIGN.md § 7: "hand to proxy").
+  const auto r = fw::ParseRule(
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80 and "
+      "http.host ends_with \".example\"");
+  ASSERT_TRUE(r.has_value());
+  EXPECT_EQ(r->action, "proxy");
+  EXPECT_EQ(r->upstream, "squid");
+  const auto f = fw::FormFields(*r);
+  EXPECT_EQ(f["upstream"], "squid");
+  EXPECT_EQ(fw::RuleFromForm(f).value(), *r);
+  // The form's `any` is TCP for a proxy.
+  const auto whole = fw::RuleFromForm({{"action", "proxy"},
+                                       {"upstream", "squid"},
+                                       {"proto", "any"},
+                                       {"ports", "80, 8080"}});
+  ASSERT_TRUE(whole.has_value()) << whole.error();
+  EXPECT_EQ(fw::RenderRule(*whole).value(),
+            "proxy to squid if pkt.proto == tcp and pkt.dst_port in "
+            "[80, 8080]");
+  // What a proxy rule cannot be, said with why.
+  EXPECT_FALSE(fw::RuleFromForm({{"action", "proxy"},
+                                 {"upstream", "squid"},
+                                 {"proto", "tcp"}})
+                   .has_value());
+  EXPECT_FALSE(fw::RuleFromForm({{"action", "proxy"},
+                                 {"proto", "tcp"},
+                                 {"ports", "80"}})
+                   .has_value());
+  EXPECT_FALSE(fw::RuleFromForm({{"action", "proxy"},
+                                 {"upstream", "squid"},
+                                 {"proto", "udp"},
+                                 {"ports", "443"}})
+                   .has_value());
+  // The view lists the declared proxies for the form's list.
+  const auto view = fw::BuilderView(
+      "upstream squid { address = 10.0.2.5 port = 3128 }\n"
+      "upstream envoy {\n  address = 10.0.2.6\n  port = 10000\n}\n"
+      "zone lan = [lan0]\n@xdp(lan)\n"
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n"
+      "redirect to wan\n");
+  EXPECT_EQ(view["upstreams"], json({"squid", "envoy"}));
+  EXPECT_TRUE(view["zones"][0]["rows"][0]["editable"].get<bool>());
+}
+
+TEST(L7Builder, AnUpstreamIsDeclaredChangedAndDeleted) {
+  const std::string doc =
+      "# the policy\n"
+      "zone lan = [lan0]\n"
+      "@xdp(lan)\n"
+      "redirect to wan\n";
+  auto add = fw::SetUpstream(doc, "squid", "10.0.2.5", 3128);
+  ASSERT_TRUE(add.has_value()) << add.error();
+  EXPECT_EQ(add->document,
+            "upstream squid { address = 10.0.2.5 port = 3128 }\n\n"
+            "# the policy\n"
+            "zone lan = [lan0]\n"
+            "@xdp(lan)\n"
+            "redirect to wan\n");
+  EXPECT_EQ(add->summary, "declare upstream squid: 10.0.2.5 port 3128");
+  // Changed where it is; one over several lines becomes one line.
+  const std::string multi =
+      "upstream squid {\n  address = 10.0.2.5\n  port = 3128\n}\n" + doc;
+  auto change = fw::SetUpstream(multi, "squid", "2001:db8::5", 8080);
+  ASSERT_TRUE(change.has_value()) << change.error();
+  EXPECT_EQ(change->document,
+            "upstream squid { address = 2001:db8::5 port = 8080 }\n" + doc);
+  auto same = fw::SetUpstream(add->document, "squid", "10.0.2.5", 3128);
+  ASSERT_TRUE(same.has_value());
+  EXPECT_EQ(same->document, add->document);
+  EXPECT_FALSE(fw::SetUpstream(doc, "squid", "proxy.example", 3128));
+  EXPECT_FALSE(fw::SetUpstream(doc, "squid", "10.0.2.5", 0));
+  EXPECT_FALSE(fw::SetUpstream(doc, "9lives", "10.0.2.5", 3128));
+  // Deleted, unless a rule hands it connections.
+  auto gone = fw::RemoveUpstream(add->document, "squid");
+  ASSERT_TRUE(gone.has_value()) << gone.error();
+  EXPECT_EQ(gone->document, doc);
+  const auto used = fw::RemoveUpstream(
+      "upstream squid { address = 10.0.2.5 port = 3128 }\n"
+      "zone lan = [lan0]\n@xdp(lan)\n"
+      "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80\n",
+      "squid");
+  ASSERT_FALSE(used.has_value());
+  EXPECT_TRUE(Has(used.error(), "line 4: proxy to squid")) << used.error();
+  EXPECT_FALSE(fw::RemoveUpstream(doc, "squid").has_value());
+}
+
+TEST(L7RuleWords, ProxyToAnUpstream) {
+  const auto r = fw::ParseRuleWords({"proxy", "to", "squid", "80"});
+  ASSERT_TRUE(r.has_value()) << r.error();
+  EXPECT_EQ(fw::RenderRule(r->rule).value(),
+            "proxy to squid if pkt.proto == tcp and pkt.dst_port == 80");
+  const auto named = fw::ParseRuleWords(
+      {"proxy", "to", "envoy", "tls.sni", "ends_with", ".internal"});
+  ASSERT_TRUE(named.has_value()) << named.error();
+  EXPECT_EQ(fw::RenderRule(named->rule).value(),
+            "proxy to envoy if pkt.proto == tcp and pkt.dst_port == 443 "
+            "and tls.sni ends_with \".internal\"");
+  EXPECT_FALSE(fw::ParseRuleWords({"proxy", "squid", "80"}).has_value());
+  EXPECT_FALSE(fw::ParseRuleWords({"proxy", "to"}).has_value());
+  // No ports: every TCP connection of the zone would be terminated.
+  EXPECT_FALSE(fw::ParseRuleWords({"proxy", "to", "squid"}).has_value());
+}
+
 TEST(L7Builder, TheViewMarksRowsByNameAndTheHeldPorts) {
   const auto view = fw::BuilderView(kPolicy);
   const auto& lan = view["zones"][0];
@@ -608,6 +712,45 @@ TEST_F(L7Screens, AVerdictByNameSaysF7DecidedAndTheEchCaveat) {
   v["l7"] = {{"held", false}};
   out = Render("show verdict", v);
   EXPECT_TRUE(Has(out, "the name changes nothing")) << out;
+}
+
+TEST_F(L7Screens, AProxyDecisionNamesTheProxyAndTheTermination) {
+  // `proxy to`: the verdict line's word is `proxy`, and what f-l7 does
+  // with a terminated connection is said.
+  auto v = fw::ParseVerdict(
+      "proxy (zone lan, rule 2 at line 8: proxy; terminated: decided by "
+      "f-l7 on the bytes it reads, handed to the proxy squid with a "
+      "PROXY v2 header)\n"
+      "l7: {\"held\": true, \"terminated\": true, \"decision\": "
+      "{\"verdict\": \"proxy\", \"upstream\": \"squid\", \"line\": 8, "
+      "\"statement\": \"proxy to squid if pkt.dst_port == 80\"}}\n",
+      kPolicy);
+  ASSERT_TRUE(v.value("ok", false)) << v.dump();
+  EXPECT_EQ(v["action"], "proxy");
+  EXPECT_EQ(v["line"], 8);
+  v["zone"] = "lan";
+  v["packet"] = "tcp 10.9.0.20 -> 203.0.113.9:80";
+  auto out = Render("show verdict", v);
+  EXPECT_TRUE(Has(out, "terminated at the box for `proxy to`")) << out;
+  EXPECT_TRUE(Has(out, "hands it to the proxy squid")) << out;
+  EXPECT_TRUE(Has(out, "PROXY v2 header")) << out;
+  v["l7"]["decision"] = {{"verdict", "allow"},
+                         {"line", 9},
+                         {"statement", "redirect to wan"}};
+  out = Render("show verdict", v);
+  EXPECT_TRUE(Has(out, "connected onward by fwd")) << out;
+}
+
+TEST_F(L7Screens, TerminatedConnectionsInShowL7) {
+  auto st = Status("up");
+  st["terminated"] = {{"accepted", 9}, {"open", 2},    {"proxied", 5},
+                      {"onward", 3},   {"denied", 1},  {"connect_failed", 0}};
+  const auto out = Render("show l7", st);
+  EXPECT_TRUE(Has(out, "terminated (proxy to)")) << out;
+  EXPECT_TRUE(Has(out, "9 accepted, 2 open; 5 to a proxy, 3 onward"))
+      << out;
+  // None terminated: no row.
+  EXPECT_FALSE(Has(Render("show l7", Status("up")), "terminated (proxy to)"));
 }
 
 TEST_F(L7Screens, ShowStatusSaysIt) {

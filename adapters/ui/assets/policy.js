@@ -212,10 +212,12 @@
   }
 
   function fill(rule, comment) {
-    ['action', 'counter', 'proto', 'src_kind', 'dst_kind', 'ports', 'limit',
-     'name_field', 'name_op', 'name']
+    ['action', 'counter', 'upstream', 'proto', 'src_kind', 'dst_kind',
+     'ports', 'limit', 'name_field', 'name_op', 'name']
       .forEach(function (k) {
         if (!field(k)) return;
+        // A proxy not in the list keeps the list's first.
+        if (k === 'upstream' && !rule[k]) return;
         var empty = k === 'proto' ? 'any'
             : k === 'name_field' ? 'none' : k === 'name_op' ? '==' : '';
         field(k).value = rule[k] || empty;
@@ -237,9 +239,9 @@
   // What the form says, in the names the server reads.
   function values() {
     var v = {};
-    ['op', 'zone', 'index', 'position', 'action', 'counter', 'proto',
-     'src_kind', 'dst_kind', 'ports', 'limit', 'comment', 'name_field',
-     'name_op', 'name']
+    ['op', 'zone', 'index', 'position', 'action', 'counter', 'upstream',
+     'proto', 'src_kind', 'dst_kind', 'ports', 'limit', 'comment',
+     'name_field', 'name_op', 'name']
       .forEach(function (k) {
         if (field(k)) v[k] = field(k).value;
       });
@@ -257,10 +259,18 @@
     var v = values();
     var named = !!v.name_field && v.name_field !== 'none';
     $('#f-counter').hidden = v.action !== 'count';
+    // `proxy to`: the connection handed to a declared proxy, TCP to the
+    // ports named, decided once like a rule by name.
+    var proxied = v.action === 'proxy';
+    var up = $('#f-upstream');
+    if (up) up.hidden = !proxied;
+    if (proxied && field('proto').value !== 'tcp') {
+      field('proto').value = 'tcp';
+    }
     // A rate limit counts packets, and a name is read once: a rule by
-    // name has none.
-    $('#f-limit').hidden = v.action === 'count' || named;
-    if (named) field('limit').value = '';
+    // name, and a proxy rule, has none.
+    $('#f-limit').hidden = v.action === 'count' || named || proxied;
+    if (named || proxied) field('limit').value = '';
     $('#f-src').hidden = v.src_kind !== 'address';
     var st = $('#f-src-table');
     if (st) st.hidden = v.src_kind !== 'table';

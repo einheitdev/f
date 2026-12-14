@@ -80,7 +80,7 @@ TEST(RuleWords, ACounterHasANameAndAPlace) {
 TEST(RuleWords, EveryRefusalSaysWhatWasWrong) {
   const std::vector<std::pair<Words, std::string>> cases = {
       {{}, "no action"},
-      {{"refuse"}, "allow, drop, reject or count"},
+      {{"refuse"}, "allow, drop, reject, count <name> or proxy to"},
       {{"count"}, "counter's name"},
       {{"allow", "tcp", "80-90"}, "port range"},
       {{"allow", "tcp", "0"}, "not a port"},
