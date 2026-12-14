@@ -314,3 +314,53 @@ class TestQuic:
     _hold(guard, ifindex=LO | l7_abi.HOP_INGRESS, proto=UDP,
           state=l7_abi.L7_DENY)
     assert _run(guard, _dg()) == SHOT
+
+
+@_SKIP_NO_BPF
+class TestTheTerminatePin:
+  """`proxy to`: a TCP socket's segment with `l7.mark` alone is a
+  terminated connection's leg, and goes on only on a TERMINATE tuple."""
+
+  def _term(self, b, c=C4, s=S4, cport=40000, sport=443):
+    b.ct_put(c, s, cport, sport, l7_abi.CtValue(
+      last_seen_ns=1, packets=1, l7_base=2, state=1,
+      l7_state=l7_abi.L7_TERMINATE, l7_rule=l7_abi.RULE_NONE))
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_a_leg_of_a_terminated_flow_goes_on_either_way(self, guard, c, s):
+    self._term(guard, c, s)
+    # The onward leg, from the client's address to the destination.
+    assert _run(guard, _seg(c, s), mark=MARK) == NEXT
+    # The client leg, from the destination the client asked for.
+    assert _run(guard, _seg(s, c, 443, 40000), mark=MARK) == NEXT
+    assert _refused(guard) == 0
+    # The box sending on it keeps the entry.
+    assert guard.ct(c, s, 40000, 443).last_seen_ns > 1
+
+  @pytest.mark.parametrize("c,s", [(C4, S4), (C6, S6)])
+  def test_a_leg_pointed_elsewhere_is_refused(self, guard, c, s):
+    # A handed socket disconnected and connected to another destination
+    # from the client's address: no TERMINATE entry on its tuple.
+    self._term(guard, c, s)
+    assert _run(guard, _seg(c, s, sport=22), mark=MARK) == SHOT
+    r = _last(guard)
+    assert (r.reason, r.saddr, r.daddr, r.sport, r.dport) == (
+      "not_terminated", c, s, 40000, 22)
+    assert _refused(guard) == 1
+
+  def test_a_held_flows_entry_is_not_a_terminated_one(self, guard):
+    _hold(guard, state=l7_abi.L7_ALLOW)
+    assert _run(guard, _seg(), mark=MARK) == SHOT
+    assert _last(guard).reason == "not_terminated"
+
+  def test_without_a_packet_socket_the_pin_stands(self, guard):
+    guard.map_put(l7_abi.CFG_MAP, struct.pack("<I", l7_abi.CFG_LINK_MARK),
+                  struct.pack("<Q", 0))
+    assert _run(guard, _seg(), mark=MARK) == SHOT
+    self._term(guard)
+    assert _run(guard, _seg(), mark=MARK) == NEXT
+
+  def test_what_is_no_tcp_segment_is_not_its_business(self, guard):
+    assert _run(guard, _dg(), mark=MARK) == NEXT
+    assert _run(guard, _seg(), mark=0) == NEXT
+    assert _refused(guard) == 0

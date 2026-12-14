@@ -68,6 +68,10 @@ _PARSE_DEFS = """\
 // which it does not hold: the block's rules go on with every L7 rule
 // false for it.
 #define FWL_L7_LOCAL (-2)
+// What `fwl_l7_term_wire` returns for a segment of a flow it terminated
+// before the block's rewrites: it goes up at the park
+// (`fwl_l7_term_up`), and the rewrites between leave it as it is.
+#define FWL_L7_UP (-3)
 """
 
 
@@ -827,6 +831,81 @@ static __always_inline int fwl_l7_reply_up(struct xdp_md *ctx,
   }
   fwl_l7_bump(FWL_L7_ST_TERMINATE_FAIL);
   return 1;
+}
+
+// `proxy to` below a source rewrite (`masquerade`, `snat`;
+// `ast.L7Park.prewrite`): the terminate step, run where the block's
+// first rewrite is, on the segment as the client sent it, for one the
+// hold and terminate predicates match. As `fwl_l7_terminate`, but keyed
+// by the client's own tuple, which is the one the box's stack and
+// f-l7's accepted socket have: a SYN makes the entry TERMINATE (or is
+// dropped, f-l7 gone in a zone that fails closed), a later segment of a
+// TERMINATE flow is one more. Both return FWL_L7_UP: the rewrites
+// leave the segment alone (no NAT mapping, no anchor), and it goes up
+// at the park. Anything else goes on as it would without `proxy to`
+// (FWL_L7_GO): rewritten, then parked, which is where a SYN f-l7 is
+// not there to take in a zone that bypasses goes, and every segment of
+// a flow that has no TERMINATE entry on the client's tuple (a flow
+// parked before the policy terminated its port, keyed as rewritten).
+static __always_inline int fwl_l7_term_wire(struct xdp_md *ctx,
+                                            __u32 zone_id, int fail_open) {
+  struct fwl_l7_pkt p = {};
+  if (fwl_l7_parse(ctx, &p) != FWL_L7_P_TCP) return FWL_L7_GO;
+  if (fwl_l7_to_box(&p)) return FWL_L7_GO;
+  __u64 now = bpf_ktime_get_ns();
+  struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
+  if ((p.flags & 0x12) != 0x02) {
+    if (!v || v->l7_state != FWL_L7_TERMINATE) return FWL_L7_GO;
+    v->last_seen_ns = now;
+    v->state = fwl_l7_marks(v->state, p.flags);
+    fwl_l7_bump(FWL_L7_ST_TERMINATED);
+    return FWL_L7_UP;
+  }
+  if (v && v->l7_state == FWL_L7_ALLOW && !fwl_l7_closed(v->state))
+    return FWL_L7_GO;
+  if (fwl_l7_stale(now)) {
+    if (fail_open) return FWL_L7_GO;
+    fwl_l7_bump(FWL_L7_ST_UNAVAILABLE_DROP);
+    return XDP_DROP;
+  }
+  if (!v) {
+    v = fwl_l7_ct_new(&p, now);
+    if (!v) {
+      fwl_l7_bump(FWL_L7_ST_CT_FULL);
+      return XDP_DROP;
+    }
+  }
+  v->last_seen_ns = now;
+  v->state = 0x81;
+  v->l7_base = zone_id;
+  v->l7_guard = 0;
+  v->l7_released = 0;
+  v->l7_copies = 0;
+  v->l7_rule = FWL_L7_RULE_NONE;
+  v->l7_state = FWL_L7_TERMINATE;
+  fwl_l7_bump(FWL_L7_ST_TERMINATE);
+  return FWL_L7_UP;
+}
+
+// At the park, for a segment `fwl_l7_term_wire` terminated: up to the
+// box (`fwl_l7_up`). A SYN's entry is given `src`, the source the
+// block's rewrites would have given the flow (0: none, or IPv6, which
+// the XDP NAT does not translate), in `l7_guard` (its first two bytes,
+// as on the wire) and `l7_released` (the last two), where a TERMINATE
+// entry has nothing else: fwd's broker binds an allowed flow's onward
+// leg to it, so that the leg leaves as the flow would have, translated.
+static __always_inline int fwl_l7_term_up(struct xdp_md *ctx, __u32 src) {
+  struct fwl_l7_pkt p = {};
+  if (fwl_l7_parse(ctx, &p) != FWL_L7_P_TCP) return XDP_DROP;
+  if ((p.flags & 0x12) == 0x02) {
+    struct fwl_conn_value *v = fwl_l7_ct(&p, 0);
+    if (p.family != 4 || src == p.saddr[0]) src = 0;
+    if (v && v->l7_state == FWL_L7_TERMINATE) {
+      __builtin_memcpy(&v->l7_guard, &src, 2);
+      __builtin_memcpy(&v->l7_released, (__u8 *)&src + 2, 2);
+    }
+  }
+  return fwl_l7_up(ctx, &p);
 }
 
 // Marks a segment of a held flow the park lets through, for
@@ -1608,6 +1687,8 @@ _TC_SWAP = {
   "fwl_l7_up": None,
   "fwl_l7_terminate": _TC_TERMINATE,
   "fwl_l7_reply_up": _TC_REPLY_UP,
+  "fwl_l7_term_wire": None,
+  "fwl_l7_term_up": None,
   "fwl_l7_hop_of": None,
   "fwl_l7_ct": None,
   "fwl_l7_ct_new": None,
@@ -1969,6 +2050,54 @@ def pre_call(hold: str | None) -> str:
     return "  " + _REPLY_CHECK
   return (f"  if ({hold}) fwl_l7_wire(ctx);\n"
           f"  else {_REPLY_CHECK}")
+
+
+def term_wire_call(hold: str, terminate: str, zone_id: int,
+                   fail_open: bool) -> str:
+  """The terminate step before the block's first source rewrite
+  (`ast.L7Park.prewrite`, `fwl_l7_term_wire`): what it decides in
+  `fwl_l7_tw` (FWL_L7_UP for a segment it terminated), and the source
+  the rewrites would give the flow in `fwl_l7_ts`, which each rewrite
+  notes for such a segment in place of rewriting it (`noted_rewrite`).
+  A segment it drops ends here."""
+  return (f"  int fwl_l7_tw = FWL_L7_GO;\n"
+          f"  __u32 fwl_l7_ts = 0;\n"
+          f"  if (({hold}) && ({terminate})) {{\n"
+          f"    fwl_l7_tw = fwl_l7_term_wire(ctx, 0x{zone_id:08X}u, "
+          f"{int(fail_open)});\n"
+          f"    if (fwl_l7_tw != FWL_L7_GO && fwl_l7_tw != FWL_L7_UP)\n"
+          f"      return fwl_l7_tw;\n"
+          f"  }}\n")
+
+
+def noted_rewrite(rule_text: str, cond: str | None, source: str) -> str:
+  """A source rewrite of a block that terminates before its rewrites:
+  `rule_text` as emitted, for a segment the terminate step did not
+  take; for one it took, the source the rewrite would give (`source`,
+  a C expression of a __be32, 0 for none) noted when its condition
+  (`cond`, None for none) holds."""
+  test = f"if ({cond}) " if cond is not None else ""
+  return (f"  if (fwl_l7_tw == FWL_L7_UP) {{\n"
+          f"    {test}fwl_l7_ts = {source};\n"
+          f"  }} else {{\n{rule_text}  }}\n")
+
+
+# The source a `masquerade` gives: the zone's address, from the map the
+# rewrite reads (`fwl_masquerade`), 0 where none is set.
+MASQ_SOURCE = "fwl_l7_masq_src()"
+MASQ_SOURCE_HELPER = """\
+// The source `masquerade` would give (`fwl_masquerade`): the zone's
+// address, or 0.
+static __always_inline __u32 fwl_l7_masq_src(void) {
+  __u32 k = 0;
+  struct fwl_nat_cfg *cfg = bpf_map_lookup_elem(&FWL_NAT_CFG_MAP, &k);
+  return cfg ? cfg->masq_addr : 0;
+}
+"""
+
+# At the park, a segment the terminate step took before the rewrites.
+TERM_UP = ("  if (fwl_l7_tw == FWL_L7_UP) "
+           "return fwl_l7_term_up(ctx, fwl_l7_ts);\n")
 
 
 def park_call(hold: str, zone_id: int, fail_open: bool,

@@ -404,6 +404,37 @@ drop
 """
 # The rule that drops a Host, as drop events name it.
 PROXY_DROP_RULE = 0
+# The typical IPv4 home gateway: the LAN masquerades in its XDP block,
+# above the rules by name and `proxy to`. A terminated flow is taken
+# before the rewrite, as the client sent it, so the proxy reads the
+# client's own address; an allowed flow on a terminated port is
+# connected onward from the masquerade's address, through no NAT
+# mapping of the client's. The server has no route to the LAN here,
+# only to the DMZ, whose HAProxy reaches it from its own address.
+PROXY_MASQ_POLICY = f"""\
+upstream web {{ address = {DMZ_SERVER} port = {HAPROXY_WEB} }}
+upstream tls {{ address = {DMZ_SERVER} port = {HAPROXY_TLS} }}
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if pkt.dst_ip == 10.0.0.1
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port == 80 and http.host == "blocked.example"
+redirect to wan if pkt.dst_port == 80 and http.host == "direct.example"
+proxy to web if pkt.dst_port == 80
+proxy to tls if pkt.dst_port == 443 and tls.sni ends_with ".proxied.example"
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.2.0/24]
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+# Its drop rule's index in the lan block.
+PROXY_MASQ_DROP_RULE = 2
 HAPROXY_CFG = f"""\
 global
   log stdout format raw local0
@@ -431,6 +462,26 @@ backend origin
   server s {SERVER4}:443
 """
 PROXY_LOOP = os.path.join(HERE, "l7", "proxy_loop.py")
+# A socket as fwd makes an onward leg (transparent, f-l7's mark, bound
+# to a client's address) connected where no terminated flow goes:
+# prints "timeout", "connected" or the error.
+PINNED_LEG = """\
+import socket, sys
+src, dst = sys.argv[1], sys.argv[2]
+port, mark = int(sys.argv[3]), int(sys.argv[4])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_IP, 19, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+s.bind((src, 45999))
+s.settimeout(2)
+try:
+  s.connect((dst, port))
+  print("connected")
+except socket.timeout:
+  print("timeout")
+except OSError as e:
+  print(type(e).__name__, e)
+"""
 
 # IPv6 by the XDP redirect, both ways, rather than the kernel's
 # forwarding: routed by the FIB (the hop limit one less, the next hop's
@@ -2966,6 +3017,8 @@ def scenario_dnsobs(b):
 def start_haproxy(b):
   """HAProxy from the root file system, in the DMZ's namespace; its log
   path, or None (and the scenario skipped) without one."""
+  if getattr(b, "haproxy_log", None):
+    return b.haproxy_log
   rootfs = b.args.haproxy_rootfs
   binary = os.path.join(rootfs or "/nonexistent", "usr/sbin/haproxy")
   if not rootfs or not os.path.exists(binary):
@@ -2987,6 +3040,7 @@ def start_haproxy(b):
     if r.stdout.strip() or p.poll() is not None:
       break
     time.sleep(0.1)
+  b.haproxy_log = log
   return log
 
 
@@ -3186,7 +3240,134 @@ def scenario_proxy(b):
   c = b.counters()
   check("f-l7 counts what it terminated", c.get("term_accepted", 0) >= 1,
         c)
+  # The terminate pin: a socket with f-l7's mark from a client's address
+  # (what a compromised f-l7 would make of a handed socket by
+  # disconnecting it and connecting it elsewhere) leaves only on a
+  # TERMINATE tuple; this one's SYN never does.
+  before = b.park_stats()
+  n_sink = len([x for x in b.server_records() if x.get("svc") == "sink"])
+  r = sh([sys.executable, "-c", PINNED_LEG, "10.0.0.2", SERVER4, "8443",
+          str(MARK)])
+  after = b.park_stats()
+  check("a marked socket pointed at another destination never connects",
+        r.stdout.strip() == "timeout", r.stdout + r.stderr)
+  check("the link guard refused it (the terminate pin)",
+        after.get("link_refused", 0) > before.get("link_refused", 0) and
+        len([x for x in b.server_records() if x.get("svc") == "sink"]) ==
+        n_sink, {k: after.get(k, 0) - before.get(k, 0)
+                 for k in ("link_refused",)})
   b.server.run("ip route del 10.0.0.0/16")
+
+
+def scenario_proxymasq(b):
+  """`proxy to` below a masquerade, with a real HAProxy, end to end."""
+  print("proxymasq: proxy to below the LAN's masquerade (a home gateway)")
+  log = start_haproxy(b)
+  if log is None:
+    return
+  b.server.run("ip route del 10.0.0.0/16")
+  b.server.run("ip route replace 10.0.2.0/24 via 203.0.113.1")
+  try:
+    proxymasq_checks(b, log)
+  finally:
+    b.server.run("ip route del 10.0.2.0/24")
+
+
+def proxymasq_checks(b, log):
+  """The checks of `scenario_proxymasq`, the server's routes set."""
+  if not use_policy(b, PROXY_MASQ_POLICY, "proxymasq"):
+    return
+  before = b.park_stats()
+  c0 = b.counters()
+  # A port handed whole to HAProxy: the client's own address in the
+  # header, not the masquerade's.
+  r = b.client.run("curl -s --max-time 5 --local-port 41101 -H "
+                   f"'Host: www.example.com' http://{SERVER4}/")
+  check("below a masquerade: HAProxy reads the client's own address",
+        f"via=haproxy src=10.0.0.2 sport=41101 dst={SERVER4} dport=80 "
+        "authority=www.example.com" in r.stdout, r.stdout + r.stderr)
+  ts = b.control(10).get("translations", [])
+  check("and the terminated connection made no NAT mapping",
+        not any(t.get("orig_dst_port") == 41101 for t in ts), ts)
+  # A Host the rules drop: reset at once, nothing reaches HAProxy.
+  n_web = len(haproxy_lines(log, "web"))
+  rc, body, took = b.curl("http://blocked.example/", "blocked.example", 80)
+  check("a dropped Host is reset at once (curl 52 or 56)",
+        rc in (52, 56) and took < 1.0, f"curl {rc} in {took:.3f}s {body!r}")
+  check("and never reaches HAProxy",
+        len(haproxy_lines(log, "web")) == n_web, haproxy_lines(log, "web"))
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("its drop event names the rule, the Host and the client",
+        any(e.get("name") == "blocked.example" and
+            e.get("rule_index") == PROXY_MASQ_DROP_RULE and
+            e.get("src") == "10.0.0.2" for e in evs), evs[-3:])
+  # A Host the rules allow: onward from the masquerade's address, which
+  # the server can answer (it has no route to the LAN).
+  rc, body, _ = b.curl("http://direct.example/", "direct.example", 80)
+  recs = [x for x in b.server_records() if x.get("host") == "direct.example"]
+  check("an allowed Host on a terminated port reaches the server",
+        rc == 0 and "host=direct.example" in body, f"curl {rc} {body!r}")
+  check("from the masquerade's address, as a forwarded flow would",
+        recs and recs[-1].get("peer") == WAN1, recs[-1:])
+  ts = b.control(10).get("translations", [])
+  held = [t for t in ts if t.get("type") == "proxy"]
+  check("its reply key is held in the NAT's table for the leg (fwd)",
+        any(t.get("orig_src") == SERVER4 and t.get("orig_dst") == WAN1 and
+            t.get("orig_src_port") == 80 for t in held), ts)
+  # By name on 443: HAProxy's TLS frontend for a proxied name, onward
+  # from the masquerade's address for another.
+  rc, body, _ = b.curl("https://a.proxied.example/", "a.proxied.example",
+                       443)
+  tls = haproxy_lines(log, "tls")
+  check("a proxied name: the server answers through HAProxy",
+        rc == 0 and "sni=a.proxied.example" in body, f"curl {rc} {body!r}")
+  check("HAProxy read the client's own address and the SNI",
+        tls and tls[-1].get("src") == "10.0.0.2" and
+        tls[-1].get("authority") == "a.proxied.example", tls[-1:])
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443)
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("another name is connected onward, from the masquerade's address",
+        rc == 0 and recs and recs[-1].get("peer") == WAN1,
+        f"curl {rc} {recs[-1:]}")
+  # A port nothing terminates: masqueraded and forwarded as before.
+  out = b.peer("hello", SERVER4, "8443", "www.good.example")
+  recs = b.wait_server(len(b.server_records()) + 1)
+  sinks = [x for x in recs if x.get("svc") == "sink"]
+  check("a port nothing terminates is masqueraded and forwarded",
+        sinks and sinks[-1].get("peer") == WAN1, f"{out} {sinks[-1:]}")
+  # IPv6 through the same block: the XDP NAT translates IPv4 alone, so
+  # its onward leg leaves from the client's own address.
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=SERVER6, opts=f"--interface {CLIENT6}")
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("IPv6 in the same block: onward from the client's own address",
+        rc == 0 and recs and recs[-1].get("peer") == CLIENT6,
+        f"curl {rc} {recs[-1:]}")
+  # Many connections, each a leg of its own from the masquerade's
+  # address, none lost.
+  r = b.client.run(f"timeout 120 {sys.executable} {PROXY_LOOP} {SERVER4} "
+                   "80 200 44000 8")
+  try:
+    loop = json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    loop = {"error": r.stdout + r.stderr}
+  check("200 connections through HAProxy below the masquerade, none lost",
+        loop.get("failed") == 0 and loop.get("made") == 200, loop)
+  print(f"    masquerade loop: {loop.get('per_s')} conn/s")
+  after = b.park_stats()
+  c1 = b.counters()
+  check("the park terminated before the rewrite, sk_lookup assigned",
+        after.get("terminate", 0) > before.get("terminate", 0) and
+        after.get("lookup_hit", 0) > before.get("lookup_hit", 0) and
+        after.get("terminate_fail", 0) == before.get("terminate_fail", 0),
+        {k: after.get(k, 0) - before.get(k, 0) for k in
+         ("terminate", "terminated", "reply_terminated", "lookup_hit",
+          "lookup_drop", "terminate_fail")})
+  check("f-l7 counted onward and proxied connections",
+        c1.get("term_onward", 0) > c0.get("term_onward", 0) and
+        c1.get("term_proxied", 0) > c0.get("term_proxied", 0),
+        {k: c1.get(k) for k in ("term_onward", "term_proxied",
+                                "term_connect_failed")})
 
 
 SCENARIOS = {
@@ -3218,6 +3399,7 @@ SCENARIOS = {
     "quic": scenario_quic,
     "dnsobs": scenario_dnsobs,
     "proxy": scenario_proxy,
+    "proxymasq": scenario_proxymasq,
 }
 EXTRA = {"debug": scenario_debug}
 
@@ -3239,6 +3421,16 @@ def main():
                   "(docker export of a debian:trixie container with it "
                   "installed), for the proxy scenario; else it is "
                   "skipped")
+  ap.add_argument("--squid-rootfs",
+                  default=os.environ.get("F_SQUID_ROOTFS"),
+                  help="a root file system with Debian's squid in it, for "
+                  "the squid scenario; else it is skipped")
+  ap.add_argument("--envoy-rootfs",
+                  default=os.environ.get("F_ENVOY_ROOTFS"),
+                  help="a root file system with Envoy in it "
+                  "(/usr/local/bin/envoy: docker export of the official "
+                  "envoyproxy/envoy image), for the envoy scenario; else "
+                  "it is skipped")
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()

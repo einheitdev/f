@@ -33,9 +33,23 @@ sends it by the raw socket.
 
 Anything else is dropped, counted in the park's tally (`link_refused`)
 and kept as the last refusal (`fwl_l7_refusal`), which fwd logs and
-records as a drop event. A frame without both marks (every other
-packet, the raw sockets' included) goes on to whatever else the port
-runs (`TCX_NEXT`), untouched.
+records as a drop event.
+
+**The terminate pin** (`proxy to`, LAYER7_REDESIGN.md § 12). A TCP
+segment with `l7.mark` alone, from anything but a raw socket, is one of
+a terminated connection's legs: the client leg f-l7 accepted, or the
+onward leg fwd connected for it (f/l7/broker.h). It goes on only where
+conntrack holds its tuple as TERMINATE, either way round (the onward
+leg forward, the client leg reversed), and refreshes that entry;
+anything else is refused (`not_terminated`). fwd connects every leg to
+its flow's own destination and f-l7 opens no IP socket, but f-l7 could
+still disconnect a handed socket (`connect` with AF_UNSPEC) and connect
+it elsewhere from the client's address: this is where that stops. fwd
+attaches the guard wherever a bundle terminates flows, with or without
+a packet socket.
+
+A frame with neither (every other packet, the raw sockets' included)
+goes on to whatever else the port runs (`TCX_NEXT`), untouched.
 """
 from __future__ import annotations
 
@@ -103,6 +117,91 @@ static __always_inline int fwl_l7_same_mac(const __u8 *a, const __u8 *b) {
   return d == 0;
 }
 
+// The terminate pin: a TCP segment of a socket with f-l7's mark (not a
+// raw socket's), which goes on only where conntrack holds its tuple as
+// TERMINATE, forward (the onward leg) or reversed (the client leg); the
+// entry is refreshed, so a connection the box keeps sending on keeps
+// it. Read at the network header, on a link of any kind.
+static __always_inline int fwl_l7_term_pin(struct __sk_buff *skb) {
+  struct bpf_sock *sk = skb->sk;
+  if (sk) {
+    sk = bpf_sk_fullsock(sk);
+    // A raw socket's (SOCK_RAW): a held flow's re-injected segment or
+    // f-l7's RST, which the park's own entries vouch for.
+    if (sk && sk->type == 3) return FWL_TCX_NEXT;
+  }
+  struct fwl_l7_seen s = {};
+  struct fwl_conn_value *v, *r;
+  __u16 ports[2];
+  if (skb->protocol == bpf_htons(FWL_ETH_P_IP)) {
+    struct iphdr ip;
+    if (bpf_skb_load_bytes_relative(skb, 0, &ip, sizeof(ip),
+                                    BPF_HDR_START_NET))
+      return FWL_TCX_NEXT;
+    if (ip.protocol != IPPROTO_TCP || ip.ihl < 5) return FWL_TCX_NEXT;
+    if (bpf_skb_load_bytes_relative(skb, (__u32)ip.ihl << 2, ports, 4,
+                                    BPF_HDR_START_NET))
+      return FWL_TCX_NEXT;
+    s.family = 4;
+    s.proto = IPPROTO_TCP;
+    s.t.saddr[0] = ip.saddr;
+    s.t.daddr[0] = ip.daddr;
+    struct fwl_conn_key ck = {
+      .src_addr = ip.saddr, .dst_addr = ip.daddr,
+      .src_port = bpf_ntohs(ports[0]), .dst_port = bpf_ntohs(ports[1]),
+      .proto = IPPROTO_TCP,
+    };
+    v = bpf_map_lookup_elem(&conntrack, &ck);
+    struct fwl_conn_key rk = {
+      .src_addr = ip.daddr, .dst_addr = ip.saddr,
+      .src_port = bpf_ntohs(ports[1]), .dst_port = bpf_ntohs(ports[0]),
+      .proto = IPPROTO_TCP,
+    };
+    r = bpf_map_lookup_elem(&conntrack, &rk);
+  } else if (skb->protocol == bpf_htons(FWL_ETH_P_IPV6)) {
+    struct ipv6hdr ip6;
+    if (bpf_skb_load_bytes_relative(skb, 0, &ip6, sizeof(ip6),
+                                    BPF_HDR_START_NET))
+      return FWL_TCX_NEXT;
+    if (ip6.nexthdr != IPPROTO_TCP) return FWL_TCX_NEXT;
+    if (bpf_skb_load_bytes_relative(skb, sizeof(ip6), ports, 4,
+                                    BPF_HDR_START_NET))
+      return FWL_TCX_NEXT;
+    s.family = 6;
+    s.proto = IPPROTO_TCP;
+    __builtin_memcpy(s.t.saddr, &ip6.saddr, 16);
+    __builtin_memcpy(s.t.daddr, &ip6.daddr, 16);
+    struct fwl_conn_key6 ck6 = {
+      .src_port = bpf_ntohs(ports[0]), .dst_port = bpf_ntohs(ports[1]),
+      .proto = IPPROTO_TCP,
+    };
+    __builtin_memcpy(ck6.src_addr, &ip6.saddr, 16);
+    __builtin_memcpy(ck6.dst_addr, &ip6.daddr, 16);
+    v = bpf_map_lookup_elem(&conntrack6, &ck6);
+    struct fwl_conn_key6 rk6 = {
+      .src_port = bpf_ntohs(ports[1]), .dst_port = bpf_ntohs(ports[0]),
+      .proto = IPPROTO_TCP,
+    };
+    __builtin_memcpy(rk6.src_addr, &ip6.daddr, 16);
+    __builtin_memcpy(rk6.dst_addr, &ip6.saddr, 16);
+    r = bpf_map_lookup_elem(&conntrack6, &rk6);
+  } else {
+    return FWL_TCX_NEXT;
+  }
+  if (v && v->l7_state == FWL_L7_TERMINATE) {
+    v->last_seen_ns = bpf_ktime_get_ns();
+    return FWL_TCX_NEXT;
+  }
+  if (r && r->l7_state == FWL_L7_TERMINATE) {
+    r->last_seen_ns = bpf_ktime_get_ns();
+    return FWL_TCX_NEXT;
+  }
+  s.t.sport = bpf_ntohs(ports[0]);
+  s.t.dport = bpf_ntohs(ports[1]);
+  s.t.family = s.family;
+  return fwl_l7_refuse(skb, &s, FWL_L7_REFUSE_NOT_TERMINATED);
+}
+
 // tcx (Linux 6.6), where fwd attaches it before every other program.
 SEC("tcx/egress")
 int fwl_l7_link_guard(struct __sk_buff *skb) {
@@ -112,9 +211,15 @@ int fwl_l7_link_guard(struct __sk_buff *skb) {
   __u64 *mark = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
   k = FWL_L7_CFG_LINK_MARK;
   __u64 *link = bpf_map_lookup_elem(&fwl_l7_cfg, &k);
-  if (!mark || !link || !*link) return FWL_TCX_NEXT;
-  __u32 want = (__u32)*mark | (__u32)*link;
-  if ((skb->mark & want) != want) return FWL_TCX_NEXT;
+  if (!mark || !*mark) return FWL_TCX_NEXT;
+  __u32 own = (__u32)*mark;
+  __u32 want = own | (link ? (__u32)*link : 0);
+  if (!link || !*link || (skb->mark & want) != want) {
+    // Not from f-l7's packet socket: a terminated connection's leg, or
+    // nothing of f-l7's.
+    if ((skb->mark & own) == own) return fwl_l7_term_pin(skb);
+    return FWL_TCX_NEXT;
+  }
   // A frame from f-l7's packet socket.
   struct fwl_l7_seen s = {};
   if (bpf_skb_load_bytes(skb, 0, s.eth, 14))

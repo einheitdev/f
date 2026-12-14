@@ -200,7 +200,8 @@ class LocalDialer : public Dialer {
     onward_to.store(flow.dport);
     return Start(origin);
   }
-  auto ToProxy(const Upstream& up) -> std::expected<int, int> override {
+  auto ToProxy(const Tuple& /*flow*/, const Upstream& up)
+      -> std::expected<int, int> override {
     std::lock_guard lock(mu);
     proxied.push_back(up.name);
     if (fail_proxy) {
@@ -516,31 +517,29 @@ TEST_F(TerminatorTest, AClientResetIsPassedOnAsAReset) {
       [&] { return Count(shared_->counters.term_reset) == 1; }));
 }
 
-TEST(L7KernelDialer, AnOnwardConnectInATimeWaitsWayIsTriedOnceMore) {
-  // The broker hands sockets; the first connect meets a TIME_WAIT
-  // socket the server's lack of timestamps keeps (EADDRNOTAVAIL), fwd
-  // destroys it, the second goes through.
+TEST(L7KernelDialer, BothLegsComeFromFwd) {
+  // f-l7 connects nothing itself: the onward leg and the proxy leg are
+  // fwd's, and a TIME_WAIT fwd destroyed on the way is counted.
   struct Broker : SocketBroker {
-    auto Transparent(const Tuple& /*flow*/)
+    auto Onward(const Tuple& flow) -> std::expected<OpenedLeg, int> override {
+      onward = flow;
+      return OpenedLeg{
+          .fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                         0),
+          .tw_destroyed = true};
+    }
+    auto Proxy(const Tuple& flow, const ProxyAddr& up)
         -> std::expected<int, int> override {
-      ++sockets;
-      return ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      proxy_flow = flow;
+      proxy = up;
+      return std::unexpected(EPERM);
     }
-    auto DestroyTimeWait(const Tuple& /*flow*/) -> int override {
-      ++destroyed;
-      return 0;
-    }
-    int sockets = 0;
-    int destroyed = 0;
+    Tuple onward;
+    Tuple proxy_flow;
+    ProxyAddr proxy;
   } broker;
   Counters counters;
-  int calls = 0;
-  KernelDialer dialer(&broker, &counters,
-                      [&calls](int, const sockaddr*, socklen_t) {
-                        ++calls;
-                        errno = calls == 1 ? EADDRNOTAVAIL : EINPROGRESS;
-                        return -1;
-                      });
+  KernelDialer dialer(&broker, &counters);
   Tuple flow;
   flow.family = kFamilyIpv4;
   flow.saddr = testing::V4(192, 168, 1, 20);
@@ -550,22 +549,22 @@ TEST(L7KernelDialer, AnOnwardConnectInATimeWaitsWayIsTriedOnceMore) {
   auto fd = dialer.Onward(flow);
   ASSERT_TRUE(fd);
   ::close(*fd);
-  EXPECT_EQ(broker.sockets, 2);
-  EXPECT_EQ(broker.destroyed, 1);
+  EXPECT_EQ(broker.onward.sport, 40000);
   EXPECT_EQ(counters.term_tw_destroyed.load(), 1U);
-  // A second EADDRNOTAVAIL is the end of it.
-  calls = 0;
-  KernelDialer stubborn(&broker, &counters,
-                        [](int, const sockaddr*, socklen_t) {
-                          errno = EADDRNOTAVAIL;
-                          return -1;
-                        });
-  auto none = stubborn.Onward(flow);
-  ASSERT_FALSE(none);
-  EXPECT_EQ(none.error(), EADDRNOTAVAIL);
+  Upstream up;
+  up.name = "squid";
+  up.family = kFamilyIpv4;
+  up.addr = testing::V4(10, 0, 2, 5);
+  up.port = 3128;
+  auto refused = dialer.ToProxy(flow, up);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error(), EPERM);
+  EXPECT_EQ(broker.proxy.port, 3128);
+  EXPECT_EQ(broker.proxy.addr, up.addr);
+  EXPECT_EQ(broker.proxy_flow.dport, 443);
 }
 
-TEST(L7KernelDialer, NoBrokerNoOnwardConnection) {
+TEST(L7KernelDialer, NoBrokerNoConnection) {
   Counters counters;
   KernelDialer dialer(nullptr, &counters);
   Tuple flow;
@@ -573,6 +572,7 @@ TEST(L7KernelDialer, NoBrokerNoOnwardConnection) {
   auto fd = dialer.Onward(flow);
   ASSERT_FALSE(fd);
   EXPECT_EQ(fd.error(), ENOTCONN);
+  EXPECT_EQ(dialer.ToProxy(flow, Upstream{}).error(), ENOTCONN);
 }
 
 TEST(L7Terminate, TheTupleOfAnAcceptedConnection) {

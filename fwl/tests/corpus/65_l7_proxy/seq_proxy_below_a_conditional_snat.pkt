@@ -1,0 +1,43 @@
+name: "proxy to below snat: each network's onward source, none for IPv6"
+# Two networks leave by two addresses (`snat to`). A terminated flow
+# notes the source its network's rewrite would give it; a network no
+# rewrite takes, and an IPv6 client (the XDP NAT translates IPv4 alone),
+# note none, and an allowed flow's onward leg then leaves from the
+# client's own address, transparently, as without a rewrite.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  snat to 198.51.100.1 if pkt.src_ip in [10.0.1.0/24]
+  snat to 203.0.113.1 if pkt.src_ip in [10.0.0.0/24]
+  proxy to squid if pkt.dst_port == 80
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "the first network: the second rewrite's source"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, onward: "203.0.113.1" }
+  - name: "the second network: the first rewrite's source"
+    builder: tcp(src_ip="10.0.1.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, onward: "198.51.100.1" }
+  - name: "a network no rewrite takes: none"
+    builder: tcp(src_ip="10.0.9.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, onward: "none" }
+  - name: "IPv6: terminated, no source noted"
+    builder: tcp6(src_ip="fd00:a::2", dst_ip="fd00:b::2", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, onward: "none" }
+  - name: "443 is not terminated: translated and forwarded"
+    builder: tcp(src_ip="10.0.1.2", dst_ip="203.0.113.9", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      conntrack:
+        - { proto: tcp, src_ip: "198.51.100.1", dst_ip: "203.0.113.9", src_port: 40001, dst_port: 443, state: 129 }

@@ -1995,6 +1995,13 @@ def _check_l7(expected: dict, stats: dict, value, program,
     got_rule = _l7_rule_name(value, program) if value is not None else None
     if want["rule"] != got_rule:
       return f"l7 rule: expected {want['rule']}, got {got_rule} ({oracle})"
+  if "onward" in want:
+    # A TERMINATE entry's onward source (`l7_abi.onward_source`).
+    src = l7_abi.onward_source(value) if value is not None else 0
+    got_onward = str(ipaddress.IPv4Address(src)) if src else "none"
+    if want["onward"] != got_onward:
+      return (f"l7 onward source: expected {want['onward']}, got "
+              f"{got_onward} ({oracle})")
   if "guard" in want:
     got_guard = value.l7_guard if value is not None else None
     if want["guard"] != got_guard:

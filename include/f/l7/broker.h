@@ -1,24 +1,35 @@
 /// @file broker.h
 /// @brief What f-l7 asks fwd for at run time, for `proxy to`
-/// (LAYER7_REDESIGN.md § 12 and § 10): the two things a terminated
-/// flow needs a capability for.
+/// (LAYER7_REDESIGN.md § 12 and § 10): the far legs of the connections
+/// it terminates, which f-l7 never opens itself.
 ///
-/// f-l7 runs with no capability. For a flow it terminated and its rules
-/// allow, it connects onward to the original destination from the
-/// client's own address, which takes a socket with `IP_TRANSPARENT`
-/// (`CAP_NET_ADMIN` or `CAP_NET_RAW` to set) and the mark f-l7's
-/// sockets carry (`SO_MARK`, `CAP_NET_ADMIN`). And where that connect
-/// fails with EADDRNOTAVAIL (an earlier upstream leg on the same
-/// 4-tuple in TIME_WAIT, with a server that sends no TCP timestamps),
-/// the TIME_WAIT socket is destroyed (`SOCK_DESTROY`, `CAP_NET_ADMIN`)
-/// and the connect tried again, as `prototypes/l7-timewait/` measured.
-/// So fwd makes the socket and destroys the TIME_WAIT one, on request,
-/// over a `SOCK_SEQPACKET` pair it hands f-l7 (`kFdBroker`), and only
-/// for a tuple whose conntrack entry is TERMINATE: a compromised f-l7
-/// can bind no address but a terminated flow's client's.
+/// f-l7 runs with no capability, and its seccomp filter refuses
+/// connect(2), a socket of an IP family and a send with MSG_FASTOPEN: it
+/// cannot open a connection to anywhere. For a flow it terminated, fwd
+/// opens the far leg on request, over a `SOCK_SEQPACKET` pair it hands
+/// f-l7 (`kFdBroker`), and only for a tuple whose conntrack entry is
+/// TERMINATE:
 ///
-/// A request and a reply are fixed records in host order; a reply to a
-/// socket request carries the socket by `SCM_RIGHTS`.
+/// - `kOnward`, an allowed flow's leg to the destination the client
+///   asked for, which fwd connects itself to the tuple's own
+///   destination: from the client's own address and port
+///   (`IP_TRANSPARENT`, f-l7's mark), or, where the zone's rewrites
+///   would have given the flow another source (`masquerade`, `snat`;
+///   the entry's onward source), from that address and a port the
+///   kernel picks, with a TERMINATE entry of its own for the replies
+///   and its reply key held in the NAT's table. Where the connect
+///   fails with EADDRNOTAVAIL (an earlier leg on the same 4-tuple in
+///   TIME_WAIT, with a server that sends no TCP timestamps), fwd
+///   destroys the TIME_WAIT socket (`SOCK_DESTROY`) and connects once
+///   more, as `prototypes/l7-timewait/` measured.
+/// - `kProxy`, the leg to an upstream the loaded ruleset declares, from
+///   the box's own address, connected by fwd.
+///
+/// So a compromised f-l7 can reach no destination but a terminated
+/// flow's own and the declared proxies, and binds no address but a
+/// terminated flow's client's. A request and a reply are fixed records
+/// in host order; a reply carries the socket, connecting, by
+/// `SCM_RIGHTS`.
 #ifndef INCLUDE_F_L7_BROKER_H_
 #define INCLUDE_F_L7_BROKER_H_
 
@@ -38,31 +49,45 @@ namespace f::l7 {
 inline constexpr uint32_t kBrokerMagic = 0x464C3742u;
 
 enum class BrokerOp : uint8_t {
-  /// A TCP socket of the flow's family, `IP_TRANSPARENT`, f-l7's mark,
-  /// non-blocking, bound to the flow's source (the client's address
-  /// and port), not connected.
-  kTransparent = 1,
-  /// Destroy the TIME_WAIT socket on the flow's 4-tuple, local end the
-  /// flow's source: 0 when one was, ENOENT when none was in TIME_WAIT.
-  kDestroy = 2,
+  /// The onward leg of an allowed flow (above).
+  kOnward = 1,
+  /// The leg to an upstream (above). 2 was the destruction of a
+  /// TIME_WAIT socket, which fwd now does on its own.
+  kProxy = 3,
 };
 
-/// A request: the op and the flow (`saddr`:`sport` the client,
-/// `daddr`:`dport` the destination it asked for).
+/// An upstream's address, as a request names it.
+struct ProxyAddr {
+  /// 4 or 6, and the address's bytes (IPv4 in the first four).
+  uint8_t family = 0;
+  decltype(Tuple::saddr) addr{};
+  uint16_t port = 0;
+  auto operator==(const ProxyAddr&) const -> bool = default;
+};
+
+/// A request: the op, the flow (`saddr`:`sport` the client,
+/// `daddr`:`dport` the destination it asked for), and for `kProxy` the
+/// upstream.
 struct BrokerRequest {
-  BrokerOp op = BrokerOp::kTransparent;
+  BrokerOp op = BrokerOp::kOnward;
   uint32_t id = 0;
   Tuple flow;
+  ProxyAddr upstream;
 };
 
-/// A reply: 0 or an errno.
+/// `BrokerReply::flags`: fwd destroyed a TIME_WAIT socket in the
+/// onward leg's way.
+inline constexpr uint8_t kBrokerTwDestroyed = 1;
+
+/// A reply: 0 or an errno, and what fwd did on the way.
 struct BrokerReply {
-  BrokerOp op = BrokerOp::kTransparent;
+  BrokerOp op = BrokerOp::kOnward;
   uint32_t id = 0;
   int32_t error = 0;
+  uint8_t flags = 0;
 };
 
-inline constexpr size_t kBrokerRequestSize = 48;
+inline constexpr size_t kBrokerRequestSize = 68;
 inline constexpr size_t kBrokerReplySize = 16;
 
 auto EncodeBrokerRequest(const BrokerRequest& req)
@@ -74,6 +99,13 @@ auto EncodeBrokerReply(const BrokerReply& reply)
 auto DecodeBrokerReply(std::span<const uint8_t> bytes)
     -> std::optional<BrokerReply>;
 
+/// A far leg fwd opened: the socket, connecting, which the caller owns,
+/// and whether a TIME_WAIT socket was destroyed on the way.
+struct OpenedLeg {
+  int fd = -1;
+  bool tw_destroyed = false;
+};
+
 /// What f-l7 asks for. An interface so the relay is testable without
 /// fwd.
 class SocketBroker {
@@ -84,12 +116,11 @@ class SocketBroker {
   auto operator=(const SocketBroker&) -> SocketBroker& = delete;
   auto operator=(SocketBroker&&) -> SocketBroker& = delete;
   virtual ~SocketBroker() = default;
-  /// A socket for the onward leg of `flow` (`BrokerOp::kTransparent`),
-  /// which the caller owns, or an errno.
-  virtual auto Transparent(const Tuple& flow) -> std::expected<int, int> = 0;
-  /// `BrokerOp::kDestroy`: 0, or an errno (ENOENT: no TIME_WAIT
-  /// socket held the tuple).
-  virtual auto DestroyTimeWait(const Tuple& flow) -> int = 0;
+  /// `BrokerOp::kOnward` for `flow`, or an errno.
+  virtual auto Onward(const Tuple& flow) -> std::expected<OpenedLeg, int> = 0;
+  /// `BrokerOp::kProxy`: `flow`'s leg to `up`, or an errno.
+  virtual auto Proxy(const Tuple& flow, const ProxyAddr& up)
+      -> std::expected<int, int> = 0;
 };
 
 /// The client over the pair fwd handed: one request at a time, each
@@ -100,13 +131,14 @@ class FdBroker : public SocketBroker {
 
   /// `fd` is borrowed; -1 makes every request fail with ENOTCONN.
   explicit FdBroker(int fd) : fd_(fd) {}
-  auto Transparent(const Tuple& flow) -> std::expected<int, int> override;
-  auto DestroyTimeWait(const Tuple& flow) -> int override;
+  auto Onward(const Tuple& flow) -> std::expected<OpenedLeg, int> override;
+  auto Proxy(const Tuple& flow, const ProxyAddr& up)
+      -> std::expected<int, int> override;
 
  private:
-  /// Sends `req` and waits for its reply; the descriptor that came
-  /// with it into `*fd` when `fd` is given.
-  auto Ask(BrokerOp op, const Tuple& flow, int* fd) -> int;
+  /// Sends `req` and waits for its reply, whose socket goes into
+  /// `*leg`.
+  auto Ask(const BrokerRequest& req, OpenedLeg* leg) -> int;
 
   std::mutex mu_;
   int fd_;

@@ -17,6 +17,14 @@ namespace f {
 /// through the mapping the result names too.
 inline constexpr uint8_t kFwlNatChain = 1;
 
+/// `FwlNatValue::nat_type` of a reply key held for a `proxy to` onward
+/// leg (f/l7_term.h `MapClaim`): no translation reads it (the XDP NAT
+/// and the tc masquerade undo only kinds 1 and 2), and a masquerade
+/// that would claim the key moves to another port, so no translated
+/// flow takes the leg's 4-tuple. Collected as every mapping is, once
+/// its anchor (the leg's TERMINATE entry) is gone.
+inline constexpr uint8_t kFwlNatHeld = 3;
+
 /// The shared `fwl_nat` reply-mapping table, from the daemon's side.
 ///
 /// ## Why this exists

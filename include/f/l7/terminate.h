@@ -70,31 +70,27 @@ class Dialer {
   auto operator=(Dialer&&) -> Dialer& = delete;
   virtual ~Dialer() = default;
   /// To the flow's original destination (`daddr`:`dport`), from the
-  /// client's address (`saddr`:`sport`): an allowed flow.
+  /// client's address (`saddr`:`sport`) or the one the zone's rewrites
+  /// give it: an allowed flow.
   virtual auto Onward(const Tuple& flow) -> std::expected<int, int> = 0;
-  /// To an upstream, from the box's own address.
-  virtual auto ToProxy(const Upstream& up) -> std::expected<int, int> = 0;
+  /// To an upstream, from the box's own address, for `flow`.
+  virtual auto ToProxy(const Tuple& flow, const Upstream& up)
+      -> std::expected<int, int> = 0;
 };
 
-/// The kernel's: an onward socket from fwd (`SocketBroker`), connected
-/// here; where the connect says EADDRNOTAVAIL (an earlier onward leg
-/// on the tuple is in TIME_WAIT and the server sent no timestamps),
-/// fwd destroys the TIME_WAIT socket and one more socket is tried
-/// (`prototypes/l7-timewait/`, `-u`). A proxy's socket is f-l7's own.
+/// The kernel's, through fwd: f-l7 opens no connection itself
+/// (f/l7/broker.h), fwd opens and connects both legs, and destroys a
+/// TIME_WAIT socket in an onward leg's way, which is counted here.
 class KernelDialer : public Dialer {
  public:
-  using ConnectFn = std::function<int(int, const sockaddr*, socklen_t)>;
-
-  /// `connect` is connect(2) unless a test gives another.
-  KernelDialer(SocketBroker* broker, Counters* counters,
-               ConnectFn connect = nullptr);
+  KernelDialer(SocketBroker* broker, Counters* counters);
   auto Onward(const Tuple& flow) -> std::expected<int, int> override;
-  auto ToProxy(const Upstream& up) -> std::expected<int, int> override;
+  auto ToProxy(const Tuple& flow, const Upstream& up)
+      -> std::expected<int, int> override;
 
  private:
   SocketBroker* broker_;
   Counters* counters_;
-  ConnectFn connect_;
 };
 
 /// The address `port` at `addr` of `family` (4 or 6), as a sockaddr.

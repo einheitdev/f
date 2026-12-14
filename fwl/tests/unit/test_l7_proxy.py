@@ -132,12 +132,67 @@ class TestTheAnalyzer:
       "proxy to local if pkt.dst_port == 80\nallow\n")
     assert "not built yet" in words and "proxy_v2" in words
 
-  def test_a_rewrite_above_it_is_refused(self):
+  def test_a_source_rewrite_above_it_terminates_before_it(self):
+    prog = _analyze(UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n"
+                    "@xdp(lan)\ndrop if pkt.src_ip == 10.0.0.66\n"
+                    "masquerade\nsnat to 198.51.100.1 if "
+                    "pkt.src_ip in [10.0.1.0/24]\n"
+                    "proxy to squid if pkt.dst_port == 80\n"
+                    "redirect to wan\n")
+    park = prog.programs[0].l7_park
+    assert park.terminate is not None
+    # The first rewrite's index: the terminate step runs there.
+    assert park.prewrite == 1
+    assert park.position == 3
+
+  def test_without_a_rewrite_it_terminates_in_the_park(self):
+    park = _analyze(GATEWAY).programs[0].l7_park
+    assert park.terminate is not None and park.prewrite is None
+
+  def test_a_port_forward_above_it_is_refused(self):
+    words = _refused(UPSTREAMS + "zone wan = [wan0]\nzone dmz = [dmz0]\n"
+                     "@xdp(wan)\ndnat to 10.0.2.9:80 if pkt.proto == tcp "
+                     "and pkt.dst_port == 80\n"
+                     "proxy to squid if pkt.dst_port == 80\n"
+                     "redirect to dmz\n")
+    assert "forwards a port above it" in words
+    assert "dnat to <proxy address>" in words
+
+  @pytest.mark.parametrize("between", [
+    "allow if pkt.dst_ip == 192.0.2.1", "redirect to wan if pkt.proto == "
+    "tcp and pkt.dst_port == 22"])
+  def test_a_forward_between_the_rewrite_and_it_is_refused(self, between):
     words = _refused(UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n"
-                     "@xdp(lan)\nmasquerade\n"
+                     f"@xdp(lan)\nmasquerade\n{between}\n"
                      "proxy to squid if pkt.dst_port == 80\n"
                      "redirect to wan\n")
-    assert "masquerades them above it" in words
+    assert "forwards between the two" in words
+    assert "Move the rule above line" in words
+
+  def test_a_drop_between_the_rewrite_and_it_stands(self):
+    park = _analyze(UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n"
+                    "@xdp(lan)\nmasquerade\ndrop if pkt.proto == tcp and "
+                    "pkt.dst_port == 22\n"
+                    "proxy to squid if pkt.dst_port == 80\n"
+                    "redirect to wan\n").programs[0].l7_park
+    assert park.prewrite == 0
+
+  def test_the_emitted_step_and_notes(self):
+    src = emitter.emit(_analyze(
+      UPSTREAMS + "zone lan = [lan0]\nzone wan = [wan0]\n@xdp(lan)\n"
+      "masquerade if pkt.src_ip in [10.0.0.0/24]\n"
+      "snat to 198.51.100.1 if pkt.src_ip in [10.0.1.0/24]\n"
+      "proxy to squid if pkt.dst_port == 80\nredirect to wan\n"))
+    body = src[src.index("int fwl_prog"):]
+    # The step before the first rewrite, the notes in place of each
+    # rewrite, the park's own terminate step off, the segment up first.
+    assert body.index("fwl_l7_term_wire(ctx") < body.index(
+      "fwl_masquerade(ctx)")
+    assert "fwl_l7_ts = fwl_l7_masq_src();" in body
+    assert "fwl_l7_ts = bpf_htonl(" in body
+    assert "return fwl_l7_term_up(ctx, fwl_l7_ts);" in body
+    assert body.index("fwl_l7_term_up(ctx") < body.index("fwl_l7_park(ctx")
+    assert ", 0, &fwl_l7r)" in body
 
   def test_an_endpoints_zone_cannot_proxy(self):
     words = _refused(UPSTREAMS + "endpoints pods\n@tc_ingress(pods)\n"
@@ -364,6 +419,38 @@ class TestVacuity:
       # The bench refuses what the defect makes of the flow: red too.
       assert "XDP" in str(e)
       return
+    if _status(r, "bpf") == "skip":
+      pytest.skip("the BPF oracle needs root")
+    assert _status(r, "bpf") == "fail"
+
+
+class TestVacuityBelowARewrite:
+  """`proxy to` below a masquerade: defects that must turn its case
+  red."""
+
+  CASE = "seq_proxy_below_a_masquerade.pkt"
+
+  def test_the_case_passes_as_it_is(self):
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "pass"
+
+  def test_a_step_that_never_takes_the_segment_fails(self, monkeypatch):
+    monkeypatch.setattr(l7_model, "terminate_wire", lambda *a, **k: None)
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "fail"
+
+  def test_a_source_not_noted_fails(self, monkeypatch):
+    monkeypatch.setattr(l7_abi, "with_onward_source", lambda v, a: v)
+    assert _status(runner.run_case(_case(self.CASE), bpf=False),
+                   "interpreter") == "fail"
+
+  def test_a_rewrite_applied_to_a_terminated_flow_fails_in_bpf(
+      self, monkeypatch):
+    # The emitter's notes dropped: the masquerade rewrites the terminated
+    # SYN, which then makes a NAT anchor and is keyed as rewritten.
+    monkeypatch.setattr(l7park, "noted_rewrite",
+                        lambda text, cond, source: text)
+    r = runner.run_case(_case(self.CASE), bpf=True)
     if _status(r, "bpf") == "skip":
       pytest.skip("the BPF oracle needs root")
     assert _status(r, "bpf") == "fail"

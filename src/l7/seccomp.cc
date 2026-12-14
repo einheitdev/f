@@ -140,9 +140,13 @@ auto SeccompAllowed() -> std::vector<uint32_t> {
   F_ALLOW(nanosleep);
   F_ALLOW(gettimeofday);
   F_ALLOW(restart_syscall);
+  // connect(2) for fwd's handoff socket, which f-l7 dials again when
+  // fwd restarts: f-l7 has no IP socket of its own (socket(2) below),
+  // and the TCP sockets it is handed are connected by fwd, a reconnect
+  // of one refused at the egress (the link guard's terminate pin,
+  // fwl/fwl/l7_guard.py). sendto(2) and sendmsg(2) have rules of their
+  // own (no MSG_FASTOPEN, which would connect).
   F_ALLOW(connect);
-  F_ALLOW(sendto);
-  F_ALLOW(sendmsg);
   F_ALLOW(recvfrom);
   F_ALLOW(recvmsg);
   F_ALLOW(getsockopt);
@@ -230,21 +234,25 @@ auto BuildSeccompFilter(SeccompMode mode)
   }
   bpf_body.push_back(Ret(eperm));
   Special(&out, __NR_bpf, bpf_body);
-  // socket(2): AF_UNIX, to reach fwd; and a TCP stream socket of
-  // AF_INET or AF_INET6, to connect to a `proxy to` upstream. No raw
-  // socket, no datagram one of an IP family.
+  // socket(2): AF_UNIX alone, to reach fwd. No socket of an IP family:
+  // fwd opens and connects every far leg (f/l7/broker.h), so f-l7 can
+  // reach nothing but what fwd connected for a terminated flow.
   std::vector<sock_filter> socket_body;
   socket_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(0)));
   ReturnIf(&socket_body, AF_UNIX, SECCOMP_RET_ALLOW);
-  // Not AF_INET or AF_INET6: refused; else on to the type.
-  socket_body.push_back(Jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0));
-  socket_body.push_back(Jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0));
-  socket_body.push_back(Ret(refuse));
-  socket_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(1)));
-  socket_body.push_back(Stmt(BPF_ALU | BPF_AND | BPF_K, kSockTypeMask));
-  ReturnIf(&socket_body, SOCK_STREAM, SECCOMP_RET_ALLOW);
   socket_body.push_back(Ret(refuse));
   Special(&out, __NR_socket, socket_body);
+  // sendto(2) and sendmsg(2), without MSG_FASTOPEN: with it, a send on
+  // an unconnected TCP socket connects it, to the address it names.
+  for (auto [nr, flags_arg] : {std::pair{__NR_sendto, size_t{3}},
+                               std::pair{__NR_sendmsg, size_t{2}}}) {
+    std::vector<sock_filter> send_body;
+    send_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(flags_arg)));
+    send_body.push_back(Jump(BPF_JMP | BPF_JSET | BPF_K, MSG_FASTOPEN, 0, 1));
+    send_body.push_back(Ret(refuse));
+    send_body.push_back(Ret(SECCOMP_RET_ALLOW));
+    Special(&out, static_cast<uint32_t>(nr), send_body);
+  }
   // clone(2): threads, never a process.
   std::vector<sock_filter> clone_body;
   clone_body.push_back(Stmt(BPF_LD | BPF_W | BPF_ABS, ArgLow(0)));

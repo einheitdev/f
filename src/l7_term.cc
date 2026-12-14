@@ -16,16 +16,20 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <tuple>
 #include <utility>
 
 #include "f/l7/daemon.h"
 #include "f/l7/terminate.h"
+#include "f/nat_mgr.h"
 #include "f/types.h"
 
 namespace f {
@@ -375,23 +379,34 @@ void L7Lookup::Close() {
   }
 }
 
-auto ConntrackTerminated(int ct4_fd, int ct6_fd) -> TerminatedCheck {
-  return [ct4_fd, ct6_fd](const l7::Tuple& flow) {
+auto OnwardSource(const ConnValue& v) -> uint32_t {
+  uint32_t src = 0;
+  std::memcpy(&src, &v.l7_guard, 2);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  std::memcpy(reinterpret_cast<uint8_t*>(&src) + 2, &v.l7_released, 2);
+  return src;
+}
+
+auto ConntrackTerminated(int ct4_fd, int ct6_fd) -> TerminatedLookup {
+  return [ct4_fd, ct6_fd](const l7::Tuple& flow) -> std::optional<ConnValue> {
     ConnValue v{};
     std::array<uint8_t, sizeof(ConnKey6)> key{};
     int fd = flow.family == l7::kFamilyIpv4 ? ct4_fd : ct6_fd;
     if (fd < 0) {
-      return false;
+      return std::nullopt;
     }
     auto bytes = l7::KeyBytes(flow, &key);
-    return bpf_map_lookup_elem(fd, bytes.data(), &v) == 0 &&
-           v.l7_state == static_cast<uint8_t>(l7::State::kTerminate);
+    if (bpf_map_lookup_elem(fd, bytes.data(), &v) != 0 ||
+        v.l7_state != static_cast<uint8_t>(l7::State::kTerminate)) {
+      return std::nullopt;
+    }
+    return v;
   };
 }
 
-auto MakeTransparentSocket(const l7::Tuple& flow, uint32_t mark)
+auto MakeTransparentSocket(const l7::Tuple& at, uint32_t mark)
     -> std::expected<int, int> {
-  bool v6 = flow.family == l7::kFamilyIpv6;
+  bool v6 = at.family == l7::kFamilyIpv6;
   int fd = ::socket(v6 ? AF_INET6 : AF_INET,
                     SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
@@ -402,16 +417,158 @@ auto MakeTransparentSocket(const l7::Tuple& flow, uint32_t mark)
             Opt(fd, SOL_SOCKET, SO_REUSEADDR, 1) &&
             (mark == 0 ||
              Opt(fd, SOL_SOCKET, SO_MARK, static_cast<int>(mark)));
-  sockaddr_storage at{};
-  socklen_t len = l7::SockaddrOf(flow.family, flow.saddr, flow.sport, &at);
+  sockaddr_storage addr{};
+  socklen_t len = l7::SockaddrOf(at.family, at.saddr, at.sport, &addr);
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-  auto* addr = reinterpret_cast<sockaddr*>(&at);
-  if (!ok || len == 0 || ::bind(fd, addr, len) != 0) {
+  auto* sa = reinterpret_cast<sockaddr*>(&addr);
+  if (!ok || len == 0 || ::bind(fd, sa, len) != 0) {
     int err = errno != 0 ? errno : EINVAL;
     ::close(fd);
     return std::unexpected(err);
   }
   return fd;
+}
+
+auto StartConnect(int fd, const l7::Tuple& to) -> int {
+  sockaddr_storage dst{};
+  socklen_t len = l7::SockaddrOf(to.family, to.daddr, to.dport, &dst);
+  if (len == 0) {
+    return EAFNOSUPPORT;
+  }
+  int one = 1;
+  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&dst), len) == 0 ||
+      errno == EINPROGRESS) {
+    return 0;
+  }
+  return errno;
+}
+
+auto LocalPort(int fd) -> uint16_t {
+  sockaddr_storage got{};
+  socklen_t len = sizeof(got);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&got), &len) != 0) {
+    return 0;
+  }
+  l7::Tuple t;
+  return l7::TupleOfAccepted(got, got, &t) ? t.sport : 0;
+}
+
+auto OpenProxy(const l7::ProxyAddr& up) -> std::expected<int, int> {
+  int fd = ::socket(up.family == l7::kFamilyIpv6 ? AF_INET6 : AF_INET,
+                    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return std::unexpected(errno);
+  }
+  l7::Tuple to;
+  to.family = up.family;
+  to.daddr = up.addr;
+  to.dport = up.port;
+  if (int err = StartConnect(fd, to); err != 0) {
+    ::close(fd);
+    return std::unexpected(err);
+  }
+  return fd;
+}
+
+auto MapClaim(int ct4_fd, int nat_fd)
+    -> std::pair<std::function<bool(const l7::Tuple&, uint32_t)>,
+                 std::function<void(const l7::Tuple&)>> {
+  auto keys = [](const l7::Tuple& leg, ConnKey* ck, FwlNatKey* nk) {
+    *ck = ConnKey{};
+    std::memcpy(&ck->src_addr, leg.saddr.data(), 4);
+    std::memcpy(&ck->dst_addr, leg.daddr.data(), 4);
+    ck->src_port = leg.sport;
+    ck->dst_port = leg.dport;
+    ck->proto = IPPROTO_TCP;
+    // The reply direction, as the XDP NAT keys its mappings.
+    *nk = FwlNatKey{};
+    nk->src_addr = ck->dst_addr;
+    nk->dst_addr = ck->src_addr;
+    nk->src_port = leg.dport;
+    nk->dst_port = leg.sport;
+    nk->proto = IPPROTO_TCP;
+  };
+  auto claim = [ct4_fd, nat_fd, keys](const l7::Tuple& leg,
+                                      uint32_t zone) -> bool {
+    if (ct4_fd < 0 || leg.family != l7::kFamilyIpv4) {
+      return false;
+    }
+    ConnKey ck{};
+    FwlNatKey nk{};
+    keys(leg, &ck, &nk);
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL) +
+                   static_cast<uint64_t>(ts.tv_nsec);
+    ConnValue cv{};
+    cv.last_seen_ns = now;
+    cv.l7_base = zone;
+    // Established: the box's own segments of the leg never pass the
+    // datapath to mark it so, and its replies keep it alive.
+    cv.state = 1;
+    cv.l7_state = static_cast<uint8_t>(l7::State::kTerminate);
+    cv.l7_rule = l7::kRuleNone;
+    if (bpf_map_update_elem(ct4_fd, &ck, &cv, BPF_NOEXIST) != 0) {
+      return false;
+    }
+    if (nat_fd < 0) {
+      return true;
+    }
+    FwlNatValue nv{};
+    nv.last_seen_ns = now;
+    nv.new_addr = nk.dst_addr;
+    nv.new_port = nk.dst_port;
+    nv.nat_type = kFwlNatHeld;
+    if (bpf_map_update_elem(nat_fd, &nk, &nv, BPF_NOEXIST) != 0) {
+      bpf_map_delete_elem(ct4_fd, &ck);
+      return false;
+    }
+    return true;
+  };
+  auto unclaim = [ct4_fd, nat_fd, keys](const l7::Tuple& leg) {
+    ConnKey ck{};
+    FwlNatKey nk{};
+    keys(leg, &ck, &nk);
+    if (ct4_fd >= 0) {
+      bpf_map_delete_elem(ct4_fd, &ck);
+    }
+    if (nat_fd >= 0) {
+      bpf_map_delete_elem(nat_fd, &nk);
+    }
+  };
+  return {claim, unclaim};
+}
+
+auto UpstreamsOf(const nlohmann::json& ruleset)
+    -> std::vector<l7::ProxyAddr> {
+  std::vector<l7::ProxyAddr> out;
+  if (!ruleset.is_object() || !ruleset.contains("upstreams") ||
+      !ruleset["upstreams"].is_object()) {
+    return out;
+  }
+  for (const auto& [name, u] : ruleset["upstreams"].items()) {
+    (void)name;
+    if (!u.is_object() || !u.contains("address") ||
+        !u["address"].is_string() || !u.contains("port") ||
+        !u["port"].is_number_unsigned()) {
+      continue;
+    }
+    l7::ProxyAddr a;
+    auto text = u["address"].get<std::string>();
+    if (::inet_pton(AF_INET, text.c_str(), a.addr.data()) == 1) {
+      a.family = l7::kFamilyIpv4;
+    } else if (::inet_pton(AF_INET6, text.c_str(), a.addr.data()) == 1) {
+      a.family = l7::kFamilyIpv6;
+    } else {
+      continue;
+    }
+    a.port = static_cast<uint16_t>(u["port"].get<uint32_t>());
+    out.push_back(a);
+  }
+  return out;
 }
 
 auto DestroyTimeWait(const l7::Tuple& flow) -> int {
@@ -458,19 +615,96 @@ auto DestroyTimeWait(const l7::Tuple& flow) -> int {
   return rc < 0 ? -rc : 0;
 }
 
-auto AnswerBroker(const l7::BrokerRequest& req, const TerminatedCheck& check,
+namespace {
+
+/// `kOnward` from the client's own address: one more connect where a
+/// TIME_WAIT socket on the tuple was in the way and was destroyed.
+auto OnwardTransparent(const l7::Tuple& flow, const BrokerOps& ops,
+                       uint32_t mark, l7::BrokerReply* reply) -> int {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto s = ops.transparent(flow, mark);
+    if (!s) {
+      reply->error = s.error();
+      return -1;
+    }
+    int err = ops.connect(*s, flow);
+    if (err == 0) {
+      return *s;
+    }
+    ::close(*s);
+    // An earlier onward leg on this 4-tuple is in TIME_WAIT, and its
+    // server sent no timestamps: connect(2) cannot take it over. The
+    // client's new SYN shows it has moved on.
+    if (err != EADDRNOTAVAIL || attempt > 0 || ops.destroy(flow) != 0) {
+      reply->error = err;
+      return -1;
+    }
+    reply->flags |= l7::kBrokerTwDestroyed;
+  }
+  reply->error = EADDRNOTAVAIL;
+  return -1;
+}
+
+/// `kOnward` from the source the zone's rewrites would give the flow:
+/// a port the kernel picks, whose 4-tuple the claim takes.
+auto OnwardRewritten(const l7::Tuple& flow, uint32_t src, uint32_t zone,
+                     const BrokerState& state, const BrokerOps& ops,
+                     uint32_t mark, l7::BrokerReply* reply) -> int {
+  if (!state.claim) {
+    reply->error = EPERM;
+    return -1;
+  }
+  l7::Tuple leg = flow;
+  leg.saddr = {};
+  std::memcpy(leg.saddr.data(), &src, 4);
+  for (int attempt = 0; attempt < kClaimTries; ++attempt) {
+    leg.sport = 0;
+    auto s = ops.transparent(leg, mark);
+    if (!s) {
+      reply->error = s.error();
+      return -1;
+    }
+    leg.sport = ops.local_port(*s);
+    if (leg.sport == 0 || !state.claim(leg, zone)) {
+      ::close(*s);
+      continue;
+    }
+    int err = ops.connect(*s, flow);
+    if (err == 0) {
+      return *s;
+    }
+    if (state.unclaim) {
+      state.unclaim(leg);
+    }
+    ::close(*s);
+    reply->error = err;
+    return -1;
+  }
+  reply->error = EADDRINUSE;
+  return -1;
+}
+
+}  // namespace
+
+auto AnswerBroker(const l7::BrokerRequest& req, const BrokerState& state,
                   const BrokerOps& ops, uint32_t mark, int* fd)
     -> l7::BrokerReply {
   *fd = -1;
   l7::BrokerReply reply{.op = req.op, .id = req.id, .error = 0};
   // Only for a flow the datapath terminated: f-l7 may bind no other
-  // client's address, and destroy no other socket.
-  if (!check || !check(req.flow)) {
+  // client's address, and reach nothing for any other connection.
+  auto entry = state.terminated ? state.terminated(req.flow) : std::nullopt;
+  if (!entry) {
     reply.error = EPERM;
     return reply;
   }
-  if (req.op == l7::BrokerOp::kTransparent) {
-    auto s = ops.transparent(req.flow, mark);
+  if (req.op == l7::BrokerOp::kProxy) {
+    // Only to a proxy the loaded ruleset names.
+    if (!state.upstream || !state.upstream(req.upstream)) {
+      reply.error = EPERM;
+      return reply;
+    }
+    auto s = ops.proxy(req.upstream);
     if (s) {
       *fd = *s;
     } else {
@@ -478,7 +712,16 @@ auto AnswerBroker(const l7::BrokerRequest& req, const TerminatedCheck& check,
     }
     return reply;
   }
-  reply.error = ops.destroy(req.flow);
+  // To the destination the entry is keyed by, and no other: fwd
+  // connects, and f-l7 cannot (its seccomp filter).
+  uint32_t src = req.flow.family == l7::kFamilyIpv4 ? OnwardSource(*entry)
+                                                     : 0;
+  uint32_t own = 0;
+  std::memcpy(&own, req.flow.saddr.data(), 4);
+  *fd = src == 0 || src == own
+            ? OnwardTransparent(req.flow, ops, mark, &reply)
+            : OnwardRewritten(req.flow, src, entry->l7_base, state, ops,
+                              mark, &reply);
   return reply;
 }
 
@@ -502,14 +745,20 @@ void L7Broker::Stop() {
   }
 }
 
-void L7Broker::SetMaps(int ct4_fd, int ct6_fd) {
+void L7Broker::SetMaps(int ct4_fd, int ct6_fd, int nat_fd) {
   std::lock_guard lock(mu_);
-  for (auto [own, fd] : {std::pair{&ct4_, ct4_fd}, std::pair{&ct6_, ct6_fd}}) {
+  for (auto [own, fd] : {std::pair{&ct4_, ct4_fd}, std::pair{&ct6_, ct6_fd},
+                         std::pair{&nat_, nat_fd}}) {
     if (*own >= 0) {
       ::close(*own);
     }
     *own = fd >= 0 ? ::fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
   }
+}
+
+void L7Broker::SetUpstreams(std::vector<l7::ProxyAddr> upstreams) {
+  std::lock_guard lock(mu_);
+  upstreams_ = std::move(upstreams);
 }
 
 void L7Broker::Run() {
@@ -533,8 +782,14 @@ void L7Broker::Run() {
     l7::BrokerReply reply;
     {
       std::lock_guard lock(mu_);
-      reply = AnswerBroker(*req, ConntrackTerminated(ct4_, ct6_), ops_, mark_,
-                           &fd);
+      BrokerState state;
+      state.terminated = ConntrackTerminated(ct4_, ct6_);
+      state.upstream = [this](const l7::ProxyAddr& up) {
+        return std::find(upstreams_.begin(), upstreams_.end(), up) !=
+               upstreams_.end();
+      };
+      std::tie(state.claim, state.unclaim) = MapClaim(ct4_, nat_);
+      reply = AnswerBroker(*req, state, ops_, mark_, &fd);
     }
     (reply.error == 0 ? served_ : refused_).fetch_add(1);
     l7::SendBrokerReply(sock_, reply, fd);

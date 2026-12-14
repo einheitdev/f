@@ -929,8 +929,53 @@ def _overlap(a: set | None, b: set | None) -> bool:
   return bool(a & b)
 
 
+def _check_proxy_rewrites(zp: ast.ZoneProgram, first: int,
+                          where: ast.Rule) -> int | None:
+  """Rule 9's rewrites: the index of the block's first source rewrite
+  (`masquerade`, `snat`) above its first L7 rule, or None. A flow the
+  block terminates is terminated before its rewrites, as the client
+  sent it: its connection ends at this box from the client's own
+  address, which is what the proxy is told, and no NAT mapping is made
+  for it; the source the rewrites would have given it is noted in its
+  entry, and an allowed flow's onward leg leaves from that address
+  (fwd's broker). So nothing between the first rewrite and the first
+  L7 rule may forward a packet (it would leave untranslated), and a
+  `dnat` above `proxy to` is refused: its client asked for the box's
+  own address, which is not a connection f-l7's listener may take."""
+  rewrites = [i for i, r in enumerate(zp.rules[:first])
+              if r.action in ast.NAT_ACTIONS]
+  if not rewrites:
+    return None
+  dnat = next((zp.rules[i] for i in rewrites
+               if zp.rules[i].action == ast.Action.DNAT), None)
+  if dnat is not None:
+    raise _err(
+      f"zone '{zp.zone_name}' hands connections to a proxy (line "
+      f"{where.span.line}) and forwards a port above it (dnat, line "
+      f"{dnat.span.line}): a port forward's client connects to this "
+      f"box's own address, and f-l7 terminates only connections "
+      f"through the box, not to it. Forward the port to the proxy "
+      f"itself (`dnat to <proxy address>:<port>`), which then sees the "
+      f"client's own address, or hand the connections to the proxy in "
+      f"a block without the forward", dnat.span)
+  first_rw = rewrites[0]
+  for r in zp.rules[first_rw + 1:first]:
+    if r.action in (ast.Action.ALLOW, ast.Action.REDIRECT):
+      rw = zp.rules[first_rw]
+      raise _err(
+        f"zone '{zp.zone_name}' hands connections to a proxy (line "
+        f"{where.span.line}) below a {rw.action.value} (line "
+        f"{rw.span.line}), and this rule forwards between the two: a "
+        f"connection f-l7 terminates is taken before the rewrite, as "
+        f"the client sent it, so a packet of one forwarded here would "
+        f"leave untranslated. Move the rule above line {rw.span.line}",
+        r.span)
+  return first_rw
+
+
 def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
-                 l7_rules: list) -> ast.Condition | None:
+                 l7_rules: list
+                 ) -> tuple[ast.Condition | None, int | None]:
   """Rule 9 (LAYER7_REDESIGN.md § 6, § 12, decision 9): where `proxy
   to` may stand, and the terminate predicate. A TCP port some `proxy
   to` rule's packet part can match is terminated for every flow the
@@ -938,10 +983,12 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
   the rules from the first L7 rule on with the opening bytes it read,
   and hands it to the upstream, connects onward to the original
   destination (an allow), or resets it (a drop). The rest of the held
-  ports are parked as before. None for a block without `proxy to`."""
+  ports are parked as before. (None, None) for a block without `proxy
+  to`; the second is the first source rewrite above the first L7 rule
+  (`_check_proxy_rewrites`), where the terminate step then runs."""
   proxies = [r for r in l7_rules if is_proxy_rule(r)]
   if not proxies:
-    return None
+    return None, None
   where = proxies[0]
   if zp.hook.is_tc:
     raise _err(
@@ -963,19 +1010,7 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
         raise _err(
           f"proxy to hands on a TCP connection, and '{c.field}' is "
           f"QUIC's, which runs on UDP", c.span)
-  # Terminated flows end at the box as they arrive: a rewrite above
-  # them would have translated their packets already.
-  rewrite = next((r for r in zp.rules[:first]
-                  if r.action in ast.NAT_ACTIONS), None)
-  if rewrite is not None:
-    raise _err(
-      f"zone '{zp.zone_name}' hands connections to a proxy (line "
-      f"{where.span.line}) and {rewrite.action.value}s them above it "
-      f"(line {rewrite.span.line}): a connection f-l7 terminates ends "
-      f"at this box as the client sent it, and a {rewrite.action.value} "
-      f"in front of it is not built yet. Hand the connections to the "
-      f"proxy in a block without rewrites; the proxy's own connections "
-      f"leave the box from its address", rewrite.span)
+  prewrite = _check_proxy_rewrites(zp, first, where)
   # Decision 9: a `proxy to` by name on a port that other L7 rules
   # park would terminate every flow to the port, those included; the
   # policy says which it means.
@@ -1007,8 +1042,9 @@ def _check_proxy(program: ast.Program, zp: ast.ZoneProgram, first: int,
     alt = ast.AndOp(operands=part, span=r.span)
     if all(_key(alt) != _key(a) for a in alts):
       alts.append(alt)
-  return alts[0] if len(alts) == 1 else ast.OrOp(operands=alts,
+  cond = alts[0] if len(alts) == 1 else ast.OrOp(operands=alts,
                                                  span=proxies[0].span)
+  return cond, prewrite
 
 
 def check_unit(program: ast.Program) -> None:
@@ -1144,7 +1180,7 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
   l7_rules = [zp.rules[i] for i in l7_idx]
   _check_shortcuts(zp, first, l7_rules)
   _warn(program, zp, l7_rules)
-  terminate = _check_proxy(program, zp, first, l7_rules)
+  terminate, prewrite = _check_proxy(program, zp, first, l7_rules)
   hold = _hold(zp, l7_rules)
   rules = zp.rules
   if held_used:
@@ -1153,5 +1189,6 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
              if r.condition is not None else r for r in zp.rules]
   park = ast.L7Park(position=first, hold=hold,
                     fail_open=bypass is not None, dispatch=True,
-                    bypass=bypass, tail=tail, terminate=terminate)
+                    bypass=bypass, tail=tail, terminate=terminate,
+                    prewrite=prewrite)
   return dataclasses.replace(zp, rules=rules, l7_park=park)

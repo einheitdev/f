@@ -1,0 +1,55 @@
+name: "proxy to below a masquerade: terminated as the client sent it"
+# The typical IPv4 home gateway masquerades in its LAN block. A flow the
+# block terminates for `proxy to` is taken before the rewrite
+# (LAYER7_REDESIGN.md § 12, `fwl_l7_term_wire`): its entry is TERMINATE
+# on the client's own tuple, which is the one f-l7's listener accepts
+# and the PROXY v2 header carries; the masquerade leaves it alone (no
+# NAT mapping, no anchor), and notes the source it would have given it
+# in the entry, which fwd's broker binds an allowed flow's onward leg
+# to. A port the block does not terminate is masqueraded and forwarded
+# as before; a rule above the masquerade still decides first.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.src_ip == 10.0.0.66
+  masquerade if pkt.src_ip in [10.0.0.0/24]
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 80
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+ingress_zone: lan
+state:
+  nat:
+    masq_ip: "203.0.113.1"
+sequence:
+  - name: "the SYN to 80: TERMINATE on the client's tuple, up, untranslated"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, onward: "203.0.113.1" }
+      conntrack:
+        - { proto: tcp, src_ip: "10.0.0.2", dst_ip: "203.0.113.9", src_port: 40000, dst_port: 80, state: 129 }
+        - { proto: tcp, src_ip: "203.0.113.1", dst_ip: "203.0.113.9", src_port: 40000, dst_port: 80, state: absent }
+  - name: "the handshake's ACK goes up the same way"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=80, ack=true, seq=1001, ack_seq=5001)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate, onward: "203.0.113.1" }
+  - name: "the request goes up, not to the server"
+    builder: http(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, host="www.example.com")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate }
+  - name: "a rule above the masquerade still decides: the banned client"
+    builder: tcp(src_ip="10.0.0.66", dst_ip="203.0.113.9", src_port=40001, dst_port=80, syn=true, seq=1000)
+    expected:
+      bpf_action: drop
+  - name: "443 is not terminated: masqueraded and forwarded"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40002, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: redirect
+      conntrack:
+        - { proto: tcp, src_ip: "203.0.113.1", dst_ip: "203.0.113.9", src_port: 40002, dst_port: 443, state: 129 }

@@ -15,16 +15,21 @@ namespace f::l7 {
 
 namespace {
 
-// Request: magic u32, op u8, family u8, pad u16, id u32, saddr 16,
-// daddr 16, sport u16, dport u16.
+// Request: magic u32, op u8, family u8, upstream family u8, pad u8, id
+// u32, saddr 16, daddr 16, sport u16, dport u16, upstream address 16,
+// upstream port u16, pad u16.
 constexpr size_t kOpAt = 4;
 constexpr size_t kFamilyAt = 5;
+constexpr size_t kUpFamilyAt = 6;
 constexpr size_t kIdAt = 8;
 constexpr size_t kSaddrAt = 12;
 constexpr size_t kDaddrAt = 28;
 constexpr size_t kSportAt = 44;
 constexpr size_t kDportAt = 46;
-// Reply: magic u32, op u8, pad 3, id u32, error i32.
+constexpr size_t kUpAddrAt = 48;
+constexpr size_t kUpPortAt = 64;
+// Reply: magic u32, op u8, flags u8, pad 2, id u32, error i32.
+constexpr size_t kFlagsAt = 5;
 constexpr size_t kErrorAt = 12;
 
 template <typename T>
@@ -40,11 +45,11 @@ auto Get(std::span<const uint8_t> in, size_t at) -> T {
 }
 
 auto OpOf(uint8_t v) -> std::optional<BrokerOp> {
-  if (v == static_cast<uint8_t>(BrokerOp::kTransparent)) {
-    return BrokerOp::kTransparent;
+  if (v == static_cast<uint8_t>(BrokerOp::kOnward)) {
+    return BrokerOp::kOnward;
   }
-  if (v == static_cast<uint8_t>(BrokerOp::kDestroy)) {
-    return BrokerOp::kDestroy;
+  if (v == static_cast<uint8_t>(BrokerOp::kProxy)) {
+    return BrokerOp::kProxy;
   }
   return std::nullopt;
 }
@@ -62,6 +67,9 @@ auto EncodeBrokerRequest(const BrokerRequest& req)
   std::memcpy(out.data() + kDaddrAt, req.flow.daddr.data(), 16);
   Put(out, kSportAt, req.flow.sport);
   Put(out, kDportAt, req.flow.dport);
+  out[kUpFamilyAt] = req.upstream.family;
+  std::memcpy(out.data() + kUpAddrAt, req.upstream.addr.data(), 16);
+  Put(out, kUpPortAt, req.upstream.port);
   return out;
 }
 
@@ -73,7 +81,14 @@ auto DecodeBrokerRequest(std::span<const uint8_t> bytes)
   }
   auto op = OpOf(bytes[kOpAt]);
   uint8_t family = bytes[kFamilyAt];
+  uint8_t up_family = bytes[kUpFamilyAt];
   if (!op || (family != kFamilyIpv4 && family != kFamilyIpv6)) {
+    return std::nullopt;
+  }
+  // A proxy request names an upstream of a family; no other names one.
+  bool proxy = *op == BrokerOp::kProxy;
+  if (proxy != (up_family == kFamilyIpv4 || up_family == kFamilyIpv6) ||
+      (!proxy && up_family != 0)) {
     return std::nullopt;
   }
   BrokerRequest req;
@@ -84,6 +99,9 @@ auto DecodeBrokerRequest(std::span<const uint8_t> bytes)
   std::memcpy(req.flow.daddr.data(), bytes.data() + kDaddrAt, 16);
   req.flow.sport = Get<uint16_t>(bytes, kSportAt);
   req.flow.dport = Get<uint16_t>(bytes, kDportAt);
+  req.upstream.family = up_family;
+  std::memcpy(req.upstream.addr.data(), bytes.data() + kUpAddrAt, 16);
+  req.upstream.port = Get<uint16_t>(bytes, kUpPortAt);
   return req;
 }
 
@@ -92,6 +110,7 @@ auto EncodeBrokerReply(const BrokerReply& reply)
   std::array<uint8_t, kBrokerReplySize> out{};
   Put(out, 0, kBrokerMagic);
   out[kOpAt] = static_cast<uint8_t>(reply.op);
+  out[kFlagsAt] = reply.flags;
   Put(out, kIdAt, reply.id);
   Put(out, kErrorAt, reply.error);
   return out;
@@ -111,15 +130,17 @@ auto DecodeBrokerReply(std::span<const uint8_t> bytes)
   r.op = *op;
   r.id = Get<uint32_t>(bytes, kIdAt);
   r.error = Get<int32_t>(bytes, kErrorAt);
+  r.flags = bytes[kFlagsAt];
   return r;
 }
 
-auto FdBroker::Ask(BrokerOp op, const Tuple& flow, int* fd) -> int {
+auto FdBroker::Ask(const BrokerRequest& request, OpenedLeg* leg) -> int {
   std::lock_guard lock(mu_);
   if (fd_ < 0) {
     return ENOTCONN;
   }
-  BrokerRequest req{.op = op, .id = next_++, .flow = flow};
+  BrokerRequest req = request;
+  req.id = next_++;
   auto bytes = EncodeBrokerRequest(req);
   if (::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL) !=
       static_cast<ssize_t>(bytes.size())) {
@@ -164,29 +185,38 @@ auto FdBroker::Ask(BrokerOp op, const Tuple& flow, int* fd) -> int {
       }
       continue;
     }
-    if (fd != nullptr && reply->error == 0) {
-      if (got < 0) {
-        return EPROTO;
+    if (reply->error != 0) {
+      if (got >= 0) {
+        ::close(got);
       }
-      *fd = got;
-    } else if (got >= 0) {
-      ::close(got);
+      return reply->error;
     }
-    return reply->error;
+    if (got < 0) {
+      return EPROTO;
+    }
+    leg->fd = got;
+    leg->tw_destroyed = (reply->flags & kBrokerTwDestroyed) != 0;
+    return 0;
   }
 }
 
-auto FdBroker::Transparent(const Tuple& flow) -> std::expected<int, int> {
-  int fd = -1;
-  int err = Ask(BrokerOp::kTransparent, flow, &fd);
+auto FdBroker::Onward(const Tuple& flow) -> std::expected<OpenedLeg, int> {
+  OpenedLeg leg;
+  int err = Ask({.op = BrokerOp::kOnward, .flow = flow}, &leg);
   if (err != 0) {
     return std::unexpected(err);
   }
-  return fd;
+  return leg;
 }
 
-auto FdBroker::DestroyTimeWait(const Tuple& flow) -> int {
-  return Ask(BrokerOp::kDestroy, flow, nullptr);
+auto FdBroker::Proxy(const Tuple& flow, const ProxyAddr& up)
+    -> std::expected<int, int> {
+  OpenedLeg leg;
+  int err = Ask({.op = BrokerOp::kProxy, .flow = flow, .upstream = up}, &leg);
+  if (err != 0) {
+    return std::unexpected(err);
+  }
+  return leg.fd;
 }
 
 auto RecvBrokerRequest(int sock, int* error) -> std::optional<BrokerRequest> {
