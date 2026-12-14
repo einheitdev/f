@@ -146,6 +146,9 @@ struct Engine {
   LinkWatch links;
   /// When the last rescan of every endpoint against the kernel ran.
   std::int64_t last_endpoint_sweep_s = 0;
+  /// When the DNS-observed tables' fill was last checked
+  /// (CheckDnsFill), CLOCK_MONOTONIC nanoseconds.
+  std::uint64_t last_dns_fill_ns = 0;
   /// When the masquerade source addresses were last read again
   /// (`RefreshMasqueradeAddresses`), unix seconds.
   std::int64_t last_masq_refresh_s = 0;

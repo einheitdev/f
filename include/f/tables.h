@@ -154,6 +154,16 @@ class TableMap {
                        std::string> {
     return std::unexpected(std::string("the map keeps no timestamps"));
   }
+  /// Every key with its value's bytes as the map holds them: what a
+  /// DNS-observed table keeps ({__u64 expires; __u32 class; __u32 pad},
+  /// docs/FWL_V04_SPEC.md § DNS-observed tables). A map with no kernel
+  /// map behind it says so.
+  virtual auto ReadRaw() const
+      -> std::expected<
+          std::vector<std::pair<TableKey, std::vector<uint8_t>>>,
+          std::string> {
+    return std::unexpected(std::string("the map has no kernel values"));
+  }
 };
 
 /// A TableMap over a loaded map's fd. The fd is borrowed: the bundle's
@@ -211,7 +221,36 @@ struct LiveTable {
   std::vector<std::function<void(const LiveTable&,
                                  const std::set<uint32_t>&)>>
       on_change;
+  /// A DNS-observed table: whether its live answers were last seen
+  /// near its capacity (CheckDnsFill), so the warning is said once per
+  /// crossing and not every check.
+  bool dns_near_full = false;
 };
+
+/// One DNS-observed entry, decoded: the key as `table list` spells it
+/// (`<ifindex>/<address>` for an endpoint's, `<client> <address>` for a
+/// client's), its name class and when its answer runs out.
+struct DnsEntry {
+  std::string key;
+  uint32_t name_class = 0;
+  uint64_t expires_ns = 0;
+};
+
+/// The entries of a DNS-observed table's map, decoded (`ReadRaw`).
+auto ReadDnsEntries(const LiveTable& t)
+    -> std::expected<std::vector<DnsEntry>, std::string>;
+
+/// How full a DNS-observed table is at `now_ns` (CLOCK_MONOTONIC, the
+/// datapath's clock): answers that still last, and entries past their
+/// answer, which the datapath reads as a miss and the LRU reclaims
+/// first.
+struct DnsFill {
+  size_t live = 0;
+  size_t expired = 0;
+};
+
+auto CountDnsFill(const std::vector<DnsEntry>& entries, uint64_t now_ns)
+    -> DnsFill;
 
 /// The tables of the running bundle, by full name.
 struct TableStore {
@@ -399,6 +438,15 @@ auto TableForget(TableStore& store, const TableRequest& req)
 /// The summary `show status` carries: how many tables, how many are
 /// writable, and which have been written since the bundle was loaded.
 auto TableStatus(const TableStore& store) -> nlohmann::json;
+
+/// What to log about the DNS-observed tables' fill at `now_ns`: one
+/// warning when a table's answers that still last first reach 90% of
+/// its `max` (the LRU then evicts answers a client may still be
+/// decided by), and one line when it falls back under 75%. Said once
+/// per crossing (LiveTable::dns_near_full). A table whose map cannot be
+/// read is skipped.
+auto CheckDnsFill(TableStore& store, uint64_t now_ns)
+    -> std::vector<std::string>;
 
 }  // namespace f
 

@@ -308,6 +308,52 @@ TEST_F(TableSpecTest, ParsesADnsObservedTableAndItsNames) {
   }
 }
 
+TEST_F(TableSpecTest, ParsesHowADnsObservedTableIsKeyed) {
+  // An @xdp block's table is keyed by the client's address; an endpoints
+  // zone's (or a bundle from before the key was written) by endpoint.
+  WriteManifest(R"({
+  "tables": {
+    "names": {
+      "id": 0, "map": "fwl_tbl_0", "kind": "fqdn", "value": "ident",
+      "max": 64, "source": "/var/lib/f/tables/names.txt", "ttl": null,
+      "writable": true, "lifetime": "external", "referenced": true
+    },
+    "resolved": {
+      "id": 1, "map": "fwl_dnc_dc676b4", "kind": "dns", "value": "ident",
+      "max": 1024, "source": null, "ttl": 300, "writable": false,
+      "lifetime": "learned", "referenced": true, "names": "names",
+      "ttl_min": 5, "key": "client"
+    },
+    "pods": {
+      "id": 2, "map": "fwl_dnl_1234567", "kind": "dns", "value": "ident",
+      "max": 1024, "source": null, "ttl": 300, "writable": false,
+      "lifetime": "learned", "referenced": true, "names": "names",
+      "ttl_min": 5
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_TRUE(specs.has_value()) << specs.error().message;
+  for (const auto& s : *specs) {
+    EXPECT_EQ(s.dns_client, s.name == "resolved") << s.name;
+  }
+}
+
+TEST_F(TableSpecTest, RefusesADnsTableKeyedByAnUnknownWord) {
+  WriteManifest(R"({
+  "tables": {
+    "resolved": {
+      "id": 1, "map": "fwl_dnc_dc676b4", "kind": "dns", "value": "ident",
+      "max": 1024, "source": null, "ttl": 300, "lifetime": "learned",
+      "referenced": true, "names": "names", "key": "mac"
+    }
+  }
+})");
+  auto specs = ParseTableSpecs(scratch_.string());
+  ASSERT_FALSE(specs.has_value());
+  EXPECT_NE(specs.error().message.find("keyed by 'mac'"), std::string::npos);
+}
+
 TEST_F(TableSpecTest, RefusesAFedDnsTable) {
   WriteManifest(R"({
   "tables": {

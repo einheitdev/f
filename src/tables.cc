@@ -954,8 +954,10 @@ constexpr size_t kFqdnKeySize = 4 + kFqdnNameBytes;
 // The longest name in text: 255 bytes on the wire less the first
 // length byte and the root (RFC 1035 § 2.3.4).
 constexpr size_t kFqdnTextMax = 253;
-// dns: {__u32 ifindex; __u32 family; __u8 addr[16]}.
+// dns: {__u32 ifindex; __u32 family; __u8 addr[16]}, or keyed by the
+// client {__u32 cfamily; __u8 client[16]; __u32 family; __u8 addr[16]}.
 constexpr size_t kDnsKeySize = 24;
+constexpr size_t kDnsClientKeySize = 40;
 
 auto ParseFqdnKey(std::string_view text)
     -> std::expected<TableKey, std::string> {
@@ -1023,7 +1025,24 @@ auto FormatFqdnKey(const TableKey& key) -> std::string {
   return "*" + data;
 }
 
-auto FormatDnsKey(const TableKey& key) -> std::string {
+// One address of a dns key: its family word at `at`, the 16 bytes
+// after it.
+auto DnsAddressText(const TableKey& key, size_t at) -> std::string {
+  uint32_t family = 0;
+  std::memcpy(&family, key.data() + at, 4);
+  char buf[INET6_ADDRSTRLEN] = {};
+  inet_ntop(family == 6 ? AF_INET6 : AF_INET, key.data() + at + 4, buf,
+            sizeof(buf));
+  return buf;
+}
+
+auto FormatDnsKey(const TableKey& key, bool client) -> std::string {
+  if (client) {
+    // The client, then the address it was told.
+    if (key.size() < kDnsClientKeySize) return "?";
+    return std::format("{} {}", DnsAddressText(key, 0),
+                       DnsAddressText(key, 20));
+  }
   if (key.size() < kDnsKeySize) return "?";
   uint32_t ifindex = 0;
   uint32_t family = 0;
@@ -1230,7 +1249,7 @@ auto TableKeySize(const TableSpec& spec) -> uint32_t {
     case TableKeyShape::kFqdn:
       return kFqdnKeySize;
     case TableKeyShape::kDns:
-      return kDnsKeySize;
+      return spec.dns_client ? kDnsClientKeySize : kDnsKeySize;
   }
   return 0;
 }
@@ -1474,7 +1493,7 @@ auto FormatTableKey(const TableSpec& spec, const TableKey& key)
     case TableKeyShape::kFqdn:
       return FormatFqdnKey(key);
     case TableKeyShape::kDns:
-      return FormatDnsKey(key);
+      return FormatDnsKey(key, spec.dns_client);
   }
   return "?";
 }
@@ -1589,6 +1608,30 @@ class BpfTableMap : public TableMap {
       // An entry the LRU evicted between the two calls is skipped.
       if (bpf_map_lookup_elem(fd_, next.data(), &stamp) == 0) {
         out.emplace_back(next, stamp);
+      }
+      key = next;
+      have = true;
+    }
+    if (errno != ENOENT) {
+      return std::unexpected(std::string(std::strerror(errno)));
+    }
+    return out;
+  }
+
+  auto ReadRaw() const
+      -> std::expected<
+          std::vector<std::pair<TableKey, std::vector<uint8_t>>>,
+          std::string> override {
+    std::vector<std::pair<TableKey, std::vector<uint8_t>>> out;
+    TableKey key(key_size_, 0);
+    TableKey next(key_size_, 0);
+    std::vector<uint8_t> value(std::max<uint32_t>(value_size_, 1), 0);
+    bool have = false;
+    while (bpf_map_get_next_key(fd_, have ? key.data() : nullptr,
+                                next.data()) == 0) {
+      // An entry the LRU evicted between the two calls is skipped.
+      if (bpf_map_lookup_elem(fd_, next.data(), value.data()) == 0) {
+        out.emplace_back(next, value);
       }
       key = next;
       have = true;
@@ -2215,6 +2258,47 @@ auto ListLearned(const TableStore& store, const LiveTable& t, json& row)
   row["expired"] = expired;
 }
 
+/// A DNS-observed table's entries into `row`: `entries` (each key with
+/// its name class, `<key>=<class>`), `remembered` (each with the seconds
+/// its answer has left, as a learned table's are listed), `live` and
+/// `expired` (still in the map, read as a miss by the datapath, and the
+/// first the LRU reclaims). Soonest to expire first.
+auto ListDns(const TableStore& store, const LiveTable& t, json& row)
+    -> void {
+  auto entries = ReadDnsEntries(t);
+  if (!entries) {
+    row["entries_error"] = entries.error();
+    return;
+  }
+  const uint64_t now = MonoNowNs(store);
+  std::sort(entries->begin(), entries->end(),
+            [](const auto& a, const auto& b) {
+              return a.expires_ns < b.expires_ns;
+            });
+  json texts = json::array();
+  json remembered = json::array();
+  const auto fill = CountDnsFill(*entries, now);
+  for (const auto& e : *entries) {
+    if (now >= e.expires_ns) continue;
+    if (texts.size() >= kTableListMax) {
+      row["truncated"] = true;
+      continue;
+    }
+    const auto text = std::format("{}={}", e.key, e.name_class);
+    texts.push_back(text);
+    remembered.push_back(
+        {{"entry", text},
+         {"class", e.name_class},
+         {"expires_in_s",
+          (e.expires_ns - now + 999'999'999ULL) / 1'000'000'000ULL}});
+  }
+  row["entries"] = texts;
+  row["remembered"] = remembered;
+  row["live"] = fill.live;
+  row["expired"] = fill.expired;
+  row["key"] = t.spec.dns_client ? "client" : "endpoint";
+}
+
 }  // namespace
 
 auto FormatLearnedKey(const TableSpec& spec, const TableKey& key)
@@ -2372,8 +2456,75 @@ auto TableList(const TableStore& store, std::string_view name) -> json {
     row["entries"] = entries;
   } else if (t.spec.shape == TableKeyShape::kAddress && t.map != nullptr) {
     ListLearned(store, t, row);
+  } else if (t.spec.shape == TableKeyShape::kDns && t.map != nullptr) {
+    ListDns(store, t, row);
   }
   return row;
+}
+
+auto ReadDnsEntries(const LiveTable& t)
+    -> std::expected<std::vector<DnsEntry>, std::string> {
+  if (t.map == nullptr) return std::vector<DnsEntry>{};
+  auto raw = t.map->ReadRaw();
+  if (!raw) return std::unexpected(raw.error());
+  std::vector<DnsEntry> out;
+  out.reserve(raw->size());
+  for (const auto& [key, value] : *raw) {
+    // {__u64 expires; __u32 class; __u32 pad}.
+    if (value.size() < 12) {
+      return std::unexpected(std::format(
+          "the map's values are {} bytes, not a DNS answer's 16",
+          value.size()));
+    }
+    DnsEntry e;
+    e.key = FormatTableKey(t.spec, key);
+    std::memcpy(&e.expires_ns, value.data(), 8);
+    std::memcpy(&e.name_class, value.data() + 8, 4);
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+auto CountDnsFill(const std::vector<DnsEntry>& entries, uint64_t now_ns)
+    -> DnsFill {
+  DnsFill fill;
+  for (const auto& e : entries) {
+    // The datapath's own test: `now >= expires` reads as a miss.
+    (now_ns >= e.expires_ns ? fill.expired : fill.live)++;
+  }
+  return fill;
+}
+
+auto CheckDnsFill(TableStore& store, uint64_t now_ns)
+    -> std::vector<std::string> {
+  std::vector<std::string> out;
+  for (auto& [name, t] : store.tables) {
+    if (t.spec.shape != TableKeyShape::kDns || t.map == nullptr ||
+        t.spec.max_entries == 0) {
+      continue;
+    }
+    auto entries = ReadDnsEntries(t);
+    if (!entries) continue;
+    const auto fill = CountDnsFill(*entries, now_ns);
+    const uint64_t max = t.spec.max_entries;
+    if (!t.dns_near_full && fill.live * 10 >= max * 9) {
+      t.dns_near_full = true;
+      out.push_back(std::format(
+          "table '{}' holds {} DNS answers that still last, of its max "
+          "{}: the map now evicts the least recently used, answers a "
+          "client may still be decided by among them, and a client "
+          "whose answer was evicted is decided as if it had not asked. "
+          "Raise the table's max",
+          name, fill.live, max));
+    } else if (t.dns_near_full && fill.live * 4 < max * 3) {
+      t.dns_near_full = false;
+      out.push_back(std::format(
+          "table '{}' holds {} DNS answers that still last, of its max "
+          "{}: below three quarters again",
+          name, fill.live, max));
+    }
+  }
+  return out;
 }
 
 auto TableStatus(const TableStore& store) -> json {

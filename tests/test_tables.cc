@@ -1115,6 +1115,162 @@ TEST(DnsKind, IsLearnedAndNamesItsKey) {
   EXPECT_EQ(f::FormatTableKey(s, key), "7/192.0.2.10");
 }
 
+// A gateway's table (an @xdp block observes into it): keyed by the
+// client's address as well as the answer's, {__u32 cfamily; __u8
+// client[16]; __u32 family; __u8 addr[16]}.
+auto DnsClientKey(const char* client, const char* addr) -> TableKey {
+  TableKey key(40, 0);
+  const bool c6 = std::string_view(client).find(':') != std::string::npos;
+  const bool a6 = std::string_view(addr).find(':') != std::string::npos;
+  const uint32_t cf = c6 ? 6 : 4;
+  const uint32_t af = a6 ? 6 : 4;
+  std::memcpy(key.data(), &cf, 4);
+  inet_pton(c6 ? AF_INET6 : AF_INET, client, key.data() + 4);
+  std::memcpy(key.data() + 20, &af, 4);
+  inet_pton(a6 ? AF_INET6 : AF_INET, addr, key.data() + 24);
+  return key;
+}
+
+TEST(DnsKind, AClientKeyedTableNamesTheClientAndTheAddress) {
+  TableSpec s;
+  s.name = "resolved";
+  s.shape = f::TableKeyShape::kDns;
+  s.learned = true;
+  s.valued = true;
+  s.dns_client = true;
+  EXPECT_EQ(f::TableKindName(s), "dns");
+  EXPECT_EQ(f::TableKeySize(s), 40u);
+  EXPECT_EQ(f::FormatTableKey(s, DnsClientKey("192.168.1.20",
+                                              "203.0.113.10")),
+            "192.168.1.20 203.0.113.10");
+  EXPECT_EQ(f::FormatTableKey(s, DnsClientKey("fd00:1::20",
+                                              "2001:db8::10")),
+            "fd00:1::20 2001:db8::10");
+  // An AAAA answer asked over IPv4: the client in its own family.
+  EXPECT_EQ(f::FormatTableKey(s, DnsClientKey("192.168.1.20",
+                                              "2001:db8::10")),
+            "192.168.1.20 2001:db8::10");
+  // A short key is no entry.
+  EXPECT_EQ(f::FormatTableKey(s, TableKey(24, 0)), "?");
+}
+
+/// A DNS-observed table's map: keys with their raw values.
+class DnsMap : public FakeMap {
+ public:
+  auto ReadRaw() const
+      -> std::expected<
+          std::vector<std::pair<TableKey, std::vector<uint8_t>>>,
+          std::string> override {
+    if (fail) return std::unexpected(std::string("Operation not permitted"));
+    std::vector<std::pair<TableKey, std::vector<uint8_t>>> out;
+    for (const auto& [k, v] : raw) out.emplace_back(k, v);
+    return out;
+  }
+  void Learn(const TableKey& key, uint32_t name_class, uint64_t expires) {
+    std::vector<uint8_t> v(16, 0);
+    std::memcpy(v.data(), &expires, 8);
+    std::memcpy(v.data() + 8, &name_class, 4);
+    raw[key] = v;
+    keys.insert(key);
+  }
+  std::map<TableKey, std::vector<uint8_t>> raw;
+  bool fail = false;
+};
+
+class DnsTableTest : public ::testing::Test {
+ protected:
+  static constexpr uint64_t kSecond = 1'000'000'000ULL;
+
+  void SetUp() override {
+    store_.now = [] { return int64_t{1700000000}; };
+    store_.mono_ns = [this] { return now_; };
+    LiveTable t;
+    t.spec.name = "resolved";
+    t.spec.shape = f::TableKeyShape::kDns;
+    t.spec.learned = true;
+    t.spec.valued = true;
+    t.spec.dns_client = true;
+    t.spec.ttl_s = 300;
+    t.spec.max_entries = 20;
+    auto map = std::make_unique<DnsMap>();
+    map_ = map.get();
+    t.map = std::move(map);
+    store_.tables.emplace(t.spec.name, std::move(t));
+  }
+
+  TableStore store_;
+  DnsMap* map_ = nullptr;
+  uint64_t now_ = 1000 * kSecond;
+};
+
+TEST_F(DnsTableTest, ListingGivesTheLiveAnswersWithTheirClassAndTime) {
+  map_->Learn(DnsClientKey("192.168.1.20", "203.0.113.10"), 1,
+              now_ + 59 * kSecond);
+  map_->Learn(DnsClientKey("192.168.1.21", "203.0.113.10"), 2,
+              now_ + 5 * kSecond);
+  // Past its answer: the datapath reads it as a miss.
+  map_->Learn(DnsClientKey("192.168.1.22", "203.0.113.10"), 1,
+              now_ - kSecond);
+  auto j = f::TableList(store_, "resolved");
+  ASSERT_FALSE(j.contains("error")) << j.dump();
+  EXPECT_EQ(j["entries"],
+            json::array({"192.168.1.21 203.0.113.10=2",
+                         "192.168.1.20 203.0.113.10=1"}));
+  EXPECT_EQ(j["live"], 2);
+  EXPECT_EQ(j["expired"], 1);
+  EXPECT_EQ(j["key"], "client");
+  ASSERT_EQ(j["remembered"].size(), 2u);
+  EXPECT_EQ(j["remembered"][0]["expires_in_s"], 5);
+  EXPECT_EQ(j["remembered"][1]["class"], 1);
+  EXPECT_EQ(j["remembered"][1]["expires_in_s"], 59);
+}
+
+TEST_F(DnsTableTest, AnUnreadableMapIsSaidNotHidden) {
+  map_->fail = true;
+  auto j = f::TableList(store_, "resolved");
+  EXPECT_EQ(j["entries_error"], "Operation not permitted");
+}
+
+TEST_F(DnsTableTest, TheFillIsSaidOncePerCrossing) {
+  // 17 live answers of 20 is under 90%: nothing.
+  for (int i = 0; i < 17; ++i) {
+    map_->Learn(DnsClientKey("192.168.1.20",
+                             std::format("203.0.113.{}", i).c_str()),
+                1, now_ + 60 * kSecond);
+  }
+  // Expired entries do not count: the LRU reclaims them first.
+  for (int i = 0; i < 3; ++i) {
+    map_->Learn(DnsClientKey("192.168.1.30",
+                             std::format("198.51.100.{}", i).c_str()),
+                1, now_ - kSecond);
+  }
+  EXPECT_TRUE(f::CheckDnsFill(store_, now_).empty());
+  map_->Learn(DnsClientKey("192.168.1.21", "203.0.113.99"), 1,
+              now_ + 60 * kSecond);
+  auto said = f::CheckDnsFill(store_, now_);
+  ASSERT_EQ(said.size(), 1u);
+  EXPECT_NE(said[0].find("18 DNS answers that still last, of its max 20"),
+            std::string::npos) << said[0];
+  // Still full: not said again.
+  EXPECT_TRUE(f::CheckDnsFill(store_, now_).empty());
+  // 70 seconds on, every answer has run out: said once, back under.
+  said = f::CheckDnsFill(store_, now_ + 70 * kSecond);
+  ASSERT_EQ(said.size(), 1u);
+  EXPECT_NE(said[0].find("below three quarters"), std::string::npos);
+  EXPECT_TRUE(f::CheckDnsFill(store_, now_ + 70 * kSecond).empty());
+}
+
+TEST(DnsFill, CountsByTheDatapathsOwnTest) {
+  std::vector<f::DnsEntry> es(3);
+  es[0].expires_ns = 10;
+  es[1].expires_ns = 11;
+  es[2].expires_ns = 9;
+  // `now >= expires` reads as a miss.
+  const auto fill = f::CountDnsFill(es, 10);
+  EXPECT_EQ(fill.live, 1u);
+  EXPECT_EQ(fill.expired, 2u);
+}
+
 auto PolicySpec() -> TableSpec {
   TableSpec s;
   s.name = "netpol";

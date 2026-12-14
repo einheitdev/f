@@ -785,6 +785,19 @@ auto ParseTableSpecs(std::string_view bundle_dir)
           std::format("manifest table '{}' is kind = dns and not learned",
                       name));
     }
+    if (spec.shape == TableKeyShape::kDns) {
+      // Keyed by the endpoint (absent: a bundle from before an @xdp
+      // block could observe) or by the client's address. Another word
+      // is a layout this daemon cannot read.
+      const auto key = row.value("key", std::string("endpoint"));
+      if (key != "endpoint" && key != "client") {
+        return MakeError(BpfError::kLoadFailed,
+            std::format("manifest table '{}' is kind = dns keyed by "
+                        "'{}'; this fd knows endpoint and client",
+                        name, key));
+      }
+      spec.dns_client = key == "client";
+    }
     if (spec.shape == TableKeyShape::kService) {
       // A Service frontend: valued with its service number, and the
       // backend table and selection map fd derives (f/services.h).
