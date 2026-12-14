@@ -110,6 +110,12 @@ Scenarios, each with its control (`--only` picks):
   records   `l7_names = all`: an allowed name is a flow record (fwd's
             `flows`, hook `l7`, the rule and the name), and f-l7 bounds
             how many a second a zone makes (`--names-per-s`).
+  dnsobs    phase 1b: the clients' DNS observed on the uplink (keyed by
+            client, behind the masquerade): client A refused the address
+            it resolved a blocked name to, by any name it sends there
+            (an ECH outer name too), and client B, which did not resolve
+            it, not; the answer's TTL; IPv6 end to end; `table list`;
+            the same list denying a name in the clear by its SNI.
   quic      HTTP/3 through the same rules (LAYER7_REDESIGN.md § 4): an
             allowed name connects (aioquic's client, QUIC v1 and v2,
             IPv4 and IPv6, and curl --http3-only with its two-Initial
@@ -146,6 +152,7 @@ PEERS = os.path.join(HERE, "l7", "l7_peers.py")
 STATS_PIN = "/sys/fs/bpf/f/fwl_l7_stats"
 PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
 QUIC_PEER = os.path.join(HERE, "l7", "quic_peer.py")
+DNS_PEER = os.path.join(HERE, "l7", "dns_peer.py")
 ATTACK = os.path.join(HERE, "l7", "attack.py")
 # The evasion client's source: on no interface of the client's
 # namespace, so its own stack never answers the server's segments.
@@ -241,6 +248,54 @@ redirect to wan
 redirect to lan if conntrack(pkt).state in [established, related]
 drop
 """
+
+# Phase 1b: the clients' DNS observed on the uplink, keyed by client
+# (FWL_V04_SPEC.md § DNS-observed tables, "On a gateway"), beside a
+# rule by name on one list of names: the ECH fallback recipe
+# (docs/howto/filter-by-name-with-ech.md).
+DNS_POLICY = """\
+table blocked_names { kind = fqdn max = 100 \
+source = "@WORK@/blocked_names.txt" writable = true }
+table resolved { kind = dns names = blocked_names max = 1024 ttl = 300 \
+ttl_min = 1 }
+table dns_servers { kind = cidr4 max = 16 \
+source = "@WORK@/dns_servers.txt" writable = true }
+table dns_servers6 { kind = cidr6 max = 16 \
+source = "@WORK@/dns_servers6.txt" writable = true }
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+drop if ident(pkt.dst_ip, resolved) == 1
+drop if ident(pkt.dst_ip6, resolved) == 1
+allow if pkt.proto == udp and pkt.dst_port == 53 and \
+pkt.dst_ip6 in dns_servers6 and conntrack(pkt).state in [new, established]
+masquerade if pkt.src_ip in [10.0.0.0/24]
+drop if pkt.dst_port == 443 and tls.sni in blocked_names
+allow if pkt.dst_ip6 in [fd00:b::/64]
+redirect to wan
+
+@xdp(wan)
+observe dns_responses into resolved if conntrack(pkt).state == \
+established and (pkt.src_ip in dns_servers or pkt.src_ip6 in dns_servers6)
+allow if pkt.src_ip6 in [fd00:b::/64] and conntrack(pkt).state == established
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
+# The LAN block reads conntrack on an IPv6 query, so it tracks the
+# query and the uplink reads its response as established:
+# a zone that reads no conntrack makes no entries (IPv4 has the
+# masquerade's).
+# The second client, on the client's own link, and its IPv6 address.
+CLIENT_2 = FLOOD_SOURCES[0]
+CLIENT6 = "fd00:a::2"
+CLIENT6_2 = "fd00:a::10"
+# What the resolver answers.
+DNS_ANSWERS = {
+    "www.blocked.example": [["A", INTERNET, 300], ["AAAA", SERVER6, 300]],
+    "short.blocked.example": [["A", INTERNET, 2]],
+    "www.ok.example": [["A", INTERNET, 300], ["AAAA", SERVER6, 300]],
+}
 
 BYPASS_POLICY = POLICY.replace(
     "zone lan = [lan0]", "zone lan = [lan0] { l7_unavailable = bypass }"
@@ -2720,6 +2775,121 @@ def scenario_records(b):
           "per_s") == 2, st.get("allowed_names"))
 
 
+def dns_bundle(b):
+  """DNS_POLICY compiled, its tables' files in the work directory."""
+  files = {"blocked_names": "*.blocked.example 1\n",
+           "dns_servers": f"{SERVER4}/32\n",
+           "dns_servers6": f"{SERVER6}/128\n"}
+  for name, text in files.items():
+    with open(os.path.join(b.work, f"{name}.txt"), "w",
+              encoding="utf-8") as f:
+      f.write(text)
+  return b.compile(DNS_POLICY.replace("@WORK@", b.work), "dnsobs")
+
+
+def dns_up(b):
+  """The resolver on the server's two addresses, once."""
+  if getattr(b, "dns_srv", None) is not None:
+    return
+  path = os.path.join(b.work, "answers.json")
+  with open(path, "w", encoding="utf-8") as f:
+    json.dump(DNS_ANSWERS, f)
+  b.dns_srv = b.server.popen(
+      [sys.executable, DNS_PEER, "serve", path, SERVER4, SERVER6],
+      stdout=subprocess.PIPE, text=True)
+  b.dns_srv.stdout.readline()
+  b.peer_srvs.append(b.dns_srv)
+
+
+def dns_ask(b, name, qtype="A", source="10.0.0.2", server=SERVER4):
+  """One query from `source` in the client's namespace; its answer."""
+  r = b.client.run(f"{sys.executable} {DNS_PEER} ask {server} {name} "
+                   f"{qtype} --source {source}")
+  try:
+    return json.loads(r.stdout.strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"error": r.stdout + r.stderr}
+
+
+def dns_curl(b, source, addr=INTERNET, sni="www.ok.example"):
+  """curl from `source` to `addr`:443 with `sni`: its exit code (28, the
+  deadline, for a connection the box drops)."""
+  rc, _, _ = b.curl(f"https://{sni}/", sni, 443, addr=addr, timeout=2,
+                    opts=f"--interface {source}")
+  return rc
+
+
+def scenario_dnsobs(b):
+  """Phase 1b: a client's lookup decides its connections, and no
+  other client's; the answer's TTL; IPv6; an ECH outer name."""
+  print("dnsobs: what a client resolved decides its connections")
+  dns_up(b)
+  bundle = dns_bundle(b)
+  check("fwd loads a policy that observes its clients' DNS on the uplink",
+        b.start_fwd(bundle), b.fwd_text()[-2000:])
+  check("f-l7 takes its rule by name", b.start_l7(), b.l7_text()[-2000:])
+  with open(os.path.join(bundle, "manifest.json"), encoding="utf-8") as f:
+    row = json.load(f)["tables"]["resolved"]
+  check("the bundle keys the table by client",
+        row.get("key") == "client" and row["map"].startswith("fwl_dnc_"),
+        row)
+  check("before any lookup, both clients reach the address",
+        dns_curl(b, "10.0.0.2") == 0 and dns_curl(b, CLIENT_2) == 0)
+  ans = dns_ask(b, "www.ok.example")
+  check("client A resolves an allowed name", ans.get("answers") == [
+      [1, INTERNET, 300]], ans)
+  check("nothing is learned for it: client A still reaches the address",
+        dns_curl(b, "10.0.0.2") == 0)
+  ans = dns_ask(b, "www.blocked.example")
+  check("client A resolves a blocked name to the same address",
+        ans.get("answers") == [[1, INTERNET, 300]], ans)
+  check("client A is now refused the address (any name it sends)",
+        dns_curl(b, "10.0.0.2") == 28)
+  check("an ECH connection from client A, its outer name all f sees, is "
+        "refused by its DNS", dns_curl(b, "10.0.0.2",
+                                       sni="cloudflare-ech.com") == 28)
+  check("client B, which did not resolve it, is not",
+        dns_curl(b, CLIENT_2) == 0 and
+        dns_curl(b, CLIENT_2, sni="cloudflare-ech.com") == 0)
+  listed = b.control(22, json.dumps({"table": "resolved"}).encode())
+  check("table list names the client, the address and the class",
+        f"10.0.0.2 {INTERNET}=1" in listed.get("entries", []) and
+        listed.get("key") == "client" and listed.get("live", 0) >= 1,
+        listed)
+  # The answer's own TTL: two seconds, the floor one.
+  ans = dns_ask(b, "short.blocked.example", source=CLIENT_2)
+  check("client B resolves a blocked name with a TTL of 2 s",
+        ans.get("answers") == [[1, INTERNET, 2]], ans)
+  check("client B is refused while the answer lasts",
+        dns_curl(b, CLIENT_2) == 28)
+  time.sleep(2.5)
+  check("and reaches the address once it has run out",
+        dns_curl(b, CLIENT_2) == 0)
+  check("client A's own answer (300 s) still decides it",
+        dns_curl(b, "10.0.0.2") == 28)
+  # IPv6, end to end: the query, the AAAA answer and the connection.
+  sh(f"ip neigh replace {CLIENT6_2} lladdr "
+     f"{mac_of(b.client, 'cl0', colons=True)} dev lan0")
+  b.client.run(f"ip addr add {CLIENT6_2}/64 dev cl0 nodad")
+  check("before an IPv6 lookup, both IPv6 clients reach the server",
+        dns_curl(b, CLIENT6, addr=SERVER6) == 0 and
+        dns_curl(b, CLIENT6_2, addr=SERVER6) == 0)
+  ans = dns_ask(b, "www.blocked.example", "AAAA", source=CLIENT6,
+                server=SERVER6)
+  check("client A resolves the blocked name's AAAA over IPv6",
+        ans.get("answers") == [[28, SERVER6, 300]], ans)
+  check("client A is refused the IPv6 address",
+        dns_curl(b, CLIENT6, addr=SERVER6) == 28)
+  check("client B is not", dns_curl(b, CLIENT6_2, addr=SERVER6) == 0)
+  # The rule by name on the same list: a name in the clear is denied
+  # by f-l7, whatever DNS said.
+  rc, _, took = b.curl("https://x.blocked.example/", "x.blocked.example",
+                       443, opts=f"--interface {CLIENT_2}")
+  check("the same list denies a name in the clear by its SNI",
+        rc == 35 and took < 1.0, f"curl {rc} in {took:.3f}s")
+  use_policy(b, POLICY, "bundle")
+
+
 SCENARIOS = {
     "sni": scenario_sni,
     "http": scenario_http,
@@ -2747,6 +2917,7 @@ SCENARIOS = {
     "tables": scenario_tables,
     "records": scenario_records,
     "quic": scenario_quic,
+    "dnsobs": scenario_dnsobs,
 }
 EXTRA = {"debug": scenario_debug}
 
