@@ -274,7 +274,9 @@ class TestTheDatapathTail:
   def test_the_report_says_who_decides_what(self):
     lines = l7ruleset.report(analyzer.analyze(parser.parse(TAIL)))
     assert lines == [
-      "l7: zone 'pods' holds tcp/443 (rule 1), tcp/443 (rule 2) for f-l7; "
+      # Rules on tls.* naming no protocol hold QUIC in pods' zones too.
+      "l7: zone 'pods' holds tcp/443 (rule 1), udp/443 (rule 1), "
+      "tcp/443 (rule 2), udp/443 (rule 2) for f-l7; "
       "f-l7 decides rules 1-2, and by the datapath's reading of rule 3 on "
       "and the default once per flow; fail closed: held while f-l7 is "
       "gone"]
