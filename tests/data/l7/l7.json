@@ -41,6 +41,16 @@
           ]
         },
         {
+          "rule": 1,
+          "proto": "udp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        },
+        {
           "rule": 2,
           "proto": "tcp",
           "ports": [
@@ -65,6 +75,16 @@
           ]
         },
         {
+          "rule": 3,
+          "proto": "udp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        },
+        {
           "rule": 4,
           "proto": "tcp",
           "ports": [],
@@ -73,6 +93,16 @@
         {
           "rule": 5,
           "proto": "tcp",
+          "ports": [
+            [
+              443,
+              443
+            ]
+          ]
+        },
+        {
+          "rule": 5,
+          "proto": "udp",
           "ports": [
             [
               443,
@@ -92,8 +122,11 @@
             "all": [
               {
                 "field": "pkt.proto",
-                "op": "eq",
-                "value": 6
+                "op": "in",
+                "values": [
+                  6,
+                  17
+                ]
               },
               {
                 "field": "pkt.dst_port",
@@ -153,8 +186,11 @@
             "all": [
               {
                 "field": "pkt.proto",
-                "op": "eq",
-                "value": 6
+                "op": "in",
+                "values": [
+                  6,
+                  17
+                ]
               },
               {
                 "field": "pkt.dst_port",
@@ -222,8 +258,11 @@
             "all": [
               {
                 "field": "pkt.proto",
-                "op": "eq",
-                "value": 6
+                "op": "in",
+                "values": [
+                  6,
+                  17
+                ]
               },
               {
                 "field": "pkt.dst_port",

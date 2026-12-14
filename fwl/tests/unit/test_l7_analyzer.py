@@ -65,12 +65,15 @@ class TestThePark:
   def test_a_block_without_l7_rules_has_none(self):
     assert _analyze(GATEWAY).programs[1].l7_park is None
 
-  def test_the_hold_is_the_packet_part_with_tcp(self):
+  def test_the_hold_is_the_packet_part_with_tcp_and_udp(self):
+    # A rule on tls.* naming no protocol holds TLS on TCP and in QUIC.
     hold = _analyze(GATEWAY).programs[0].l7_park.hold
     assert isinstance(hold, ast.OrOp) and len(hold.operands) == 2
     first, second = hold.operands
     assert first.operands[0].field.name == ast.FIELD_PROTO
-    assert first.operands[0].operand.proto == ast.Proto.TCP
+    assert first.operands[0].op == "in"
+    assert [i.proto for i in first.operands[0].operand.items] == [
+      ast.Proto.TCP, ast.Proto.UDP]
     assert [c.field.name for c in first.operands[1:]] == [
       ast.FIELD_DST_PORT]
     assert [c.field.name for c in second.operands[1:]] == [
@@ -83,6 +86,23 @@ class TestThePark:
       "drop if pkt.dst_port == 443 and tls.alpn contains \"h3\"\n"
       ).programs[0].l7_park
     assert isinstance(park.hold, ast.AndOp)
+
+  def test_http_alone_holds_tcp(self):
+    park = _analyze(
+      "@xdp(x)\ndrop if pkt.dst_port == 80 and http.host == \"a.example\"\n"
+      ).programs[0].l7_park
+    proto = park.hold.operands[0]
+    assert proto.op == "==" and proto.operand.proto == ast.Proto.TCP
+
+  @pytest.mark.parametrize("proto", ["tcp", "udp"])
+  def test_a_named_protocol_holds_it_alone(self, proto):
+    park = _analyze(
+      f"@xdp(x)\ndrop if pkt.proto == {proto} and pkt.dst_port == 443 and "
+      "tls.sni == \"a.example\"\n").programs[0].l7_park
+    assert l7_rules.rule_protos(
+      _analyze(f"@xdp(x)\ndrop if pkt.proto == {proto} and pkt.dst_port == "
+               "443 and tls.present\n").programs[0].rules[0]) == (proto,)
+    assert len(park.hold.operands) == 2
 
   def test_a_written_protocol_is_not_doubled(self):
     park = _analyze(
@@ -201,10 +221,16 @@ def _warnings(text: str) -> list[str]:
 
 
 class TestWarnings:
-  def test_quic_passes(self):
+  def test_quic_held_is_quiet(self):
+    # Phase 2: a rule on tls.sni naming no protocol holds QUIC too.
     msgs = _warnings("@xdp(x)\ndrop if pkt.dst_port == 443 and tls.sni == "
                      "\"a.example\"\nallow\n")
-    assert any("UDP/443" in m for m in msgs)
+    assert not any("UDP/443" in m for m in msgs)
+
+  def test_quic_passes_rules_for_tcp_alone(self):
+    msgs = _warnings("@xdp(x)\ndrop if pkt.proto == tcp and pkt.dst_port == "
+                     "443 and tls.sni == \"a.example\"\nallow\n")
+    assert any("UDP/443" in m and "hold TCP alone" in m for m in msgs)
 
   def test_quic_dropped_is_quiet(self):
     msgs = _warnings("@xdp(x)\ndrop if pkt.proto == udp and pkt.dst_port "

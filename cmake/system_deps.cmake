@@ -19,6 +19,8 @@ if(NOT TARGET CLI11::CLI11 AND TARGET CLI11)
 endif()
 # libyaml-cpp-dev
 find_package(yaml-cpp REQUIRED)
+# libssl-dev: libcrypto, for f-l7's QUIC Initial reader (AES, HMAC).
+find_package(OpenSSL REQUIRED)
 
 # cppzmq-dev and libzmq3-dev: the same fallback as the fetched build,
 # for a cppzmq without a CMake config.

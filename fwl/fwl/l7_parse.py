@@ -388,6 +388,29 @@ def parse_client_hello(data: bytes) -> Result:
     return _invalid(bad.reason)
   return Result(STATUS_OK, None, tls=facts, consumed=end)
 
+def parse_client_hello_message(data: bytes) -> Result:
+  """A bare ClientHello handshake message, as QUIC's CRYPTO stream
+  carries it (RFC 9001 § 4: no TLS records): f-l7's
+  `ParseClientHelloMessage`. `consumed` is the message's length."""
+  data = bytes(data)
+  if not data:
+    return _incomplete(HANDSHAKE_HEADER)
+  if data[0] != HANDSHAKE_CLIENT_HELLO:
+    return _invalid("not_client_hello")
+  if len(data) < HANDSHAKE_HEADER:
+    return _incomplete(HANDSHAKE_HEADER)
+  body = int.from_bytes(data[1:4], "big")
+  if body > MAX_HANDSHAKE:
+    return _invalid("handshake_too_long")
+  total = HANDSHAKE_HEADER + body
+  if len(data) < total:
+    return _incomplete(total)
+  try:
+    facts = _hello(data[HANDSHAKE_HEADER:total])
+  except _Bad as bad:
+    return _invalid(bad.reason)
+  return Result(STATUS_OK, None, tls=facts, consumed=total)
+
 def _method_prefix(data: bytes) -> str | None:
   """Whether data starts like a request line: "yes", "maybe" or None."""
   for i, b in enumerate(data[:MAX_METHOD + 1]):

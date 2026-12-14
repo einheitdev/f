@@ -69,12 +69,13 @@ FLAG_TRUNCATED = 0x01
 # in host order as conntrack keys them, the family (4 or 6, 0 for none).
 TUPLE_FORMAT = "16s16sHHB3x"
 # magic, version, kind, family, flags, zone_id, base_seq, ifindex,
-# egress_ifindex, l4_off, gso_size, len, tail, pkt_len, pad, ts_ns,
-# key (the routing view), wire (as the client sent it). `tail` is the
-# entry of the zone's datapath tail the park picked for the segment,
+# egress_ifindex, l4_off, gso_size, len, tail, pkt_len, proto, pad,
+# ts_ns, key (the routing view), wire (as the client sent it). `tail` is
+# the entry of the zone's datapath tail the park picked for the segment,
 # plus one, or 0 (`ast.L7Park.tail`; FWL_V04_SPEC.md § Layer 7, "The
-# datapath tail").
-EVENT_FORMAT = "<IBBBBIIIIHHHHIIQ" + TUPLE_FORMAT + TUPLE_FORMAT
+# datapath tail"). `proto` is the IP protocol of the copied packet, TCP
+# or UDP (QUIC); it was padding before QUIC, so 0 reads as TCP.
+EVENT_FORMAT = "<IBBBBIIIIHHHHIB3xQ" + TUPLE_FORMAT + TUPLE_FORMAT
 _EVENT = struct.Struct(EVENT_FORMAT)
 EVENT_SIZE = _EVENT.size
 TUPLE_SIZE = struct.calcsize("<" + TUPLE_FORMAT)
@@ -82,7 +83,7 @@ EVENT_OFFSETS = {
   "magic": 0, "version": 4, "kind": 5, "family": 6, "flags": 7,
   "zone_id": 8, "base_seq": 12, "ifindex": 16, "egress_ifindex": 20,
   "l4_off": 24, "gso_size": 26, "len": 28, "tail": 30, "pkt_len": 32,
-  "ts_ns": 40,
+  "proto": 36, "ts_ns": 40,
   "key": 48, "wire": 88,
 }
 
@@ -90,6 +91,17 @@ EVENT_OFFSETS = {
 COPY_MAX = 8192
 COPIES_PENDING = 64
 COPIES_MAX = COPIES_PENDING + 128
+# A pending UDP flow's datagrams copied at most: a QUIC client's first
+# Initials (LAYER7_REDESIGN.md § 4: a post-quantum ClientHello takes
+# two).
+COPIES_UDP = 4
+# QUIC versions 1 and 2 (RFC 9000, RFC 9369): the park reads a
+# datagram's long header far enough to know a 0-RTT or Handshake packet
+# from an Initial.
+QUIC_V1 = 0x00000001
+QUIC_V2 = 0x6B3343CF
+IPPROTO_TCP = 6
+IPPROTO_UDP = 17
 RINGS = 4
 RING_BYTES = 4 << 20
 # A heartbeat older than this is f-l7 gone (§ 2.12).
@@ -187,6 +199,9 @@ STATS = (
   # segment on the link the flow was forwarded by, dropped at the port's
   # egress by the link guard (`l7_guard.py`).
   "link_refused",
+  # A UDP flow's datagram made its entry PENDING: the flow's first one
+  # the park met, or one of a flow whose entry had no L7 state.
+  "udp_new",
 )
 STAT = {name: i for i, name in enumerate(STATS)}
 
@@ -426,6 +441,7 @@ class Event:
   wire: Tuple
   data: bytes
   tail: int = 0
+  proto: int = IPPROTO_TCP
 
 
 def address(family: int, raw: bytes) -> str:
@@ -450,7 +466,7 @@ def decode(raw: bytes) -> Event:
                      f"this one {len(raw)}")
   f = _EVENT.unpack_from(raw)
   (magic, version, kind, family, flags, zone_id, base_seq, ifindex,
-   egress_ifindex, l4_off, gso_size, length, tail, pkt_len, _pad2,
+   egress_ifindex, l4_off, gso_size, length, tail, pkt_len, proto,
    ts_ns) = f[:16]
   if magic != MAGIC:
     raise L7AbiError(f"magic 0x{magic:08X}, not 0x{MAGIC:08X}")
@@ -469,7 +485,7 @@ def decode(raw: bytes) -> Event:
     base_seq=base_seq, ifindex=ifindex, egress_ifindex=egress_ifindex,
     l4_off=l4_off, gso_size=gso_size, pkt_len=pkt_len, ts_ns=ts_ns,
     key=key, wire=wire, data=bytes(raw[EVENT_SIZE:EVENT_SIZE + length]),
-    tail=tail)
+    tail=tail, proto=proto or IPPROTO_TCP)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -530,6 +546,9 @@ def c_defines() -> str:
     f"#define FWL_L7_COPY_MAX {COPY_MAX}",
     f"#define FWL_L7_COPIES_PENDING {COPIES_PENDING}",
     f"#define FWL_L7_COPIES_MAX {COPIES_MAX}",
+    f"#define FWL_L7_UDP_COPIES {COPIES_UDP}",
+    f"#define FWL_L7_QUIC_V1 0x{QUIC_V1:08X}u",
+    f"#define FWL_L7_QUIC_V2 0x{QUIC_V2:08X}u",
     f"#define FWL_L7_RINGS {RINGS}",
     f"#define FWL_L7_HEARTBEAT_STALE_NS {HEARTBEAT_STALE_NS}ULL",
     f"#define FWL_L7_CFG_HEARTBEAT {CFG_HEARTBEAT}",
@@ -585,7 +604,8 @@ struct fwl_l7_event {
   __u16 len;
   __u16 tail;
   __u32 pkt_len;
-  __u32 pad2;
+  __u8  proto;
+  __u8  pad3[3];
   __u64 ts_ns;
   struct fwl_l7_tuple key;
   struct fwl_l7_tuple wire;

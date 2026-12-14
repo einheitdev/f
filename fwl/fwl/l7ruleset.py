@@ -114,16 +114,24 @@ def when(cond, zone: str) -> dict:
 _DATAPATH = {"any": []}
 
 
-def _with_tcp(rule: ast.Rule, zone: str) -> dict:
-  """An L7 rule's condition with the TCP its hold implies, as the
-  datapath holds it: a rule naming no protocol reads TCP flows."""
+_PROTO_NUMBERS = {"tcp": 6, "udp": 17}
+
+
+def _with_tcp(rule: ast.Rule, zone: str, tc: bool = False) -> dict:
+  """An L7 rule's condition with the protocols its hold implies, as the
+  datapath holds it: a rule naming no protocol reads TCP flows, and
+  QUIC's (UDP) too where it reads a tls.* field
+  (`l7_rules.rule_protos`)."""
   c = when(rule.condition, zone)
   has_proto = any(isinstance(n, ast.Comparison)
                   and n.field.name == ast.FIELD_PROTO
                   for n in l7_rules.packet_part(rule.condition))
   if has_proto:
     return c
-  tcp = {"field": ast.FIELD_PROTO, "op": "eq", "value": 6}
+  protos = [_PROTO_NUMBERS[p] for p in l7_rules.rule_protos(rule, tc)]
+  tcp = ({"field": ast.FIELD_PROTO, "op": "eq", "value": protos[0]}
+         if len(protos) == 1 else
+         {"field": ast.FIELD_PROTO, "op": "in", "values": protos})
   if "all" in c:
     return {"all": [tcp] + c["all"]}
   return {"all": [tcp, c]}
@@ -159,10 +167,11 @@ def _held(zp: ast.ZoneProgram) -> list[dict]:
         ports.extend([i.value, i.value] for i in o.items)
       elif isinstance(o, ast.IntLiteral):
         ports.append([o.value, o.value])
-    entry = {"rule": i, "proto": "tcp", "ports": ports}
-    if table is not None:
-      entry["port_table"] = table
-    out.append(entry)
+    for proto in l7_rules.rule_protos(r, zp.hook.is_tc):
+      entry = {"rule": i, "proto": proto, "ports": ports}
+      if table is not None:
+        entry["port_table"] = table
+      out.append(entry)
   return out
 
 
@@ -208,7 +217,8 @@ def ruleset(program: ast.Program, source_text: str | None = None
         continue
       # The datapath tail's entries f-l7 never reads: the park picks one.
       cond = (_DATAPATH if park.tail is not None and i >= park.tail
-              else _with_tcp(r, zp.zone_name) if l7_rules.is_l7_rule(r)
+              else _with_tcp(r, zp.zone_name, zp.hook.is_tc)
+              if l7_rules.is_l7_rule(r)
               else when(r.condition, zp.zone_name))
       entry = {
         "rule": i, "line": r.span.line,
@@ -256,7 +266,7 @@ def _ports_text(entry: dict) -> str:
            for lo, hi in entry["ports"]]
   if "port_table" in entry:
     parts.append(f"table {entry['port_table']}")
-  return "tcp/" + ",".join(parts)
+  return f"{entry['proto']}/" + ",".join(parts)
 
 
 def report(program: ast.Program) -> list[str]:

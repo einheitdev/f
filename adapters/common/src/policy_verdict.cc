@@ -176,8 +176,9 @@ auto ParseVerdictWords(const std::vector<std::string>& words)
   }
   if ((!q.sni.empty() || !q.host.empty()) && q.proto != "tcp") {
     return std::unexpected(std::string(
-        "a name is read from a TCP connection's first bytes: a TLS "
-        "ClientHello or an HTTP request (QUIC is not read yet)"));
+        "a name is asked of a TCP connection here: a TLS ClientHello or "
+        "an HTTP request (a rule on tls.* that names no protocol decides "
+        "QUIC on UDP the same way)"));
   }
   return q;
 }

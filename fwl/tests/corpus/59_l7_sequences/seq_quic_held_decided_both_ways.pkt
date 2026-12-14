@@ -1,0 +1,62 @@
+name: "QUIC: Initials held and read, decided both ways, the guard on Initials"
+# A rule on tls.sni naming no protocol holds QUIC on UDP/443 too. A
+# flow's first datagram makes its entry pending; each Initial is copied
+# to f-l7 and held. A post-quantum ClientHello takes two Initials, its
+# CRYPTO frames split and out of order as Chrome sends them: the first
+# leaves the flow pending, the second completes it and f-l7 allows it
+# by `redirect to wan`. A short header datagram then follows the
+# decision; a client Initial still goes to f-l7 (the guard of a QUIC
+# flow does not end: a server tells connections apart by their IDs).
+# A flow to a blocked name is denied: its later datagrams and the
+# server's are dropped.
+source_fw: |
+  table blocked { kind = fqdn max = 16 source = "/var/lib/f/tables/blocked.txt" }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  drop if pkt.dst_port == 443 and tls.sni in blocked
+  redirect to wan
+table_data:
+  blocked: ["*.tiktok.com=1"]
+ingress_zone: lan
+sequence:
+  - name: "the first Initial: pending, copied and held"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", pq=true, initials=2, chaos=true, part=0)
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: pending }
+  - name: "the second completes the hello: f-l7 allows it by the redirect"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", pq=true, initials=2, chaos=true, part=1)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 1 }
+  - name: "a short header datagram follows the decision"
+    builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, payload_hex="4100112233445566778899aabbccddeeff")
+    expected:
+      bpf_action: redirect
+      l7: { stats: { decided: 1 }, state: allow, rule: 1 }
+  - name: "the server's answer passes"
+    builder: udp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=443, dst_port=40000, payload_hex="4100112233")
+    expected:
+      bpf_action: redirect
+      l7: { stats: {}, state: allow, rule: 1 }
+  - name: "a client Initial on the allowed flow goes to f-l7 all the same"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com", pq=true, initials=2, chaos=true, part=0, pn=2)
+    expected:
+      bpf_action: drop
+      l7: { stats: { guard_copy: 1 }, state: allow, rule: 1 }
+  - name: "a flow to a blocked name: f-l7 denies its one Initial"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, sni="www.tiktok.com")
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: deny, rule: 0 }
+  - name: "its next datagram is dropped"
+    builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40001, dst_port=443, payload_hex="4100112233")
+    expected:
+      bpf_action: drop
+      l7: { stats: { deny_drop: 1 }, state: deny }
+  - name: "and the server's too"
+    builder: udp(src_ip="203.0.113.9", dst_ip="10.0.0.2", src_port=443, dst_port=40001, payload_hex="4100112233")
+    expected:
+      bpf_action: drop
+      l7: { stats: { reply_deny_drop: 1 }, state: deny }

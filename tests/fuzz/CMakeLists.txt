@@ -19,14 +19,15 @@ list(TRANSFORM F_L7_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/"
      OUTPUT_VARIABLE l7_fuzz_sources)
 add_library(l7-fuzz-core STATIC ${l7_fuzz_sources})
 target_include_directories(l7-fuzz-core PUBLIC ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(l7-fuzz-core PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(l7-fuzz-core PUBLIC nlohmann_json::nlohmann_json
+  OpenSSL::Crypto)
 target_compile_options(l7-fuzz-core PRIVATE ${F_FUZZ_FLAGS}
   -fsanitize=fuzzer-no-link)
 
-foreach(target tls http reassembly packets ruleset)
+foreach(target tls http reassembly packets ruleset quic)
   add_executable(fuzz_l7_${target} fuzz_l7_${target}.cc)
   target_include_directories(fuzz_l7_${target} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR})
+    ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tests)
   target_link_libraries(fuzz_l7_${target} PRIVATE l7-fuzz-core)
   target_compile_options(fuzz_l7_${target} PRIVATE ${F_FUZZ_FLAGS}
     -fsanitize=fuzzer)

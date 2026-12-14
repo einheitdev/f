@@ -435,6 +435,130 @@ auto ChecksumsOk(std::span<const uint8_t> packet) -> bool {
   return TcpSum(packet, *info) == 0;
 }
 
+auto ReadDatagram(std::span<const uint8_t> packet)
+    -> std::optional<DatagramInfo> {
+  constexpr size_t kUdpHeader = 8;
+  constexpr size_t kUdpLen = 4;
+  constexpr uint8_t kProtoUdp = 17;
+  if (packet.empty()) {
+    return std::nullopt;
+  }
+  DatagramInfo info;
+  size_t ip_end = 0;
+  auto version = static_cast<uint8_t>(packet[0] >> kNibbleBits);
+  if (version == kIp4Version) {
+    if (packet.size() < kIpv4Min) {
+      return std::nullopt;
+    }
+    info.family = kFamilyIpv4;
+    info.l3_len = static_cast<size_t>(packet[0] & kIhlMask) * kWordBytes;
+    if (info.l3_len < kIpv4Min || packet[kIp4Proto] != kProtoUdp ||
+        (Load16(packet, kIp4Frag) & kIp4FragMask) != 0) {
+      return std::nullopt;
+    }
+    ip_end = Load16(packet, kIp4TotalLen);
+  } else if (version == kIp6Version) {
+    if (packet.size() < kIpv6Len || packet[kIp6Next] != kProtoUdp) {
+      return std::nullopt;
+    }
+    info.family = kFamilyIpv6;
+    info.l3_len = kIpv6Len;
+    ip_end = kIpv6Len + Load16(packet, kIp6PayloadLen);
+  } else {
+    return std::nullopt;
+  }
+  if (ip_end > packet.size() || ip_end < info.l3_len + kUdpHeader) {
+    return std::nullopt;
+  }
+  size_t udp_len = Load16(packet, info.l3_len + kUdpLen);
+  if (udp_len < kUdpHeader || info.l3_len + udp_len > ip_end) {
+    return std::nullopt;
+  }
+  info.payload_at = info.l3_len + kUdpHeader;
+  info.payload_len = udp_len - kUdpHeader;
+  return info;
+}
+
+namespace {
+
+constexpr size_t kUdpCheck = 6;
+constexpr uint8_t kProtoUdpNumber = 17;
+
+/// The UDP checksum of the datagram `packet` (`info`), its field
+/// counted as it is.
+auto UdpSum(std::span<const uint8_t> packet, const DatagramInfo& info)
+    -> uint16_t {
+  uint64_t acc = 0;
+  if (info.family == kFamilyIpv4) {
+    acc = Sum(packet.subspan(kIp4Src, 2 * kIp4AddrLen), acc);
+  } else {
+    acc = Sum(packet.subspan(kIp6Src, 2 * kIp6AddrLen), acc);
+  }
+  size_t udp_len = info.payload_at - info.l3_len + info.payload_len;
+  acc += kProtoUdpNumber;
+  acc += udp_len;
+  acc = Sum(packet.subspan(info.l3_len, udp_len), acc);
+  return Fold(acc);
+}
+
+}  // namespace
+
+auto ForwardDatagram(std::span<const uint8_t> packet, std::span<uint8_t> out)
+    -> size_t {
+  auto info = ReadDatagram(packet);
+  if (!info) {
+    return 0;
+  }
+  size_t n = info->payload_at + info->payload_len;
+  if (out.size() < n) {
+    return 0;
+  }
+  auto dg = out.first(n);
+  std::ranges::copy(packet.first(n), dg.begin());
+  if (info->family == kFamilyIpv4) {
+    if (dg[kIp4Ttl] <= 1) {
+      return 0;
+    }
+    --dg[kIp4Ttl];
+    // The datagram ends where UDP says: what padding a copy carried
+    // after it is not sent on.
+    Store16(dg, kIp4TotalLen, static_cast<uint16_t>(n));
+    Store16(dg, kIp4Check, 0);
+    Store16(dg, kIp4Check, Fold(Sum(dg.first(info->l3_len), 0)));
+  } else {
+    if (dg[kIp6Hop] <= 1) {
+      return 0;
+    }
+    --dg[kIp6Hop];
+    Store16(dg, kIp6PayloadLen, static_cast<uint16_t>(n - kIpv6Len));
+  }
+  size_t check = info->l3_len + kUdpCheck;
+  if (info->family == kFamilyIpv4 && Load16(dg, check) == 0) {
+    return n;
+  }
+  Store16(dg, check, 0);
+  uint16_t sum = UdpSum(dg, *info);
+  // A computed 0 is sent as all ones (RFC 768).
+  Store16(dg, check, sum == 0 ? static_cast<uint16_t>(kSumMask) : sum);
+  return n;
+}
+
+auto DatagramChecksumsOk(std::span<const uint8_t> packet) -> bool {
+  auto info = ReadDatagram(packet);
+  if (!info) {
+    return false;
+  }
+  if (info->family == kFamilyIpv4) {
+    if (Fold(Sum(packet.first(info->l3_len), 0)) != 0) {
+      return false;
+    }
+    if (Load16(packet, info->l3_len + kUdpCheck) == 0) {
+      return true;
+    }
+  }
+  return UdpSum(packet, *info) == 0;
+}
+
 auto BuildErrorName(BuildError error) -> std::string_view {
   switch (error) {
     case BuildError::kNone:

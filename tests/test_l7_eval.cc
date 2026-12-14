@@ -116,9 +116,14 @@ TEST_F(L7CompiledTest, TheFileReads) {
   EXPECT_EQ(z.rules[3].action, Action::kRedirect);
   EXPECT_EQ(z.rules[3].to, "dmz");
   EXPECT_FALSE(z.rules[6].block_rule.has_value());
-  EXPECT_EQ(z.held.size(), 5U);
-  EXPECT_EQ(z.held[3].port_table, 1U);
-  EXPECT_TRUE(z.held[3].ports.empty());
+  // A rule on tls.* naming no protocol holds TCP and UDP (QUIC): an
+  // entry each; one on http.* (rule 4) TCP alone.
+  EXPECT_EQ(z.held.size(), 8U);
+  EXPECT_EQ(z.held[0].proto, kIpProtoTcp);
+  EXPECT_EQ(z.held[1].proto, kIpProtoUdp);
+  EXPECT_EQ(z.held[5].rule, 4U);
+  EXPECT_EQ(z.held[5].port_table, 1U);
+  EXPECT_TRUE(z.held[5].ports.empty());
   EXPECT_FALSE(z.bypass.has_value());
   EXPECT_EQ(Set().tables.at(2).kind, TableKind::kCidr4);
 }

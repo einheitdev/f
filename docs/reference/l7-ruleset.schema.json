@@ -87,7 +87,7 @@
             "required": ["rule", "proto", "ports"],
             "properties": {
               "rule": {"type": "integer", "minimum": 0},
-              "proto": {"const": "tcp"},
+              "proto": {"enum": ["tcp", "udp"]},
               "ports": {"description": "The destination ports held, as inclusive ranges; empty when they are held by `port_table` alone.", "type": "array", "items": {"$ref": "#/$defs/range"}},
               "port_table": {"description": "The id of a `port` table the destination port is held by, instead of or beside `ports`.", "type": "integer", "minimum": 0}
             }

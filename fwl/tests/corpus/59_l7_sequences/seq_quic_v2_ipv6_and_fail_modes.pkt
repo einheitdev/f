@@ -1,0 +1,46 @@
+name: "QUIC v2 over IPv6, a datagram that is not QUIC, and f-l7 gone"
+# QUIC version 2 has its own salt and labels (RFC 9369): f-l7 reads its
+# Initials as it reads version 1's. A datagram to 443 that is no QUIC
+# Initial is decided at once with no name. With f-l7 gone, a pending
+# flow's datagram is dropped (the zone fails closed: QUIC has no reset a
+# box could send), and decided again once it is back.
+source_fw: |
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  allow if pkt.dst_port == 443 and tls.sni ends_with ".example.com"
+  drop if pkt.proto == udp and pkt.dst_port == 443
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: "a version 2 Initial to an allowed name"
+    builder: quic6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40000, sni="www.example.com", version=2)
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: allow, rule: 0 }
+  - name: "its next datagram is allowed by the rule f-l7 decided by"
+    builder: udp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40000, dst_port=443, payload_hex="4100112233")
+    expected:
+      bpf_action: allow
+      l7: { stats: { decided: 1 }, state: allow, rule: 0 }
+  - name: "a version 2 Initial to another name: dropped by the next rule"
+    builder: quic6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40001, sni="www.other.test", version=2)
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: deny, rule: 1 }
+  - name: "a datagram that is not QUIC: no name, decided at once"
+    builder: udp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40002, dst_port=443, payload_hex="000102030405")
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 }, state: deny, rule: 1 }
+  - name: "f-l7 gone: a new flow's Initial is dropped (closed)"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40003, sni="www.example.com")
+    l7_heartbeat: stale
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, unavailable_drop: 1 }, state: pending }
+  - name: "f-l7 back: the client's next Initial is read and allowed"
+    builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40003, sni="www.example.com", pn=1)
+    expected:
+      bpf_action: drop
+      l7: { stats: { copy: 1 }, state: allow, rule: 0 }

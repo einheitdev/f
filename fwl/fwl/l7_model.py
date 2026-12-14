@@ -29,6 +29,7 @@ ACK = 0x10
 
 # What the park's parse found.
 TCP = "tcp"
+UDP = "udp"
 FRAG = "frag"
 MALFORMED = "malformed"
 OTHER = "other"
@@ -48,6 +49,10 @@ class Segment:
   # No IPv4 options and no IPv6 extension headers: a segment the tc
   # companion rewrites into RSTs.
   plain: bool = True
+  # A UDP datagram whose first packet is a QUIC long header that is not
+  # a version 1 or 2 0-RTT or Handshake packet (`quic_guarded`): after
+  # an ALLOW it still goes to f-l7.
+  quic: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -70,6 +75,9 @@ class Outcome:
   up: int | None = None
   tx: bool = False
   local: bool = False
+  # A second slot the segment moves: `udp_new` where a UDP datagram
+  # turned its flow PENDING.
+  also: str | None = None
 
 
 def _sub32(a: int, b: int) -> int:
@@ -104,6 +112,79 @@ def closed(state: int) -> bool:
   return (state & 0x30) == 0x30 or bool(state & 0x04)
 
 
+def quic_guarded(payload: bytes) -> bool:
+  """`fwl_l7_quic_guarded`: whether a datagram of an allowed flow goes
+  to f-l7 all the same. A QUIC long header (the first byte's top bit)
+  that is not a version 1 or 2 0-RTT or Handshake packet: an Initial,
+  or another version's."""
+  if len(payload) < 5 or not payload[0] & 0x80:
+    return False
+  version = int.from_bytes(payload[1:5], "big")
+  t = (payload[0] >> 4) & 3
+  if version == l7_abi.QUIC_V1 and t in (1, 2):
+    return False
+  if version == l7_abi.QUIC_V2 and t in (2, 3):
+    return False
+  return True
+
+
+def udp_base(now: int) -> int:
+  """`fwl_l7_udp_base`: a UDP flow's `l7_base`, a stamp of the time it
+  turned PENDING, never 0."""
+  return ((now >> 10) & 0xFFFFFFFF) | 1
+
+
+def park_udp(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
+             fail_open: bool) -> tuple[Outcome, CtValue | None]:
+  """`fwl_l7_park_udp`: a UDP datagram the hold predicate matched. Its
+  flow turns PENDING at the first datagram the park meets (the entry
+  made, or one without an L7 state taken over), and is copied and held
+  while pending, `COPIES_UDP` copies at most. After an ALLOW a datagram
+  passes, but a QUIC Initial (`seg.quic`) still goes to f-l7. f-l7 gone:
+  dropped (closed) or allowed uninspected (bypass)."""
+  r = dataclasses.replace
+  stat = None
+  if entry is None:
+    e = CtValue(last_seen_ns=now, packets=1, state=0x01,
+                l7_state=l7_abi.L7_PENDING, l7_base=udp_base(now),
+                l7_rule=l7_abi.RULE_NONE)
+    stat = "udp_new"
+  elif entry.l7_state == l7_abi.L7_NONE:
+    e = r(entry, l7_base=udp_base(now), l7_guard=0, l7_released=0,
+          l7_copies=0, l7_rule=l7_abi.RULE_NONE,
+          l7_state=l7_abi.L7_PENDING)
+    stat = "udp_new"
+  else:
+    e = entry
+  e = r(e, last_seen_ns=now)
+
+  def out(drop, s, copy=None):
+    return Outcome(drop, copy=copy, stat=s, also=stat)
+  if e.l7_state == l7_abi.L7_DENY:
+    return out(True, "deny_drop"), e
+  if e.l7_state == l7_abi.L7_ALLOW:
+    if not seg.quic:
+      return out(False, "decided"), e
+    if stale(now, heartbeat):
+      if fail_open:
+        return out(False, "guard_stale"), e
+      return out(True, "unavailable_drop"), e
+    if e.l7_copies < l7_abi.COPIES_MAX:
+      return (out(True, "guard_copy", l7_abi.KIND_GUARD),
+              r(e, l7_copies=e.l7_copies + 1))
+    return out(True, "guard_drop"), e
+  if stale(now, heartbeat):
+    if fail_open:
+      return out(False, "unavailable_bypass"), r(
+        e, l7_guard=0, l7_rule=l7_abi.RULE_BYPASS,
+        l7_state=l7_abi.L7_ALLOW)
+    return out(True, "unavailable_drop"), e
+  if e.l7_copies < l7_abi.COPIES_UDP:
+    return (out(True, "copy", l7_abi.KIND_PENDING),
+            r(e, l7_copies=e.l7_copies + 1))
+  return out(True, "copy_cap"), e
+
+
 def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
          fail_open: bool, tc: bool = False,
          local: bool = False) -> tuple[Outcome, CtValue | None]:
@@ -121,10 +202,12 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
     return Outcome(True, stat="frag_drop"), entry
   if seg.parsed == MALFORMED:
     return Outcome(True, stat="malformed"), entry
-  if seg.parsed != TCP:
+  if seg.parsed not in (TCP, UDP):
     return Outcome(False), entry
   if local:
     return Outcome(False, stat="local", local=True), entry
+  if seg.parsed == UDP:
+    return park_udp(entry, seg, now, heartbeat, fail_open)
   r = dataclasses.replace
   if seg.flags & (SYN | ACK) == SYN:
     # A Fast Open SYN is a SYN to the park; a forward of it goes up.
@@ -185,8 +268,10 @@ def park(entry: CtValue | None, seg: Segment, now: int, heartbeat: int,
 
 def reply(entry: CtValue | None, seg: Segment,
           now: int) -> tuple[Outcome, CtValue | None]:
-  """The server-facing side, on the flow's reverse key."""
-  if seg.parsed != TCP or entry is None:
+  """The server-facing side, on the flow's reverse key: a denied flow's
+  replies dropped, TCP's and UDP's; a TCP acknowledgment past the guard
+  ends it."""
+  if seg.parsed not in (TCP, UDP) or entry is None:
     return Outcome(False), entry
   if entry.l7_state == l7_abi.L7_NONE:
     return Outcome(False), entry

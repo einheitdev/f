@@ -104,10 +104,21 @@ Scenarios, each with its control (`--only` picks):
   records   `l7_names = all`: an allowed name is a flow record (fwd's
             `flows`, hook `l7`, the rule and the name), and f-l7 bounds
             how many a second a zone makes (`--names-per-s`).
+  quic      HTTP/3 through the same rules (LAYER7_REDESIGN.md § 4): an
+            allowed name connects (aioquic's client, QUIC v1 and v2,
+            IPv4 and IPv6, and curl --http3-only with its two-Initial
+            post-quantum hello), a denied one does not and its hello
+            never reaches the server; a second connection on an allowed
+            tuple is decided for itself (the guard); a server's Retry;
+            UDP to a held port that is not QUIC, decided with no name;
+            handshake times against the box with no rule by name (no
+            probe timeout added); f-l7 gone, a new flow held. Needs a
+            Python with aioquic (`--quic-python`), else it is skipped.
 
 Run as root; it puts itself in a network and mount namespace of its own
 (nothing of the host's network, /run or bpffs is touched):
-  sudo tests/system/test_l7_park.py --fwd build/fwd --f-l7 build/f-l7
+  sudo tests/system/test_l7_park.py --fwd build/fwd --f-l7 build/f-l7 \
+      [--quic-python <a python with aioquic>]
 Exits 0 when every check passes, 1 otherwise, 77 when not root.
 """
 import argparse
@@ -128,6 +139,7 @@ PEERS = os.path.join(HERE, "l7", "l7_peers.py")
 # fwd pins the park's tally here, by name (fd.yaml `pin_path`).
 STATS_PIN = "/sys/fs/bpf/f/fwl_l7_stats"
 PKTCMP = os.path.join(HERE, "l7", "pktcmp.py")
+QUIC_PEER = os.path.join(HERE, "l7", "quic_peer.py")
 ATTACK = os.path.join(HERE, "l7", "attack.py")
 # The evasion client's source: on no interface of the client's
 # namespace, so its own stack never answers the server's segments.
@@ -182,6 +194,12 @@ drop
 # The deny rules' index in the lan block, as drop events name them.
 SNI_RULE = 1
 HOST_RULE = 2
+# The same box with no rule by name: what a held connection is timed
+# against.
+NOL7_POLICY = "".join(
+    line for line in POLICY.splitlines(keepends=True)
+    if "tls." not in line and "http." not in line)
+assert "tls." not in NOL7_POLICY
 
 # `bypass` needs one way forward after the L7 rules: IPv4 alone here.
 # The box's own server on its LAN address, admitted after the rules by
@@ -348,6 +366,8 @@ class Bench:
     self.isp2 = None
     self.dmz = None
     self.peer_srvs = []
+    self.quic_srvs = []
+    self.quic_log = None
     self.fwd = None
     self.l7 = None
     self.srv = None
@@ -465,7 +485,7 @@ class Bench:
     """Everything this bench started."""
     self.stop_l7()
     self.stop_fwd()
-    for p in [self.srv] + self.peer_srvs:
+    for p in [self.srv] + self.peer_srvs + self.quic_srvs:
       if p is not None and p.poll() is None:
         p.kill()
     for ns in (self.client, self.server, self.isp2, self.dmz):
@@ -717,6 +737,217 @@ class Bench:
       p.send_signal(signal.SIGTERM)
       p.wait(timeout=5)
     return [path for _, path in caps]
+
+
+def quic_up(b):
+  """The HTTP/3 servers, once: on the server's addresses (443), and one
+  that sends every connection a Retry first on the internet host's.
+  False when the QUIC peer's Python has no aioquic."""
+  if b.quic_srvs:
+    return True
+  py = b.args.quic_python
+  if sh([py, "-c", "import aioquic"]).returncode != 0:
+    return False
+  cert = os.path.join(b.work, "cert.pem")
+  key = os.path.join(b.work, "key.pem")
+  b.quic_log = os.path.join(b.work, "quic.jsonl")
+  for extra, addrs in (([], [SERVER4, SERVER6]), (["--retry"], [INTERNET])):
+    p = b.server.popen([py, QUIC_PEER, "server", cert, key, b.quic_log]
+                       + addrs + extra, stdout=subprocess.PIPE, text=True)
+    p.stdout.readline()
+    b.quic_srvs.append(p)
+  # A UDP echo on 8443, which the policy holds too: a flow that is not
+  # QUIC.
+  p = b.server.popen([sys.executable, "-c", UDP_ECHO, SERVER4, "8443"],
+                     stdout=subprocess.PIPE, text=True)
+  p.stdout.readline()
+  b.quic_srvs.append(p)
+  return True
+
+
+# A UDP echo server, for a held UDP/443 flow that is no QUIC.
+UDP_ECHO = """
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], int(sys.argv[2])))
+print("ready", flush=True)
+while True:
+  data, peer = s.recvfrom(65535)
+  s.sendto(data, peer)
+"""
+
+# A UDP client: one datagram, its echo awaited; the round trip in ms.
+UDP_PING = """
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2.0)
+t0 = time.monotonic()
+s.sendto(b"not quic at all", (sys.argv[1], int(sys.argv[2])))
+try:
+  data, _ = s.recvfrom(65535)
+  print("echo", data == b"not quic at all",
+        round((time.monotonic() - t0) * 1000, 3))
+except OSError as e:
+  print("none", e)
+"""
+
+
+def quic_clients(b, addr, sni, version="1", count=1, timeout=4.0,
+                 local_port=0):
+  """aioquic's HTTP/3 client from the client namespace: one dict a
+  connection (`ok`, `body`, `handshake_ms`)."""
+  argv = [b.args.quic_python, QUIC_PEER, "client", addr, sni, "--version",
+          version, "--count", str(count), "--timeout", str(timeout),
+          "--local-port", str(local_port)]
+  r = sh(b.client.argv(argv), timeout=count * timeout + 30)
+  return [json.loads(line) for line in r.stdout.splitlines()
+          if line.startswith("{")]
+
+
+def quic_names(b):
+  """The server names of every ClientHello the HTTP/3 servers read."""
+  try:
+    with open(b.quic_log, encoding="utf-8") as f:
+      return [json.loads(line).get("sni") for line in f if line.strip()]
+  except OSError:
+    return []
+
+
+def percentile(values, q):
+  """The `q` quantile of `values` (nearest rank), or None."""
+  if not values:
+    return None
+  s = sorted(values)
+  return s[min(len(s) - 1, max(0, round(q * (len(s) - 1))))]
+
+
+def handshakes(b, n, sni):
+  """`n` aioquic handshakes' times (ms), curl's TLS handshake over
+  HTTP/3 (`time_appconnect`, ms), and curl's over TCP for reference,
+  one connection after another."""
+  rs = quic_clients(b, SERVER4, sni, count=n)
+  aq = [r["handshake_ms"] for r in rs if r.get("ok")]
+  cu, tcp = [], []
+  for opts, out in (("--http3-only", cu), ("", tcp)):
+    for _ in range(n):
+      r = b.client.run(
+          f"curl -sk {opts} --max-time 4 -o /dev/null "
+          f"-w '%{{time_appconnect}}' --resolve {sni}:443:{SERVER4} "
+          f"https://{sni}/")
+      if r.returncode == 0:
+        out.append(float(r.stdout) * 1000)
+  return aq, cu, tcp
+
+
+def scenario_quic(b):
+  """QUIC (HTTP/3) by name: Initials held, read and re-injected."""
+  print("quic: HTTP/3 allowed and denied by the ClientHello in Initials")
+  if not quic_up(b):
+    print(f"  SKIP: {b.args.quic_python} has no aioquic "
+          f"(python3-aioquic, or --quic-python)")
+    return
+  use_policy(b, POLICY, "bundle")
+  before = b.park_stats()
+  rs = quic_clients(b, SERVER4, "www.good.example")
+  check("an allowed name connects over QUIC v1 (aioquic)",
+        rs and rs[0].get("ok") and
+        "sni=www.good.example" in rs[0].get("body", ""), rs)
+  rc, body, _ = b.curl("https://curl.good.example/", "curl.good.example",
+                       443, opts="--http3-only")
+  check("and with curl --http3-only (a two-Initial post-quantum hello)",
+        rc == 0 and "quic sni=curl.good.example" in body,
+        f"curl {rc} {body!r}")
+  rs = quic_clients(b, SERVER4, "x.bad.example", timeout=2.5)
+  check("a denied name does not connect", rs and not rs[0].get("ok"), rs)
+  rc, _, took = b.curl("https://y.bad.example/", "y.bad.example", 443,
+                       opts="--http3-only", timeout=3)
+  check("nor with curl (no reset in QUIC: it waits out its timeout)",
+        rc != 0, f"curl {rc} in {took:.2f}s")
+  names = quic_names(b)
+  check("the server read the allowed hellos and never a denied one",
+        "www.good.example" in names and "curl.good.example" in names and
+        not any((n or "").endswith(".bad.example") for n in names), names)
+  evs = [e for e in b.drops() if e.get("hook") == "l7"]
+  check("a drop event names the rule and the name",
+        any(e.get("name") == "x.bad.example" and
+            e.get("rule_index") == SNI_RULE and e.get("src") == "10.0.0.2"
+            for e in evs), evs[-3:])
+  for version in ("2",):
+    rs = quic_clients(b, SERVER4, "v2.good.example", version=version)
+    check(f"QUIC v{version}: an allowed name connects",
+          rs and rs[0].get("ok") and "version=0x6b3343cf" in
+          rs[0].get("body", ""), rs)
+    rs = quic_clients(b, SERVER4, "v2.bad.example", version=version,
+                      timeout=2.5)
+    check(f"QUIC v{version}: a denied name does not", rs and not
+          rs[0].get("ok"), rs)
+  rs = quic_clients(b, SERVER6, "v6.good.example")
+  check("IPv6: an allowed name connects", rs and rs[0].get("ok"), rs)
+  rs = quic_clients(b, SERVER6, "v6.bad.example", timeout=2.5)
+  check("IPv6: a denied name does not", rs and not rs[0].get("ok"), rs)
+  # The guard: a second connection on an allowed tuple (a QUIC server
+  # tells connections apart by their IDs) is decided for itself.
+  port = 42443
+  first = quic_clients(b, SERVER4, "www.good.example", local_port=port)
+  second = quic_clients(b, SERVER4, "z.bad.example", local_port=port,
+                        timeout=2.5)
+  third = quic_clients(b, SERVER4, "again.good.example", local_port=port)
+  check("one tuple: an allowed connection, then a denied one on the same "
+        "tuple refused, then an allowed one again",
+        first and first[0].get("ok") and second and
+        not second[0].get("ok") and third and third[0].get("ok"),
+        (first, second, third))
+  check("the server never read the second connection's hello",
+        "z.bad.example" not in quic_names(b), quic_names(b))
+  # Retry: the client's Initial after it carries a new DCID and a token,
+  # and is read with that DCID's keys.
+  rs = quic_clients(b, INTERNET, "retry.good.example")
+  check("a server's Retry: the connection completes", rs and
+        rs[0].get("ok"), rs)
+  r = b.client.run(f"{sys.executable} -c '{UDP_PING}' {SERVER4} 8443")
+  check("UDP to a held port that is not QUIC: decided with no name, "
+        "allowed, echoed", r.stdout.startswith("echo True"), r.stdout)
+  after = b.park_stats()
+  grew = {k: after.get(k, 0) - before.get(k, 0) for k in
+          ("udp_new", "copy", "guard_copy", "deny_drop")}
+  check("the park held UDP flows and guarded Initials", grew["udp_new"] >= 8
+        and grew["copy"] >= 8 and grew["guard_copy"] >= 1, grew)
+  c = b.counters()
+  check("f-l7 read and re-injected them", c.get("quic_flows", 0) >= 8 and
+        c.get("quic_sent", 0) >= 6 and c.get("quic_guard_sent", 0) >= 1
+        and c.get("quic_guard_dropped", 0) >= 1, {
+            k: v for k, v in c.items() if k.startswith("quic")})
+  # The handshake through the park against the same box with no rule by
+  # name: re-injection, not hold-by-drop, so no probe timeout (about a
+  # second before an RTT sample, RFC 9002) is added.
+  n = 20
+  aq_l7, cu_l7, tcp_l7 = handshakes(b, n, "t.good.example")
+  use_policy(b, NOL7_POLICY, "nol7")
+  aq_0, cu_0, tcp_0 = handshakes(b, n, "t.good.example")
+  use_policy(b, POLICY, "bundle")
+  for label, a, z in (("aioquic", aq_l7, aq_0), ("curl h3", cu_l7, cu_0),
+                      ("curl tcp", tcp_l7, tcp_0)):
+    print(f"  {label} handshake ms, held / no L7: p50 "
+          f"{percentile(a, 0.5)} / {percentile(z, 0.5)}, p90 "
+          f"{percentile(a, 0.9)} / {percentile(z, 0.9)}, max "
+          f"{max(a, default=None)} / {max(z, default=None)}")
+  check(f"{n} held handshakes each, none near a probe timeout (all under "
+        f"250 ms)", len(aq_l7) == n and len(cu_l7) == n and
+        max(aq_l7 + cu_l7) < 250, (aq_l7, cu_l7))
+  check("the median within 10 ms of the box with no rule by name",
+        percentile(aq_l7, 0.5) - percentile(aq_0, 0.5) < 10 and
+        percentile(cu_l7, 0.5) - percentile(cu_0, 0.5) < 10,
+        (percentile(aq_l7, 0.5), percentile(aq_0, 0.5),
+         percentile(cu_l7, 0.5), percentile(cu_0, 0.5)))
+  # f-l7 gone: the zone fails closed, and QUIC has no reset to send.
+  b.stop_l7()
+  time.sleep(1.2)
+  rs = quic_clients(b, SERVER4, "stopped.good.example", timeout=2.0)
+  check("f-l7 gone: a new QUIC flow is held (closed)", rs and
+        not rs[0].get("ok"), rs)
+  check("f-l7 back", b.start_l7(), b.l7_text()[-1000:])
+  rs = quic_clients(b, SERVER4, "back.good.example")
+  check("and the next one connects", rs and rs[0].get("ok"), rs)
 
 
 def scenario_sni(b):
@@ -2414,6 +2645,7 @@ SCENARIOS = {
     "restart": scenario_restart,
     "tables": scenario_tables,
     "records": scenario_records,
+    "quic": scenario_quic,
 }
 EXTRA = {"debug": scenario_debug}
 
@@ -2426,6 +2658,9 @@ def main():
                   default=os.path.join(HERE, "../../build/f-l7"))
   ap.add_argument("--fwl-root", default=os.path.join(HERE, "../../fwl"))
   ap.add_argument("--only", nargs="*", default=None)
+  ap.add_argument("--quic-python", default=sys.executable,
+                  help="a Python with aioquic, for the quic scenario's "
+                  "HTTP/3 server and client (python3-aioquic)")
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()

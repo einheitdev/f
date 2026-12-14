@@ -171,6 +171,29 @@ def _function_l7_only(body):
       yield from _function_l7_only(sub)
 
 
+def reads_tls(node) -> bool:
+  """True when `node` compares a `tls.*` field, which QUIC carries too."""
+  return any(c.field.startswith("tls.") for c in l7_compares(node))
+
+
+def rule_protos(rule: ast.Rule, tc: bool = False) -> tuple[str, ...]:
+  """The protocols an L7 rule holds: the one its packet part names, or,
+  naming none, TCP, and UDP as well when it reads a `tls.*` field (TLS
+  in QUIC, LAYER7_REDESIGN.md § 4 and § 6 rule 4). Rule 4 has refused
+  any other protocol by the time this is asked. In a tc block (`tc`,
+  an endpoints zone's park) TCP alone: QUIC is read at a gateway's
+  `@xdp` park only, for now (the widest Kubernetes pods' program has no
+  room for it: FWL_V04_SPEC.md § Layer 7, "QUIC")."""
+  for c in datapath_part(rule.condition):
+    if (isinstance(c, ast.Comparison) and c.lookup is None
+        and c.field.name == ast.FIELD_PROTO
+        and isinstance(c.operand, ast.ProtoLiteral)):
+      return (c.operand.proto.value,)
+  if tc:
+    return ("tcp",)
+  return ("tcp", "udp") if reads_tls(rule.condition) else ("tcp",)
+
+
 def l7_part(cond) -> list:
   """The conjuncts of an L7 rule's condition that read L7 fields."""
   return [c for c in conjuncts(cond) if reads_l7(c)]
@@ -197,8 +220,9 @@ def _check_compare(cmp: ast.L7Compare) -> None:
   f = cmp.field
   if f.startswith("quic."):
     raise _err(
-      f"'{f}' comes with QUIC, which f-l7 does not read yet (phase 2); "
-      f"`tls.*` will cover TLS in QUIC then", cmp.span)
+      f"'{f}' is not read yet: f-l7 reads a QUIC flow's ClientHello, and "
+      f"`tls.*` covers TLS in QUIC as on TCP; `pkt.proto == udp` says "
+      f"QUIC alone", cmp.span)
   if f in _PER_REQUEST or (f.startswith("http.") and f not in ast.L7_FIELDS):
     raise _err(
       f"'{f}' is not provided: f decides once per connection, on its "
@@ -363,7 +387,7 @@ def _held_ports_unbounded(cmp: ast.Comparison) -> int:
           ">=": 65536 - v}.get(cmp.op, 65536)
 
 
-def _check_hold(rule: ast.Rule, zone: str) -> None:
+def _check_hold(rule: ast.Rule, zone: str, tc: bool = False) -> None:
   """Rule 4: the packet part bounds pkt.proto and pkt.dst_port, where
   the datapath reads it (an `l7_only` table does not bound what the
   datapath holds)."""
@@ -372,15 +396,23 @@ def _check_hold(rule: ast.Rule, zone: str) -> None:
             and c.lookup is None and c.field.name == ast.FIELD_PROTO]
   for c in protos:
     if not (c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)
-            and c.operand.proto == ast.Proto.TCP):
-      if (c.op == "==" and isinstance(c.operand, ast.ProtoLiteral)
-          and c.operand.proto == ast.Proto.UDP):
+            and c.operand.proto in (ast.Proto.TCP, ast.Proto.UDP)):
+      raise _err("an L7 rule holds TCP, or UDP for QUIC: write `pkt.proto "
+                 "== tcp` or `pkt.proto == udp`, or leave the protocol out "
+                 "(a rule on tls.* then holds both)", c.span)
+    if c.operand.proto == ast.Proto.UDP and tc:
+      raise _err(
+        "QUIC is read at a gateway's @xdp park only, for now: an "
+        "endpoints zone's @tc_ingress holds TCP (`pkt.proto == tcp`, or "
+        "leave the protocol out)", c.span)
+    if c.operand.proto == ast.Proto.UDP:
+      http = [n for n in l7_compares(rule.condition)
+              if n.field.startswith("http.")]
+      if http:
         raise _err(
-          "f-l7 reads TCP flows only; QUIC (UDP) is phase 2. Until then "
-          "drop it on this zone: `drop if pkt.proto == udp and "
-          "pkt.dst_port == 443`", c.span)
-      raise _err("an L7 rule holds TCP: write `pkt.proto == tcp` or "
-                 "leave the protocol out", c.span)
+          f"'{http[0].field}' is HTTP/1 on TCP, which a UDP flow never "
+          f"carries: f-l7 reads QUIC on UDP, and `tls.*` alone there",
+          http[0].span)
   ports = [c for c in part if isinstance(c, ast.Comparison)
            and c.lookup is None and c.field.name == ast.FIELD_DST_PORT]
   bounded = [c for c in ports if _port_count(c) is not None]
@@ -436,18 +468,31 @@ def _bypass_index(zp: ast.ZoneProgram, first: int, span) -> int:
 
 
 def _hold(zp: ast.ZoneProgram, l7_rules: list) -> ast.Condition:
-  """The hold predicate: any L7 rule's packet part, TCP implied."""
+  """The hold predicate: any L7 rule's packet part, with the protocols
+  it holds where it names none (`rule_protos`: TCP, and UDP for a rule
+  on tls.*)."""
   alts = []
   for r in l7_rules:
     part = datapath_part(r.condition)
     has_proto = any(isinstance(c, ast.Comparison) and c.lookup is None
                     and c.field.name == ast.FIELD_PROTO for c in part)
     if not has_proto:
-      tcp = ast.Comparison(
-        field=ast.FieldRef(name=ast.FIELD_PROTO, span=r.span), op="==",
-        operand=ast.ProtoLiteral(proto=ast.Proto.TCP, span=r.span),
-        span=r.span)
-      part = [tcp] + part
+      protos = rule_protos(r, zp.hook.is_tc)
+      field = ast.FieldRef(name=ast.FIELD_PROTO, span=r.span)
+      if len(protos) == 1:
+        held = ast.Comparison(
+          field=field, op="==",
+          operand=ast.ProtoLiteral(proto=ast.Proto(protos[0]),
+                                   span=r.span),
+          span=r.span)
+      else:
+        held = ast.Comparison(
+          field=field, op="in",
+          operand=ast.ListLiteral(
+            items=[ast.ProtoLiteral(proto=ast.Proto(p), span=r.span)
+                   for p in protos], span=r.span),
+          span=r.span)
+      part = [held] + part
     alt = (part[0] if len(part) == 1
            else ast.AndOp(operands=part, span=r.span))
     if all(_key(alt) != _key(a) for a in alts):
@@ -582,7 +627,8 @@ def held_ports(l7_rules: list) -> list:
   return sorted(out)
 
 
-def bypasses_l7(rule: ast.Rule, ports: list) -> bool:
+def bypasses_l7(rule: ast.Rule, ports: list,
+                protos: tuple[str, ...] = ("tcp",)) -> bool:
   """Whether `rule`, above a block's first L7 rule, forwards the
   established packets of a flow the block holds for f-l7 (the
   established shortcut without `and not l7`).
@@ -590,23 +636,30 @@ def bypasses_l7(rule: ast.Rule, ports: list) -> bool:
   The park passes a held flow's handshake and holds its first data,
   which is established, as is every later segment; a forwarding rule
   above the park that matches them lets them through whatever f-l7
-  decides. So: the rule forwards, tests the conntrack state (a rule
-  that does not forwards the flow whatever its state, and it is never
-  held at all), and for some held port may match a held packet in the
-  established state (`l7` true). Tests this cannot decide (addresses,
+  decides. A held QUIC flow's datagrams are held the same way, so
+  `protos` names UDP where the block holds it. So: the rule forwards,
+  tests the conntrack state (a rule that does not forwards the flow
+  whatever its state, and it is never held at all), and for some held
+  protocol and port may match a held packet in the established state
+  (`l7` true). Tests this cannot decide (addresses,
   tables, a port table's ports) are read as possibly true."""
   if rule.action not in _FORWARDING:
     return False
   if not _has(rule.condition, ast.ConntrackStateCompare):
     return False
   return any(
-    _tri(rule.condition, "tcp", port, ast.CtState.ESTABLISHED,
+    _tri(rule.condition, proto, port, ast.CtState.ESTABLISHED,
          True) is not False
-    for port in ports)
+    for proto in protos for port in ports)
 
 
 def _passes_quic(zp: ast.ZoneProgram, l7_rules: list) -> bool:
-  """Whether the block may forward a UDP/443 packet (decision 6)."""
+  """Whether the block may forward a UDP/443 packet its L7 rules do not
+  hold (decision 6, as phase 2 leaves it: a rule on tls.* that names no
+  protocol holds QUIC too, and is not this warning's)."""
+  hold = _hold(zp, l7_rules)
+  if _tri(hold, "udp", 443) is not False:
+    return False
   for r in zp.rules:
     if r in l7_rules:
       continue
@@ -641,12 +694,13 @@ def _warn(program: ast.Program, zp: ast.ZoneProgram,
   if reads_sni and _passes_quic(zp, l7_rules):
     program.warnings.append(FwlWarning(
       message=(
-        f"zone '{zp.zone_name}' has tls.sni rules and passes UDP/443: a "
-        f"browser that speaks QUIC (HTTP/3) reaches those names "
-        f"uninspected until f-l7 reads QUIC (phase 2). Until then drop "
-        f"it, and browsers fall back to TCP within a second: `drop if "
-        f"pkt.proto == udp and pkt.dst_port == 443` above the rules "
-        f"that pass it"),
+        f"zone '{zp.zone_name}' has tls.sni rules that hold TCP alone "
+        f"(`pkt.proto == tcp`) and passes UDP/443: a browser that speaks "
+        f"QUIC (HTTP/3) reaches those names uninspected. Leave the "
+        f"protocol out of the rules, and f-l7 reads QUIC's ClientHello "
+        f"too; or drop it, and browsers fall back to TCP within a "
+        f"second: `drop if pkt.proto == udp and pkt.dst_port == 443` "
+        f"above the rules that pass it"),
       span=l7_rules[0].span))
   allow = _sni_allow_list(l7_rules)
   observes = any(r.action == ast.Action.OBSERVE
@@ -668,9 +722,11 @@ def _check_shortcuts(zp: ast.ZoneProgram, first: int,
   flow's packets past f-l7's decision. Refused at compile and check
   only: fwd loads a bundle compiled before this rule as it was."""
   ports = held_ports(l7_rules)
+  protos = tuple(sorted({p for r in l7_rules
+                         for p in rule_protos(r, zp.hook.is_tc)}))
   first_line = zp.rules[first].span.line
   for r in zp.rules[:first]:
-    if not bypasses_l7(r, ports):
+    if not bypasses_l7(r, ports, protos):
       continue
     raise _err(
       f"zone '{zp.zone_name}': the rule on line {r.span.line} forwards "
@@ -858,7 +914,7 @@ def _check_block(program: ast.Program, zp: ast.ZoneProgram,
     for c in packet_part(r.condition):
       for n in _leaves(c):
         _check_tuple_leaf(n, decls, "an L7 rule", first_rule, first_rule)
-    _check_hold(r, zp.zone_name)
+    _check_hold(r, zp.zone_name, zp.hook.is_tc)
   # Rules 5 and 8: what follows the first L7 rule. Rule 10: what follows
   # the last (the tail) may read what the datapath reads; the park then
   # reads it for f-l7 (`L7Park.tail`).

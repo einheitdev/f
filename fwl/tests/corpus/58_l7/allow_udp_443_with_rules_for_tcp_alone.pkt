@@ -1,0 +1,11 @@
+name: "rules by name for TCP alone leave UDP/443 to the rules after them"
+# `pkt.proto == tcp` holds TCP only: a QUIC Initial to 443 is not held,
+# every L7 rule is false for it, and the next rule decides it.
+source_fw: |
+  @xdp(eth0)
+  drop if pkt.proto == tcp and pkt.dst_port == 443 and not tls.present
+  allow
+test_packet:
+  builder: quic(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com")
+expected:
+  bpf_action: allow

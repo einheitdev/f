@@ -120,8 +120,10 @@ class TestRefused:
      "64,511 TCP ports"),
     ('drop if pkt.dst_port != 22 and tls.sni == "a.example"\n',
      "65,535 TCP ports"),
-    ('drop if pkt.proto == udp and pkt.dst_port == 443 and tls.sni == '
-     '"a.example"\n', "QUIC"),
+    ('drop if pkt.proto == udp and pkt.dst_port == 80 and http.host == '
+     '"a.example"\n', "HTTP/1 on TCP"),
+    ('drop if pkt.proto == icmp and pkt.dst_port == 443 and tls.present\n',
+     "an L7 rule holds TCP, or UDP for QUIC"),
     ('drop if pkt.dst_port == 443 and pkt.tcp.syn and tls.sni == '
      '"a.example"\n', "per-packet and per-flow do not mix: pkt.tcp.syn"),
     ('drop if pkt.dst_port == 443 and conntrack(pkt).state == new and '
@@ -147,7 +149,8 @@ class TestRefused:
      "cannot evaluate"),
     ('drop if pkt.dst_port == 443 and http.path == "/x"\n', "proxy to"),
     ('drop if pkt.dst_port == 443 and http.method == "GET"\n', "proxy to"),
-    ('drop if pkt.dst_port == 443 and quic.version == "1"\n', "phase 2"),
+    ('drop if pkt.dst_port == 443 and quic.version == "1"\n',
+     "`tls.*` covers TLS in QUIC"),
     ('drop if pkt.dst_port == 443 and tls.cipher == "x"\n',
      "unknown field 'tls.cipher'"),
     ('drop if pkt.dst_port == 443 and tls.sni ends_with "x.example"\n',
@@ -362,11 +365,9 @@ class TestEstablishedShortcut:
   @pytest.mark.parametrize("shortcut", [
     "allow if conntrack(pkt).state in [established, related] and not l7",
     "allow if not l7 and conntrack(pkt).state == established",
-    "allow if conntrack(pkt).state == established and "
-    "(not l7 or pkt.proto == udp)",
     "redirect to wan if conntrack(pkt).state in [established] and not l7",
-    # Disjoint from what the block holds (TCP to 443).
-    "allow if conntrack(pkt).state == established and pkt.proto == udp",
+    # Disjoint from what the block holds (TCP and UDP to 443).
+    "allow if conntrack(pkt).state == established and pkt.proto == icmp",
     "allow if conntrack(pkt).state == established and pkt.proto == tcp "
     "and pkt.dst_port == 22",
     "allow if conntrack(pkt).state == established and "

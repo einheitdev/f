@@ -377,6 +377,34 @@ auto ParseClientHello(std::span<const uint8_t> stream) -> TlsResult {
   }
 }
 
+auto ParseClientHelloMessage(std::span<const uint8_t> message) -> TlsResult {
+  if (message.empty()) {
+    return NeedMore();
+  }
+  if (message[0] != kHandshakeClientHello) {
+    return Malformed(TlsError::kNotClientHello);
+  }
+  if (message.size() < kHandshakeHeader) {
+    return NeedMore();
+  }
+  size_t body = Load24(message, 1);
+  if (body > kTlsHandshakeMax) {
+    return Malformed(TlsError::kHandshakeTooLong);
+  }
+  if (message.size() < kHandshakeHeader + body) {
+    return NeedMore();
+  }
+  TlsResult result;
+  result.hello.length = kHandshakeHeader + body;
+  TlsError error =
+      ReadBody(message.subspan(kHandshakeHeader, body), &result.hello);
+  if (error != TlsError::kNone) {
+    return Malformed(error);
+  }
+  result.status = TlsStatus::kHello;
+  return result;
+}
+
 auto TlsStatusName(TlsStatus status) -> std::string_view {
   switch (status) {
     case TlsStatus::kNeedMore:

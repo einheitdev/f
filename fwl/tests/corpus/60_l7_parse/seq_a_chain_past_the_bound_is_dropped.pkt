@@ -19,8 +19,13 @@ sequence:
     expected:
       bpf_action: drop
       l7: { stats: { unreachable: 1 } }
-  - name: "UDP behind as many is no TCP segment: it takes the rules"
+  - name: "UDP behind as many is read through and held: a rule on tls.* holds QUIC too"
+    builder: udp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40104, dst_port=443, ext="dst,dst,dst,dst,dst")
+    expected:
+      bpf_action: drop
+      l7: { stats: { udp_new: 1, copy: 1 } }
+  - name: "not QUIC, so no name: the deny-list allows it, and the next datagram passes"
     builder: udp6(src_ip="2001:db8::2", dst_ip="2001:db8:1::9", src_port=40104, dst_port=443, ext="dst,dst,dst,dst,dst")
     expected:
       bpf_action: allow
-      l7: { stats: {} }
+      l7: { stats: { decided: 1 }, state: allow }

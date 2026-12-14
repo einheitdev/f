@@ -2007,12 +2007,12 @@ def _ct_l7_from_bytes(dumps: dict) -> dict:
   return out
 
 
-def _l7_wire_fields(t: l7_abi.Tuple) -> dict:
+def _l7_wire_fields(t: l7_abi.Tuple, proto: str = "tcp") -> dict:
   """A copy event's wire tuple as a builder's decoded fields."""
   if t.family == 6:
-    return {"proto": "tcp", "ether_type": 0x86DD, "src_ip6": t.saddr,
+    return {"proto": proto, "ether_type": 0x86DD, "src_ip6": t.saddr,
             "dst_ip6": t.daddr, "src_port": t.sport, "dst_port": t.dport}
-  return {"proto": "tcp", "ether_type": 0x0800, "src_ip": t.saddr,
+  return {"proto": proto, "ether_type": 0x0800, "src_ip": t.saddr,
           "dst_ip": t.daddr, "src_port": t.sport, "dst_port": t.dport}
 
 
@@ -2022,16 +2022,25 @@ def _l7_feed(bench, standin, events) -> None:
   for ev in events:
     d = ev.data
     off = ev.l4_off
-    seq = struct.unpack(">I", d[off + 4:off + 8])[0]
-    doff = (d[off + 12] >> 4) * 4
-    payload = d[off + doff:ev.pkt_len]
+    udp = ev.proto == l7_abi.IPPROTO_UDP
+    if udp:
+      seq = 0
+      ulen = struct.unpack(">H", d[off + 4:off + 6])[0]
+      payload = d[off + 8:off + ulen]
+    else:
+      seq = struct.unpack(">I", d[off + 4:off + 8])[0]
+      doff = (d[off + 12] >> 4) * 4
+      payload = d[off + doff:ev.pkt_len]
+    proto = "udp" if udp else "tcp"
     k = ev.key
     decision = standin.copy((k.family, k.saddr, k.daddr, k.sport, k.dport),
                             ev.kind, ev.base_seq, seq, payload,
-                            _l7_wire_fields(ev.wire), tail=ev.tail)
+                            _l7_wire_fields(ev.wire, proto), tail=ev.tail,
+                            proto=proto)
     if decision is not None:
       bench.verdict(k.saddr, k.daddr, k.sport, k.dport, decision.state,
-                    guard=decision.guard, rule=decision.rule)
+                    guard=decision.guard, rule=decision.rule,
+                    proto=ev.proto)
 
 
 _L7_SEQ_UNSUPPORTED = ("table_add", "table_del", "endpoint_ident",
