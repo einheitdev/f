@@ -573,3 +573,42 @@ $ AWS_REGION=eu-central-1 python3 tests/e2e/kind_conformance.py \
 The failure, in every run, is "Services should create endpoints for unready pods", which reaches its pod through the API server's proxy (`pods/<name>:<port>/proxy`): EKS's control plane refuses to proxy to an address outside the VPC (`Address is not allowed`), and f's pod addresses are not the VPC's ([eks.md § What the control plane cannot reach](eks.md#what-the-control-plane-cannot-reach)). Skipped at run time on two nodes: "should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes" (three schedulable nodes), which passed on three. Unlike GKE, EKS does not refuse `externalIPs`, so "should be possible to connect to a service via ExternalIP when the external IP is not assigned to a node" ran and passed.
 
 Before the fixes on branches `eks` and `ipv6-tunnel`, the same cluster had no pod start on a node without the VPC CNI (the missing `loopback` plugin), no pod reach another node's NodePort, and, with kube-proxy installed, no TCP between pods on different nodes; [eks.md § Verified](eks.md#verified) has each.
+
+## HTTP/3 through f-l7 with real browsers
+
+Rules by name decide QUIC by the ClientHello in a connection's Initial packets ([FWL_V04_SPEC.md § QUIC](FWL_V04_SPEC.md#quic-a-connections-initials-held-and-read)). `tests/e2e/l7_browsers.py` holds that to the browsers people use, connecting for real: headless Chromium and Firefox, and curl as the baseline, through a real `fwd` and `f-l7` on a masquerading gateway (test_l7_gateway.py's bench, cut down to a client and a server namespace). The origins are aioquic (HTTP/3) and Python's ssl (HTTPS on TCP) with certificates from a CA made for the run, which the browsers' NSS databases trust, and a DNS server whose HTTPS records say which names speak HTTP/3; every ClientHello that reaches a server, every request and the browsers' own results (Resource Timing's `nextHopProtocol`, checked against the protocol the server answered on) are in the origins' log. The browsers come from a container image (`tests/e2e/l7_browsers/Dockerfile`, Debian's `chromium` and `firefox-esr`), exported and run chrooted in the bench's client namespace, never with docker's network. Without the image, root or aioquic the script skips (exit 77) and downloads nothing; its own parts are unit tested in `tests/e2e/test_l7_browsers.py`, which CI runs.
+
+```
+docker build -t f-l7-browsers:test tests/e2e/l7_browsers
+sudo tests/e2e/l7_browsers.py --fwd build/fwd --f-l7 build/f-l7 \
+  --quic-python <a python with aioquic> [--keep]
+```
+
+### Results
+
+Run 2026-12-14 on branch `l7/quic-browsers` (master `b4bc41c9` and the fix below), Linux 6.12, Chromium 156.0.8078.149, Firefox 153.9.0esr, curl 8.14.1 (OpenSSL 3.5, nghttp3), aioquic 1.9.3: two full runs, 67 of 67 checks each. The policy drops `*.bad.example`, `blocked.cdn.example` and `hidden.ech.example` by `tls.sni` on port 443 with no protocol named (so it holds TCP and UDP), and a name table written at runtime. Times are the browsers' own (`fetch` until it failed), both runs.
+
+| | Chromium 156 | Firefox 153 ESR | curl 8.14 |
+|---|---|---|---|
+| allowed name, HTTPS record `alpn=h3` | HTTP/3 at once, next request on the same connection | the same | `--http3-only`: HTTP/3 |
+| allowed name, Alt-Svc only | TCP, then its QUIC hello reaches the server; Chromium then refuses the test's root over QUIC (below) | TCP, then HTTP/3 on the next request | |
+| denied name: hello at a server | none, over QUIC or TCP | none | none |
+| denied name: time to give up | 4008 and 4011 ms | 83 and 77 ms | 20 s (its `--max-time`), with `--http3` and `--http3-only` |
+| what it tried | QUIC and TCP at once; TCP reset at once, then waits out its 4 s QUIC handshake timeout | QUIC, TCP 50 ms later; reset, retried about ten times, gives up | `--http3`: waits for QUIC though TCP was reset |
+| post-quantum hello | X25519MLKEM768 + X25519, 1878 to 1979 bytes (two Initials), allowed and denied by name | X25519MLKEM768 + X25519 + P-256, 1835 to 1891 bytes, the same | |
+| Encrypted Client Hello extension | GREASE on every hello, the real name in the clear: decided by it | the same | |
+| name blocked at runtime (table add, no reload) | the open HTTP/3 connection goes on; after the server closes it, the next fails in 4006 and 4008 ms | goes on; the next fails in 74 and 75 ms | |
+| f-l7 stopped (fail closed) | an HTTP/3 name fails in 4009 and 4010 ms, a TCP one in 5 and 6 ms | 83 and 86 ms, and 15 and 13 ms | |
+| new HTTP/3 connections held (20), connect ms p50 / p90 / max | 8.7 / 13.0 / 15.6 and 8.1 / 13.9 / 20.6 | 12 / 14 / 15 and 13 / 16 / 18 | |
+| the same box with no rule by name | 7.3 / 9.8 / 17.0 and 8.5 / 10.0 / 15.0 | 11 / 14 / 17 and 12 / 14 / 14 | |
+
+What the runs found:
+
+- **Every denied hello was read and denied, post-quantum two-Initial hellos included, and no denied name's hello reached a server.** Both browsers offer X25519MLKEM768 over QUIC, so every hello was two Initials. A held handshake costs no probe timeout: the medians are within 1.4 ms of the box with no rule by name, every held connection under 21 ms.
+- **A denied QUIC connection's drop event said TCP.** f-l7 wrote every drop it reported as TCP, the flow records of allowed names too, and `show l7 flows` called every flow TCP. Fixed on this branch: they say `udp` for QUIC (C++ tests in `test_l7_daemon`, `test_l7_host`, `test_l7_status`); the harness checks that each browser's denied QUIC attempt is a `udp` drop event.
+- **Connection coalescing hides a name.** Firefox loaded `blocked.cdn.example` over the HTTP/3 connection it had to `a.cdn.example` (one certificate for `*.cdn.example`, one address): the server answered the denied name, and f-l7 never saw it, since no connection opened with it. This is the HTTP/2 limit ([11-layer7.md](fwl/11-layer7.md#the-limits)) holding for HTTP/3. Chromium did not pool the two here, but it is also told to use QUIC for `a.cdn.example` alone (below), which may be why.
+- **Encrypted Client Hello.** With an ECH key in `hidden.ech.example`'s HTTPS record both browsers sent a real ECH hello whose outer name was the public name, `public.ech.example`: allowed, it reached the server, which has no ECH (aioquic) and answered as the public name. Both then retried without ECH, as RFC 9849 asks, with the real name in the clear, which was denied (by TCP reset; 33 to 45 ms for Chromium, 91 and 108 ms for Firefox). A server that accepts ECH would have served the hidden name under the public one: f decides by the outer name, as [11-layer7.md](fwl/11-layer7.md#the-limits) says.
+- **A decision stands for its connection.** A name blocked at runtime does not cut a connection f-l7 already allowed; the next connection is denied. No browser migrated a connection (the server saw one address and port per connection throughout).
+- **Fail closed** works for both; QUIC has no reset to send, so how long a browser waits is its own: Chromium's 4 s QUIC handshake timeout, Firefox's TCP attempt reset at once.
+
+Limits of the run: Chromium refuses a certificate from a root it does not ship over QUIC (`QUIC_CERT_ROOT_NOT_KNOWN` after the chain verified; over TCP it accepts it) unless told to use QUIC for the origin (`--origin-to-force-quic-on`), which then makes it use QUIC alone. The harness tells it so for the allowed names it measures over HTTP/3 (`FORCE_QUIC`) and for no other: the denied names, the Alt-Svc name and the ECH names are what Chromium found by itself, which is why its Alt-Svc upgrade stops after the hello and why its blocked name in the flip and fail-closed runs waits 4 s with no TCP beside it. Firefox needs no such flag (`network.http.http3.disable_when_third_party_roots_found` off). IPv4 only; the origins are aioquic, not a production server.

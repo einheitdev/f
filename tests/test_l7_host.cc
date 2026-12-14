@@ -141,6 +141,14 @@ TEST(L7TablesTest, AnAllowedNameIsAFlowRecord) {
   ASSERT_TRUE(six.has_value());
   EXPECT_EQ(six->family, 6);
   EXPECT_EQ(six->src[0], 0xfd);
+  // A QUIC flow's notice says UDP; one that names no protocol is an
+  // older f-l7's, TCP's; another protocol is no flow record of f-l7's.
+  EXPECT_EQ(rec->proto, 6);
+  notice["proto"] = 17;
+  EXPECT_EQ(L7FlowRecordOf(notice)->proto, 17);
+  notice["proto"] = 1;
+  EXPECT_FALSE(L7FlowRecordOf(notice).has_value());
+  notice["proto"] = 6;
   notice["verdict"] = "deny";
   EXPECT_FALSE(L7FlowRecordOf(notice).has_value());
   EXPECT_FALSE(L7FlowRecordOf(nlohmann::json::object()).has_value());

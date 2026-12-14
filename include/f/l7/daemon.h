@@ -140,6 +140,8 @@ struct DropNotice {
   uint32_t policy_id = 0;
   /// The packet as the client sent it.
   Tuple wire;
+  /// The flow's protocol: TCP, or UDP for QUIC.
+  uint8_t proto = kIpProtoTcp;
   uint32_t ifindex = 0;
   /// The SNI, else the Host, when valid; empty otherwise.
   std::string name;

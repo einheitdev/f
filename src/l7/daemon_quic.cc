@@ -133,6 +133,7 @@ void Worker::OnDatagram(const Event& ev, uint64_t now_ns) {
         DropNotice notice;
         notice.ts_ns = now_ns;
         notice.zone_id = flow.zone_id;
+        notice.proto = kIpProtoUdp;
         notice.refused = true;
         auto policy = shared_->GetPolicy();
         notice.policy_id = policy ? policy->ruleset.policy_id : 0;
@@ -227,6 +228,7 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
   DropNotice notice;
   notice.ts_ns = now_ns;
   notice.zone_id = flow.zone_id;
+  notice.proto = kIpProtoUdp;
   notice.wire = flow.wire;
   notice.ifindex = flow.ingress_ifindex;
   const ZoneRules* zone = nullptr;
@@ -270,6 +272,7 @@ void Worker::DecideQuic(QuicFlow& flow, size_t index, uint64_t now_ns) {
     named.policy_id = notice.policy_id;
     named.key = flow.key;
     named.wire = flow.wire;
+    named.proto = kIpProtoUdp;
     named.name = d.name;
     drops_->Named(named);
   }

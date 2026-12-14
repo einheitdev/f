@@ -307,7 +307,6 @@ auto EncodeDropNotice(const DropNotice& notice) -> std::vector<uint8_t> {
   // drop_abi.MAGIC ("FDRP"), VERSION; the name after the record.
   constexpr uint32_t kMagic = 0x46445250U;
   constexpr uint16_t kVersion = 3;
-  constexpr uint8_t kTcp = 6;
   DropWire w{};
   w.magic = kMagic;
   w.version = kVersion;
@@ -321,7 +320,7 @@ auto EncodeDropNotice(const DropNotice& notice) -> std::vector<uint8_t> {
   w.ifindex = notice.ifindex;
   w.hook = kDropHookL7;
   w.family = notice.wire.family;
-  w.proto = kTcp;
+  w.proto = notice.proto;
   w.sport = notice.wire.sport;
   w.dport = notice.wire.dport;
   w.src = notice.wire.saddr;

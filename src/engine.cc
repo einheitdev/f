@@ -293,6 +293,7 @@ void CollectL7Flows(int fd, uint64_t now_ns, Str addr,
       out->push_back(L7FlowEntry{
           .family = static_cast<uint8_t>(
               std::is_same_v<Key, ConnKey6> ? 6 : 4),
+          .proto = next.proto,
           .src = addr(next.src_addr),
           .dst = addr(next.dst_addr),
           .sport = next.src_port,

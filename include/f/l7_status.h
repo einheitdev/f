@@ -79,6 +79,8 @@ auto L7StatusJson(const L7StatusInput& in) -> nlohmann::json;
 /// One conntrack entry with an L7 state, for `show l7 flows`.
 struct L7FlowEntry {
   uint8_t family = 4;
+  /// The conntrack key's protocol: TCP, or UDP for QUIC.
+  uint8_t proto = 6;
   std::string src;
   std::string dst;
   uint16_t sport = 0;

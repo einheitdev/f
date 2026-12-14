@@ -276,7 +276,13 @@ TEST(L7FlowsTest, StatesNamesAndThePattern) {
   EXPECT_EQ(all["flows"][2]["name"], "x.bad.example");
   EXPECT_EQ(all["flows"][2]["client"]["src"], "10.0.0.2");
   EXPECT_EQ(all["flows"][3]["state"], "bypassed");
+  EXPECT_EQ(all["flows"][0]["proto"], "tcp");
   EXPECT_EQ(all["by_state"]["allowed"], 1);
+  // A QUIC flow's entry is UDP's.
+  entries[1].proto = 17;
+  EXPECT_EQ(L7FlowsJson(entries, names, "", 100)["flows"][1]["proto"],
+            "udp");
+  entries[1].proto = 6;
   EXPECT_EQ(all["named"], 1);
   auto bad = L7FlowsJson(entries, names, "*.bad.example", 100);
   ASSERT_EQ(bad["flows"].size(), 1U);
