@@ -100,6 +100,8 @@ def quic_variants(name, data, rng):
   for _ in range(MUTATIONS if ds else 0):
     k = rng.randrange(min(2, len(ds)))
     d = bytearray(ds[k])
+    if not d:
+      continue
     i = rng.randrange(min(len(d), 64)) if rng.random() < 0.5 else (
       rng.randrange(len(d)))
     d[i] ^= rng.choice((0x01, 0x80, 0xFF))
@@ -163,9 +165,10 @@ def main():
                if p.is_file()]
   quic_inputs = []
   for p in sorted((corpus / "quic").iterdir()):
-    if not p.name.endswith("-plain.bin"):
-      quic_inputs += list(quic_variants(f"quic/{p.name}", p.read_bytes(),
-                                        rng))
+    data = p.read_bytes()
+    # Mode 0 alone: a flow's datagrams as they came (fuzz_l7_quic.cc).
+    if data[:1] == b"\0":
+      quic_inputs += list(quic_variants(f"quic/{p.name}", data, rng))
   quic = importlib.import_module("fwl.l7_quic")
   with tempfile.TemporaryDirectory() as tmp:
     records = dump(args.dump, inputs, tmp)

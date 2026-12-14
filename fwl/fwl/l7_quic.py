@@ -384,10 +384,6 @@ class Reader:
       out.append(self.stream[len(out)])
     return bytes(out)
 
-  def _agrees(self, off: int, data: bytes) -> bool:
-    return all(self.stream.get(off + i, b) == b
-               for i, b in enumerate(data) if off + i < CRYPTO_MAX)
-
   def _read(self, datagram: bytes) -> tuple[str, list, str]:
     frames: list = []
     initial = False
@@ -425,10 +421,25 @@ class Reader:
   def check(self, datagram: bytes) -> str:
     """What `datagram` is against what was read, placing nothing."""
     kind, frames, _ = self._read(bytes(datagram))
-    if kind == KIND_INITIAL and not all(self._agrees(o, d)
-                                        for o, d in frames):
+    if kind == KIND_INITIAL and self._place(frames) is None:
       return KIND_CONFLICT
     return kind
+
+  def _place(self, frames):
+    """The stream with `frames` placed one after another, and whether
+    some byte lay past the bound; None for a conflict, with the stream
+    or with an earlier frame."""
+    trial = dict(self.stream)
+    too_long = False
+    for off, data in frames:
+      if off > CRYPTO_MAX or len(data) > CRYPTO_MAX - off:
+        too_long = True
+      for i, b in enumerate(data):
+        if off + i >= CRYPTO_MAX:
+          break
+        if trial.setdefault(off + i, b) != b:
+          return None
+    return trial, too_long
 
   def add(self, datagram: bytes) -> str:
     """Reads one UDP payload of the flow; what it was."""
@@ -458,16 +469,13 @@ class Reader:
     if kind != KIND_INITIAL:
       return kind
     self._read_initial = True
-    if not all(self._agrees(o, d) for o, d in frames):
+    placed = self._place(frames)
+    if placed is None:
       return KIND_CONFLICT
-    grew = False
     before = len(self.prefix())
-    for off, data in frames:
-      if off >= CRYPTO_MAX or len(data) > CRYPTO_MAX - off:
-        self.status, self.error = MALFORMED, "crypto_too_long"
-      for i, b in enumerate(data):
-        if off + i < CRYPTO_MAX:
-          self.stream.setdefault(off + i, b)
+    self.stream, too_long = placed
+    if too_long:
+      self.status, self.error = MALFORMED, "crypto_too_long"
     grew = len(self.prefix()) > before
     if grew and self.status == NEED_MORE:
       self.result = l7_parse.parse_client_hello_message(self.prefix())

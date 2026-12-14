@@ -504,7 +504,9 @@ auto CryptoStream::Place(uint64_t offset, std::span<const uint8_t> data)
     r.conflict = true;
     return r;
   }
-  if (offset >= kQuicCryptoMax || data.size() > kQuicCryptoMax - offset) {
+  // Past the bound: some byte beyond it (an empty frame right at it is
+  // not).
+  if (offset > kQuicCryptoMax || data.size() > kQuicCryptoMax - offset) {
     r.too_long = true;
   }
   if (offset >= kQuicCryptoMax) {
@@ -598,8 +600,11 @@ auto InitialReader::Check(std::span<const uint8_t> datagram) const
   if (kind != DatagramKind::kInitial) {
     return kind;
   }
+  // Placed one after another on a copy, so that two frames of the one
+  // datagram that disagree are a conflict too.
+  CryptoStream trial = stream_;
   for (const auto& f : frames) {
-    if (!stream_.Agrees(f.offset, f.data)) {
+    if (trial.Place(f.offset, f.data).conflict) {
       return DatagramKind::kConflict;
     }
   }
@@ -655,19 +660,24 @@ auto InitialReader::Add(std::span<const uint8_t> datagram) -> DatagramKind {
     return kind;
   }
   read_initial_ = true;
+  // Every frame placed, one after another, or none: a datagram whose
+  // frames disagree with the stream, or with each other, is a conflict
+  // and changes nothing.
+  CryptoStream trial = stream_;
+  bool grew = false;
+  bool too_long = false;
   for (const auto& f : frames) {
-    if (!stream_.Agrees(f.offset, f.data)) {
+    auto placed = trial.Place(f.offset, f.data);
+    if (placed.conflict) {
       return DatagramKind::kConflict;
     }
-  }
-  bool grew = false;
-  for (const auto& f : frames) {
-    auto placed = stream_.Place(f.offset, f.data);
     grew = grew || placed.grew;
-    if (placed.too_long) {
-      status_ = HelloStatus::kMalformed;
-      error_ = QuicError::kCryptoTooLong;
-    }
+    too_long = too_long || placed.too_long;
+  }
+  stream_ = std::move(trial);
+  if (too_long) {
+    status_ = HelloStatus::kMalformed;
+    error_ = QuicError::kCryptoTooLong;
   }
   if (grew && status_ == HelloStatus::kNeedMore) {
     Parse();

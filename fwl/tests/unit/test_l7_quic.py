@@ -115,6 +115,16 @@ class TestTheReader:
                                  l7_quic.VERSION_1, bytes(range(8))))
     assert r.check(ack) == l7_quic.KIND_INITIAL
 
+  def test_two_frames_of_one_packet_that_disagree(self):
+    good, evil = _hello("good.example"), _hello("evil.example")
+    frames = (l7_quic.crypto_frames(good, [(0, len(good))])
+              + l7_quic.crypto_frames(evil, [(0, len(evil))]))
+    r = l7_quic.Reader()
+    p = l7_quic.seal_initial(l7_quic.VERSION_1, bytes(range(8)), b"", 0,
+                             frames)
+    assert r.add(p) == l7_quic.KIND_CONFLICT
+    assert r.status == l7_quic.NEED_MORE and r.prefix() == b""
+
   def test_chaos_and_order(self):
     ds = l7_quic.client_initials(_hello("chaos.example"), initials=2,
                                  chaos=True)

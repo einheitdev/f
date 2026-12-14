@@ -286,6 +286,20 @@ TEST(L7QuicTest, EachByteFromTheFirstInitialThatBroughtIt) {
   EXPECT_EQ(r.Add(g[1]), DatagramKind::kConflict);
 }
 
+TEST(L7QuicTest, TwoFramesOfOnePacketThatDisagree) {
+  // The same offsets twice in one Initial, other bytes: nothing of it
+  // is placed, and it is never sent on.
+  auto good = HelloMessage("good.example.com");
+  auto evil = HelloMessage("evil.example.com");
+  QuicBytes frames = CryptoFrameOf(0, good);
+  auto second = CryptoFrameOf(0, evil);
+  frames.insert(frames.end(), second.begin(), second.end());
+  InitialReader r;
+  EXPECT_EQ(r.Add(SealInitial({}, frames)), DatagramKind::kConflict);
+  EXPECT_EQ(r.Status(), HelloStatus::kNeedMore);
+  EXPECT_EQ(r.Stream().Contiguous(), 0U);
+}
+
 TEST(L7QuicTest, AnotherConnectionsInitialIsForeign) {
   auto msg = HelloMessage();
   auto ds = Initials(msg, 2);

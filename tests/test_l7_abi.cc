@@ -40,6 +40,7 @@ TEST(L7AbiTest, EventOffsetsMatchThePythonLayout) {
   EXPECT_EQ(offsetof(RawEvent, len), 28);
   EXPECT_EQ(offsetof(RawEvent, tail), 30);
   EXPECT_EQ(offsetof(RawEvent, pkt_len), 32);
+  EXPECT_EQ(offsetof(RawEvent, proto), 36);
   EXPECT_EQ(offsetof(RawEvent, ts_ns), 40);
   EXPECT_EQ(offsetof(RawEvent, key), 48);
   EXPECT_EQ(offsetof(RawEvent, wire), 88);
@@ -62,7 +63,9 @@ TEST(L7AbiTest, StatNamesAreTheDatapathSlots) {
   // A flow to the box itself, after every older slot.
   EXPECT_EQ(kStatNames[30], "local");
   // The link guard's refusals, after every older slot.
-  EXPECT_EQ(kStatNames.back(), "link_refused");
+  EXPECT_EQ(kStatNames[kStatLinkRefused], "link_refused");
+  // QUIC's (phase 2), after every older slot.
+  EXPECT_EQ(kStatNames.back(), "udp_new");
   EXPECT_EQ(kCfgLinkMark, 2U);
   EXPECT_EQ(kRefusalReasons.at(4), "no_link");
 }
