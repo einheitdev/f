@@ -97,7 +97,11 @@ Scenarios, each with its control (`--only` picks):
             field for field; a deny's RST reaches the server the same
             way. HTTP/3 the same: the held Initials enter the LAN port
             and leave by the uplink the rule chose, masqueraded (with
-            aioquic).
+            aioquic). A LAN host sending the frame f-l7 sends, bare or
+            with a guessed seal, is held and denied; with the seal read
+            from its pin (the control) it is let by. `--lan-generic`
+            runs the LAN port in generic XDP, where f-l7's frames enter
+            sealed.
   synflood  20,000 spoofed SYNs beside real clients: a pending entry
             each, nothing for f-l7, whose memory does not move.
   capflood  connections held from six clients: the per-source cap, then
@@ -821,7 +825,7 @@ class Bench:
     sh(["clang", "-O2", "-target", "bpf", f"-I/usr/include/{arch}-linux-gnu",
         "-c", XDP_PASS, "-o", self.xdp_o], check_rc=True)
     self.link(self.client, "lan0", "cl0", ("10.0.0.1", "10.0.0.2"),
-              ("fd00:a::1", "fd00:a::2"))
+              ("fd00:a::1", "fd00:a::2"), no_native=self.args.lan_generic)
     self.link(self.server, "wan0", "sv0", ("203.0.113.1", "203.0.113.2"),
               ("fd00:b::1", "fd00:b::2"))
     # The second uplink, its own provider behind it, and the DMZ a port
@@ -866,11 +870,19 @@ class Bench:
       p.stdout.readline()
       self.peer_srvs.append(p)
 
-  def link(self, ns, here, there, v4, v6=None):
+  def link(self, ns, here, there, v4, v6=None, no_native=False):
     """A veth from the box (`here`) into `ns` (`there`), addressed, the
-    peer's default route through the box, neighbours resolved."""
+    peer's default route through the box, neighbours resolved.
+    `no_native`: `here` refuses native XDP (fewer receive queues than
+    its peer has transmit queues, as a virtio_net port without enough
+    queue pairs), so fwd runs its program in generic XDP."""
     a4, b4 = v4
-    sh(f"ip link add {here} type veth peer name {there}", check_rc=True)
+    if no_native:
+      # The peer's queue counts come from the first half's attributes.
+      sh(f"ip link add {here} numrxqueues 1 numtxqueues 2 type veth peer "
+         f"name {there} numtxqueues 2", check_rc=True)
+    else:
+      sh(f"ip link add {here} type veth peer name {there}", check_rc=True)
     sh(f"ip link set {there} netns {ns.proc.pid}", check_rc=True)
     sh(f"ip addr add {a4}/24 dev {here}")
     sh(f"ip link set {here} up")
@@ -2285,6 +2297,27 @@ def multiwan_iif(b):
     sh(f"ip neigh replace {ISP2} lladdr {mac} dev wan1")
 
 
+def pinned_map_items(name, key_size, value_size):
+  """Every key and value of the map pinned beside the park's tally, as
+  bytes; {} where none is pinned."""
+  lib = ctypes.CDLL("libbpf.so.1", use_errno=True)
+  fd = lib.bpf_obj_get(os.path.join(os.path.dirname(STATS_PIN),
+                                    name).encode())
+  out = {}
+  if fd < 0:
+    return out
+  key = None
+  nxt = (ctypes.c_ubyte * key_size)()
+  val = (ctypes.c_ubyte * value_size)()
+  while lib.bpf_map_get_next_key(fd, key, nxt) == 0:
+    k = bytes(nxt)
+    if lib.bpf_map_lookup_elem(fd, nxt, val) == 0:
+      out[k] = bytes(val)
+    key = (ctypes.c_ubyte * key_size).from_buffer_copy(k)
+  os.close(fd)
+  return out
+
+
 def hop_tuples():
   """The tuples `fwl_l7_hop` holds a link for, as (family, src, dst,
   sport, dport, ifindex, dmac, smac)."""
@@ -2762,6 +2795,91 @@ def kfwd_down(b):
   b.server.run(f"ip -6 addr del {INTERNET6}/128 dev lo")
 
 
+# The forged frames' run: attempts per trailer, and the hellos' names
+# (one length; the denied one is the rules' `.bad.example`).
+KFWD_FORGE_N = 6
+KFWD_ALLOWED = "www.good.example"
+KFWD_DENIED = "wwww.bad.example"
+
+
+def kfwd_forge(b, seal):
+  """A LAN host sends the very frame f-l7 sends into the LAN port for a
+  held connection the kernel forwards: the denied hello's first
+  segment, from the box's MAC to the client's, as the connection's
+  first data, then its second segment (attack.py `forge`). Bare, and
+  with 16 guessed bytes where the link guard's seal goes, it is held
+  and the hello decided: the server never reads the denied name. With
+  the seal itself (read from the pinned map, the control) it passes the
+  park untouched, in either XDP mode, and the server reads it: the seal
+  is all that lets a frame by."""
+  hello_file = os.path.join(b.work, "kfwd-hello.bin")
+  r = sh([sys.executable, "-c",
+          "import sys; sys.path.insert(0, sys.argv[1]); import l7_peers; "
+          "h, *_ = l7_peers.client_hello(sys.argv[3]); "
+          "open(sys.argv[2], 'wb').write(h)",
+          os.path.dirname(PEERS), hello_file, KFWD_ALLOWED])
+  size = os.path.getsize(hello_file) if os.path.exists(hello_file) else 0
+  if not check("forge: a two-segment hello to send", size > 1448,
+               r.stderr or size):
+    return
+  sh(f"ip neigh replace {ATTACK_SRC} lladdr {mac_of(b.client, 'cl0', True)} "
+     "dev lan0")
+  names = {"ATTACK_ALLOWED": KFWD_ALLOWED, "ATTACK_DENIED": KFWD_DENIED}
+  # The second provider's server holds 8443; the judging server takes
+  # it for the run.
+  isp2 = b.peer_srvs[0]
+  isp2.kill()
+  isp2.wait()
+  try:
+    for how, label, evades in (("none", "bare", False),
+                               ("guess", "with a guessed seal", False),
+                               (seal.hex(), "with the seal (control)", True)):
+      log = os.path.join(b.work, f"forge-{how[:5]}.jsonl")
+      srv = b.isp2.popen([sys.executable, ATTACK, "server", "8443", log,
+                          hello_file, "0"], stdout=subprocess.PIPE,
+                         text=True, env=dict(os.environ, **names))
+      srv.stdout.readline()
+      c0 = b.park_stats()
+      env = " ".join(f"{k}={v}" for k, v in names.items())
+      r = b.client.run(
+          f"ATTACK_IF=cl0 ATTACK_GW_MAC={mac_of(None, 'lan0')} "
+          f"ATTACK_TRAILER={how} {env} timeout 120 {sys.executable} "
+          f"{ATTACK} client {INTERNET} 8443 {hello_file} - forge "
+          f"{KFWD_FORGE_N} {ATTACK_SRC}")
+      time.sleep(2)
+      srv.kill()
+      srv.wait()
+      c1 = b.park_stats()
+      try:
+        cli = json.loads(r.stdout.strip().splitlines()[-1])
+      except (ValueError, IndexError):
+        cli = {"error": r.stdout + r.stderr}
+      recs = []
+      if os.path.exists(log):
+        with open(log, encoding="utf-8") as f:
+          recs = [json.loads(line) for line in f if line.strip()]
+      denied = sum(1 for x in recs if x.get("denied_sni"))
+      copies = c1.get("copy", 0) - c0.get("copy", 0)
+      if evades:
+        check(f"forge {label}: the frame passes the park, and the server "
+              f"reads the denied name ({denied} of {len(recs)})",
+              len(recs) == KFWD_FORGE_N and denied == KFWD_FORGE_N,
+              (cli, recs))
+      else:
+        check(f"forge {label}: held and decided, the server never reads "
+              f"the denied name (0 of {len(recs)}; {copies} copies to "
+              "f-l7)", len(recs) == KFWD_FORGE_N and denied == 0 and
+              copies >= 2 * KFWD_FORGE_N and
+              cli.get("rst_seen", 0) == KFWD_FORGE_N, (cli, recs, copies))
+  finally:
+    cert = os.path.join(b.work, "cert.pem")
+    key = os.path.join(b.work, "key.pem")
+    p = b.isp2.popen([sys.executable, PEERS, "server", cert, key,
+                      b.isp2_log], stdout=subprocess.PIPE, text=True)
+    p.stdout.readline()
+    b.peer_srvs[0] = p
+
+
 def scenario_kernelfwd(b):
   """A held connection the kernel forwards (`allow` at the gateway),
   with the second uplink chosen by `ip rule iif lan0` and netfilter's
@@ -2772,15 +2890,35 @@ def scenario_kernelfwd(b):
   print("kernelfwd: the kernel forwards, `ip rule iif` picks the uplink")
   if not use_policy(b, KFWD_POLICY, "kfwd"):
     return
-  native = [p for p in b.status().get("xdp", {}).get("ports", [])
-            if p.get("interface") == "lan0"]
-  check("the LAN port runs native XDP (a frame redirected into it meets "
-        "no park)", native and native[0].get("mode") == "native", native)
+  port = [p for p in b.status().get("xdp", {}).get("ports", [])
+          if p.get("interface") == "lan0"]
+  mode = "generic" if b.args.lan_generic else "native"
+  check(f"the LAN port runs {mode} XDP" + (
+        " (a frame redirected into it meets the park again, unless "
+        "sealed)" if b.args.lan_generic else
+        " (a frame redirected into it meets no park)"),
+        port and port[0].get("mode") == mode, port)
+  lan0 = socket.if_nametoindex("lan0")
+  inject = pinned_map_items("fwl_l7_inject", 4, 1)
+  check("fwd wrote the LAN port into fwl_l7_inject with its mode",
+        inject.get(lan0.to_bytes(4, "little")) ==
+        bytes([2 if b.args.lan_generic else 1]), inject)
+  seal = pinned_map_items("fwl_l7_seal", 4, 16).get(bytes(4), bytes(16))
+  check("fwd wrote a seal (16 bytes, not all zero)", any(seal), seal.hex())
+  sealed0 = b.park_stats().get("sealed", 0)
   kfwd_up(b)
   try:
     kfwd_checks(b)
+    kfwd_forge(b, seal)
   finally:
     kfwd_down(b)
+  sealed = b.park_stats().get("sealed", 0) - sealed0
+  if b.args.lan_generic:
+    check("the LAN port's program let f-l7's sealed frames by",
+          sealed > 0, sealed)
+  else:
+    check("native XDP met none of f-l7's frames: no seal was needed "
+          "(only the forged control's)", sealed == KFWD_FORGE_N, sealed)
 
 
 def kfwd_checks(b):
@@ -4103,6 +4241,12 @@ def main():
                   "(/usr/local/bin/envoy: docker export of the official "
                   "envoyproxy/envoy image), for the envoy scenario; else "
                   "it is skipped")
+  ap.add_argument("--lan-generic", action="store_true",
+                  help="make the LAN port refuse native XDP (fewer "
+                  "receive queues than its peer's transmit queues), so "
+                  "fwd runs its program there in generic XDP: what "
+                  "`kernelfwd` checks then is f-l7's frames entering it "
+                  "sealed")
   ap.add_argument("--keep", action="store_true",
                   help="keep the work directory (logs, captures)")
   args = ap.parse_args()

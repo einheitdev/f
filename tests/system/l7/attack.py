@@ -35,6 +35,18 @@ first segment, which carries the SNI):
   data_race     A1 A2, then at once 200 bytes past the hello, and a
                 segment that straddles the hello's end with other bytes
                 in its overlapping part.
+  forge         D1 (48 bytes short, for room after it in a frame the
+                link takes) as the frame f-l7 would send into the box's
+                LAN port for a flow the kernel forwards (the box's MAC
+                as destination, the client's as source), from a packet
+                socket, then the rest of the hello. ATTACK_TRAILER
+                says what follows the IP packet: `none`, `guess` (16
+                random bytes where the link guard's seal goes), or the
+                seal itself in hex (the control: only it gets D1 past
+                the park). ATTACK_GW_MAC is the box's MAC.
+
+ATTACK_ALLOWED and ATTACK_DENIED name the two hellos' SNIs for both
+sides (of one length), in place of the defaults.
 """
 
 import json
@@ -48,9 +60,10 @@ import threading
 import time
 
 ETH_P_IP = 0x0800
-ALLOWED_NAME = b'www.example.com'
-DENIED_NAME = b'wwww.tiktok.com'
+ALLOWED_NAME = os.environ.get('ATTACK_ALLOWED', 'www.example.com').encode()
+DENIED_NAME = os.environ.get('ATTACK_DENIED', 'wwww.tiktok.com').encode()
 EXTRA = 200
+SEAL_SIZE = 16
 
 
 def csum(data):
@@ -80,6 +93,14 @@ def tcp_packet(src, dst, sport, dport, seq, ack, flags, payload=b'',
   return ip + th + payload
 
 
+def ip_checksummed(packet):
+  """`tcp_packet`'s IPv4 packet with its header checksum, which the
+  kernel fills for a raw socket's packet and not for a packet
+  socket's frame."""
+  c = csum(packet[:20])
+  return packet[:10] + struct.pack('!H', c) + packet[12:]
+
+
 class Conn:
   """One raw TCP connection from src:sport to dst:dport."""
 
@@ -102,6 +123,16 @@ class Conn:
   def data(self, off, payload):
     """Sends payload at offset off from the first data byte."""
     self.send(0x18, self.isn + 1 + off, payload)
+
+  def frame(self, link, dmac, off, payload, trailer):
+    """Sends payload at offset off as a whole frame from the packet
+    socket `link`, to `dmac`, with `trailer` after the IP packet."""
+    ack = (self.srv_isn + 1) if self.srv_isn is not None else 0
+    p = tcp_packet(self.src, self.dst, self.sport, self.dport,
+                   self.isn + 1 + off, ack, 0x18, payload)
+    smac = link.getsockname()[4]
+    link.send(dmac + smac + struct.pack('!H', ETH_P_IP) +
+              ip_checksummed(p) + trailer)
 
   def poll(self, timeout):
     """Reads this connection's segments for up to timeout seconds."""
@@ -206,6 +237,20 @@ def client(dst, port, allowed_file, denied_file, attack, n, src):
         c.data(0, d1)
         c.data(cut, a2)
       c.poll(0.15)
+    elif attack == 'forge':
+      how = os.environ.get('ATTACK_TRAILER', 'none')
+      if how == 'none':
+        trailer = b''
+      elif how == 'guess':
+        trailer = os.urandom(SEAL_SIZE)
+      else:
+        trailer = bytes.fromhex(how)
+      gw = bytes.fromhex(os.environ['ATTACK_GW_MAC'].replace(':', ''))
+      # Room for a trailer in a frame the client's MTU allows.
+      fcut = cut - 48
+      c.frame(rx, gw, 0, d[:fcut], trailer)
+      c.data(fcut, d[fcut:])
+      c.poll(0.3)
     elif attack == 'data_race':
       c.data(0, a1)
       c.data(cut, a2)
