@@ -116,6 +116,8 @@ _UNDONE_TWICE = [
   f"{_HP}/seq_hairpin_icmp_error_from_the_server.pkt",
   f"{_HP}/seq_hairpin_behind_two_tags_with_ip_options.pkt",
   f"{_HP}/seq_hairpin_reply_reads_established.pkt",
+  f"{_HP}/seq_set_forwards_hairpin_beside_the_boxs_own_connection.pkt",
+  f"{_HP}/seq_set_forwards_hairpin_udp_client_on_the_forwards_port.pkt",
 ]
 
 _INTERP_DEFECTS = {
@@ -187,3 +189,32 @@ class TestBpfVacuity:
     plant(monkeypatch)
     for case in cases:
       assert _oracle("bpf", case) == "fail", (defect, case)
+
+
+class TestRedirectingSequences:
+  """A sequence's redirecting steps run in the BPF oracle with the
+  zone's devmap given an interface, so their frames are checked."""
+
+  _SEQ = f"{_HP}/seq_set_forwards_hairpin_udp_client_on_the_forwards_port.pkt"
+
+  def test_every_devmap_gets_slot_zero(self):
+    case = pkt.load(_CORPUS / self._SEQ)
+    src = ("struct {} fwl_devmap_lan SEC(\".maps\");\n"
+           "struct {}\n  fwl_devmap_wan SEC(\".maps\");\n")
+    init = runner._redirect_devmap_init(src, case)
+    assert init == {
+      "fwl_devmap_lan": {b"\0\0\0\0": b"\1\0\0\0"},
+      "fwl_devmap_wan": {b"\0\0\0\0": b"\1\0\0\0"}}
+
+  def test_no_redirecting_step_leaves_them_empty(self):
+    case = pkt.load(_CORPUS / f"{_HP}/seq_hairpin_tcp_out_and_back.pkt")
+    src = "struct {} fwl_devmap_lan SEC(\".maps\");\n"
+    assert runner._redirect_devmap_init(src, case) == {}
+
+  def test_the_emitted_devmaps_are_found(self):
+    case = pkt.load(_CORPUS / self._SEQ)
+    program = runner._zone_program(
+      runner.analyzer.analyze(runner.parser.parse(case.source_fw)),
+      case.ingress_zone, case.hook)
+    init = runner._redirect_devmap_init(emitter.emit(program), case)
+    assert sorted(init) == ["fwl_devmap_lan", "fwl_devmap_wan"]

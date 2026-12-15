@@ -851,8 +851,14 @@ static __always_inline int fwl_l7_reply_up(struct xdp_md *ctx,
 // not there to take in a zone that bypasses goes, and every segment of
 // a flow that has no TERMINATE entry on the client's tuple (a flow
 // parked before the policy terminated its port, keyed as rewritten).
+// A SYN's entry keeps `tail`, the datapath tail's pick for it, in
+// `l7_copies`, as `fwl_l7_terminate` keeps it at the park: the tail's
+// rules read the packet as it arrived wherever they are evaluated, so
+// the pick here is the park's, and f-l7 decides a connection the rules
+// before the tail leave undecided by it (0: no tail).
 static __always_inline int fwl_l7_term_wire(struct xdp_md *ctx,
-                                            __u32 zone_id, int fail_open) {
+                                            __u32 zone_id, int fail_open,
+                                            __u32 tail) {
   struct fwl_l7_pkt p = {};
   if (fwl_l7_parse(ctx, &p) != FWL_L7_P_TCP) return FWL_L7_GO;
   if (fwl_l7_to_box(&p)) return FWL_L7_GO;
@@ -884,7 +890,7 @@ static __always_inline int fwl_l7_term_wire(struct xdp_md *ctx,
   v->l7_base = zone_id;
   v->l7_guard = 0;
   v->l7_released = 0;
-  v->l7_copies = 0;
+  v->l7_copies = (__u8)tail;
   v->l7_rule = FWL_L7_RULE_NONE;
   v->l7_state = FWL_L7_TERMINATE;
   fwl_l7_bump(FWL_L7_ST_TERMINATE);
@@ -2063,18 +2069,19 @@ def pre_call(hold: str | None) -> str:
 
 
 def term_wire_call(hold: str, terminate: str, zone_id: int,
-                   fail_open: bool) -> str:
+                   fail_open: bool, tail: str | None = None) -> str:
   """The terminate step before the block's first source rewrite
   (`ast.L7Park.prewrite`, `fwl_l7_term_wire`): what it decides in
   `fwl_l7_tw` (FWL_L7_UP for a segment it terminated), and the source
   the rewrites would give the flow in `fwl_l7_ts`, which each rewrite
   notes for such a segment in place of rewriting it (`noted_rewrite`).
-  A segment it drops ends here."""
+  A segment it drops ends here. `tail` is the datapath tail's pick as a
+  C expression, kept in a terminated SYN's entry (None: no tail)."""
   return (f"  int fwl_l7_tw = FWL_L7_GO;\n"
           f"  __u32 fwl_l7_ts = 0;\n"
           f"  if (({hold}) && ({terminate})) {{\n"
           f"    fwl_l7_tw = fwl_l7_term_wire(ctx, 0x{zone_id:08X}u, "
-          f"{int(fail_open)});\n"
+          f"{int(fail_open)}, {tail or '0u'});\n"
           f"    if (fwl_l7_tw != FWL_L7_GO && fwl_l7_tw != FWL_L7_UP)\n"
           f"      return fwl_l7_tw;\n"
           f"  }}\n")

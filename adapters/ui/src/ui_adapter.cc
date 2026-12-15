@@ -4114,30 +4114,49 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
     }
     const auto live = changes_.Live();
     std::string found_by;
+    std::string dev;
     if (query->zone.empty()) {
       const auto r = changes_.RunTool({"ip", "-j", "route", "get",
                                        query->src});
-      const auto dev = r.rc == 0 ? RouteDevice(r.out) : std::string();
+      dev = r.rc == 0 ? RouteDevice(r.out) : std::string();
       if (dev == "local") {
         out["error"] = query->src + " is this box's own address: what the "
                        "box sends meets no zone's rules";
         return out;
       }
       query->zone = dev.empty() ? std::string() : ZoneOfInterface(live, dev);
-      if (query->zone.empty()) {
-        out["error"] = dev.empty()
-            ? std::format("this box has no route to {}, so the zone it "
-                          "would arrive in is not known: name the zone",
-                          query->src)
-            : std::format("this box reaches {} by {}, which no zone of "
-                          "the policy lists: name the zone",
-                          query->src, dev);
-        return out;
+    }
+    // A source that is one of an endpoints zone's endpoints: that zone's
+    // @tc_ingress, run for the endpoint, with what it resolved.
+    {
+      const auto r = AskDaemon(cfg_.fd_socket, f::Cmd::kEndpointList, "");
+      auto ep = r.ok ? VerdictEndpointOf(r.body, query->src, dev)
+                     : std::nullopt;
+      if (ep && (query->zone.empty() || query->zone == ep->zone)) {
+        if (query->zone.empty()) {
+          found_by = std::format("{} is endpoint {} of zone {}", query->src,
+                                 ep->ifname, ep->zone);
+        }
+        query->zone = ep->zone;
+        query->endpoint = std::move(ep);
       }
+    }
+    if (query->zone.empty()) {
+      out["error"] = dev.empty()
+          ? std::format("this box has no route to {}, so the zone it "
+                        "would arrive in is not known: name the zone",
+                        query->src)
+          : std::format("this box reaches {} by {}, which no zone of "
+                        "the policy lists: name the zone",
+                        query->src, dev);
+      return out;
+    }
+    if (found_by.empty() && !dev.empty()) {
       found_by = std::format("this box reaches {} by {}", query->src, dev);
     }
     std::vector<std::string> missed;
     json answers = json::object();
+    json by_endpoint = json::object();
     bool fd_up = false;
     const auto tables = LiveVerdictTables(
         [this, &fd_up](const std::string& payload) -> std::optional<json> {
@@ -4147,7 +4166,14 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
           fd_up = true;
           return r.body;
         },
-        &missed, &answers);
+        &missed, &answers, &by_endpoint);
+    if (query->endpoint) {
+      for (auto& [name, rows] :
+           EndpointVerdictAnswers(by_endpoint, query->endpoint->ifindex)
+               .items()) {
+        answers[name] = rows;
+      }
+    }
     const auto ran = changes_.InterpretLive(
         VerdictCase(*query, tables, answers), VerdictNameArgs(*query));
     auto verdict = ParseVerdict(ran.result.out, ran.text, ran.segments);
@@ -4521,13 +4547,12 @@ class FwUiAdapter final : public ui::ProductUiAdapter {
       const auto inside = ZoneHolding(*cfg, ask->spec.target_ip);
       if (!inside) return Failed(inside.error());
       ask->spec.inside_zone = *inside;
-      // Reached from the target's own segment too: the addresses are
-      // the system configuration's, as for `set forward ... hairpin`.
+      // Reached from the target's own segment too: the public address
+      // is the system configuration's, as for `set forward ... hairpin`.
       if (ask->hairpin) {
-        const auto both = HairpinAddresses(*cfg, ask->zone, *inside,
-                                           ask->hairpin_public);
-        if (!both) return Failed(both.error());
-        std::tie(ask->spec.hairpin_public, ask->spec.hairpin_source) = *both;
+        const auto pub = HairpinPublic(*cfg, ask->zone, ask->hairpin_public);
+        if (!pub) return Failed(pub.error());
+        ask->spec.hairpin_public = *pub;
       }
       edit = SetForward(text, *ask);
     } else if (op == "remove") {

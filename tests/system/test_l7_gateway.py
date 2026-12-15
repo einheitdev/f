@@ -82,9 +82,12 @@ Scenarios, each with its control (`--only` picks):
             segment's forward by the public address (a destination and
             a source NAT on one connection, the reply undone through
             both), decided by name; both mappings listed by fwd; and
-            the hairpin as `set forward ... hairpin` writes it (a
-            redirect for the server's answer to the box, not the
-            subnet), with its control (without that rule, no answer).
+            the hairpin as `set forward ... hairpin` writes it (the
+            source NAT to the public address and a redirect for the
+            server's answer to it, not the subnet), the box's own
+            connections to the server's port answered to the box, with
+            its controls (without that rule, no answer; the earlier
+            shape took the box's own answers).
   ipv6route IPv6 by the XDP redirect both ways: routed (curl works, the
             hop limit one less on every segment), decided by name.
   kernelfwd the kernel forwards (`allow`), netfilter masquerades out of
@@ -152,7 +155,10 @@ Scenarios, each with its control (`--only` picks):
             masquerade's address with its reply key held in fwd's NAT
             table; a port nothing terminates is masqueraded as before;
             IPv6 in the same block leaves from the client's address;
-            200 connections, none lost.
+            200 connections, none lost. With a datapath tail after
+            the last rule by name (a table rules write), a name HAProxy
+            does not take is decided by the tail's pick, kept at the
+            masquerade: onward, then reset once the tail drops it.
   proxies   Envoy (the official image's root file system,
             `--envoy-rootfs`) and Squid (Debian's, `--squid-rootfs`) in
             the DMZ, by name on one port: each reads the client's
@@ -438,14 +444,39 @@ assert HAIRPIN_POLICY != COMPAT_POLICY
 # The same, as `einheit-f set forward wan tcp 443 10.0.2.5:443 hairpin`
 # and the console's "Also from inside" write it (src/policy/edit.cc,
 # AddForward; tests/test_policy_edit.cc pins the text): the forward's
-# guard on the public address, a dnat and an snat to the box's DMZ
-# address, a redirect back into the DMZ, and one for the server's
-# answer to the box, which the de-NAT pass gives back to the client.
+# guard on the public address, a redirect for the server's answer to
+# the public address first (the de-NAT pass gives it back to the
+# client), then a dnat, an snat to the public address and a redirect
+# back into the DMZ. Nothing in it names the box's own DMZ address, so
+# the box's own connections to the server are the box's: the block's
+# rule for the box's own address (as a box's policy has one) takes
+# their answers.
 SET_FORWARD_HAIRPIN_POLICY = COMPAT_POLICY.replace(
     """@xdp(dmz)
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """, f"""@xdp(dmz)
 # tcp/443 on {WAN1} from dmz itself -> {DMZ_SERVER}:443 (hairpin)
+redirect to dmz if pkt.proto == tcp and pkt.src_ip == {DMZ_SERVER} and
+  pkt.src_port == 443 and pkt.dst_ip == {WAN1}
+dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+snat to {WAN1} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
+  pkt.dst_port == 443
+allow if pkt.dst_ip == {DMZ_BOX}
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""")
+assert SET_FORWARD_HAIRPIN_POLICY != COMPAT_POLICY
+
+# What `set forward ... hairpin` wrote before: the source NAT to the
+# box's own DMZ address and the answer's rule on that address, which
+# also took the answers to the box's own connections to the server's
+# port. The control for the check that it no longer does.
+EARLIER_HAIRPIN_POLICY = COMPAT_POLICY.replace(
+    """@xdp(dmz)
+redirect to lan if pkt.dst_ip in [10.0.0.0/16]
+""", f"""@xdp(dmz)
 dnat to {DMZ_SERVER}:443 if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 snat to {DMZ_BOX} if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
@@ -454,9 +485,10 @@ redirect to dmz if pkt.proto == tcp and pkt.dst_ip == {WAN1} and
   pkt.dst_port == 443
 redirect to dmz if pkt.proto == tcp and pkt.src_ip == {DMZ_SERVER} and
   pkt.src_port == 443 and pkt.dst_ip == {DMZ_BOX}
+allow if pkt.dst_ip == {DMZ_BOX}
 redirect to lan if pkt.dst_ip in [10.0.0.0/16]
 """)
-assert SET_FORWARD_HAIRPIN_POLICY != COMPAT_POLICY
+assert EARLIER_HAIRPIN_POLICY != COMPAT_POLICY
 
 # `proxy to` (LAYER7_REDESIGN.md § 12): HAProxy in the DMZ, a web
 # frontend reading the PROXY v2 header and answering what it read, and a
@@ -520,6 +552,32 @@ drop
 """
 # Its drop rule's index in the lan block.
 PROXY_MASQ_DROP_RULE = 2
+# The same below the masquerade, with a datapath tail after the last
+# rule by name: a table only rules write (no file f-l7 could read), of
+# the destinations a client touched port 2323 on. A connection on a
+# terminated port that HAProxy does not take is decided by the tail's
+# pick, which the terminate step at the masquerade keeps for f-l7
+# (FWL_V04_SPEC.md § Handing a connection to a proxy, "The datapath
+# tail's pick is kept").
+PROXY_MASQ_TAIL_POLICY = f"""\
+upstream tls {{ address = {DMZ_SERVER} port = {HAPROXY_TLS} }}
+table trapped {{ kind = ipv4 max = 1024 ttl = 3600 }}
+zone lan = [lan0]
+zone wan = [wan0]
+
+@xdp(lan)
+allow if pkt.dst_ip == 10.0.0.1
+remember pkt.dst_ip in trapped if pkt.proto == tcp and pkt.dst_port == 2323
+masquerade if pkt.src_ip in [10.0.0.0/24]
+proxy to tls if pkt.dst_port == 443 and tls.sni ends_with ".proxied.example"
+drop if pkt.dst_ip in trapped
+redirect to wan
+
+@xdp(wan)
+allow if pkt.dst_ip in [10.0.2.0/24]
+redirect to lan if conntrack(pkt).state in [established, related]
+drop
+"""
 HAPROXY_CFG = f"""\
 global
   log stdout format raw local0
@@ -2525,8 +2583,9 @@ def scenario_hairpin_dmz(b):
 
 def scenario_hairpin_set_forward(b):
   """The hairpin as `set forward ... hairpin` writes it: the reply sent
-  back into the segment by a rule on the server's answer to the box,
-  not by a redirect of the whole subnet."""
+  back into the segment by a rule on the server's answer to the public
+  address, not by a redirect of the whole subnet; the box's own
+  connection to the same server and port left to the box."""
   print("hairpin: as `set forward ... hairpin` writes it")
   if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY, "hairpinfwd"):
     return
@@ -2538,15 +2597,28 @@ def scenario_hairpin_set_forward(b):
     check(f"connection {i + 1}: the DMZ host gets its own server's answer "
           "by the public address", rc == 0 and "sni=www.good.example" in
           body, (rc, body, took))
-    check(f"connection {i + 1}: the server saw the box's DMZ address",
-          got and got[-1].get("peer") == DMZ_BOX, got)
+    check(f"connection {i + 1}: the server saw the public address",
+          got and got[-1].get("peer") == WAN1, got)
+  for i in range(3):
+    before = len(b.server_records(b.dmz_log))
+    rc, body, took = box_curl(DMZ_SERVER)
+    got = new_records(b, b.dmz_log, before)
+    check(f"the box's own connection {i + 1} to the server's port gets its "
+          "answer", rc == 0 and "sni=www.good.example" in body,
+          (rc, body, took))
+    check(f"the box's own connection {i + 1}: the server saw the box's "
+          "DMZ address", got and got[-1].get("peer") == DMZ_BOX, got)
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=WAN1, ns=b.dmz)
+  check("the DMZ host still reaches it by the public address after",
+        rc == 0 and "sni=www.good.example" in body, (rc, body))
   rc, _, _ = b.curl("https://www.good.example/", "www.good.example", 443)
   check("the LAN still reaches the internet", rc == 0, rc)
   # The control: without the rule for the server's answer it goes on
   # out of the uplink, and the DMZ host never hears back.
   reply = (f"redirect to dmz if pkt.proto == tcp and pkt.src_ip == "
            f"{DMZ_SERVER} and\n  pkt.src_port == 443 and pkt.dst_ip == "
-           f"{DMZ_BOX}\n")
+           f"{WAN1}\n")
   assert reply in SET_FORWARD_HAIRPIN_POLICY
   if not use_policy(b, SET_FORWARD_HAIRPIN_POLICY.replace(reply, ""),
                     "hairpinfwd_noreply"):
@@ -2555,6 +2627,25 @@ def scenario_hairpin_set_forward(b):
                     addr=WAN1, ns=b.dmz, timeout=2)
   check("control: without the reply's rule the DMZ host gets no answer",
         rc != 0, rc)
+  # The control for the box's own connection: the shape written before,
+  # whose answer's rule was on the box's own DMZ address.
+  if not use_policy(b, EARLIER_HAIRPIN_POLICY, "hairpinfwd_earlier"):
+    return
+  rc, body, _ = b.curl("https://www.good.example/", "www.good.example", 443,
+                       addr=WAN1, ns=b.dmz)
+  check("control: the earlier shape's hairpin works",
+        rc == 0 and "sni=www.good.example" in body, (rc, body))
+  rc, _, _ = box_curl(DMZ_SERVER, timeout=2)
+  check("control: the earlier shape sent the box's own connection's "
+        "answer into the DMZ", rc != 0, rc)
+
+
+def box_curl(addr, timeout=5):
+  """curl from the box itself to `addr`:443: (exit code, body, s)."""
+  t0 = time.monotonic()
+  r = sh(f"curl -sk --max-time {timeout} --resolve "
+         f"www.good.example:443:{addr} https://www.good.example/")
+  return r.returncode, r.stdout, time.monotonic() - t0
 
 
 def scenario_ipv6route(b):
@@ -3914,6 +4005,39 @@ def proxymasq_checks(b, log):
         c1.get("term_proxied", 0) > c0.get("term_proxied", 0),
         {k: c1.get(k) for k in ("term_onward", "term_proxied",
                                 "term_connect_failed")})
+  proxymasq_tail_checks(b, log)
+
+
+def proxymasq_tail_checks(b, log):
+  """Below the masquerade with a datapath tail: a terminated connection
+  the proxy does not take is decided by the tail's pick, kept by the
+  terminate step at the masquerade (it kept none, and f-l7 reset every
+  such connection)."""
+  if not use_policy(b, PROXY_MASQ_TAIL_POLICY, "proxymasq_tail"):
+    return
+  rc, body, _ = b.curl("https://a.proxied.example/", "a.proxied.example",
+                       443)
+  tls = haproxy_lines(log, "tls")
+  check("tail: a proxied name still goes through HAProxy",
+        rc == 0 and "sni=a.proxied.example" in body and tls and
+        tls[-1].get("authority") == "a.proxied.example",
+        f"curl {rc} {body!r} {tls[-1:]}")
+  rc, body, took = b.curl("https://www.good.example/", "www.good.example",
+                          443)
+  recs = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("tail: another name the tail forwards is connected onward, from "
+        "the masquerade's address", rc == 0 and recs and
+        recs[-1].get("peer") == WAN1,
+        f"curl {rc} in {took:.3f}s {body!r} {recs[-1:]}")
+  # Touch port 2323 of the server: the tail now drops its address.
+  b.client.run(f"curl -s --max-time 1 http://{SERVER4}:2323/")
+  n = len([x for x in b.server_records()
+           if x.get("sni") == "www.good.example"])
+  rc, _, took = b.curl("https://www.good.example/", "www.good.example", 443)
+  seen = [x for x in b.server_records() if x.get("sni") == "www.good.example"]
+  check("tail: once the address is in the table the tail's drop decides, "
+        "reset at once", rc == 35 and took < 1.0 and len(seen) == n,
+        f"curl {rc} in {took:.3f}s, {len(seen) - n} reached the server")
 
 
 SCENARIOS = {

@@ -1304,14 +1304,15 @@ class FLocalTransport final
   /// `{<name>: [<entry>, ...]}`. A table fd would not list is left
   /// out and named in `missed`.
   auto LiveTables(std::vector<std::string>* missed,
-                  json* answers = nullptr) -> json {
+                  json* answers = nullptr,
+                  json* endpoint_answers = nullptr) -> json {
     return LiveVerdictTables(
         [this](const std::string& payload) -> std::optional<json> {
           auto r = AskFd(fd_cmd::kTableList, payload);
           if (!r.ok) return std::nullopt;
           return r.body;
         },
-        missed, answers);
+        missed, answers, endpoint_answers);
   }
 
   /// `show verdict <zone> <proto> from <a> to <b>`: what the policy
@@ -1327,12 +1328,14 @@ class FLocalTransport final
     }
     // No zone named: the one this box reaches the source by, as the
     // kernel routes it now (`ip route get`), from the zone that lists
-    // that interface.
+    // that interface, or the endpoints zone of the endpoint it is.
     std::string found_by;
+    const bool fd_up = FdSocketPresent() && FdStatus().has_value();
+    std::string dev;
     if (query->zone.empty()) {
       auto [rrc, rout] = RunSubprocess({"ip", "-j", "route", "get",
                                         query->src});
-      const auto dev = rrc == 0 ? RouteDevice(rout) : std::string();
+      dev = rrc == 0 ? RouteDevice(rout) : std::string();
       if (dev == "local") {
         return MakeErr(req.id, "bad_argument",
             std::format("{} is this box's own address: what the box sends "
@@ -1351,26 +1354,60 @@ class FLocalTransport final
         query->zone = ZoneOfInterface(ReadFile(path), dev);
         if (!query->zone.empty()) break;
       }
-      if (query->zone.empty()) {
-        return MakeErr(req.id, "no_such_zone",
-            std::format("this box reaches {} by {}, which no zone of the "
-                        "policy lists: name the zone",
-                        query->src, dev),
-            VerdictUsage());
+    }
+    // A source that is one of an endpoints zone's endpoints is asked of
+    // that zone's @tc_ingress, run for the endpoint, with what it
+    // resolved.
+    if (fd_up) {
+      auto eps = AskFd(fd_cmd::kEndpointList, "");
+      auto ep = eps.ok ? VerdictEndpointOf(eps.body, query->src, dev)
+                       : std::nullopt;
+      if (ep && (query->zone.empty() || query->zone == ep->zone)) {
+        if (query->zone.empty()) {
+          found_by = std::format("{} is endpoint {} of zone {}", query->src,
+                                 ep->ifname, ep->zone);
+        }
+        query->zone = ep->zone;
+        query->endpoint = std::move(ep);
       }
+    }
+    if (query->zone.empty()) {
+      return MakeErr(req.id, "no_such_zone",
+          std::format("this box reaches {} by {}, which no zone of the "
+                      "policy lists: name the zone",
+                      query->src, dev),
+          VerdictUsage());
+    }
+    if (found_by.empty() && !dev.empty()) {
       found_by = std::format("this box reaches {} by {}", query->src, dev);
     }
     auto file = FileForZone(query->zone);
+    if (!file && query->endpoint) {
+      for (const auto& path : ListFwFiles(SourcePath())) {
+        if (DeclaresEndpointsZone(ReadFile(path), query->zone)) {
+          file = path;
+          break;
+        }
+      }
+    }
     if (!file) return MakeErr(req.id, "no_such_zone", file.error());
     const auto source = ReadFile(*file);
     std::vector<std::string> missed;
     json tables = json::object();
     json answers = json::object();
+    json by_endpoint = json::object();
     json loaded;
-    const bool fd_up = FdSocketPresent() && FdStatus().has_value();
     if (fd_up) {
-      tables = LiveTables(&missed, &answers);
+      tables = LiveTables(&missed, &answers, &by_endpoint);
       loaded = LoadedPolicy(ListFwFiles(SourcePath()));
+    }
+    // What the endpoint resolved, from the endpoint-keyed tables.
+    if (query->endpoint) {
+      for (auto& [name, rows] :
+           EndpointVerdictAnswers(by_endpoint, query->endpoint->ifindex)
+               .items()) {
+        answers[name] = rows;
+      }
     }
     std::error_code ec;
     const auto dir = fs::temp_directory_path(ec) /
@@ -6525,18 +6562,18 @@ class FLocalTransport final
       return MakeErr(req.id, "no_zone_for_target", inside.error());
     }
     spec.inside_zone = *inside;
-    // Reached from the target's own segment by the public address: the
-    // box's own address there is the source the server answers, and the
-    // public address is the box's on the zone unless one was named.
+    // Reached from the target's own segment by the public address, the
+    // box's on the zone unless one was named; the server sees it as the
+    // source too.
     if (hairpin) {
-      auto both = einheit::adapters::fw::HairpinAddresses(
-          cfg, zone, *inside, spec.hairpin_public);
-      if (!both) {
-        return MakeErr(req.id, "no_hairpin_address", both.error(),
+      auto pub = einheit::adapters::fw::HairpinPublic(cfg, zone,
+                                                      spec.hairpin_public);
+      if (!pub) {
+        return MakeErr(req.id, "no_hairpin_address", pub.error(),
                        "set forward <zone> tcp|udp <port> <ip>:<port> "
                        "hairpin <public address>");
       }
-      std::tie(spec.hairpin_public, spec.hairpin_source) = *both;
+      spec.hairpin_public = *pub;
     }
 
     auto file = FileForZone(zone);

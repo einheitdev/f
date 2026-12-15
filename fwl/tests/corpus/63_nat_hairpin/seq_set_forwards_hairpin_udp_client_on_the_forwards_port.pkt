@@ -1,0 +1,50 @@
+name: "a UDP hairpin whose client sends from the forward's own port gets its answer back, not translated again"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# A WireGuard peer on the LAN sends from 51820 to the public address's
+# 51820. The server's answer is to the public address's 51820 too, which
+# the hairpin's own guard (udp, the public address, port 51820) would
+# match: the rule for the answer comes first in what `set forward ...
+# hairpin` writes, so the answer is undone and sent back, never
+# translated to the server a second time.
+source_fw: |
+  zone wan = [wan0]
+  zone lan = [lan0]
+
+  @xdp(wan)
+  dnat to 10.10.0.20:51820 if pkt.proto == udp and pkt.dst_port == 51820
+  redirect to lan if pkt.proto == udp and pkt.dst_port == 51820
+  allow if conntrack(pkt).state in [established, related]
+  default drop
+
+  @xdp(lan)
+  # udp/51820 on 198.51.100.9 from lan itself -> 10.10.0.20:51820 (hairpin)
+  redirect to lan if pkt.proto == udp and pkt.src_ip == 10.10.0.20 and pkt.src_port == 51820 and pkt.dst_ip == 198.51.100.9
+  dnat to 10.10.0.20:51820 if pkt.proto == udp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 51820
+  snat to 198.51.100.9 if pkt.proto == udp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 51820
+  redirect to lan if pkt.proto == udp and pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 51820
+  allow if pkt.dst_ip == 10.10.0.1
+  masquerade
+  redirect to wan
+ingress_zone: lan
+sequence:
+  - name: the peer's datagram to the public address, to the server from the public address
+    builder: udp(src_ip="10.10.0.30", dst_ip="198.51.100.9", src_port=51820, dst_port=51820)
+    expected:
+      bpf_action: redirect
+      redirect_zone: lan
+      output_packet:
+        src_ip: "198.51.100.9"
+        dst_ip: "10.10.0.20"
+        src_port: 51820
+        dst_port: 51820
+  - name: the server's answer, back to the peer from the public address
+    builder: udp(src_ip="10.10.0.20", dst_ip="198.51.100.9", src_port=51820, dst_port=51820)
+    expected:
+      bpf_action: redirect
+      redirect_zone: lan
+      output_packet:
+        src_ip: "198.51.100.9"
+        dst_ip: "10.10.0.30"
+        src_port: 51820
+        dst_port: 51820

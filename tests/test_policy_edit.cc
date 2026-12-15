@@ -474,7 +474,6 @@ auto HairpinSpec() -> ForwardSpec {
   spec.target_port = 8080;
   spec.inside_zone = "lan";
   spec.hairpin_public = "198.51.100.9";
-  spec.hairpin_source = "10.10.0.1";
   return spec;
 }
 
@@ -490,19 +489,29 @@ TEST(PolicyForward, AHairpinGoesIntoTheInsideZone) {
     lan.push_back(st->text);
   }
   ASSERT_GE(lan.size(), 5u);
+  // The server's answer first: it names the public address, which the
+  // hairpin's source NAT gave the server, so the box's own connections
+  // to the server (from 10.10.0.1) are not redirected, and an answer to
+  // a client on the forward's port never meets the dnat.
   EXPECT_EQ(lan[1],
-            "dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == "
-            "198.51.100.9 and pkt.dst_port == 80");
-  EXPECT_EQ(lan[2],
-            "snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == "
-            "198.51.100.9 and pkt.dst_port == 80");
-  EXPECT_EQ(lan[3],
-            "redirect to lan if pkt.proto == tcp and pkt.dst_ip == "
-            "198.51.100.9 and pkt.dst_port == 80");
-  EXPECT_EQ(lan[4],
             "redirect to lan if pkt.proto == tcp and pkt.src_ip == "
             "10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == "
-            "10.10.0.1");
+            "198.51.100.9");
+  EXPECT_EQ(lan[2],
+            "dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  EXPECT_EQ(lan[3],
+            "snat to 198.51.100.9 if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  EXPECT_EQ(lan[4],
+            "redirect to lan if pkt.proto == tcp and pkt.dst_ip == "
+            "198.51.100.9 and pkt.dst_port == 80");
+  for (const auto& st : lan) {
+    if (st.starts_with("redirect") || st.starts_with("snat")) {
+      EXPECT_EQ(st.find("10.10.0.1 "), std::string::npos) << st;
+      EXPECT_FALSE(st.ends_with("10.10.0.1")) << st;
+    }
+  }
   // Above the box's own address, which stays the box's.
   EXPECT_EQ(lan[6], "allow if pkt.dst_ip == 10.10.0.1");
   EXPECT_NE(out->document.find("# tcp/80 on 198.51.100.9 from lan itself "
@@ -519,7 +528,7 @@ TEST(PolicyForward, AHairpinGoesIntoTheInsideZone) {
             std::string::npos);
 }
 
-TEST(PolicyForward, AHairpinIsRefusedTwiceAndHalfGiven) {
+TEST(PolicyForward, AHairpinIsRefusedTwice) {
   auto once = AddForward(kPolicy, "wan", HairpinSpec());
   ASSERT_TRUE(once.has_value()) << once.error();
   auto another = HairpinSpec();
@@ -532,11 +541,8 @@ TEST(PolicyForward, AHairpinIsRefusedTwiceAndHalfGiven) {
       RemoveForward(once->document, "wan", "tcp", 80)->document, "wan",
       HairpinSpec());
   EXPECT_TRUE(again.has_value()) << again.error();
-  auto half = HairpinSpec();
-  half.hairpin_source.clear();
-  auto refused = AddForward(kPolicy, "wan", half);
-  ASSERT_FALSE(refused.has_value());
-  EXPECT_NE(refused.error().find("a hairpin needs"), std::string::npos);
+  auto twice = AddForward(once->document, "wan", HairpinSpec());
+  ASSERT_FALSE(twice.has_value());
 }
 
 TEST(PolicyForward, RemovingAForwardTakesItsHairpin) {
@@ -552,7 +558,8 @@ TEST(PolicyForward, RemovingAForwardTakesItsHairpin) {
   ASSERT_TRUE(out.has_value()) << out.error();
   EXPECT_EQ(out->removed.size(), 6u);
   EXPECT_EQ(out->document.find("pkt.dst_port == 80\n"), std::string::npos);
-  EXPECT_EQ(out->document.find("(hairpin)\ndnat to 10.10.0.20:8080"),
+  EXPECT_EQ(out->document.find("dnat to 10.10.0.20:8080 if pkt.proto == "
+                               "tcp and pkt.dst_ip"),
             std::string::npos);
   EXPECT_NE(out->document.find("on 198.51.100.9 from lan itself -> "
                                "10.10.0.20:443 (hairpin)"),
@@ -560,6 +567,61 @@ TEST(PolicyForward, RemovingAForwardTakesItsHairpin) {
   auto none = RemoveForward(out->document, "wan", "tcp", 443);
   ASSERT_TRUE(none.has_value()) << none.error();
   EXPECT_EQ(none->document, kPolicy);
+}
+
+// Two forwards to one server and port, by two public addresses: each
+// hairpin's answer names its own public address, so removing one leaves
+// the other's rule for its answer.
+TEST(PolicyForward, TwoHairpinsToOneServerKeepTheirOwnAnswers) {
+  auto first = AddForward(kPolicy, "wan", HairpinSpec());
+  ASSERT_TRUE(first.has_value()) << first.error();
+  auto second = HairpinSpec();
+  second.port = 81;
+  second.hairpin_public = "198.51.100.10";
+  auto both = AddForward(first->document, "wan", second);
+  ASSERT_TRUE(both.has_value()) << both.error();
+  auto out = RemoveForward(both->document, "wan", "tcp", 80);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(out->removed.size(), 6u);
+  EXPECT_NE(out->document.find(
+                "redirect to lan if pkt.proto == tcp and pkt.src_ip == "
+                "10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == "
+                "198.51.100.10"),
+            std::string::npos);
+  EXPECT_EQ(out->document.find("pkt.dst_ip == 198.51.100.9"),
+            std::string::npos);
+}
+
+// A hairpin an earlier release wrote (the source NAT to the box's own
+// address on the segment, the answer's rule on that address) is still
+// taken with its forward.
+TEST(PolicyForward, RemovingAForwardTakesAnEarlierReleasesHairpin) {
+  ForwardSpec plain = HairpinSpec();
+  plain.hairpin_public.clear();
+  auto added = AddForward(kPolicy, "wan", plain);
+  ASSERT_TRUE(added.has_value()) << added.error();
+  std::string doc = added->document;
+  const std::string anchor =
+      "allow if pkt.proto == udp and pkt.dst_port == 67\n";
+  const auto at = doc.find(anchor);
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(at,
+             "# tcp/80 on 198.51.100.9 from lan itself -> 10.10.0.20:8080 "
+             "(hairpin)\n"
+             "dnat to 10.10.0.20:8080 if pkt.proto == tcp and pkt.dst_ip == "
+             "198.51.100.9 and pkt.dst_port == 80\n"
+             "snat to 10.10.0.1 if pkt.proto == tcp and pkt.dst_ip == "
+             "198.51.100.9 and pkt.dst_port == 80\n"
+             "redirect to lan if pkt.proto == tcp and pkt.dst_ip == "
+             "198.51.100.9 and pkt.dst_port == 80\n"
+             "redirect to lan if pkt.proto == tcp and pkt.src_ip == "
+             "10.10.0.20 and pkt.src_port == 8080 and pkt.dst_ip == "
+             "10.10.0.1\n");
+  auto out = RemoveForward(doc, "wan", "tcp", 80);
+  ASSERT_TRUE(out.has_value()) << out.error();
+  EXPECT_EQ(out->removed.size(), 6u);
+  EXPECT_EQ(out->document.find("198.51.100.9"), std::string::npos);
+  EXPECT_EQ(out->document.find("pkt.src_port == 8080"), std::string::npos);
 }
 
 // Port 80 is not the start of port 8080. `no forward wan tcp 80` took

@@ -376,7 +376,9 @@ auto ForwardsView(std::string_view candidate, std::string_view loaded)
               : std::format("{} reaches it by {} too (the server sees {})",
                             f.inside_zone, f.hairpin,
                             f.hairpin_source.empty() ? std::string("?")
-                                                     : f.hairpin_source)},
+                            : f.hairpin_source == f.hairpin
+                                ? std::string("that address")
+                                : f.hairpin_source)},
          {"state", state},
          {"line", f.line},
          {"text", f.text},

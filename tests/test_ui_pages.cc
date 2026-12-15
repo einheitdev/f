@@ -1556,7 +1556,6 @@ auto ForwardsPage(bool may_change, bool hairpin = false) -> json {
     https.port = 443;
     https.target_port = 443;
     https.hairpin_public = "198.51.100.9";
-    https.hairpin_source = "10.10.0.1";
     cand = f::policy::AddForward(cand, "wan", https)->document;
   }
   cand.insert(cand.find("allow if conntrack"),
@@ -1576,7 +1575,7 @@ TEST(ForwardsPage, AHairpinIsSaidOnItsForwardAndAskedInTheSheet) {
       RenderWith(eng, "fw/forwards", ForwardsPage(true, true));
   for (const char* want :
        {"<span class=\"c-sub\" data-hairpin> lan reaches it by "
-        "198.51.100.9 too (the server sees 10.10.0.1)</span>",
+        "198.51.100.9 too (the server sees that address)</span>",
         "id=\"forward-hairpin\"><input type=\"checkbox\" name=\"hairpin\"",
         "name=\"hairpin_public\" data-w=\"ipv4\""}) {
     EXPECT_TRUE(Has(html, want)) << want;

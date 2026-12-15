@@ -193,10 +193,10 @@ struct ForwardSpec {
   /// Reached from the target's own segment by the public address too
   /// (a hairpin, FWL_V04_SPEC.md § NAT, "A port forward from its own
   /// segment"): the address that segment's clients connect to (the
-  /// box's on `zone`), and the box's own address on the segment, which
-  /// the server then answers. Both empty: no hairpin; both or neither.
+  /// box's on `zone`). It is the source the server sees and answers
+  /// too, so nothing the hairpin writes names the box's own address on
+  /// the segment. Empty: no hairpin.
   std::string hairpin_public;
-  std::string hairpin_source;
 
   auto Refusal() const -> std::string;
   /// The guard both halves carry.
@@ -205,7 +205,7 @@ struct ForwardSpec {
   /// public address.
   auto HairpinCondition() const -> std::string;
   /// The guard of the server's answer to a hairpinned connection, as
-  /// it arrives: from the target to the box's address on the segment.
+  /// it arrives: from the target to the public address.
   auto HairpinReplyCondition() const -> std::string;
 };
 
@@ -216,12 +216,13 @@ struct ForwardSpec {
 /// `docs/howto/forward-a-port.md`.
 ///
 /// With `hairpin_public`, the inside zone's block gets the hairpin at
-/// the top of its guarded region, under a comment of its own: a `dnat`
-/// and an `snat` to `hairpin_source` on the hairpin's guard, a
-/// `redirect` back into the inside zone on the same guard, and one for
-/// the server's answer (`HairpinReplyCondition`), which the de-NAT pass
-/// gives the public address and the client back. Both blocks must be
-/// in `document`.
+/// the top of its guarded region, under a comment of its own: a
+/// `redirect` back into the inside zone for the server's answer
+/// (`HairpinReplyCondition`), which the de-NAT pass gives the public
+/// address and the client back, then a `dnat` and an `snat` to the
+/// public address on the hairpin's guard and a `redirect` back into
+/// the inside zone on the same guard. Both blocks must be in
+/// `document`.
 auto AddForward(std::string_view document, const std::string& zone,
                 const ForwardSpec& spec)
     -> std::expected<EditResult, std::string>;

@@ -2,6 +2,8 @@
 /// @brief A packet in words becomes a case the interpreter runs, and
 /// its answer is read back with the statement that decided.
 
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -173,6 +175,128 @@ TEST(Verdict, WhatIsNotAVerdictIsKeptAsItWasSaid) {
   const auto bad = ParseVerdict("error: 3:1: no such zone\n", kSource);
   EXPECT_FALSE(bad["ok"].get<bool>());
   EXPECT_TRUE(Has(bad["text"].get<std::string>(), "no such zone"));
+}
+
+// fd's table listing as `LiveVerdictTables` asks it: every table, then
+// each by name. A client-keyed DNS table goes into the answers, an
+// endpoint-keyed one into the endpoints' answers, and neither into the
+// tables.
+TEST(VerdictTables, EachKindOfDnsTableGoesWhereItIsRead) {
+  const std::map<std::string, json> by_name = {
+      {"blocked", {{"name", "blocked"}, {"entries", {"203.0.113.0/24"}}}},
+      {"resolved",
+       {{"name", "resolved"},
+        {"key", "client"},
+        {"entries", {"192.168.1.20 203.0.113.10=1"}}}},
+      {"pod_dns",
+       {{"name", "pod_dns"},
+        {"key", "endpoint"},
+        {"entries", {"7/192.0.2.10=1", "9/192.0.2.11=2"}}}},
+  };
+  const auto ask = [&](const std::string& payload) -> std::optional<json> {
+    if (payload.empty()) {
+      json list = json::array();
+      for (const auto& [name, _] : by_name) list.push_back({{"name", name}});
+      return json{{"tables", list}};
+    }
+    return by_name.at(json::parse(payload).at("table").get<std::string>());
+  };
+  std::vector<std::string> missed;
+  json answers = json::object();
+  json by_endpoint = json::object();
+  const auto tables =
+      LiveVerdictTables(ask, &missed, &answers, &by_endpoint);
+  EXPECT_TRUE(missed.empty());
+  EXPECT_EQ(tables, (json{{"blocked", {"203.0.113.0/24"}}}));
+  EXPECT_EQ(answers, (json{{"resolved", {"192.168.1.20 203.0.113.10=1"}}}));
+  EXPECT_EQ(by_endpoint,
+            (json{{"pod_dns", {"7/192.0.2.10=1", "9/192.0.2.11=2"}}}));
+  // Asked without a place for them, the endpoints' answers are left out
+  // as before.
+  json only = json::object();
+  EXPECT_EQ(LiveVerdictTables(ask, &missed, &only), tables);
+  EXPECT_EQ(only, answers);
+}
+
+TEST(VerdictTables, AnEndpointsAnswersAreItsOwn) {
+  const json by_endpoint = {
+      {"pod_dns", {"7/192.0.2.10=1", "9/192.0.2.11=2", "7/2001:db8::a=1",
+                   "70/192.0.2.12=1"}},
+      {"other", {"9/192.0.2.13=1"}}};
+  EXPECT_EQ(EndpointVerdictAnswers(by_endpoint, 7),
+            (json{{"pod_dns", {"192.0.2.10=1", "2001:db8::a=1"}}}));
+  EXPECT_EQ(EndpointVerdictAnswers(by_endpoint, 9),
+            (json{{"other", {"192.0.2.13=1"}}, {"pod_dns", {"192.0.2.11=2"}}}));
+  EXPECT_EQ(EndpointVerdictAnswers(by_endpoint, 8), json::object());
+  EXPECT_EQ(EndpointVerdictAnswers(json(), 7), json::object());
+}
+
+const json kEndpoints = {
+    {"endpoints",
+     {{{"endpoint", "veth-a"},
+       {"ifindex", 7},
+       {"ident", 1001},
+       {"zone", "pods"},
+       {"addrs", {"10.244.0.10", "fd00:244::a"}}},
+      {{"endpoint", "tap-vm"},
+       {"ifindex", 9},
+       {"zone", "vms"},
+       {"addrs", json::array()}}}}};
+
+TEST(VerdictEndpoint, TheSourceIsTheEndpointWhoseAddressItIs) {
+  auto ep = VerdictEndpointOf(kEndpoints, "10.244.0.10", "");
+  ASSERT_TRUE(ep.has_value());
+  EXPECT_EQ(ep->ifname, "veth-a");
+  EXPECT_EQ(ep->zone, "pods");
+  EXPECT_EQ(ep->ifindex, 7);
+  EXPECT_EQ(ep->ident, std::optional<uint64_t>(1001));
+  EXPECT_EQ(ep->addrs,
+            (std::vector<std::string>{"10.244.0.10", "fd00:244::a"}));
+  // An address as written another way is the same address.
+  ep = VerdictEndpointOf(kEndpoints, "fd00:244:0::a", "eth9");
+  ASSERT_TRUE(ep.has_value());
+  EXPECT_EQ(ep->ifname, "veth-a");
+  // One with no address recorded, by the interface the box routes by.
+  ep = VerdictEndpointOf(kEndpoints, "10.9.0.5", "tap-vm");
+  ASSERT_TRUE(ep.has_value());
+  EXPECT_EQ(ep->zone, "vms");
+  EXPECT_FALSE(ep->ident.has_value());
+  EXPECT_FALSE(VerdictEndpointOf(kEndpoints, "10.9.0.5", "").has_value());
+  EXPECT_FALSE(VerdictEndpointOf(kEndpoints, "10.9.0.5", "lan0").has_value());
+  EXPECT_FALSE(VerdictEndpointOf(json{{"error", "x"}}, "10.244.0.10", "")
+                   .has_value());
+}
+
+TEST(VerdictCase, FromAnEndpointIsItsZonesTcIngressWithItsAnswers) {
+  auto q = *ParseVerdictWords({"pods", "tcp", "from", "10.244.0.10", "to",
+                               "192.0.2.10:443"});
+  q.endpoint = VerdictEndpointOf(kEndpoints, "10.244.0.10", "");
+  const json by_endpoint = {{"pod_dns", {"7/192.0.2.10=1", "9/192.0.2.11=1"}}};
+  const auto doc = json::parse(
+      VerdictCase(q, json::object(), EndpointVerdictAnswers(by_endpoint, 7)));
+  EXPECT_EQ(doc["hook"], "tc_ingress");
+  EXPECT_EQ(doc["ingress_zone"], "pods");
+  EXPECT_EQ(doc["endpoint_addrs"],
+            (json{"10.244.0.10", "fd00:244::a"}));
+  EXPECT_EQ(doc["endpoint_ident"], 1001);
+  EXPECT_EQ(doc["state"]["dns"], (json{{"pod_dns", {"192.0.2.10=1"}}}));
+  // Without an endpoint, the case is an @xdp block's, as it was.
+  q.endpoint.reset();
+  const auto plain = json::parse(VerdictCase(q, json::object()));
+  EXPECT_FALSE(plain.contains("hook"));
+  EXPECT_FALSE(plain.contains("endpoint_addrs"));
+}
+
+TEST(VerdictCase, AnEndpointsZoneIsDeclaredNotListed) {
+  const std::string doc =
+      "zone wan = [eth0]\n"
+      "endpoints pods { source_check = off }\n"
+      "  endpoints vms\n"
+      "@tc_ingress(pods)\nallow\n";
+  EXPECT_TRUE(DeclaresEndpointsZone(doc, "pods"));
+  EXPECT_TRUE(DeclaresEndpointsZone(doc, "vms"));
+  EXPECT_FALSE(DeclaresEndpointsZone(doc, "wan"));
+  EXPECT_FALSE(DeclaresEndpointsZone(doc, "pod"));
 }
 
 }  // namespace

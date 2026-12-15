@@ -63,16 +63,9 @@ auto BoxAddressIn(const sc::SystemConfig& cfg, const std::string& zone)
       list));
 }
 
-auto HairpinAddresses(const sc::SystemConfig& cfg, const std::string& zone,
-                      const std::string& inside,
-                      const std::string& public_address)
-    -> std::expected<std::pair<std::string, std::string>, std::string> {
-  auto source = BoxAddressIn(cfg, inside);
-  if (!source) {
-    return std::unexpected(source.error() +
-                           ": a hairpin gives the server the box's address "
-                           "there as the source");
-  }
+auto HairpinPublic(const sc::SystemConfig& cfg, const std::string& zone,
+                   const std::string& public_address)
+    -> std::expected<std::string, std::string> {
   if (!public_address.empty()) {
     if (!sc::ParseIpv4(public_address)) {
       return std::unexpected(std::format(
@@ -80,14 +73,14 @@ auto HairpinAddresses(const sc::SystemConfig& cfg, const std::string& zone,
           "forward's public IPv4 address",
           public_address));
     }
-    return std::pair{public_address, *source};
+    return public_address;
   }
   auto pub = BoxAddressIn(cfg, zone);
   if (!pub) {
     return std::unexpected(pub.error() +
                            ": name the address the forward is reached by");
   }
-  return std::pair{*pub, *source};
+  return *pub;
 }
 
 }  // namespace einheit::adapters::fw

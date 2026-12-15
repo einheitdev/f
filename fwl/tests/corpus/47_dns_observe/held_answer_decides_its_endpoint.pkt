@@ -1,0 +1,42 @@
+name: "an answer an endpoint-keyed table holds already decides its endpoint's connection (state.dns)"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# What `show verdict` hands the interpreter for a source that is an
+# endpoint (adapters/common/src/policy_verdict.cc, VerdictCase with an
+# endpoint): its zone's @tc_ingress, the endpoint's recorded address and
+# identity, and the answers fd lists for that endpoint, `<address>=<class>`.
+source_fw: |
+  table names {
+    kind = fqdn
+    max = 64
+    source = "/var/lib/f/tables/names.txt"
+  }
+  table resolved {
+    kind = dns
+    names = names
+    max = 1024
+    ttl = 300
+  }
+  zone wan = [eth0]
+  endpoints pods
+  @tc_egress(pods)
+  observe dns_responses into resolved if pkt.src_ip in [10.96.0.10]
+  allow
+  @tc_ingress(pods)
+  allow if ident(pkt.dst_ip, resolved) == 1
+  drop
+  @xdp(wan)
+  allow
+ingress_zone: pods
+hook: tc_ingress
+endpoint_addrs: ["10.244.0.10"]
+endpoint_ident: 1001
+table_data:
+  names: ["*.good.example=1"]
+state:
+  dns:
+    resolved: ["192.0.2.10=1"]
+test_packet:
+  builder: tcp(src_ip="10.244.0.10", dst_ip="192.0.2.10", src_port=40000, dst_port=443, syn=true)
+expected:
+  bpf_action: allow

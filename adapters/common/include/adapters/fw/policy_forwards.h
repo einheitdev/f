@@ -56,7 +56,8 @@ struct Forward {
   std::string problem;
   /// The public address its hairpin is reached by from the target's
   /// own segment (`AddForward`'s, in the inside zone's block), or
-  /// empty; `hairpin_source` the box's address the server sees then.
+  /// empty; `hairpin_source` the address the server sees then (the
+  /// public address itself, as `AddForward` writes it).
   std::string hairpin;
   std::string hairpin_source;
 };

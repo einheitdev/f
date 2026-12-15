@@ -1,0 +1,46 @@
+name: "proxy to below a masquerade beside the datapath tail: a terminated connection keeps the tail's pick for f-l7"
+# Agent-written; awaiting the owner's review before it joins the corpus
+# (CONTRIBUTING.md, "The .pkt corpus").
+# docs/FWL_V04_SPEC.md § The datapath tail (rule 10), § Handing a
+# connection to a proxy. Below a masquerade the terminate step runs at
+# the masquerade, on the segment as the client sent it, before the park
+# where the tail's pick is computed (`fwl_l7_term_wire`). A connection
+# to 443 that the proxy's name does not take is decided by the rules
+# after the `proxy to`, which read a GeoIP range (the datapath alone has
+# it): f-l7 reads their pick from the TERMINATE entry's
+# `l7_copies`. Before, that path kept no pick, so f-l7 denied every
+# connection the proxy did not take, the tail's allow included.
+source_fw: |
+  upstream squid { address = 10.0.2.5 port = 3128 }
+  zone lan = [lan0]
+  zone wan = [wan0]
+  @xdp(lan)
+  masquerade if pkt.src_ip in [10.0.0.0/24]
+  proxy to squid if pkt.proto == tcp and pkt.dst_port == 443 and tls.sni ends_with ".corp.example"
+  drop if pkt.dst_ip in geoip(RU)
+  redirect to wan
+  @xdp(wan)
+  redirect to lan if conntrack(pkt).state in [established, related]
+  drop
+ingress_zone: lan
+geoip_data:
+  RU: ["198.51.100.0/24"]
+state:
+  nat:
+    masq_ip: "203.0.113.1"
+sequence:
+  - name: "a SYN to an address the tail forwards: TERMINATE, the tail's redirect kept"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, tail: 3, onward: "203.0.113.1" }
+  - name: "its hello goes up, the pick unchanged"
+    builder: tls(src_ip="10.0.0.2", dst_ip="203.0.113.9", src_port=40000, sni="www.example.com")
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminated: 1 }, state: terminate, tail: 3 }
+  - name: "a SYN to an address the tail drops: TERMINATE, the tail's drop kept"
+    builder: tcp(src_ip="10.0.0.2", dst_ip="198.51.100.7", src_port=40001, dst_port=443, syn=true, seq=1000)
+    expected:
+      bpf_action: pass
+      l7: { stats: { terminate: 1 }, state: terminate, tail: 2, onward: "203.0.113.1" }

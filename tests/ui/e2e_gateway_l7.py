@@ -332,15 +332,15 @@ def hairpin_checks(b, c, url, out, e2e):
     note = b.js("(document.querySelector('[data-hairpin]') || {})"
                 ".textContent || ''").strip()
     c.that(note == "lan reaches it by 198.51.100.9 too (the server sees "
-                   "10.9.0.1)", f"the row says the hairpin ({note!r})")
+                   "that address)", f"the row says the hairpin ({note!r})")
     diff = _diff(b, url, e2e)
     for line in ("dnat to 10.9.0.20:9443 if pkt.proto == tcp and "
                  "pkt.dst_ip == 198.51.100.9 and pkt.dst_port == 9443",
-                 "snat to 10.9.0.1 if pkt.proto == tcp and pkt.dst_ip == "
-                 "198.51.100.9 and pkt.dst_port == 9443",
+                 "snat to 198.51.100.9 if pkt.proto == tcp and pkt.dst_ip "
+                 "== 198.51.100.9 and pkt.dst_port == 9443",
                  "redirect to lan if pkt.proto == tcp and pkt.src_ip == "
                  "10.9.0.20 and pkt.src_port == 9443 and pkt.dst_ip == "
-                 "10.9.0.1"):
+                 "198.51.100.9"):
       c.that(line in diff, f"the candidate holds `{line[:48]}...`")
     c.that(not b.js("document.querySelector('#chg-apply').disabled"),
            "the candidate compiles")

@@ -438,7 +438,7 @@ TEST(ZoneHolding, TheSystemConfigurationSaysWhichZoneATargetIsIn) {
   EXPECT_TRUE(Has(junk.error(), "is not an IPv4 address"));
 }
 
-TEST(ZoneHolding, AHairpinsAddressesAreTheBoxsOwn) {
+TEST(ZoneHolding, AHairpinIsReachedByThePublicAddress) {
   const auto cfg = sc::ParseSystemConfigString(kSystem);
   ASSERT_TRUE(cfg.has_value());
   EXPECT_EQ(BoxAddressIn(*cfg, "lan").value_or("?"), "10.10.0.1");
@@ -446,37 +446,36 @@ TEST(ZoneHolding, AHairpinsAddressesAreTheBoxsOwn) {
   const auto wan = BoxAddressIn(*cfg, "wan");
   ASSERT_FALSE(wan.has_value());
   EXPECT_TRUE(Has(wan.error(), "no static IPv4 address in zone wan"));
-  const auto named = HairpinAddresses(*cfg, "wan", "dmz", "198.51.100.9");
+  const auto named = HairpinPublic(*cfg, "wan", "198.51.100.9");
   ASSERT_TRUE(named.has_value()) << named.error();
-  const std::pair<std::string, std::string> want("198.51.100.9",
-                                                 "10.20.0.1");
-  EXPECT_EQ(*named, want);
-  const auto unnamed = HairpinAddresses(*cfg, "wan", "dmz", "");
+  EXPECT_EQ(*named, "198.51.100.9");
+  const auto unnamed = HairpinPublic(*cfg, "wan", "");
   ASSERT_FALSE(unnamed.has_value());
   EXPECT_TRUE(Has(unnamed.error(), "name the address the forward is "
                                    "reached by"));
-  EXPECT_FALSE(HairpinAddresses(*cfg, "wan", "dmz", "wan0").has_value());
-  // A forward on the LAN, its hairpin in the DMZ: both the box's.
-  const auto both = HairpinAddresses(*cfg, "lan", "dmz", "");
-  ASSERT_TRUE(both.has_value()) << both.error();
-  EXPECT_EQ(both->first, "10.10.0.1");
+  EXPECT_FALSE(HairpinPublic(*cfg, "wan", "wan0").has_value());
+  // A forward on the LAN: the box's own address there.
+  const auto lan = HairpinPublic(*cfg, "lan", "");
+  ASSERT_TRUE(lan.has_value()) << lan.error();
+  EXPECT_EQ(*lan, "10.10.0.1");
 }
 
 TEST(ForwardsHairpin, IsPartOfItsForwardEverywhere) {
   auto spec = Spec("tcp", 443, "10.20.0.5", 443, "dmz");
   spec.hairpin_public = "198.51.100.9";
-  spec.hairpin_source = "10.20.0.1";
   const auto doc = With(kPolicy, {spec});
   // One forward, not a second one with a strange guard in the DMZ.
   const auto all = ReadForwards(doc);
   ASSERT_EQ(all.size(), 1U);
   EXPECT_TRUE(all[0].whole);
   EXPECT_EQ(all[0].hairpin, "198.51.100.9");
-  EXPECT_EQ(all[0].hairpin_source, "10.20.0.1");
+  // The server sees the public address: the hairpin's source NAT.
+  EXPECT_EQ(all[0].hairpin_source, "198.51.100.9");
   const auto v = ForwardsView(doc, kPolicy);
   const auto row = v["zones"][0]["forwards"][0];
   EXPECT_EQ(row["hairpin_text"],
-            "dmz reaches it by 198.51.100.9 too (the server sees 10.20.0.1)");
+            "dmz reaches it by 198.51.100.9 too (the server sees that "
+            "address)");
   EXPECT_EQ(v["count"], 1);
   const auto form = json::parse(row["form"].get<std::string>());
   EXPECT_EQ(form["hairpin"], true);
@@ -499,12 +498,10 @@ TEST(ForwardsHairpin, IsPartOfItsForwardEverywhere) {
   ask->was_proto = "tcp";
   ask->was_port = 443;
   ask->spec.hairpin_public = "198.51.100.9";
-  ask->spec.hairpin_source = "10.20.0.1";
   const auto same = SetForward(doc, *ask);
   ASSERT_FALSE(same.has_value());
   EXPECT_TRUE(Has(same.error(), "nothing to change"));
   ask->spec.hairpin_public.clear();
-  ask->spec.hairpin_source.clear();
   // The statements, blank lines aside.
   const auto statements = [](const std::string& text) {
     std::vector<std::string> out;
